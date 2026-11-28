@@ -39,6 +39,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.UUID;
 
 /**
  * What the wire needs to know about the answer of a statement of the {@code postgresql} language (fork issue #12), which the rows
@@ -279,6 +280,7 @@ final class PostgresLanguageAnswer {
       case ARRAY_DATE -> LocalDate.class;
       case ARRAY_TIMESTAMP -> LocalDateTime.class;
       case ARRAY_TIMESTAMPTZ -> OffsetDateTime.class;
+      case ARRAY_UUID -> UUID.class;
       default -> null;
     };
     return element == null ? value : Array.newInstance(element, items.size());

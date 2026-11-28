@@ -83,6 +83,13 @@ public final class TableFunction {
     return call.name().get(call.name().size() - 1).value().toLowerCase(Locale.ROOT);
   }
 
+  /** What to add to the refusal of a call of {@code name} outside {@code FROM}: where a function that returns rows is read. */
+  static String wayOut(final String name) {
+    if (!SET_RETURNING.contains(name))
+      return "";
+    return " here: it returns a set of rows, so write it in FROM, as in SELECT t.id, x FROM t, " + name + "(...) AS x";
+  }
+
   /** Whether the call is of a function that returns a set of rows. */
   public static boolean isSetReturning(final Expression.FunctionCall call) {
     final String name = name(call);

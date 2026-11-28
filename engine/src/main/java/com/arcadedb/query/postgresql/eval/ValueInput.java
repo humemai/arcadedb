@@ -53,10 +53,10 @@ public final class ValueInput {
   private ValueInput() {
   }
 
-  /** Whether the language writes arrays of this element type. */
+  /** Whether the language has arrays of this element type. A column of a table has no {@code uuid[]} type. */
   public static boolean isElementType(final PgType type) {
-    return type != null
-        && (type == PgType.BOOL || type.isNumber() || type.isString() || type == PgType.BYTEA || type.isDateTime());
+    return type != null && (type == PgType.BOOL || type.isNumber() || type.isString() || type == PgType.BYTEA || type.isDateTime()
+        || type == PgType.UUID);
   }
 
   /**
