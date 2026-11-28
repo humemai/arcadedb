@@ -56,6 +56,9 @@ class PostgreSQLArrayUnnestTest extends PostgreSQLSideBySideTestBase {
           + " ARRAY['" + ANN + "']::uuid[] && ARRAY['" + BOB + "']::uuid[] AS c");
 
   private static final List<String> CONCAT_QUERIES = List.of(
+      "SELECT json_build_object('ids', array_agg(id ORDER BY name)) AS a, jsonb_build_object('ids', array_agg(id ORDER BY name))"
+          + " AS b FROM u",
+      "SELECT 'x'::varchar || ARRAY['a'] AS a, ARRAY['a'] || 'x'::varchar AS b",
       "SELECT name, tags || ARRAY['x'] AS a, tags || 'x'::text AS b, 'x'::text || tags AS c, ARRAY['x'] || tags AS d"
           + " FROM u ORDER BY name",
       "SELECT name, nums || 9 AS a, 9 || nums AS b, nums || ARRAY[9] AS c, nums || NULL AS d, nums || NULL::int AS e"
