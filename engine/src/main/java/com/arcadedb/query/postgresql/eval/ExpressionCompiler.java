@@ -1198,10 +1198,9 @@ public final class ExpressionCompiler {
     if (first == null || second == null)
       // a side that says no element type takes the one of the other
       element = first != null ? first : second != null ? second : PgType.TEXT;
-    else if (first == second)
+    else if (first == second || first.isString() && second.isString())
+      // of text and character varying, which convert both ways, PostgreSQL keeps the one on the left
       element = first;
-    else if (first.isString() && second.isString())
-      element = PgType.TEXT;
     else if (first.isNumber() && second.isNumber())
       // PostgreSQL takes real beside an integer or a numeric here, where arithmetic takes double precision
       element = first.isFloat() && !second.isFloat() ? first
