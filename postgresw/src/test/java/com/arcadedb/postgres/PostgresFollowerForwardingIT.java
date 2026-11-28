@@ -23,7 +23,10 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.serializer.json.JSONArray;
+import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ha.raft.BaseRaftHATest;
+import com.arcadedb.server.security.ServerSecurity;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -47,6 +50,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.TreeMap;
+import java.util.concurrent.TimeUnit;
 
 import static com.arcadedb.postgres.PostgresWireMessages.WireMessage;
 import static com.arcadedb.postgres.PostgresWireMessages.messageTypesOf;
@@ -59,6 +63,7 @@ import static com.arcadedb.postgres.PostgresWireProtocolTestBase.sendPasswordMes
 import static com.arcadedb.postgres.PostgresWireProtocolTestBase.sendStartupMessage;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.awaitility.Awaitility.await;
 
 /**
  * A Postgres client connected to an HA follower: a write it sends is forwarded to the leader, or refused naming the
@@ -335,6 +340,88 @@ class PostgresFollowerForwardingIT extends BaseRaftHATest {
       statement.execute("INSERT INTO child338 VALUES (3, 'c', 1)");
     }
     assertNotesOnEveryServer("child338", "3 c");
+  }
+
+  /**
+   * Fork issue #344: a write of the {@code postgresql} language that the leader refuses reaches the client of a follower with
+   * the SQLSTATE and the message that a client of the leader gets, in development and in production mode. Every statement is a
+   * run of its own in autocommit, which a follower forwards to the leader.
+   */
+  @Test
+  @Timeout(240)
+  void theRefusalOfAForwardedWriteIsTheOneOfTheLeader() throws Exception {
+    final int leader = requireLeaderIndex();
+    final Database leaderDb = getServerDatabase(leader, getDatabaseName());
+    leaderDb.command("postgresql", "CREATE TABLE parent344 (id int PRIMARY KEY)");
+    leaderDb.command("postgresql", "CREATE TABLE refused344 (id int PRIMARY KEY, note text NOT NULL, n int, na numeric[], "
+        + "small int CHECK (small < 10), parent int REFERENCES parent344 (id))");
+    leaderDb.command("postgresql", "INSERT INTO refused344 (id, note, n) VALUES (1, 'a', 1)");
+
+    // a user that may read and may not write
+    final ServerSecurity security = getServer(leader).getSecurity();
+    security.saveGroupClusterWide(getDatabaseName(), "readers344",
+        new JSONObject().put("resultSetLimit", -1L).put("readTimeout", -1L).put("access", new JSONArray())
+            .put("types", new JSONObject().put("*", new JSONObject().put("access", new JSONArray().put("readRecord")))));
+    security.createUserClusterWide(new JSONObject().put("name", "reader344")
+        .put("password", security.encodePassword(DEFAULT_PASSWORD_FOR_TESTS))
+        .put("databases", new JSONObject().put(getDatabaseName(), new JSONArray().put("readers344"))));
+    await().atMost(60, TimeUnit.SECONDS).pollInterval(200, TimeUnit.MILLISECONDS).untilAsserted(() -> {
+      for (int i = 0; i < getServerCount(); i++) {
+        assertThat(getServer(i).getSecurity().existsUser("reader344")).as("server %d: the user", i).isTrue();
+        assertThat(getServer(i).getSecurity().groupsToJSON().getJSONObject("databases", new JSONObject())
+            .getJSONObject(getDatabaseName(), new JSONObject()).getJSONObject("groups", new JSONObject()).has("readers344"))
+            .as("server %d: the group", i).isTrue();
+      }
+    });
+    waitForAllServers();
+    final int follower = firstFollowerOf(leader);
+
+    // the user, the statement, and the SQLSTATE that the leader answers it with
+    final List<String[]> refusals = List.of(
+        new String[] { "root", "INSERT INTO refused344 (id, note) VALUES (2, NULL)", "23502" },
+        new String[] { "root", "INSERT INTO refused344 (id, note) VALUES (1, 'again')", "23505" },
+        new String[] { "root", "INSERT INTO refused344 (id, note, small) VALUES (3, 'c', 20)", "23514" },
+        new String[] { "root", "INSERT INTO refused344 (id, note, parent) VALUES (4, 'd', 9)", "23503" },
+        new String[] { "root", "UPDATE refused344 SET n = n / 0 WHERE id = 1", "22012" },
+        new String[] { "root", "UPDATE refused344 SET n = note::int WHERE id = 1", "22P02" },
+        new String[] { "root", "UPDATE refused344 SET na = '{1,NULL}'::numeric[] WHERE id = 1", "0A000" },
+        new String[] { "root", "CREATE TABLE parent344 (id int)", "42P07" },
+        new String[] { "reader344", "INSERT INTO refused344 (id, note) VALUES (5, 'e')", "42501" });
+
+    final List<String> differences = new ArrayList<>();
+    final String developmentMode = getServer(leader).getConfiguration().getValueAsString(GlobalConfiguration.SERVER_MODE);
+    try {
+      for (final String serverMode : List.of(developmentMode, "production")) {
+        for (int i = 0; i < getServerCount(); i++)
+          getServer(i).getConfiguration().setValue(GlobalConfiguration.SERVER_MODE, serverMode);
+        for (final String queryMode : List.of("simple", "extended"))
+          for (final String[] refusal : refusals) {
+            final String run = serverMode + ", " + queryMode + ": " + refusal[1];
+            final String onLeader = refusalOf(leader, queryMode, refusal[0], refusal[1]);
+            final String onFollower = refusalOf(follower, queryMode, refusal[0], refusal[1]);
+            assertThat(onLeader).as(run).startsWith(refusal[2] + " ");
+            if (!onFollower.equals(onLeader))
+              differences.add("\n" + run + "\n  on the leader:        <" + onLeader + ">\n  through the follower: <"
+                  + onFollower + ">");
+          }
+      }
+    } finally {
+      for (int i = 0; i < getServerCount(); i++)
+        getServer(i).getConfiguration().setValue(GlobalConfiguration.SERVER_MODE, developmentMode);
+    }
+    assertThat(differences).isEmpty();
+    assertNotesOnEveryServer("refused344", "1 a");
+  }
+
+  /** The SQLSTATE and the message that a statement is refused with on one server, on one line. */
+  private String refusalOf(final int serverIndex, final String queryMode, final String user, final String sql)
+      throws SQLException {
+    try (final Connection connection = connect(serverIndex, queryMode, "postgresql", user);
+        final Statement statement = connection.createStatement()) {
+      final Throwable refused = catchThrowable(() -> statement.execute(sql));
+      assertThat(refused).as("server %d, %s: %s", serverIndex, user, sql).isInstanceOf(SQLException.class);
+      return ((SQLException) refused).getSQLState() + " " + refused.getMessage().replace("\n", " | ");
+    }
   }
 
   /** A table of two notes, {@code 1 a} and {@code 2 b}, that every server has. */
@@ -1004,8 +1091,14 @@ class PostgresFollowerForwardingIT extends BaseRaftHATest {
 
   /** @param language the query language of the connection, or null for the default of the protocol */
   private Connection connect(final int serverIndex, final String queryMode, final String language) throws SQLException {
+    return connect(serverIndex, queryMode, language, "root");
+  }
+
+  /** @param user a user whose password is {@code DEFAULT_PASSWORD_FOR_TESTS} */
+  private Connection connect(final int serverIndex, final String queryMode, final String language, final String user)
+      throws SQLException {
     final Properties props = new Properties();
-    props.setProperty("user", "root");
+    props.setProperty("user", user);
     props.setProperty("password", DEFAULT_PASSWORD_FOR_TESTS);
     props.setProperty("sslmode", "disable");
     props.setProperty("preferQueryMode", queryMode);
