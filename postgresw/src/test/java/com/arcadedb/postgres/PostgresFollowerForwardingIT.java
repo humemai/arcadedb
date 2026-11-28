@@ -214,6 +214,141 @@ class PostgresFollowerForwardingIT extends BaseRaftHATest {
     assertNotesOnEveryServer("batch338", "1 a", "2 b", "5 n5", "6 n6", "7 n7");
   }
 
+  /**
+   * Fork issue #343: the writes of the messages before one {@code Sync} in the {@code sql} language, here a JDBC batch, are
+   * one transaction on a follower too. Every batch runs against the leader and against a follower, and ends the same.
+   */
+  @Test
+  @Timeout(240)
+  void aFailedSqlBatchCommitsNothingOnTheLeaderAndOnAFollower() throws Exception {
+    final int leader = requireLeaderIndex();
+    final int follower = firstFollowerOf(leader);
+    final Map<Integer, String> types = Map.of(leader, "SqlBatchLeader343", follower, "SqlBatchFollower343");
+    for (final String type : types.values())
+      createSqlNotes(leader, type);
+
+    for (final int server : new int[] { follower, leader }) {
+      final String type = types.get(server);
+      final String run = server == leader ? "leader" : "follower";
+      try (final Connection connection = connect(server, "extended");
+          final Statement statement = connection.createStatement()) {
+        // the last statement breaks the unique index
+        statement.addBatch("INSERT INTO " + type + " SET id = 2, note = 'b'");
+        statement.addBatch("UPDATE " + type + " SET note = 'changed' WHERE id = 1");
+        statement.addBatch("INSERT INTO " + type + " SET id = 1, note = 'duplicate'");
+        final Throwable failed = catchThrowable(statement::executeBatch);
+        assertSqlNotesOnEveryServer(type, "1 a");
+        assertThat(failed).as(run).isInstanceOf(SQLException.class);
+        assertThat(((SQLException) failed).getSQLState()).as(run + ": " + failed.getMessage()).isEqualTo("23505");
+
+        // the connection goes on, and a batch that succeeds reaches every server
+        try (final PreparedStatement insert = connection.prepareStatement("INSERT INTO " + type + " SET id = ?, note = ?")) {
+          for (int id = 3; id <= 4; id++) {
+            insert.setInt(1, id);
+            insert.setString(2, "n" + id);
+            insert.addBatch();
+          }
+          insert.executeBatch();
+        }
+        assertSqlNotesOnEveryServer(type, "1 a", "3 n3", "4 n4");
+
+        // a schema change ahead of the writes of its run stays when a later write fails, and the writes do not
+        statement.clearBatch();
+        statement.addBatch("CREATE PROPERTY " + type + ".kept STRING");
+        statement.addBatch("INSERT INTO " + type + " SET id = 5, note = 'e'");
+        statement.addBatch("INSERT INTO " + type + " SET id = 1, note = 'duplicate'");
+        final Throwable afterSchemaChange = catchThrowable(statement::executeBatch);
+        assertSqlNotesOnEveryServer(type, "1 a", "3 n3", "4 n4");
+        assertThat(afterSchemaChange).as(run).isInstanceOf(SQLException.class);
+        assertThat(((SQLException) afterSchemaChange).getSQLState()).as(run + ": " + afterSchemaChange.getMessage())
+            .isEqualTo("23505");
+
+        // and the writes that follow a schema change commit
+        statement.clearBatch();
+        statement.addBatch("CREATE PROPERTY " + type + ".added STRING");
+        statement.addBatch("INSERT INTO " + type + " SET id = 6, note = 'f', added = 'x'");
+        statement.addBatch("INSERT INTO " + type + " SET id = 7, note = 'g', added = 'y'");
+        statement.executeBatch();
+        assertSqlNotesOnEveryServer(type, "1 a", "3 n3", "4 n4", "6 f", "7 g");
+      }
+      for (int i = 0; i < getServerCount(); i++)
+        for (final String property : List.of("kept", "added"))
+          assertThat(getServerDatabase(i, getDatabaseName()).getSchema().getType(type).existsProperty(property))
+              .as("server %d: the property %s of %s", i, property, type).isTrue();
+    }
+  }
+
+  /**
+   * Fork issue #343: what a follower refuses of a run of {@code sql} statements, with nothing of the run committed: a schema
+   * change that follows its writes, and at its {@code Sync} a foreign key that its writes have to check.
+   */
+  @Test
+  @Timeout(180)
+  void aSqlRunThatAFollowerCannotCommitAsOneIsRefusedWhole() throws Exception {
+    final int leader = requireLeaderIndex();
+    final Database leaderDb = getServerDatabase(leader, getDatabaseName());
+    createSqlNotes(leader, "SqlOrdered343");
+    leaderDb.command("postgresql", "CREATE TABLE parent343 (id int PRIMARY KEY)");
+    leaderDb.command("postgresql", "CREATE TABLE child343 (id int PRIMARY KEY, note text, parent int REFERENCES parent343 (id))");
+    leaderDb.command("postgresql", "INSERT INTO parent343 VALUES (1)");
+    waitForAllServers();
+
+    try (final Connection connection = connect(firstFollowerOf(leader), "extended");
+        final Statement statement = connection.createStatement()) {
+      statement.addBatch("INSERT INTO SqlOrdered343 SET id = 2, note = 'b'");
+      statement.addBatch("CREATE DOCUMENT TYPE SqlRefused343");
+      final Throwable schemaChange = catchThrowable(statement::executeBatch);
+      assertSqlNotesOnEveryServer("SqlOrdered343", "1 a");
+      assertThat(schemaChange).isInstanceOf(SQLException.class)
+          .hasMessageContaining("after other writes of the same batch or pipeline");
+      assertThat(((SQLException) schemaChange).getSQLState()).isEqualTo("0A000");
+
+      statement.clearBatch();
+      statement.addBatch("INSERT INTO child343 SET id = 1, note = 'a', parent = 1");
+      statement.addBatch("INSERT INTO child343 SET id = 2, note = 'b', parent = 1");
+      final Throwable foreignKey = catchThrowable(statement::executeBatch);
+      assertSqlNotesOnEveryServer("child343");
+      assertThat(foreignKey).isInstanceOf(SQLException.class).hasMessageContaining("cannot write what a foreign key has to check");
+
+      // after reads only the schema change runs, and a write on its own still goes to the leader
+      statement.execute("SELECT FROM SqlOrdered343; CREATE DOCUMENT TYPE SqlAfter343");
+      statement.execute("INSERT INTO child343 SET id = 3, note = 'c', parent = 1");
+    }
+    assertSqlNotesOnEveryServer("child343", "3 c");
+    for (int i = 0; i < getServerCount(); i++) {
+      final Database db = getServerDatabase(i, getDatabaseName());
+      assertThat(db.getSchema().existsType("SqlRefused343")).as("server %d: the refused type", i).isFalse();
+      assertThat(db.getSchema().existsType("SqlAfter343")).as("server %d: the type made after a read", i).isTrue();
+    }
+  }
+
+  /** A type of one note, {@code 1 a}, with a unique index on its id, that every server has. */
+  private void createSqlNotes(final int leader, final String type) {
+    final Database leaderDb = getServerDatabase(leader, getDatabaseName());
+    leaderDb.command("sql", "CREATE DOCUMENT TYPE " + type);
+    leaderDb.command("sql", "CREATE PROPERTY " + type + ".id INTEGER");
+    leaderDb.command("sql", "CREATE PROPERTY " + type + ".note STRING");
+    leaderDb.command("sql", "CREATE INDEX ON " + type + " (id) UNIQUE");
+    leaderDb.transaction(() -> leaderDb.command("sql", "INSERT INTO " + type + " SET id = 1, note = 'a'"));
+    waitForAllServers();
+  }
+
+  /** {@link #assertNotesOnEveryServer} read with {@code sql}. */
+  private void assertSqlNotesOnEveryServer(final String type, final String... notes) {
+    waitForAllServers();
+    for (int i = 0; i < getServerCount(); i++) {
+      final List<String> found = new ArrayList<>();
+      try (final ResultSet rows = getServerDatabase(i, getDatabaseName()).query("sql",
+          "SELECT id, note FROM " + type + " ORDER BY id")) {
+        while (rows.hasNext()) {
+          final Result row = rows.next();
+          found.add(row.<Number>getProperty("id") + " " + row.<String>getProperty("note"));
+        }
+      }
+      assertThat(found).as("server %d: the rows of %s", i, type).containsExactly(notes);
+    }
+  }
+
   /** Fork issue #338, as a psycopg pipeline sends it; a run that succeeds reads what it wrote before its {@code Sync}. */
   @Test
   @Timeout(180)
