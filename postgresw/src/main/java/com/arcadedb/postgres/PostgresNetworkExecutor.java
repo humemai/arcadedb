@@ -54,6 +54,7 @@ import com.arcadedb.network.binary.ServerIsNotTheLeaderException;
 import com.arcadedb.query.QueryEngine;
 import com.arcadedb.query.RunningQuery;
 import com.arcadedb.query.postgresql.PostgreSQLErrors;
+import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
 import com.arcadedb.query.postgresql.PostgreSQLQueryEngine;
 import com.arcadedb.query.postgresql.SessionTimeZone;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
@@ -5868,6 +5869,10 @@ public class PostgresNetworkExecutor extends Thread {
       return;
     if (portal.sqlStatement != null && portal.sqlStatement.isIdempotent())
       return;
+    // A schema change of sql that a replica forwards is not of this node's transaction (fork issue #343). One opened ahead of it
+    // would be prepared under the schema before the change, and the writes that follow in it refused at their commit
+    if (portal.sqlStatement != null && portal.sqlStatement.isDDL() && isHAFollower())
+      return;
     if (!database.isTransactionActive()) {
       database.begin();
       // Opened by this server, not by a client BEGIN: an implicit transaction, where CALL { ... } IN TRANSACTIONS runs
@@ -5895,7 +5900,13 @@ public class PostgresNetworkExecutor extends Thread {
    */
   private void noteStatementsThatFollow(final PostgresPortal portal, final String described) {
     if (portal.executed || portal.ignoreExecution || portal.catalogQuery || portal.emptyQuery || explicitTransactionStarted
-        || !PostgresQueryLanguages.POSTGRESQL.equals(portal.language) || !database.isTransactionActive())
+        || !database.isTransactionActive())
+      return;
+    if (portal.sqlStatement != null) {
+      noteSqlStatementOnReplica(portal, described);
+      return;
+    }
+    if (!PostgresQueryLanguages.POSTGRESQL.equals(portal.language))
       return;
     final PostgreSQLQueryEngine engine = (PostgreSQLQueryEngine) ((DatabaseInternal) database).getQueryEngine(
         PostgresQueryLanguages.POSTGRESQL);
@@ -5915,13 +5926,7 @@ public class PostgresNetworkExecutor extends Thread {
     final boolean writesWait = follower && transaction.isClientManaged();
     if (writesWait && !schemaChange)
       return;
-    boolean follow;
-    try {
-      follow = !PostgresAutocommitRetry.onlySyncFollows(channel.getDataInput(), described);
-    } catch (final IOException e) {
-      // what follows is unknown, so the statement counts as followed: nothing is dropped, and nothing is forwarded
-      follow = true;
-    }
+    final boolean follow = moreThanSyncFollows(described);
     if (!schemaChange) {
       if (follow)
         transaction.setClientManaged(true);
@@ -5932,6 +5937,39 @@ public class PostgresNetworkExecutor extends Thread {
     if (writesWait)
       engine.checkSchemaChangeAfterWritesOnReplica(portal.query);
     PostgreSQLQueryEngine.statementsFollow(database, follow);
+  }
+
+  /**
+   * {@link #noteStatementsThatFollow} for a statement of {@code sql}, where only a replica has something to do (fork issue
+   * #343): there a write is forwarded to the leader, which commits it at once. So when statements follow a write, the transaction
+   * of the run is declared the client's, and this write and the later ones run in it, for the Sync to commit as one. A schema
+   * change is forwarded as before, and stays when a later statement fails, as on the leader. One that follows writes that wait
+   * is refused, because the leader would commit it before them.
+   */
+  private void noteSqlStatementOnReplica(final PostgresPortal portal, final String described) {
+    if (portal.sqlStatement.isIdempotent() || !isHAFollower())
+      return;
+    final TransactionContext transaction = ((DatabaseInternal) database).getTransaction();
+    final boolean writesWait = transaction.isClientManaged();
+    if (!portal.sqlStatement.isDDL()) {
+      if (!writesWait && moreThanSyncFollows(described))
+        transaction.setClientManaged(true);
+    } else if (writesWait)
+      throw new PostgreSQLFeatureNotSupportedException("A schema change after other writes of the same batch or pipeline is not"
+          + " supported on a replica of a high availability cluster, because it would run on the leader at once, before those"
+          + " writes commit", "Send the statement on its own, in autocommit, or connect to the leader");
+  }
+
+  /**
+   * Whether more than the Sync follows the statement that is about to run: this waits for the next messages. When they cannot be
+   * read the statement counts as followed, so that nothing is dropped and nothing is forwarded.
+   */
+  private boolean moreThanSyncFollows(final String described) {
+    try {
+      return !PostgresAutocommitRetry.onlySyncFollows(channel.getDataInput(), described);
+    } catch (final IOException e) {
+      return true;
+    }
   }
 
   /**
