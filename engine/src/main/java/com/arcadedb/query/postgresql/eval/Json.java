@@ -67,7 +67,7 @@ public final class Json {
       else
         out.append(text);
     }
-    case TEXT, VARCHAR, DATE, TIMESTAMP, TIMESTAMPTZ, BYTEA -> Jsonb.quote((String) Jsonb.of(value, type, typeName), out);
+    case TEXT, VARCHAR, UUID, DATE, TIMESTAMP, TIMESTAMPTZ, BYTEA -> Jsonb.quote((String) Jsonb.of(value, type, typeName), out);
     case ARRAY -> {
       final PgType declared = ValueInput.elementType(typeName);
       final List<?> items = ValueInput.asList(value);

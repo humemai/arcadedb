@@ -40,7 +40,10 @@ class PostgreSQLJsonAggregateTest extends PostgreSQLSideBySideTestBase {
       "INSERT INTO f VALUES (2, 'bob', NULL, NULL, 5.00, 1.5, NULL, NULL, NULL, NULL, NULL, false)",
       "INSERT INTO f VALUES (3, 'cy', 10, 300, NULL, NULL, NULL, NULL, NULL, '{\"b\": 2}', '{}', NULL)",
       "CREATE TABLE g (id int PRIMARY KEY, f_id int, content text, confidence real)",
-      "INSERT INTO g VALUES (1, 1, 'tea', 0.9), (2, 1, 'coffee', 1), (3, 2, 'water', NULL)");
+      "INSERT INTO g VALUES (1, 1, 'tea', 0.9), (2, 1, 'coffee', 1), (3, 2, 'water', NULL)",
+      "CREATE TABLE k (id uuid PRIMARY KEY, owner uuid)",
+      "INSERT INTO k VALUES ('11111111-1111-1111-1111-111111111111', 'AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA'),"
+          + " ('22222222-2222-2222-2222-222222222222', NULL)");
 
   private static final List<String> QUERIES = List.of(
       "SELECT json_agg(name ORDER BY id) AS a, json_agg(n ORDER BY id) AS b, json_agg(big ORDER BY id) AS c FROM f",
@@ -76,7 +79,15 @@ class PostgreSQLJsonAggregateTest extends PostgreSQLSideBySideTestBase {
       "SELECT CASE WHEN true THEN json_build_array(1) ELSE '[]' END AS c, coalesce(NULL, json_build_array(2), '[]') AS d",
       "SELECT x.a FROM (SELECT id, json_build_object('a', id) AS a FROM f) x ORDER BY x.id",
       "SELECT json_build_object('a', 1) AS a UNION ALL SELECT '{}'::json",
-      "SELECT id, (SELECT json_agg(g.content ORDER BY g.id) FROM g WHERE g.f_id = f.id) AS facts FROM f ORDER BY id");
+      "SELECT id, (SELECT json_agg(g.content ORDER BY g.id) FROM g WHERE g.f_id = f.id) AS facts FROM f ORDER BY id",
+      // a uuid is a JSON string (fork issue #311)
+      "SELECT json_agg(id ORDER BY id) AS a, jsonb_agg(owner ORDER BY id) AS b FROM k",
+      "SELECT json_build_object('id', id, 'owner', owner) AS a, jsonb_build_object('id', id, 'owner', owner) AS b FROM k"
+          + " ORDER BY id",
+      "SELECT json_build_array(id, owner) AS a, jsonb_build_array(id, owner) AS b, to_jsonb(owner) AS c FROM k ORDER BY id",
+      "SELECT json_build_object(id, 1) AS a, jsonb_build_object(id, owner) AS b FROM k ORDER BY id",
+      "SELECT json_object_agg(id, owner ORDER BY id) AS a, jsonb_object_agg(id, owner ORDER BY id) AS b FROM k",
+      "SELECT json_build_object('id', 'AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA'::uuid)::text AS a");
 
   /** Statements that PostgreSQL refuses, with the SQLSTATE of both. */
   private static final List<String[]> ERRORS = List.of(
