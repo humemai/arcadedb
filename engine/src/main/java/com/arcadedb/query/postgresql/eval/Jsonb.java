@@ -557,6 +557,9 @@ public final class Jsonb {
     case TEXT:
     case VARCHAR:
       return value;
+    case UUID:
+      // a JSON string of the 36 characters
+      return Casts.fromEngine(value, type);
     case NUMERIC: {
       // a double when it is written the same way, so that every language reads a number, as for a literal
       final BigDecimal decimal = (BigDecimal) value;
