@@ -210,6 +210,11 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
   static final         String     RETRY_WHEN_LESS_BUSY          = "1";
   // The same back-off in band, on the error line of a streamed response that can no longer send the header (#8899).
   public static final  String     STREAMED_RETRY_AFTER_MEMBER   = "retryAfter";
+  /**
+   * The member of an error body that carries the message of an error of the {@code postgresql} language, as the language words
+   * it, to the replica that forwarded the statement (fork issue #344). No other request is sent it.
+   */
+  public static final  String     SQL_MESSAGE_MEMBER            = "sqlMessage";
   // Tags the forward-ordinal section of an idempotency key (issue #8323).
   private static final byte[]     FORWARD_ORDINAL_KEY_TAG = "forward-ordinal".getBytes(StandardCharsets.US_ASCII);
   // Ends that section: non-zero, so its input can never equal an untagged key's, which always ends in a zero byte.
@@ -1682,9 +1687,13 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     logClassifiedError(classification);
     if (classification.retryAfter() != null && !exchange.isResponseStarted())
       exchange.getResponseHeaders().put(RETRY_AFTER_HEADER, classification.retryAfter());
+    // A replica that forwarded the statement answers its client in the words of this node, which the 'detail' of the body does
+    // not carry in production mode, nor for an error that stands for an exception of the engine (fork issue #344). A peer only:
+    // the marker is honoured under the cluster token
+    final String sqlMessage = LeaderForwardContext.isAlreadyForwarded() ? PostgreSQLErrors.languageMessage(e) : null;
     // A body refused mid-stream is discarded for a bounded budget at most, then cut off (issue #8081)
     sendErrorResponse(exchange, classification.status(), classification.message(), classification.reported(),
-        classification.exceptionArgs(), classification.sqlState(),
+        classification.exceptionArgs(), classification.sqlState(), sqlMessage,
         classification.reported() instanceof RequestTooBigException ? DISCARD_REFUSED_BODY_THEN_END_EXCHANGE : null);
   }
 
@@ -2920,22 +2929,25 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
 
   private void sendErrorResponse(final HttpServerExchange exchange, final int code, final String errorMessage, final Throwable e,
                                  final String exceptionArgs) {
-    sendErrorResponse(exchange, code, errorMessage, e, exceptionArgs, null, null);
+    sendErrorResponse(exchange, code, errorMessage, e, exceptionArgs, null, null, null);
   }
 
   /**
    * @param sqlState      the SQLSTATE the body carries, null for none
+   * @param sqlMessage    the {@link #SQL_MESSAGE_MEMBER} of the body, null for none
    * @param afterResponse what runs once the whole response is written, in place of ending the exchange; null to end it
    */
   private void sendErrorResponse(final HttpServerExchange exchange, final int code, final String errorMessage, final Throwable e,
-                                 final String exceptionArgs, final String sqlState, final IoCallback afterResponse) {
+                                 final String exceptionArgs, final String sqlState, final String sqlMessage,
+                                 final IoCallback afterResponse) {
     if (!exchange.isResponseStarted())
       exchange.setStatusCode(code);
 
     // Reuse the correlation id already echoed in the response header so operators can cross-reference a
     // concealed production error with the detailed server log entry.
     final String correlationId = exchange.getResponseHeaders().getFirst(REQUEST_ID_HEADER);
-    final String body = buildErrorBody(!isProductionMode(), errorMessage, e, exceptionArgs, correlationId, sqlState);
+    final String body = buildErrorBody(!isProductionMode(), errorMessage, e, exceptionArgs, correlationId, sqlState,
+        sqlMessage);
 
     if (afterResponse == null) {
       exchange.getResponseSender().send(body);
@@ -2963,15 +2975,15 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
    */
   String buildErrorBody(final boolean verbose, final String errorMessage, final Throwable e, final String exceptionArgs,
                         final String correlationId) {
-    return buildErrorBody(verbose, errorMessage, e, exceptionArgs, correlationId, null);
+    return buildErrorBody(verbose, errorMessage, e, exceptionArgs, correlationId, null, null);
   }
 
   /**
    * The body of {@link #buildErrorBody(boolean, String, Throwable, String, String)} with the SQLSTATE of the failure, a bounded
-   * code that is sent in every mode, or null for none.
+   * code that is sent in every mode, or null for none, and the {@link #SQL_MESSAGE_MEMBER}, sent in every mode too, or null.
    */
   private String buildErrorBody(final boolean verbose, final String errorMessage, final Throwable e, final String exceptionArgs,
-                                final String correlationId, final String sqlState) {
+                                final String correlationId, final String sqlState, final String sqlMessage) {
     final JSONObject json = new JSONObject();
     json.put("error", errorMessage);
     if (correlationId != null && !correlationId.isEmpty())
@@ -2983,6 +2995,8 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
       json.put("exceptionArgs", exceptionArgs);
     if (sqlState != null)
       json.put("sqlState", sqlState);
+    if (sqlMessage != null)
+      json.put(SQL_MESSAGE_MEMBER, sqlMessage);
 
     // The cause chain is the only free-form field: conceal it outside development/test to avoid leaking
     // internal file paths and engine errors to a client probing endpoints.
@@ -3001,7 +3015,7 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
    */
   protected JSONObject buildStreamedErrorLine(final HttpServerExchange exchange, final ErrorClassification classification) {
     final JSONObject error = new JSONObject(buildErrorBody(!isProductionMode(), classification.message(),
-        classification.reported(), classification.exceptionArgs(), getCorrelationId(exchange), classification.sqlState()))
+        classification.reported(), classification.exceptionArgs(), getCorrelationId(exchange), classification.sqlState(), null))
         .put("status", classification.status());
     if (classification.retryAfter() != null)
       // Defensive: the value doubles as the raw header, which HTTP also allows as a date. Every producer sends

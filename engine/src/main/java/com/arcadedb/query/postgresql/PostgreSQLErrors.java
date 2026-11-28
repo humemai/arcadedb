@@ -41,21 +41,41 @@ public final class PostgreSQLErrors {
    *     them is one
    */
   public static String sqlState(final Throwable error) {
+    final Throwable found = languageError(error);
+    return found == null ? null : ownSqlState(found);
+  }
+
+  /**
+   * @return the message, as {@link Throwable#getMessage()} gives it (with its hint and its position), of the error that
+   *     {@link #sqlState} reads the state of, or {@code null} when none is of the language. A server sends it to the replica that
+   *     forwarded the statement, which rebuilds the error from it and the state (fork issue #344)
+   */
+  public static String languageMessage(final Throwable error) {
+    final Throwable found = languageError(error);
+    return found == null ? null : found.getMessage();
+  }
+
+  /** The first error of the language in the chain of {@code error}, or {@code null}. */
+  private static Throwable languageError(final Throwable error) {
     for (Throwable current = error; current != null; current = current.getCause()) {
-      if (current instanceof PostgreSQLSyntaxException e)
-        return e.getSqlState();
-      if (current instanceof PostgreSQLFeatureNotSupportedException e)
-        return e.getSqlState();
-      if (current instanceof PostgreSQLInvalidEscapeException e)
-        return e.getSqlState();
-      if (current instanceof PostgreSQLCatalogException e)
-        return e.getSqlState();
-      if (current instanceof PostgreSQLEvaluationException e)
-        return e.getSqlState();
+      if (ownSqlState(current) != null)
+        return current;
       if (current.getCause() == current)
         break;
     }
     return null;
+  }
+
+  /** The SQLSTATE of {@code error} itself, {@code null} when it is not of the language. */
+  private static String ownSqlState(final Throwable error) {
+    return switch (error) {
+      case PostgreSQLSyntaxException e -> e.getSqlState();
+      case PostgreSQLFeatureNotSupportedException e -> e.getSqlState();
+      case PostgreSQLInvalidEscapeException e -> e.getSqlState();
+      case PostgreSQLCatalogException e -> e.getSqlState();
+      case PostgreSQLEvaluationException e -> e.getSqlState();
+      default -> null;
+    };
   }
 
   /**
