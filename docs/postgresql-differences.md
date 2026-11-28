@@ -304,6 +304,8 @@ What these two bring is built in (the `vector` type, its distance operators and 
 
 Read the hint. It is sent in the protocol's hint field, which `psql` and drivers show on its own line, and over other protocols it ends the message after `. Hint: `. Every `0A000` has one: what to write instead, or a text that starts with "There is no way to write this in the postgresql language yet". A hint that names a statement of another language ends with it, from `{sql}` or `{opencypher}` on, so that the statement can be sent as it is.
 
+On a replica of a high availability cluster, a write that the replica sends to the leader and the leader refuses reaches the client with the SQLSTATE, the message, and the hint that a client of the leader reads (`PostgresFollowerForwardingIT`, fork issue [#344](https://github.com/humemai/arcadedb/issues/344)). A write conflict (`40001`) can carry another message.
+
 | statement | SQLSTATE | hint |
 | --- | --- | --- |
 | `ALTER TABLE acc RENAME TO account` | `0A000` | Rename the table in the sql language, outside a transaction block: ``{sql}ALTER TYPE `acc` NAME `account` `` |
