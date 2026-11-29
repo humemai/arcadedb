@@ -1881,6 +1881,10 @@ public final class ExpressionCompiler {
         || (from == PgType.JSONB && (target.isNumber() || target == PgType.BOOL))
         || (from.isNumber() && target.isNumber()) || (from == PgType.BOOL && target == PgType.INT4)
         || (from == PgType.INT4 && target == PgType.BOOL) || (from.isDateTime() && target.isDateTime());
+    // the casts between these types that PostgreSQL 18 has and the language lacks (fork issue #203)
+    if (from.isInteger() && target == PgType.BYTEA || from == PgType.BYTEA && target.isInteger())
+      throw PostgreSQLEvaluationException.unsupported("A cast of " + from.displayName() + " to " + target.displayName()
+          + " is not supported by the postgresql language");
     // text, and a string literal, is read by the input function of any type; another type has no cast to jsonb or bytea
     if (!possible || (target.isOpaque() && from != target && from != PgType.UNKNOWN && !from.isString() && !betweenJson))
       throw new PostgreSQLEvaluationException("42846", "cannot cast type " + from.displayName() + " to " + target.displayName());
