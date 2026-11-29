@@ -152,7 +152,7 @@ The engine applies the length of a `varchar(n)` and the precision and scale of a
 | The type modifier in a result description (`RowDescription`) | the one of the column | `-1`: a driver reads the length and the precision from the catalog, not from the description of a result |
 | `char(n)` | a type | `0A000`; write `varchar(n)`, which does not pad |
 | An end of a link table | any compatible type | the length or precision of its key, or `text` |
-| Removing a limit | `ALTER TABLE ... ALTER COLUMN ... TYPE` | in `sql`: `ALTER PROPERTY t.c CUSTOM arcadedb_typeModifier = null`. A limit set by editing the custom value does not change or check the rows that exist until they are written again |
+| Removing a limit | `ALTER TABLE ... ALTER COLUMN ... TYPE` | the same, see [`ALTER TABLE`](#alter-table). In `sql`, `ALTER PROPERTY t.c CUSTOM arcadedb_typeModifier = null` removes it too; a limit set by editing the custom value does not change or check the rows that exist until they are written again |
 
 ### `jsonb` columns
 
@@ -182,12 +182,14 @@ A `jsonb` column holds an object, an array, a string, a number, a boolean, or th
 | An added column with a default | the rows are usually not rewritten | each row is written, in one transaction, so a very large table needs the memory for it |
 | A record that already has an undeclared property of the new name, written by `sql` or openCypher | not applicable | `0A000`: remove the property first |
 | An added serial or identity column | allowed | `0A000` |
-| `SET DEFAULT` on a column that the same statement adds | allowed | `0A000` |
+| `SET DEFAULT` on a column that the same statement adds | the rows take the default of the definition, later rows the new one | the same |
 | `ADD CONSTRAINT` | the table is locked while the rows are read | the constraint is registered first and the rows are then read, with nothing locked, so other sessions meet it before the statement has finished. A key over columns that have an index that is not unique replaces that index with a unique one. `NOT VALID`, `DEFERRABLE`, `USING INDEX`, `EXCLUDE`, and a key or check over an end of a link table are `0A000`. The detail of an error names no row |
 | `DROP COLUMN` | the values stay on disk and are hidden; the statement takes the same time for any table | **the value is removed from every record**, in one transaction, so a very large table needs the memory for it. As in PostgreSQL, the indexes, keys, and checks that involve the column go with it, and a foreign key that refers to it needs `CASCADE` (`2BP01`). A column that a link table refers to, an end of a link table, and the only column of a table are not dropped (`2BP01` or `0A000`) |
 | `RENAME COLUMN` | changes the catalog only | **every record is rewritten**, because the engine renames no property, and the indexes over the column are built again. Indexes, keys, checks, and link tables follow the new name under their own names. Queries of `sql` and openCypher have to use the new name |
 | `DROP CONSTRAINT [IF EXISTS] name [CASCADE]` of a primary key, unique constraint, check, or foreign key | allowed | allowed, as PostgreSQL 18 answers it (`PostgreSQLDropConstraintTest`). `0A000` for the foreign key of an end of a link table; for a key that a link table refers to, with `CASCADE`; for one of two unique keys over columns that something refers to; and for the name of a `NOT NULL` (write `ALTER COLUMN ... DROP NOT NULL`). A table made before the language stored the names of `NOT NULL` constraints has none, so there `DROP CONSTRAINT IF EXISTS` of such a name does nothing, where PostgreSQL drops the `NOT NULL` |
-| A rename of a table or constraint, `ALTER COLUMN ... TYPE`, and the other actions | allowed | `0A000`; the hint names the `sql` statement where there is one |
+| `RENAME TO` | changes the catalog only | allowed, as PostgreSQL 18 answers it (`PostgreSQLAlterTypeRenameTableTest`): constraints, indexes, and sequences keep their names, and foreign keys, checks, and link tables follow the new one. The engine renames the files of the table, and refuses a table whose per-type permissions would change with its name. Queries of `sql` and openCypher have to use the new name |
+| `ALTER COLUMN c [SET DATA] TYPE t [USING e]` | rewrites the table when it has to | **the column is made again and every record is rewritten**, in one transaction, with the new values held in memory. Indexes and checks over the column are made again, and the rows are checked against them (`23505`, `23514`). A column of a foreign key takes only a change that keeps how it is stored, such as another length; for another one, drop the constraint, change both sides, and add it again (`0A000`). `0A000` also for a column that a link table refers to, a column with a vector or full-text index, a `serial` column that would stop being an integer, and `COLLATE` |
+| A rename of a constraint, and the other actions | allowed | `0A000`; the hint names the `sql` statement where there is one |
 
 ### DROP TABLE and DROP INDEX
 
@@ -333,7 +335,6 @@ On a replica of a high availability cluster, a write that the replica sends to t
 
 | statement | SQLSTATE | hint |
 | --- | --- | --- |
-| `ALTER TABLE acc RENAME TO account` | `0A000` | Rename the table in the sql language, outside a transaction block: ``{sql}ALTER TYPE `acc` NAME `account` `` |
 | `SELECT 1 FOR UPDATE` | `0A000` | Leave the clause out: no row is locked. Of two transactions that change one row the later commit fails with SQLSTATE 40001, run it again |
 | `JOIN knows k ON k.source_id = p.id` | `42883` | k.source_id holds record ids, which are text such as '#12:3', not the values of p.id: join on p.rid. A cast will not match them |
 | `SELECT v FROM acc LIMIT 1, 2` | `42601`, as PostgreSQL | Use separate LIMIT and OFFSET clauses: LIMIT 1, 2 is LIMIT 2 OFFSET 1 |

@@ -132,14 +132,7 @@ public final class StatementHints {
     final String table = names.table(name(at));
     final int next = at + 2;
     final String otherwise = NO_WAY + ": make a new table or column, copy the values, and drop the old one";
-    return switch (word(at + 1)) {
-      case "ADD" -> add(table, next);
-      case "RENAME" -> "TO".equals(word(next)) ?
-          "Rename the table in the sql language, outside a transaction block: {sql}ALTER TYPE " + sqlName(table) + " NAME "
-              + sqlName(name(next + 1)) :
-          otherwise;
-      default -> otherwise;
-    };
+    return "ADD".equals(word(at + 1)) ? add(table, next) : otherwise;
   }
 
   private String add(final String table, final int from) {

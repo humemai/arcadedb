@@ -35,7 +35,15 @@ public record AlterTableStatement(SourcePosition position, List<Name> table, boo
 
   /** One change of a table. */
   public sealed interface Action
-      permits AddColumn, AddConstraint, DropColumn, DropConstraint, RenameColumn, SetDefault, SetNotNull {
+      permits AddColumn, AddConstraint, DropColumn, DropConstraint, RenameColumn, RenameTable, SetDefault, SetNotNull, SetType {
+  }
+
+  /** {@code RENAME TO name}, which is a statement of its own: the only action of one. */
+  public record RenameTable(Name to) implements Action {
+  }
+
+  /** {@code ALTER [COLUMN] c [SET DATA] TYPE type [USING value]}, with a {@code null} value without {@code USING}. */
+  public record SetType(Name column, TypeName type, Expression using) implements Action {
   }
 
   /** {@code DROP CONSTRAINT [IF EXISTS] name [CASCADE | RESTRICT]}. */

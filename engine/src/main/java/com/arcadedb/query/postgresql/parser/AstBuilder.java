@@ -135,10 +135,18 @@ final class AstBuilder {
 
   private AlterTableStatement alterTable(final AlterTableStmtContext context) {
     final List<AlterTableStatement.Action> actions = new ArrayList<>();
-    if (context.RENAME() != null)
+    if (context.newName != null)
+      actions.add(new AlterTableStatement.RenameTable(name(context.newName)));
+    else if (context.RENAME() != null)
       actions.add(new AlterTableStatement.RenameColumn(name(context.from), name(context.to)));
     for (final AlterTableActionContext action : context.actions) {
-      if (action instanceof DropColumnActionContext drop)
+      if (action instanceof PostgreSQLParser.SetColumnTypeActionContext set) {
+        if (set.collation != null)
+          throw new PostgreSQLFeatureNotSupportedException("COLLATE in ALTER COLUMN TYPE is not supported by the postgresql"
+              + " language (" + position(set.getStart()) + ")", "Leave COLLATE out");
+        actions.add(new AlterTableStatement.SetType(name(set.column), typeName(set.typename()),
+            set.using == null ? null : expression(set.using)));
+      } else if (action instanceof DropColumnActionContext drop)
         actions.add(new AlterTableStatement.DropColumn(name(drop.column), drop.EXISTS() != null,
             drop.behavior != null && drop.behavior.getType() == PostgreSQLParser.CASCADE));
       else if (action instanceof DropConstraintActionContext drop)

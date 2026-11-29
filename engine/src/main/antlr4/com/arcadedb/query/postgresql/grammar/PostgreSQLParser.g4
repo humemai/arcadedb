@@ -251,8 +251,9 @@ unsupportedConstraintOption
 
 alterTableStmt
   : ALTER TABLE unsupportedAlterTarget skipRest
-  // a rename of a column is a statement of its own
+  // a rename of a column, or of the table, is a statement of its own
   | ALTER TABLE (IF EXISTS)? ONLY? table=qualifiedName RENAME COLUMN? from=colId TO to=colId
+  | ALTER TABLE (IF EXISTS)? ONLY? table=qualifiedName RENAME TO newName=colId
   | ALTER TABLE (IF EXISTS)? ONLY? table=qualifiedName actions+=alterTableAction (COMMA actions+=alterTableAction)*
   ;
 
@@ -263,6 +264,7 @@ unsupportedAlterTarget
 
 alterTableAction
   : ADD COLUMN? (IF NOT EXISTS)? column=colId typename constraints+=columnOption*   # addColumnAction
+  | ALTER COLUMN? column=colId (SET DATA)? TYPE typename (COLLATE collation=qualifiedName)? (USING using=aExpr)?  # setColumnTypeAction
   | ADD tableConstraint                                                             # addConstraintAction
   | DROP COLUMN? (IF EXISTS)? column=colId behavior=(CASCADE | RESTRICT)?           # dropColumnAction
   | DROP CONSTRAINT (IF EXISTS)? constraint=colId behavior=(CASCADE | RESTRICT)?    # dropConstraintAction
@@ -274,11 +276,11 @@ alterTableAction
   ;
 
 unsupportedAlterAction
-  : RENAME (TO | CONSTRAINT) | SET | RESET | OWNER | VALIDATE | ENABLE | DISABLE | ATTACH | DETACH | INHERIT
+  : RENAME CONSTRAINT | SET | RESET | OWNER | VALIDATE | ENABLE | DISABLE | ATTACH | DETACH | INHERIT
   | NO | CLUSTER | REPLICA
   | FORCE | OF | NOT OF
   | ALTER CONSTRAINT
-  | ALTER COLUMN? colId (TYPE | SET ~(NOT | DEFAULT) | RESET | ADD | DROP (IDENTITY | EXPRESSION) | RESTART | OPTIONS)
+  | ALTER COLUMN? colId (SET ~(NOT | DEFAULT | DATA) | RESET | ADD | DROP (IDENTITY | EXPRESSION) | RESTART | OPTIONS)
   ;
 
 // ============================================================================
