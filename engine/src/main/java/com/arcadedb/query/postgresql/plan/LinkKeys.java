@@ -45,6 +45,7 @@ import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.Schema;
+import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.utility.IntHashSet;
 
 import java.util.ArrayList;
@@ -153,6 +154,8 @@ final class LinkKeys {
     final EndKey key = column.endKey();
     final PgType type = PgType.of(column.type());
     final DocumentType referenced = db.getSchema().getType(key.table());
+    // asked before the lookup, whose answer says whether the referenced table holds the key (fork issue #359)
+    SecurityHelper.requireReadOfTable((DatabaseInternal) db, referenced, true, key.table());
     for (final TypeIndex index : referenced.getAllIndexes(true)) {
       if (!index.isUnique() || !index.getPropertyNames().equals(List.of(key.property()))
           || index.getType() != Schema.INDEX_TYPE.LSM_TREE && index.getType() != Schema.INDEX_TYPE.HASH)

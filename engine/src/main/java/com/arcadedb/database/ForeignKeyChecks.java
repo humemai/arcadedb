@@ -26,6 +26,7 @@ import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.schema.ForeignKey;
 import com.arcadedb.schema.ForeignKeys;
+import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.utility.IntHashSet;
 
 import java.util.ArrayList;
@@ -174,8 +175,12 @@ final class ForeignKeyChecks {
 
   private void verify(final Note note) {
     final ForeignKey key = note.key().key();
-    if (find(note.key().referringIndex(), note.value(), 1).isEmpty()
-        || !find(note.key().referencedIndex(), note.value(), 1).isEmpty())
+    if (find(note.key().referringIndex(), note.value(), 1).isEmpty())
+      return;
+    if (!note.referencedSide())
+      // asked before the lookup, whose answer says whether the referenced table holds the value (fork issue #359)
+      SecurityHelper.requireReadOfTable(database, database.getSchema().getType(key.referencedType()), true, key.referencedType());
+    if (!find(note.key().referencedIndex(), note.value(), 1).isEmpty())
       return;
     if (note.referencedSide())
       throw new ForeignKeyException("23503", "update or delete on table \"" + key.referencedType()
