@@ -43,6 +43,8 @@ public final class Parameters {
   private final Map<Integer, PgType> fromOutput;
   /** Described statements only, by number: the name of the array type of a parameter that a context typed as an array. */
   private final Map<Integer, String> arrayNames;
+  /** Described statements only: the name of the array type that each parameter was declared with, {@code null} for none. */
+  private List<String>               declaredArrayNames = List.of();
   /** Described statements only: the highest number the planned statement refers to. */
   private int                        highestReference;
   /** The time of the transaction of the statement, {@code null} when nobody told it. */
@@ -91,6 +93,19 @@ public final class Parameters {
     return new Parameters(new Object[0], new boolean[0], types == null ? new PgType[0] : types.clone());
   }
 
+  /**
+   * {@link #describing(PgType...)} for a caller that declares array parameters: {@code arrayNames} has for {@code $n}, at
+   * {@code n - 1}, the name of the array type that it declares ({@code _int4}), {@code null} for a parameter that is no array.
+   */
+  public static Parameters describing(final PgType[] types, final List<String> arrayNames) {
+    final Parameters parameters = describing(types);
+    parameters.declaredArrayNames = new ArrayList<>(arrayNames);
+    for (int i = 0; i < arrayNames.size(); i++)
+      if (arrayNames.get(i) != null)
+        parameters.arrayNames.put(i + 1, arrayNames.get(i));
+    return parameters;
+  }
+
   /** These values for a statement of a transaction whose time is {@code instant} (see {@link TransactionClock}). */
   public Parameters at(final Instant instant) {
     final Parameters timed = new Parameters(values, present, described);
@@ -121,8 +136,10 @@ public final class Parameters {
   Evaluable describedParameter(final int index) {
     highestReference = Math.max(highestReference, index);
     final PgType type = describedType(index);
-    return type == PgType.UNKNOWN ? new Evaluable.Constant(type, null, new Untyped(this, index))
-        : new Evaluable.Constant(type, null);
+    if (type == PgType.UNKNOWN)
+      return new Evaluable.Constant(type, null, new Untyped(this, index));
+    final String arrayName = type == PgType.ARRAY && index <= declaredArrayNames.size() ? declaredArrayNames.get(index - 1) : null;
+    return new Evaluable.Constant(type, null, null, arrayName);
   }
 
   /** A context that is known before the statement is planned converts {@code $index} to {@code type}. Bound values ignore it. */

@@ -5670,12 +5670,15 @@ public class PostgresNetworkExecutor extends Thread {
     errorQueryOffset = portal.queryOffset;
     final int count = portal.parameterTypes == null ? 0 : portal.parameterTypes.size();
     final PgType[] types = new PgType[count];
-    for (int i = 0; i < count; i++)
+    final String[] arrayNames = new String[count];
+    for (int i = 0; i < count; i++) {
       types[i] = PostgresLanguageAnswer.parameterType(portal.parameterTypes.get(i));
+      arrayNames[i] = PostgresLanguageAnswer.parameterArrayName(portal.parameterTypes.get(i));
+    }
     final PostgreSQLQueryEngine engine = (PostgreSQLQueryEngine) database.getQueryEngine(PostgresQueryLanguages.POSTGRESQL);
     // a constant of the statement can be an instant, which is made as it is planned (fork issue #223)
     SessionTimeZone.set(sessionSettings.show("timezone"));
-    final PostgreSQLQueryEngine.Description description = engine.describeStatement(portal.query, types);
+    final PostgreSQLQueryEngine.Description description = engine.describeStatement(portal.query, types, Arrays.asList(arrayNames));
     portal.inferredParameterTypes = IntStream.range(0, description.parameterTypes().size())
         .mapToObj(i -> PostgresLanguageAnswer.parameterOid(description.parameterTypes().get(i), description.parameterTypeNames().get(i)))
         .toList();

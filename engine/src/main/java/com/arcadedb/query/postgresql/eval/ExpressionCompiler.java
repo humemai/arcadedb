@@ -1747,6 +1747,16 @@ public final class ExpressionCompiler {
     return element == java.time.OffsetDateTime.class ? PgType.TIMESTAMPTZ : null;
   }
 
+  /** {@link #elementTypeOfValues}, {@code null} too for values that no array of the language holds. */
+  static PgType boundElementType(final Object array) {
+    try {
+      final PgType element = elementTypeOfValues(array);
+      return ValueInput.isElementType(element) ? element : null;
+    } catch (final PostgreSQLEvaluationException e) {
+      return null;
+    }
+  }
+
   /**
    * The type that the values of a bound array have in common; for a Java array with no value, the type that its class says;
    * {@code null} for an array that says none.

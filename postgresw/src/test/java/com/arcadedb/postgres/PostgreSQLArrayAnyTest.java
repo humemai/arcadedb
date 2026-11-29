@@ -21,12 +21,16 @@ package com.arcadedb.postgres;
 import org.junit.jupiter.api.Test;
 import org.testcontainers.containers.GenericContainer;
 
+import java.math.BigDecimal;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
+import java.sql.Timestamp;
 import java.sql.Types;
 import java.util.List;
+import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -172,6 +176,44 @@ class PostgreSQLArrayAnyTest extends PostgreSQLSideBySideTestBase {
       }
     } catch (final SQLException e) {
       return "    error " + e.getSQLState() + "\n";
+    }
+  }
+
+  /** A statement that is described with the declared array type of its parameter, before a value is bound (fork issue #350). */
+  @Test
+  void aParameterDeclaredAsAnArrayIsDescribed() throws Exception {
+    final List<Bound> arrays = List.of(new Bound("int4", new Object[] { 3, 1 }), new Bound("int8", new Object[] { 5L }),
+        new Bound("int2", new Object[] { 7 }), new Bound("text", new Object[] { "a b", null }),
+        new Bound("varchar", new Object[] { "x" }), new Bound("bool", new Object[] { true, false }),
+        new Bound("float8", new Object[] { 1.5, 2.0 }), new Bound("float4", new Object[] { 0.5f }),
+        new Bound("numeric", new Object[] { new BigDecimal("1.50") }),
+        new Bound("uuid", new Object[] { UUID.fromString("11111111-2222-3333-4444-555555555555") }),
+        new Bound("date", new Object[] { java.sql.Date.valueOf("2026-03-01") }),
+        new Bound("timestamp", new Object[] { Timestamp.valueOf("2026-03-01 10:00:00.5") }),
+        new Bound("int4", new Object[0]));
+    try (final GenericContainer<?> server = startPostgres()) {
+      for (final String parameters : List.of("", "?prepareThreshold=-1"))
+        try (final Connection postgres = postgres(server, parameters); final Connection arcade = arcade(parameters)) {
+          for (final Bound array : arrays)
+            for (final String statement : List.of("SELECT unnest(?) AS u", "SELECT ? AS a"))
+              compare(array.type() + " " + statement + " " + parameters, described(postgres, statement, array),
+                  described(arcade, statement, array));
+        }
+    }
+    assertThat(failures).as(String.join("\n", failures)).isEmpty();
+  }
+
+  /** The columns of the statement before it runs, then its answer. */
+  private static String described(final Connection connection, final String query, final Bound array) {
+    try (final PreparedStatement statement = connection.prepareStatement(query)) {
+      statement.setArray(1, connection.createArrayOf(array.type(), array.items()));
+      final ResultSetMetaData columns = statement.getMetaData();
+      final String before = "    " + columns.getColumnLabel(1) + ':' + columns.getColumnTypeName(1) + '\n';
+      try (final ResultSet rows = statement.executeQuery()) {
+        return before + text(rows, true);
+      }
+    } catch (final SQLException e) {
+      return "    error " + e.getSQLState() + " " + e.getMessage() + "\n";
     }
   }
 

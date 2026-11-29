@@ -55,9 +55,25 @@ public interface Evaluable {
    * @param parameter set only for a parameter of a statement that is described and whose type nothing has decided yet: the context
    *                  that converts it tells the parameter which type that is ({@link Parameters.Untyped})
    */
-  record Constant(PgType type, Object value, Parameters.Untyped parameter) implements Evaluable {
+  record Constant(PgType type, Object value, Parameters.Untyped parameter, String arrayName) implements Evaluable {
     public Constant(final PgType type, final Object value) {
       this(type, value, null);
+    }
+
+    public Constant(final PgType type, final Object value, final Parameters.Untyped parameter) {
+      this(type, value, parameter, null);
+    }
+
+    /**
+     * The name of an array carries its element type ({@code _int4}): the one a described parameter was declared with, else the
+     * one that the values of a bound array have in common, {@code array} when they say none (fork issue #350).
+     */
+    @Override
+    public String typeName() {
+      if (arrayName != null)
+        return arrayName;
+      final PgType element = type == PgType.ARRAY ? ExpressionCompiler.boundElementType(value) : null;
+      return element != null ? "_" + element.typeName() : type.typeName();
     }
 
     @Override
