@@ -122,10 +122,16 @@ class PostgreSQLNumericParameterTest extends PostgresWireProtocolTestBase {
             failures.add(run.name() + " [" + (format == 0 ? "text" : "binary") + " result]\n  PostgreSQL: " + shortened(expected)
                 + "\n  ArcadeDB:   " + shortened(actual));
         }
-        // The one difference that stays: digits beyond the scale of the value. PostgreSQL drops them, the server refuses them
+        // The differences that stay. Digits beyond the scale of the value: PostgreSQL drops them, the server refuses them
         final Case hidden = scalar("0.9999 with no decimals", numeric(-1, POSITIVE, 0, 9999));
         assertThat(postgres(container, hidden, format)).startsWith("row ");
         assertThat(arcade(hidden, format)).isEqualTo("error 22P03");
+        // NaN and the infinities, which the engine's decimal does not hold
+        for (final int sign : new int[] { 0xC000, 0xD000, 0xF000 }) {
+          final Case special = scalar("the sign " + sign, numeric(0, sign, 0));
+          assertThat(postgres(container, special, format)).startsWith("row ");
+          assertThat(arcade(special, format)).isEqualTo("error 0A000");
+        }
       }
     }
     assertThat(failures).as(String.join("\n", failures)).isEmpty();

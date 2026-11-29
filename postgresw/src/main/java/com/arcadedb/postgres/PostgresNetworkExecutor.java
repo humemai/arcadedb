@@ -4008,14 +4008,26 @@ public class PostgresNetworkExecutor extends Thread {
       // Execute while the protocol's own block state - explicitTransactionStarted, errorInTransaction, the
       // ReadyForQuery status byte - never moved, so a statement pipelined after a failure inside the block still
       // ran and was committed. The same normalization queryCommand() applies to its own text.
-      final String sentText = readString();
-      final String statementText = normalizeStatementText(sentText);
-      // The whole message is read before anything about the statement can be refused (its language marker below): a
-      // refusal answered with the declared parameter types still unread would leave them to be read as the next message
+      String sentText = null;
+      PostgresProtocolException tooLong = null;
+      try {
+        sentText = readString();
+      } catch (final PostgresProtocolException e) {
+        tooLong = e;
+      }
+      // The whole message is read before anything about the statement can be refused (its length above, its language marker
+      // below): a refusal answered with the declared parameter types still unread would leave them to be read as the next message
       final int paramCount = channel.readUnsignedShort();
       final long[] declaredTypes = new long[paramCount];
       for (int i = 0; i < paramCount; i++)
         declaredTypes[i] = channel.readUnsignedInt();
+      if (tooLong != null) {
+        // discarded unanswered in a failed pipeline or an aborted block, as the Parse of every other statement is
+        if (skipUntilSync || errorInTransaction)
+          return;
+        throw tooLong;
+      }
+      final String statementText = normalizeStatementText(sentText);
 
       final Query query;
       try {
@@ -5090,6 +5102,8 @@ public class PostgresNetworkExecutor extends Thread {
       return refusal.sqlState; // program_limit_exceeded (issue #10228), feature_not_supported (issue #10371)
     if (error instanceof PostgresQueryLanguages.Refusal refusal)
       return refusal.sqlState; // feature_not_supported: a language marker this protocol does not honour
+    if (error instanceof PostgresProtocolException protocol && protocol.sqlState != null)
+      return protocol.sqlState; // a value or a statement that the protocol layer refuses (fork issues #174 and #175)
     return switch (ErrorCategory.of(error)) {
       // serialization_failure - the code drivers auto-retry on. Also a follower's refusal naming the leader (issue
       // #9845): the wire has no redirect code, so the leader is named in the message instead (see withLeaderRedirect)
@@ -5244,7 +5258,8 @@ public class PostgresNetworkExecutor extends Thread {
     // this server wrote, with at most the relation the client named in it (issue #10371). So is a refused language marker,
     // with at most the language name the client sent
     if (!server.isProductionMode() || cause instanceof PostgresSessionSettings.SettingException
-        || cause instanceof PostgresCatalog.Refusal || cause instanceof PostgresQueryLanguages.Refusal)
+        || cause instanceof PostgresCatalog.Refusal || cause instanceof PostgresQueryLanguages.Refusal
+        || cause instanceof PostgresProtocolException protocol && protocol.sqlState != null)
       return message;
     // The client no longer sees the text, so the server log is the only copy the operator has. A routine, client-driven
     // failure (syntax error, duplicated key, ...) is not an incident: the message alone, no stack trace. Anything the
@@ -5399,6 +5414,10 @@ public class PostgresNetworkExecutor extends Thread {
     reuseLastByte = true;
   }
 
+  /**
+   * A string of a message, which a zero byte ends. One that the buffer cannot hold with that byte is read to its end, so the
+   * connection stays at a boundary, and refused as over a limit of the server (fork issue #175).
+   */
   private String readString() throws IOException {
     int len = 0;
     for (; len < buffer.length; len++) {
@@ -5411,7 +5430,8 @@ public class PostgresNetworkExecutor extends Thread {
 
     len = readUntilTerminator(len);
 
-    throw new PostgresProtocolException("String content (" + len + ") too long (>" + BUFFER_LENGTH + ")");
+    throw PostgresProtocolException.refusal("54000", "A string of " + len + " bytes is longer than the " + (BUFFER_LENGTH - 1)
+        + " bytes this server reads for the text of a statement: send a large value as a parameter, or split the statement");
   }
 
   private void writeString(final String text) throws IOException {

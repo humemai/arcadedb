@@ -637,12 +637,12 @@ public enum PostgresType {
   private static final int NUMERIC_POS_SIGN    = 0x0000;
   private static final int NUMERIC_NEG_SIGN    = 0x4000;
   private static final int NUMERIC_NAN_SIGN    = 0xC000;
-  // The cap on digit groups, and with it on the weight and the scale, of a value that a client sends: a payload
-  // beyond it is refused as malformed or adversarial.
-  private static final int NUMERIC_MAX_DIGITS  = 4000;
-  // What the encoder writes is what PostgreSQL's numeric holds (fork issue #171): 131072 decimal digits before the
-  // decimal point, which is a weight of at most Short.MAX_VALUE, and 16383 after it (NUMERIC_DSCALE_MAX). The digit
-  // count is then at most 32768 + 4096, which its unsigned 16-bit field holds.
+  private static final int NUMERIC_PINF_SIGN   = 0xD000;
+  private static final int NUMERIC_NINF_SIGN   = 0xF000;
+  // What the encoder writes and the decoder reads is what PostgreSQL's numeric holds (fork issues #171 and #174): 131072
+  // decimal digits before the decimal point, which is a weight of at most Short.MAX_VALUE, and 16383 after it
+  // (NUMERIC_DSCALE_MAX). A value without zero groups around it then has at most 32768 + 4096 digits, which the unsigned
+  // 16-bit field of the digit count holds.
   private static final int NUMERIC_MAX_INTEGER_DIGITS = NUMERIC_DIGIT_WIDTH * (Short.MAX_VALUE + 1);
   private static final int NUMERIC_MAX_DSCALE         = 16383;
   // The largest bit length a BigInteger with 131072 + 16383 decimal digits can have: ceil(147455 * log2(10)) =
@@ -742,61 +742,79 @@ public enum PostgresType {
       typeBuffer.putShort((short) groups[start + i]);
   }
 
-  /** Decodes PostgreSQL's NUMERIC binary wire format, the inverse of {@link #putNumericBinary}. */
+  /**
+   * Decodes PostgreSQL's NUMERIC binary wire format, the inverse of {@link #putNumericBinary}. A client may send every value that
+   * PostgreSQL's numeric holds (fork issue #174): the weight is any int16, so at most 131072 decimal digits stand before the
+   * decimal point, and the scale is at most 16383. The payload may have more digit groups than the value needs, with zero groups
+   * around it. A value with a digit beyond its own scale is refused, where PostgreSQL drops the digit.
+   * <p>
+   * Only the groups from the first to the last that is not zero make the number, and the checks keep them between the weight 32767
+   * and the last decimal of the largest scale: no payload builds a longer number than numeric holds.
+   */
   private static BigDecimal parseNumericBinary(final ByteBuffer buffer) {
     final int ndigits = buffer.getShort() & 0xFFFF;
     final int weight = buffer.getShort();
     final int sign = buffer.getShort() & 0xFFFF;
     final int dscale = buffer.getShort() & 0xFFFF;
 
-    if (sign == NUMERIC_NAN_SIGN)
-      throw new PostgresProtocolException("NaN NUMERIC values are not supported");
+    if (sign == NUMERIC_NAN_SIGN || sign == NUMERIC_PINF_SIGN || sign == NUMERIC_NINF_SIGN)
+      throw PostgresProtocolException.refusal("0A000", "NaN and infinite NUMERIC values are not supported");
     if (sign != NUMERIC_POS_SIGN && sign != NUMERIC_NEG_SIGN)
-      throw new PostgresProtocolException("Invalid NUMERIC sign: " + sign);
-    if (ndigits > NUMERIC_MAX_DIGITS)
-      throw new PostgresProtocolException("NUMERIC digit count exceeds the supported maximum: " + ndigits);
+      throw PostgresProtocolException.refusal("22P03", "Invalid NUMERIC sign: " + sign);
+    if (dscale > NUMERIC_MAX_DSCALE)
+      throw PostgresProtocolException.refusal("22P03", "NUMERIC scale exceeds the supported maximum: " + dscale);
     if (ndigits * 2 > buffer.remaining())
-      throw new PostgresProtocolException("NUMERIC digit count exceeds remaining buffer bytes");
-    // dscale is an unsigned 16-bit field, so this cannot runaway unbounded, but a declared scale wildly beyond
-    // what ndigits could ever back is still a malformed payload - and setScale below would otherwise pad a
-    // BigInteger out to it.
-    if (dscale > NUMERIC_MAX_DIGITS * NUMERIC_DIGIT_WIDTH)
-      throw new PostgresProtocolException("NUMERIC scale exceeds the supported maximum: " + dscale);
-    // weight is otherwise unbounded within its short range: a payload with an extreme weight combined with a
-    // small ndigits and the max-allowed dscale derives a `scale` far apart from dscale, and setScale below
-    // would materialize a BigInteger to bridge that gap - the same class of unbounded-materialization risk
-    // putNumericBinary guards against on the encode side, just with a smaller blast radius here because weight
-    // is capped by its own wire width rather than an arbitrary int.
-    if (weight < -NUMERIC_MAX_DIGITS || weight > NUMERIC_MAX_DIGITS)
-      throw new PostgresProtocolException("NUMERIC weight exceeds the supported range: " + weight);
+      throw PostgresProtocolException.refusal("08P01", "NUMERIC digit count exceeds remaining buffer bytes");
 
-    if (ndigits == 0)
-      return BigDecimal.ZERO.setScale(dscale);
-
-    BigInteger magnitude = BigInteger.ZERO;
+    final int[] digits = new int[ndigits];
+    int first = -1;
+    int last = -1;
     for (int i = 0; i < ndigits; i++) {
       final int digit = buffer.getShort() & 0xFFFF;
       if (digit >= NUMERIC_BASE)
-        throw new PostgresProtocolException("Invalid NUMERIC digit: " + digit);
-      magnitude = magnitude.multiply(BigInteger.valueOf(NUMERIC_BASE)).add(BigInteger.valueOf(digit));
+        throw PostgresProtocolException.refusal("22P03", "Invalid NUMERIC digit: " + digit);
+      digits[i] = digit;
+      if (digit != 0) {
+        if (first < 0)
+          first = i;
+        last = i;
+      }
     }
+    if (first < 0)
+      return BigDecimal.ZERO.setScale(dscale);
 
-    // The digit sequence runs from base-10000 exponent `weight` down to `weight - ndigits + 1`; each step is
-    // NUMERIC_DIGIT_WIDTH decimal digits, so the whole magnitude sits at decimal scale -4*(weight-ndigits+1).
-    final int scale = NUMERIC_DIGIT_WIDTH * (ndigits - 1 - weight);
-    BigDecimal result = new BigDecimal(magnitude, scale);
-    if (sign == NUMERIC_NEG_SIGN)
-      result = result.negate();
+    // the base-10000 exponent of the last group that is not zero, and the decimals its last digit needs
+    final int exponent = weight - last;
+    if (exponent < 0 && -exponent * NUMERIC_DIGIT_WIDTH - trailingZeros(digits[last]) > dscale)
+      throw PostgresProtocolException.refusal("22P03", "NUMERIC dscale does not match the encoded precision: " + dscale);
 
-    // Trailing zero digit groups are dropped by the encoder, so the scale derived from `weight`/`ndigits` can
-    // be smaller than dscale; padding back up to it is always exact (the dropped digits were zero) - unless the
-    // payload is malformed and dscale does not actually match the precision ndigits/weight encode, in which
-    // case this is a value this codec could never have produced rather than a genuine JVM arithmetic error.
-    try {
-      return result.setScale(dscale, RoundingMode.UNNECESSARY);
-    } catch (final ArithmeticException e) {
-      throw new PostgresProtocolException("NUMERIC dscale does not match the encoded precision: " + dscale);
+    final BigDecimal result = new BigDecimal(magnitude(digits, first, last + 1), -exponent * NUMERIC_DIGIT_WIDTH);
+    // exact: the check above leaves only zeros beyond the scale
+    final BigDecimal scaled = result.setScale(dscale, RoundingMode.UNNECESSARY);
+    return sign == NUMERIC_NEG_SIGN ? scaled.negate() : scaled;
+  }
+
+  private static int trailingZeros(final int digit) {
+    int zeros = 0;
+    for (int rest = digit; rest % 10 == 0; rest /= 10)
+      ++zeros;
+    return zeros;
+  }
+
+  /**
+   * The integer that the base-10000 digits from {@code from} to {@code to}, exclusive, make. Halves are joined, because adding
+   * one digit after the other to a growing number costs the square of the count of digits.
+   */
+  private static BigInteger magnitude(final int[] digits, final int from, final int to) {
+    if (to - from <= 4) {
+      long value = 0;
+      for (int i = from; i < to; i++)
+        value = value * NUMERIC_BASE + digits[i];
+      return BigInteger.valueOf(value);
     }
+    final int middle = (from + to) >>> 1;
+    return magnitude(digits, from, middle).multiply(BigInteger.valueOf(NUMERIC_BASE).pow(to - middle))
+        .add(magnitude(digits, middle, to));
   }
 
   private static boolean toBooleanValue(final Object value) {
