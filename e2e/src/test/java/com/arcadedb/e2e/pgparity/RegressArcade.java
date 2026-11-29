@@ -19,6 +19,7 @@
 package com.arcadedb.e2e.pgparity;
 
 import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Record;
 import com.arcadedb.event.AfterRecordCreateListener;
@@ -26,6 +27,7 @@ import com.arcadedb.event.AfterRecordDeleteListener;
 import com.arcadedb.event.AfterRecordUpdateListener;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.query.postgresql.PostgreSQLErrors;
+import com.arcadedb.query.postgresql.PostgreSQLQueryEngine;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.catalog.Sequences;
 import com.arcadedb.query.postgresql.catalog.Table;
@@ -210,6 +212,14 @@ final class RegressArcade implements RegressSubject {
 
   private Answer run(final RegressPsql.Send send) {
     final Object[] parameters = send.parameters() == null ? new Object[0] : send.parameters().toArray();
+    // The values of \bind travel in a Bind, and one with another number of values than the statement has parameters is refused
+    // before anything runs. The wire does that (fork issue #204), and the harness calls the engine without it
+    if (send.parameters() != null) {
+      final int required = requiredParameters(send.sql());
+      if (required >= 0 && required != parameters.length)
+        return Answer.error("08P01", "bind message supplies " + parameters.length + " parameters, but prepared statement \"\" requires "
+            + required);
+    }
     try (final ResultSet result = database().command(LANGUAGE, send.sql(), parameters)) {
       if (!(result instanceof PostgreSQLResultSet answer))
         return Answer.crash(null, "the answer is a " + result.getClass().getSimpleName());
@@ -239,6 +249,16 @@ final class RegressArcade implements RegressSubject {
       if (state == null || state.equals("XX000"))
         return Answer.crash(state, t.getClass().getSimpleName() + ": " + t.getMessage());
       return Answer.error(state, t.getMessage());
+    }
+  }
+
+  /** The number of parameters of the statement, -1 when it fails before its Bind, which running it then says. */
+  private int requiredParameters(final String sql) {
+    try {
+      return ((PostgreSQLQueryEngine) ((DatabaseInternal) database()).getQueryEngine(LANGUAGE)).describeStatement(sql)
+          .parameterTypes().size();
+    } catch (final RuntimeException e) {
+      return -1;
     }
   }
 
