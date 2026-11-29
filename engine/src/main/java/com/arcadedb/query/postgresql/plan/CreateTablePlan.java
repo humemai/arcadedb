@@ -19,6 +19,7 @@
 package com.arcadedb.query.postgresql.plan;
 
 import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.ValidationException;
 import com.arcadedb.query.postgresql.PostgreSQLAmbiguousIdentifierException;
@@ -50,6 +51,7 @@ import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
 import com.arcadedb.schema.TypeModifier;
+import com.arcadedb.security.SecurityDatabaseUser;
 
 import java.math.BigDecimal;
 import java.util.ArrayList;
@@ -188,6 +190,9 @@ public final class CreateTablePlan {
 
   /** Makes the table; the answer has no column and no row. */
   public PostgreSQLResultSet execute() {
+    // asked before anything is looked up, as by AlterTablePlan: the answers below say which tables, columns, and keys there
+    // are, and IF NOT EXISTS would answer for a table that is there (fork issue #357)
+    ((DatabaseInternal) database).checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
     final String table = tableName(statement.table(), statement.position());
     if (Sequences.TYPE_NAME.equals(table))
       throw unsupported("A table named " + table + ", which holds the counters of serial and identity columns,",
