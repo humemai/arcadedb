@@ -141,6 +141,9 @@ final class AstBuilder {
       if (action instanceof DropColumnActionContext drop)
         actions.add(new AlterTableStatement.DropColumn(name(drop.column), drop.EXISTS() != null,
             drop.behavior != null && drop.behavior.getType() == PostgreSQLParser.CASCADE));
+      else if (action instanceof DropConstraintActionContext drop)
+        actions.add(new AlterTableStatement.DropConstraint(name(drop.constraint), drop.EXISTS() != null,
+            drop.behavior != null && drop.behavior.getType() == PostgreSQLParser.CASCADE));
       else if (action instanceof AddColumnActionContext add) {
         final List<CreateTableStatement.Constraint> own = new ArrayList<>();
         for (final ColumnOptionContext option : add.constraints)

@@ -52,6 +52,7 @@ import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.ForeignKey;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
+import com.arcadedb.serializer.json.JSONArray;
 
 import java.math.BigDecimal;
 import java.time.OffsetDateTime;
@@ -74,7 +75,8 @@ import java.util.logging.Level;
 
 /**
  * {@code ALTER TABLE} (fork issue #230) on a table that {@code CREATE TABLE} made: {@code ADD COLUMN} with its {@code NOT NULL}
- * and {@code DEFAULT}, {@code SET} and {@code DROP DEFAULT}, and {@code SET} and {@code DROP NOT NULL}. The rows that exist end up
+ * and {@code DEFAULT}, {@code SET} and {@code DROP DEFAULT}, {@code SET} and {@code DROP NOT NULL}, {@code ADD} and
+ * {@code DROP CONSTRAINT}, and {@code DROP} and {@code RENAME COLUMN}. The rows that exist end up
  * as PostgreSQL leaves them: an added column with a default is written into each of them (one value of the clock for all, a new
  * uuid for each), and one without reads {@code NULL}. The result is in the schema of the engine, so every language sees it.
  * <p>
@@ -98,6 +100,9 @@ public final class AlterTablePlan {
       this.notNull = notNull;
     }
   }
+
+  /** The custom value of a type that keeps the names given to a {@code NOT NULL}, which the schema has no place for. */
+  static final String NOT_NULL_NAMES_KEY = "postgresql_not_null_names";
 
   private final Database            database;
   private final RelationalCatalog   catalog;
@@ -149,10 +154,11 @@ public final class AlterTablePlan {
     return answer("ALTER TABLE " + table.name());
   }
 
-  /** Whether the action drops or renames a column, or adds a constraint. */
+  /** Whether the action drops or renames a column, or adds or drops a constraint. */
   private static boolean needsOneTransaction(final AlterTableStatement.Action action) {
     return switch (action) {
       case AlterTableStatement.DropColumn ignored -> true;
+      case AlterTableStatement.DropConstraint ignored -> true;
       case AlterTableStatement.RenameColumn ignored -> true;
       case AlterTableStatement.AddConstraint ignored -> true;
       case AlterTableStatement.AddColumn add -> add.column().constraints().stream()
@@ -165,18 +171,21 @@ public final class AlterTablePlan {
 
   private void apply(final Table found) {
     final String typeName = found.documentType().getName();
-    // as PostgreSQL does, the columns are dropped first
+    // as PostgreSQL does, the columns and constraints are dropped first
     boolean reshaped = false;
     for (final AlterTableStatement.Action action : statement.actions())
       if (action instanceof AlterTableStatement.DropColumn drop) {
         dropColumn(typeName, drop);
+        reshaped = true;
+      } else if (action instanceof AlterTableStatement.DropConstraint drop) {
+        dropConstraint(typeName, drop);
         reshaped = true;
       } else if (action instanceof AlterTableStatement.RenameColumn rename) {
         renameColumn(typeName, rename);
         reshaped = true;
       }
     if (reshaped && statement.actions().stream().allMatch(action -> action instanceof AlterTableStatement.DropColumn
-        || action instanceof AlterTableStatement.RenameColumn))
+        || action instanceof AlterTableStatement.DropConstraint || action instanceof AlterTableStatement.RenameColumn))
       return;
     final Table table = reshaped ? current(typeName) : found;
     final DocumentType type = table.documentType();
@@ -193,10 +202,21 @@ public final class AlterTablePlan {
       case AlterTableStatement.DropColumn ignored -> {
         // done above
       }
+      case AlterTableStatement.DropConstraint ignored -> {
+        // done above
+      }
       case AlterTableStatement.RenameColumn ignored -> {
         // done above
       }
-      case AlterTableStatement.AddColumn add -> readColumn(table, add, added, constraints);
+      case AlterTableStatement.AddColumn add -> {
+        readColumn(table, add, added, constraints);
+        final List<String> named = notNullNames(List.of(add.column()));
+        if (!named.isEmpty()) {
+          final List<String> all = new ArrayList<>(keptNotNullNames(database.getSchema().getType(typeName)));
+          all.addAll(named);
+          setCustomValue(typeName, NOT_NULL_NAMES_KEY, new JSONArray(all).toString());
+        }
+      }
       case AlterTableStatement.AddConstraint add -> constraints.add(add.constraint());
       case AlterTableStatement.SetDefault set -> {
         final State column = column(table, set.column(), added, changed);
@@ -694,6 +714,130 @@ public final class AlterTablePlan {
 
   private static Table.Key renamed(final Table.Key key, final String from, final String to) {
     return new Table.Key(key.name(), renamed(key.columns(), from, to));
+  }
+
+  // ------------------------------------------------------------------------------------------------ constraints that go
+
+  /** The names that a statement gave to a {@code NOT NULL} of these columns. */
+  static List<String> notNullNames(final Collection<CreateTableStatement.Column> columns) {
+    return columns.stream().flatMap(column -> column.constraints().stream())
+        .filter(constraint -> constraint.kind() == CreateTableStatement.Kind.NOT_NULL && constraint.name() != null)
+        .map(constraint -> constraint.name().value()).toList();
+  }
+
+  private static List<String> keptNotNullNames(final DocumentType type) {
+    final Object value = type.getCustomValue(NOT_NULL_NAMES_KEY);
+    return value == null ? List.of() : new JSONArray(value.toString()).toList().stream().map(Object::toString).toList();
+  }
+
+  /**
+   * {@code DROP CONSTRAINT} of a primary key, a unique constraint, a check or a foreign key. As in PostgreSQL, the columns of a
+   * primary key keep their {@code NOT NULL}, and a key that a foreign key refers to needs {@code CASCADE}.
+   */
+  private void dropConstraint(final String typeName, final AlterTableStatement.DropConstraint drop) {
+    final Table table = current(typeName);
+    final DocumentType type = table.documentType();
+    final TableDefinition definition = TableDefinition.of(type);
+    final String name = drop.name().value();
+    if (definition.foreignKeys().containsValue(name))
+      throw refused("DROP CONSTRAINT of a foreign key of a link table, whose rows cannot stay without their ends,",
+          statement.position(), "Drop the link table: DROP TABLE " + table.name());
+    final List<CheckConstraint> checks = checks(type);
+    if (checks.stream().anyMatch(check -> check.name().equals(name))) {
+      final List<CheckConstraint> kept = checks.stream().filter(check -> !check.name().equals(name)).toList();
+      setCustomValue(typeName, CheckConstraint.CUSTOM_KEY, kept.isEmpty() ? null : CheckConstraint.toJson(kept));
+      return;
+    }
+    if (foreignKeys(type).stream().anyMatch(key -> key.name().equals(name))) {
+      removeKey(typeName, name);
+      return;
+    }
+    final Table.Key key = definition.primaryKey() != null && definition.primaryKey().name().equals(name) ?
+        definition.primaryKey() :
+        definition.uniqueKeys().stream().filter(each -> each.name().equals(name)).findFirst().orElse(null);
+    if (key != null) {
+      final TypeIndex index = type.getPolymorphicIndexByProperties(key.columns().toArray(new String[0]));
+      if (index != null && index.isUnique()) {
+        dropKey(table, drop, key, index);
+        return;
+      }
+      if (type instanceof EdgeType)
+        throw refused("DROP CONSTRAINT of the key " + name + " of a link table, which no index of its columns holds,",
+            statement.position(), "Leave the constraint in place");
+      // sql dropped the index of the key: it is no key any more
+    }
+    // a NOT NULL has a name in PostgreSQL, the one written or table_column_not_null, which stays through a rename
+    final boolean required = type.getPropertyNames().stream().anyMatch(each -> type.getPropertyIfExists(each).isNotNull());
+    if (keptNotNullNames(type).contains(name)
+        || required && name.startsWith(table.name() + "_") && name.matches("(?s).*_not_null[0-9]*"))
+      throw refused("DROP CONSTRAINT of " + name + ", the name of a NOT NULL,", statement.position(),
+          "Name the column instead: ALTER TABLE " + table.name() + " ALTER COLUMN ... DROP NOT NULL");
+    if (!drop.ifExists())
+      throw new PostgreSQLEvaluationException("42704",
+          "constraint \"" + name + "\" of relation \"" + table.name() + "\" does not exist");
+  }
+
+  /**
+   * Drops a primary key or a unique constraint with its index. The index stays when another key or a unique index of
+   * {@code CREATE INDEX} is over the same columns, and a plain one takes its place when {@code CREATE INDEX} or a foreign key of
+   * the table needs an index there.
+   */
+  private void dropKey(final Table table, final AlterTableStatement.DropConstraint drop, final Table.Key key,
+      final TypeIndex index) {
+    final DocumentType type = table.documentType();
+    final String typeName = type.getName();
+    final TableDefinition definition = TableDefinition.of(type);
+    final boolean primary = key.equals(definition.primaryKey());
+    final List<Table.Key> unique = definition.uniqueKeys().stream().filter(each -> !each.name().equals(key.name())).toList();
+    final List<Table.Key> others = new ArrayList<>(unique);
+    if (!primary && definition.primaryKey() != null)
+      others.add(definition.primaryKey());
+    final Map<String, DeclaredIndexes.Index> declared = DeclaredIndexes.of(type);
+    final Set<String> columns = Set.copyOf(key.columns());
+    final List<List<String>> remaining = new ArrayList<>(others.stream().map(Table.Key::columns).toList());
+    declared.values().stream().filter(each -> each.engine() && each.unique()).forEach(each -> remaining.add(each.columns()));
+
+    final List<Referring> referring = new ArrayList<>();
+    for (final DocumentType each : database.getSchema().getTypes())
+      for (final ForeignKey foreign : foreignKeys(each))
+        if (foreign.referencedType().equals(typeName) && Set.copyOf(foreign.referencedColumns()).equals(columns))
+          referring.add(new Referring(each.getName(), foreign));
+    final List<String> links = key.columns().size() == 1 ? links(typeName, key.columns().get(0)) : List.of();
+    if (!referring.isEmpty() || !links.isEmpty()) {
+      final List<String> found = new ArrayList<>();
+      referring.forEach(each -> found.add("constraint " + each.key().name() + " on table " + each.declaring()));
+      links.forEach(link -> found.add("link table " + link));
+      final String first = links.isEmpty() ? null : "Drop the link table first: DROP TABLE " + String.join(", ", links);
+      // PostgreSQL ties a foreign key to one of the unique indexes over its columns, which the engine does not record
+      if (remaining.stream().anyMatch(each -> Set.copyOf(each).equals(columns)))
+        throw refused("DROP CONSTRAINT of one of two unique keys over columns that are referred to by "
+                + String.join(" and ", found) + ",", statement.position(),
+            first != null ? first : "Drop the foreign key first: ALTER TABLE ... DROP CONSTRAINT");
+      if (!links.isEmpty() && drop.cascade())
+        throw refused("DROP CONSTRAINT CASCADE of a key that a link table refers to, whose rows cannot stay without their ends,",
+            statement.position(), first);
+      if (!links.isEmpty() || !drop.cascade())
+        throw new PostgreSQLEvaluationException("2BP01", "cannot drop constraint " + key.name() + " on table " + table.name()
+            + " because other objects depend on it: " + String.join("; ", found) + ". Hint: "
+            + (first != null ? first : "Use DROP ... CASCADE to drop the dependent objects too."));
+      referring.forEach(each -> removeKey(each.declaring(), each.key().name()));
+    }
+
+    setCustomValue(typeName, TableDefinition.CUSTOM_KEY,
+        new TableDefinition(definition.columns(), definition.textColumns(), primary ? null : definition.primaryKey(), unique,
+            definition.defaults(), definition.foreignKeys(), definition.timestamptzColumns(), definition.identity(),
+            definition.uuidColumns()).toJson());
+    if (remaining.contains(key.columns()))
+      return;
+    final String[] properties = index.getPropertyNames().toArray(new String[0]);
+    drop(typeName, IndexSnapshot.of(index));
+    if (declared.values().stream().anyMatch(each -> each.engine() && each.columns().equals(key.columns()))
+        || foreignKeys(database.getSchema().getType(typeName)).stream()
+        .anyMatch(foreign -> Set.copyOf(foreign.columns()).equals(columns))) {
+      database.getSchema().getType(typeName).createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, properties);
+      undo.push(() -> database.getSchema()
+          .dropIndex(database.getSchema().getType(typeName).getPolymorphicIndexByProperties(properties).getName()));
+    }
   }
 
   // ------------------------------------------------------------------------------------------------ constraints

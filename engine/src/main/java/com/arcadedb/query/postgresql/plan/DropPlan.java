@@ -425,8 +425,8 @@ public final class DropPlan {
 
   private PostgreSQLEvaluationException keyIndex(final String name, final String table, final DocumentType type) {
     return new PostgreSQLEvaluationException("2BP01", "cannot drop index " + name + " because constraint " + name + " on table "
-        + table + " requires it. Hint: the language does not drop a constraint; the sql language drops its index: DROP INDEX of"
-        + " one of the names that SELECT name FROM schema:indexes lists for the type " + type.getName());
+        + table + " requires it. Hint: drop the constraint, which removes its index: ALTER TABLE " + type.getName()
+        + " DROP CONSTRAINT with the name that information_schema.table_constraints lists");
   }
 
   private static PostgreSQLEvaluationException missing(final String state, final String kind, final String name) {

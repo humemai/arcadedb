@@ -52,7 +52,6 @@ public final class StatementHints {
   };
 
   private static final String NO_WAY       = PostgreSQLHints.NO_WAY;
-  private static final String LIST_INDEXES = "{sql}SELECT name FROM schema:indexes";
 
   private static final Map<String, String> TYPES = Map.ofEntries(Map.entry("bool", "BOOLEAN"), Map.entry("boolean", "BOOLEAN"),
       Map.entry("smallint", "SHORT"), Map.entry("int2", "SHORT"), Map.entry("int", "INTEGER"), Map.entry("integer", "INTEGER"),
@@ -135,8 +134,6 @@ public final class StatementHints {
     final String otherwise = NO_WAY + ": make a new table or column, copy the values, and drop the old one";
     return switch (word(at + 1)) {
       case "ADD" -> add(table, next);
-      // DROP CONSTRAINT: a drop of a column runs
-      case "DROP" -> "Drop its index in the sql language with DROP INDEX `name`, one of the names listed by " + LIST_INDEXES;
       case "RENAME" -> "TO".equals(word(next)) ?
           "Rename the table in the sql language, outside a transaction block: {sql}ALTER TYPE " + sqlName(table) + " NAME "
               + sqlName(name(next + 1)) :
