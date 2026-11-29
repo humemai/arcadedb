@@ -99,13 +99,13 @@ public final class Casts {
       final float number = ((Number) value).floatValue();
       if (Float.isNaN(number) || Float.isInfinite(number) || number == 0.0f)
         return special(number);
-      return formatShortest(new BigDecimal(Float.toString(number)));
+      return formatShortest(new BigDecimal(Float.toString(number)), 6);
     }
     case FLOAT8: {
       final double number = ((Number) value).doubleValue();
       if (Double.isNaN(number) || Double.isInfinite(number) || number == 0.0)
         return special(number);
-      return formatShortest(new BigDecimal(Double.toString(number)));
+      return formatShortest(new BigDecimal(Double.toString(number)), 15);
     }
     case TEXT:
     case VARCHAR:
@@ -139,12 +139,16 @@ public final class Casts {
     return 1.0 / number < 0 ? "-0" : "0";
   }
 
-  /** The shortest digits that read back as the same number, in the layout of {@code float8out}: {@code 1e+20}, {@code 1.5e-07}. */
-  private static String formatShortest(final BigDecimal value) {
+  /**
+   * The shortest digits that read back as the same number, in the layout of {@code float4out} and {@code float8out}:
+   * {@code 1e+20}, {@code 1.5e-07}. {@code plainBelow} is the first decimal exponent that is written with an {@code e}: 6 for
+   * {@code real}, 15 for {@code double precision}.
+   */
+  private static String formatShortest(final BigDecimal value, final int plainBelow) {
     final BigDecimal stripped = value.stripTrailingZeros();
     final String digits = stripped.unscaledValue().abs().toString();
     final int exponent = digits.length() - stripped.scale() - 1;
-    if (exponent >= -4 && exponent < 15)
+    if (exponent >= -4 && exponent < plainBelow)
       return stripped.toPlainString();
     final StringBuilder out = new StringBuilder();
     if (stripped.signum() < 0)
