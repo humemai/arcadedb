@@ -19,6 +19,7 @@
 package com.arcadedb.query.postgresql.plan;
 
 import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.index.TypeIndex;
@@ -39,6 +40,7 @@ import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.TypeLSMVectorIndexBuilder;
+import com.arcadedb.security.SecurityDatabaseUser;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -124,6 +126,9 @@ public final class CreateIndexPlan {
    *                  ({@code IF NOT EXISTS} of a taken name) does not ask.
    */
   public PostgreSQLResultSet execute(final Consumer<DocumentType> permitted) {
+    // asked before anything is looked up, as by AlterTablePlan: the answers below say which tables, columns, and indexes there
+    // are, and IF NOT EXISTS would answer for a name that is taken (fork issue #357)
+    ((DatabaseInternal) database).checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
     final Table table = table();
     final String given = statement.name() == null ? null : statement.name().value();
     if (given != null && taken(given)) {
