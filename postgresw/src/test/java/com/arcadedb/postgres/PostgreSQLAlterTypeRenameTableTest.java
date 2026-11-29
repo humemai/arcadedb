@@ -190,4 +190,8 @@ class PostgreSQLAlterTypeRenameTableTest extends PostgreSQLSideBySideTestBase {
       }
     }
   }
+
+  private static String rows(final Connection connection, final String query) {
+    return answer(connection, query, false).replaceFirst("^[^\n]*\n", "");
+  }
 }

@@ -60,6 +60,7 @@ import com.arcadedb.schema.ForeignKey;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 
@@ -325,6 +326,9 @@ public final class AlterTablePlan {
     final DocumentType type = table.documentType();
     final String from = type.getName();
     final String to = rename.to().value();
+    // permissions go by the name, so a rename asks for read access to the table, its subtypes included
+    SecurityHelper.requireReadOfTable((DatabaseInternal) database, type, true,
+        statement.table().get(statement.table().size() - 1).value());
     final Table other = catalog.findTable(CreateTablePlan.identifier(rename.to()));
     if (relationNamed(database, to) || other != null && !other.documentType().getName().equals(from))
       throw PostgreSQLEvaluationException.duplicateRelation(
