@@ -1295,7 +1295,7 @@ public class PostgresNetworkExecutor extends Thread {
 
           // Use the columns that were sent in RowDescription for consistency
           final Map<String, PostgresType> columnsToUse = portal.columns != null ? portal.columns : dataRowColumns;
-          writeDataRows(portal.cachedResultSet, columnsToUse, portal.resultFormats);
+          writeDataRows(portal.cachedResultSet, columnsToUse, portal.resultFormats, portal.language);
           // Exactly one terminator after the data rows (issue #6458), never both, and always after the rows
           // rather than before them: PortalSuspended when this slice stopped short of fullResultSet with the
           // row-limit reached, CommandComplete once the portal is fully drained - tagged with resultCursor,
@@ -1746,7 +1746,7 @@ public class PostgresNetworkExecutor extends Thread {
         if (statement != null)
           statement.close();
         writeRowDescription(columns);
-        writeDataRows(cachedResultSet, columns);
+        writeDataRows(cachedResultSet, columns, null, query.language);
       }
       // query.query is the language-prefix-stripped text (the tag matches bare "BEGIN"/"COMMIT"/... against it); the raw
       // queryText still carries a "{sql}" prefix when the client sends one, which the tag doesn't recognise and answers
@@ -1829,7 +1829,7 @@ public class PostgresNetworkExecutor extends Thread {
       if (!isRowless(portal)) {
         if (!portal.columnsDescribed)
           resolvePortalColumns(portal, describing);
-        checkEncodable(portal.fullResultSet, portal.columns, portal.resultFormats);
+        checkEncodable(portal.fullResultSet, portal.columns, portal.resultFormats, portal.language);
       }
       return portal.fullResultSet;
     });
@@ -1842,7 +1842,7 @@ public class PostgresNetworkExecutor extends Thread {
           database.command(query.language, toEngineText(query.language, query.query), server.getConfiguration()), database);
       final List<Result> rows = browseAndCacheBoundedResultSet(answer.rows());
       if (!answer.rowless())
-        checkEncodable(rows, answer.wireColumns(), null);
+        checkEncodable(rows, answer.wireColumns(), null, query.language);
       return new SimpleAnswer(answer, rows);
     });
   }
@@ -2113,8 +2113,9 @@ public class PostgresNetworkExecutor extends Thread {
    * #11026): the announced columns are a property of the declaration, not of which rows matched and whether any carried a
    * value, which is what {@code Describe('S')} already answers. A declared property the statement projects but no row
    * carries is added, typed from the schema; one that is announced as the varchar placeholder of a NULL on every row takes
-   * its declared type. A column a row does carry keeps its sampled type (issue #6447), and undeclared properties stay
-   * as sampled. Nothing is done for a result with no row: that is answered from the schema already.
+   * its declared type. A column a row does carry keeps its sampled type (issue #6447), except one that reads a JSON
+   * property, which is json whatever the rows hold (fork issue #352), and undeclared properties stay as sampled. Nothing is
+   * done for a result with no row: that is answered from the schema already.
    *
    * @param columns the columns {@link #getColumns} sampled, completed in place
    */
@@ -2152,12 +2153,20 @@ public class PostgresNetworkExecutor extends Thread {
       if (sampled == null) {
         columns.put(name, declaredType);
         added = true;
-      } else if (sampled == PostgresType.VARCHAR && declaredType != PostgresType.VARCHAR && isNullOnEveryRow(rows, name))
+      } else if (isJsonProperty(type, sourceProperty != null ? sourceProperty : name)
+          || sampled == PostgresType.VARCHAR && declaredType != PostgresType.VARCHAR && isNullOnEveryRow(rows, name))
+        // a JSON property holds values of every kind (fork issue #352), and a row projected after an ORDER BY no longer says
+        // which property it read
         columns.put(name, declaredType);
     }
 
     if (added)
       moveSystemColumnsLast(columns);
+  }
+
+  private static boolean isJsonProperty(final DocumentType type, final String name) {
+    final Property property = type.getPolymorphicPropertyIfExists(name);
+    return property != null && property.getType() == Type.JSON;
   }
 
   /**
@@ -2251,6 +2260,15 @@ public class PostgresNetworkExecutor extends Thread {
         // the nested object instead of re-escaping it as an opaque VARCHAR string.
         final Object value = propertyOf(row, p, rowProperties);
         final boolean known = columns.containsKey(p);
+        // A JSON property holds values of every kind, so no value of it types the column: it is json, as the property is
+        // declared (fork issue #352)
+        if (row.getPropertyType(p) == Type.JSON) {
+          if (!known || nullOnly != null && nullOnly.remove(p))
+            columns.put(p, PostgresType.JSON);
+          else
+            columns.put(p, PostgresType.mergeTypes(columns.get(p), PostgresType.JSON, false));
+          continue;
+        }
         if (value == null) {
           if (!known) {
             columns.put(p, PostgresType.VARCHAR);
@@ -3289,12 +3307,8 @@ public class PostgresNetworkExecutor extends Thread {
     return 0;
   }
 
-  private void writeDataRows(final List<Result> resultSet, final Map<String, PostgresType> columns) throws IOException {
-    writeDataRows(resultSet, columns, null);
-  }
-
   private void writeDataRows(final List<Result> resultSet, final Map<String, PostgresType> columns,
-      final List<Integer> resultFormats) throws IOException {
+      final List<Integer> resultFormats, final String language) throws IOException {
     if (resultSet.isEmpty())
       return;
 
@@ -3302,7 +3316,7 @@ public class PostgresNetworkExecutor extends Thread {
     final Binary bufferValues = new Binary();
 
     for (final Result row : resultSet)
-      writeDataRow(row, columns, resultFormats, bufferData, bufferValues);
+      writeDataRow(row, columns, resultFormats, language, bufferData, bufferValues);
 
     channel.flush();
 
@@ -3316,8 +3330,8 @@ public class PostgresNetworkExecutor extends Thread {
    * writes its rows one by one as it pulls them (issue #6659).
    */
   private void writeDataRow(final Result row, final Map<String, PostgresType> columns, final List<Integer> resultFormats,
-      final Binary bufferData, final Binary bufferValues) throws IOException {
-    encodeValues(row, columns, resultFormats, bufferValues);
+      final String language, final Binary bufferData, final Binary bufferValues) throws IOException {
+    encodeValues(row, columns, resultFormats, language, bufferValues);
 
     bufferValues.flip();
     final int dataRowLength = 4 + bufferValues.getByteBuffer().limit();
@@ -3340,16 +3354,19 @@ public class PostgresNetworkExecutor extends Thread {
 
   /** The body of one DataRow: the number of columns, then each value in the format the client asked for. */
   private static void encodeValues(final Result row, final Map<String, PostgresType> columns, final List<Integer> resultFormats,
-      final Binary bufferValues) {
+      final String language, final Binary bufferValues) {
     bufferValues.putShort((short) columns.size()); // Int16 The number of column values that follow (possibly zero).
 
+    // the postgresql language hands over a json value as its text, every other language as the value itself
+    final boolean recordValues = !PostgresQueryLanguages.POSTGRESQL.equals(language);
     int colIndex = 0;
     final Map<String, Object> properties = ResultInternal.propertiesOf(row);
     for (final Map.Entry<String, PostgresType> postgresTypeEntry : columns.entrySet()) {
       final String propertyName = postgresTypeEntry.getKey();
-      final Object value = columnValue(row, propertyName, properties);
-
       final PostgresType columnType = postgresTypeEntry.getValue();
+      final Object stored = columnValue(row, propertyName, properties);
+      final Object value = recordValues ? columnType.ofRecordValue(stored) : stored;
+
       if (resolveResultFormat(resultFormats, colIndex++) == 1)
         columnType.serializeAsBinary(columnType, bufferValues, value);
       else
@@ -3362,10 +3379,10 @@ public class PostgresNetworkExecutor extends Thread {
    * cannot be sent has to fail the statement while its write can still be taken back, as it does in PostgreSQL.
    */
   private static void checkEncodable(final List<Result> rows, final Map<String, PostgresType> columns,
-      final List<Integer> resultFormats) {
+      final List<Integer> resultFormats, final String language) {
     final Binary bufferValues = new Binary();
     for (final Result row : rows) {
-      encodeValues(row, columns, resultFormats, bufferValues);
+      encodeValues(row, columns, resultFormats, language, bufferValues);
       bufferValues.clear();
     }
   }
@@ -3592,14 +3609,15 @@ public class PostgresNetworkExecutor extends Thread {
       checkRowFitsAnnouncedColumns(row, columns);
 
       final Map<String, Object> properties = ResultInternal.propertiesOf(row);
+      // COPY is refused for the postgresql language: every row here holds the values of the records
       if (binary) {
         payload.putShort((short) names.length);
         for (int i = 0; i < names.length; i++)
-          types[i].serializeAsBinary(types[i], payload, columnValue(row, names[i], properties));
+          types[i].serializeAsBinary(types[i], payload, types[i].ofRecordValue(columnValue(row, names[i], properties)));
         appendCopyData(out, payload);
       } else {
         for (int i = 0; i < names.length; i++)
-          texts[i] = types[i].toText(types[i], columnValue(row, names[i], properties));
+          texts[i] = types[i].toText(types[i], types[i].ofRecordValue(columnValue(row, names[i], properties)));
         copy.appendRow(line, texts, names);
         encoded = appendCopyData(out, line, encoder, encoded);
       }
@@ -6440,7 +6458,7 @@ public class PostgresNetworkExecutor extends Thread {
         final Result row = cursor.next();
         if (row == null)
           continue;
-        writeDataRow(row, portal.columns, portal.resultFormats, bufferData, bufferValues);
+        writeDataRow(row, portal.columns, portal.resultFormats, portal.language, bufferData, bufferValues);
         ++sent;
       }
       more = cursor.hasNext();

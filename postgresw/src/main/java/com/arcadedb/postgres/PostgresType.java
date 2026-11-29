@@ -33,10 +33,12 @@ import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.schema.Type;
 import com.arcadedb.serializer.JsonSerializer;
 import com.arcadedb.serializer.json.JSONArray;
+import com.arcadedb.serializer.json.JSONFactory;
 import com.arcadedb.serializer.json.JSONObject;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonParser;
+import com.google.gson.JsonPrimitive;
 import com.google.gson.Strictness;
 import com.google.gson.stream.JsonReader;
 import com.google.gson.stream.JsonToken;
@@ -1188,6 +1190,45 @@ public enum PostgresType {
       serializedValue = value.toString();
     }
     return serializedValue;
+  }
+
+  /**
+   * What a column of this type is written from, for a row of a language that hands over the values the records hold: every
+   * language of this protocol but {@code postgresql}, whose {@code json} values arrive as JSON text already. Under a column
+   * announced as {@code json} that is the JSON text of the value (fork issue #352), because {@link #toText} writes a string as it
+   * is and a boolean as {@code t} or {@code f}, which a client that parses the column cannot read, or reads as another value.
+   * Under any other type, and for SQL NULL, it is the value itself.
+   */
+  Object ofRecordValue(final Object value) {
+    return this == JSON && value != null ? toJsonText(value) : value;
+  }
+
+  /**
+   * The JSON text of a value, whatever its kind: a string between quotes, a boolean or a number as JSON spells it, the JSON
+   * null, and an object or an array as {@link #toText} writes one. A value that JSON has no kind for, such as a date, a link, or a
+   * number that is not finite, is the string of its text, as PostgreSQL's {@code to_json} writes it.
+   */
+  private String toJsonText(final Object rawValue) {
+    final Object value = CypherTemporalValue.toJavaTime(rawValue);
+    return switch (value) {
+      // the JSON null is a JsonElement
+      case JsonElement element -> element.toString();
+      case JSONObject object -> object.toString();
+      case JSONArray array -> array.toString();
+      case String text -> jsonText(new JsonPrimitive(text));
+      case Character character -> jsonText(new JsonPrimitive(character));
+      case Boolean bool -> bool.toString();
+      case Float number when !Float.isFinite(number) -> jsonText(new JsonPrimitive(number.toString()));
+      case Double number when !Double.isFinite(number) -> jsonText(new JsonPrimitive(number.toString()));
+      case Number number -> jsonText(new JsonPrimitive(number));
+      default -> value instanceof Collection<?> || value.getClass().isArray() || isJsonDocument(value) ? toText(JSON, value)
+          : jsonText(new JsonPrimitive(toText(VARCHAR, value)));
+    };
+  }
+
+  /** A string or a number as the JSON this server writes inside a document. */
+  private static String jsonText(final JsonPrimitive value) {
+    return JSONFactory.INSTANCE.getGson().toJson(value);
   }
 
   /**
