@@ -240,7 +240,9 @@ class TextCastsAndFunctionsTest {
     for (final Object[] row : table)
       assertThat(Casts.toText(row[0], PgType.FLOAT8)).as("%s", row[0]).isEqualTo(row[1]);
     assertThat(Casts.toText(0.1f, PgType.FLOAT4)).isEqualTo("0.1");
-    assertThat(Casts.toText(16777216f, PgType.FLOAT4)).isEqualTo("16777216");
+    // real takes the e notation from 1e+06 on, double precision from 1e+15 on, as PostgreSQL 18 prints them
+    assertThat(Casts.toText(999999f, PgType.FLOAT4)).isEqualTo("999999");
+    assertThat(Casts.toText(16777216f, PgType.FLOAT4)).isEqualTo("1.6777216e+07");
   }
 
   @Test
