@@ -22,6 +22,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.query.postgresql.eval.Casts;
 import com.arcadedb.query.postgresql.eval.Jsonb;
 import com.arcadedb.query.postgresql.eval.PgType;
+import com.arcadedb.query.postgresql.eval.ValueInput;
 import com.arcadedb.query.postgresql.plan.PostgreSQLResultSet;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
@@ -250,10 +251,26 @@ final class PostgresLanguageAnswer {
    * declared none (0) or one the language has no type for: the language takes it from the expression it is in.
    */
   static PgType parameterType(final long oid) {
+    if (parameterArrayName(oid) != null)
+      return PgType.ARRAY;
     final PostgresType type = oid == 0 ? null : PostgresType.byCode((int) oid);
     final PgType pgType = type == null ? null : PgType.byName(List.of(type.typeName));
     // a parameter declared json takes the type of where it stands, a jsonb column among them, as it did before the language had json
     return pgType != null && pgType != PgType.JSON ? pgType : PgType.UNKNOWN;
+  }
+
+  /**
+   * The name that the language gives the array type of a parameter that the client declared with the type {@code oid}
+   * ({@code _int4}, fork issue #350), {@code null} for a type that is no array and for an array of elements that the language has
+   * no arrays of.
+   */
+  static String parameterArrayName(final long oid) {
+    final PostgresType type = oid == 0 ? null : PostgresType.byCode((int) oid);
+    if (type == null || !type.isArrayType())
+      return null;
+    final PostgresType element = PostgresType.byCode(type.elementCode);
+    final PgType pgType = element == null ? null : PgType.byName(List.of(element.typeName));
+    return ValueInput.isElementType(pgType) ? "_" + pgType.typeName() : null;
   }
 
   /** Whether {@code oid} is the type {@code timestamptz} or {@code timestamptz[]}. */

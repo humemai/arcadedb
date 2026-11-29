@@ -722,14 +722,22 @@ public class PostgreSQLQueryEngine implements QueryEngine {
    *                       {@code text} when it is a whole output column and nothing else types it
    */
   public Description describeStatement(final String query, final PgType... parameterTypes) {
+    return describeStatement(query, parameterTypes, List.of());
+  }
+
+  /**
+   * {@link #describeStatement(String, PgType...)} for a caller that declares array parameters: {@code arrayNames} has for each
+   * {@code $n}, at {@code n - 1}, the name of the array type that it declares ({@code _int4}), {@code null} for no array.
+   */
+  public Description describeStatement(final String query, final PgType[] parameterTypes, final List<String> arrayNames) {
     final Statement statement = parse(query);
-    final Parameters parameters = Parameters.describing(parameterTypes);
+    final Parameters parameters = Parameters.describing(parameterTypes, arrayNames);
     List<PostgreSQLResultSet.Column> columns = plannedColumns(statement, parameters);
     final List<PgType> types = parameters.describedTypes();
     if (!types.equals(parameterTypes == null ? List.of() : Arrays.asList(parameterTypes)))
       // an expression can use a parameter before the one that types it: with every type known from the start the columns are
       // those of a run with values of these types
-      columns = plannedColumns(statement, Parameters.describing(types.toArray(new PgType[0])));
+      columns = plannedColumns(statement, Parameters.describing(types.toArray(new PgType[0]), arrayNames));
     if (statement instanceof ExplainStatement || statement instanceof ExplainWriteStatement)
       columns = List.of(new PostgreSQLResultSet.Column(PLAN_COLUMN, "text"));
     // the names come from the first plan: in the second one every type is declared, so nothing infers it again
