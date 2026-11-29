@@ -58,10 +58,9 @@ final class ContainerDefaults {
   /** Refuses a value that no record can hold, or that this language cannot write into the schema yet. */
   static void requireStorable(final ColumnType type, final Object value, final SourcePosition position) {
     if (type == ColumnType.JSONB) {
-      // a property of type MAP holds an object, and no top level key that the engine reads as the name of a type (#288)
-      if (!(Casts.fromColumn(value, type, PgType.JSONB) instanceof Map<?, ?>))
-        throw refused("A DEFAULT on a jsonb column that is not a JSON object", "leave the DEFAULT out, or write DEFAULT '{}'",
-            position);
+      // the sql language, which holds the default, has no literal for the JSON null, and reads a key that starts with @ as its own
+      if (value instanceof Jsonb.Scalar scalar && "null".equals(scalar.toString()))
+        throw refused("A DEFAULT of the JSON null", "leave the DEFAULT out and write 'null' in the INSERT", position);
       if (hasReservedKey(value))
         throw refused("A DEFAULT with a JSON key that starts with @", "leave the DEFAULT out and write the value in the INSERT",
             position);
@@ -139,6 +138,10 @@ final class ContainerDefaults {
 
   /** Sets the default of the property, and refuses it when what a record would take is not the value. */
   static void set(final Property property, final ColumnType type, final Object value, final SourcePosition position) {
+    // a jsonb column over a MAP property, made before the JSON type or by another language, takes objects only
+    if (type == ColumnType.JSONB && property.getType() == com.arcadedb.schema.Type.MAP && !(value instanceof Map<?, ?>))
+      throw refused("A DEFAULT that is not a JSON object on a jsonb column held as a MAP",
+          "write DEFAULT '{}', or add a new jsonb column and copy the values into it", position);
     final StringBuilder literal = new StringBuilder();
     literal(literal, type == ColumnType.JSONB ? Casts.fromColumn(value, type, PgType.JSONB) : value);
     boolean same;
@@ -158,7 +161,9 @@ final class ContainerDefaults {
 
   /** The value as a literal of the {@code sql} language. */
   private static void literal(final StringBuilder out, final Object value) {
-    if (value instanceof Map<?, ?> map) {
+    if (value instanceof Jsonb.Scalar scalar) {
+      literal(out, scalar.value());
+    } else if (value instanceof Map<?, ?> map) {
       out.append('{');
       String separator = "";
       for (final Map.Entry<?, ?> entry : map.entrySet()) {
@@ -179,7 +184,9 @@ final class ContainerDefaults {
     } else if (value instanceof String text)
       out.append(sqlLiteral(text));
     else if (value instanceof BigDecimal decimal)
-      out.append(decimal.toPlainString());
+      // a number of a jsonb value that no double or long holds: sql reads a bare integer of that size as an error, and a
+      // fraction of 17 digits as a double, so the number is written as the text of an exact decimal
+      out.append('\'').append(decimal.toPlainString()).append("'.asDecimal()");
     else if (value instanceof Number || value instanceof Boolean)
       out.append(value);
     else

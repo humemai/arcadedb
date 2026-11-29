@@ -23,6 +23,7 @@ package com.arcadedb.query.sql.parser;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.schema.Type;
 import com.arcadedb.serializer.BinaryComparator;
+import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.DateUtils;
 
 public class GtOperator extends SimpleNode implements BinaryCompareOperator {
@@ -31,7 +32,8 @@ public class GtOperator extends SimpleNode implements BinaryCompareOperator {
 
   @Override
   public boolean execute(final DatabaseInternal database, Object left, Object right) {
-    if (left == null || right == null)
+    // the JSON null is neither below nor above any value
+    if (left == null || right == null || left == JSONObject.NULL || right == JSONObject.NULL)
       return false;
 
     if (!left.getClass().equals(right.getClass())) {

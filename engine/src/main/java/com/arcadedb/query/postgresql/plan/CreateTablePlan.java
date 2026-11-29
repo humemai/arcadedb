@@ -806,7 +806,7 @@ public final class CreateTablePlan {
       case "timestamp" -> new Mapped(ColumnType.TIMESTAMP, Type.DATETIME_MICROS, null, 0);
       // the instant is held as its time in UTC, and the definition of the table says that the column is one
       case "timestamptz" -> new Mapped(ColumnType.TIMESTAMPTZ, Type.DATETIME_MICROS, null, 0);
-      case "jsonb" -> new Mapped(ColumnType.JSONB, Type.MAP, null, 0);
+      case "jsonb" -> new Mapped(ColumnType.JSONB, Type.JSON, null, 0);
       case "vector" -> new Mapped(ColumnType.VECTOR, Type.ARRAY_OF_FLOATS, null, 0);
       default -> null;
     };

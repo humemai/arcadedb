@@ -160,7 +160,6 @@ public final class PostgreSQLHints {
     rule("The type uuid", "Use text for a UUID");
     rule("The type", "Use one of boolean, smallint, integer, bigint, real, double precision, numeric, text, bytea, date,"
         + " timestamp, timestamptz, jsonb or vector");
-    rule("A JSON scalar is not supported", "Give an object or an array, such as {\"value\": 1}");
     rule("vector", "Give the vector as text of numbers, such as '[1,2,3]'");
   }
 

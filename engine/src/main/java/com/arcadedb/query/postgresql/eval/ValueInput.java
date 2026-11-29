@@ -72,7 +72,8 @@ public final class ValueInput {
   // ---- jsonb ----
 
   /**
-   * A text or a Java value as a {@code jsonb} value that a record can hold, an object or an array, {@code null} for {@code null}.
+   * A text or a Java value as a {@code jsonb} value that a record can take: a {@link Map}, a {@link List} or a
+   * {@link Jsonb.Scalar}, which holds the JSON {@code null} too; {@code null}, which is SQL {@code NULL}, for {@code null}.
    */
   public static Object toJson(final Object value) {
     if (value == null)
@@ -80,9 +81,7 @@ public final class ValueInput {
     final Object json = value instanceof String text ? new JsonText(text).read()
         : value instanceof JsonbText sent ? new JsonText(sent.text()).read()
         : value instanceof Json.Value built ? new JsonText(built.text()).read() : jsonValue(value, 0);
-    if (!(json instanceof Map<?, ?>) && !(json instanceof List<?>))
-      throw PostgreSQLEvaluationException.unsupported("A JSON scalar is not supported as a jsonb value: give an object or an array");
-    return json;
+    return json instanceof Map<?, ?> || json instanceof List<?> ? json : Jsonb.wrap(json);
   }
 
   /** The input function of {@code jsonb} for an expression, where every JSON value is one ({@link Jsonb}). */

@@ -592,6 +592,15 @@ class PostgresFollowerForwardingIT extends BaseRaftHATest {
           ("jsonb", "j", "%s", Jsonb({"k": 1})),
           ("jsonb-string", "shown", "%s::text", Jsonb("x")),
           ("jsonb-binary", "j", "%b", Jsonb({"k": [1, None]})),
+          # every JSON value in a jsonb column, the JSON null apart from SQL NULL (fork issue #288)
+          ("jsonb-array", "j", "%s", Jsonb([1, "a", None])),
+          ("jsonb-array-binary", "j", "%b", Jsonb([1])),
+          ("jsonb-text", "j", "%s", Jsonb("x")),
+          ("jsonb-number", "j", "%b", Jsonb(2.5)),
+          ("jsonb-bool", "j", "%s", Jsonb(False)),
+          ("jsonb-null", "j", "%s", Jsonb(None)),
+          ("jsonb-null-binary", "j", "%b", Jsonb(None)),
+          ("jsonb-sql-null", "j", "%b", None),
           ("bool", "shown", "%s::text", True),
           ("int2", "i4", "%s", Int2(5)),
           ("int8-product", "shown", "(%s * 2000000000)::text", Int8(5)),
@@ -674,6 +683,22 @@ class PostgresFollowerForwardingIT extends BaseRaftHATest {
       expected.forEach((name, outcome) -> assertThat(outcome).as(name)
           .startsWith(List.of("time", "timetz", "interval").contains(name) ? "0A000" : "ok"));
       assertThat(actual.get("str")).isEqualTo("ok {shown=String [changed]}");
+      // the JSON null is stored as itself and SQL NULL as no value, on every server (fork issue #288)
+      final List<String> nulls = new ArrayList<>();
+      try (final ResultSet rows = getServerDatabase(i, getDatabaseName()).query("postgresql",
+          "SELECT id, j::text AS t FROM bound341 WHERE id LIKE 'follower:jsonb-%null%' ORDER BY id")) {
+        while (rows.hasNext()) {
+          final Result row = rows.next();
+          nulls.add(row.<String>getProperty("id") + " " + row.<Object>getProperty("t"));
+        }
+      }
+      assertThat(nulls).as("server %d", i).containsExactly("follower:jsonb-null null", "follower:jsonb-null-binary null",
+          "follower:jsonb-sql-null null");
+      try (final ResultSet rows = getServerDatabase(i, getDatabaseName()).query("postgresql",
+          "SELECT id FROM bound341 WHERE id LIKE 'follower:jsonb-%null%' AND j IS NULL")) {
+        assertThat(rows.stream().map(row -> row.<String>getProperty("id")).toList()).as("server %d", i)
+            .containsExactly("follower:jsonb-sql-null");
+      }
     }
   }
 

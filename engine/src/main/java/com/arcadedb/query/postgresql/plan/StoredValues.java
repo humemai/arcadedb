@@ -81,6 +81,9 @@ final class StoredValues {
       return documents(database, column, property.getType(), embedded, value);
     final String ofType = property.getOfType();
     switch (property.getType()) {
+    case JSON:
+      // any JSON value, the JSON null as JSONObject.NULL, which SQL NULL is not
+      return value instanceof com.arcadedb.query.postgresql.eval.Jsonb.Scalar scalar ? scalar.value() : value;
     case MAP:
       return object(column, value);
     case LIST: {
@@ -236,7 +239,8 @@ final class StoredValues {
 
   private static Map<String, Object> object(final Column column, final Object value) {
     if (!(value instanceof Map<?, ?> map))
-      throw unsupported(column, "it holds a MAP: only a JSON object can be stored in it, not an array");
+      throw unsupported(column, "it holds a MAP: only a JSON object can be stored in it, not an array or a scalar. A column that "
+          + "ALTER TABLE ... ADD COLUMN ... jsonb makes holds any JSON value: add one, copy the values with UPDATE, and drop this one");
     if (map.containsKey("@type"))
       throw unsupported(column, "a top level key \"@type\" would be read as the name of an embedded document type");
     final Map<String, Object> out = new LinkedHashMap<>();

@@ -943,7 +943,7 @@ public enum PostgresType {
       return PostgresType.CHAR;
     } else if (val instanceof BigDecimal) {
       return PostgresType.NUMERIC;
-    } else if (val instanceof JSONObject) {
+    } else if (val instanceof JSONObject || val == JSONObject.NULL) {
       return PostgresType.JSON;
     } else if (val instanceof Result) {
       return PostgresType.JSON;
@@ -1113,7 +1113,7 @@ public enum PostgresType {
       case ARRAY_OF_LONGS -> PostgresType.ARRAY_LONG;
       case ARRAY_OF_FLOATS -> PostgresType.ARRAY_REAL;
       case ARRAY_OF_DOUBLES -> PostgresType.ARRAY_DOUBLE;
-      case MAP, EMBEDDED -> PostgresType.JSON;
+      case MAP, EMBEDDED, JSON -> PostgresType.JSON;
       case LINK -> PostgresType.VARCHAR;
       case DECIMAL -> PostgresType.NUMERIC;
       default -> PostgresType.VARCHAR;

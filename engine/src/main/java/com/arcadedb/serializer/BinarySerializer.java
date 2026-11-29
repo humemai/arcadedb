@@ -795,6 +795,7 @@ public class BinarySerializer {
 
     switch (type) {
     case BinaryTypes.TYPE_NULL:
+    case BinaryTypes.TYPE_JSON_NULL:
       break;
     case BinaryTypes.TYPE_COMPRESSED_STRING:
       content.putUnsignedNumber((Integer) value);
@@ -1156,6 +1157,7 @@ public class BinarySerializer {
     if (encrypt) {
       switch (type) {
       case BinaryTypes.TYPE_NULL:
+      case BinaryTypes.TYPE_JSON_NULL:
       case BinaryTypes.TYPE_COMPRESSED_RID:
       case BinaryTypes.TYPE_RID:
         break;
@@ -1213,6 +1215,7 @@ public class BinarySerializer {
       final EmbeddedModifier embeddedModifier, final boolean applyEncryption) {
     final Binary content = applyEncryption && dataEncryption != null &&
         type != BinaryTypes.TYPE_NULL &&
+        type != BinaryTypes.TYPE_JSON_NULL &&
         type != BinaryTypes.TYPE_COMPRESSED_RID &&
         type != BinaryTypes.TYPE_RID ? new Binary(dataEncryption.decrypt(deserialized.getBytes())) : deserialized;
 
@@ -1220,6 +1223,9 @@ public class BinarySerializer {
     switch (type) {
     case BinaryTypes.TYPE_NULL:
       value = null;
+      break;
+    case BinaryTypes.TYPE_JSON_NULL:
+      value = JSONObject.NULL;
       break;
     case BinaryTypes.TYPE_STRING:
       // A string reads back as the string that was written, always. This used to sniff the first characters and return

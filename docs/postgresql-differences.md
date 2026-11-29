@@ -125,9 +125,9 @@ CREATE TABLE knows (
 | Names | `person` and `"Person"` are two tables | an unquoted name that finds a table in another case counts as taken (`42P07`) |
 | A taken name | `42P07`, or `42710` for a constraint | the same SQLSTATE, also from `CREATE INDEX`. As for a taken name in `sql`, every protocol of ArcadeDB answers it as a conflict: HTTP with 409 and `AlreadyExistsException` |
 | Column types | all, with modifiers | `bool`, `int2`, `int4`, `int8`, `float4`, `float8`, `numeric` and [`numeric(p,s)`](#lengths-and-precision), `text`, `varchar` and [`varchar(n)`](#lengths-and-precision), `bytea`, `date`, `timestamp`, `timestamptz`, `uuid`, `jsonb`, `vector` and `vector(n)`, and arrays of `bool`, `int4`, `int8`, `float4`, `float8`, `numeric`, `bytea`, `text`, `date`, and `timestamp`. No `char(n)`, no modifier on an array, and no other type modifier |
-| A `jsonb` column | any JSON | a JSON object; an array or a scalar is refused when it is written. In an expression every JSON value is a `jsonb` value; outside the PostgreSQL protocol a string, number, boolean, or `null` comes back as its JSON text |
+| A `jsonb` column | any JSON value | any JSON value, the JSON `null` apart from SQL `NULL`; what differs is under [`jsonb` columns](#jsonb-columns) |
 | Constraints | all | `NULL`, `NOT NULL`, `UNIQUE`, `PRIMARY KEY`, `DEFAULT`, and [`serial` and identity columns](#serial-and-identity-columns). [`CHECK`](#check-constraints). No `EXCLUDE`, generated columns, deferrable constraints, `NULLS NOT DISTINCT`, or table options (`TEMP`, `INHERITS`, `PARTITION BY`, `LIKE`, `AS`, `WITH`) |
-| Defaults | any expression | a constant, for `bool`, the number types, `text`, and `varchar`; a constant JSON object for `jsonb` (`'{}'`); for an array, `'{}'`, `ARRAY[]::type[]`, or `'{...}'` with elements of `bool`, `int4`, `int8`, `float8`, or `text` and no `NULL` (fork issue [#224](https://github.com/humemai/arcadedb/issues/224)); a constant for `uuid`; `gen_random_uuid()` for `uuid`, `text`, and `varchar`; and `now()`, `CURRENT_TIMESTAMP`, `transaction_timestamp()`, `LOCALTIMESTAMP`, or `CURRENT_DATE` without a precision, for `date`, `timestamp`, and `timestamptz` |
+| Defaults | any expression | a constant, for `bool`, the number types, `text`, and `varchar`; a constant JSON value for `jsonb` (`'{}'`, `'[]'`, `'"new"'`), but not the JSON `null` (leave the default out and write `'null'` in the `INSERT`) and with no key that starts with `@`; for an array, `'{}'`, `ARRAY[]::type[]`, or `'{...}'` with elements of `bool`, `int4`, `int8`, `float8`, or `text` and no `NULL` (fork issue [#224](https://github.com/humemai/arcadedb/issues/224)); a constant for `uuid`; `gen_random_uuid()` for `uuid`, `text`, and `varchar`; and `now()`, `CURRENT_TIMESTAMP`, `transaction_timestamp()`, `LOCALTIMESTAMP`, or `CURRENT_DATE` without a precision, for `date`, `timestamp`, and `timestamptz` |
 | Keys | any type with an index | `bool`, the number types, `text`, `varchar`, `uuid`, `date`, `timestamp`, and `timestamptz` |
 | A `uuid` from another language | not applicable | the property is a `STRING` with a pattern: `sql` and openCypher write the 36 characters in lower case, and any other text is refused |
 | `23505` | names the constraint | names the index of the engine |
@@ -148,6 +148,21 @@ The engine applies the length of a `varchar(n)` and the precision and scale of a
 | `char(n)` | a type | `0A000`; write `varchar(n)`, which does not pad |
 | An end of a link table | any compatible type | the length or precision of its key, or `text` |
 | Removing a limit | `ALTER TABLE ... ALTER COLUMN ... TYPE` | in `sql`: `ALTER PROPERTY t.c CUSTOM arcadedb_typeModifier = null`. A limit set by editing the custom value does not change or check the rows that exist until they are written again |
+
+### `jsonb` columns
+
+A `jsonb` column holds an object, an array, a string, a number, a boolean, or the JSON `null`. The JSON `null` is not SQL `NULL`: a `NOT NULL` column takes the first and refuses the second. The engine holds the column as a property of its type `JSON`, which only this fork has, so an older build cannot open a database that has one (fork issue [#288](https://github.com/humemai/arcadedb/issues/288), `PostgreSQLJsonbTest`, `JsonbAnyValueTest`).
+
+| topic | PostgreSQL 18 | `postgresql` |
+| --- | --- | --- |
+| The written form of a number | `1.50` stays `1.50`, and `1e2` is `100` | a double when a double holds the number, in a scalar as in an object: `1.50` reads as `1.5`, and `1e2` as `100.0`. A number that no double holds keeps its digits |
+| A string, number, boolean, or `null` in an answer outside the PostgreSQL protocol (HTTP among them) | not applicable | an answer of this language holds it as a string with its JSON text (`"\"new\""`, `"5"`, `"null"`), and SQL `NULL` as null. An object or an array is JSON |
+| What `sql` reads | not applicable | an array as a list, an object as a map. The JSON `null` is not `IS NULL`, `=` matches it with itself only (not with the string `'null'`), `<`, `>`, `<=`, and `>=` are false between it and another value, and `ORDER BY` puts it after SQL `NULL` and before a string. Over HTTP, `sql` answers it as null |
+| What openCypher reads | not applicable | the same lists and maps. The JSON `null` is not `IS NULL` and equals itself only; `ORDER BY` puts it after the values of every other type and before null |
+| A copy in openCypher | not applicable | the JSON `null` stays itself in a `jsonb` column and is null in any other property. openCypher writes no map as the value of a property, in a `jsonb` column neither |
+| Writing the JSON `null` | `'null'` | the same in this language. A null that `sql` writes is SQL `NULL` |
+| Indexes | `btree` and `gin` | none. In `sql`, a `JSON` property takes no index, `OF`, `MIN`, `MAX`, or `REGEXP` |
+| A column made before the `JSON` type | not applicable | stays a `MAP` property that takes objects only, and refuses another value (`0A000`). To let it hold any value: `ALTER TABLE t ADD COLUMN w jsonb`, `UPDATE t SET w = v`, `ALTER TABLE t DROP COLUMN v`, and `ALTER TABLE t RENAME COLUMN w TO v` |
 
 ### ALTER TABLE
 
@@ -345,7 +360,7 @@ Limits:
 | 6 | An unquoted name is folded to lower case, and then one name that differs only in case is accepted (`person` finds `Person`) | lower case only, as PostgreSQL does, with quotes for `Person` |
 | 7 | Only declared properties are columns | one more `jsonb` column for the rest |
 | 8 | Maps are `jsonb`, lists are arrays | keep ArcadeDB's own type names |
-| 9 | A `jsonb` object is stored in the order its keys were written, and a decimal as a double when a double holds it, so `sql` and openCypher read what was written. In an answer over the PostgreSQL protocol (`COPY` aside) and in a text made from it (`->>`, `::text`), the keys are in PostgreSQL's order. A value that holds a part that is no JSON value, such as a date in a map that `sql` wrote, is sent in the stored order and without spaces. A stored `1.50` reads as `1.5` | sort keys and store decimals, as PostgreSQL does |
+| 9 | A `jsonb` object is stored in the order its keys were written, and a decimal of a `jsonb` value, a scalar too, as a double when a double holds it, so `sql` and openCypher read what was written. In an answer over the PostgreSQL protocol (`COPY` aside) and in a text made from it (`->>`, `::text`), the keys are in PostgreSQL's order. A value that holds a part that is no JSON value, such as a date in a map that `sql` wrote, is sent in the stored order and without spaces. A stored `1.50` reads as `1.5` | sort keys and store decimals, as PostgreSQL does |
 | 10 | A record id column is reported as an identity column in `information_schema` and `pg_attribute`, so clients leave it out of an `INSERT`. Unlike an identity column in PostgreSQL, it also has a default in `pg_attrdef`, `arcadedb_record_id()` (`atthasdef` true, a label and not a function a statement can call), so that the SQLAlchemy ORM reads a new key back with `RETURNING`; `column_default` stays `NULL` (fork issue [#137](https://github.com/humemai/arcadedb/issues/137)) | report a plain column, and declare the key in each ORM class |
 | 11 | A separate language with its own grammar and evaluator; `sql` is unchanged | extend `sql` |
 

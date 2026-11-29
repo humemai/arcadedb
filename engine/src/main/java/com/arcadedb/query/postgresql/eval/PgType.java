@@ -152,7 +152,7 @@ public enum PgType {
   public static PgType ofJavaValue(final Object value) {
     if (value == null)
       return UNKNOWN;
-    if (value instanceof Jsonb.Scalar || value instanceof JsonbText)
+    if (value instanceof Jsonb.Scalar || value instanceof JsonbText || value == com.arcadedb.serializer.json.JSONObject.NULL)
       return JSONB;
     if (value instanceof Json.Value)
       return JSON;

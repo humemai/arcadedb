@@ -24,6 +24,7 @@ import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.schema.Type;
 import com.arcadedb.serializer.BinaryComparator;
+import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.CollectionUtils;
 import com.arcadedb.utility.DateUtils;
 
@@ -41,6 +42,10 @@ public class QueryOperatorEquals {
 
     if (left == right)
       return true;
+
+    // the JSON null of a JSON property equals itself and nothing else: not the text "null" that it converts to
+    if (left == JSONObject.NULL || right == JSONObject.NULL)
+      return false;
 
     // A java.util.Calendar (a supported arcadedb.dateImplementation / dateTimeImplementation, or a parameter) is its
     // instant on either side, as the index key and BinaryComparator.compareTo read it. Its runtime class GregorianCalendar

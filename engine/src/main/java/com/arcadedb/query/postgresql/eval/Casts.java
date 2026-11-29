@@ -712,7 +712,8 @@ public final class Casts {
         return object.toMap();
       if (raw instanceof com.arcadedb.serializer.json.JSONArray array)
         return array.toList();
-      return raw instanceof String || raw instanceof Number || raw instanceof Boolean ? Jsonb.wrap(raw) : raw;
+      return raw instanceof String || raw instanceof Number || raw instanceof Boolean
+          || raw == com.arcadedb.serializer.json.JSONObject.NULL ? Jsonb.wrap(raw) : raw;
     case JSON:
       if (raw instanceof JsonbText sent)
         return Json.parse(sent.text());

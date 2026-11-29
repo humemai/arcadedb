@@ -1561,6 +1561,10 @@ public class LocalDocumentType implements DocumentType {
       if (ofType != null)
         LocalProperty.resolveOfType(schema, name, propertyName, propertyType, ofType);
 
+      // not while the schema loads: what it holds was checked when it was made
+      if (propertyType == Type.JSON && !schema.isReadingFromFile())
+        JsonValues.checkNotIndexed(this, propertyName);
+
       // The construction stays HERE, after the checks and inside the callback, although the constructor reaches
       // Dictionary.getIdByName(name, true) - which, for a name the dictionary has not seen, opens and commits a
       // transaction of its own, so the write lock is held across that commit and the schema save it triggers.

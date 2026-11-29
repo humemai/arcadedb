@@ -34,6 +34,7 @@ import com.arcadedb.query.opencypher.temporal.CypherDuration;
 import com.arcadedb.query.opencypher.temporal.CypherTemporalValue;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.CollectionUtils;
 
 import java.math.BigDecimal;
@@ -60,7 +61,8 @@ public class BoltStructureMapper {
    * Convert an ArcadeDB value to a PackStream-compatible value.
    */
   public static Object toPackStreamValue(final Object value) {
-    if (value == null) {
+    // the JSON null of a JSON property goes out as null, not as its text "null"
+    if (value == null || value == JSONObject.NULL) {
       return null;
     }
 

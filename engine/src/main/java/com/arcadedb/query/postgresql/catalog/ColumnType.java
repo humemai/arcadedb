@@ -135,7 +135,7 @@ public enum ColumnType {
       case ARRAY_OF_LONGS -> INT8_ARRAY;
       case ARRAY_OF_FLOATS -> VECTOR;
       case ARRAY_OF_DOUBLES -> FLOAT8_ARRAY;
-      case MAP, EMBEDDED -> JSONB;
+      case MAP, EMBEDDED, JSON -> JSONB;
       case LINK -> TEXT;
       case DECIMAL -> NUMERIC;
       default -> VARCHAR;
