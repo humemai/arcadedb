@@ -93,7 +93,21 @@ class ForwardedParametersTest {
     assertThat(decoded).containsOnlyKeys("object", "array", "null");
     assertThat(decoded.get("object")).isInstanceOf(JSONObject.class).hasToString(named.get("object").toString());
     assertThat(decoded.get("array")).isInstanceOf(JSONArray.class).hasToString(named.get("array").toString());
-    assertThat(decoded.get("null")).isNull();
+    // the JSON null is a value of jsonb, which SQL NULL is not (fork issue #288)
+    assertThat(decoded.get("null")).isEqualTo(new Jsonb.Scalar(JSONObject.NULL));
+  }
+
+  /** Fork issue #288: a jsonb scalar arrives as one, and a JSON null inside a list or a map stays a null of it. */
+  @Test
+  void jsonbScalarsArrive() {
+    final Object[] values = { new Jsonb.Scalar("x"), new Jsonb.Scalar(new BigDecimal("2.5")), new Jsonb.Scalar(true),
+        new Jsonb.Scalar(JSONObject.NULL), Arrays.asList(JSONObject.NULL, "a") };
+
+    final Map<String, Object> decoded = ForwardedParameters.decode(ForwardedParameters.encode(null, values));
+
+    for (int i = 0; i < 4; i++)
+      assertThat(decoded.get(Integer.toString(i))).as("parameter %d", i).isEqualTo(values[i]);
+    assertThat(decoded.get("4")).isEqualTo(Arrays.asList(null, "a"));
   }
 
   @Test

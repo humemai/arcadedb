@@ -18,6 +18,8 @@
  */
 package com.arcadedb.postgres;
 
+import com.arcadedb.serializer.json.JSONArray;
+import com.arcadedb.serializer.json.JSONObject;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonParser;
 import org.junit.jupiter.api.Test;
@@ -25,6 +27,11 @@ import org.postgresql.util.PGobject;
 import org.testcontainers.containers.GenericContainer;
 
 import java.math.BigDecimal;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -32,6 +39,7 @@ import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
@@ -143,8 +151,9 @@ class PostgreSQLJsonbTest extends PostgreSQLSideBySideTestBase {
         sameError(postgres, arcade, "SELECT (meta->'a')::date FROM f", "42846");
         refused(arcade, "SELECT id FROM f ORDER BY meta->'a'", "ORDER BY a value of type jsonb");
         refused(arcade, "SELECT id FROM f WHERE meta->'a' > '1'", "not supported for type jsonb");
-        refused(arcade, "INSERT INTO f VALUES (9, '5')", "A JSON scalar is not supported");
-        refused(arcade, "INSERT INTO f (id, meta) SELECT 9, meta->'a' FROM f WHERE id = 1", "A JSON scalar is not supported");
+        // a scalar is stored as an object is (fork issue #288)
+        both(postgres, arcade, "INSERT INTO f VALUES (9, '5')");
+        both(postgres, arcade, "INSERT INTO f (id, meta) SELECT 10, meta->'a' FROM f WHERE id = 1");
         // what a statement reads out of a value it can write back
         both(postgres, arcade, "UPDATE f SET meta = meta->'b' WHERE id = 6");
         both(postgres, arcade, "INSERT INTO f (id, meta) SELECT 8, meta FROM f WHERE meta->'b'->>'c' = 'y'");
@@ -251,8 +260,9 @@ class PostgreSQLJsonbTest extends PostgreSQLSideBySideTestBase {
         sameError(postgres, arcade, "SELECT to_jsonb('a')", "42804");
         sameError(postgres, arcade, "SELECT meta - 1.5 FROM f", "42883");
         sameError(postgres, arcade, "SELECT jsonb_set(meta, '{a}', 5) FROM f", "42883");
-        // an array is not stored into a jsonb column that this language declares, nor is a scalar
-        refused(arcade, "UPDATE f SET meta = to_jsonb(id) WHERE id = 1", "A JSON scalar is not supported");
+        // a scalar that a function made
+        both(postgres, arcade, "UPDATE f SET meta = to_jsonb(id) WHERE id = 1");
+        sameJson(postgres, arcade, "SELECT id, meta FROM f ORDER BY id");
       }
       for (final String parameters : List.of("", "?prepareThreshold=-1"))
         try (final Connection postgres = postgres(server, parameters); final Connection arcade = arcade(parameters)) {
@@ -267,6 +277,155 @@ class PostgreSQLJsonbTest extends PostgreSQLSideBySideTestBase {
         }
     }
     assertThat(failures).as(String.join("\n", failures)).isEmpty();
+  }
+
+  /** A column that holds every JSON value (fork issue #288). */
+  private static final List<String> STORED = List.of(
+      "CREATE TABLE s (id int PRIMARY KEY, v jsonb)",
+      "INSERT INTO s VALUES (1, '[\"a\", \"b\"]'), (2, '[]'), (3, '[{\"k\": 1}, {\"k\": 2}]'), (4, '[[1, 2], [3], []]'),"
+          + " (5, '[1, \"a\", true, null, {\"z\": null}]'), (6, '\"a\"'), (7, '\"\"'), (8, '\"null\"'),"
+          + " (9, '\"é \\\"q\\\" \\\\ \\n\"'), (10, '0'), (11, '-3'), (12, '2.5'), (13, '10000000000'),"
+          + " (14, '123456789012345678901234567890'), (15, '0.12345678901234567890123'), (16, 'true'), (17, 'false'),"
+          + " (18, 'null'), (19, NULL), (20, '{\"@type\": \"x\"}'), (21, '[{\"@type\": \"y\"}, {\"a\": {\"@type\": \"z\"}}]'),"
+          + " (22, '{}')",
+      "CREATE TABLE nn (id int, v jsonb NOT NULL)");
+
+  private static final List<String> STORED_QUERIES = List.of(
+      "SELECT id, v FROM s ORDER BY id",
+      "SELECT id, v::text AS t, v #>> '{}' AS p, jsonb_typeof(v) AS y, v IS NULL AS n FROM s ORDER BY id",
+      "SELECT id, v -> 0 AS a, v ->> 0 AS b, v -> -1 AS c, v ->> 'k' AS d, v -> '@type' AS e FROM s ORDER BY id",
+      "SELECT id FROM s WHERE v IS NULL ORDER BY id",
+      "SELECT id FROM s WHERE v IS NOT NULL ORDER BY id",
+      "SELECT id FROM s WHERE v = 'null' ORDER BY id",
+      "SELECT id FROM s WHERE v <> 'null' ORDER BY id",
+      "SELECT id FROM s WHERE v = '\"a\"' OR v = '-3.0' OR v = '[]' ORDER BY id",
+      "SELECT id FROM s WHERE v @> '\"a\"' ORDER BY id",
+      "SELECT id FROM s WHERE v <@ '[1, 2, \"a\", \"b\"]' ORDER BY id",
+      "SELECT id FROM s WHERE jsonb_exists(v, 'a') ORDER BY id",
+      "SELECT count(v) AS c, count(*) AS n, count(DISTINCT v) AS d FROM s",
+      "SELECT count(*) AS n FROM s GROUP BY v ORDER BY 1",
+      "SELECT a.id, b.id FROM s a JOIN s b ON a.v = b.v AND a.id <> b.id ORDER BY a.id, b.id",
+      "SELECT id, v || '[9]' AS c, to_jsonb(v) AS t, jsonb_build_array(v) AS l FROM s ORDER BY id",
+      "SELECT jsonb_agg(v ORDER BY id) AS a FROM s");
+
+  private static final List<String> STORED_WRITES = List.of(
+      // every value copied, SQL NULL and the JSON null as what they are
+      "INSERT INTO s (id, v) SELECT id + 100, v FROM s",
+      "UPDATE s SET v = v -> 0 WHERE id = 101",
+      "UPDATE s SET v = to_jsonb(id) WHERE id = 102",
+      "UPDATE s SET v = 'null' WHERE id = 103",
+      "UPDATE s SET v = NULL WHERE id = 104",
+      "UPDATE s SET v = jsonb_build_array(v, 1) WHERE id = 106",
+      "UPDATE s SET v = v || '[2]' WHERE id = 118",
+      "UPDATE s SET v = v -> 'k' WHERE id = 120",
+      "DELETE FROM s WHERE v = 'null' AND id > 100",
+      "INSERT INTO nn VALUES (1, 'null')");
+
+  @Test
+  void everyJsonValueIsStoredAsOnPostgreSql() throws Exception {
+    try (final GenericContainer<?> server = startPostgres()) {
+      try (final Connection postgres = postgres(server, ""); final Connection arcade = arcade("")) {
+        for (final String statement : STORED)
+          both(postgres, arcade, statement);
+        for (final String query : STORED_QUERIES)
+          sameJson(postgres, arcade, query);
+        for (final String write : STORED_WRITES)
+          both(postgres, arcade, write);
+        sameJson(postgres, arcade, "SELECT id, v::text AS t, v IS NULL AS n FROM s ORDER BY id");
+        sameJson(postgres, arcade, "INSERT INTO s (id, v) VALUES (200, 'null') RETURNING id, v, v IS NULL AS n");
+        sameError(postgres, arcade, "INSERT INTO s VALUES (300, 'abc')", "22P02");
+        sameError(postgres, arcade, "SELECT jsonb_array_length(v) FROM s WHERE id = 6", "22023");
+        sameError(postgres, arcade, "INSERT INTO nn VALUES (2, NULL)", "23502");
+        refused(arcade, "SELECT id FROM s ORDER BY v", "ORDER BY a value of type jsonb");
+      }
+      // parameters of the JDBC driver, which sends jsonb as text
+      for (final String parameters : List.of("", "?prepareThreshold=-1"))
+        try (final Connection postgres = postgres(server, parameters); final Connection arcade = arcade(parameters)) {
+          int id = parameters.isEmpty() ? 400 : 500;
+          for (final String text : List.of("[1, \"a\", null]", "[]", "\"x\"", "5", "2.5", "true", "null", "{\"@type\": \"p\"}")) {
+            final PGobject value = jsonb(text);
+            ++id;
+            compare("INSERT " + text + parameters, written(postgres, id, value), written(arcade, id, value));
+            compare("v = " + text + parameters, bound(postgres, "SELECT id FROM s WHERE v = ? ORDER BY id", value),
+                bound(arcade, "SELECT id FROM s WHERE v = ? ORDER BY id", value));
+          }
+          ++id;
+          compare("INSERT SQL NULL" + parameters, written(postgres, id, null), written(arcade, id, null));
+          sameJson(postgres, arcade, "SELECT id, v::text AS t, v IS NULL AS n FROM s WHERE id >= 400 ORDER BY id");
+        }
+      assertThat(failures).as(String.join("\n", failures)).isEmpty();
+      // psycopg, with parameters and results in the text and in the binary format
+      python(server, """
+          import json, sys
+          import psycopg
+          from psycopg.types.json import Jsonb
+
+          values = [[1, "a", None], [], "text", "", "null", 0, -3, 2.5, 10000000000, True, False, None,
+                    {"@type": "x", "l": [1]}, [{"@type": "y"}], "é \\"q\\" \\\\"]
+          with psycopg.connect(sys.argv[1], autocommit=True) as connection:
+              connection.execute("CREATE TABLE w (id int PRIMARY KEY, v jsonb)")
+              number = 0
+              for placeholder in ("%s", "%b"):
+                  for value in [Jsonb(value) for value in values] + [None]:
+                      number += 1
+                      connection.execute(f"INSERT INTO w (id, v) VALUES (%s, {placeholder})", [number, value])
+              for binary in (False, True):
+                  cursor = connection.cursor(binary=binary)
+                  cursor.execute("SELECT id, v, v::text, v IS NULL, jsonb_typeof(v) FROM w ORDER BY id")
+                  for row in cursor.fetchall():
+                      print(json.dumps(row, sort_keys=True))
+                  for value in values:
+                      cursor.execute("SELECT id FROM w WHERE v = %s ORDER BY id", [Jsonb(value)])
+                      print(cursor.fetchall())
+          """);
+    }
+  }
+
+  /** Over HTTP a jsonb scalar of an answer of this language is a string that holds its JSON text; sql answers the value. */
+  @Test
+  void overHttpAJsonbScalarOfTheLanguageIsItsText() throws Exception {
+    try (final Connection arcade = arcade("")) {
+      run(arcade, "CREATE TABLE h (id int PRIMARY KEY, v jsonb)");
+      run(arcade, "INSERT INTO h VALUES (1, '[1, \"a\"]'), (2, '\"a\"'), (3, '5'), (4, 'null'), (5, NULL)");
+    }
+    final JSONArray postgresql = overHttp("postgresql", "SELECT v FROM h ORDER BY id");
+    assertThat(postgresql.getJSONObject(0).getJSONArray("v").toString()).isEqualTo("[1,\"a\"]");
+    assertThat(postgresql.getJSONObject(1).get("v")).isEqualTo("\"a\"");
+    assertThat(postgresql.getJSONObject(2).get("v")).isEqualTo("5");
+    assertThat(postgresql.getJSONObject(3).get("v")).isEqualTo("null");
+    assertThat(postgresql.getJSONObject(4).isNull("v")).isTrue();
+
+    final JSONArray sql = overHttp("sql", "SELECT v FROM h ORDER BY id");
+    assertThat(sql.getJSONObject(0).getJSONArray("v").toString()).isEqualTo("[1,\"a\"]");
+    assertThat(sql.getJSONObject(1).get("v")).isEqualTo("a");
+    assertThat(((Number) sql.getJSONObject(2).get("v")).intValue()).isEqualTo(5);
+    assertThat(sql.getJSONObject(3).isNull("v")).isTrue();
+    assertThat(sql.getJSONObject(4).isNull("v")).isTrue();
+  }
+
+  private JSONArray overHttp(final String language, final String command) throws Exception {
+    final HttpRequest request = HttpRequest.newBuilder(URI.create(getServerHttpUrl("/api/v1/command/" + getDatabaseName())))
+        .header("Authorization",
+            "Basic " + Base64.getEncoder().encodeToString(("root:" + DEFAULT_PASSWORD_FOR_TESTS).getBytes(StandardCharsets.UTF_8)))
+        .header("Content-Type", "application/json")
+        .POST(HttpRequest.BodyPublishers.ofString(new JSONObject().put("language", language).put("command", command).toString()))
+        .build();
+    try (final HttpClient client = HttpClient.newHttpClient()) {
+      final HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
+      assertThat(response.statusCode()).as(response.body()).isEqualTo(200);
+      return new JSONObject(response.body()).getJSONArray("result");
+    }
+  }
+
+  /** What an insert into {@code s} with a bound value gave. */
+  private static String written(final Connection connection, final int id, final Object value) {
+    try (final PreparedStatement statement = connection.prepareStatement("INSERT INTO s (id, v) VALUES (?, ?)")) {
+      statement.setInt(1, id);
+      statement.setObject(2, value);
+      return statement.executeUpdate() + " row\n";
+    } catch (final SQLException e) {
+      return "    error " + e.getSQLState() + "\n";
+    }
   }
 
   private static PGobject jsonb(final String text) throws SQLException {

@@ -184,7 +184,9 @@ final class ContainerDefaults {
     } else if (value instanceof String text)
       out.append(sqlLiteral(text));
     else if (value instanceof BigDecimal decimal)
-      out.append(decimal.toPlainString());
+      // a number of a jsonb value that no double or long holds: sql reads a bare integer of that size as an error, and a
+      // fraction of 17 digits as a double, so the number is written as the text of an exact decimal
+      out.append('\'').append(decimal.toPlainString()).append("'.asDecimal()");
     else if (value instanceof Number || value instanceof Boolean)
       out.append(value);
     else

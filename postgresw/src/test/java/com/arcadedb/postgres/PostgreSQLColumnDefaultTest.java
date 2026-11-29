@@ -52,10 +52,14 @@ class PostgreSQLColumnDefaultTest extends PostgreSQLSideBySideTestBase {
           + " l bigint[] DEFAULT '{10000000000}', b boolean[] DEFAULT '{t,false}', f double precision[] DEFAULT '{1.5,2}',"
           + " e int[] DEFAULT ARRAY[]::int[], s text[] DEFAULT ARRAY[]::text[], r real[] DEFAULT '{}',"
           + " u numeric[] DEFAULT '{}', d date[] DEFAULT '{}', w timestamp[] DEFAULT '{}'::timestamp[],"
-          + " o jsonb DEFAULT NULL)");
+          + " o jsonb DEFAULT NULL)",
+      // an array or a scalar (fork issue #288)
+      "CREATE TABLE d2 (id int PRIMARY KEY, a jsonb DEFAULT '[]', b jsonb DEFAULT '[1, \"x\", {\"k\": 2.5}]',"
+          + " c jsonb DEFAULT '\"text\"', d jsonb DEFAULT '5', e jsonb DEFAULT 'true'::jsonb,"
+          + " f jsonb NOT NULL DEFAULT '0.12345678901234567890123', g jsonb DEFAULT '123456789012345678901234567890')");
 
   private static final String COLUMNS = "SELECT table_name, column_name, column_default, is_nullable, data_type FROM"
-      + " information_schema.columns WHERE table_name IN ('p08', 'p09', 'd1') ORDER BY table_name, ordinal_position";
+      + " information_schema.columns WHERE table_name IN ('p08', 'p09', 'd1', 'd2') ORDER BY table_name, ordinal_position";
 
   @Test
   void jsonbAndArrayDefaultsAnswerAsOnPostgreSql() throws Exception {
@@ -86,6 +90,12 @@ class PostgreSQLColumnDefaultTest extends PostgreSQLSideBySideTestBase {
         run(postgres, "INSERT INTO d1 (id) VALUES (100), (101)");
         sameData(postgres, arcade, "SELECT * FROM d1 WHERE id >= 100 ORDER BY id");
 
+        both(postgres, arcade, "INSERT INTO d2 (id) VALUES (1)");
+        database.transaction(() -> database.command("sql", "INSERT INTO d2 SET id = 100"));
+        run(postgres, "INSERT INTO d2 (id) VALUES (100)");
+        sameValues(postgres, arcade, "SELECT id, a::text, b::text, c::text, d::text, e::text, f::text, g::text FROM d2"
+            + " ORDER BY id");
+
         sameError(postgres, arcade, "CREATE TABLE e (a jsonb DEFAULT 'not json')", "22P02");
         sameError(postgres, arcade, "CREATE TABLE e (a int[] DEFAULT 'abc')", "22P02");
         sameError(postgres, arcade, "CREATE TABLE e (a int[] DEFAULT '{x}')", "22P02");
@@ -94,7 +104,7 @@ class PostgreSQLColumnDefaultTest extends PostgreSQLSideBySideTestBase {
         sameError(postgres, arcade, "CREATE TABLE e (a jsonb DEFAULT ARRAY[]::text[])", "42804");
 
         // what the language cannot keep says what to write
-        refused(arcade, "CREATE TABLE e (a jsonb DEFAULT '[]')", "write DEFAULT '{}'");
+        refused(arcade, "CREATE TABLE e (a jsonb DEFAULT 'null')", "write 'null' in the INSERT");
         refused(arcade, "CREATE TABLE e (a jsonb DEFAULT '{\"@type\": \"x\"}')", "A DEFAULT with a JSON key that starts with @");
         refused(arcade, "CREATE TABLE e (a text[] DEFAULT '{a,NULL}')", "A DEFAULT with elements");
         refused(arcade, "CREATE TABLE e (a date[] DEFAULT '{2026-01-01}')", "A DEFAULT with elements");
