@@ -152,8 +152,15 @@ public final class WritePlanner {
   }
 
   public WritePlan plan(final WriteStatement statement) {
-    if (statement instanceof InsertStatement insert)
+    if (statement instanceof InsertStatement insert) {
+      final Table table = resolveTable(insert.table(), "INSERT");
+      final String written = insert.table().name().get(insert.table().name().size() - 1).value();
+      // RETURNING and ON CONFLICT read the table
+      if (insert.onConflict() == null && insert.returning().isEmpty())
+        return ReadPermission.withoutDescribing(database, table.name(), written, "42", () -> insert(insert));
+      SecurityHelper.requireReadOfTable((DatabaseInternal) database, table.documentType(), true, written);
       return insert(insert);
+    }
     if (statement instanceof UpdateStatement update)
       return update(update);
     return delete((DeleteStatement) statement);
@@ -171,6 +178,10 @@ public final class WritePlanner {
       throw new PostgreSQLEvaluationException("55000", "cannot change view \"" + name.get(name.size() - 1).value() + "\"");
     final Table table = name.size() == 1 ? catalog.table(identifier(name.get(0)))
         : catalog.table(identifier(name.get(0)), identifier(name.get(1)));
+    // an UPDATE and a DELETE read the rows they change (fork issue #361)
+    if (!"INSERT".equals(verb))
+      SecurityHelper.requireReadOfTable((DatabaseInternal) database, table.documentType(), !reference.only(),
+          name.get(name.size() - 1).value());
     return table;
   }
 

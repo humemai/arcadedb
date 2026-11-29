@@ -32,12 +32,14 @@ public class PostgreSQLAmbiguousIdentifierException extends PostgreSQLCatalogExc
   public static final String TABLE_SQLSTATE   = "42P09";
 
   private final List<String> candidates;
+  private final String       name;
 
   private PostgreSQLAmbiguousIdentifierException(final String sqlState, final String what, final String name,
       final List<String> candidates) {
     super(sqlState, what + " " + quote(name) + " is ambiguous, it matches " + quoted(candidates),
         "write the name in double quotes, exactly as it is spelled");
     this.candidates = List.copyOf(candidates);
+    this.name = name;
   }
 
   public static PostgreSQLAmbiguousIdentifierException table(final String name, final List<String> candidates) {
@@ -46,6 +48,11 @@ public class PostgreSQLAmbiguousIdentifierException extends PostgreSQLCatalogExc
 
   public static PostgreSQLAmbiguousIdentifierException column(final String name, final List<String> candidates) {
     return new PostgreSQLAmbiguousIdentifierException(COLUMN_SQLSTATE, "column reference", name, candidates);
+  }
+
+  /** The name as the statement wrote it. */
+  public String getName() {
+    return name;
   }
 
   /** The names the identifier matches, in order. */

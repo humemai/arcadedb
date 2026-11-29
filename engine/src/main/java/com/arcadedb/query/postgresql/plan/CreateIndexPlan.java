@@ -130,6 +130,12 @@ public final class CreateIndexPlan {
     // are, and IF NOT EXISTS would answer for a name that is taken (fork issue #357)
     ((DatabaseInternal) database).checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
     final Table table = table();
+    // a user who may not read the table is not told what is wrong with the index (fork issue #361)
+    return ReadPermission.withoutDescribing(database, table.name(),
+        statement.table().get(statement.table().size() - 1).value(), "", () -> create(table, permitted));
+  }
+
+  private PostgreSQLResultSet create(final Table table, final Consumer<DocumentType> permitted) {
     final String given = statement.name() == null ? null : statement.name().value();
     if (given != null && taken(given)) {
       if (statement.ifNotExists())

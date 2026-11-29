@@ -137,6 +137,12 @@ public final class AlterTablePlan {
         return answer("ALTER TABLE " + name + ": no such table, nothing to do");
       throw new PostgreSQLUndefinedTableException(name);
     }
+    // a user who may not read the table is not told what is wrong with the change (fork issue #361)
+    return ReadPermission.withoutDescribing(database, table.name(),
+        statement.table().get(statement.table().size() - 1).value(), "", () -> change(table));
+  }
+
+  private PostgreSQLResultSet change(final Table table) {
     if (TableDefinition.of(table.documentType()) == null)
       throw madeAnotherWay(table);
 
@@ -156,6 +162,17 @@ public final class AlterTablePlan {
         takeBack();
     }
     return answer("ALTER TABLE " + table.name());
+  }
+
+  /** A key that refers to what the statement drops, named only when the user may read its table. */
+  private String dependency(final Referring referring) {
+    return ReadPermission.granted(database, referring.declaring()) ?
+        "constraint " + referring.key().name() + " on table " + referring.declaring() :
+        "a constraint of " + ReadPermission.shown(database, referring.declaring());
+  }
+
+  private String shownList(final List<String> tables) {
+    return String.join(", ", tables.stream().map(table -> ReadPermission.shown(database, table)).toList());
   }
 
   /** Whether the action drops or renames a column, or adds or drops a constraint. */
@@ -492,15 +509,15 @@ public final class AlterTablePlan {
     final List<String> links = links(typeName, property);
     if (!links.isEmpty() || !referring.isEmpty() && !drop.cascade()) {
       final List<String> found = new ArrayList<>();
-      referring.forEach(each -> found.add("constraint " + each.key().name() + " on table " + each.declaring()));
-      links.forEach(link -> found.add("link table " + link));
+      referring.forEach(each -> found.add(dependency(each)));
+      links.forEach(link -> found.add("link table " + ReadPermission.shown(database, link)));
       if (drop.cascade())
         throw refused("DROP COLUMN CASCADE of a column that a link table refers to, whose rows cannot stay without their ends,",
-            statement.position(), "Drop the link table first: DROP TABLE " + String.join(", ", links));
+            statement.position(), "Drop the link table first: DROP TABLE " + shownList(links));
       throw new PostgreSQLEvaluationException("2BP01", "cannot drop column " + column.name() + " of table " + table.name()
           + " because other objects depend on it: " + String.join("; ", found) + ". Hint: "
           + (links.isEmpty() ? "Use DROP ... CASCADE to drop the dependent objects too."
-          : "Drop the link table first: DROP TABLE " + String.join(", ", links)));
+          : "Drop the link table first: DROP TABLE " + shownList(links)));
     }
     referring.forEach(each -> removeKey(each.declaring(), each.key().name()));
     for (final ForeignKey key : foreignKeys(type))
@@ -809,9 +826,9 @@ public final class AlterTablePlan {
     final List<String> links = key.columns().size() == 1 ? links(typeName, key.columns().get(0)) : List.of();
     if (!referring.isEmpty() || !links.isEmpty()) {
       final List<String> found = new ArrayList<>();
-      referring.forEach(each -> found.add("constraint " + each.key().name() + " on table " + each.declaring()));
-      links.forEach(link -> found.add("link table " + link));
-      final String first = links.isEmpty() ? null : "Drop the link table first: DROP TABLE " + String.join(", ", links);
+      referring.forEach(each -> found.add(dependency(each)));
+      links.forEach(link -> found.add("link table " + ReadPermission.shown(database, link)));
+      final String first = links.isEmpty() ? null : "Drop the link table first: DROP TABLE " + shownList(links);
       // PostgreSQL ties a foreign key to one of the unique indexes over its columns, which the engine does not record
       if (remaining.stream().anyMatch(each -> Set.copyOf(each).equals(columns)))
         throw refused("DROP CONSTRAINT of one of two unique keys over columns that are referred to by "
