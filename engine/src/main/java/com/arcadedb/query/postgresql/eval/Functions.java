@@ -82,7 +82,8 @@ public final class Functions {
     final LocalDateTime timestamp = isDate ? ((LocalDate) value).atStartOfDay()
         : zoned ? shown.toLocalDateTime() : (LocalDateTime) value;
     final LocalDate date = timestamp.toLocalDate();
-    final String unit = field.toLowerCase(Locale.ROOT);
+    final String unit = DateUnits.read(field,
+        isDate ? "date" : zoned ? "timestamp with time zone" : "timestamp without time zone", zoned);
     if (zoned && (unit.equals("timezone") || unit.equals("timezone_hour") || unit.equals("timezone_minute"))) {
       final int offset = shown.getOffset().getTotalSeconds();
       return integer(unit.equals("timezone") ? offset : unit.equals("timezone_hour") ? offset / 3600 : offset / 60 % 60);

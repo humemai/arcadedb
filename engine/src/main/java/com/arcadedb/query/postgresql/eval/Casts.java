@@ -385,12 +385,25 @@ public final class Casts {
     final Matcher matcher = DATE.matcher(text.strip());
     if (!matcher.matches())
       throw DateTimeText.unread(text, PgType.DATE);
-    final int year = Integer.parseInt(matcher.group(1));
+    return day(matcher, text);
+  }
+
+  /**
+   * The day of the first three groups. A first field of three or four digits is the year. A shorter one is the month, as
+   * PostgreSQL reads it with its default {@code DateStyle}, {@code ISO, MDY}: month, day, and a year of one or two digits,
+   * which is one of 1970 to 2069 (fork issue #193).
+   */
+  private static LocalDate day(final Matcher matcher, final String text) {
+    final boolean monthFirst = matcher.group(1).length() <= 2;
+    int year = Integer.parseInt(matcher.group(monthFirst ? 3 : 1));
+    if (monthFirst)
+      year += year < 70 ? 2000 : 1900;
     // PostgreSQL has no year 0: 1 BC comes before the year 1
     if (year == 0)
       throw DateTimeText.outOfRange(text);
     try {
-      return LocalDate.of(year, Integer.parseInt(matcher.group(2)), Integer.parseInt(matcher.group(3)));
+      return LocalDate.of(year, Integer.parseInt(matcher.group(monthFirst ? 1 : 2)),
+          Integer.parseInt(matcher.group(monthFirst ? 2 : 3)));
     } catch (final DateTimeException e) {
       throw DateTimeText.outOfRange(text);
     }
@@ -462,17 +475,14 @@ public final class Casts {
   }
 
   private static LocalDateTime localTime(final Matcher matcher, final String text) {
-    final int year = Integer.parseInt(matcher.group(1));
-    if (year == 0)
-      throw DateTimeText.outOfRange(text);
+    final LocalDate day = day(matcher, text);
     try {
       final int hour = matcher.group(4) == null ? 0 : Integer.parseInt(matcher.group(4));
       final int minute = matcher.group(5) == null ? 0 : Integer.parseInt(matcher.group(5));
       final int second = matcher.group(6) == null ? 0 : Integer.parseInt(matcher.group(6));
       // timestamps have a precision of microseconds: further digits are rounded, as ParseFractionalSecond does (rint)
       final long micros = matcher.group(7) == null ? 0 : (long) Math.rint(Double.parseDouble("0." + matcher.group(7)) * 1_000_000);
-      return LocalDateTime.of(year, Integer.parseInt(matcher.group(2)), Integer.parseInt(matcher.group(3)), hour, minute, second)
-          .plus(micros, ChronoUnit.MICROS);
+      return day.atTime(hour, minute, second).plus(micros, ChronoUnit.MICROS);
     } catch (final DateTimeException e) {
       throw DateTimeText.outOfRange(text);
     }
