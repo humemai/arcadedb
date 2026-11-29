@@ -100,9 +100,13 @@ public final class ForwardedParameters {
     if (depth > MAX_DEPTH)
       throw PostgreSQLEvaluationException.unsupported(
           "The value of parameter $" + parameter + " nests more than " + MAX_DEPTH + " levels: send it as text");
-    if (value == null || value == JSONObject.NULL)
+    if (value == null || value == JSONObject.NULL && depth > 0)
       return tagged("null");
+    // a parameter that is the JSON null is a value of jsonb, which SQL NULL is not
+    if (value == JSONObject.NULL)
+      return tagged("jsonb", "null");
     return switch (value) {
+      case Jsonb.Scalar scalar -> tagged("jsonb", Jsonb.write(scalar));
       case UnknownText unknown -> tagged("unknown", unknown.text());
       case JsonbText jsonb -> tagged("jsonbText", jsonb.text());
       case String string -> tagged("string", string);
@@ -165,6 +169,7 @@ public final class ForwardedParameters {
     final String kind = value.getString(0);
     return switch (kind) {
       case "null" -> null;
+      case "jsonb" -> ValueInput.parseJson(value.getString(1));
       case "unknown" -> new UnknownText(value.getString(1));
       case "jsonbText" -> new JsonbText(value.getString(1));
       case "string" -> value.getString(1);

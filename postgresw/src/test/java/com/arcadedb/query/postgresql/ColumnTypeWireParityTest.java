@@ -39,7 +39,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * The differences, each decided for the prototype (fork issue #1, question 15, and fork issue #11 for the vectors) and each written
  * down here and nowhere else:
  * <ul>
- * <li>{@code json} is {@code jsonb}: for {@code MAP}, {@code EMBEDDED}, and a {@code LIST} the wire announces as {@code json}
+ * <li>{@code json} is {@code jsonb}: for {@code MAP}, {@code EMBEDDED}, {@code JSON}, and a {@code LIST} the wire announces as {@code json}
  * (a list of embedded documents or of lists). {@code jsonb} is the JSON type with an equality operator.</li>
  * <li>{@code LINK} is {@code text}, the wire says {@code varchar}: it is the same kind of value as {@code id}, a record id as text.</li>
  * <li>{@code ARRAY_OF_FLOATS} is {@code vector}, the wire says {@code float4[]}: the pgvector operators take the type, and the wire
@@ -95,7 +95,7 @@ class ColumnTypeWireParityTest {
 
     assertThat(compared).isGreaterThan(Type.values().length * 20);
     // a list differs only for the elements the wire announces as json, and for dates and date times
-    assertThat(differing).containsExactly("ARRAY_OF_FLOATS", "EMBEDDED", "LINK", "LIST", "MAP");
+    assertThat(differing).containsExactly("ARRAY_OF_FLOATS", "EMBEDDED", "JSON", "LINK", "LIST", "MAP");
   }
 
   @Test
@@ -106,7 +106,7 @@ class ColumnTypeWireParityTest {
       final String name = wireName(wire);
       if (type == Type.LINK)
         assertThat(language.typeName()).as(type.name()).isEqualTo("text");
-      else if (type == Type.MAP || type == Type.EMBEDDED)
+      else if (type == Type.MAP || type == Type.EMBEDDED || type == Type.JSON)
         assertThat(language.typeName()).as(type.name()).isEqualTo("jsonb");
       else if (type == Type.ARRAY_OF_FLOATS)
         assertThat(language.typeName()).as(type.name()).isEqualTo("vector");

@@ -25,6 +25,7 @@ import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.parser.Identifier;
 import com.arcadedb.schema.CheckConstraints;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.JsonValues;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
@@ -654,7 +655,7 @@ public class DocumentValidator {
   /** Why a value of {@code type} has no text a pattern can be matched against, or null when it has one. */
   private static String noTextForm(final Type type) {
     return switch (type) {
-      case BINARY, LIST, MAP, EMBEDDED, ARRAY_OF_SHORTS, ARRAY_OF_INTEGERS, ARRAY_OF_LONGS, ARRAY_OF_FLOATS, ARRAY_OF_DOUBLES ->
+      case BINARY, LIST, MAP, EMBEDDED, ARRAY_OF_SHORTS, ARRAY_OF_INTEGERS, ARRAY_OF_LONGS, ARRAY_OF_FLOATS, ARRAY_OF_DOUBLES, JSON ->
           "is not applicable to type " + type + ": its values have no text form a pattern can describe";
       default -> null;
     };
@@ -854,7 +855,7 @@ public class DocumentValidator {
    */
   public static boolean isBoundApplicable(final Type type) {
     return switch (type) {
-      case BOOLEAN, LINK, EMBEDDED, OFFSET_TIME, LOCAL_TIME, ZONED_DATETIME, DURATION -> false;
+      case BOOLEAN, LINK, EMBEDDED, OFFSET_TIME, LOCAL_TIME, ZONED_DATETIME, DURATION, JSON -> false;
       default -> true;
     };
   }
@@ -1395,6 +1396,14 @@ public class DocumentValidator {
         if (item instanceof MutableEmbeddedDocument embeddedDocument)
           embeddedDocument.validate();
       }
+    }
+    break;
+
+    case JSON: {
+      final String refusal = JsonValues.refusal(fieldValue);
+      if (refusal != null)
+        throwValidationException(document.getType(), p, ValidationException.Kind.TYPE,
+            "has been declared as JSON but " + refusal + ". Value: " + fieldValue);
     }
     break;
     }

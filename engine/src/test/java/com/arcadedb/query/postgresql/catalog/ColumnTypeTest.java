@@ -55,6 +55,7 @@ class ColumnTypeTest extends TestHelper {
     expected.put(Type.LIST, ColumnType.TEXT_ARRAY);
     expected.put(Type.MAP, ColumnType.JSONB);
     expected.put(Type.EMBEDDED, ColumnType.JSONB);
+    expected.put(Type.JSON, ColumnType.JSONB);
     expected.put(Type.LINK, ColumnType.TEXT);
     expected.put(Type.ARRAY_OF_SHORTS, ColumnType.INT4_ARRAY);
     expected.put(Type.ARRAY_OF_INTEGERS, ColumnType.INT4_ARRAY);

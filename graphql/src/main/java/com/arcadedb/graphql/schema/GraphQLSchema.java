@@ -1154,7 +1154,7 @@ public class GraphQLSchema {
       case DOUBLE -> "Float";
       case BOOLEAN -> "Boolean";
       // A JSON object whose keys the schema does not declare (#8756)
-      case MAP, EMBEDDED -> "JSON";
+      case MAP, EMBEDDED, JSON -> "JSON";
       // The resolver returns the RID, serialized as "#bucket:position", not the linked record (#8756)
       case LINK -> "ID";
       // A JSON number carrying every digit of the value (#8756)
