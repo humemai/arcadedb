@@ -120,6 +120,22 @@ final class PostgresLanguageAnswer {
   }
 
   /**
+   * What the text format of a column of the type {@code type} is written from, on a connection of the language, in an answer of
+   * the language and in a catalog answer of the wire: a timestamp and a floating point number as the text that PostgreSQL writes
+   * (fork issues #253 and #306), which has no digit of a second and no {@code .0} that the value does not need, and a list under
+   * an array type as the array literal of PostgreSQL. Any other value is returned as it is. The binary format needs none of this.
+   */
+  static Object textValue(final PostgresType type, final Object value) {
+    return switch (type) {
+      case REAL -> value instanceof Number ? Casts.toText(value, PgType.FLOAT4) : value;
+      case DOUBLE -> value instanceof Number ? Casts.toText(value, PgType.FLOAT8) : value;
+      case TIMESTAMP -> value instanceof LocalDateTime ? Casts.toText(value, PgType.TIMESTAMP) : value;
+      default -> type.isArrayType() && value instanceof Collection<?> && !(value instanceof PostgresLanguageArray)
+          ? PostgresLanguageArray.of(value, null) : value;
+    };
+  }
+
+  /**
    * A {@code jsonb} value as the text that the language gives it ({@code ::text}), which is PostgreSQL's: a space after each
    * {@code :} and {@code ,}, and the keys of an object in PostgreSQL's order. A string is the JSON text that it holds. A value
    * with a part that is no JSON value, such as a date that another language stored in a map, is returned as it is, and keeps

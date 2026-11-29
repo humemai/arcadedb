@@ -3370,7 +3370,8 @@ public class PostgresNetworkExecutor extends Thread {
       if (resolveResultFormat(resultFormats, colIndex++) == 1)
         columnType.serializeAsBinary(columnType, bufferValues, value);
       else
-        columnType.serializeAsText(columnType, bufferValues, value);
+        columnType.serializeAsText(columnType, bufferValues,
+            recordValues ? value : PostgresLanguageAnswer.textValue(columnType, value));
     }
   }
 

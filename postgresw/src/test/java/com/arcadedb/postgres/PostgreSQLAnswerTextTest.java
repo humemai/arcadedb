@@ -25,14 +25,16 @@ import java.sql.Array;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * The text of an array and of a {@code jsonb} value in an answer of the {@code postgresql} language, against PostgreSQL 18, byte
- * for byte (fork issue #234).
+ * for byte (fork issue #234), and the text of a timestamp and of a floating point number (fork issues #253 and #306).
  */
 class PostgreSQLAnswerTextTest extends PostgreSQLSideBySideTestBase {
   private static final List<String> SETUP = List.of(
@@ -66,6 +68,70 @@ class PostgreSQLAnswerTextTest extends PostgreSQLSideBySideTestBase {
       "SELECT jsonb_agg(meta ORDER BY id) AS a, jsonb_agg(name ORDER BY id) AS b FROM v",
       "SELECT jsonb_build_object('name', name, 'tags', tags, 'id', id) AS a FROM v ORDER BY id",
       "SELECT '\"text\"'::jsonb AS a, '1.5'::jsonb AS b, 'null'::jsonb AS c, '[]'::jsonb AS d, '{\"bb\":1,\"a\":2}'::jsonb AS e");
+
+  private static final List<String> TIMESTAMPS_AND_FLOATS = List.of(
+      "SELECT timestamp '2026-03-01 10:00:00' AS a, timestamp '2026-03-01 01:00:00.5' AS b,"
+          + " (timestamp '2026-03-01 10:00:00')::text AS c, timestamp '2026-03-01 10:00:00.120000' AS d",
+      "SELECT id, at, times FROM v ORDER BY id", "SELECT id, score, scores FROM v ORDER BY id",
+      "SELECT date_part('month', at) AS m, date_part('second', at) AS s FROM v ORDER BY id",
+      "SELECT 1::float4 AS a, 100000::float4 AS b, 1000000::float4 AS c, 1234567::float4 AS d, 100000000000000::float8 AS e,"
+          + " 1000000000000000::float8 AS f, 0.0001::float8 AS g, 0.00001::float4 AS h, 1.5::float4 AS i",
+      "SELECT 'NaN'::float8 AS a, 'Infinity'::float8 AS b, '-Infinity'::float4 AS c, '-0'::float8 AS d",
+      "SELECT 1000000::float4::text AS a, 1000000000000000::float8::text AS b, ARRAY[1000000::float4, 2::float4] AS c",
+      "SELECT sum(score) AS s, max(score) AS m FROM v WHERE id < 3");
+
+  @Test
+  void timestampsAndFloatsHaveTheTextOfPostgreSql() throws Exception {
+    try (final GenericContainer<?> container = startPostgres();
+        final Connection postgres = postgres(container, "");
+        final Connection arcade = arcade("")) {
+      for (final String statement : SETUP)
+        both(postgres, arcade, statement);
+      assertThat(failures).as(String.join("\n", failures)).isEmpty();
+      for (final String query : TIMESTAMPS_AND_FLOATS)
+        compare(query, strings(postgres, query), strings(arcade, query));
+
+      // the rows that a write returns
+      final String insert = "INSERT INTO v (id, score, at) VALUES (11, 3, TIMESTAMP '2026-05-01 00:00:00') RETURNING score, at";
+      compare(insert, strings(postgres, insert), strings(arcade, insert));
+
+      // a driver reads the same values, from the text and, once the statement is prepared on the server, from the binary format
+      final String read = "SELECT score, at FROM v WHERE id = ?";
+      assertThat(values(arcade, read)).isEqualTo(values(postgres, read));
+    }
+    assertThat(failures).as(String.join("\n", failures)).isEmpty();
+  }
+
+  /** The type name and the text of each value, as the server wrote it. */
+  private static String strings(final Connection connection, final String query) {
+    try (final Statement run = connection.createStatement(); final ResultSet rows = run.executeQuery(query)) {
+      final ResultSetMetaData columns = rows.getMetaData();
+      final StringBuilder out = new StringBuilder();
+      while (rows.next()) {
+        out.append("    ");
+        for (int i = 1; i <= columns.getColumnCount(); i++)
+          out.append(columns.getColumnTypeName(i)).append(' ').append(rows.getString(i)).append('|');
+        out.append('\n');
+      }
+      return out.toString();
+    } catch (final SQLException e) {
+      return "    error " + e.getSQLState() + " " + e.getMessage() + "\n";
+    }
+  }
+
+  private static String values(final Connection connection, final String query) throws SQLException {
+    final StringBuilder out = new StringBuilder();
+    try (final PreparedStatement statement = connection.prepareStatement(query)) {
+      for (int run = 0; run < 8; run++) {
+        statement.setInt(1, 1 + run % 2);
+        try (final ResultSet rows = statement.executeQuery()) {
+          while (rows.next())
+            out.append(rows.getDouble(1)).append('|').append(rows.getTimestamp(2)).append('\n');
+        }
+      }
+    }
+    return out.toString();
+  }
 
   @Test
   void arraysAndJsonbValuesHaveTheTextOfPostgreSql() throws Exception {
