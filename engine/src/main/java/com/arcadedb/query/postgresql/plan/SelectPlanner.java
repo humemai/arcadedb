@@ -19,6 +19,7 @@
 package com.arcadedb.query.postgresql.plan;
 
 import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.query.postgresql.PostgreSQLAmbiguousIdentifierException;
 import com.arcadedb.query.postgresql.PostgreSQLCatalogException;
 import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
@@ -53,6 +54,7 @@ import com.arcadedb.query.postgresql.plan.infoschema.InformationSchema;
 import com.arcadedb.query.postgresql.plan.join.BuildMemory;
 import com.arcadedb.query.postgresql.plan.join.JoinPlanner;
 import com.arcadedb.query.postgresql.plan.join.JoinWarnings;
+import com.arcadedb.security.SecurityHelper;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -256,6 +258,9 @@ public class SelectPlanner {
     final List<Name> name = reference.name();
     final Table table = name.size() == 1 ? catalog.table(identifier(name.get(0)))
         : catalog.table(identifier(name.get(0)), identifier(name.get(1)));
+    // before any of its columns is looked up, and any of its rows: an index finds no row without reading one (fork issue #361)
+    SecurityHelper.requireReadOfTable((DatabaseInternal) database, table.documentType(), !reference.only(),
+        name.get(name.size() - 1).value());
     final String relation = reference.alias() != null ? reference.alias().value() : table.name();
     final TableSource source = new TableSource(database, table, relation, reference.only());
     return namedColumns == null ? source : source.withColumnNames(namedColumns);

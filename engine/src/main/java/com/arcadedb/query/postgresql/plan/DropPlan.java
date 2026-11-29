@@ -41,6 +41,7 @@ import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.schema.TypeNameDependant;
 import com.arcadedb.security.SecurityDatabaseUser;
 
+import java.util.Collection;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -116,6 +117,9 @@ public final class DropPlan {
         throw missing("42P01", "table", last.value());
       }
       final DocumentType type = table.documentType();
+      if (TableDefinition.of(type) == null && !ReadPermission.granted(database, type.getName()))
+        // the refusal below writes the stored name (fork issue #361)
+        throw new SecurityException("permission denied for table " + last.value());
       if (TableDefinition.of(type) == null)
         throw refused("DROP TABLE on a type that CREATE TABLE of this language did not make",
             "Delete its rows with DELETE FROM " + table.name() + ", then drop it in the sql language: {sql}DROP TYPE `"
@@ -172,18 +176,21 @@ public final class DropPlan {
         final Object referenced = type.getCustomValue(end);
         if (referenced != null && dropped.containsKey(referenced.toString())) {
           linkTables.add(type.getName());
-          found.add("link table " + type.getName() + " depends on table " + referenced);
+          found.add("link table " + ReadPermission.shown(database, type.getName()) + " depends on table "
+              + ReadPermission.shown(database, referenced.toString()));
         }
       }
       for (final ForeignKey key : declaredKeys(type))
         if (dropped.containsKey(key.referencedType())) {
           keys.add(new Dependency(type, key));
-          found.add("constraint " + key.name() + " on table " + type.getName() + " depends on table " + key.referencedType());
+          found.add((ReadPermission.granted(database, type.getName()) ? "constraint " + key.name() + " on table " + type.getName()
+              : "a constraint of " + ReadPermission.shown(database, type.getName())) + " depends on table "
+              + ReadPermission.shown(database, key.referencedType()));
         }
       for (final DocumentType parent : type.getSuperTypes())
         if (dropped.containsKey(parent.getName()))
-          throw dependent(parent.getName(), "type " + type.getName() + " depends on table " + parent.getName(),
-              "Drop that type first, in the sql language: {sql}DROP TYPE `" + type.getName() + "`");
+          throw dependent(parent.getName(), "type " + ReadPermission.shown(database, type.getName()) + " depends on table " + parent.getName(),
+              "Drop that type first, in the sql language: {sql}DROP TYPE `" + ReadPermission.shown(database, type.getName()) + "`");
     }
     final LocalSchema schema = database.getSchema().getEmbedded();
     for (final String name : dropped.keySet())
@@ -199,14 +206,14 @@ public final class DropPlan {
       return keys;
     final String first = dropped.keySet().iterator().next();
     if (!statement.cascade())
-      throw dependent(dropped.size() == 1 ? first : null, String.join("; ", found),
+      throw dependent(dropped.size() == 1 ? ReadPermission.shown(database, first) : null, String.join("; ", found),
           linkTables.isEmpty() ? "Use DROP ... CASCADE to drop the dependent objects too."
-              : "Drop the link table in the same statement: DROP TABLE " + String.join(", ", linkTables) + ", "
-                  + String.join(", ", dropped.keySet()));
+              : "Drop the link table in the same statement: DROP TABLE " + shownList(linkTables) + ", "
+                  + shownList(dropped.keySet()));
     if (!linkTables.isEmpty())
       throw refused("DROP TABLE CASCADE of a table that a link table refers to, whose rows cannot stay without their ends,",
-          "Drop the link table in the same statement: DROP TABLE " + String.join(", ", linkTables) + ", "
-              + String.join(", ", dropped.keySet()));
+          "Drop the link table in the same statement: DROP TABLE " + shownList(linkTables) + ", "
+              + shownList(dropped.keySet()));
     return keys;
   }
 
@@ -423,7 +430,13 @@ public final class DropPlan {
       throw refused("A name of three parts", "Write the name without a schema");
   }
 
+  private String shownList(final Collection<String> tables) {
+    return String.join(", ", tables.stream().map(table -> ReadPermission.shown(database, table)).toList());
+  }
+
   private PostgreSQLEvaluationException keyIndex(final String name, final String table, final DocumentType type) {
+    if (!ReadPermission.granted(database, type.getName()))
+      throw new SecurityException("permission denied for index " + name);
     return new PostgreSQLEvaluationException("2BP01", "cannot drop index " + name + " because constraint " + name + " on table "
         + table + " requires it. Hint: drop the constraint, which removes its index: ALTER TABLE " + type.getName()
         + " DROP CONSTRAINT with the name that information_schema.table_constraints lists");

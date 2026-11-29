@@ -64,6 +64,7 @@ import com.arcadedb.query.postgresql.plan.CreateTablePlan;
 import com.arcadedb.query.postgresql.plan.DropPlan;
 import com.arcadedb.query.postgresql.plan.PostgreSQLResultSet;
 import com.arcadedb.query.postgresql.plan.QueryPlan;
+import com.arcadedb.query.postgresql.plan.ReadPermission;
 import com.arcadedb.query.postgresql.plan.SelectPlanner;
 import com.arcadedb.query.postgresql.plan.WriteErrors;
 import com.arcadedb.query.postgresql.plan.WritePlanner;
@@ -434,7 +435,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     } catch (final RuntimeException e) {
       if (state.open && !state.failed && database.isTransactionActive())
         state.failed = true;
-      throw e;
+      throw ReadPermission.answer(database, e);
     }
   }
 
@@ -737,6 +738,14 @@ public class PostgreSQLQueryEngine implements QueryEngine {
 
   /** The columns of a statement planned with described parameters; for {@code EXPLAIN} those of the statement it explains. */
   private List<PostgreSQLResultSet.Column> plannedColumns(final Statement statement, final Parameters parameters) {
+    try {
+      return columnsOf(statement, parameters);
+    } catch (final RuntimeException e) {
+      throw ReadPermission.answer(database, e);
+    }
+  }
+
+  private List<PostgreSQLResultSet.Column> columnsOf(final Statement statement, final Parameters parameters) {
     if (statement instanceof TransactionStatement || statement instanceof CreateTableStatement
         || statement instanceof CreateIndexStatement || statement instanceof CreateExtensionStatement
         || statement instanceof AlterTableStatement || statement instanceof DropStatement)
@@ -802,7 +811,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
   /** The table that the name stands for, {@code null} when none or several do. */
   private Table storedTable(final String name) {
     try {
-      return catalog().findTable(Identifier.unquoted(name));
+      // a hint writes the stored name of a table, which only a user who may read the table is told
+      return catalog().readableBy(database).findTable(Identifier.unquoted(name));
     } catch (final PostgreSQLCatalogException ambiguous) {
       return null;
     }

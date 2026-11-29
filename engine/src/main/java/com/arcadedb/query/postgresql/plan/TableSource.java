@@ -48,6 +48,7 @@ import java.util.Locale;
 import java.util.NoSuchElementException;
 import java.util.Set;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
 
 /**
  * The rows of one table. How it reads them is its access path, chosen by the planner from the {@code WHERE} clause:
@@ -303,7 +304,7 @@ public final class TableSource implements RelationSource {
 
   @Override
   public String describe() {
-    return describe(table, relation, only, access, keyColumn);
+    return describe(database, table, relation, only, access, keyColumn);
   }
 
   @Override
@@ -319,13 +320,15 @@ public final class TableSource implements RelationSource {
 
   /** A plan line built from the names alone: it keeps neither this source nor its keys. */
   private Supplier<String> line(final Access how, final Column column) {
+    final Database in = database;
     final Table named = table;
     final String as = relation;
     final boolean exact = only;
-    return () -> describe(named, as, exact, how, column);
+    return () -> describe(in, named, as, exact, how, column);
   }
 
-  private static String describe(final Table table, final String relation, final boolean only, final Access access,
+  private static String describe(final Database database, final Table table, final String relation, final boolean only,
+      final Access access,
       final Column keyColumn) {
     final String name = table.name() + (relation.equals(table.name()) ? "" : " AS " + relation);
     switch (access) {
@@ -335,7 +338,8 @@ public final class TableSource implements RelationSource {
       return "FETCH FROM INDEX " + table.name() + "[" + keyColumn.property() + "] (" + keyColumn.name() + " = key)";
     default:
       if (table.kind() == Table.Kind.EDGE && table.edgeScan() == Table.EdgeScan.VERTEX_WALK)
-        return "WALK EDGES " + name + " FROM " + String.join(", ", table.walkFromTables()) + (only ? " ONLY" : " (polymorphic)");
+        return "WALK EDGES " + name + " FROM " + table.walkFromTables().stream().map(from -> ReadPermission.shown(database, from))
+            .collect(Collectors.joining(", ")) + (only ? " ONLY" : " (polymorphic)");
       return "SCAN TYPE " + name + (only ? " ONLY" : " (polymorphic)");
     }
   }
