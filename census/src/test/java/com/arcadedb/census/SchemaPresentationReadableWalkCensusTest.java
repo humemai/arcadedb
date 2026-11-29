@@ -136,6 +136,9 @@ class SchemaPresentationReadableWalkCensusTest {
       Map.entry("query/postgresql/catalog/RelationalCatalog#of",
           "the relational view the postgresql binder resolves names against, whose records are read through the per-bucket gate: "
               + "information_schema and the wire catalog present only RelationalCatalog#readableBy of it"),
+      Map.entry("query/postgresql/plan/AlterTablePlan#dropKey",
+          "the foreign keys that need a key that DROP CONSTRAINT drops: DDL, where the key of a type that the caller cannot "
+              + "read needs it too, as DropPlan#referring"),
       Map.entry("query/postgresql/plan/AlterTablePlan#links",
           "the link tables whose end refers to a column that DROP COLUMN drops: DDL, where a type that the caller cannot read "
               + "refers to it too"),
