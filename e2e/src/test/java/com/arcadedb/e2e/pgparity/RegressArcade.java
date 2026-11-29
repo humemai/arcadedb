@@ -214,12 +214,17 @@ final class RegressArcade implements RegressSubject {
     final Object[] parameters = send.parameters() == null ? new Object[0] : send.parameters().toArray();
     // The values of \bind travel in a Bind, and one with another number of values than the statement has parameters is refused
     // before anything runs. The wire does that (fork issue #204), and the harness calls the engine without it
-    if (send.parameters() != null) {
-      final int required = requiredParameters(send.sql());
-      if (required >= 0 && required != parameters.length)
-        return Answer.error("08P01", "bind message supplies " + parameters.length + " parameters, but prepared statement \"\" requires "
-            + required);
-    }
+    if (send.parameters() != null)
+      try {
+        // planned first, as the statement is parsed before it is bound: an error of the statement itself comes before the count
+        final int required = ((PostgreSQLQueryEngine) ((DatabaseInternal) database()).getQueryEngine(LANGUAGE))
+            .describeStatement(send.sql()).parameterTypes().size();
+        if (required != parameters.length)
+          return Answer.error("08P01", "bind message supplies " + parameters.length
+              + " parameters, but prepared statement \"\" requires " + required);
+      } catch (final Throwable t) {
+        return failure(t);
+      }
     try (final ResultSet result = database().command(LANGUAGE, send.sql(), parameters)) {
       if (!(result instanceof PostgreSQLResultSet answer))
         return Answer.crash(null, "the answer is a " + result.getClass().getSimpleName());
@@ -245,21 +250,15 @@ final class RegressArcade implements RegressSubject {
       }
       return new Answer(names, types, rows, answer.affectedRows(), null, null, false);
     } catch (final Throwable t) {
-      final String state = PostgreSQLErrors.sqlState(t);
-      if (state == null || state.equals("XX000"))
-        return Answer.crash(state, t.getClass().getSimpleName() + ": " + t.getMessage());
-      return Answer.error(state, t.getMessage());
+      return failure(t);
     }
   }
 
-  /** The number of parameters of the statement, -1 when it fails before its Bind, which running it then says. */
-  private int requiredParameters(final String sql) {
-    try {
-      return ((PostgreSQLQueryEngine) ((DatabaseInternal) database()).getQueryEngine(LANGUAGE)).describeStatement(sql)
-          .parameterTypes().size();
-    } catch (final RuntimeException e) {
-      return -1;
-    }
+  private static Answer failure(final Throwable t) {
+    final String state = PostgreSQLErrors.sqlState(t);
+    if (state == null || state.equals("XX000"))
+      return Answer.crash(state, t.getClass().getSimpleName() + ": " + t.getMessage());
+    return Answer.error(state, t.getMessage());
   }
 
   private Set<String> typeNames() {
