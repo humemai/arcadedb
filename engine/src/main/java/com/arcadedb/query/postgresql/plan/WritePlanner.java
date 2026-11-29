@@ -19,6 +19,7 @@
 package com.arcadedb.query.postgresql.plan;
 
 import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.MutableDocument;
@@ -58,6 +59,7 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.Property;
+import com.arcadedb.security.SecurityHelper;
 
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
@@ -700,6 +702,8 @@ public final class WritePlanner {
 
   /** The vertex that an endpoint column names: it has to exist, and to be of the declared endpoint table when there is one. */
   private static Vertex endpoint(final Database db, final Table table, final String column, final String text, final String declared) {
+    if (declared != null)
+      requireRead(db, declared);
     Record found = null;
     try {
       found = db.lookupByRID(new RID(text), true);
@@ -961,6 +965,8 @@ public final class WritePlanner {
     final String text = (String) value;
     final Property property = table.documentType().getPolymorphicPropertyIfExists(column.property());
     final String linked = property == null ? null : property.getOfType();
+    if (linked != null)
+      requireRead(db, linked);
     Record target = null;
     RID rid = null;
     try {
@@ -975,6 +981,15 @@ public final class WritePlanner {
           + "constraint on column \"" + column.name() + "\": the value \"" + text + "\" is not a record"
           + (linked == null ? "" : " of the type " + linked));
     return rid;
+  }
+
+  /**
+   * A reference to a table is checked only for a user who may read it: the answer says whether the table holds what the reference
+   * names (fork issue #359).
+   */
+  private static void requireRead(final Database db, final String table) {
+    if (db.getSchema().existsType(table))
+      SecurityHelper.requireReadOfTable((DatabaseInternal) db, db.getSchema().getType(table), true, table);
   }
 
   /**

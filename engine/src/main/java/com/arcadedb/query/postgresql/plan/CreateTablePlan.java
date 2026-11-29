@@ -52,6 +52,7 @@ import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
 import com.arcadedb.schema.TypeModifier;
 import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.security.SecurityHelper;
 
 import java.math.BigDecimal;
 import java.util.ArrayList;
@@ -328,6 +329,7 @@ public final class CreateTablePlan {
       final Table referenced = catalog.findTable(identifier(reference.table().get(reference.table().size() - 1)));
       if (referenced == null)
         throw new PostgreSQLUndefinedTableException(target);
+      requireRead(referenced, reference);
       target = referenced.name();
       if (reference.columns().isEmpty() && referenced.primaryKey() == null)
         throw noPrimaryKey(target);
@@ -355,6 +357,15 @@ public final class CreateTablePlan {
         throw unsupported("A key over a column of type " + referring, reference.position());
     }
     return new com.arcadedb.schema.ForeignKey(name, key.columns(), target, properties, onDelete, onUpdate);
+  }
+
+  /**
+   * Declaring a foreign key takes the permission to read the referenced table, where PostgreSQL asks for {@code REFERENCES} on it:
+   * the key says whether the table holds a value. Asked before anything about the table is looked up (fork issue #359).
+   */
+  private void requireRead(final Table referenced, final CreateTableStatement.Reference reference) {
+    SecurityHelper.requireReadOfTable((DatabaseInternal) database, referenced.documentType(), true,
+        reference.table().get(reference.table().size() - 1).value());
   }
 
   private static boolean sameColumns(final List<String> key, final List<String> columns) {
@@ -618,6 +629,7 @@ public final class CreateTablePlan {
     final Table referenced = catalog.findTable(identifier(reference.table().get(reference.table().size() - 1)));
     if (referenced == null)
       throw new PostgreSQLUndefinedTableException(name);
+    requireRead(referenced, reference);
     final Column column = referencedColumn(referenced, reference);
     if (referenced.kind() != Table.Kind.VERTEX)
       throw refusedReference(reference.position());
