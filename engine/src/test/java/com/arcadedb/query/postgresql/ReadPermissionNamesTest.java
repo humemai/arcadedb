@@ -99,7 +99,9 @@ class ReadPermissionNamesTest {
         // and these may change the schema, and are not told what is wrong
         "ALTER TABLE secret DROP COLUMN nothing", //
         "ALTER TABLE secret ADD CONSTRAINT probe UNIQUE (nothing)", //
-        "CREATE INDEX ON secret (nothing)"))
+        "CREATE INDEX ON secret (nothing)", //
+        // and one that reads the rows, which the engine refuses with the stored name
+        "ALTER TABLE secret ADD CHECK (id > 0)"))
       softly.assertThat(answer(statement)).as(statement).isEqualTo("SecurityException: permission denied for table secret");
     // an unquoted name that several stored names match, and one that a stored name writes otherwise
     for (final String name : List.of("secretcase", "secretnotes"))

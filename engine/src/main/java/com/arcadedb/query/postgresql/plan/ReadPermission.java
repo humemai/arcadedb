@@ -50,7 +50,7 @@ public final class ReadPermission {
 
   /**
    * Runs what needs no permission to read its table. When the user may not read it, an error of the language whose SQLSTATE
-   * starts with {@code states} is answered with the permission refusal.
+   * starts with {@code states}, and a refusal of the engine, are answered with the permission refusal.
    *
    * @param written the name of the table as the statement wrote it
    */
@@ -62,7 +62,8 @@ public final class ReadPermission {
       return action.get();
     } catch (final RuntimeException e) {
       final String state = PostgreSQLErrors.sqlState(e);
-      if (state != null && state.startsWith(states))
+      // a refusal of the engine, to read a row of the table, writes the stored name
+      if (e instanceof SecurityException || state != null && state.startsWith(states))
         throw new SecurityException("permission denied for table " + written);
       throw e;
     }
