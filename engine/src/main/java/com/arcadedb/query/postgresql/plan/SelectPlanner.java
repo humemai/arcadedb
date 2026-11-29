@@ -305,7 +305,8 @@ public class SelectPlanner {
     return plan(select, true);
   }
 
-  private SelectPlan plan(final SelectStatement select, final boolean keepUnknown) {
+  private SelectPlan plan(final SelectStatement written, final boolean keepUnknown) {
+    final SelectStatement select = SelectListUnnest.rewrite(written);
     // the tables of this query read only the columns that it names anywhere (fork issue #90); a nested query sets its own
     final Set<String> outerNames = namedColumns;
     namedColumns = ColumnNames.of(select);
@@ -801,7 +802,9 @@ public class SelectPlanner {
    *
    * @throws PostgreSQLFeatureNotSupportedException for any other correlation
    */
-  private Evaluable planExists(final Statement query, final ExpressionCompiler outer) {
+  private Evaluable planExists(final Statement written, final ExpressionCompiler outer) {
+    // an unnest in the select list decides whether there is a row, so the paths below have to see it in FROM
+    final Statement query = written instanceof SelectStatement select ? SelectListUnnest.rewrite(select) : written;
     // the subquery is planned apart from the query around it; the terms taken out as keys are compiled by that query's compiler
     final SelectPlanner apart = inside(new UnreadableScope(outer, outerScope));
     if (query instanceof SelectStatement select && !select.from().isEmpty() && select.where() != null
@@ -1653,7 +1656,7 @@ public class SelectPlanner {
       if (!ValueInput.isElementType(type))
         throw new PostgreSQLFeatureNotSupportedException(
             "array_agg of a value of type " + type.displayName() + " is not supported: an array has one dimension of booleans,"
-                + " numbers, text, bytea, dates or timestamps",
+                + " numbers, text, uuids, bytea, dates or timestamps",
             "Use jsonb_agg, which collects any value");
       return new SelectPlan.AggregateSpec(name, type, PgType.ARRAY, "_" + type.typeName(), argument, call.distinct(), null, null,
           new Evaluable[0], List.of());

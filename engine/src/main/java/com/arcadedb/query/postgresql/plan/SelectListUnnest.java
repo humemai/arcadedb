@@ -1,0 +1,120 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.query.postgresql.plan;
+
+import com.arcadedb.query.postgresql.ast.Expression;
+import com.arcadedb.query.postgresql.ast.Name;
+import com.arcadedb.query.postgresql.ast.SelectItem;
+import com.arcadedb.query.postgresql.ast.SelectStatement;
+import com.arcadedb.query.postgresql.ast.SortItem;
+import com.arcadedb.query.postgresql.ast.SourcePosition;
+import com.arcadedb.query.postgresql.ast.TableReference;
+import com.arcadedb.query.postgresql.eval.ExpressionCompiler;
+import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.stream.Stream;
+
+/**
+ * {@code unnest} as a whole item of a select list (fork issue #233), read as the same function in {@code FROM}:
+ * {@code SELECT id, unnest(tags) FROM f} is {@code SELECT id, u.x FROM f, unnest(tags) AS u(x)}. A row whose array is empty or
+ * {@code NULL} gives no row, and several calls run side by side, the shorter ones padded with {@code NULL}, as the arguments of one
+ * {@code unnest} in {@code FROM} do. A call inside another expression stays refused.
+ * <p>
+ * PostgreSQL expands the arrays after it has grouped the rows and computed the window functions, which a function in {@code FROM}
+ * comes before, so a query with either is refused. So is a bare {@code *}, which would show the column of the function.
+ */
+final class SelectListUnnest {
+  /**
+   * The names of the function and of its columns, which {@code EXPLAIN} shows. No statement writes them by chance, so a name that
+   * the statement writes is found, or is missing, as without them.
+   */
+  private static final String RELATION = "unnest (select list)";
+  private static final String COLUMN   = "unnest (select list) ";
+
+  private static final String WAY_OUT = ": write unnest in FROM, as in SELECT t.id, tag FROM t, unnest(t.tags) AS tag";
+
+  private SelectListUnnest() {
+  }
+
+  /** The statement with the calls moved into {@code FROM}; the statement itself when its select list has none. */
+  static SelectStatement rewrite(final SelectStatement select) {
+    if (select.items().stream().noneMatch(SelectListUnnest::isUnnest))
+      return select;
+    final Stream<Expression> computed = Stream.concat(Stream.concat(select.items().stream()
+        .filter(SelectItem.Projection.class::isInstance).map(item -> ((SelectItem.Projection) item).expression()),
+        select.orderBy().stream().map(SortItem::expression)), select.distinctOn().stream());
+    if (!select.groupBy().isEmpty() || select.having() != null || computed.anyMatch(SelectListUnnest::needsTheRowsFirst))
+      throw PostgreSQLEvaluationException.unsupported("unnest in the select list of a query with GROUP BY, HAVING, an aggregate or"
+          + " a window function is not supported by the postgresql language" + WAY_OUT);
+
+    final List<SelectItem> items = new ArrayList<>(select.items().size());
+    final List<Expression> arrays = new ArrayList<>();
+    final List<Name> columns = new ArrayList<>();
+    Expression.FunctionCall first = null;
+    for (final SelectItem item : select.items()) {
+      if (item instanceof SelectItem.Star star && star.qualifier().isEmpty())
+        throw PostgreSQLEvaluationException.unsupported(
+            "SELECT * beside unnest in a select list is not supported by the postgresql language: name the table, as in t.*");
+      if (!isUnnest(item)) {
+        items.add(item);
+        continue;
+      }
+      final SelectItem.Projection projection = (SelectItem.Projection) item;
+      final Expression.FunctionCall call = (Expression.FunctionCall) projection.expression();
+      final SourcePosition position = call.position();
+      if (first == null)
+        first = call;
+      final Name column = new Name(position, COLUMN + (columns.size() + 1), true);
+      columns.add(column);
+      arrays.add(call.args().get(0));
+      items.add(new SelectItem.Projection(projection.position(),
+          new Expression.ColumnRef(position, List.of(new Name(position, RELATION, true)), column),
+          projection.alias() != null ? projection.alias() : new Name(position, "unnest", true)));
+    }
+    final SourcePosition position = first.position();
+    final List<TableReference> from = new ArrayList<>(select.from());
+    from.add(new TableReference.Function(position,
+        new Expression.FunctionCall(position, first.name(), arrays, false, false), new Name(position, RELATION, true), columns,
+        false));
+    return new SelectStatement(select.position(), select.distinct(), select.distinctOn(), items, from, select.where(),
+        select.groupBy(), select.having(), select.orderBy(), select.limit(), select.offset());
+  }
+
+  /** Whether the item is a plain call of {@code unnest} with one argument, the only form a select list has. */
+  private static boolean isUnnest(final SelectItem item) {
+    if (!(item instanceof SelectItem.Projection projection) || !(projection.expression() instanceof Expression.FunctionCall call))
+      return false;
+    final List<Name> name = call.name();
+    return (name.size() == 1 || name.size() == 2 && "pg_catalog".equals(name.get(0).value()))
+        && "unnest".equals(name.get(name.size() - 1).value().toLowerCase(Locale.ROOT)) && call.args().size() == 1 && !call.distinct()
+        && !call.star() && call.over() == null && call.orderBy().isEmpty() && call.filter() == null;
+  }
+
+  /** Whether the expression has an aggregate or a window function anywhere in it. */
+  private static boolean needsTheRowsFirst(final Expression expression) {
+    if (ExpressionCompiler.containsAggregate(expression))
+      return true;
+    if (expression instanceof Expression.FunctionCall call && call.over() != null)
+      return true;
+    return ExpressionCompiler.children(expression).stream().anyMatch(SelectListUnnest::needsTheRowsFirst);
+  }
+}

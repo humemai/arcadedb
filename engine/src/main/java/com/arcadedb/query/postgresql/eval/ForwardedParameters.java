@@ -62,7 +62,7 @@ public final class ForwardedParameters {
   /** The element classes that an array keeps: its class says the type of a bound array that no element says. */
   private static final Map<String, Class<?>> ARRAY_ELEMENTS = Stream.<Class<?>>of(Object.class, String.class, Boolean.class,
           Short.class, Integer.class, Long.class, BigDecimal.class, Float.class, Double.class, byte[].class, LocalDate.class,
-          LocalDateTime.class, OffsetDateTime.class)
+          LocalDateTime.class, OffsetDateTime.class, UUID.class)
       .collect(Collectors.toMap(Class::getSimpleName, Function.identity()));
 
   private ForwardedParameters() {

@@ -59,7 +59,7 @@ class ForwardedParametersTest {
         new float[] { 0.1f, Float.NaN }, new double[] { 0.1d }, new int[] { 1 }, new long[] { 1L }, new Object[] { null, "a" },
         new String[] { null }, new Boolean[0], new Short[] { null }, new Integer[0], new Long[0], new BigDecimal[0],
         new Float[0], new Double[0], new byte[][] { null }, new LocalDate[0], new LocalDateTime[0], new OffsetDateTime[0],
-        List.of(), Arrays.asList((short) 1, null, new BigDecimal("1.50"), List.of(LocalDate.of(2026, 1, 1))),
+        new UUID[0], new UUID[] { UUID.randomUUID(), null }, List.of(), Arrays.asList((short) 1, null, new BigDecimal("1.50"), List.of(LocalDate.of(2026, 1, 1))),
         Map.of("$bytes", "AA==") };
 
     final Map<String, Object> decoded = ForwardedParameters.decode(ForwardedParameters.encode(null, values));

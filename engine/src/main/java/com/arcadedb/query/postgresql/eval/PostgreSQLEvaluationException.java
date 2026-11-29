@@ -169,7 +169,7 @@ public class PostgreSQLEvaluationException extends CommandExecutionException imp
       call.append(i > 0 ? ", " : "").append(arguments[i].displayName());
     call.append(')');
     if (PostgreSQLBuiltins.hasFunction(name, arguments))
-      return unsupported("The function " + call + " is not supported by the postgresql language");
+      return unsupported("The function " + call + " is not supported by the postgresql language" + TableFunction.wayOut(name));
     return new PostgreSQLEvaluationException("42883", "function " + call
         + " does not exist. Hint: No function matches the given name and argument types. You might need to add explicit type casts.");
   }

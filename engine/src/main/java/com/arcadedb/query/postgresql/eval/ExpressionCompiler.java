@@ -44,6 +44,7 @@ import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -741,7 +742,7 @@ public final class ExpressionCompiler {
     if (left.type() == PgType.JSONB || right.type() == PgType.JSONB)
       return jsonbEquality(operator, left, right);
     if (left.type() == PgType.ARRAY || right.type() == PgType.ARRAY)
-      return arrayEquality(operator, left, right);
+      return arrayComparison(operator, left, right);
     final Unified unified = unify(operator.symbol(), left, right);
     final PgType type = unified.type();
     final Evaluable l = unified.left();
@@ -1085,29 +1086,42 @@ public final class ExpressionCompiler {
   }
 
   /**
-   * {@code =}, {@code <>} and {@code IS [NOT] DISTINCT FROM} of two arrays: the same length and equal elements, where, as
-   * in PostgreSQL, a {@code NULL} element is equal to a {@code NULL} element only. The order of arrays is refused.
+   * The comparisons and {@code IS [NOT] DISTINCT FROM} of two arrays, in the order of PostgreSQL's {@code array_cmp}: the first
+   * elements that differ decide, a {@code NULL} element is equal to a {@code NULL} element and above every value, and of two arrays
+   * that agree as far as the shorter one goes, that one is first.
    */
-  private static Evaluable arrayEquality(final Expression.BinaryOperator operator, final Evaluable left, final Evaluable right) {
+  private static Evaluable arrayComparison(final Expression.BinaryOperator operator, final Evaluable left, final Evaluable right) {
     final boolean distinctness = operator == Expression.BinaryOperator.IS_DISTINCT_FROM
         || operator == Expression.BinaryOperator.IS_NOT_DISTINCT_FROM;
     final ArrayPair pair = arrayPair(operator.symbol(), left, right);
-    if (!distinctness && operator != Expression.BinaryOperator.EQUAL && operator != Expression.BinaryOperator.NOT_EQUAL)
-      throw PostgreSQLEvaluationException.unsupported("The operator " + operator.symbol() + " is not supported for arrays");
-    final boolean whenSame = operator == Expression.BinaryOperator.EQUAL || operator == Expression.BinaryOperator.IS_NOT_DISTINCT_FROM;
     return new Evaluable.Node(PgType.BOOL, row -> {
       final List<Object> x = elements(pair.left().eval(row), pair.element());
       final List<Object> y = elements(pair.right().eval(row), pair.element());
       if (x == null || y == null)
-        return distinctness ? (Object) ((x == null && y == null) == whenSame) : null;
-      boolean same = x.size() == y.size();
-      for (int i = 0; same && i < x.size(); i++) {
-        final Object p = x.get(i);
-        final Object q = y.get(i);
-        same = p == null || q == null ? p == null && q == null : Comparison.compare(pair.element(), p, q) == 0;
-      }
-      return same == whenSame;
+        return distinctness ? (Object) ((x == null && y == null) == (operator == Expression.BinaryOperator.IS_NOT_DISTINCT_FROM))
+            : null;
+      final int order = order(x, y, pair.element());
+      return switch (operator) {
+        case EQUAL, IS_NOT_DISTINCT_FROM -> order == 0;
+        case NOT_EQUAL, IS_DISTINCT_FROM -> order != 0;
+        case LESS -> order < 0;
+        case LESS_OR_EQUAL -> order <= 0;
+        case GREATER -> order > 0;
+        case GREATER_OR_EQUAL -> order >= 0;
+        default -> throw new IllegalStateException("Not a comparison: " + operator);
+      };
     }, pair.left(), pair.right());
+  }
+
+  private static int order(final List<Object> x, final List<Object> y, final PgType element) {
+    for (int i = 0; i < Math.min(x.size(), y.size()); i++) {
+      final Object p = x.get(i);
+      final Object q = y.get(i);
+      final int order = p == null || q == null ? Boolean.compare(p == null, q == null) : Comparison.compare(element, p, q);
+      if (order != 0)
+        return order;
+    }
+    return Integer.compare(x.size(), y.size());
   }
 
   /**
@@ -1151,6 +1165,8 @@ public final class ExpressionCompiler {
       final Evaluable second = jsonbOperand(right, "||", left, right);
       return strictCall(PgType.JSONB, new Evaluable[] { first, second }, v -> Jsonb.concat(v[0], v[1]));
     }
+    if (a == PgType.ARRAY || b == PgType.ARRAY)
+      return arrayConcat(left, right);
     final boolean textLike = a.isString() || a == PgType.UNKNOWN || b.isString() || b == PgType.UNKNOWN;
     if (!textLike)
       throw PostgreSQLEvaluationException.noOperator("||", a, b);
@@ -1163,6 +1179,73 @@ public final class ExpressionCompiler {
       final Object y = r.eval(row);
       return y == null ? null : (String) x + (String) y;
     }, l, r);
+  }
+
+  /**
+   * {@code ||} with an array on a side: PostgreSQL's {@code array_cat}, {@code array_append} and {@code array_prepend}. An operand of
+   * no type beside an array is an array too, so {@code tags || 'x'} is a malformed array literal there and here. A {@code NULL} array
+   * adds nothing ({@code NULL} when both are), and a {@code NULL} element is appended as one. The element types are the one of the
+   * result, as {@code integer[] || bigint} is a {@code bigint[]}.
+   */
+  private static Evaluable arrayConcat(final Evaluable left, final Evaluable right) {
+    final PgType a = left.type();
+    final PgType b = right.type();
+    final boolean leftArray = a == PgType.ARRAY || a == PgType.UNKNOWN;
+    final boolean rightArray = b == PgType.ARRAY || b == PgType.UNKNOWN;
+    final PgType first = leftArray ? declaredElement(left) : a;
+    final PgType second = rightArray ? declaredElement(right) : b;
+    final PgType element;
+    if (first == null || second == null)
+      // a side that says no element type takes the one of the other
+      element = first != null ? first : second != null ? second : PgType.TEXT;
+    else if (first == second || first.isString() && second.isString())
+      // of text and character varying, which convert both ways, PostgreSQL keeps the one on the left
+      element = first;
+    else if (first.isNumber() && second.isNumber())
+      // PostgreSQL takes real beside an integer or a numeric here, where arithmetic takes double precision
+      element = first.isFloat() && !second.isFloat() ? first
+          : second.isFloat() && !first.isFloat() ? second : Numbers.common(first, second);
+    else if (first.isDateTime() && second.isDateTime())
+      element = PgType.commonDateTime(first, second);
+    else
+      throw PostgreSQLEvaluationException.noOperator("||", a == PgType.ARRAY ? first.displayName() + "[]" : a.displayName(),
+          b == PgType.ARRAY ? second.displayName() + "[]" : b.displayName());
+    if (!ValueInput.isElementType(element))
+      throw PostgreSQLEvaluationException.unsupported(
+          "The operator || on arrays of " + element.displayName() + " is not supported");
+    final Evaluable x = concatSide(left, leftArray, first, element);
+    final Evaluable y = concatSide(right, rightArray, second, element);
+    if (x == null || y == null)
+      throw PostgreSQLEvaluationException.noOperator("||", a, b);
+    return new Evaluable.Node(PgType.ARRAY, "_" + element.typeName(), row -> {
+      final List<Object> head = leftArray ? converted(x.eval(row), first, element) : Collections.singletonList(x.eval(row));
+      final List<Object> tail = rightArray ? converted(y.eval(row), second, element) : Collections.singletonList(y.eval(row));
+      if (head == null)
+        return tail;
+      if (tail == null)
+        return head;
+      final List<Object> out = new ArrayList<>(head.size() + tail.size());
+      out.addAll(head);
+      out.addAll(tail);
+      return out;
+    }, x, y);
+  }
+
+  /** One side of an array {@code ||}: an array as it is, or an element converted to the element type of the result. */
+  private static Evaluable concatSide(final Evaluable side, final boolean array, final PgType own, final PgType element) {
+    if (!array)
+      return implicit(side, element);
+    return side.type() == PgType.UNKNOWN ? arrayOfUntyped(side, element) : side;
+  }
+
+  /** The elements of an array of {@code from} as elements of {@code to}; {@code from} is {@code null} when the array says no type. */
+  private static List<Object> converted(final Object array, final PgType from, final PgType to) {
+    final PgType source = from == null ? to : from;
+    final List<Object> items = elements(array, source);
+    if (items == null || source == to)
+      return items;
+    items.replaceAll(item -> item == null ? null : Casts.cast(item, source, to, null));
+    return items;
   }
 
   /** A value as text for {@code ||} and {@code concat}: the output function of its type. */
@@ -1540,7 +1623,7 @@ public final class ExpressionCompiler {
     }
     if (!ValueInput.isElementType(element))
       throw PostgreSQLEvaluationException.unsupported("ANY and ALL over an array of " + element.displayName()
-          + " are not supported: one dimension of booleans, numbers, text, dates or timestamps");
+          + " are not supported: one dimension of booleans, numbers, text, uuids, dates or timestamps");
 
     final Evaluable operand = compiledOperand.type() == PgType.UNKNOWN ? implicit(compiledOperand, textual(element))
         : compiledOperand;
@@ -1659,6 +1742,8 @@ public final class ExpressionCompiler {
       return PgType.DATE;
     if (element == java.time.LocalDateTime.class)
       return PgType.TIMESTAMP;
+    if (element == java.util.UUID.class)
+      return PgType.UUID;
     return element == java.time.OffsetDateTime.class ? PgType.TIMESTAMPTZ : null;
   }
 
@@ -1881,6 +1966,12 @@ public final class ExpressionCompiler {
     if (from != PgType.UNKNOWN && !from.isString() && from != PgType.ARRAY && !(from == PgType.VECTOR && element == PgType.FLOAT4))
       throw new PostgreSQLEvaluationException("42846",
           "cannot cast type " + from.displayName() + " to " + element.displayName() + "[]");
+    // a uuid casts to and from the text types only
+    final PgType source = from == PgType.ARRAY ? ValueInput.elementType(operand.typeName()) : null;
+    if (source != null && source != element
+        && (element == PgType.UUID && !source.isString() || source == PgType.UUID && !element.isString()))
+      throw new PostgreSQLEvaluationException("42846",
+          "cannot cast type " + source.displayName() + "[] to " + element.displayName() + "[]");
     inferArrayParameter(operand, typeName);
     if (operand instanceof Evaluable.Constant constant) {
       // a bad literal is an error before any row is read

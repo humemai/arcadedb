@@ -30,8 +30,8 @@ import java.util.List;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * The array operators {@code @>}, {@code <@}, {@code &&}, {@code =}, and {@code <>}, with arrays that a statement writes, that a
- * column holds, and that a driver binds, against PostgreSQL 18 (fork issue #233).
+ * The array operators {@code @>}, {@code <@}, {@code &&}, and the comparisons, with arrays that a statement writes, that a column
+ * holds, and that a driver binds, against PostgreSQL 18 (fork issue #233).
  */
 class PostgreSQLArrayOperatorTest extends PostgreSQLSideBySideTestBase {
   private static final List<String> SETUP = List.of(
@@ -66,7 +66,12 @@ class PostgreSQLArrayOperatorTest extends PostgreSQLSideBySideTestBase {
         sameError(postgres, arcade, "SELECT id FROM t WHERE tags = ARRAY[1]", "42883");
         sameError(postgres, arcade, "SELECT id FROM t WHERE id && ARRAY[1]", "42883");
         sameError(postgres, arcade, "SELECT id FROM t WHERE nums @> '{a}'", "22P02");
-        refused(arcade, "SELECT id FROM t WHERE nums < ARRAY[2]", "not supported for arrays");
+        // the order of arrays (array_cmp): the first elements that differ decide, NULL is above every value, the shorter is first
+        same(postgres, arcade, "SELECT id, nums < ARRAY[2] AS a, nums <= '{1,2}' AS b, nums > ARRAY[1] AS c, nums >= '{}' AS d,"
+            + " tags < ARRAY['red'] AS e FROM t ORDER BY id");
+        same(postgres, arcade, "SELECT ARRAY[1, NULL] > ARRAY[1, 2] AS a, ARRAY[1, NULL] < ARRAY[1, NULL, 0] AS b,"
+            + " ARRAY[NULL, 1]::int[] > ARRAY[2147483647] AS c, ARRAY[2] > ARRAY[1, 9] AS d, ARRAY[1] < NULL::int[] AS e");
+        sameError(postgres, arcade, "SELECT id FROM t WHERE nums < ARRAY['a']", "42883");
       }
       for (final String parameters : List.of("", "?prepareThreshold=-1"))
         try (final Connection postgres = postgres(server, parameters); final Connection arcade = arcade(parameters)) {
