@@ -19,6 +19,7 @@
 package com.arcadedb.query.postgresql.plan;
 
 import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.Record;
@@ -52,6 +53,7 @@ import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.ForeignKey;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
+import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.serializer.json.JSONArray;
 
 import java.math.BigDecimal;
@@ -126,6 +128,8 @@ public final class AlterTablePlan {
 
   /** Changes the table; the answer has no column and no row. */
   public PostgreSQLResultSet execute() {
+    // asked before anything is looked up, as by DropPlan: a refusal names types and constraints (fork issue #355)
+    ((DatabaseInternal) database).checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
     final String name = declarations.tableName(statement.table(), statement.position());
     final Table table = catalog.findTable(CreateTablePlan.identifier(statement.table().get(statement.table().size() - 1)));
     if (table == null) {
