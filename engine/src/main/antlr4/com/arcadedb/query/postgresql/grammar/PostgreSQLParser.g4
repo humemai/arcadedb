@@ -265,6 +265,7 @@ alterTableAction
   : ADD COLUMN? (IF NOT EXISTS)? column=colId typename constraints+=columnOption*   # addColumnAction
   | ADD tableConstraint                                                             # addConstraintAction
   | DROP COLUMN? (IF EXISTS)? column=colId behavior=(CASCADE | RESTRICT)?           # dropColumnAction
+  | DROP CONSTRAINT (IF EXISTS)? constraint=colId behavior=(CASCADE | RESTRICT)?    # dropConstraintAction
   | ALTER COLUMN? column=colId SET DEFAULT bExpr                                    # setColumnDefaultAction
   | ALTER COLUMN? column=colId DROP DEFAULT                                         # dropColumnDefaultAction
   | ALTER COLUMN? column=colId SET NOT NULL                                         # setColumnNotNullAction
@@ -273,7 +274,7 @@ alterTableAction
   ;
 
 unsupportedAlterAction
-  : DROP CONSTRAINT | RENAME (TO | CONSTRAINT) | SET | RESET | OWNER | VALIDATE | ENABLE | DISABLE | ATTACH | DETACH | INHERIT
+  : RENAME (TO | CONSTRAINT) | SET | RESET | OWNER | VALIDATE | ENABLE | DISABLE | ATTACH | DETACH | INHERIT
   | NO | CLUSTER | REPLICA
   | FORCE | OF | NOT OF
   | ALTER CONSTRAINT

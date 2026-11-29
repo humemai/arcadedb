@@ -180,7 +180,8 @@ A `jsonb` column holds an object, an array, a string, a number, a boolean, or th
 | `ADD CONSTRAINT` | the table is locked while the rows are read | the constraint is registered first and the rows are then read, with nothing locked, so other sessions meet it before the statement has finished. A key over columns that have an index that is not unique replaces that index with a unique one. `NOT VALID`, `DEFERRABLE`, `USING INDEX`, `EXCLUDE`, and a key or check over an end of a link table are `0A000`. The detail of an error names no row |
 | `DROP COLUMN` | the values stay on disk and are hidden; the statement takes the same time for any table | **the value is removed from every record**, in one transaction, so a very large table needs the memory for it. As in PostgreSQL, the indexes, keys, and checks that involve the column go with it, and a foreign key that refers to it needs `CASCADE` (`2BP01`). A column that a link table refers to, an end of a link table, and the only column of a table are not dropped (`2BP01` or `0A000`) |
 | `RENAME COLUMN` | changes the catalog only | **every record is rewritten**, because the engine renames no property, and the indexes over the column are built again. Indexes, keys, checks, and link tables follow the new name under their own names. Queries of `sql` and openCypher have to use the new name |
-| `DROP CONSTRAINT`, a rename of a table or constraint, `ALTER COLUMN ... TYPE`, and the other actions | allowed | `0A000`; the hint names the `sql` statement where there is one |
+| `DROP CONSTRAINT [IF EXISTS] name [CASCADE]` of a primary key, unique constraint, check, or foreign key | allowed | allowed, as PostgreSQL 18 answers it (`PostgreSQLDropConstraintTest`). `0A000` for the foreign key of an end of a link table; for a key that a link table refers to, with `CASCADE`; for one of two unique keys over columns that something refers to; and for the name of a `NOT NULL` (write `ALTER COLUMN ... DROP NOT NULL`). A table made before the language stored the names of `NOT NULL` constraints has none, so there `DROP CONSTRAINT IF EXISTS` of such a name does nothing, where PostgreSQL drops the `NOT NULL` |
+| A rename of a table or constraint, `ALTER COLUMN ... TYPE`, and the other actions | allowed | `0A000`; the hint names the `sql` statement where there is one |
 
 ### DROP TABLE and DROP INDEX
 
@@ -195,7 +196,7 @@ Fork issue [#230](https://github.com/humemai/arcadedb/issues/230), `PostgreSQLDr
 | An edge that `sql` or openCypher made at a row | not applicable | deleted with the row |
 | `CASCADE` of a table that a link table refers to | drops the foreign key, and the rows of the link table stay | `0A000`: an edge cannot stay without its ends, so name both tables in one statement |
 | The index behind a foreign key, which `CREATE TABLE` made over the referring columns | not there | `DROP INDEX` refuses its name (`0A000`). A name that `CREATE INDEX` gave to it goes, and the index stays |
-| The index of a primary key or unique constraint | `2BP01`; `ALTER TABLE ... DROP CONSTRAINT` removes it | `2BP01`; `DROP CONSTRAINT` is not supported yet |
+| The index of a primary key or unique constraint | `2BP01`; `ALTER TABLE ... DROP CONSTRAINT` removes it | the same |
 | The notice of `IF EXISTS` | `NOTICE: table "t" does not exist, skipping` | no notice |
 
 ### Check constraints

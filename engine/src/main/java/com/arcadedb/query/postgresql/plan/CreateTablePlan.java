@@ -271,6 +271,10 @@ public final class CreateTablePlan {
           || definition.uniqueKeys().stream().anyMatch(key -> key.name().equals(check.name())))
         throw unsupported("A CHECK with the name " + check.name() + " of a key", statement.position());
     create(table, columns, unique, endTables, uniqueEnds, definition, checked, checks);
+    final List<String> named = AlterTablePlan.notNullNames(statement.columns());
+    if (!named.isEmpty())
+      database.getSchema().getType(table).setCustomValue(AlterTablePlan.NOT_NULL_NAMES_KEY,
+          new com.arcadedb.serializer.json.JSONArray(named).toString());
     return answer("CREATE TABLE " + table);
   }
 

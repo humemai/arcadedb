@@ -34,7 +34,12 @@ public record AlterTableStatement(SourcePosition position, List<Name> table, boo
     implements Statement {
 
   /** One change of a table. */
-  public sealed interface Action permits AddColumn, AddConstraint, DropColumn, RenameColumn, SetDefault, SetNotNull {
+  public sealed interface Action
+      permits AddColumn, AddConstraint, DropColumn, DropConstraint, RenameColumn, SetDefault, SetNotNull {
+  }
+
+  /** {@code DROP CONSTRAINT [IF EXISTS] name [CASCADE | RESTRICT]}. */
+  public record DropConstraint(Name name, boolean ifExists, boolean cascade) implements Action {
   }
 
   /** {@code DROP [COLUMN] [IF EXISTS] c [CASCADE | RESTRICT]}. */
