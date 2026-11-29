@@ -163,6 +163,25 @@ class PgRegressSelfIT {
     assertThat(line(result, "BEGIN").verdict()).isEqualTo(RegressJudge.Verdict.PASSED);
   }
 
+  /** As PostgreSQL answers {@code \bind}: the number of values is checked before the statement runs (fork issue #204). */
+  @Test
+  void aBindWithAnotherNumberOfValuesIsRefusedAsTheWireRefusesIt() {
+    try (final RegressArcade arcade = new RegressArcade(30)) {
+      assertThat(arcade.execute(send("SELECT $1, $2", List.of("a")), () -> "").sqlState()).isEqualTo("08P01");
+      assertThat(arcade.execute(send("SELECT $1", List.of()), () -> "").sqlState()).isEqualTo("08P01");
+      assertThat(arcade.execute(send("SELECT $1", List.of("a", "b")), () -> "").sqlState()).isEqualTo("08P01");
+      // without \bind there is no Bind: the parameter is one that the statement does not have
+      assertThat(arcade.execute(send("SELECT $1", null), () -> "").sqlState()).isEqualTo("42P02");
+      // an error of the statement itself comes first
+      assertThat(arcade.execute(send("SELECT nosuch WHERE $1 = 1", List.of()), () -> "").sqlState()).isEqualTo("42703");
+      assertThat(arcade.execute(send("SELECT $1", List.of("a")), () -> "").sqlState()).isNull();
+    }
+  }
+
+  private static RegressPsql.Send send(final String sql, final List<String> parameters) {
+    return new RegressPsql.Send("1.1", 1, sql, parameters, null, false);
+  }
+
   @Test
   void theRulesBlockNothingWithPostgresOnBothSides() throws Exception {
     final RegressRun.FileResult result = run(RULES, RULE_STATEMENTS, () -> new RegressPostgresSubject(third));
