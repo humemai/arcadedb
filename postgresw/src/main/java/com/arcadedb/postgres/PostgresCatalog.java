@@ -274,16 +274,49 @@ public class PostgresCatalog {
   /**
    * The relations that only a statement of the {@code postgresql} language (fork issue #64) reads, with their columns:
    * {@code pg_opclass}, which SQLAlchemy reads to name the operator class of an index column. Its rows are the operator classes of
-   * PostgreSQL 18.7 (fork issue #247), as pg_type's are the built-in types, while every {@code pg_index.indclass} is 0. A statement
-   * of another language keeps the refusal.
+   * PostgreSQL 18.7 (fork issue #247), as pg_type's are the built-in types, while every {@code pg_index.indclass} is 0. And
+   * {@code pg_extension}, which tools read to learn whether {@code vector} is there: it lists {@code vector} alone, which the
+   * language has built in, and not PostgreSQL's {@code plpgsql}, a language that it does not have (fork issue #247, decided). A
+   * statement of another language keeps the refusal.
    */
   private static final Map<String, List<String>> LANGUAGE_RELATIONS = Map.of("pg_opclass",
-      List.of("oid", "opcmethod", "opcname", "opcnamespace", "opcowner", "opcfamily", "opcintype", "opcdefault", "opckeytype"));
+      List.of("oid", "opcmethod", "opcname", "opcnamespace", "opcowner", "opcfamily", "opcintype", "opcdefault", "opckeytype"),
+      "pg_extension",
+      List.of("oid", "extname", "extowner", "extnamespace", "extrelocatable", "extversion", "extconfig", "extcondition"));
 
   /** The rows of pg_opclass, generated on PostgreSQL 18.7: see {@link #operatorClassRows}. */
   private static final String OPERATOR_CLASSES_RESOURCE = "postgresql-operator-classes.txt";
 
   private static final List<Map<String, Object>> OPERATOR_CLASS_ROWS = operatorClassRows();
+
+  /**
+   * The version of pgvector that {@code pg_extension} names for {@code vector}: the one of the image that the side by side tests run
+   * against ({@code pgvector/pgvector:pg18}), whose answers the language's vectors are compared with.
+   */
+  static final String VECTOR_EXTENSION_VERSION = "0.8.7";
+
+  /**
+   * The one row of pg_extension: {@code vector} in the schema {@code public}, relocatable, as {@code CREATE EXTENSION vector} makes it
+   * on PostgreSQL 18. Its oid is below the first of a user object, as the language has it built in, so that no table shares it.
+   */
+  private static final List<Map<String, Object>> EXTENSION_ROWS = List.of(extensionRow());
+
+  private static Map<String, Object> extensionRow() {
+    final Map<String, Object> row = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+    row.put("oid", FIRST_USER_OID - 1);
+    row.put("extname", "vector");
+    row.put("extowner", OWNER_OID);
+    row.put("extnamespace", SCHEMA_OID);
+    row.put("extrelocatable", true);
+    row.put("extversion", VECTOR_EXTENSION_VERSION);
+    row.put("extconfig", null);
+    row.put("extcondition", null);
+    return Collections.unmodifiableMap(row);
+  }
+
+  /** The rows of each relation of {@link #LANGUAGE_RELATIONS}. */
+  private static final Map<String, List<Map<String, Object>>> LANGUAGE_ROWS = Map.of("pg_opclass", OPERATOR_CLASS_ROWS,
+      "pg_extension", EXTENSION_ROWS);
 
   /** Reads {@link #OPERATOR_CLASSES_RESOURCE}: a line of nine cells for each class, in the column order of pg_opclass. */
   private static List<Map<String, Object>> operatorClassRows() {
@@ -684,7 +717,11 @@ public class PostgresCatalog {
     columnTypes("pg_type", PostgresType.BOOLEAN, "typbyval", "typispreferred", "typisdefined", "typnotnull");
     columnTypes("pg_attrdef", PostgresType.INTEGER, "adrelid", "adnum");
     columnTypes("pg_am", PostgresType.INTEGER, "oid");
-    // pg_opclass is read by the language only, and is no modelled relation (fork issue #247)
+    // pg_extension and pg_opclass are read by the language only, and are no modelled relations (fork issue #247)
+    final Map<String, PostgresType> extensionTypes = COLUMN_TYPES.computeIfAbsent("pg_extension", r -> new HashMap<>());
+    for (final String column : List.of("oid", "extowner", "extnamespace"))
+      extensionTypes.put(column, PostgresType.INTEGER);
+    extensionTypes.put("extrelocatable", PostgresType.BOOLEAN);
     final Map<String, PostgresType> operatorClassTypes = COLUMN_TYPES.computeIfAbsent("pg_opclass", r -> new HashMap<>());
     for (final String column : List.of("oid", "opcmethod", "opcnamespace", "opcowner", "opcfamily", "opcintype", "opckeytype"))
       operatorClassTypes.put(column, PostgresType.INTEGER);
@@ -1672,7 +1709,7 @@ public class PostgresCatalog {
       return derivedTable(entry, context, outer);
     if (context.relational && LANGUAGE_RELATIONS.containsKey(entry.relation)) {
       final List<String> columns = LANGUAGE_RELATIONS.get(entry.relation);
-      return new JoinedEntry(columns, OPERATOR_CLASS_ROWS, nullColumns(columns));
+      return new JoinedEntry(columns, LANGUAGE_ROWS.get(entry.relation), nullColumns(columns));
     }
     return new JoinedEntry(RELATIONS.get(entry.relation), context.joinRows(entry.relation), nullRow(entry.relation));
   }
