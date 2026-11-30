@@ -136,6 +136,44 @@ class PostgreSQLCreateIndexOptionsTest extends PostgreSQLSideBySideTestBase {
     }
   }
 
+  /**
+   * The condition of each partial index as {@code pg_get_expr} prints it from {@code pg_index.indpred} (fork issue #413), and
+   * whether a non-partial index has none. The node tree that PostgreSQL keeps in {@code indpred} itself is not compared.
+   */
+  private static final String PREDICATES = "SELECT c.relname, i.indpred IS NULL AS whole, pg_get_expr(i.indpred, i.indrelid),"
+      + " pg_get_expr(i.indpred, i.indrelid, true) AS pretty FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid"
+      + " JOIN pg_class t ON t.oid = i.indrelid WHERE t.relname IN ('store', 'memories') AND NOT i.indisprimary ORDER BY 1";
+
+  /** What SQLAlchemy reflects of the indexes of a table: the condition of a partial index reads {@code indpred}. */
+  private static final String REFLECTION = """
+      import sys
+      import psycopg
+      from sqlalchemy import create_engine, inspect
+
+      engine = create_engine("postgresql+psycopg://", creator=lambda: psycopg.connect(sys.argv[1]))
+      inspector = inspect(engine)
+      for table in ("store", "memories"):
+          for index in sorted(inspector.get_indexes(table), key=lambda index: index["name"]):
+              print(table, index["name"], index["column_names"], index["dialect_options"].get("postgresql_where"))
+      """;
+
+  @Test
+  void theConditionOfAPartialIndexIsReadFromIndpred() throws Exception {
+    try (final GenericContainer<?> container = startPostgres()) {
+      try (final Connection postgres = postgres(container, ""); final Connection arcade = arcade("")) {
+        for (final String statement : LANGGRAPH)
+          both(postgres, arcade, statement);
+        for (final String statement : MEMORY)
+          both(postgres, arcade, statement);
+        assertThat(failures).as(String.join("\n", failures)).isEmpty();
+
+        sameValues(postgres, arcade, PREDICATES);
+        python(container, REFLECTION);
+        assertThat(failures).as(String.join("\n", failures)).isEmpty();
+      }
+    }
+  }
+
   @Test
   void concurrentlyRefusesATransactionBlock() throws Exception {
     try (final GenericContainer<?> container = startPostgres()) {
