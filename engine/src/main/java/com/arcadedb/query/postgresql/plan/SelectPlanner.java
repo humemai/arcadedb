@@ -1204,6 +1204,11 @@ public class SelectPlanner {
     }
 
     @Override
+    public RelationalCatalog catalog() {
+      return inner.catalog();
+    }
+
+    @Override
     public String recordIdColumn(final Expression expression) {
       final String own = inner.recordIdColumn(expression);
       return own != null ? own : outer.recordIdColumn(expression);
@@ -1629,6 +1634,11 @@ public class SelectPlanner {
     }
 
     @Override
+    public RelationalCatalog catalog() {
+      return inputCompiler.catalog();
+    }
+
+    @Override
     public String recordIdColumn(final Expression expression) {
       return inputCompiler.recordIdColumn(expression);
     }
@@ -1927,6 +1937,12 @@ public class SelectPlanner {
     @Override
     public boolean showsHere(final Name column) {
       return base.showsHere(column);
+    }
+
+    /** The catalog of the input, which {@code to_regclass} in the select list reads (fork issue #247). */
+    @Override
+    public RelationalCatalog catalog() {
+      return base.catalog();
     }
 
     @Override

@@ -19,6 +19,7 @@
 package com.arcadedb.query.postgresql.eval;
 
 import com.arcadedb.query.postgresql.PostgreSQLUndefinedSchemaException;
+import com.arcadedb.query.postgresql.PostgreSQLUndefinedTableException;
 import com.arcadedb.query.postgresql.catalog.Column;
 import com.arcadedb.query.postgresql.catalog.DeclaredIndexes;
 import com.arcadedb.query.postgresql.catalog.Identifier;
@@ -78,7 +79,7 @@ final class RegClass {
       final StringBuilder name = new StringBuilder();
       for (final Identifier part : parts)
         name.append(name.isEmpty() ? "" : ".").append(part.text());
-      throw new PostgreSQLEvaluationException("42P01", "relation \"" + name + "\" does not exist");
+      throw new PostgreSQLUndefinedTableException(name.toString());
     }
     return null;
   }

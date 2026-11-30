@@ -172,6 +172,11 @@ public final class ExpressionCompiler {
     return scope.showsHere(column);
   }
 
+  /** {@link Scope#catalog} of the scope of this compiler. */
+  public RelationalCatalog catalog() {
+    return scope.catalog();
+  }
+
   public Evaluable compile(final Expression expression) {
     final Evaluable replaced = scope.intercept(expression, this);
     if (replaced != null)
