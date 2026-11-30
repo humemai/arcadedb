@@ -55,7 +55,7 @@ class NotSupportedFunctionTest extends TestHelper {
       "SELECT make_date(2013, 2, 30)",
       "SELECT to_date('1', 'YYYY')",
       "SELECT parse_ident(' ')",
-      "SELECT jsonb_path_query('[1]', 'strict $[1]')",
+      "SELECT jsonb_path_query_tz('[1]', 'strict $[1]')",
       "SELECT pg_size_bytes('1')",
       "SELECT random()",
       "SELECT pg_catalog.ln(2.0)",

@@ -170,6 +170,17 @@ A `jsonb` column holds an object, an array, a string, a number, a boolean, or th
 | Indexes | `btree` and `gin` | none. In `sql`, a `JSON` property takes no index, `OF`, `MIN`, `MAX`, or `REGEXP` |
 | A column made before the `JSON` type | not applicable | stays a `MAP` property that takes objects only, and refuses another value (`0A000`). To let it hold any value: `ALTER TABLE t ADD COLUMN w jsonb`, `UPDATE t SET w = v`, `ALTER TABLE t DROP COLUMN v`, and `ALTER TABLE t RENAME COLUMN w TO v` |
 
+### SQL/JSON path
+
+Fork issue [#390](https://github.com/humemai/arcadedb/issues/390), `JsonPathTest`. `jsonb_path_exists`, `jsonb_path_match`, `jsonb_path_query` (in `FROM`, and as an item of a select list as `unnest` is), `jsonb_path_query_array`, `jsonb_path_query_first`, `@?`, `@@`, and `jsonb_pretty` give PostgreSQL's answers, with its `lax` and `strict` modes and its errors (`2203A`, `22038`, `42704`, `42601`), for this part of the path language: `$`, `@`, `$var`, `.key`, `."key"`, `.*`, `[*]`, `[n]`, `[last]`, filters `? (...)`, `==`, `!=`, `<>`, `<`, `<=`, `>`, `>=`, `&&`, `||`, `!`, `exists (...)`, and `starts with`. LangChain's PGVector filters (`jsonb_path_match` of `$.key == $value`) are in it.
+
+| topic | PostgreSQL 18 | `postgresql` |
+| --- | --- | --- |
+| Item methods (`.size()`, `.type()`, `.double()`, `.datetime()`, and the others), arithmetic, `**`, ranges (`[0 to 2]`), `like_regex`, `is unknown` | run | `0A000`, with what to write instead |
+| The type `jsonpath` | a type of its own | a cast to `jsonpath` checks the path and keeps it as `text`, and a `text` path is taken where PostgreSQL wants `jsonpath` |
+| The `_tz` functions | run | `0A000` |
+| `jsonb_path_query` beside another function that returns rows in a select list | runs | `0A000`: write it in `FROM` |
+
 ### ALTER TABLE
 
 `ADD [COLUMN] [IF NOT EXISTS]` with `NULL`, `NOT NULL`, and `DEFAULT`, `ALTER [COLUMN] c SET` and `DROP DEFAULT`, and `SET` and `DROP NOT NULL`, one or several in a statement (fork issue [#230](https://github.com/humemai/arcadedb/issues/230), `PostgreSQLAlterTableTest`). The rows that exist end up as PostgreSQL 18 leaves them, and the change is in the schema of the engine, so `sql` and openCypher see it.

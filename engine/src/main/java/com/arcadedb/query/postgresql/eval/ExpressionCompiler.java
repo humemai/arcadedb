@@ -977,6 +977,43 @@ public final class ExpressionCompiler {
     return element == null || element.isString() ? operand : null;
   }
 
+  /**
+   * The functions of the SQL/JSON path language (fork issue #390), and those that the operators {@code @?} and {@code @@} call,
+   * which are silent. A constant path is read when the statement is planned, so a text that is no path fails with no row too.
+   */
+  private Evaluable jsonbPath(final String name, final Evaluable[] args) {
+    final boolean operator = name.endsWith("_opr");
+    if (args.length < 2 || args.length > (operator ? 2 : 4))
+      throw PostgreSQLEvaluationException.noFunction(name, types(args));
+    final String function = operator ? name.substring(0, name.length() - "_opr".length()) : name;
+    final PgType[] wanted = { PgType.JSONB, PgType.TEXT, PgType.JSONB, PgType.BOOL };
+    final Evaluable[] a = new Evaluable[args.length];
+    for (int i = 0; i < a.length; i++)
+      a[i] = require(args[i], wanted[i], name, args);
+    final JsonPath constant = a[1] instanceof Evaluable.Constant fixed && fixed.value() instanceof String text ? JsonPath.parse(text)
+        : null;
+    final PgType type = function.endsWith("_array") || function.endsWith("_first") ? PgType.JSONB : PgType.BOOL;
+    return strictCall(type, a, v -> {
+      final JsonPath path = constant != null ? constant : JsonPath.parse((String) v[1]);
+      final Object vars = v.length > 2 ? v[2] : null;
+      final boolean silent = operator || v.length > 3 && (Boolean) v[3];
+      return switch (function) {
+        case "jsonb_path_exists" -> path.exists(v[0], vars, silent);
+        case "jsonb_path_match" -> path.match(v[0], vars, silent);
+        case "jsonb_path_query_array" -> path.queryArray(v[0], vars, silent);
+        default -> path.queryFirst(v[0], vars, silent);
+      };
+    });
+  }
+
+  /** A cast to {@code jsonpath} keeps the text, read once to refuse a text that is no path (fork issue #390). */
+  private static Evaluable jsonpath(final Evaluable operand) {
+    final Evaluable text = require(operand, PgType.TEXT, "jsonpath", operand);
+    if (text instanceof Evaluable.Constant constant && constant.value() instanceof String path)
+      JsonPath.parse(path);
+    return text;
+  }
+
   /** The functions of {@code jsonb} that the language has. */
   private Evaluable jsonbFunction(final String name, final Evaluable[] args) {
     switch (name) {
@@ -1023,6 +1060,13 @@ public final class ExpressionCompiler {
           : arguments(name, args, PgType.JSONB);
       return strictCall(PgType.JSONB, a, v -> Jsonb.stripNulls(v[0], v.length > 1 && (Boolean) v[1]));
     }
+    case "jsonb_pretty": {
+      final Evaluable[] a = arguments(name, args, PgType.JSONB);
+      return strictCall(PgType.TEXT, a, v -> Jsonb.pretty(v[0]));
+    }
+    case "jsonb_path_exists", "jsonb_path_match", "jsonb_path_query_array", "jsonb_path_query_first", "jsonb_path_exists_opr",
+         "jsonb_path_match_opr":
+      return jsonbPath(name, args);
     case "jsonb_set": {
       final Evaluable steps = args.length == 3 || args.length == 4 ? textArray(args[1]) : null;
       if (steps == null)
@@ -1956,6 +2000,8 @@ public final class ExpressionCompiler {
       return intervalCast(e);
     if (name.arrayDimensions() > 0)
       return arrayCast(e, target);
+    if (target == null && name.arrayDimensions() == 0 && "jsonpath".equals(name.name().get(name.name().size() - 1)))
+      return jsonpath(compile(e.operand()));
     if (target == null || name.intervalFields() != null)
       throw PostgreSQLEvaluationException.unsupported(
           "The type " + String.join(".", name.name()) + " is not supported by the postgresql language");
@@ -2370,6 +2416,13 @@ public final class ExpressionCompiler {
     case "jsonb_build_array":
     case "to_jsonb":
     case "jsonb_strip_nulls":
+    case "jsonb_pretty":
+    case "jsonb_path_exists":
+    case "jsonb_path_match":
+    case "jsonb_path_query_array":
+    case "jsonb_path_query_first":
+    case "jsonb_path_exists_opr":
+    case "jsonb_path_match_opr":
     case "jsonb_set":
       return jsonbFunction(name, args);
     case "json_build_object":

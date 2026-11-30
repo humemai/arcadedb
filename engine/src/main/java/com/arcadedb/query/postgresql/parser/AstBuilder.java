@@ -893,7 +893,8 @@ final class AstBuilder {
     if (context instanceof AdditiveExprContext e)
       return binary(arithmetic(e.op), e.op, expression(e.l), expression(e.r));
     if (context instanceof OperatorExprContext e)
-      return binary(operator(e.OP().getSymbol()), e.OP().getSymbol(), expression(e.l), expression(e.r));
+      return pathOperator(e.OP().getSymbol()) != null ? pathCall(e.OP().getSymbol(), expression(e.l), expression(e.r))
+          : binary(operator(e.OP().getSymbol()), e.OP().getSymbol(), expression(e.l), expression(e.r));
     if (context instanceof InListExprContext e) {
       final ImplicitRowExprContext row = row(e.aExpr());
       if (row != null) {
@@ -999,7 +1000,8 @@ final class AstBuilder {
     if (context instanceof BAdditiveExprContext e)
       return binary(arithmetic(e.op), e.op, bExpression(e.l), bExpression(e.r));
     if (context instanceof BOperatorExprContext e)
-      return binary(operator(e.OP().getSymbol()), e.OP().getSymbol(), bExpression(e.l), bExpression(e.r));
+      return pathOperator(e.OP().getSymbol()) != null ? pathCall(e.OP().getSymbol(), bExpression(e.l), bExpression(e.r))
+          : binary(operator(e.OP().getSymbol()), e.OP().getSymbol(), bExpression(e.l), bExpression(e.r));
     if (context instanceof BComparisonExprContext e) {
       if (e.l instanceof BComparisonExprContext)
         throw Diagnostics.syntaxError(e.op);
@@ -1045,6 +1047,21 @@ final class AstBuilder {
       case PostgreSQLParser.GE -> BinaryOperator.GREATER_OR_EQUAL;
       default -> throw new IllegalStateException("Not a comparison operator: " + token.getText());
     };
+  }
+
+  /** The function that PostgreSQL defines {@code @?} and {@code @@} of {@code jsonb} by (fork issue #390), {@code null} for another. */
+  private static String pathOperator(final Token token) {
+    return switch (token.getText()) {
+      case "@?" -> "jsonb_path_exists_opr";
+      case "@@" -> "jsonb_path_match_opr";
+      default -> null;
+    };
+  }
+
+  private Expression pathCall(final Token token, final Expression left, final Expression right) {
+    final SourcePosition position = position(token);
+    return new Expression.FunctionCall(position, List.of(new Name(position, pathOperator(token), false)), List.of(left, right), false,
+        false);
   }
 
   /** The text of a generic operator ({@code Op}) is mapped here, so a new operator needs no change of the grammar. */
