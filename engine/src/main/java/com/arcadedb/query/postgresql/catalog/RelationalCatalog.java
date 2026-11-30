@@ -124,7 +124,9 @@ public final class RelationalCatalog {
     final List<DocumentType> types = new ArrayList<>();
     for (final DocumentType type : schema.getTypes())
       // the counters of the serial and identity columns are no table of the view (fork issue #221)
-      if (!(type instanceof TimeSeriesType) && !Sequences.TYPE_NAME.equals(type.getName()))
+      // nor are the tables that a DROP TABLE set aside until its message ends (fork issue #339)
+      if (!(type instanceof TimeSeriesType) && !Sequences.TYPE_NAME.equals(type.getName())
+          && !TablesSetAside.isSetAside(type.getName()))
         types.add(type);
     types.sort(Comparator.comparing(DocumentType::getName));
 

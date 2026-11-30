@@ -1564,6 +1564,9 @@ public final class AlterTablePlan {
     if (database.getSchema().existsType(name))
       return true;
     for (final DocumentType type : database.getSchema().getTypes()) {
+      // a table that a DROP TABLE set aside until its message ends holds no name (fork issue #339)
+      if (com.arcadedb.query.postgresql.catalog.TablesSetAside.isSetAside(type.getName()))
+        continue;
       if (DeclaredIndexes.of(type).containsKey(name))
         return true;
       final TableDefinition definition = TableDefinition.of(type);

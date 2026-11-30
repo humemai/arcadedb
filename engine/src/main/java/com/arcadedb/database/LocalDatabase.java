@@ -5105,6 +5105,11 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         // lost its pending delta with the crashed process (issue #11550). Handed to the scheduler thread, never run here
         schema.recoverPerRecordMaterializedViewsAfterOpen(recoveryPending);
 
+        // fork issue #339: a server that stopped inside a message of the postgresql language left the tables that a DROP TABLE of the
+        // message set aside; nothing is thrown
+        if (mode == ComponentFile.MODE.READ_WRITE)
+          com.arcadedb.query.postgresql.catalog.TablesSetAside.dropLeftovers(this);
+
         openedOn = lastUsedOn = lastUpdatedOn = System.currentTimeMillis();
 
         Profiler.INSTANCE.registerDatabase(this);

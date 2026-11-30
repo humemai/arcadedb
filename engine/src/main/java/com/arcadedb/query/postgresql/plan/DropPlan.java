@@ -33,6 +33,7 @@ import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.catalog.Sequences;
 import com.arcadedb.query.postgresql.catalog.Table;
 import com.arcadedb.query.postgresql.catalog.TableDefinition;
+import com.arcadedb.query.postgresql.catalog.TablesSetAside;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
@@ -67,7 +68,9 @@ import java.util.Set;
  * engine that serves another name, or the referring columns of a foreign key, stays; only the name goes.
  * <p>
  * The schema of the engine is not transactional and a rollback could not bring rows back, so the caller refuses both statements in
- * a transaction block, and a statement that would drop something while others follow it in a run (fork issue #335).
+ * a transaction block, and a statement that would drop something while others follow it in a run (fork issue #335). In a message
+ * of several statements, or the messages before one {@code Sync}, a table is set aside instead (fork issue #339): renamed to a
+ * hidden name, for the caller to drop when the message succeeds or to give its name back when it fails.
  */
 public final class DropPlan {
   /** One foreign key between columns that stands in the way of a drop: the type that declares it, and the key. */
@@ -82,16 +85,28 @@ public final class DropPlan {
   private final RelationalCatalog catalog;
   private final DropStatement     statement;
   private final boolean           followed;
+  private final boolean           aside;
+  /** the tables set aside: hidden name to name */
+  private final Map<String, String> setAside = new LinkedHashMap<>();
 
   /**
    * @param followed whether more statements follow in a transaction that a server opened (fork issue #335): a statement that
    *                 would drop something is then refused, after every check, and before anything changes
+   * @param aside    whether {@code DROP TABLE} runs in a message that the server ends (fork issue #339): the tables are then set
+   *                 aside, see {@link #setAside()}, and a table that a key or a link involves is refused
    */
-  public DropPlan(final Database database, final RelationalCatalog catalog, final DropStatement statement, final boolean followed) {
+  public DropPlan(final Database database, final RelationalCatalog catalog, final DropStatement statement, final boolean followed,
+      final boolean aside) {
     this.database = database;
     this.catalog = catalog;
     this.statement = statement;
     this.followed = followed;
+    this.aside = aside;
+  }
+
+  /** The tables that the statement set aside, hidden name to name, in the order it named them. */
+  public Map<String, String> setAside() {
+    return setAside;
   }
 
   /** Drops what the statement names; the answer has no column and no row. */
@@ -130,6 +145,8 @@ public final class DropPlan {
       return answer("DROP TABLE: no such table, nothing to do");
 
     final List<Dependency> keys = dependencies(dropped);
+    if (aside)
+      return setAside(dropped, keys);
     requireNothingFollows();
 
     final Deque<Runnable> undo = new ArrayDeque<>();
@@ -158,6 +175,28 @@ public final class DropPlan {
           undo.pop().run();
     }
     Sequences.drop(database, counters);
+    return answer("DROP TABLE " + String.join(", ", dropped.keySet()));
+  }
+
+  /**
+   * Renames each table to a hidden name, which the caller drops when the message succeeds (fork issue #339). A link table and a
+   * table that a foreign key involves are refused, as before: the names that keys and links keep would not follow.
+   */
+  private PostgreSQLResultSet setAside(final Map<String, DocumentType> dropped, final List<Dependency> keys) {
+    for (final DocumentType type : dropped.values())
+      if (type instanceof EdgeType || !keys.isEmpty() || !declaredKeys(type).isEmpty())
+        throw refused("DROP TABLE of a link table or of a table with a foreign key, followed by other statements of the same"
+                + " message, batch, or pipeline",
+            "A failure of a later statement would not bring back what it drops: send the DROP on its own, in autocommit");
+    try {
+      // the name is read before the rename, which changes it
+      for (final Map.Entry<String, DocumentType> each : dropped.entrySet())
+        setAside.put(TablesSetAside.setAside(each.getValue()), each.getKey());
+    } catch (final RuntimeException e) {
+      setAside.forEach((hidden, name) -> TablesSetAside.putBack(database, hidden, name));
+      setAside.clear();
+      throw WriteErrors.translate(e);
+    }
     return answer("DROP TABLE " + String.join(", ", dropped.keySet()));
   }
 
@@ -340,6 +379,8 @@ public final class DropPlan {
   /** The index of the name: one that {@code CREATE INDEX} named, else one of the engine on a table; {@code null} for neither. */
   private Found findIndex(final String name) {
     for (final DocumentType type : database.getSchema().getTypes()) {
+      if (TablesSetAside.isSetAside(type.getName()))
+        continue;
       final DeclaredIndexes.Index declared = DeclaredIndexes.of(type).get(name);
       if (declared != null)
         return new Found(type, name, declared);
