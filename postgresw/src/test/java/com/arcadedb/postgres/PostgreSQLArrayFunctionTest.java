@@ -55,7 +55,15 @@ class PostgreSQLArrayFunctionTest extends PostgreSQLSideBySideTestBase {
       "SELECT id, array_remove(tags, 'a') AS a, array_remove(tags, NULL) AS b, array_position(tags, NULL) AS c, array_append(tags, NULL) AS e"
           + " FROM f ORDER BY id",
       "SELECT array_to_string(ARRAY[1.5, 2.25], ';') AS a, array_to_string(ARRAY[true, false], ',') AS b,"
-          + " array_cat(NULL::int[], NULL::int[]) AS c, array_length(ARRAY[]::text[], 1) AS e");
+          + " array_cat(NULL::int[], NULL::int[]) AS c, array_length(ARRAY[]::text[], 1) AS e",
+      // the cast of an array to text, of one and two dimensions, with the quoting of array_out (fork issue #417)
+      "SELECT id, tags::text AS a, CAST(nums AS text) AS b FROM f ORDER BY id",
+      "SELECT ARRAY[1, 2]::text AS a, CAST(ARRAY[ARRAY[1, 2], ARRAY[3, 4]] AS text) AS b, ARRAY[true, false]::text AS c,"
+          + " ARRAY[1.5, 2.25]::text AS e",
+      "SELECT ARRAY['a b', 'c,d', 'e\"f', 'g\\h', '{x}', '', NULL, 'NULL', 'null', E'tab\\there']::text AS a,"
+          + " ARRAY[ARRAY['x y', NULL], ARRAY['', 'z']]::text AS b",
+      "SELECT ARRAY[date '2026-01-05']::text AS a, ARRAY[timestamp '2026-01-05 10:00']::text AS b, ARRAY[]::int[]::text AS c,"
+          + " NULL::int[]::text AS e");
 
   @Test
   void arrayFunctionsAnswerAsOnPostgreSql() throws Exception {
