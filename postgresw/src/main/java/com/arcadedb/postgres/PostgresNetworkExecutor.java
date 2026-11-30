@@ -2159,7 +2159,7 @@ public class PostgresNetworkExecutor extends Thread {
     final long callerTimeout = CommandTimeoutOverride.get();
     publishStatementTimeout();
     try (final QueryAdmissionGate.Ticket ignored = QueryAdmissionGate.getInstance().admit();
-        final RunningStatement ignoredStatement = startStatement(PostgresQueryLanguages.SQL, query)) {
+        final RunningStatement ignoredStatement = startStatement(language, query)) {
       return answerCatalogQuery(language, query, parameters);
     } finally {
       CommandTimeoutOverride.set(callerTimeout);

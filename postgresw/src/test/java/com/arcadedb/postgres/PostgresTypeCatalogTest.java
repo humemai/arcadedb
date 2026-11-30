@@ -1034,7 +1034,8 @@ class PostgresTypeCatalogTest {
       assertThat(all).hasSize(PostgresTypeCatalog.types().size() + 1);
       assertThat(all).extracting(row -> row.get(3)).doesNotHaveDuplicates();
       for (final PostgresType type : PostgresTypeCatalog.types())
-        assertThat(all).as(type.typeName).contains(List.of(type.isArrayType(), "b", type.typeName, type.code));
+        // void is the one pseudo-type (fork issue #422), every other one a base type
+        assertThat(all).as(type.typeName).contains(List.of(type.isArrayType(), type == PostgresType.VOID ? "p" : "b", type.typeName, type.code));
     }
 
     // Regression: #13730
