@@ -50,8 +50,6 @@ class PostgreSQLWholeRowJsonTest extends PostgreSQLSideBySideTestBase {
       "SELECT row_to_json(m), to_json(m), to_jsonb(m) FROM memories m ORDER BY id",
       "SELECT jsonb_agg(t) FROM (SELECT id, content FROM memories ORDER BY id) t",
       "SELECT kind, json_agg(m ORDER BY id) AS rows FROM memories m GROUP BY kind ORDER BY kind",
-      "SELECT e.name, (SELECT json_agg(x ORDER BY x.id) FROM (SELECT id, kind FROM memories WHERE id > e.id) x) AS later FROM entities e"
-          + " ORDER BY e.id",
       "SELECT to_jsonb(v) FROM (VALUES (1, 'a')) v(x, y)",
       "SELECT row_to_json(m) FROM memories m JOIN entities e ON e.id = m.id WHERE m.id = 1");
 

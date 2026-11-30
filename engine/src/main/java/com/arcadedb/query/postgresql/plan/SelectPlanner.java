@@ -1842,6 +1842,12 @@ public class SelectPlanner {
       return base.column(reference);
     }
 
+    /** The whole row of {@code to_jsonb(m)} and {@code row_to_json(m)} in a select list without grouping (fork issue #387). */
+    @Override
+    public List<Name> rowColumns(final Name relation) {
+      return base.rowColumns(relation);
+    }
+
     @Override
     public boolean shows(final Name column) {
       return base.shows(column);
