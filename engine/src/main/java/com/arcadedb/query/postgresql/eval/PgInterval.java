@@ -130,7 +130,7 @@ public record PgInterval(int months, int days, long micros) {
   public static PgInterval between(final long laterMicros, final long earlierMicros) {
     try {
       final long span = Math.subtractExact(laterMicros, earlierMicros);
-      return new PgInterval(Math.toIntExact(span / MICROS_PER_DAY), 0, span % MICROS_PER_DAY);
+      return new PgInterval(0, Math.toIntExact(span / MICROS_PER_DAY), span % MICROS_PER_DAY);
     } catch (final ArithmeticException e) {
       throw intervalOutOfRange();
     }
