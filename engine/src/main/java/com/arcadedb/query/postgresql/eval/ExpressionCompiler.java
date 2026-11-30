@@ -36,6 +36,7 @@ import com.arcadedb.serializer.json.JSONObject;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.nio.charset.StandardCharsets;
 import java.time.DateTimeException;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -2174,6 +2175,46 @@ public final class ExpressionCompiler {
       final Evaluable[] a = arguments(name, args, text, int4);
       return strictCall(text, a, v -> Text.repeat((String) v[0], (Integer) v[1]));
     }
+    case "split_part": {
+      final Evaluable[] a = arguments(name, args, text, text, int4);
+      return strictCall(text, a, v -> Text.splitPart((String) v[0], (String) v[1], (Integer) v[2]));
+    }
+    case "lpad":
+    case "rpad": {
+      final Evaluable[] a = args.length == 2 ? arguments(name, args, text, int4) : arguments(name, args, text, int4, text);
+      final boolean atStart = name.equals("lpad");
+      return strictCall(text, a,
+          v -> Text.pad((String) v[0], (Integer) v[1], v.length > 2 ? (String) v[2] : " ", atStart));
+    }
+    case "starts_with": {
+      final Evaluable[] a = arguments(name, args, text, text);
+      return strictCall(PgType.BOOL, a, v -> ((String) v[0]).startsWith((String) v[1]));
+    }
+    case "translate": {
+      final Evaluable[] a = arguments(name, args, text, text, text);
+      return strictCall(text, a, v -> Text.translate((String) v[0], (String) v[1], (String) v[2]));
+    }
+    case "ascii": {
+      final Evaluable[] a = arguments(name, args, text);
+      return strictCall(int4, a, v -> Text.ascii((String) v[0]));
+    }
+    case "chr": {
+      final Evaluable[] a = arguments(name, args, int4);
+      return strictCall(text, a, v -> Text.chr((Integer) v[0]));
+    }
+    case "md5": {
+      if (args.length == 1 && args[0].type() == PgType.BYTEA)
+        return strictCall(text, args, v -> Text.md5((byte[]) v[0]));
+      final Evaluable[] a = arguments(name, args, text);
+      return strictCall(text, a, v -> Text.md5(((String) v[0]).getBytes(StandardCharsets.UTF_8)));
+    }
+    case "date_trunc":
+      return dateTrunc(name, args);
+    case "to_timestamp": {
+      // the seconds since 1970; the form with a format is not here
+      final Evaluable[] a = arguments(name, args, PgType.FLOAT8);
+      return strictCall(PgType.TIMESTAMPTZ, a, v -> Functions.toTimestamp((Double) v[0]));
+    }
     case "concat":
     case "concat_ws":
       return concatFunction(name, args);
@@ -2310,6 +2351,25 @@ public final class ExpressionCompiler {
         return null;
       return part ? (Object) Functions.datePart(unit, v) : Functions.extract(unit, v);
     }, value);
+  }
+
+  /**
+   * {@code date_trunc(field, value)} over a {@code timestamp} or a {@code timestamptz}. As in PostgreSQL, a {@code date} is read
+   * as a {@code timestamptz}, and a value of unknown type fits both forms, so it is {@code 42725}. The form with a time zone as
+   * third argument is not here.
+   */
+  private Evaluable dateTrunc(final String name, final Evaluable[] args) {
+    if (args.length != 2)
+      throw PostgreSQLEvaluationException.noFunction(name, types(args));
+    final Evaluable field = require(args[0], PgType.TEXT, name, args);
+    final PgType given = args[1].type();
+    if (given == PgType.UNKNOWN)
+      throw new PostgreSQLEvaluationException("42725", "function date_trunc(" + args[0].type().displayName()
+          + ", unknown) is not unique. Hint: Could not choose a best candidate function. You might need to add explicit type casts.");
+    if (!given.isDateTime())
+      throw PostgreSQLEvaluationException.noFunction(name, types(args));
+    final PgType type = given == PgType.TIMESTAMP ? PgType.TIMESTAMP : PgType.TIMESTAMPTZ;
+    return strictCall(type, new Evaluable[] { field, args[1] }, v -> Functions.dateTrunc((String) v[0], v[1]));
   }
 
   // ---- COALESCE and the other keyword functions ----
