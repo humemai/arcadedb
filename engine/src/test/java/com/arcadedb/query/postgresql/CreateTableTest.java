@@ -319,8 +319,7 @@ class CreateTableTest extends TestHelper {
       "CREATE TABLE t (source_id text NOT NULL REFERENCES person (rid) ON DELETE CASCADE)",
       "CREATE TABLE t (source_id text NOT NULL REFERENCES person (rid), target_id text NOT NULL REFERENCES person (rid))",
       "CREATE TABLE t (source_id text REFERENCES person (rid) ON DELETE CASCADE, target_id text REFERENCES person (rid) ON DELETE CASCADE)",
-      "CREATE TABLE t (source_id text NOT NULL REFERENCES person (rid) MATCH FULL, target_id text NOT NULL)",
-      "CREATE TABLE t (source_id text NOT NULL UNIQUE REFERENCES person (rid) ON DELETE CASCADE, target_id text NOT NULL REFERENCES person (rid) ON DELETE CASCADE)" })
+      "CREATE TABLE t (source_id text NOT NULL REFERENCES person (rid) MATCH FULL, target_id text NOT NULL)" })
   void whatTheEngineCannotKeepIsNotSupportedWithItsPosition(final String statement) {
     run(PERSON);
 

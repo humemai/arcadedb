@@ -738,7 +738,7 @@ public final class RelationalCatalog {
 
   /**
    * The unique keys: unique key indexes (LSM tree or hash, not full text, vector, geospatial or columnar) whose properties are all
-   * columns, and the endpoint pair of a regular edge type declared UNIQUE.
+   * columns or endpoints, and the endpoint pair of a regular edge type declared UNIQUE.
    */
   private static List<Table.Key> uniqueKeys(final DocumentType type, final String table, final Map<String, String> shownByProperty,
       final boolean uniqueEndpoints) {
@@ -750,7 +750,10 @@ public final class RelationalCatalog {
           continue;
         final List<String> columns = new ArrayList<>();
         for (final String property : index.getPropertyNames()) {
-          final String shown = shownByProperty.get(property);
+          // an index over an endpoint and other properties is a key over source_id or target_id (fork issue #228)
+          final String shown = type instanceof EdgeType && Property.OUT_PROPERTY.equals(property) ? Column.SOURCE_ID
+              : type instanceof EdgeType && Property.IN_PROPERTY.equals(property) ? Column.TARGET_ID
+              : shownByProperty.get(property);
           if (shown == null) {
             columns.clear();
             break;

@@ -90,7 +90,6 @@ public final class PostgreSQLHints {
     rule("This value cannot be written to the column", SQL_WRITES);
     // CREATE TABLE
     rule("A table with no column", "Declare at least one column");
-    rule("A key over an end of an edge", "Declare the key over both ends, (source_id, target_id), or leave it out");
     rule("A key over a column of type", "Declare the key over a column of a type such as text, bigint or date");
     rule("A table in the schema", "Leave the schema out, or write public");
     rule("An index on a table of the schema", "Leave the schema out, or write public");
