@@ -1343,6 +1343,228 @@ public final class ExpressionCompiler {
   }
 
   /** The elements of an array of {@code from} as elements of {@code to}; {@code from} is {@code null} when the array says no type. */
+  /**
+   * The functions of arrays of one dimension (fork issue #242). The array argument has to have a type: a string literal there is
+   * {@code 42804}, as PostgreSQL cannot tell its type either. An array of two dimensions is refused when a row holds one.
+   */
+  private Evaluable arrayFunction(final String name, final Evaluable[] args) {
+    final PgType text = PgType.TEXT;
+    if (name.equals("string_to_array")) {
+      if (args.length != 2 && args.length != 3)
+        throw PostgreSQLEvaluationException.noFunction(name, types(args));
+      final Evaluable[] a = args.length == 2 ? arguments(name, args, text, text) : arguments(name, args, text, text, text);
+      // the delimiter and the text of a NULL element may be NULL; the text may not
+      return new Evaluable.Node(PgType.ARRAY, "_text", row -> {
+        final String value = (String) a[0].eval(row);
+        return value == null ? null
+            : stringToArray(value, (String) a[1].eval(row), a.length > 2 ? (String) a[2].eval(row) : null);
+      }, a);
+    }
+    final int arrayAt = name.equals("array_prepend") ? 1 : 0;
+    if (args.length < 1 || arrayAt >= args.length)
+      throw PostgreSQLEvaluationException.noFunction(name, types(args));
+    final Evaluable array = args[arrayAt];
+    if (array.type() == PgType.UNKNOWN)
+      throw new PostgreSQLEvaluationException("42804", "could not determine polymorphic type because input has type unknown");
+    if (array.type() != PgType.ARRAY)
+      throw PostgreSQLEvaluationException.noFunction(name, types(args));
+    final PgType element = ValueInput.elementType(array.typeName());
+    if (element == null || element == PgType.ARRAY)
+      throw PostgreSQLEvaluationException.unsupported("The function " + name + " of an array of " + array.typeName()
+          + " is not supported by the postgresql language");
+    final String arrayType = "_" + element.typeName();
+    switch (name) {
+    case "cardinality": {
+      if (args.length != 1)
+        throw PostgreSQLEvaluationException.noFunction(name, types(args));
+      return strictCall(PgType.INT4, args, v -> oneDimension(name, v[0], element).size());
+    }
+    case "array_length":
+    case "array_upper":
+    case "array_lower": {
+      final Evaluable[] a = new Evaluable[] { array, args.length == 2 ? require(args[1], PgType.INT4, name, args) : null };
+      if (args.length != 2)
+        throw PostgreSQLEvaluationException.noFunction(name, types(args));
+      return strictCall(PgType.INT4, a, v -> {
+        final int size = oneDimension(name, v[0], element).size();
+        if (size == 0 || (Integer) v[1] != 1)
+          return null;
+        return name.equals("array_lower") ? 1 : size;
+      });
+    }
+    case "array_to_string": {
+      if (args.length != 2 && args.length != 3)
+        throw PostgreSQLEvaluationException.noFunction(name, types(args));
+      final Evaluable separator = require(args[1], text, name, args);
+      final Evaluable nulls = args.length == 3 ? require(args[2], text, name, args) : null;
+      final Evaluable[] inputs = nulls == null ? new Evaluable[] { array, separator } : new Evaluable[] { array, separator, nulls };
+      return new Evaluable.Node(text, row -> {
+        final Object value = array.eval(row);
+        final Object between = separator.eval(row);
+        if (value == null || between == null)
+          return null;
+        final String forNull = nulls == null ? null : (String) nulls.eval(row);
+        final StringBuilder out = new StringBuilder();
+        boolean any = false;
+        for (final Object item : oneDimension(name, value, element)) {
+          if (item == null && forNull == null)
+            continue;
+          if (any)
+            out.append((String) between);
+          out.append(item == null ? forNull : elementText(item, element));
+          any = true;
+        }
+        return out.toString();
+      }, inputs);
+    }
+    case "array_append":
+    case "array_prepend":
+    case "array_remove":
+    case "array_position": {
+      final int itemAt = arrayAt == 0 ? 1 : 0;
+      if (args.length != 2 && !(name.equals("array_position") && args.length == 3))
+        throw PostgreSQLEvaluationException.noFunction(name, types(args));
+      final Evaluable item = require(args[itemAt], element, name, args);
+      final Evaluable start = args.length == 3 ? require(args[2], PgType.INT4, name, args) : null;
+      final Evaluable[] inputs = start == null ? new Evaluable[] { array, item } : new Evaluable[] { array, item, start };
+      return new Evaluable.Node(name.equals("array_position") ? PgType.INT4 : PgType.ARRAY,
+          name.equals("array_position") ? PgType.INT4.typeName() : arrayType, row -> {
+        final Object value = array.eval(row);
+        final Object one = item.eval(row);
+        if (value == null && !name.startsWith("array_append") && !name.equals("array_prepend"))
+          return null;
+        final List<Object> items = value == null ? new ArrayList<>() : new ArrayList<>(oneDimension(name, value, element));
+        switch (name) {
+        case "array_append" -> items.add(one);
+        case "array_prepend" -> items.add(0, one);
+        case "array_remove" -> items.removeIf(each -> sameElement(each, one));
+        default -> {
+          final Object from = start == null ? Integer.valueOf(1) : start.eval(row);
+          if (from == null)
+            throw new PostgreSQLEvaluationException("22004", "initial position must not be null");
+          for (int i = Math.max((Integer) from, 1) - 1; i < items.size(); i++)
+            if (sameElement(items.get(i), one))
+              return i + 1;
+          return null;
+        }
+        }
+        return items;
+      }, inputs);
+    }
+    case "array_cat": {
+      if (args.length != 2)
+        throw PostgreSQLEvaluationException.noFunction(name, types(args));
+      final Evaluable other = args[1].type() == PgType.UNKNOWN ? require(args[1], PgType.ARRAY, name, args) : args[1];
+      if (other.type() != PgType.ARRAY || ValueInput.elementType(other.typeName()) != element)
+        throw PostgreSQLEvaluationException.noFunction(name, types(args));
+      return new Evaluable.Node(PgType.ARRAY, arrayType, row -> {
+        final Object first = array.eval(row);
+        final Object second = other.eval(row);
+        if (first == null || second == null)
+          return first == null ? second : first;
+        final List<Object> items = new ArrayList<>(oneDimension(name, first, element));
+        items.addAll(oneDimension(name, second, element));
+        return items;
+      }, array, other);
+    }
+    default:
+      throw PostgreSQLEvaluationException.noFunction(name, types(args));
+    }
+  }
+
+  /**
+   * {@code string_to_array}: the parts of the text between the delimiters, each character for a {@code NULL} delimiter, the whole
+   * text for an empty one, and no part of an empty text. A part equal to {@code nullText} is {@code NULL}.
+   */
+  private static List<Object> stringToArray(final String value, final String delimiter, final String nullText) {
+    final List<Object> parts = new ArrayList<>();
+    if (value.isEmpty())
+      return parts;
+    if (delimiter == null)
+      value.codePoints().forEach(c -> parts.add(new String(Character.toChars(c))));
+    else if (delimiter.isEmpty())
+      parts.add(value);
+    else
+      for (int from = 0; ; ) {
+        final int at = value.indexOf(delimiter, from);
+        parts.add(value.substring(from, at < 0 ? value.length() : at));
+        if (at < 0)
+          break;
+        from = at + delimiter.length();
+      }
+    if (nullText != null)
+      parts.replaceAll(part -> nullText.equals(part) ? null : part);
+    return parts;
+  }
+
+  /** The elements of an array of one dimension; an array of two dimensions is refused. */
+  private static List<Object> oneDimension(final String function, final Object array, final PgType element) {
+    final List<Object> items = elements(array, element);
+    for (final Object item : items)
+      if (item instanceof List)
+        throw PostgreSQLEvaluationException.unsupported("The function " + function
+            + " of an array of two dimensions is not supported by the postgresql language");
+    return items;
+  }
+
+  /** Whether two elements are not distinct: two NULLs are the same, a number is compared by its value. */
+  private static boolean sameElement(final Object a, final Object b) {
+    if (a == null || b == null)
+      return a == b;
+    if (a instanceof Number x && b instanceof Number y)
+      return new BigDecimal(x.toString()).compareTo(new BigDecimal(y.toString())) == 0;
+    return a.equals(b);
+  }
+
+  /**
+   * The text of an array as {@code array_out} writes it: {@code NULL} for a null element, and an element in double quotes, with
+   * a backslash before a quote or a backslash, when it is empty, the word {@code NULL} in any case, or holds a brace, a comma, a
+   * double quote, a backslash, or white space.
+   */
+  private static String arrayText(final Object array, final PgType element) {
+    final StringBuilder out = new StringBuilder("{");
+    for (final Object item : ValueInput.asList(array)) {
+      if (out.length() > 1)
+        out.append(',');
+      if (item == null || item == JSONObject.NULL) {
+        out.append("NULL");
+        continue;
+      }
+      if (item instanceof java.util.Collection<?>) {
+        out.append(arrayText(item, element));
+        continue;
+      }
+      final String text = elementText(Casts.fromEngine(item, element), element);
+      boolean quoted = text.isEmpty() || text.equalsIgnoreCase("NULL");
+      for (int i = 0; !quoted && i < text.length(); i++) {
+        final char c = text.charAt(i);
+        quoted = c == '{' || c == '}' || c == ',' || c == '"' || c == '\\' || c == ' ' || c >= '\t' && c <= '\r';
+      }
+      if (!quoted) {
+        out.append(text);
+        continue;
+      }
+      out.append('"');
+      for (int i = 0; i < text.length(); i++) {
+        final char c = text.charAt(i);
+        if (c == '"' || c == '\\')
+          out.append('\\');
+        out.append(c);
+      }
+      out.append('"');
+    }
+    return out.append('}').toString();
+  }
+
+  /** The text of an element as the output function of its type writes it: a boolean is t or f. */
+  private static String elementText(final Object item, final PgType element) {
+    if (element == PgType.BOOL)
+      return (Boolean) item ? "t" : "f";
+    if (element == PgType.INTERVAL || element == PgType.JSONB)
+      return item.toString();
+    return element.isString() ? item.toString() : Casts.toText(item, element);
+  }
+
   private static List<Object> converted(final Object array, final PgType from, final PgType to) {
     final PgType source = from == null ? to : from;
     final List<Object> items = elements(array, source);
@@ -2128,6 +2350,16 @@ public final class ExpressionCompiler {
       return new Evaluable.Constant(target,
           target == PgType.JSONB ? ValueInput.toJson(constant.value()) : Casts.cast(constant.value(), PgType.ARRAY, target, typmod));
     final PgType from = operand.type();
+    if (from == PgType.ARRAY && target.isString()) {
+      // the text that array_out writes, of one or two dimensions (fork issue #417)
+      final PgType element = ValueInput.elementType(operand.typeName());
+      if (element == null)
+        throw new PostgreSQLEvaluationException("42846", "cannot cast type " + operand.typeName() + " to " + target.displayName());
+      return new Evaluable.Node(target, row -> {
+        final Object value = operand.eval(row);
+        return value == null ? null : Casts.cast(arrayText(value, element), PgType.TEXT, target, typmod);
+      }, operand);
+    }
     final boolean betweenJson = from == PgType.JSON && target == PgType.JSONB || from == PgType.JSONB && target == PgType.JSON;
     final boolean possible = from == target || (target == PgType.VECTOR && from == PgType.ARRAY) || from == PgType.UNKNOWN
         || (target.isString() && (!from.isOpaque() || from == PgType.JSONB || from == PgType.JSON)) || from.isString() || betweenJson
@@ -2591,6 +2823,18 @@ public final class ExpressionCompiler {
       final Evaluable[] a = arguments(name, args, text);
       return strictCall(text, a, v -> Text.md5(((String) v[0]).getBytes(StandardCharsets.UTF_8)));
     }
+    case "string_to_array":
+    case "array_to_string":
+    case "array_length":
+    case "array_upper":
+    case "array_lower":
+    case "cardinality":
+    case "array_append":
+    case "array_prepend":
+    case "array_cat":
+    case "array_remove":
+    case "array_position":
+      return arrayFunction(name, args);
     case "date_trunc":
       return dateTrunc(name, args);
     case "to_char":
