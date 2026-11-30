@@ -386,9 +386,19 @@ class PostgreSQLCatalogTest extends PostgresWireProtocolTestBase {
           .containsExactly("177");
       assertThat(query(connection, "SELECT o.opcname, a.amname FROM pg_catalog.pg_opclass o JOIN pg_catalog.pg_am a "
           + "ON a.oid = o.opcmethod WHERE o.opcname = 'kd_point_ops'")).containsExactly("kd_point_ops|spgist");
+      // pg_extension lists vector alone, as CREATE EXTENSION vector makes it on PostgreSQL 18, and no plpgsql (fork issue #247,
+      // decided): the agent measure's C16 and K271 are kept differences
+      assertThat(query(connection, "SELECT extname, extversion, extnamespace, extowner FROM pg_catalog.pg_extension ORDER BY 1"))
+          .containsExactly("vector|" + PostgresCatalog.VECTOR_EXTENSION_VERSION + "|2200|10");
+      assertThat(query(connection, "SELECT extname FROM pg_extension WHERE extname = 'vector'")).containsExactly("vector");
+      assertThat(query(connection, "SELECT count(*) FROM pg_extension WHERE extname = 'plpgsql'")).containsExactly("0");
+      assertThat(query(connection, "SELECT n.nspname FROM pg_catalog.pg_extension e JOIN pg_catalog.pg_namespace n "
+          + "ON n.oid = e.extnamespace")).containsExactly("public");
     }
     try (final Connection connection = connect(null)) {
       assertThatThrownBy(() -> query(connection, "SELECT oid, opcname FROM pg_catalog.pg_opclass WHERE NOT opcdefault"))
+          .isInstanceOf(SQLException.class).extracting(e -> ((SQLException) e).getSQLState()).isEqualTo("0A000");
+      assertThatThrownBy(() -> query(connection, "SELECT extname FROM pg_catalog.pg_extension"))
           .isInstanceOf(SQLException.class).extracting(e -> ((SQLException) e).getSQLState()).isEqualTo("0A000");
     }
   }
