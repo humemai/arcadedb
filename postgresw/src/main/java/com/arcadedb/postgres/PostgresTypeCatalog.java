@@ -397,7 +397,8 @@ public class PostgresTypeCatalog {
       case "typelem" -> type.elementCode;
       case "typarray" -> type.arrayCode;
       case "typdelim" -> ",";
-      case "typtype" -> "b";           // base type: none of these is a composite, a domain or an enum
+      // base type: none of these is a composite, a domain or an enum; void is a pseudo-type (fork issue #422)
+      case "typtype" -> type == PostgresType.VOID ? "p" : "b";
       case "typcategory" -> category(type);
       case "typlen" -> type.size;
       case "typinput" -> ioFunction(type, "in");
@@ -530,6 +531,7 @@ public class PostgresTypeCatalog {
       case VARCHAR, TEXT, BPCHAR, NAME -> "S";
       case CHAR -> "Z"; // the single-byte internal "char", which PostgreSQL files as an internal-use type
       case INT2VECTOR -> "A";
+      case VOID -> "P"; // a pseudo-type
       default -> "U"; // user-defined, which is where PostgreSQL itself files json, jsonb and bytea
     };
   }

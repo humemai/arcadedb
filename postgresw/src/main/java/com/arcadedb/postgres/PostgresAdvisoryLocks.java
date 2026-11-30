@@ -33,6 +33,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.LongSupplier;
 
 /**
  * The advisory lock table of one database of one server (fork issue #382), as PostgreSQL 18 keeps it:
@@ -47,7 +48,14 @@ import java.util.concurrent.ConcurrentHashMap;
  * with {@code 40P01} if it does.</li>
  * </ul>
  * Every state change happens under the table's monitor. A waiting session wakes on every release and at least every 100 ms, to
- * notice a cancelled statement ({@code CancelRequest}, {@code pg_cancel_backend}), which fails it with {@code 57014}.
+ * notice a cancelled statement ({@code CancelRequest}, {@code pg_cancel_backend}), which fails it with {@code 57014}, and ends
+ * its wait when the session's {@code lock_timeout} ({@code 55P03}) or {@code statement_timeout} ({@code 57014}) passes (fork
+ * issue #422).
+ * <p>
+ * A statement that the server runs again after a write conflict takes each lock once (fork issue #422): what a failed run took
+ * stays held, the next run takes it over instead of taking it again, and what the last run did not take again is released when
+ * the statement ends. An unlock of a failed run is counted for the unlock of the next run, as the lock it released cannot be
+ * taken back: another session may hold it by then.
  * <p>
  * The table is the server's: sessions of another server of a cluster do not see it.
  */
@@ -80,6 +88,10 @@ final class PostgresAdvisoryLocks {
   private record Waiter(Session session, Key key, boolean shared) {
   }
 
+  /** One hold that a run of a statement took or released. */
+  private record Taken(Key key, boolean shared, boolean transaction) {
+  }
+
   private final Map<Key, Map<Session, Hold>> holders = new HashMap<>();
   private final Map<Key, List<Waiter>>        queues  = new HashMap<>();
 
@@ -91,35 +103,134 @@ final class PostgresAdvisoryLocks {
     return TABLES.computeIfAbsent(server + '\u0000' + database, name -> new PostgresAdvisoryLocks());
   }
 
-  /** A session of a new connection. */
-  Session newSession() {
-    return new Session();
+  /**
+   * A session of a new connection, whose waits end when {@code lockTimeout} or {@code statementTimeout} (milliseconds, {@code 0}
+   * for none) passes.
+   */
+  Session newSession(final LongSupplier lockTimeout, final LongSupplier statementTimeout) {
+    return new Session(lockTimeout, statementTimeout);
   }
 
   /** The advisory locks of one connection. */
   final class Session implements AdvisoryLocks.Session {
     /** The keys the session holds something of. */
-    private final Set<Key> keys = new HashSet<>();
-    private       Waiter   waiting;
+    private final Set<Key>     keys = new HashSet<>();
+    private final LongSupplier lockTimeout;
+    private final LongSupplier statementTimeout;
+    private       Waiter       waiting;
+    /** The warnings not sent yet, {@code null} when there is none. */
+    private       List<String> warnings;
+    // A statement that may be run again (null otherwise): what this run took and released, what the failed runs before it took
+    // and this run has not taken again, and what they released and this run has not released again
+    private       List<Taken>  granted;
+    private       List<Taken>  released;
+    private       List<Taken>  kept;
+    private       List<Taken>  credits;
+    private       int          warningsBeforeRun;
+
+    private Session(final LongSupplier lockTimeout, final LongSupplier statementTimeout) {
+      this.lockTimeout = lockTimeout;
+      this.statementTimeout = statementTimeout;
+    }
 
     @Override
     public void lock(final long key, final int space, final boolean shared, final boolean transaction) {
-      acquire(this, new Key(space, key), shared, transaction, true);
+      final Taken taken = new Taken(new Key(space, key), shared, transaction);
+      if (takeOver(taken))
+        return;
+      acquire(this, taken.key(), shared, transaction, true);
+      if (granted != null)
+        granted.add(taken);
     }
 
     @Override
     public boolean tryLock(final long key, final int space, final boolean shared, final boolean transaction) {
-      return acquire(this, new Key(space, key), shared, transaction, false);
+      final Taken taken = new Taken(new Key(space, key), shared, transaction);
+      if (takeOver(taken))
+        return true;
+      if (!acquire(this, taken.key(), shared, transaction, false))
+        return false;
+      if (granted != null)
+        granted.add(taken);
+      return true;
     }
 
     @Override
     public boolean unlock(final long key, final int space, final boolean shared) {
-      return release(this, new Key(space, key), shared);
+      final Taken taken = new Taken(new Key(space, key), shared, false);
+      if (credits != null && credits.remove(taken)) {
+        released.add(taken);
+        return true;
+      }
+      if (release(this, taken.key(), shared, false)) {
+        if (released != null)
+          released.add(taken);
+        return true;
+      }
+      // PostgreSQL's warning, SQLSTATE 01000
+      if (warnings == null)
+        warnings = new ArrayList<>(1);
+      warnings.add("you don't own a lock of type " + (shared ? "ShareLock" : "ExclusiveLock"));
+      return false;
     }
 
     @Override
     public void unlockAll() {
       releaseAll(this, true, false);
+      // the session-level holds of the failed runs went too; a run again releases them all again
+      if (granted != null) {
+        granted.removeIf(taken -> !taken.transaction());
+        kept.removeIf(taken -> !taken.transaction());
+        credits.clear();
+      }
+    }
+
+    /** Whether a failed run of the statement took {@code taken}, which this run then takes over. */
+    private boolean takeOver(final Taken taken) {
+      if (kept == null || !kept.remove(taken))
+        return false;
+      granted.add(taken);
+      return true;
+    }
+
+    /** The warnings to send, and none after: {@code null} when there is none. */
+    List<String> takeWarnings() {
+      final List<String> taken = warnings;
+      warnings = null;
+      return taken;
+    }
+
+    /** A statement that may be run again after a write conflict starts. */
+    void startStatement() {
+      granted = new ArrayList<>(2);
+      released = new ArrayList<>(2);
+      kept = new ArrayList<>(2);
+      credits = new ArrayList<>(2);
+      warningsBeforeRun = warnings == null ? 0 : warnings.size();
+    }
+
+    /** The run of the statement failed and it is run again: what the run took stays held for the next one. */
+    void runAgain() {
+      // a hold that the run took and released again is not held
+      for (final Iterator<Taken> it = released.iterator(); it.hasNext(); )
+        if (granted.remove(it.next()))
+          it.remove();
+      kept.addAll(granted);
+      credits.addAll(released);
+      granted.clear();
+      released.clear();
+      // the warnings of a failed run are the next run's to send
+      if (warnings != null)
+        warnings.subList(warningsBeforeRun, warnings.size()).clear();
+    }
+
+    /** The statement ended: what a failed run took and the last run did not take again is released. */
+    void endStatement() {
+      final List<Taken> left = kept;
+      granted = released = kept = credits = null;
+      if (left != null)
+        for (final Taken taken : left)
+          release(this, taken.key(), taken.shared(), taken.transaction());
     }
 
     /** The transaction ended, committed or rolled back: its transaction-level locks go. */
@@ -147,6 +258,10 @@ final class PostgresAdvisoryLocks {
     session.waiting = waiter;
     final RunningQuery statement = RunningQuery.current();
     final String function = transaction ? "pg_advisory_xact_lock" : "pg_advisory_lock";
+    // lock_timeout counts from the start of the wait, statement_timeout from the start of the statement
+    final long lockTimeout = session.lockTimeout.getAsLong();
+    final long statementTimeout = session.statementTimeout.getAsLong();
+    final long ranBefore = statement != null ? statement.getElapsedMillis() : 0;
     try {
       final long start = System.nanoTime();
       boolean checked = false;
@@ -158,6 +273,12 @@ final class PostgresAdvisoryLocks {
           return true;
         }
         final long waited = (System.nanoTime() - start) / 1_000_000;
+        final long lockLeft = lockTimeout > 0 ? lockTimeout - waited : Long.MAX_VALUE;
+        final long statementLeft = statementTimeout > 0 ? statementTimeout - ranBefore - waited : Long.MAX_VALUE;
+        if (statementLeft <= 0 && statementLeft <= lockLeft)
+          throw new PostgreSQLEvaluationException("57014", "canceling statement due to statement timeout");
+        if (lockLeft <= 0)
+          throw new PostgreSQLEvaluationException("55P03", "canceling statement due to lock timeout");
         if (!checked && waited >= DEADLOCK_TIMEOUT_MS) {
           // once, as PostgreSQL runs the check once when deadlock_timeout expires
           checked = true;
@@ -165,7 +286,8 @@ final class PostgresAdvisoryLocks {
             throw new PostgreSQLEvaluationException("40P01", "deadlock detected");
           continue;
         }
-        wait(checked ? WAKE_MS : Math.max(1, Math.min(WAKE_MS, DEADLOCK_TIMEOUT_MS - waited)));
+        final long deadlockLeft = checked ? Long.MAX_VALUE : DEADLOCK_TIMEOUT_MS - waited;
+        wait(Math.max(1, Math.min(Math.min(WAKE_MS, deadlockLeft), Math.min(lockLeft, statementLeft))));
       }
     } catch (final InterruptedException e) {
       Thread.currentThread().interrupt();
@@ -249,15 +371,27 @@ final class PostgresAdvisoryLocks {
     session.keys.add(key);
   }
 
-  private synchronized boolean release(final Session session, final Key key, final boolean shared) {
+  /** Releases one hold of the key in the mode and at the level: {@code false} when the session has none. */
+  private synchronized boolean release(final Session session, final Key key, final boolean shared, final boolean transaction) {
     final Map<Session, Hold> held = holders.get(key);
     final Hold hold = held != null ? held.get(session) : null;
-    if (hold == null || (shared ? hold.sessionShared : hold.sessionExclusive) == 0)
+    if (hold == null)
       return false;
-    if (shared)
-      hold.sessionShared--;
-    else
-      hold.sessionExclusive--;
+    if (transaction) {
+      if ((shared ? hold.transactionShared : hold.transactionExclusive) == 0)
+        return false;
+      if (shared)
+        hold.transactionShared--;
+      else
+        hold.transactionExclusive--;
+    } else {
+      if ((shared ? hold.sessionShared : hold.sessionExclusive) == 0)
+        return false;
+      if (shared)
+        hold.sessionShared--;
+      else
+        hold.sessionExclusive--;
+    }
     if (hold.empty())
       forget(session, key, held);
     notifyAll();

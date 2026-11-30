@@ -535,7 +535,9 @@ public class PostgresNetworkExecutor extends Thread {
 
       // The connection's advisory locks (fork issue #382): its statements run on this thread, its transactions end where the
       // session settings end theirs, and the finally below releases what is left when the connection ends
-      advisoryLocks = PostgresAdvisoryLocks.of(server.getServerName(), databaseName).newSession();
+      // A wait ends when the session's lock_timeout or the statement's timeout passes (fork issue #422)
+      advisoryLocks = PostgresAdvisoryLocks.of(server.getServerName(), databaseName)
+          .newSession(sessionSettings::lockTimeoutMillis, () -> CommandTimeoutOverride.effectiveTimeout((DatabaseInternal) database));
       AdvisoryLocks.set(advisoryLocks);
       sessionSettings.onTransactionEnd(advisoryLocks::endTransaction);
 
@@ -5294,6 +5296,7 @@ public class PostgresNetworkExecutor extends Thread {
   }
 
   private void writeError(final ERROR_SEVERITY severity, final String errorMessage, final String errorCode) {
+    writeWarnings();
     try {
       final String sev = severity.toString();
       // The character position of the error in the statement the client sent, counted from 1, for an error of the postgresql
@@ -5492,6 +5495,7 @@ public class PostgresNetworkExecutor extends Thread {
    * #11312, #11313): see {@link PostgresCommandTag}.
    */
   private void writeCommandComplete(final Statement statement, final String queryText, final long resultSetCount) {
+    writeWarnings();
     final String tag = PostgresCommandTag.of(statement, queryText, resultSetCount);
     writeMessage("command complete",
         () -> writeString(tag), 'C', 4 + tag.length() + 1);
@@ -5758,7 +5762,34 @@ public class PostgresNetworkExecutor extends Thread {
 
   /** A CommandComplete with this tag. */
   private void writeCommandCompleteTag(final String tag) {
+    writeWarnings();
     writeMessage("command complete", () -> writeString(tag), 'C', 4 + tag.length() + 1);
+  }
+
+  /**
+   * Sends the warnings the statement raised, each as a NoticeResponse of the severity {@code WARNING} and the SQLSTATE
+   * {@code 01000}, before its CommandComplete or its ErrorResponse (fork issue #422): the unlock of an advisory lock that the
+   * session does not hold.
+   */
+  private void writeWarnings() {
+    final List<String> warnings = advisoryLocks != null ? advisoryLocks.takeWarnings() : null;
+    if (warnings == null)
+      return;
+    for (final String warning : warnings) {
+      final int length = 4 + 2 * (1 + "WARNING".length() + 1) + 1 + "01000".length() + 1 + 1
+          + warning.getBytes(StandardCharsets.UTF_8).length + 1 + 1;
+      writeMessage("notice", () -> {
+        channel.writeByte((byte) 'S');
+        writeString("WARNING");
+        channel.writeByte((byte) 'V');
+        writeString("WARNING");
+        channel.writeByte((byte) 'C');
+        writeString("01000");
+        channel.writeByte((byte) 'M');
+        writeString(warning);
+        channel.writeByte((byte) 0);
+      }, 'N', length);
+    }
   }
 
   /**

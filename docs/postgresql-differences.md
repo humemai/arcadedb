@@ -103,15 +103,14 @@ What stays different from PostgreSQL:
 
 ### Advisory locks
 
-To make two writers wait for each other, take an advisory lock first: `SELECT pg_advisory_xact_lock(key)` at the start of the transaction. Over the PostgreSQL protocol the server keeps a lock table as PostgreSQL 18 does (`PostgreSQLAdvisoryLockTest`, fork issue [#382](https://github.com/humemai/arcadedb/issues/382)): `pg_advisory_lock`, `pg_try_advisory_lock`, `pg_advisory_unlock`, their `_shared` forms, the `_xact_` forms of the first two, and `pg_advisory_unlock_all`, with a `bigint` key or two `integer` keys. Session locks end with the connection, transaction locks with the transaction. A wait that closes a cycle fails with `40P01` after one second, and a cancelled wait with `57014`. Row locks (`FOR UPDATE`, `FOR SHARE`, `SKIP LOCKED`, `NOWAIT`) stay `0A000`.
+To make two writers wait for each other, take an advisory lock first: `SELECT pg_advisory_xact_lock(key)` at the start of the transaction. Over the PostgreSQL protocol the server keeps a lock table as PostgreSQL 18 does (`PostgreSQLAdvisoryLockTest`, fork issue [#382](https://github.com/humemai/arcadedb/issues/382)): `pg_advisory_lock`, `pg_try_advisory_lock`, `pg_advisory_unlock`, their `_shared` forms, the `_xact_` forms of the first two, and `pg_advisory_unlock_all`, with a `bigint` key or two `integer` keys. Session locks end with the connection, transaction locks with the transaction. A wait that closes a cycle fails with `40P01` after one second, a wait longer than `lock_timeout` with `55P03`, one that outlasts `statement_timeout` or is cancelled with `57014`. The lock functions without a value answer a `void` column, and `pg_advisory_unlock` of a lock the session does not hold answers `false` with PostgreSQL's warning (`01000`, `you don't own a lock of type ExclusiveLock`). A write that the server runs again after a write conflict (see above) takes each lock once, as its one run on PostgreSQL does (fork issue [#422](https://github.com/humemai/arcadedb/issues/422)). Row locks (`FOR UPDATE`, `FOR SHARE`, `SKIP LOCKED`, `NOWAIT`) stay `0A000`.
 
 | | PostgreSQL 18 | `postgresql` |
 | --- | --- | --- |
 | Where the locks are | one table for the database | one table for each database of each server: in a cluster, sessions on different servers do not see each other's locks |
 | Through the engine API (`db.command`) | (no such API) | `0A000`: a lock needs a connection that ends |
-| `pg_advisory_unlock` of a lock the session does not hold | `false` and `WARNING: you don't own a lock` | `false`, no warning |
-| The value of `pg_advisory_lock` and the other void functions | a `void` column | a `text` column with the empty text |
-| `lock_timeout`, `deadlock_timeout`, and `statement_timeout` during a wait | each ends the wait | `deadlock_timeout` is one second; a timeout does not end the wait, a `CancelRequest` or `pg_cancel_backend` does |
+| `deadlock_timeout` | a setting, one second by default | one second, whatever the setting says |
+| A write run again after a write conflict, whose run before released a lock | runs once | the lock stays released, also when the run again does not release it: another session may hold it by then |
 | `pg_locks` | lists the advisory locks | not listed |
 
 ## Writes inside `WITH`

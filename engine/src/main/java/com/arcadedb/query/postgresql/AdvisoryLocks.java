@@ -58,6 +58,11 @@ public final class AdvisoryLocks {
     SESSION.set(session);
   }
 
+  /** The session of this thread, {@code null} when there is none. */
+  public static Session current() {
+    return SESSION.get();
+  }
+
   /** No session. */
   public static void clear() {
     SESSION.remove();

@@ -2347,7 +2347,7 @@ public final class ExpressionCompiler {
 
   /**
    * An advisory lock function of a {@code bigint} key or of two {@code integer} keys (fork issue #382). The lock functions are void
-   * (the empty text), the others answer whether they took or released the lock. Strict, and evaluated each time: the node lists no
+   * (a {@code void} column, fork issue #422), the others answer whether they took or released the lock. Strict, and evaluated each time: the node lists no
    * input, so a call of constants is never folded into one value.
    */
   private static Evaluable advisoryLock(final String name, final Evaluable[] args) {
@@ -2357,7 +2357,7 @@ public final class ExpressionCompiler {
     final boolean transaction = name.contains("_xact_");
     final boolean attempt = name.startsWith("pg_try_");
     final boolean unlock = name.startsWith("pg_advisory_unlock");
-    return new Evaluable.Node(attempt || unlock ? PgType.BOOL : PgType.TEXT, row -> {
+    return new Evaluable.Node(attempt || unlock ? PgType.BOOL : PgType.VOID, row -> {
       final Object first = keys[0].eval(row);
       final Object second = pair ? keys[1].eval(row) : null;
       if (first == null || pair && second == null)
@@ -2640,8 +2640,8 @@ public final class ExpressionCompiler {
     case "pg_advisory_unlock_all":
       if (args.length != 0)
         throw PostgreSQLEvaluationException.noFunction(name, types(args));
-      // a void function: its value is the empty text, as PostgreSQL writes a void. No input, so never folded to a constant
-      return new Evaluable.Node(PgType.TEXT, row -> {
+      // a void function, whose value is written as the empty text, as PostgreSQL writes a void. No input, so never folded
+      return new Evaluable.Node(PgType.VOID, row -> {
         AdvisoryLocks.session(name).unlockAll();
         return "";
       });
