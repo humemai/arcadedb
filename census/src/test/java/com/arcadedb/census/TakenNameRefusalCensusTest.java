@@ -76,6 +76,7 @@ class TakenNameRefusalCensusTest {
       // A DUPLICATE KEY OF A ROW IN THE postgresql LANGUAGE
       Map.entry("query/postgresql/plan/WriteErrors#translate", DUPLICATE_KEY),//
       Map.entry("query/postgresql/plan/WritePlanner#checkUnique", DUPLICATE_KEY),//
+      Map.entry("query/postgresql/plan/WritePlanner#checkEdgeKeys", DUPLICATE_KEY),//
       // IF NOT EXISTS (OR ignoreIfExists) ANSWERED BY AN INDEX OF ANOTHER DEFINITION: A 400 BY DESIGN (#6921, #7228, #5765)
       Map.entry("query/sql/parser/CreateIndexStatement#executeDDL", ANOTHER_DEFINITION),//
       Map.entry("schema/IndexBuilder#conflictWithExistingIndex", ANOTHER_DEFINITION),//
