@@ -78,6 +78,7 @@ import com.arcadedb.query.postgresql.plan.join.JoinWarnings;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.utility.CollectionUtils;
 
@@ -803,8 +804,10 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     if (!schema.existsIndex(duplicate.getIndexName()))
       return false;
     final Set<String> key = new HashSet<>();
+    // the endpoints of an index of a link table are its columns source_id and target_id (fork issue #429)
     for (final String property : schema.getIndexByName(duplicate.getIndexName()).getPropertyNames())
-      key.add(property.toLowerCase(Locale.ROOT));
+      key.add(Property.OUT_PROPERTY.equals(property) ? Column.SOURCE_ID
+          : Property.IN_PROPERTY.equals(property) ? Column.TARGET_ID : property.toLowerCase(Locale.ROOT));
     final Set<String> target = new HashSet<>();
     for (final Name name : clause.target())
       target.add(name.value().toLowerCase(Locale.ROOT));

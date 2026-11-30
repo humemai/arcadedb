@@ -334,7 +334,7 @@ final class PostgresServer implements AutoCloseable {
     final List<String> types = new ArrayList<>();
     for (int i = 1; i <= columns; i++) {
       labels.add(metaData.getColumnLabel(i));
-      types.add(metaData.getColumnTypeName(i));
+      types.add(wireTypeName(metaData.getColumnTypeName(i)));
     }
     final List<List<Object>> rows = new ArrayList<>();
     while (rs.next()) {
@@ -344,6 +344,19 @@ final class PostgresServer implements AutoCloseable {
       rows.add(row);
     }
     return new ResultTable(labels, types, rows);
+  }
+
+  /**
+   * The type the server sends. The driver names a column of a table whose default is nextval serial, bigserial or
+   * smallserial, but the server sends the integer type: a RETURNING of a serial key would differ from the engine otherwise.
+   */
+  private static String wireTypeName(final String driverName) {
+    return switch (driverName) {
+      case "serial" -> "int4";
+      case "bigserial" -> "int8";
+      case "smallserial" -> "int2";
+      default -> driverName;
+    };
   }
 
   private static Object cell(final ResultSet rs, final int index, final String type) throws SQLException {

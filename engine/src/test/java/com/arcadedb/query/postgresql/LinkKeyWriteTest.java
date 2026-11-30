@@ -341,6 +341,27 @@ class LinkKeyWriteTest extends TestHelper {
     assertThat(rows("SELECT source_id, target_id FROM knows")).hasSize(4);
   }
 
+  /**
+   * Fork issue #429: {@code INSERT ... ON CONFLICT} into a link table finds the link by the key over its ends, and a {@code DO UPDATE}
+   * changes the other columns. One that would move the link to other ends stays {@code 0A000}, as {@code UPDATE} does.
+   */
+  @Test
+  void anUpsertFindsTheLinkByItsKey() {
+    database.command("postgresql", "CREATE TABLE ranked (source_id bigint NOT NULL REFERENCES person (id), "
+        + "target_id bigint NOT NULL REFERENCES person (id), rank int NOT NULL, UNIQUE (source_id, rank))");
+    write("INSERT INTO ranked VALUES (1, 2, 1)");
+    assertThat(write("INSERT INTO ranked VALUES (1, 3, 1), (2, 3, 1) ON CONFLICT (source_id, rank) DO NOTHING "
+        + "RETURNING source_id, target_id, rank")).containsExactly(row(2L, 3L, 1));
+    assertThat(write("INSERT INTO ranked VALUES (1, 3, 1) ON CONFLICT (rank, source_id) DO UPDATE SET rank = ranked.rank + 10 "
+        + "RETURNING source_id, target_id, rank")).containsExactly(row(1L, 2L, 11));
+    assertThat(refusedWrite("INSERT INTO ranked VALUES (1, 3, 11) ON CONFLICT (source_id, rank) "
+        + "DO UPDATE SET target_id = EXCLUDED.target_id")).startsWith("0A000").contains("target_id");
+    assertThat(refusedWrite("INSERT INTO ranked VALUES (1, 3, 11) ON CONFLICT (source_id, target_id) DO NOTHING"))
+        .startsWith("42P10");
+    assertThat(rows("SELECT source_id, target_id, rank FROM ranked ORDER BY source_id")).containsExactly(row(1L, 2L, 11),
+        row(2L, 3L, 1));
+  }
+
   /** Fork issue #228: a key over the ends and other columns, as the relations table of the agent audit declares it. */
   @Test
   void aKeyOverTheEndsAndOtherColumnsIsKept() {

@@ -27,6 +27,7 @@ import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.graph.Edge;
+import com.arcadedb.graph.MutableEdge;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.ConsistentKeyLookup;
 import com.arcadedb.index.IndexCursor;
@@ -93,8 +94,8 @@ import java.util.Set;
  * keep the whole {@code WHERE} clause as a filter, so the path never changes the answer. The rows are found first and changed
  * after, so a statement sees the table as it was when it started. A vertex that is deleted takes its edges with it, as in
  * ArcadeDB, which is what {@code ON DELETE CASCADE} does.</li>
- * <li><b>ON CONFLICT</b> on an {@code INSERT} (document and vertex tables) is the upsert: a row that would break a unique index
- * is skipped ({@code DO NOTHING}) or changes the row that is there ({@code DO UPDATE}, which reads that row by the table name or its
+ * <li><b>ON CONFLICT</b> on an {@code INSERT} (document, vertex, and regular edge tables) is the upsert: a row that would break a
+ * unique index is skipped ({@code DO NOTHING}) or changes the row that is there ({@code DO UPDATE}, which reads that row by the table name or its
  * alias and the proposed one as {@code EXCLUDED}); see {@link Upsert}.</li>
  * <li>An edge table is written through its two endpoint columns. {@code INSERT} creates one edge between the vertices named by
  * {@code source_id} and {@code target_id}, both required (else {@code 23502}), both an existing vertex (else {@code 23503}), and
@@ -339,7 +340,24 @@ public final class WritePlanner {
         for (final NewEdge edge : edges)
           ends.add(new Vertex[] { endpoint(db, table, Column.Kind.SOURCE, edge.source()),
               endpoint(db, table, Column.Kind.TARGET, edge.target()) });
+        long made = 0;
         for (int i = 0; i < edges.size(); i++) {
+          if (upsert != null) {
+            // the link that holds the key of the proposed one (fork issue #429): found by its ends and the other columns
+            final MutableEdge proposal = upsert.proposal(db, table, ends.get(i)[0], ends.get(i)[1], edges.get(i));
+            final Document conflicting = upsert.find(db, table, proposal);
+            if (conflicting != null) {
+              if (changes != null && !upsert.doNothing())
+                changes.change(conflicting);
+              final MutableDocument updated = upsert.doNothing() ? null : upsert.update(db, table, conflicting, proposal);
+              if (updated != null) {
+                made++;
+                if (returning.present())
+                  returned.add(project(returning, shape.rowOf(updated)));
+              }
+              continue;
+            }
+          }
           checkEdgeKeys(db, table, ends.get(i)[0], ends.get(i)[1], edges.get(i));
           final Edge edge;
           try {
@@ -349,10 +367,13 @@ public final class WritePlanner {
           }
           if (changes != null)
             changes.inserted(edge);
+          if (upsert != null)
+            upsert.inserted(table, db, edge);
+          made++;
           if (returning.present())
             returned.add(project(returning, shape.rowOf(edge)));
         }
-        return answer(db, returning, returned, rows.size(), steps);
+        return answer(db, returning, returned, made, steps);
       }
       for (final Object[] values : rows) {
         final MutableDocument record = table.kind() == Table.Kind.VERTEX ? db.newVertex(table.name())
@@ -424,9 +445,10 @@ public final class WritePlanner {
     private final Set<RID>                                 touched = new HashSet<>();
 
     Upsert(final InsertStatement.OnConflict clause, final Table table, final TableSource shape) {
-      if (table.kind() == Table.Kind.EDGE)
-        throw new PostgreSQLFeatureNotSupportedException("ON CONFLICT on the edge table " + table.name() + " is not supported: "
-            + "an edge is inserted between two vertices, delete it and insert it again (" + clause.position() + ")");
+      // a lightweight edge has no record, so no index holds its key (fork issue #429)
+      if (table.kind() == Table.Kind.EDGE && ((EdgeType) database.getSchema().getType(table.name())).isLightweight())
+        throw new PostgreSQLFeatureNotSupportedException("ON CONFLICT on the lightweight edge table " + table.name()
+            + " is not supported: its edges have no record, so no index holds their key (" + clause.position() + ")");
       target = new ArrayList<>();
       for (final Name name : clause.target()) {
         final Column column = table.column(identifier(name));
@@ -471,12 +493,27 @@ public final class WritePlanner {
     private List<TypeIndex> matching(final Table table) {
       final List<TypeIndex> found = new ArrayList<>();
       final Set<String> wanted = new HashSet<>();
+      // the ends of a link table are the endpoints @out and @in of the index (fork issue #429)
       for (final Column column : target)
-        wanted.add(column.kind() == Column.Kind.PROPERTY ? column.property() : "#" + column.name());
+        wanted.add(column.kind() == Column.Kind.PROPERTY ? column.property()
+            : column.kind() == Column.Kind.SOURCE ? Property.OUT_PROPERTY
+            : column.kind() == Column.Kind.TARGET ? Property.IN_PROPERTY : "#" + column.name());
       for (final TypeIndex index : database.getSchema().getType(table.name()).getAllIndexes(true))
         if (index.isUnique() && (target.isEmpty() || new HashSet<>(index.getPropertyNames()).equals(wanted)))
           found.add(index);
       return found;
+    }
+
+    /**
+     * The proposed row of a link table, as an edge that is not saved: its endpoints are the two vertices, so the keys over
+     * {@code @out} and {@code @in} read them, and it is the row that {@code EXCLUDED} reads.
+     */
+    MutableEdge proposal(final Database db, final Table table, final Vertex from, final Vertex to, final NewEdge edge) {
+      final MutableEdge proposed = new MutableEdge(db, (EdgeType) db.getSchema().getType(table.name()), from.getIdentity(),
+          to.getIdentity());
+      for (final Map.Entry<String, Object> property : edge.properties().entrySet())
+        proposed.set(property.getKey(), property.getValue());
+      return proposed;
     }
 
     /** The row that holds the key of the proposed one, {@code null} when there is none. */
@@ -510,7 +547,7 @@ public final class WritePlanner {
     }
 
     /** Remembers a row that the statement inserted, under the key of every unique index it can conflict on. */
-    void inserted(final Table table, final Database db, final MutableDocument record) {
+    void inserted(final Table table, final Database db, final Document record) {
       for (final TypeIndex index : matching(table)) {
         final List<String> properties = index.getPropertyNames();
         final List<Object> keys = new ArrayList<>();
