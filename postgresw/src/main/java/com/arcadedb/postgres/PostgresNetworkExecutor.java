@@ -2075,6 +2075,19 @@ public class PostgresNetworkExecutor extends Thread {
     }
   }
 
+  /** A uuid parameter as the {@code java.util.UUID} it is, the elements of a uuid[] too: its canonical text as the wire read it. */
+  private static Object uuidsOf(final Object value) {
+    if (value instanceof String text)
+      return java.util.UUID.fromString(text);
+    if (value instanceof Collection<?> items) {
+      final List<Object> uuids = new ArrayList<>(items.size());
+      for (final Object item : items)
+        uuids.add(item instanceof String text ? java.util.UUID.fromString(text) : item);
+      return uuids;
+    }
+    return value;
+  }
+
   private Object[] getParams(PostgresPortal portal) {
     Object[] parameters = portal.parameterValues != null ? portal.parameterValues.toArray() : new Object[0];
 
@@ -2087,6 +2100,10 @@ public class PostgresNetworkExecutor extends Thread {
           parameters[i] = PostgresLanguageAnswer.instants(portal.parameterTypes.get(i), text);
         else if (parameters[i] instanceof String text && portal.parameterTypes.get(i) == PostgresType.INTERVAL.code)
           parameters[i] = PgInterval.parse(text, null);
+        else if (portal.parameterTypes.get(i) == PostgresType.UUID.code || portal.parameterTypes.get(i) == PostgresType.ARRAY_UUID.code)
+          // the wire reads a uuid as its canonical text, for every language (issue #11838); the language types it as the uuid it is
+          // (fork issue #225), and a uuid[] by its elements
+          parameters[i] = PostgresLanguageAnswer.typedArray(portal.parameterTypes.get(i), uuidsOf(parameters[i]));
         else
           parameters[i] = PostgresLanguageAnswer.typedArray(portal.parameterTypes.get(i), parameters[i]);
       return parameters;

@@ -27,9 +27,7 @@ import com.arcadedb.database.Record;
 import com.arcadedb.query.opencypher.temporal.CypherDuration;
 import com.arcadedb.query.opencypher.temporal.CypherTemporalValue;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
-import com.arcadedb.query.postgresql.eval.Casts;
 import com.arcadedb.query.postgresql.eval.PgInterval;
-import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.schema.Type;
 import com.arcadedb.serializer.JsonSerializer;
@@ -164,16 +162,12 @@ public enum PostgresType {
   ARRAY_NAME(1003, "_name", 19, 0, Collection.class, -1, value -> parseArrayFromString(value, s -> s)),
   ARRAY_OID(1028, "_oid", 26, 0, Collection.class, -1, value -> parseArrayFromString(value, Long::parseLong)),
   ARRAY_INT2VECTOR(1006, "_int2vector", 22, 0, Collection.class, -1, value -> parseArrayFromString(value, s -> s)),
-  // uuid (fork issue #225): a column of the postgresql language, and a parameter of any language
+  // uuid (fork issue #225): a column of the postgresql language. A parameter is read as its canonical text (issue #11838), which
+  // the postgresql language gets as a java.util.UUID (PostgresNetworkExecutor.getParams)
   UUID(2950, "uuid", 0, 2951, java.util.UUID.class, 16, PostgresType::parseUuidText),
   ARRAY_UUID(2951, "_uuid", 2950, 0, Collection.class, -1, value -> parseArrayFromString(value, PostgresType::parseUuidText)),
   // the pseudo-type of a function that answers nothing (fork issue #422): the empty text, and no bytes in binary
   VOID(2278, "void", 0, 0, String.class, 4, value -> value);
-
-  /** The text of a uuid in any form PostgreSQL reads, as the input function of the {@code postgresql} language reads it. */
-  private static java.util.UUID parseUuidText(final String value) {
-    return java.util.UUID.fromString((String) Casts.parse(value, PgType.UUID));
-  }
 
   private static final Map<Integer, PostgresType> CODE_MAP = Arrays.stream(values())
       .collect(Collectors.toMap(type -> type.code, type -> type));
@@ -1439,7 +1433,7 @@ public enum PostgresType {
     }
     case INT2VECTOR -> putInt2VectorBinary(typeBuffer, value);
     case UUID -> {
-      final java.util.UUID uuid = value instanceof java.util.UUID given ? given : parseUuidText(value.toString());
+      final java.util.UUID uuid = value instanceof java.util.UUID given ? given : java.util.UUID.fromString(parseUuidText(value.toString()));
       typeBuffer.putInt(16);
       typeBuffer.putLong(uuid.getMostSignificantBits());
       typeBuffer.putLong(uuid.getLeastSignificantBits());

@@ -372,6 +372,8 @@ class PostgresParameterBindingTest {
     for (final Object element : (List<?>) list)
       normalized.add(switch (element) {
         case byte[] bytes -> Arrays.toString(bytes);
+        // the wire reads a uuid as its canonical text (issue #11838)
+        case java.util.UUID uuid -> uuid.toString();
         case null -> null;
         default -> element;
       });
