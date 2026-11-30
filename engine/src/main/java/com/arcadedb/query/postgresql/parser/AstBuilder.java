@@ -833,6 +833,9 @@ final class AstBuilder {
     if (context instanceof BetweenExprContext e)
       return new Expression.Between(position(e.getStart()), expression(e.aExpr(0)), bExpression(e.low), expression(e.high),
           has(e, PostgreSQLParser.NOT));
+    if (context instanceof LikeQuantifiedExprContext e)
+      return new Expression.Like(position(e.getStart()), expression(e.aExpr(0)), expression(e.pattern), null,
+          has(e, PostgreSQLParser.NOT), e.op.getType() == PostgreSQLParser.ILIKE, true, e.quant.getType() == PostgreSQLParser.ALL);
     if (context instanceof LikeEscapeExprContext e)
       return new Expression.Like(position(e.getStart()), expression(e.aExpr(0)), bExpression(e.pattern), expression(e.escape),
           has(e, PostgreSQLParser.NOT), e.op.getType() == PostgreSQLParser.ILIKE);
@@ -973,6 +976,10 @@ final class AstBuilder {
       case "#>" -> BinaryOperator.JSON_PATH;
       case "#>>" -> BinaryOperator.JSON_PATH_TEXT;
       case "#-" -> BinaryOperator.JSON_DELETE_PATH;
+      case "~" -> BinaryOperator.REGEX_MATCH;
+      case "~*" -> BinaryOperator.REGEX_IMATCH;
+      case "!~" -> BinaryOperator.NOT_REGEX_MATCH;
+      case "!~*" -> BinaryOperator.NOT_REGEX_IMATCH;
       default -> throw Diagnostics.notSupported("The operator " + token.getText(), token);
     };
   }

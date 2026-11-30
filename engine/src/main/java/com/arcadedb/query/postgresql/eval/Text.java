@@ -27,6 +27,8 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.regex.Pattern;
+import java.util.regex.PatternSyntaxException;
 
 /**
  * Text rules of PostgreSQL: the collation, {@code LIKE} and {@code ILIKE}, and the text functions of the subset.
@@ -328,5 +330,125 @@ public final class Text {
     if ((long) text.length() * times > 1_000_000_000L)
       throw new PostgreSQLEvaluationException("54000", "requested length too large");
     return text.repeat(times);
+  }
+
+  // ---- regular expressions (fork issue #385) ----
+
+  private static final Map<String, String> POSIX_CLASSES = Map.ofEntries(Map.entry("alnum", "\\p{Alnum}"),
+      Map.entry("alpha", "\\p{Alpha}"), Map.entry("blank", "\\p{Blank}"), Map.entry("cntrl", "\\p{Cntrl}"),
+      Map.entry("digit", "\\p{Digit}"), Map.entry("graph", "\\p{Graph}"), Map.entry("lower", "\\p{Lower}"),
+      Map.entry("print", "\\p{Print}"), Map.entry("punct", "\\p{Punct}"), Map.entry("space", "\\p{Space}"),
+      Map.entry("upper", "\\p{Upper}"), Map.entry("xdigit", "\\p{XDigit}"), Map.entry("word", "\\w"));
+
+  /** The escapes that PostgreSQL's advanced regular expressions and Java's read alike, outside brackets and in them. */
+  private static final String SAME_ESCAPES = "AdDsSwWntrfe";
+
+  /**
+   * A regular expression of PostgreSQL (an advanced regular expression, as {@code ~} reads it) as a Java pattern. The forms that
+   * differ are translated: {@code .} matches a newline and {@code $} only the end of the text, {@code \m}, {@code \M}, {@code \y},
+   * {@code \Y}, {@code \Z}, and {@code \v}, a bracket that starts with {@code ]}, and {@code [} and {@code &} in brackets, which
+   * Java reads as operators of classes. A form that Java reads otherwise and that has no translation is refused with
+   * {@code 0A000}: collating elements and equivalence classes, embedded options and named groups, possessive quantifiers, the
+   * {@code ***} directors, and any other escape of a letter or a digit than the ones above and back references. A pattern that
+   * is no regular expression is {@code 2201B}. Letters are folded for {@code ~*} as the {@code C} collation folds them, ASCII only.
+   */
+  public static Pattern regex(final String pattern, final boolean ignoreCase) {
+    if (pattern.startsWith("***"))
+      throw notTranslated("the director ***");
+    final StringBuilder out = new StringBuilder(pattern.length() + 8);
+    final int n = pattern.length();
+    int i = 0;
+    while (i < n) {
+      final char c = pattern.charAt(i);
+      if (c == '\\' && i + 1 < n) {
+        final char next = pattern.charAt(i + 1);
+        switch (next) {
+        case 'm' -> out.append("\\b(?=\\w)");
+        case 'M' -> out.append("\\b(?<=\\w)");
+        case 'y' -> out.append("\\b");
+        case 'Y' -> out.append("\\B");
+        case 'Z' -> out.append("\\z");
+        case 'v' -> out.append("\\x0B");
+        default -> out.append(escape(next));
+        }
+        i += 2;
+      } else if (c == '[') {
+        i = bracket(pattern, i, out);
+      } else if (c == '$') {
+        out.append("\\z");
+        i++;
+      } else if (c == '(' && i + 1 < n && pattern.charAt(i + 1) == '?') {
+        final String rest = pattern.substring(i + 2, Math.min(n, i + 4));
+        if (!(rest.startsWith(":") || rest.startsWith("=") || rest.startsWith("!") || rest.startsWith("<=") || rest.startsWith("<!")))
+          throw notTranslated("(?" + rest);
+        out.append("(?");
+        i += 2;
+      } else if ((c == '*' || c == '+' || c == '?' || c == '}') && i + 1 < n && pattern.charAt(i + 1) == '+') {
+        throw notTranslated(c + "+");
+      } else {
+        out.append(c);
+        i++;
+      }
+    }
+    try {
+      return Pattern.compile(out.toString(), Pattern.DOTALL | (ignoreCase ? Pattern.CASE_INSENSITIVE : 0));
+    } catch (final PatternSyntaxException e) {
+      throw new PostgreSQLEvaluationException("2201B", "invalid regular expression: " + e.getDescription());
+    }
+  }
+
+  /** An escape of the character that follows a backslash, the same in both, or refused. */
+  private static String escape(final char next) {
+    if (SAME_ESCAPES.indexOf(next) >= 0 || next >= '1' && next <= '9' || !Character.isLetterOrDigit(next))
+      return "\\" + next;
+    throw notTranslated("\\" + next);
+  }
+
+  /** The bracket expression that starts at {@code start}, written to {@code out}; the index after it. */
+  private static int bracket(final String pattern, final int start, final StringBuilder out) {
+    final int n = pattern.length();
+    int i = start + 1;
+    out.append('[');
+    if (i < n && pattern.charAt(i) == '^') {
+      out.append('^');
+      i++;
+    }
+    // a ] first is an element in PostgreSQL
+    if (i < n && pattern.charAt(i) == ']') {
+      out.append("\\]");
+      i++;
+    }
+    while (i < n) {
+      final char c = pattern.charAt(i);
+      if (c == ']') {
+        out.append(']');
+        return i + 1;
+      }
+      if (c == '[' && i + 1 < n && ":.=".indexOf(pattern.charAt(i + 1)) >= 0) {
+        final char kind = pattern.charAt(i + 1);
+        final int end = pattern.indexOf(kind + "]", i + 2);
+        final String name = end < 0 ? null : pattern.substring(i + 2, end);
+        if (kind != ':' || name == null || !POSIX_CLASSES.containsKey(name))
+          throw notTranslated("[" + kind + (name == null ? "" : name) + kind + "] in brackets");
+        out.append(POSIX_CLASSES.get(name));
+        i = end + 2;
+      } else if (c == '\\' && i + 1 < n) {
+        final char next = pattern.charAt(i + 1);
+        out.append(next == 'v' ? "\\x0B" : escape(next));
+        i += 2;
+      } else if (c == '[' || c == '&') {
+        out.append('\\').append(c);
+        i++;
+      } else {
+        out.append(c);
+        i++;
+      }
+    }
+    throw new PostgreSQLEvaluationException("2201B", "invalid regular expression: brackets [] not balanced");
+  }
+
+  private static PostgreSQLEvaluationException notTranslated(final String form) {
+    return PostgreSQLEvaluationException.unsupported("The regular expression form " + form + " is not supported by the postgresql"
+        + " language, because Java reads it differently. Write the pattern without it, or match with LIKE or ILIKE");
   }
 }

@@ -820,6 +820,7 @@ aExpr
   | aExpr NOT? IN unsupportedInSubquery                                       # unsupportedInExpr
   | aExpr NOT? BETWEEN ASYMMETRIC? low=bExpr AND high=aExpr                   # betweenExpr
   | aExpr NOT? BETWEEN unsupportedSymmetric low=bExpr AND high=aExpr          # unsupportedBetweenExpr
+  | aExpr NOT? op=(LIKE | ILIKE) quant=(ANY | ALL | SOME) LPAREN pattern=aExpr RPAREN   # likeQuantifiedExpr
   | aExpr NOT? op=(LIKE | ILIKE) pattern=bExpr ESCAPE escape=aExpr           # likeEscapeExpr
   | aExpr NOT? op=(LIKE | ILIKE) pattern=aExpr                                # likeExpr
   | l=aExpr unsupportedPatternOperator pattern=aExpr ESCAPE escape=aExpr    # unsupportedPatternEscapeExpr

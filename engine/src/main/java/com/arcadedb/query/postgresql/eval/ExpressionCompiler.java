@@ -54,6 +54,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Function;
+import java.util.regex.Pattern;
 
 /**
  * Types a syntax tree the way PostgreSQL's parser does and turns it into an {@link Evaluable}. This is the evaluator of the
@@ -618,6 +619,11 @@ public final class ExpressionCompiler {
       return jsonbAccess(operator, compile(e.left()), compile(e.right()));
     case JSON_DELETE_PATH:
       return jsonbDeletePath(compile(e.left()), compile(e.right()));
+    case REGEX_MATCH:
+    case REGEX_IMATCH:
+    case NOT_REGEX_MATCH:
+    case NOT_REGEX_IMATCH:
+      return regexMatch(operator, compile(e.left()), compile(e.right()));
     case L2_DISTANCE:
     case COSINE_DISTANCE:
     case NEGATIVE_INNER_PRODUCT:
@@ -1792,8 +1798,82 @@ public final class ExpressionCompiler {
     return e.negated() ? negate(inside) : inside;
   }
 
+  /** The last pattern that a regular expression operator compiled, which a constant pattern keeps. */
+  private record CompiledRegex(String text, Pattern pattern) {
+  }
+
+  /**
+   * {@code ~}, {@code ~*}, {@code !~}, and {@code !~*} on text: whether the regular expression matches a part of the text (fork
+   * issue #385). The pattern is translated to Java's, or refused where Java reads it differently ({@link Text#regex}).
+   */
+  private Evaluable regexMatch(final Expression.BinaryOperator operator, final Evaluable left, final Evaluable right) {
+    final Evaluable operand = implicit(left, PgType.TEXT);
+    final Evaluable pattern = implicit(right, PgType.TEXT);
+    if (operand == null || pattern == null)
+      throw PostgreSQLEvaluationException.noOperator(operator.symbol(), left.type(), right.type());
+    final boolean ignoreCase = operator == Expression.BinaryOperator.REGEX_IMATCH
+        || operator == Expression.BinaryOperator.NOT_REGEX_IMATCH;
+    final boolean negated = operator == Expression.BinaryOperator.NOT_REGEX_MATCH
+        || operator == Expression.BinaryOperator.NOT_REGEX_IMATCH;
+    final CompiledRegex[] last = new CompiledRegex[1];
+    return new Evaluable.Node(PgType.BOOL, row -> {
+      final Object text = operand.eval(row);
+      if (text == null)
+        return null;
+      final Object regex = pattern.eval(row);
+      if (regex == null)
+        return null;
+      CompiledRegex compiled = last[0];
+      if (compiled == null || !compiled.text().equals(regex)) {
+        compiled = new CompiledRegex((String) regex, Text.regex((String) regex, ignoreCase));
+        last[0] = compiled;
+      }
+      return compiled.pattern().matcher((String) text).find() != negated;
+    }, operand, pattern);
+  }
+
+  /**
+   * {@code LIKE ANY (patterns)} and {@code LIKE ALL (patterns)}, and the same of {@code ILIKE} and of {@code NOT}: the match of
+   * each pattern of a text array, with the three-valued logic of {@code ANY} and {@code ALL} (fork issue #385).
+   */
+  private Evaluable likeArray(final Expression.Like e, final String operator) {
+    final Evaluable left = compile(e.operand());
+    final Evaluable right = compile(e.pattern());
+    final Evaluable operand = implicit(left, PgType.TEXT);
+    final Evaluable patterns = textArray(right);
+    if (operand == null || patterns == null)
+      throw PostgreSQLEvaluationException.noOperator(operator, left.type(), right.type());
+    final boolean negated = e.negated();
+    final boolean ignoreCase = e.ignoreCase();
+    final boolean all = e.all();
+    return new Evaluable.Node(PgType.BOOL, row -> {
+      final Object text = operand.eval(row);
+      final Object array = patterns.eval(row);
+      if (array == null)
+        return null;
+      final List<?> items = ValueInput.asList(array);
+      if (items.isEmpty())
+        return all;
+      if (text == null)
+        return null;
+      boolean unknown = false;
+      for (final Object item : items) {
+        if (item == null) {
+          unknown = true;
+          continue;
+        }
+        final boolean match = Text.like((String) text, (String) item, null, ignoreCase) != negated;
+        if (match != all)
+          return match;
+      }
+      return unknown ? null : all;
+    }, operand, patterns);
+  }
+
   private Evaluable like(final Expression.Like e) {
     final String operator = (e.negated() ? "!~~" : "~~") + (e.ignoreCase() ? "*" : "");
+    if (e.array())
+      return likeArray(e, operator);
     final Evaluable left = compile(e.operand());
     final Evaluable right = compile(e.pattern());
     final Evaluable operand = implicit(left, PgType.TEXT);
