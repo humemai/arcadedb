@@ -167,6 +167,8 @@ class AstTest {
       case CreateExtensionStatement s -> "create extension";
       case AlterTableStatement s -> "alter table";
       case DropStatement s -> "drop";
+      case TruncateStatement s -> "truncate";
+      case MaintenanceStatement s -> "maintenance";
     };
     assertThat(statementKind).isEqualTo("empty");
 

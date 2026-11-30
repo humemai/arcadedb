@@ -141,6 +141,22 @@ public final class Sequences {
   }
 
   /**
+   * Sets the last value that the counter gave, committed at once: {@code 0} for {@code RESTART IDENTITY} of {@code TRUNCATE}, and
+   * the value it had when the transaction of that statement does not commit (fork issue #386).
+   *
+   * @return the last value the counter had given
+   */
+  public static long restart(final Database database, final String key, final long last) {
+    final long[] previous = new long[1];
+    committed(database, () -> {
+      final MutableDocument counter = counter(database, key).modify();
+      previous[0] = counter.getLong(LAST);
+      counter.set(LAST, last).save();
+    });
+    return previous[0];
+  }
+
+  /**
    * The next value of the counter, committed before it is given.
    *
    * @throws PostgreSQLEvaluationException with SQLSTATE {@code 2200H} when the counter has given the largest value of its column

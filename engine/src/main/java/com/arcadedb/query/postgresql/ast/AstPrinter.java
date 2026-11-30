@@ -69,6 +69,13 @@ public final class AstPrinter {
       case AlterTableStatement alter -> print(alter);
       case DropStatement drop -> "DROP " + drop.kind().name() + (drop.ifExists() ? " IF EXISTS " : " ")
           + drop.names().stream().map(AstPrinter::dotted).collect(Collectors.joining(", ")) + (drop.cascade() ? " CASCADE" : "");
+      case TruncateStatement truncate -> "TRUNCATE " + truncate.tables().stream()
+          .map(table -> (table.only() ? "ONLY " : "") + dotted(table.name())).collect(Collectors.joining(", "))
+          + (truncate.restartIdentity() ? " RESTART IDENTITY" : "") + (truncate.cascade() ? " CASCADE" : "");
+      case MaintenanceStatement maintenance -> maintenance.kind().name() + maintenance.targets().stream()
+          .map(target -> " " + (target.table().only() ? "ONLY " : "") + dotted(target.table().name()) + (target.columns().isEmpty() ? ""
+              : " (" + target.columns().stream().map(AstPrinter::print).collect(Collectors.joining(", ")) + ")"))
+          .collect(Collectors.joining(","));
     };
   }
 

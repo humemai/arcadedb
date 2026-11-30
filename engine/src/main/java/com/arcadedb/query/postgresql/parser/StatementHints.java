@@ -85,16 +85,12 @@ public final class StatementHints {
       // a table and an index are dropped by the language itself
       case "DROP" -> NO_WAY + ": the language makes no object of this kind, so it drops none";
       case "CREATE" -> create();
-      case "TRUNCATE" -> {
-        final int at = "TABLE".equals(word(1)) ? 2 : 1;
-        yield "Write DELETE FROM " + raw("ONLY".equals(word(at)) ? at + 1 : at);
-      }
       case "MERGE" -> "Write INSERT ... ON CONFLICT (column) DO UPDATE SET ..., or an UPDATE and an INSERT in one transaction";
       case "SAVEPOINT", "RELEASE" ->
           "There are no savepoints: leave the statement out and run each unit of work in its own transaction";
       case "SET", "RESET", "SHOW", "DISCARD" -> "Leave the statement out: this language has no settings";
       case "COPY" -> "Load the rows with INSERT, many rows in one statement";
-      case "VACUUM", "ANALYZE", "ANALYSE", "REINDEX", "CHECKPOINT", "CLUSTER" -> "Leave the statement out: there is nothing to do";
+      case "REINDEX", "CHECKPOINT", "CLUSTER" -> "Leave the statement out: there is nothing to do";
       case "LOCK" -> "Leave the statement out: nothing is locked. Of two transactions that change one row the later commit fails with"
           + " SQLSTATE 40001, run it again";
       case "DECLARE", "FETCH", "CLOSE", "MOVE" ->
@@ -103,7 +99,7 @@ public final class StatementHints {
       case "GRANT", "REVOKE", "REASSIGN", "SECURITY" -> NO_WAY + ": the ArcadeDB server manages users and permissions";
       case "DO", "CALL" -> NO_WAY + ": do the work in your program, in one transaction";
       default -> NO_WAY + ": the language runs SELECT, INSERT, UPDATE, DELETE, CREATE TABLE, CREATE INDEX, ALTER TABLE, DROP"
-          + " TABLE, DROP INDEX and the transaction statements";
+          + " TABLE, DROP INDEX, TRUNCATE, VACUUM, ANALYZE and the transaction statements";
     };
   }
 
