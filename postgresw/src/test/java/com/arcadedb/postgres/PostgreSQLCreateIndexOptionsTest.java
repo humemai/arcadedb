@@ -138,13 +138,17 @@ class PostgreSQLCreateIndexOptionsTest extends PostgreSQLSideBySideTestBase {
 
   /**
    * The condition of each partial index as {@code pg_get_expr} prints it from {@code pg_index.indpred} (fork issue #413), and
-   * whether a non-partial index has none. The node tree that PostgreSQL keeps in {@code indpred} itself is not compared.
+   * whether a non-partial index has none, by table and first column: an index of the engine has the engine's name. The node tree
+   * that PostgreSQL keeps in {@code indpred} itself is not compared.
    */
-  private static final String PREDICATES = "SELECT c.relname, i.indpred IS NULL AS whole, pg_get_expr(i.indpred, i.indrelid),"
-      + " pg_get_expr(i.indpred, i.indrelid, true) AS pretty FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid"
-      + " JOIN pg_class t ON t.oid = i.indrelid WHERE t.relname IN ('store', 'memories') AND NOT i.indisprimary ORDER BY 1";
+  private static final String PREDICATES = "SELECT t.relname, pg_get_indexdef(i.indexrelid, 1, true) AS first, i.indpred IS NULL"
+      + " AS whole, pg_get_expr(i.indpred, i.indrelid), pg_get_expr(i.indpred, i.indrelid, true) AS pretty FROM pg_index i"
+      + " JOIN pg_class t ON t.oid = i.indrelid WHERE t.relname IN ('store', 'memories') AND NOT i.indisprimary ORDER BY 1, 2";
 
-  /** What SQLAlchemy reflects of the indexes of a table: the condition of a partial index reads {@code indpred}. */
+  /**
+   * What SQLAlchemy reflects of the indexes of a table, without their names: the condition of a partial index reads
+   * {@code indpred}.
+   */
   private static final String REFLECTION = """
       import sys
       import psycopg
@@ -153,8 +157,8 @@ class PostgreSQLCreateIndexOptionsTest extends PostgreSQLSideBySideTestBase {
       engine = create_engine("postgresql+psycopg://", creator=lambda: psycopg.connect(sys.argv[1]))
       inspector = inspect(engine)
       for table in ("store", "memories"):
-          for index in sorted(inspector.get_indexes(table), key=lambda index: index["name"]):
-              print(table, index["name"], index["column_names"], index["dialect_options"].get("postgresql_where"))
+          for index in sorted(inspector.get_indexes(table), key=lambda index: index["column_names"]):
+              print(table, index["column_names"], index["dialect_options"].get("postgresql_where"))
       """;
 
   @Test
