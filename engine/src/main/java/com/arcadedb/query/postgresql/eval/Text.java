@@ -19,9 +19,14 @@
 package com.arcadedb.query.postgresql.eval;
 
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
 /**
  * Text rules of PostgreSQL: the collation, {@code LIKE} and {@code ILIKE}, and the text functions of the subset.
@@ -228,6 +233,93 @@ public final class Text {
     final int length = length(text);
     final int count = n >= 0 ? Math.min(n, length) : Math.max(length + n, 0);
     return text.substring(text.offsetByCodePoints(0, length - count));
+  }
+
+  /**
+   * {@code split_part(text, delimiter, n)}: the n-th field, from the end for a negative n, and the empty string where there is
+   * none. With an empty delimiter the whole text is the only field.
+   */
+  public static String splitPart(final String text, final String delimiter, final int n) {
+    if (n == 0)
+      throw new PostgreSQLEvaluationException("22023", "field position must not be zero");
+    final List<String> fields = new ArrayList<>();
+    if (!text.isEmpty()) {
+      int begin = 0;
+      if (!delimiter.isEmpty())
+        for (int at = text.indexOf(delimiter); at >= 0; at = text.indexOf(delimiter, begin)) {
+          fields.add(text.substring(begin, at));
+          begin = at + delimiter.length();
+        }
+      fields.add(text.substring(begin));
+    }
+    final long index = n > 0 ? n - 1L : (long) fields.size() + n;
+    return index >= 0 && index < fields.size() ? fields.get((int) index) : "";
+  }
+
+  /** {@code lpad} and {@code rpad}: the text cut or filled to {@code length} characters. A longer text keeps its start. */
+  public static String pad(final String text, final int length, final String fill, final boolean atStart) {
+    if (length <= 0)
+      return "";
+    final int has = length(text);
+    if (has >= length)
+      return left(text, length);
+    if (fill.isEmpty())
+      return text;
+    if (length > 250_000_000)
+      throw new PostgreSQLEvaluationException("54000", "requested length too large");
+    final int missing = length - has;
+    final int step = length(fill);
+    final StringBuilder padding = new StringBuilder(repeat(fill, missing / step));
+    padding.append(left(fill, missing % step));
+    return atStart ? padding.append(text).toString() : text + padding;
+  }
+
+  /**
+   * {@code translate(text, from, to)}: each character of {@code from} becomes the one at its place in {@code to}, and is removed
+   * when {@code to} is shorter. The first place of a character counts.
+   */
+  public static String translate(final String text, final String from, final String to) {
+    final int[] source = from.codePoints().toArray();
+    final int[] target = to.codePoints().toArray();
+    final Map<Integer, Integer> places = new HashMap<>();
+    for (int i = 0; i < source.length; i++)
+      places.putIfAbsent(source[i], i);
+    final StringBuilder out = new StringBuilder(text.length());
+    text.codePoints().forEach(c -> {
+      final Integer place = places.get(c);
+      if (place == null)
+        out.appendCodePoint(c);
+      else if (place < target.length)
+        out.appendCodePoint(target[place]);
+    });
+    return out.toString();
+  }
+
+  /** {@code ascii}: the code point of the first character, 0 for an empty text. */
+  public static int ascii(final String text) {
+    return text.isEmpty() ? 0 : text.codePointAt(0);
+  }
+
+  /** {@code chr}: the character of a code point. */
+  public static String chr(final int codePoint) {
+    if (codePoint < 0)
+      throw new PostgreSQLEvaluationException("22023", "character number must be positive");
+    if (codePoint == 0)
+      throw new PostgreSQLEvaluationException("54000", "null character not permitted");
+    if (codePoint > Character.MAX_CODE_POINT)
+      throw new PostgreSQLEvaluationException("54000", "requested character too large for encoding: " + codePoint);
+    if (codePoint >= Character.MIN_SURROGATE && codePoint <= Character.MAX_SURROGATE)
+      throw new PostgreSQLEvaluationException("54000", "requested character not valid for encoding: " + codePoint);
+    return Character.toString(codePoint);
+  }
+
+  /** {@code md5}: the digest as 32 hexadecimal digits in lower case. */
+  public static String md5(final byte[] bytes) {
+    try {
+      return HexFormat.of().formatHex(MessageDigest.getInstance("MD5").digest(bytes));
+    } catch (final NoSuchAlgorithmException e) {
+      throw new IllegalStateException("Every Java runtime has MD5", e);
+    }
   }
 
   public static String repeat(final String text, final int times) {

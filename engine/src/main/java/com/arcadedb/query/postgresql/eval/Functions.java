@@ -23,11 +23,14 @@ import com.arcadedb.query.postgresql.SessionTimeZone;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.DayOfWeek;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.time.temporal.ChronoUnit;
 import java.time.temporal.IsoFields;
+import java.time.temporal.TemporalAdjusters;
 import java.util.Locale;
 
 /**
@@ -139,6 +142,63 @@ public final class Functions {
           "unit \"" + field + "\" not recognized for type " + (isDate ? "date" : zoned ? "timestamp with time zone"
               : "timestamp without time zone"));
     }
+  }
+
+  /**
+   * {@code date_trunc(field, value)}: the start of the period of the field that holds the value. A {@code date} is the
+   * {@code timestamptz} of its midnight in the session's zone. A {@code timestamptz} is cut as its local time in that zone: a
+   * day or a longer period starts at the offset that the zone has then, an hour or a shorter one keeps the offset of the value.
+   *
+   * @param value a {@link LocalDate}, a {@link LocalDateTime}, or an {@link OffsetDateTime} at the offset zero
+   */
+  public static Object dateTrunc(final String field, final Object value) {
+    final boolean zoned = !(value instanceof LocalDateTime);
+    final String type = zoned ? "timestamp with time zone" : "timestamp without time zone";
+    final String unit = DateUnits.read(field, type, zoned);
+    final OffsetDateTime shown = !zoned ? null
+        : SessionTimeZone.shown(value instanceof LocalDate date ? SessionTimeZone.instant(date.atStartOfDay()) : (OffsetDateTime) value);
+    final LocalDateTime local = zoned ? shown.toLocalDateTime() : (LocalDateTime) value;
+    final LocalDate date = local.toLocalDate();
+    final int year = date.getYear();
+    final LocalDateTime time = switch (unit) {
+      case "microseconds" -> local.truncatedTo(ChronoUnit.MICROS);
+      case "milliseconds" -> local.truncatedTo(ChronoUnit.MILLIS);
+      case "second" -> local.truncatedTo(ChronoUnit.SECONDS);
+      case "minute" -> local.truncatedTo(ChronoUnit.MINUTES);
+      case "hour" -> local.truncatedTo(ChronoUnit.HOURS);
+      default -> null;
+    };
+    if (time != null)
+      return zoned ? time.atOffset(shown.getOffset()).withOffsetSameInstant(ZoneOffset.UTC) : time;
+    final LocalDate start = switch (unit) {
+      case "day" -> date;
+      case "week" -> date.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY));
+      case "month" -> date.withDayOfMonth(1);
+      case "quarter" -> LocalDate.of(year, (date.getMonthValue() - 1) / 3 * 3 + 1, 1);
+      case "year" -> LocalDate.of(year, 1, 1);
+      // the first years of a decade, a century, and a millennium, as timestamp_trunc of PostgreSQL computes them
+      case "decade" -> LocalDate.of(year > 0 ? year / 10 * 10 : -((8 - (year - 1)) / 10) * 10, 1, 1);
+      case "century" -> LocalDate.of(year > 0 ? (year + 99) / 100 * 100 - 99 : -((99 - (year - 1)) / 100) * 100 + 1, 1, 1);
+      case "millennium" ->
+          LocalDate.of(year > 0 ? (year + 999) / 1000 * 1000 - 999 : -((999 - (year - 1)) / 1000) * 1000 + 1, 1, 1);
+      case "timezone", "timezone_hour", "timezone_minute" ->
+          throw PostgreSQLEvaluationException.unsupported("unit \"" + field + "\" not supported for type " + type);
+      default -> throw new PostgreSQLEvaluationException("22023", "unit \"" + field + "\" not recognized for type " + type);
+    };
+    return zoned ? SessionTimeZone.instant(start.atStartOfDay()) : start.atStartOfDay();
+  }
+
+  /** {@code to_timestamp(seconds)}: the instant that many seconds after 1970-01-01 00:00:00 UTC, to the microsecond. */
+  public static OffsetDateTime toTimestamp(final double seconds) {
+    if (Double.isNaN(seconds))
+      throw new PostgreSQLEvaluationException("22008", "timestamp cannot be NaN");
+    if (Double.isInfinite(seconds))
+      throw PostgreSQLEvaluationException.unsupported("An infinite timestamp is not supported");
+    // the years 1 to 9999: PostgreSQL goes further, and the language does not
+    if (seconds < -62_135_596_800d || seconds >= 253_402_300_800d)
+      throw PostgreSQLEvaluationException.unsupported("A timestamp before the year 1 or after the year 9999 is not supported");
+    final long micros = (long) Math.rint(seconds * 1_000_000d);
+    return Instant.EPOCH.plus(micros, ChronoUnit.MICROS).atOffset(ZoneOffset.UTC);
   }
 
   /**
