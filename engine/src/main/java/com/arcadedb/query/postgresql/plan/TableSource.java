@@ -25,6 +25,7 @@ import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.index.ConsistentKeyLookup;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.postgresql.catalog.Column;
@@ -569,7 +570,8 @@ public final class TableSource implements RelationSource {
     if (indexKey == NO_MATCH)
       return Collections.emptyIterator();
     final List<Document> found = new ArrayList<>();
-    final IndexCursor cursor = index.get(new Object[] { indexKey });
+    // the entries and their records are read from one commit, as in LinkKeys and in ON CONFLICT (fork issue #371)
+    final IndexCursor cursor = ConsistentKeyLookup.get(database, index, new Object[] { indexKey });
     while (cursor.hasNext()) {
       final Identifiable identifiable = cursor.next();
       final Record record = identifiable.getRecord();
