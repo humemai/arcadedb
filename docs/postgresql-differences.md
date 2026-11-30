@@ -394,6 +394,14 @@ On a replica of a high availability cluster, a write that the replica sends to t
 | `JOIN knows k ON k.source_id = p.id` | `42883` | k.source_id holds record ids, which are text such as '#12:3', not the values of p.id: join on p.rid. A cast will not match them |
 | `SELECT v FROM acc LIMIT 1, 2` | `42601`, as PostgreSQL | Use separate LIMIT and OFFSET clauses: LIMIT 1, 2 is LIMIT 2 OFFSET 1 |
 
+## Functions
+
+Each function below gives PostgreSQL 18's answers, in a side-by-side test against a PostgreSQL 18 server, except where a row says otherwise.
+
+| function | PostgreSQL 18 | `postgresql` |
+| --- | --- | --- |
+| `to_char` of a `date`, a `timestamp`, a `timestamptz`, or a number (fork issue [#242](https://github.com/humemai/arcadedb/issues/242), `PostgreSQLToCharTest`) | every pattern | the same text for every date pattern but `TZ`, and for the number patterns `9`, `0`, `.`, `D`, `,`, `G`, `S`, `MI`, `PL`, `SG`, and `FM`, with `.` and `,` as in the C locale. `TZ` (write `OF`), the number patterns `PR`, `EEEE`, `RN`, `V`, `L`, `TH`, `B`, `C`, and `SP`, and `to_char` of an `interval` are `0A000` with what to write |
+
 ## Missing functions and operators
 
 A call of a function or operator that PostgreSQL 18 has and `postgresql` lacks is `0A000` (not supported). A call that PostgreSQL would not find either keeps PostgreSQL's code, `42883`. The language knows what PostgreSQL has from a [list of its catalog](../engine/src/main/resources/com/arcadedb/query/postgresql/eval/postgresql-18-catalog.tsv) (names and argument types), which [`pg_catalog_list.sh`](../.github/scripts/pg_catalog_list.sh) writes from a PostgreSQL 18.7 server and CI compares with a server again.

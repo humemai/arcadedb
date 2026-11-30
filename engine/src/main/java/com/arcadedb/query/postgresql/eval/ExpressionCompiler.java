@@ -2576,6 +2576,8 @@ public final class ExpressionCompiler {
     }
     case "date_trunc":
       return dateTrunc(name, args);
+    case "to_char":
+      return toChar(name, args);
     case "to_timestamp": {
       // the seconds since 1970; the form with a format is not here
       final Evaluable[] a = arguments(name, args, PgType.FLOAT8);
@@ -2766,6 +2768,28 @@ public final class ExpressionCompiler {
       throw PostgreSQLEvaluationException.noFunction(name, types(args));
     final PgType type = given == PgType.TIMESTAMP ? PgType.TIMESTAMP : PgType.TIMESTAMPTZ;
     return strictCall(type, new Evaluable[] { field, args[1] }, v -> Functions.dateTrunc((String) v[0], v[1]));
+  }
+
+  /**
+   * {@code to_char(value, format)} of a date, a timestamp, a timestamptz, or a number (fork issue #242). A value of unknown type
+   * fits several forms, so it is {@code 42725}, as in PostgreSQL; the form of an interval is not here.
+   */
+  private Evaluable toChar(final String name, final Evaluable[] args) {
+    if (args.length != 2)
+      throw PostgreSQLEvaluationException.noFunction(name, types(args));
+    final PgType given = args[0].type();
+    if (given == PgType.UNKNOWN)
+      throw new PostgreSQLEvaluationException("42725", "function to_char(unknown, " + args[1].type().displayName()
+          + ") is not unique. Hint: Could not choose a best candidate function. You might need to add explicit type casts.");
+    if (given == PgType.INTERVAL)
+      throw PostgreSQLEvaluationException.unsupported("to_char of an interval is not supported by the postgresql language."
+          + " Write extract(...) of each field, or the interval cast to text");
+    if (!given.isDateTime() && !given.isNumber())
+      throw PostgreSQLEvaluationException.noFunction(name, types(args));
+    final Evaluable format = require(args[1], PgType.TEXT, name, args);
+    final boolean number = given.isNumber();
+    return strictCall(PgType.TEXT, new Evaluable[] { args[0], format },
+        v -> number ? ToChar.number(v[0], given, (String) v[1]) : ToChar.dateTime(v[0], (String) v[1]));
   }
 
   // ---- COALESCE and the other keyword functions ----
