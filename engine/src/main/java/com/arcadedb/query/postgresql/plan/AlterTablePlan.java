@@ -94,8 +94,9 @@ import java.util.logging.Level;
  * One statement is all or nothing. What the rows say is checked before the schema changes where it can be; the rows are then
  * written in one transaction, and a failure takes the schema changes back. In a transaction block the rows are written in the
  * transaction of the block. The schema of the engine is not transactional: its changes are there at once, for other sessions
- * too, and {@link #takeBack} undoes them when the transaction does not commit. After a failure inside a transaction that goes
- * on, that happens once it has ended, because an index is built over the rows as they are then.
+ * too, and {@link #takeBack} undoes them when the transaction does not commit. A statement that fails after it dropped an index
+ * and changed rows, inside a transaction that goes on, is taken back once that has ended, because an index is built over the
+ * rows as they are then.
  */
 public final class AlterTablePlan {
   /** A column as the statement sees it after the actions before. */
@@ -127,6 +128,9 @@ public final class AlterTablePlan {
   private final Deque<Runnable>     undo             = new ArrayDeque<>();
   /** the counters of serial columns whose default the statement replaced, dropped once the change is final */
   private final List<String>        replacedCounters = new ArrayList<>();
+  /** whether the statement has changed rows, and whether it has dropped an index that the take-back builds again */
+  private boolean                   rowsWritten;
+  private boolean                   indexDropped;
 
   /** @param parameters the parameters at the time of the statement, which a default of the clock reads */
   public AlterTablePlan(final Database database, final RelationalCatalog catalog, final AlterTableStatement statement,
@@ -170,9 +174,9 @@ public final class AlterTablePlan {
     } catch (final RuntimeException e) {
       throw WriteErrors.translate(e);
     } finally {
-      // inside a transaction that goes on, the rows are still as this statement left them: the caller takes the schema back once
-      // that transaction has ended
-      if (!done && !database.isTransactionActive())
+      // inside a transaction that goes on, the rows are still as this statement left them, and an index that it dropped would be
+      // built over them: the caller then takes the schema back once that transaction has ended
+      if (!done && !(rowsWritten && indexDropped && database.isTransactionActive()))
         takeBack();
     }
     return answer("ALTER TABLE " + table.name());
@@ -527,6 +531,7 @@ public final class AlterTablePlan {
         else
           changed.set(retyped.get(i).property(), each.getValue()[i]);
       changed.save();
+      rowsWritten = true;
     }
     for (int i = 0; i < retyped.size(); i++) {
       final Retyped each = retyped.get(i);
@@ -732,6 +737,11 @@ public final class AlterTablePlan {
     });
   }
 
+  /** Whether there are changes of the schema left to take back, as a failed statement may leave them to its caller. */
+  public boolean takeBackPending() {
+    return !undo.isEmpty();
+  }
+
   /**
    * Takes back what the statement changed in the schema, the last change first: after a failure of the statement itself, or when
    * its transaction did not commit, which is also when another statement may have changed the same since. What cannot be taken
@@ -914,6 +924,7 @@ public final class AlterTablePlan {
         final MutableDocument changed = record.modify();
         changed.remove(property);
         changed.save();
+        rowsWritten = true;
       }
     }
   }
@@ -972,6 +983,7 @@ public final class AlterTablePlan {
         changed.set(to, record.get(from));
         changed.remove(from);
         changed.save();
+        rowsWritten = true;
       }
     }
     database.getSchema().getType(typeName).dropProperty(from);
@@ -1071,6 +1083,7 @@ public final class AlterTablePlan {
 
   private void drop(final String typeName, final IndexSnapshot index) {
     database.getSchema().dropIndex(index.name());
+    indexDropped = true;
     undo.push(() -> index.create(database.getSchema(), typeName));
   }
 
@@ -1581,6 +1594,7 @@ public final class AlterTablePlan {
             changed.set(spec.name, stored(table, spec, values.get(i).eval(new Object[0]), values.get(i).type()));
           }
           changed.save();
+          rowsWritten = true;
         }
       });
     } catch (final RuntimeException e) {

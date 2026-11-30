@@ -398,9 +398,9 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         try {
           changed = plan.execute();
         } catch (final RuntimeException e) {
-          // in a transaction that goes on, the rows stay as the failed statement left them until it ends, and an index made again
-          // before then would be built over them: the schema is taken back after it, by a commit of the caller too
-          if (database.isTransactionActive()) {
+          // the plan leaves its take-back to the end of a transaction that goes on when it would build an index over rows that the
+          // failed statement changed: it then happens after a rollback, and after a commit of the caller too
+          if (plan.takeBackPending() && database.isTransactionActive()) {
             final Owed owed = owed();
             owed.back.add(plan::takeBack);
             owed.finish.add(plan::takeBack);
