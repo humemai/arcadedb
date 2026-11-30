@@ -40,13 +40,13 @@ on:
 permissions:
   contents: read
 
-# One run per branch and event: a push to a branch with an open pull request starts the run of the pull request too. They are
-# separate groups, so that neither cancels the other: a cancelled run is a check that is not SUCCESS on the head of the pull
-# request, and the merge guard refuses a head with one. A newer push still cancels the older run of the same event.
-# head_ref is the branch of a pull request, ref_name the branch of a push.
+# One group per pull request and one per feat/pg-* branch: a push to a branch with an open pull request starts the run of the
+# pull request too. They are separate groups, so that neither cancels the other: a cancelled run is a check that is not SUCCESS
+# on the head of the pull request, and the merge guard refuses a head with one. A newer push still cancels the older run of the
+# same pull request or branch. A push to the prototype branch has a group of its own and is never cancelled (fork issue #430).
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.head_ref || github.ref_name }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref_name != 'feat/postgresql-prototype' && format('push-{0}', github.ref_name) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.ref_name != 'feat/postgresql-prototype' }}
 
 jobs:
   engine-tests:

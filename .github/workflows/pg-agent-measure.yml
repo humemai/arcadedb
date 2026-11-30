@@ -27,9 +27,17 @@
 name: PostgreSQL prototype - agent measure
 
 on:
+  # A measure, so a pull request starts it only when it changes the files of the measure; every merge and a run by hand still
+  # measure the branch (fork issue #430: the job slots of the organization are shared).
   pull_request:
     branches:
       - feat/postgresql-prototype
+    paths:
+      - ".github/workflows/pg-agent-measure.yml"
+      - ".github/scripts/pg_agent_measure.py"
+      - "postgresw/src/test/java/com/arcadedb/postgres/PostgreSQLAgentMeasureTest.java"
+      - "postgresw/src/test/resources/agentmeasure/**"
+      - "docs/postgresql-agent-measure.md"
   push:
     branches:
       # the run after a merge: the numbers of the branch, and the Maven cache that the runs of pull requests restore
@@ -39,9 +47,11 @@ on:
 permissions:
   contents: read
 
+# A newer push to a pull request cancels the run of the older one; a push to the prototype branch and a run by hand have a group
+# of their own and are never cancelled (fork issue #430).
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.head_ref || github.ref_name }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   measure:
