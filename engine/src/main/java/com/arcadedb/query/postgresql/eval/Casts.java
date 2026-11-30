@@ -113,6 +113,8 @@ public final class Casts {
       return (String) value;
     case UUID:
       return value.toString();
+    case VOID:
+      return "";
     case DATE:
       return value.toString();
     case TIMESTAMP:

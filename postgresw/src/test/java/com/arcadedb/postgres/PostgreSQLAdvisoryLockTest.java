@@ -198,6 +198,63 @@ class PostgreSQLAdvisoryLockTest extends PostgresWireProtocolTestBase {
         b("SELECT pg_try_advisory_lock(21)")));
   }
 
+  /**
+   * A write that meets a write conflict (fork issue #422). B reads both rows and waits for its lock of the second one while A
+   * changes that row, so the server runs B's statement again; PostgreSQL runs it once and checks the changed row again. The lock
+   * of the first row is taken once on PostgreSQL, so one unlock releases it.
+   */
+  @Test
+  void aStatementRunAgainAfterAWriteConflictTakesEachLockOnce() throws Exception {
+    same("extended", List.of(a("DROP TABLE IF EXISTS acc_retry"), a("CREATE TABLE acc_retry (id integer PRIMARY KEY, v integer)"),
+        a("INSERT INTO acc_retry VALUES (31, 0), (32, 0)"), a("SELECT pg_advisory_lock(32)"),
+        waits('B', "UPDATE acc_retry SET v = v + 10 WHERE pg_advisory_lock_shared(id) IS NOT NULL"),
+        a("UPDATE acc_retry SET v = v + 1 WHERE id = 32"), a("SELECT pg_advisory_unlock(32)"), await('B'),
+        b("SELECT pg_advisory_unlock_shared(31)"), a("SELECT pg_try_advisory_lock(31)"),
+        a("SELECT id, v FROM acc_retry ORDER BY id")));
+  }
+
+  /** {@code lock_timeout} and {@code statement_timeout} end a wait for a lock with PostgreSQL's codes (fork issue #422). */
+  @Test
+  void aTimeoutEndsALockWait() throws Exception {
+    same("extended", List.of(a("SELECT pg_advisory_lock(41)"), b("SET lock_timeout = '200ms'"),
+        b("SELECT pg_advisory_lock(41)"), b("SELECT pg_try_advisory_lock(41)"), b("SET lock_timeout = 0"),
+        b("SET statement_timeout = '200ms'"), b("SELECT pg_advisory_lock_shared(41)"), b("SET statement_timeout = 0"),
+        b("SET lock_timeout = '100ms'"), b("SET statement_timeout = '5s'"), b("SELECT pg_advisory_lock(41, 1)"),
+        b("SELECT pg_advisory_lock(41)"), b("SET lock_timeout = '5s'"), b("SET statement_timeout = '100ms'"),
+        b("SELECT pg_advisory_lock(41)"), b("RESET ALL"), b("BEGIN"), b("SET LOCAL lock_timeout = '200ms'"),
+        b("SELECT pg_advisory_xact_lock(41)"), b("SELECT 1"), b("ROLLBACK"), a("SELECT pg_advisory_unlock(41)"),
+        b("SELECT pg_try_advisory_lock(41)"), a("SELECT pg_try_advisory_lock(41)")));
+  }
+
+  /** The functions without a value answer a column of the type {@code void}, as on PostgreSQL (fork issue #422). */
+  @Test
+  void theVoidFunctionsAnswerAVoidColumn() throws Exception {
+    assumeTrue(postgres != null, "Docker is needed to run PostgreSQL 18");
+    final List<String> statements = List.of("SELECT pg_advisory_lock(61)", "SELECT pg_advisory_lock_shared(61, 62)",
+        "SELECT pg_advisory_xact_lock(63)", "SELECT pg_advisory_xact_lock_shared(63, 64)", "SELECT pg_advisory_unlock_all()",
+        "SELECT pg_advisory_lock(65)::text AS t, pg_advisory_lock(66) IS NULL AS n");
+    for (final String mode : List.of("simple", "extended"))
+      try (final Connection pg = postgres(mode); final Connection arcade = arcade(mode)) {
+        for (final String statement : statements)
+          assertThat(columns(arcade, statement)).as(mode + " " + statement).isEqualTo(columns(pg, statement));
+      }
+  }
+
+  /** {@code pg_advisory_unlock} of a lock the session does not hold warns as PostgreSQL does (fork issue #422). */
+  @Test
+  void anUnlockOfALockNotHeldWarns() throws Exception {
+    assumeTrue(postgres != null, "Docker is needed to run PostgreSQL 18");
+    final List<String> statements = List.of("SELECT pg_advisory_unlock(71)", "SELECT pg_advisory_unlock_shared(71)",
+        "SELECT pg_advisory_unlock(71, 72)", "SELECT pg_advisory_lock(73)", "SELECT pg_advisory_unlock(73), pg_advisory_unlock(73)",
+        "SELECT pg_advisory_lock_shared(74)", "SELECT pg_advisory_unlock(74), pg_advisory_unlock_shared(74)",
+        "SELECT pg_advisory_unlock(NULL)");
+    for (final String mode : List.of("simple", "extended"))
+      try (final Connection pg = postgres(mode); final Connection arcade = arcade(mode)) {
+        for (final String statement : statements)
+          assertThat(warned(arcade, statement)).as(mode + " " + statement).isEqualTo(warned(pg, statement));
+      }
+  }
+
   @Test
   void nullAndTheWrongTypesAnswerAsOnPostgreSql() throws Exception {
     same("extended", List.of(a("SELECT pg_advisory_lock(NULL)"), a("SELECT pg_try_advisory_lock(NULL, 1)"),
@@ -324,6 +381,38 @@ class PostgreSQLAdvisoryLockTest extends PostgresWireProtocolTestBase {
       }
     } catch (final SQLException e) {
       return e.getSQLState();
+    }
+  }
+
+  /** The label, the type name, and the value of each column of the first row, or the SQLSTATE. */
+  private static List<String> columns(final Connection connection, final String sql) {
+    try (final Statement statement = connection.createStatement(); final java.sql.ResultSet rs = statement.executeQuery(sql)) {
+      final ResultSetMetaData columns = rs.getMetaData();
+      final List<String> described = new ArrayList<>();
+      final boolean row = rs.next();
+      for (int i = 1; i <= columns.getColumnCount(); i++)
+        described.add(columns.getColumnLabel(i) + " " + columns.getColumnTypeName(i) + " '" + (row ? rs.getString(i) : "no row") + "'");
+      return described;
+    } catch (final SQLException e) {
+      return List.of("error " + e.getSQLState());
+    }
+  }
+
+  /** The values of {@code sql}, and the SQLSTATE and the text of each warning it sent. */
+  private static String warned(final Connection connection, final String sql) {
+    try (final Statement statement = connection.createStatement()) {
+      final List<String> values = new ArrayList<>();
+      try (final java.sql.ResultSet rs = statement.executeQuery(sql)) {
+        while (rs.next())
+          for (int i = 1; i <= rs.getMetaData().getColumnCount(); i++)
+            values.add(String.valueOf(rs.getString(i)));
+      }
+      final List<String> warnings = new ArrayList<>();
+      for (java.sql.SQLWarning warning = statement.getWarnings(); warning != null; warning = warning.getNextWarning())
+        warnings.add(warning.getSQLState() + " " + warning.getMessage());
+      return values + " warnings " + warnings;
+    } catch (final SQLException e) {
+      return "error " + e.getSQLState();
     }
   }
 

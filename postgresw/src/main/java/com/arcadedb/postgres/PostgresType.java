@@ -165,7 +165,9 @@ public enum PostgresType {
   ARRAY_INT2VECTOR(1006, "_int2vector", 22, 0, Collection.class, -1, value -> parseArrayFromString(value, s -> s)),
   // uuid (fork issue #225): a column of the postgresql language, and a parameter of any language
   UUID(2950, "uuid", 0, 2951, java.util.UUID.class, 16, PostgresType::parseUuidText),
-  ARRAY_UUID(2951, "_uuid", 2950, 0, Collection.class, -1, value -> parseArrayFromString(value, PostgresType::parseUuidText));
+  ARRAY_UUID(2951, "_uuid", 2950, 0, Collection.class, -1, value -> parseArrayFromString(value, PostgresType::parseUuidText)),
+  // the pseudo-type of a function that answers nothing (fork issue #422): the empty text, and no bytes in binary
+  VOID(2278, "void", 0, 0, String.class, 4, value -> value);
 
   /** The text of a uuid in any form PostgreSQL reads, as the input function of the {@code postgresql} language reads it. */
   private static java.util.UUID parseUuidText(final String value) {
@@ -2064,6 +2066,8 @@ public enum PostgresType {
           deserializeBinaryArray(buffer);
       // namesend writes the bytes of the name, as text does
       case NAME -> new String(valueAsBytes, DatabaseFactory.getDefaultCharset());
+      // void_recv reads nothing (fork issue #422)
+      case VOID -> "";
       // uuid_send writes the sixteen bytes
       case UUID -> {
         if (valueAsBytes.length != 16)

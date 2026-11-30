@@ -397,7 +397,8 @@ public class PostgresTypeCatalog {
       case "typelem" -> type.elementCode;
       case "typarray" -> type.arrayCode;
       case "typdelim" -> ",";
-      case "typtype" -> "b";           // base type: none of these is a composite, a domain or an enum
+      // base type: none of these is a composite, a domain or an enum; void is a pseudo-type (fork issue #422)
+      case "typtype" -> type == PostgresType.VOID ? "p" : "b";
       case "typcategory" -> category(type);
       case "typlen" -> type.size;
       case "typinput" -> ioFunction(type, "in");
@@ -426,7 +427,8 @@ public class PostgresTypeCatalog {
    * The name of the C function PostgreSQL converts the type with: {@code typinput}/{@code typoutput} for its
    * text representation, {@code typreceive}/{@code typsend} for its binary one. Spelled out rather than
    * synthesised from the type name alone, because PostgreSQL is not consistent about it: most are
-   * {@code <name><suffix>}, but the date/time types, interval, json, jsonb and numeric take an underscore.
+   * {@code <name><suffix>}, but the date/time types, interval, json, jsonb, numeric, uuid and the void
+   * pseudo-type take an underscore.
    * <p>
    * The receive function is what the Apache Arrow ADBC driver reads to decide how to decode a column, so it
    * has to be PostgreSQL's own name and not something plausible: a name the driver does not know leaves the
@@ -443,7 +445,7 @@ public class PostgresTypeCatalog {
     if (type.isArrayType())
       return "array_" + suffix;
     return switch (type) {
-      case DATE, TIME, TIMETZ, TIMESTAMP, TIMESTAMPTZ, INTERVAL, JSON, JSONB, NUMERIC, UUID -> type.typeName + "_" + suffix;
+      case DATE, TIME, TIMETZ, TIMESTAMP, TIMESTAMPTZ, INTERVAL, JSON, JSONB, NUMERIC, UUID, VOID -> type.typeName + "_" + suffix;
       default -> type.typeName + suffix;
     };
   }
@@ -530,6 +532,7 @@ public class PostgresTypeCatalog {
       case VARCHAR, TEXT, BPCHAR, NAME -> "S";
       case CHAR -> "Z"; // the single-byte internal "char", which PostgreSQL files as an internal-use type
       case INT2VECTOR -> "A";
+      case VOID -> "P"; // a pseudo-type
       default -> "U"; // user-defined, which is where PostgreSQL itself files json, jsonb and bytea
     };
   }

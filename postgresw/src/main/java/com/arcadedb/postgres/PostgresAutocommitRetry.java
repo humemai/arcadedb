@@ -27,6 +27,7 @@ import com.arcadedb.database.TransactionRetryPolicy;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.query.QueryEngine;
 import com.arcadedb.query.RunningQuery;
+import com.arcadedb.query.postgresql.AdvisoryLocks;
 import com.arcadedb.query.postgresql.PostgreSQLQueryEngine;
 import com.arcadedb.query.postgresql.plan.WriteErrors;
 import com.arcadedb.query.sql.executor.CommandTimeoutOverride;
@@ -96,7 +97,22 @@ final class PostgresAutocommitRetry {
     final int delayCap = configuration.getValueAsInteger(GlobalConfiguration.TX_RETRY_DELAY);
     final TransactionRetryPolicy policy = TransactionRetryPolicy.onThisNode();
     final long start = System.nanoTime();
+    // a run again takes over the advisory locks that the failed run took, so the statement takes each once (fork issue #422)
+    final PostgresAdvisoryLocks.Session locks = AdvisoryLocks.current() instanceof PostgresAdvisoryLocks.Session session ?
+        session : null;
+    if (locks != null)
+      locks.startStatement();
+    try {
+      return runAgainOnConflict(database, query, attempt, locks, retries, delayBase, delayCap, policy, start);
+    } finally {
+      if (locks != null)
+        locks.endStatement();
+    }
+  }
 
+  private static <T> T runAgainOnConflict(final DatabaseInternal database, final String query, final Supplier<T> attempt,
+      final PostgresAdvisoryLocks.Session locks, final int retries, final int delayBase, final int delayCap,
+      final TransactionRetryPolicy policy, final long start) {
     for (int retry = 0; ; retry++) {
       database.begin();
       final TransactionContext transaction = database.getTransaction();
@@ -122,6 +138,8 @@ final class PostgresAutocommitRetry {
           // most conflicts are found by the commit, whose error the language has not translated yet
           throw WriteErrors.translate(e);
 
+        if (locks != null)
+          locks.runAgain();
         RetryBackoff.sleep(retry, delayBase, delayCap);
         if (Thread.currentThread().isInterrupted())
           throw WriteErrors.translate(e);

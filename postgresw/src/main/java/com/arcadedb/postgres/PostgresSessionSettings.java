@@ -98,6 +98,7 @@ import java.util.stream.Collectors;
 final class PostgresSessionSettings {
   static final String DATESTYLE         = "datestyle";
   static final String STATEMENT_TIMEOUT = "statement_timeout";
+  static final String LOCK_TIMEOUT      = "lock_timeout";
   static final String SEARCH_PATH       = "search_path";
   static final String STANDARD_CONFORMING_STRINGS = "standard_conforming_strings";
   /**
@@ -185,6 +186,9 @@ final class PostgresSessionSettings {
   // The last statement_timeout text parsed and its value in milliseconds, compared by value
   private       String              timeoutText    = null;
   private       long                timeoutMillis  = 0L;
+  // The same for lock_timeout (fork issue #422)
+  private       String              lockTimeoutText   = null;
+  private       long                lockTimeoutMillis = 0L;
   // The isolation level the open transaction runs at (the default one when none is open), and the default level of
   // every new transaction. Read at SET time, because a database's default level can change while connected.
   private       Supplier<Database.TRANSACTION_ISOLATION_LEVEL> currentIsolation = () -> Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED;
@@ -412,6 +416,21 @@ final class PostgresSessionSettings {
       timeoutText = value;
     }
     return timeoutMillis;
+  }
+
+  /**
+   * The {@code lock_timeout} of this connection in milliseconds, after which a wait for an advisory lock ends with
+   * {@code 55P03}; {@code 0} when there is none, PostgreSQL's default (fork issue #422).
+   */
+  long lockTimeoutMillis() {
+    final String value = current(LOCK_TIMEOUT);
+    if (value == null)
+      return 0L;
+    if (!value.equals(lockTimeoutText)) {
+      lockTimeoutMillis = parseDurationMillis(LOCK_TIMEOUT, value);
+      lockTimeoutText = value;
+    }
+    return lockTimeoutMillis;
   }
 
   /**
