@@ -38,6 +38,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 class PostgreSQLJsonColumnTest extends PostgreSQLSideBySideTestBase {
   /** The two tables of {@code langchain-postgres}, as its SQLAlchemy models write them. */
   private static final List<String> LANGCHAIN = List.of(
+      "CREATE EXTENSION IF NOT EXISTS vector",
       "CREATE TABLE langchain_pg_collection (uuid UUID NOT NULL, name VARCHAR NOT NULL, cmetadata JSON, PRIMARY KEY (uuid),"
           + " UNIQUE (name))",
       "CREATE TABLE langchain_pg_embedding (id VARCHAR NOT NULL, collection_id UUID, embedding VECTOR, document VARCHAR,"
