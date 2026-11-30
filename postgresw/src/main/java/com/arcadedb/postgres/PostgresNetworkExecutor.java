@@ -3901,10 +3901,14 @@ public class PostgresNetworkExecutor extends Thread {
           final boolean jsonbForTheLanguage = typeCode == PostgresType.JSONB.code && !portal.catalogQuery
               && PostgresQueryLanguages.POSTGRESQL.equals(portal.language)
               && (formatCode == 0 || paramValue.length > 0 && paramValue[0] == 1);
-          final int skipped = formatCode == 0 ? 0 : 1;
+          // and so does the text of a json value, which a json column keeps as written (fork issue #388). Its binary format is the
+          // text itself
+          final boolean jsonForTheLanguage = typeCode == PostgresType.JSON.code && !portal.catalogQuery
+              && PostgresQueryLanguages.POSTGRESQL.equals(portal.language);
+          final int skipped = formatCode == 0 || jsonForTheLanguage ? 0 : 1;
           portal.parameterValues.add(textForTheLanguage ? new String(paramValue, DatabaseFactory.getDefaultCharset())
               : intervalForTheLanguage ? PostgresLanguageAnswer.binaryInterval(paramValue)
-              : jsonbForTheLanguage
+              : jsonbForTheLanguage || jsonForTheLanguage
                   ? new JsonbText(new String(paramValue, skipped, paramValue.length - skipped, DatabaseFactory.getDefaultCharset()))
                   : PostgresType.deserialize(typeCode, formatCode, paramValue));
           if (DEBUG)
