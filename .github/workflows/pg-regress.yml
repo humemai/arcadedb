@@ -48,9 +48,11 @@ on:
 permissions:
   contents: read
 
+# A newer push to a pull request cancels the run of the older one; every run by hand has a group of its own and is never cancelled
+# (fork issue #430).
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.head_ref || github.ref_name }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   regress:
