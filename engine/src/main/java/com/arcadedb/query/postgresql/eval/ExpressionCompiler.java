@@ -23,6 +23,7 @@ import com.arcadedb.query.postgresql.AdvisoryLocks;
 import com.arcadedb.query.postgresql.PostgreSQLError;
 import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
 import com.arcadedb.query.postgresql.SessionIdentity;
+import com.arcadedb.query.postgresql.SessionSettings;
 import com.arcadedb.query.postgresql.SessionTimeZone;
 import com.arcadedb.query.postgresql.ast.Expression;
 import com.arcadedb.query.postgresql.PostgreSQLReferenceException;
@@ -2737,6 +2738,13 @@ public final class ExpressionCompiler {
       if (args.length != 0)
         throw PostgreSQLEvaluationException.noFunction(name, types(args));
       return new Evaluable.Node(PgType.TEXT, row -> RelationalCatalog.SCHEMA);
+    case "current_setting": {
+      // the value SHOW answers on the connection, NULL for no such setting with missing_ok, else 42704 (fork issue #247)
+      if (args.length == 1)
+        return strictCall(text, arguments(name, args, text), v -> SessionSettings.value((String) v[0], false));
+      final Evaluable[] a = arguments(name, args, text, PgType.BOOL);
+      return strictCall(text, a, v -> SessionSettings.value((String) v[0], (Boolean) v[1]));
+    }
     case "current_user":
     case "session_user":
     case "user":
