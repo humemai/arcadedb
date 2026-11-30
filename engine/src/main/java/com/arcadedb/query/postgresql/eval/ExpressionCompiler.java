@@ -930,8 +930,13 @@ public final class ExpressionCompiler {
       return strictCall(PgType.BOOL, new Evaluable[] { target, name }, v -> Jsonb.exists(v[0], (String) v[1]));
     }
     final Evaluable names = textArray(right);
-    if (names == null)
+    if (names == null) {
+      // an array of another element type is no text[]: 42883 by the names of the types, as jsonb ?& integer[]
+      final PgType element = b == PgType.ARRAY ? declaredElement(right) : null;
+      if (element != null)
+        throw PostgreSQLEvaluationException.noOperator(symbol, PgType.JSONB.displayName(), element.displayName() + "[]");
       throw PostgreSQLEvaluationException.noOperator(symbol, left.type(), b);
+    }
     final boolean all = operator == Expression.BinaryOperator.JSON_EXISTS_ALL;
     return strictCall(PgType.BOOL, new Evaluable[] { target, names }, v -> {
       for (final Object key : elements(v[1], PgType.TEXT))

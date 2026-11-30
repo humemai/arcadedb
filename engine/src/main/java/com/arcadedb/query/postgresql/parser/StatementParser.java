@@ -251,13 +251,28 @@ public final class StatementParser {
       }
 
       // a construct outside the subset that was read before the error is what PostgreSQL would have accepted
-      if (collector != null && collector.first != null)
+      if (collector != null && collector.first != null && !operandMissing(collector, recognizer, offendingSymbol))
         throw Diagnostics.refusal(collector.firstName, collector.first);
 
       if (offendingSymbol instanceof Token token)
         throw Diagnostics.syntaxError(token);
       throw new PostgreSQLSyntaxException(
           "syntax error (line " + line + ", column " + (charPositionInLine + 1) + "): " + message);
+    }
+
+    /**
+     * Whether the error is at the token right after a prefix operator, which no value follows: PostgreSQL fails such a statement
+     * with a syntax error there too ({@code WHERE id = ?}, fork issue #232), so it is no construct that PostgreSQL accepts.
+     */
+    private static boolean operandMissing(final UnsupportedCollector collector, final Recognizer<?, ?> recognizer,
+        final Object offendingSymbol) {
+      if (!"unsupportedPrefixOperator".equals(collector.firstName) || !(offendingSymbol instanceof Token offending)
+          || !(recognizer instanceof PostgreSQLParser parser))
+        return false;
+      int index = offending.getTokenIndex() - 1;
+      while (index > 0 && parser.getTokenStream().get(index).getChannel() != Token.DEFAULT_CHANNEL)
+        --index;
+      return index == collector.first.getStop().getTokenIndex();
     }
   }
 }
