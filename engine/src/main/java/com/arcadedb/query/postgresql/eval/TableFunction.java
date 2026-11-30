@@ -46,7 +46,7 @@ public final class TableFunction {
 
   /** The functions that return a set of rows. */
   private static final Set<String> SET_RETURNING = Set.of("generate_series", "unnest", "jsonb_each", "jsonb_each_text",
-      "jsonb_array_elements", "jsonb_array_elements_text", "jsonb_object_keys");
+      "jsonb_array_elements", "jsonb_array_elements_text", "jsonb_object_keys", "jsonb_path_query");
 
   private final List<Column> columns;
   private final boolean      namedByAlias;
@@ -118,6 +118,7 @@ public final class TableFunction {
     return switch (name) {
       case "generate_series" -> series(name, args, compiler);
       case "unnest" -> unnest(name, args);
+      case "jsonb_path_query" -> pathQuery(name, args, compiler);
       default -> json(name, args, compiler);
     };
   }
@@ -327,6 +328,34 @@ public final class TableFunction {
   }
 
   // ---- jsonb ----
+
+  /** {@code jsonb_path_query} (fork issue #390): one row for each item that the path gives. */
+  private static TableFunction pathQuery(final String name, final Evaluable[] args, final ExpressionCompiler compiler) {
+    if (args.length < 2 || args.length > 4)
+      throw PostgreSQLEvaluationException.noFunction(name, types(args));
+    final PgType[] wanted = { PgType.JSONB, PgType.TEXT, PgType.JSONB, PgType.BOOL };
+    final Evaluable[] a = new Evaluable[args.length];
+    for (int i = 0; i < a.length; i++) {
+      a[i] = args[i].type() == PgType.UNKNOWN ? compiler.coerce(args[i], wanted[i]) : args[i];
+      if (a[i].type() != wanted[i] && !(i == 1 && a[i].type().isString()))
+        throw PostgreSQLEvaluationException.noFunction(name, types(args));
+    }
+    final JsonPath constant = a[1] instanceof Evaluable.Constant fixed && fixed.value() instanceof String text ? JsonPath.parse(text)
+        : null;
+    return new TableFunction(List.of(new Column(name, PgType.JSONB, PgType.JSONB.typeName())), true, row -> {
+      final Object[] v = new Object[a.length];
+      for (int i = 0; i < v.length; i++) {
+        v[i] = a[i].eval(row);
+        if (v[i] == null)
+          return empty();
+      }
+      final JsonPath path = constant != null ? constant : JsonPath.parse((String) v[1]);
+      final List<Object[]> out = new ArrayList<>();
+      for (final Object item : path.query(v[0], v.length > 2 ? v[2] : null, v.length > 3 && (Boolean) v[3]))
+        out.add(new Object[] { item });
+      return out.iterator();
+    });
+  }
 
   private static TableFunction json(final String name, final Evaluable[] args, final ExpressionCompiler compiler) {
     final Evaluable argument = args.length != 1 ? null

@@ -83,12 +83,20 @@ final class SelectListUnnest {
       final SourcePosition position = call.position();
       if (first == null)
         first = call;
+      else if (isPathQuery(first) || isPathQuery(call))
+        throw PostgreSQLEvaluationException.unsupported("jsonb_path_query beside another function that returns rows in a select"
+            + " list is not supported by the postgresql language: write it in FROM, as in SELECT t.id, v FROM t,"
+            + " jsonb_path_query(t.doc, '$.a[*]') AS v");
       final Name column = new Name(position, COLUMN + (columns.size() + 1), true);
       columns.add(column);
-      arrays.add(call.args().get(0));
+      if (isPathQuery(call))
+        arrays.addAll(call.args());
+      else
+        arrays.add(call.args().get(0));
       items.add(new SelectItem.Projection(projection.position(),
           new Expression.ColumnRef(position, List.of(new Name(position, RELATION, true)), column),
-          projection.alias() != null ? projection.alias() : new Name(position, "unnest", true)));
+          projection.alias() != null ? projection.alias()
+              : new Name(position, isPathQuery(call) ? "jsonb_path_query" : "unnest", true)));
     }
     final SourcePosition position = first.position();
     final List<TableReference> from = new ArrayList<>(select.from());
@@ -105,8 +113,14 @@ final class SelectListUnnest {
       return false;
     final List<Name> name = call.name();
     return (name.size() == 1 || name.size() == 2 && "pg_catalog".equals(name.get(0).value()))
-        && "unnest".equals(name.get(name.size() - 1).value().toLowerCase(Locale.ROOT)) && call.args().size() == 1 && !call.distinct()
+        && ("unnest".equals(name.get(name.size() - 1).value().toLowerCase(Locale.ROOT)) && call.args().size() == 1
+        || isPathQuery(call) && call.args().size() >= 2 && call.args().size() <= 4) && !call.distinct()
         && !call.star() && call.over() == null && call.orderBy().isEmpty() && call.filter() == null;
+  }
+
+  /** Whether the call is of {@code jsonb_path_query} (fork issue #390), which a select list reads as it reads {@code unnest}. */
+  private static boolean isPathQuery(final Expression.FunctionCall call) {
+    return "jsonb_path_query".equals(call.name().get(call.name().size() - 1).value().toLowerCase(Locale.ROOT));
   }
 
   /** Whether the expression has an aggregate or a window function anywhere in it. */

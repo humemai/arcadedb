@@ -220,6 +220,42 @@ public final class Jsonb {
       out.append(json);
   }
 
+  /** {@code jsonb_pretty} (fork issue #390): four spaces for each level, the keys in PostgreSQL's order. */
+  static String pretty(final Object value) {
+    final StringBuilder out = new StringBuilder();
+    pretty(value, 0, out);
+    return out.toString();
+  }
+
+  private static void pretty(final Object value, final int depth, final StringBuilder out) {
+    final Object json = view(value);
+    final String indent = "    ".repeat(depth);
+    if (json instanceof Map<?, ?> object) {
+      final List<String> keys = new ArrayList<>();
+      for (final Object key : object.keySet())
+        keys.add(String.valueOf(key));
+      keys.sort(Jsonb::compareKeys);
+      out.append("{\n");
+      for (int i = 0; i < keys.size(); i++) {
+        out.append(indent).append("    ");
+        quote(keys.get(i), out);
+        out.append(": ");
+        pretty(object.get(keys.get(i)), depth + 1, out);
+        out.append(i + 1 < keys.size() ? ",\n" : "\n");
+      }
+      out.append(indent).append('}');
+    } else if (json instanceof List<?> array) {
+      out.append("[\n");
+      for (int i = 0; i < array.size(); i++) {
+        out.append(indent).append("    ");
+        pretty(array.get(i), depth + 1, out);
+        out.append(i + 1 < array.size() ? ",\n" : "\n");
+      }
+      out.append(indent).append(']');
+    } else
+      out.append(write(wrap(json)));
+  }
+
   static int compareKeys(final String left, final String right) {
     final byte[] a = left.getBytes(StandardCharsets.UTF_8);
     final byte[] b = right.getBytes(StandardCharsets.UTF_8);
