@@ -20,9 +20,11 @@ package com.arcadedb.query.opencypher.executor;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.UnknownProcedureException;
 import com.arcadedb.function.CypherBuiltinFunctions;
 import com.arcadedb.function.CypherFunctionRegistry;
 import com.arcadedb.function.StatelessFunction;
+import com.arcadedb.function.agg.ApocAggregates;
 import com.arcadedb.function.agg.CollectDistinctFunction;
 import com.arcadedb.function.agg.CollectFunction;
 import com.arcadedb.function.agg.CypherAvgFunction;
@@ -119,6 +121,12 @@ import com.arcadedb.function.vector.VectorNormFunction;
 import com.arcadedb.function.vector.VectorSimilarityCosineFunction;
 import com.arcadedb.function.vector.VectorSimilarityEuclideanFunction;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.query.opencypher.ast.CallClause;
+import com.arcadedb.query.opencypher.ast.ConditionalStatement;
+import com.arcadedb.query.opencypher.ast.CypherStatement;
+import com.arcadedb.query.opencypher.ast.Expression;
+import com.arcadedb.query.opencypher.ast.UnionStatement;
+import com.arcadedb.query.opencypher.parser.CypherExpressionWalker;
 import com.arcadedb.query.opencypher.parser.FunctionValidator;
 import com.arcadedb.query.sql.executor.SQLFunction;
 
@@ -249,6 +257,9 @@ public class CypherFunctionFactory {
     if (lowercaseName.startsWith(SQL_PREFIX))
       sqlFunctionName = lowercaseName.substring(SQL_PREFIX.length());
     else {
+      // apoc.agg.* aggregate as in APOC, where agg.* of the same name are scalar functions over a list (issue #12102)
+      if (isApocAggregate(lowercaseName))
+        return true;
       final StatelessFunction registryFunction = CypherFunctionRegistry.get(lowercaseName);
       if (registryFunction != null)
         return registryFunction.aggregateResults();
@@ -307,6 +318,12 @@ public class CypherFunctionFactory {
       throw FunctionValidator.unknownFunction(cypherFunctionName);
     }
 
+    // apoc.agg.*: a new aggregator for each group, with APOC's semantics (issue #12102)
+    if (isApocAggregate(functionName)) {
+      final StatelessFunction aggregate = ApocAggregates.create(functionName);
+      return distinct ? new DistinctAggregationWrapper(aggregate) : aggregate;
+    }
+
     // Check CypherFunctionRegistry for namespaced functions (text.*, map.*, util.*, date.*, etc.)
     final StatelessFunction registryFunction = CypherFunctionRegistry.get(functionName);
     if (registryFunction != null) {
@@ -340,6 +357,15 @@ public class CypherFunctionFactory {
   }
 
   /**
+   * Whether {@code lowercaseName} is one of APOC's aggregating {@code apoc.agg.*} functions, unless an application registered a
+   * function of its own under the name (issue #12102).
+   */
+  private static boolean isApocAggregate(final String lowercaseName) {
+    return lowercaseName.startsWith(ApocAggregates.PREFIX) && ApocAggregates.isAggregate(lowercaseName)
+        && CypherFunctionRegistry.isBuiltInOrUnregistered(lowercaseName);
+  }
+
+  /**
    * Refuses a statement calling a namespaced function that neither a built-in nor a user-defined function of
    * {@code database} answers, before anything of it runs: Neo4j's {@code Unknown function '...'} syntax error, naming it as
    * written, which is what an unknown PLAIN function already gets at parse time. The parse cannot decide a namespaced name,
@@ -355,6 +381,84 @@ public class CypherFunctionFactory {
       if (!hasFunction(name) && !CustomFunctionAdapter.exists(database.getSchema(), name))
         throw FunctionValidator.unknownFunction(name);
     }
+  }
+
+  /**
+   * Refuses a statement whose {@code CALL} names a procedure that nothing answers, as {@code CallStep} refuses it once a row
+   * reaches the call: Neo4j's {@code ProcedureNotFound}, naming it as written. Asked where a statement is about to be refused
+   * as a write, and only there: a dotted {@code CALL} target no registry answers counts as a possible write, because it can
+   * be a {@code DEFINE FUNCTION} whose body writes (issue #6418), so a name that is simply unknown used to be answered "not
+   * idempotent" by {@code Database.query()} and "Writing in read access mode not allowed" by Bolt, hiding the mistake behind
+   * a write the statement does not make (issue #13564). A name that resolves keeps the refusal.
+   * <p>
+   * Also asked for every {@code EXPLAIN}, which runs nothing and so never reaches a {@code CALL}: Neo4j resolves the name
+   * while it plans (issue #13721).
+   * <p>
+   * Reads the statement's own calls, the ones of every statement nested in it ({@code CALL { ... }} subqueries and
+   * {@code EXISTS}/{@code COUNT}/{@code COLLECT} subquery expressions, at any depth) and of the branches of a UNION or a
+   * conditional query. The resolution is the chain of {@code CallStep.executeCall}: a
+   * registered procedure, a registered function, a user-defined function of {@code database}, then the SQL function the name
+   * spells in full or behind the {@code sql.} prefix.
+   */
+  public void checkCalledProceduresResolve(final CypherStatement statement, final Database database) {
+    if (statement instanceof UnionStatement union) {
+      final List<CypherStatement> queries = union.getQueries();
+      for (int i = 0; i < queries.size(); i++)
+        checkCalledProceduresResolve(queries.get(i), database);
+      return;
+    }
+    if (statement instanceof ConditionalStatement conditional) {
+      final List<CypherStatement> branches = conditional.getAllBranches();
+      for (int i = 0; i < branches.size(); i++)
+        checkCalledProceduresResolve(branches.get(i), database);
+      return;
+    }
+
+    checkOwnCallsResolve(statement, database);
+
+    // Every statement nested in this one, at any depth: a CALL { ... } body, and the body of an EXISTS / COUNT / COLLECT
+    // subquery expression wherever it is written (a WHERE, a projection, an argument), which no clause list shows. The walk
+    // is the one every "wherever it appears" check of the parse goes through, so the EXPLAIN of such a CALL is refused as
+    // the run refuses it (issue #13721)
+    CypherExpressionWalker.walk(statement, new CypherExpressionWalker.Visitor() {
+      @Override
+      public void visit(final Expression expression) {
+        // only the nested statements matter
+      }
+
+      @Override
+      public CypherExpressionWalker.Visitor forNestedStatement(final CypherStatement nested) {
+        if (nested instanceof ConditionalStatement) {
+          // the walk does not open a conditional query's branches
+          checkCalledProceduresResolve(nested, database);
+          return null;
+        }
+        // a UNION's own calls are its branches', which the walk enters one by one
+        if (!(nested instanceof UnionStatement))
+          checkOwnCallsResolve(nested, database);
+        return this;
+      }
+    });
+  }
+
+  private void checkOwnCallsResolve(final CypherStatement statement, final Database database) {
+    final List<CallClause> calls = statement.getCallClauses();
+    for (int i = 0; i < calls.size(); i++) {
+      final CallClause call = calls.get(i);
+      if (!answersCall(call, database))
+        throw new UnknownProcedureException(call.getProcedureName(), "Unknown procedure/function: " + call.getProcedureName());
+    }
+  }
+
+  private boolean answersCall(final CallClause call, final Database database) {
+    if (call.resolveProcedure() != null)
+      return true;
+    final String name = call.getProcedureName();
+    if (CypherFunctionRegistry.get(name) != null || CustomFunctionAdapter.exists(database.getSchema(), name))
+      return true;
+    return sqlFunctionFactory.hasFunction(name.regionMatches(true, 0, SQL_PREFIX, 0, SQL_PREFIX.length()) ?
+        name.substring(SQL_PREFIX.length()) :
+        name);
   }
 
   private StatelessFunction getOrCreateCustomFunctionAdapter(final String functionName) {

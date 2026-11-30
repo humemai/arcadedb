@@ -22,16 +22,22 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.BaseRecord;
 import com.arcadedb.database.Document;
+import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.engine.PageManager;
 import com.arcadedb.event.AfterRecordReadListener;
+import com.arcadedb.exception.CommandParameterMissingException;
 import com.arcadedb.exception.CommandSQLParsingException;
+import com.arcadedb.function.sql.DefaultSQLFunctionFactory;
+import com.arcadedb.function.sql.SQLFunctionAbstract;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.vector.LSMVectorIndex;
+import com.arcadedb.query.sql.SQLQueryEngine;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
+import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Nested;
@@ -46,6 +52,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -233,6 +240,234 @@ class VectorNeighborsPrefilterTest {
       for (final Result r : byWhere)
         assertThat(r.<String>getProperty("space")).isEqualTo("b");
       assertThat(rids(byWhere)).containsExactlyElementsOf(rids(byFilter));
+    }
+  }
+
+  /**
+   * Issue #12112: a subquery in the {@code where} condition of {@code vector.neighbors} / {@code vector.sparseNeighbors} ran again
+   * for every candidate the search tested, so a membership test such as {@code external_id IN (SELECT ...)} cost the subquery
+   * times the candidates, 20x to 35x the equivalent {@code filter}. An uncorrelated subquery now runs once per call, as the
+   * {@code WHERE} of a {@code SELECT} lifts it into a LET evaluated once.
+   * <p>
+   * The subqueries project every row through a counting function, so the count is the number of rows the subquery produced
+   * over the whole call: one execution of a two-row subquery counts 2, one per candidate counts 2 per candidate tested.
+   */
+  @Nested
+  class WhereSubqueryRunsOncePerCall extends TestHelper {
+    private static final String        COUNTED = "issue12112Counted";
+    private static final int           RECORDS = 600;
+    private static final float[]       QUERY   = { 1.0f, 0.2f, 0.1f, 0.0f };
+    private final        AtomicInteger calls   = new AtomicInteger();
+
+    @Override
+    protected void beginTest() {
+      functions().register(new SQLFunctionAbstract(COUNTED) {
+        @Override
+        public Object execute(final Object self, final Identifiable currentRecord, final Object currentResult, final Object[] params,
+            final CommandContext context) {
+          calls.incrementAndGet();
+          return params[0];
+        }
+
+        @Override
+        public String getSyntax() {
+          return COUNTED + "(<value>)";
+        }
+      });
+
+      database.transaction(() -> {
+        database.command("sql", "CREATE DOCUMENT TYPE Passage BUCKETS 2");
+        database.command("sql", "CREATE PROPERTY Passage.space STRING");
+        database.command("sql", "CREATE PROPERTY Passage.year INTEGER");
+        database.command("sql", "CREATE PROPERTY Passage.embedding ARRAY_OF_FLOATS");
+        database.command("sql", "CREATE INDEX ON Passage (embedding) LSM_VECTOR METADATA { dimensions: 4, similarity: 'COSINE' }");
+        database.command("sql", "CREATE DOCUMENT TYPE Allowed");
+        database.command("sql", "CREATE PROPERTY Allowed.name STRING");
+      });
+      final Random random = new Random(12112);
+      database.transaction(() -> {
+        for (int i = 0; i < RECORDS; i++)
+          database.newDocument("Passage")
+              .set("space", switch (i % 3) {
+                case 0 -> "a";
+                case 1 -> "b";
+                default -> "c";
+              })
+              .set("year", 2000 + i % 25)
+              .set("embedding", new float[] { random.nextFloat(), random.nextFloat(), random.nextFloat(), random.nextFloat() })
+              .save();
+        database.newDocument("Allowed").set("name", "a").save();
+        database.newDocument("Allowed").set("name", "c").save();
+      });
+    }
+
+    @Override
+    protected void endTest() {
+      functions().unregister(COUNTED);
+    }
+
+    private DefaultSQLFunctionFactory functions() {
+      return ((SQLQueryEngine) database.getQueryEngine("sql")).getFunctionFactory();
+    }
+
+    private List<Result> query(final String sql, final Map<String, Object> params) {
+      final List<Result> rows = new ArrayList<>();
+      try (final ResultSet rs = database.query("sql", sql, params)) {
+        rs.forEachRemaining(rows::add);
+      }
+      return rows;
+    }
+
+    private static List<RID> rids(final List<Result> rows) {
+      final List<RID> out = new ArrayList<>(rows.size());
+      for (final Result r : rows)
+        out.add(r.getProperty("@rid"));
+      return out;
+    }
+
+    @Test
+    void anUncorrelatedSubqueryRunsOncePerCallAndAnswersWhatTheFilterAnswers() {
+      final Map<String, Object> params = Map.of("q", QUERY, "minYear", 2005);
+      final List<Result> byFilter = query("""
+          SELECT expand(`vector.neighbors`('Passage[embedding]', :q, 10,
+            { filter: (SELECT @rid FROM Passage WHERE space IN (SELECT issue12112Counted(name) AS name FROM Allowed)
+                       AND year >= :minYear).@rid }))""", params);
+
+      calls.set(0);
+      final List<Result> byWhere = query("""
+          SELECT expand(`vector.neighbors`('Passage[embedding]', :q, 10,
+            { where: 'space IN (SELECT issue12112Counted(name) AS name FROM Allowed) AND year >= :minYear' }))""", params);
+
+      assertThat(byWhere).hasSize(10);
+      for (final Result r : byWhere) {
+        assertThat(r.<String>getProperty("space")).isIn("a", "c");
+        assertThat(r.<Integer>getProperty("year")).isGreaterThanOrEqualTo(2005);
+      }
+      assertThat(rids(byWhere)).containsExactlyElementsOf(rids(byFilter));
+      assertThat(calls.get()).as("the two-row subquery ran once for the call, not once per candidate").isEqualTo(2);
+    }
+
+    @Test
+    void sparseNeighborsRunsTheSubqueryOncePerCallToo() {
+      database.transaction(() -> {
+        database.command("sql", "CREATE DOCUMENT TYPE Sparse BUCKETS 2");
+        database.command("sql", "CREATE PROPERTY Sparse.space STRING");
+        database.command("sql", "CREATE PROPERTY Sparse.tokens ARRAY_OF_INTEGERS");
+        database.command("sql", "CREATE PROPERTY Sparse.weights ARRAY_OF_FLOATS");
+        database.command("sql", "CREATE INDEX ON Sparse (tokens, weights) LSM_SPARSE_VECTOR METADATA { dimensions: 16 }");
+      });
+      final Random random = new Random(12112);
+      database.transaction(() -> {
+        for (int i = 0; i < 200; i++)
+          database.newDocument("Sparse")
+              .set("space", i % 2 == 0 ? "a" : "b")
+              .set("tokens", new int[] { 0, 1 + random.nextInt(15) })
+              .set("weights", new float[] { random.nextFloat(), random.nextFloat() })
+              .save();
+      });
+
+      final List<Result> byFilter = query("""
+          SELECT expand(`vector.sparseNeighbors`('Sparse[tokens,weights]', [0], [1.0], 6,
+            { filter: (SELECT @rid FROM Sparse WHERE space IN (SELECT name FROM Allowed)).@rid }))""", Map.of());
+
+      calls.set(0);
+      final List<Result> byWhere = query("""
+          SELECT expand(`vector.sparseNeighbors`('Sparse[tokens,weights]', [0], [1.0], 6,
+            { where: 'space IN (SELECT issue12112Counted(name) AS name FROM Allowed)' }))""", Map.of());
+
+      assertThat(byWhere).hasSize(6);
+      for (final Result r : byWhere)
+        assertThat(r.<String>getProperty("space")).isEqualTo("a");
+      assertThat(rids(byWhere)).containsExactlyElementsOf(rids(byFilter));
+      assertThat(calls.get()).as("the two-row subquery ran once for the call, not once per candidate").isEqualTo(2);
+    }
+
+    /**
+     * Issue #13179: a subquery compared with {@code =} (or any operator but {@code IN}) was not lifted, so the {@code where}
+     * condition still ran it once per candidate.
+     */
+    @Test
+    void aSubqueryComparedWithEqualsRunsOncePerCallToo() {
+      final Map<String, Object> params = Map.of("q", QUERY);
+      final List<Result> byFilter = query("""
+          SELECT expand(`vector.neighbors`('Passage[embedding]', :q, 10,
+            { filter: (SELECT @rid FROM Passage WHERE space = 'a').@rid }))""", params);
+
+      calls.set(0);
+      final List<Result> byWhere = query("""
+          SELECT expand(`vector.neighbors`('Passage[embedding]', :q, 10,
+            { where: 'space = (SELECT issue12112Counted(name) AS name FROM Allowed WHERE name = "a").name[0]' }))""", params);
+
+      assertThat(byWhere).hasSize(10);
+      for (final Result r : byWhere)
+        assertThat(r.<String>getProperty("space")).isEqualTo("a");
+      assertThat(rids(byWhere)).containsExactlyElementsOf(rids(byFilter));
+      assertThat(calls.get()).as("the one-row subquery ran once for the call, not once per candidate").isEqualTo(1);
+    }
+
+    @Test
+    void eachCallReadsItsOwnSubqueryNotTheEnclosingStatementsOne() {
+      // The enclosing SELECT lifts its own subquery under the same generated alias the condition's subquery gets: each must
+      // read its own value, and each condition's subquery runs once per call (two outer rows, one row per subquery)
+      calls.set(0);
+      final List<Result> rows = query("""
+          SELECT name,
+                 `vector.neighbors`('Passage[embedding]', :q, 5, { where: "space IN (SELECT issue12112Counted(name) AS name FROM Allowed WHERE name = 'a')" }) AS a,
+                 `vector.neighbors`('Passage[embedding]', :q, 5, { where: "space IN (SELECT issue12112Counted(name) AS name FROM Allowed WHERE name = 'c')" }) AS c
+          FROM Allowed WHERE name IN (SELECT name FROM Allowed) ORDER BY name""", Map.of("q", QUERY));
+
+      assertThat(rows).hasSize(2);
+      for (final Result row : rows) {
+        assertThat(spaces(row.getProperty("a"))).containsOnly("a").hasSize(5);
+        assertThat(spaces(row.getProperty("c"))).containsOnly("c").hasSize(5);
+      }
+      assertThat(calls.get()).as("two outer rows, two calls each, one one-row subquery per call").isEqualTo(4);
+    }
+
+    @Test
+    void aSubqueryReturningNothingAcceptsNoCandidate() {
+      assertThat(query("""
+          SELECT expand(`vector.neighbors`('Passage[embedding]', :q, 5,
+            { where: "space IN (SELECT issue12112Counted(name) AS name FROM Allowed WHERE name = 'none')" }))""",
+          Map.of("q", QUERY))).isEmpty();
+    }
+
+    @Test
+    void aSubqueryThatRefersToItsParentStillFollowsTheEnclosingRow() {
+      final List<Result> rows = query("""
+          SELECT name,
+                 `vector.neighbors`('Passage[embedding]', :q, 5, { where: "space IN (SELECT name FROM Allowed WHERE name = $parent.$current.name)" }) AS n
+          FROM Allowed ORDER BY name""", Map.of("q", QUERY));
+
+      assertThat(rows).hasSize(2);
+      for (final Result row : rows)
+        assertThat(spaces(row.getProperty("n"))).containsOnly(row.<String>getProperty("name")).hasSize(5);
+    }
+
+    @Test
+    void aSubqueryThatRefersToItsParentRunsOncePerCallToo() {
+      // The candidate is never bound to a variable the subquery can see, so within one call a $parent subquery reads only the
+      // enclosing row, which the call does not change: re-running it before each test answered the same rows every time
+      calls.set(0);
+      final List<Result> rows = query("""
+          SELECT name,
+                 `vector.neighbors`('Passage[embedding]', :q, 5,
+                   { where: "space IN (SELECT issue12112Counted(name) AS name FROM Allowed WHERE name = $parent.$current.name)" }) AS n
+          FROM Allowed ORDER BY name""", Map.of("q", QUERY));
+
+      assertThat(rows).hasSize(2);
+      for (final Result row : rows)
+        assertThat(spaces(row.getProperty("n"))).containsOnly(row.<String>getProperty("name")).hasSize(5);
+      assertThat(calls.get()).as("two outer rows, one call each, one one-row subquery per call").isEqualTo(2);
+    }
+
+    private List<String> spaces(final Object neighbors) {
+      final List<String> out = new ArrayList<>();
+      for (final Object neighbor : (List<?>) neighbors) {
+        final Object record = neighbor instanceof Result r ? r.getProperty("record") : ((Map<?, ?>) neighbor).get("record");
+        out.add(((Document) (record instanceof Result r ? r.getElement().orElseThrow() : record)).getString("space"));
+      }
+      return out;
     }
   }
 
@@ -821,6 +1056,151 @@ class VectorNeighborsPrefilterTest {
       for (int i = 0; i < DIMENSIONS; i++)
         v[i] = random.nextFloat();
       return v;
+    }
+  }
+
+  /**
+   * Issue #13232: a named parameter that a {@code where} condition string mentions but nobody supplied was read as NULL, so the
+   * search answered no rows without a word, where the same condition in a {@code SELECT} raises (issue #11098). It is refused
+   * now, on {@code vector.neighbors}, {@code vector.sparseNeighbors} and the Cypher procedures that take the same option.
+   */
+  @Nested
+  class MissingWhereParameter extends TestHelper {
+    private static final float[] QUERY = { 1.0f, 0.0f, 0.0f, 0.0f };
+    private static final String  SQL   = "SELECT k FROM (SELECT expand(`vector.neighbors`('C[embedding]', :q, 6, %s)))";
+    private static final String  CYPHER = "CALL db.index.vector.queryNodes('C[embedding]', 6, $q, %s) YIELD node RETURN node.k AS k";
+    private static final String  SPARSE = "SELECT k FROM (SELECT expand(`vector.sparseNeighbors`('C[tokens,weights]', [0], [1.0], 6, %s)))";
+    private static final String  TEXT   = "CALL db.index.fulltext.queryNodes('C[content]', 'common', %s) YIELD node RETURN node.k AS k";
+
+    @Override
+    protected void beginTest() {
+      database.transaction(() -> {
+        database.command("sql", "CREATE VERTEX TYPE C");
+        database.command("sql", "CREATE PROPERTY C.tenant STRING");
+        database.command("sql", "CREATE PROPERTY C.k INTEGER");
+        database.command("sql", "CREATE PROPERTY C.content STRING");
+        database.command("sql", "CREATE PROPERTY C.embedding ARRAY_OF_FLOATS");
+        database.command("sql", "CREATE PROPERTY C.tokens ARRAY_OF_INTEGERS");
+        database.command("sql", "CREATE PROPERTY C.weights ARRAY_OF_FLOATS");
+        database.command("sql", "CREATE INDEX ON C (embedding) LSM_VECTOR METADATA { dimensions: 4, similarity: 'COSINE' }");
+        database.command("sql", "CREATE INDEX ON C (tokens, weights) LSM_SPARSE_VECTOR METADATA { dimensions: 16 }");
+        database.command("sql", "CREATE INDEX ON C (content) FULL_TEXT");
+      });
+      // tenant a: k = 1, 3, 5; tenant b: k = 0, 2, 4
+      database.transaction(() -> {
+        for (int i = 0; i < 6; i++)
+          database.newVertex("C")
+              .set("tenant", i % 2 == 1 ? "a" : "b")
+              .set("k", i)
+              .set("content", "common words " + i)
+              .set("embedding", new float[] { 1.0f, 0.1f * i, 0.0f, 0.0f })
+              .set("tokens", new int[] { 0, 1 + i })
+              .set("weights", new float[] { 1.0f, 0.5f })
+              .save();
+      });
+    }
+
+    private List<Integer> ks(final String language, final String text, final Map<String, Object> params) {
+      final List<Integer> out = new ArrayList<>();
+      try (final ResultSet rs = database.query(language, text, params)) {
+        rs.forEachRemaining(r -> out.add(((Number) r.getProperty("k")).intValue()));
+      }
+      return out;
+    }
+
+    private Map<String, Object> params(final String name, final Object value) {
+      final Map<String, Object> params = new HashMap<>();
+      params.put("q", QUERY);
+      if (name != null)
+        params.put(name, value);
+      return params;
+    }
+
+    @Test
+    void anAbsentOptionStillSearchesEverything() {
+      assertThat(ks("sql", SQL.formatted("{}"), params(null, null))).containsExactlyInAnyOrder(0, 1, 2, 3, 4, 5);
+      assertThat(ks("sql", SQL.formatted("{ efSearch: 50 }"), params(null, null))).containsExactlyInAnyOrder(0, 1, 2, 3, 4, 5);
+      assertThat(ks("sql", SQL.formatted(":o"), params("o", null))).containsExactlyInAnyOrder(0, 1, 2, 3, 4, 5);
+      assertThat(ks("opencypher", CYPHER.formatted("{}"), params(null, null))).containsExactlyInAnyOrder(0, 1, 2, 3, 4, 5);
+      assertThat(ks("sql", SPARSE.formatted("{}"), params(null, null))).containsExactlyInAnyOrder(0, 1, 2, 3, 4, 5);
+      assertThat(ks("opencypher", TEXT.formatted("{}"), params(null, null))).containsExactlyInAnyOrder(0, 1, 2, 3, 4, 5);
+      assertThat(ks("opencypher", TEXT.formatted("{limit: 10}"), params(null, null))).containsExactlyInAnyOrder(0, 1, 2, 3, 4, 5);
+    }
+
+    @Test
+    void anOptionGivenAsNullStaysTheAbsentOption() {
+      // The contract pinned with issue #8959 (VectorNeighborsArgumentsTest): only a value can restrict the search, and a null
+      // one is the option left out. The check of the condition's parameters must not change it
+      assertThat(ks("sql", SQL.formatted("{ where: :w }"), params("w", null))).containsExactlyInAnyOrder(0, 1, 2, 3, 4, 5);
+      assertThat(ks("sql", SQL.formatted("{ filter: :f }"), params("f", null))).containsExactlyInAnyOrder(0, 1, 2, 3, 4, 5);
+      assertThat(ks("opencypher", CYPHER.formatted("{where: $w}"), params("w", null))).containsExactlyInAnyOrder(0, 1, 2, 3, 4, 5);
+    }
+
+    @Test
+    void aSetOptionStillConfinesTheSearch() {
+      assertThat(ks("sql", SQL.formatted("{ where: :w }"), params("w", "tenant = 'a'"))).containsExactlyInAnyOrder(1, 3, 5);
+      assertThat(ks("sql", SQL.formatted("{ where: { tenant: :t } }"), params("t", "a"))).containsExactlyInAnyOrder(1, 3, 5);
+      // a null VALUE inside the map is a value: no record has a null tenant
+      assertThat(ks("sql", SQL.formatted("{ where: { tenant: :t } }"), params("t", null))).isEmpty();
+      assertThat(ks("sql", SQL.formatted("{ filter: :f }"), params("f", List.of()))).isEmpty();
+      assertThat(ks("opencypher", CYPHER.formatted("{where: $w}"), params("w", "tenant = 'a'"))).containsExactlyInAnyOrder(1, 3, 5);
+    }
+
+    @Test
+    void aMissingNamedParameterOfAWhereConditionIsRefused() {
+      assertThatThrownBy(() -> ks("sql", "SELECT k FROM C WHERE tenant = :tn", params(null, null)))
+          .isInstanceOf(CommandParameterMissingException.class).hasMessageContaining("tn");
+
+      assertThatThrownBy(() -> ks("sql", SQL.formatted("{ where: 'tenant = :tn' }"), params(null, null)))
+          .isInstanceOf(CommandParameterMissingException.class).hasMessageContaining("tn");
+      assertThatThrownBy(() -> ks("opencypher", CYPHER.formatted("{where: 'tenant = :tn'}"), params(null, null)))
+          .isInstanceOf(CommandParameterMissingException.class).hasMessageContaining("tn");
+      assertThatThrownBy(() -> ks("sql", SPARSE.formatted("{ where: 'tenant = :tn' }"), params(null, null)))
+          .isInstanceOf(CommandParameterMissingException.class).hasMessageContaining("tn");
+      assertThatThrownBy(() -> ks("opencypher", TEXT.formatted("{where: 'tenant = :tn'}"), params(null, null)))
+          .isInstanceOf(CommandParameterMissingException.class).hasMessageContaining("tn");
+      // every missing name is reported, the bound one is not
+      assertThatThrownBy(() -> ks("sql", SQL.formatted("{ where: 'tenant = :tn AND k > :low AND k < :high' }"), params("low", 0)))
+          .isInstanceOf(CommandParameterMissingException.class).hasMessageContaining("tn").hasMessageContaining("high")
+          .satisfies(e -> assertThat(e.getMessage()).doesNotContain("low"));
+      // inside a subquery of the condition too
+      assertThatThrownBy(
+          () -> ks("sql", SQL.formatted("{ where: 'k IN (SELECT k FROM C WHERE tenant = :tn)' }"), params(null, null)))
+          .isInstanceOf(CommandParameterMissingException.class).hasMessageContaining("tn");
+    }
+
+    @Test
+    void anEmptyFilterDoesNotExcuseAMissingParameter() {
+      // the empty filter answers nothing by itself, and used to answer before the condition was read
+      assertThatThrownBy(() -> ks("sql", SQL.formatted("{ filter: [], where: 'tenant = :tn' }"), params(null, null)))
+          .isInstanceOf(CommandParameterMissingException.class).hasMessageContaining("tn");
+      assertThatThrownBy(() -> ks("opencypher", CYPHER.formatted("{filter: [], where: 'tenant = :tn'}"), params(null, null)))
+          .isInstanceOf(CommandParameterMissingException.class).hasMessageContaining("tn");
+      assertThat(ks("sql", SQL.formatted("{ filter: [], where: 'tenant = :tn' }"), params("tn", "a"))).isEmpty();
+      assertThat(ks("sql", SQL.formatted("{ filter: [], where: { tenant: 'a' } }"), params(null, null))).isEmpty();
+    }
+
+    @Test
+    void aWhereParameterIsBoundByItsNameNotByThePositionItHasInTheCondition() {
+      // `:tn` is the first placeholder of the condition, parsed on its own: the query's first positional value is not its value
+      assertThatThrownBy(() -> {
+        try (final ResultSet rs = database.query("sql",
+            "SELECT k FROM (SELECT expand(`vector.neighbors`('C[embedding]', ?, 6, { where: 'tenant = :tn' })))", QUERY)) {
+          rs.forEachRemaining(r -> {
+          });
+        }
+      }).isInstanceOf(CommandParameterMissingException.class).hasMessageContaining("tn");
+    }
+
+    @Test
+    void aWhereParameterBoundToNullIsAValue() {
+      assertThat(ks("sql", SQL.formatted("{ where: 'tenant = :tn' }"), params("tn", null))).isEmpty();
+      assertThat(ks("sql", SQL.formatted("{ where: 'tenant = :tn' }"), params("tn", "a"))).containsExactlyInAnyOrder(1, 3, 5);
+      assertThat(ks("sql", SQL.formatted("{ where: 'tenant = :tn' }"), params(":tn", "a"))).containsExactlyInAnyOrder(1, 3, 5);
+      assertThat(ks("opencypher", CYPHER.formatted("{where: 'tenant = :tn'}"), params("tn", "a"))).containsExactlyInAnyOrder(1, 3,
+          5);
+      assertThat(ks("sql", SQL.formatted("{ where: 'k IN (SELECT k FROM C WHERE tenant = :tn)' }"), params("tn", "a")))
+          .containsExactlyInAnyOrder(1, 3, 5);
     }
   }
 }

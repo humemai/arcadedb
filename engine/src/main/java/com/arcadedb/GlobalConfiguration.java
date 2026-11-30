@@ -964,6 +964,17 @@ public enum GlobalConfiguration {
       this many times 1000 rows for the length of the execution. 0 disables the cache.""",
       Integer.class, 128),
 
+  SQL_FILTER_VERDICT_CACHE_SIZE("arcadedb.sql.filterVerdictCacheSize", SCOPE.DATABASE,
+      """
+      Maximum number of records whose verdict a collection filter (the bracketed condition of \
+      out('OF_RECORD')[status = :status]) remembers within one execution of the enclosing statement. When many rows \
+      reach the same few records through the traversal, the condition runs once per distinct record instead of once \
+      per row. Only a condition that reads nothing but the filtered record and the statement's parameters is cached: \
+      a context variable ($current, $parent, a LET), a subquery, a non-deterministic or user-defined function, or a \
+      method whose arguments read a record disables it. Any change to the database drops the cache. When the limit \
+      is reached, further records are evaluated without being remembered. 0 disables the cache.""",
+      Integer.class, 100_000),
+
   SQL_MAX_EXPRESSION_DEPTH("arcadedb.sql.maxExpressionDepth", SCOPE.DATABASE,
       """
       Maximum nesting depth allowed for parentheses, brackets, braces (map/JSON literals) and CASE expressions in a \
@@ -993,14 +1004,15 @@ public enum GlobalConfiguration {
 
   OPENCYPHER_FOREACH_EAGER_READ("arcadedb.opencypher.foreachEagerRead", SCOPE.DATABASE,
       """
-      Make FOREACH eager when a later clause in the same query reads the graph (MATCH, MERGE, CALL, a CALL {} subquery, \
-      or a later FOREACH whose own body contains a MERGE). Eager means the FOREACH body runs for every input row before \
-      the first row reaches that reader, so every row sees the same, complete post-FOREACH graph instead of whichever \
-      writes happened to land inside the pull batch it was produced in. The cost is that the FOREACH input rows are held \
-      in memory until the last write is applied. Set to false to restore the streaming, batch-at-a-time behaviour for a \
-      bulk query whose input does not fit in memory, at the price of the following read observing a partially applied \
-      FOREACH. Read when the execution plan is built, so a change takes effect for statements planned afterwards \
-      (see arcadedb.opencypher.planCache).""",
+      Make FOREACH eager when a clause follows it in the same query: a clause that reads the graph (MATCH, MERGE, CALL, \
+      a CALL {} subquery) as well as a RETURN or WITH that projects what the FOREACH wrote. Eager means the FOREACH body \
+      runs for every input row before the first row reaches the next clause, so every row sees the same, complete \
+      post-FOREACH graph instead of whichever writes happened to land inside the pull batch it was produced in, and a \
+      row whose own iteration did not write a node another row wrote reads the written value. A FOREACH that ends the \
+      query always streams. The cost is that the FOREACH input rows are held in memory until the last write is applied. \
+      Set to false to restore the streaming, batch-at-a-time behaviour for a bulk query whose input does not fit in \
+      memory, at the price of the following clauses observing a partially applied FOREACH. Read when the execution plan \
+      is built, so a change takes effect for statements planned afterwards (see arcadedb.opencypher.planCache).""",
       Boolean.class, true),
 
   OPENCYPHER_LOAD_CSV_ALLOW_FILE_URLS("arcadedb.opencypher.loadCsv.allowFileUrls", SCOPE.DATABASE,
@@ -1031,6 +1043,12 @@ public enum GlobalConfiguration {
       Defaults to loopback, private (RFC 1918), link-local (including the cloud metadata address 169.254.169.254), carrier-grade \
       NAT, multicast and reserved ranges. Set to an empty string to disable IP filtering (not recommended).""",
       String.class, IPAddressBlocklist.DEFAULT_RESERVED_RANGES),
+
+  OPENCYPHER_LOAD_CSV_MAX_RECORD_LENGTH("arcadedb.opencypher.loadCsv.maxRecordLength", SCOPE.DATABASE,
+      """
+      Maximum length in characters of a LOAD CSV record whose quoted field spans several lines. A statement reading a longer \
+      record fails. A record on a single line is not affected. Set to 0 for no limit.""",
+      Integer.class, 16 * 1024 * 1024),
 
   OPENCYPHER_LABEL_WRITE_DEGREE_WARNING("arcadedb.opencypher.labelWriteDegreeWarning", SCOPE.DATABASE,
       """
@@ -1093,8 +1111,9 @@ public enum GlobalConfiguration {
       shares ONE deadline for the whole command: not one per row, not one per function, and not one per worker of a \
       parallel type scan. Full-text search and REGEXP property \
       validation run outside a command context and share one deadline across an entire scan (not per item). The MongoDB \
-      wire protocol plugin applies a regex filter the same way: one budget per command, counting only the time spent \
-      inside the regular expressions. SQL LIKE/ILIKE match their pattern without a regular expression, so they never \
+      wire protocol plugin and Gremlin's TextP.regex()/notRegex() predicates apply a regex filter the same way: one budget \
+      per command or statement, counting only the time spent inside the regular expressions. SQL LIKE/ILIKE match \
+      their pattern without a regular expression, so they never \
       backtrack catastrophically, but a huge value against a long pattern can still cost the product of their lengths, \
       and this bound applies to them as well (per row, or shared across the items of a multi-value property). A large, \
       legitimately slow (non-catastrophic) operation can hit this bound too, so raise it for workloads that need more \
@@ -1143,9 +1162,10 @@ public enum GlobalConfiguration {
       Maximum number of elements (records/groups) allowed in a single query for memory-intensive operations (eg. ORDER BY, GROUP BY \
       and DISTINCT in heap, the result of a LET subquery or of one written inline in an expression (a projection, a function argument, \
       a SET value, a CREATE EDGE endpoint: its bytes are charged to the budget while the list is built, and given back when it is returned) and the rows of a user defined SQL function (against this cap only: no bytes are charged for \
-      the body of a function), the records a MATCH prefetches, the vertices a MATCH while:/maxDepth: walk holds along its current path and the \
+      the body of a function) and the elements of the arrays and objects a user defined JavaScript function answers, the records a MATCH prefetches, the vertices a MATCH while:/maxDepth: walk holds along its current path and the \
       values an aggregate that keeps them holds, like list(), set(), percentile() or the ts.* windows; in OpenCypher also the rows \
-      a Cartesian product or a hash join buffers, UNION, collect(), and the eager materialization ahead of a write). If exceeded, the query fails with a CommandExecutionException. Negative number means no limit. \
+      a Cartesian product or a hash join buffers, UNION, collect(), the eager materialization ahead of a write, and the rows the \
+      YIELD/WHERE clause of a SHOW command produces, and the objects a GraphQL query builds for one row of its answer). If exceeded, the query fails with a CommandExecutionException. Negative number means no limit. \
       This setting is intended as a safety measure against excessive resource consumption from a single query (eg. prevent OutOfMemory). \
       When left at the default it auto-scales with the JVM max heap (roughly one element every 2KB of heap, never below 500000), so \
       large-cardinality analytical queries (eg. top-N-by-aggregate over millions of distinct keys) complete out of the box on servers \
@@ -1167,7 +1187,7 @@ public enum GlobalConfiguration {
       database: the rows an ORDER BY sorts, the keys a DISTINCT or a UNION remembers, the groups a GROUP BY keeps, the result \
       of a LET subquery, the records a TRAVERSE has visited and the rows it keeps queued to expand, the records a MATCH prefetches, the record addresses an UPDATE reads ahead \
       of its writes, the values an aggregate like list() or percentile() holds, and in OpenCypher also the values collect() gathers, the rows a Cartesian product or a hash join buffers and the eager \
-      materialization ahead of a write, or the record addresses an index range reads ahead of a write to its key. Every \
+      materialization ahead of a write, the rows the YIELD/WHERE clause of a SHOW command produces, the objects the rows of a GraphQL answer hold until its result set is closed, or the record addresses an index range reads ahead of a write to its key. Every \
       buffer reserves its estimated size from this budget as it grows and gives it \
       back when it is released, so many large queries running together cannot exhaust the heap even when each one stays \
       below arcadedb.queryMaxHeapElementsAllowedPerOp. A query whose buffers would take the reservations past the budget \
@@ -1187,8 +1207,9 @@ public enum GlobalConfiguration {
       may run at once in the JVM, across every database (issue #9518). A request that arrives when this many are running, \
       or when the heap the running queries hold reserved is above arcadedb.queryAdmissionHeapWatermark, waits in a queue \
       and starts in arrival order (FIFO) as soon as both allow it, instead of running at once and risking a refusal from \
-      arcadedb.queryMaxHeapRAM. The wait happens before anything of the request runs, never in the middle of it, and a \
-      query started from inside a running one shares its slot. A request that waits longer than arcadedb.queryQueueTimeout, \
+      arcadedb.queryMaxHeapRAM. The wait happens before anything of the request runs, never in the middle of it (except \
+      for a large Bolt PULL, which takes a slot for each batch of rows it reads), and a query started from inside a \
+      running one shares its slot. A request that waits longer than arcadedb.queryQueueTimeout, \
       or that finds arcadedb.queryQueueMaxSize requests already waiting, fails with a QueryAdmissionException, which is \
       transient (HTTP answers it with 503). Waiting requests park the thread that received them, so keep \
       arcadedb.queryQueueMaxSize below arcadedb.server.httpWorkerThreads to leave HTTP threads for the other requests. The \
@@ -1384,6 +1405,17 @@ public enum GlobalConfiguration {
       so the default is deliberately generous while staying far below the point where the stack is at risk. \
       Raise it only if a legitimate, deeply-nested or very long generated document needs it.""",
       Integer.class, 200),
+
+  GRAPHQL_MAX_INTROSPECTION_ENTRIES("arcadedb.graphql.maxIntrospectionEntries", SCOPE.DATABASE,
+      """
+      Maximum size of the answer to one GraphQL introspection query ('__schema' or '__type'), counted in entries: \
+      every object built, every selection visited and every type or field skipped counts one. Each alias of a \
+      selection is answered under its own response key, so the size follows the aliases and the fragment spreads of \
+      the document as much as the size of the schema. A query past the limit is rejected as a normal parse error. \
+      The default is well above what the standard introspection query of the common GraphQL tools needs on a schema \
+      of thousands of types: raise it only if a legitimate query of a larger schema needs it. 0 or a negative number \
+      means no limit.""",
+      Integer.class, 2_000_000),
 
   // INDEXES
   INDEX_BUILD_CHUNK_SIZE_MB("arcadedb.index.buildChunkSizeMB", SCOPE.DATABASE,
@@ -2663,7 +2695,8 @@ public enum GlobalConfiguration {
   HA_APPEND_BUFFER_SIZE("arcadedb.ha.appendBufferSize", SCOPE.SERVER,
       """
       AppendEntries batch byte limit for replication (e.g. '32MB'). Ratis applies this limit per ENTRY as \
-      well as per batch, so it is also the HARD MAXIMUM SIZE OF A SINGLE REPLICATED TRANSACTION - usually \
+      well as per batch, so it is also the HARD MAXIMUM SIZE OF A SINGLE REPLICATED TRANSACTION (less the 1KB \
+      Ratis wraps around every entry) - usually \
       lower than arcadedb.ha.grpcMessageSizeMax and therefore the limit that actually binds. An entry above \
       it is rejected with a state-machine error that makes the leader step down; the write then fails with \
       ReplicatedEntryTooLargeException naming this setting. The size compared against it is the COMPRESSED \
@@ -3615,7 +3648,7 @@ public enum GlobalConfiguration {
 
   BOLT_WEBSOCKET_MAX_FRAME_SIZE("arcadedb.bolt.websocket.maxFrameSize", SCOPE.SERVER,
       "Maximum payload size in bytes accepted for a single BOLT WebSocket frame. Frames declaring a larger size are rejected before allocation, "
-          + "since the length is read off the wire before authentication. Default is 16MB",
+          + "since the length is read off the wire before authentication. The connection is closed after such a frame. Default is 16MB",
       Integer.class, 16 * 1024 * 1024),
 
   // The three *_SIZE/*_LENGTH settings below are defense in depth at different layers of the same BOLT ingest
@@ -3628,7 +3661,7 @@ public enum GlobalConfiguration {
       Maximum total size in bytes accepted for a single BOLT protocol message after chunk reassembly. BOLT frames \
       a message as a sequence of chunks terminated by a zero-length chunk; without a bound on the reassembled \
       total, a client that never sends the terminator grows the reassembly buffer unbounded, before the BOLT \
-      handshake or authentication. Default is 16MB""",
+      handshake or authentication. A larger message is refused and the connection is closed. Default is 16MB""",
       Integer.class, 16 * 1024 * 1024),
 
   BOLT_PACKSTREAM_MAX_VALUE_LENGTH("arcadedb.bolt.packstream.maxValueLength", SCOPE.SERVER, """
@@ -3695,7 +3728,9 @@ public enum GlobalConfiguration {
       "Path of the PEM private key served by the gRPC endpoint when arcadedb.grpc.tls.enabled is true", String.class, null),
 
   GRPC_MAX_MESSAGE_SIZE("arcadedb.grpc.maxMessageSize", SCOPE.SERVER,
-      "Maximum inbound gRPC message size, in megabytes (minimum 1). Default is 100", Integer.class, 100),
+      "Maximum gRPC message size, in megabytes (minimum 1): the largest message the server accepts, and the largest result it "
+          + "encodes into one response, streamed batch or materialized result (a larger one fails with RESOURCE_EXHAUSTED). "
+          + "Default is 100", Integer.class, 100),
 
   GRPC_MAX_METADATA_SIZE("arcadedb.grpc.maxMetadataSize", SCOPE.SERVER,
       "Maximum inbound gRPC metadata (headers) size, in kilobytes (minimum 1). Default is 16", Integer.class, 16),
@@ -3760,14 +3795,16 @@ public enum GlobalConfiguration {
   REDIS_MAX_MULTIBULK_LENGTH("arcadedb.redis.maxMultiBulkLength", SCOPE.SERVER, """
       Maximum number of elements accepted in a single RESP array by the Redis wire-protocol listener, matching \
       Redis' own hard limit on multibulk requests. Guards against a client-declared array length (e.g. \
-      *2000000000\\r\\n) starting a parse loop with billions of iterations. Default is 1048576.""",
+      *2000000000\\r\\n) starting a parse loop with billions of iterations. A connection that has not authenticated yet is \
+      held to 10 elements at most, the bound Redis applies, whatever this setting says. Default is 1048576.""",
       Integer.class, 1_048_576),
 
   REDIS_MAX_BULK_LENGTH("arcadedb.redis.maxBulkLength", SCOPE.SERVER, """
       Maximum length in bytes accepted for a single RESP bulk string ($) by the Redis wire-protocol listener, \
       matching Redis' own proto-max-bulk-len. Without a bound, a client-declared length (e.g. $2000000000\\r\\n) \
       can tie up a connection thread indefinitely by trickling bytes, or grow the parse buffer unbounded if the \
-      declared bytes are actually sent. Default is 536870912 (512MB).""",
+      declared bytes are actually sent. A connection that has not authenticated yet is held to 16384 bytes at most, the \
+      bound Redis applies, whatever this setting says. Default is 536870912 (512MB).""",
       Integer.class, 536_870_912),
 
   // MONGO
@@ -4322,8 +4359,28 @@ public enum GlobalConfiguration {
   public static final int MAX_REPLICATED_UNCOMPRESSED_ENTRY_BYTES = 64 * 1024 * 1024;
 
   /**
-   * Maximum size, in bytes, of a SINGLE replicated Raft log entry: the smaller of
-   * {@link #HA_GRPC_MESSAGE_SIZE_MAX} and {@link #HA_APPEND_BUFFER_SIZE}.
+   * Bytes kept free, in every replicated Raft entry, for what Ratis wraps around the payload before the entry is
+   * measured against the appender byte limit and the gRPC frame cap: the term and the index (up to 10 bytes each), the
+   * client id (16 bytes), the call id (up to 10 bytes), the entry type and the length prefixes. That is about 65 bytes
+   * in the worst case; the reserve is deliberately generous because it is subtracted from a limit of megabytes, so
+   * over-reserving costs nothing worth counting, while a payload measured against the bare limit comes out above it once
+   * wrapped and is rejected by the log (issue #4743).
+   */
+  public static final int REPLICATED_ENTRY_FRAMING_BYTES = 1024;
+
+  /**
+   * The largest payload, in bytes, that fits a transport limit of {@code limit} bytes once Ratis has wrapped it in a log
+   * entry: the limit less {@link #REPLICATED_ENTRY_FRAMING_BYTES}. A limit too small to spare the whole reserve gives up
+   * half of itself instead, so a deliberately tiny limit still leaves room for a payload.
+   */
+  public static long replicatedPayloadLimit(final long limit) {
+    return limit - Math.min(REPLICATED_ENTRY_FRAMING_BYTES, Math.max(0L, limit) / 2);
+  }
+
+  /**
+   * Maximum size, in bytes, of the PAYLOAD of a SINGLE replicated Raft log entry: the smaller of
+   * {@link #HA_GRPC_MESSAGE_SIZE_MAX} and {@link #HA_APPEND_BUFFER_SIZE}, less the
+   * {@link #REPLICATED_ENTRY_FRAMING_BYTES} Ratis adds around the payload.
    * <p>
    * Issue #4743: the gRPC frame cap is NOT the effective ceiling. Ratis also enforces the appender
    * buffer byte limit per entry, and rejects an entry above it with a {@code StateMachineException}
@@ -4332,13 +4389,16 @@ public enum GlobalConfiguration {
    * elections while the write never lands. Since the appender default (4MB) is far below the gRPC
    * default (128MB), in practice the appender limit is what binds.
    * <p>
+   * Ratis measures the WRAPPED entry, not the payload, so a payload equal to the bare limit is already
+   * above it; the framing reserve is what keeps a payload at this value inside both limits.
+   * <p>
    * Every component that produces or projects the size of a replicated entry must measure itself
    * against this value, not against either knob alone.
    */
   public static long maxReplicatedRaftEntrySize(final ContextConfiguration configuration) {
     final long grpcMessageSizeMax = configuration.getValueAsLong(HA_GRPC_MESSAGE_SIZE_MAX);
     final long appendBufferSize = FileUtils.getSizeAsNumber(configuration.getValueAsString(HA_APPEND_BUFFER_SIZE));
-    return Math.min(grpcMessageSizeMax, appendBufferSize);
+    return replicatedPayloadLimit(Math.min(grpcMessageSizeMax, appendBufferSize));
   }
 
   /**
