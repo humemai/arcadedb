@@ -21,6 +21,7 @@ package com.arcadedb.postgres;
 import com.arcadedb.database.Database;
 import com.arcadedb.query.postgresql.eval.Casts;
 import com.arcadedb.query.postgresql.eval.Jsonb;
+import com.arcadedb.query.postgresql.eval.PgInterval;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.ValueInput;
 import com.arcadedb.query.postgresql.plan.PostgreSQLResultSet;
@@ -290,6 +291,17 @@ final class PostgresLanguageAnswer {
   }
 
   /**
+   * The value of a binary parameter of type {@code interval} (fork issue #383), 16 bytes as {@code interval_send} writes them: the
+   * microseconds of the time, the days and the months.
+   */
+  static PgInterval binaryInterval(final byte[] value) {
+    final java.nio.ByteBuffer buffer = java.nio.ByteBuffer.wrap(value);
+    final long micros = buffer.getLong();
+    final int days = buffer.getInt();
+    return new PgInterval(buffer.getInt(), days, micros);
+  }
+
+  /**
    * A bound array in which no element says the type ({@code {}} or {@code {NULL}} of {@code text[]}), as a Java array of the class
    * of the declared type {@code oid}, so that the language keeps the type and answers {@code 42883} for a mismatch, as PostgreSQL
    * does. Any other value, and an array of a type that has no such class, is returned as it is.
@@ -321,16 +333,16 @@ final class PostgresLanguageAnswer {
 
   /**
    * The type OID that ParameterDescription announces for a parameter that the language typed as {@code type} (fork issues #67
-   * and #29), 0 (unspecified) for a parameter nothing typed, for an array whose element type nothing decided and for
-   * {@code interval}. A {@code vector} is announced as a {@code vector} column is, {@code real[]}. A client such as asyncpg binds
-   * a value in the binary format of the type announced here.
+   * and #29), 0 (unspecified) for a parameter nothing typed and for an array whose element type nothing decided. An
+   * {@code interval} is announced as {@code interval} (fork issue #383). A {@code vector} is announced as a {@code vector} column
+   * is, {@code real[]}. A client such as asyncpg binds a value in the binary format of the type announced here.
    *
    * @param typeName the name of the type, which for an array carries the element type ({@code _text})
    */
   static long parameterOid(final PgType type, final String typeName) {
     return switch (type) {
       case BOOL, INT2, INT4, INT8, NUMERIC, FLOAT4, FLOAT8, TEXT, VARCHAR, DATE, TIMESTAMP, TIMESTAMPTZ, JSONB, JSON, BYTEA,
-          UUID ->
+          UUID, INTERVAL ->
           PostgresType.byName(type.typeName()).code;
       case VECTOR -> wireType(type.typeName()).code;
       case ARRAY -> typeName.startsWith("_") ? wireType(typeName).code : 0L;

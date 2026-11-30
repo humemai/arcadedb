@@ -152,6 +152,9 @@ public enum PgType {
   public static PgType ofJavaValue(final Object value) {
     if (value == null)
       return UNKNOWN;
+    // a bound interval (fork issue #383)
+    if (value instanceof PgInterval)
+      return INTERVAL;
     if (value instanceof Jsonb.Scalar || value instanceof JsonbText || value == com.arcadedb.serializer.json.JSONObject.NULL)
       return JSONB;
     if (value instanceof Json.Value)
