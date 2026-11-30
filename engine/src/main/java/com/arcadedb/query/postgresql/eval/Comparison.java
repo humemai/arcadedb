@@ -46,7 +46,8 @@ public final class Comparison {
 
   /** Whether the type has the comparison operators and an order; the opaque types and the unknown type do not. */
   public static boolean isComparable(final PgType type) {
-    return type.isNumber() || type.isString() || type.isDateTime() || type == PgType.BOOL || type == PgType.UUID;
+    return type.isNumber() || type.isString() || type.isDateTime() || type == PgType.BOOL || type == PgType.UUID
+        || type == PgType.INTERVAL;
   }
 
   public static int compare(final PgType type, final Object a, final Object b) {
@@ -66,6 +67,8 @@ public final class Comparison {
       return ((LocalDateTime) a).compareTo((LocalDateTime) b);
     case TIMESTAMPTZ:
       return ((OffsetDateTime) a).compareTo((OffsetDateTime) b);
+    case INTERVAL:
+      return PgInterval.compare((PgInterval) a, (PgInterval) b);
     default:
       throw PostgreSQLEvaluationException.unsupported("Comparing values of type " + type.displayName() + " is not supported");
     }

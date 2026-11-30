@@ -28,6 +28,7 @@ import com.arcadedb.query.opencypher.temporal.CypherDuration;
 import com.arcadedb.query.opencypher.temporal.CypherTemporalValue;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.query.postgresql.eval.Casts;
+import com.arcadedb.query.postgresql.eval.PgInterval;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.schema.Type;
@@ -1261,7 +1262,8 @@ public enum PostgresType {
       case TIMETZ -> value instanceof OffsetTime time ? time.format(POSTGRES_TIMETZ_OUTPUT) : null;
       case TIMESTAMPTZ -> value instanceof ZonedDateTime zoned ? zoned.format(POSTGRES_TIMESTAMPTZ_OUTPUT)
           : value instanceof OffsetDateTime offset ? offset.format(POSTGRES_TIMESTAMPTZ_OUTPUT) : null;
-      case INTERVAL -> value instanceof CypherDuration duration ? intervalText(duration) : null;
+      case INTERVAL -> value instanceof CypherDuration duration ? intervalText(duration)
+          : value instanceof PgInterval interval ? interval.toText() : null;
       default -> null;
     };
   }
@@ -1404,11 +1406,19 @@ public enum PostgresType {
       typeBuffer.putLong((instant.toEpochSecond() - POSTGRES_EPOCH_SECONDS) * 1_000_000L + instant.getNano() / 1_000L);
     }
     case INTERVAL -> {
-      final CypherDuration duration = value instanceof CypherDuration d ? d : parseIntervalText(value.toString());
-      typeBuffer.putInt(16);
-      typeBuffer.putLong(intervalMicros(duration));
-      typeBuffer.putInt((int) duration.getDays());
-      typeBuffer.putInt((int) duration.getMonths());
+      if (value instanceof PgInterval interval) {
+        // an interval of the postgresql language (fork issue #384): its three fields as they are
+        typeBuffer.putInt(16);
+        typeBuffer.putLong(interval.micros());
+        typeBuffer.putInt(interval.days());
+        typeBuffer.putInt(interval.months());
+      } else {
+        final CypherDuration duration = value instanceof CypherDuration d ? d : parseIntervalText(value.toString());
+        typeBuffer.putInt(16);
+        typeBuffer.putLong(intervalMicros(duration));
+        typeBuffer.putInt((int) duration.getDays());
+        typeBuffer.putInt((int) duration.getMonths());
+      }
     }
     case JSONB -> {
       // jsonb_send: a version byte (1) ahead of the json text

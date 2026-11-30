@@ -125,6 +125,8 @@ public final class Casts {
       return Jsonb.write(value);
     case JSON:
       return ((Json.Value) value).text();
+    case INTERVAL:
+      return ((PgInterval) value).toText();
     default:
       throw PostgreSQLEvaluationException.unsupported("The text form of a value of type " + type.displayName()
           + " is not supported");
@@ -229,6 +231,8 @@ public final class Casts {
       return Json.parse(text);
     case BYTEA:
       return ValueInput.parseBytea(text);
+    case INTERVAL:
+      return PgInterval.parse(text, null);
     default:
       throw PostgreSQLEvaluationException.unsupported("A value of type " + type.displayName() + " cannot be written as a literal");
     }

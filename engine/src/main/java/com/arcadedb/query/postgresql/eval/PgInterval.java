@@ -40,7 +40,9 @@ import java.util.regex.Pattern;
  *
  * <p>The prototype takes an interval as an operand of {@code date + interval}, {@code date - interval},
  * {@code timestamp + interval}, {@code timestamp - interval} and {@code interval + date or timestamp}, which is what the
- * date arithmetic of TPC-H needs, and nowhere else: it is neither compared, nor sent to a client, nor stored.
+ * date arithmetic of TPC-H needs, and is one as the difference of two timestamps, times or divided by a number, plus or minus
+ * another interval (fork issue #384). It is compared by its length ({@link #compare}), sent to a client in its text
+ * ({@link #toText}) and binary forms, and not stored.
  *
  * <p>Input is the text form of section 8.5.4 of the manual in the {@code postgres} and {@code SQL standard} spellings that the
  * parser of {@code interval 'N' unit} produces: pairs of a quantity and a unit ({@code 1 year 2 months}, {@code 90 days},
@@ -62,6 +64,9 @@ public record PgInterval(int months, int days, long micros) {
   private static final long MICROS_PER_SECOND = 1_000_000L;
   private static final long MICROS_PER_MINUTE = 60L * MICROS_PER_SECOND;
   private static final long MICROS_PER_HOUR   = 60L * MICROS_PER_MINUTE;
+  private static final long MICROS_PER_DAY    = 24L * MICROS_PER_HOUR;
+
+  private static final LocalDateTime POSTGRES_EPOCH = LocalDateTime.of(2000, 1, 1, 0, 0);
 
   private static final Pattern NUMBER = Pattern.compile("[+-]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)");
   private static final Pattern GLUED  = Pattern.compile("([+-]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+))([a-z]+)");
@@ -95,6 +100,221 @@ public record PgInterval(int months, int days, long micros) {
     } catch (final ArithmeticException e) {
       throw outOfRange();
     }
+  }
+
+  /** {@code - interval}, {@code interval_um}: {@code 22008} for a field whose opposite does not fit. */
+  public PgInterval opposite() {
+    try {
+      return new PgInterval(Math.negateExact(months), Math.negateExact(days), Math.negateExact(micros));
+    } catch (final ArithmeticException e) {
+      throw intervalOutOfRange();
+    }
+  }
+
+  /** {@code interval + interval} and {@code interval - interval}, field by field, as {@code interval_pl} and {@code interval_mi}. */
+  public PgInterval plus(final PgInterval other, final boolean subtract) {
+    try {
+      return subtract
+          ? new PgInterval(Math.subtractExact(months, other.months), Math.subtractExact(days, other.days),
+          Math.subtractExact(micros, other.micros))
+          : new PgInterval(Math.addExact(months, other.months), Math.addExact(days, other.days), Math.addExact(micros, other.micros));
+    } catch (final ArithmeticException e) {
+      throw intervalOutOfRange();
+    }
+  }
+
+  /**
+   * {@code timestamp - timestamp}, as {@code timestamp_mi} computes it: the microseconds between them, of which each 24 hours are a
+   * day ({@code interval_justify_hours}); the days and the time have the same sign, and there are no months.
+   */
+  public static PgInterval between(final long laterMicros, final long earlierMicros) {
+    try {
+      final long span = Math.subtractExact(laterMicros, earlierMicros);
+      return new PgInterval(0, Math.toIntExact(span / MICROS_PER_DAY), span % MICROS_PER_DAY);
+    } catch (final ArithmeticException e) {
+      throw intervalOutOfRange();
+    }
+  }
+
+  /** The microseconds of a timestamp since 2000-01-01, the epoch of PostgreSQL, for {@link #between}. */
+  public static long micros(final LocalDateTime timestamp) {
+    return ChronoUnit.MICROS.between(POSTGRES_EPOCH, timestamp);
+  }
+
+  /** {@code interval * double precision} and {@code double precision * interval}, as {@code interval_mul} computes it. */
+  public PgInterval times(final double factor) {
+    return scaled(factor, false);
+  }
+
+  /** {@code interval / double precision}, as {@code interval_div} computes it: {@code 22012} for a division by zero. */
+  public PgInterval dividedBy(final double factor) {
+    if (factor == 0.0)
+      throw new PostgreSQLEvaluationException("22012", "division by zero");
+    return scaled(factor, true);
+  }
+
+  /**
+   * The months and the days times (or divided by) the factor, with the fraction of a month carried down into days of 30 and the
+   * fraction of a day into seconds, each rounded to the microsecond as {@code TSROUND} does, then the time.
+   */
+  private PgInterval scaled(final double factor, final boolean divide) {
+    if (Double.isNaN(factor) || Double.isInfinite(factor))
+      throw intervalOutOfRange();
+    final double monthsScaled = divide ? months / factor : months * factor;
+    final double daysScaled = divide ? days / factor : days * factor;
+    if (!fitsInt(monthsScaled) || !fitsInt(daysScaled))
+      throw intervalOutOfRange();
+    final int resultMonths = (int) monthsScaled;
+    int resultDays = (int) daysScaled;
+    final double monthRemainderDays = tsRound((monthsScaled - resultMonths) * 30);
+    double secondRemainder = tsRound((daysScaled - resultDays + monthRemainderDays - (int) monthRemainderDays) * 86_400);
+    try {
+      if (Math.abs(secondRemainder) >= 86_400) {
+        resultDays = Math.addExact(resultDays, (int) (secondRemainder / 86_400));
+        secondRemainder -= (int) (secondRemainder / 86_400) * 86_400;
+      }
+      resultDays = Math.addExact(resultDays, (int) monthRemainderDays);
+    } catch (final ArithmeticException e) {
+      throw intervalOutOfRange();
+    }
+    final double time = Math.rint((divide ? micros / factor : micros * factor) + secondRemainder * MICROS_PER_SECOND);
+    if (Double.isNaN(time) || time < -0x1p63 || time >= 0x1p63)
+      throw intervalOutOfRange();
+    return new PgInterval(resultMonths, resultDays, (long) time);
+  }
+
+  private static boolean fitsInt(final double value) {
+    return !Double.isNaN(value) && value >= Integer.MIN_VALUE && value < -(double) Integer.MIN_VALUE;
+  }
+
+  private static double tsRound(final double value) {
+    return Math.rint(value * 1_000_000.0) / 1_000_000.0;
+  }
+
+  /**
+   * The order of {@code interval_cmp}: by the length of the interval, a month being 30 days and a day 24 hours, so that
+   * {@code 1 mon} equals {@code 30 days} and {@code 1 day} equals {@code 24 hours}.
+   */
+  public static int compare(final PgInterval a, final PgInterval b) {
+    final long aDays = a.months * 30L + a.days + Math.floorDiv(a.micros, MICROS_PER_DAY);
+    final long bDays = b.months * 30L + b.days + Math.floorDiv(b.micros, MICROS_PER_DAY);
+    return aDays != bDays ? Long.compare(aDays, bDays)
+        : Long.compare(Math.floorMod(a.micros, MICROS_PER_DAY), Math.floorMod(b.micros, MICROS_PER_DAY));
+  }
+
+  /** Equal as {@code =} says it, by {@link #compare}, so that a group or a distinct row of intervals is PostgreSQL's. */
+  @Override
+  public boolean equals(final Object other) {
+    return other instanceof PgInterval interval && compare(this, interval) == 0;
+  }
+
+  @Override
+  public int hashCode() {
+    return Long.hashCode(months * 30L + days + Math.floorDiv(micros, MICROS_PER_DAY)) * 31 + Long.hashCode(
+        Math.floorMod(micros, MICROS_PER_DAY));
+  }
+
+  /**
+   * The text of {@code interval_out} in the default style {@code postgres}: {@code 1 year 2 mons 3 days 04:05:06.789},
+   * {@code -1 days +02:00:00}, {@code 00:00:00} for zero. A field after a negative one is written with its sign.
+   */
+  public String toText() {
+    final StringBuilder text = new StringBuilder(32);
+    final boolean[] before = { false };
+    part(text, months / 12, "year", before);
+    part(text, months % 12, "mon", before);
+    part(text, days, "day", before);
+    if (text.isEmpty() || micros != 0) {
+      final long hours = micros / MICROS_PER_HOUR;
+      final long minutes = micros % MICROS_PER_HOUR / MICROS_PER_MINUTE;
+      final long seconds = micros % MICROS_PER_MINUTE / MICROS_PER_SECOND;
+      final long fraction = micros % MICROS_PER_SECOND;
+      if (!text.isEmpty())
+        text.append(' ');
+      text.append(micros < 0 ? "-" : before[0] ? "+" : "");
+      text.append(String.format(Locale.ROOT, "%02d:%02d:%02d", Math.abs(hours), Math.abs(minutes), Math.abs(seconds)));
+      if (fraction != 0) {
+        String digits = String.format(Locale.ROOT, "%06d", Math.abs(fraction));
+        int end = digits.length();
+        while (digits.charAt(end - 1) == '0')
+          end--;
+        text.append('.').append(digits, 0, end);
+      }
+    }
+    return text.toString();
+  }
+
+  private static void part(final StringBuilder text, final long value, final String unit, final boolean[] before) {
+    if (value == 0)
+      return;
+    if (!text.isEmpty())
+      text.append(' ');
+    if (before[0] && value > 0)
+      text.append('+');
+    text.append(value).append(' ').append(unit).append(value != 1 ? "s" : "");
+    before[0] = value < 0;
+  }
+
+  @Override
+  public String toString() {
+    return toText();
+  }
+
+  /**
+   * {@code extract(field FROM interval)}, as {@code interval_part_common} computes it, a {@code numeric}: the fields of the interval
+   * split as {@code interval2itm} splits it (years and months of the months, hours, minutes and seconds of the time, each with the
+   * sign of its field), and {@code epoch}, which counts a year as 365.25 days and a month as 30.
+   *
+   * @param field a field name as {@code DateUnits} reads it
+   */
+  BigDecimal extract(final String field) {
+    final long secondMicros = micros % MICROS_PER_MINUTE;
+    return switch (field) {
+      case "microseconds" -> BigDecimal.valueOf(secondMicros);
+      case "milliseconds" -> BigDecimal.valueOf(secondMicros, 3);
+      case "second" -> BigDecimal.valueOf(secondMicros, 6);
+      // more than 64 bits of microseconds for the largest intervals, as PostgreSQL's 128 bits
+      case "epoch" -> BigDecimal.valueOf(epochSecondsOfDaysAndMonths()).setScale(6).add(BigDecimal.valueOf(micros, 6));
+      default -> BigDecimal.valueOf(wholeField(field));
+    };
+  }
+
+  /** {@code date_part(field, interval)}, a {@code double precision} computed as PostgreSQL computes it. */
+  double datePart(final String field) {
+    final long seconds = micros % MICROS_PER_MINUTE / MICROS_PER_SECOND;
+    final long fraction = micros % MICROS_PER_SECOND;
+    return switch (field) {
+      case "microseconds" -> seconds * 1_000_000.0 + fraction;
+      case "milliseconds" -> seconds * 1000.0 + fraction / 1000.0;
+      case "second" -> seconds + fraction / 1_000_000.0;
+      case "epoch" -> micros / 1_000_000.0 + (365.25 * 86_400) * (months / 12) + (30.0 * 86_400) * (months % 12) + 86_400.0 * days;
+      default -> wholeField(field);
+    };
+  }
+
+  private long epochSecondsOfDaysAndMonths() {
+    return 31_557_600L * (months / 12) + 2_592_000L * (months % 12) + 86_400L * days;
+  }
+
+  private long wholeField(final String field) {
+    return switch (field) {
+      case "minute" -> micros % MICROS_PER_HOUR / MICROS_PER_MINUTE;
+      case "hour" -> micros / MICROS_PER_HOUR;
+      case "day" -> days;
+      case "month" -> months % 12;
+      case "quarter" -> months % 12 / 3 + 1;
+      case "year" -> months / 12;
+      case "decade" -> months / 12 / 10;
+      case "century" -> months / 12 / 100;
+      case "millennium" -> months / 12 / 1000;
+      case "week", "dow", "doy", "isodow", "isoyear", "timezone", "timezone_hour", "timezone_minute" ->
+          throw PostgreSQLEvaluationException.unsupported("unit \"" + field + "\" not supported for type interval");
+      default -> throw new PostgreSQLEvaluationException("22023", "unit \"" + field + "\" not recognized for type interval");
+    };
+  }
+
+  private static PostgreSQLEvaluationException intervalOutOfRange() {
+    return new PostgreSQLEvaluationException("22008", "interval out of range");
   }
 
   /**

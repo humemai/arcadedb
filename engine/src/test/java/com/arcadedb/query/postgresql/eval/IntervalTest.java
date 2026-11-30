@@ -124,6 +124,39 @@ class IntervalTest {
     assertThat(PgInterval.parse("1 hour 30 minutes", "hour")).isEqualTo(new PgInterval(0, 0, 3_600_000_000L));
   }
 
+  /** The answers of PostgreSQL 18.7 (fork issue #384), as {@code interval_out} writes them. */
+  @Test
+  void intervalArithmeticAnswersAsPostgreSql() {
+    assertThat(value(bin("+", interval("1 day", null), interval("1 hour", null))).toString()).isEqualTo("1 day 01:00:00");
+    assertThat(value(bin("-", interval("1 day", null), interval("1 mon", null))).toString()).isEqualTo("-1 mons +1 day");
+    assertThat(value(bin("*", interval("1 day", null), i(30))).toString()).isEqualTo("30 days");
+    assertThat(value(bin("=", interval("1 day", null), interval("24 hours", null)))).isEqualTo(true);
+    assertThat(value(bin("=", interval("1 mon", null), interval("30 days", null)))).isEqualTo(true);
+    assertThat(value(bin("<", interval("1 day", null), interval("25 hours", null)))).isEqualTo(true);
+    assertThat(PgInterval.parse("1 mon", null).times(1.5).toText()).isEqualTo("1 mon 15 days");
+    assertThat(PgInterval.parse("1 day", null).times(0.3).toText()).isEqualTo("07:12:00");
+    assertThat(PgInterval.parse("1 year 1 month 1 day 01:00:01", null).times(2.5).toText())
+        .isEqualTo("2 years 8 mons 17 days 14:30:02.5");
+    assertThat(PgInterval.parse("1 mon", null).times(0.0001).toText()).isEqualTo("00:04:19.2");
+    assertThat(PgInterval.parse("1 day", null).times((double) 0.1f).toText()).isEqualTo("02:24:00.000129");
+    assertThat(PgInterval.parse("1 day", null).dividedBy(2).toText()).isEqualTo("12:00:00");
+    assertThat(sqlState(() -> PgInterval.parse("1 day", null).times(1e10))).isEqualTo("22008");
+    assertThat(sqlState(() -> PgInterval.parse("1 day", null).dividedBy(0))).isEqualTo("22012");
+    assertThat(PgInterval.between(PgInterval.micros(LocalDateTime.of(2026, 4, 1, 0, 0)),
+        PgInterval.micros(LocalDateTime.of(2026, 1, 1, 12, 0))).toText()).isEqualTo("89 days 12:00:00");
+    assertThat(PgInterval.between(PgInterval.micros(LocalDateTime.of(2026, 1, 1, 0, 0)),
+        PgInterval.micros(LocalDateTime.of(2026, 4, 1, 0, 0, 0, 500_000_000))).toText()).isEqualTo("-90 days -00:00:00.5");
+    assertThat(PgInterval.between(PgInterval.micros(LocalDateTime.of(2026, 1, 1, 10, 0)),
+        PgInterval.micros(LocalDateTime.of(2026, 1, 1, 12, 30))).toText()).isEqualTo("-02:30:00");
+    assertThat(new PgInterval(0, -1, 7_200_000_000L).toText()).isEqualTo("-1 days +02:00:00");
+    assertThat(new PgInterval(-14, 3, 0).toText()).isEqualTo("-1 years -2 mons +3 days");
+    assertThat(new PgInterval(0, 1, -1_000_000L).toText()).isEqualTo("1 day -00:00:01");
+    assertThat(PgInterval.ZERO.toText()).isEqualTo("00:00:00");
+    assertThat(PgInterval.parse("100 hours", null).toText()).isEqualTo("100:00:00");
+    assertThat(PgInterval.parse("1 year 1 month", null).extract("epoch")).isEqualByComparingTo("34149600");
+    assertThat(PgInterval.parse("1 day 12:00", null).datePart("epoch")).isEqualTo(129600.0);
+  }
+
   @Test
   void whatIsNotSupportedIsRefusedAndNeverAnsweredDifferently() {
     assertThat(sqlState(interval("x", null))).isEqualTo("22007");
@@ -132,9 +165,7 @@ class IntervalTest {
     assertThat(sqlState(interval("1.5 days", null))).as("a fraction of a day").isEqualTo("0A000");
     assertThat(sqlState(interval("P1Y2M", null))).as("ISO 8601").isEqualTo("0A000");
     assertThat(sqlState(interval("1", "day to second"))).as("a range of fields").isEqualTo("0A000");
-    assertThat(sqlState(bin("+", interval("1 day", null), interval("1 day", null)))).as("interval + interval").isEqualTo("0A000");
-    assertThat(sqlState(bin("*", interval("1 day", null), i(2)))).as("interval * number").isEqualTo("0A000");
-    assertThat(sqlState(bin("=", interval("1 day", null), interval("1 day", null)))).as("comparison").isEqualTo("0A000");
+    assertThat(sqlState(bin("*", interval("1 day", null), interval("1 day", null)))).as("interval * interval").isEqualTo("42883");
     assertThat(sqlState(cast(i(1), "interval"))).as("an integer is not read as an interval").isEqualTo("42846");
     assertThat(sqlState(bin("+", interval("99999999999999 years", null), date("2026-01-01")))).isEqualTo("22015");
   }
