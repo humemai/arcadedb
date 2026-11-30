@@ -403,6 +403,7 @@ Each function below gives PostgreSQL 18's answers, in a side-by-side test agains
 | function | PostgreSQL 18 | `postgresql` |
 | --- | --- | --- |
 | `to_char` of a `date`, a `timestamp`, a `timestamptz`, or a number (fork issue [#242](https://github.com/humemai/arcadedb/issues/242), `PostgreSQLToCharTest`) | every pattern | the same text for every date pattern but `TZ`, and for the number patterns `9`, `0`, `.`, `D`, `,`, `G`, `S`, `MI`, `PL`, `SG`, and `FM`, with `.` and `,` as in the C locale. `TZ` (write `OF`), the number patterns `PR`, `EEEE`, `RN`, `V`, `L`, `TH`, `B`, `C`, and `SP`, and `to_char` of an `interval` are `0A000` with what to write |
+| `regexp_replace(source, pattern, replacement [, flags])` and `regexp_replace(source, pattern, replacement, start [, N [, flags]])` (fork issue [#242](https://github.com/humemai/arcadedb/issues/242), `PostgreSQLRegexpReplaceTest`) | every flag | the same text with the flags `g`, `i`, and `c` (`s` and `t` change nothing, as in PostgreSQL), `\1` to `\9`, `\&`, and `\\` in the replacement, and a start position and the number of the match. The pattern reads as `~` reads it: a form that Java reads otherwise and that has no translation is `0A000`. The flags that change how the pattern reads (`x`, `n`, `q`, `b`, `e`, `p`, `w`, and `m`) are `0A000` with what to write; a letter that PostgreSQL does not know is `22023`, as in PostgreSQL |
 
 ## `to_regclass` and `regclass`
 

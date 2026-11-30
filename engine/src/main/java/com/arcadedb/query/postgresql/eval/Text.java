@@ -27,6 +27,7 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
 
@@ -445,6 +446,105 @@ public final class Text {
       }
     }
     throw new PostgreSQLEvaluationException("2201B", "invalid regular expression: brackets [] not balanced");
+  }
+
+  /** The flags of {@code regexp_replace} that the language reads: whether all matches are replaced and whether case is folded. */
+  public record RegexFlags(boolean global, boolean ignoreCase) {
+  }
+
+  /** The flags that PostgreSQL knows and that change how the pattern reads, which the language does not translate. */
+  private static final String UNTRANSLATED_FLAGS = "bemnpqwx";
+
+  /**
+   * The flags of {@code regexp_replace}: {@code g}, and {@code i} and {@code c}, of which the last decides; {@code s} and
+   * {@code t} are what the language does anyway. A letter that PostgreSQL does not know is {@code 22023}, as in PostgreSQL, and
+   * one that changes how the pattern reads is refused with {@code 0A000}.
+   *
+   * @param startHint whether a flag that starts with a digit gets PostgreSQL's hint about a start position
+   */
+  public static RegexFlags regexFlags(final String flags, final boolean startHint) {
+    for (int i = 0; i < flags.length(); i++) {
+      final char c = flags.charAt(i);
+      if ("cgist".indexOf(c) < 0 && UNTRANSLATED_FLAGS.indexOf(c) < 0)
+        throw new PostgreSQLEvaluationException("22023", "invalid regular expression option: \"" + c + "\""
+            + (startHint && i == 0 && c >= '0' && c <= '9' ? ". Hint: If you meant to use regexp_replace() with a start parameter,"
+            + " cast the fourth argument to integer explicitly." : ""));
+    }
+    boolean global = false;
+    boolean ignoreCase = false;
+    for (int i = 0; i < flags.length(); i++) {
+      final char c = flags.charAt(i);
+      if (UNTRANSLATED_FLAGS.indexOf(c) >= 0)
+        throw PostgreSQLEvaluationException.unsupported("The regular expression flag " + c + " is not supported by the postgresql"
+            + " language, which takes the flags g, i, and c. Write the pattern without the flag: in place of x, without white space"
+            + " and comments; in place of n, with [^\\n] in place of a dot; in place of q, with a backslash before each special"
+            + " character");
+      if (c == 'g')
+        global = true;
+      else if (c == 'i')
+        ignoreCase = true;
+      else if (c == 'c')
+        ignoreCase = false;
+    }
+    return new RegexFlags(global, ignoreCase);
+  }
+
+  /**
+   * {@code regexp_replace}: the text with the {@code n}th match of the pattern at or after the character {@code start} (from 1)
+   * replaced, or every match when {@code n} is 0. After a match of no characters the search goes on one character later, as in
+   * PostgreSQL. The replacement reads {@code \1} to {@code \9} as the groups (empty when the group took no part or does not
+   * exist), {@code \&} as the match, and {@code \\} as one backslash; any other backslash, and a {@code $}, is a character.
+   */
+  public static String regexpReplace(final String source, final Pattern pattern, final String replacement, final int start,
+      final int n) {
+    final int length = source.length();
+    if (start - 1 > source.codePointCount(0, length))
+      return source;
+    int from = source.offsetByCodePoints(0, start - 1);
+    final Matcher matcher = pattern.matcher(source);
+    StringBuilder out = null;
+    int copied = 0;
+    int found = 0;
+    while (from <= length && matcher.find(from)) {
+      found++;
+      if (n == 0 || found == n) {
+        if (out == null)
+          out = new StringBuilder(length + 16);
+        out.append(source, copied, matcher.start());
+        appendReplacement(out, replacement, matcher, source);
+        copied = matcher.end();
+        if (n != 0)
+          break;
+      }
+      final int end = matcher.end();
+      from = end > matcher.start() ? end : end < length ? source.offsetByCodePoints(end, 1) : length + 1;
+    }
+    if (out == null)
+      return source;
+    return out.append(source, copied, length).toString();
+  }
+
+  private static void appendReplacement(final StringBuilder out, final String replacement, final Matcher matcher,
+      final String source) {
+    final int n = replacement.length();
+    for (int i = 0; i < n; i++) {
+      final char c = replacement.charAt(i);
+      if (c != '\\' || i + 1 == n) {
+        out.append(c);
+        continue;
+      }
+      final char next = replacement.charAt(i + 1);
+      if (next >= '1' && next <= '9' || next == '&') {
+        final int group = next == '&' ? 0 : next - '0';
+        if (group <= matcher.groupCount() && matcher.start(group) >= 0)
+          out.append(source, matcher.start(group), matcher.end(group));
+        i++;
+      } else if (next == '\\') {
+        out.append('\\');
+        i++;
+      } else
+        out.append('\\');
+    }
   }
 
   private static PostgreSQLEvaluationException notTranslated(final String form) {
