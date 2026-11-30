@@ -119,7 +119,11 @@ class PostgreSQLDataModifyingWithTest extends PostgreSQLSideBySideTestBase {
       get.setString(3, "users.u1");
       get.setString(4, "users.u1");
       try (final ResultSet rows = get.executeQuery()) {
-        return text(rows, true);
+        // the main query has no ORDER BY, and the store reads the rows by key: the lines are compared sorted
+        final List<String> lines = new java.util.ArrayList<>(List.of(text(rows, true).split("\n")));
+        final String labels = lines.remove(0);
+        java.util.Collections.sort(lines);
+        return labels + "\n" + String.join("\n", lines) + "\n";
       }
     } catch (final SQLException e) {
       return "    error " + e.getSQLState() + " " + e.getMessage() + "\n";
