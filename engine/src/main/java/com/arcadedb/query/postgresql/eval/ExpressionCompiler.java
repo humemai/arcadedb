@@ -2823,6 +2823,8 @@ public final class ExpressionCompiler {
       final Evaluable[] a = arguments(name, args, text);
       return strictCall(text, a, v -> Text.md5(((String) v[0]).getBytes(StandardCharsets.UTF_8)));
     }
+    case "regexp_replace":
+      return regexpReplace(name, args);
     case "string_to_array":
     case "array_to_string":
     case "array_length":
@@ -2947,6 +2949,44 @@ public final class ExpressionCompiler {
     default:
       throw PostgreSQLEvaluationException.noFunction(name, types(args));
     }
+  }
+
+  /**
+   * {@code regexp_replace(source, pattern, replacement [, flags])} and {@code regexp_replace(source, pattern, replacement, start
+   * [, n [, flags]])} of PostgreSQL 18 (fork issue #242). A fourth argument that is a number is the start and any other the flags,
+   * as PostgreSQL resolves the call. The pattern reads as {@code ~} reads it ({@link Text#regex}), the flags as
+   * {@link Text#regexFlags} says. Without {@code n}, the flag {@code g} replaces every match and its absence the first.
+   */
+  private static Evaluable regexpReplace(final String name, final Evaluable[] args) {
+    final PgType text = PgType.TEXT;
+    final PgType int4 = PgType.INT4;
+    final boolean withStart = args.length >= 5 || args.length == 4 && args[3].type().isNumber();
+    final Evaluable[] a = switch (args.length) {
+      case 3 -> arguments(name, args, text, text, text);
+      case 4 -> withStart ? arguments(name, args, text, text, text, int4) : arguments(name, args, text, text, text, text);
+      case 5 -> arguments(name, args, text, text, text, int4, int4);
+      case 6 -> arguments(name, args, text, text, text, int4, int4, text);
+      default -> throw PostgreSQLEvaluationException.noFunction(name, types(args));
+    };
+    final int flagsAt = withStart ? (a.length == 6 ? 5 : -1) : (a.length == 4 ? 3 : -1);
+    final CompiledRegex[] last = new CompiledRegex[1];
+    return strictCall(text, a, v -> {
+      final int start = withStart ? (Integer) v[3] : 1;
+      if (start <= 0)
+        throw new PostgreSQLEvaluationException("22023", "invalid value for parameter \"start\": " + start);
+      final Integer n = v.length > 4 ? (Integer) v[4] : null;
+      if (n != null && n < 0)
+        throw new PostgreSQLEvaluationException("22023", "invalid value for parameter \"n\": " + n);
+      final Text.RegexFlags flags = Text.regexFlags(flagsAt < 0 ? "" : (String) v[flagsAt], !withStart);
+      final String key = (flags.ignoreCase() ? "i" : "c") + v[1];
+      CompiledRegex compiled = last[0];
+      if (compiled == null || !compiled.text().equals(key)) {
+        compiled = new CompiledRegex(key, Text.regex((String) v[1], flags.ignoreCase()));
+        last[0] = compiled;
+      }
+      return Text.regexpReplace((String) v[0], compiled.pattern(), (String) v[2], start,
+          n != null ? n : flags.global() ? 0 : 1);
+    });
   }
 
   private Evaluable round(final String name, final Evaluable[] args) {
