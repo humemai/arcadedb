@@ -340,7 +340,13 @@ public final class WritePlanner {
           ends.add(new Vertex[] { endpoint(db, table, Column.Kind.SOURCE, edge.source()),
               endpoint(db, table, Column.Kind.TARGET, edge.target()) });
         for (int i = 0; i < edges.size(); i++) {
-          final Edge edge = createEdge(db, table, ends.get(i)[0], ends.get(i)[1], edges.get(i));
+          checkEdgeKeys(db, table, ends.get(i)[0], ends.get(i)[1], edges.get(i));
+          final Edge edge;
+          try {
+            edge = createEdge(db, table, ends.get(i)[0], ends.get(i)[1], edges.get(i));
+          } catch (final DuplicatedKeyException e) {
+            throw WriteErrors.translate(e);
+          }
           if (changes != null)
             changes.inserted(edge);
           if (returning.present())
@@ -692,6 +698,36 @@ public final class WritePlanner {
     }
     requireValues(table, properties::get);
     return new NewEdge(source, target, properties);
+  }
+
+  /**
+   * The unique indexes of an edge type, checked before the edge is made as {@link #checkUnique} checks a vertex before it is saved
+   * (once the edge is saved, a unique index reads the key as the new edge's within the transaction): a key over the endpoints and
+   * other columns (fork issue #228) takes the two vertices for {@code @out} and {@code @in}. A key with a column that the row
+   * leaves to its default is left to the commit.
+   */
+  private static void checkEdgeKeys(final Database db, final Table table, final Vertex from, final Vertex to, final NewEdge edge) {
+    final DocumentType type = db.getSchema().getType(table.name());
+    for (final TypeIndex index : type.getAllIndexes(true)) {
+      if (!index.isUnique())
+        continue;
+      final List<String> properties = index.getPropertyNames();
+      final Object[] keys = new Object[properties.size()];
+      boolean complete = true;
+      for (int i = 0; i < keys.length; i++) {
+        final String property = properties.get(i);
+        keys[i] = Property.OUT_PROPERTY.equals(property) ? from.getIdentity()
+            : Property.IN_PROPERTY.equals(property) ? to.getIdentity() : edge.properties().get(property);
+        complete &= keys[i] != null;
+      }
+      if (!complete)
+        continue;
+      final IndexCursor cursor = index.get(keys);
+      if (cursor.hasNext())
+        throw new PostgreSQLEvaluationException("23505", "duplicate key value violates unique constraint \"" + index.getName()
+            + "\": the key already exists in " + type.getName(),
+            new DuplicatedKeyException(index.getName(), Arrays.toString(keys), cursor.next().getIdentity()));
+    }
   }
 
   /** The edge of one new row: between the two vertices its ends name, with the properties of the row. */

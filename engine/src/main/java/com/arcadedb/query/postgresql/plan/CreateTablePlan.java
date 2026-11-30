@@ -259,14 +259,14 @@ public final class CreateTablePlan {
     final List<Key> unique = distinctKeys(keys, primary);
     boolean uniqueEnds = false;
     for (final Key key : unique) {
-      if (!ends.isEmpty() && key.columns().stream().anyMatch(ends::containsKey)) {
-        if (!key.columns().equals(ENDS))
-          throw unsupported("A key over an end of an edge other than (source_id, target_id)", key.position());
+      // (source_id, target_id) alone is a unique edge type; a key that holds an end and other columns is an index over the
+      // endpoints and those properties (fork issue #228)
+      if (!ends.isEmpty() && key.columns().equals(ENDS)) {
         uniqueEnds = true;
         continue;
       }
       for (final String column : key.columns())
-        if (!KEY_TYPES.contains(columns.get(column).mapped.type()))
+        if (!ends.containsKey(column) && !KEY_TYPES.contains(columns.get(column).mapped.type()))
           throw unsupported("A key over a column of type " + columns.get(column).mapped.type(), key.position());
     }
 
@@ -1211,6 +1211,8 @@ public final class CreateTablePlan {
       for (final Key key : keys)
         if (key.columns().stream().noneMatch(endTables::containsKey))
           type.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, true, key.columns().toArray(new String[0]));
+        else if (!key.columns().equals(ENDS))
+          type.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, true, endpointProperties(type, key.columns()));
       if (edge) {
         declare(type, endTables.get(Column.SOURCE_ID), EdgeEndpoints.SOURCE_KEY, EdgeEndpoints.SOURCE_COLUMN_KEY,
             EdgeEndpoints.SOURCE_ON_DELETE_KEY, EdgeEndpoints.SOURCE_ON_UPDATE_KEY);
@@ -1230,6 +1232,23 @@ public final class CreateTablePlan {
         Sequences.drop(database, counters);
       }
     }
+  }
+
+  /**
+   * The properties of a key over the columns of an edge type, in their order: {@code source_id} is the endpoint {@code @out} and
+   * {@code target_id} is {@code @in}, declared as links as a unique edge type declares them for its index. The endpoint of an
+   * edge is one vertex, and a vertex has one key, so the index keeps what the key over the columns says.
+   */
+  private static String[] endpointProperties(final DocumentType type, final List<String> columns) {
+    final String[] properties = new String[columns.size()];
+    for (int i = 0; i < properties.length; i++) {
+      final String column = columns.get(i);
+      properties[i] = Column.SOURCE_ID.equals(column) ? Property.OUT_PROPERTY
+          : Column.TARGET_ID.equals(column) ? Property.IN_PROPERTY : column;
+      if (!properties[i].equals(column) && !type.existsProperty(properties[i]))
+        type.createProperty(properties[i], Type.LINK);
+    }
+    return properties;
   }
 
   /**

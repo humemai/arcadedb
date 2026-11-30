@@ -38,7 +38,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  */
 class PgLinkWideKeyParityIT {
   private static final List<String> TABLES = List.of(
-      "CREATE TABLE entities (id SERIAL PRIMARY KEY, name TEXT NOT NULL UNIQUE)",
+      // the key of statement M02 of the agent measure
+      "CREATE TABLE entities (id BIGSERIAL PRIMARY KEY, name TEXT NOT NULL UNIQUE)",
       // statement M04 of the agent measure, as an agent wrote it
       "CREATE TABLE IF NOT EXISTS relations (     id SERIAL PRIMARY KEY,     source_id BIGINT NOT NULL REFERENCES entities(id),"
           + "     target_id BIGINT NOT NULL REFERENCES entities(id),     relation_type TEXT NOT NULL,"

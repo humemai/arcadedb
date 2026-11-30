@@ -371,5 +371,14 @@ class LinkKeyWriteTest extends TestHelper {
         .containsExactly(row("source_id"), row("target_id"), row("relation_type"));
     assertThat(rows("SELECT column_name FROM information_schema.key_column_usage WHERE constraint_name = 'ranked_pkey' "
         + "ORDER BY ordinal_position")).containsExactly(row("rank"), row("source_id"));
+
+    // a key over one end that refers to the record id
+    database.command("postgresql", "CREATE TABLE one_each (source_id text NOT NULL UNIQUE REFERENCES person (rid) ON DELETE CASCADE, "
+        + "target_id text NOT NULL REFERENCES person (rid) ON DELETE CASCADE)");
+    write("INSERT INTO one_each SELECT p.rid, q.rid FROM person p, person q WHERE p.id = 1 AND q.id = 2");
+    assertThat(refusedWrite("INSERT INTO one_each SELECT p.rid, q.rid FROM person p, person q WHERE p.id = 1 AND q.id = 3"))
+        .startsWith("23505");
+    write("INSERT INTO one_each SELECT p.rid, q.rid FROM person p, person q WHERE p.id = 2 AND q.id = 3");
+    assertThat(rows("SELECT count(*) FROM one_each")).containsExactly(row(2L));
   }
 }
