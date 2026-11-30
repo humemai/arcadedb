@@ -1567,7 +1567,7 @@ c1-with-materialized	ok	inside	-	WITH a AS MATERIALIZED (SELECT 1) SELECT * FROM
 c1-with-not-materialized	ok	inside	-	WITH a AS NOT MATERIALIZED (SELECT 1) SELECT * FROM a	written for the parser	-
 c1-with-in-parentheses	ok	inside	-	(WITH a AS (SELECT 1) SELECT * FROM a) UNION SELECT 2	written for the parser	-
 c1-with-recursive	ok	outside	-	WITH RECURSIVE a AS (SELECT 1) SELECT * FROM a	written for the parser	-
-c1-with-insert	ok	outside	-	WITH a AS (INSERT INTO t VALUES (1) RETURNING x) SELECT * FROM a	written for the parser	42P01
+c1-with-insert	ok	inside	-	WITH a AS (INSERT INTO t VALUES (1) RETURNING x) SELECT * FROM a	written for the parser	42P01
 c1-multiple-order-by	syntax-error	error	-	(SELECT 1 ORDER BY 1) ORDER BY 1	written for the parser	42601
 c1-union-missing-operand	syntax-error	error	-	SELECT 1 UNION	written for the parser	42601
 c1-with-missing-body	syntax-error	error	-	WITH a AS (SELECT 1)	written for the parser	42601
