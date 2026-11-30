@@ -122,7 +122,7 @@ class CatalogCacheTest extends TestHelper {
   @Test
   void aRefusalIsTheSameWithAKeptCatalog() {
     for (int i = 0; i < 3; i++)
-      assertThatThrownBy(() -> rows("TRUNCATE t")).isInstanceOf(PostgreSQLFeatureNotSupportedException.class);
+      assertThatThrownBy(() -> rows("MERGE INTO t USING s ON t.a = s.a WHEN MATCHED THEN DELETE")).isInstanceOf(PostgreSQLFeatureNotSupportedException.class);
   }
 
   @Test

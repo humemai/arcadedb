@@ -160,6 +160,10 @@ class SchemaPresentationReadableWalkCensusTest {
               + "the refusal asks for the permission to change the schema first"),
       Map.entry("query/postgresql/plan/DropPlan#findIndex",
           "the type that holds the index a DROP INDEX or a DROP TABLE names: DDL, which resolves a name the caller gave"),
+      Map.entry("query/postgresql/plan/TruncatePlan#execute",
+          "the types whose foreign keys or link ends refer to a table that TRUNCATE empties: they are found whoever may read "
+              + "them, the refusal names one only through ReadPermission#shown, and CASCADE reads and deletes its rows through "
+              + "the per-bucket gate, which refuses a denied type"),
       Map.entry("query/postgresql/plan/DropPlan#referring",
           "the foreign keys that need a unique index that DROP INDEX drops: DDL, where the key of a type that the caller cannot "
               + "read needs it too"),
