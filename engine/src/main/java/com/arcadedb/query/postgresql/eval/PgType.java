@@ -141,6 +141,7 @@ public enum PgType {
       case UUID -> UUID;
       case BYTEA -> BYTEA;
       case JSONB -> JSONB;
+      case JSON -> JSON;
       case VECTOR -> VECTOR;
       default -> ARRAY;
     };

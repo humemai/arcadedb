@@ -50,7 +50,8 @@ class ForwardedParametersTest {
   @Test
   void everyValueArrivesWithItsClass() {
     final LocalDateTime time = LocalDateTime.of(2026, 11, 29, 10, 11, 12, 123_456_789);
-    final Object[] values = { null, new UnknownText("changed"), new JsonbText("{\"k\": 1}"), "text", "", 'c', true, (byte) -1,
+    final Object[] values = { null, new UnknownText("changed"), new JsonbText("{\"k\": 1}"), new Json.Value("{\"k\" :  1, \"k\": 2}"),
+        "text", "", 'c', true, (byte) -1,
         (short) 5, 7, 5L, new BigInteger("123456789012345678901234567890"), new BigDecimal("10.50"), new BigDecimal("-1E-30"), 0.1f,
         Float.NaN, Float.NEGATIVE_INFINITY, -0.0f, 0.1d, Double.NaN, Double.POSITIVE_INFINITY, -0.0d, UUID.randomUUID(),
         LocalDate.of(2026, 11, 29), LocalDate.MAX, time, OffsetDateTime.of(time, ZoneOffset.ofHoursMinutes(5, 30)),
