@@ -347,6 +347,16 @@ class PostgreSQLCatalogTest extends PostgresWireProtocolTestBase {
   }
 
   @Test
+  void theSchemasOfTheLanguageIncludeInformationSchema() throws Exception {
+    // SQLAlchemy's get_schema_names, with the answer of PostgreSQL 18.7 (fork issue #247)
+    try (final Connection connection = connect(LANGUAGE_OPTION)) {
+      assertThat(query(connection, "SELECT pg_catalog.pg_namespace.nspname FROM pg_catalog.pg_namespace "
+          + "WHERE (pg_catalog.pg_namespace.nspname NOT LIKE 'pg' || '%' ESCAPE '/') ORDER BY pg_catalog.pg_namespace.nspname"))
+          .containsExactly("information_schema", "public");
+    }
+  }
+
+  @Test
   void aRelationJoinedTwiceIsReadThroughTheEntryTheNameNames() throws Exception {
     try (final Connection connection = connect(LANGUAGE_OPTION)) {
       // the shape of SQLAlchemy's foreign keys: pg_namespace once under an alias, and once by its name
@@ -361,9 +371,21 @@ class PostgreSQLCatalogTest extends PostgresWireProtocolTestBase {
   }
 
   @Test
-  void theOperatorClassesAreNoneForTheLanguageAndRefusedForAnotherOne() throws Exception {
+  void theOperatorClassesAreThoseOfPostgreSQLForTheLanguageAndRefusedForAnotherOne() throws Exception {
+    // the answers of PostgreSQL 18.7 (fork issue #247): SQLAlchemy reads the classes that are no default to name them in an index
     try (final Connection connection = connect(LANGUAGE_OPTION)) {
-      assertThat(query(connection, "SELECT oid, opcname FROM pg_catalog.pg_opclass WHERE NOT opcdefault")).isEmpty();
+      final List<String> notDefault = query(connection,
+          "SELECT pg_catalog.pg_opclass.oid, pg_catalog.pg_opclass.opcname FROM pg_catalog.pg_opclass "
+              + "WHERE NOT pg_catalog.pg_opclass.opcdefault ORDER BY 1");
+      assertThat(notDefault).hasSize(58);
+      assertThat(notDefault.subList(0, 3)).containsExactly("4217|text_pattern_ops", "4218|varchar_pattern_ops",
+          "4219|bpchar_pattern_ops");
+      assertThat(query(connection, "SELECT count(*) FROM pg_catalog.pg_opclass")).containsExactly("177");
+      // each class names an access method that pg_am lists
+      assertThat(query(connection, "SELECT count(*) FROM pg_catalog.pg_opclass o JOIN pg_catalog.pg_am a ON a.oid = o.opcmethod"))
+          .containsExactly("177");
+      assertThat(query(connection, "SELECT o.opcname, a.amname FROM pg_catalog.pg_opclass o JOIN pg_catalog.pg_am a "
+          + "ON a.oid = o.opcmethod WHERE o.opcname = 'kd_point_ops'")).containsExactly("kd_point_ops|spgist");
     }
     try (final Connection connection = connect(null)) {
       assertThatThrownBy(() -> query(connection, "SELECT oid, opcname FROM pg_catalog.pg_opclass WHERE NOT opcdefault"))

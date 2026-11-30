@@ -39,6 +39,11 @@ import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.TypeModifier;
 import com.arcadedb.security.SecurityHelper;
 
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
 import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -134,6 +139,8 @@ import static com.arcadedb.postgres.PostgresCatalogSyntax.unwrapParentheses;
 public class PostgresCatalog {
   /** The OID PostgreSQL gives the {@code public} schema, reused for the one schema this catalog emulates. */
   private static final int SCHEMA_OID = 2200;
+  /** The OID of {@code information_schema} in PostgreSQL 18.7, the schema the language lists beside the two others (fork issue #247). */
+  private static final int INFORMATION_SCHEMA_OID = 13293;
   /** PostgreSQL's own first user OID: everything below it is a system object. */
   private static final int FIRST_USER_OID = 16384;
   private static final int OID_SPACE      = 1_000_000;
@@ -263,13 +270,49 @@ public class PostgresCatalog {
       "pg_db_role_setting", "pg_largeobject_metadata", "pg_parameter_acl");
 
   /**
-   * The relations that a statement of the {@code postgresql} language (fork issue #64) reads with their columns and no row, because
-   * the relational view it sees has none of what their rows describe: {@code pg_opclass}, whose rows are operator classes, while
-   * every {@code pg_index.indclass} is 0. SQLAlchemy reads it to name the operator class of an index column. A statement of another
-   * language keeps the refusal.
+   * The relations that only a statement of the {@code postgresql} language (fork issue #64) reads, with their columns:
+   * {@code pg_opclass}, which SQLAlchemy reads to name the operator class of an index column. Its rows are the operator classes of
+   * PostgreSQL 18.7 (fork issue #247), as pg_type's are the built-in types, while every {@code pg_index.indclass} is 0. A statement
+   * of another language keeps the refusal.
    */
-  private static final Map<String, List<String>> NO_ROWS_FOR_THE_LANGUAGE = Map.of("pg_opclass",
+  private static final Map<String, List<String>> LANGUAGE_RELATIONS = Map.of("pg_opclass",
       List.of("oid", "opcmethod", "opcname", "opcnamespace", "opcowner", "opcfamily", "opcintype", "opcdefault", "opckeytype"));
+
+  /** The rows of pg_opclass, generated on PostgreSQL 18.7: see {@link #operatorClassRows}. */
+  private static final String OPERATOR_CLASSES_RESOURCE = "postgresql-operator-classes.txt";
+
+  private static final List<Map<String, Object>> OPERATOR_CLASS_ROWS = operatorClassRows();
+
+  /** Reads {@link #OPERATOR_CLASSES_RESOURCE}: a line of nine cells for each class, in the column order of pg_opclass. */
+  private static List<Map<String, Object>> operatorClassRows() {
+    final List<String> columns = LANGUAGE_RELATIONS.get("pg_opclass");
+    final List<Map<String, Object>> rows = new ArrayList<>(200);
+    try (final InputStream in = PostgresCatalog.class.getResourceAsStream(OPERATOR_CLASSES_RESOURCE)) {
+      if (in == null)
+        throw new IllegalStateException("Missing resource " + OPERATOR_CLASSES_RESOURCE);
+      final BufferedReader reader = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8));
+      for (String line; (line = reader.readLine()) != null; ) {
+        if (line.isBlank() || line.charAt(0) == '#')
+          continue;
+        final String[] cells = line.trim().split(" ");
+        if (cells.length != columns.size())
+          throw new IllegalStateException("A line of " + OPERATOR_CLASSES_RESOURCE + " has no " + columns.size() + " cells: " + line);
+        final Map<String, Object> row = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        for (int i = 0; i < cells.length; i++) {
+          final String column = columns.get(i);
+          row.put(column, switch (column) {
+            case "opcname" -> cells[i];
+            case "opcdefault" -> "t".equals(cells[i]);
+            default -> Integer.valueOf(cells[i]);
+          });
+        }
+        rows.add(Collections.unmodifiableMap(row));
+      }
+    } catch (final IOException e) {
+      throw new IllegalStateException("Cannot read " + OPERATOR_CLASSES_RESOURCE, e);
+    }
+    return Collections.unmodifiableList(rows);
+  }
 
   /**
    * The relations of {@link #JOINED_RELATIONS} that hold no row in this catalog, whatever the schema: the honest answer to a
@@ -639,6 +682,11 @@ public class PostgresCatalog {
     columnTypes("pg_type", PostgresType.BOOLEAN, "typbyval", "typispreferred", "typisdefined", "typnotnull");
     columnTypes("pg_attrdef", PostgresType.INTEGER, "adrelid", "adnum");
     columnTypes("pg_am", PostgresType.INTEGER, "oid");
+    // pg_opclass is read by the language only, and is no modelled relation (fork issue #247)
+    final Map<String, PostgresType> operatorClassTypes = COLUMN_TYPES.computeIfAbsent("pg_opclass", r -> new HashMap<>());
+    for (final String column : List.of("oid", "opcmethod", "opcnamespace", "opcowner", "opcfamily", "opcintype", "opckeytype"))
+      operatorClassTypes.put(column, PostgresType.INTEGER);
+    operatorClassTypes.put("opcdefault", PostgresType.BOOLEAN);
     columnTypes("pg_collation", PostgresType.INTEGER, "oid", "collnamespace", "collowner");
     columnTypes("pg_index", PostgresType.INTEGER, "indexrelid", "indrelid", "indnatts", "indnkeyatts");
     columnTypes("pg_index", PostgresType.BOOLEAN, "indisunique", "indnullsnotdistinct", "indisprimary", "indisexclusion",
@@ -1469,7 +1517,7 @@ public class PostgresCatalog {
         joined = true;
       else if (entry.derived != null)
         joined |= from.size() > 1 || entry.columnAliases != null;
-      else if (relational && NO_ROWS_FOR_THE_LANGUAGE.containsKey(entry.relation)) {
+      else if (relational && LANGUAGE_RELATIONS.containsKey(entry.relation)) {
         modelled = true;
         joined = true;
       } else if (!RELATIONS.containsKey(entry.relation))
@@ -1515,8 +1563,7 @@ public class PostgresCatalog {
       columnsByRelation.put(entry.relation, entries[i].columns());
       if (entry.derived == null && entry.function == null) {
         tolerant &= FAMILIES.get(entry.relation) != Family.TYPES;
-        neverHasRows |= (NEVER_HAVE_ROWS.containsKey(entry.relation)
-            || context.relational && NO_ROWS_FOR_THE_LANGUAGE.containsKey(entry.relation)) && entry.join != Join.LEFT;
+        neverHasRows |= NEVER_HAVE_ROWS.containsKey(entry.relation) && entry.join != Join.LEFT;
       }
     }
 
@@ -1621,9 +1668,9 @@ public class PostgresCatalog {
       return tableFunction(entry, from, context, outer);
     if (entry.derived != null)
       return derivedTable(entry, context, outer);
-    if (context.relational && NO_ROWS_FOR_THE_LANGUAGE.containsKey(entry.relation)) {
-      final List<String> columns = NO_ROWS_FOR_THE_LANGUAGE.get(entry.relation);
-      return new JoinedEntry(columns, List.of(), nullColumns(columns));
+    if (context.relational && LANGUAGE_RELATIONS.containsKey(entry.relation)) {
+      final List<String> columns = LANGUAGE_RELATIONS.get(entry.relation);
+      return new JoinedEntry(columns, OPERATOR_CLASS_ROWS, nullColumns(columns));
     }
     return new JoinedEntry(RELATIONS.get(entry.relation), context.joinRows(entry.relation), nullRow(entry.relation));
   }
@@ -2646,8 +2693,12 @@ public class PostgresCatalog {
    * loads the schemas up front and resolves {@code typnamespace} against them resolved nothing.
    */
   private static List<Row> schemaRows(final Context context) {
-    return List.of(inSchema(singletonRow(context), PostgresTypeCatalog.PG_CATALOG_OID, PG_CATALOG_SCHEMA).complete(),
-        singletonRow(context).complete());
+    final Row catalog = inSchema(singletonRow(context), PostgresTypeCatalog.PG_CATALOG_OID, PG_CATALOG_SCHEMA).complete();
+    // the language lists information_schema too, as PostgreSQL does: SQLAlchemy's get_schema_names reads it (fork issue #247)
+    if (context.relational)
+      return List.of(catalog, singletonRow(context).complete(),
+          inSchema(singletonRow(context), INFORMATION_SCHEMA_OID, "information_schema").complete());
+    return List.of(catalog, singletonRow(context).complete());
   }
 
   /**
@@ -2657,8 +2708,13 @@ public class PostgresCatalog {
   private static List<Row> accessMethodRows(final Context context) {
     final List<Row> rows = new ArrayList<>();
     rows.add(singletonRow(context).with("pg_am", HEAP_ACCESS_METHOD_VALUES).complete());
-    for (final PostgresCatalogIndexes.AccessMethod method : PostgresCatalogIndexes.ACCESS_METHODS)
+    for (final PostgresCatalogIndexes.AccessMethod method : PostgresCatalogIndexes.ACCESS_METHODS) {
+      // the language lists spgist too, which operator classes of its pg_opclass name (fork issue #247)
+      if (context.relational && method == PostgresCatalogIndexes.HNSW)
+        rows.add(singletonRow(context).with("pg_am", PostgresCatalogIndexes.accessMethodValues(PostgresCatalogIndexes.SPGIST))
+            .complete());
       rows.add(singletonRow(context).with("pg_am", PostgresCatalogIndexes.accessMethodValues(method)).complete());
+    }
     return rows;
   }
 
