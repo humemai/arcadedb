@@ -361,6 +361,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
    *                 {@code command}, which is what {@link #analyze} says by reporting it as not idempotent
    */
   private ResultSet execute(final String query, final Parameters parameters, final boolean readOnly) {
+    // what current_user and current_database() answer for the statements of this thread from now on (fork issue #242)
+    SessionIdentity.set(database.getName(), database.getCurrentUserName());
     // a transaction that the caller ended itself left its schema changes to this statement (fork issues #229 and #230)
     settle();
     final Block state = block.get();

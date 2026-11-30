@@ -422,6 +422,17 @@ Limits:
 - The language answers for the first call that it cannot make, whatever PostgreSQL finds later. In `SELECT f1(point(3, 4))` that is `point` (`0A000`), while PostgreSQL answers `42883` for `f1`. `regproc('know')` is `0A000` too, while PostgreSQL has the cast and answers `42883` for the name `know`.
 - A function that a script makes with `CREATE FUNCTION`, which is refused, is not in the list, so a later call of it is `42883`.
 
+### Session functions
+
+`current_user`, `session_user`, `user`, `current_role`, `current_database()`, `current_catalog`, and `version()` run inside a query too (fork issue [#242](https://github.com/humemai/arcadedb/issues/242), `PostgreSQLSessionFunctionTest`), with the values that the wire answers for them alone.
+
+| topic | PostgreSQL 18 | `postgresql` |
+| --- | --- | --- |
+| The values | the role, the database, the server | the user of the connection (`root` in the tests), the name of the ArcadeDB database, and `PostgreSQL 12.0 (ArcadeDB ...)` |
+| The type | `name` (`text` for `version()`) | `text` |
+| `system_user` | the authentication method and identity | `0A000`: write `current_user` |
+| `inet_server_addr()` | the address of the server | `0A000`: the language has no `inet` type |
+
 ## Choices, open to change
 
 | # | choice | the main alternative |

@@ -257,7 +257,7 @@ final class Diagnostics {
       case "IS" -> "Write a comparison, as in x = true, or coalesce(x, false)";
       case "OVER" -> "Write the window inside OVER (...)";
       case "TABLE" -> "Write SELECT * FROM name";
-      case "CURRENT_USER", "SESSION_USER", "USER" -> PostgreSQLHints.NO_WAY + ": your program knows the user it connected as";
+      case "SYSTEM_USER" -> PostgreSQLHints.NO_WAY + ": write current_user for the user of the connection";
       default -> PostgreSQLHints.NO_WAY;
     };
   }

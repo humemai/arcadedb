@@ -1170,6 +1170,9 @@ final class AstBuilder {
     if (context instanceof CurrentSchemaExprContext e)
       // the keyword is the function of the same name, as in gram.y, and its column has that name
       return catalogFunction(e.getStart(), "current_schema", List.of());
+    if (context instanceof SessionFunctionExprContext e)
+      // the keywords of the session, as functions of their names (fork issue #242)
+      return catalogFunction(e.getStart(), e.fn.getText().toLowerCase(Locale.ROOT), List.of());
     if (context instanceof TimeFunctionExprContext e) {
       final SpecialFunctionKind kind = switch (e.fn.getType()) {
         case PostgreSQLParser.CURRENT_TIME -> SpecialFunctionKind.CURRENT_TIME;

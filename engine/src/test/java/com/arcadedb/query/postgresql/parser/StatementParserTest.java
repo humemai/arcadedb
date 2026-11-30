@@ -490,8 +490,7 @@ class StatementParserTest {
         new String[] { "SELECT f(a => 1)", "A named argument is not supported" },
         new String[] { "SELECT x::bit(3)", "BIT is not supported" },
         new String[] { "SELECT * FROM t AS x (a, b)", "A column alias list is not supported" },
-        new String[] { "SELECT * FROM t TABLESAMPLE SYSTEM (10)", "TABLESAMPLE is not supported" },
-        new String[] { "SELECT current_user", "CURRENT_USER is not supported" });
+        new String[] { "SELECT * FROM t TABLESAMPLE SYSTEM (10)", "TABLESAMPLE is not supported" });
   }
 
   @ParameterizedTest
@@ -516,7 +515,7 @@ class StatementParserTest {
    */
   @ParameterizedTest
   @ValueSource(strings = { "SELECT * FROM t TABLESAMPLE SYSTEM (10)", "SELECT B'101'", "SELECT x::bit(3)",
-      "SELECT mode() WITHIN GROUP (ORDER BY a) FROM t", "SELECT current_user",
+      "SELECT mode() WITHIN GROUP (ORDER BY a) FROM t",
       "CREATE TYPE mood AS ENUM ('a')", "CREATE FUNCTION f() RETURNS int AS 'select 1' LANGUAGE sql",
       "GRANT SELECT ON t TO u", "DROP VIEW v", "LISTEN c", "ALTER TABLE t ALTER COLUMN c RESTART" })
   void theRefusalsThatNameNoWayOut(final String text) {
