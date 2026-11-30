@@ -133,6 +133,43 @@ class PostgreSQLAutocommitRetryTest extends PostgreSQLSessionAgainstPostgresTest
     });
   }
 
+  /**
+   * Statements M16 and M17 of the agent measure on a link table (fork issue #429), from every session at once. The first run
+   * inserts the link; on PostgreSQL every other run waits for it and then does what its clause says, here every other run that met
+   * the new link is run again and finds it.
+   */
+  @Test
+  void concurrentUpsertsOfOneLinkApplyAsOnPostgreSql() throws Exception {
+    compare((postgres, arcade) -> {
+      for (final boolean simple : new boolean[] { false, true })
+        for (final Side side : List.of(postgres, arcade)) {
+          final String description = (side == postgres ? "PostgreSQL" : "postgresql") + " simple=" + simple;
+          final String node = "node" + (simple ? "_simple" : "_extended");
+          final String link = "link" + (simple ? "_simple" : "_extended");
+          try (final Connection connection = side.connect(simple)) {
+            for (final String statement : List.of("CREATE TABLE " + node + " (id bigint PRIMARY KEY)",
+                "INSERT INTO " + node + " (id) VALUES (1), (2)",
+                "CREATE TABLE " + link + " (source_id bigint NOT NULL REFERENCES " + node + " (id), target_id bigint NOT NULL "
+                    + "REFERENCES " + node + " (id), relation_type text NOT NULL, weight double precision DEFAULT 1, "
+                    + "UNIQUE (source_id, target_id, relation_type))"))
+              assertThat(answer(connection, statement)).as(description + " " + statement).doesNotStartWith("error");
+          }
+
+          final List<String> added = together(side, simple, "INSERT INTO " + link + " (source_id, target_id, relation_type) "
+              + "VALUES (2, 1, 'knows') ON CONFLICT DO NOTHING");
+          assertThat(added).as(description).hasSize(SESSIONS * WRITES).containsOnly("count 0", "count 1");
+          assertThat(added.stream().filter("count 1"::equals).count()).as(description).isEqualTo(1L);
+
+          assertThat(together(side, simple, "INSERT INTO " + link + " (source_id, target_id, relation_type, weight) "
+              + "VALUES (1, 2, 'knows', 1) ON CONFLICT (source_id, target_id, relation_type) "
+              + "DO UPDATE SET weight = " + link + ".weight + EXCLUDED.weight")).as(description).containsOnly("count 1");
+          assertThat(one(side, simple, "SELECT count(*) FROM " + link + " WHERE source_id = 1 AND weight = 400")).as(description)
+              .isEqualTo("rows [1]");
+          assertThat(one(side, simple, "SELECT count(*) FROM " + link)).as(description).isEqualTo("rows [2]");
+        }
+    });
+  }
+
   // ------------------------------------------------------------------------------------------- when a run is repeated
 
   @Test
