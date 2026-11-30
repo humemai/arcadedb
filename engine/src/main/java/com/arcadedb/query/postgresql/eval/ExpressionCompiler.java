@@ -140,6 +140,11 @@ public final class ExpressionCompiler {
     default String recordIdColumn(final Expression expression) {
       return null;
     }
+
+    /** The catalog that names the relations of the statement, which {@code to_regclass} reads (fork issue #247), or null. */
+    default RelationalCatalog catalog() {
+      return null;
+    }
   }
 
   private record Unified(PgType type, Evaluable left, Evaluable right) {
@@ -165,6 +170,11 @@ public final class ExpressionCompiler {
   /** {@link Scope#showsHere} of the scope of this compiler. */
   public boolean showsHere(final Name column) {
     return scope.showsHere(column);
+  }
+
+  /** {@link Scope#catalog} of the scope of this compiler. */
+  public RelationalCatalog catalog() {
+    return scope.catalog();
   }
 
   public Evaluable compile(final Expression expression) {
@@ -2332,6 +2342,8 @@ public final class ExpressionCompiler {
 
   private Evaluable cast(final Expression.Cast e) {
     final TypeName name = e.type();
+    if (isRegclass(name))
+      return regclass("regclass", compile(e.operand()), true);
     final PgType target = PgType.byName(name.name());
     if (target == PgType.INTERVAL)
       return intervalCast(e);
@@ -2658,6 +2670,28 @@ public final class ExpressionCompiler {
     }, arguments);
   }
 
+  /** Whether a type name is {@code regclass}, bare or in {@code pg_catalog}, and no array of it. */
+  private static boolean isRegclass(final TypeName name) {
+    final List<String> parts = name.name();
+    return name.arrayDimensions() == 0 && "regclass".equalsIgnoreCase(parts.get(parts.size() - 1))
+        && (parts.size() == 1 || parts.size() == 2 && "pg_catalog".equals(parts.get(0)));
+  }
+
+  /**
+   * {@code to_regclass(text)} ({@code required} false) and the cast {@code ::regclass} (true) of a name, as {@link RegClass} reads it
+   * (fork issue #247). The language has no OIDs: the value is the name as PostgreSQL prints a {@code regclass}.
+   */
+  private Evaluable regclass(final String name, final Evaluable operand, final boolean required) {
+    final RelationalCatalog catalog = scope.catalog();
+    if (catalog == null)
+      throw PostgreSQLEvaluationException.unsupported((required ? "A regclass cast" : "to_regclass") + " in this place is not supported");
+    if (operand.type() != PgType.UNKNOWN && !operand.type().isString())
+      throw PostgreSQLEvaluationException.unsupported("A regclass of a " + operand.type().displayName()
+          + " value is not supported: the language has no OIDs, write the name of the relation as text");
+    final Evaluable[] a = arguments(name, new Evaluable[] { operand }, PgType.TEXT);
+    return strictCall(PgType.TEXT, a, v -> RegClass.lookup(catalog, (String) v[0], required));
+  }
+
   /** The arguments converted to the given types, one each; a call with other arguments is no function of the language. */
   private static Evaluable[] arguments(final String name, final Evaluable[] arguments, final PgType... types) {
     if (arguments.length != types.length)
@@ -2719,6 +2753,11 @@ public final class ExpressionCompiler {
         default -> new Evaluable.Node(PgType.TEXT, row -> SessionIdentity.user(name));
       };
     }
+    case "to_regclass":
+      // the relation a name names, or NULL (fork issue #247)
+      if (args.length != 1)
+        throw PostgreSQLEvaluationException.noFunction(name, types(args));
+      return regclass(name, args[0], false);
     case "gen_random_uuid": {
       // a version 4 uuid. Not strict and not constant: one per row
       if (args.length != 0) {
