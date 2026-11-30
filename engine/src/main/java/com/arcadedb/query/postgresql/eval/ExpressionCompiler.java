@@ -1617,40 +1617,29 @@ public final class ExpressionCompiler {
   private Evaluable scalarSubquery(final Expression.ScalarSubquery e) {
     final SubqueryPlanner planner = scope.subqueries();
     final SubqueryPlanner.CorrelatedRows correlated = planner == null ? null : planner.correlated(e.query(), this);
+    final List<PgType> types;
+    final List<String> typeNames;
+    final Function<Object[], List<Object[]>> rowsOf;
     if (correlated != null) {
-      if (correlated.types().size() != 1)
-        throw new PostgreSQLEvaluationException("42601", "subquery must return only one column");
-      final PgType type = correlated.types().get(0);
-      final String typeName = correlated.typeNames().get(0);
-      return new Evaluable() {
-        @Override
-        public PgType type() {
-          return type;
-        }
-
-        @Override
-        public String typeName() {
-          return typeName;
-        }
-
-        @Override
-        public Object eval(final Object[] row) {
-          final List<Object[]> rows = correlated.rows(row);
-          if (rows.size() > 1)
-            throw new PostgreSQLEvaluationException("21000", "more than one row returned by a subquery used as an expression");
-          return rows.isEmpty() ? null : rows.get(0)[0];
-        }
-      };
+      types = correlated.types();
+      typeNames = correlated.typeNames();
+      rowsOf = correlated::rows;
+    } else {
+      final Subquery subquery = planSubquery(e.query());
+      types = subquery.types();
+      typeNames = subquery.typeNames();
+      rowsOf = row -> subquery.rows();
     }
-    final Subquery subquery = planSubquery(e.query());
-    if (subquery.types().size() != 1)
+    if (types.size() != 1)
       throw new PostgreSQLEvaluationException("42601", "subquery must return only one column");
-    final PgType type = subquery.types().get(0);
-    final String typeName = subquery.typeNames().get(0);
+    final PgType column = types.get(0);
+    if (e.array())
+      return arraySubquery(column, typeNames.get(0), rowsOf);
+    final String typeName = typeNames.get(0);
     return new Evaluable() {
       @Override
       public PgType type() {
-        return type;
+        return column;
       }
 
       @Override
@@ -1660,12 +1649,33 @@ public final class ExpressionCompiler {
 
       @Override
       public Object eval(final Object[] row) {
-        final List<Object[]> rows = subquery.rows();
+        final List<Object[]> rows = rowsOf.apply(row);
         if (rows.size() > 1)
           throw new PostgreSQLEvaluationException("21000", "more than one row returned by a subquery used as an expression");
         return rows.isEmpty() ? null : rows.get(0)[0];
       }
     };
+  }
+
+  /**
+   * {@code ARRAY(select)}: the column of every row as one array, empty when there is no row (fork issue #389). A column of an
+   * array type gives an array of arrays, whose arrays have to be of one length, as in PostgreSQL.
+   */
+  private static Evaluable arraySubquery(final PgType column, final String columnTypeName,
+      final Function<Object[], List<Object[]>> rowsOf) {
+    final boolean nested = column == PgType.ARRAY;
+    final PgType element = column == PgType.UNKNOWN ? PgType.TEXT : column;
+    if (!nested && !ValueInput.isElementType(element))
+      throw PostgreSQLEvaluationException.unsupported("ARRAY(SELECT ...) of a value of type " + column.displayName()
+          + " is not supported: an array holds booleans, numbers, text, uuids, bytea, dates, timestamps, or arrays of them");
+    final String typeName = nested ? columnTypeName : "_" + element.typeName();
+    return new Evaluable.Node(PgType.ARRAY, typeName, row -> {
+      final List<Object[]> rows = rowsOf.apply(row);
+      final List<Object> out = new ArrayList<>(rows.size());
+      for (final Object[] one : rows)
+        out.add(one[0]);
+      return nested ? ValueInput.arrayOfArrays(out) : out;
+    });
   }
 
   /** The key under which two values of these types that are equal are the same, or {@code null} when equality needs a comparison. */
@@ -2200,6 +2210,8 @@ public final class ExpressionCompiler {
     for (final Expression element : e.elements())
       items.add(compile(element));
     final PgType element = commonType(items, "ARRAY");
+    if (element == PgType.ARRAY)
+      return arrayOfArrays(items);
     if (!ValueInput.isElementType(element))
       throw PostgreSQLEvaluationException.unsupported("An array of " + element.displayName()
           + " is not supported: one dimension of booleans, numbers, text, bytea, dates or timestamps");
@@ -2210,6 +2222,23 @@ public final class ExpressionCompiler {
         out.add(item.eval(row));
       return out;
     }, converted);
+  }
+
+  /**
+   * {@code ARRAY[ARRAY[...], ...]}: an array of two dimensions, whose arrays have the element type of the first and one length
+   * (fork issue #389). Arrays with no element give the empty array, as in PostgreSQL.
+   */
+  private Evaluable arrayOfArrays(final List<Evaluable> items) {
+    final PgType declared = elementOfArrays(items, "ARRAY");
+    if (declared == null || !ValueInput.isElementType(declared))
+      throw PostgreSQLEvaluationException.unsupported("An array of arrays of this element type is not supported");
+    final Evaluable[] arrays = items.toArray(new Evaluable[0]);
+    return new Evaluable.Node(PgType.ARRAY, "_" + declared.typeName(), row -> {
+      final List<Object> out = new ArrayList<>(arrays.length);
+      for (final Evaluable array : arrays)
+        out.add(ValueInput.toArray(array.eval(row), declared));
+      return ValueInput.matchingArrays(out);
+    }, arrays);
   }
 
   /**

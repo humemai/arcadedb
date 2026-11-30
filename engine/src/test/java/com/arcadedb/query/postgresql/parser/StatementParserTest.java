@@ -463,7 +463,6 @@ class StatementParserTest {
         new String[] { "SELECT * FROM a JOIN b USING (x) AS j", "A join alias (USING ... AS name) is not supported" },
         new String[] { "WITH x AS (SELECT 1) DELETE FROM t", "A WITH clause on INSERT, UPDATE, DELETE or MERGE is not supported" },
         new String[] { "SELECT * FROM ROWS FROM (generate_series(1, 3))", "ROWS FROM" },
-        new String[] { "SELECT ARRAY(SELECT 1)", "ARRAY is not supported" },
         new String[] { "SELECT ROW(1, 2)", "ROW is not supported" },
         new String[] { "SELECT (1, 2)", "A row constructor is not supported" },
         new String[] { "SELECT count(*) OVER w FROM t", "OVER W is not supported by the postgresql language (line 1, column 17)" },
@@ -516,7 +515,7 @@ class StatementParserTest {
    */
   @ParameterizedTest
   @ValueSource(strings = { "SELECT * FROM t TABLESAMPLE SYSTEM (10)", "SELECT B'101'", "SELECT x::bit(3)",
-      "SELECT ARRAY(SELECT 1)", "SELECT mode() WITHIN GROUP (ORDER BY a) FROM t", "SELECT current_user",
+      "SELECT mode() WITHIN GROUP (ORDER BY a) FROM t", "SELECT current_user",
       "CREATE TYPE mood AS ENUM ('a')", "CREATE FUNCTION f() RETURNS int AS 'select 1' LANGUAGE sql",
       "GRANT SELECT ON t TO u", "DROP VIEW v", "LISTEN c", "ALTER TABLE t ALTER COLUMN c RESTART" })
   void theRefusalsThatNameNoWayOut(final String text) {

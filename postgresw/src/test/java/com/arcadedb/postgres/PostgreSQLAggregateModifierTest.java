@@ -141,7 +141,9 @@ class PostgreSQLAggregateModifierTest extends PostgreSQLSideBySideTestBase {
       for (final String[] error : ERRORS)
         sameError(postgres, arcade, error[0], error[1]);
       refused(arcade, "SELECT array_agg(meta ORDER BY id) FROM f", "Use jsonb_agg");
-      refused(arcade, "SELECT array_agg(tags ORDER BY id) FROM f", "Use jsonb_agg");
+      // an array of arrays since fork issue #389: the NULL tags of row 2 fail it as in PostgreSQL
+      sameError(postgres, arcade, "SELECT array_agg(tags ORDER BY id) FROM f", "22004");
+      same(postgres, arcade, "SELECT array_agg(tags ORDER BY id) FILTER (WHERE id = 1) AS a FROM f");
     }
     assertThat(failures).as(String.join("\n", failures)).isEmpty();
   }

@@ -1464,10 +1464,22 @@ public enum PostgresType {
    * the text literal (issue #9007). A nested list or a document is one JSON-text element of the one-dimensional array, as in the text
    * format; an element of a numeric array is converted to the element type, so a Long inside an int4[] is narrowed.
    */
-  private void putArrayBinary(final PostgresType arrayType, final Binary typeBuffer, final Collection<?> elements) {
+  private void putArrayBinary(final PostgresType arrayType, final Binary typeBuffer, final Collection<?> given) {
     final PostgresType elementType = elementTypeOf(arrayType);
     final int lengthPosition = typeBuffer.position();
     typeBuffer.putInt(0);  // the value length, patched once the elements are written
+
+    // an array of two dimensions of the postgresql language (fork issue #389): its arrays, of one length, one after the other
+    final boolean nested = given instanceof PostgresLanguageArray array && array.nested();
+    final int inner = nested ? ((Collection<?>) given.iterator().next()).size() : 0;
+    final Collection<?> elements;
+    if (nested) {
+      final List<Object> flat = new ArrayList<>(given.size() * inner);
+      for (final Object array : given)
+        flat.addAll((Collection<?>) array);
+      elements = flat;
+    } else
+      elements = given;
 
     boolean hasNull = false;
     for (final Object element : elements)
@@ -1476,12 +1488,16 @@ public enum PostgresType {
         break;
       }
 
-    typeBuffer.putInt(elements.isEmpty() ? 0 : 1);
+    typeBuffer.putInt(elements.isEmpty() ? 0 : nested ? 2 : 1);
     typeBuffer.putInt(hasNull ? 1 : 0);
     typeBuffer.putInt(elementType.code);
     if (!elements.isEmpty()) {
-      typeBuffer.putInt(elements.size());
+      typeBuffer.putInt(nested ? given.size() : elements.size());
       typeBuffer.putInt(1);
+      if (nested) {
+        typeBuffer.putInt(inner);
+        typeBuffer.putInt(1);
+      }
       for (final Object element : elements) {
         if (element == null)
           typeBuffer.putInt(-1);

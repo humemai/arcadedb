@@ -27,6 +27,7 @@ import com.arcadedb.query.postgresql.eval.Json;
 import com.arcadedb.query.postgresql.eval.Jsonb;
 import com.arcadedb.query.postgresql.eval.Numbers;
 import com.arcadedb.query.postgresql.eval.PgType;
+import com.arcadedb.query.postgresql.eval.ValueInput;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.postgresql.eval.Text;
 import com.arcadedb.query.postgresql.plan.join.BuildMemory;
@@ -583,6 +584,7 @@ public final class SelectPlan implements QueryPlan {
         // NULL is an element like any other, and no row at all is NULL and not an empty list
         case "array_agg", "jsonb_agg" -> new Accumulator() {
           private final boolean json = spec.name().equals("jsonb_agg");
+          private final boolean arrays = !json && spec.argument().type() == PgType.ARRAY;
           private List<Object> items;
 
           @Override
@@ -594,7 +596,9 @@ public final class SelectPlan implements QueryPlan {
 
           @Override
           public Object result() {
-            return items == null ? null : new ArrayList<>(items);
+            if (items == null)
+              return null;
+            return arrays ? ValueInput.arrayOfArrays(new ArrayList<>(items)) : new ArrayList<>(items);
           }
         };
         case "json_agg" -> new Accumulator() {
