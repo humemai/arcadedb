@@ -417,6 +417,18 @@ final class PostgresCatalogIndexes {
         if (info != null)
           infos.add(info);
       }
+      // a gin index over jsonb columns is a name with no index of the engine behind it (fork issue #411)
+      for (final Map.Entry<String, DeclaredIndexes.Index> each : DeclaredIndexes.of(type).entrySet()) {
+        final DeclaredIndexes.Index declared = each.getValue();
+        if (!declared.declaredOnly())
+          continue;
+        final String[] columns = declared.columns().toArray(new String[0]);
+        final int[] attnums = new int[columns.length];
+        for (int k = 0; k < columns.length; k++)
+          attnums[k] = numbers.getOrDefault(columns[k], 0);
+        infos.add(new Info(each.getKey(), type, tableOid.applyAsInt(type), freeOid("index:" + each.getKey(), used, firstOid,
+            oidSpace), 0, false, true, GIN, columns, attnums, attributeNames(columns, attnums), false, true, declared));
+      }
     }
 
     final List<Reference> references = new ArrayList<>();

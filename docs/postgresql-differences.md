@@ -312,7 +312,7 @@ Every refusal below is `0A000`.
 
 | area | PostgreSQL and pgvector | `postgresql` |
 | --- | --- | --- |
-| Methods | `btree`, `hash`, `gin`, `gist`, `brin`, `hnsw`, `ivfflat` and more | the default and `btree` make the tree index of the engine, `hnsw` an `LSM_VECTOR` index; every other method is refused |
+| Methods | `btree`, `hash`, `gin`, `gist`, `brin`, `hnsw`, `ivfflat` and more | the default and `btree` make the tree index of the engine, `hnsw` an `LSM_VECTOR` index. `gin` over `jsonb` columns, with `jsonb_ops` or `jsonb_path_ops`, is accepted and **no index is built**: answers are the same, and a query on the column scans every row. The catalog (`pg_indexes`, `pg_get_indexdef`, `pg_index`) shows it as written, and `DROP INDEX`, `DROP COLUMN`, and `RENAME COLUMN` follow it (fork issue [#411](https://github.com/humemai/arcadedb/issues/411)). `gin` over another type gives PostgreSQL's `42704` or `42804`, and over an array, which PostgreSQL indexes, `0A000`; `UNIQUE` and `DESC` are PostgreSQL's `0A000`. Every other method is refused |
 | Operator classes of `hnsw` | one per type and distance | `vector_l2_ops`, `vector_cosine_ops`, `vector_ip_ops`; others are refused |
 | Dimensions of an `hnsw` index | from the column | from a column declared `vector(n)`; a column without is refused |
 | `WITH (m = ..., ef_construction = ...)` | `m` neighbours per node on an upper layer, `2 * m` on the base layer | `ef_construction` is the beam width of the engine; its graph degree is one number for every layer, set to `2 * m`. Other parameters are refused |

@@ -51,11 +51,23 @@ public final class DeclaredIndexes {
    *                  index and {@code DESC}, each empty when there is none (fork issue #380). The engine keeps one order
    * @param predicate the condition after {@code WHERE} as it was written, {@code null} when there is none. The engine indexes
    *                  every row, which answers the same
+   * @param method    the access method the statement named when the engine builds nothing for it: {@code gin} over
+   *                  {@code jsonb} columns (fork issue #411), whose columns are then those of the table. {@code null} for the
+   *                  others, whose method is that of the index of the engine
    */
-  public record Index(List<String> columns, boolean unique, boolean engine, List<String> options, String predicate) {
+  public record Index(List<String> columns, boolean unique, boolean engine, List<String> options, String predicate,
+                      String method) {
+    /** The access method of an index over {@code jsonb} columns that is declared and not built (fork issue #411). */
+    public static final String GIN = "gin";
+
     public Index {
       columns = List.copyOf(columns);
       options = options == null || options.isEmpty() ? Collections.nCopies(columns.size(), "") : List.copyOf(options);
+    }
+
+    public Index(final List<String> columns, final boolean unique, final boolean engine, final List<String> options,
+        final String predicate) {
+      this(columns, unique, engine, options, predicate, null);
     }
 
     public Index(final List<String> columns, final boolean unique, final boolean engine) {
@@ -64,7 +76,12 @@ public final class DeclaredIndexes {
 
     /** The same name over the columns {@code columns}, with the condition {@code predicate}. */
     public Index with(final List<String> columns, final String predicate) {
-      return new Index(columns, unique, engine, options, predicate);
+      return new Index(columns, unique, engine, options, predicate, method);
+    }
+
+    /** Whether the name is a {@code gin} index that the engine does not build. */
+    public boolean declaredOnly() {
+      return GIN.equals(method);
     }
 
     /** Whether a column is written {@code DESC}: {@code indoption} of PostgreSQL, 3 for {@code DESC} and 0 otherwise. */
@@ -101,8 +118,9 @@ public final class DeclaredIndexes {
             options = null;
         }
         final String predicate = entry.has("predicate") ? entry.getString("predicate") : null;
+        final String method = entry.has("method") ? entry.getString("method") : null;
         if (!engine || type.getPolymorphicIndexByProperties(columns.toArray(new String[0])) != null)
-          indexes.put(name, new Index(columns, entry.getBoolean("unique"), engine, options, predicate));
+          indexes.put(name, new Index(columns, entry.getBoolean("unique"), engine, options, predicate, method));
       }
     } catch (final RuntimeException e) {
       // someone changed the value by hand
@@ -147,6 +165,8 @@ public final class DeclaredIndexes {
       }
       if (entry.getValue().predicate() != null)
         object.put("predicate", entry.getValue().predicate());
+      if (entry.getValue().method() != null)
+        object.put("method", entry.getValue().method());
       json.put(entry.getKey(), object);
     }
     type.setCustomValue(CUSTOM_KEY, json.toString());
