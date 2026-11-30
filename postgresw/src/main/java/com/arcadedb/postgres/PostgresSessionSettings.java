@@ -424,11 +424,21 @@ final class PostgresSessionSettings {
     this.defaultIsolation = defaultIsolation;
   }
 
+  /** What else ends with every transaction of the connection: its transaction-level advisory locks (fork issue #382). */
+  private Runnable transactionEnd = () -> {
+  };
+
+  /** Runs {@code listener} at the end of every transaction, where {@link #commit()} and {@link #rollback()} are called. */
+  void onTransactionEnd(final Runnable listener) {
+    transactionEnd = listener;
+  }
+
   /**
    * The transaction the settings changes were made in committed: its session-scoped {@code SET}s stay, its
    * {@code SET LOCAL}s end. Called at the end of every transaction, so it returns at once when nothing was set.
    */
   void commit() {
+    transactionEnd.run();
     rollbackValues = null;
     if (!localValues.isEmpty()) {
       localValues.clear();
@@ -441,6 +451,7 @@ final class PostgresSessionSettings {
    * {@code SET LOCAL}s end.
    */
   void rollback() {
+    transactionEnd.run();
     if (rollbackValues != null) {
       sessionValues = rollbackValues;
       rollbackValues = null;

@@ -194,7 +194,8 @@ final class Diagnostics {
       case "unsupportedInto" -> "Create the table with CREATE TABLE, then write INSERT INTO name SELECT ...";
       case "unsupportedWindowClause" -> "Write the window inside the OVER (...) of each function";
       case "unsupportedLockingClause" -> "Leave the clause out: no row is locked. Of two transactions that change one row the later"
-          + " commit fails with SQLSTATE 40001, run it again";
+          + " commit fails with SQLSTATE 40001, run it again. To make writers wait for each other, take an advisory lock first,"
+          + " as in SELECT pg_advisory_xact_lock(key)";
       case "unsupportedGroupByQuantifier" -> "List the columns after GROUP BY";
       case "unsupportedGroupingSet" -> "Write one SELECT for each grouping and put them together with UNION ALL";
       case "unsupportedSortUsing" -> "Write ASC or DESC";

@@ -53,6 +53,7 @@ import com.arcadedb.network.binary.ChannelBinaryServer;
 import com.arcadedb.network.binary.ServerIsNotTheLeaderException;
 import com.arcadedb.query.QueryEngine;
 import com.arcadedb.query.RunningQuery;
+import com.arcadedb.query.postgresql.AdvisoryLocks;
 import com.arcadedb.query.postgresql.PostgreSQLErrors;
 import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
 import com.arcadedb.query.postgresql.PostgreSQLQueryEngine;
@@ -291,6 +292,8 @@ public class PostgresNetworkExecutor extends Thread {
   private String   databaseName               = null;
   private String   userPassword               = null;
   private ServerSecurityUser authenticatedUser;
+  /** The advisory locks of the connection, from its authentication on (fork issue #382). */
+  private PostgresAdvisoryLocks.Session advisoryLocks;
   private int      consecutiveErrors          = 0;
   /**
    * BackendKeyData of this connection: its process id and the secret a CancelRequest must quote to reach it. Volatile:
@@ -530,6 +533,12 @@ public class PostgresNetworkExecutor extends Thread {
 
       markAuthenticated();
 
+      // The connection's advisory locks (fork issue #382): its statements run on this thread, its transactions end where the
+      // session settings end theirs, and the finally below releases what is left when the connection ends
+      advisoryLocks = PostgresAdvisoryLocks.of(server.getServerName(), databaseName).newSession();
+      AdvisoryLocks.set(advisoryLocks);
+      sessionSettings.onTransactionEnd(advisoryLocks::endTransaction);
+
       writeMessage("authentication ok", () -> channel.writeUnsignedInt(0), 'R', 8);
 
       try {
@@ -612,6 +621,9 @@ public class PostgresNetworkExecutor extends Thread {
         // A client that drops the connection in the middle of a fetch leaves its cursors open (issue #6659)
         dropPortals();
         rollbackPendingTransaction();
+        // a session's advisory locks end with its connection, the ones of a transaction it left open included
+        advisoryLocks.close();
+        AdvisoryLocks.clear();
       }
 
     } finally {

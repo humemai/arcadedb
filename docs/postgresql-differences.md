@@ -101,6 +101,19 @@ What stays different from PostgreSQL:
 - `INSERT ... ON CONFLICT` is also run again when another transaction inserted its key in the meantime, and then does what its clause says, as PostgreSQL does after it waited. In a transaction block, or in a message of several statements, it fails with `23505` or `40001` instead. Every other duplicate key is `23505` at once, as in PostgreSQL.
 - Through the engine API (`db.command`) a statement runs once.
 
+### Advisory locks
+
+To make two writers wait for each other, take an advisory lock first: `SELECT pg_advisory_xact_lock(key)` at the start of the transaction. Over the PostgreSQL protocol the server keeps a lock table as PostgreSQL 18 does (`PostgreSQLAdvisoryLockTest`, fork issue [#382](https://github.com/humemai/arcadedb/issues/382)): `pg_advisory_lock`, `pg_try_advisory_lock`, `pg_advisory_unlock`, their `_shared` forms, the `_xact_` forms of the first two, and `pg_advisory_unlock_all`, with a `bigint` key or two `integer` keys. Session locks end with the connection, transaction locks with the transaction. A wait that closes a cycle fails with `40P01` after one second, and a cancelled wait with `57014`. Row locks (`FOR UPDATE`, `FOR SHARE`, `SKIP LOCKED`, `NOWAIT`) stay `0A000`.
+
+| | PostgreSQL 18 | `postgresql` |
+| --- | --- | --- |
+| Where the locks are | one table for the database | one table for each database of each server: in a cluster, sessions on different servers do not see each other's locks |
+| Through the engine API (`db.command`) | (no such API) | `0A000`: a lock needs a connection that ends |
+| `pg_advisory_unlock` of a lock the session does not hold | `false` and `WARNING: you don't own a lock` | `false`, no warning |
+| The value of `pg_advisory_lock` and the other void functions | a `void` column | a `text` column with the empty text |
+| `lock_timeout`, `deadlock_timeout`, and `statement_timeout` during a wait | each ends the wait | `deadlock_timeout` is one second; a timeout does not end the wait, a `CancelRequest` or `pg_cancel_backend` does |
+| `pg_locks` | lists the advisory locks | not listed |
+
 ## `CREATE TABLE`
 
 A table is a vertex type, so openCypher matches its rows. A table that declares both ends of an edge is an edge type. Every refusal below is `0A000`.
@@ -348,7 +361,7 @@ On a replica of a high availability cluster, a write that the replica sends to t
 
 | statement | SQLSTATE | hint |
 | --- | --- | --- |
-| `SELECT 1 FOR UPDATE` | `0A000` | Leave the clause out: no row is locked. Of two transactions that change one row the later commit fails with SQLSTATE 40001, run it again |
+| `SELECT 1 FOR UPDATE` | `0A000` | Leave the clause out: no row is locked. Of two transactions that change one row the later commit fails with SQLSTATE 40001, run it again. To make writers wait for each other, take an advisory lock first, as in SELECT pg_advisory_xact_lock(key) |
 | `JOIN knows k ON k.source_id = p.id` | `42883` | k.source_id holds record ids, which are text such as '#12:3', not the values of p.id: join on p.rid. A cast will not match them |
 | `SELECT v FROM acc LIMIT 1, 2` | `42601`, as PostgreSQL | Use separate LIMIT and OFFSET clauses: LIMIT 1, 2 is LIMIT 2 OFFSET 1 |
 
