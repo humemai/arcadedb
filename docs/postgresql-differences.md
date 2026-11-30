@@ -203,7 +203,7 @@ Fork issue [#230](https://github.com/humemai/arcadedb/issues/230), `PostgreSQLDr
 | The rows | go with the table | every edge, and every row that an edge holds, is deleted first, in one transaction of its own, so a large table needs the memory for it; then the type is dropped. A server that stops between the two leaves the table without some of its rows |
 | An edge that `sql` or openCypher made at a row | not applicable | deleted with the row |
 | `CASCADE` of a table that a link table refers to | drops the foreign key, and the rows of the link table stay | `0A000`: an edge cannot stay without its ends, so name both tables in one statement |
-| The index behind a foreign key, which `CREATE TABLE` made over the referring columns | not there | `DROP INDEX` refuses its name (`0A000`). A name that `CREATE INDEX` gave to it goes, and the index stays |
+| The index behind a foreign key, which `CREATE TABLE` made over the referring columns | not there | `pg_indexes`, `pg_index`, and `\d` leave it out too, until `CREATE INDEX` names an index over the same columns in the same order; a non-unique `sql` index over the referring columns is left out the same way. `DROP INDEX` refuses its name (`0A000`). A name that `CREATE INDEX` gave to it goes, and the index stays |
 | The index of a primary key or unique constraint | `2BP01`; `ALTER TABLE ... DROP CONSTRAINT` removes it | the same |
 | The notice of `IF EXISTS` | `NOTICE: table "t" does not exist, skipping` | no notice |
 

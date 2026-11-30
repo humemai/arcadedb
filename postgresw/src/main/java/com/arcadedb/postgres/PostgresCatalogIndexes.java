@@ -20,12 +20,15 @@ package com.arcadedb.postgres;
 
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.query.postgresql.catalog.DeclaredIndexes;
 import com.arcadedb.query.postgresql.plan.CheckClause;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.ForeignKey;
 import com.arcadedb.schema.Schema;
 
 import java.util.AbstractList;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -403,8 +406,10 @@ final class PostgresCatalogIndexes {
         byColumns.put(key.columns(), info);
       }
 
+      final List<ForeignKey> foreign = declaredForeignKeys(type);
+      final Collection<DeclaredIndexes.Index> named = DeclaredIndexes.of(type).values();
       for (final TypeIndex index : indexes) {
-        if (backs.contains(index))
+        if (backs.contains(index) || madeForForeignKey(index, foreign, named))
           continue;
         final Info info = describeRelational(index, type, tableOid.applyAsInt(type), numbers, shownByProperty, used, firstOid,
             oidSpace);
@@ -496,6 +501,40 @@ final class PostgresCatalogIndexes {
     final int constraintOid = unique && !expression ? freeOid("constraint:" + name, used, firstOid, oidSpace) : 0;
     return new Info(name, type, tableOid, oid, constraintOid, unique, ready, method, columns, attnums,
         attributeNames(columns, attnums), false, false);
+  }
+
+  /** The foreign keys that {@code CREATE TABLE} or {@code ALTER TABLE} of the language declared on the type. */
+  private static List<ForeignKey> declaredForeignKeys(final DocumentType type) {
+    final Object value = type.getCustomValue(ForeignKey.CUSTOM_KEY);
+    if (value == null)
+      return List.of();
+    try {
+      return ForeignKey.fromJson(value.toString());
+    } catch (final RuntimeException e) {
+      // someone changed the value by hand: the view of the tables ignores it too
+      return List.of();
+    }
+  }
+
+  /**
+   * Whether the index is the one that the language made over the referring columns of a foreign key, and that no
+   * {@code CREATE INDEX} of it names (fork issue #379). PostgreSQL has no index there, so the view lists none: a tool that
+   * compares the schema with its models would propose to drop it, which {@code DROP INDEX} refuses.
+   */
+  private static boolean madeForForeignKey(final TypeIndex index, final List<ForeignKey> foreign,
+      final Collection<DeclaredIndexes.Index> named) {
+    if (foreign.isEmpty())
+      return false;
+    try {
+      if (index.isUniqueIfPresent() || index.getType() != Schema.INDEX_TYPE.LSM_TREE)
+        return false;
+      final List<String> properties = index.getPropertyNames();
+      return foreign.stream().anyMatch(key -> Set.copyOf(key.columns()).equals(Set.copyOf(properties)))
+          && named.stream().noneMatch(name -> name.engine() && name.columns().equals(properties));
+    } catch (final RuntimeException e) {
+      // being created or dropped: described, or left out, as any other index
+      return false;
+    }
   }
 
   /**
