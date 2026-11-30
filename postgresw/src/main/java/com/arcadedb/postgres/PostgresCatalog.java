@@ -3196,9 +3196,10 @@ public class PostgresCatalog {
   private static List<Column> relationalColumns(final Table table) {
     final List<Column> columns = new ArrayList<>(table.columns().size());
     for (final com.arcadedb.query.postgresql.catalog.Column column : table.listedColumns())
-      // the default of a serial column is reported, so that a client knows the key is given (fork issue #221)
+      // pg_attrdef holds the default that information_schema.columns of the language shows, whatever the type (fork issues
+      // #221 and #378): a client that reads none concludes that the column has none
       columns.add(new Column(column.name(), PostgresLanguageAnswer.wireType(column.type().typeName()), !column.nullable(),
-          column.isSerial() ? column.defaultText() : null, Identity.of(column), column.modifier()));
+          column.defaultText(), Identity.of(column), column.modifier()));
     return columns;
   }
 
