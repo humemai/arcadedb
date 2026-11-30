@@ -432,7 +432,7 @@ final class PostgresCatalogIndexes {
         if (backs.contains(index) || madeForForeignKey(index, foreign, named))
           continue;
         final Info info = describeRelational(index, type, tableOid.applyAsInt(type), numbers, shownByProperty, used, firstOid,
-            oidSpace, named);
+            oidSpace, DeclaredIndexes.of(type));
         if (info != null)
           infos.add(info);
       }
@@ -500,14 +500,14 @@ final class PostgresCatalogIndexes {
   /** {@link #describe} for an index that is no key of the view: its keys are the columns of the view, named as it names them. */
   private static Info describeRelational(final TypeIndex index, final DocumentType type, final int tableOid,
       final Map<String, Integer> numbers, final Map<String, String> shownByProperty, final Set<Integer> used, final int firstOid,
-      final int oidSpace, final Collection<DeclaredIndexes.Index> named) {
-    final String name;
+      final int oidSpace, final Map<String, DeclaredIndexes.Index> named) {
+    final String engineName;
     final boolean unique;
     final boolean ready;
     final AccessMethod method;
     final List<String> properties;
     try {
-      name = index.getName();
+      engineName = index.getName();
       unique = index.isUniqueIfPresent();
       ready = index.isOnline();
       method = accessMethodOf(index.getType());
@@ -517,6 +517,13 @@ final class PostgresCatalogIndexes {
           type.getName(), e.getMessage());
       return null;
     }
+
+    // the first CREATE INDEX over these columns gives the name (fork issue #424) and says how the definition reads: DESC, an
+    // operator class, a condition (#380). The name of the engine's index stays internal; one that no CREATE INDEX names keeps it
+    final Map.Entry<String, DeclaredIndexes.Index> first = named.entrySet().stream()
+        .filter(each -> each.getValue().engine() && each.getValue().columns().equals(properties)).findFirst().orElse(null);
+    final DeclaredIndexes.Index declared = first == null ? null : first.getValue();
+    final String name = first == null ? engineName : first.getKey();
 
     final String[] columns = new String[properties.size()];
     final int[] attnums = new int[columns.length];
@@ -531,9 +538,6 @@ final class PostgresCatalogIndexes {
 
     final int oid = freeOid("index:" + name, used, firstOid, oidSpace);
     final int constraintOid = unique && !expression ? freeOid("constraint:" + name, used, firstOid, oidSpace) : 0;
-    // the first CREATE INDEX over these columns says how the definition reads: DESC, an operator class, a condition (#380)
-    final DeclaredIndexes.Index declared = named.stream().filter(each -> each.engine() && each.columns().equals(properties))
-        .findFirst().orElse(null);
     return new Info(name, type, tableOid, oid, constraintOid, unique, ready, method, columns, attnums,
         attributeNames(columns, attnums), false, false, declared);
   }
