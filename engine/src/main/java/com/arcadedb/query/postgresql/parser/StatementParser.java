@@ -146,11 +146,12 @@ public final class StatementParser {
 
   /** What stands before a place where an expression begins: a {@code ?} there is meant as a parameter. */
   private static final Set<String> BEFORE_AN_EXPRESSION = Set.of("(", ",", "=", "<", ">", "<=", ">=", "<>", "!=", "+", "-", "*",
-      "/", "%", "^", "||", "SELECT", "DISTINCT", "WHERE", "AND", "OR", "NOT", "ON", "HAVING", "BY", "LIKE", "ILIKE", "BETWEEN", "LIMIT",
-      "OFFSET", "CASE", "WHEN", "THEN", "ELSE", "RETURNING");
+      "/", "%", "^", "||", "->", "->>", "#>", "#>>", "@>", "<@", "?", "?|", "?&", "SELECT", "DISTINCT", "WHERE", "AND", "OR", "NOT",
+      "ON", "HAVING", "BY", "LIKE", "ILIKE", "BETWEEN", "LIMIT", "OFFSET", "CASE", "WHEN", "THEN", "ELSE", "RETURNING");
 
   /** A {@code ?} written against the operator before it, which the scanner of PostgreSQL reads as one operator: {@code pid=?}. */
-  private static final Pattern GLUED_QUESTION_MARK = Pattern.compile("(=|<>|!=|<=|>=|<|>|\\+|-|\\*|/|%|\\|\\|)\\?");
+  private static final Pattern GLUED_QUESTION_MARK = Pattern.compile(
+      "(=|<>|!=|<=|>=|<|>|\\+|-|\\*|/|%|\\|\\||->|->>|#>|#>>|@>|<@)\\?");
 
   /**
    * The error of a statement that failed at or after a {@code ?} written where a parameter stands, as in JDBC and in the {@code sql}
@@ -250,13 +251,28 @@ public final class StatementParser {
       }
 
       // a construct outside the subset that was read before the error is what PostgreSQL would have accepted
-      if (collector != null && collector.first != null)
+      if (collector != null && collector.first != null && !operandMissing(collector, recognizer, offendingSymbol))
         throw Diagnostics.refusal(collector.firstName, collector.first);
 
       if (offendingSymbol instanceof Token token)
         throw Diagnostics.syntaxError(token);
       throw new PostgreSQLSyntaxException(
           "syntax error (line " + line + ", column " + (charPositionInLine + 1) + "): " + message);
+    }
+
+    /**
+     * Whether the error is at the token right after a prefix operator, which no value follows: PostgreSQL fails such a statement
+     * with a syntax error there too ({@code WHERE id = ?}, fork issue #232), so it is no construct that PostgreSQL accepts.
+     */
+    private static boolean operandMissing(final UnsupportedCollector collector, final Recognizer<?, ?> recognizer,
+        final Object offendingSymbol) {
+      if (!"unsupportedPrefixOperator".equals(collector.firstName) || !(offendingSymbol instanceof Token offending)
+          || !(recognizer instanceof PostgreSQLParser parser))
+        return false;
+      int index = offending.getTokenIndex() - 1;
+      while (index > 0 && parser.getTokenStream().get(index).getChannel() != Token.DEFAULT_CHANNEL)
+        --index;
+      return index == collector.first.getStop().getTokenIndex();
     }
   }
 }

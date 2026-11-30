@@ -33,8 +33,6 @@ public final class PostgreSQLHints {
   public static final String NO_WAY = "There is no way to write this in the postgresql language yet";
 
   private static final String IN_THE_PROGRAM = NO_WAY + ": select the values and compute the result in your program";
-  private static final String JSON_KEY       = "Write the function: jsonb_exists(value, 'a'), jsonb_exists_any(value,"
-      + " ARRAY['a', 'b']) or jsonb_exists_all(value, ARRAY['a', 'b'])";
   private static final String SQL_WRITES     = "Write this value with an INSERT or UPDATE in the sql language";
 
   private record Rule(String part, String hint) {
@@ -137,9 +135,6 @@ public final class PostgreSQLHints {
     rule("The type interval", "Name one field, as in interval '1 day'");
     rule("This form of a", "Write the value in ISO 8601 form, such as 2026-11-27 or 2026-11-27 12:00:00");
     // operators, functions and types
-    for (final String exists : new String[] { "?", "?|", "?&" })
-      rule("The operator " + exists + " is not supported", JSON_KEY);
-    rule("jsonb ?", JSON_KEY);
     rule("not supported for type jsonb", "Compare a value taken from it, as in (value->>'a')::numeric > 5");
     for (final String match : new String[] { "~", "~*", "!~", "!~*" })
       rule("The operator " + match + " is not supported", "Match with LIKE or ILIKE");

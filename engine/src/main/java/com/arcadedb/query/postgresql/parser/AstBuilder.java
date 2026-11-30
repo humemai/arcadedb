@@ -1092,6 +1092,10 @@ final class AstBuilder {
       case "~*" -> BinaryOperator.REGEX_IMATCH;
       case "!~" -> BinaryOperator.NOT_REGEX_MATCH;
       case "!~*" -> BinaryOperator.NOT_REGEX_IMATCH;
+      // PostgreSQL reads ? as an operator wherever it stands; its parameters are $1, $2 (fork issue #232)
+      case "?" -> BinaryOperator.JSON_EXISTS;
+      case "?|" -> BinaryOperator.JSON_EXISTS_ANY;
+      case "?&" -> BinaryOperator.JSON_EXISTS_ALL;
       default -> throw Diagnostics.notSupported("The operator " + token.getText(), token);
     };
   }
