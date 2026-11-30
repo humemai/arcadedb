@@ -25,6 +25,7 @@ import com.arcadedb.serializer.json.JSONObject;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -46,8 +47,30 @@ public final class DeclaredIndexes {
    * @param columns the columns the statement named
    * @param unique  whether the statement said {@code UNIQUE}
    * @param engine  whether an index of the engine over these columns stands behind the name; not so for the ends of an edge
+   * @param options   what the statement wrote after each column, as PostgreSQL writes it back: the operator class of a tree
+   *                  index and {@code DESC}, each empty when there is none (fork issue #380). The engine keeps one order
+   * @param predicate the condition after {@code WHERE} as it was written, {@code null} when there is none. The engine indexes
+   *                  every row, which answers the same
    */
-  public record Index(List<String> columns, boolean unique, boolean engine) {
+  public record Index(List<String> columns, boolean unique, boolean engine, List<String> options, String predicate) {
+    public Index {
+      columns = List.copyOf(columns);
+      options = options == null || options.isEmpty() ? Collections.nCopies(columns.size(), "") : List.copyOf(options);
+    }
+
+    public Index(final List<String> columns, final boolean unique, final boolean engine) {
+      this(columns, unique, engine, null, null);
+    }
+
+    /** The same name over the columns {@code columns}, with the condition {@code predicate}. */
+    public Index with(final List<String> columns, final String predicate) {
+      return new Index(columns, unique, engine, options, predicate);
+    }
+
+    /** Whether a column is written {@code DESC}: {@code indoption} of PostgreSQL, 3 for {@code DESC} and 0 otherwise. */
+    public boolean descending(final int column) {
+      return options.get(column).endsWith("DESC");
+    }
   }
 
   private DeclaredIndexes() {
@@ -68,8 +91,18 @@ public final class DeclaredIndexes {
         for (int i = 0; i < array.length(); i++)
           columns.add(array.getString(i));
         final boolean engine = entry.getBoolean("engine");
+        List<String> options = null;
+        if (entry.has("options")) {
+          final JSONArray written = entry.getJSONArray("options");
+          options = new ArrayList<>(written.length());
+          for (int i = 0; i < written.length(); i++)
+            options.add(written.getString(i));
+          if (options.size() != columns.size())
+            options = null;
+        }
+        final String predicate = entry.has("predicate") ? entry.getString("predicate") : null;
         if (!engine || type.getPolymorphicIndexByProperties(columns.toArray(new String[0])) != null)
-          indexes.put(name, new Index(columns, entry.getBoolean("unique"), engine));
+          indexes.put(name, new Index(columns, entry.getBoolean("unique"), engine, options, predicate));
       }
     } catch (final RuntimeException e) {
       // someone changed the value by hand
@@ -105,6 +138,15 @@ public final class DeclaredIndexes {
       object.put("columns", columns);
       object.put("unique", entry.getValue().unique());
       object.put("engine", entry.getValue().engine());
+      // written only when there is something to say, so that the names of an older statement read the same
+      if (entry.getValue().options().stream().anyMatch(option -> !option.isEmpty())) {
+        final JSONArray options = new JSONArray();
+        for (final String option : entry.getValue().options())
+          options.put(option);
+        object.put("options", options);
+      }
+      if (entry.getValue().predicate() != null)
+        object.put("predicate", entry.getValue().predicate());
       json.put(entry.getKey(), object);
     }
     type.setCustomValue(CUSTOM_KEY, json.toString());

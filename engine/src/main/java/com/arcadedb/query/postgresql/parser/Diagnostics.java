@@ -97,17 +97,16 @@ final class Diagnostics {
       Map.entry("unsupportedIdentityOption", "An identity option other than the defaults"),
       Map.entry("unsupportedTableConstraint", "This table constraint (CHECK, EXCLUDE, NOT NULL, NULLS NOT DISTINCT or USING INDEX)"),
       Map.entry("unsupportedConstraintOption", "An option of a table constraint (INCLUDE, WITH, DEFERRABLE and the like)"),
-      Map.entry("unsupportedConcurrently", "CREATE INDEX CONCURRENTLY"),
       Map.entry("unsupportedDropConcurrently", "DROP INDEX CONCURRENTLY"),
       Map.entry("unsupportedAlterAction",
           "This action of ALTER TABLE (a rename of the table or of a constraint, a change of a type and the like)"),
       Map.entry("unsupportedAlterTarget", "ALTER TABLE ALL IN TABLESPACE"),
       Map.entry("unsupportedIndexExpression", "An index on an expression"),
       Map.entry("unsupportedIndexElementOption",
-          "This option of an index column (COLLATE, DESC, NULLS, a qualified operator class or its parameters)"),
+          "This option of an index column (COLLATE, NULLS FIRST or LAST, a qualified operator class or its parameters)"),
       Map.entry("unsupportedIndexParameter", "An index parameter that is not a whole number"),
       Map.entry("unsupportedParameterNamespace", "An index parameter name with a namespace"),
-      Map.entry("unsupportedIndexOption", "This clause of CREATE INDEX (INCLUDE, NULLS NOT DISTINCT, TABLESPACE or WHERE)"),
+      Map.entry("unsupportedIndexOption", "This clause of CREATE INDEX (INCLUDE, NULLS NOT DISTINCT or TABLESPACE)"),
       Map.entry("unsupportedExtensionOption", "This option of CREATE EXTENSION (VERSION, FROM or CASCADE)"));
 
   private static final Set<Integer> NOT_WRITES = Set.of(PostgreSQLParser.WITH, PostgreSQLParser.VALUES, PostgreSQLParser.TABLE,
@@ -229,13 +228,15 @@ final class Diagnostics {
       case "unsupportedTableKind" -> "Create an ordinary table, or name the query in a WITH clause";
       case "unsupportedExplainedCreate" -> "Run the CREATE statement without EXPLAIN";
       case "unsupportedTableForm" -> "Write CREATE TABLE name (column type, ...) and fill it with INSERT INTO name SELECT ...";
-      case "unsupportedTableOption", "unsupportedIndexOption", "unsupportedConcurrently", "unsupportedDropConcurrently",
+      case "unsupportedTableOption", "unsupportedIndexOption", "unsupportedDropConcurrently",
           "unsupportedReferenceOption", "unsupportedParameterNamespace" -> "Leave the clause out";
       case "unsupportedExtensionOption" -> "Leave the option out: write CREATE EXTENSION IF NOT EXISTS name";
       case "unsupportedTableElement" -> "Write the columns out";
       case "unsupportedIdentityOption" -> "Leave the options out: the values start at 1 and increase by 1";
-      case "unsupportedIndexExpression" -> "Store the computed value in a column of its own and index that column";
-      case "unsupportedIndexElementOption" -> "Name the column only, for a vector index with its operator class";
+      case "unsupportedIndexExpression" -> "Store the computed value in a column of its own and index that column, or leave the"
+          + " index out: a query over the expression then reads every row";
+      case "unsupportedIndexElementOption" -> "Name the column with ASC or DESC only, and its operator class for a vector index;"
+          + " ORDER BY in the query still sorts as it says";
       case "unsupportedIndexParameter" -> "Give a whole number";
       case "unsupportedInsertSource" -> "Write INSERT INTO name (columns) VALUES (...) or INSERT INTO name (columns) SELECT ...";
       default -> hintOfWords(what);

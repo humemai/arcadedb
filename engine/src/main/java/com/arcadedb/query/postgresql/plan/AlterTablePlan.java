@@ -905,7 +905,9 @@ public final class AlterTablePlan {
     final Map<String, DeclaredIndexes.Index> declared = DeclaredIndexes.of(type);
     for (final IndexSnapshot index : indexesOf(type, property))
       drop(typeName, index);
-    if (declared.values().removeIf(index -> index.columns().contains(property)))
+    // as in PostgreSQL, a partial index whose condition reads the column goes with it (fork issue #380)
+    if (declared.values().removeIf(index -> index.columns().contains(property)
+        || index.predicate() != null && CheckExpression.reads(index.predicate(), property)))
       declare(typeName, declared);
 
     final Map<String, String> defaults = new LinkedHashMap<>(definition.defaults());
@@ -1021,8 +1023,9 @@ public final class AlterTablePlan {
       next.create(database.getSchema(), typeName);
     }
     if (!declared.isEmpty()) {
-      declared.replaceAll((name, index) -> new DeclaredIndexes.Index(renamed(index.columns(), from, to), index.unique(),
-          index.engine()));
+      // the condition of a partial index follows the new name too (fork issue #380)
+      declared.replaceAll((name, index) -> index.with(renamed(index.columns(), from, to),
+          index.predicate() == null ? null : CheckExpression.renamed(index.predicate(), from, to)));
       declare(typeName, declared);
     }
     keys.forEach((declaring, before) -> setCustomValue(declaring, ForeignKey.CUSTOM_KEY, ForeignKey.toJson(before.stream()
