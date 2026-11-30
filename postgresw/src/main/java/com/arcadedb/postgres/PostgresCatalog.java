@@ -1068,7 +1068,8 @@ public class PostgresCatalog {
     for (final Map<String, Object> row : answer.rows)
       for (final Map.Entry<String, Object> column : row.entrySet())
         if (column.getValue() instanceof PostgresCatalogIndexes.Vector
-            || column.getValue() instanceof PostgresCatalogIndexes.CheckBin)
+            || column.getValue() instanceof PostgresCatalogIndexes.CheckBin
+            || column.getValue() instanceof PostgresCatalogIndexes.PredicateBin)
           column.setValue(column.getValue().toString());
     return answer;
   }
@@ -4271,12 +4272,15 @@ public class PostgresCatalog {
         case "to_regclass" -> regClass(arguments, context, false);
         case "regtype", "to_regtype" -> regType(arguments, context);
         // The expressions this catalog stores are a column default, whose text pg_attrdef.adbin holds (issue #10228), and a
-        // check constraint of the postgresql language (pg_constraint.conbin, fork issue #297). Anything else - a partition
-        // bound, a policy - has no ArcadeDB equivalent, and NULL is what PostgreSQL answers for an object that has none.
+        // check constraint of the postgresql language (pg_constraint.conbin, fork issue #297), and the condition of a partial
+        // index (pg_index.indpred, fork issue #413). Anything else - a partition bound, a policy - has no ArcadeDB equivalent,
+        // and NULL is what PostgreSQL answers for an object that has none.
         case "pg_get_expr" -> arguments.isEmpty() || arguments.get(0) == null
             || arguments.get(0) == PostgresCatalogExpression.UNKNOWN ? null :
             arguments.get(0) instanceof PostgresCatalogIndexes.CheckBin bin ?
                 bin.check().written(arguments.size() == 3 && Boolean.TRUE.equals(arguments.get(2))) :
+            arguments.get(0) instanceof PostgresCatalogIndexes.PredicateBin predicate ?
+                predicate.written(arguments.size() == 3 && Boolean.TRUE.equals(arguments.get(2))) :
                 PostgresCatalogExpression.asString(arguments.get(0));
         case "array_to_string" -> arrayToString(arguments);
         // Comments, defaults and ACLs have no ArcadeDB equivalent, and NULL is what PostgreSQL answers for an
