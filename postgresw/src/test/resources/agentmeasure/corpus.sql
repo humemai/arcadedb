@@ -5,7 +5,8 @@
 -- docs/postgresql-agent-measure.md, fork issue #265). An LLM wrote them for the audit of fork issue #248.
 --
 -- The agent scripts are the groups memory, web, web-transactions, web-discovery, and web-mistakes: what an agent writes when
--- it is told "PostgreSQL 18". The other groups are probes of single features and of known cases.
+-- it is told "PostgreSQL 18". The group tasks holds memory tasks by kind, and the group tools what Python libraries send.
+-- The other groups are probes of single features and of known cases.
 --
 -- Directives, each on a line of its own:
 --   --# group NAME      the statements that follow belong to NAME
@@ -17,6 +18,7 @@
 --   --! via-sql         the language side runs the statement in ArcadeDB sql: a setup step, not counted
 --   --! rollback        the statement runs between BEGIN and ROLLBACK
 --   --! param TYPE V    a bound parameter of the statement
+--                       null binds NULL, pg:NAME binds a value of that type, and '' is an empty string
 --# group memory
 --@ M01 schema
 CREATE EXTENSION IF NOT EXISTS vector
@@ -1406,3 +1408,1120 @@ INSERT INTO js (id, meta) VALUES (1, '{"a": 1}')
 SELECT id FROM js WHERE meta = '{"a": 1}'
 --@ H33 json
 SELECT id, meta FROM js
+--# group tasks
+-- Memory tasks of an agent: schema setup and migration, upserts, soft deletes, time windows, string and date functions,
+-- JSON, pagination, transactions with errors and retries, and introspection. An LLM wrote them for fork issue #248.
+-- The second tag of a statement names its task.
+--@ K001 schema migration
+CREATE TABLE IF NOT EXISTS schema_migrations (version text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())
+--@ K002 write migration
+INSERT INTO schema_migrations (version) VALUES ('001_init') ON CONFLICT (version) DO NOTHING
+--@ K003 write migration
+INSERT INTO schema_migrations (version) VALUES ('001_init') ON CONFLICT ON CONSTRAINT schema_migrations_pkey DO NOTHING
+--@ K004 read migration
+SELECT version FROM schema_migrations ORDER BY version
+--@ K005 read migration
+SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '001_init') AS applied
+--@ K006 schema migration
+CREATE TABLE IF NOT EXISTS memories (
+    id BIGSERIAL PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'note',
+    content TEXT NOT NULL,
+    metadata JSONB NOT NULL DEFAULT '{}',
+    importance SMALLINT NOT NULL DEFAULT 1,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    deleted_at TIMESTAMPTZ
+)
+--@ K007 schema migration
+CREATE UNIQUE INDEX IF NOT EXISTS memories_live_content ON memories (user_id, content) WHERE deleted_at IS NULL
+--@ K008 schema migration
+CREATE INDEX IF NOT EXISTS memories_user_created ON memories (user_id, created_at DESC)
+--@ K009 schema migration
+CREATE INDEX IF NOT EXISTS memories_lower_content ON memories (lower(content))
+--@ K010 schema migration
+CREATE INDEX CONCURRENTLY IF NOT EXISTS memories_kind ON memories (kind)
+--@ K011 schema migration
+ALTER TABLE memories ADD COLUMN IF NOT EXISTS origin TEXT
+--@ K012 schema migration
+ALTER TABLE memories ADD COLUMN IF NOT EXISTS expires_at timestamptz, ADD COLUMN IF NOT EXISTS access_count integer NOT NULL DEFAULT 0
+--@ K013 schema migration
+ALTER TABLE memories ADD CONSTRAINT memories_importance_check CHECK (importance BETWEEN 0 AND 10)
+--@ K014 schema migration
+DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'memories' AND column_name = 'pinned') THEN ALTER TABLE memories ADD COLUMN pinned boolean NOT NULL DEFAULT false; END IF; END $$
+--@ K015 schema migration
+CREATE TYPE memory_kind AS ENUM ('note', 'preference', 'fact')
+--@ K016 schema migration
+CREATE OR REPLACE FUNCTION touch_updated_at() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.updated_at = now(); RETURN NEW; END $$
+--@ K017 schema migration
+CREATE TRIGGER memories_touch BEFORE UPDATE ON memories FOR EACH ROW EXECUTE FUNCTION touch_updated_at()
+--@ K018 schema migration
+COMMENT ON TABLE memories IS 'long-term memory of the agent'
+--@ K019 schema migration
+CREATE VIEW live_memories AS SELECT * FROM memories WHERE deleted_at IS NULL
+--@ K020 schema migration
+CREATE TABLE IF NOT EXISTS memory_tags (memory_id bigint NOT NULL REFERENCES memories(id) ON DELETE CASCADE, tag text NOT NULL, PRIMARY KEY (memory_id, tag))
+--@ K021 schema migration
+CREATE TABLE IF NOT EXISTS sessions (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), user_id text NOT NULL, started_at timestamptz NOT NULL DEFAULT now(), ended_at timestamptz, summary text, tags text[] NOT NULL DEFAULT '{}')
+--@ K022 schema migration
+DROP INDEX IF EXISTS memories_lower_content
+--@ K023 read migration
+SELECT to_regclass('public.memories') IS NOT NULL AS has_table
+--@ K024 discovery migration
+SELECT column_name, data_type FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'schema_migrations' ORDER BY ordinal_position
+--@ K030 write upsert
+INSERT INTO memories (user_id, kind, content, metadata, importance, created_at, updated_at) VALUES
+    ('u1', 'preference', 'prefers dark mode', '{"source": "chat", "topics": ["ui", "theme"], "score": 0.9}', 3, '2026-02-20 09:00:00+00', '2026-02-20 09:00:00+00'),
+    ('u1', 'fact', 'lives in Berlin', '{"source": "profile", "topics": ["location"]}', 2, '2026-02-27 18:30:00+00', '2026-02-27 18:30:00+00'),
+    ('u1', 'event', 'met Bob at the conference', '{"source": "chat", "topics": ["people"]}', 1, '2026-03-01 11:15:00+00', '2026-03-01 11:15:00+00'),
+    ('u2', 'note', 'likes strong coffee', '{"source": "chat", "topics": ["food"], "score": 0.4}', 1, '2026-01-15 07:45:00+00', '2026-01-15 07:45:00+00'),
+    ('u2', 'fact', 'works at Acme', '{"source": "import", "topics": []}', 5, '2025-01-10 12:00:00+00', '2025-01-10 12:00:00+00')
+RETURNING id, user_id
+--@ K031 write upsert
+INSERT INTO memory_tags (memory_id, tag) VALUES (1, 'ui'), (1, 'theme'), (2, 'location') ON CONFLICT DO NOTHING
+--@ K032 write upsert
+INSERT INTO memory_tags (memory_id, tag) SELECT id, kind FROM memories ON CONFLICT (memory_id, tag) DO NOTHING
+--@ K033 upsert
+INSERT INTO memories (user_id, kind, content) VALUES ('u1', 'fact', 'lives in Berlin') ON CONFLICT (user_id, content) WHERE deleted_at IS NULL DO UPDATE SET importance = memories.importance + 1, updated_at = now() RETURNING id, importance
+--@ K034 upsert
+INSERT INTO sessions (id, user_id, summary) VALUES ('aaaaaaaa-0000-0000-0000-000000000001', 'u1', 'first') ON CONFLICT (id) DO UPDATE SET summary = EXCLUDED.summary RETURNING id, summary, (xmax = 0) AS inserted
+--@ K035 upsert
+INSERT INTO sessions (id, user_id, summary) VALUES ('aaaaaaaa-0000-0000-0000-000000000001', 'u1', 'second') ON CONFLICT (id) DO UPDATE SET summary = concat_ws('; ', sessions.summary, EXCLUDED.summary) RETURNING summary
+--@ K036 upsert
+INSERT INTO sessions (id, user_id, summary) VALUES ('aaaaaaaa-0000-0000-0000-000000000001', 'u1', 'third') ON CONFLICT (id) DO UPDATE SET summary = COALESCE(EXCLUDED.summary, sessions.summary) WHERE sessions.summary IS DISTINCT FROM EXCLUDED.summary RETURNING summary
+--@ K037 upsert
+MERGE INTO memory_tags t USING (VALUES (1, 'ui')) AS s(memory_id, tag) ON t.memory_id = s.memory_id AND t.tag = s.tag WHEN NOT MATCHED THEN INSERT (memory_id, tag) VALUES (s.memory_id, s.tag)
+--@ K038 upsert
+WITH existing AS (SELECT id FROM memories WHERE user_id = 'u1' AND content = 'lives in Berlin'), added AS (INSERT INTO memories (user_id, content) SELECT 'u1', 'lives in Berlin' WHERE NOT EXISTS (SELECT 1 FROM existing) RETURNING id) SELECT id FROM existing UNION ALL SELECT id FROM added
+--@ K040 read time
+SELECT content FROM memories WHERE created_at >= timestamptz '2026-03-01' - interval '7 days' ORDER BY created_at
+--@ K041 read time
+SELECT content FROM memories WHERE created_at BETWEEN '2026-02-01' AND '2026-03-01' ORDER BY created_at
+--@ K042 read time
+SELECT content FROM memories WHERE created_at > now() - interval '100 years' ORDER BY id
+--@ K043 read time
+SELECT content FROM memories WHERE created_at > now() - make_interval(days => 36500) ORDER BY id
+--@ K044 read time
+SELECT content FROM memories WHERE created_at > now() - 36500 * interval '1 day' ORDER BY id
+--@ K045 read time
+SELECT content FROM memories WHERE created_at > now() - ?::interval ORDER BY id
+--! param string 36500 days
+--@ K046 read time
+SELECT content FROM memories WHERE created_at > now() - (? || ' days')::interval ORDER BY id
+--! param string 36500
+--@ K047 read time
+SELECT content FROM memories WHERE created_at > ?::timestamptz ORDER BY id
+--! param string 2026-02-01T00:00:00Z
+--@ K048 read time
+SELECT date_trunc('month', created_at) AS month, count(*) FROM memories GROUP BY 1 ORDER BY 1
+--@ K049 read time
+SELECT date_trunc('week', created_at)::date AS week, count(*) FROM memories GROUP BY week ORDER BY week
+--@ K050 read time
+SELECT created_at::date AS day, count(*) FROM memories GROUP BY day ORDER BY day
+--@ K051 read time
+SELECT to_char(created_at, 'YYYY-MM-DD HH24:MI') AS at, content FROM memories ORDER BY created_at
+--@ K052 read time
+SELECT to_char(created_at, 'Mon DD, YYYY') AS day FROM memories ORDER BY id
+--@ K053 read time
+SELECT extract(year FROM created_at) AS y, count(*) FROM memories GROUP BY y ORDER BY y
+--@ K054 read time
+SELECT id, extract(epoch FROM (timestamptz '2026-04-01' - created_at)) / 86400 AS age_days FROM memories ORDER BY id
+--@ K055 read time
+SELECT id, round((importance * exp(-extract(epoch FROM (timestamptz '2026-04-01' - created_at)) / (86400 * 30)))::numeric, 4) AS score FROM memories ORDER BY score DESC, id
+--@ K056 read time
+SELECT id, age(timestamptz '2026-04-01', created_at) AS age FROM memories ORDER BY id
+--@ K057 read time
+SELECT id, date_part('hour', created_at) AS hour FROM memories ORDER BY id
+--@ K058 read time
+SELECT date_bin('1 day', created_at, timestamptz '2001-01-01') AS bucket, count(*) FROM memories GROUP BY bucket ORDER BY bucket
+--@ K059 read time
+SELECT d::date AS day, count(m.id) AS n FROM generate_series(date '2026-02-26', date '2026-03-02', interval '1 day') d LEFT JOIN memories m ON m.created_at::date = d::date GROUP BY d ORDER BY d
+--@ K060 read time
+SELECT user_id, max(created_at) AS last_seen FROM memories GROUP BY user_id HAVING max(created_at) < now() - interval '1 day' ORDER BY user_id
+--@ K061 read time
+SELECT id FROM memories WHERE created_at AT TIME ZONE 'Europe/Berlin' >= '2026-03-01' ORDER BY id
+--@ K062 read time volatile
+SELECT now() - created_at AS age, current_date - created_at::date AS days FROM memories ORDER BY id
+--@ K063 read time
+SELECT id, created_at + interval '90 days' AS expires FROM memories ORDER BY id
+--@ K064 read time
+SELECT id, EXTRACT(DOW FROM created_at) AS weekday, EXTRACT(WEEK FROM created_at) AS week FROM memories ORDER BY id
+--@ K065 write time
+UPDATE memories SET expires_at = created_at + interval '90 days' WHERE kind = 'note' RETURNING id, expires_at
+--@ K066 write time
+UPDATE memories SET expires_at = now() + make_interval(secs => ?) WHERE id = ? RETURNING id
+--! param int 3600
+--! param long 4
+--@ K067 read time
+SELECT to_timestamp(1767225600) AS at, extract(epoch FROM timestamptz '2026-01-01')::bigint AS seconds
+--@ K068 read time
+SELECT id FROM memories WHERE created_at >= date_trunc('day', now()) ORDER BY id
+--@ K080 read soft-delete
+SELECT id, content FROM memories WHERE user_id = 'u1' AND deleted_at IS NULL ORDER BY importance DESC, created_at DESC LIMIT 5
+--@ K081 write soft-delete
+UPDATE memories SET deleted_at = now(), updated_at = now() WHERE id = 4 AND deleted_at IS NULL RETURNING id
+--@ K082 write soft-delete
+UPDATE memories SET deleted_at = now() WHERE id = 4 AND deleted_at IS NULL
+--@ K083 read soft-delete
+SELECT count(*) FILTER (WHERE deleted_at IS NULL) AS live, count(*) FILTER (WHERE deleted_at IS NOT NULL) AS deleted FROM memories
+--@ K084 read soft-delete
+SELECT id, deleted_at IS NOT NULL AS is_deleted FROM memories ORDER BY id
+--@ K085 read soft-delete
+SELECT id, content FROM live_memories WHERE user_id = 'u2' ORDER BY id
+--@ K086 write soft-delete
+UPDATE memories SET deleted_at = NULL, updated_at = now() WHERE id = 4 RETURNING id, deleted_at
+--@ K087 write soft-delete
+UPDATE memories SET deleted_at = now() WHERE user_id = ? AND id = ANY(?) RETURNING id
+--! param string u2
+--! param bigint-array 4,5
+--@ K088 write soft-delete
+WITH gone AS (UPDATE memories SET deleted_at = NULL WHERE deleted_at IS NOT NULL RETURNING id) SELECT count(*) AS restored FROM gone
+--@ K089 write soft-delete
+DELETE FROM memories WHERE deleted_at < now() - interval '30 days'
+--@ K090 read soft-delete
+SELECT m.id, t.tag FROM memories m LEFT JOIN memory_tags t ON t.memory_id = m.id AND t.tag <> 'ui' WHERE m.deleted_at IS NULL ORDER BY m.id, t.tag
+--@ K100 read string
+SELECT id, lower(content) AS lower, upper(user_id) AS upper FROM memories ORDER BY id
+--@ K101 read string
+SELECT user_id || ': ' || content AS line FROM memories ORDER BY id
+--@ K102 read string
+SELECT concat(user_id, '/', kind, '/', importance) AS k FROM memories ORDER BY id
+--@ K103 read string
+SELECT concat_ws(' | ', user_id, kind, content) AS line FROM memories ORDER BY id
+--@ K104 read string
+SELECT format('%s remembers: %s', user_id, content) AS line FROM memories ORDER BY id
+--@ K105 read string
+SELECT left(content, 10) AS preview, right(content, 5) AS tail, length(content) AS n FROM memories ORDER BY id
+--@ K106 read string
+SELECT substring(content FROM 1 FOR 5) AS a, substr(content, 3, 4) AS b, substring(content, 2) AS c FROM memories ORDER BY id
+--@ K107 read string
+SELECT id, position('in' IN content) AS p, strpos(content, 'in') AS s FROM memories ORDER BY id
+--@ K108 read string
+SELECT split_part(content, ' ', 1) AS word FROM memories ORDER BY id
+--@ K109 read string
+SELECT trim(both ' ' FROM '  padded  ') AS a, btrim('xxyxx', 'x') AS b, ltrim('  a') AS c, rtrim('a  ') AS d
+--@ K110 read string
+SELECT lpad(id::text, 5, '0') AS code, rpad(kind, 10, '.') AS k FROM memories ORDER BY id
+--@ K111 read string
+SELECT initcap(content) AS title, replace(content, 'Berlin', 'Munich') AS moved FROM memories ORDER BY id
+--@ K112 read string
+SELECT regexp_replace(content, '\s+', '_', 'g') AS slug FROM memories ORDER BY id
+--@ K113 read string
+SELECT id FROM memories WHERE content ~* 'berlin|coffee' ORDER BY id
+--@ K114 read string
+SELECT id FROM memories WHERE content ILIKE ANY (ARRAY['%berlin%', '%coffee%']) ORDER BY id
+--@ K115 read string
+SELECT id FROM memories WHERE content ILIKE '%' || ? || '%' ORDER BY id
+--! param string dark
+--@ K116 read string
+SELECT id, regexp_split_to_array(content, '\s+') AS words FROM memories ORDER BY id
+--@ K117 read string
+SELECT string_to_array('a,b,c', ',') AS parts, array_to_string(ARRAY['a', 'b'], ', ') AS joined
+--@ K118 read string
+SELECT id FROM memories WHERE starts_with(content, 'lives') ORDER BY id
+--@ K119 read string
+SELECT id, md5(content) AS digest FROM memories ORDER BY id
+--@ K120 read string
+SELECT id FROM memories WHERE to_tsvector('english', content) @@ websearch_to_tsquery('english', 'dark mode') ORDER BY id
+--@ K121 read string
+SELECT id, ts_rank(to_tsvector('english', content), plainto_tsquery('english', 'coffee')) AS rank FROM memories ORDER BY rank DESC, id LIMIT 3
+--@ K122 read string
+SELECT repeat('-', 10) AS line, reverse('abc') AS r, chr(65) AS c, ascii('A') AS a
+--@ K123 read string
+SELECT id, (regexp_match(content, '(\w+) at (\w+)'))[2] AS place FROM memories ORDER BY id
+--@ K124 read string
+SELECT char_length(content) AS c, octet_length(content) AS o, translate(content, 'el', 'ip') AS t FROM memories ORDER BY id
+--@ K125 read string
+SELECT to_char(1234567.891, 'FM9,999,999.00') AS money, to_char(42, 'FM00000') AS code
+--@ K126 read string
+SELECT id, content FROM memories WHERE lower(content) LIKE lower(?) ORDER BY id
+--! param string %acme%
+--@ K127 read string
+SELECT string_agg(DISTINCT kind, ', ' ORDER BY kind) AS kinds FROM memories
+--@ K128 read string
+SELECT id, greatest(importance, 2) AS g, least(length(content), 12) AS l, nullif(kind, 'note') AS k FROM memories ORDER BY id
+--@ K140 read json
+SELECT metadata->>'source' AS source, count(*) FROM memories GROUP BY 1 ORDER BY 1
+--@ K141 read json
+SELECT id, metadata->'topics' AS topics, metadata->'topics'->>0 AS first FROM memories ORDER BY id
+--@ K142 read json
+SELECT id FROM memories WHERE metadata->'topics' ? 'ui' ORDER BY id
+--@ K143 read json
+SELECT id FROM memories WHERE metadata ?| ARRAY['score', 'rank'] ORDER BY id
+--@ K144 read json
+SELECT id FROM memories WHERE metadata ?& ARRAY['source', 'topics'] ORDER BY id
+--@ K145 read json
+SELECT id FROM memories WHERE metadata @> ?::jsonb ORDER BY id
+--! param string {"source": "chat"}
+--@ K146 read json
+SELECT id FROM memories WHERE metadata->>? = ? ORDER BY id
+--! param string source
+--! param string chat
+--@ K147 read json
+SELECT id FROM memories WHERE (metadata->>'score')::numeric > 0.5 ORDER BY id
+--@ K148 read json
+SELECT id, jsonb_typeof(metadata->'topics') AS t, jsonb_array_length(coalesce(metadata->'topics', '[]'::jsonb)) AS n FROM memories ORDER BY id
+--@ K149 read json
+SELECT t.topic, count(*) FROM memories m, jsonb_array_elements_text(m.metadata->'topics') AS t(topic) GROUP BY t.topic ORDER BY count(*) DESC, t.topic
+--@ K150 read json
+SELECT elem FROM memories, jsonb_array_elements(metadata->'topics') AS elem WHERE id = 1
+--@ K151 write json
+UPDATE memories SET metadata = jsonb_set(metadata, '{reviewed}', 'true', true) WHERE id = 1 RETURNING metadata
+--@ K152 write json
+UPDATE memories SET metadata = metadata || jsonb_build_object('seen_at', '2026-03-01') WHERE id = 1 RETURNING metadata->>'seen_at' AS seen
+--@ K153 write json
+UPDATE memories SET metadata = jsonb_set(metadata, '{topics}', (metadata->'topics') || '"new"'::jsonb) WHERE id = 1 RETURNING metadata->'topics' AS topics
+--@ K154 write json
+UPDATE memories SET metadata = metadata #- '{topics,0}' WHERE id = 1 RETURNING metadata->'topics' AS topics
+--@ K155 write json
+UPDATE memories SET metadata['reviewed'] = 'false' WHERE id = 1 RETURNING metadata->>'reviewed' AS reviewed
+--@ K156 read json
+SELECT id, metadata['source'] AS source FROM memories ORDER BY id
+--@ K157 read json
+SELECT jsonb_strip_nulls('{"a": 1, "b": null}'::jsonb) AS doc
+--@ K158 read json
+SELECT to_jsonb(m) AS doc FROM (SELECT id, user_id, kind FROM memories ORDER BY id LIMIT 2) m
+--@ K159 read json
+SELECT user_id, jsonb_agg(jsonb_build_object('id', id, 'content', content) ORDER BY id) AS items FROM memories GROUP BY user_id ORDER BY user_id
+--@ K160 read json
+SELECT coalesce(json_agg(row_to_json(m) ORDER BY m.id), '[]') AS items FROM (SELECT id, content FROM memories WHERE user_id = 'nobody') m
+--@ K161 read json
+SELECT jsonb_path_query(metadata, '$.topics[*]') AS topic FROM memories WHERE id = 2
+--@ K162 read json
+SELECT id FROM memories WHERE metadata @? '$.score ? (@ > 0.5)' ORDER BY id
+--@ K163 read json
+SELECT id FROM memories WHERE jsonb_path_exists(metadata, '$.topics[*] ? (@ == "food")') ORDER BY id
+--@ K164 read json
+SELECT jsonb_pretty(metadata) AS text FROM memories WHERE id = 2
+--@ K165 read json
+SELECT e.key, e.value FROM memories m, jsonb_each(m.metadata) AS e WHERE m.id = 2 ORDER BY e.key
+--@ K166 read json
+SELECT id, json_build_object('id', id, 'tags', ARRAY(SELECT tag FROM memory_tags t WHERE t.memory_id = memories.id ORDER BY tag)) AS doc FROM memories WHERE id <= 2 ORDER BY id
+--@ K167 read json
+SELECT id FROM memories WHERE metadata->'topics' @> '["ui"]' ORDER BY id
+--@ K168 read json
+SELECT metadata#>>'{topics,0}' AS first, metadata->'topics'->-1 AS last FROM memories WHERE id = 2
+--@ K169 read json
+SELECT id, metadata - 'topics' - 'score' AS rest FROM memories ORDER BY id
+--@ K180 read pagination
+SELECT id, content FROM memories WHERE user_id = ? AND deleted_at IS NULL ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?
+--! param string u1
+--! param int 2
+--! param int 0
+--@ K181 read pagination
+SELECT count(*) AS total FROM memories WHERE user_id = ? AND deleted_at IS NULL
+--! param string u1
+--@ K182 read pagination
+SELECT id, content FROM memories WHERE (created_at, id) < (?::timestamptz, ?) ORDER BY created_at DESC, id DESC LIMIT 2
+--! param string 2026-02-27 18:30:00+00
+--! param long 100
+--@ K183 read pagination
+SELECT id, content, count(*) OVER () AS total_count FROM memories WHERE deleted_at IS NULL ORDER BY id LIMIT 2 OFFSET 1
+--@ K184 read pagination
+SELECT id, content FROM (SELECT id, content, row_number() OVER (ORDER BY id) AS rn FROM memories) t WHERE rn BETWEEN 3 AND 4 ORDER BY rn
+--@ K185 read pagination
+SELECT id FROM memories ORDER BY deleted_at DESC NULLS LAST, id LIMIT 3
+--@ K186 read pagination
+SELECT id FROM memories ORDER BY id LIMIT ALL OFFSET 3
+--@ K187 read pagination
+SELECT id FROM memories WHERE id > ? ORDER BY id LIMIT ?
+--! param long 2
+--! param int 2
+--@ K188 read pagination volatile
+SELECT id FROM memories ORDER BY random() LIMIT 2
+--@ K189 read pagination
+WITH page AS (SELECT id, content FROM memories ORDER BY id LIMIT 2) SELECT (SELECT count(*) FROM memories) AS total, json_agg(page ORDER BY page.id) AS items FROM page
+--@ K200 transaction errors
+BEGIN
+--@ K201 write errors
+INSERT INTO memories (user_id, content) VALUES ('u3', 'temporary one')
+--@ K202 write errors
+INSERT INTO memories (user_id, content) VALUES ('u3', NULL)
+--@ K203 read errors
+SELECT 1 AS one
+--@ K204 transaction errors
+ROLLBACK
+--@ K205 read errors
+SELECT count(*) AS n FROM memories WHERE user_id = 'u3'
+--@ K206 write errors
+INSERT INTO memory_tags (memory_id, tag) VALUES (999999, 'x')
+--@ K207 write errors
+INSERT INTO memory_tags (memory_id, tag) VALUES (1, 'ui')
+--@ K208 write errors
+INSERT INTO memories (user_id, content) VALUES ('u1', 'prefers dark mode')
+--@ K209 write errors
+UPDATE memories SET importance = 99 WHERE id = 1
+--@ K210 read errors
+SELECT content::int FROM memories WHERE id = 1
+--@ K211 transaction retry
+BEGIN ISOLATION LEVEL REPEATABLE READ
+--@ K212 read retry
+SELECT importance FROM memories WHERE id = 1 FOR UPDATE
+--@ K213 write retry
+UPDATE memories SET access_count = access_count + 1 WHERE id = 1
+--@ K214 transaction retry
+COMMIT
+--@ K215 transaction retry
+BEGIN
+--@ K216 read retry
+SELECT id FROM memories WHERE deleted_at IS NULL ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1
+--@ K217 read retry
+SELECT pg_advisory_xact_lock(hashtext('u1'))
+--@ K218 read retry
+SELECT pg_try_advisory_xact_lock(?) AS locked
+--! param long 42
+--@ K219 transaction retry
+SET LOCAL lock_timeout = '2s'
+--@ K220 transaction retry
+SET LOCAL statement_timeout = '5s'
+--@ K221 read retry
+SELECT id FROM memories WHERE id = 1 FOR NO KEY UPDATE NOWAIT
+--@ K222 transaction retry
+COMMIT
+--@ K223 transaction retry
+SET statement_timeout = '10s'
+--@ K224 transaction retry
+SET idle_in_transaction_session_timeout = '60s'
+--@ K225 transaction retry
+SET lock_timeout = '5s'
+--@ K226 transaction retry
+SET application_name = 'memory-agent'
+--@ K227 read retry
+SELECT pg_try_advisory_lock(42) AS locked
+--@ K228 read retry
+SELECT pg_advisory_unlock(42) AS unlocked
+--@ K229 transaction savepoint
+BEGIN
+--@ K230 transaction savepoint
+SAVEPOINT before_tag
+--@ K231 write savepoint
+INSERT INTO memory_tags (memory_id, tag) VALUES (1, 'ui')
+--@ K232 transaction savepoint
+ROLLBACK TO SAVEPOINT before_tag
+--@ K233 write savepoint
+INSERT INTO memory_tags (memory_id, tag) VALUES (1, 'dark')
+--@ K234 transaction savepoint
+RELEASE SAVEPOINT before_tag
+--@ K235 transaction savepoint
+COMMIT
+--@ K236 read savepoint
+SELECT tag FROM memory_tags WHERE memory_id = 1 ORDER BY tag
+--@ K237 transaction cursor
+BEGIN
+--@ K238 read cursor
+DECLARE mem_cursor CURSOR FOR SELECT id FROM memories ORDER BY id
+--@ K239 read cursor
+FETCH 2 FROM mem_cursor
+--@ K240 read cursor
+CLOSE mem_cursor
+--@ K241 transaction cursor
+COMMIT
+--@ K242 transaction retry
+BEGIN
+--@ K243 transaction retry
+SET TRANSACTION ISOLATION LEVEL READ COMMITTED
+--@ K244 transaction retry
+LOCK TABLE memories IN SHARE ROW EXCLUSIVE MODE
+--@ K245 transaction retry
+END
+--@ K246 read retry
+SHOW transaction_isolation
+--@ K247 read retry volatile
+SELECT txid_current() AS tx
+--@ K260 discovery introspection
+SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE' AND table_name <> 'live_memories' ORDER BY table_name
+--@ K261 discovery introspection
+SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'memories') AS found
+--@ K262 discovery introspection
+SELECT indexname FROM pg_indexes WHERE schemaname = 'public' AND tablename = 'memory_tags' ORDER BY indexname
+--@ K263 discovery introspection volatile
+SELECT pg_size_pretty(pg_total_relation_size('memories')) AS size
+--@ K264 discovery introspection volatile
+SELECT reltuples::bigint AS estimate FROM pg_class WHERE relname = 'memories'
+--@ K265 discovery introspection
+SELECT obj_description('memories'::regclass) AS comment
+--@ K266 read introspection volatile own-value
+SELECT current_database() AS db, current_schema() AS schema, current_user AS name
+--@ K267 discovery introspection
+SELECT 1 AS found FROM pg_database WHERE datname = current_database()
+--@ K268 read introspection
+SELECT set_config('app.user_id', 'u1', false) AS value
+--@ K269 read introspection
+SELECT current_setting('app.user_id', true) AS value
+--@ K270 read introspection volatile
+SELECT current_setting('server_version_num')::int >= 150000 AS recent
+--@ K271 read introspection
+SELECT extname FROM pg_extension WHERE extname = 'vector'
+--@ K272 discovery introspection
+SELECT c.column_name, c.is_nullable, c.column_default IS NOT NULL AS has_default FROM information_schema.columns c WHERE c.table_name = 'memory_tags' ORDER BY c.ordinal_position
+--@ K273 discovery introspection
+SELECT tc.constraint_type, kcu.column_name FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage kcu USING (constraint_schema, constraint_name) WHERE tc.table_name = 'memory_tags' ORDER BY tc.constraint_type, kcu.column_name
+--@ K274 discovery introspection
+SELECT to_regclass('memory_tags')::text AS name, to_regclass('missing') IS NULL AS missing
+--@ K280 schema maintenance
+VACUUM ANALYZE memories
+--@ K281 schema maintenance
+ANALYZE memories
+--@ K282 read maintenance volatile
+EXPLAIN ANALYZE SELECT * FROM memories WHERE user_id = 'u1'
+--@ K283 write maintenance
+TRUNCATE TABLE memory_tags
+--@ K284 read maintenance
+SELECT count(*) AS n FROM memory_tags
+--@ K285 write maintenance
+TRUNCATE memories RESTART IDENTITY CASCADE
+--@ K286 read maintenance
+SELECT count(*) AS n FROM memories
+--# group tools
+-- What common Python libraries send, taken from the statement log of PostgreSQL 18 while each ran a memory task:
+-- SQLAlchemy 2.1.9, Alembic 1.20.1, pandas 3.1.1, psycopg 3.3.9, pgvector 0.3.6, asyncpg 0.32.0,
+-- langgraph-checkpoint-postgres 3.2.1, and langchain-postgres 0.0.19. $n is written as the ? of JDBC.
+-- Two reflection queries of SQLAlchemy are left out: they bind the oid of a table, which differs between the servers.
+--@ L01 connect volatile own-value
+select pg_catalog.version()
+--@ L02 connect
+select current_schema()
+--@ L03 connect
+show transaction isolation level
+--@ L04 connect
+show standard_conforming_strings
+--@ L05 connect volatile
+SELECT
+    typname AS name, oid, typarray AS array_oid,
+    oid::regtype::text AS regtype, typdelim AS delimiter
+FROM pg_type t
+WHERE t.oid = to_regtype(?)
+ORDER BY t.oid
+--! param string vector
+--@ L06 connect volatile
+SELECT
+    t.oid,
+    t.typelem     AS elemtype,
+    t.typtype     AS kind
+FROM
+    pg_catalog.pg_type AS t
+    INNER JOIN pg_catalog.pg_namespace ns ON (ns.oid = t.typnamespace)
+WHERE
+    t.typname = ? AND ns.nspname = ?
+--! param string jsonb
+--! param string pg_catalog
+--@ L07 introspection
+SELECT pg_catalog.pg_class.relname
+FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace
+WHERE pg_catalog.pg_class.relname IN (?::VARCHAR) AND pg_catalog.pg_class.relkind = ANY (ARRAY[?::VARCHAR, ?::VARCHAR, ?::VARCHAR, ?::VARCHAR, ?::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != ?::VARCHAR
+--! param string memories
+--! param string r
+--! param string p
+--! param string f
+--! param string v
+--! param string m
+--! param string pg_catalog
+--@ L08 schema
+CREATE TABLE memories (
+	id BIGSERIAL NOT NULL,
+	user_id VARCHAR(64) NOT NULL,
+	content TEXT NOT NULL,
+	meta JSONB DEFAULT '{}'::jsonb NOT NULL,
+	importance FLOAT NOT NULL,
+	created_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL,
+	updated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL,
+	deleted_at TIMESTAMP WITH TIME ZONE,
+	PRIMARY KEY (id)
+)
+--@ L09 schema
+CREATE INDEX ix_memories_user_id ON memories (user_id)
+--@ L10 write volatile
+INSERT INTO memories (user_id, content, meta, importance, deleted_at) VALUES (?::VARCHAR, ?::VARCHAR, ?::JSONB, ?, ?::TIMESTAMP WITH TIME ZONE) RETURNING memories.id, memories.created_at, memories.updated_at
+--! param string u1
+--! param string likes tea
+--! param string {"k": "v"}
+--! param double 0.5
+--! param null -
+--@ L11 write volatile
+INSERT INTO memories (user_id, content, importance, deleted_at) SELECT p0::VARCHAR, p1::VARCHAR, p2::FLOAT, p3::TIMESTAMP WITH TIME ZONE FROM (VALUES (?::VARCHAR, ?::VARCHAR, ?, ?::TIMESTAMP WITH TIME ZONE, 0), (?::VARCHAR, ?::VARCHAR, ?, ?::TIMESTAMP WITH TIME ZONE, 1)) AS imp_sen(p0, p1, p2, p3, sen_counter) ORDER BY sen_counter RETURNING memories.id, memories.meta, memories.created_at, memories.updated_at, memories.id AS id__1
+--! param string u1
+--! param string a
+--! param double 0.5
+--! param null -
+--! param string u2
+--! param string b
+--! param double 0.5
+--! param null -
+--@ L12 read pagination volatile
+SELECT memories.id, memories.user_id, memories.content, memories.meta, memories.importance, memories.created_at, memories.updated_at, memories.deleted_at
+FROM memories
+WHERE memories.user_id = ?::VARCHAR AND memories.deleted_at IS NULL ORDER BY memories.created_at DESC
+ LIMIT ?::INTEGER OFFSET ?::INTEGER
+--! param string u1
+--! param int 10
+--! param int 0
+--@ L13 read
+SELECT count(*) AS count_1
+FROM memories
+--@ L14 read volatile
+SELECT memories.id, memories.user_id, memories.content, memories.meta, memories.importance, memories.created_at, memories.updated_at, memories.deleted_at
+FROM memories
+WHERE memories.id = ?::BIGINT
+--! param long 1
+--@ L15 write
+UPDATE memories SET content=?::VARCHAR, updated_at=now() WHERE memories.id = ?::BIGINT
+--! param string likes green tea
+--! param long 1
+--@ L16 read json volatile
+SELECT memories.id, memories.user_id, memories.content, memories.meta, memories.importance, memories.created_at, memories.updated_at, memories.deleted_at
+FROM memories
+WHERE (memories.meta ->> ?::TEXT) = ?::VARCHAR
+--! param string k
+--! param string v
+--@ L17 read string volatile
+SELECT memories.id, memories.user_id, memories.content, memories.meta, memories.importance, memories.created_at, memories.updated_at, memories.deleted_at
+FROM memories
+WHERE memories.content ILIKE ?::VARCHAR
+--! param string %tea%
+--@ L18 read time volatile
+SELECT memories.id, memories.user_id, memories.content, memories.meta, memories.importance, memories.created_at, memories.updated_at, memories.deleted_at
+FROM memories
+WHERE memories.created_at > now() - ?
+--! param pg:interval 7 days
+--@ L19 read volatile
+SELECT memories.id, memories.user_id, memories.content, memories.meta, memories.importance, memories.created_at, memories.updated_at, memories.deleted_at
+FROM memories
+WHERE memories.id IN (?::BIGINT, ?::BIGINT, ?::BIGINT)
+--! param long 1
+--! param long 2
+--! param long 3
+--@ L20 read time volatile
+SELECT date_trunc(?::VARCHAR, memories.created_at) AS day, count(*) AS count_1
+FROM memories GROUP BY day ORDER BY day
+--! param string day
+--@ L21 upsert
+INSERT INTO memories (id, user_id, content, importance) VALUES (?::BIGINT, ?::VARCHAR, ?::VARCHAR, ?) ON CONFLICT (id) DO UPDATE SET content = excluded.content, updated_at = now()
+--! param long 1
+--! param string u1
+--! param string x
+--! param double 0.5
+--@ L22 write soft-delete
+UPDATE memories SET updated_at=now(), deleted_at=now() WHERE memories.id = ?::BIGINT RETURNING memories.id
+--! param long 2
+--@ L23 write soft-delete
+DELETE FROM memories WHERE memories.deleted_at < now() - ? RETURNING memories.id
+--! param pg:interval 30 days
+--@ L24 transaction
+BEGIN
+--@ L25 transaction
+SAVEPOINT sa_savepoint_1
+--@ L26 write transaction volatile
+INSERT INTO memories (user_id, content, importance, deleted_at) VALUES (?::VARCHAR, ?::VARCHAR, ?, ?::TIMESTAMP WITH TIME ZONE) RETURNING memories.id, memories.meta, memories.created_at, memories.updated_at
+--! param string u3
+--! param string nested
+--! param double 0.5
+--! param null -
+--@ L27 transaction
+RELEASE SAVEPOINT sa_savepoint_1
+--@ L28 transaction
+COMMIT
+--@ L29 read transaction volatile
+SELECT memories.id, memories.user_id, memories.content, memories.meta, memories.importance, memories.created_at, memories.updated_at, memories.deleted_at
+FROM memories
+ LIMIT ?::INTEGER FOR UPDATE SKIP LOCKED
+--! param int 1
+--@ L30 introspection
+SELECT pg_catalog.pg_namespace.nspname
+FROM pg_catalog.pg_namespace
+WHERE (pg_catalog.pg_namespace.nspname NOT LIKE ?::VARCHAR || '%' ESCAPE '/') ORDER BY pg_catalog.pg_namespace.nspname
+--! param string pg/_
+--@ L31 introspection
+SELECT pg_catalog.pg_class.relname
+FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace
+WHERE pg_catalog.pg_class.relkind = ANY (ARRAY[?::VARCHAR, ?::VARCHAR]) AND pg_catalog.pg_class.relpersistence != ?::VARCHAR AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != ?::VARCHAR
+--! param string r
+--! param string p
+--! param string t
+--! param string pg_catalog
+--@ L32 introspection
+SELECT pg_catalog.pg_attribute.attname AS name, pg_catalog.format_type(pg_catalog.pg_attribute.atttypid, pg_catalog.pg_attribute.atttypmod) AS format_type, CASE WHEN pg_catalog.pg_attribute.atthasdef THEN (SELECT pg_catalog.pg_get_expr(pg_catalog.pg_attrdef.adbin, pg_catalog.pg_attrdef.adrelid) AS pg_get_expr_1
+FROM pg_catalog.pg_attrdef
+WHERE pg_catalog.pg_attribute.atthasdef AND pg_catalog.pg_attrdef.adrelid = pg_catalog.pg_attribute.attrelid AND pg_catalog.pg_attrdef.adnum = pg_catalog.pg_attribute.attnum) ELSE NULL END AS "default", pg_catalog.pg_attribute.attnotnull AS not_null, pg_catalog.pg_class.relname AS table_name, pg_catalog.pg_description.description AS comment, pg_catalog.pg_attribute.attgenerated AS generated, CASE WHEN (pg_catalog.pg_attribute.attidentity != ?::VARCHAR) THEN (SELECT json_build_object(?::VARCHAR, pg_catalog.pg_attribute.attidentity = ?::VARCHAR, ?::VARCHAR, pg_catalog.pg_sequence.seqstart, ?::VARCHAR, pg_catalog.pg_sequence.seqincrement, ?::VARCHAR, pg_catalog.pg_sequence.seqmin, ?::VARCHAR, pg_catalog.pg_sequence.seqmax, ?::VARCHAR, pg_catalog.pg_sequence.seqcache, ?::VARCHAR, pg_catalog.pg_sequence.seqcycle) AS json_build_object_1
+FROM pg_catalog.pg_sequence
+WHERE pg_catalog.pg_attribute.attidentity != ?::VARCHAR AND pg_catalog.pg_sequence.seqrelid = CAST(CAST(pg_catalog.pg_get_serial_sequence(CAST(CAST(pg_catalog.pg_attribute.attrelid AS REGCLASS) AS TEXT), pg_catalog.pg_attribute.attname) AS REGCLASS) AS OID)) ELSE NULL END AS identity_options, CASE WHEN (pg_catalog.pg_attribute.attcollation != ?::INTEGER AND (SELECT pg_catalog.pg_type.typcollation
+FROM pg_catalog.pg_type
+WHERE pg_catalog.pg_type.oid = pg_catalog.pg_attribute.atttypid) != pg_catalog.pg_attribute.attcollation) THEN (SELECT json_build_object(?::VARCHAR, pg_catalog.pg_collation.collname, ?::VARCHAR, CASE WHEN pg_catalog.pg_collation_is_visible(pg_catalog.pg_collation.oid) THEN NULL ELSE pg_catalog.pg_namespace.nspname END) AS json_build_object_9
+FROM pg_catalog.pg_collation JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_collation.collnamespace
+WHERE pg_catalog.pg_collation.oid = pg_catalog.pg_attribute.attcollation) ELSE NULL END AS collation
+FROM pg_catalog.pg_class LEFT OUTER JOIN pg_catalog.pg_attribute ON pg_catalog.pg_class.oid = pg_catalog.pg_attribute.attrelid AND pg_catalog.pg_attribute.attnum > ?::SMALLINT AND NOT pg_catalog.pg_attribute.attisdropped LEFT OUTER JOIN pg_catalog.pg_description ON pg_catalog.pg_description.objoid = pg_catalog.pg_attribute.attrelid AND pg_catalog.pg_description.objsubid = pg_catalog.pg_attribute.attnum JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace
+WHERE pg_catalog.pg_class.relkind = ANY (ARRAY[?::VARCHAR, ?::VARCHAR, ?::VARCHAR, ?::VARCHAR, ?::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != ?::VARCHAR AND pg_catalog.pg_class.relname IN (?::VARCHAR) ORDER BY pg_catalog.pg_class.relname, pg_catalog.pg_attribute.attnum
+--! param string ''
+--! param string always
+--! param string a
+--! param string start
+--! param string increment
+--! param string minvalue
+--! param string maxvalue
+--! param string cache
+--! param string cycle
+--! param string ''
+--! param int 0
+--! param string name
+--! param string schema
+--! param string 0
+--! param string r
+--! param string p
+--! param string f
+--! param string v
+--! param string m
+--! param string pg_catalog
+--! param string memories
+--@ L34 introspection
+SELECT pg_catalog.pg_class.relname, pg_catalog.pg_constraint.conname, CASE WHEN (pg_catalog.pg_constraint.oid IS NOT NULL) THEN pg_catalog.pg_get_constraintdef(pg_catalog.pg_constraint.oid, ?) END AS anon_1, nsp_ref.nspname, pg_catalog.pg_description.description
+FROM pg_catalog.pg_class LEFT OUTER JOIN pg_catalog.pg_constraint ON pg_catalog.pg_class.oid = pg_catalog.pg_constraint.conrelid AND pg_catalog.pg_constraint.contype = ?::VARCHAR LEFT OUTER JOIN pg_catalog.pg_class AS cls_ref ON cls_ref.oid = pg_catalog.pg_constraint.confrelid LEFT OUTER JOIN pg_catalog.pg_namespace AS nsp_ref ON cls_ref.relnamespace = nsp_ref.oid LEFT OUTER JOIN pg_catalog.pg_description ON pg_catalog.pg_description.objoid = pg_catalog.pg_constraint.oid AND pg_catalog.pg_description.classoid = CAST(? AS REGCLASS) JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace
+WHERE pg_catalog.pg_class.relkind = ANY (ARRAY[?::VARCHAR, ?::VARCHAR, ?::VARCHAR, ?::VARCHAR, ?::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != ?::VARCHAR AND pg_catalog.pg_class.relname IN (?::VARCHAR) ORDER BY pg_catalog.pg_class.relname, pg_catalog.pg_constraint.conname
+--! param bool true
+--! param string f
+--! param string pg_constraint
+--! param string r
+--! param string p
+--! param string f
+--! param string v
+--! param string m
+--! param string pg_catalog
+--! param string memories
+--@ L36 introspection
+SELECT pg_catalog.pg_am.oid, pg_catalog.pg_am.amname
+FROM pg_catalog.pg_am
+WHERE pg_catalog.pg_am.amname = ?::VARCHAR
+--! param string btree
+--@ L37 introspection
+SELECT pg_catalog.pg_opclass.oid, pg_catalog.pg_opclass.opcname
+FROM pg_catalog.pg_opclass
+WHERE NOT pg_catalog.pg_opclass.opcdefault
+--@ L38 introspection
+SELECT pg_catalog.pg_class.relname, pg_catalog.pg_description.description
+FROM pg_catalog.pg_class LEFT OUTER JOIN pg_catalog.pg_description ON pg_catalog.pg_class.oid = pg_catalog.pg_description.objoid AND pg_catalog.pg_description.objsubid = ?::INTEGER AND pg_catalog.pg_description.classoid = CAST(? AS REGCLASS) JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace
+WHERE pg_catalog.pg_class.relkind = ANY (ARRAY[?::VARCHAR, ?::VARCHAR, ?::VARCHAR, ?::VARCHAR, ?::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != ?::VARCHAR AND pg_catalog.pg_class.relname IN (?::VARCHAR)
+--! param int 0
+--! param string pg_class
+--! param string r
+--! param string p
+--! param string f
+--! param string v
+--! param string m
+--! param string pg_catalog
+--! param string memories
+--@ L39 introspection volatile
+SELECT pg_catalog.pg_class.oid, pg_catalog.pg_class.relname, pg_catalog.pg_class.reloptions, NULL AS relhasoids, CASE WHEN (pg_catalog.pg_am.amname IS NOT NULL AND pg_catalog.pg_am.amname != current_setting(?::VARCHAR)) THEN pg_catalog.pg_am.amname ELSE NULL END AS access_method_name, pg_catalog.pg_tablespace.spcname AS tablespace_name, inherits.parent_table_names
+FROM pg_catalog.pg_class LEFT OUTER JOIN pg_catalog.pg_am ON pg_catalog.pg_class.relam = pg_catalog.pg_am.oid LEFT OUTER JOIN (SELECT pg_catalog.pg_inherits.inhrelid AS inhrelid, array_agg(pg_catalog.pg_class.relname ORDER BY pg_catalog.pg_inherits.inhseqno) AS parent_table_names
+FROM pg_catalog.pg_inherits JOIN pg_catalog.pg_class ON pg_catalog.pg_inherits.inhparent = pg_catalog.pg_class.oid GROUP BY pg_catalog.pg_inherits.inhrelid) AS inherits ON pg_catalog.pg_class.oid = inherits.inhrelid LEFT OUTER JOIN pg_catalog.pg_tablespace ON pg_catalog.pg_tablespace.oid = pg_catalog.pg_class.reltablespace JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace
+WHERE pg_catalog.pg_class.relkind = ANY (ARRAY[?::VARCHAR, ?::VARCHAR, ?::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != ?::VARCHAR AND pg_catalog.pg_class.relname IN (?::VARCHAR)
+--! param string default_table_access_method
+--! param string r
+--! param string p
+--! param string f
+--! param string pg_catalog
+--! param string memories
+--@ L40 schema migration
+CREATE TABLE alembic_version (
+	version_num VARCHAR(32) NOT NULL,
+	CONSTRAINT alembic_version_pkc PRIMARY KEY (version_num)
+)
+--@ L41 migration
+SELECT alembic_version.version_num
+FROM alembic_version
+--@ L42 schema migration
+CREATE TABLE tags_t (
+	id SERIAL NOT NULL,
+	name VARCHAR(50) NOT NULL,
+	PRIMARY KEY (id),
+	UNIQUE (name)
+)
+--@ L43 schema migration
+ALTER TABLE tags_t ADD COLUMN color TEXT
+--@ L44 schema migration
+CREATE INDEX ix_tags_name_lower ON tags_t (lower(name))
+--@ L45 schema migration
+ALTER TABLE tags_t RENAME color TO colour
+--@ L46 schema migration
+ALTER TABLE tags_t DROP COLUMN colour
+--@ L47 write migration
+INSERT INTO alembic_version (version_num) VALUES ('abc123')
+--@ L48 write migration
+UPDATE alembic_version SET version_num='def456' WHERE alembic_version.version_num = 'abc123'
+--@ L49 introspection migration
+select c.relname, a.attname from pg_class as c join pg_depend d on d.objid=c.oid and d.classid='pg_class'::regclass and d.refclassid='pg_class'::regclass join pg_class t on t.oid=d.refobjid join pg_attribute a on a.attrelid=t.oid and a.attnum=d.refobjsubid where c.relkind='S' and c.oid=cast(? as regclass)
+--! param string tags_t_id_seq
+--@ L50 schema
+CREATE TABLE events_df (
+	id BIGINT,
+	name TEXT,
+	at TIMESTAMP WITHOUT TIME ZONE,
+	score FLOAT(53),
+	ok BOOLEAN
+)
+--@ L51 write
+INSERT INTO events_df (id, name, at, score, ok) VALUES (?::BIGINT, ?::VARCHAR, ?::TIMESTAMP WITHOUT TIME ZONE, ?, ?)
+--! param long 1
+--! param string a
+--! param string 2026-01-01 00:00:00
+--! param double 0.5
+--! param bool t
+--@ L52 read
+SELECT * FROM events_df ORDER BY id
+--@ L53 schema
+CREATE TABLE IF NOT EXISTS notes (id bigserial primary key, body text, meta jsonb, tags text[])
+--@ L54 write json
+INSERT INTO notes (body, meta, tags) VALUES (?, ?, ?) RETURNING id
+--! param string a
+--! param jsonb {"a": 1}
+--! param text-array x
+--@ L55 read
+SELECT * FROM notes WHERE id = ANY(?)
+--! param bigint-array 1,2
+--@ L60 schema migration
+CREATE TABLE IF NOT EXISTS checkpoint_migrations (
+    v INTEGER PRIMARY KEY
+);
+--@ L61 migration
+SELECT v FROM checkpoint_migrations ORDER BY v DESC LIMIT 1
+--@ L62 write migration
+INSERT INTO checkpoint_migrations (v) VALUES (?)
+--! param int 0
+--@ L63 schema
+CREATE TABLE IF NOT EXISTS checkpoints (
+    thread_id TEXT NOT NULL,
+    checkpoint_ns TEXT NOT NULL DEFAULT '',
+    checkpoint_id TEXT NOT NULL,
+    parent_checkpoint_id TEXT,
+    type TEXT,
+    checkpoint JSONB NOT NULL,
+    metadata JSONB NOT NULL DEFAULT '{}',
+    PRIMARY KEY (thread_id, checkpoint_ns, checkpoint_id)
+);
+--@ L64 schema
+CREATE TABLE IF NOT EXISTS checkpoint_blobs (
+    thread_id TEXT NOT NULL,
+    checkpoint_ns TEXT NOT NULL DEFAULT '',
+    channel TEXT NOT NULL,
+    version TEXT NOT NULL,
+    type TEXT NOT NULL,
+    blob BYTEA,
+    PRIMARY KEY (thread_id, checkpoint_ns, channel, version)
+);
+--@ L65 schema
+CREATE TABLE IF NOT EXISTS checkpoint_writes (
+    thread_id TEXT NOT NULL,
+    checkpoint_ns TEXT NOT NULL DEFAULT '',
+    checkpoint_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    idx INTEGER NOT NULL,
+    channel TEXT NOT NULL,
+    type TEXT,
+    blob BYTEA NOT NULL,
+    PRIMARY KEY (thread_id, checkpoint_ns, checkpoint_id, task_id, idx)
+);
+--@ L66 schema migration
+ALTER TABLE checkpoint_blobs ALTER COLUMN blob DROP not null;
+--@ L67 connect
+DEALLOCATE ALL
+--@ L68 schema migration
+CREATE INDEX CONCURRENTLY IF NOT EXISTS checkpoints_thread_id_idx ON checkpoints(thread_id);
+--@ L69 schema migration
+ALTER TABLE checkpoint_writes ADD COLUMN IF NOT EXISTS task_path TEXT NOT NULL DEFAULT '';
+--@ L70 upsert
+INSERT INTO checkpoint_blobs (thread_id, checkpoint_ns, channel, version, type, blob)
+VALUES (?, ?, ?, ?, ?, ?)
+ON CONFLICT (thread_id, checkpoint_ns, channel, version) DO NOTHING
+--! param string t1
+--! param string ''
+--! param string messages
+--! param string 1
+--! param string msgpack
+--! param bytea hi
+--@ L71 upsert json
+INSERT INTO checkpoints (thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id, checkpoint, metadata)
+VALUES (?, ?, ?, ?, ?, ?)
+ON CONFLICT (thread_id, checkpoint_ns, checkpoint_id)
+DO UPDATE SET
+    checkpoint = EXCLUDED.checkpoint,
+    metadata = EXCLUDED.metadata;
+--! param string t1
+--! param string ''
+--! param string 1f000000-0000-6000-8000-000000000001
+--! param null -
+--! param jsonb {"v": 2, "id": "1f000000-0000-6000-8000-000000000001", "channel_versions": {"messages": "1"}}
+--! param jsonb {"source": "input", "step": 1}
+--@ L72 upsert
+INSERT INTO checkpoint_writes (thread_id, checkpoint_ns, checkpoint_id, task_id, task_path, idx, channel, type, blob)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT (thread_id, checkpoint_ns, checkpoint_id, task_id, idx) DO NOTHING
+--! param string t1
+--! param string ''
+--! param string 1f000000-0000-6000-8000-000000000001
+--! param string task1
+--! param string ''
+--! param int 0
+--! param string messages
+--! param string msgpack
+--! param bytea x
+--@ L73 read json
+select
+    thread_id,
+    checkpoint,
+    checkpoint_ns,
+    checkpoint_id,
+    parent_checkpoint_id,
+    metadata,
+    (
+        select array_agg(array[bl.channel::bytea, bl.type::bytea, bl.blob])
+        from jsonb_each_text(checkpoint -> 'channel_versions')
+        inner join checkpoint_blobs bl
+            on bl.thread_id = checkpoints.thread_id
+            and bl.checkpoint_ns = checkpoints.checkpoint_ns
+            and bl.channel = jsonb_each_text.key
+            and bl.version = jsonb_each_text.value
+    ) as channel_values,
+    (
+        select
+        array_agg(array[cw.task_id::text::bytea, cw.channel::bytea, cw.type::bytea, cw.blob, convert_to(cw.task_path, 'UTF8'), cw.idx::text::bytea])
+        from checkpoint_writes cw
+        where cw.thread_id = checkpoints.thread_id
+            and cw.checkpoint_ns = checkpoints.checkpoint_ns
+            and cw.checkpoint_id = checkpoints.checkpoint_id
+    ) as pending_writes
+from checkpoints WHERE thread_id = ? AND checkpoint_ns = ? ORDER BY checkpoint_id DESC LIMIT 1
+--! param string t1
+--! param string ''
+--@ L74 read json
+select
+    thread_id,
+    checkpoint,
+    checkpoint_ns,
+    checkpoint_id,
+    parent_checkpoint_id,
+    metadata,
+    (
+        select array_agg(array[bl.channel::bytea, bl.type::bytea, bl.blob])
+        from jsonb_each_text(checkpoint -> 'channel_versions')
+        inner join checkpoint_blobs bl
+            on bl.thread_id = checkpoints.thread_id
+            and bl.checkpoint_ns = checkpoints.checkpoint_ns
+            and bl.channel = jsonb_each_text.key
+            and bl.version = jsonb_each_text.value
+    ) as channel_values,
+    (
+        select
+        array_agg(array[cw.task_id::text::bytea, cw.channel::bytea, cw.type::bytea, cw.blob, convert_to(cw.task_path, 'UTF8'), cw.idx::text::bytea])
+        from checkpoint_writes cw
+        where cw.thread_id = checkpoints.thread_id
+            and cw.checkpoint_ns = checkpoints.checkpoint_ns
+            and cw.checkpoint_id = checkpoints.checkpoint_id
+    ) as pending_writes
+from checkpoints WHERE thread_id = ?  AND checkpoint_ns = ? AND metadata @> ?  AND checkpoint_id < ?  ORDER BY checkpoint_id DESC LIMIT ?
+--! param string t1
+--! param string ''
+--! param jsonb {"source": "input"}
+--! param string 1f000000-0000-6000-8000-000000000001
+--! param int 5
+--@ L75 write
+DELETE FROM checkpoint_writes WHERE thread_id = ?
+--! param string t1
+--@ L80 schema migration
+CREATE TABLE IF NOT EXISTS store_migrations (
+    v INTEGER PRIMARY KEY
+)
+--@ L81 schema
+CREATE TABLE IF NOT EXISTS store (
+    -- 'prefix' represents the doc's 'namespace'
+    prefix text NOT NULL,
+    key text NOT NULL,
+    value jsonb NOT NULL,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (prefix, key)
+);
+--@ L82 schema migration
+-- For faster lookups by prefix
+CREATE INDEX CONCURRENTLY IF NOT EXISTS store_prefix_idx ON store USING btree (prefix text_pattern_ops);
+--@ L83 schema migration
+-- Add expires_at column to store table
+ALTER TABLE store
+ADD COLUMN IF NOT EXISTS expires_at TIMESTAMP WITH TIME ZONE,
+ADD COLUMN IF NOT EXISTS ttl_minutes INT;
+--@ L84 schema migration
+-- Add indexes for efficient TTL sweeping
+CREATE INDEX IF NOT EXISTS idx_store_expires_at ON store (expires_at)
+WHERE expires_at IS NOT NULL;
+--@ L85 upsert json
+INSERT INTO store (prefix, key, value, created_at, updated_at, expires_at, ttl_minutes)
+VALUES (?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, NULL, ?)
+ON CONFLICT (prefix, key) DO UPDATE
+SET value = EXCLUDED.value,
+    updated_at = CURRENT_TIMESTAMP,
+    expires_at = EXCLUDED.expires_at,
+    ttl_minutes = EXCLUDED.ttl_minutes
+--! param string users.u1
+--! param string k1
+--! param jsonb {"text": "likes tea", "n": 3}
+--! param null -
+--@ L86 read json
+WITH passed_in AS (
+    SELECT unnest(?::text[]) AS key,
+        unnest(?::bool[])  AS do_refresh
+),
+updated AS (
+    UPDATE store s
+    SET expires_at = NOW() + (s.ttl_minutes || ' minutes')::interval
+    FROM passed_in p
+    WHERE s.prefix = ?
+    AND s.key    = p.key
+    AND p.do_refresh = TRUE
+    AND s.ttl_minutes IS NOT NULL
+    RETURNING s.key
+)
+SELECT s.key, s.value, s.created_at, s.updated_at
+FROM store s
+JOIN passed_in p ON s.key = p.key
+WHERE s.prefix = ?
+--! param text-array k1
+--! param bool-array true
+--! param string users.u1
+--! param string users.u1
+--@ L87 read json
+WITH search_results AS (
+SELECT store.prefix, store.key, store.value, store.created_at, store.updated_at, NULL AS score
+FROM store
+WHERE (store.prefix = ? OR store.prefix LIKE ? ESCAPE '\')  AND value->>? > ?
+ORDER BY store.updated_at DESC
+LIMIT ?
+OFFSET ?
+),
+updated AS (
+    UPDATE store s
+    SET expires_at = NOW() + (s.ttl_minutes || ' minutes')::interval
+    FROM search_results sr
+    WHERE s.prefix = sr.prefix
+    AND s.key = sr.key
+    AND s.ttl_minutes IS NOT NULL
+)
+SELECT sr.prefix, sr.key, sr.value, sr.created_at, sr.updated_at, sr.score
+FROM search_results sr
+--! param string users
+--! param string users.%
+--! param string n
+--! param string 2
+--! param int 5
+--! param int 0
+--@ L88 read json
+WITH search_results AS (
+SELECT store.prefix, store.key, store.value, store.created_at, store.updated_at, NULL AS score
+FROM store
+WHERE (store.prefix = ? OR store.prefix LIKE ? ESCAPE '\')  AND value->? = ?::jsonb
+ORDER BY store.updated_at DESC
+LIMIT ?
+OFFSET ?
+),
+updated AS (
+    UPDATE store s
+    SET expires_at = NOW() + (s.ttl_minutes || ' minutes')::interval
+    FROM search_results sr
+    WHERE s.prefix = sr.prefix
+    AND s.key = sr.key
+    AND s.ttl_minutes IS NOT NULL
+)
+SELECT sr.prefix, sr.key, sr.value, sr.created_at, sr.updated_at, sr.score
+FROM search_results sr
+--! param string users
+--! param string users.%
+--! param string text
+--! param string "likes tea"
+--! param int 10
+--! param int 0
+--@ L89 read string
+SELECT DISTINCT ON (truncated_prefix) truncated_prefix, prefix
+   FROM (
+       SELECT
+           prefix,
+           CASE
+               WHEN ?::integer IS NOT NULL THEN
+                   (SELECT STRING_AGG(part, '.' ORDER BY idx)
+                    FROM (
+                        SELECT part, ROW_NUMBER() OVER () AS idx
+                        FROM UNNEST(REGEXP_SPLIT_TO_ARRAY(prefix, '\.')) AS part
+                        LIMIT ?::integer
+                    ) subquery
+                   )
+               ELSE prefix
+           END AS truncated_prefix
+       FROM store
+WHERE prefix ~ ?) AS subquery  ORDER BY truncated_prefix LIMIT ? OFFSET ?
+--! param int 2
+--! param int 2
+--! param string ^users(\.|\Z)
+--! param int 100
+--! param int 0
+--@ L90 write
+DELETE FROM store WHERE prefix = ? AND key IN (?)
+--! param string users.u1
+--! param string k2
+--@ L91 write time soft-delete
+DELETE FROM store
+WHERE expires_at IS NOT NULL AND expires_at < NOW()
+--@ L95 schema
+SELECT pg_advisory_xact_lock(1573678846307946496);CREATE EXTENSION IF NOT EXISTS vector;
+--@ L96 schema
+CREATE TABLE langchain_pg_collection (
+	uuid UUID NOT NULL,
+	name VARCHAR NOT NULL,
+	cmetadata JSON,
+	PRIMARY KEY (uuid),
+	UNIQUE (name)
+)
+--@ L97 schema
+CREATE TABLE langchain_pg_embedding (
+	id VARCHAR NOT NULL,
+	collection_id UUID,
+	embedding VECTOR,
+	document VARCHAR,
+	cmetadata JSONB,
+	PRIMARY KEY (id),
+	FOREIGN KEY(collection_id) REFERENCES langchain_pg_collection (uuid) ON DELETE CASCADE
+)
+--@ L98 schema
+CREATE INDEX ix_cmetadata_gin ON langchain_pg_embedding USING gin (cmetadata jsonb_path_ops)
+--@ L99 read
+SELECT langchain_pg_collection.uuid AS langchain_pg_collection_uuid, langchain_pg_collection.name AS langchain_pg_collection_name, langchain_pg_collection.cmetadata AS langchain_pg_collection_cmetadata
+FROM langchain_pg_collection
+WHERE langchain_pg_collection.name = ?::VARCHAR
+ LIMIT ?::INTEGER
+--! param string mem
+--! param int 1
+--@ L100 write
+INSERT INTO langchain_pg_collection (uuid, name, cmetadata) VALUES (?::UUID, ?::VARCHAR, ?::JSON)
+--! param string 11111111-1111-1111-1111-111111111111
+--! param string mem
+--! param string null
+--@ L101 upsert vector
+INSERT INTO langchain_pg_embedding (id, collection_id, embedding, document, cmetadata) VALUES (?::VARCHAR, ?::UUID, ?, ?::VARCHAR, ?::JSONB) ON CONFLICT (id) DO UPDATE SET embedding = excluded.embedding, document = excluded.document, cmetadata = excluded.cmetadata
+--! param string d1
+--! param string 11111111-1111-1111-1111-111111111111
+--! param pg:vector [0.1,0.2,0.3]
+--! param string likes tea
+--! param string {"n": 1, "user": "u1"}
+--@ L102 read vector json
+SELECT langchain_pg_embedding.id AS langchain_pg_embedding_id, langchain_pg_embedding.collection_id AS langchain_pg_embedding_collection_id, langchain_pg_embedding.embedding AS langchain_pg_embedding_embedding, langchain_pg_embedding.document AS langchain_pg_embedding_document, langchain_pg_embedding.cmetadata AS langchain_pg_embedding_cmetadata, langchain_pg_embedding.embedding <=> ? AS distance
+FROM langchain_pg_embedding JOIN langchain_pg_collection ON langchain_pg_embedding.collection_id = langchain_pg_collection.uuid
+WHERE langchain_pg_embedding.collection_id = ?::UUID AND jsonb_path_match(langchain_pg_embedding.cmetadata, CAST(? AS JSONPATH), CAST(?::JSONB AS JSONB)) ORDER BY distance ASC
+ LIMIT ?::INTEGER
+--! param pg:vector [0.1,0.2,0.3]
+--! param string 11111111-1111-1111-1111-111111111111
+--! param string ($."user" == $"value")
+--! param string {"value": "u1"}
+--! param int 2
+--@ L103 read
+SELECT langchain_pg_embedding.id, langchain_pg_embedding.collection_id, langchain_pg_embedding.embedding, langchain_pg_embedding.document, langchain_pg_embedding.cmetadata
+FROM langchain_pg_embedding
+WHERE langchain_pg_embedding.id IN (?::VARCHAR) AND langchain_pg_embedding.collection_id = ?::UUID
+--! param string d1
+--! param string 11111111-1111-1111-1111-111111111111
+--@ L104 write
+DELETE FROM langchain_pg_embedding WHERE langchain_pg_embedding.id IN (?::VARCHAR)
+--! param string d1

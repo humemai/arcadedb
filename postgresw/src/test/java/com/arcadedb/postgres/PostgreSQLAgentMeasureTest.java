@@ -45,6 +45,7 @@ import java.sql.SQLException;
 import java.sql.SQLWarning;
 import java.sql.Statement;
 import java.sql.Timestamp;
+import java.sql.Types;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
@@ -165,6 +166,16 @@ class PostgreSQLAgentMeasureTest extends PostgresWireProtocolTestBase {
   @Test
   void followUpsTwo() throws Exception {
     measure("followups2", List.of("followups2"));
+  }
+
+  @Test
+  void tasks() throws Exception {
+    measure("tasks", List.of("tasks"));
+  }
+
+  @Test
+  void tools() throws Exception {
+    measure("tools", List.of("tools"));
   }
 
   private void measure(final String script, final List<String> groups) throws Exception {
@@ -438,8 +449,24 @@ class PostgreSQLAgentMeasureTest extends PostgresWireProtocolTestBase {
   }
 
   private static void bind(final Connection connection, final PreparedStatement statement, final int index, final String type,
-      final String value) throws SQLException {
+      final String written) throws SQLException {
+    // the corpus writes an empty string as two single quotes
+    final String value = written.equals("''") ? "" : written;
+    if (type.startsWith("pg:")) {
+      final PGobject object = new PGobject();
+      object.setType(type.substring(3));
+      object.setValue(value);
+      statement.setObject(index, object);
+      return;
+    }
     switch (type) {
+    case "null" -> statement.setNull(index, Types.OTHER);
+    case "bool" -> statement.setBoolean(index, Boolean.parseBoolean(value));
+    case "double" -> statement.setDouble(index, Double.parseDouble(value));
+    case "bytea" -> statement.setBytes(index, value.getBytes(StandardCharsets.UTF_8));
+    case "text-array" -> statement.setArray(index, connection.createArrayOf("text", value.split(",")));
+    case "bool-array" -> statement.setArray(index,
+        connection.createArrayOf("boolean", Arrays.stream(value.split(",")).map(Boolean::valueOf).toArray()));
     case "long" -> statement.setLong(index, Long.parseLong(value));
     case "int" -> statement.setInt(index, Integer.parseInt(value));
     case "string" -> statement.setString(index, value);

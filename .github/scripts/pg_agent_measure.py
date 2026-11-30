@@ -60,14 +60,17 @@ SCRIPTS = {
     "design": ("probes", ("design",)),
     "followups": ("probes", ("followups",)),
     "followups2": ("probes", ("followups2",)),
+    "tasks": ("tasks", ("tasks",)),
+    "tools": ("tools", ("tools",)),
 }
-SETS = {"agent": "agent scripts", "probes": "probes"}
+SETS = {"agent": "agent scripts", "probes": "probes", "tasks": "memory tasks", "tools": "Python libraries"}
 CLASSES = ("schema", "write", "read", "transaction", "discovery")
 FIRST_WORDS = {
     "schema": ("CREATE", "ALTER", "DROP", "TRUNCATE", "COMMENT", "ANALYZE", "VACUUM", "GRANT", "DO"),
     "write": ("INSERT", "UPDATE", "DELETE", "MERGE", "COPY"),
     "read": ("SELECT", "SHOW", "EXPLAIN", "WITH", "VALUES", "PREPARE", "EXECUTE", "DEALLOCATE"),
-    "transaction": ("BEGIN", "START", "COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE", "SET", "LOCK", "LISTEN", "DISCARD"),
+    "transaction": ("BEGIN", "START", "COMMIT", "END", "ROLLBACK", "SAVEPOINT", "RELEASE", "SET", "LOCK", "LISTEN", "DISCARD",
+                    "DECLARE", "FETCH", "CLOSE"),
 }
 CATALOG = re.compile(r"\binformation_schema\.|\bpg_catalog\.|\bpg_(tables|indexes|class|attribute|constraint|type|extension)\b",
                      re.IGNORECASE)
@@ -169,6 +172,8 @@ def class_of(statement):
         return "discovery"
     if statement["group"] == "web-transactions":
         return "transaction"
+    # a library may start a statement with a line of comment
+    sql = re.sub(r"^(\s*--[^\n]*\n)+", "", sql)
     first = re.match(r"\s*([A-Za-z]+)", sql).group(1).upper()
     if first == "WITH" and re.search(r"\(\s*(INSERT|UPDATE|DELETE)\b", sql, re.IGNORECASE):
         return "write"
@@ -364,8 +369,14 @@ def numbers(rows, entries):
     return result
 
 
+def set_columns():
+    """The header cells of the sets, and the alignment cells under them."""
+    return " | ".join(SETS.values()), " | ".join("---:" for _ in SETS)
+
+
 def numbers_table(measured):
-    out = ["| number | what it counts | agent scripts | probes | target |\n| --- | --- | ---: | ---: | ---: |\n",
+    names, rules = set_columns()
+    out = [f"| number | what it counts | {names} | target |\n| --- | --- | {rules} | ---: |\n",
            "| M1 | non-volatile statements that match PostgreSQL 18 as written | "
            + " | ".join(share(*measured[kind]["m1"]) for kind in SETS) + " | not set |\n",
            "| M2 | errors of the language's own that name a next step | "
@@ -413,7 +424,9 @@ def render():
            "Statements that an LLM wrote ran on PostgreSQL 18 and on the `postgresql` language of this fork, both over the "
            "PostgreSQL protocol, as written: no replacement statement and no repair. The agent scripts are an agent memory "
            "store and a small web application, with schema creation, writes, queries, transactions, schema discovery, and "
-           "usual mistakes. The probes try single features and known cases. This page holds the numbers of one run. Fork only "
+           "usual mistakes. The probes try single features and known cases. The memory tasks are statements of an agent, "
+           "task by task, and the Python library statements are what SQLAlchemy, Alembic, pandas, psycopg, asyncpg, "
+           "LangGraph, and LangChain sent to PostgreSQL. This page holds the numbers of one run. Fork only "
            "(`humemai/arcadedb`, a prototype).\n\n",
            "| | |\n| --- | --- |\n",
            f"| PostgreSQL | {about['PostgreSQL'].split(' on ')[0]}, `C` collation, time zone UTC |\n",
@@ -422,16 +435,16 @@ def render():
            f"| date | {about['date'][:10]} (UTC) |\n\n",
            "## Numbers\n\n", numbers_table(measured),
            "## M1 by class\n\nOne refused `CREATE TABLE` hides every later statement on its table, so the classes are counted "
-           "apart.\n\n| class | agent scripts | probes |\n| --- | ---: | ---: |\n"]
+           "apart.\n\n| class | " + set_columns()[0] + " |\n| --- | " + set_columns()[1] + " |\n"]
     for name in CLASSES:
         out.append(f"| {name} | " + " | ".join(share(*measured[kind]["classes"][name]) for kind in SETS) + " |\n")
     out.append("| all | " + " | ".join(share(*measured[kind]["m1"]) for kind in SETS) + " |\n\n")
 
-    out.append("## Every statement, by verdict\n\nVolatile statements are included here.\n\n| verdict | meaning | agent scripts "
-               "| probes |\n| --- | --- | ---: | ---: |\n")
+    out.append("## Every statement, by verdict\n\nVolatile statements are included here.\n\n| verdict | meaning | "
+               f"{set_columns()[0]} |\n| --- | --- | {set_columns()[1]} |\n")
     for key, (title, meaning) in VERDICTS.items():
         count = [sum(verdict_of(row, entries) == key for row in measured[kind]["rows"]) for kind in SETS]
-        out.append(f"| {title} | {meaning} | {count[0]:,} | {count[1]:,} |\n")
+        out.append(f"| {title} | {meaning} | " + " | ".join(f"{n:,}" for n in count) + " |\n")
     out.append("| all | | " + " | ".join(f"{len(measured[kind]['rows']):,}" for kind in SETS) + " |\n\n")
 
     silent = [row for row in counted if verdict_of(row, entries) == "silent"]
