@@ -111,6 +111,22 @@ public final class Sequences {
     return keys;
   }
 
+  /**
+   * Sets the largest value that the counter gives, to {@code maximum} when {@code raise} is set and to the smaller of it and the
+   * one the counter has otherwise.
+   *
+   * @return the largest value the counter had
+   */
+  public static long limit(final Database database, final String key, final long maximum, final boolean raise) {
+    final long[] previous = new long[1];
+    committed(database, () -> {
+      final MutableDocument counter = counter(database, key).modify();
+      previous[0] = counter.getLong(MAXIMUM);
+      counter.set(MAXIMUM, raise ? maximum : Math.min(maximum, previous[0])).save();
+    });
+    return previous[0];
+  }
+
   /** Removes the counters of a table that is taken back. */
   public static void drop(final Database database, final Collection<String> keys) {
     if (keys.isEmpty() || !database.getSchema().existsType(TYPE_NAME))

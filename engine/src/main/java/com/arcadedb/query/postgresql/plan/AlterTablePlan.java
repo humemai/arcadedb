@@ -22,6 +22,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.MutableDocument;
+import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.DuplicatedKeyException;
@@ -33,6 +34,8 @@ import com.arcadedb.query.postgresql.ast.AlterTableStatement;
 import com.arcadedb.query.postgresql.ast.CreateTableStatement;
 import com.arcadedb.query.postgresql.ast.Expression;
 import com.arcadedb.query.postgresql.ast.Name;
+import com.arcadedb.query.postgresql.ast.SelectItem;
+import com.arcadedb.query.postgresql.ast.SelectStatement;
 import com.arcadedb.query.postgresql.ast.SourcePosition;
 import com.arcadedb.query.postgresql.catalog.Column;
 import com.arcadedb.query.postgresql.catalog.ColumnType;
@@ -43,10 +46,13 @@ import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.catalog.Sequences;
 import com.arcadedb.query.postgresql.catalog.Table;
 import com.arcadedb.query.postgresql.catalog.TableDefinition;
+import com.arcadedb.query.postgresql.eval.Casts;
 import com.arcadedb.query.postgresql.eval.Evaluable;
 import com.arcadedb.query.postgresql.eval.ExpressionCompiler;
 import com.arcadedb.query.postgresql.eval.Parameters;
+import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
+import com.arcadedb.query.postgresql.parser.StatementParser;
 import com.arcadedb.schema.CheckConstraint;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
@@ -54,6 +60,7 @@ import com.arcadedb.schema.ForeignKey;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 
@@ -71,6 +78,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -83,10 +91,12 @@ import java.util.logging.Level;
  * as PostgreSQL leaves them: an added column with a default is written into each of them (one value of the clock for all, a new
  * uuid for each), and one without reads {@code NULL}. The result is in the schema of the engine, so every language sees it.
  * <p>
- * One statement is all or nothing. What the rows say is checked before the schema changes; the rows are then written in one
- * transaction, and a failure takes the schema changes back. In a transaction block the rows are written in the transaction of the
- * block. The schema of the engine is not transactional: its changes are there at once, for other sessions too, and
- * {@link #takeBack} undoes them when the transaction does not commit.
+ * One statement is all or nothing. What the rows say is checked before the schema changes where it can be; the rows are then
+ * written in one transaction, and a failure takes the schema changes back. In a transaction block the rows are written in the
+ * transaction of the block. The schema of the engine is not transactional: its changes are there at once, for other sessions
+ * too, and {@link #takeBack} undoes them when the transaction does not commit. A statement that fails after it dropped an index
+ * and changed rows, inside a transaction that goes on, is taken back once that has ended, because an index is built over the
+ * rows as they are then.
  */
 public final class AlterTablePlan {
   /** A column as the statement sees it after the actions before. */
@@ -118,6 +128,9 @@ public final class AlterTablePlan {
   private final Deque<Runnable>     undo             = new ArrayDeque<>();
   /** the counters of serial columns whose default the statement replaced, dropped once the change is final */
   private final List<String>        replacedCounters = new ArrayList<>();
+  /** whether the statement has changed rows, and whether it has dropped an index that the take-back builds again */
+  private boolean                   rowsWritten;
+  private boolean                   indexDropped;
 
   /** @param parameters the parameters at the time of the statement, which a default of the clock reads */
   public AlterTablePlan(final Database database, final RelationalCatalog catalog, final AlterTableStatement statement,
@@ -161,7 +174,9 @@ public final class AlterTablePlan {
     } catch (final RuntimeException e) {
       throw WriteErrors.translate(e);
     } finally {
-      if (!done)
+      // inside a transaction that goes on, the rows are still as this statement left them, and an index that it dropped would be
+      // built over them: the caller then takes the schema back once that transaction has ended
+      if (!done && !(rowsWritten && indexDropped && database.isTransactionActive()))
         takeBack();
     }
     return answer("ALTER TABLE " + table.name());
@@ -184,6 +199,9 @@ public final class AlterTablePlan {
       case AlterTableStatement.DropColumn ignored -> true;
       case AlterTableStatement.DropConstraint ignored -> true;
       case AlterTableStatement.RenameColumn ignored -> true;
+      case AlterTableStatement.SetType ignored -> true;
+      // the engine moves the files of the type, and no row changes
+      case AlterTableStatement.RenameTable ignored -> false;
       case AlterTableStatement.AddConstraint ignored -> true;
       case AlterTableStatement.AddColumn add -> add.column().constraints().stream()
           .anyMatch(constraint -> constraint.kind() != CreateTableStatement.Kind.NOT_NULL
@@ -207,9 +225,20 @@ public final class AlterTablePlan {
       } else if (action instanceof AlterTableStatement.RenameColumn rename) {
         renameColumn(typeName, rename);
         reshaped = true;
+      } else if (action instanceof AlterTableStatement.RenameTable rename) {
+        renameTable(found, rename);
+        return;
       }
+    // then the types change, all at once, so that every USING reads the rows as they were
+    final List<AlterTableStatement.SetType> types = statement.actions().stream()
+        .filter(AlterTableStatement.SetType.class::isInstance).map(AlterTableStatement.SetType.class::cast).toList();
+    if (!types.isEmpty()) {
+      changeTypes(typeName, types);
+      reshaped = true;
+    }
     if (reshaped && statement.actions().stream().allMatch(action -> action instanceof AlterTableStatement.DropColumn
-        || action instanceof AlterTableStatement.DropConstraint || action instanceof AlterTableStatement.RenameColumn))
+        || action instanceof AlterTableStatement.DropConstraint || action instanceof AlterTableStatement.RenameColumn
+        || action instanceof AlterTableStatement.SetType))
       return;
     final Table table = reshaped ? current(typeName) : found;
     final DocumentType type = table.documentType();
@@ -221,8 +250,16 @@ public final class AlterTablePlan {
     final Map<String, CreateTablePlan.Spec> defaults = new LinkedHashMap<>();
     final Map<String, Boolean> notNull = new LinkedHashMap<>();
     final List<CreateTableStatement.Constraint> constraints = new ArrayList<>();
+    // the defaults that SET DEFAULT gives to a column of this statement, once its rows have the one of the definition
+    final Map<String, CreateTablePlan.Spec> later = new LinkedHashMap<>();
     for (final AlterTableStatement.Action action : statement.actions())
       switch (action) {
+      case AlterTableStatement.SetType ignored -> {
+        // done above
+      }
+      case AlterTableStatement.RenameTable ignored -> {
+        // done above
+      }
       case AlterTableStatement.DropColumn ignored -> {
         // done above
       }
@@ -248,15 +285,8 @@ public final class AlterTablePlan {
         spec.literal = set.value() instanceof Expression.NullLiteral ? null : set.value();
         if (spec.literal != null)
           declarations.readDefault(spec);
-        final CreateTablePlan.Spec own = added.get(column.property);
-        if (own == null)
-          defaults.put(column.property, spec);
-        else {
-          // a column of this statement: PostgreSQL fills the rows with the default of the definition, not with this one
-          throw new PostgreSQLFeatureNotSupportedException("SET DEFAULT on a column that the same statement adds is not"
-              + " supported by the postgresql language (" + statement.position() + ")",
-              "Write the DEFAULT in the ADD COLUMN, or run a second ALTER TABLE");
-        }
+        // for a column of this statement PostgreSQL fills the rows with the default of the definition, not with this one
+        (added.containsKey(column.property) ? later : defaults).put(column.property, spec);
       }
       case AlterTableStatement.SetNotNull set -> {
         final State column = column(table, set.column(), added, changed);
@@ -290,7 +320,334 @@ public final class AlterTablePlan {
       case CHECK -> 2;
       default -> 3;
     }));
-    change(table, type, definition, added, defaults, notNull, required, constraints);
+    change(table, type, definition, added, defaults, notNull, required, constraints, later);
+  }
+
+  // ------------------------------------------------------------------------------------------------ the name of the table
+
+  /**
+   * {@code RENAME TO}: as in PostgreSQL, constraints, indexes and sequences keep their names, and the foreign keys, checks and
+   * link tables that name the table follow it.
+   */
+  private void renameTable(final Table table, final AlterTableStatement.RenameTable rename) {
+    final DocumentType type = table.documentType();
+    final String from = type.getName();
+    final String to = rename.to().value();
+    // permissions go by the name, so a rename asks for read access to the table, its subtypes included
+    SecurityHelper.requireReadOfTable((DatabaseInternal) database, type, true,
+        statement.table().get(statement.table().size() - 1).value());
+    final Table other = catalog.findTable(CreateTablePlan.identifier(rename.to()));
+    if (relationNamed(database, to) || other != null && !other.documentType().getName().equals(from))
+      throw PostgreSQLEvaluationException.duplicateRelation(
+          database.getSchema().existsType(to) || other != null ? AlreadyExistsException.Kind.TYPE : AlreadyExistsException.Kind.INDEX,
+          to);
+    if (Sequences.TYPE_NAME.equals(to) || to.startsWith("@"))
+      throw refused("A table renamed to " + to, statement.position(), "Give the table another name");
+
+    // a NOT NULL without a written name is called after the table, and keeps that name, which goes with its column
+    final List<String> notNull = new ArrayList<>(keptNotNullNames(type));
+    final JSONObject named = notNullColumns(type);
+    final Set<Object> columnsNamed = new HashSet<>(named.toMap().values());
+    for (final String property : type.getPropertyNames())
+      if (type.getPropertyIfExists(property).isNotNull() && !columnsNamed.contains(property)) {
+        final String base = table.name() + "_" + property + "_not_null";
+        String name = base;
+        for (int next = 1; notNull.contains(name); next++)
+          name = base + next;
+        notNull.add(name);
+        named.put(name, property);
+      }
+    if (!notNull.isEmpty()) {
+      setCustomValue(from, NOT_NULL_NAMES_KEY, new JSONArray(notNull).toString());
+      setCustomValue(from, NOT_NULL_COLUMNS_KEY, named.toString());
+    }
+
+    // the engine renames no type that a foreign key refers to: the keys are taken off, and put back with the new name
+    final Map<String, List<ForeignKey>> keys = new LinkedHashMap<>();
+    for (final DocumentType each : database.getSchema().getTypes()) {
+      final List<ForeignKey> declared = foreignKeys(each);
+      if (declared.stream().anyMatch(key -> key.referencedType().equals(from)))
+        keys.put(each.getName(), declared);
+    }
+    keys.keySet().forEach(declaring -> setCustomValue(declaring, ForeignKey.CUSTOM_KEY, null));
+    // a check may write the name of the table before a column
+    final List<CheckConstraint> checks = checks(type);
+    final List<CheckConstraint> renamedChecks = checks.stream()
+        .map(check -> new CheckConstraint(check.name(), CheckExpression.requalified(check.expression(), from, to))).toList();
+    if (!checks.equals(renamedChecks))
+      setCustomValue(from, CheckConstraint.CUSTOM_KEY, null);
+
+    type.rename(to);
+    undo.push(() -> database.getSchema().getType(to).rename(from));
+
+    if (!checks.equals(renamedChecks))
+      setCustomValue(to, CheckConstraint.CUSTOM_KEY, CheckConstraint.toJson(renamedChecks));
+    keys.forEach((declaring, before) -> setCustomValue(declaring.equals(from) ? to : declaring, ForeignKey.CUSTOM_KEY,
+        ForeignKey.toJson(before.stream().map(key -> key.referencedType().equals(from) ?
+            new ForeignKey(key.name(), key.columns(), to, key.referencedColumns(), key.onDelete(), key.onUpdate()) :
+            key).toList())));
+    for (final DocumentType link : database.getSchema().getTypes()) {
+      if (from.equals(link.getCustomValue(EdgeEndpoints.SOURCE_KEY)))
+        setCustomValue(link.getName(), EdgeEndpoints.SOURCE_KEY, to);
+      if (from.equals(link.getCustomValue(EdgeEndpoints.TARGET_KEY)))
+        setCustomValue(link.getName(), EdgeEndpoints.TARGET_KEY, to);
+    }
+  }
+
+  // ------------------------------------------------------------------------------------------------ the type of a column
+
+  /** One column that gets another type. */
+  private record Retyped(String property, CreateTablePlan.Spec spec, Evaluable value, PgType from, Column target,
+      PropertySnapshot before) {
+  }
+
+  /**
+   * {@code ALTER COLUMN TYPE}: the new values are computed from the rows as they are, then each column is made again with its new
+   * type, and the indexes, keys and checks over it with it. Without {@code USING} the old type has to go into the new one as in an
+   * assignment.
+   */
+  private void changeTypes(final String typeName, final List<AlterTableStatement.SetType> changes) {
+    final Table table = current(typeName);
+    final DocumentType type = table.documentType();
+    final TableDefinition definition = TableDefinition.of(type);
+    final RelationalCatalog now = RelationalCatalog.of(database);
+    final TableSource source = new TableSource(database, table, table.name(), false);
+    final ExpressionCompiler compiler = new ExpressionCompiler(new RelationScope(source.columns(), now), parameters);
+
+    final Set<String> seen = new HashSet<>();
+    final List<Retyped> retyped = new ArrayList<>();
+    for (final AlterTableStatement.SetType change : changes) {
+      final Column column = ownColumn(table, change.column(),
+          "column \"" + change.column().value() + "\" of relation \"" + table.name() + "\" does not exist");
+      final String property = column.property();
+      if (!seen.add(property))
+        throw new PostgreSQLEvaluationException("0A000", "cannot alter type of column \"" + column.name() + "\" twice");
+      if (CreateTablePlan.serialType(change.type()) != null)
+        throw new PostgreSQLEvaluationException("42704",
+            "type \"" + change.type().name().get(change.type().name().size() - 1) + "\" does not exist");
+      final CreateTablePlan.Spec spec = new CreateTablePlan.Spec(property, statement.position(),
+          CreateTablePlan.type(change.type()));
+      final Column target = Column.declaration(property, spec.mapped.type()).withModifier(spec.mapped.modifier());
+      final PropertySnapshot before = PropertySnapshot.of(type.getPropertyIfExists(property));
+      if (change.using() == null && spec.mapped.type() == column.type()
+          && Objects.equals(spec.mapped.modifier(), column.modifier()))
+        continue;
+      final boolean integer = spec.mapped.type() == ColumnType.INT2 || spec.mapped.type() == ColumnType.INT4
+          || spec.mapped.type() == ColumnType.INT8;
+      if (!integer && definition.identity().containsKey(property))
+        throw new PostgreSQLEvaluationException("22023", "identity column type must be smallint, integer, or bigint");
+      if (!integer && Sequences.keyOf(before.defaultDefinition()) != null)
+        throw refused("ALTER COLUMN TYPE of a serial column to a type that is no integer", statement.position(),
+            "Add a column of the new type, copy the values with UPDATE, and drop the serial column");
+      if (column.isLink() || !links(typeName, property).isEmpty())
+        throw refused("ALTER COLUMN TYPE of a link, or of a column that a link table refers to,", statement.position(),
+            "Leave the type as it is");
+      final Evaluable value = compiler.compile(change.using() != null ? change.using()
+          : new Expression.ColumnRef(statement.position(), List.of(), change.column()));
+      try {
+        Assignments.check(value.type(), value.typeName(), target);
+      } catch (final PostgreSQLEvaluationException e) {
+        final String wanted = Assignments.typeOf(target).displayName();
+        throw new PostgreSQLEvaluationException("42804", change.using() == null ?
+            "column \"" + column.name() + "\" cannot be cast automatically to type " + wanted
+                + ". Hint: You might need to specify \"USING " + column.name() + "::" + wanted + "\"." :
+            "result of USING clause for column \"" + column.name() + "\" cannot be cast automatically to type " + wanted
+                + ". Hint: You might need to add an explicit cast.", e);
+      }
+      retyped.add(new Retyped(property, spec, value, value.type(), target, before));
+    }
+    if (retyped.isEmpty())
+      return;
+
+    // the defaults first, which PostgreSQL refuses before it reads a row; one that the statement drops is gone already
+    final Map<String, CreateTablePlan.Spec> specs = new LinkedHashMap<>();
+    for (final Retyped each : retyped) {
+      final boolean dropped = statement.actions().stream().anyMatch(action -> action instanceof AlterTableStatement.SetDefault set
+          && set.value() == null && set.column().value().equals(each.property()));
+      final String text = definition.defaults().get(each.property());
+      final boolean counted = Sequences.keyOf(each.before().defaultDefinition()) != null;
+      specs.put(each.property(), text == null || counted || dropped ? each.spec() : retypedDefault(now, each, text));
+    }
+
+    // every new value, from the rows as they are
+    final Map<RID, Object[]> values = new LinkedHashMap<>();
+    for (final Iterator<Document> records = source.openRecords(); records.hasNext(); ) {
+      final Document record = records.next();
+      final Object[] row = source.rowOf(record);
+      final Object[] set = new Object[retyped.size()];
+      for (int i = 0; i < set.length; i++) {
+        final Retyped each = retyped.get(i);
+        set[i] = stored(table, each.spec(), each.value().eval(row), each.from());
+      }
+      values.put(record.getIdentity(), set);
+    }
+
+    final Set<String> properties = new LinkedHashSet<>(retyped.stream().map(Retyped::property).toList());
+    // the keys over the columns are taken off while the rows change
+    final Map<String, List<ForeignKey>> keys = new LinkedHashMap<>();
+    for (final Retyped each : retyped) {
+      final List<Referring> referring = new ArrayList<>(referring(typeName, each.property()));
+      foreignKeys(type).stream().filter(key -> key.columns().contains(each.property()))
+          .forEach(key -> referring.add(new Referring(typeName, key)));
+      if (referring.isEmpty())
+        continue;
+      if (each.spec().mapped.engine() != each.before().type())
+        throw refused("ALTER COLUMN TYPE that changes how a column of a foreign key is stored,", statement.position(),
+            "Drop the foreign key with ALTER TABLE ... DROP CONSTRAINT " + referring.get(0).key().name()
+                + ", change the columns on both sides, and add it again");
+      referring.forEach(key -> keys.putIfAbsent(key.declaring(), foreignKeys(database.getSchema().getType(key.declaring()))));
+    }
+    keys.keySet().forEach(declaring -> setCustomValue(declaring, ForeignKey.CUSTOM_KEY, null));
+    final List<CheckConstraint> checks = checks(type);
+    final List<CheckConstraint> reading = checks.stream()
+        .filter(check -> properties.stream().anyMatch(property -> reads(type, check, property))).toList();
+    if (!reading.isEmpty())
+      setCustomValue(typeName, CheckConstraint.CUSTOM_KEY, null);
+    final Map<String, IndexSnapshot> indexes = new LinkedHashMap<>();
+    for (final String property : properties)
+      for (final IndexSnapshot index : indexesOf(type, property))
+        indexes.putIfAbsent(index.name(), index);
+    for (final IndexSnapshot index : indexes.values()) {
+      if (index.type() != Schema.INDEX_TYPE.LSM_TREE && index.type() != Schema.INDEX_TYPE.HASH)
+        throw refused("ALTER COLUMN TYPE of a column with a vector or full-text index", statement.position(),
+            "Drop the index first, and create it again after the change");
+      drop(typeName, index);
+    }
+
+    for (final Retyped each : retyped) {
+      final String property = each.property();
+      database.getSchema().getType(typeName).dropProperty(property);
+      undo.push(() -> each.before().create(database.getSchema().getType(typeName), property));
+      final CreateTablePlan.Spec spec = specs.get(property);
+      spec.notNull = false;
+      final Property made = declarations.createProperty(database.getSchema().getType(typeName), spec);
+      undo.push(() -> database.getSchema().getType(typeName).dropProperty(property));
+      final String counter = Sequences.keyOf(each.before().defaultDefinition());
+      if (counter != null) {
+        made.setDefaultValue(each.before().defaultDefinition());
+        final long largest = spec.mapped.type() == ColumnType.INT2 ? Short.MAX_VALUE
+            : spec.mapped.type() == ColumnType.INT4 ? Integer.MAX_VALUE : Long.MAX_VALUE;
+        // as in PostgreSQL, the sequence of an identity column takes the type of the column, and that of a serial keeps its own
+        final long previous = Sequences.limit(database, counter, largest, definition.identity().containsKey(property));
+        undo.push(() -> Sequences.limit(database, counter, previous, true));
+      }
+    }
+
+    for (final Map.Entry<RID, Object[]> each : values.entrySet()) {
+      final MutableDocument changed = database.lookupByRID(each.getKey(), true).asDocument(true).modify();
+      for (int i = 0; i < retyped.size(); i++)
+        if (each.getValue()[i] == null)
+          changed.remove(retyped.get(i).property());
+        else
+          changed.set(retyped.get(i).property(), each.getValue()[i]);
+      changed.save();
+      rowsWritten = true;
+    }
+    for (int i = 0; i < retyped.size(); i++) {
+      final Retyped each = retyped.get(i);
+      if (!each.before().notNull() && !each.before().mandatory() || statement.actions().stream().anyMatch(
+          action -> action instanceof AlterTableStatement.SetNotNull set && !set.notNull()
+              && set.column().value().equals(each.property())))
+        continue;
+      for (final Object[] row : values.values())
+        if (row[i] == null)
+          throw containsNull(table, each.property());
+      final Property made = database.getSchema().getType(typeName).getPropertyIfExists(each.property());
+      made.setMandatory(each.before().mandatory());
+      made.setNotNull(each.before().notNull());
+    }
+
+    final Set<String> text = new LinkedHashSet<>(definition.textColumns());
+    final Set<String> instants = new LinkedHashSet<>(definition.timestamptzColumns());
+    final Set<String> uuids = new LinkedHashSet<>(definition.uuidColumns());
+    final Map<String, String> defaults = new LinkedHashMap<>(definition.defaults());
+    for (final Retyped each : retyped) {
+      final CreateTablePlan.Spec spec = specs.get(each.property());
+      text.remove(each.property());
+      instants.remove(each.property());
+      uuids.remove(each.property());
+      if (spec.mapped.type() == ColumnType.TEXT)
+        text.add(each.property());
+      else if (spec.mapped.type() == ColumnType.UUID)
+        uuids.add(each.property());
+      else if (spec.mapped.type() == ColumnType.TIMESTAMPTZ)
+        instants.add(each.property());
+      if (spec.hasDefault)
+        defaults.put(each.property(), spec.defaultText);
+      else if (Sequences.keyOf(each.before().defaultDefinition()) == null)
+        defaults.remove(each.property());
+    }
+    // DROP CONSTRAINT and DROP COLUMN ran before, so the definition read here is the one they left
+    setCustomValue(typeName, TableDefinition.CUSTOM_KEY, new TableDefinition(definition.columns(), text, definition.primaryKey(),
+        definition.uniqueKeys(), defaults, definition.foreignKeys(), instants, definition.identity(), uuids).toJson());
+
+    for (final IndexSnapshot index : indexes.values()) {
+      undo.push(() -> index.dropFrom(database.getSchema(), typeName));
+      try {
+        index.create(database.getSchema(), typeName);
+      } catch (final RuntimeException e) {
+        for (Throwable cause = e; cause != null; cause = cause.getCause())
+          if (cause instanceof DuplicatedKeyException)
+            throw notUnique(relationOf(definition, type, index), e);
+        throw e;
+      }
+    }
+
+    if (!reading.isEmpty()) {
+      final DocumentType then = database.getSchema().getType(typeName);
+      for (final CheckConstraint check : reading) {
+        final CheckExpression compiled = CheckExpression.of(then, then, check.expression());
+        for (final Iterator<Record> records = database.iterateType(typeName, true); records.hasNext(); )
+          if (compiled.isViolatedBy(records.next().asDocument(true)))
+            throw new PostgreSQLEvaluationException("23514",
+                "check constraint \"" + check.name() + "\" of relation \"" + table.name() + "\" is violated by some row");
+      }
+      setCustomValue(typeName, CheckConstraint.CUSTOM_KEY, CheckConstraint.toJson(checks));
+    }
+    keys.forEach((declaring, before) -> {
+      setCustomValue(declaring, ForeignKey.CUSTOM_KEY, ForeignKey.toJson(before));
+      before.forEach(key -> checkReferences(declaring, declaring, key));
+    });
+  }
+
+  /** The name PostgreSQL knows the index by: that of the key or of the {@code CREATE INDEX} over its columns. */
+  private static String relationOf(final TableDefinition definition, final DocumentType type, final IndexSnapshot index) {
+    if (definition.primaryKey() != null && definition.primaryKey().columns().equals(index.properties()))
+      return definition.primaryKey().name();
+    for (final Table.Key key : definition.uniqueKeys())
+      if (key.columns().equals(index.properties()))
+        return key.name();
+    return DeclaredIndexes.of(type).entrySet().stream().filter(each -> each.getValue().columns().equals(index.properties()))
+        .map(Map.Entry::getKey).findFirst().orElse(index.name());
+  }
+
+  /** The default of a column that gets another type: it has to go into the new type as in an assignment. */
+  private CreateTablePlan.Spec retypedDefault(final RelationalCatalog now, final Retyped change, final String text) {
+    final Expression written = ((SelectItem.Projection) ((SelectStatement) StatementParser.parse("SELECT " + text)).items()
+        .get(0)).expression();
+    final Evaluable value = new ExpressionCompiler(new RelationScope(List.of(), now), parameters).compile(written);
+    try {
+      Assignments.check(value.type(), value.typeName(), change.target());
+    } catch (final PostgreSQLEvaluationException e) {
+      throw new PostgreSQLEvaluationException("42804", "default for column \"" + change.property()
+          + "\" cannot be cast automatically to type " + Assignments.typeOf(change.target()).displayName(), e);
+    }
+    final CreateTablePlan.Spec spec = new CreateTablePlan.Spec(change.property(), statement.position(), change.spec().mapped);
+    spec.literal = written;
+    try {
+      declarations.readDefault(spec);
+      return spec;
+    } catch (final PostgreSQLEvaluationException | PostgreSQLFeatureNotSupportedException e) {
+      // a constant of the old type, such as 5 on a column that becomes text: written again as a constant of the new one
+      final Object converted = Assignments.convert(value.eval(new Object[0]), value.type(), change.target());
+      final CreateTablePlan.Spec again = new CreateTablePlan.Spec(change.property(), statement.position(), change.spec().mapped);
+      if (converted == null)
+        return again;
+      again.literal = new Expression.StringLiteral(statement.position(),
+          String.valueOf(Casts.cast(converted, Assignments.typeOf(change.target()), PgType.TEXT, null)));
+      declarations.readDefault(again);
+      return again;
+    }
   }
 
   // ------------------------------------------------------------------------------------------------ reading
@@ -390,6 +747,11 @@ public final class AlterTablePlan {
     });
   }
 
+  /** Whether there are changes of the schema left to take back, as a failed statement may leave them to its caller. */
+  public boolean takeBackPending() {
+    return !undo.isEmpty();
+  }
+
   /**
    * Takes back what the statement changed in the schema, the last change first: after a failure of the statement itself, or when
    * its transaction did not commit, which is also when another statement may have changed the same since. What cannot be taken
@@ -414,7 +776,7 @@ public final class AlterTablePlan {
   private void change(final Table table, final DocumentType type, final TableDefinition definition,
       final Map<String, CreateTablePlan.Spec> added, final Map<String, CreateTablePlan.Spec> defaults,
       final Map<String, Boolean> notNull, final Set<String> required,
-      final List<CreateTableStatement.Constraint> constraints) {
+      final List<CreateTableStatement.Constraint> constraints, final Map<String, CreateTablePlan.Spec> later) {
     // an undo may run after the transaction has ended: it looks the type and the property up again by name
     final String typeName = type.getName();
     final Supplier<DocumentType> now = () -> database.getSchema().getType(typeName);
@@ -445,6 +807,16 @@ public final class AlterTablePlan {
       setNotNull(typeName, each.getKey(), each.getValue());
 
     write(table, type, added, required);
+    if (!later.isEmpty()) {
+      // the undo of these columns drops them, so their defaults need none of their own
+      for (final CreateTablePlan.Spec spec : later.values()) {
+        final Property property = type.getPolymorphicPropertyIfExists(spec.name);
+        property.setDefaultValue(null);
+        CreateTablePlan.setDefault(property, spec);
+      }
+      setCustomValue(typeName, TableDefinition.CUSTOM_KEY,
+          changed(TableDefinition.of(now.get()), Map.of(), later).toJson());
+    }
     created.forEach((spec, property) -> {
       if (spec.notNull) {
         property.setMandatory(true);
@@ -562,6 +934,7 @@ public final class AlterTablePlan {
         final MutableDocument changed = record.modify();
         changed.remove(property);
         changed.save();
+        rowsWritten = true;
       }
     }
   }
@@ -620,6 +993,7 @@ public final class AlterTablePlan {
         changed.set(to, record.get(from));
         changed.remove(from);
         changed.save();
+        rowsWritten = true;
       }
     }
     database.getSchema().getType(typeName).dropProperty(from);
@@ -719,6 +1093,7 @@ public final class AlterTablePlan {
 
   private void drop(final String typeName, final IndexSnapshot index) {
     database.getSchema().dropIndex(index.name());
+    indexDropped = true;
     undo.push(() -> index.create(database.getSchema(), typeName));
   }
 
@@ -1104,8 +1479,11 @@ public final class AlterTablePlan {
           database.getSchema().dropIndex(index.getName());
     });
     keys.createForeignKeys(type, List.of(key));
+    checkReferences(table.name(), typeName, key);
+  }
 
-    // the rows that are there: one with a value in every referring column has to refer to a row
+  /** The rows that are there: one with a value in every referring column of the key has to refer to a row. */
+  private void checkReferences(final String tableName, final String typeName, final ForeignKey key) {
     final DocumentType referenced = database.getSchema().getType(key.referencedType());
     final TypeIndex unique = referenced.getAllIndexes(false).stream()
         .filter(index -> index.isUnique() && index.getPropertyNames().size() == key.referencedColumns().size()
@@ -1121,8 +1499,8 @@ public final class AlterTablePlan {
         complete &= values[i] != null;
       }
       if (complete && !database.lookupByKey(referenced.getName(), order, values).hasNext())
-        throw new PostgreSQLEvaluationException("23503", "insert or update on table \"" + table.name()
-            + "\" violates foreign key constraint \"" + name + "\"");
+        throw new PostgreSQLEvaluationException("23503", "insert or update on table \"" + tableName
+            + "\" violates foreign key constraint \"" + key.name() + "\"");
     }
   }
 
@@ -1130,7 +1508,7 @@ public final class AlterTablePlan {
   private String keyName(final Table table, final CreateTableStatement.Constraint constraint, final String otherwise) {
     if (constraint.name() != null) {
       final String name = constraint.name().value();
-      if (relationNamed(name))
+      if (relationNamed(database, name))
         throw PostgreSQLEvaluationException.duplicateRelation(
             database.getSchema().existsType(name) ? AlreadyExistsException.Kind.TYPE : AlreadyExistsException.Kind.INDEX, name);
       if (constraintNames(table.documentType()).contains(name))
@@ -1139,7 +1517,7 @@ public final class AlterTablePlan {
     }
     final Set<String> taken = constraintNames(table.documentType());
     String name = otherwise;
-    for (int next = 1; taken.contains(name) || relationNamed(name); next++)
+    for (int next = 1; taken.contains(name) || relationNamed(database, name); next++)
       name = otherwise + next;
     return name;
   }
@@ -1179,7 +1557,7 @@ public final class AlterTablePlan {
   }
 
   /** Whether a table, an index that {@code CREATE INDEX} named, or a key has the name. */
-  private boolean relationNamed(final String name) {
+  static boolean relationNamed(final Database database, final String name) {
     if (database.getSchema().existsType(name))
       return true;
     for (final DocumentType type : database.getSchema().getTypes()) {
@@ -1223,9 +1601,10 @@ public final class AlterTablePlan {
           final MutableDocument changed = record.modify();
           for (int i = 0; i < filled.size(); i++) {
             final CreateTablePlan.Spec spec = filled.get(i);
-            changed.set(spec.name, stored(table, spec, values.get(i)));
+            changed.set(spec.name, stored(table, spec, values.get(i).eval(new Object[0]), values.get(i).type()));
           }
           changed.save();
+          rowsWritten = true;
         }
       });
     } catch (final RuntimeException e) {
@@ -1233,11 +1612,11 @@ public final class AlterTablePlan {
     }
   }
 
-  /** One value of a default, as a record holds it. */
-  private Object stored(final Table table, final CreateTablePlan.Spec spec, final Evaluable value) {
+  /** One value of a default or of a column that gets another type, as a record holds it. */
+  private Object stored(final Table table, final CreateTablePlan.Spec spec, final Object value, final PgType from) {
     final ColumnType type = spec.mapped.type();
     final Column column = Column.declaration(spec.name, type).withModifier(spec.mapped.modifier());
-    final Object converted = Assignments.convert(value.eval(new Object[0]), value.type(), column);
+    final Object converted = Assignments.convert(value, from, column);
     if (converted instanceof OffsetDateTime instant)
       return instant.withOffsetSameInstant(ZoneOffset.UTC).toLocalDateTime();
     return StoredValues.applies(column) ? StoredValues.of(database, table, column, converted) : converted;

@@ -1115,13 +1115,18 @@ public final class CreateTablePlan {
     Table.Key primary = null;
     final List<Table.Key> unique = new ArrayList<>();
     for (final Key key : keys) {
-      final String name = key.name() != null ? key.name()
-          : key.primary() ? table + "_pkey" : table + "_" + String.join("_", key.columns()) + "_key";
+      final String base = key.primary() ? table + "_pkey" : table + "_" + String.join("_", key.columns()) + "_key";
+      String name = key.name() != null ? key.name() : base;
+      // a table that was renamed kept the names of its keys, so a default name may be taken: it gets a number
+      for (int next = 1; key.name() == null && AlterTablePlan.relationNamed(database, name); next++)
+        name = base + next;
       // a key is an index, and an index is a relation of its own in PostgreSQL
-      final boolean typeName = key.name() != null && (name.equals(table) || database.getSchema().existsType(name));
+      final boolean typeName = key.name() != null
+          && (name.equals(table) || AlterTablePlan.relationNamed(database, name));
       if (typeName || !names.add(name))
         throw PostgreSQLEvaluationException.duplicateRelation(
-            typeName ? AlreadyExistsException.Kind.TYPE : AlreadyExistsException.Kind.INDEX, name);
+            typeName && (name.equals(table) || database.getSchema().existsType(name)) ? AlreadyExistsException.Kind.TYPE
+                : AlreadyExistsException.Kind.INDEX, name);
       if (key.primary())
         primary = new Table.Key(name, key.columns());
       else

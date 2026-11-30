@@ -119,12 +119,24 @@ public final class CheckExpression {
 
   /** The text of a check with every reference to the column {@code from} naming {@code to}, as a rename of the column leaves it. */
   static String renamed(final String text, final String from, final String to) {
+    return rewritten(text, reference -> reference.column().value().equals(from) ? reference.column() : null, to);
+  }
+
+  /** The text with the name {@code to} where the table {@code from} is written before a column. */
+  static String requalified(final String text, final String from, final String to) {
+    return rewritten(text, reference -> reference.qualifier().isEmpty()
+        || !reference.qualifier().get(reference.qualifier().size() - 1).value().equals(from) ? null
+        : reference.qualifier().get(reference.qualifier().size() - 1), to);
+  }
+
+  /** The text with {@code to} in the place of every name that {@code replaced} picks from a column reference. */
+  private static String rewritten(final String text, final Function<Expression.ColumnRef, Name> replaced, final String to) {
     final String select = "SELECT " + text;
     final SelectStatement statement = (SelectStatement) StatementParser.parse(select);
     final List<Name> found = new ArrayList<>();
     walk(((SelectItem.Projection) statement.items().get(0)).expression(), node -> {
-      if (node instanceof Expression.ColumnRef reference && reference.column().value().equals(from))
-        found.add(reference.column());
+      if (node instanceof Expression.ColumnRef reference && replaced.apply(reference) != null)
+        found.add(replaced.apply(reference));
     });
     // from the last one, so that the places of the others stay
     found.sort(Comparator.comparingInt((Name name) -> name.position().offset()).reversed());

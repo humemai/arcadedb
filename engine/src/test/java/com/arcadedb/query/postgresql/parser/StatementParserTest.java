@@ -500,8 +500,6 @@ class StatementParserTest {
   void aStatementOutsideTheLanguageIsToldWhatToWriteInstead() {
     assertThatThrownBy(() -> StatementParser.parse("CREATE VIEW a AS SELECT 1")).hasMessageContaining("Hint: ")
         .hasMessageContaining("WITH clause");
-    assertThatThrownBy(() -> StatementParser.parse("ALTER TABLE t RENAME TO u"))
-        .hasMessageEndingWith("{sql}ALTER TYPE `t` NAME `u`");
     assertThatThrownBy(() -> StatementParser.parse("WITH RECURSIVE x AS (SELECT 1) SELECT 1")).hasMessageNotContaining("{sql}")
         .hasMessageContaining("{opencypher}");
   }
@@ -514,7 +512,7 @@ class StatementParserTest {
   @ValueSource(strings = { "SELECT * FROM t TABLESAMPLE SYSTEM (10)", "SELECT B'101'", "SELECT x::bit(3)",
       "SELECT ARRAY(SELECT 1)", "SELECT mode() WITHIN GROUP (ORDER BY a) FROM t", "SELECT current_user",
       "CREATE TYPE mood AS ENUM ('a')", "CREATE FUNCTION f() RETURNS int AS 'select 1' LANGUAGE sql",
-      "GRANT SELECT ON t TO u", "DROP VIEW v", "LISTEN c", "ALTER TABLE t ALTER COLUMN c TYPE bigint" })
+      "GRANT SELECT ON t TO u", "DROP VIEW v", "LISTEN c", "ALTER TABLE t ALTER COLUMN c RESTART" })
   void theRefusalsThatNameNoWayOut(final String text) {
     assertThat(hintOf(text)).as(text).startsWith(PostgreSQLHints.NO_WAY);
   }

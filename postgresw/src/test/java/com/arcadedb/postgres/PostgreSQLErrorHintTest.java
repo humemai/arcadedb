@@ -127,7 +127,7 @@ class PostgreSQLErrorHintTest extends PostgreSQLSessionAgainstPostgresTestBase {
         runSuggestion(own, "ALTER TABLE city ADD COLUMN population int");
         assertThat(answer(own, "SELECT name, population FROM city")).isEqualTo("rows []");
         runSuggestion(own, "ALTER TABLE CITY DROP COLUMN NAME");
-        runSuggestion(own, "ALTER TABLE acc RENAME TO account");
+        assertThat(answer(own, "ALTER TABLE acc RENAME TO account")).doesNotStartWith("error");
         assertThat(answer(own, "DROP INDEX acc_v_idx")).doesNotStartWith("error");
         assertThat(answer(own, "ALTER TABLE account DROP CONSTRAINT acc_pkey")).doesNotStartWith("error");
         assertThat(answer(own, "DELETE FROM account")).isEqualTo("count 2");
