@@ -77,10 +77,12 @@ class StatementParserTest {
       assertThatThrownBy(() -> StatementParser.parse(statement)).as(statement).hasMessageContaining("$1, $2")
           .satisfies(e -> assertThat(PostgreSQLErrors.sqlState(e)).isIn("42601", "0A000"));
 
+    // PostgreSQL 18 reads the ? as a prefix operator that no value follows: a syntax error at the end of the input (fork #232)
     final String statement = "SELECT name FROM person WHERE pid = ?";
     assertThatThrownBy(() -> StatementParser.parse(statement)).satisfies(e -> {
-      assertThat(PostgreSQLErrors.sqlState(e)).isEqualTo("0A000");
-      assertThat(PostgreSQLErrors.position(e, statement)).isEqualTo(statement.indexOf('?') + 1);
+      assertThat(PostgreSQLErrors.sqlState(e)).isEqualTo("42601");
+      assertThat(e.getMessage()).contains("syntax error at end of input");
+      assertThat(PostgreSQLErrors.position(e, statement)).isEqualTo(statement.length() + 1);
     });
   }
 
