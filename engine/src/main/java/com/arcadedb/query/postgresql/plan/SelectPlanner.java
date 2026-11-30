@@ -438,9 +438,6 @@ public class SelectPlanner {
       } else if (item instanceof SelectItem.Projection projection) {
         final Evaluable compiled = listCompiler.compile(projection.expression());
         final Evaluable output = keepUnknown ? compiled : listCompiler.resolveOutput(compiled);
-        if (output.type() == PgType.INTERVAL)
-          throw new PostgreSQLFeatureNotSupportedException(
-              "A result column of type interval is not supported: an interval is read only as an operand of date arithmetic");
         outputs.add(output);
         names.add(projection.alias() != null ? projection.alias().value() : outputName(projection.expression()));
         asts.add(projection.expression());

@@ -552,6 +552,9 @@ public final class ExpressionCompiler {
     }
     case MINUS: {
       final PgType type = operand.type();
+      if (type == PgType.INTERVAL)
+        return intervalNode(operand, new Evaluable.Constant(PgType.INTERVAL, PgInterval.ZERO),
+            (value, unused) -> ((PgInterval) value).opposite());
       if (!type.isNumber())
         throw PostgreSQLEvaluationException.noOperator("-", type);
       return new Evaluable.Node(type, row -> {
@@ -1333,6 +1336,14 @@ public final class ExpressionCompiler {
 
     final boolean plus = operator == Expression.BinaryOperator.ADD;
     final boolean minus = operator == Expression.BinaryOperator.SUBTRACT;
+    // a date or a timestamp minus a constant or a parameter of no type: the operator of the same type on both sides, as in
+    // PostgreSQL (timestamp - timestamp, date - date)
+    if (minus && a.isDateTime() && b == PgType.UNKNOWN && r instanceof Evaluable.Constant)
+      return arithmetic(operator, l, implicit(r, a));
+    if (minus && a == PgType.UNKNOWN && b.isDateTime() && l instanceof Evaluable.Constant)
+      return arithmetic(operator, implicit(l, b), r);
+    if (minus && a.isDateTime() && b.isDateTime() && !(a == PgType.DATE && b == PgType.DATE))
+      return timestampDifference(l, r);
     final Evaluable x = l;
     final Evaluable y = r;
     if ((plus || minus) && a == PgType.DATE && (b == PgType.INT2 || b == PgType.INT4))
@@ -1366,14 +1377,32 @@ public final class ExpressionCompiler {
   /**
    * {@code date + interval}, {@code date - interval}, {@code timestamp + interval}, {@code timestamp - interval} and
    * {@code interval + date or timestamp}: the result is a {@code timestamp}, and a {@code timestamptz} for one, as in
-   * PostgreSQL ({@code date '1998-12-01' - interval '90' day} is {@code 1998-09-02 00:00:00}). Any other operator on an interval is refused with {@code 0A000}. An
-   * expression over constants is computed once.
+   * PostgreSQL ({@code date '1998-12-01' - interval '90' day} is {@code 1998-09-02 00:00:00}); {@code interval + interval},
+   * {@code interval - interval}, {@code number * interval}, {@code interval * number} and {@code interval / number} (fork issue #384).
+   * Any other operator on an interval is {@code 42883}, as in PostgreSQL. An expression over constants is computed once.
    */
   private Evaluable intervalArithmetic(final Expression.BinaryOperator operator, final Evaluable left, final Evaluable right) {
     final boolean plus = operator == Expression.BinaryOperator.ADD;
     final boolean minus = operator == Expression.BinaryOperator.SUBTRACT;
     final PgType a = left.type();
     final PgType b = right.type();
+    if (a == PgType.UNKNOWN || b == PgType.UNKNOWN) {
+      // the operand of no type is an interval beside + and -, and double precision beside * and /, as PostgreSQL resolves it
+      final PgType other = plus || minus ? PgType.INTERVAL : PgType.FLOAT8;
+      final Evaluable l = a == PgType.UNKNOWN ? implicit(left, other) : left;
+      final Evaluable r = b == PgType.UNKNOWN ? implicit(right, other) : right;
+      if (l == null || r == null)
+        throw PostgreSQLEvaluationException.noOperator(operator.symbol(), a, b);
+      return intervalArithmetic(operator, l, r);
+    }
+    if ((plus || minus) && a == PgType.INTERVAL && b == PgType.INTERVAL)
+      return intervalNode(left, right, (p, q) -> ((PgInterval) p).plus((PgInterval) q, minus));
+    if (operator == Expression.BinaryOperator.MULTIPLY && a == PgType.INTERVAL && b.isNumber())
+      return intervalNode(left, right, (p, q) -> ((PgInterval) p).times(((Number) q).doubleValue()));
+    if (operator == Expression.BinaryOperator.MULTIPLY && a.isNumber() && b == PgType.INTERVAL)
+      return intervalNode(left, right, (p, q) -> ((PgInterval) q).times(((Number) p).doubleValue()));
+    if (operator == Expression.BinaryOperator.DIVIDE && a == PgType.INTERVAL && b.isNumber())
+      return intervalNode(left, right, (p, q) -> ((PgInterval) p).dividedBy(((Number) q).doubleValue()));
     final Evaluable moment;
     final Evaluable span;
     if ((plus || minus) && a.isDateTime() && b == PgType.INTERVAL) {
@@ -1383,8 +1412,7 @@ public final class ExpressionCompiler {
       moment = right;
       span = left;
     } else
-      throw PostgreSQLEvaluationException.unsupported("The operator " + operator.symbol() + " on " + a.displayName() + " and "
-          + b.displayName() + " is not supported: an interval is added to or subtracted from a date or a timestamp only");
+      throw PostgreSQLEvaluationException.noOperator(operator.symbol(), a, b);
     final boolean subtract = minus;
     final PgType type = moment.type() == PgType.TIMESTAMPTZ ? PgType.TIMESTAMPTZ : PgType.TIMESTAMP;
     final Evaluable result = new Evaluable.Node(type, row -> {
@@ -1401,6 +1429,34 @@ public final class ExpressionCompiler {
       return PgInterval.add(start, (PgInterval) by, subtract);
     }, moment, span);
     return result.isConstant() ? new Evaluable.Constant(type, result.eval(new Object[0])) : result;
+  }
+
+  /** An interval of two operands that are not {@code NULL}, computed once when both are constants. */
+  private static Evaluable intervalNode(final Evaluable left, final Evaluable right,
+      final java.util.function.BinaryOperator<Object> function) {
+    final Evaluable result = new Evaluable.Node(PgType.INTERVAL, row -> {
+      final Object p = left.eval(row);
+      if (p == null)
+        return null;
+      final Object q = right.eval(row);
+      return q == null ? null : function.apply(p, q);
+    }, left, right);
+    return result.isConstant() ? new Evaluable.Constant(PgType.INTERVAL, result.eval(new Object[0])) : result;
+  }
+
+  /**
+   * {@code timestamp - timestamp} and {@code timestamptz - timestamptz}, a date being the timestamp of its midnight and a timestamp
+   * beside a {@code timestamptz} a time of the session, as the implicit casts of PostgreSQL make them (fork issue #384).
+   */
+  private Evaluable timestampDifference(final Evaluable left, final Evaluable right) {
+    final PgType common = PgType.commonDateTime(left.type(), right.type());
+    return intervalNode(implicit(left, common), implicit(right, common),
+        (p, q) -> PgInterval.between(timestampMicros(p), timestampMicros(q)));
+  }
+
+  private static long timestampMicros(final Object value) {
+    return PgInterval.micros(value instanceof OffsetDateTime instant
+        ? instant.atZoneSameInstant(ZoneOffset.UTC).toLocalDateTime() : (LocalDateTime) value);
   }
 
   private static LocalDate shift(final LocalDate date, final long days) {
@@ -2479,7 +2535,7 @@ public final class ExpressionCompiler {
 
   private Evaluable extract(final String name, final Evaluable[] args) {
     if (args.length != 2 || !(args[0] instanceof Evaluable.Constant field) || !(field.value() instanceof String unit)
-        || !args[1].type().isDateTime())
+        || !args[1].type().isDateTime() && args[1].type() != PgType.INTERVAL)
       throw PostgreSQLEvaluationException.noFunction(name, types(args));
     final Evaluable value = args[1];
     // EXTRACT answers numeric, date_part the same value as double precision
@@ -2488,6 +2544,10 @@ public final class ExpressionCompiler {
       final Object v = value.eval(row);
       if (v == null)
         return null;
+      if (v instanceof PgInterval interval) {
+        final String field = DateUnits.read(unit, "interval", false);
+        return part ? (Object) interval.datePart(field) : interval.extract(field);
+      }
       return part ? (Object) Functions.datePart(unit, v) : Functions.extract(unit, v);
     }, value);
   }

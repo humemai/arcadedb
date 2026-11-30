@@ -71,7 +71,6 @@ public final class PostgreSQLHints {
     rule("A correlated EXISTS with GROUP BY", "Leave GROUP BY, HAVING, LIMIT and OFFSET out of the EXISTS");
     rule("of the query around an EXISTS", "Join the table instead of reading its column from inside the EXISTS");
     rule("An aggregate over columns of the outer query", "Compute the aggregate in the outer query and compare with its result");
-    rule("A result column of type interval", "Add the interval to a date or a timestamp and select that");
     rule("ORDER BY clause: only result column names", "Order by a result column name, or select the expression as a column");
     rule("ORDER BY a value of type jsonb", "Order by a value taken from it, as in ORDER BY (value->>'a')::numeric");
     rule("ORDER BY a value of type", NO_WAY + ": sort the rows in your program");
@@ -132,7 +131,6 @@ public final class PostgreSQLHints {
     // time
     rule("before the year 1", "Use a year from 1 to 9999");
     rule("unit \"", "A date has no time of day: read that field from a timestamp");
-    rule("interval is added to or subtracted from", "Add the interval to a date or a timestamp, or subtract it");
     rule("An infinite interval", NO_WAY + ": use a finite interval");
     rule("A fractional number of", "Write whole numbers, with a smaller unit for the fraction");
     rule("form of an interval", "Write the interval as text such as '1 year 2 months 3 days 04:05:06'");
