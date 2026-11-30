@@ -122,6 +122,8 @@ public final class ForwardedParameters {
       case Float number -> tagged("float", number.toString());
       case Double number -> tagged("double", number.toString());
       case UUID uuid -> tagged("uuid", uuid.toString());
+      // the three fields of an interval as they are (fork issue #383): its text would fold none of them, but is longer to read
+      case PgInterval interval -> tagged("interval", interval.months() + " " + interval.days() + " " + interval.micros());
       case LocalDate date -> tagged("localDate", date.toString());
       case LocalDateTime dateTime -> tagged("localDateTime", dateTime.toString());
       case OffsetDateTime dateTime -> tagged("offsetDateTime", dateTime.toString());
@@ -172,6 +174,10 @@ public final class ForwardedParameters {
       case "jsonb" -> ValueInput.parseJson(value.getString(1));
       case "unknown" -> new UnknownText(value.getString(1));
       case "jsonbText" -> new JsonbText(value.getString(1));
+      case "interval" -> {
+        final String[] fields = value.getString(1).split(" ");
+        yield new PgInterval(Integer.parseInt(fields[0]), Integer.parseInt(fields[1]), Long.parseLong(fields[2]));
+      }
       case "string" -> value.getString(1);
       case "character" -> value.getString(1).charAt(0);
       case "boolean" -> Boolean.valueOf(value.getString(1));
