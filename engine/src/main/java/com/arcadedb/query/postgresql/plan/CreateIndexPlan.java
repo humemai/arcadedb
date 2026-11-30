@@ -51,7 +51,8 @@ import java.util.function.Consumer;
 
 /**
  * {@code CREATE INDEX} (fork issue #125). The default method and {@code btree} make the tree index of the engine, {@code hnsw} the
- * {@code LSM_VECTOR} index with the similarity of its operator class, and every other method is refused.
+ * {@code LSM_VECTOR} index with the similarity of its operator class, {@code gin} over {@code jsonb} columns a name with no index
+ * of the engine behind it (fork issue #411), and every other method is refused.
  * <ul>
  * <li>A vector index takes its dimensions from the column, which has to be declared {@code vector(n)}.</li>
  * <li>Of the parameters of pgvector, {@code ef_construction} is the beam width of the engine. {@code m} counts the neighbours of a
@@ -71,6 +72,12 @@ public final class CreateIndexPlan {
   private static final List<ColumnType> TREE_TYPES = List.of(ColumnType.BOOL, ColumnType.INT2, ColumnType.INT4, ColumnType.INT8,
       ColumnType.NUMERIC, ColumnType.FLOAT4, ColumnType.FLOAT8, ColumnType.TEXT, ColumnType.VARCHAR, ColumnType.DATE,
       ColumnType.TIMESTAMP, ColumnType.TIMESTAMPTZ, ColumnType.UUID);
+
+  /** The operator classes of {@code gin} over {@code jsonb}; the first is the default one, which PostgreSQL does not write back. */
+  private static final List<String> JSONB_OPERATOR_CLASSES = List.of("jsonb_ops", "jsonb_path_ops");
+
+  /** The operator classes of {@code gin} that PostgreSQL has for other types than {@code jsonb}. */
+  private static final List<String> OTHER_GIN_OPERATOR_CLASSES = List.of("array_ops", "tsvector_ops");
 
   /** The similarity of the engine behind each operator class of pgvector. */
   private static final Map<String, String> SIMILARITIES = Map.of("vector_l2_ops", "EUCLIDEAN", "vector_cosine_ops", "COSINE",
@@ -154,8 +161,11 @@ public final class CreateIndexPlan {
 
     final String method = statement.method() == null ? "btree" : statement.method().value();
     final boolean vector = "hnsw".equals(method);
-    if (!vector && !"btree".equals(method))
+    final boolean gin = DeclaredIndexes.Index.GIN.equals(method);
+    if (!vector && !gin && !"btree".equals(method))
       throw unsupported("The index method " + method, statement.method().position());
+    if (gin && statement.unique())
+      throw new PostgreSQLEvaluationException("0A000", "access method \"gin\" does not support unique indexes");
 
     final List<Column> columns = new ArrayList<>();
     final List<String> names = new ArrayList<>();
@@ -168,10 +178,10 @@ public final class CreateIndexPlan {
       columns.add(column);
       names.add(column.name());
     }
-    if (vector)
+    if (vector || gin)
       for (final CreateIndexStatement.Element element : statement.elements())
         if (element.order() != CreateIndexStatement.Order.DEFAULT)
-          throw new PostgreSQLEvaluationException("0A000", "access method \"hnsw\" does not support ASC/DESC options");
+          throw new PostgreSQLEvaluationException("0A000", "access method \"" + method + "\" does not support ASC/DESC options");
     if (statement.predicate() != null) {
       if (vector)
         throw unsupported("A WHERE clause of an hnsw index", statement.predicate().position());
@@ -185,12 +195,12 @@ public final class CreateIndexPlan {
 
     permitted.accept(database.getSchema().getType(table.name()));
 
-    final boolean engine = vector ? vectorIndex(table, columns.get(0)) : treeIndex(table, columns);
+    final boolean engine = vector ? vectorIndex(table, columns.get(0)) : gin ? ginIndex(columns) : treeIndex(table, columns);
     final String name = given != null ? given : freeName(table.name(), names);
     final DocumentType type = database.getSchema().getType(table.name());
     DeclaredIndexes.add(type, name,
         new DeclaredIndexes.Index(engine ? columns.stream().map(Column::property).toList() : names, statement.unique(), engine,
-            vector ? null : options(), statement.predicateText()));
+            vector ? null : options(), statement.predicateText(), gin ? DeclaredIndexes.Index.GIN : null));
     changed = type;
     recorded = name;
     return answer("CREATE INDEX " + name + " ON " + table.name());
@@ -247,13 +257,47 @@ public final class CreateIndexPlan {
     final List<String> options = new ArrayList<>();
     for (final CreateIndexStatement.Element element : statement.elements()) {
       final List<String> words = new ArrayList<>(2);
-      if (element.operatorClass() != null)
+      // the default operator class of gin over jsonb is not written back, as in PostgreSQL
+      if (element.operatorClass() != null && !JSONB_OPERATOR_CLASSES.get(0).equals(element.operatorClass().value()))
         words.add(element.operatorClass().value());
       if (element.order() == CreateIndexStatement.Order.DESC)
         words.add("DESC");
       options.add(String.join(" ", words));
     }
     return options;
+  }
+
+  // ------------------------------------------------------------------------------------------------ the gin index
+
+  /**
+   * A {@code gin} index over {@code jsonb} columns (fork issue #411): the engine builds nothing, so every query answers the same and
+   * one on the column scans. Over a column of another type PostgreSQL's errors; over an array, which PostgreSQL indexes with
+   * {@code array_ops}, {@code 0A000}.
+   *
+   * @return false: no index of the engine stands behind the name
+   */
+  private boolean ginIndex(final List<Column> columns) {
+    if (!statement.parameters().isEmpty())
+      throw unsupported("A parameter of a gin index", statement.parameters().get(0).position());
+    for (int i = 0; i < columns.size(); i++) {
+      final CreateIndexStatement.Element element = statement.elements().get(i);
+      final ColumnType type = columns.get(i).type();
+      final Name operatorClass = element.operatorClass();
+      if (operatorClass != null && !JSONB_OPERATOR_CLASSES.contains(operatorClass.value())
+          && !OTHER_GIN_OPERATOR_CLASSES.contains(operatorClass.value()))
+        throw new PostgreSQLEvaluationException("42704",
+            "operator class \"" + operatorClass.value() + "\" does not exist for access method \"gin\"");
+      if (type == ColumnType.JSONB && (operatorClass == null || JSONB_OPERATOR_CLASSES.contains(operatorClass.value())))
+        continue;
+      if (operatorClass != null)
+        throw new PostgreSQLEvaluationException("42804",
+            "operator class \"" + operatorClass.value() + "\" does not accept data type " + PgType.of(type).displayName());
+      if (type.isArray())
+        throw unsupported("A gin index over a column of type " + type, element.position());
+      throw new PostgreSQLEvaluationException("42704",
+          "data type " + PgType.of(type).displayName() + " has no default operator class for access method \"gin\"");
+    }
+    return false;
   }
 
   // ------------------------------------------------------------------------------------------------ the tree index
