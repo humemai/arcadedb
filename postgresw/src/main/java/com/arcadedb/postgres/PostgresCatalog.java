@@ -25,9 +25,12 @@ import com.arcadedb.postgres.PostgresCatalogSyntax.FromEntry;
 import com.arcadedb.postgres.PostgresCatalogSyntax.Join;
 import com.arcadedb.postgres.PostgresCatalogSyntax.SetOperation;
 import com.arcadedb.postgres.PostgresCatalogSyntax.Statement;
+import com.arcadedb.query.postgresql.PostgreSQLQueryEngine;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.postgresql.catalog.Table;
+import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.parser.FromItem;
 import com.arcadedb.query.sql.parser.SelectStatement;
 import com.arcadedb.schema.ContinuousAggregate;
@@ -936,9 +939,17 @@ public class PostgresCatalog {
     substituteParameters(tokens, parameters);
     tokens = withoutPartitionAncestors(plainSpellings(tokens));
 
-    // the information_schema of a statement of the language is the language's own, one source for the columns and the keys
-    if (relational && namesInformationSchema(tokens))
-      return null;
+    // the information_schema of a statement of the language is the language's own, one source for the columns and the keys. A
+    // statement that also reads the catalog, which the language does not have (the join of information_schema.columns with
+    // pg_attribute and pg_attrdef that an ORM sends, C26 of the agent measure, fork issue #247), is answered here, with the rows of
+    // the language's views (see languageView); one that this catalog cannot answer goes on to the language as before
+    if (relational && namesInformationSchema(tokens)) {
+      if (!namesCatalog(tokens))
+        return null;
+      requireRelations(tokens, database, userName, settings);
+      final Answer answer = resolveBounded(tokens, context(database, userName, settings, true), false);
+      return answer == null || answer == DECLINED ? null : textOfVectors(answer);
+    }
     if (relational)
       requireRelations(tokens, database, userName, settings);
     // a statement of the language that names nothing of the catalog is the language's, a set operation of constants among them
@@ -1556,7 +1567,7 @@ public class PostgresCatalog {
         joined = true;
       else if (entry.derived != null)
         joined |= from.size() > 1 || entry.columnAliases != null;
-      else if (relational && LANGUAGE_RELATIONS.containsKey(entry.relation)) {
+      else if (relational && (LANGUAGE_RELATIONS.containsKey(entry.relation) || isInformationSchemaView(entry.relation))) {
         modelled = true;
         joined = true;
       } else if (!RELATIONS.containsKey(entry.relation))
@@ -1711,7 +1722,43 @@ public class PostgresCatalog {
       final List<String> columns = LANGUAGE_RELATIONS.get(entry.relation);
       return new JoinedEntry(columns, LANGUAGE_ROWS.get(entry.relation), nullColumns(columns));
     }
+    if (context.relational && isInformationSchemaView(entry.relation))
+      return languageView(entry.relation, context);
     return new JoinedEntry(RELATIONS.get(entry.relation), context.joinRows(entry.relation), nullRow(entry.relation));
+  }
+
+  /** Whether a relation of a FROM clause is a view of {@code information_schema}, which a statement of the language reads from the language. */
+  private static boolean isInformationSchemaView(final String relation) {
+    return relation != null && relation.regionMatches(true, 0, "information_schema.", 0, "information_schema.".length());
+  }
+
+  /**
+   * A view of {@code information_schema} in a statement of the language that also reads the catalog (fork issue #247): its rows are
+   * the ones the language's own view answers, so that {@code information_schema.columns} says the same whether or not the statement
+   * joins it with {@code pg_attribute}.
+   *
+   * @return null when the language cannot read the view, which declines the statement
+   */
+  private static JoinedEntry languageView(final String relation, final Context context) {
+    final List<String> columns = new ArrayList<>();
+    final List<Map<String, Object>> rows = new ArrayList<>();
+    try (final ResultSet result = context.database.query(PostgreSQLQueryEngine.ENGINE_NAME, "SELECT * FROM " + relation)) {
+      while (result.hasNext()) {
+        final Result record = result.next();
+        final Map<String, Object> row = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        for (final String name : record.getPropertyNames()) {
+          if (rows.isEmpty())
+            columns.add(name);
+          row.put(name, record.getProperty(name));
+        }
+        rows.add(row);
+      }
+    } catch (final RuntimeException e) {
+      return null;
+    }
+    if (columns.isEmpty() && RELATIONS.containsKey(relation))
+      columns.addAll(RELATIONS.get(relation));
+    return new JoinedEntry(columns, rows, nullColumns(columns));
   }
 
   /**
@@ -4447,6 +4494,11 @@ public class PostgresCatalog {
             arguments.get(0) instanceof PostgresCatalogIndexes.PredicateBin predicate ?
                 predicate.written(arguments.size() == 3 && Boolean.TRUE.equals(arguments.get(2))) :
                 PostgresCatalogExpression.asString(arguments.get(0));
+        // quote_ident(text): the name as a statement must write it, which an ORM joins with its schema's and casts to regclass
+        // (fork issue #247, C26 of the agent measure)
+        case "quote_ident" -> arguments.size() != 1 || arguments.get(0) == PostgresCatalogExpression.UNKNOWN ?
+            PostgresCatalogExpression.UNKNOWN : arguments.get(0) == null ? null :
+            PostgresCatalogIndexes.quoteIdentifier(PostgresCatalogExpression.asString(arguments.get(0)));
         case "array_to_string" -> arrayToString(arguments);
         // Comments, defaults and ACLs have no ArcadeDB equivalent, and NULL is what PostgreSQL answers for an
         // object that has none.

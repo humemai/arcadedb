@@ -383,6 +383,7 @@ What these two bring is built in (the `vector` type, its distance operators and 
 | Options | `SCHEMA`, `VERSION`, `CASCADE` | `SCHEMA public` only; the rest is `0A000` |
 | The notice for an extension that is there | `NOTICE: extension "vector" already exists, skipping` | no notice |
 | `pg_extension` | lists the installed extensions | not changed by the statement |
+| What `vector` brings | pgvector 0.8.7: the types `vector`, `halfvec`, `sparsevec`, and `bit` vectors, the operators `<->`, `<#>`, `<=>`, `<+>`, `<~>`, and `<%>`, functions such as `l2_distance` and `vector_dims`, and `hnsw` and `ivfflat` indexes | the type `vector` and `vector(n)`, the operators `<->`, `<#>`, and `<=>`, and `hnsw` indexes with `vector_l2_ops`, `vector_cosine_ops`, and `vector_ip_ops` (see `CREATE INDEX`). `halfvec`, `sparsevec`, `bit` vectors, `<+>`, `<~>`, `<%>`, pgvector's functions (`l2_distance` is `42883`), and `ivfflat` are not there, although `pg_extension` names version `0.8.7`, the number tools read to choose what they use (fork issue [#247](https://github.com/humemai/arcadedb/issues/247), decided) |
 
 ## Errors
 
@@ -409,6 +410,8 @@ Each function below gives PostgreSQL 18's answers, in a side-by-side test agains
 ## `to_regclass` and `regclass`
 
 `to_regclass('public.users')` and `'users'::regclass` find a table, an index that `CREATE INDEX` named, or the sequence of a `serial` column, as PostgreSQL 18 does (`PostgreSQLRegclassTest`, fork issue [#247](https://github.com/humemai/arcadedb/issues/247)). A name that names none is NULL for `to_regclass` and `42P01` for the cast.
+
+A statement that joins a view of `information_schema` with a relation of the catalog answers as PostgreSQL 18 does, with the rows of the language's own view: an ORM reads the formatted type and the default of each column with `information_schema.columns info JOIN pg_attribute att ON att.attname = info.column_name AND att.attrelid = (quote_ident(info.table_schema) || '.' || quote_ident(info.table_name))::regclass LEFT OUTER JOIN pg_attrdef ...` (`PostgreSQLInformationSchemaJoinTest`, fork issue [#247](https://github.com/humemai/arcadedb/issues/247)).
 
 | | PostgreSQL 18 | `postgresql` |
 | --- | --- | --- |
