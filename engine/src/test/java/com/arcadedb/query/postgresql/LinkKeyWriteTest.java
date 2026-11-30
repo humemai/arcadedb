@@ -340,4 +340,36 @@ class LinkKeyWriteTest extends TestHelper {
     // every link reads both its ends
     assertThat(rows("SELECT source_id, target_id FROM knows")).hasSize(4);
   }
+
+  /** Fork issue #228: a key over the ends and other columns, as the relations table of the agent audit declares it. */
+  @Test
+  void aKeyOverTheEndsAndOtherColumnsIsKept() {
+    database.command("postgresql", "CREATE TABLE relations (id SERIAL PRIMARY KEY, "
+        + "source_id BIGINT NOT NULL REFERENCES person(id), target_id BIGINT NOT NULL REFERENCES person(id), "
+        + "relation_type TEXT NOT NULL, UNIQUE (source_id, target_id, relation_type))");
+    database.command("postgresql", "CREATE TABLE ranked (source_id bigint NOT NULL REFERENCES person (id), "
+        + "target_id bigint NOT NULL REFERENCES person (id), rank int NOT NULL, PRIMARY KEY (rank, source_id))");
+    write("INSERT INTO relations (source_id, target_id, relation_type) VALUES (1, 2, 'knows'), (1, 2, 'likes'), (2, 1, 'knows')");
+    write("INSERT INTO ranked VALUES (1, 2, 1), (2, 1, 1)");
+
+    assertThat(refusedWrite("INSERT INTO relations (source_id, target_id, relation_type) VALUES (1, 2, 'knows')"))
+        .startsWith("23505");
+    assertThat(refusedWrite("INSERT INTO relations (source_id, target_id, relation_type) VALUES (1, 3, 'met'), (1, 3, 'met')"))
+        .startsWith("23505");
+    assertThat(refusedWrite("UPDATE relations SET relation_type = 'knows' WHERE relation_type = 'likes'")).startsWith("23505");
+    assertThat(refusedWrite("INSERT INTO ranked VALUES (1, 3, 1)")).startsWith("23505");
+    assertThat(refusedWrite("DELETE FROM person WHERE id = 2")).startsWith("23503");
+    assertThat(rows("SELECT source_id, target_id, relation_type FROM relations ORDER BY source_id, relation_type"))
+        .containsExactly(row(1L, 2L, "knows"), row(1L, 2L, "likes"), row(2L, 1L, "knows"));
+
+    assertThat(rows("SELECT table_name, constraint_name, constraint_type FROM information_schema.table_constraints "
+        + "WHERE table_name IN ('relations', 'ranked') AND constraint_type IN ('PRIMARY KEY', 'UNIQUE') ORDER BY 1, 2"))
+        .containsExactly(row("ranked", "ranked_pkey", "PRIMARY KEY"), row("relations", "relations_pkey", "PRIMARY KEY"),
+            row("relations", "relations_source_id_target_id_relation_type_key", "UNIQUE"));
+    assertThat(rows("SELECT column_name FROM information_schema.key_column_usage "
+        + "WHERE constraint_name = 'relations_source_id_target_id_relation_type_key' ORDER BY ordinal_position"))
+        .containsExactly(row("source_id"), row("target_id"), row("relation_type"));
+    assertThat(rows("SELECT column_name FROM information_schema.key_column_usage WHERE constraint_name = 'ranked_pkey' "
+        + "ORDER BY ordinal_position")).containsExactly(row("rank"), row("source_id"));
+  }
 }
