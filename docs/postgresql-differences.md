@@ -187,7 +187,7 @@ A `jsonb` column holds an object, an array, a string, a number, a boolean, or th
 
 | topic | PostgreSQL 18 | `postgresql` |
 | --- | --- | --- |
-| The written form of a number | `1.50` stays `1.50`, and `1e2` is `100` | a double when a double holds the number, in a scalar as in an object: `1.50` reads as `1.5`, and `1e2` as `100.0`. A number that no double holds keeps its digits |
+| The written form of a number | `1.50` stays `1.50`, and `1e2` is `100` | in a column, a double when a double holds the number, in a scalar as in an object: a stored `1.50` reads as `1.5`, and `1e2` as `100.0`. A number that no double holds keeps its digits. A cast to `jsonb` in a query (`doc::jsonb` of a `json` column, `'1.50'::jsonb`) writes them as PostgreSQL does |
 | A string, number, boolean, or `null` in an answer outside the PostgreSQL protocol (HTTP among them) | not applicable | an answer of this language holds it as a string with its JSON text (`"\"new\""`, `"5"`, `"null"`), and SQL `NULL` as null. An object or an array is JSON |
 | What `sql` reads | not applicable | an array as a list, an object as a map. The JSON `null` is not `IS NULL`, `=` matches it with itself only (not with the string `'null'`), `<`, `>`, `<=`, and `>=` are false between it and another value, and `ORDER BY` puts it after SQL `NULL` and before a string. Over HTTP, `sql` answers it as null |
 | What openCypher reads | not applicable | the same lists and maps. The JSON `null` is not `IS NULL` and equals itself only; `ORDER BY` puts it after the values of every other type and before null |

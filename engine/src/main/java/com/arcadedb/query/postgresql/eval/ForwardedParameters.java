@@ -109,6 +109,8 @@ public final class ForwardedParameters {
       case Jsonb.Scalar scalar -> tagged("jsonb", Jsonb.write(scalar));
       case UnknownText unknown -> tagged("unknown", unknown.text());
       case JsonbText jsonb -> tagged("jsonbText", jsonb.text());
+      // a parameter declared json, whose text a json column keeps as written (fork issue #388)
+      case Json.Value json -> tagged("json", json.text());
       case String string -> tagged("string", string);
       case Character character -> tagged("character", character.toString());
       case Boolean bool -> tagged("boolean", bool.toString());
@@ -174,6 +176,7 @@ public final class ForwardedParameters {
       case "jsonb" -> ValueInput.parseJson(value.getString(1));
       case "unknown" -> new UnknownText(value.getString(1));
       case "jsonbText" -> new JsonbText(value.getString(1));
+      case "json" -> new Json.Value(value.getString(1));
       case "interval" -> {
         final String[] fields = value.getString(1).split(" ");
         yield new PgInterval(Integer.parseInt(fields[0]), Integer.parseInt(fields[1]), Long.parseLong(fields[2]));

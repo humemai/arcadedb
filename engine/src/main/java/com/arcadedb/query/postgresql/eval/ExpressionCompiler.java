@@ -2662,6 +2662,19 @@ public final class ExpressionCompiler {
     case "json_build_object":
     case "json_build_array":
       return jsonBuild(name, args);
+    case "to_json": {
+      // the text that json_build_array writes for its one element (fork issue #388): of a jsonb, its text
+      if (args.length != 1)
+        throw PostgreSQLEvaluationException.noFunction(name, types(args));
+      if (args[0].type() == PgType.UNKNOWN)
+        throw new PostgreSQLEvaluationException("42804", "could not determine polymorphic type because input has type unknown");
+      final Evaluable value = jsonInput(name, args[0]);
+      return strictCall(PgType.JSON, new Evaluable[] { value }, v -> {
+        final StringBuilder out = new StringBuilder();
+        Json.append(out, v[0], value.type(), value.typeName());
+        return new Json.Value(out.toString());
+      });
+    }
     case "pg_advisory_lock":
     case "pg_advisory_lock_shared":
     case "pg_advisory_xact_lock":

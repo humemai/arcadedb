@@ -84,9 +84,13 @@ public final class ValueInput {
     return json instanceof Map<?, ?> || json instanceof List<?> ? json : Jsonb.wrap(json);
   }
 
-  /** The input function of {@code jsonb} for an expression, where every JSON value is one ({@link Jsonb}). */
+  /**
+   * The input function of {@code jsonb} for an expression, where every JSON value is one ({@link Jsonb}). A number is a
+   * {@code numeric}, as in PostgreSQL: {@code 1.50} keeps its digits and {@code 1e2} is {@code 100} (fork issue #388). A record
+   * stores a number that a text gives as a double when a double holds it ({@link #toJson}).
+   */
   static Object parseJson(final String text) {
-    return Jsonb.wrap(new JsonText(text).read());
+    return Jsonb.wrap(new JsonText(text, true).read());
   }
 
   private static Object jsonValue(final Object value, final int depth) {
@@ -128,11 +132,18 @@ public final class ValueInput {
 
   /** The JSON grammar of RFC 8259, which is what the input function of PostgreSQL accepts. A duplicate key keeps its last value. */
   private static final class JsonText {
-    private final String text;
-    private       int    at;
+    private final String  text;
+    private final boolean numeric;
+    private       int     at;
 
     private JsonText(final String text) {
+      this(text, false);
+    }
+
+    /** @param numeric whether a number that is not an integer stays a {@link BigDecimal} as written, as {@code numeric} keeps it */
+    private JsonText(final String text, final boolean numeric) {
       this.text = text;
+      this.numeric = numeric;
     }
 
     Object read() {
@@ -286,7 +297,7 @@ public final class ValueInput {
       if (at < text.length() && (Character.isLetterOrDigit(text.charAt(at)) || text.charAt(at) == '_' || text.charAt(at) == '.'))
         throw invalid();
       final String token = text.substring(start, at);
-      final BigDecimal decimal;
+      BigDecimal decimal;
       try {
         decimal = new BigDecimal(token);
       } catch (final NumberFormatException e) {
@@ -294,6 +305,14 @@ public final class ValueInput {
       }
       if (Math.abs((long) decimal.scale()) > 16383)
         throw new PostgreSQLEvaluationException("22003", "value \"" + token + "\" is out of range for type numeric");
+      if (numeric && decimal.scale() < 0) {
+        // the input of numeric gives an exponent no negative scale: 1e2 is the integer 100
+        decimal = decimal.setScale(0);
+        integral = true;
+      }
+      if (numeric && !integral)
+        // 1.50 stays 1.50, and 1.5e1 is 15
+        return decimal;
       if (integral) {
         final BigInteger integer = decimal.toBigIntegerExact();
         if (integer.bitLength() <= 31)
