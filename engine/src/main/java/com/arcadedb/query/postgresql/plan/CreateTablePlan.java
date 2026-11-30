@@ -57,6 +57,11 @@ import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 
 import java.math.BigDecimal;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -98,7 +103,10 @@ public final class CreateTablePlan {
   /** The types a column with a default can have, and every array type. */
   private static final Set<ColumnType> DEFAULT_TYPES = Set.of(ColumnType.BOOL, ColumnType.INT2, ColumnType.INT4, ColumnType.INT8,
       ColumnType.NUMERIC, ColumnType.FLOAT4, ColumnType.FLOAT8, ColumnType.TEXT, ColumnType.VARCHAR, ColumnType.JSONB,
-      ColumnType.UUID);
+      ColumnType.UUID, ColumnType.DATE, ColumnType.TIMESTAMP, ColumnType.TIMESTAMPTZ);
+
+  /** The milliseconds of a day, which turn the day of a {@code date} default into what a {@code DATE} property reads. */
+  private static final long MS_IN_A_DAY = 86_400_000L;
 
   /** What a {@code STRING} property of a {@code uuid} column holds, which the engine checks for every language. */
   private static final String UUID_PATTERN = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
@@ -938,7 +946,7 @@ public final class CreateTablePlan {
     final Column column = Column.declaration(spec.name, type);
     final Evaluable compiled = constants().compile(literal);
     Assignments.check(compiled.type(), compiled.typeName(), column);
-    final Object value;
+    Object value;
     try {
       value = Assignments.convert(compiled.eval(new Object[0]), compiled.type(), column);
     } catch (final PostgreSQLEvaluationException e) {
@@ -956,6 +964,17 @@ public final class CreateTablePlan {
     }
     if (value instanceof Double number && !Double.isFinite(number) || value instanceof Float real && !Float.isFinite(real))
       throw unsupported("A DEFAULT that is not a finite number", literal.position());
+    // a date or a time of a constant (fork issue #412): the years PostgreSQL writes without an era or a sign. A timestamptz is
+    // held as its time in UTC, as the clock defaults hold it
+    if (value instanceof OffsetDateTime instant)
+      value = LocalDateTime.ofInstant(instant.toInstant(), ZoneOffset.UTC);
+    if (type == ColumnType.DATE || type == ColumnType.TIMESTAMP || type == ColumnType.TIMESTAMPTZ) {
+      final LocalDate day = value instanceof LocalDate date ? date : value instanceof LocalDateTime time ? time.toLocalDate() : null;
+      if (day == null)
+        throw unsupported("This value as a DEFAULT", literal.position());
+      if (day.getYear() < 1 || day.getYear() > 9999)
+        throw unsupported("A DEFAULT outside the years 1 to 9999", literal.position());
+    }
     final Object stored = fitted(spec, value, literal.position());
     // the schema keeps a number as a double when it is read back
     if (stored instanceof BigDecimal decimal && BigDecimal.valueOf(decimal.doubleValue()).compareTo(decimal) != 0)
@@ -1078,13 +1097,31 @@ public final class CreateTablePlan {
     if (literal instanceof Expression.DecimalLiteral decimal)
       return constant(decimal.value().toPlainString(), ColumnType.NUMERIC);
     final String text;
-    if (value instanceof BigDecimal decimal)
+    if (value instanceof LocalDate || value instanceof LocalDateTime)
+      text = dateTimeText(value, type);
+    else if (value instanceof BigDecimal decimal)
       text = decimal.toPlainString();
     else if (value instanceof Double || value instanceof Float)
       text = new BigDecimal(value.toString()).stripTrailingZeros().toPlainString();
     else
       text = String.valueOf(value);
     return constant(text, type);
+  }
+
+  /**
+   * A date or a time as PostgreSQL writes it with {@code DateStyle} ISO: {@code 2026-01-01}, {@code 2026-01-01 12:34:56.789}, and
+   * a {@code timestamptz}, which is held in UTC, with {@code +00} as a session in UTC shows it.
+   */
+  private static String dateTimeText(final Object value, final ColumnType type) {
+    if (value instanceof LocalDate date)
+      return date.toString();
+    final LocalDateTime time = (LocalDateTime) value;
+    final StringBuilder out = new StringBuilder().append(time.toLocalDate()).append(' ')
+        .append(String.format(Locale.ROOT, "%02d:%02d:%02d", time.getHour(), time.getMinute(), time.getSecond()));
+    final int micros = time.getNano() / 1000;
+    if (micros != 0)
+      out.append('.').append(String.format(Locale.ROOT, "%06d", micros).replaceFirst("0+$", ""));
+    return type == ColumnType.TIMESTAMPTZ ? out.append("+00").toString() : out.toString();
   }
 
   private static String constant(final String text, final ColumnType type) {
@@ -1242,6 +1279,13 @@ public final class CreateTablePlan {
       property.setDefaultValue(UUID_DEFAULT);
     else if (spec.hasDefault && (mapped.type() == ColumnType.JSONB || mapped.type().isArray()))
       ContainerDefaults.set(property, mapped.type(), spec.defaultValue, spec.literal.position());
+    else if (spec.hasDefault && spec.defaultValue instanceof LocalDate date)
+      // an expression of the sql language (fork issue #412): the first millisecond of the day in UTC, which a DATE property
+      // reads as that day whatever the time zone of the database
+      property.setDefaultValue(Long.toString(date.toEpochDay() * MS_IN_A_DAY));
+    else if (spec.hasDefault && spec.defaultValue instanceof LocalDateTime time)
+      // an expression of the sql language: the wall clock as a literal, which a DATETIME_MICROS property reads as written
+      property.setDefaultValue(ContainerDefaults.sqlLiteral(time.format(DateTimeFormatter.ISO_LOCAL_DATE_TIME)));
     else if (spec.hasDefault) {
       // a default that is a string is an expression of the sql language: it is written as a literal of that language
       final Object value =

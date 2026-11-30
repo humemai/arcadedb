@@ -1087,7 +1087,11 @@ public final class WritePlanner {
     final ClockDefault clock = ClockDefault.of(column.defaultText());
     if (clock != null && ClockDefault.SCHEMA_DEFAULT.equals(property.getDefaultValueDefinition()))
       return TransactionClock.defaultValue(parameters.time(), clock, column.type());
-    return property.getDefaultValue();
+    final Object value = property.getDefaultValue();
+    // the default of a DATE property is a java.util.Date at the start of its day in UTC (fork issue #412)
+    if (column.type() == com.arcadedb.query.postgresql.catalog.ColumnType.DATE && value instanceof java.util.Date date)
+      return java.time.LocalDate.ofEpochDay(Math.floorDiv(date.getTime(), 86_400_000L));
+    return value;
   }
 
   /** A {@code NOTNULL} or {@code MANDATORY} property with no value: {@code 23502}, as a {@code NOT NULL} column has it. */
