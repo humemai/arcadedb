@@ -139,11 +139,14 @@ class PostgreSQLDropInRunTest extends PostgreSQLSideBySideTestBase {
 
         // there is no other way to drop in the language: nothing runs
         table(postgres, arcade, "spared");
-        for (final String change : List.of("TRUNCATE spared", "TRUNCATE TABLE spared", "DROP VIEW IF EXISTS spared_view",
-            "DROP SEQUENCE IF EXISTS spared_seq", "DROP SCHEMA IF EXISTS spared_schema", "DROP TYPE IF EXISTS spared_type")) {
+        for (final String change : List.of("DROP VIEW IF EXISTS spared_view", "DROP SEQUENCE IF EXISTS spared_seq",
+            "DROP SCHEMA IF EXISTS spared_schema", "DROP TYPE IF EXISTS spared_type")) {
           refused(arcade, change + "; " + FAILS, "");
           assertThat(state(postgres, change + "; " + FAILS)).as(change).isEqualTo("42703");
         }
+        // TRUNCATE deletes in the transaction of the run, so the failure of a later statement takes it back (fork issue #386)
+        for (final String change : List.of("TRUNCATE spared", "TRUNCATE TABLE spared"))
+          sameError(postgres, arcade, change + "; " + FAILS, "42703");
         unchanged(postgres, arcade, "spared");
 
         assertThat(failures).as(String.join("\n", failures)).isEmpty();
