@@ -63,6 +63,10 @@ final class PostgresLanguageArray extends AbstractList<Object> {
       else if (elementType == PgType.JSONB)
         // the text of each element, which the binary format carries too
         elements.add(PostgresLanguageAnswer.jsonb(item));
+      else if (item instanceof Collection && !(item instanceof PostgresLanguageArray)
+          && of(item, elementType) instanceof PostgresLanguageArray inner && !inner.nested())
+        // an array of two dimensions (fork issue #389)
+        elements.add(inner);
       else if (item instanceof Collection || item instanceof Map || item instanceof Result || item instanceof JSONObject
           || item instanceof JSONArray || item instanceof com.arcadedb.database.Record
           || item.getClass().isArray() && !(item instanceof byte[]))
@@ -83,6 +87,11 @@ final class PostgresLanguageArray extends AbstractList<Object> {
     return elements.size();
   }
 
+  /** Whether the elements are arrays: the array has two dimensions (fork issue #389). */
+  boolean nested() {
+    return !elements.isEmpty() && elements.get(0) instanceof PostgresLanguageArray;
+  }
+
   /** The array literal of the text format. */
   String literal() {
     final StringBuilder out = new StringBuilder("{");
@@ -92,6 +101,8 @@ final class PostgresLanguageArray extends AbstractList<Object> {
         out.append(',');
       if (element == null)
         out.append("NULL");
+      else if (element instanceof PostgresLanguageArray inner)
+        out.append(inner.literal());
       else
         append(out, text(element));
     }

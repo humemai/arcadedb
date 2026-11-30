@@ -76,6 +76,11 @@ public final class Json {
         if (i > 0)
           out.append(',');
         final Object item = items.get(i);
+        if (item != null && !(item instanceof byte[]) && ValueInput.asList(item) != null) {
+          // an array of an array of two dimensions (fork issue #389)
+          append(out, item, type, typeName);
+          continue;
+        }
         final PgType element = declared != null ? declared : PgType.ofJavaValue(item);
         if (element == null)
           throw PostgreSQLEvaluationException.unsupported(

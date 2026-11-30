@@ -1117,6 +1117,8 @@ final class AstBuilder {
       return new Expression.Exists(position(e.getStart()), query(e.selectStmt()));
     if (context instanceof ScalarSubqueryExprContext e)
       return new Expression.ScalarSubquery(position(e.getStart()), query(e.selectStmt()));
+    if (context instanceof ArraySubqueryExprContext e)
+      return new Expression.ScalarSubquery(position(e.getStart()), query(e.selectStmt()), true);
     if (context instanceof ParenExprContext e)
       return expression(e.aExpr());
     if (context instanceof CaseExprAltContext e)

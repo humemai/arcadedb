@@ -625,8 +625,12 @@ public final class Jsonb {
         if (element == null)
           throw PostgreSQLEvaluationException.unsupported(
               "A jsonb value of a value of class " + item.getClass().getName() + " is not supported");
-        out.add(item == null || item == JSONObject.NULL ? null
-            : of(Casts.fromEngine(item, element), element, element.typeName()));
+        if (item != null && !(item instanceof byte[]) && ValueInput.asList(item) != null)
+          // an array of an array of two dimensions (fork issue #389)
+          out.add(of(item, type, typeName));
+        else
+          out.add(item == null || item == JSONObject.NULL ? null
+              : of(Casts.fromEngine(item, element), element, element.typeName()));
       }
       return out;
     }

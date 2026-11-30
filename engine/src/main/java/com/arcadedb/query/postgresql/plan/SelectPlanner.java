@@ -1698,6 +1698,10 @@ public class SelectPlanner {
           + " best candidate function. You might need to add explicit type casts.")
           : new PostgreSQLEvaluationException("42804", "could not determine polymorphic type because input has type unknown");
     if (array) {
+      // an array of arrays: two dimensions, from arrays of one dimension (fork issue #389)
+      if (type == PgType.ARRAY && ValueInput.isElementType(ValueInput.elementType(argument.typeName())))
+        return new SelectPlan.AggregateSpec(name, type, PgType.ARRAY, argument.typeName(), argument, call.distinct(), null, null,
+            new Evaluable[0], List.of());
       if (!ValueInput.isElementType(type))
         throw new PostgreSQLFeatureNotSupportedException(
             "array_agg of a value of type " + type.displayName() + " is not supported: an array has one dimension of booleans,"
@@ -1949,7 +1953,7 @@ public class SelectPlanner {
     if (expression instanceof Expression.Exists)
       return "exists";
     if (expression instanceof Expression.ScalarSubquery subquery)
-      return firstColumnName(subquery.query());
+      return subquery.array() ? "array" : firstColumnName(subquery.query());
     if (expression instanceof Expression.Cast cast)
       return keepsItsName(cast.operand()) ? outputName(cast.operand()) : cast.type().name().get(cast.type().name().size() - 1);
     return "?column?";

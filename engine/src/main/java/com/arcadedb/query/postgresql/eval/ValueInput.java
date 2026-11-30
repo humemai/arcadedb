@@ -560,6 +560,51 @@ public final class ValueInput {
     return new PostgreSQLEvaluationException("22P02", "malformed array literal: \"" + text + "\"");
   }
 
+  /**
+   * The arrays that {@code array_agg} of an array and {@code ARRAY(select)} of an array collect, as one array of two dimensions
+   * (fork issue #389): the errors of PostgreSQL for a {@code NULL} array, an empty one, and two of different lengths.
+   */
+  public static List<Object> arrayOfArrays(final List<Object> arrays) {
+    int length = -1;
+    for (int i = 0; i < arrays.size(); i++) {
+      final List<?> array = arrays.get(i) == null ? null : asList(arrays.get(i));
+      if (array == null)
+        throw new PostgreSQLEvaluationException("22004", "cannot accumulate null arrays");
+      if (array.isEmpty())
+        throw new PostgreSQLEvaluationException("2202E", "cannot accumulate empty arrays");
+      if (length >= 0 && array.size() != length)
+        throw new PostgreSQLEvaluationException("2202E", "cannot accumulate arrays of different dimensionality");
+      length = array.size();
+      arrays.set(i, oneDimension(array));
+    }
+    return arrays;
+  }
+
+  /**
+   * The arrays of {@code ARRAY[ARRAY[...], ...]} as one array of two dimensions (fork issue #389): arrays of one length, or all
+   * empty, which is the empty array.
+   */
+  public static List<Object> matchingArrays(final List<Object> arrays) {
+    int length = -1;
+    for (int i = 0; i < arrays.size(); i++) {
+      final List<?> array = arrays.get(i) == null ? null : asList(arrays.get(i));
+      if (array == null || length >= 0 && array.size() != length)
+        throw new PostgreSQLEvaluationException("2202E",
+            "multidimensional arrays must have array expressions with matching dimensions");
+      length = array.size();
+      arrays.set(i, oneDimension(array));
+    }
+    return length == 0 ? new ArrayList<>() : arrays;
+  }
+
+  /** An array that is an element of an array of two dimensions; an array of three dimensions is refused. */
+  private static List<?> oneDimension(final List<?> array) {
+    for (final Object item : array)
+      if (item != null && !(item instanceof byte[]) && asList(item) != null)
+        throw multidimensional();
+    return array;
+  }
+
   private static PostgreSQLEvaluationException multidimensional() {
     return PostgreSQLEvaluationException.unsupported("An array of more than one dimension is not supported");
   }

@@ -376,7 +376,7 @@ public final class AstPrinter {
       case Expression.Quantified quantified -> "(" + print(quantified.operand()) + " " + quantified.operator().symbol()
           + (quantified.all() ? " ALL (" : " ANY (") + print(quantified.array()) + "))";
       case Expression.Exists exists -> "EXISTS (" + print(exists.query()) + ")";
-      case Expression.ScalarSubquery subquery -> "(" + print(subquery.query()) + ")";
+      case Expression.ScalarSubquery subquery -> (subquery.array() ? "ARRAY(" : "(") + print(subquery.query()) + ")";
       case Expression.InSubquery in ->
           "(" + print(in.operand()) + (in.negated() ? " NOT IN (" : " IN (") + print(in.query()) + "))";
       case Expression.Between between -> "(" + print(between.operand()) + (between.negated() ? " NOT BETWEEN " : " BETWEEN ")

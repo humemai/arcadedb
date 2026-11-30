@@ -253,11 +253,17 @@ public sealed interface Expression extends Node {
    * has more than one row is the error 21000 when it runs.
    *
    * @param query a {@link SelectStatement}, a {@link SetOperationStatement} or a {@link WithStatement} that has one column
+   * @param array true for {@code ARRAY(select)}: the column of every row of the query, in their order, as one array, empty for
+   *              no row (fork issue #389)
    */
-  record ScalarSubquery(SourcePosition position, Statement query) implements Expression {
+  record ScalarSubquery(SourcePosition position, Statement query, boolean array) implements Expression {
     public ScalarSubquery {
       Objects.requireNonNull(position, "position");
       Objects.requireNonNull(query, "query");
+    }
+
+    public ScalarSubquery(final SourcePosition position, final Statement query) {
+      this(position, query, false);
     }
   }
 

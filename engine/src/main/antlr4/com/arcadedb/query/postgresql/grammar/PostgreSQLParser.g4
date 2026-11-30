@@ -939,6 +939,7 @@ cExpr
   | TRIM LPAREN kind=(BOTH | LEADING | TRAILING)? trimList RPAREN              # trimExpr
   | EXISTS LPAREN selectStmt RPAREN                                            # existsExpr
   | ARRAY LBRACKET exprList? RBRACKET                                          # arrayExpr
+  | ARRAY LPAREN selectStmt RPAREN                                             # arraySubqueryExpr
   | unsupportedPrimary                                                         # unsupportedPrimaryExpr
   ;
 
