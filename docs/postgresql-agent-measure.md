@@ -4,57 +4,65 @@ Written by .github/scripts/pg_agent_measure.py from postgresw/src/test/resources
 
 # Agent-written statements on the `postgresql` language
 
-Statements that an LLM wrote ran on PostgreSQL 18 and on the `postgresql` language of this fork, both over the PostgreSQL protocol, as written: no replacement statement and no repair. The agent scripts are an agent memory store and a small web application, with schema creation, writes, queries, transactions, schema discovery, and usual mistakes. The probes try single features and known cases. This page holds the numbers of one run. Fork only (`humemai/arcadedb`, a prototype).
+Statements that an LLM wrote ran on PostgreSQL 18 and on the `postgresql` language of this fork, both over the PostgreSQL protocol, as written: no replacement statement and no repair. The agent scripts are an agent memory store and a small web application, with schema creation, writes, queries, transactions, schema discovery, and usual mistakes. The probes try single features and known cases. The memory tasks are statements of an agent, task by task, and the Python library statements are what SQLAlchemy, Alembic, pandas, psycopg, asyncpg, LangGraph, and LangChain sent to PostgreSQL. This page holds the numbers of one run. Fork only (`humemai/arcadedb`, a prototype).
 
 | | |
 | --- | --- |
 | PostgreSQL | PostgreSQL 18.7 (Debian 18.7-1.pgdg12+2), `C` collation, time zone UTC |
-| engine | [`5d80770d1a`](https://github.com/humemai/arcadedb/commit/5d80770d1aa30a158eaaf2fbd44ebd83a30f544c) |
-| CI run | [46129387641](https://github.com/humemai/arcadedb/actions/runs/46129387641) |
-| date | 2026-11-28 (UTC) |
+| engine | [`af21d2f6b6`](https://github.com/humemai/arcadedb/commit/af21d2f6b6267ab5ab31bd274abbe1f3d7aaf1f0) |
+| CI run | [46330632905](https://github.com/humemai/arcadedb/actions/runs/46330632905) |
+| date | 2026-11-30 (UTC) |
 
 ## Numbers
 
-| number | what it counts | agent scripts | probes | target |
-| --- | --- | ---: | ---: | ---: |
-| M1 | non-volatile statements that match PostgreSQL 18 as written | 132 of 248 (53.2%) | 209 of 331 (63.1%) | not set |
-| M2 | errors of the language's own that name a next step | 41 of 48 (85.4%) | 92 of 106 (86.8%) | 100% |
-| M3 | silent differences | 0 | 0 | 0 |
+| number | what it counts | agent scripts | probes | memory tasks | Python libraries | target |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| M1 | non-volatile statements that match PostgreSQL 18 as written | 138 of 248 (55.6%) | 219 of 331 (66.2%) | 103 of 204 (50.5%) | 50 of 76 (65.8%) | not set |
+| M2 | errors of the language's own that name a next step | 36 of 42 (85.7%) | 83 of 96 (86.5%) | 79 of 85 (92.9%) | 17 of 18 (94.4%) | 100% |
+| M3 | silent differences | 0 | 0 | 1 | 4 | 0 |
 
 ## M1 by class
 
 One refused `CREATE TABLE` hides every later statement on its table, so the classes are counted apart.
 
-| class | agent scripts | probes |
-| --- | ---: | ---: |
-| schema | 19 of 33 (57.6%) | 60 of 81 (74.1%) |
-| write | 25 of 50 (50.0%) | 41 of 58 (70.7%) |
-| read | 66 of 114 (57.9%) | 82 of 157 (52.2%) |
-| transaction | 15 of 25 (60.0%) | 25 of 32 (78.1%) |
-| discovery | 7 of 26 (26.9%) | 1 of 3 (33.3%) |
-| all | 132 of 248 (53.2%) | 209 of 331 (63.1%) |
+| class | agent scripts | probes | memory tasks | Python libraries |
+| --- | ---: | ---: | ---: | ---: |
+| schema | 19 of 33 (57.6%) | 60 of 81 (74.1%) | 8 of 21 (38.1%) | 18 of 25 (72.0%) |
+| write | 25 of 50 (50.0%) | 43 of 58 (74.1%) | 21 of 33 (63.6%) | 15 of 22 (68.2%) |
+| read | 71 of 114 (62.3%) | 90 of 157 (57.3%) | 51 of 116 (44.0%) | 8 of 16 (50.0%) |
+| transaction | 15 of 25 (60.0%) | 25 of 32 (78.1%) | 18 of 26 (69.2%) | 4 of 4 (100.0%) |
+| discovery | 8 of 26 (30.8%) | 1 of 3 (33.3%) | 5 of 8 (62.5%) | 5 of 9 (55.6%) |
+| all | 138 of 248 (55.6%) | 219 of 331 (66.2%) | 103 of 204 (50.5%) | 50 of 76 (65.8%) |
 
 ## Every statement, by verdict
 
 Volatile statements are included here.
 
-| verdict | meaning | agent scripts | probes |
-| --- | --- | ---: | ---: |
-| same | the same columns, rows, and count as PostgreSQL, or the same SQLSTATE | 137 | 227 |
-| refused | the language fails where PostgreSQL succeeds | 48 | 98 |
-| other code | both fail, with different codes | 0 | 8 |
-| after an earlier failure | differs from PostgreSQL, and equals what PostgreSQL answers after it has run only what the language ran | 80 | 7 |
-| listed difference | succeeds with another answer that the list of kept differences names | 2 | 15 |
-| silent difference | succeeds where PostgreSQL answers otherwise or refuses | 0 | 0 |
-| all | | 267 | 355 |
+| verdict | meaning | agent scripts | probes | memory tasks | Python libraries |
+| --- | --- | ---: | ---: | ---: | ---: |
+| same | the same columns, rows, and count as PostgreSQL, or the same SQLSTATE | 143 | 237 | 104 | 61 |
+| refused | the language fails where PostgreSQL succeeds | 42 | 88 | 85 | 18 |
+| other code | both fail, with different codes | 0 | 8 | 0 | 0 |
+| after an earlier failure | differs from PostgreSQL, and equals what PostgreSQL answers after it has run only what the language ran | 80 | 7 | 22 | 7 |
+| listed difference | succeeds with another answer that the list of kept differences names | 2 | 15 | 0 | 1 |
+| silent difference | succeeds where PostgreSQL answers otherwise or refuses | 0 | 0 | 1 | 4 |
+| all | | 267 | 355 | 212 | 91 |
 
 ## M3: silent differences
 
-0 statements succeed where PostgreSQL answers otherwise or refuses, and are not in the list of kept differences. The rows of the agent scripts come first.
+5 statements succeed where PostgreSQL answers otherwise or refuses, and are not in the list of kept differences. The rows of the agent scripts come first.
+
+| id | statement | PostgreSQL 18 | `postgresql` |
+| --- | --- | --- | --- |
+| K262 | `SELECT indexname FROM pg_indexes WHERE schemaname = 'public' AND tablename = 'memory_tags' ORDER BY indexname` | `1 row: (memory_tags_pkey)` | `2 rows: (memory_tags[memory_id]) (memory_tags_pkey)` |
+| L02 | `select current_schema()` | `1 row: (public)` | `1 row: (postgresdb)` |
+| L30 | `SELECT pg_catalog.pg_namespace.nspname FROM pg_catalog.pg_namespace WHERE (pg_catalog.pg_namespace.nspname NOT ...` | `2 rows: (information_schema) (public)` | `1 row: (public)` |
+| L32 | `SELECT pg_catalog.pg_attribute.attname AS name, pg_catalog.format_type(pg_catalog.pg_attribute.atttypid, pg_ca ...` | `8 rows: (id, bigint, nextval('memories_id_seq'::regclass), t, memories, NULL, , NULL, NULL) (user_id, character varying(64), NULL, t, memories, NULL, ...` | `8 rows: (id, bigint, nextval('memories_id_seq'::regclass), t, memories, NULL, , NULL, NULL) (user_id, character varying(64), NULL, t, memories, NULL, ...` |
+| L37 | `SELECT pg_catalog.pg_opclass.oid, pg_catalog.pg_opclass.opcname FROM pg_catalog.pg_opclass WHERE NOT pg_catalo ...` | `58 rows: (10009, cidr_ops) (10010, cidr_ops) (10017, inet_ops) ...` | `no rows (oid, opcname)` |
 
 ## Kept differences
 
-17 statements succeed with another answer on purpose and are not in M3. Each has a line in [listed.tsv](../postgresw/src/test/resources/agentmeasure/listed.tsv) that names its place on the [differences page](postgresql-differences.md). A difference that is planned to change is not in the list.
+18 statements succeed with another answer on purpose and are not in M3. Each has a line in [listed.tsv](../postgresw/src/test/resources/agentmeasure/listed.tsv) that names its place on the [differences page](postgresql-differences.md). A difference that is planned to change is not in the list.
 
 | id | statement | listed as |
 | --- | --- | --- |
@@ -75,30 +83,31 @@ Volatile statements are included here.
 | D48 | `SELECT constraint_name, table_name, enforced FROM information_schema.table_constraints WHERE constraint_type = ...` | From the engine: a foreign key on a `LINK` column is listed as not enforced |
 | D51 | `SELECT column_name, data_type, is_nullable, column_default, is_identity FROM information_schema.columns WHERE ...` | Choices, 2 and 10: a record id is text and is reported as an identity column |
 | G11 | `SELECT version()` | Server version: 12.0, so that tools send what the language answers |
+| L01 | `select pg_catalog.version()` | Server version: 12.0, so that tools send what the language answers |
 
 ## M2: errors that name no next step
 
-21 errors of the language name no next step. Of all 154 errors of its own, 138 use the hint field of the protocol, and 49 of those hints say that there is no way yet. Names and values are taken out of the messages.
+26 errors of the language name no next step. Of all 241 errors of its own, 223 use the hint field of the protocol, and 94 of those hints say that there is no way yet. Names and values are taken out of the messages.
 
 | message | statements |
 | --- | ---: |
-| `CURRENT_USER is not supported by the postgresql language` | 2 |
+| `CURRENT_USER is not supported by the postgresql language` | 3 |
+| `relation "..." does not exist` | 3 |
+| `ARRAY is not supported by the postgresql language` | 2 |
+| `COMMENT is not supported by the postgresql language` | 2 |
+| `Error on parsing query: The catalog relation "..." is not supported by this server` | 2 |
 | `WITHIN GROUP is not supported by the postgresql language` | 2 |
-| `column "..." must appear in the GROUP BY clause or be used in an aggregate function` | 2 |
 | `insert or update on table "..." violates foreign key constraint on column "...": the value "..." is not a vertex of the table person` | 2 |
-| `relation "..." does not exist` | 2 |
-| `ARRAY is not supported by the postgresql language` | 1 |
-| `COMMENT is not supported by the postgresql language` | 1 |
+| `syntax error at or near "..."` | 2 |
 | `Error on executing query: prepared statement "..." does not exist` | 1 |
 | `Error on executing query: read-only transactions are not supported by this server: a transaction declared READ ONLY would still accept writes` | 1 |
 | `Error on executing query: transaction isolation level "..." is not supported here: transactions run at "..."` | 1 |
-| `Error on parsing query: The catalog relation "..." is not supported by this server` | 1 |
+| `Error on parsing bind message: Type with code 0 not supported for deserializing` | 1 |
 | `GRANT is not supported by the postgresql language` | 1 |
 | `LISTEN is not supported by the postgresql language` | 1 |
 | `Syntax error on parsing query: SQL syntax error at line 1, column 6: no viable alternative at input '...' ALTER TABLE acc ADD COLUMN extra text ^` | 1 |
 | `cannot cast type anyarray to text` | 1 |
-| `syntax error at or near "..."` | 1 |
-| all | 21 |
+| all | 26 |
 
 ## Rules
 
