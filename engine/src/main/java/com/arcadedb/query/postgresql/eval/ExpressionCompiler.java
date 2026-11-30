@@ -2545,8 +2545,8 @@ public final class ExpressionCompiler {
       if (v == null)
         return null;
       if (v instanceof PgInterval interval) {
-        final String field = DateUnits.read(unit, "interval", false);
-        return part ? (Object) interval.datePart(field) : interval.extract(field);
+        final String read = DateUnits.read(unit, "interval", false);
+        return part ? (Object) interval.datePart(read) : interval.extract(read);
       }
       return part ? (Object) Functions.datePart(unit, v) : Functions.extract(unit, v);
     }, value);
