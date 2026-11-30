@@ -21,11 +21,29 @@ package com.arcadedb.postgres;
 import com.arcadedb.exception.ArcadeDBException;
 
 public class PostgresProtocolException extends ArcadeDBException {
+  /** The SQLSTATE of a {@link #refusal}, {@code null} for any other failure. */
+  final String sqlState;
+
   public PostgresProtocolException(final String message) {
     super(message);
+    this.sqlState = null;
   }
 
   public PostgresProtocolException(final String message, final Throwable cause) {
     super(message, cause);
+    this.sqlState = null;
+  }
+
+  private PostgresProtocolException(final String message, final Throwable cause, final String sqlState) {
+    super(message, cause);
+    this.sqlState = sqlState;
+  }
+
+  /**
+   * A refusal of what a client sent that has a SQLSTATE of its own. The message is text this server wrote, with at most a number
+   * that the client sent, so the client reads it in production mode too.
+   */
+  static PostgresProtocolException refusal(final String sqlState, final String message) {
+    return new PostgresProtocolException(message, null, sqlState);
   }
 }

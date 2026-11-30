@@ -1,6 +1,10 @@
 name: Java CI - test
 
 on:
+  # Fork only (humemai/arcadedb#14): on the long-lived branch of the PostgreSQL-style SQL prototype the full suite runs only
+  # when it is started by hand (workflow_dispatch on that branch), at least once a day when the branch moved and before
+  # anything goes upstream. It takes about an hour on many runners, too much for every merge. Pull requests into that branch
+  # and merges to it get the fast PostgreSQL workflows. Drop this comment when anything goes upstream.
   workflow_dispatch:
   pull_request:
     branches:
@@ -145,6 +149,12 @@ jobs:
           distribution: "temurin"
           java-version: 21
 
+      # Fork only: Maven Central answers the shared runners with HTTP 429. The caches here were filled under the id central.
+      - name: Send Maven Central through the mirror
+        uses: ./.github/actions/pg-maven-mirror
+        with:
+          repository-id: central
+
       - name: Cache local Maven repository
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -244,6 +254,12 @@ jobs:
           distribution: "temurin"
           java-version: 21
           cache: "maven"
+
+      # Fork only: Maven Central answers the shared runners with HTTP 429. The caches here were filled under the id central.
+      - name: Send Maven Central through the mirror
+        uses: ./.github/actions/pg-maven-mirror
+        with:
+          repository-id: central
 
       - name: Download ArcadeDB Maven artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -388,6 +404,12 @@ jobs:
           java-version: 21
           cache: "maven"
 
+      # Fork only: Maven Central answers the shared runners with HTTP 429. The caches here were filled under the id central.
+      - name: Send Maven Central through the mirror
+        uses: ./.github/actions/pg-maven-mirror
+        with:
+          repository-id: central
+
       - name: Download ArcadeDB Maven artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -501,6 +523,12 @@ jobs:
           java-version: 21
           cache: "maven"
 
+      # Fork only: Maven Central answers the shared runners with HTTP 429. The caches here were filled under the id central.
+      - name: Send Maven Central through the mirror
+        uses: ./.github/actions/pg-maven-mirror
+        with:
+          repository-id: central
+
       - name: Download ArcadeDB Maven artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -592,6 +620,12 @@ jobs:
           distribution: "temurin"
           java-version: 21
           cache: "maven"
+
+      # Fork only: Maven Central answers the shared runners with HTTP 429. The caches here were filled under the id central.
+      - name: Send Maven Central through the mirror
+        uses: ./.github/actions/pg-maven-mirror
+        with:
+          repository-id: central
 
       - name: Download ArcadeDB Maven artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -730,6 +764,12 @@ jobs:
           java-version: 21
           cache: "maven"
 
+      # Fork only: Maven Central answers the shared runners with HTTP 429. The caches here were filled under the id central.
+      - name: Send Maven Central through the mirror
+        uses: ./.github/actions/pg-maven-mirror
+        with:
+          repository-id: central
+
       - name: Download ArcadeDB Maven artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -808,6 +848,12 @@ jobs:
           java-version: 21
           cache: "maven"
 
+      # Fork only: Maven Central answers the shared runners with HTTP 429. The caches here were filled under the id central.
+      - name: Send Maven Central through the mirror
+        uses: ./.github/actions/pg-maven-mirror
+        with:
+          repository-id: central
+
       - name: Download ArcadeDB Maven artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -843,6 +889,12 @@ jobs:
           distribution: "temurin"
           java-version: 21
           cache: "maven"
+
+      # Fork only: Maven Central answers the shared runners with HTTP 429. The caches here were filled under the id central.
+      - name: Send Maven Central through the mirror
+        uses: ./.github/actions/pg-maven-mirror
+        with:
+          repository-id: central
 
       - name: Download ArcadeDB Maven artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -1341,6 +1393,9 @@ jobs:
       && needs.vector-unit-tests.result != 'skipped'
       && needs.opencypher-tck-tests.result != 'skipped'
       && needs.integration-tests.result != 'skipped' }}
+    # A fork has no Codacy token, and the reporter fails without one: its step is skipped there.
+    env:
+      HAS_CODACY_TOKEN: ${{ secrets.CODACY_PROJECT_TOKEN != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -1422,6 +1477,7 @@ jobs:
             integration-tests-rest=integration-coverage-rest
 
       - name: Codacy coverage reporter
+        if: env.HAS_CODACY_TOKEN == 'true'
         uses: codacy/codacy-coverage-reporter-action@89d6c85cfafaec52c72b6c5e8b2878d33104c699 # v1.3.0
         with:
           language: java

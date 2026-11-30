@@ -189,6 +189,9 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
   static String resolveOfType(final LocalSchema schema, final String ownerName, final String propertyName, final Type type,
       final String ofType) {
     String resolved = ofType;
+    if (type == Type.JSON || (type == Type.LIST || type == Type.MAP) && Type.getTypeByName(ofType) == Type.JSON)
+      throw new SchemaException("Error on set property " + ownerName + "." + propertyName
+          + ": a JSON property takes no OF, and JSON is no element type. Declare the property as JSON");
     if (type == Type.LIST || type == Type.MAP) {
       // a scalar is normalised whenever it is set, the load included: the load depends on it
       if (Type.getTypeByName(ofType) != null)

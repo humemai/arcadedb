@@ -884,6 +884,8 @@ public class LocalDocumentType implements DocumentType {
    */
   public void rename(final String newName) {
     checkForSchemaMutation();
+    // fork issue #228: a foreign key refers to a type by its name
+    schema.getForeignKeys().checkRenamable(name);
 
     // Refused rather than nested (issue #9891): this thread is already inside a rename of this type, which publishes once
     // with what it moved, so a rename() from in there would either publish a second time from inside the first one's
@@ -1758,6 +1760,10 @@ public class LocalDocumentType implements DocumentType {
         throw new AlreadyExistsException(AlreadyExistsException.Kind.PROPERTY,
             "Cannot create the property '" + propertyName + "' in type '" + name + "' as " + describeKind(propertyType, resolvedOfType)
                 + otherKindReason(otherKind));
+
+      // not while the schema loads: what it holds was checked when it was made
+      if (propertyType == Type.JSON && !schema.isReadingFromFile())
+        JsonValues.checkNotIndexed(this, propertyName);
 
       // The construction stays HERE, after the checks and inside the callback, although the constructor reaches
       // Dictionary.getIdByName(name, true) - which, for a name the dictionary has not seen, opens and commits a

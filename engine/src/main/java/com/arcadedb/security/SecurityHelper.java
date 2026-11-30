@@ -104,6 +104,33 @@ public final class SecurityHelper {
   }
 
   /**
+   * Refuses a user who may not read every record of {@code type}, of its subtypes too when {@code polymorphic}, in the words of
+   * PostgreSQL: {@code permission denied for table t}. A caller asks before it looks anything up, so the answer does not say what
+   * the type holds. No bound user means allow, as for {@link #canAccessFile}.
+   *
+   * @param name the name the refusal writes, which is the one the caller wrote where there is one
+   */
+  public static void requireReadOfTable(final DatabaseInternal database, final DocumentType type, final boolean polymorphic,
+      final String name) {
+    if (!canReadTable(database, type, polymorphic))
+      throw new SecurityException("permission denied for table " + name);
+  }
+
+  /** Whether the user bound to the context may read every record of {@code type}, as {@link #requireReadOfTable} asks. */
+  public static boolean canReadTable(final DatabaseInternal database, final DocumentType type, final boolean polymorphic) {
+    final SecurityDatabaseUser user = currentUser(database);
+    if (user == null || type == null)
+      return true;
+    final List<Integer> bucketIds = type.getBucketIds(polymorphic);
+    if (bucketIds.isEmpty())
+      return user.requestAccessOnType(type.getName(), SecurityDatabaseUser.ACCESS.READ_RECORD);
+    for (final int fileId : bucketIds)
+      if (!user.requestAccessOnFile(fileId, SecurityDatabaseUser.ACCESS.READ_RECORD))
+        return false;
+    return true;
+  }
+
+  /**
    * Same as {@link #checkAccessOnType(DatabaseInternal, DocumentType, SecurityDatabaseUser.ACCESS)}, resolving the
    * type that owns {@code index} first. A manual index (bound to no type) is a no-op: there is no type to gate.
    * <p>

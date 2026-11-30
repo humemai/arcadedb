@@ -1,0 +1,713 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.query.postgresql.eval;
+
+import com.arcadedb.serializer.json.JSONObject;
+
+import java.math.BigDecimal;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * The SQL/JSON path language of PostgreSQL ({@code jsonpath}), the part that agents and their libraries write (fork issue #390):
+ * {@code lax} and {@code strict}, {@code $}, {@code @}, variables, literals, {@code .key}, {@code ."key"}, {@code .*},
+ * {@code [*]}, subscripts with {@code last}, filters {@code ? (...)}, the comparisons, {@code &&}, {@code ||}, {@code !},
+ * {@code exists (...)} and {@code starts with}. LangChain's PGVector filters are {@code jsonb_path_match} of
+ * {@code $.key <op> $value}. Item methods, arithmetic, ranges ({@code to}), {@code **}, {@code like_regex} and
+ * {@code is unknown} are refused with {@code 0A000}.
+ * <p>
+ * The answers follow {@code jsonpath_exec.c} of PostgreSQL 18: in lax mode an array is unwrapped where an object or a comparison is
+ * expected and a missing key gives no item; in strict mode those are errors, which a predicate reads as unknown and the silent
+ * calls (the operators {@code @?} and {@code @@}, and the argument {@code silent}) as no answer.
+ */
+public final class JsonPath {
+  private sealed interface Node permits Root, Current, Variable, Literal, Path, Compare, StartsWith, Exists, And, Or, Not {
+  }
+
+  private record Root() implements Node {
+  }
+
+  private record Current() implements Node {
+  }
+
+  private record Variable(String name) implements Node {
+  }
+
+  /** @param value a {@link String}, a {@link BigDecimal}, a {@link Boolean} or {@link JSONObject#NULL} */
+  private record Literal(Object value) implements Node {
+  }
+
+  private record Path(Node start, List<Step> steps) implements Node {
+  }
+
+  private record Compare(String operator, Node left, Node right) implements Node {
+  }
+
+  private record StartsWith(Node left, Node prefix) implements Node {
+  }
+
+  private record Exists(Node path) implements Node {
+  }
+
+  private record And(Node left, Node right) implements Node {
+  }
+
+  private record Or(Node left, Node right) implements Node {
+  }
+
+  private record Not(Node operand) implements Node {
+  }
+
+  private sealed interface Step permits Member, AnyMember, AnyElement, Elements, Filter {
+  }
+
+  private record Member(String key) implements Step {
+  }
+
+  private record AnyMember() implements Step {
+  }
+
+  private record AnyElement() implements Step {
+  }
+
+  /** @param indexes for each subscript the offset, from the end when {@code fromLast} */
+  private record Elements(List<long[]> indexes) implements Step {
+  }
+
+  private record Filter(Node predicate) implements Step {
+  }
+
+  /** A structural error of strict mode, which a predicate reads as unknown and a silent call as no answer. */
+  private static final class Failure extends RuntimeException {
+    private final String sqlState;
+
+    private Failure(final String sqlState, final String message) {
+      super(message, null, false, false);
+      this.sqlState = sqlState;
+    }
+  }
+
+  private final boolean strict;
+  private final Node    root;
+
+  private JsonPath(final boolean strict, final Node root) {
+    this.strict = strict;
+    this.root = root;
+  }
+
+  // ------------------------------------------------------------------------------------------------ parsing
+
+  /**
+   * The path the text writes.
+   *
+   * @throws PostgreSQLEvaluationException {@code 42601} for a text that is no path, {@code 0A000} for a part the language lacks
+   */
+  public static JsonPath parse(final String text) {
+    return new Parser(text).path();
+  }
+
+  private static final class Parser {
+    private final String text;
+    private int          at;
+
+    private Parser(final String text) {
+      this.text = text;
+    }
+
+    private JsonPath path() {
+      boolean strict = false;
+      if (word("strict"))
+        strict = true;
+      else
+        word("lax");
+      final Node root = or();
+      space();
+      if (at < text.length())
+        throw syntax();
+      return new JsonPath(strict, root);
+    }
+
+    private Node or() {
+      Node left = and();
+      while (symbol("||"))
+        left = new Or(predicate(left), predicate(and()));
+      return left;
+    }
+
+    private Node and() {
+      Node left = not();
+      while (symbol("&&"))
+        left = new And(predicate(left), predicate(not()));
+      return left;
+    }
+
+    private Node not() {
+      space();
+      if (peek('!') && !text.startsWith("!=", at)) {
+        at++;
+        expect('(');
+        final Node operand = or();
+        expect(')');
+        return new Not(predicate(operand));
+      }
+      final Node left = primary();
+      for (final String operator : new String[] { "==", "!=", "<>", "<=", ">=", "<", ">" })
+        if (symbol(operator))
+          return new Compare(operator, value(left), value(primary()));
+      if (word("starts")) {
+        if (!word("with"))
+          throw syntax();
+        return new StartsWith(value(left), value(primary()));
+      }
+      if (word("like_regex"))
+        throw unsupported("like_regex", "compare with == or use starts with");
+      if (word("is"))
+        throw unsupported("is unknown", null);
+      space();
+      if (at < text.length() && "+-*/%".indexOf(text.charAt(at)) >= 0)
+        throw unsupported("arithmetic", "compute in SQL on the value that ->> or jsonb_path_query_first gives");
+      return left;
+    }
+
+    private Node primary() {
+      space();
+      if (peek('(')) {
+        at++;
+        final Node inner = or();
+        expect(')');
+        return inner;
+      }
+      final int start = at;
+      if (word("exists")) {
+        space();
+        if (peek('(')) {
+          at++;
+          final Node path = or();
+          expect(')');
+          return new Exists(value(path));
+        }
+        at = start;
+      }
+      final Node first;
+      if (peek('$')) {
+        at++;
+        if (peek('"'))
+          first = new Variable(string());
+        else if (at < text.length() && isKeyChar(text.charAt(at)))
+          first = new Variable(key());
+        else
+          first = new Root();
+      } else if (peek('@')) {
+        at++;
+        first = new Current();
+      } else if (peek('"'))
+        return new Literal(string());
+      else if (at < text.length() && (Character.isDigit(text.charAt(at)) || text.charAt(at) == '-' || text.charAt(at) == '.'))
+        return new Literal(number());
+      else if (word("true"))
+        return new Literal(Boolean.TRUE);
+      else if (word("false"))
+        return new Literal(Boolean.FALSE);
+      else if (word("null"))
+        return new Literal(JSONObject.NULL);
+      else
+        throw syntax();
+      final List<Step> steps = new ArrayList<>();
+      while (true) {
+        space();
+        if (peek('.')) {
+          at++;
+          if (peek('*')) {
+            at++;
+            if (peek('*'))
+              throw unsupported("The accessor **", "name each level, as in $.a.b");
+            steps.add(new AnyMember());
+          } else if (peek('"'))
+            steps.add(new Member(string()));
+          else if (at < text.length() && isKeyChar(text.charAt(at))) {
+            final String key = key();
+            space();
+            if (peek('('))
+              throw unsupported("The jsonpath method ." + key + "()",
+                  "read the value with jsonb_path_query_first and use the SQL functions on it, as in jsonb_typeof or jsonb_array_length");
+            steps.add(new Member(key));
+          } else
+            throw syntax();
+        } else if (peek('[')) {
+          at++;
+          space();
+          if (peek('*')) {
+            at++;
+            expect(']');
+            steps.add(new AnyElement());
+            continue;
+          }
+          final List<long[]> indexes = new ArrayList<>();
+          do {
+            space();
+            final long[] index = word("last") ? new long[] { 1, symbol("-") ? integer() : 0 } : new long[] { 0, integer() };
+            if (word("to"))
+              throw unsupported("A range of subscripts", "write the subscripts one by one, as in $[0, 1, 2]");
+            indexes.add(index);
+          } while (symbol(","));
+          expect(']');
+          steps.add(new Elements(indexes));
+        } else if (peek('?')) {
+          at++;
+          expect('(');
+          final Node predicate = or();
+          expect(')');
+          steps.add(new Filter(predicate(predicate)));
+        } else
+          break;
+      }
+      return steps.isEmpty() ? first : new Path(first, steps);
+    }
+
+    private Node predicate(final Node node) {
+      if (node instanceof Compare || node instanceof StartsWith || node instanceof Exists || node instanceof And || node instanceof Or
+          || node instanceof Not)
+        return node;
+      throw syntax();
+    }
+
+    private Node value(final Node node) {
+      if (node instanceof Compare || node instanceof StartsWith || node instanceof Exists || node instanceof And || node instanceof Or
+          || node instanceof Not)
+        throw syntax();
+      return node;
+    }
+
+    private long integer() {
+      space();
+      final int start = at;
+      while (at < text.length() && Character.isDigit(text.charAt(at)))
+        at++;
+      if (start == at)
+        throw syntax();
+      return Long.parseLong(text.substring(start, at));
+    }
+
+    private BigDecimal number() {
+      final int start = at;
+      if (peek('-'))
+        at++;
+      while (at < text.length() && (Character.isDigit(text.charAt(at)) || text.charAt(at) == '.'))
+        at++;
+      if (at < text.length() && (text.charAt(at) == 'e' || text.charAt(at) == 'E')) {
+        at++;
+        if (at < text.length() && (text.charAt(at) == '+' || text.charAt(at) == '-'))
+          at++;
+        while (at < text.length() && Character.isDigit(text.charAt(at)))
+          at++;
+      }
+      try {
+        return new BigDecimal(text.substring(start, at));
+      } catch (final NumberFormatException e) {
+        at = start;
+        throw syntax();
+      }
+    }
+
+    private String string() {
+      final StringBuilder out = new StringBuilder();
+      at++;
+      while (at < text.length() && text.charAt(at) != '"') {
+        char c = text.charAt(at++);
+        if (c == '\\' && at < text.length()) {
+          c = text.charAt(at++);
+          switch (c) {
+          case 'b' -> out.append('\b');
+          case 'f' -> out.append('\f');
+          case 'n' -> out.append('\n');
+          case 'r' -> out.append('\r');
+          case 't' -> out.append('\t');
+          case 'v' -> out.append('\u000B');
+          case 'u' -> {
+            if (at + 4 > text.length())
+              throw syntax();
+            out.append((char) Integer.parseInt(text.substring(at, at + 4), 16));
+            at += 4;
+          }
+          default -> out.append(c);
+          }
+        } else
+          out.append(c);
+      }
+      if (at >= text.length())
+        throw new PostgreSQLEvaluationException("42601", "unterminated quoted string at end of jsonpath input");
+      at++;
+      return out.toString();
+    }
+
+    private String key() {
+      final int start = at;
+      while (at < text.length() && isKeyChar(text.charAt(at)))
+        at++;
+      return text.substring(start, at);
+    }
+
+    private static boolean isKeyChar(final char c) {
+      return Character.isLetterOrDigit(c) || c == '_' || c > 127;
+    }
+
+    private void space() {
+      while (at < text.length() && Character.isWhitespace(text.charAt(at)))
+        at++;
+    }
+
+    private boolean peek(final char c) {
+      return at < text.length() && text.charAt(at) == c;
+    }
+
+    private boolean symbol(final String symbol) {
+      space();
+      if (!text.startsWith(symbol, at))
+        return false;
+      at += symbol.length();
+      return true;
+    }
+
+    /** The keyword, as a whole word in any case. */
+    private boolean word(final String word) {
+      space();
+      final int end = at + word.length();
+      if (end > text.length() || !text.substring(at, end).equalsIgnoreCase(word) || end < text.length() && isKeyChar(text.charAt(end)))
+        return false;
+      at = end;
+      return true;
+    }
+
+    private void expect(final char c) {
+      space();
+      if (!peek(c))
+        throw syntax();
+      at++;
+    }
+
+    private PostgreSQLEvaluationException syntax() {
+      space();
+      if (at >= text.length())
+        return new PostgreSQLEvaluationException("42601", "syntax error at end of jsonpath input");
+      int end = at + 1;
+      while (end < text.length() && isKeyChar(text.charAt(at)) && isKeyChar(text.charAt(end)))
+        end++;
+      return new PostgreSQLEvaluationException("42601", "syntax error at or near \"" + text.substring(at, end)
+          + "\" of jsonpath input");
+    }
+
+    private static RuntimeException unsupported(final String what, final String hint) {
+      return PostgreSQLEvaluationException.unsupported(what + " in a jsonpath is not supported by the postgresql language"
+          + (hint == null ? "" : ". Hint: " + hint));
+    }
+  }
+
+  // ------------------------------------------------------------------------------------------------ evaluation
+
+  /** {@code jsonb_path_exists}: whether the path gives an item; {@code null} for an error of a silent call. */
+  public Boolean exists(final Object document, final Object vars, final boolean silent) {
+    try {
+      return !new Run(document, vars).items(root, null).isEmpty();
+    } catch (final Failure failure) {
+      if (silent)
+        return null;
+      throw new PostgreSQLEvaluationException(failure.sqlState, failure.getMessage());
+    }
+  }
+
+  /** {@code jsonb_path_match}: the one boolean the path gives; {@code null} for the JSON null and for an error of a silent call. */
+  public Boolean match(final Object document, final Object vars, final boolean silent) {
+    final List<Object> items;
+    try {
+      items = new Run(document, vars).items(root, null);
+    } catch (final Failure failure) {
+      if (silent)
+        return null;
+      throw new PostgreSQLEvaluationException(failure.sqlState, failure.getMessage());
+    }
+    if (items.size() == 1) {
+      final Object item = Jsonb.view(items.getFirst());
+      if (item instanceof Boolean result)
+        return result;
+      if (item == JSONObject.NULL)
+        return null;
+    }
+    if (silent)
+      return null;
+    throw new PostgreSQLEvaluationException("22038", "single boolean result is expected");
+  }
+
+  /** {@code jsonb_path_query}: the items as {@code jsonb} values; none for an error of a silent call. */
+  public List<Object> query(final Object document, final Object vars, final boolean silent) {
+    try {
+      final List<Object> items = new Run(document, vars).items(root, null);
+      final List<Object> out = new ArrayList<>(items.size());
+      for (final Object item : items)
+        out.add(Jsonb.wrap(item));
+      return out;
+    } catch (final Failure failure) {
+      if (silent)
+        return List.of();
+      throw new PostgreSQLEvaluationException(failure.sqlState, failure.getMessage());
+    }
+  }
+
+  /** {@code jsonb_path_query_array}: the items in one array. */
+  public Object queryArray(final Object document, final Object vars, final boolean silent) {
+    final List<Object> array = new ArrayList<>();
+    for (final Object item : query(document, vars, silent))
+      array.add(Jsonb.view(item));
+    return array;
+  }
+
+  /** {@code jsonb_path_query_first}: the first item, SQL {@code NULL} for none. */
+  public Object queryFirst(final Object document, final Object vars, final boolean silent) {
+    final List<Object> items = query(document, vars, silent);
+    return items.isEmpty() ? null : items.getFirst();
+  }
+
+  /** One evaluation over a document and its variables. */
+  private final class Run {
+    private final Object document;
+    private final Map<?, ?> vars;
+
+    private Run(final Object document, final Object vars) {
+      this.document = document;
+      if (vars == null)
+        this.vars = Map.of();
+      else if (Jsonb.view(vars) instanceof Map<?, ?> object)
+        this.vars = object;
+      else
+        throw new PostgreSQLEvaluationException("22023", "\"vars\" argument is not an object");
+    }
+
+    private List<Object> items(final Node node, final Object current) {
+      final List<Object> out = new ArrayList<>();
+      switch (node) {
+      case Root ignored -> out.add(document);
+      case Current ignored -> out.add(current);
+      case Variable variable -> {
+        if (!vars.containsKey(variable.name()))
+          throw new PostgreSQLEvaluationException("42704", "could not find jsonpath variable \"" + variable.name() + "\"");
+        out.add(vars.get(variable.name()));
+      }
+      case Literal literal -> out.add(literal.value());
+      case Path path -> {
+        List<Object> items = items(path.start(), current);
+        for (final Step step : path.steps()) {
+          final List<Object> next = new ArrayList<>();
+          for (final Object item : items)
+            apply(step, Jsonb.view(item), next, true);
+          items = next;
+        }
+        out.addAll(items);
+      }
+      default -> {
+        final Boolean result = predicate(node, current);
+        out.add(result == null ? JSONObject.NULL : result);
+      }
+      }
+      return out;
+    }
+
+    private void apply(final Step step, final Object item, final List<Object> out, final boolean unwrap) {
+      if (!strict && unwrap && item instanceof List<?> array && !(step instanceof AnyElement) && !(step instanceof Elements)) {
+        for (final Object element : array)
+          apply(step, Jsonb.view(element), out, false);
+        return;
+      }
+      switch (step) {
+      case Member member -> {
+        if (item instanceof Map<?, ?> object) {
+          if (object.containsKey(member.key()))
+            out.add(object.get(member.key()));
+          else if (strict)
+            throw new Failure("2203A", "JSON object does not contain key \"" + member.key() + "\"");
+        } else if (strict)
+          throw new Failure("2203A", "jsonpath member accessor can only be applied to an object");
+      }
+      case AnyMember ignored -> {
+        if (item instanceof Map<?, ?> object) {
+          // the members in the order of jsonb, as PostgreSQL gives them
+          final List<String> keys = new ArrayList<>();
+          for (final Object key : object.keySet())
+            keys.add(String.valueOf(key));
+          keys.sort(Jsonb::compareKeys);
+          for (final String key : keys)
+            out.add(object.get(key));
+        } else if (strict)
+          throw new Failure("2203C", "jsonpath wildcard member accessor can only be applied to an object");
+      }
+      case AnyElement ignored -> {
+        if (item instanceof List<?> array)
+          out.addAll(array);
+        else if (!strict)
+          out.add(item);
+        else
+          throw new Failure("22039", "jsonpath wildcard array accessor can only be applied to an array");
+      }
+      case Elements elements -> {
+        final List<?> array;
+        if (item instanceof List<?> list)
+          array = list;
+        else if (!strict)
+          array = List.of(item);
+        else
+          throw new Failure("22039", "jsonpath array accessor can only be applied to an array");
+        for (final long[] index : elements.indexes()) {
+          final long position = index[0] == 1 ? array.size() - 1 - index[1] : index[1];
+          if (position >= 0 && position < array.size())
+            out.add(array.get((int) position));
+          else if (strict)
+            throw new Failure("22033", "jsonpath array subscript is out of bounds");
+        }
+      }
+      case Filter filter -> {
+        if (Boolean.TRUE.equals(predicate(filter.predicate(), item)))
+          out.add(item);
+      }
+      }
+    }
+
+    /** {@code TRUE}, {@code FALSE}, or {@code null} for unknown. */
+    private Boolean predicate(final Node node, final Object current) {
+      switch (node) {
+      case And and -> {
+        final Boolean left = predicate(and.left(), current);
+        if (Boolean.FALSE.equals(left))
+          return false;
+        final Boolean right = predicate(and.right(), current);
+        return Boolean.FALSE.equals(right) ? Boolean.FALSE : left == null || right == null ? null : Boolean.TRUE;
+      }
+      case Or or -> {
+        final Boolean left = predicate(or.left(), current);
+        if (Boolean.TRUE.equals(left))
+          return true;
+        final Boolean right = predicate(or.right(), current);
+        return Boolean.TRUE.equals(right) ? Boolean.TRUE : left == null || right == null ? null : Boolean.FALSE;
+      }
+      case Not not -> {
+        final Boolean operand = predicate(not.operand(), current);
+        return operand == null ? null : !operand;
+      }
+      case Exists exists -> {
+        try {
+          return !items(exists.path(), current).isEmpty();
+        } catch (final Failure failure) {
+          return null;
+        }
+      }
+      case Compare compare -> {
+        return pairs(compare.left(), compare.right(), current, (left, right) -> compare(compare.operator(), left, right));
+      }
+      case StartsWith startsWith -> {
+        return pairs(startsWith.left(), startsWith.prefix(), current,
+            (left, right) -> left instanceof String text && right instanceof String prefix ? text.startsWith(prefix) : null);
+      }
+      default -> throw new IllegalStateException("Not a predicate: " + node);
+      }
+    }
+
+    /** Any pair of the two sides for which the test holds, as {@code executePredicate} of PostgreSQL. */
+    private Boolean pairs(final Node leftNode, final Node rightNode, final Object current,
+        final java.util.function.BiFunction<Object, Object, Boolean> test) {
+      final List<Object> lefts;
+      final List<Object> rights;
+      try {
+        lefts = operand(leftNode, current);
+        rights = operand(rightNode, current);
+      } catch (final Failure failure) {
+        return null;
+      }
+      boolean found = false;
+      boolean error = false;
+      for (final Object left : lefts)
+        for (final Object right : rights) {
+          final Boolean result = test.apply(left, right);
+          if (result == null) {
+            if (strict)
+              return null;
+            error = true;
+          } else if (result) {
+            if (!strict)
+              return true;
+            found = true;
+          }
+        }
+      return found ? Boolean.TRUE : error ? null : Boolean.FALSE;
+    }
+
+    /** The items of a side of a comparison, an array unwrapped in lax mode. */
+    private List<Object> operand(final Node node, final Object current) {
+      final List<Object> out = new ArrayList<>();
+      for (final Object item : items(node, current)) {
+        final Object view = Jsonb.view(item);
+        if (!strict && view instanceof List<?> array)
+          for (final Object element : array)
+            out.add(Jsonb.view(element));
+        else
+          out.add(view);
+      }
+      return out;
+    }
+  }
+
+  /** {@code compareItems} of PostgreSQL: {@code null} for items that cannot be compared. */
+  private static Boolean compare(final String operator, final Object left, final Object right) {
+    final boolean leftNull = left == JSONObject.NULL;
+    final boolean rightNull = right == JSONObject.NULL;
+    final int order;
+    if (leftNull || rightNull) {
+      if (leftNull != rightNull)
+        return "!=".equals(operator) || "<>".equals(operator);
+      order = 0;
+    } else if (left instanceof Boolean a && right instanceof Boolean b)
+      order = Boolean.compare(a, b);
+    else if (left instanceof BigDecimal a && right instanceof BigDecimal b)
+      order = a.compareTo(b);
+    else if (left instanceof String a && right instanceof String b)
+      order = codePoints(a, b);
+    else
+      return null;
+    return switch (operator) {
+      case "==" -> order == 0;
+      case "!=", "<>" -> order != 0;
+      case "<" -> order < 0;
+      case "<=" -> order <= 0;
+      case ">" -> order > 0;
+      default -> order >= 0;
+    };
+  }
+
+  /** The order of the code points, which is the order of the bytes of UTF-8 that PostgreSQL compares. */
+  private static int codePoints(final String left, final String right) {
+    int i = 0;
+    int j = 0;
+    while (i < left.length() && j < right.length()) {
+      final int a = left.codePointAt(i);
+      final int b = right.codePointAt(j);
+      if (a != b)
+        return Integer.compare(a, b);
+      i += Character.charCount(a);
+      j += Character.charCount(b);
+    }
+    return Integer.compare(left.length() - i, right.length() - j);
+  }
+}

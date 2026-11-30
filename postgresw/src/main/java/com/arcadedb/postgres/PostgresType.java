@@ -27,14 +27,19 @@ import com.arcadedb.database.Record;
 import com.arcadedb.query.opencypher.temporal.CypherDuration;
 import com.arcadedb.query.opencypher.temporal.CypherTemporalValue;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
+import com.arcadedb.query.postgresql.eval.Casts;
+import com.arcadedb.query.postgresql.eval.PgInterval;
+import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.schema.Type;
 import com.arcadedb.serializer.JsonSerializer;
 import com.arcadedb.serializer.json.JSONArray;
+import com.arcadedb.serializer.json.JSONFactory;
 import com.arcadedb.serializer.json.JSONObject;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonParser;
+import com.google.gson.JsonPrimitive;
 import com.google.gson.Strictness;
 import com.google.gson.stream.JsonReader;
 import com.google.gson.stream.JsonToken;
@@ -57,6 +62,7 @@ import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeFormatterBuilder;
 import java.time.format.DateTimeParseException;
 import java.time.format.ResolverStyle;
+import java.time.format.SignStyle;
 import java.time.temporal.ChronoField;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -157,7 +163,17 @@ public enum PostgresType {
   ARRAY_JSONB(3807, "_jsonb", 3802, 0, Collection.class, -1, value -> parseArrayFromString(value, s -> s)),
   ARRAY_NAME(1003, "_name", 19, 0, Collection.class, -1, value -> parseArrayFromString(value, s -> s)),
   ARRAY_OID(1028, "_oid", 26, 0, Collection.class, -1, value -> parseArrayFromString(value, Long::parseLong)),
-  ARRAY_INT2VECTOR(1006, "_int2vector", 22, 0, Collection.class, -1, value -> parseArrayFromString(value, s -> s));
+  ARRAY_INT2VECTOR(1006, "_int2vector", 22, 0, Collection.class, -1, value -> parseArrayFromString(value, s -> s)),
+  // uuid (fork issue #225): a column of the postgresql language, and a parameter of any language
+  UUID(2950, "uuid", 0, 2951, java.util.UUID.class, 16, PostgresType::parseUuidText),
+  ARRAY_UUID(2951, "_uuid", 2950, 0, Collection.class, -1, value -> parseArrayFromString(value, PostgresType::parseUuidText)),
+  // the pseudo-type of a function that answers nothing (fork issue #422): the empty text, and no bytes in binary
+  VOID(2278, "void", 0, 0, String.class, 4, value -> value);
+
+  /** The text of a uuid in any form PostgreSQL reads, as the input function of the {@code postgresql} language reads it. */
+  private static java.util.UUID parseUuidText(final String value) {
+    return java.util.UUID.fromString((String) Casts.parse(value, PgType.UUID));
+  }
 
   private static final Map<Integer, PostgresType> CODE_MAP = Arrays.stream(values())
       .collect(Collectors.toMap(type -> type.code, type -> type));
@@ -218,8 +234,11 @@ public enum PostgresType {
       .appendFraction(ChronoField.NANO_OF_SECOND, 0, 6, true).toFormatter();
   private static final DateTimeFormatter POSTGRES_TIMETZ_OUTPUT      = new DateTimeFormatterBuilder().append(POSTGRES_TIME_OUTPUT)
       .appendOffset("+HH:mm", "+00").toFormatter();
-  private static final DateTimeFormatter POSTGRES_TIMESTAMPTZ_OUTPUT = new DateTimeFormatterBuilder().appendPattern("uuuu-MM-dd ")
-      .append(POSTGRES_TIMETZ_OUTPUT).toFormatter();
+  // The offset of a timestamptz has seconds where the zone has them, as before standard time (+08:27:52), and a year before 1 is
+  // written with BC after it (fork issue #270)
+  private static final DateTimeFormatter POSTGRES_TIMESTAMPTZ_OUTPUT = new DateTimeFormatterBuilder()
+      .appendValue(ChronoField.YEAR_OF_ERA, 4, 10, SignStyle.NORMAL).appendPattern("-MM-dd ").append(POSTGRES_TIME_OUTPUT)
+      .appendOffset("+HH:mm:ss", "+00").appendText(ChronoField.ERA, Map.of(0L, " BC", 1L, "")).toFormatter();
   // PostgreSQL's uuid, which only a bound parameter carries here: no column is announced under it (issue #11838)
   private static final int               UUID_CODE                   = 2950;
 
@@ -624,14 +643,18 @@ public enum PostgresType {
   private static final int NUMERIC_POS_SIGN    = 0x0000;
   private static final int NUMERIC_NEG_SIGN    = 0x4000;
   private static final int NUMERIC_NAN_SIGN    = 0xC000;
-  // PostgreSQL's own cap (NUMERIC_MAX_RESULT_SCALE-derived) on digit groups in one value; a declared count
-  // above this cannot be a value this codec produced, only a malformed or adversarial payload.
-  private static final int NUMERIC_MAX_DIGITS  = 4000;
-  // The largest bit length a BigInteger with NUMERIC_MAX_DIGITS * NUMERIC_DIGIT_WIDTH (16000) decimal digits
-  // can have: ceil(16000 * log2(10)) = ceil(16000 * 3.321928094887362) = 53151. Any BigInteger past this bound
-  // has more than 16000 decimal digits, guaranteed - checking bitLength() (already computed, effectively O(1))
-  // catches that before putNumericBinary calls toString() on it, which is not.
-  private static final int NUMERIC_MAX_UNSCALED_BITS = 53151;
+  private static final int NUMERIC_PINF_SIGN   = 0xD000;
+  private static final int NUMERIC_NINF_SIGN   = 0xF000;
+  // What the encoder writes and the decoder reads is what PostgreSQL's numeric holds (fork issues #171 and #174): 131072
+  // decimal digits before the decimal point, which is a weight of at most Short.MAX_VALUE, and 16383 after it
+  // (NUMERIC_DSCALE_MAX). A value without zero groups around it then has at most 32768 + 4096 digits, which the unsigned
+  // 16-bit field of the digit count holds.
+  private static final int NUMERIC_MAX_INTEGER_DIGITS = NUMERIC_DIGIT_WIDTH * (Short.MAX_VALUE + 1);
+  private static final int NUMERIC_MAX_DSCALE         = 16383;
+  // The largest bit length a BigInteger with 131072 + 16383 decimal digits can have: ceil(147455 * log2(10)) =
+  // 489835. Any BigInteger past this bound has more digits than that, guaranteed - checking bitLength() (already
+  // computed, effectively O(1)) catches that before putNumericBinary calls toString() on it, which is not.
+  private static final int NUMERIC_MAX_UNSCALED_BITS  = 489835;
 
   /**
    * Encodes a BigDecimal in PostgreSQL's NUMERIC binary wire format. Unlike {@link #parseNumericBinary}, which
@@ -648,14 +671,14 @@ public enum PostgresType {
     // scale up to 0 has to actually materialize unscaledValue * 10^|scale| as a real BigInteger. Rejecting the
     // raw scale first means that materialization, and the multi-GB allocation it would otherwise trigger, never
     // starts. -(long) avoids the int overflow of negating Integer.MIN_VALUE.
-    if (decimalValue.scale() < 0 && -(long) decimalValue.scale() > NUMERIC_MAX_DIGITS * NUMERIC_DIGIT_WIDTH)
+    if (decimalValue.scale() < 0 && -(long) decimalValue.scale() > NUMERIC_MAX_INTEGER_DIGITS)
       throw new PostgresProtocolException("NUMERIC scale exceeds the supported maximum: " + decimalValue.scale());
 
     final BigDecimal normalized = decimalValue.scale() < 0 ? decimalValue.setScale(0) : decimalValue;
     final int dscale = normalized.scale();
     // Checked before any padding so a value with an absurd scale fails fast instead of first allocating a
     // proportionally huge digit string.
-    if (dscale < 0 || dscale > NUMERIC_MAX_DIGITS * NUMERIC_DIGIT_WIDTH)
+    if (dscale < 0 || dscale > NUMERIC_MAX_DSCALE)
       throw new PostgresProtocolException("NUMERIC scale exceeds the supported maximum: " + dscale);
 
     final boolean negative = normalized.signum() < 0;
@@ -664,8 +687,8 @@ public enum PostgresType {
     // like '1E2000000000' is already rejected by the scale check (it always implies a very negative scale),
     // but a value that is simply a great many literal digits at a small/zero scale - reachable from a compact
     // SQL expression rather than a giant literal - would otherwise sail past both scale checks and reach the
-    // O(n) toString()/padding work below before the digit-count check further down ever gets a chance to
-    // reject it.
+    // O(n) toString()/padding work below before the weight check further down ever gets a chance to reject
+    // it.
     if (unscaled.bitLength() > NUMERIC_MAX_UNSCALED_BITS)
       throw new PostgresProtocolException("NUMERIC precision exceeds the supported maximum: " + unscaled.bitLength() + " bits");
 
@@ -710,10 +733,9 @@ public enum PostgresType {
     final int ndigits = end - start + 1;
     final int weight = integerGroups - 1 - start;
 
-    // Both fields are about to go through a (short) cast: reject rather than let either wrap silently into a
-    // header that no longer matches the digits actually written.
-    if (ndigits > NUMERIC_MAX_DIGITS)
-      throw new PostgresProtocolException("NUMERIC digit count exceeds the supported maximum: " + ndigits);
+    // The weight is about to go through a (short) cast: reject rather than let it wrap silently into a header
+    // that no longer matches the digits actually written. With it and the scale in range, ndigits fits its
+    // unsigned 16-bit field.
     if (weight < Short.MIN_VALUE || weight > Short.MAX_VALUE)
       throw new PostgresProtocolException("NUMERIC weight exceeds the supported range: " + weight);
 
@@ -726,61 +748,79 @@ public enum PostgresType {
       typeBuffer.putShort((short) groups[start + i]);
   }
 
-  /** Decodes PostgreSQL's NUMERIC binary wire format, the inverse of {@link #putNumericBinary}. */
+  /**
+   * Decodes PostgreSQL's NUMERIC binary wire format, the inverse of {@link #putNumericBinary}. A client may send every value that
+   * PostgreSQL's numeric holds (fork issue #174): the weight is any int16, so at most 131072 decimal digits stand before the
+   * decimal point, and the scale is at most 16383. The payload may have more digit groups than the value needs, with zero groups
+   * around it. A value with a digit beyond its own scale is refused, where PostgreSQL drops the digit.
+   * <p>
+   * Only the groups from the first to the last that is not zero make the number, and the checks keep them between the weight 32767
+   * and the last decimal of the largest scale: no payload builds a longer number than numeric holds.
+   */
   private static BigDecimal parseNumericBinary(final ByteBuffer buffer) {
     final int ndigits = buffer.getShort() & 0xFFFF;
     final int weight = buffer.getShort();
     final int sign = buffer.getShort() & 0xFFFF;
     final int dscale = buffer.getShort() & 0xFFFF;
 
-    if (sign == NUMERIC_NAN_SIGN)
-      throw new PostgresProtocolException("NaN NUMERIC values are not supported");
+    if (sign == NUMERIC_NAN_SIGN || sign == NUMERIC_PINF_SIGN || sign == NUMERIC_NINF_SIGN)
+      throw PostgresProtocolException.refusal("0A000", "NaN and infinite NUMERIC values are not supported");
     if (sign != NUMERIC_POS_SIGN && sign != NUMERIC_NEG_SIGN)
-      throw new PostgresProtocolException("Invalid NUMERIC sign: " + sign);
-    if (ndigits > NUMERIC_MAX_DIGITS)
-      throw new PostgresProtocolException("NUMERIC digit count exceeds the supported maximum: " + ndigits);
+      throw PostgresProtocolException.refusal("22P03", "Invalid NUMERIC sign: " + sign);
+    if (dscale > NUMERIC_MAX_DSCALE)
+      throw PostgresProtocolException.refusal("22P03", "NUMERIC scale exceeds the supported maximum: " + dscale);
     if (ndigits * 2 > buffer.remaining())
-      throw new PostgresProtocolException("NUMERIC digit count exceeds remaining buffer bytes");
-    // dscale is an unsigned 16-bit field, so this cannot runaway unbounded, but a declared scale wildly beyond
-    // what ndigits could ever back is still a malformed payload rather than one this codec produced - and
-    // setScale below would otherwise pad a BigInteger out to it. Same bound the encode side rejects at.
-    if (dscale > NUMERIC_MAX_DIGITS * NUMERIC_DIGIT_WIDTH)
-      throw new PostgresProtocolException("NUMERIC scale exceeds the supported maximum: " + dscale);
-    // weight is otherwise unbounded within its short range: a payload with an extreme weight combined with a
-    // small ndigits and the max-allowed dscale derives a `scale` far apart from dscale, and setScale below
-    // would materialize a BigInteger to bridge that gap - the same class of unbounded-materialization risk
-    // putNumericBinary guards against on the encode side, just with a smaller blast radius here because weight
-    // is capped by its own wire width rather than an arbitrary int.
-    if (weight < -NUMERIC_MAX_DIGITS || weight > NUMERIC_MAX_DIGITS)
-      throw new PostgresProtocolException("NUMERIC weight exceeds the supported range: " + weight);
+      throw PostgresProtocolException.refusal("08P01", "NUMERIC digit count exceeds remaining buffer bytes");
 
-    if (ndigits == 0)
-      return BigDecimal.ZERO.setScale(dscale);
-
-    BigInteger magnitude = BigInteger.ZERO;
+    final int[] digits = new int[ndigits];
+    int first = -1;
+    int last = -1;
     for (int i = 0; i < ndigits; i++) {
       final int digit = buffer.getShort() & 0xFFFF;
       if (digit >= NUMERIC_BASE)
-        throw new PostgresProtocolException("Invalid NUMERIC digit: " + digit);
-      magnitude = magnitude.multiply(BigInteger.valueOf(NUMERIC_BASE)).add(BigInteger.valueOf(digit));
+        throw PostgresProtocolException.refusal("22P03", "Invalid NUMERIC digit: " + digit);
+      digits[i] = digit;
+      if (digit != 0) {
+        if (first < 0)
+          first = i;
+        last = i;
+      }
     }
+    if (first < 0)
+      return BigDecimal.ZERO.setScale(dscale);
 
-    // The digit sequence runs from base-10000 exponent `weight` down to `weight - ndigits + 1`; each step is
-    // NUMERIC_DIGIT_WIDTH decimal digits, so the whole magnitude sits at decimal scale -4*(weight-ndigits+1).
-    final int scale = NUMERIC_DIGIT_WIDTH * (ndigits - 1 - weight);
-    BigDecimal result = new BigDecimal(magnitude, scale);
-    if (sign == NUMERIC_NEG_SIGN)
-      result = result.negate();
+    // the base-10000 exponent of the last group that is not zero, and the decimals its last digit needs
+    final int exponent = weight - last;
+    if (exponent < 0 && -exponent * NUMERIC_DIGIT_WIDTH - trailingZeros(digits[last]) > dscale)
+      throw PostgresProtocolException.refusal("22P03", "NUMERIC dscale does not match the encoded precision: " + dscale);
 
-    // Trailing zero digit groups are dropped by the encoder, so the scale derived from `weight`/`ndigits` can
-    // be smaller than dscale; padding back up to it is always exact (the dropped digits were zero) - unless the
-    // payload is malformed and dscale does not actually match the precision ndigits/weight encode, in which
-    // case this is a value this codec could never have produced rather than a genuine JVM arithmetic error.
-    try {
-      return result.setScale(dscale, RoundingMode.UNNECESSARY);
-    } catch (final ArithmeticException e) {
-      throw new PostgresProtocolException("NUMERIC dscale does not match the encoded precision: " + dscale);
+    final BigDecimal result = new BigDecimal(magnitude(digits, first, last + 1), -exponent * NUMERIC_DIGIT_WIDTH);
+    // exact: the check above leaves only zeros beyond the scale
+    final BigDecimal scaled = result.setScale(dscale, RoundingMode.UNNECESSARY);
+    return sign == NUMERIC_NEG_SIGN ? scaled.negate() : scaled;
+  }
+
+  private static int trailingZeros(final int digit) {
+    int zeros = 0;
+    for (int rest = digit; rest % 10 == 0; rest /= 10)
+      ++zeros;
+    return zeros;
+  }
+
+  /**
+   * The integer that the base-10000 digits from {@code from} to {@code to}, exclusive, make. Halves are joined, because adding
+   * one digit after the other to a growing number costs the square of the count of digits.
+   */
+  private static BigInteger magnitude(final int[] digits, final int from, final int to) {
+    if (to - from <= 4) {
+      long value = 0;
+      for (int i = from; i < to; i++)
+        value = value * NUMERIC_BASE + digits[i];
+      return BigInteger.valueOf(value);
     }
+    final int middle = (from + to) >>> 1;
+    return magnitude(digits, from, middle).multiply(BigInteger.valueOf(NUMERIC_BASE).pow(to - middle))
+        .add(magnitude(digits, middle, to));
   }
 
   private static boolean toBooleanValue(final Object value) {
@@ -929,7 +969,7 @@ public enum PostgresType {
       return PostgresType.CHAR;
     } else if (val instanceof BigDecimal) {
       return PostgresType.NUMERIC;
-    } else if (val instanceof JSONObject) {
+    } else if (val instanceof JSONObject || val == JSONObject.NULL) {
       return PostgresType.JSON;
     } else if (val instanceof Result) {
       return PostgresType.JSON;
@@ -1099,7 +1139,7 @@ public enum PostgresType {
       case ARRAY_OF_LONGS -> PostgresType.ARRAY_LONG;
       case ARRAY_OF_FLOATS -> PostgresType.ARRAY_REAL;
       case ARRAY_OF_DOUBLES -> PostgresType.ARRAY_DOUBLE;
-      case MAP, EMBEDDED -> PostgresType.JSON;
+      case MAP, EMBEDDED, JSON -> PostgresType.JSON;
       case LINK -> PostgresType.VARCHAR;
       case DECIMAL -> PostgresType.NUMERIC;
       default -> PostgresType.VARCHAR;
@@ -1129,7 +1169,11 @@ public enum PostgresType {
     final String temporalText = temporalText(pgType, value);
     if (temporalText != null) {
       serializedValue = temporalText;
-    } else if (pgType == JSON && value != null && (value instanceof Collection<?> || value.getClass().isArray())) {
+    } else if (value instanceof PostgresLanguageArray array) {
+      // an array of the postgresql language is written as PostgreSQL writes it (fork issue #234)
+      serializedValue = array.literal();
+    } else if ((pgType == JSON || pgType == JSONB) && value != null
+        && (value instanceof Collection<?> || value.getClass().isArray())) {
       // The column was announced as a json document holding an array (issue #5366): emit a real JSON array
       // instead of a Postgres array literal, so the payload matches the announced OID.
       serializedValue = serializeCollectionAsJson(
@@ -1173,6 +1217,45 @@ public enum PostgresType {
   }
 
   /**
+   * What a column of this type is written from, for a row of a language that hands over the values the records hold: every
+   * language of this protocol but {@code postgresql}, whose {@code json} values arrive as JSON text already. Under a column
+   * announced as {@code json} that is the JSON text of the value (fork issue #352), because {@link #toText} writes a string as it
+   * is and a boolean as {@code t} or {@code f}, which a client that parses the column cannot read, or reads as another value.
+   * Under any other type, and for SQL NULL, it is the value itself.
+   */
+  Object ofRecordValue(final Object value) {
+    return this == JSON && value != null ? toJsonText(value) : value;
+  }
+
+  /**
+   * The JSON text of a value, whatever its kind: a string between quotes, a boolean or a number as JSON spells it, the JSON
+   * null, and an object or an array as {@link #toText} writes one. A value that JSON has no kind for, such as a date, a link, or a
+   * number that is not finite, is the string of its text, as PostgreSQL's {@code to_json} writes it.
+   */
+  private String toJsonText(final Object rawValue) {
+    final Object value = CypherTemporalValue.toJavaTime(rawValue);
+    return switch (value) {
+      // the JSON null is a JsonElement
+      case JsonElement element -> element.toString();
+      case JSONObject object -> object.toString();
+      case JSONArray array -> array.toString();
+      case String text -> jsonText(new JsonPrimitive(text));
+      case Character character -> jsonText(new JsonPrimitive(character));
+      case Boolean bool -> bool.toString();
+      case Float number when !Float.isFinite(number) -> jsonText(new JsonPrimitive(number.toString()));
+      case Double number when !Double.isFinite(number) -> jsonText(new JsonPrimitive(number.toString()));
+      case Number number -> jsonText(new JsonPrimitive(number));
+      default -> value instanceof Collection<?> || value.getClass().isArray() || isJsonDocument(value) ? toText(JSON, value)
+          : jsonText(new JsonPrimitive(toText(VARCHAR, value)));
+    };
+  }
+
+  /** A string or a number as the JSON this server writes inside a document. */
+  private static String jsonText(final JsonPrimitive value) {
+    return JSONFactory.INSTANCE.getGson().toJson(value);
+  }
+
+  /**
    * The text PostgreSQL writes for a value of a time, timetz, timestamptz or interval type (issue #12449), or null when {@code type}
    * is none of them or the value is not one it can be read as, so that every other value keeps the text it had.
    */
@@ -1184,7 +1267,8 @@ public enum PostgresType {
       case TIMETZ -> value instanceof OffsetTime time ? time.format(POSTGRES_TIMETZ_OUTPUT) : null;
       case TIMESTAMPTZ -> value instanceof ZonedDateTime zoned ? zoned.format(POSTGRES_TIMESTAMPTZ_OUTPUT)
           : value instanceof OffsetDateTime offset ? offset.format(POSTGRES_TIMESTAMPTZ_OUTPUT) : null;
-      case INTERVAL -> value instanceof CypherDuration duration ? intervalText(duration) : null;
+      case INTERVAL -> value instanceof CypherDuration duration ? intervalText(duration)
+          : value instanceof PgInterval interval ? interval.toText() : null;
       default -> null;
     };
   }
@@ -1327,11 +1411,19 @@ public enum PostgresType {
       typeBuffer.putLong((instant.toEpochSecond() - POSTGRES_EPOCH_SECONDS) * 1_000_000L + instant.getNano() / 1_000L);
     }
     case INTERVAL -> {
-      final CypherDuration duration = value instanceof CypherDuration d ? d : parseIntervalText(value.toString());
-      typeBuffer.putInt(16);
-      typeBuffer.putLong(intervalMicros(duration));
-      typeBuffer.putInt((int) duration.getDays());
-      typeBuffer.putInt((int) duration.getMonths());
+      if (value instanceof PgInterval interval) {
+        // an interval of the postgresql language (fork issue #384): its three fields as they are
+        typeBuffer.putInt(16);
+        typeBuffer.putLong(interval.micros());
+        typeBuffer.putInt(interval.days());
+        typeBuffer.putInt(interval.months());
+      } else {
+        final CypherDuration duration = value instanceof CypherDuration d ? d : parseIntervalText(value.toString());
+        typeBuffer.putInt(16);
+        typeBuffer.putLong(intervalMicros(duration));
+        typeBuffer.putInt((int) duration.getDays());
+        typeBuffer.putInt((int) duration.getMonths());
+      }
     }
     case JSONB -> {
       // jsonb_send: a version byte (1) ahead of the json text
@@ -1346,9 +1438,15 @@ public enum PostgresType {
       typeBuffer.putInt((int) toNumber(value).longValue());
     }
     case INT2VECTOR -> putInt2VectorBinary(typeBuffer, value);
+    case UUID -> {
+      final java.util.UUID uuid = value instanceof java.util.UUID given ? given : parseUuidText(value.toString());
+      typeBuffer.putInt(16);
+      typeBuffer.putLong(uuid.getMostSignificantBits());
+      typeBuffer.putLong(uuid.getLeastSignificantBits());
+    }
     case ARRAY_INT, ARRAY_CHAR, ARRAY_LONG, ARRAY_REAL, ARRAY_DOUBLE, ARRAY_TEXT, ARRAY_JSON, ARRAY_BOOLEAN, ARRAY_NUMERIC, ARRAY_SMALLINT,
          ARRAY_BYTEA, ARRAY_BPCHAR, ARRAY_VARCHAR, ARRAY_DATE, ARRAY_TIMESTAMP, ARRAY_TIMESTAMPTZ, ARRAY_TIME, ARRAY_TIMETZ, ARRAY_INTERVAL,
-         ARRAY_JSONB, ARRAY_NAME, ARRAY_OID, ARRAY_INT2VECTOR -> {
+         ARRAY_JSONB, ARRAY_NAME, ARRAY_OID, ARRAY_INT2VECTOR, ARRAY_UUID -> {
       final Collection<?> elements = value instanceof Collection<?> collection ? collection
           : value.getClass().isArray() ? convertPrimitiveArrayToCollection(value) : null;
       if (elements == null)
@@ -1371,10 +1469,22 @@ public enum PostgresType {
    * the text literal (issue #9007). A nested list or a document is one JSON-text element of the one-dimensional array, as in the text
    * format; an element of a numeric array is converted to the element type, so a Long inside an int4[] is narrowed.
    */
-  private void putArrayBinary(final PostgresType arrayType, final Binary typeBuffer, final Collection<?> elements) {
+  private void putArrayBinary(final PostgresType arrayType, final Binary typeBuffer, final Collection<?> given) {
     final PostgresType elementType = elementTypeOf(arrayType);
     final int lengthPosition = typeBuffer.position();
     typeBuffer.putInt(0);  // the value length, patched once the elements are written
+
+    // an array of two dimensions of the postgresql language (fork issue #389): its arrays, of one length, one after the other
+    final boolean nested = given instanceof PostgresLanguageArray array && array.nested();
+    final int inner = nested ? ((Collection<?>) given.iterator().next()).size() : 0;
+    final Collection<?> elements;
+    if (nested) {
+      final List<Object> flat = new ArrayList<>(given.size() * inner);
+      for (final Object array : given)
+        flat.addAll((Collection<?>) array);
+      elements = flat;
+    } else
+      elements = given;
 
     boolean hasNull = false;
     for (final Object element : elements)
@@ -1383,12 +1493,16 @@ public enum PostgresType {
         break;
       }
 
-    typeBuffer.putInt(elements.isEmpty() ? 0 : 1);
+    typeBuffer.putInt(elements.isEmpty() ? 0 : nested ? 2 : 1);
     typeBuffer.putInt(hasNull ? 1 : 0);
     typeBuffer.putInt(elementType.code);
     if (!elements.isEmpty()) {
-      typeBuffer.putInt(elements.size());
+      typeBuffer.putInt(nested ? given.size() : elements.size());
       typeBuffer.putInt(1);
+      if (nested) {
+        typeBuffer.putInt(inner);
+        typeBuffer.putInt(1);
+      }
       for (final Object element : elements) {
         if (element == null)
           typeBuffer.putInt(-1);
@@ -2015,9 +2129,18 @@ public enum PostgresType {
       }
       case ARRAY_INT, ARRAY_LONG, ARRAY_DOUBLE, ARRAY_REAL, ARRAY_TEXT, ARRAY_BOOLEAN, ARRAY_CHAR, ARRAY_JSON, ARRAY_NUMERIC,
            ARRAY_SMALLINT, ARRAY_BYTEA, ARRAY_BPCHAR, ARRAY_VARCHAR, ARRAY_DATE, ARRAY_TIMESTAMP, ARRAY_TIMESTAMPTZ, ARRAY_TIME,
-           ARRAY_TIMETZ, ARRAY_INTERVAL, ARRAY_JSONB, ARRAY_NAME, ARRAY_OID, ARRAY_INT2VECTOR -> deserializeBinaryArray(buffer);
+           ARRAY_TIMETZ, ARRAY_INTERVAL, ARRAY_JSONB, ARRAY_NAME, ARRAY_OID, ARRAY_INT2VECTOR, ARRAY_UUID ->
+          deserializeBinaryArray(buffer);
       // namesend writes the bytes of the name, as text does
       case NAME -> new String(valueAsBytes, DatabaseFactory.getDefaultCharset());
+      // void_recv reads nothing (fork issue #422)
+      case VOID -> "";
+      // uuid_send writes the sixteen bytes
+      case UUID -> {
+        if (valueAsBytes.length != 16)
+          throw new PostgresProtocolException("A binary uuid has 16 bytes, not " + valueAsBytes.length);
+        yield new java.util.UUID(buffer.getLong(), buffer.getLong());
+      }
       // an oid is an UNSIGNED 32-bit number: read into a long, as the text format reads it, so 4294967295 is not -1
       case OID -> Integer.toUnsignedLong(buffer.getInt());
       // int2vectorsend writes the array format of int2[], and the text format reads it as its "1 2 3" text: read the same way
@@ -2099,7 +2222,8 @@ public enum PostgresType {
     // the elements of the date[], timestamp[] and bytea[] a client binds (issue #10592), and of the temporal, oid and int2vector
     // arrays (issue #12449): read as the scalar is, not as its bytes' text
     if (elemOid == DATE.code || elemOid == TIMESTAMP.code || elemOid == BYTEA.code || elemOid == TIMESTAMPTZ.code || elemOid == TIME.code
-        || elemOid == TIMETZ.code || elemOid == INTERVAL.code || elemOid == OID.code || elemOid == INT2VECTOR.code)
+        || elemOid == TIMETZ.code || elemOid == INTERVAL.code || elemOid == OID.code || elemOid == INT2VECTOR.code
+        || elemOid == UUID.code)
       return deserializeBinary(elemOid, bytes);
     // a jsonb[] element is its json text, as a json[] element and the text format of both read it, after jsonb_send's version byte
     if (elemOid == JSONB.code) {

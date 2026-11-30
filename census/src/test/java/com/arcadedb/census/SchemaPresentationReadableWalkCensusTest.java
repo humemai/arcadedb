@@ -142,6 +142,43 @@ class SchemaPresentationReadableWalkCensusTest {
       Map.entry("query/sql/executor/MatchExecutionPlanner#createRootPlan",
           "the untyped MATCH root scans every vertex bucket through the per-bucket gate, which refuses a denied type as MATCH (n) does"),
       Map.entry("query/sql/parser/FindReferencesStatement#resolveTypesToScan", READ_THROUGH_GATE),
+      Map.entry("query/postgresql/catalog/TablesSetAside#dropLeftovers",
+          "runs when the database opens, with no caller: drops the tables that a message of the postgresql language set aside and"
+              + " a stopped server left (fork issue #339), and answers nothing"),
+      Map.entry("query/postgresql/catalog/RelationalCatalog#of",
+          "the relational view the postgresql binder resolves names against, whose records are read through the per-bucket gate: "
+              + "information_schema and the wire catalog present only RelationalCatalog#readableBy of it"),
+      Map.entry("query/postgresql/plan/AlterTablePlan#dropKey",
+          "the foreign keys that need a key that DROP CONSTRAINT drops: DDL, where the key of a type that the caller cannot "
+              + "read needs it too, as DropPlan#referring"),
+      Map.entry("query/postgresql/plan/AlterTablePlan#links",
+          "the link tables whose end refers to a column that DROP COLUMN drops: DDL, where a type that the caller cannot read "
+              + "refers to it too"),
+      Map.entry("query/postgresql/plan/AlterTablePlan#referring",
+          "the foreign keys that refer to a column that DROP COLUMN or RENAME COLUMN changes: DDL, as the links"),
+      Map.entry("query/postgresql/plan/AlterTablePlan#renameColumn",
+          "the link tables that follow a renamed column: DDL, as the links"),
+      Map.entry("query/postgresql/plan/AlterTablePlan#renameTable",
+          "the foreign keys and link endpoints that follow a renamed table to its new name: DDL, which moves them on every type "
+              + "and presents nothing"),
+      Map.entry("query/postgresql/plan/AlterTablePlan#relationNamed",
+          "whether a table, an index or a key of any type holds a name, for ALTER TABLE ... ADD CONSTRAINT: DDL, as "
+              + "CreateIndexPlan#taken"),
+      Map.entry("query/postgresql/plan/CreateIndexPlan#taken",
+          "whether an index or a constraint of any type holds a name, for CREATE INDEX: DDL, where a name is taken whoever may "
+              + "read the type that holds it"),
+      Map.entry("query/postgresql/plan/DropPlan#dependencies",
+          "what depends on a table that DROP TABLE drops: DDL, where a type that the caller cannot read holds the table too, and "
+              + "the refusal asks for the permission to change the schema first"),
+      Map.entry("query/postgresql/plan/DropPlan#findIndex",
+          "the type that holds the index a DROP INDEX or a DROP TABLE names: DDL, which resolves a name the caller gave"),
+      Map.entry("query/postgresql/plan/TruncatePlan#execute",
+          "the types whose foreign keys or link ends refer to a table that TRUNCATE empties: they are found whoever may read "
+              + "them, the refusal names one only through ReadPermission#shown, and CASCADE reads and deletes its rows through "
+              + "the per-bucket gate, which refuses a denied type"),
+      Map.entry("query/postgresql/plan/DropPlan#referring",
+          "the foreign keys that need a unique index that DROP INDEX drops: DDL, where the key of a type that the caller cannot "
+              + "read needs it too"),
       // GREMLIN
       Map.entry("gremlin/ArcadeCountGlobalStep#processNextStart", "a traversal: the count reads every bucket through the per-bucket gate, which refuses a denied type"),
       Map.entry("gremlin/ArcadeGraph#edges", READ_THROUGH_GATE),

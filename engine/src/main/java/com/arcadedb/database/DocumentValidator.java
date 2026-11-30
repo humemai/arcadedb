@@ -24,10 +24,13 @@ import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.exception.ValidationException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.parser.Identifier;
+import com.arcadedb.schema.CheckConstraints;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.JsonValues;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
+import com.arcadedb.schema.TypeModifier;
 import com.arcadedb.serializer.BinarySerializer;
 import com.arcadedb.utility.RegexOverAlphabet;
 import com.arcadedb.utility.TimeBoundRegex;
@@ -243,7 +246,16 @@ public class DocumentValidator {
         regexDeadlineComputed = true;
       }
       deferred |= validateFieldInternal(document, entry, regexDeadline);
+      // fork issue #226: the length of a varchar(n) and the scale of a numeric(p,s), for every language that writes, before
+      // the check constraints read the value
+      if (entry.getCustomValue(TypeModifier.CUSTOM_KEY) != null)
+        TypeModifier.apply(document, entry);
     }
+
+    // fork issue #227: the check constraints of the type and of its super types, for every language that writes
+    final CheckConstraints checks = document.getDatabase().getSchema().getEmbedded().getCheckConstraints();
+    if (!checks.isEmpty())
+      checks.check(document);
 
     // The document satisfies every existence constraint it has: if it was provisional - created moments ago by this
     // same statement, missing a property a later clause was going to supply (issue #7945) - this is the write that
@@ -666,7 +678,7 @@ public class DocumentValidator {
   /** Why a value of {@code type} has no text a pattern can be matched against, or null when it has one. */
   private static String noTextForm(final Type type) {
     return switch (type) {
-      case BINARY, LIST, MAP, EMBEDDED, ARRAY_OF_SHORTS, ARRAY_OF_INTEGERS, ARRAY_OF_LONGS, ARRAY_OF_FLOATS, ARRAY_OF_DOUBLES ->
+      case BINARY, LIST, MAP, EMBEDDED, ARRAY_OF_SHORTS, ARRAY_OF_INTEGERS, ARRAY_OF_LONGS, ARRAY_OF_FLOATS, ARRAY_OF_DOUBLES, JSON ->
           "is not applicable to type " + type + ": its values have no text form a pattern can describe";
       default -> null;
     };
@@ -866,7 +878,7 @@ public class DocumentValidator {
    */
   public static boolean isBoundApplicable(final Type type) {
     return switch (type) {
-      case BOOLEAN, LINK, EMBEDDED, OFFSET_TIME, LOCAL_TIME, ZONED_DATETIME, DURATION -> false;
+      case BOOLEAN, LINK, EMBEDDED, OFFSET_TIME, LOCAL_TIME, ZONED_DATETIME, DURATION, JSON -> false;
       default -> true;
     };
   }
@@ -1495,6 +1507,14 @@ public class DocumentValidator {
         if (item instanceof MutableEmbeddedDocument embeddedDocument)
           embeddedDocument.validate();
       }
+    }
+    break;
+
+    case JSON: {
+      final String refusal = JsonValues.refusal(fieldValue);
+      if (refusal != null)
+        throwValidationException(document.getType(), p, ValidationException.Kind.TYPE,
+            "has been declared as JSON but " + refusal + ". Value: " + fieldValue);
     }
     break;
     }
