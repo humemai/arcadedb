@@ -430,7 +430,8 @@ final class ToChar {
           if (leadingSign) {
             out.append(sign);
             signWritten = true;
-          } else if (sign == '-') {
+          } else if (sign == '-' && !trailingSign) {
+            // a trailing S writes the sign after the digits, and none in front of them
             if (fill || out.isEmpty())
               out.append('-');
             else
