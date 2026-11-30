@@ -2150,6 +2150,15 @@ public final class ExpressionCompiler {
    * outer join adds for no match is {@code NULL} itself in PostgreSQL and the language cannot tell the two apart.
    */
   public Evaluable rowOrValue(final Expression argument) {
+    return rowOrValue(argument, false);
+  }
+
+  /**
+   * As {@link #rowOrValue(Expression)}; with {@code jsonb}, for {@code to_jsonb} and {@code jsonb_agg}, a whole row is the
+   * {@code jsonb} object of its typed columns, so that a {@code numeric} keeps its scale ({@code 10.50}) as in PostgreSQL, which
+   * reading the JSON text again would not.
+   */
+  public Evaluable rowOrValue(final Expression argument, final boolean jsonb) {
     try {
       return compile(argument);
     } catch (final PostgreSQLReferenceException notAColumn) {
@@ -2162,6 +2171,21 @@ public final class ExpressionCompiler {
       for (int i = 0; i < values.length; i++)
         values[i] = compile(new Expression.ColumnRef(reference.position(), List.of(reference.column()), columns.get(i)));
       final String relation = reference.column().value();
+      if (jsonb)
+        return new Evaluable.Node(PgType.JSONB, row -> {
+          final Map<Object, Object> out = new LinkedHashMap<>();
+          boolean allNull = true;
+          for (int i = 0; i < values.length; i++) {
+            final Object value = values[i].eval(row);
+            allNull &= value == null;
+            out.put(columns.get(i).value(),
+                value == null ? JSONObject.NULL : Jsonb.of(value, values[i].type(), values[i].typeName()));
+          }
+          if (allNull)
+            throw PostgreSQLEvaluationException.unsupported("A whole row of \"" + relation + "\" whose columns are all NULL is not"
+                + " supported by the postgresql language, because the language cannot tell it from the NULL row of an outer join");
+          return out;
+        }, values);
       return new Evaluable.Node(PgType.JSON, RECORD, row -> {
         final StringBuilder out = new StringBuilder("{");
         boolean allNull = true;
@@ -2233,7 +2257,7 @@ public final class ExpressionCompiler {
       throw PostgreSQLEvaluationException.noFunction(name, argumentTypes(call));
     final boolean takesRow = call.args().size() == 1 && ("to_jsonb".equals(name) || "to_json".equals(name)
         || "row_to_json".equals(name));
-    final Evaluable[] args = takesRow ? new Evaluable[] { rowOrValue(call.args().get(0)) } : compileArguments(call.args());
+    final Evaluable[] args = takesRow ? new Evaluable[] { rowOrValue(call.args().get(0), "to_jsonb".equals(name)) } : compileArguments(call.args());
     if (takesRow && !"to_jsonb".equals(name) && RECORD.equals(args[0].typeName())) {
       // row_to_json and to_json of a whole row: the object that the row is already
       final Evaluable row = args[0];
