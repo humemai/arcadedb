@@ -160,6 +160,8 @@ public sealed interface Expression extends Node {
     COSINE_DISTANCE("<=>"),
     /** pgvector {@code <#>}, the negative inner product. */
     NEGATIVE_INNER_PRODUCT("<#>"),
+    /** {@code a ~ b}, {@code ~*}, {@code !~}, {@code !~*}: a match of the regular expression b in a (fork issue #385). */
+    REGEX_MATCH("~"), REGEX_IMATCH("~*"), NOT_REGEX_MATCH("!~"), NOT_REGEX_IMATCH("!~*"),
     /** {@code a @> b}: the left array or {@code jsonb} value holds the right one. */
     CONTAINS("@>"),
     /** {@code a <@ b}: the right array or {@code jsonb} value holds the left one. */
@@ -314,7 +316,13 @@ public sealed interface Expression extends Node {
    * @param ignoreCase true for {@code ILIKE}
    */
   record Like(SourcePosition position, Expression operand, Expression pattern, Expression escape, boolean negated,
-              boolean ignoreCase) implements Expression {
+              boolean ignoreCase, boolean array, boolean all) implements Expression {
+    /** {@code LIKE} and {@code ILIKE} of one pattern. {@code array}: {@code ANY (patterns)}, or {@code ALL} with {@code all} (fork issue #385). */
+    public Like(final SourcePosition position, final Expression operand, final Expression pattern, final Expression escape,
+        final boolean negated, final boolean ignoreCase) {
+      this(position, operand, pattern, escape, negated, ignoreCase, false, false);
+    }
+
     public Like {
       Objects.requireNonNull(position, "position");
       Objects.requireNonNull(operand, "operand");
