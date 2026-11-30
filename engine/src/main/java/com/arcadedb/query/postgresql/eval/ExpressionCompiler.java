@@ -19,6 +19,7 @@
 package com.arcadedb.query.postgresql.eval;
 
 import com.arcadedb.database.RID;
+import com.arcadedb.query.postgresql.AdvisoryLocks;
 import com.arcadedb.query.postgresql.PostgreSQLError;
 import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
 import com.arcadedb.query.postgresql.SessionTimeZone;
@@ -2185,6 +2186,37 @@ public final class ExpressionCompiler {
     return out;
   }
 
+  /**
+   * An advisory lock function of a {@code bigint} key or of two {@code integer} keys (fork issue #382). The lock functions are void
+   * (the empty text), the others answer whether they took or released the lock. Strict, and evaluated each time: the node lists no
+   * input, so a call of constants is never folded into one value.
+   */
+  private static Evaluable advisoryLock(final String name, final Evaluable[] args) {
+    final boolean pair = args.length == 2;
+    final Evaluable[] keys = pair ? arguments(name, args, PgType.INT4, PgType.INT4) : arguments(name, args, PgType.INT8);
+    final boolean shared = name.endsWith("_shared");
+    final boolean transaction = name.contains("_xact_");
+    final boolean attempt = name.startsWith("pg_try_");
+    final boolean unlock = name.startsWith("pg_advisory_unlock");
+    return new Evaluable.Node(attempt || unlock ? PgType.BOOL : PgType.TEXT, row -> {
+      final Object first = keys[0].eval(row);
+      final Object second = pair ? keys[1].eval(row) : null;
+      if (first == null || pair && second == null)
+        return null;
+      final long key = pair ?
+          ((long) ((Number) first).intValue() << 32) | (((Number) second).intValue() & 0xFFFFFFFFL) :
+          ((Number) first).longValue();
+      final int space = pair ? AdvisoryLocks.TWO_INTEGERS : AdvisoryLocks.BIGINT;
+      final AdvisoryLocks.Session session = AdvisoryLocks.session(name);
+      if (unlock)
+        return session.unlock(key, space, shared);
+      if (attempt)
+        return session.tryLock(key, space, shared, transaction);
+      session.lock(key, space, shared, transaction);
+      return "";
+    });
+  }
+
   /** A function that returns {@code NULL} when an argument is {@code NULL}. */
   private static Evaluable strictCall(final PgType type, final Evaluable[] arguments, final Function<Object[], Object> function) {
     return new Evaluable.Node(type, row -> {
@@ -2428,6 +2460,25 @@ public final class ExpressionCompiler {
     case "json_build_object":
     case "json_build_array":
       return jsonBuild(name, args);
+    case "pg_advisory_lock":
+    case "pg_advisory_lock_shared":
+    case "pg_advisory_xact_lock":
+    case "pg_advisory_xact_lock_shared":
+    case "pg_try_advisory_lock":
+    case "pg_try_advisory_lock_shared":
+    case "pg_try_advisory_xact_lock":
+    case "pg_try_advisory_xact_lock_shared":
+    case "pg_advisory_unlock":
+    case "pg_advisory_unlock_shared":
+      return advisoryLock(name, args);
+    case "pg_advisory_unlock_all":
+      if (args.length != 0)
+        throw PostgreSQLEvaluationException.noFunction(name, types(args));
+      // a void function: its value is the empty text, as PostgreSQL writes a void. No input, so never folded to a constant
+      return new Evaluable.Node(PgType.TEXT, row -> {
+        AdvisoryLocks.session(name).unlockAll();
+        return "";
+      });
     default:
       throw PostgreSQLEvaluationException.noFunction(name, types(args));
     }
