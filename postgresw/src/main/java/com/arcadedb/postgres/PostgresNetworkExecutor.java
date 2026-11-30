@@ -57,6 +57,7 @@ import com.arcadedb.query.postgresql.AdvisoryLocks;
 import com.arcadedb.query.postgresql.PostgreSQLErrors;
 import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
 import com.arcadedb.query.postgresql.PostgreSQLQueryEngine;
+import com.arcadedb.query.postgresql.SessionSettings;
 import com.arcadedb.query.postgresql.SessionTimeZone;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.eval.JsonbText;
@@ -5736,8 +5737,9 @@ public class PostgresNetworkExecutor extends Thread {
       arrayNames[i] = PostgresLanguageAnswer.parameterArrayName(portal.parameterTypes.get(i));
     }
     final PostgreSQLQueryEngine engine = (PostgreSQLQueryEngine) database.getQueryEngine(PostgresQueryLanguages.POSTGRESQL);
-    // a constant of the statement can be an instant, which is made as it is planned (fork issue #223)
+    // a constant of the statement can be an instant, which is made as it is planned (fork issue #223), or current_setting (#247)
     SessionTimeZone.set(sessionSettings.show("timezone"));
+    SessionSettings.set(sessionSettings::showOrNull);
     final PostgreSQLQueryEngine.Description description = engine.describeStatement(portal.query, types, Arrays.asList(arrayNames));
     portal.inferredParameterTypes = IntStream.range(0, description.parameterTypes().size())
         .mapToObj(i -> PostgresLanguageAnswer.parameterOid(description.parameterTypes().get(i), description.parameterTypeNames().get(i)))
@@ -6291,6 +6293,8 @@ public class PostgresNetworkExecutor extends Thread {
           + "\" leaves out: send SET search_path TO " + RelationalCatalog.SCHEMA,
           PostgresSessionSettings.SQLSTATE_FEATURE_NOT_SUPPORTED);
     SessionTimeZone.set(sessionSettings.show("timezone"));
+    // what current_setting reads: the settings of this connection, as SHOW answers them (fork issue #247)
+    SessionSettings.set(sessionSettings::showOrNull);
   }
 
   /**

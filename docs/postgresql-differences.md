@@ -431,6 +431,7 @@ Limits:
 | The values | the role, the database, the server | the user of the connection (`root` in the tests), the name of the ArcadeDB database, and `PostgreSQL 12.0 (ArcadeDB ...)` |
 | The type | `name` (`text` for `version()`) | `text` |
 | `system_user` | the authentication method and identity | `0A000`: write `current_user` |
+| `current_setting(name)` and `current_setting(name, missing_ok)` (fork issue [#247](https://github.com/humemai/arcadedb/issues/247), `PostgreSQLCurrentSettingTest`) | the setting of the session | the same: the value that `SHOW` answers on the connection, read when the statement runs, NULL or `42704` for a name that no setting has. `server_version_num` is `120000` (see Server version). Outside a connection over the PostgreSQL protocol `0A000` |
 | `inet_server_addr()` | the address of the server | `0A000`: the language has no `inet` type |
 
 ## Choices, open to change

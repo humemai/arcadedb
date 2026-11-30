@@ -475,6 +475,17 @@ final class PostgresSessionSettings {
   }
 
   /**
+   * As {@link #show}, with {@code null} for a name that {@code SHOW} refuses: what {@code current_setting} reads in a statement of
+   * the {@code postgresql} language, which answers such a name with NULL or {@code 42704} itself (fork issue #247).
+   */
+  String showOrNull(final String name) {
+    final String key = name.toLowerCase(Locale.ENGLISH);
+    if (!isKnown(key) && (placeholders == null || !placeholders.contains(key)))
+      return null;
+    return answer(key);
+  }
+
+  /**
    * The name PostgreSQL spells {@code name} with, which is also the column {@code SHOW} answers under (e.g.
    * {@code DateStyle}, {@code TimeZone}); the name as given when PostgreSQL does not know it.
    */
