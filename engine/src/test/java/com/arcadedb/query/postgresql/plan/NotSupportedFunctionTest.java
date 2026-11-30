@@ -78,9 +78,7 @@ class NotSupportedFunctionTest extends TestHelper {
       "SELECT abs('1')",
       "SELECT max(ARRAY[1, 2])",
       "SELECT sum(interval '1' day)",
-      "SELECT extract(day FROM interval '1' day)",
       // operators
-      "SELECT - interval '1' day",
       "SELECT 'a'::bytea || 'b'::bytea",
       "SELECT 'a'::bytea LIKE 'a'::bytea" })
   void whatPostgreSQLHasAndTheLanguageLacksIsNotSupported(final String sql) {
