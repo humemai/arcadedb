@@ -194,6 +194,8 @@ public final class CheckExpression {
           columnType = ColumnType.TEXT;
         else if (columnType == ColumnType.VARCHAR && definition.uuidColumns().contains(name))
           columnType = ColumnType.UUID;
+        else if (columnType == ColumnType.VARCHAR && definition.jsonColumns().contains(name))
+          columnType = ColumnType.JSON;
         else if (columnType == ColumnType.TIMESTAMP && definition.timestamptzColumns().contains(name))
           columnType = ColumnType.TIMESTAMPTZ;
       }

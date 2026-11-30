@@ -109,7 +109,7 @@ public final class PostgreSQLHints {
     rule("A column of type uuid", "Declare the column text and send the UUID as text");
     rule("A table named", "Choose another name");
     rule("A column of type", "Declare one of boolean, smallint, integer, bigint, serial, bigserial, real, double precision,"
-        + " numeric, text, bytea, date, timestamp, timestamptz, jsonb or vector(n)");
+        + " numeric, text, bytea, date, timestamp, timestamptz, json, jsonb or vector(n)");
     rule("DEFAULT", "Write a constant as the DEFAULT, or leave it out and give the value in each INSERT");
     // CREATE INDEX
     rule("The index method", "Leave USING out for an ordinary index, or write USING hnsw for a vector column");

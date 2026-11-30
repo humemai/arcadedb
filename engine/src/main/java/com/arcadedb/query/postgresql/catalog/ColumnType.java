@@ -60,6 +60,8 @@ public enum ColumnType {
   UUID("uuid"),
   BYTEA("bytea"),
   JSONB("jsonb"),
+  /** A {@code STRING} property that the {@link TableDefinition} declares as {@code json}: the text as written (fork issue #388). */
+  JSON("json"),
   BOOL_ARRAY("bool[]", BOOL),
   INT4_ARRAY("int4[]", INT4),
   INT8_ARRAY("int8[]", INT8),

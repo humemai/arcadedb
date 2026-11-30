@@ -331,6 +331,10 @@ public final class CreateIndexPlan {
     }
 
     for (int i = 0; i < columns.size(); i++)
+      // json has no operator class of btree in PostgreSQL either (fork issue #388)
+      if (columns.get(i).type() == ColumnType.JSON)
+        throw new PostgreSQLEvaluationException("42704", "data type json has no default operator class for access method \"btree\"");
+    for (int i = 0; i < columns.size(); i++)
       if (!TREE_TYPES.contains(columns.get(i).type()))
         throw unsupported("An index over a column of type " + columns.get(i).type(), statement.elements().get(i).position());
     final String[] properties = columns.stream().map(Column::property).toArray(String[]::new);

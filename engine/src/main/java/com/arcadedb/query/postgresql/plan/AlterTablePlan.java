@@ -560,16 +560,20 @@ public final class AlterTablePlan {
     final Set<String> text = new LinkedHashSet<>(definition.textColumns());
     final Set<String> instants = new LinkedHashSet<>(definition.timestamptzColumns());
     final Set<String> uuids = new LinkedHashSet<>(definition.uuidColumns());
+    final Set<String> jsons = new LinkedHashSet<>(definition.jsonColumns());
     final Map<String, String> defaults = new LinkedHashMap<>(definition.defaults());
     for (final Retyped each : retyped) {
       final CreateTablePlan.Spec spec = specs.get(each.property());
       text.remove(each.property());
       instants.remove(each.property());
       uuids.remove(each.property());
+      jsons.remove(each.property());
       if (spec.mapped.type() == ColumnType.TEXT)
         text.add(each.property());
       else if (spec.mapped.type() == ColumnType.UUID)
         uuids.add(each.property());
+      else if (spec.mapped.type() == ColumnType.JSON)
+        jsons.add(each.property());
       else if (spec.mapped.type() == ColumnType.TIMESTAMPTZ)
         instants.add(each.property());
       if (spec.hasDefault)
@@ -579,7 +583,7 @@ public final class AlterTablePlan {
     }
     // DROP CONSTRAINT and DROP COLUMN ran before, so the definition read here is the one they left
     setCustomValue(typeName, TableDefinition.CUSTOM_KEY, new TableDefinition(definition.columns(), text, definition.primaryKey(),
-        definition.uniqueKeys(), defaults, definition.foreignKeys(), instants, definition.identity(), uuids).toJson());
+        definition.uniqueKeys(), defaults, definition.foreignKeys(), instants, definition.identity(), uuids, jsons).toJson());
 
     for (final IndexSnapshot index : indexes.values()) {
       undo.push(() -> index.dropFrom(database.getSchema(), typeName));
@@ -920,7 +924,8 @@ public final class AlterTablePlan {
         new LinkedHashSet<>(without(definition.textColumns(), property)), primary,
         definition.uniqueKeys().stream().filter(key -> !key.columns().contains(property)).toList(), defaults,
         definition.foreignKeys(), new LinkedHashSet<>(without(definition.timestamptzColumns(), property)), identity,
-        new LinkedHashSet<>(without(definition.uuidColumns(), property))).toJson());
+        new LinkedHashSet<>(without(definition.uuidColumns(), property)),
+        new LinkedHashSet<>(without(definition.jsonColumns(), property))).toJson());
     forgetNotNullNames(typeName, property);
 
     final PropertySnapshot snapshot = PropertySnapshot.of(type.getPropertyIfExists(property));
@@ -1015,7 +1020,8 @@ public final class AlterTablePlan {
         new LinkedHashSet<>(renamed(definition.textColumns(), from, to)), primary,
         definition.uniqueKeys().stream().map(key -> renamed(key, from, to)).toList(), defaults, definition.foreignKeys(),
         new LinkedHashSet<>(renamed(definition.timestamptzColumns(), from, to)), identity,
-        new LinkedHashSet<>(renamed(definition.uuidColumns(), from, to))).toJson());
+        new LinkedHashSet<>(renamed(definition.uuidColumns(), from, to)),
+        new LinkedHashSet<>(renamed(definition.jsonColumns(), from, to))).toJson());
 
     for (final IndexSnapshot index : indexes) {
       final IndexSnapshot next = index.renamed(from, to);
@@ -1290,7 +1296,7 @@ public final class AlterTablePlan {
     setCustomValue(typeName, TableDefinition.CUSTOM_KEY,
         new TableDefinition(definition.columns(), definition.textColumns(), primary ? null : definition.primaryKey(), unique,
             definition.defaults(), definition.foreignKeys(), definition.timestamptzColumns(), definition.identity(),
-            definition.uuidColumns()).toJson());
+            definition.uuidColumns(), definition.jsonColumns()).toJson());
     if (remaining.contains(key.columns()))
       return;
     final String[] properties = index.getPropertyNames().toArray(new String[0]);
@@ -1400,7 +1406,7 @@ public final class AlterTablePlan {
     setCustomValue(typeName, TableDefinition.CUSTOM_KEY,
         new TableDefinition(definition.columns(), definition.textColumns(), primary ? key : definition.primaryKey(), unique,
             definition.defaults(), definition.foreignKeys(), definition.timestamptzColumns(), definition.identity(),
-            definition.uuidColumns()).toJson());
+            definition.uuidColumns(), definition.jsonColumns()).toJson());
   }
 
   /** The unique index of a key: one that is there, else a new one, in place of an index over the same columns that is not. */
@@ -1633,6 +1639,7 @@ public final class AlterTablePlan {
     final Set<String> text = new LinkedHashSet<>(definition.textColumns());
     final Set<String> instants = new LinkedHashSet<>(definition.timestamptzColumns());
     final Set<String> uuids = new LinkedHashSet<>(definition.uuidColumns());
+    final Set<String> jsons = new LinkedHashSet<>(definition.jsonColumns());
     final Map<String, String> texts = new LinkedHashMap<>(definition.defaults());
     final Map<String, String> identity = new LinkedHashMap<>(definition.identity());
     for (final CreateTablePlan.Spec spec : added.values()) {
@@ -1641,6 +1648,7 @@ public final class AlterTablePlan {
       text.remove(spec.name);
       instants.remove(spec.name);
       uuids.remove(spec.name);
+      jsons.remove(spec.name);
       texts.remove(spec.name);
       identity.remove(spec.name);
       columns.add(spec.name);
@@ -1648,6 +1656,8 @@ public final class AlterTablePlan {
         text.add(spec.name);
       else if (spec.mapped.type() == ColumnType.UUID)
         uuids.add(spec.name);
+      else if (spec.mapped.type() == ColumnType.JSON)
+        jsons.add(spec.name);
       else if (spec.mapped.type() == ColumnType.TIMESTAMPTZ)
         instants.add(spec.name);
       if (spec.hasDefault)
@@ -1660,7 +1670,7 @@ public final class AlterTablePlan {
         texts.remove(name);
     });
     return new TableDefinition(List.copyOf(columns), text, definition.primaryKey(), definition.uniqueKeys(), texts,
-        definition.foreignKeys(), instants, identity, uuids);
+        definition.foreignKeys(), instants, identity, uuids, jsons);
   }
 
   // ------------------------------------------------------------------------------------------------ errors

@@ -24,6 +24,8 @@ import com.arcadedb.query.postgresql.catalog.ColumnType;
 import com.arcadedb.query.postgresql.eval.Casts;
 import com.arcadedb.query.postgresql.eval.Evaluable;
 import com.arcadedb.query.postgresql.eval.ExpressionCompiler;
+import com.arcadedb.query.postgresql.eval.Json;
+import com.arcadedb.query.postgresql.eval.JsonbText;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.postgresql.eval.ValueInput;
@@ -81,8 +83,8 @@ final class Assignments {
       return;
     if (from.isDateTime() && to.isDateTime())
       return;
-    // PostgreSQL has an assignment cast from json to jsonb
-    if (from == PgType.JSON && to == PgType.JSONB)
+    // PostgreSQL has an assignment cast from json to jsonb and from jsonb to json
+    if ((from == PgType.JSON && to == PgType.JSONB) || (from == PgType.JSONB && to == PgType.JSON))
       return;
     throw PostgreSQLEvaluationException.mismatch(
         "column \"" + column.name() + "\" is of type " + to.displayName() + " but expression is of type " + from.displayName());
@@ -130,6 +132,8 @@ final class Assignments {
     switch (to) {
     case JSONB:
       return ValueInput.toJson(value);
+    case JSON:
+      return jsonText(value, from);
     case BYTEA:
       return ValueInput.toBytes(value);
     case ARRAY:
@@ -150,5 +154,19 @@ final class Assignments {
     if (from.isString() && to.isString())
       return value;
     return Casts.cast(value, from, to, null);
+  }
+
+  /**
+   * What the {@code STRING} property of a {@code json} column holds: the text as written, which has to be JSON ({@code 22P02}),
+   * and for a {@code jsonb} value its text, by the assignment cast of PostgreSQL (fork issue #388).
+   */
+  private static String jsonText(final Object value, final PgType from) {
+    if (value instanceof Json.Value json)
+      return json.text();
+    if (value instanceof JsonbText sent)
+      return ((Json.Value) Casts.parse(sent.text(), PgType.JSON)).text();
+    if (value instanceof String text && from != PgType.JSONB)
+      return ((Json.Value) Casts.parse(text, PgType.JSON)).text();
+    return ((Json.Value) Casts.cast(value, PgType.JSONB, PgType.JSON, null)).text();
   }
 }

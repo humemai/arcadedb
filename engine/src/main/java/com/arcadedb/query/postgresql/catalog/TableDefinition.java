@@ -53,17 +53,19 @@ import java.util.logging.Level;
  * @param identity           the identity columns, each with its generation, {@code ALWAYS} or {@code BY DEFAULT} (fork issue
  *                           #221)
  * @param uuidColumns        the columns declared {@code uuid}: the engine holds them as {@code STRING} (fork issue #225)
+ * @param jsonColumns        the columns declared {@code json}: the engine holds the text as written as {@code STRING} (fork
+ *                           issue #388)
  */
 public record TableDefinition(List<String> columns, Set<String> textColumns, Table.Key primaryKey, List<Table.Key> uniqueKeys,
     Map<String, String> defaults, Map<String, String> foreignKeys, Set<String> timestamptzColumns, Map<String, String> identity,
-    Set<String> uuidColumns) {
+    Set<String> uuidColumns, Set<String> jsonColumns) {
   /** The custom value of a type that holds its definition. */
   public static final String CUSTOM_KEY = "postgresql_table";
 
-  /** A table with no {@code timestamptz} column, no identity column and no {@code uuid} column. */
+  /** A table with no {@code timestamptz} column, no identity column, no {@code uuid} column and no {@code json} column. */
   public TableDefinition(final List<String> columns, final Set<String> textColumns, final Table.Key primaryKey,
       final List<Table.Key> uniqueKeys, final Map<String, String> defaults, final Map<String, String> foreignKeys) {
-    this(columns, textColumns, primaryKey, uniqueKeys, defaults, foreignKeys, Set.of(), Map.of(), Set.of());
+    this(columns, textColumns, primaryKey, uniqueKeys, defaults, foreignKeys, Set.of(), Map.of(), Set.of(), Set.of());
   }
 
   /** The definition of the type, {@code null} when it has none or the value cannot be read. */
@@ -82,7 +84,8 @@ public record TableDefinition(List<String> columns, Set<String> textColumns, Tab
           map(json.getJSONObject("foreignKeys")),
           json.has("timestamptz") ? new LinkedHashSet<>(strings(json.getJSONArray("timestamptz"))) : Set.of(),
           json.has("identity") ? map(json.getJSONObject("identity")) : Map.of(),
-          json.has("uuid") ? new LinkedHashSet<>(strings(json.getJSONArray("uuid"))) : Set.of());
+          json.has("uuid") ? new LinkedHashSet<>(strings(json.getJSONArray("uuid"))) : Set.of(),
+          json.has("json") ? new LinkedHashSet<>(strings(json.getJSONArray("json"))) : Set.of());
     } catch (final RuntimeException e) {
       // someone changed the value by hand: the type is still a table, by the rules of a type without a definition
       LogManager.instance().log(TableDefinition.class, Level.WARNING,
@@ -110,6 +113,8 @@ public record TableDefinition(List<String> columns, Set<String> textColumns, Tab
       json.put("identity", object(identity));
     if (!uuidColumns.isEmpty())
       json.put("uuid", array(uuidColumns));
+    if (!jsonColumns.isEmpty())
+      json.put("json", array(jsonColumns));
     return json.toString();
   }
 

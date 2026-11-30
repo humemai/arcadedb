@@ -866,6 +866,8 @@ public final class CreateTablePlan {
       case "text" -> new Mapped(ColumnType.TEXT, Type.STRING, null, 0);
       case "varchar" -> new Mapped(ColumnType.VARCHAR, Type.STRING, null, 0);
       case "uuid" -> new Mapped(ColumnType.UUID, Type.STRING, null, 0);
+      // the text as written, which a write checks as JSON; the definition of the table says that the column is one
+      case "json" -> new Mapped(ColumnType.JSON, Type.STRING, null, 0);
       case "bytea" -> new Mapped(ColumnType.BYTEA, Type.BINARY, null, 0);
       case "date" -> new Mapped(ColumnType.DATE, Type.DATE, null, 0);
       case "timestamp" -> new Mapped(ColumnType.TIMESTAMP, Type.DATETIME_MICROS, null, 0);
@@ -1142,11 +1144,14 @@ public final class CreateTablePlan {
     final Set<String> text = new LinkedHashSet<>();
     final Set<String> instants = new LinkedHashSet<>();
     final Set<String> uuids = new LinkedHashSet<>();
+    final Set<String> jsons = new LinkedHashSet<>();
     for (final Spec spec : columns.values())
       if (spec.mapped.type() == ColumnType.TEXT)
         text.add(spec.name);
       else if (spec.mapped.type() == ColumnType.UUID)
         uuids.add(spec.name);
+      else if (spec.mapped.type() == ColumnType.JSON)
+        jsons.add(spec.name);
       else if (spec.mapped.type() == ColumnType.TIMESTAMPTZ)
         instants.add(spec.name);
     Table.Key primary = null;
@@ -1186,7 +1191,7 @@ public final class CreateTablePlan {
       else if (spec.counted != null)
         identity.put(spec.name, spec.counted == Counted.ALWAYS ? Column.ALWAYS : Column.BY_DEFAULT);
     return new TableDefinition(List.copyOf(columns.keySet()), text, primary, unique, defaults, foreignKeys, instants, identity,
-        uuids);
+        uuids, jsons);
   }
 
   private void create(final String table, final Map<String, Spec> columns, final List<Key> keys,
