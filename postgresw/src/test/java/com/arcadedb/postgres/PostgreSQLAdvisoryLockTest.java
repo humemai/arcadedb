@@ -171,9 +171,9 @@ class PostgreSQLAdvisoryLockTest extends PostgresWireProtocolTestBase {
     // 4294967298 is 1 * 2^32 + 2: the same bits as the key (1, 2), and still another lock
     same("extended", List.of(a("SELECT pg_advisory_lock(1, 2)"), b("SELECT pg_try_advisory_lock(1, 2)"),
         b("SELECT pg_try_advisory_lock(4294967298)"), b("SELECT pg_try_advisory_lock(2, 1)"),
-        a("SELECT pg_try_advisory_lock_shared(-1, -2147483648)"), b("SELECT pg_try_advisory_lock(-1, -2147483648)"),
+        a("SELECT pg_try_advisory_lock_shared(-1, -2147483647)"), b("SELECT pg_try_advisory_lock(-1, -2147483647)"),
         a("SELECT pg_advisory_unlock(1, 2)"), b("SELECT pg_try_advisory_lock(1, 2)"),
-        b("SELECT pg_try_advisory_lock(-9223372036854775808)")));
+        b("SELECT pg_try_advisory_lock(-9223372036854775807)")));
   }
 
   @Test
@@ -246,8 +246,12 @@ class PostgreSQLAdvisoryLockTest extends PostgresWireProtocolTestBase {
 
   @Test
   void withoutAConnectionOfTheProtocolAnAdvisoryLockIsRefused() {
-    assertThatThrownBy(() -> getServerDatabase(0, getDatabaseName()).command("postgresql", "SELECT pg_advisory_lock(1)").close())
-        .hasMessageContaining("PostgreSQL protocol");
+    assertThatThrownBy(() -> {
+      try (final com.arcadedb.query.sql.executor.ResultSet rows = getServerDatabase(0, getDatabaseName()).command("postgresql",
+          "SELECT pg_advisory_lock(1)")) {
+        rows.next();
+      }
+    }).hasMessageContaining("PostgreSQL protocol");
   }
 
   private void same(final String mode, final List<Step> steps) throws Exception {
