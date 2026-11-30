@@ -296,6 +296,23 @@ final class PostgresCatalogIndexes {
     }
   }
 
+  /**
+   * {@code pg_index.indpred} of a partial index (fork issue #413): the condition that {@code pg_get_expr()} prints, as after
+   * {@code WHERE} in {@code pg_get_indexdef}. PostgreSQL keeps a node tree there, which needs the OIDs of its operators; a client
+   * such as SQLAlchemy tests it for NULL and prints it with {@code pg_get_expr}, and reads nothing else of it.
+   */
+  record PredicateBin(Info index) {
+    String written(final boolean pretty) {
+      return CheckClause.of(new CheckClause.Declared(index.name(), index.type(), index.declared().predicate(), List.of()),
+          index.type(), pretty);
+    }
+
+    @Override
+    public String toString() {
+      return written(false);
+    }
+  }
+
   /** The {@code pg_constraint} columns of a check constraint, name and value in turn. */
   static Object[] checkValues(final Check check, final int schemaOid) {
     final boolean local = check.constraint().declaring().getName().equals(check.type().getName());
@@ -628,8 +645,7 @@ final class PostgresCatalogIndexes {
     definition.append(')');
     // the condition of a partial index as PostgreSQL writes it back, which the engine keeps with the name (fork issue #380)
     if (declared != null && declared.predicate() != null)
-      definition.append(" WHERE ").append(CheckClause.of(
-          new CheckClause.Declared(index.name(), index.type(), declared.predicate(), List.of()), index.type(), pretty));
+      definition.append(" WHERE ").append(new PredicateBin(index).written(pretty));
     return definition.toString();
   }
 
@@ -679,7 +695,7 @@ final class PostgresCatalogIndexes {
         // the operator classes PostgreSQL numbers have no equivalent here
         "indcollation", new Vector(collations), "indclass", new Vector(zeros), "indoption", new Vector(options(index)),
         "indexprs", expressions(index),
-        "indpred", null };
+        "indpred", index.declared() != null && index.declared().predicate() != null ? new PredicateBin(index) : null };
   }
 
   /** {@code pg_index.indoption}: 3 for a column written {@code DESC}, which sorts nulls first, and 0 for the others. */
