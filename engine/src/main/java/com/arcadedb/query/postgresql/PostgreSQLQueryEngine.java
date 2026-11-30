@@ -394,7 +394,19 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       }
       if (statement instanceof AlterTableStatement alter) {
         final AlterTablePlan plan = new AlterTablePlan(database, catalog(), alter, parameters.at(TransactionClock.now(database)));
-        final PostgreSQLResultSet changed = plan.execute();
+        final PostgreSQLResultSet changed;
+        try {
+          changed = plan.execute();
+        } catch (final RuntimeException e) {
+          // in a transaction that goes on, the rows stay as the failed statement left them until it ends, and an index made again
+          // before then would be built over them: the schema is taken back after it, by a commit of the caller too
+          if (database.isTransactionActive()) {
+            final Owed owed = owed();
+            owed.back.add(plan::takeBack);
+            owed.finish.add(plan::takeBack);
+          }
+          throw e;
+        }
         if (database.isTransactionActive()) {
           // the rows are of the transaction; the schema is taken back by a rollback, and finished by a commit (fork issue #230)
           final Owed owed = owed();

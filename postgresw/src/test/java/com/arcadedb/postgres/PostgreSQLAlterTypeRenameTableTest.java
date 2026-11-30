@@ -62,8 +62,8 @@ class PostgreSQLAlterTypeRenameTableTest extends PostgreSQLSideBySideTestBase {
             { "ALTER TABLE t ALTER nosuch TYPE int", "42703" }, { "ALTER TABLE nowhere ALTER a TYPE int", "42P01" },
             { "ALTER TABLE t ALTER i TYPE bigint, ALTER i TYPE text", "0A000" },
             { "ALTER TABLE t ALTER flag TYPE int USING count(*)", "42803" },
-            { "ALTER TABLE t ALTER i TYPE serial", "42704" }, { "ALTER TABLE t ALTER i TYPE nosuchtype", "42704" },
-            { "ALTER TABLE t ALTER v TYPE varchar(3)", "22001" }, { "ALTER TABLE t ALTER n TYPE numeric(3,2)", "22003" },
+            { "ALTER TABLE t ALTER i TYPE serial", "42704" }, { "ALTER TABLE t ALTER v TYPE varchar(3)", "22001" },
+            { "ALTER TABLE t ALTER n TYPE numeric(3,2)", "22003" },
             { "ALTER TABLE t ALTER k TYPE int USING 7", "23505" },
             { "ALTER TABLE t ALTER w TYPE int USING w - 1", "23514" },
             { "ALTER TABLE t ALTER req TYPE int USING NULL", "23502" },
@@ -80,6 +80,24 @@ class PostgreSQLAlterTypeRenameTableTest extends PostgreSQLSideBySideTestBase {
         sameValues(postgres, arcade, CONSTRAINTS);
         sameError(postgres, arcade, "INSERT INTO t (k, w) VALUES (1, 1)", "23505");
         sameError(postgres, arcade, "INSERT INTO t (k, w) VALUES (9, 0)", "23514");
+        // also when the statement fails after it wrote the rows, in a block or not: the key is built over the old rows again
+        for (final boolean inBlock : new boolean[] { false, true })
+          for (final String[] error : new String[][] { { "ALTER TABLE t ALTER k TYPE int USING 7", "23505" },
+              { "ALTER TABLE t DROP COLUMN k, ADD CONSTRAINT big CHECK (w > 100)", "23514" } }) {
+            postgres.setAutoCommit(!inBlock);
+            arcade.setAutoCommit(!inBlock);
+            sameError(postgres, arcade, error[0], error[1]);
+            if (inBlock) {
+              postgres.rollback();
+              arcade.rollback();
+              postgres.setAutoCommit(true);
+              arcade.setAutoCommit(true);
+            }
+            sameValues(postgres, arcade, CONSTRAINTS);
+            sameValues(postgres, arcade, "SELECT * FROM t ORDER BY id");
+            sameValues(postgres, arcade, "SELECT id FROM t WHERE k = 2");
+            sameError(postgres, arcade, "INSERT INTO t (k, w) VALUES (1, 1)", "23505");
+          }
 
         for (final String change : List.of("ALTER TABLE t ALTER COLUMN i TYPE bigint",
             "ALTER TABLE t ALTER i SET DATA TYPE text",

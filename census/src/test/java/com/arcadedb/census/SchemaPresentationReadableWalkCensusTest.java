@@ -146,6 +146,9 @@ class SchemaPresentationReadableWalkCensusTest {
           "the foreign keys that refer to a column that DROP COLUMN or RENAME COLUMN changes: DDL, as the links"),
       Map.entry("query/postgresql/plan/AlterTablePlan#renameColumn",
           "the link tables that follow a renamed column: DDL, as the links"),
+      Map.entry("query/postgresql/plan/AlterTablePlan#renameTable",
+          "the foreign keys and link endpoints that follow a renamed table to its new name: DDL, which moves them on every type "
+              + "and presents nothing"),
       Map.entry("query/postgresql/plan/AlterTablePlan#relationNamed",
           "whether a table, an index or a key of any type holds a name, for ALTER TABLE ... ADD CONSTRAINT: DDL, as "
               + "CreateIndexPlan#taken"),

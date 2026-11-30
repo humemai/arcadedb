@@ -91,10 +91,11 @@ import java.util.logging.Level;
  * as PostgreSQL leaves them: an added column with a default is written into each of them (one value of the clock for all, a new
  * uuid for each), and one without reads {@code NULL}. The result is in the schema of the engine, so every language sees it.
  * <p>
- * One statement is all or nothing. What the rows say is checked before the schema changes; the rows are then written in one
- * transaction, and a failure takes the schema changes back. In a transaction block the rows are written in the transaction of the
- * block. The schema of the engine is not transactional: its changes are there at once, for other sessions too, and
- * {@link #takeBack} undoes them when the transaction does not commit.
+ * One statement is all or nothing. What the rows say is checked before the schema changes where it can be; the rows are then
+ * written in one transaction, and a failure takes the schema changes back. In a transaction block the rows are written in the
+ * transaction of the block. The schema of the engine is not transactional: its changes are there at once, for other sessions
+ * too, and {@link #takeBack} undoes them when the transaction does not commit. After a failure inside a transaction that goes
+ * on, that happens once it has ended, because an index is built over the rows as they are then.
  */
 public final class AlterTablePlan {
   /** A column as the statement sees it after the actions before. */
@@ -169,7 +170,9 @@ public final class AlterTablePlan {
     } catch (final RuntimeException e) {
       throw WriteErrors.translate(e);
     } finally {
-      if (!done)
+      // inside a transaction that goes on, the rows are still as this statement left them: the caller takes the schema back once
+      // that transaction has ended
+      if (!done && !database.isTransactionActive())
         takeBack();
     }
     return answer("ALTER TABLE " + table.name());
