@@ -718,7 +718,9 @@ class WritePlanTest extends TestHelper {
     assertState(() -> command("INSERT INTO person (pid) VALUES (1) ON CONFLICT ON CONSTRAINT person_pkey DO NOTHING"), "0A000");
     assertState(() -> command("INSERT INTO person (pid) VALUES (1) ON CONFLICT (lower(name)) DO NOTHING"), "0A000");
     assertState(() -> command("INSERT INTO person (pid) VALUES (1) ON CONFLICT (pid) WHERE pid > 0 DO NOTHING"), "0A000");
-    assertState(() -> command("INSERT INTO works_at (source_id, target_id) VALUES ('#1:1', '#1:2') ON CONFLICT DO NOTHING"), "0A000");
+    // a regular edge table takes ON CONFLICT (fork issue #429, LinkKeyWriteTest); a lightweight one has no record an index holds
+    database.getSchema().buildEdgeType().withName("knows").withLightweight(true).create();
+    assertState(() -> command("INSERT INTO knows (source_id, target_id) VALUES ('#1:1', '#1:2') ON CONFLICT DO NOTHING"), "0A000");
   }
 
   @Test

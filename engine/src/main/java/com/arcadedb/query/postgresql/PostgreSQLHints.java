@@ -81,7 +81,7 @@ public final class PostgreSQLHints {
     rule("The window function", IN_THE_PROGRAM);
     rule("FULL JOIN", "Join on an equality of two columns of one type");
     // writes
-    rule("ON CONFLICT on the edge table", "Select the row first, then UPDATE it or INSERT a new one");
+    rule("ON CONFLICT on the lightweight edge table", "Select the row first, then UPDATE it or INSERT a new one");
     rule("of the edge table", "Delete the row and insert it again with the new ends");
     rule("UPDATE ... FROM on the edge table", "Delete the rows and insert them again");
     rule("RETURNING with UPDATE ... FROM", "Leave RETURNING out and SELECT the rows after the UPDATE");
