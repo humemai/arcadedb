@@ -106,6 +106,8 @@ final class PostgresCatalogIndexes {
   static final AccessMethod GIN   = new AccessMethod(2742, "gin", "ginhandler");
   /** A COLUMNAR index summarizes a column for facets and answers no lookup, the closest of the built-in methods. */
   static final AccessMethod BRIN  = new AccessMethod(3580, "brin", "brinhandler");
+  /** Listed by the postgresql language only, for the operator classes of its pg_opclass that name it (fork issue #247). */
+  static final AccessMethod SPGIST = new AccessMethod(4000, "spgist", "spghandler");
   /** PostgreSQL has no built-in vector index: the extensions that add one give it an OID of their own, so this one is ours. */
   static final AccessMethod HNSW  = new AccessMethod(9001, "hnsw", "hnswhandler");
 
