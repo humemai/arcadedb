@@ -892,6 +892,7 @@ cExpr
   | fn=(COALESCE | GREATEST | LEAST) LPAREN exprList RPAREN                    # variadicSpecialExpr
   | NULLIF LPAREN l=aExpr COMMA r=aExpr RPAREN                                 # nullIfExpr
   | CURRENT_DATE                                                               # currentDateExpr
+  | CURRENT_SCHEMA                                                             # currentSchemaExpr
   | fn=(CURRENT_TIME | CURRENT_TIMESTAMP | LOCALTIME | LOCALTIMESTAMP) (LPAREN ICONST RPAREN)?   # timeFunctionExpr
   | EXTRACT LPAREN extractArg FROM aExpr RPAREN                                # extractExpr
   | POSITION LPAREN l=bExpr IN r=bExpr RPAREN                                  # positionExpr
@@ -940,7 +941,7 @@ unsupportedPrimary
   | ARRAY (bracketGroup | parenGroup)
   | ROW parenGroup
   | GROUPING parenGroup
-  | CURRENT_ROLE | CURRENT_USER | SESSION_USER | SYSTEM_USER | USER | CURRENT_CATALOG | CURRENT_SCHEMA
+  | CURRENT_ROLE | CURRENT_USER | SESSION_USER | SYSTEM_USER | USER | CURRENT_CATALOG
   | COLLATION FOR parenGroup
   | (OVERLAY | NORMALIZE | TREAT | XMLCONCAT | XMLELEMENT | XMLEXISTS | XMLFOREST | XMLPARSE | XMLPI | XMLROOT | XMLSERIALIZE
     | JSON | JSON_ARRAY | JSON_ARRAYAGG | JSON_EXISTS | JSON_OBJECT | JSON_OBJECTAGG | JSON_QUERY | JSON_SCALAR
