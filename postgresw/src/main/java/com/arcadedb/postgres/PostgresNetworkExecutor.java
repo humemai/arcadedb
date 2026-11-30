@@ -161,7 +161,7 @@ import static com.arcadedb.schema.Property.TYPE_PROPERTY;
 public class PostgresNetworkExecutor extends Thread {
   public enum ERROR_SEVERITY {FATAL, ERROR}
 
-  public static final String PG_SERVER_VERSION = "12.0";
+  public static final String PG_SERVER_VERSION = com.arcadedb.query.postgresql.SessionIdentity.SERVER_VERSION;
 
   /** cannot_connect_now: the server is up but the database cannot take the connection at the moment (issue #10533). */
   static final String SQLSTATE_CANNOT_CONNECT_NOW = "57P03";
@@ -4713,7 +4713,8 @@ public class PostgresNetworkExecutor extends Thread {
   }
 
   private String buildServerVersionString() {
-    return "PostgreSQL " + PG_SERVER_VERSION + " (ArcadeDB " + Constants.getRawVersion() + ")";
+    // the text that version() answers inside a query of the postgresql language too
+    return com.arcadedb.query.postgresql.SessionIdentity.version();
   }
 
   /**

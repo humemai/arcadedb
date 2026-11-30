@@ -22,6 +22,7 @@ import com.arcadedb.database.RID;
 import com.arcadedb.query.postgresql.AdvisoryLocks;
 import com.arcadedb.query.postgresql.PostgreSQLError;
 import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
+import com.arcadedb.query.postgresql.SessionIdentity;
 import com.arcadedb.query.postgresql.SessionTimeZone;
 import com.arcadedb.query.postgresql.ast.Expression;
 import com.arcadedb.query.postgresql.PostgreSQLReferenceException;
@@ -2434,6 +2435,22 @@ public final class ExpressionCompiler {
       if (args.length != 0)
         throw PostgreSQLEvaluationException.noFunction(name, types(args));
       return new Evaluable.Node(PgType.TEXT, row -> RelationalCatalog.SCHEMA);
+    case "current_user":
+    case "session_user":
+    case "user":
+    case "current_role":
+    case "current_database":
+    case "current_catalog":
+    case "version": {
+      // the values that the wire answers for these alone: the user of the connection, the database, the server (fork issue #242)
+      if (args.length != 0)
+        throw PostgreSQLEvaluationException.noFunction(name, types(args));
+      return switch (name) {
+        case "current_database", "current_catalog" -> new Evaluable.Node(PgType.TEXT, row -> SessionIdentity.database());
+        case "version" -> new Evaluable.Node(PgType.TEXT, row -> SessionIdentity.version());
+        default -> new Evaluable.Node(PgType.TEXT, row -> SessionIdentity.user(name));
+      };
+    }
     case "gen_random_uuid": {
       // a version 4 uuid. Not strict and not constant: one per row
       if (args.length != 0) {
