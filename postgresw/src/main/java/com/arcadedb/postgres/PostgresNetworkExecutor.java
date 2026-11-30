@@ -60,6 +60,7 @@ import com.arcadedb.query.postgresql.PostgreSQLQueryEngine;
 import com.arcadedb.query.postgresql.SessionTimeZone;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.eval.JsonbText;
+import com.arcadedb.query.postgresql.eval.PgInterval;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.TransactionClock;
 import com.arcadedb.query.postgresql.eval.UnknownText;
@@ -1967,6 +1968,8 @@ public class PostgresNetworkExecutor extends Thread {
           parameters[i] = new UnknownText(text);
         else if (parameters[i] instanceof String text && PostgresLanguageAnswer.isInstant(portal.parameterTypes.get(i)))
           parameters[i] = PostgresLanguageAnswer.instants(portal.parameterTypes.get(i), text);
+        else if (parameters[i] instanceof String text && portal.parameterTypes.get(i) == PostgresType.INTERVAL.code)
+          parameters[i] = PgInterval.parse(text, null);
         else
           parameters[i] = PostgresLanguageAnswer.typedArray(portal.parameterTypes.get(i), parameters[i]);
       return parameters;
@@ -3887,7 +3890,11 @@ public class PostgresNetworkExecutor extends Thread {
           // a text of no declared type reaches the postgresql language as it was sent: the language reads it by the type of its
           // context, so '{}' for a jsonb column is not first read as an empty array literal, as it is for sql (issue #2559). So
           // does the text of a timestamptz, which without a zone is a time of the session (fork issue #270)
-          final boolean textForTheLanguage = (typeCode == 0L || PostgresLanguageAnswer.isInstant(typeCode)) && formatCode == 0
+          // and the text of an interval, which the language reads as PostgreSQL does, in three fields (fork issue #383)
+          final boolean textForTheLanguage = (typeCode == 0L || PostgresLanguageAnswer.isInstant(typeCode)
+              || typeCode == PostgresType.INTERVAL.code) && formatCode == 0 && !portal.catalogQuery
+              && PostgresQueryLanguages.POSTGRESQL.equals(portal.language);
+          final boolean intervalForTheLanguage = typeCode == PostgresType.INTERVAL.code && formatCode == 1 && paramValue.length == 16
               && !portal.catalogQuery && PostgresQueryLanguages.POSTGRESQL.equals(portal.language);
           // so does the text of a jsonb value, which the language reads itself: a JSON string, number or null stays a jsonb value.
           // The binary format has the version byte 1 ahead of the text
@@ -3896,6 +3903,7 @@ public class PostgresNetworkExecutor extends Thread {
               && (formatCode == 0 || paramValue.length > 0 && paramValue[0] == 1);
           final int skipped = formatCode == 0 ? 0 : 1;
           portal.parameterValues.add(textForTheLanguage ? new String(paramValue, DatabaseFactory.getDefaultCharset())
+              : intervalForTheLanguage ? PostgresLanguageAnswer.binaryInterval(paramValue)
               : jsonbForTheLanguage
                   ? new JsonbText(new String(paramValue, skipped, paramValue.length - skipped, DatabaseFactory.getDefaultCharset()))
                   : PostgresType.deserialize(typeCode, formatCode, paramValue));

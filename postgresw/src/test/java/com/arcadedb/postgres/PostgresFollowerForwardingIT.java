@@ -681,7 +681,7 @@ class PostgresFollowerForwardingIT extends BaseRaftHATest {
       assertThat(actual.keySet()).isEqualTo(expected.keySet());
       // the two runs do not merely agree on a failure: only the types the language does not have are refused
       expected.forEach((name, outcome) -> assertThat(outcome).as(name)
-          .startsWith(List.of("time", "timetz", "interval").contains(name) ? "0A000" : "ok"));
+          .startsWith(List.of("time", "timetz").contains(name) ? "0A000" : "ok"));
       assertThat(actual.get("str")).isEqualTo("ok {shown=String [changed]}");
       // the JSON null is stored as itself and SQL NULL as no value, on every server (fork issue #288)
       final List<String> nulls = new ArrayList<>();

@@ -214,7 +214,7 @@ abstract class PostgreSQLSideBySideTestBase extends PostgresWireProtocolTestBase
 
   /**
    * Runs {@code script} in a Python container against both servers, with the connection string as its argument, and compares
-   * what it printed. The latest psycopg and SQLAlchemy, from PyPI, with uv.
+   * what it printed. The latest psycopg, SQLAlchemy, and asyncpg, from PyPI, with uv.
    */
   protected void python(final GenericContainer<?> postgres, final String script) throws Exception {
     Testcontainers.exposeHostPorts(getServerPostgresPort(), postgres.getMappedPort(5432));
@@ -234,7 +234,7 @@ abstract class PostgreSQLSideBySideTestBase extends PostgresWireProtocolTestBase
 
   private static String script(final GenericContainer<?> python, final String connection) throws Exception {
     final Container.ExecResult result = python.execInContainer("uv", "run", "--no-project", "--with", "psycopg[binary]", "--with",
-        "sqlalchemy", "python", "-I", "/work/clients.py", connection);
+        "sqlalchemy", "--with", "asyncpg", "python", "-I", "/work/clients.py", connection);
     assertThat(result.getExitCode()).as(connection + "\n" + result.getStdout() + "\n" + result.getStderr()).isZero();
     return result.getStdout();
   }
