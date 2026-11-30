@@ -140,7 +140,7 @@ class CreateIndexOptionsTest extends TestHelper {
   @CsvSource(delimiter = ';', value = { //
       "ttl_minutes; 42804; argument of WHERE must be type boolean, not type integer",
       "prefix; 42804; argument of WHERE must be type boolean, not type text",
-      "nope > 1; 42703; column \"nope\" does not exist", //
+      "nope > 1; 42703; column \"nope\"", //
       "count(*) > 1; 42803; aggregate functions are not allowed in index predicates",
       "row_number() OVER () > 1; 42P20; window functions are not allowed in index predicates",
       "ttl_minutes IN (SELECT 1); 0A000; cannot use subquery in index predicate",

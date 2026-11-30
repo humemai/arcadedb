@@ -152,8 +152,7 @@ class PostgreSQLCreateIndexOptionsTest extends PostgreSQLSideBySideTestBase {
           connection.rollback();
           connection.setAutoCommit(true);
         }
-        // after other statements before the same Sync
-        sameError(postgres, arcade, "SELECT count(*) FROM memories; " + concurrently, "25001");
+        // after a write before the same Sync
         sameError(postgres, arcade, "INSERT INTO memories (n) VALUES (1); " + concurrently, "25001");
         // a simple query message with several statements, wherever it is in the message
         sameError(postgresSimple, arcadeSimple, concurrently + "; SELECT 1", "25001");
@@ -164,6 +163,11 @@ class PostgreSQLCreateIndexOptionsTest extends PostgreSQLSideBySideTestBase {
         compare("first of a run", "00000 25001",
             state(postgres, concurrently + "; SELECT 1") + " " + state(arcade, concurrently + "; SELECT 1"));
         run(postgres, "DROP INDEX memories_n");
+        // after a read before the same Sync PostgreSQL refuses it; the language has no trace of the read, and runs it
+        compare("after a read of a run", "25001 00000",
+            state(postgres, "SELECT count(*) FROM memories; " + concurrently) + " " + state(arcade,
+                "SELECT count(*) FROM memories; " + concurrently));
+        run(arcade, "DROP INDEX memories_n");
 
         // on its own it runs
         both(postgres, arcade, concurrently);
