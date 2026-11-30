@@ -1689,9 +1689,10 @@ public class SelectPlanner {
       final ExpressionCompiler inputCompiler) {
     if (call.star() || call.args().size() != 1)
       throw PostgreSQLEvaluationException.noFunction(name, inputCompiler.argumentTypes(call));
-    final Evaluable argument = inputCompiler.compile(call.args().get(0));
-    final PgType type = argument.type();
     final boolean array = name.equals("array_agg");
+    // jsonb_agg and json_agg take a whole row too (fork issue #387)
+    final Evaluable argument = array ? inputCompiler.compile(call.args().get(0)) : inputCompiler.rowOrValue(call.args().get(0));
+    final PgType type = argument.type();
     if (type == PgType.UNKNOWN)
       throw array ? new PostgreSQLEvaluationException("42725", "function array_agg(unknown) is not unique. Hint: Could not choose a"
           + " best candidate function. You might need to add explicit type casts.")

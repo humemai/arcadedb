@@ -607,7 +607,8 @@ public final class SelectPlan implements QueryPlan {
             else {
               out.append(", ");
               // PostgreSQL starts a new line before an element that is an array
-              if (value != null && spec.argument().type() == PgType.ARRAY)
+              if (value != null && (spec.argument().type() == PgType.ARRAY
+                  || ExpressionCompiler.RECORD.equals(spec.argument().typeName())))
                 out.append("\n ");
             }
             Json.append(out, value, spec.argument().type(), spec.argument().typeName());

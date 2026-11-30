@@ -260,6 +260,17 @@ public final class RelationScope implements ExpressionCompiler.Scope {
     }
   }
 
+  @Override
+  public List<Name> rowColumns(final Name relation) {
+    if (!hasRelation(relation))
+      return outer == null ? null : outer.rowColumns(relation);
+    final List<Name> columns = new ArrayList<>();
+    for (final RelationSource.Field field : fields)
+      if (!field.hidden() && sameRelation(relation, field.relation()))
+        columns.add(new Name(relation.position(), field.name(), true));
+    return columns;
+  }
+
   /** The error of a name that no column has: another one when the name is that of a relation of this query. */
   private PostgreSQLReferenceException wholeRowOr(final Expression.ColumnRef reference,
       final PostgreSQLReferenceException notAColumn) {
