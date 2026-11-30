@@ -2896,6 +2896,8 @@ public final class ExpressionCompiler {
     case "concat":
     case "concat_ws":
       return concatFunction(name, args);
+    case "format":
+      return formatFunction(name, args);
     case "abs": {
       if (args.length != 1 || !args[0].type().isNumber())
         throw PostgreSQLEvaluationException.noFunction(name, types(args));
@@ -3059,6 +3061,49 @@ public final class ExpressionCompiler {
     }
     final Evaluable[] a = arguments(name, args, PgType.NUMERIC, PgType.INT4);
     return strictCall(PgType.NUMERIC, a, v -> Functions.round((BigDecimal) v[0], (Integer) v[1]));
+  }
+
+  /**
+   * {@code format(formatstr [, arg ...])} (fork issue #242): each argument as the output function of its type writes it, as
+   * {@code concat} takes it; {@link Format} reads the format. A null format is a null; a null argument is not.
+   */
+  private static Evaluable formatFunction(final String name, final Evaluable[] args) {
+    if (args.length == 0 || !(args[0].type().isString() || args[0].type() == PgType.UNKNOWN))
+      throw PostgreSQLEvaluationException.noFunction(name, types(args));
+    final Evaluable[] texts = new Evaluable[args.length];
+    for (int i = 0; i < texts.length; i++)
+      texts[i] = outputText(args[i]);
+    return new Evaluable.Node(PgType.TEXT, row -> {
+      final Object format = texts[0].eval(row);
+      if (format == null)
+        return null;
+      final String[] values = new String[texts.length - 1];
+      for (int i = 1; i < texts.length; i++)
+        values[i - 1] = (String) texts[i].eval(row);
+      return Format.format((String) format, values);
+    }, texts);
+  }
+
+  /**
+   * A value as the output function of its type writes it: {@code t} and {@code f} for a boolean, the text of {@code array_out}
+   * for an array, else as {@link #asText}.
+   */
+  private static Evaluable outputText(final Evaluable expression) {
+    final PgType type = expression.type();
+    if (type == PgType.BOOL)
+      return new Evaluable.Node(PgType.TEXT, row -> {
+        final Object value = expression.eval(row);
+        return value == null ? null : (Boolean) value ? "t" : "f";
+      }, expression);
+    if (type == PgType.ARRAY) {
+      final PgType element = ValueInput.elementType(expression.typeName());
+      if (element != null)
+        return new Evaluable.Node(PgType.TEXT, row -> {
+          final Object value = expression.eval(row);
+          return value == null ? null : arrayText(value, element);
+        }, expression);
+    }
+    return asText(expression);
   }
 
   private Evaluable concatFunction(final String name, final Evaluable[] args) {
