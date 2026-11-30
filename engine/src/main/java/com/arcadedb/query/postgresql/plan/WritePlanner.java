@@ -28,6 +28,7 @@ import com.arcadedb.database.Record;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.index.ConsistentKeyLookup;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
@@ -460,7 +461,8 @@ public final class WritePlanner {
         if (previous != null)
           found = previous;
         else {
-          final IndexCursor cursor = index.get(keys);
+          // the entry and its record are read from one commit: a commit makes its pages visible one at a time (fork issue #371)
+          final IndexCursor cursor = ConsistentKeyLookup.get(db, index, keys);
           if (!cursor.hasNext())
             continue;
           found = cursor.next().asDocument();

@@ -31,6 +31,7 @@ import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.index.ConsistentKeyLookup;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.postgresql.catalog.Column;
@@ -160,7 +161,8 @@ final class LinkKeys {
       if (!index.isUnique() || !index.getPropertyNames().equals(List.of(key.property()))
           || index.getType() != Schema.INDEX_TYPE.LSM_TREE && index.getType() != Schema.INDEX_TYPE.HASH)
         continue;
-      final IndexCursor cursor = index.get(new Object[] { stored });
+      // the entries and their records are read from one commit (fork issue #371)
+      final IndexCursor cursor = ConsistentKeyLookup.get(db, index, new Object[] { stored });
       while (cursor.hasNext()) {
         final Identifiable found = cursor.next();
         // the index of a supertype holds the rows of other tables too, and an index that ignores case holds other keys

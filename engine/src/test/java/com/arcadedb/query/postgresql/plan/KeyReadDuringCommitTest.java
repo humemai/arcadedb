@@ -39,9 +39,9 @@ import static org.assertj.core.api.Assertions.assertThat;
  * A statement of the {@code postgresql} language that finds a row by a unique key while another transaction is committing a
  * change to that key (fork issue #371). A commit makes its pages visible one at a time, so the entry of the index and the
  * record that it names can belong to two states: the statement answered {@code P0002} "Record not found". Each test holds
- * the other commit with half of its pages visible and runs the statement then. The answers are those that PostgreSQL 18
- * gives to the statement when the commit it meets is done, except for the {@code UPDATE} of a replaced row, where
- * PostgreSQL changes no row and this statement, which reads after the commit, changes the new one.
+ * the other commit with half of its pages visible and runs the statement then, which waits for the commit and answers
+ * from the state after it. PostgreSQL 18.7 gives the three upserts the same answers when they meet the other transaction
+ * while it is open; an {@code UPDATE} of the replaced row changes no row there.
  */
 class KeyReadDuringCommitTest extends TestHelper {
   private static final String UPSERT = "INSERT INTO tally (name, n) VALUES ('a', 1) "
