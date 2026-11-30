@@ -152,18 +152,27 @@ class CreateIndexTest extends TestHelper {
       "CREATE INDEX ON memory USING hnsw (embedding vector_l2_ops, id vector_l2_ops)",
       "CREATE INDEX ON memory USING hnsw (embedding vector_l2_ops) WITH (ef_search = 10)",
       "CREATE INDEX ON memory USING hnsw (embedding vector_l2_ops) WITH (m = 'x')",
-      "CREATE INDEX ON person (id) WITH (fillfactor = 70)", "CREATE INDEX ON person (name text_pattern_ops)",
+      "CREATE INDEX ON person (id) WITH (fillfactor = 70)", "CREATE INDEX ON person (name text_ops)",
       "CREATE INDEX ON person (tags)", "CREATE INDEX ON person (id, id)", "CREATE INDEX ON person ((id + 1))",
-      "CREATE INDEX ON person (lower(name))", "CREATE INDEX ON person (name COLLATE \"C\")", "CREATE INDEX ON person (id DESC)",
-      "CREATE INDEX ON person (id NULLS FIRST)", "CREATE INDEX ON person (id) WHERE id > 1",
-      "CREATE INDEX ON person (id) INCLUDE (name)", "CREATE UNIQUE INDEX ON person (id) NULLS NOT DISTINCT",
-      "CREATE INDEX CONCURRENTLY ON person (id)", "CREATE INDEX ON information_schema.tables (table_name)",
-      "DROP INDEX CONCURRENTLY memory_pkey" })
+      "CREATE INDEX ON person (lower(name))", "CREATE INDEX ON person (name COLLATE \"C\")",
+      "CREATE INDEX ON person (id NULLS FIRST)", "CREATE INDEX ON person (id DESC NULLS LAST)",
+      "CREATE UNIQUE INDEX ON person (id) WHERE id > 1", "CREATE INDEX ON person (id) INCLUDE (name)",
+      "CREATE UNIQUE INDEX ON person (id) NULLS NOT DISTINCT", "CREATE INDEX ON information_schema.tables (table_name)",
+      "CREATE INDEX ON person (id) TABLESPACE pg_default", "DROP INDEX CONCURRENTLY memory_pkey" })
   void whatTheEngineCannotDoIsNotSupportedWithItsPosition(final String statement) {
     assertThatThrownBy(() -> run(statement)).isInstanceOfSatisfying(PostgreSQLFeatureNotSupportedException.class, e -> {
       assertThat(e.getSqlState()).isEqualTo("0A000");
       assertThat(e.getMessage()).contains("(line 1, column ");
     });
+  }
+
+  /** Forms that build the same index (fork issue #380), {@link CreateIndexOptionsTest} has the rest. */
+  @ParameterizedTest
+  @ValueSource(strings = { "CREATE INDEX ON person (id DESC)", "CREATE INDEX ON person (id) WHERE id > 1",
+      "CREATE INDEX CONCURRENTLY ON person (id)", "CREATE INDEX ON person (name text_pattern_ops)" })
+  void whatBuildsTheSameIndexRuns(final String statement) {
+    run(statement);
+    assertThat(database.getSchema().getType("person").getAllIndexes(true)).hasSize(1);
   }
 
   @Test
