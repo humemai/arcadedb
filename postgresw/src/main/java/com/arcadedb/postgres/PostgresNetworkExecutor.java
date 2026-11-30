@@ -661,8 +661,11 @@ public class PostgresNetworkExecutor extends Thread {
       // exactly as queryCommand()'s own aborted branch already behaves on the simple query protocol.
     } else if (!explicitTransactionStarted) {
       try {
-        if (database.isTransactionActive())
+        if (database.isTransactionActive()) {
           database.commit();
+          // what the postgresql language left to the commit, such as the drop of a table it set aside (fork issue #339)
+          PostgreSQLQueryEngine.afterCommit(database);
+        }
         sessionSettings.commit();
       } catch (final Exception e) {
         // The commit of an implicit block is where ArcadeDB checks unique keys, so a duplicate an autocommit INSERT
@@ -1726,6 +1729,9 @@ public class PostgresNetworkExecutor extends Thread {
               languageAnswer = answer.language();
               resultSet = new IteratorResultSet(answer.rows().iterator());
             } else {
+              // a DROP TABLE of the language in a message of several statements is set aside until the message ends (fork #339)
+              if (PostgresQueryLanguages.POSTGRESQL.equals(query.language) && database.isTransactionActive())
+                PostgreSQLQueryEngine.statementOfMessage(database, multiStatementQuery && !explicitTransactionStarted);
               final ResultSet engineAnswer = database.command(query.language, toEngineText(query.language, query.query),
                   server.getConfiguration());
               languageAnswer = PostgresLanguageAnswer.of(engineAnswer, database);
@@ -5865,8 +5871,11 @@ public class PostgresNetworkExecutor extends Thread {
     // A statement of a multi-statement message that more statements follow leaves the message's implicit block open for
     // them: the last one commits it, an error in any of them discards it, SETs included (issue #11483)
     if (!explicitTransactionStarted && !simpleQueryBlockContinues) {
-      if (database.isTransactionActive())
+      if (database.isTransactionActive()) {
         database.commit();
+        // what the postgresql language left to the commit, such as the drop of a table it set aside (fork issue #339)
+        PostgreSQLQueryEngine.afterCommit(database);
+      }
       // A SET outside an explicit block is a transaction of its own too, and a SET LOCAL there ends with it (#8242)
       sessionSettings.commit();
     }
@@ -6187,8 +6196,11 @@ public class PostgresNetworkExecutor extends Thread {
     }
     case COMMIT -> {
       try {
-        if (database.isTransactionActive())
+        if (database.isTransactionActive()) {
           database.commit();
+          // what the postgresql language left to the commit, such as the drop of a table it set aside (fork issue #339)
+          PostgreSQLQueryEngine.afterCommit(database);
+        }
         sessionSettings.commit();
       } catch (final RuntimeException e) {
         // A COMMIT that fails still ends the block, as in PostgreSQL, where it leaves the session idle rather than

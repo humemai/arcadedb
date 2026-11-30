@@ -33,8 +33,8 @@ import static org.assertj.core.api.Assertions.assertThat;
  * A schema change of the {@code postgresql} language that further statements of its run follow (fork issue #335), against
  * PostgreSQL 18. PostgreSQL runs the messages before one {@code Sync} as one transaction (a JDBC statement string with several
  * statements, a JDBC batch, a psycopg pipeline), so the failure of a later statement takes a {@code DROP} back. The language
- * cannot bring back what it drops, so it refuses such a {@code DROP} before it drops anything. What {@code ALTER TABLE} changes
- * is taken back.
+ * sets a dropped table aside until the run ends, so the failure brings it back (fork issue #339); it cannot bring back an index,
+ * so it refuses such a {@code DROP INDEX} before it drops anything. What {@code ALTER TABLE} changes is taken back.
  */
 class PostgreSQLDropInRunTest extends PostgreSQLSideBySideTestBase {
 
@@ -115,23 +115,26 @@ class PostgreSQLDropInRunTest extends PostgreSQLSideBySideTestBase {
           table(postgres, arcade, table);
           final String run = runs[i][0].formatted(table);
           assertThat(state(postgres, run)).as(run).isEqualTo(runs[i][1]);
-          refused(arcade, run, "followed by other statements");
+          if (run.startsWith("DROP INDEX"))
+            refused(arcade, run, "followed by other statements");
+          else
+            sameError(postgres, arcade, run, runs[i][1]);
           unchanged(postgres, arcade, table);
         }
 
         // a JDBC batch
         table(postgres, arcade, "batched");
         for (final Connection connection : new Connection[] { postgres, arcade }) {
-          final String expected = connection == postgres ? "42P01" : "0A000";
           for (final String drop : List.of("DROP TABLE batched", "DROP INDEX batched_v"))
-            assertThat(batch(connection, drop, "INSERT INTO nowhere VALUES (1)")).as(drop).isEqualTo(expected);
+            assertThat(batch(connection, drop, "INSERT INTO nowhere VALUES (1)")).as(drop)
+                .isEqualTo(connection == postgres || drop.startsWith("DROP TABLE") ? "42P01" : "0A000");
         }
         unchanged(postgres, arcade, "batched");
 
         // one simple query message, which was refused before
         try (final Connection simple = arcade("?preferQueryMode=simple")) {
           table(postgres, arcade, "whole");
-          refused(simple, "DROP TABLE whole; " + FAILS, "DROP TABLE");
+          assertThat(state(simple, "DROP TABLE whole; " + FAILS)).isEqualTo("42703");
           refused(simple, "DROP INDEX whole_v; " + FAILS, "DROP INDEX");
           unchanged(postgres, arcade, "whole");
           both(postgres, simple, "DROP TABLE whole");
@@ -189,13 +192,10 @@ class PostgreSQLDropInRunTest extends PostgreSQLSideBySideTestBase {
         sameError(postgres, arcade, "DROP TABLE nowhere; SELECT 1", "42P01");
         sameError(postgres, arcade, "DROP INDEX nowhere; SELECT 1", "42704");
 
-        // a run whose statements all succeed: PostgreSQL drops, the language refuses, because it cannot know that when the DROP runs
-        table(postgres, arcade, "refusedrun");
-        run(postgres, "DROP TABLE refusedrun; SELECT 1");
-        refused(arcade, "DROP TABLE refusedrun; SELECT 1", "followed by other statements");
-        compare("the rows of the refused run", "    count|\n    2|\n", answer(arcade, "SELECT count(*) FROM refusedrun", false));
-        // the connection goes on
-        run(arcade, "DROP TABLE refusedrun");
+        // a run whose statements all succeed drops the table (fork issue #339)
+        table(postgres, arcade, "droppedrun");
+        both(postgres, arcade, "DROP TABLE droppedrun; SELECT 1");
+        sameError(postgres, arcade, "SELECT count(*) FROM droppedrun", "42P01");
 
         assertThat(failures).as(String.join("\n", failures)).isEmpty();
       }

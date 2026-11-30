@@ -133,6 +133,9 @@ class SchemaPresentationReadableWalkCensusTest {
       Map.entry("query/opencypher/optimizer/statistics/StatisticsProvider#calculateAverageDegree", PLANNER),
       Map.entry("query/sql/executor/FetchFromLightweightEdgeTypeStep#init", PLANNER),
       Map.entry("query/sql/parser/FindReferencesStatement#resolveTypesToScan", READ_THROUGH_GATE),
+      Map.entry("query/postgresql/catalog/TablesSetAside#dropLeftovers",
+          "runs when the database opens, with no caller: drops the tables that a message of the postgresql language set aside and"
+              + " a stopped server left (fork issue #339), and answers nothing"),
       Map.entry("query/postgresql/catalog/RelationalCatalog#of",
           "the relational view the postgresql binder resolves names against, whose records are read through the per-bucket gate: "
               + "information_schema and the wire catalog present only RelationalCatalog#readableBy of it"),

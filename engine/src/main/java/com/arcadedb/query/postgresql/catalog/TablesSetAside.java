@@ -1,0 +1,105 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.query.postgresql.catalog;
+
+import com.arcadedb.database.Database;
+import com.arcadedb.database.Record;
+import com.arcadedb.graph.Vertex;
+import com.arcadedb.log.LogManager;
+import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.Schema;
+
+import java.util.Iterator;
+import java.util.List;
+import java.util.UUID;
+import java.util.logging.Level;
+
+/**
+ * The tables that a {@code DROP TABLE} inside a message of several statements set aside (fork issue #339). PostgreSQL runs such a
+ * message as one transaction, so a later failure keeps the table. The schema of the engine is not transactional, so the table is
+ * renamed to a hidden name, with its buckets and indexes, until the message ends: then it is dropped, or it gets its name back. The
+ * catalogs and the checks for a taken name skip a hidden table, so a {@code CREATE TABLE} of the same name in the message gets the
+ * names PostgreSQL gives it. One that a server left when it stopped inside a message is dropped when the database opens.
+ */
+public final class TablesSetAside {
+  /** The start of the name of a table set aside. */
+  public static final String PREFIX = "_postgresql_dropped_";
+
+  private TablesSetAside() {
+  }
+
+  /** Whether the type is a table set aside, which no catalog lists and which holds no name. */
+  public static boolean isSetAside(final String typeName) {
+    return typeName.startsWith(PREFIX);
+  }
+
+  /** Renames the table to a hidden name, with its buckets and indexes, and gives that name. */
+  public static String setAside(final DocumentType type) {
+    final String hidden = PREFIX + UUID.randomUUID().toString().replace("-", "");
+    type.rename(hidden);
+    return hidden;
+  }
+
+  /** Gives a table set aside its name back. */
+  public static void putBack(final Database database, final String hidden, final String name) {
+    final Schema schema = database.getSchema();
+    if (!schema.existsType(hidden))
+      return;
+    if (schema.existsType(name)) {
+      // another session made a table of the name meanwhile: the old one stays hidden, and goes when the database opens again
+      LogManager.instance().log(TablesSetAside.class, Level.SEVERE,
+          "The table %s that a failed message dropped cannot get its name back, which another table has: it stays as %s", name,
+          hidden);
+      return;
+    }
+    schema.getType(hidden).rename(name);
+  }
+
+  /**
+   * Drops a table set aside, as {@code DROP TABLE} drops one: the rows that an edge of {@code sql} or openCypher holds first, in a
+   * transaction of their own, then the type and the counters of its serial and identity columns.
+   */
+  public static void drop(final Database database, final String hidden) {
+    final Schema schema = database.getSchema();
+    if (!schema.existsType(hidden))
+      return;
+    final List<String> counters = Sequences.keysOf(schema.getType(hidden));
+    database.transaction(() -> {
+      for (final Iterator<Record> records = database.iterateType(hidden, false); records.hasNext(); ) {
+        final Record record = records.next();
+        if (record.asDocument(true) instanceof Vertex vertex && vertex.getEdges(Vertex.DIRECTION.BOTH).iterator().hasNext())
+          database.deleteRecord(record.asDocument(true));
+      }
+    }, false);
+    schema.dropType(hidden);
+    Sequences.drop(database, counters);
+  }
+
+  /** Drops the tables that a server left set aside when it stopped inside a message; nothing is thrown. */
+  public static void dropLeftovers(final Database database) {
+    for (final DocumentType type : List.copyOf(database.getSchema().getTypes()))
+      if (isSetAside(type.getName()))
+        try {
+          drop(database, type.getName());
+        } catch (final RuntimeException e) {
+          LogManager.instance().log(TablesSetAside.class, Level.WARNING, "Cannot drop the table %s that a message left set aside", e,
+              type.getName());
+        }
+  }
+}

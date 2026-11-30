@@ -55,6 +55,7 @@ import com.arcadedb.query.postgresql.catalog.Identifier;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.catalog.Sequences;
 import com.arcadedb.query.postgresql.catalog.Table;
+import com.arcadedb.query.postgresql.catalog.TablesSetAside;
 import com.arcadedb.query.postgresql.eval.Parameters;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
@@ -268,6 +269,18 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     ((DatabaseInternal) database).getTransaction().setAttachment(FOLLOWED, follow);
   }
 
+  /** The key under which a server says that the transaction is that of a message of several statements, which it ends. */
+  private static final String MESSAGE = "postgresql:message";
+
+  /**
+   * For a server that runs the statements of one message in a transaction that it opened and ends with the message, as the
+   * PostgreSQL protocol does for a simple query with several statements (fork issue #339): says, before a statement runs, whether
+   * the current transaction is such a one. A {@code DROP TABLE} there sets the table aside until the message ends.
+   */
+  public static void statementOfMessage(final Database database, final boolean message) {
+    ((DatabaseInternal) database).getTransaction().setAttachment(MESSAGE, message);
+  }
+
   /**
    * A schema change that more statements follow is refused on a replica (fork issue #335): the leader would run it as a
    * transaction of its own, which the failure of a later statement would not roll back.
@@ -435,16 +448,31 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         return changed;
       }
       if (statement instanceof DropStatement drop) {
+        final boolean active = database.isTransactionActive();
+        final TransactionContext transaction = active ? database.getTransaction() : null;
+        // a message of several statements, or the messages before one Sync, is one transaction that the server ends: there a
+        // table is set aside until the end, dropped when every statement succeeded and given its name back when one failed
+        // (fork issue #339)
+        final boolean message = active && !state.open && Boolean.TRUE.equals(transaction.getAttachment(MESSAGE));
+        final boolean followed = active && Boolean.TRUE.equals(transaction.getAttachment(FOLLOWED));
+        final boolean aside = active && !state.open && (transaction.isImplicit() || message)
+            && drop.kind() == DropStatement.Kind.TABLE && (message || followed || transaction.hasChanges());
         // the schema is not transactional, and a rollback could not bring dropped rows back (fork issue #230); a transaction
         // that a server opened around one request is not a block, unless it has changes of its own
-        if (database.isTransactionActive() && (state.open || !database.getTransaction().isImplicit()
-            || database.getTransaction().hasChanges()))
+        if (active && !aside && (state.open || !transaction.isImplicit() || transaction.hasChanges()))
           throw new PostgreSQLFeatureNotSupportedException("DROP " + drop.kind() + " inside a transaction block is not supported"
               + " by the postgresql language, because a rollback would not bring back what it drops (" + drop.position() + ")");
-        // nor when the server says that statements follow it, whose failure rolls that transaction back (fork issue #335)
-        final boolean followed = database.isTransactionActive()
-            && Boolean.TRUE.equals(database.getTransaction().getAttachment(FOLLOWED));
-        return new DropPlan(database, catalog(), drop, followed).execute();
+        // nor DROP INDEX when the server says that statements follow it, whose failure rolls that transaction back (fork issue #335)
+        final DropPlan plan = new DropPlan(database, catalog(), drop, followed, aside);
+        final PostgreSQLResultSet dropped = plan.execute();
+        if (!plan.setAside().isEmpty()) {
+          final Owed owed = owed();
+          plan.setAside().forEach((hidden, name) -> {
+            owed.back.add(() -> TablesSetAside.putBack(database, hidden, name));
+            owed.finish.add(() -> TablesSetAside.drop(database, hidden));
+          });
+        }
+        return dropped;
       }
       if (statement instanceof TruncateStatement truncate) {
         final TruncatePlan plan = new TruncatePlan(database, catalog(), truncate);
@@ -552,13 +580,26 @@ public class PostgreSQLQueryEngine implements QueryEngine {
    * a connection that ends: takes back the schema changes of the transaction. Nothing is thrown.
    */
   public static void afterRollback(final Database database) {
+    afterEnd(database);
+  }
+
+  /**
+   * For a server that commits a transaction itself, as the PostgreSQL protocol does at a {@code Sync} and at the end of a message:
+   * finishes the schema changes of the transaction, such as the drop of a table that a message set aside (fork issue #339).
+   * Nothing is thrown.
+   */
+  public static void afterCommit(final Database database) {
+    afterEnd(database);
+  }
+
+  private static void afterEnd(final Database database) {
     try {
       if (database instanceof DatabaseInternal internal
           && internal.getQueryEngine(ENGINE_NAME) instanceof PostgreSQLQueryEngine engine)
         engine.settle();
     } catch (final RuntimeException e) {
       LogManager.instance().log(PostgreSQLQueryEngine.class, Level.WARNING,
-          "Cannot take back the schema changes of a rolled back transaction", e);
+          "Cannot take back or finish the schema changes of a transaction that ended", e);
     }
   }
 

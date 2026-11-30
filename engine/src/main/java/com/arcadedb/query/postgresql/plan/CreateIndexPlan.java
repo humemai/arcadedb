@@ -30,6 +30,7 @@ import com.arcadedb.query.postgresql.ast.SourcePosition;
 import com.arcadedb.query.postgresql.catalog.Column;
 import com.arcadedb.query.postgresql.catalog.ColumnType;
 import com.arcadedb.query.postgresql.catalog.DeclaredIndexes;
+import com.arcadedb.query.postgresql.catalog.TablesSetAside;
 import com.arcadedb.query.postgresql.catalog.Identifier;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.catalog.Table;
@@ -233,6 +234,9 @@ public final class CreateIndexPlan {
     if (schema.existsType(name))
       return true;
     for (final DocumentType type : schema.getTypes()) {
+      // a table that a DROP TABLE set aside until its message ends holds no name (fork issue #339)
+      if (TablesSetAside.isSetAside(type.getName()))
+        continue;
       if (DeclaredIndexes.of(type).containsKey(name))
         return true;
       final TableDefinition definition = TableDefinition.of(type);
