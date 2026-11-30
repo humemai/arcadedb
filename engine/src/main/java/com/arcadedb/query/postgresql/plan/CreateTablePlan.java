@@ -59,6 +59,8 @@ import com.arcadedb.serializer.json.JSONObject;
 import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -944,7 +946,7 @@ public final class CreateTablePlan {
     final Column column = Column.declaration(spec.name, type);
     final Evaluable compiled = constants().compile(literal);
     Assignments.check(compiled.type(), compiled.typeName(), column);
-    final Object value;
+    Object value;
     try {
       value = Assignments.convert(compiled.eval(new Object[0]), compiled.type(), column);
     } catch (final PostgreSQLEvaluationException e) {
@@ -962,7 +964,10 @@ public final class CreateTablePlan {
     }
     if (value instanceof Double number && !Double.isFinite(number) || value instanceof Float real && !Float.isFinite(real))
       throw unsupported("A DEFAULT that is not a finite number", literal.position());
-    // a date or a time of a constant (fork issue #412): the years PostgreSQL writes without an era or a sign
+    // a date or a time of a constant (fork issue #412): the years PostgreSQL writes without an era or a sign. A timestamptz is
+    // held as its time in UTC, as the clock defaults hold it
+    if (value instanceof OffsetDateTime instant)
+      value = LocalDateTime.ofInstant(instant.toInstant(), ZoneOffset.UTC);
     if (type == ColumnType.DATE || type == ColumnType.TIMESTAMP || type == ColumnType.TIMESTAMPTZ) {
       final LocalDate day = value instanceof LocalDate date ? date : value instanceof LocalDateTime time ? time.toLocalDate() : null;
       if (day == null)
