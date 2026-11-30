@@ -32,6 +32,7 @@ import com.arcadedb.index.ConsistentKeyLookup;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
+import com.arcadedb.query.postgresql.PostgreSQLReferenceException;
 import com.arcadedb.query.postgresql.ast.DeleteStatement;
 import com.arcadedb.query.postgresql.ast.Expression;
 import com.arcadedb.query.postgresql.ast.InsertStatement;
@@ -138,6 +139,8 @@ public final class WritePlanner {
   private final RelationalCatalog  catalog;
   /** The rules of the ends of link tables that refer to a key (fork issue #213). */
   private final LinkKeys           linkKeys;
+  /** The rows that the other writes of the same {@code WITH} wrote, {@code null} for a statement of its own (fork issue #381). */
+  private final StatementChanges   changes;
 
   public WritePlanner(final Database database, final Parameters parameters) {
     this(database, RelationalCatalog.of(database), parameters);
@@ -150,6 +153,21 @@ public final class WritePlanner {
     this.selectPlanner = new SelectPlanner(database, catalog, parameters);
     this.catalog = selectPlanner.catalog();
     this.linkKeys = new LinkKeys(this.catalog);
+    this.changes = null;
+  }
+
+  /**
+   * A planner of a write inside a {@code WITH} (fork issue #381): its queries read the names of the {@code WITH} that the planner
+   * of the select side knows, and it skips and refuses rows by what the other writes of the statement wrote.
+   */
+  WritePlanner(final Database database, final SelectPlanner selectPlanner, final Parameters parameters,
+      final StatementChanges changes) {
+    this.database = database;
+    this.parameters = parameters;
+    this.selectPlanner = selectPlanner;
+    this.catalog = selectPlanner.catalog();
+    this.linkKeys = new LinkKeys(this.catalog);
+    this.changes = changes;
   }
 
   public WritePlan plan(final WriteStatement statement) {
@@ -323,6 +341,8 @@ public final class WritePlanner {
               endpoint(db, table, Column.Kind.TARGET, edge.target()) });
         for (int i = 0; i < edges.size(); i++) {
           final Edge edge = createEdge(db, table, ends.get(i)[0], ends.get(i)[1], edges.get(i));
+          if (changes != null)
+            changes.inserted(edge);
           if (returning.present())
             returned.add(project(returning, shape.rowOf(edge)));
         }
@@ -348,6 +368,8 @@ public final class WritePlanner {
         if (upsert != null) {
           final Document conflicting = upsert.find(db, table, record);
           if (conflicting != null) {
+            if (changes != null && !upsert.doNothing())
+              changes.change(conflicting);
             final MutableDocument updated = upsert.doNothing() ? null : upsert.update(db, table, conflicting, record);
             if (updated != null) {
               written++;
@@ -359,6 +381,8 @@ public final class WritePlanner {
         }
         checkUnique(db, record, null);
         record.save();
+        if (changes != null)
+          changes.inserted(record);
         if (upsert != null)
           upsert.inserted(table, db, record);
         written++;
@@ -748,8 +772,6 @@ public final class WritePlanner {
   private WritePlan updateFrom(final UpdateStatement update, final Table table) {
     if (table.kind() == Table.Kind.EDGE)
       throw new PostgreSQLFeatureNotSupportedException("UPDATE ... FROM on the edge table " + table.name() + " is not supported");
-    if (!update.returning().isEmpty())
-      throw new PostgreSQLFeatureNotSupportedException("RETURNING with UPDATE ... FROM is not supported");
     final Column identity = table.identityColumn();
     if (identity == null)
       throw new PostgreSQLFeatureNotSupportedException("UPDATE ... FROM needs the record id column, which " + table.name()
@@ -757,6 +779,9 @@ public final class WritePlanner {
 
     final var position = update.position();
     final String relation = relationOf(update.table(), table);
+    // RETURNING reads the columns of the target, as each record is after its change (fork issue #381)
+    final TableSource shape = new TableSource(database, table, relation, false);
+    final Returning returning = returningOfTarget(update.returning(), shape);
     final List<SelectItem> items = new ArrayList<>();
     items.add(new SelectItem.Projection(position, new Expression.ColumnRef(position, List.of(new Name(position, relation, true)),
         new Name(position, identity.name(), true)), new Name(position, "__rid", true)));
@@ -808,9 +833,12 @@ public final class WritePlanner {
     steps.add("UPDATE " + table.name() + " SET " + columns.size() + " column(s) FROM");
     for (final String line : selectPlan.steps())
       steps.add("  " + line);
+    if (returning.present())
+      steps.add("RETURNING " + returning.columns().size() + " column(s)");
 
-    return new WritePlan(steps, List.of(), db -> {
+    return new WritePlan(steps, returning.present() ? returning.columns() : List.of(), db -> {
       final Map<RID, Object[]> chosen = new LinkedHashMap<>();
+      final List<Object[]> returned = new ArrayList<>();
       final List<String> keys = PostgreSQLResultSet.uniqueKeys(selectPlan.columns());
       try (final ResultSet resultSet = selectPlan.execute(db)) {
         while (resultSet.hasNext()) {
@@ -819,8 +847,10 @@ public final class WritePlanner {
           if (id == null)
             continue;
           final RID rid = new RID(id.toString());
-          if (chosen.containsKey(rid))
+          if (chosen.containsKey(rid) || changes != null && changes.insertedBefore(rid))
             continue;
+          if (changes != null)
+            changes.change(rid);
           final Object[] set = new Object[columns.size()];
           int slot = 1;
           for (int i = 0; i < set.length; i++)
@@ -841,8 +871,10 @@ public final class WritePlanner {
         record.validate();
         checkUnique(db, record, changed);
         record.save();
+        if (returning.present())
+          returned.add(project(returning, shape.rowOf(record)));
       }
-      return answer(db, new Returning(List.of(), List.of()), List.of(), chosen.size(), steps);
+      return answer(db, returning, returned, chosen.size(), steps);
     });
   }
 
@@ -880,9 +912,14 @@ public final class WritePlanner {
       final Iterator<Document> records = found.openRecords();
       while (records.hasNext()) {
         final Document record = records.next();
+        // a row that another write of the same WITH inserted is not in the rows as they were (fork issue #381)
+        if (changes != null && changes.insertedBefore(record))
+          continue;
         final Object[] row = found.rowOf(record);
         if (where != null && !Boolean.TRUE.equals(where.eval(row)))
           continue;
+        if (changes != null)
+          changes.change(record);
         final Object[] set = new Object[columns.size()];
         for (int i = 0; i < set.length; i++)
           set[i] = values.get(i) == null ? DEFAULT : Assignments.convert(values.get(i).eval(row), types.get(i), columns.get(i));
@@ -940,9 +977,13 @@ public final class WritePlanner {
       final Iterator<Document> records = found.openRecords();
       while (records.hasNext()) {
         final Document record = records.next();
+        if (changes != null && changes.insertedBefore(record))
+          continue;
         final Object[] row = found.rowOf(record);
         if (where != null && !Boolean.TRUE.equals(where.eval(row)))
           continue;
+        if (changes != null)
+          changes.change(record);
         matched.add(record);
         if (returning.present())
           returned.add(project(returning, row));
@@ -1121,6 +1162,17 @@ public final class WritePlanner {
     for (int i = 0; i < outputs.size(); i++)
       columns.add(new PostgreSQLResultSet.Column(names.get(i), outputs.get(i).typeName()));
     return new Returning(columns, outputs);
+  }
+
+  /** RETURNING of {@code UPDATE ... FROM}: the columns of the target only, the rows of a FROM item are gone by then. */
+  private Returning returningOfTarget(final List<SelectItem> items, final TableSource shape) {
+    try {
+      return returning(items, shape);
+    } catch (final PostgreSQLReferenceException e) {
+      throw new PostgreSQLFeatureNotSupportedException("RETURNING a column of a FROM item of UPDATE ... FROM is not supported by"
+          + " the postgresql language (" + e.getMessage() + ")", "Return the columns of the updated table, and join the other table"
+          + " in the query that reads them");
+    }
   }
 
   private static Object[] project(final Returning returning, final Object[] row) {

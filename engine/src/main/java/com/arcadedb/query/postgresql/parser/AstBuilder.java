@@ -632,9 +632,18 @@ final class AstBuilder {
       if (cte.columns != null)
         for (final ColIdContext column : cte.columns.names)
           columns.add(name(column));
-      ctes.add(new WithStatement.Cte(name(cte.name), columns, query(cte.body)));
+      if (cte.write != null && !atTheTopLevel(context))
+        // as PostgreSQL: the statement runs once, so it cannot be in a query that may run for each row of another
+        throw new PostgreSQLFeatureNotSupportedException("WITH clause containing a data-modifying statement must be at the top"
+            + " level (" + Diagnostics.position(cte.getStart()) + ")", "Move the write to the WITH clause of the statement itself");
+      ctes.add(new WithStatement.Cte(name(cte.name), columns, cte.write != null ? write(cte.write) : query(cte.body)));
     }
     return new WithStatement(position(with.getStart()), ctes, body);
+  }
+
+  /** A query that is the statement itself, or the query of its {@code EXPLAIN}: not a subquery, nor a part of a {@code WITH}. */
+  private static boolean atTheTopLevel(final SelectStmtContext context) {
+    return context.getParent() instanceof SelectCommandContext || context.getParent() instanceof ExplainStmtContext;
   }
 
   private Statement queryExpression(final QueryExprContext context) {

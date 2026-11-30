@@ -114,6 +114,19 @@ To make two writers wait for each other, take an advisory lock first: `SELECT pg
 | `lock_timeout`, `deadlock_timeout`, and `statement_timeout` during a wait | each ends the wait | `deadlock_timeout` is one second; a timeout does not end the wait, a `CancelRequest` or `pg_cancel_backend` does |
 | `pg_locks` | lists the advisory locks | not listed |
 
+## Writes inside `WITH`
+
+In PostgreSQL every part of a statement with `INSERT`, `UPDATE`, or `DELETE` inside `WITH` reads the rows as they were before the statement. A transaction of the engine reads its own changes, so the language runs the parts in an order in which none reads a change, in one transaction: the plain queries of the `WITH` first, then the main query when it reads no write, then the writes in the order written, and the main query last when it reads a write. Where no such order exists, the statement is refused before anything runs (fork issue [#381](https://github.com/humemai/arcadedb/issues/381)).
+
+| statement | PostgreSQL 18 | `postgresql` |
+| --- | --- | --- |
+| `WITH u AS (UPDATE t SET v = 5 WHERE id = 1 RETURNING id) SELECT t.v FROM t JOIN u ON t.id = u.id`: a part after a write reads the table it changes | the old `v` | `0A000`; read the changed rows through `RETURNING`, or run the read as a statement of its own in the same transaction |
+| `WITH a AS (UPDATE t SET v = 7 WHERE id = 1 RETURNING id), b AS (DELETE FROM t WHERE id = 1 RETURNING id) SELECT count(*) FROM a`: two writes change one row | one of the two changes, and the manual says which is not predictable | `21000`, and nothing is changed |
+| `WITH a AS (SELECT 5 AS id) INSERT INTO t SELECT id, 0 FROM a`: a write after `WITH` | runs | `0A000`; put the write in the `WITH` and select its `RETURNING`: `WITH a AS (SELECT 5 AS id), b AS (INSERT INTO t SELECT id, 0 FROM a RETURNING id) SELECT count(*) FROM b` |
+| `MERGE` inside `WITH` | runs | `0A000`, as `MERGE` everywhere; write `INSERT ... ON CONFLICT DO UPDATE` |
+
+A later write skips the rows that an earlier write of the same statement inserted, as PostgreSQL does.
+
 ## `CREATE TABLE`
 
 A table is a vertex type, so openCypher matches its rows. A table that declares both ends of an edge is an edge type. Every refusal below is `0A000`.

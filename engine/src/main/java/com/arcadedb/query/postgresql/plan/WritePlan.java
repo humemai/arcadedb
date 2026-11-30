@@ -59,6 +59,14 @@ public final class WritePlan {
     return steps;
   }
 
+  /**
+   * The write alone, as a part of a {@code WITH} (fork issue #381): the statement around it owns the transaction and checks the
+   * foreign keys once at its end, as PostgreSQL does.
+   */
+  PostgreSQLResultSet runInStatement(final Database database) {
+    return body.run(database);
+  }
+
   public PostgreSQLResultSet execute(final Database database) {
     final boolean own = !database.isTransactionActive();
     // as in sql, the wrapper of the database begins and commits: on a high availability server its commit is the one that reaches

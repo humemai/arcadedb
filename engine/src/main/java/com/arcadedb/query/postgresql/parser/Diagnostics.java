@@ -59,7 +59,7 @@ final class Diagnostics {
       Map.entry("unsupportedColumnDefinitions", "A column definition list of a function in FROM"),
       Map.entry("unsupportedRecursive", "WITH RECURSIVE"),
       Map.entry("unsupportedWithWrite", "A WITH clause on INSERT, UPDATE, DELETE or MERGE"),
-      Map.entry("unsupportedCteBody", "A data-modifying statement in WITH"),
+      Map.entry("unsupportedCteBody", "MERGE in WITH"),
       Map.entry("unsupportedCteClause", "SEARCH and CYCLE in WITH"),
       Map.entry("unsupportedInSubquery", "A subquery"),
       Map.entry("unsupportedPrefixOperator", "A prefix operator"),
@@ -206,8 +206,9 @@ final class Diagnostics {
       case "unsupportedColumnDefinitions" -> "Name the columns only, as in AS t(a, b), and cast them where they are read";
       case "unsupportedRecursive" -> "Write paths of any length in openCypher, where a table is a vertex type and a link table is an"
           + " edge type, as in {opencypher}MATCH (a:person)-[:knows*]->(b:person) RETURN b.name";
-      case "unsupportedWithWrite", "unsupportedCteBody" ->
-          "Run the query and the write as two statements in one transaction, with RETURNING to read what a write changed";
+      case "unsupportedWithWrite" -> "Put the write in the WITH and select from its RETURNING, as in WITH a AS (...), b AS"
+          + " (INSERT INTO t SELECT ... FROM a RETURNING id) SELECT count(*) FROM b";
+      case "unsupportedCteBody" -> "Write INSERT ... ON CONFLICT DO UPDATE in the WITH, or UPDATE and INSERT as two parts of it";
       case "unsupportedInSubquery" -> "Name the query in a WITH clause, or run it first and send its values as parameters";
       case "unsupportedSymmetric" -> "Write x BETWEEN low AND high with the smaller bound first";
       case "unsupportedQuantifiedComparison" -> "Write ANY or ALL after a comparison: =, <>, <, <=, > or >=";

@@ -48,6 +48,7 @@ import com.arcadedb.query.postgresql.ast.Name;
 import com.arcadedb.query.postgresql.ast.Statement;
 import com.arcadedb.query.postgresql.ast.TransactionStatement;
 import com.arcadedb.query.postgresql.ast.UpdateStatement;
+import com.arcadedb.query.postgresql.ast.WithStatement;
 import com.arcadedb.query.postgresql.ast.WriteStatement;
 import com.arcadedb.query.postgresql.catalog.Column;
 import com.arcadedb.query.postgresql.catalog.Identifier;
@@ -232,6 +233,12 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       case CreateIndexStatement ignored -> SCHEMA_CHANGE;
       case AlterTableStatement ignored -> SCHEMA_CHANGE;
       case DropStatement ignored -> SCHEMA_CHANGE;
+      // a WITH with a write is a write, which a server runs through command and sends to the leader (fork issue #381)
+      case WithStatement with when with.modifiesData() -> switch (with.firstWrite()) {
+        case InsertStatement ignored -> INSERT;
+        case UpdateStatement ignored -> UPDATE;
+        case DeleteStatement ignored -> DELETE;
+      };
       default -> READ;
     };
   }
@@ -371,6 +378,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
             "current transaction is aborted, commands ignored until end of transaction block");
       }
       if (readOnly && (statement instanceof WriteStatement || statement instanceof TransactionStatement
+          || statement instanceof WithStatement with && with.modifiesData()
           || statement instanceof CreateTableStatement || statement instanceof CreateIndexStatement
           || statement instanceof AlterTableStatement || statement instanceof DropStatement
           || statement instanceof TruncateStatement))
@@ -675,6 +683,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       case UpdateStatement ignored -> "UPDATE";
       case DeleteStatement ignored -> "DELETE";
       case ExplainWriteStatement ignored -> "EXPLAIN of a write";
+      case WithStatement with when with.modifiesData() -> "a WITH with " + statementName(with.firstWrite());
       case CreateTableStatement ignored -> "CREATE TABLE";
       case CreateIndexStatement ignored -> "CREATE INDEX";
       case AlterTableStatement ignored -> "ALTER TABLE";
