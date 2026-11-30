@@ -40,7 +40,9 @@ import java.util.stream.Stream;
  * {@code unnest} in {@code FROM} do. A call inside another expression stays refused.
  * <p>
  * PostgreSQL expands the arrays after it has grouped the rows and computed the window functions, which a function in {@code FROM}
- * comes before, so a query with either is refused. So is a bare {@code *}, which would show the column of the function.
+ * comes before, so a query with either is refused, unless it groups by each call (its alias or its place in the select list):
+ * PostgreSQL then expands the arrays before it groups, as a function in {@code FROM} does. A bare {@code *} is refused, which
+ * would show the column of the function.
  */
 final class SelectListUnnest {
   /**
@@ -59,12 +61,18 @@ final class SelectListUnnest {
   static SelectStatement rewrite(final SelectStatement select) {
     if (select.items().stream().noneMatch(SelectListUnnest::isUnnest))
       return select;
-    final Stream<Expression> computed = Stream.concat(Stream.concat(select.items().stream()
+    final List<Expression> computed = Stream.concat(Stream.concat(select.items().stream()
         .filter(SelectItem.Projection.class::isInstance).map(item -> ((SelectItem.Projection) item).expression()),
-        select.orderBy().stream().map(SortItem::expression)), select.distinctOn().stream());
-    if (!select.groupBy().isEmpty() || select.having() != null || computed.anyMatch(SelectListUnnest::needsTheRowsFirst))
+        select.orderBy().stream().map(SortItem::expression)), select.distinctOn().stream()).toList();
+    // a call that the query groups by is expanded before the grouping, as PostgreSQL does (fork issue #242): a key of GROUP BY
+    // that is its alias or its place in the select list
+    final boolean grouped = !select.groupBy().isEmpty() || select.having() != null
+        || computed.stream().anyMatch(ExpressionCompiler::containsAggregate);
+    final boolean keysOnly = !select.groupBy().isEmpty() && allCallsAreKeys(select);
+    if (grouped && !keysOnly || computed.stream().anyMatch(SelectListUnnest::hasWindow))
       throw PostgreSQLEvaluationException.unsupported("unnest in the select list of a query with GROUP BY, HAVING, an aggregate or"
-          + " a window function is not supported by the postgresql language" + WAY_OUT);
+          + " a window function is not supported by the postgresql language, unless the query groups by its alias or its place in"
+          + " the select list, as in SELECT unnest(tags) AS tag, count(*) FROM t GROUP BY tag" + WAY_OUT);
 
     final List<SelectItem> items = new ArrayList<>(select.items().size());
     final List<Expression> arrays = new ArrayList<>();
@@ -123,12 +131,37 @@ final class SelectListUnnest {
     return "jsonb_path_query".equals(call.name().get(call.name().size() - 1).value().toLowerCase(Locale.ROOT));
   }
 
-  /** Whether the expression has an aggregate or a window function anywhere in it. */
-  private static boolean needsTheRowsFirst(final Expression expression) {
-    if (ExpressionCompiler.containsAggregate(expression))
-      return true;
+  /** Whether the expression has a window function anywhere in it. */
+  private static boolean hasWindow(final Expression expression) {
     if (expression instanceof Expression.FunctionCall call && call.over() != null)
       return true;
-    return ExpressionCompiler.children(expression).stream().anyMatch(SelectListUnnest::needsTheRowsFirst);
+    return ExpressionCompiler.children(expression).stream().anyMatch(SelectListUnnest::hasWindow);
+  }
+
+  /**
+   * Whether each call of the select list is a key of {@code GROUP BY}: the key is the alias of the call, unqualified, or its place in
+   * the select list. A key that names a column of a table of {@code FROM} as well is that column, in PostgreSQL and in the
+   * planner.
+   */
+  private static boolean allCallsAreKeys(final SelectStatement select) {
+    final List<SelectItem> items = select.items();
+    for (int i = 0; i < items.size(); i++) {
+      if (!isUnnest(items.get(i)))
+        continue;
+      final Name alias = ((SelectItem.Projection) items.get(i)).alias();
+      final int place = i + 1;
+      final boolean key = select.groupBy().stream().anyMatch(group ->
+          group instanceof Expression.IntegerLiteral ordinal && ordinal.value().intValue() == place
+              || alias != null && group instanceof Expression.ColumnRef ref && ref.qualifier().isEmpty() && sameName(ref.column(), alias));
+      if (!key)
+        return false;
+    }
+    return true;
+  }
+
+  private static boolean sameName(final Name a, final Name b) {
+    final String left = a.quoted() ? a.value() : a.value().toLowerCase(Locale.ROOT);
+    final String right = b.quoted() ? b.value() : b.value().toLowerCase(Locale.ROOT);
+    return left.equals(right);
   }
 }

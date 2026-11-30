@@ -172,10 +172,11 @@ class PostgreSQLArrayUnnestTest extends PostgreSQLSideBySideTestBase {
         sameError(postgres, arcade, "SELECT ARRAY['a'] || ARRAY[1]", "42883");
         sameError(postgres, arcade, "SELECT unnest(tags) AS t FROM u WHERE t = 'red'", "42703");
         sameError(postgres, arcade, "SELECT CASE WHEN true THEN unnest(tags) END FROM u", "0A000");
+        // the query groups by the elements that unnest gives (#242)
+        same(postgres, arcade, "SELECT unnest(tags) AS t, count(*) FROM u GROUP BY t ORDER BY t");
 
         // PostgreSQL answers these, the language says how to write them
         refused(arcade, "SELECT upper(unnest(tags)) FROM u", "write it in FROM");
-        refused(arcade, "SELECT unnest(tags) AS t, count(*) FROM u GROUP BY t", "write unnest in FROM");
         refused(arcade, "SELECT unnest(ARRAY[1, 2]), count(*) FROM u", "write unnest in FROM");
         refused(arcade, "SELECT unnest(tags), row_number() OVER () FROM u", "write unnest in FROM");
         refused(arcade, "SELECT *, unnest(tags) FROM u", "t.*");
