@@ -178,7 +178,8 @@ class WritePlanTest extends TestHelper {
 
   @Test
   void updateFromRefusesWhatItDoesNotDo() {
-    assertState(() -> command("UPDATE person p SET age = 1 FROM company c WHERE p.pid = c.cid RETURNING p.pid"), "0A000");
+    // RETURNING reads the target only (fork issue #381): a column of a FROM item there is refused
+    assertState(() -> command("UPDATE person p SET age = 1 FROM company c WHERE p.pid = c.cid RETURNING c.cid"), "0A000");
     assertState(() -> command("UPDATE works_at SET since = 1 FROM person p WHERE p.pid = 1"), "0A000");
     assertState(() -> command("UPDATE person p SET rid = '#1:1' FROM company c WHERE p.pid = c.cid"), "428C9");
   }
