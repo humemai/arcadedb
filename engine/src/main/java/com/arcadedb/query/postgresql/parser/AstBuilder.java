@@ -1034,6 +1034,9 @@ final class AstBuilder {
           List.of(expression(e.l), expression(e.r)));
     if (context instanceof CurrentDateExprContext e)
       return new Expression.SpecialFunction(position(e.getStart()), SpecialFunctionKind.CURRENT_DATE, List.of());
+    if (context instanceof CurrentSchemaExprContext e)
+      // the keyword is the function of the same name, as in gram.y, and its column has that name
+      return catalogFunction(e.getStart(), "current_schema", List.of());
     if (context instanceof TimeFunctionExprContext e) {
       final SpecialFunctionKind kind = switch (e.fn.getType()) {
         case PostgreSQLParser.CURRENT_TIME -> SpecialFunctionKind.CURRENT_TIME;

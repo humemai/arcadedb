@@ -1666,7 +1666,7 @@ public class PostgresNetworkExecutor extends Thread {
         resultSet = new IteratorResultSet(Collections.emptyIterator());
       } else if (systemQuery != null)
         resultSet = new IteratorResultSet(
-            createResultSet(systemQuery.columnName, systemQueryValue(systemQuery.function)).iterator());
+            createResultSet(systemQuery.columnName, systemQueryValue(systemQuery.function, query.language)).iterator());
       else if (upperCaseText.startsWith("SHOW "))
         resultSet = new IteratorResultSet(showResultSet(query.query.substring(5)).iterator());
       else if ((transactionStatement = parseTransactionStatement(query.language, upperCaseText)) != null) {
@@ -4236,7 +4236,7 @@ public class PostgresNetworkExecutor extends Thread {
         portal.query = portal.sessionCommand.tag();
         portal.ignoreExecution = true;
       } else if (systemQuery != null) {
-        createResultSet(portal, systemQuery.columnName, systemQueryValue(systemQuery.function));
+        createResultSet(portal, systemQuery.columnName, systemQueryValue(systemQuery.function, portal.language));
 
       } else if (upperCaseText.startsWith("SHOW ")) {
         // Answered here too, so Describe has the columns and an unknown name is refused at Parse; Execute reads the
@@ -4682,11 +4682,20 @@ public class PostgresNetworkExecutor extends Thread {
    * name: ArcadeDB has one namespace per database, so the distinction PostgreSQL draws between a catalog
    * and a schema inside it has nothing on this side to map onto, and a client using either to qualify a
    * name needs the one name that works.
+   * <p>
+   * The {@code postgresql} language differs for {@code current_schema} (fork issue #377): its catalog lists every table
+   * in the schema {@code public}, so that is the answer, and NULL, as in PostgreSQL, when the {@code search_path} of the
+   * session leaves it out.
    */
-  private String systemQueryValue(final PostgresSystemQuery.Function function) {
+  private String systemQueryValue(final PostgresSystemQuery.Function function, final String language) {
     return switch (function) {
       case VERSION -> buildServerVersionString();
-      case CURRENT_SCHEMA, CURRENT_DATABASE, CURRENT_CATALOG -> database.getName();
+      case CURRENT_SCHEMA -> {
+        if (!PostgresQueryLanguages.POSTGRESQL.equals(language))
+          yield database.getName();
+        yield sessionSettings.searchPathLeavesOut(RelationalCatalog.SCHEMA) ? null : RelationalCatalog.SCHEMA;
+      }
+      case CURRENT_DATABASE, CURRENT_CATALOG -> database.getName();
       case CURRENT_USER, SESSION_USER, CURRENT_ROLE, USER -> userName;
     };
   }

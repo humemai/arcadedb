@@ -32,6 +32,7 @@ import com.arcadedb.query.postgresql.ast.Statement;
 import com.arcadedb.query.postgresql.ast.TableReference;
 import com.arcadedb.query.postgresql.ast.WithStatement;
 import com.arcadedb.query.postgresql.ast.TypeName;
+import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.serializer.json.JSONObject;
 
 import java.math.BigDecimal;
@@ -2103,6 +2104,11 @@ public final class ExpressionCompiler {
     final PgType text = PgType.TEXT;
     final PgType int4 = PgType.INT4;
     switch (name) {
+    case "current_schema":
+      // the one schema that the language has its tables in, as its catalog says (fork issue #377)
+      if (args.length != 0)
+        throw PostgreSQLEvaluationException.noFunction(name, types(args));
+      return new Evaluable.Node(PgType.TEXT, row -> RelationalCatalog.SCHEMA);
     case "gen_random_uuid": {
       // a version 4 uuid. Not strict and not constant: one per row
       if (args.length != 0) {
