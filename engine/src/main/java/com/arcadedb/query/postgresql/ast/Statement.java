@@ -27,5 +27,6 @@ package com.arcadedb.query.postgresql.ast;
  * is a syntax error, as the extended protocol of PostgreSQL has it.
  */
 public sealed interface Statement extends Node permits SelectStatement, SetOperationStatement, WithStatement, ExplainStatement, ExplainWriteStatement, EmptyStatement, WriteStatement,
-    TransactionStatement, CreateTableStatement, CreateIndexStatement, CreateExtensionStatement, AlterTableStatement, DropStatement {
+    TransactionStatement, CreateTableStatement, CreateIndexStatement, CreateExtensionStatement, AlterTableStatement, DropStatement,
+    TruncateStatement, MaintenanceStatement {
 }

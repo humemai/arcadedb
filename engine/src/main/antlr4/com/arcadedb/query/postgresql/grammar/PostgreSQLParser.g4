@@ -63,6 +63,9 @@ stmt
   | createExtensionStmt SEMI?  # createExtensionCommand
   | alterTableStmt SEMI?   # alterTableCommand
   | dropStmt SEMI?         # dropCommand
+  | truncateStmt SEMI?     # truncateCommand
+  | vacuumStmt SEMI?       # vacuumCommand
+  | analyzeStmt SEMI?      # analyzeCommand
   | unsupportedTransactionStmt skipRest SEMI?   # unsupportedTransactionCommand
   | unsupportedStatement skipRest SEMI?   # unsupportedCommand
   | SEMI?                  # emptyCommand
@@ -92,14 +95,51 @@ unsupportedExplainOption
 // the first words of every other statement of PostgreSQL (WITH, VALUES, TABLE and a parenthesised query start a selectStmt)
 unsupportedStatement
   // ALTER of anything but a table, which alterTableStmt reads
-  : ALTER ~TABLE | ANALYSE | ANALYZE | CALL | CHECKPOINT | CLOSE | CLUSTER | COMMENT | COPY
+  : ALTER ~TABLE | CALL | CHECKPOINT | CLOSE | CLUSTER | COMMENT | COPY
   // CREATE of anything but a table, an index or an extension, which createTableStmt, createIndexStmt and createExtensionStmt
   // read
   | CREATE ~(TABLE | TEMP | TEMPORARY | UNLOGGED | LOCAL | GLOBAL | INDEX | UNIQUE | EXTENSION)
   // DROP of anything but a table or an index, which dropStmt reads
   | DEALLOCATE | DECLARE | DISCARD | DO | DROP ~(TABLE | INDEX) | EXECUTE | FETCH | GRANT | IMPORT | LISTEN | LOAD
   | LOCK | MERGE | MOVE | NOTIFY | PREPARE | REASSIGN | REFRESH | REINDEX | RELEASE | RESET | REVOKE | SAVEPOINT
-  | SECURITY | SET | SHOW | TRUNCATE | UNLISTEN | VACUUM
+  | SECURITY | SET | SHOW | UNLISTEN
+  ;
+
+// ============================================================================
+// TRUNCATE (TruncateStmt of gram.y), VACUUM and ANALYZE (VacuumStmt and AnalyzeStmt), fork issue #386
+// ============================================================================
+
+truncateStmt
+  : TRUNCATE TABLE? tables+=relationExpr (COMMA tables+=relationExpr)* (identity=(RESTART | CONTINUE) IDENTITY)?
+    behavior=(CASCADE | RESTRICT)?
+  ;
+
+vacuumStmt
+  : VACUUM LPAREN options+=utilityOption (COMMA options+=utilityOption)* RPAREN (targets+=vacuumTarget (COMMA targets+=vacuumTarget)*)?
+  | VACUUM FULL? FREEZE? VERBOSE? analyze=(ANALYZE | ANALYSE)? (targets+=vacuumTarget (COMMA targets+=vacuumTarget)*)?
+  ;
+
+analyzeStmt
+  : (ANALYZE | ANALYSE) LPAREN options+=utilityOption (COMMA options+=utilityOption)* RPAREN
+    (targets+=vacuumTarget (COMMA targets+=vacuumTarget)*)?
+  | (ANALYZE | ANALYSE) VERBOSE? (targets+=vacuumTarget (COMMA targets+=vacuumTarget)*)?
+  ;
+
+// a table and the columns to analyze: vacuum_relation of gram.y
+vacuumTarget
+  : relationExpr (LPAREN columns+=colId (COMMA columns+=colId)* RPAREN)?
+  ;
+
+// utility_option_elem of gram.y: a name, and a boolean, a word, a string, or a number
+utilityOption
+  : name=utilityOptionName (TRUE | FALSE | ON | colId | typeFuncNameKeyword | SCONST | (PLUS | MINUS)? (ICONST | FCONST))?
+  ;
+
+utilityOptionName
+  : colId
+  | typeFuncNameKeyword
+  | ANALYZE
+  | ANALYSE
   ;
 
 unsupportedExplainedCreate

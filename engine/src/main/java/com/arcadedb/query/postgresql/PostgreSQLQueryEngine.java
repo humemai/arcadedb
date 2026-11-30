@@ -38,6 +38,8 @@ import com.arcadedb.query.postgresql.ast.CreateIndexStatement;
 import com.arcadedb.query.postgresql.ast.CreateTableStatement;
 import com.arcadedb.query.postgresql.ast.DeleteStatement;
 import com.arcadedb.query.postgresql.ast.DropStatement;
+import com.arcadedb.query.postgresql.ast.MaintenanceStatement;
+import com.arcadedb.query.postgresql.ast.TruncateStatement;
 import com.arcadedb.query.postgresql.ast.EmptyStatement;
 import com.arcadedb.query.postgresql.ast.ExplainStatement;
 import com.arcadedb.query.postgresql.ast.ExplainWriteStatement;
@@ -62,6 +64,8 @@ import com.arcadedb.query.postgresql.plan.CreateIndexPlan;
 import com.arcadedb.query.postgresql.plan.AlterTablePlan;
 import com.arcadedb.query.postgresql.plan.CreateTablePlan;
 import com.arcadedb.query.postgresql.plan.DropPlan;
+import com.arcadedb.query.postgresql.plan.MaintenancePlan;
+import com.arcadedb.query.postgresql.plan.TruncatePlan;
 import com.arcadedb.query.postgresql.plan.PostgreSQLResultSet;
 import com.arcadedb.query.postgresql.plan.QueryPlan;
 import com.arcadedb.query.postgresql.plan.ReadPermission;
@@ -222,6 +226,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       case InsertStatement ignored -> INSERT;
       case UpdateStatement ignored -> UPDATE;
       case DeleteStatement ignored -> DELETE;
+      case TruncateStatement ignored -> DELETE;
       case TransactionStatement ignored -> TRANSACTION;
       case CreateTableStatement ignored -> SCHEMA_CHANGE;
       case CreateIndexStatement ignored -> SCHEMA_CHANGE;
@@ -367,7 +372,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       }
       if (readOnly && (statement instanceof WriteStatement || statement instanceof TransactionStatement
           || statement instanceof CreateTableStatement || statement instanceof CreateIndexStatement
-          || statement instanceof AlterTableStatement || statement instanceof DropStatement))
+          || statement instanceof AlterTableStatement || statement instanceof DropStatement
+          || statement instanceof TruncateStatement))
         throw new PostgreSQLEvaluationException("25006", "cannot execute " + statementName(statement)
             + " in a read-only query: run it with command (" + statement.position() + ")");
       if (statement instanceof TransactionStatement transaction)
@@ -427,6 +433,21 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         final boolean followed = database.isTransactionActive()
             && Boolean.TRUE.equals(database.getTransaction().getAttachment(FOLLOWED));
         return new DropPlan(database, catalog(), drop, followed).execute();
+      }
+      if (statement instanceof TruncateStatement truncate) {
+        final TruncatePlan plan = new TruncatePlan(database, catalog(), truncate);
+        final PostgreSQLResultSet emptied = plan.execute();
+        // the counters are of no transaction: one that does not commit gives them their values back (fork issue #386)
+        if (plan.restarted() && database.isTransactionActive())
+          owed().back.add(plan::restoreCounters);
+        return emptied;
+      }
+      if (statement instanceof MaintenanceStatement maintenance) {
+        // as in PostgreSQL, which does not run VACUUM in a block, nor in a run of statements that changed something
+        if (maintenance.kind() == MaintenanceStatement.Kind.VACUUM && database.isTransactionActive() && (state.open
+            || !database.getTransaction().isImplicit() || database.getTransaction().hasChanges()))
+          throw new PostgreSQLEvaluationException("25001", "VACUUM cannot run inside a transaction block");
+        return new MaintenancePlan(catalog(), maintenance).execute();
       }
       // the time of the transaction, which every clock function and default of the statement answers (fork issue #222)
       final Parameters timed = parameters.at(TransactionClock.now(database));
@@ -638,6 +659,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       case CreateIndexStatement ignored -> "CREATE INDEX";
       case AlterTableStatement ignored -> "ALTER TABLE";
       case DropStatement drop -> "DROP " + drop.kind();
+      case TruncateStatement ignored -> "TRUNCATE TABLE";
       case TransactionStatement transaction -> transaction.kind().name();
       default -> throw new IllegalStateException("Not a write: " + statement);
     };
@@ -768,7 +790,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
   private List<PostgreSQLResultSet.Column> columnsOf(final Statement statement, final Parameters parameters) {
     if (statement instanceof TransactionStatement || statement instanceof CreateTableStatement
         || statement instanceof CreateIndexStatement || statement instanceof CreateExtensionStatement
-        || statement instanceof AlterTableStatement || statement instanceof DropStatement)
+        || statement instanceof AlterTableStatement || statement instanceof DropStatement
+        || statement instanceof TruncateStatement || statement instanceof MaintenanceStatement)
       return List.of();
     if (statement instanceof ExplainWriteStatement explain)
       return new WritePlanner(database, catalog(), parameters).plan(explain.statement()).columns();

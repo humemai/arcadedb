@@ -53,7 +53,6 @@ class PostgreSQLErrorHintTest extends PostgreSQLSessionAgainstPostgresTestBase {
       List.of("CREATE TABLE gen (id bigint PRIMARY KEY, twice bigint GENERATED ALWAYS AS (id * 2) STORED)", "GENERATED"),
       List.of("SELECT make_interval(days => 3)", "interval '3 days'"),
       List.of("SELECT '{\"a\": 1}'::jsonb AS v ORDER BY v", "->>"),
-      List.of("TRUNCATE acc", "DELETE FROM acc"),
       List.of("CREATE EXTENSION IF NOT EXISTS plpgsql", "Leave the statement out"));
 
   /** What the hints of this language say to write, run in the order given. */

@@ -207,6 +207,19 @@ Fork issue [#230](https://github.com/humemai/arcadedb/issues/230), `PostgreSQLDr
 | The index of a primary key or unique constraint | `2BP01`; `ALTER TABLE ... DROP CONSTRAINT` removes it | the same |
 | The notice of `IF EXISTS` | `NOTICE: table "t" does not exist, skipping` | no notice |
 
+### TRUNCATE, VACUUM, and ANALYZE
+
+Fork issue [#386](https://github.com/humemai/arcadedb/issues/386), `TruncateVacuumAnalyzeTest` and `TruncatePermissionTest`. `TRUNCATE` runs in the transaction of the statement, as in PostgreSQL: a rollback brings the rows back, `RESTART IDENTITY` starts the serial and identity columns at 1 again, and a table that a foreign key or a link table refers to is `0A000` unless the referring table is in the same statement or `CASCADE` is written.
+
+| topic | PostgreSQL 18 | `postgresql` |
+| --- | --- | --- |
+| How rows go | the table gets a new, empty file | each row is deleted, as `DELETE` does, so a large table takes as long and needs the memory of its transaction |
+| Permission | the `TRUNCATE` privilege, which `DELETE` does not give | the permission to delete the records of the type, which `DELETE` asks for too |
+| `RESTART IDENTITY` and a rollback | the counters go back with the transaction | the counters are set back at once, and go back when the transaction does not commit, before the next statement of the language runs |
+| The notice of `CASCADE` | `NOTICE: truncate cascades to table "t"` | no notice |
+| `VACUUM` and `ANALYZE` | give space back and gather the statistics of the planner; neither changes an answer | check the tables and columns they name and change nothing: the engine gives back the space of deleted records itself, and the planner chooses by indexes, not by statistics. `VACUUM` in a transaction block is `25001`, as in PostgreSQL |
+| `VERBOSE` | `INFO` messages | no message |
+
 ### Check constraints
 
 The engine evaluates each `CHECK` for every record that any language creates or updates, always as the `postgresql` language reads the expression (fork issue [#227](https://github.com/humemai/arcadedb/issues/227), `PostgreSQLCheckConstraintTest`).
@@ -379,7 +392,7 @@ Limits:
 
 | area | state |
 | --- | --- |
-| `ALTER` other than [`ALTER TABLE` of columns](#alter-table), `DROP` other than [`DROP TABLE` and `DROP INDEX`](#drop-table-and-drop-index), and every `CREATE` but `CREATE TABLE`, `CREATE INDEX`, and `CREATE EXTENSION IF NOT EXISTS` of [what is built in](#create-extension) | refused; use ArcadeDB `sql`. `COPY`, `TRUNCATE`, `GRANT`, and `MERGE` are refused too |
+| `ALTER` other than [`ALTER TABLE` of columns](#alter-table), `DROP` other than [`DROP TABLE` and `DROP INDEX`](#drop-table-and-drop-index), and every `CREATE` but `CREATE TABLE`, `CREATE INDEX`, and `CREATE EXTENSION IF NOT EXISTS` of [what is built in](#create-extension) | refused; use ArcadeDB `sql`. `COPY`, `GRANT`, and `MERGE` are refused too ([`TRUNCATE`, `VACUUM`, and `ANALYZE`](#truncate-vacuum-and-analyze) run) |
 | Types | no `json` columns (a `json` value goes into `jsonb`), `time`, `timetz`, `uuid[]` or `timestamptz[]` columns, or `char(n)` |
 | Syntax | a whole-row value such as `(t.*)`, `WITHOUT OVERLAPS`, `COALESCE`, `GREATEST`, `LEAST`, and `NULLIF` as functions in `FROM`, and an index parameter with a namespace are read and refused (`0A000`; fork issue [#202](https://github.com/humemai/arcadedb/issues/202)) |
 | Queries | refused: `array_agg` of arrays and of `jsonb`, the operators of `json`, most window frames, `ntile`, named windows, `WITH RECURSIVE`, `ANY` and `ALL` with an operator that is not a comparison, sorting by an array (`ORDER BY`), the order of `jsonb` values, functions that return rows outside `FROM` (write them there; `unnest` also works as a whole item of a select list without grouping, aggregates, window functions, or a bare `*`), the `?` operators of `jsonb` (write `jsonb_exists`), `ROWS FROM`, `NATURAL` joins, `SIMILAR TO`, a reference to a whole row, as in `SELECT p FROM person AS p` or `count(p)` (fork issue [#205](https://github.com/humemai/arcadedb/issues/205)), and an aggregate in a subquery that reads only columns of the outer query, which PostgreSQL computes over the outer rows (fork issue [#194](https://github.com/humemai/arcadedb/issues/194)) |

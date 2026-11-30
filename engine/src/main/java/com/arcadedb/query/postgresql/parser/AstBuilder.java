@@ -20,6 +20,7 @@ package com.arcadedb.query.postgresql.parser;
 
 import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
 import com.arcadedb.query.postgresql.PostgreSQLInvalidEscapeException;
+import com.arcadedb.query.postgresql.PostgreSQLSyntaxException;
 import com.arcadedb.query.postgresql.ast.AlterTableStatement;
 import com.arcadedb.query.postgresql.ast.CreateExtensionStatement;
 import com.arcadedb.query.postgresql.ast.CreateIndexStatement;
@@ -34,6 +35,7 @@ import com.arcadedb.query.postgresql.ast.Expression.BinaryOperator;
 import com.arcadedb.query.postgresql.ast.Expression.SpecialFunctionKind;
 import com.arcadedb.query.postgresql.ast.Expression.UnaryOperator;
 import com.arcadedb.query.postgresql.ast.InsertStatement;
+import com.arcadedb.query.postgresql.ast.MaintenanceStatement;
 import com.arcadedb.query.postgresql.ast.Name;
 import com.arcadedb.query.postgresql.ast.SelectItem;
 import com.arcadedb.query.postgresql.ast.SelectStatement;
@@ -43,6 +45,7 @@ import com.arcadedb.query.postgresql.ast.SourcePosition;
 import com.arcadedb.query.postgresql.ast.Statement;
 import com.arcadedb.query.postgresql.ast.TableReference;
 import com.arcadedb.query.postgresql.ast.TransactionStatement;
+import com.arcadedb.query.postgresql.ast.TruncateStatement;
 import com.arcadedb.query.postgresql.ast.TypeName;
 import com.arcadedb.query.postgresql.ast.UpdateStatement;
 import com.arcadedb.query.postgresql.ast.WithStatement;
@@ -100,9 +103,85 @@ final class AstBuilder {
       return alterTable(command.alterTableStmt());
     if (stmt instanceof DropCommandContext command)
       return drop(command.dropStmt());
+    if (stmt instanceof TruncateCommandContext command)
+      return truncateStatement(command.truncateStmt());
+    if (stmt instanceof VacuumCommandContext command)
+      return vacuumStatement(command.vacuumStmt());
+    if (stmt instanceof AnalyzeCommandContext command)
+      return analyzeStatement(command.analyzeStmt());
     if (stmt instanceof EmptyCommandContext)
       return new EmptyStatement(position(stmt.getStart()));
     throw new IllegalStateException("A statement the parser did not refuse has no tree: " + stmt.getText());
+  }
+
+  // ------------------------------------------------------------------------------------------------ TRUNCATE, VACUUM, ANALYZE
+
+  private TruncateStatement truncateStatement(final TruncateStmtContext context) {
+    final List<TableReference.Table> tables = new ArrayList<>();
+    for (final RelationExprContext relation : context.tables)
+      tables.add(relationTable(relation));
+    return new TruncateStatement(position(context.getStart()), tables,
+        context.identity != null && context.identity.getType() == PostgreSQLParser.RESTART,
+        context.behavior != null && context.behavior.getType() == PostgreSQLParser.CASCADE);
+  }
+
+  /** A table of {@code relation_expr} of {@code gram.y}, with no alias. */
+  private TableReference.Table relationTable(final RelationExprContext relation) {
+    return new TableReference.Table(position(relation.getStart()), qualifiedName(relation.qualifiedName(), relation.getStart()),
+        has(relation, PostgreSQLParser.ONLY), null);
+  }
+
+  /** The options of {@code VACUUM} in PostgreSQL 18 ({@code ExecVacuum} of {@code vacuum.c}); {@code ANALYZE} has three of them. */
+  private static final Set<String> VACUUM_OPTIONS = Set.of("verbose", "skip_locked", "analyze", "freeze", "full",
+      "disable_page_skipping", "index_cleanup", "process_main", "process_toast", "truncate", "parallel", "skip_database_stats",
+      "only_database_stats", "buffer_usage_limit");
+  private static final Set<String> ANALYZE_OPTIONS = Set.of("verbose", "skip_locked", "buffer_usage_limit");
+
+  /** The checks of {@code ExecVacuum} that need no table: a name it does not know, and columns without {@code ANALYZE}. */
+  private MaintenanceStatement vacuumStatement(final VacuumStmtContext context) {
+    boolean analyze = context.analyze != null;
+    for (final UtilityOptionContext option : context.options)
+      if ("analyze".equals(utilityOption(option, VACUUM_OPTIONS, "VACUUM")) && !isOff(option))
+        analyze = true;
+    final List<MaintenanceStatement.Target> targets = maintenanceTargets(context.targets);
+    if (!analyze && targets.stream().anyMatch(target -> !target.columns().isEmpty()))
+      throw new PostgreSQLFeatureNotSupportedException("ANALYZE option must be specified when a column list is provided");
+    return new MaintenanceStatement(position(context.getStart()), MaintenanceStatement.Kind.VACUUM, targets);
+  }
+
+  private MaintenanceStatement analyzeStatement(final AnalyzeStmtContext context) {
+    for (final UtilityOptionContext option : context.options)
+      utilityOption(option, ANALYZE_OPTIONS, "ANALYZE");
+    return new MaintenanceStatement(position(context.getStart()), MaintenanceStatement.Kind.ANALYZE,
+        maintenanceTargets(context.targets));
+  }
+
+  /** The name of the option, as PostgreSQL folds it; {@code 42601} for one the statement does not know. */
+  private String utilityOption(final UtilityOptionContext option, final Set<String> known, final String statement) {
+    final UtilityOptionNameContext written = option.name;
+    final String name = written.ANALYZE() != null || written.ANALYSE() != null ? "analyze"
+        : written.colId() != null ? name(written.colId()).value() : written.getText().toLowerCase(java.util.Locale.ROOT);
+    if (!known.contains(name))
+      throw new PostgreSQLSyntaxException("unrecognized " + statement + " option \"" + name + "\" (" + position(written.getStart())
+          + ")");
+    return name;
+  }
+
+  /** Whether the value of the option is false, as {@code defGetBoolean} reads it. */
+  private static boolean isOff(final UtilityOptionContext option) {
+    final String value = option.getText().substring(option.name.getText().length()).toLowerCase(java.util.Locale.ROOT);
+    return Set.of("false", "off", "0", "'false'", "'off'", "'0'").contains(value);
+  }
+
+  private List<MaintenanceStatement.Target> maintenanceTargets(final List<VacuumTargetContext> contexts) {
+    final List<MaintenanceStatement.Target> targets = new ArrayList<>();
+    for (final VacuumTargetContext target : contexts) {
+      final List<Name> columns = new ArrayList<>();
+      for (final ColIdContext column : target.columns)
+        columns.add(name(column));
+      targets.add(new MaintenanceStatement.Target(relationTable(target.relationExpr()), columns));
+    }
+    return targets;
   }
 
   // ------------------------------------------------------------------------------------------------ CREATE EXTENSION

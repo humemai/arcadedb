@@ -358,6 +358,13 @@ final class PostgresLanguageAnswer {
       return "CREATE INDEX";
     if (words.startsWith("CREATE EXTENSION"))
       return "CREATE EXTENSION";
+    // fork issue #386
+    if (words.startsWith("TRUNCATE"))
+      return "TRUNCATE TABLE";
+    if (words.startsWith("VACUUM"))
+      return "VACUUM";
+    if (words.startsWith("ANALYZE") || words.startsWith("ANALYSE"))
+      return "ANALYZE";
     return "SELECT " + count;
   }
 }
