@@ -344,13 +344,23 @@ public final class AlterTablePlan {
     if (Sequences.TYPE_NAME.equals(to) || to.startsWith("@"))
       throw refused("A table renamed to " + to, statement.position(), "Give the table another name");
 
-    // a NOT NULL without a written name is called after the table, and keeps that name
+    // a NOT NULL without a written name is called after the table, and keeps that name, which goes with its column
     final List<String> notNull = new ArrayList<>(keptNotNullNames(type));
+    final JSONObject named = notNullColumns(type);
+    final Set<Object> columnsNamed = new HashSet<>(named.toMap().values());
     for (final String property : type.getPropertyNames())
-      if (type.getPropertyIfExists(property).isNotNull())
-        notNull.add(table.name() + "_" + property + "_not_null");
-    if (!notNull.isEmpty())
+      if (type.getPropertyIfExists(property).isNotNull() && !columnsNamed.contains(property)) {
+        final String base = table.name() + "_" + property + "_not_null";
+        String name = base;
+        for (int next = 1; notNull.contains(name); next++)
+          name = base + next;
+        notNull.add(name);
+        named.put(name, property);
+      }
+    if (!notNull.isEmpty()) {
       setCustomValue(from, NOT_NULL_NAMES_KEY, new JSONArray(notNull).toString());
+      setCustomValue(from, NOT_NULL_COLUMNS_KEY, named.toString());
+    }
 
     // the engine renames no type that a foreign key refers to: the keys are taken off, and put back with the new name
     final Map<String, List<ForeignKey>> keys = new LinkedHashMap<>();

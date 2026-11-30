@@ -204,6 +204,16 @@ class PostgreSQLAlterTypeRenameTableTest extends PostgreSQLSideBySideTestBase {
             { "CREATE TABLE z (a int CONSTRAINT p_pkey PRIMARY KEY)", "42P07" } })
           sameError(postgres, arcade, error[0], error[1]);
         compare("openCypher", "    3|\n", rows(arcade, "{opencypher} MATCH (a:q) RETURN count(a) AS t"));
+        // the name that a NOT NULL kept through the renames stays with its column, and is free once the column is gone
+        final String reuse = "ALTER TABLE q ADD COLUMN m int CONSTRAINT p_n_not_null NOT NULL DEFAULT 1";
+        sameError(postgres, arcade, reuse, "42710");
+        both(postgres, arcade, "ALTER TABLE q RENAME TO r");
+        for (final String change : List.of("ALTER TABLE r RENAME COLUMN n TO o", "ALTER TABLE r DROP COLUMN o",
+            reuse.replace("TABLE q", "TABLE r"),
+            // no name after the middle name of the table was made for a column that had one already
+            "ALTER TABLE r ADD COLUMN w int CONSTRAINT q_id_not_null NOT NULL DEFAULT 1"))
+          both(postgres, arcade, change);
+        sameValues(postgres, arcade, "SELECT * FROM r ORDER BY id");
         assertThat(failures).as(String.join("\n", failures)).isEmpty();
       }
     }
