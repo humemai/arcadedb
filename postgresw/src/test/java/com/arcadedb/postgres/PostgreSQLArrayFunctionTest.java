@@ -34,7 +34,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 class PostgreSQLArrayFunctionTest extends PostgreSQLSideBySideTestBase {
   private static final List<String> SETUP = List.of("CREATE TABLE f (id int PRIMARY KEY, tags text[], nums int[])",
       "INSERT INTO f VALUES (1, ARRAY['a', 'b'], ARRAY[1, 2, 3]), (2, ARRAY['x'], '{}'), (3, NULL, NULL),"
-          + " (4, ARRAY['a', NULL, 'a'], ARRAY[2, NULL, 2]), (5, '{}', '{5}')");
+          + " (4, ARRAY['a', 'c', 'a'], ARRAY[2, 4, 2]), (5, '{}', '{5}')");
 
   private static final List<String> QUERIES = List.of(
       // the statements of the agent measure (F29, F31, F32, K117, G25, F108)
@@ -56,6 +56,10 @@ class PostgreSQLArrayFunctionTest extends PostgreSQLSideBySideTestBase {
           + " FROM f ORDER BY id",
       "SELECT array_to_string(ARRAY[1.5, 2.25], ';') AS a, array_to_string(ARRAY[true, false], ',') AS b,"
           + " array_cat(NULL::int[], NULL::int[]) AS c, array_length(ARRAY[]::text[], 1) AS e",
+      // a NULL element, in a literal: a stored array holds none yet
+      "SELECT array_to_string(ARRAY['a', NULL, 'a'], ',') AS a, array_to_string(ARRAY['a', NULL, 'a'], ',', '*') AS b,"
+          + " array_remove(ARRAY['a', NULL, 'a'], NULL) AS c, array_position(ARRAY['a', NULL, 'a'], NULL) AS e,"
+          + " array_length(ARRAY[2, NULL, 2], 1) AS g, array_remove(ARRAY[2, NULL, 2], 2) AS h",
       // the cast of an array to text, of one and two dimensions, with the quoting of array_out (fork issue #417)
       "SELECT id, tags::text AS a, CAST(nums AS text) AS b FROM f ORDER BY id",
       "SELECT ARRAY[1, 2]::text AS a, CAST(ARRAY[ARRAY[1, 2], ARRAY[3, 4]] AS text) AS b, ARRAY[true, false]::text AS c,"
