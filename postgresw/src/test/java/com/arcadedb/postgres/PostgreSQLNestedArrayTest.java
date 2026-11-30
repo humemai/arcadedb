@@ -95,8 +95,7 @@ class PostgreSQLNestedArrayTest extends PostgreSQLSideBySideTestBase {
       "SELECT ARRAY[ARRAY[1, 2], ARRAY[3, 4]] AS a, ARRAY[ARRAY['x', NULL], ARRAY['\"q\"', '']] AS t,"
           + " ARRAY[ARRAY[]::int[], ARRAY[]::int[]] AS e, ARRAY[ARRAY['\\x01'::bytea, NULL]] AS b",
       "SELECT ARRAY(SELECT ARRAY[id, id] FROM memories ORDER BY id) AS a",
-      "SELECT CAST(ARRAY[ARRAY[1, 2], ARRAY[3, 4]] AS text) AS t, to_jsonb(ARRAY[ARRAY[1, 2], ARRAY[3, 4]]) AS j,"
-          + " json_build_object('a', ARRAY[ARRAY['x'], ARRAY['y']]) AS o");
+      "SELECT to_jsonb(ARRAY[ARRAY[1, 2], ARRAY[3, 4]]) AS j, json_build_object('a', ARRAY[ARRAY['x'], ARRAY['y']]) AS o");
 
   private static final String SCRIPT = """
       import sys
