@@ -1,0 +1,171 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.query.postgresql.eval;
+
+import com.arcadedb.query.postgresql.PostgreSQLUndefinedSchemaException;
+import com.arcadedb.query.postgresql.catalog.Column;
+import com.arcadedb.query.postgresql.catalog.DeclaredIndexes;
+import com.arcadedb.query.postgresql.catalog.Identifier;
+import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
+import com.arcadedb.query.postgresql.catalog.Table;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * {@code to_regclass} and the cast {@code ::regclass} of the {@code postgresql} language (fork issue #247): the relation a name
+ * names, read as PostgreSQL reads it ({@code public.users}, {@code users}, {@code "Users"}). A relation is a table, an index that
+ * {@code CREATE INDEX} named, or the sequence of a {@code serial} column, which the catalog lists too. The language has no OIDs, so
+ * the value is the name as PostgreSQL prints a {@code regclass}: bare, and quoted where it has to be.
+ */
+final class RegClass {
+  /** The default PostgreSQL shows for a {@code serial} column, {@code nextval('users_id_seq'::regclass)}. */
+  private static final Pattern SERIAL_DEFAULT = Pattern.compile("nextval\\('((?:[^']|'')+)'::regclass\\)");
+
+  private RegClass() {
+  }
+
+  /** The relation {@code written} names, or NULL ({@code to_regclass}) or {@code 42P01} (the cast) when it names none. */
+  static String lookup(final RelationalCatalog catalog, final String written, final boolean required) {
+    final List<Identifier> parts = parse(written);
+    if (parts == null) {
+      if (required)
+        throw new PostgreSQLEvaluationException("42602", "invalid name syntax");
+      return null;
+    }
+    if (parts.size() > 2) {
+      if (required)
+        throw PostgreSQLEvaluationException.unsupported("A regclass of a name with a database is not supported");
+      return null;
+    }
+    final Identifier relation = parts.get(parts.size() - 1);
+    if (parts.size() == 2) {
+      final Identifier schema = parts.get(0);
+      if ("pg_catalog".equals(schema.text()) || "information_schema".equals(schema.text()))
+        throw PostgreSQLEvaluationException.unsupported("A regclass of a relation of PostgreSQL's catalog is not supported: read pg_class");
+      if (!catalog.isSchema(schema)) {
+        if (required)
+          throw new PostgreSQLUndefinedSchemaException(schema.text(), catalog.databaseName());
+        return null;
+      }
+    }
+    final String found = find(catalog, relation);
+    if (found != null)
+      return printed(found);
+    // PostgreSQL finds a name of its own catalog first, which the language does not list
+    if (parts.size() == 1 && relation.text().startsWith("pg_"))
+      throw PostgreSQLEvaluationException.unsupported("A regclass of a relation of PostgreSQL's catalog is not supported: read pg_class");
+    if (required) {
+      final StringBuilder name = new StringBuilder();
+      for (final Identifier part : parts)
+        name.append(name.isEmpty() ? "" : ".").append(part.text());
+      throw new PostgreSQLEvaluationException("42P01", "relation \"" + name + "\" does not exist");
+    }
+    return null;
+  }
+
+  /** The name of the table, index, or sequence that {@code relation} names, or null. */
+  private static String find(final RelationalCatalog catalog, final Identifier relation) {
+    final Table table = catalog.findTable(relation);
+    if (table != null)
+      return table.name();
+    for (final Table each : catalog.tables()) {
+      for (final String index : DeclaredIndexes.of(each.documentType()).keySet())
+        if (matches(index, relation))
+          return index;
+      for (final Column column : each.listedColumns()) {
+        final String sequence = column.isSerial() ? sequenceOf(column.defaultText()) : null;
+        if (sequence != null && matches(sequence, relation))
+          return sequence;
+      }
+    }
+    return null;
+  }
+
+  private static boolean matches(final String name, final Identifier relation) {
+    return relation.quoted() ? name.equals(relation.text()) : name.equalsIgnoreCase(relation.text());
+  }
+
+  /** The name of the sequence a {@code serial} default reads, without quotes. */
+  private static String sequenceOf(final String defaultText) {
+    final Matcher matcher = SERIAL_DEFAULT.matcher(defaultText);
+    if (!matcher.matches())
+      return null;
+    final String name = matcher.group(1).replace("''", "'");
+    return name.length() > 1 && name.startsWith("\"") && name.endsWith("\"") ?
+        name.substring(1, name.length() - 1).replace("\"\"", "\"") : name;
+  }
+
+  /** A name as a {@code regclass} prints it: quoted unless it is lower case letters, digits, and underscores. */
+  private static String printed(final String name) {
+    return name.matches("[a-z_][a-z0-9_$]*") ? name : "\"" + name.replace("\"", "\"\"") + "\"";
+  }
+
+  /**
+   * The parts of a qualified name as PostgreSQL's {@code stringToQualifiedNameList} reads them: separated by dots, folded to lower
+   * case unless quoted. Null for a text that is no name.
+   */
+  static List<Identifier> parse(final String text) {
+    final List<Identifier> parts = new ArrayList<>();
+    final int length = text.length();
+    int i = 0;
+    while (true) {
+      while (i < length && Character.isWhitespace(text.charAt(i)))
+        i++;
+      if (i >= length)
+        return null;
+      if (text.charAt(i) == '"') {
+        final StringBuilder part = new StringBuilder();
+        i++;
+        while (true) {
+          if (i >= length)
+            return null;
+          final char c = text.charAt(i++);
+          if (c != '"')
+            part.append(c);
+          else if (i < length && text.charAt(i) == '"') {
+            part.append('"');
+            i++;
+          } else
+            break;
+        }
+        if (part.isEmpty())
+          return null;
+        parts.add(Identifier.quoted(part.toString()));
+      } else {
+        final int start = i;
+        while (i < length && text.charAt(i) != '.' && text.charAt(i) != '"' && !Character.isWhitespace(text.charAt(i)))
+          i++;
+        if (i == start)
+          return null;
+        parts.add(Identifier.unquoted(text.substring(start, i).toLowerCase(Locale.ROOT)));
+      }
+      while (i < length && Character.isWhitespace(text.charAt(i)))
+        i++;
+      if (i >= length)
+        return parts;
+      if (text.charAt(i) != '.')
+        return null;
+      i++;
+    }
+  }
+}

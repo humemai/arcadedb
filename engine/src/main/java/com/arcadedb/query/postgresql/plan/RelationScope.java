@@ -148,6 +148,11 @@ public final class RelationScope implements ExpressionCompiler.Scope {
     return subqueries;
   }
 
+  @Override
+  public RelationalCatalog catalog() {
+    return catalog;
+  }
+
   /**
    * The positions of the row that the expressions compiled with this scope so far read: every column reference goes through this
    * scope, and each one marks its position. A copy.
