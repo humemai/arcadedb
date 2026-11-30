@@ -438,6 +438,15 @@ Limits:
 | 10 | A record id column is reported as an identity column in `information_schema` and `pg_attribute`, so clients leave it out of an `INSERT`. Unlike an identity column in PostgreSQL, it also has a default in `pg_attrdef`, `arcadedb_record_id()` (`atthasdef` true, a label and not a function a statement can call), so that the SQLAlchemy ORM reads a new key back with `RETURNING`; `column_default` stays `NULL` (fork issue [#137](https://github.com/humemai/arcadedb/issues/137)) | report a plain column, and declare the key in each ORM class |
 | 11 | A separate language with its own grammar and evaluator; `sql` is unchanged | extend `sql` |
 
+### Array functions and the text of an array
+
+`string_to_array`, `array_to_string`, `array_length`, `cardinality`, `array_upper`, `array_lower`, `array_append`, `array_prepend`, `array_cat`, `array_remove`, and `array_position` give PostgreSQL 18's answers for arrays of one dimension (fork issue [#242](https://github.com/humemai/arcadedb/issues/242), `PostgreSQLArrayFunctionTest`). A cast of an array to `text` or `varchar` (`tags::text`) writes it as `array_out` does, for one and two dimensions, with its quoting and `NULL` for a null element (fork issue [#417](https://github.com/humemai/arcadedb/issues/417)).
+
+| topic | PostgreSQL 18 | `postgresql` |
+| --- | --- | --- |
+| An array of two dimensions in one of these functions | runs | `0A000` |
+| An array literal in place of the array (`array_to_string('{a,b}', ',')`) | `42804` | `42804` |
+
 ## Not built yet
 
 | area | state |
