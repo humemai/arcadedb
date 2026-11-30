@@ -358,7 +358,11 @@ final class RegressDatabase implements AutoCloseable {
         + "AND c.contype IN ('p', 'u')) "
         + "UNION ALL SELECT i.indrelid::text, 'unique key with NULLS NOT DISTINCT', '', pg_get_indexdef(i.indexrelid), 'false' "
         + "FROM pg_index i WHERE i.indnullsnotdistinct "
-        + "UNION ALL SELECT oid::text, 'row security', '', 'on', 'false' FROM pg_class WHERE relrowsecurity ORDER BY 1, 2, 4"))
+        + "UNION ALL SELECT oid::text, 'row security', '', 'on', 'false' FROM pg_class WHERE relrowsecurity "
+        // fork issue #177: PostgreSQL can refuse an UPDATE or DELETE of a published table; a publication of all tables
+        // or of a schema lists its tables here too
+        + "UNION ALL SELECT format('%I.%I', schemaname, tablename)::regclass::oid::text, 'publication', '', pubname::text, "
+        + "'false' FROM pg_publication_tables ORDER BY 1, 2, 4"))
       rules.computeIfAbsent(row[0], oid -> new ArrayList<>()).add(row);
 
     final List<String[]> besideTables = select("SELECT n.nspname::text, c.relname::text, (c.relpersistence = 't')::text, "

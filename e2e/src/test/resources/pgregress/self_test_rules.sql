@@ -39,3 +39,8 @@ CREATE TABLE scores (n int, d int);
 INSERT INTO scores VALUES (1, 1), (2, 1), (3, 2);
 SELECT n, row_number() OVER (ORDER BY d) AS tied_number FROM scores ORDER BY n;
 SELECT n, row_number() OVER (ORDER BY n) AS own_number FROM scores ORDER BY n;
+CREATE TABLE published (a int);
+INSERT INTO published VALUES (1);
+CREATE PUBLICATION publishes FOR TABLE published;
+UPDATE published SET a = 2;
+SELECT a FROM published;
