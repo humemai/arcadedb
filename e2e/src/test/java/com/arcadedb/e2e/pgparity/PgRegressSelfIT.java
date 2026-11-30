@@ -44,7 +44,7 @@ class PgRegressSelfIT {
   private static final String FILE       = "self_test";
   private static final int    STATEMENTS = 27;
   private static final String RULES      = "self_test_rules";
-  private static final int    RULE_STATEMENTS = 37;
+  private static final int    RULE_STATEMENTS = 42;
 
   private static RegressServer first;
   private static RegressServer second;
@@ -222,6 +222,10 @@ class PgRegressSelfIT {
     // rows that tie in the order of a window
     assertThat(line(result, "tied_number").entry()).isEqualTo(RegressOutOfScope.TIED_ROWS);
     assertJudged(line(result, "own_number"));
+    // a write into a table that a publication lists, which PostgreSQL refuses here; what comes before and a read are judged
+    assertJudged(line(result, "INSERT INTO published"));
+    assertBlocked(line(result, "UPDATE published"), "a publication");
+    assertJudged(line(result, "SELECT a FROM published"));
   }
 
   private static RegressRun.Line startingWith(final RegressRun.FileResult result, final String word) {
