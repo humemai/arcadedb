@@ -195,7 +195,7 @@ class CreateIndexOptionsTest extends TestHelper {
     assertThat(AstPrinter.print(StatementParser.parse(
         "CREATE INDEX CONCURRENTLY IF NOT EXISTS s ON store (prefix text_pattern_ops, expires_at DESC) WHERE ttl_minutes > 1")))
         .isEqualTo("CREATE INDEX CONCURRENTLY IF NOT EXISTS s ON store (prefix text_pattern_ops, expires_at DESC)"
-            + " WHERE ttl_minutes > 1");
+            + " WHERE (ttl_minutes > 1)");
   }
 
   // ------------------------------------------------------------------------------------------------ helpers

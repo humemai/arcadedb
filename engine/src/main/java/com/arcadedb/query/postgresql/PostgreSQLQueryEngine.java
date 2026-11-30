@@ -372,6 +372,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
             + " in a read-only query: run it with command (" + statement.position() + ")");
       if (statement instanceof TransactionStatement transaction)
         return transaction(transaction.kind(), state);
+      final boolean preceded = ranBefore();
       // what the extension would add is built in: nothing is read or changed, in a transaction block too (fork issue #231)
       if (statement instanceof CreateExtensionStatement extension)
         return new PostgreSQLResultSet(List.of(), new PostgreSQLResultSet.Plan(List.of("CREATE EXTENSION "
@@ -384,6 +385,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         return made;
       }
       if (statement instanceof CreateIndexStatement create) {
+        if (create.concurrently())
+          requireOutsideBlock(state, preceded);
         final CreateIndexPlan plan = new CreateIndexPlan(database, catalog(), create);
         final PostgreSQLResultSet made = plan.execute(table -> requireTableOfBlock(state, table, create));
         // a transaction that a server opened around the statement can still be ended by a later one of the same run (fork issue
@@ -570,6 +573,38 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       throw new PostgreSQLFeatureNotSupportedException("CREATE INDEX inside a transaction block is not supported by the"
           + " postgresql language on a table that the block did not create, because a rollback would not take the index back ("
           + create.position() + ")");
+  }
+
+  /** The key under which a transaction says that a statement of the language ran in it (fork issue #380). */
+  private static final String RAN = "postgresql:ran";
+
+  /** Whether a statement of the language ran before this one in the current transaction; this one is noted. */
+  private boolean ranBefore() {
+    if (!database.isTransactionActive())
+      return false;
+    final TransactionContext transaction = database.getTransaction();
+    final boolean ran = Boolean.TRUE.equals(transaction.getAttachment(RAN));
+    if (!ran)
+      transaction.setAttachment(RAN, true);
+    return ran;
+  }
+
+  /**
+   * {@code CREATE INDEX CONCURRENTLY} builds the index as {@code CREATE INDEX} does, and is refused as PostgreSQL refuses it, with
+   * SQLSTATE {@code 25001} before anything is looked up (fork issue #380): in a block of {@code BEGIN} or of the caller, in a
+   * simple query message with several statements, and after other statements of a run of messages before one {@code Sync}.
+   * PostgreSQL runs one that comes first in such a run and keeps its index when a later statement fails; the language refuses it
+   * there too, as it does {@code DROP}, because that failure would take the index back.
+   *
+   * @param preceded whether another statement of the language ran before it in the transaction
+   */
+  private void requireOutsideBlock(final Block state, final boolean preceded) {
+    if (!database.isTransactionActive())
+      return;
+    final TransactionContext transaction = database.getTransaction();
+    if (state.open || !transaction.isImplicit() || preceded || transaction.hasChanges()
+        || Boolean.TRUE.equals(transaction.getAttachment(FOLLOWED)))
+      throw new PostgreSQLEvaluationException("25001", "CREATE INDEX CONCURRENTLY cannot run inside a transaction block");
   }
 
   /** Whether {@code CREATE TABLE} made the table in the current transaction. */

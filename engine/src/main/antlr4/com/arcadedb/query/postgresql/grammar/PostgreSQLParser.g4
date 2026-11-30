@@ -297,24 +297,21 @@ unsupportedDropConcurrently
   ;
 
 // ============================================================================
-// CREATE INDEX (IndexStmt of gram.y), fork issue #125, over plain columns
+// CREATE INDEX (IndexStmt of gram.y), fork issue #125, over plain columns; CONCURRENTLY, ASC or DESC, and a WHERE condition
+// build the same index of the engine (fork issue #380)
 // ============================================================================
 
 createIndexStmt
-  : CREATE UNIQUE? INDEX unsupportedConcurrently skipRest
-  | CREATE UNIQUE? INDEX (IF NOT EXISTS name=colId | name=colId)? ON relationExpr (USING method=colId)?
+  : CREATE UNIQUE? INDEX CONCURRENTLY? (IF NOT EXISTS name=colId | name=colId)? ON relationExpr (USING method=colId)?
     LPAREN elements+=indexElement (COMMA elements+=indexElement)* RPAREN
     (WITH LPAREN parameters+=indexParameter (COMMA parameters+=indexParameter)* RPAREN)?
     (unsupportedIndexOption skipRest)?
-  ;
-
-unsupportedConcurrently
-  : CONCURRENTLY
+    (WHERE predicate=aExpr)?
   ;
 
 indexElement
-  : unsupportedIndexExpression skipRest                                                    # expressionElement
-  | column=colId operatorClass=colId? ASC? (unsupportedIndexElementOption skipRest)?      # columnIndexElement
+  : unsupportedIndexExpression skipRest                                                                 # expressionElement
+  | column=colId operatorClass=colId? order=(ASC | DESC)? (unsupportedIndexElementOption skipRest)?    # columnIndexElement
   ;
 
 // an expression in parentheses, or a function call
@@ -324,7 +321,7 @@ unsupportedIndexExpression
   ;
 
 unsupportedIndexElementOption
-  : COLLATE | DESC | NULLS | DOT | LPAREN
+  : COLLATE | NULLS | DOT | LPAREN
   ;
 
 indexParameter
@@ -345,7 +342,7 @@ unsupportedIndexParameter
   ;
 
 unsupportedIndexOption
-  : INCLUDE | NULLS | TABLESPACE | WHERE
+  : INCLUDE | NULLS | TABLESPACE
   ;
 
 // ============================================================================

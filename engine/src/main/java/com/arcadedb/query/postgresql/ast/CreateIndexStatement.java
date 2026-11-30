@@ -22,21 +22,26 @@ import java.util.List;
 import java.util.Objects;
 
 /**
- * {@code CREATE [UNIQUE] INDEX [[IF NOT EXISTS] name] ON [ONLY] table [USING method] (column [operator_class], ...)
- * [WITH (parameter = number, ...)]}: {@code IndexStmt} of {@code gram.y} over plain columns (fork issue #125). Everything else a
- * {@code CREATE INDEX} can say is refused with SQLSTATE 0A000 before a tree exists.
+ * {@code CREATE [UNIQUE] INDEX [CONCURRENTLY] [[IF NOT EXISTS] name] ON [ONLY] table [USING method]
+ * (column [operator_class] [ASC | DESC], ...) [WITH (parameter = number, ...)] [WHERE condition]}: {@code IndexStmt} of
+ * {@code gram.y} over plain columns (fork issues #125 and #380). Everything else a {@code CREATE INDEX} can say is refused with
+ * SQLSTATE 0A000 before a tree exists.
  *
- * @param position    where the statement starts
- * @param unique      whether the index is a unique one
- * @param ifNotExists whether an index of that name makes the statement do nothing; the statement then names it
- * @param name        the name of the index, {@code null} when the statement gives none
- * @param table       the name of the table: one part, or schema and name
- * @param method      the name after {@code USING}, {@code null} when there is none
- * @param elements    the columns of the index in order
- * @param parameters  the parameters after {@code WITH}, in order
+ * @param position      where the statement starts
+ * @param unique        whether the index is a unique one
+ * @param concurrently  whether the statement says {@code CONCURRENTLY}
+ * @param ifNotExists   whether an index of that name makes the statement do nothing; the statement then names it
+ * @param name          the name of the index, {@code null} when the statement gives none
+ * @param table         the name of the table: one part, or schema and name
+ * @param method        the name after {@code USING}, {@code null} when there is none
+ * @param elements      the columns of the index in order
+ * @param parameters    the parameters after {@code WITH}, in order
+ * @param predicate     the condition after {@code WHERE}, {@code null} when there is none
+ * @param predicateText the text of that condition as it was written, {@code null} when there is none
  */
-public record CreateIndexStatement(SourcePosition position, boolean unique, boolean ifNotExists, Name name, List<Name> table,
-    Name method, List<Element> elements, List<Parameter> parameters) implements Statement {
+public record CreateIndexStatement(SourcePosition position, boolean unique, boolean concurrently, boolean ifNotExists, Name name,
+    List<Name> table, Name method, List<Element> elements, List<Parameter> parameters, Expression predicate,
+    String predicateText) implements Statement {
   public CreateIndexStatement {
     Objects.requireNonNull(position, "position");
     table = List.copyOf(table);
@@ -44,12 +49,21 @@ public record CreateIndexStatement(SourcePosition position, boolean unique, bool
     parameters = List.copyOf(parameters);
   }
 
+  /** The order of a column, as written: {@code ASC} and {@code DESC} are written ones. */
+  public enum Order {
+    DEFAULT, ASC, DESC
+  }
+
   /**
    * {@code index_elem} of {@code gram.y} over a column.
    *
    * @param operatorClass the name of the operator class, {@code null} when there is none
+   * @param order         the order written after the column
    */
-  public record Element(SourcePosition position, Name column, Name operatorClass) implements Node {
+  public record Element(SourcePosition position, Name column, Name operatorClass, Order order) implements Node {
+    public Element {
+      Objects.requireNonNull(order, "order");
+    }
   }
 
   /**

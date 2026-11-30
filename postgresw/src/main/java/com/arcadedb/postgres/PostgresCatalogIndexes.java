@@ -125,7 +125,8 @@ final class PostgresCatalogIndexes {
    *                       fork issue #10, comment of 2026-11-24)
    */
   record Info(String name, DocumentType type, int tableOid, int oid, int constraintOid, boolean unique, boolean ready,
-              AccessMethod method, String[] columns, int[] attnums, String[] attributeNames, boolean primary, boolean virtual) {
+              AccessMethod method, String[] columns, int[] attnums, String[] attributeNames, boolean primary, boolean virtual,
+              DeclaredIndexes.Index declared) {
     boolean hasConstraint() {
       return constraintOid != 0;
     }
@@ -244,7 +245,7 @@ final class PostgresCatalogIndexes {
     // a unique index over an expression enforces uniqueness without being a constraint, which PostgreSQL defines over columns
     final int constraintOid = unique && !expression ? freeOid("constraint:" + name, used, firstOid, oidSpace) : 0;
     return new Info(name, type, tableOid, oid, constraintOid, unique, ready, method, columns, attnums,
-        attributeNames(columns, attnums), false, false);
+        attributeNames(columns, attnums), false, false, null);
   }
 
   /**
@@ -401,7 +402,7 @@ final class PostgresCatalogIndexes {
         final int oid = freeOid("index:" + key.name(), used, firstOid, oidSpace);
         final int constraintOid = freeOid("constraint:" + key.name(), used, firstOid, oidSpace);
         final Info info = new Info(key.name(), type, tableOid.applyAsInt(type), oid, constraintOid, true, ready, method, columns,
-            attnums, attributeNames(columns, attnums), primary, index == null);
+            attnums, attributeNames(columns, attnums), primary, index == null, null);
         infos.add(info);
         byColumns.put(key.columns(), info);
       }
@@ -412,7 +413,7 @@ final class PostgresCatalogIndexes {
         if (backs.contains(index) || madeForForeignKey(index, foreign, named))
           continue;
         final Info info = describeRelational(index, type, tableOid.applyAsInt(type), numbers, shownByProperty, used, firstOid,
-            oidSpace);
+            oidSpace, named);
         if (info != null)
           infos.add(info);
       }
@@ -468,7 +469,7 @@ final class PostgresCatalogIndexes {
   /** {@link #describe} for an index that is no key of the view: its keys are the columns of the view, named as it names them. */
   private static Info describeRelational(final TypeIndex index, final DocumentType type, final int tableOid,
       final Map<String, Integer> numbers, final Map<String, String> shownByProperty, final Set<Integer> used, final int firstOid,
-      final int oidSpace) {
+      final int oidSpace, final Collection<DeclaredIndexes.Index> named) {
     final String name;
     final boolean unique;
     final boolean ready;
@@ -499,8 +500,11 @@ final class PostgresCatalogIndexes {
 
     final int oid = freeOid("index:" + name, used, firstOid, oidSpace);
     final int constraintOid = unique && !expression ? freeOid("constraint:" + name, used, firstOid, oidSpace) : 0;
+    // the first CREATE INDEX over these columns says how the definition reads: DESC, an operator class, a condition (#380)
+    final DeclaredIndexes.Index declared = named.stream().filter(each -> each.engine() && each.columns().equals(properties))
+        .findFirst().orElse(null);
     return new Info(name, type, tableOid, oid, constraintOid, unique, ready, method, columns, attnums,
-        attributeNames(columns, attnums), false, false);
+        attributeNames(columns, attnums), false, false, declared);
   }
 
   /** The foreign keys that {@code CREATE TABLE} or {@code ALTER TABLE} of the language declared on the type. */
@@ -613,12 +617,20 @@ final class PostgresCatalogIndexes {
     if (!pretty)
       definition.append(quoteIdentifier(schema)).append('.');
     definition.append(quoteIdentifier(index.type().getName())).append(" USING ").append(index.method().name()).append(" (");
+    final DeclaredIndexes.Index declared = index.declared();
     for (int k = 0; k < index.columns().length; k++) {
       if (k > 0)
         definition.append(", ");
       definition.append(quoteIdentifier(index.columns()[k]));
+      if (declared != null && !declared.options().get(k).isEmpty())
+        definition.append(' ').append(declared.options().get(k));
     }
-    return definition.append(')').toString();
+    definition.append(')');
+    // the condition of a partial index as PostgreSQL writes it back, which the engine keeps with the name (fork issue #380)
+    if (declared != null && declared.predicate() != null)
+      definition.append(" WHERE ").append(CheckClause.of(
+          new CheckClause.Declared(index.name(), index.type(), declared.predicate(), List.of()), index.type(), pretty));
+    return definition.toString();
   }
 
   /** {@code pg_get_constraintdef} of a unique or primary key constraint: {@code UNIQUE (a, b)} or {@code PRIMARY KEY (a)}. */
@@ -665,8 +677,17 @@ final class PostgresCatalogIndexes {
         Boolean.FALSE, "indisvalid", index.ready(), "indcheckxmin", Boolean.FALSE, "indisready", index.ready(), "indislive",
         Boolean.TRUE, "indisreplident", Boolean.FALSE, "indkey", new Vector(index.attnums()),
         // the operator classes PostgreSQL numbers have no equivalent here
-        "indcollation", new Vector(collations), "indclass", new Vector(zeros), "indoption", new Vector(zeros), "indexprs", expressions(index),
+        "indcollation", new Vector(collations), "indclass", new Vector(zeros), "indoption", new Vector(options(index)),
+        "indexprs", expressions(index),
         "indpred", null };
+  }
+
+  /** {@code pg_index.indoption}: 3 for a column written {@code DESC}, which sorts nulls first, and 0 for the others. */
+  private static int[] options(final Info index) {
+    final int[] options = new int[index.columns().length];
+    for (int k = 0; k < options.length; k++)
+      options[k] = index.declared() != null && index.declared().descending(k) ? 3 : 0;
+    return options;
   }
 
   /** The {@code pg_class} columns of the relation an index is, name and value in turn. */

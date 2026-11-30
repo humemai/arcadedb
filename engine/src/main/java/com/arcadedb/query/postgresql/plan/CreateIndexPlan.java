@@ -34,6 +34,7 @@ import com.arcadedb.query.postgresql.catalog.Identifier;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.catalog.Table;
 import com.arcadedb.query.postgresql.catalog.TableDefinition;
+import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
@@ -58,6 +59,10 @@ import java.util.function.Consumer;
  * engine's own rule for the same graph is {@code 2 * m}.</li>
  * <li>The engine reaches the edges of a vertex without an index, so an index on an end of an edge, or on a record id, only records
  * its name. An index over columns that have one records its name too: one index of the engine serves both.</li>
+ * <li>{@code CONCURRENTLY}, {@code ASC} and {@code DESC}, a pattern operator class, and the condition of a partial index build the
+ * same tree index (fork issue #380): the engine keeps one order and indexes every row, which answers the same. The condition is
+ * checked as PostgreSQL checks it, and kept with the name, for the catalog to show it. A unique partial index would hold its key
+ * over the rows the condition leaves out too, so it is refused.</li>
  * </ul>
  * The checks follow PostgreSQL's SQLSTATEs; what PostgreSQL accepts and the engine cannot do is {@code 0A000} with its position.
  */
@@ -70,6 +75,9 @@ public final class CreateIndexPlan {
   /** The similarity of the engine behind each operator class of pgvector. */
   private static final Map<String, String> SIMILARITIES = Map.of("vector_l2_ops", "EUCLIDEAN", "vector_cosine_ops", "COSINE",
       "vector_ip_ops", "DOT_PRODUCT");
+
+  /** The operator classes of a tree index over text that change only which queries it can serve, not its answers. */
+  private static final List<String> PATTERN_OPERATOR_CLASSES = List.of("text_pattern_ops", "varchar_pattern_ops");
 
   /** pgvector's own defaults of {@code m} and {@code ef_construction}, which its check of the two uses. */
   private static final long DEFAULT_M               = 16;
@@ -160,6 +168,20 @@ public final class CreateIndexPlan {
       columns.add(column);
       names.add(column.name());
     }
+    if (vector)
+      for (final CreateIndexStatement.Element element : statement.elements())
+        if (element.order() != CreateIndexStatement.Order.DEFAULT)
+          throw new PostgreSQLEvaluationException("0A000", "access method \"hnsw\" does not support ASC/DESC options");
+    if (statement.predicate() != null) {
+      if (vector)
+        throw unsupported("A WHERE clause of an hnsw index", statement.predicate().position());
+      CheckExpression.checkIndexCondition(table.name(), statement.predicate(),
+          column -> table.findColumn(new Identifier(column, true)));
+      if (statement.unique())
+        throw new PostgreSQLFeatureNotSupportedException("A unique index with a WHERE clause is not supported by the postgresql"
+            + " language, because the engine would hold the key unique over every row (" + statement.position() + ")",
+            "Leave the WHERE clause out to make the key unique over every row, or check it in the program that writes");
+    }
 
     permitted.accept(database.getSchema().getType(table.name()));
 
@@ -167,7 +189,8 @@ public final class CreateIndexPlan {
     final String name = given != null ? given : freeName(table.name(), names);
     final DocumentType type = database.getSchema().getType(table.name());
     DeclaredIndexes.add(type, name,
-        new DeclaredIndexes.Index(engine ? columns.stream().map(Column::property).toList() : names, statement.unique(), engine));
+        new DeclaredIndexes.Index(engine ? columns.stream().map(Column::property).toList() : names, statement.unique(), engine,
+            vector ? null : options(), statement.predicateText()));
     changed = type;
     recorded = name;
     return answer("CREATE INDEX " + name + " ON " + table.name());
@@ -219,15 +242,38 @@ public final class CreateIndexPlan {
     return name;
   }
 
+  /** What follows each column of a tree index, as PostgreSQL writes it back: the operator class, then {@code DESC}. */
+  private List<String> options() {
+    final List<String> options = new ArrayList<>();
+    for (final CreateIndexStatement.Element element : statement.elements()) {
+      final List<String> words = new ArrayList<>(2);
+      if (element.operatorClass() != null)
+        words.add(element.operatorClass().value());
+      if (element.order() == CreateIndexStatement.Order.DESC)
+        words.add("DESC");
+      options.add(String.join(" ", words));
+    }
+    return options;
+  }
+
   // ------------------------------------------------------------------------------------------------ the tree index
 
   /** @return whether an index of the engine stands behind the statement */
   private boolean treeIndex(final Table table, final List<Column> columns) {
     if (!statement.parameters().isEmpty())
       throw unsupported("A parameter of a tree index", statement.parameters().get(0).position());
-    for (final CreateIndexStatement.Element element : statement.elements())
-      if (element.operatorClass() != null)
-        throw unsupported("An operator class of a tree index", element.operatorClass().position());
+    for (int i = 0; i < columns.size(); i++) {
+      final Name operatorClass = statement.elements().get(i).operatorClass();
+      if (operatorClass == null)
+        continue;
+      if (!PATTERN_OPERATOR_CLASSES.contains(operatorClass.value()))
+        throw unsupported("An operator class of a tree index other than text_pattern_ops and varchar_pattern_ops",
+            operatorClass.position());
+      final ColumnType type = columns.get(i).type();
+      if (type != ColumnType.TEXT && type != ColumnType.VARCHAR)
+        throw new PostgreSQLEvaluationException("42804", "operator class \"" + operatorClass.value()
+            + "\" does not accept data type " + PgType.of(type).displayName());
+    }
 
     final DocumentType type = database.getSchema().getType(table.name());
     if (columns.stream().anyMatch(Column::isSynthetic)) {

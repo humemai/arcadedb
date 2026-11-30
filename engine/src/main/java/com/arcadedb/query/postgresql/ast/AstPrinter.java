@@ -103,18 +103,22 @@ public final class AstPrinter {
   }
 
   private static String print(final CreateIndexStatement create) {
-    final StringBuilder text = new StringBuilder("CREATE ").append(create.unique() ? "UNIQUE " : "").append("INDEX ");
+    final StringBuilder text = new StringBuilder("CREATE ").append(create.unique() ? "UNIQUE " : "").append("INDEX ")
+        .append(create.concurrently() ? "CONCURRENTLY " : "");
     if (create.name() != null)
       text.append(create.ifNotExists() ? "IF NOT EXISTS " : "").append(print(create.name())).append(' ');
     text.append("ON ").append(dotted(create.table()));
     if (create.method() != null)
       text.append(" USING ").append(print(create.method()));
     text.append(create.elements().stream()
-        .map(element -> print(element.column()) + (element.operatorClass() == null ? "" : " " + print(element.operatorClass())))
+        .map(element -> print(element.column()) + (element.operatorClass() == null ? "" : " " + print(element.operatorClass()))
+            + (element.order() == CreateIndexStatement.Order.DEFAULT ? "" : " " + element.order().name()))
         .collect(Collectors.joining(", ", " (", ")")));
     if (!create.parameters().isEmpty())
       text.append(create.parameters().stream().map(parameter -> print(parameter.name()) + " = " + parameter.value())
           .collect(Collectors.joining(", ", " WITH (", ")")));
+    if (create.predicate() != null)
+      text.append(" WHERE ").append(print(create.predicate()));
     return text.toString();
   }
 

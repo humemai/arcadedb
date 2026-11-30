@@ -78,6 +78,14 @@ public final class CheckExpression {
 
   private static final Set<String> SYSTEM_COLUMNS = Set.of("tableoid", "xmin", "cmin", "xmax", "cmax", "ctid");
 
+  /**
+   * What the expression is: the condition of a check constraint, or that of a partial index (fork issue #380), which PostgreSQL
+   * checks the same way with its own words. The condition of an index is never run, because the engine indexes every row.
+   */
+  enum Purpose {
+    CHECK, INDEX
+  }
+
   private final List<Column> columns;
   private final PgType[]     types;
   private final Evaluable    condition;
@@ -127,6 +135,17 @@ public final class CheckExpression {
     return rewritten(text, reference -> reference.qualifier().isEmpty()
         || !reference.qualifier().get(reference.qualifier().size() - 1).value().equals(from) ? null
         : reference.qualifier().get(reference.qualifier().size() - 1), to);
+  }
+
+  /** Whether the text reads the column {@code column}. */
+  static boolean reads(final String text, final String column) {
+    final SelectStatement statement = (SelectStatement) StatementParser.parse("SELECT " + text);
+    final List<Expression> found = new ArrayList<>();
+    walk(((SelectItem.Projection) statement.items().get(0)).expression(), node -> {
+      if (node instanceof Expression.ColumnRef reference && reference.column().value().equals(column))
+        found.add(node);
+    });
+    return !found.isEmpty();
   }
 
   /** The text with {@code to} in the place of every name that {@code replaced} picks from a column reference. */
@@ -188,7 +207,22 @@ public final class CheckExpression {
    * @param declared the column of a name, {@code null} when the table has none that a check can read
    */
   static CheckExpression compile(final String table, final Expression expression, final Function<String, Column> declared) {
-    walk(expression, CheckExpression::requireAllowed);
+    return compile(table, expression, declared, Purpose.CHECK);
+  }
+
+  /**
+   * Checks the condition of a partial index of the table {@code table} as PostgreSQL does: the columns are there, the answer is a
+   * boolean, there is no aggregate, window function or subquery, and every function is immutable ({@code 42P17}).
+   *
+   * @param declared the column of a name, {@code null} when the table has none
+   */
+  static void checkIndexCondition(final String table, final Expression expression, final Function<String, Column> declared) {
+    compile(table, expression, declared, Purpose.INDEX);
+  }
+
+  private static CheckExpression compile(final String table, final Expression expression,
+      final Function<String, Column> declared, final Purpose purpose) {
+    walk(expression, node -> requireAllowed(node, purpose));
 
     final Map<String, Integer> slots = new LinkedHashMap<>();
     final List<Column> columns = new ArrayList<>();
@@ -203,7 +237,8 @@ public final class CheckExpression {
         final Column column = declared.apply(name);
         if (column == null) {
           if (SYSTEM_COLUMNS.contains(name))
-            throw new PostgreSQLEvaluationException("42P10",
+            throw purpose == Purpose.INDEX ? new PostgreSQLEvaluationException("0A000",
+                "index creation on system columns is not supported") : new PostgreSQLEvaluationException("42P10",
                 "system column \"" + name + "\" reference in check constraint is invalid");
           if ("rid".equals(name))
             throw refused("A CHECK that reads the record id", "check a column of the table", reference.position());
@@ -217,34 +252,40 @@ public final class CheckExpression {
       return new Evaluable.Node(PgType.of(columns.get(at).type()), row -> row[at]);
     };
     final ExpressionCompiler compiler = new ExpressionCompiler(scope, Parameters.NONE);
-    final Evaluable condition = compiler.compileCondition(expression, "CHECK");
-    walk(expression, node -> requireImmutable(node, compiler));
+    final Evaluable condition = compiler.compileCondition(expression, purpose == Purpose.INDEX ? "WHERE" : "CHECK");
+    walk(expression, node -> {
+      if (purpose == Purpose.INDEX)
+        requireImmutableInIndex(node, compiler);
+      else
+        requireImmutable(node, compiler);
+    });
     final PgType[] types = columns.stream().map(column -> PgType.of(column.type())).toArray(PgType[]::new);
     return new CheckExpression(columns, types, condition);
   }
 
-  /** What no check holds, whatever its types: PostgreSQL's refusals, and the clock. */
-  private static void requireAllowed(final Expression node) {
+  /** What no check or condition of an index holds, whatever its types: PostgreSQL's refusals, and the clock. */
+  private static void requireAllowed(final Expression node, final Purpose purpose) {
+    final String where = purpose == Purpose.INDEX ? "index predicates" : "check constraints";
     switch (node) {
     case Expression.ParameterRef parameter ->
         throw new PostgreSQLEvaluationException("42P02", "there is no parameter $" + parameter.index());
-    case Expression.Exists exists -> throw subquery();
-    case Expression.ScalarSubquery scalar -> throw subquery();
-    case Expression.InSubquery in -> throw subquery();
+    case Expression.Exists exists -> throw subquery(purpose);
+    case Expression.ScalarSubquery scalar -> throw subquery(purpose);
+    case Expression.InSubquery in -> throw subquery(purpose);
     case Expression.FunctionCall call -> {
       if (call.over() != null)
-        throw new PostgreSQLEvaluationException("42P20", "window functions are not allowed in check constraints");
+        throw new PostgreSQLEvaluationException("42P20", "window functions are not allowed in " + where);
       final String name = functionName(call);
       if (AGGREGATES.contains(name))
-        throw new PostgreSQLEvaluationException("42803", "aggregate functions are not allowed in check constraints");
+        throw new PostgreSQLEvaluationException("42803", "aggregate functions are not allowed in " + where);
       if (VOLATILE.contains(name))
-        throw changing("The function " + name + "() in a CHECK", call.position());
+        throw purpose == Purpose.INDEX ? notImmutable() : changing("The function " + name + "() in a CHECK", call.position());
     }
     case Expression.SpecialFunction special -> {
       switch (special.kind()) {
       case COALESCE, NULLIF, GREATEST, LEAST -> {
       }
-      default -> throw changing(special.kind() + " in a CHECK", special.position());
+      default -> throw purpose == Purpose.INDEX ? notImmutable() : changing(special.kind() + " in a CHECK", special.position());
       }
     }
     default -> {
@@ -268,6 +309,30 @@ public final class CheckExpression {
         .allMatch(child -> child instanceof Expression.ColumnRef && compiler.compile(child).type() == PgType.TIMESTAMPTZ))
       throw changing("A timestamptz value in a CHECK, other than a comparison of two timestamptz columns or IS NULL,",
           node.position());
+  }
+
+  /**
+   * For the condition of an index: a function the list does not name is not immutable ({@code 42P17}), and so is every use of a
+   * {@code timestamptz} value but a comparison with another one or with a constant, and {@code IS NULL}, because the others read
+   * the time zone of a session.
+   */
+  private static void requireImmutableInIndex(final Expression node, final ExpressionCompiler compiler) {
+    if (node instanceof Expression.FunctionCall call && !IMMUTABLE.contains(functionName(call)))
+      throw notImmutable();
+    final List<Expression> children = children(node);
+    if (children.stream().noneMatch(child -> compiler.compile(child).type() == PgType.TIMESTAMPTZ))
+      return;
+    if (node instanceof Expression.IsNull)
+      return;
+    final boolean comparison = node instanceof Expression.Between || node instanceof Expression.InList
+        || node instanceof Expression.BinaryOp binary && isComparison(binary);
+    if (!comparison || !children.stream().allMatch(child -> child instanceof Expression.StringLiteral
+        || child instanceof Expression.NullLiteral || compiler.compile(child).type() == PgType.TIMESTAMPTZ))
+      throw notImmutable();
+  }
+
+  private static PostgreSQLEvaluationException notImmutable() {
+    return new PostgreSQLEvaluationException("42P17", "functions in index predicate must be marked IMMUTABLE");
   }
 
   private static boolean isComparison(final Expression.BinaryOp binary) {
@@ -361,8 +426,9 @@ public final class CheckExpression {
     return children;
   }
 
-  private static PostgreSQLEvaluationException subquery() {
-    return new PostgreSQLEvaluationException("0A000", "cannot use subquery in check constraint");
+  private static PostgreSQLEvaluationException subquery(final Purpose purpose) {
+    return new PostgreSQLEvaluationException("0A000",
+        "cannot use subquery in " + (purpose == Purpose.INDEX ? "index predicate" : "check constraint"));
   }
 
   private static PostgreSQLFeatureNotSupportedException changing(final String what, final SourcePosition position) {

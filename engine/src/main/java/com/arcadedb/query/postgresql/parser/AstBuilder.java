@@ -324,8 +324,10 @@ final class AstBuilder {
     final List<CreateIndexStatement.Element> elements = new ArrayList<>();
     for (final IndexElementContext item : context.elements) {
       final ColumnIndexElementContext element = (ColumnIndexElementContext) item;
+      final CreateIndexStatement.Order order = element.order == null ? CreateIndexStatement.Order.DEFAULT
+          : element.order.getType() == PostgreSQLParser.DESC ? CreateIndexStatement.Order.DESC : CreateIndexStatement.Order.ASC;
       elements.add(new CreateIndexStatement.Element(position(element.getStart()), name(element.column),
-          element.operatorClass == null ? null : name(element.operatorClass)));
+          element.operatorClass == null ? null : name(element.operatorClass), order));
     }
     final List<CreateIndexStatement.Parameter> parameters = new ArrayList<>();
     for (final IndexParameterContext parameter : context.parameters) {
@@ -333,9 +335,14 @@ final class AstBuilder {
       parameters.add(new CreateIndexStatement.Parameter(position(parameter.getStart()), name(parameter.name),
           longValue(value.ICONST().getSymbol())));
     }
-    return new CreateIndexStatement(position(context.getStart()), context.UNIQUE() != null, context.EXISTS() != null,
-        context.name == null ? null : name(context.name), qualifiedName(relation.qualifiedName(), relation.getStart()),
-        context.method == null ? null : name(context.method), elements, parameters);
+    final AExprContext predicate = context.predicate;
+    // the condition as it was written, which the catalog shows when it cannot write it as PostgreSQL does (fork issue #380)
+    final String predicateText = predicate == null ? null : predicate.getStart().getInputStream()
+        .getText(Interval.of(predicate.getStart().getStartIndex(), predicate.getStop().getStopIndex()));
+    return new CreateIndexStatement(position(context.getStart()), context.UNIQUE() != null, context.CONCURRENTLY() != null,
+        context.EXISTS() != null, context.name == null ? null : name(context.name),
+        qualifiedName(relation.qualifiedName(), relation.getStart()), context.method == null ? null : name(context.method),
+        elements, parameters, predicate == null ? null : expression(predicate), predicateText);
   }
 
   /** The value of an integer parameter; one that no long holds is out of every range, and reads as the largest long. */
