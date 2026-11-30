@@ -61,6 +61,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.logging.Level;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import static com.arcadedb.postgres.PostgresCatalogRowSets.aggregateOf;
 import static com.arcadedb.postgres.PostgresCatalogRowSets.combine;
@@ -2174,6 +2176,7 @@ public class PostgresCatalog {
     /** The types the session's principal may read, in name order: every relation of this catalog is built off it, once per statement. */
     private List<DocumentType>        readableTypes;
     private Map<Integer, String>      namesByOid;
+    private List<Sequence>            sequences;
     private Map<Integer, String>      namesByRowTypeOid;
     private Map<String, DocumentType> typesByFoldedName;
     /** The types that hold the rows of a materialized view or a continuous aggregate, by name (issue #10691). */
@@ -2418,8 +2421,32 @@ public class PostgresCatalog {
         namesByOid = new HashMap<>();
         for (final DocumentType type : sortedTypes(this))
           namesByOid.putIfAbsent(oidOf(type.getName()), type.getName());
+        for (final Sequence sequence : sequences())
+          namesByOid.putIfAbsent(sequence.oid(), sequence.name());
       }
       return namesByOid.get(oid);
+    }
+
+    /**
+     * The sequence of each {@code serial} column of the language's tables (fork issue #247), numbered as {@code pg_attribute}
+     * numbers the column. A type that {@code sql} or openCypher made has no {@code serial} column, so none of its own.
+     */
+    List<Sequence> sequences() {
+      if (sequences == null) {
+        final List<Sequence> list = new ArrayList<>();
+        if (relational)
+          for (final DocumentType type : sortedTypes(this)) {
+            int attnum = 0;
+            for (final Column column : columnsOf(type)) {
+              ++attnum;
+              final String name = sequenceOf(column.defaultValue());
+              if (name != null)
+                list.add(new Sequence(name, sequenceOidOf(name), oidOf(type.getName()), attnum));
+            }
+          }
+        sequences = list;
+      }
+      return sequences;
     }
 
     /**
@@ -2959,6 +2986,8 @@ public class PostgresCatalog {
     final List<Row> rows = new ArrayList<>(relationRows(context, null));
     for (final PostgresCatalogIndexes.Info index : context.indexes())
       rows.add(indexRow(context, index).complete());
+    for (final Sequence sequence : context.sequences())
+      rows.add(singletonRow(context).with("pg_class", sequenceClassValues(sequence)).complete());
     return rows;
   }
 
@@ -3086,6 +3115,11 @@ public class PostgresCatalog {
       final String name = type.getName();
       rows.add(dependRow(PG_CLASS_RELATION_OID, oidOf(name), PG_NAMESPACE_RELATION_OID, SCHEMA_OID, 0, "n"));
       rows.add(dependRow(PG_TYPE_RELATION_OID, rowTypeOidOf(name), PG_CLASS_RELATION_OID, oidOf(name), 0, "i"));
+    }
+    // the sequence of a serial column is in the schema, and belongs to its column (fork issue #247): Alembic reads this row
+    for (final Sequence sequence : context.sequences()) {
+      rows.add(dependRow(PG_CLASS_RELATION_OID, sequence.oid(), PG_NAMESPACE_RELATION_OID, SCHEMA_OID, 0, "n"));
+      rows.add(dependRow(PG_CLASS_RELATION_OID, sequence.oid(), PG_CLASS_RELATION_OID, sequence.tableOid(), sequence.attnum(), "a"));
     }
     for (final PostgresCatalogIndexes.Info index : context.indexes()) {
       final int dependentClass = index.hasConstraint() ? PG_CONSTRAINT_RELATION_OID : PG_CLASS_RELATION_OID;
@@ -3404,6 +3438,44 @@ public class PostgresCatalog {
    */
   private static int ruleOidOf(final String typeName) {
     return FIRST_USER_OID + Math.floorMod(("pg_rewrite:" + typeName).hashCode(), OID_SPACE);
+  }
+
+  /**
+   * The sequence of a {@code serial} column of the {@code postgresql} language (fork issue #247): the relation of {@code relkind 'S'}
+   * that PostgreSQL makes for the column, under the name its {@code column_default} shows, and the column it belongs to. The engine
+   * has no sequence (a counter record holds the value), so this is only what the catalog lists.
+   */
+  private record Sequence(String name, int oid, int tableOid, int attnum) {
+  }
+
+  /** The default PostgreSQL shows for a {@code serial} column, {@code nextval('tags_t_id_seq'::regclass)}. */
+  private static final Pattern SERIAL_DEFAULT = Pattern.compile("nextval\\('((?:[^']|'')+)'::regclass\\)");
+
+  /** The name of the sequence a column default reads, without quotes, or null for any other default. */
+  private static String sequenceOf(final Object defaultValue) {
+    if (!(defaultValue instanceof String text))
+      return null;
+    final Matcher matcher = SERIAL_DEFAULT.matcher(text);
+    if (!matcher.matches())
+      return null;
+    final String written = matcher.group(1).replace("''", "'");
+    return written.length() > 1 && written.startsWith("\"") && written.endsWith("\"") ?
+        written.substring(1, written.length() - 1).replace("\"\"", "\"") : written;
+  }
+
+  /** The OID of a sequence: stable for the same reason {@link #oidOf} is, and drawn apart from the OIDs of the relations. */
+  private static int sequenceOidOf(final String name) {
+    return FIRST_USER_OID + Math.floorMod(("pg_sequence:" + name).hashCode(), OID_SPACE);
+  }
+
+  /** The {@code pg_class} columns of a sequence, as PostgreSQL 18 lists one that was never analysed. */
+  private static Object[] sequenceClassValues(final Sequence sequence) {
+    return new Object[] { "oid", sequence.oid(), "relname", sequence.name(), "relnamespace", SCHEMA_OID, "relowner", OWNER_OID,
+        "relkind", "S", "relpersistence", "p", "relnatts", 3, "relhasindex", Boolean.FALSE, "relhasrules", Boolean.FALSE,
+        "relhastriggers", Boolean.FALSE, "relhassubclass", Boolean.FALSE, "relispartition", Boolean.FALSE, "relisshared",
+        Boolean.FALSE, "relispopulated", Boolean.TRUE, "relrowsecurity", Boolean.FALSE, "relforcerowsecurity", Boolean.FALSE,
+        "relchecks", 0, "reltuples", -1, "relpages", 0, "relam", 0, "reltype", 0, "relfilenode", sequence.oid(), "reltablespace", 0,
+        "reloftype", 0, "reltoastrelid", 0, "relreplident", "n", "relrewrite", 0 };
   }
 
   /** The {@code pg_type} columns of the row type of a relation (issue #10873), the one answer of every path that reads it. */
@@ -4562,6 +4634,9 @@ public class PostgresCatalog {
         for (final PostgresCatalogIndexes.Info index : context.indexes())
           if (quoted ? index.name().equals(name) : index.name().equalsIgnoreCase(name))
             return index.oid();
+        for (final Sequence sequence : context.sequences())
+          if (quoted ? sequence.name().equals(name) : sequence.name().equalsIgnoreCase(name))
+            return sequence.oid();
       }
       // a relation of PostgreSQL's own catalog that this one gives no OID
       final boolean ofPostgreSQL = qualified.startsWith("information_schema.") ? RELATIONS.containsKey(qualified)
