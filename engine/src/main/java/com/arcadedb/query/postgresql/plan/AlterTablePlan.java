@@ -55,6 +55,7 @@ import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.serializer.json.JSONArray;
+import com.arcadedb.serializer.json.JSONObject;
 
 import java.math.BigDecimal;
 import java.time.OffsetDateTime;
@@ -105,6 +106,8 @@ public final class AlterTablePlan {
 
   /** The custom value of a type that keeps the names given to a {@code NOT NULL}, which the schema has no place for. */
   static final String NOT_NULL_NAMES_KEY = "postgresql_not_null_names";
+  /** The column of each name of {@link #NOT_NULL_NAMES_KEY} that a statement gave to a {@code NOT NULL}. */
+  static final String NOT_NULL_COLUMNS_KEY = "postgresql_not_null_columns";
 
   private final Database            database;
   private final RelationalCatalog   catalog;
@@ -230,13 +233,11 @@ public final class AlterTablePlan {
         // done above
       }
       case AlterTableStatement.AddColumn add -> {
+        final int before = added.size();
         readColumn(table, add, added, constraints);
-        final List<String> named = notNullNames(List.of(add.column()));
-        if (!named.isEmpty()) {
-          final List<String> all = new ArrayList<>(keptNotNullNames(database.getSchema().getType(typeName)));
-          all.addAll(named);
-          setCustomValue(typeName, NOT_NULL_NAMES_KEY, new JSONArray(all).toString());
-        }
+        // IF NOT EXISTS of a column that is there adds nothing, and no name either
+        if (added.size() > before)
+          keepNotNullNames(table, add.column());
       }
       case AlterTableStatement.AddConstraint add -> constraints.add(add.constraint());
       case AlterTableStatement.SetDefault set -> {
@@ -265,6 +266,7 @@ public final class AlterTablePlan {
                 "column \"" + set.column().value() + "\" is in a primary key");
           if (column.identity != null)
             throw identityColumn(table, set.column());
+          forgetNotNullNames(typeName, column.property);
         }
         column.notNull = set.notNull();
         final CreateTablePlan.Spec own = added.get(column.property);
@@ -545,6 +547,7 @@ public final class AlterTablePlan {
         definition.uniqueKeys().stream().filter(key -> !key.columns().contains(property)).toList(), defaults,
         definition.foreignKeys(), new LinkedHashSet<>(without(definition.timestamptzColumns(), property)), identity,
         new LinkedHashSet<>(without(definition.uuidColumns(), property))).toJson());
+    forgetNotNullNames(typeName, property);
 
     final PropertySnapshot snapshot = PropertySnapshot.of(type.getPropertyIfExists(property));
     final String counter = Sequences.keyOf(snapshot.defaultDefinition());
@@ -664,6 +667,7 @@ public final class AlterTablePlan {
           && from.equals(link.getCustomValue(EdgeEndpoints.TARGET_COLUMN_KEY)))
         setCustomValue(link.getName(), EdgeEndpoints.TARGET_COLUMN_KEY, to);
     }
+    moveNotNullNames(typeName, from, to);
   }
 
   /** The foreign keys, of the type itself too, that refer to the property of the type. */
@@ -739,11 +743,72 @@ public final class AlterTablePlan {
 
   // ------------------------------------------------------------------------------------------------ constraints that go
 
-  /** The names that a statement gave to a {@code NOT NULL} of these columns. */
-  static List<String> notNullNames(final Collection<CreateTableStatement.Column> columns) {
-    return columns.stream().flatMap(column -> column.constraints().stream())
-        .filter(constraint -> constraint.kind() == CreateTableStatement.Kind.NOT_NULL && constraint.name() != null)
-        .map(constraint -> constraint.name().value()).toList();
+  /**
+   * The names that a statement gave to a {@code NOT NULL} of these columns, each with its column. A column can say one name twice;
+   * two columns with one name are {@code 42710} (fork issue #195).
+   */
+  static Map<String, String> notNullNames(final String table, final Collection<CreateTableStatement.Column> columns) {
+    final Map<String, String> names = new LinkedHashMap<>();
+    for (final CreateTableStatement.Column column : columns)
+      for (final CreateTableStatement.Constraint constraint : column.constraints())
+        if (constraint.kind() == CreateTableStatement.Kind.NOT_NULL && constraint.name() != null) {
+          final String other = names.putIfAbsent(constraint.name().value(), column.name().value());
+          if (other != null && !other.equals(column.name().value()))
+            throw PostgreSQLEvaluationException.duplicateConstraint(constraint.name().value(), table);
+        }
+    return names;
+  }
+
+  /** Keeps the names of the {@code NOT NULL} of a column that the statement adds: names that no constraint of the table has. */
+  private void keepNotNullNames(final Table table, final CreateTableStatement.Column column) {
+    final Map<String, String> given = notNullNames(table.name(), List.of(column));
+    if (given.isEmpty())
+      return;
+    final String typeName = table.documentType().getName();
+    final DocumentType type = database.getSchema().getType(typeName);
+    final Set<String> taken = constraintNames(type);
+    final List<String> names = new ArrayList<>(keptNotNullNames(type));
+    final JSONObject columns = notNullColumns(type);
+    given.forEach((name, of) -> {
+      if (taken.contains(name))
+        throw PostgreSQLEvaluationException.duplicateConstraint(name, table.name());
+      names.add(name);
+      columns.put(name, of);
+    });
+    setCustomValue(typeName, NOT_NULL_NAMES_KEY, new JSONArray(names).toString());
+    setCustomValue(typeName, NOT_NULL_COLUMNS_KEY, columns.toString());
+  }
+
+  /** The names of a {@code NOT NULL} that goes, alone or with its column, go with it. */
+  private void forgetNotNullNames(final String typeName, final String property) {
+    final DocumentType type = database.getSchema().getType(typeName);
+    final JSONObject columns = notNullColumns(type);
+    final List<String> gone = columns.keySet().stream().filter(name -> property.equals(columns.getString(name))).toList();
+    if (gone.isEmpty())
+      return;
+    for (final String name : gone)
+      columns.remove(name);
+    final List<String> names = new ArrayList<>(keptNotNullNames(type));
+    names.removeAll(gone);
+    setCustomValue(typeName, NOT_NULL_NAMES_KEY, names.isEmpty() ? null : new JSONArray(names).toString());
+    setCustomValue(typeName, NOT_NULL_COLUMNS_KEY, columns.isEmpty() ? null : columns.toString());
+  }
+
+  /** The names of the {@code NOT NULL} of a renamed column follow it. */
+  private void moveNotNullNames(final String typeName, final String from, final String to) {
+    final JSONObject columns = notNullColumns(database.getSchema().getType(typeName));
+    final List<String> moved = columns.keySet().stream().filter(name -> from.equals(columns.getString(name))).toList();
+    if (moved.isEmpty())
+      return;
+    for (final String name : moved)
+      columns.put(name, to);
+    setCustomValue(typeName, NOT_NULL_COLUMNS_KEY, columns.toString());
+  }
+
+  /** The column of each kept name of a {@code NOT NULL}; a name that was kept without its column is not in it. */
+  private static JSONObject notNullColumns(final DocumentType type) {
+    final Object value = type.getCustomValue(NOT_NULL_COLUMNS_KEY);
+    return value == null ? new JSONObject() : new JSONObject(value.toString());
   }
 
   private static List<String> keptNotNullNames(final DocumentType type) {
@@ -1103,6 +1168,7 @@ public final class AlterTablePlan {
       definition.uniqueKeys().forEach(key -> names.add(key.name()));
       names.addAll(definition.foreignKeys().values());
     }
+    names.addAll(keptNotNullNames(type));
     final Object checks = type.getCustomValue(CheckConstraint.CUSTOM_KEY);
     if (checks != null)
       CheckConstraint.fromJson(checks.toString()).forEach(check -> names.add(check.name()));

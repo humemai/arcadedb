@@ -668,8 +668,7 @@ public class SelectPlanner {
     final QueryPlan probe = inside(discovery).planQuery(query, false);
     if (discovery.isEmpty())
       return null;
-    if (query instanceof SelectStatement select)
-      refuseAggregatesOfTheOuterQuery(select, discovery);
+    refuseAggregatesOfTheOuterQuery(query, discovery);
     final List<Evaluable> readers = discovery.readers();
     final List<PgType> types = probe.outputTypes();
     final List<String> typeNames = new ArrayList<>();
@@ -721,9 +720,17 @@ public class SelectPlanner {
   /**
    * An aggregate whose arguments read only columns of the outer query ({@code (SELECT max(p.pid))}) is computed by the outer query in
    * PostgreSQL, over the rows of its group. Here the subquery would compute it over its own rows, which is another answer, so the
-   * statement is refused.
+   * statement is refused. This holds for the body of a {@code WITH} too, and, in a query with no {@code FROM} clause, for the
+   * columns that a query inside an argument reads (fork issue #194).
    */
-  private static void refuseAggregatesOfTheOuterQuery(final SelectStatement select, final OuterBindings outer) {
+  private void refuseAggregatesOfTheOuterQuery(final Statement query, final OuterBindings outer) {
+    if (query instanceof WithStatement with) {
+      // the queries inside the body can read the names of the WITH
+      inside(outer).withNames(with).refuseAggregatesOfTheOuterQuery(with.body(), outer);
+      return;
+    }
+    if (!(query instanceof SelectStatement select))
+      return;
     final List<Expression> expressions = new ArrayList<>();
     for (final SelectItem item : select.items())
       if (item instanceof SelectItem.Projection projection)
@@ -734,16 +741,20 @@ public class SelectPlanner {
       expressions.add(item.expression());
     expressions.addAll(select.distinctOn());
     for (final Expression expression : expressions)
-      if (aggregateOfTheOuterQuery(expression, outer))
+      if (aggregateOfTheOuterQuery(expression, outer, select.from().isEmpty()))
         throw new PostgreSQLFeatureNotSupportedException(
             "An aggregate over columns of the outer query only, inside a subquery, is not supported");
   }
 
-  private static boolean aggregateOfTheOuterQuery(final Expression expression, final OuterBindings outer) {
+  private boolean aggregateOfTheOuterQuery(final Expression expression, final OuterBindings outer, final boolean noFrom) {
     if (expression instanceof Expression.FunctionCall call && ExpressionCompiler.isAggregate(call)) {
       final List<Expression.ColumnRef> references = new ArrayList<>();
-      for (final Expression argument : ExpressionCompiler.children(call))
+      for (final Expression argument : ExpressionCompiler.children(call)) {
+        // with no FROM clause, what a query inside the argument reads from outside itself is a column of a query further out
+        if (noFrom && queryReadsOutside(argument, outer))
+          return true;
         referencesIn(argument, references);
+      }
       if (references.isEmpty())
         return false;
       for (final Expression.ColumnRef reference : references)
@@ -752,8 +763,30 @@ public class SelectPlanner {
       return true;
     }
     for (final Expression child : ExpressionCompiler.children(expression))
-      if (aggregateOfTheOuterQuery(child, outer))
+      if (aggregateOfTheOuterQuery(child, outer, noFrom))
         return true;
+    return false;
+  }
+
+  /** Whether a query inside the expression, planned against {@code outer}, reads a column that it does not have itself. */
+  private boolean queryReadsOutside(final Expression expression, final OuterBindings outer) {
+    final Statement query = switch (expression) {
+      case Expression.ScalarSubquery scalar -> scalar.query();
+      case Expression.InSubquery in -> in.query();
+      case Expression.Exists exists -> exists.query();
+      default -> null;
+    };
+    if (query != null) {
+      final OuterBindings read = OuterBindings.discovering(new ExpressionCompiler(outer, parameters));
+      inside(read).planQuery(query, false);
+      if (!read.isEmpty())
+        return true;
+    }
+    // the children of EXISTS are the references inside its query, which the planning above has told apart
+    if (!(expression instanceof Expression.Exists))
+      for (final Expression child : ExpressionCompiler.children(expression))
+        if (queryReadsOutside(child, outer))
+          return true;
     return false;
   }
 
@@ -1170,7 +1203,8 @@ public class SelectPlanner {
         try {
           return around(reference);
         } catch (final PostgreSQLReferenceException neither) {
-          throw notTheSubquerys;
+          // the name of a relation of the query around says more than that the subquery has no such column
+          throw neither.isWholeRow() && !notTheSubquerys.isWholeRow() ? neither : notTheSubquerys;
         }
       }
     }
@@ -1191,6 +1225,11 @@ public class SelectPlanner {
 
   /** {@code WITH}: each name is planned in order, and the ones after it can read it; the body reads all of them. */
   private QueryPlan planWith(final WithStatement with, final boolean operand) {
+    return withNames(with).planQuery(with.body(), operand);
+  }
+
+  /** The planner of the body of a {@code WITH}: this one with the names that it defines. */
+  private SelectPlanner withNames(final WithStatement with) {
     final Map<String, Cte> scope = new HashMap<>(ctes);
     final SelectPlanner scoped = new SelectPlanner(database, catalog, parameters, joinMemoryCap, scope, outerScope);
     final Set<String> defined = new HashSet<>();
@@ -1206,7 +1245,7 @@ public class SelectPlanner {
       scope.put(name, new Cte(definition.name(), plan, new MaterializedSource.Materialization(plan, joinMemoryCap,
           "a common table expression"), names, plan.outputTypes(), typeNames));
     }
-    return scoped.planQuery(with.body(), operand);
+    return scoped;
   }
 
   /** The names a reader sees: the ones of the select list, the first ones replaced by a list of names when there is one. */

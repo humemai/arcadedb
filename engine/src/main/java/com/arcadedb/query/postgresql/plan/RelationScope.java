@@ -54,6 +54,8 @@ import java.util.stream.Collectors;
  * column that the catalog does not list, a hidden record id, is not counted beside one that it lists (fork issues #151 and
  * #163).</li>
  * <li>A schema that is not {@code public} or the name of the database: {@code 3F000}.</li>
+ * <li>An unqualified name that is no column of this query or of one around it, and is a relation of one of them: PostgreSQL
+ * reads the whole row, which the language does not have: {@code 0A000} (fork issue #205).</li>
  * </ul>
  *
  * The scope knows columns by their position in the rows of the source, so it serves a join as well as a table.
@@ -70,6 +72,8 @@ public final class RelationScope implements ExpressionCompiler.Scope {
   private final BitSet                     used = new BitSet();
   /** True once an expression of this scope asked for a subquery: what such an expression reads of the row is not tracked here. */
   private boolean                          subqueryAsked;
+  /** A name that two relations of this scope have, which a statement cannot write before a column, {@code null} for none. */
+  private final String                     ambiguousRelation;
 
   public RelationScope(final List<RelationSource.Field> fields, final RelationalCatalog catalog) {
     this(fields, catalog, null);
@@ -97,6 +101,12 @@ public final class RelationScope implements ExpressionCompiler.Scope {
    */
   public RelationScope(final List<RelationSource.Field> fields, final RelationalCatalog catalog, final SubqueryPlanner subqueries,
       final List<RelationSource.Output> outputs, final ExpressionCompiler.Scope outer) {
+    this(fields, catalog, subqueries, outputs, outer, null);
+  }
+
+  private RelationScope(final List<RelationSource.Field> fields, final RelationalCatalog catalog, final SubqueryPlanner subqueries,
+      final List<RelationSource.Output> outputs, final ExpressionCompiler.Scope outer, final String ambiguousRelation) {
+    this.ambiguousRelation = ambiguousRelation;
     this.fields = List.copyOf(fields);
     this.catalog = catalog;
     this.subqueries = subqueries;
@@ -160,7 +170,16 @@ public final class RelationScope implements ExpressionCompiler.Scope {
    * columns the expressions compiled with it read, the subqueries inside them included.
    */
   public RelationScope unused() {
-    return new RelationScope(fields, catalog, subqueries, outputs, outer);
+    return new RelationScope(fields, catalog, subqueries, outputs, outer, ambiguousRelation);
+  }
+
+  /**
+   * This scope where two relations have one name, as the table of an {@code ON CONFLICT} and the proposed row can: a column
+   * written with that name before it, in this query or in one inside it, is {@code 42P09}, as in PostgreSQL, whether or not there
+   * is such a column (fork issue #207).
+   */
+  RelationScope ambiguous(final String relation) {
+    return new RelationScope(fields, catalog, subqueries, outputs, outer, relation);
   }
 
   /** What an unqualified name finds among the columns of this query alone. */
@@ -213,8 +232,15 @@ public final class RelationScope implements ExpressionCompiler.Scope {
    */
   @Override
   public Evaluable column(final Expression.ColumnRef reference) {
+    if (ambiguousRelation != null && reference.qualifier().size() == 1
+        && sameRelation(reference.qualifier().get(0), ambiguousRelation))
+      throw new PostgreSQLEvaluationException("42P09", "table reference \"" + ambiguousRelation + "\" is ambiguous");
     if (outer == null)
-      return own(reference);
+      try {
+        return own(reference);
+      } catch (final PostgreSQLReferenceException notHere) {
+        throw wholeRowOr(reference, notHere);
+      }
     if (reference.qualifier().isEmpty() && find(reference.column()) == Found.UNLISTED && outer.shows(reference.column()))
       return outer.column(reference);
     try {
@@ -225,11 +251,25 @@ public final class RelationScope implements ExpressionCompiler.Scope {
       try {
         return outer.column(reference);
       } catch (final PostgreSQLReferenceException notThereEither) {
-        // the relation is the outer query's but has no such column (42703) says more than that this scope lacks the relation; an
-        // unqualified name is reported with the columns of this query
-        throw reference.qualifier().isEmpty() || "42P01".equals(notThereEither.getSqlState()) ? notHere : notThereEither;
+        // a column of any query comes before a row of any query: no query further out has one
+        if (reference.qualifier().isEmpty())
+          throw notThereEither.isWholeRow() ? notThereEither : wholeRowOr(reference, notHere);
+        // the relation is the outer query's but has no such column (42703) says more than that this scope lacks the relation
+        throw "42P01".equals(notThereEither.getSqlState()) ? notHere : notThereEither;
       }
     }
+  }
+
+  /** The error of a name that no column has: another one when the name is that of a relation of this query. */
+  private PostgreSQLReferenceException wholeRowOr(final Expression.ColumnRef reference,
+      final PostgreSQLReferenceException notAColumn) {
+    final Name name = reference.column();
+    if (!reference.qualifier().isEmpty() || !"42703".equals(notAColumn.getSqlState()) || !hasRelation(name))
+      return notAColumn;
+    final List<String> columns = fields.stream().filter(field -> !field.hidden() && sameRelation(name, field.relation()))
+        .map(RelationSource.Field::name).toList();
+    return PostgreSQLReferenceException.wholeRow(name.value(), columns.isEmpty() ? "name the columns it needs"
+        : "name the columns it needs: " + PostgreSQLCatalogException.columnList(name.value(), columns));
   }
 
   /**

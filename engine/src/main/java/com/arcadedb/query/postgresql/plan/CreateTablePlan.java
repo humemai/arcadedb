@@ -53,6 +53,8 @@ import com.arcadedb.schema.Type;
 import com.arcadedb.schema.TypeModifier;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.security.SecurityHelper;
+import com.arcadedb.serializer.json.JSONArray;
+import com.arcadedb.serializer.json.JSONObject;
 
 import java.math.BigDecimal;
 import java.util.ArrayList;
@@ -271,16 +273,19 @@ public final class CreateTablePlan {
         checked.add(checkedKey(table, columns, unique, key, keyName(table, key, keyNames)));
 
     final List<CheckConstraint> checks = checks(table, columns, endTables.keySet(), written, keyNames);
+    final Map<String, String> notNull = AlterTablePlan.notNullNames(table, statement.columns());
+    refuseSharedNames(table, notNull.keySet(), unique, foreignKeys, checks);
     final TableDefinition definition = definition(table, columns, unique, ends, keyNames);
     for (final CheckConstraint check : checks)
       if (definition.primaryKey() != null && definition.primaryKey().name().equals(check.name())
           || definition.uniqueKeys().stream().anyMatch(key -> key.name().equals(check.name())))
         throw unsupported("A CHECK with the name " + check.name() + " of a key", statement.position());
     create(table, columns, unique, endTables, uniqueEnds, definition, checked, checks);
-    final List<String> named = AlterTablePlan.notNullNames(statement.columns());
-    if (!named.isEmpty())
-      database.getSchema().getType(table).setCustomValue(AlterTablePlan.NOT_NULL_NAMES_KEY,
-          new com.arcadedb.serializer.json.JSONArray(named).toString());
+    if (!notNull.isEmpty()) {
+      final DocumentType type = database.getSchema().getType(table);
+      type.setCustomValue(AlterTablePlan.NOT_NULL_NAMES_KEY, new JSONArray(List.copyOf(notNull.keySet())).toString());
+      type.setCustomValue(AlterTablePlan.NOT_NULL_COLUMNS_KEY, new JSONObject(notNull).toString());
+    }
     return answer("CREATE TABLE " + table);
   }
 
@@ -466,6 +471,37 @@ public final class CreateTablePlan {
       checks.add(new CheckConstraint(name, constraint.text()));
     }
     return checks;
+  }
+
+  /**
+   * One name for two constraints of the table (fork issue #195), as PostgreSQL refuses it. Two checks, two foreign keys, two
+   * keys, and a {@code NOT NULL} on two columns are refused where each is read. Here are the others: a written name of a key or a
+   * foreign key that another kind of constraint has is {@code 42710}, and a name of a {@code NOT NULL} and a check is
+   * {@code 23505}. A name that PostgreSQL would choose is not one of these.
+   */
+  private static void refuseSharedNames(final String table, final Set<String> notNull, final List<Key> unique,
+      final List<ForeignKey> foreignKeys, final List<CheckConstraint> checks) {
+    final Set<String> referring = new LinkedHashSet<>();
+    foreignKeys.stream().map(ForeignKey::name).filter(Objects::nonNull).forEach(referring::add);
+    final Set<String> checked = new LinkedHashSet<>();
+    checks.forEach(check -> checked.add(check.name()));
+    final Set<String> taken = new LinkedHashSet<>(referring);
+    for (final Key key : unique)
+      if (key.name() != null) {
+        if (referring.contains(key.name()) || checked.contains(key.name()))
+          throw PostgreSQLEvaluationException.duplicateConstraint(key.name(), table);
+        taken.add(key.name());
+      }
+    // the foreign key of an end, whose name the checks have not seen
+    for (final String name : referring)
+      if (checked.contains(name))
+        throw PostgreSQLEvaluationException.duplicateConstraint(name, table);
+    for (final String name : notNull) {
+      if (taken.contains(name))
+        throw PostgreSQLEvaluationException.duplicateConstraint(name, table);
+      if (checked.contains(name))
+        throw PostgreSQLEvaluationException.duplicateCheckAndNotNull(name, table);
+    }
   }
 
   // ------------------------------------------------------------------------------------------------ names
