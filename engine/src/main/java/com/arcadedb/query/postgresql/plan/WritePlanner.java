@@ -373,7 +373,8 @@ public final class WritePlanner {
    * one index that the target names, or, with no target (which {@code DO NOTHING} allows), any unique index of the type. A key with
    * a {@code NULL} in it conflicts with nothing, as in PostgreSQL. {@code DO NOTHING} skips the row. {@code DO UPDATE} changes the
    * row that is there: its {@code SET} items and {@code WHERE} read it by the table name (or the alias) and the proposed row as
-   * {@code excluded}, so a bare column name that both have is {@code 42702}, as in PostgreSQL. A row whose {@code WHERE} is not true is
+   * {@code excluded}, so a bare column name that both have is {@code 42702}, as in PostgreSQL, and a column written with
+   * {@code excluded} before it, where the table or its alias has that name, is {@code 42P09}. A row whose {@code WHERE} is not true is
    * left as it is and not counted. A row that would change what the same statement inserted or changed is {@code 21000}.
    *
    * <p>The rows that the statement itself inserted are kept by key, so a conflict inside one statement is found whether or not the
@@ -414,7 +415,11 @@ public final class WritePlanner {
         proposed = new TableSource(database, table, "excluded", false);
         final List<RelationSource.Field> fields = new ArrayList<>(shape.columns());
         fields.addAll(proposed.columns());
-        final ExpressionCompiler compiler = new ExpressionCompiler(new RelationScope(fields, catalog, selectPlanner.subqueries()), parameters);
+        RelationScope scope = new RelationScope(fields, catalog, selectPlanner.subqueries());
+        // a table, or an alias, called excluded: the name stands for it and for the proposed row (fork issue #207)
+        if (shape.columns().stream().anyMatch(field -> "excluded".equals(field.relation())))
+          scope = scope.ambiguous("excluded");
+        final ExpressionCompiler compiler = new ExpressionCompiler(scope, parameters);
         set = setList(clause.assignments(), table, compiler);
         where = clause.where() == null ? null : compiler.compileCondition(clause.where(), "WHERE");
       }

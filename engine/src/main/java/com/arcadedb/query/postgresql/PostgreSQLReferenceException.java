@@ -26,12 +26,36 @@ package com.arcadedb.query.postgresql;
  * <li>{@code 42P01} (undefined_table) for {@code SELECT x.name FROM person}: {@code missing FROM-clause entry for table "x"};</li>
  * <li>{@code 42P10} (invalid_column_reference) for an {@code ORDER BY} position that is not in the select list, a {@code LIMIT}
  * that reads a column, and a {@code SELECT DISTINCT} sorted by an expression that is not in the list;</li>
- * <li>{@code 42712} (duplicate_alias) for two relations of one {@code FROM} clause with the same name.</li>
+ * <li>{@code 42712} (duplicate_alias) for two relations of one {@code FROM} clause with the same name;</li>
+ * <li>{@code 0A000} (feature_not_supported) for a relation used as a value, {@code SELECT p FROM person AS p}: the language has no
+ * values of whole rows ({@link #wholeRow}). It is of this class because a column of that name in a query further out comes
+ * first, as in PostgreSQL.</li>
  * </ul>
  */
 public class PostgreSQLReferenceException extends PostgreSQLCatalogException {
+  private final boolean wholeRow;
+
   private PostgreSQLReferenceException(final String sqlState, final String message, final String hint) {
+    this(sqlState, message, hint, false);
+  }
+
+  private PostgreSQLReferenceException(final String sqlState, final String message, final String hint, final boolean wholeRow) {
     super(sqlState, message, hint);
+    this.wholeRow = wholeRow;
+  }
+
+  /** Whether the name is no column of any query it was looked up in, and stands for a relation of one of them. */
+  public boolean isWholeRow() {
+    return wholeRow;
+  }
+
+  /**
+   * @param relation the name as the statement wrote it
+   * @param hint     the columns that the statement can name instead
+   */
+  public static PostgreSQLReferenceException wholeRow(final String relation, final String hint) {
+    return new PostgreSQLReferenceException(PostgreSQLFeatureNotSupportedException.SQLSTATE,
+        "a reference to a whole row, " + quote(relation) + ", is not supported by the postgresql language", hint, true);
   }
 
   /**

@@ -195,6 +195,15 @@ public class PostgreSQLEvaluationException extends CommandExecutionException imp
         "constraint \"" + name + "\" for relation \"" + table + "\" already exists"));
   }
 
+  /**
+   * A name that a {@code NOT NULL} and a check of one new table have. PostgreSQL finds it only when it writes the two down, so
+   * the SQLSTATE is that of a taken key.
+   */
+  public static PostgreSQLEvaluationException duplicateCheckAndNotNull(final String name, final String table) {
+    return taken("23505", new AlreadyExistsException(AlreadyExistsException.Kind.CONSTRAINT,
+        "a check and a NOT NULL of relation \"" + table + "\" both have the name \"" + name + "\""));
+  }
+
   /** A taken name keeps the engine's exception for it as its cause: every protocol answers that one as a conflict. */
   private static PostgreSQLEvaluationException taken(final String sqlState, final AlreadyExistsException cause) {
     return new PostgreSQLEvaluationException(sqlState, cause.getMessage(), cause);
