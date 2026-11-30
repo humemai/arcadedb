@@ -24,6 +24,7 @@ import com.arcadedb.query.postgresql.PostgreSQLError;
 import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
 import com.arcadedb.query.postgresql.SessionTimeZone;
 import com.arcadedb.query.postgresql.ast.Expression;
+import com.arcadedb.query.postgresql.PostgreSQLReferenceException;
 import com.arcadedb.query.postgresql.ast.Name;
 import com.arcadedb.query.postgresql.ast.SelectItem;
 import com.arcadedb.query.postgresql.ast.SelectStatement;
@@ -77,6 +78,8 @@ import java.util.regex.Pattern;
  * {@code 42883} ({@link PostgreSQLBuiltins}), never a silent different answer.
  */
 public final class ExpressionCompiler {
+  /** The name of the type of a whole row, which only the functions that build JSON of it take (fork issue #387). */
+  public static final String RECORD = "record";
 
   /** What the compiler asks its caller: what a column is, and an optional hook that replaces the typing of some nodes. */
   public interface Scope {
@@ -86,6 +89,14 @@ public final class ExpressionCompiler {
      * @throws RuntimeException the exception of an unknown or ambiguous column, which has its own SQLSTATE
      */
     Evaluable column(Expression.ColumnRef reference);
+
+    /**
+     * The columns of a relation of this query, or of one around it, in their order: what a whole row of it holds (fork issue
+     * #387). {@code null} when the name is no such relation, or the scope cannot read its whole rows.
+     */
+    default List<Name> rowColumns(final Name relation) {
+      return null;
+    }
 
     /**
      * Whether this query, or one around it, has a column of this unqualified name that the catalog lists: a column that the catalog
@@ -2179,6 +2190,69 @@ public final class ExpressionCompiler {
     return types(compileArguments(call.args()));
   }
 
+  /**
+   * An argument of a function that takes a whole row ({@code to_jsonb(m)}, {@code row_to_json(m)}, {@code json_agg(m)}): the
+   * value, or else, for the name of a relation that is no column, the row as the JSON object that {@code row_to_json} writes,
+   * of the type {@link #RECORD} (fork issue #387). A row whose columns are all {@code NULL} is refused, because the row that an
+   * outer join adds for no match is {@code NULL} itself in PostgreSQL and the language cannot tell the two apart.
+   */
+  public Evaluable rowOrValue(final Expression argument) {
+    return rowOrValue(argument, false);
+  }
+
+  /**
+   * As {@link #rowOrValue(Expression)}; with {@code jsonb}, for {@code to_jsonb} and {@code jsonb_agg}, a whole row is the
+   * {@code jsonb} object of its typed columns, so that a {@code numeric} keeps its scale ({@code 10.50}) as in PostgreSQL, which
+   * reading the JSON text again would not.
+   */
+  public Evaluable rowOrValue(final Expression argument, final boolean jsonb) {
+    try {
+      return compile(argument);
+    } catch (final PostgreSQLReferenceException notAColumn) {
+      if (!notAColumn.isWholeRow() || !(argument instanceof Expression.ColumnRef reference) || !reference.qualifier().isEmpty())
+        throw notAColumn;
+      final List<Name> columns = scope.rowColumns(reference.column());
+      if (columns == null || columns.isEmpty())
+        throw notAColumn;
+      final Evaluable[] values = new Evaluable[columns.size()];
+      for (int i = 0; i < values.length; i++)
+        values[i] = compile(new Expression.ColumnRef(reference.position(), List.of(reference.column()), columns.get(i)));
+      final String relation = reference.column().value();
+      if (jsonb)
+        return new Evaluable.Node(PgType.JSONB, row -> {
+          final Map<Object, Object> out = new LinkedHashMap<>();
+          boolean allNull = true;
+          for (int i = 0; i < values.length; i++) {
+            final Object value = values[i].eval(row);
+            allNull &= value == null;
+            out.put(columns.get(i).value(),
+                value == null ? JSONObject.NULL : Jsonb.of(value, values[i].type(), values[i].typeName()));
+          }
+          if (allNull)
+            throw PostgreSQLEvaluationException.unsupported("A whole row of \"" + relation + "\" whose columns are all NULL is not"
+                + " supported by the postgresql language, because the language cannot tell it from the NULL row of an outer join");
+          return out;
+        }, values);
+      return new Evaluable.Node(PgType.JSON, RECORD, row -> {
+        final StringBuilder out = new StringBuilder("{");
+        boolean allNull = true;
+        for (int i = 0; i < values.length; i++) {
+          if (i > 0)
+            out.append(',');
+          Jsonb.quote(columns.get(i).value(), out);
+          out.append(':');
+          final Object value = values[i].eval(row);
+          allNull &= value == null;
+          Json.append(out, value, values[i].type(), values[i].typeName());
+        }
+        if (allNull)
+          throw PostgreSQLEvaluationException.unsupported("A whole row of \"" + relation + "\" whose columns are all NULL is not"
+              + " supported by the postgresql language, because the language cannot tell it from the NULL row of an outer join");
+        return new Json.Value(out.append('}').toString());
+      }, values);
+    }
+  }
+
   private Evaluable[] compileArguments(final List<Expression> arguments) {
     final Evaluable[] out = new Evaluable[arguments.size()];
     for (int i = 0; i < out.length; i++)
@@ -2259,7 +2333,14 @@ public final class ExpressionCompiler {
     }
     if (call.distinct() || call.star())
       throw PostgreSQLEvaluationException.noFunction(name, argumentTypes(call));
-    final Evaluable[] args = compileArguments(call.args());
+    final boolean takesRow = call.args().size() == 1 && ("to_jsonb".equals(name) || "to_json".equals(name)
+        || "row_to_json".equals(name));
+    final Evaluable[] args = takesRow ? new Evaluable[] { rowOrValue(call.args().get(0), "to_jsonb".equals(name)) } : compileArguments(call.args());
+    if (takesRow && !"to_jsonb".equals(name) && RECORD.equals(args[0].typeName())) {
+      // row_to_json and to_json of a whole row: the object that the row is already
+      final Evaluable row = args[0];
+      return new Evaluable.Node(PgType.JSON, values -> row.eval(values), row);
+    }
     final PgType text = PgType.TEXT;
     final PgType int4 = PgType.INT4;
     switch (name) {

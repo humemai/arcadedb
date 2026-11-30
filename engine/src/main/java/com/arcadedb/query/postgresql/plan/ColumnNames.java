@@ -110,6 +110,14 @@ final class ColumnNames {
     return true;
   }
 
+  private static final Set<String> WHOLE_ROW_FUNCTIONS = Set.of("to_jsonb", "to_json", "row_to_json", "json_agg", "jsonb_agg");
+
+  /** A call of a function that takes a whole row, with one unqualified name as its argument, which can be a relation. */
+  private static boolean mayTakeWholeRow(final Expression.FunctionCall call) {
+    return call.args().size() == 1 && call.args().get(0) instanceof Expression.ColumnRef reference && reference.qualifier().isEmpty()
+        && WHOLE_ROW_FUNCTIONS.contains(call.name().get(call.name().size() - 1).value().toLowerCase(Locale.ROOT));
+  }
+
   private static boolean all(final List<Expression> expressions, final Set<String> names) {
     for (final Expression expression : expressions)
       if (!expression(expression, names))
@@ -147,6 +155,8 @@ final class ColumnNames {
         yield expression(when.operand(), names) && expression(when.otherwise(), names);
       }
       case Expression.Cast cast -> expression(cast.operand(), names);
+      // to_jsonb(m) and the like can name a whole row, which reads every column of m (fork issue #387)
+      case Expression.FunctionCall call when mayTakeWholeRow(call) -> false;
       case Expression.FunctionCall call -> all(call.args(), names) && sorts(call.orderBy(), names)
           && expression(call.filter(), names) && (call.over() == null
           || all(call.over().partitionBy(), names) && sorts(call.over().orderBy(), names));
