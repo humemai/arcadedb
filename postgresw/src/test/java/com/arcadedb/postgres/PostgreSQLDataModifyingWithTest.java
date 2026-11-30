@@ -142,6 +142,10 @@ class PostgreSQLDataModifyingWithTest extends PostgreSQLSideBySideTestBase {
       + " Berlin'), added AS (INSERT INTO memories (user_id, content) SELECT 'u1', 'lives in Berlin' WHERE NOT EXISTS (SELECT 1 FROM"
       + " existing) RETURNING id) SELECT id FROM existing UNION ALL SELECT id FROM added";
 
+  /**
+   * The table after a write, compared by its values: the JDBC driver names the type of a {@code bigserial} column of a table
+   * {@code bigserial} from the catalog of PostgreSQL, and {@code int8} here, which is not a matter of {@code WITH}.
+   */
   private static final String ALL_MEMORIES = "SELECT id, user_id, content, deleted_at FROM memories ORDER BY id";
 
   @Test
@@ -155,12 +159,12 @@ class PostgreSQLDataModifyingWithTest extends PostgreSQLSideBySideTestBase {
         // get or create: the first run inserts, the second finds the row
         same(postgres, arcade, GET_OR_CREATE);
         same(postgres, arcade, GET_OR_CREATE);
-        same(postgres, arcade, ALL_MEMORIES);
+        sameValues(postgres, arcade, ALL_MEMORIES);
 
         // the count of what a write changed
         same(postgres, arcade, "WITH gone AS (UPDATE memories SET deleted_at = NULL WHERE deleted_at IS NOT NULL RETURNING id)"
             + " SELECT count(*) AS restored FROM gone");
-        same(postgres, arcade, ALL_MEMORIES);
+        sameValues(postgres, arcade, ALL_MEMORIES);
         same(postgres, arcade, "WITH moved AS (DELETE FROM facts WHERE source = 'profile' RETURNING id, content)"
             + " SELECT count(*) FROM moved");
         same(postgres, arcade, "SELECT * FROM facts ORDER BY id");
