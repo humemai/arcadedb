@@ -33,7 +33,9 @@ import com.arcadedb.query.postgresql.ast.SetOperationStatement;
 import com.arcadedb.query.postgresql.ast.SortItem;
 import com.arcadedb.query.postgresql.ast.Statement;
 import com.arcadedb.query.postgresql.ast.TableReference;
+import com.arcadedb.query.postgresql.ast.UpdateStatement;
 import com.arcadedb.query.postgresql.ast.WithStatement;
+import com.arcadedb.query.postgresql.ast.WriteStatement;
 import com.arcadedb.query.postgresql.catalog.Column;
 import com.arcadedb.query.postgresql.catalog.Identifier;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
@@ -100,6 +102,19 @@ public class SelectPlanner {
   /** The scope of the query around this one when this is a correlated subquery run for one row of it; {@code null} otherwise. */
   private final ExpressionCompiler.Scope outerScope;
   private       int                unnamedSubqueries;
+  /** What the planning reads, for the order of the parts of a data-modifying {@code WITH} (fork issue #381); shared by copies. */
+  private final Reads              reads;
+
+  /** The names of a {@code WITH} and the tables that the planning of one part resolved, a table once for each time it is read. */
+  static final class Reads {
+    final Set<String>  ctes   = new HashSet<>();
+    final List<String> tables = new ArrayList<>();
+
+    void clear() {
+      ctes.clear();
+      tables.clear();
+    }
+  }
 
   /** A common table expression of a {@code WITH}: its kept rows, and the names and types its readers see. */
   private record Cte(Name name, QueryPlan plan, MaterializedSource.Materialization rows, List<String> names, List<PgType> types,
@@ -125,22 +140,23 @@ public class SelectPlanner {
 
   private SelectPlanner(final Database database, final RelationalCatalog catalog, final Parameters parameters,
       final long joinMemoryCap, final Map<String, Cte> ctes) {
-    this(database, catalog, parameters, joinMemoryCap, ctes, null);
+    this(database, catalog, parameters, joinMemoryCap, ctes, null, new Reads());
   }
 
   private SelectPlanner(final Database database, final RelationalCatalog catalog, final Parameters parameters,
-      final long joinMemoryCap, final Map<String, Cte> ctes, final ExpressionCompiler.Scope outerScope) {
+      final long joinMemoryCap, final Map<String, Cte> ctes, final ExpressionCompiler.Scope outerScope, final Reads reads) {
     this.database = database;
     this.catalog = catalog;
     this.parameters = parameters;
     this.joinMemoryCap = joinMemoryCap;
     this.ctes = ctes;
     this.outerScope = outerScope;
+    this.reads = reads;
   }
 
   /** A planner for a query inside this one that reads columns of the query around it through {@code outer}. */
   private SelectPlanner inside(final ExpressionCompiler.Scope outer) {
-    return new SelectPlanner(database, catalog, parameters, joinMemoryCap, ctes, outer);
+    return new SelectPlanner(database, catalog, parameters, joinMemoryCap, ctes, outer, reads);
   }
 
   public RelationalCatalog catalog() {
@@ -246,8 +262,13 @@ public class SelectPlanner {
     // a name that a WITH defines hides a table of that name
     if (reference.name().size() == 1) {
       final Cte cte = ctes.get(reference.name().get(0).value());
-      if (cte != null)
+      if (cte != null) {
+        if (cte.plan() instanceof DataModifyingWith.Write write && write.columns().isEmpty())
+          throw new PostgreSQLFeatureNotSupportedException("WITH query \"" + cte.name().value() + "\" does not have a RETURNING clause",
+              "Add RETURNING to the write, as in RETURNING id, to read the rows it changed");
+        reads.ctes.add(cte.name().value());
         return cteSource(cte, reference.alias() != null ? reference.alias().value() : cte.name().value());
+      }
     }
     final RelationSource view = InformationSchema.resolve(reference, catalog, database);
     return view != null ? view : planTable(reference);
@@ -261,6 +282,7 @@ public class SelectPlanner {
     // before any of its columns is looked up, and any of its rows: an index finds no row without reading one (fork issue #361)
     SecurityHelper.requireReadOfTable((DatabaseInternal) database, table.documentType(), !reference.only(),
         name.get(name.size() - 1).value());
+    reads.tables.add(table.name());
     final String relation = reference.alias() != null ? reference.alias().value() : table.name();
     final TableSource source = new TableSource(database, table, relation, reference.only());
     return namedColumns == null ? source : source.withColumnNames(namedColumns);
@@ -1225,13 +1247,61 @@ public class SelectPlanner {
 
   /** {@code WITH}: each name is planned in order, and the ones after it can read it; the body reads all of them. */
   private QueryPlan planWith(final WithStatement with, final boolean operand) {
+    for (final WithStatement.Cte definition : with.ctes())
+      if (definition.query() instanceof WriteStatement)
+        return planDataModifyingWith(with);
     return withNames(with).planQuery(with.body(), operand);
+  }
+
+  /**
+   * A {@code WITH} with an INSERT, UPDATE or DELETE in it (fork issue #381): each part is planned with the names before it, a write
+   * by the write planner, and {@link DataModifyingWith} runs them in an order in which none reads a change that PostgreSQL would
+   * not show it. The parser allows one only at the top level of the statement, as PostgreSQL does.
+   */
+  private QueryPlan planDataModifyingWith(final WithStatement with) {
+    final Map<String, Cte> scope = new HashMap<>(ctes);
+    final Reads recorded = new Reads();
+    final SelectPlanner scoped = new SelectPlanner(database, catalog, parameters, joinMemoryCap, scope, outerScope, recorded);
+    final StatementChanges changes = new StatementChanges();
+    final List<DataModifyingWith.Part> parts = new ArrayList<>();
+    final Set<String> defined = new HashSet<>();
+    for (final WithStatement.Cte definition : with.ctes()) {
+      final String name = definition.name().value();
+      if (!defined.add(name))
+        throw PostgreSQLReferenceException.duplicateAlias(name);
+      recorded.clear();
+      final QueryPlan plan;
+      DataModifyingWith.Write write = null;
+      if (definition.query() instanceof WriteStatement statement) {
+        final List<Name> target = statement.table().name();
+        final Table table = target.size() == 1 ? catalog.table(identifier(target.get(0)))
+            : catalog.table(identifier(target.get(0)), identifier(target.get(1)));
+        write = new DataModifyingWith.Write(name, new WritePlanner(database, scoped, parameters, changes).plan(statement),
+            table.name());
+        // UPDATE ... FROM reads its target as the first item of a join: that read is the write's own, not a read of the table
+        if (statement instanceof UpdateStatement update && !update.from().isEmpty())
+          recorded.tables.remove(table.name());
+        plan = write;
+      } else
+        plan = scoped.planQuery(definition.query(), false);
+      final List<String> names = columnNames(plan, definition.columns(), "WITH query \"" + name + "\"");
+      final List<String> typeNames = new ArrayList<>();
+      for (final PostgreSQLResultSet.Column column : plan.columns())
+        typeNames.add(column.typeName());
+      final MaterializedSource.Materialization rows = new MaterializedSource.Materialization(plan, joinMemoryCap,
+          "a common table expression");
+      scope.put(name, new Cte(definition.name(), plan, rows, names, plan.outputTypes(), typeNames));
+      parts.add(new DataModifyingWith.Part(name, write, rows, Set.copyOf(recorded.ctes), List.copyOf(recorded.tables)));
+    }
+    recorded.clear();
+    final QueryPlan body = scoped.planQuery(with.body(), false);
+    return new DataModifyingWith(parts, body, Set.copyOf(recorded.ctes), List.copyOf(recorded.tables));
   }
 
   /** The planner of the body of a {@code WITH}: this one with the names that it defines. */
   private SelectPlanner withNames(final WithStatement with) {
     final Map<String, Cte> scope = new HashMap<>(ctes);
-    final SelectPlanner scoped = new SelectPlanner(database, catalog, parameters, joinMemoryCap, scope, outerScope);
+    final SelectPlanner scoped = new SelectPlanner(database, catalog, parameters, joinMemoryCap, scope, outerScope, reads);
     final Set<String> defined = new HashSet<>();
     for (final WithStatement.Cte definition : with.ctes()) {
       final String name = definition.name().value();

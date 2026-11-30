@@ -23,8 +23,8 @@ import java.util.Objects;
 
 /**
  * {@code WITH name [(columns)] AS (query), ... body}: a query with common table expressions (the non-recursive {@code with_clause}
- * of {@code gram.y}). {@code WITH RECURSIVE}, a data-modifying statement in a {@code WITH}, and {@code SEARCH} and {@code CYCLE}
- * are refused with SQLSTATE 0A000.
+ * of {@code gram.y}). An INSERT, UPDATE or DELETE in the {@code WITH} of the statement itself is a part of it (fork issue #381);
+ * {@code WITH RECURSIVE}, MERGE in a {@code WITH}, and {@code SEARCH} and {@code CYCLE} are refused with SQLSTATE 0A000.
  *
  * @param ctes the common table expressions in the order written, at least one; a later one can read an earlier one
  * @param body a {@link SelectStatement}, a {@link SetOperationStatement} or a {@link WithStatement}: the query the names are for
@@ -35,7 +35,8 @@ public record WithStatement(SourcePosition position, List<Cte> ctes, Statement b
    *
    * @param name    the name the rest of the statement reads it by
    * @param columns the names after the name in parentheses, empty when there is no list
-   * @param query   a {@link SelectStatement}, a {@link SetOperationStatement} or a {@link WithStatement}
+   * @param query   a {@link SelectStatement}, a {@link SetOperationStatement} or a {@link WithStatement}; or a {@link WriteStatement}
+   *                whose RETURNING rows the name reads, in the {@code WITH} of the statement itself (fork issue #381)
    */
   public record Cte(Name name, List<Name> columns, Statement query) {
     public Cte {
@@ -51,5 +52,18 @@ public record WithStatement(SourcePosition position, List<Cte> ctes, Statement b
     ctes = List.copyOf(ctes);
     if (ctes.isEmpty())
       throw new IllegalArgumentException("A WITH clause has at least one common table expression");
+  }
+
+  /** True when a common table expression is an INSERT, an UPDATE or a DELETE: the statement writes (fork issue #381). */
+  public boolean modifiesData() {
+    return firstWrite() != null;
+  }
+
+  /** The first common table expression that writes, {@code null} when none does. */
+  public WriteStatement firstWrite() {
+    for (final Cte cte : ctes)
+      if (cte.query() instanceof WriteStatement write)
+        return write;
+    return null;
   }
 }

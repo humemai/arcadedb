@@ -561,6 +561,8 @@ unsupportedRecursive
 
 commonTableExpr
   : name=colId columns=cteColumnList? AS cteMaterialized? LPAREN body=selectStmt RPAREN (unsupportedCteClause skipRest)?
+  // a data-modifying statement (fork issue #381): the planner runs it once, and its RETURNING rows are the rows of the name
+  | name=colId columns=cteColumnList? AS cteMaterialized? LPAREN write=writeStmt RPAREN
   | name=colId columns=cteColumnList? AS cteMaterialized? LPAREN unsupportedCteBody skipRest
   ;
 
@@ -575,7 +577,7 @@ cteMaterialized
   ;
 
 unsupportedCteBody
-  : INSERT | UPDATE | DELETE | MERGE
+  : MERGE
   ;
 
 unsupportedCteClause
