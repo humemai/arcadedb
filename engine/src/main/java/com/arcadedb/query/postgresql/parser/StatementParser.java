@@ -146,11 +146,12 @@ public final class StatementParser {
 
   /** What stands before a place where an expression begins: a {@code ?} there is meant as a parameter. */
   private static final Set<String> BEFORE_AN_EXPRESSION = Set.of("(", ",", "=", "<", ">", "<=", ">=", "<>", "!=", "+", "-", "*",
-      "/", "%", "^", "||", "SELECT", "DISTINCT", "WHERE", "AND", "OR", "NOT", "ON", "HAVING", "BY", "LIKE", "ILIKE", "BETWEEN", "LIMIT",
-      "OFFSET", "CASE", "WHEN", "THEN", "ELSE", "RETURNING");
+      "/", "%", "^", "||", "->", "->>", "#>", "#>>", "@>", "<@", "?", "?|", "?&", "SELECT", "DISTINCT", "WHERE", "AND", "OR", "NOT",
+      "ON", "HAVING", "BY", "LIKE", "ILIKE", "BETWEEN", "LIMIT", "OFFSET", "CASE", "WHEN", "THEN", "ELSE", "RETURNING");
 
   /** A {@code ?} written against the operator before it, which the scanner of PostgreSQL reads as one operator: {@code pid=?}. */
-  private static final Pattern GLUED_QUESTION_MARK = Pattern.compile("(=|<>|!=|<=|>=|<|>|\\+|-|\\*|/|%|\\|\\|)\\?");
+  private static final Pattern GLUED_QUESTION_MARK = Pattern.compile(
+      "(=|<>|!=|<=|>=|<|>|\\+|-|\\*|/|%|\\|\\||->|->>|#>|#>>|@>|<@)\\?");
 
   /**
    * The error of a statement that failed at or after a {@code ?} written where a parameter stands, as in JDBC and in the {@code sql}

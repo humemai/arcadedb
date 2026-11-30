@@ -639,6 +639,10 @@ public final class ExpressionCompiler {
     case NOT_REGEX_MATCH:
     case NOT_REGEX_IMATCH:
       return regexMatch(operator, compile(e.left()), compile(e.right()));
+    case JSON_EXISTS:
+    case JSON_EXISTS_ANY:
+    case JSON_EXISTS_ALL:
+      return jsonbExists(operator, compile(e.left()), compile(e.right()));
     case L2_DISTANCE:
     case COSINE_DISTANCE:
     case NEGATIVE_INNER_PRODUCT:
@@ -908,6 +912,33 @@ public final class ExpressionCompiler {
       throw PostgreSQLEvaluationException.noOperator(symbol, left.type(), right.type());
     return strictCall(PgType.JSONB, new Evaluable[] { target, steps },
         v -> Jsonb.deletePath(v[0], elements(v[1], PgType.TEXT)));
+  }
+
+  /**
+   * {@code jsonb ? text}, {@code jsonb ?| text[]} and {@code jsonb ?& text[]}, which PostgreSQL defines by {@code jsonb_exists},
+   * {@code jsonb_exists_any} and {@code jsonb_exists_all}: a {@code NULL} among the names says nothing.
+   */
+  private static Evaluable jsonbExists(final Expression.BinaryOperator operator, final Evaluable left, final Evaluable right) {
+    final String symbol = operator.symbol();
+    final PgType b = right.type();
+    final Evaluable target = jsonbOperand(left, symbol, left, right);
+    if (operator == Expression.BinaryOperator.JSON_EXISTS) {
+      // an operand of no type is a name, the string category being the one PostgreSQL prefers
+      final Evaluable name = b.isString() || b == PgType.UNKNOWN ? implicit(right, PgType.TEXT) : null;
+      if (name == null)
+        throw PostgreSQLEvaluationException.noOperator(symbol, left.type(), b);
+      return strictCall(PgType.BOOL, new Evaluable[] { target, name }, v -> Jsonb.exists(v[0], (String) v[1]));
+    }
+    final Evaluable names = textArray(right);
+    if (names == null)
+      throw PostgreSQLEvaluationException.noOperator(symbol, left.type(), b);
+    final boolean all = operator == Expression.BinaryOperator.JSON_EXISTS_ALL;
+    return strictCall(PgType.BOOL, new Evaluable[] { target, names }, v -> {
+      for (final Object key : elements(v[1], PgType.TEXT))
+        if (key != null && Jsonb.exists(v[0], (String) key) != all)
+          return !all;
+      return all;
+    });
   }
 
   /** An argument of a function that makes JSON of any value; one of no type is {@code text}. */

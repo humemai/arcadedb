@@ -177,7 +177,13 @@ public sealed interface Expression extends Node {
     /** {@code jsonb #>> path}: the same as text. */
     JSON_PATH_TEXT("#>>"),
     /** {@code jsonb #- path}: the value without what the path leads to. */
-    JSON_DELETE_PATH("#-");
+    JSON_DELETE_PATH("#-"),
+    /** {@code jsonb ? text}: the key of an object, a string element of an array, or the string that the value is. */
+    JSON_EXISTS("?"),
+    /** {@code jsonb ?| text[]}: one of the names is there, as {@link #JSON_EXISTS} reads it. */
+    JSON_EXISTS_ANY("?|"),
+    /** {@code jsonb ?& text[]}: every name is there. */
+    JSON_EXISTS_ALL("?&");
 
     private final String symbol;
 
