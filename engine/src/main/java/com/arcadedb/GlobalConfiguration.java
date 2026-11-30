@@ -3533,6 +3533,13 @@ public enum GlobalConfiguration {
       "Maximum size in bytes accepted for a single bind-message parameter value on the Postgres wire protocol. Values declaring a larger size are rejected before allocation. Default is 16MB",
       Integer.class, 16 * 1024 * 1024),
 
+  POSTGRES_MAX_STATEMENT_SIZE("arcadedb.postgres.maxStatementSize", SCOPE.SERVER, """
+      Maximum size in bytes of the text of one statement (one Parse or simple Query message) that an authenticated \
+      connection may send over the Postgres wire protocol. A longer statement is read to its end and refused with \
+      SQLSTATE 54000, and the connection goes on. The server reads a statement into a buffer of 32 KiB and grows it only \
+      for a longer one, up to this size. Before a connection has authenticated, a string of a message stays at 32,767 \
+      bytes whatever this says. Default is 16MB""", Integer.class, 16 * 1024 * 1024),
+
   POSTGRES_QUERY_MAX_ROWS("arcadedb.postgres.queryMaxRows", SCOPE.SERVER, """
       Maximum number of rows the result of one statement is allowed to occupy server-side before the first row is \
       sent to a Postgres wire protocol client, on the simple-query ('Q') and the extended-query (Parse/Bind/\

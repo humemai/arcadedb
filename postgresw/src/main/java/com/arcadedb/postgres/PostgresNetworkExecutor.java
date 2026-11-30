@@ -5425,23 +5425,32 @@ public class PostgresNetworkExecutor extends Thread {
   }
 
   /**
-   * A string of a message, which a zero byte ends. One that the buffer cannot hold with that byte is read to its end, so the
-   * connection stays at a boundary, and refused as over a limit of the server (fork issue #175).
+   * A string of a message, which a zero byte ends. One longer than the limit is read to its end, so the connection stays at a
+   * boundary, and refused as over a limit of the server (fork issue #175). The limit is the setting
+   * {@code arcadedb.postgres.maxStatementSize} once the connection has authenticated, and the 32,767 bytes of the buffer before
+   * (fork issue #367): a string longer than the buffer is read into a larger array that grows with it and goes when it is read.
    */
   private String readString() throws IOException {
+    final boolean authenticated = authenticatedUser != null;
+    final int limit = authenticated ?
+        server.getConfiguration().getValueAsInteger(GlobalConfiguration.POSTGRES_MAX_STATEMENT_SIZE) :
+        BUFFER_LENGTH - 1;
+    byte[] bytes = buffer;
     int len = 0;
-    for (; len < buffer.length; len++) {
-      final int b = readNextByte();
-      if (b == 0)
-        return new String(buffer, 0, len, DatabaseFactory.getDefaultCharset());
-
-      buffer[len] = (byte) b;
+    for (int b = readNextByte(); b != 0; b = readNextByte()) {
+      if (len >= limit) {
+        // the byte just read is one more than the limit
+        len = readUntilTerminator(len + 1);
+        throw PostgresProtocolException.refusal("54000", "A string of " + len + " bytes is longer than the " + limit
+            + " bytes this server reads for the text of a statement" + (authenticated ?
+            " (the setting " + GlobalConfiguration.POSTGRES_MAX_STATEMENT_SIZE.getKey() + ")" :
+            "") + ": send a large value as a parameter, or split the statement");
+      }
+      if (len == bytes.length)
+        bytes = Arrays.copyOf(bytes, (int) Math.min(limit, 2L * bytes.length));
+      bytes[len++] = (byte) b;
     }
-
-    len = readUntilTerminator(len);
-
-    throw PostgresProtocolException.refusal("54000", "A string of " + len + " bytes is longer than the " + (BUFFER_LENGTH - 1)
-        + " bytes this server reads for the text of a statement: send a large value as a parameter, or split the statement");
+    return new String(bytes, 0, len, DatabaseFactory.getDefaultCharset());
   }
 
   private void writeString(final String text) throws IOException {
