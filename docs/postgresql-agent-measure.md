@@ -17,9 +17,9 @@ Statements that an LLM wrote ran on PostgreSQL 18 and on the `postgresql` langua
 
 | number | what it counts | agent scripts | probes | memory tasks | Python libraries | target |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| M1 | non-volatile statements that match PostgreSQL 18 as written | 161 of 248 (64.9%) | 240 of 331 (72.5%) | 152 of 204 (74.5%) | 65 of 76 (85.5%) | not set |
+| M1 | non-volatile statements that match PostgreSQL 18 as written | 161 of 248 (64.9%) | 240 of 331 (72.5%) | 152 of 204 (74.5%) | 65 of 73 (89.0%) | not set |
 | M2 | errors of the language's own that name a next step | 22 of 26 (84.6%) | 64 of 74 (86.5%) | 35 of 37 (94.6%) | 5 of 7 (71.4%) | 100% |
-| M3 | silent differences | 0 | 0 | 2 | 3 | 0 |
+| M3 | silent differences | 0 | 0 | 2 | 0 | 0 |
 
 ## M1 by class
 
@@ -28,11 +28,11 @@ One refused `CREATE TABLE` hides every later statement on its table, so the clas
 | class | agent scripts | probes | memory tasks | Python libraries |
 | --- | ---: | ---: | ---: | ---: |
 | schema | 22 of 33 (66.7%) | 63 of 81 (77.8%) | 14 of 21 (66.7%) | 24 of 25 (96.0%) |
-| write | 30 of 50 (60.0%) | 45 of 58 (77.6%) | 23 of 33 (69.7%) | 17 of 22 (77.3%) |
+| write | 30 of 50 (60.0%) | 45 of 58 (77.6%) | 23 of 33 (69.7%) | 17 of 19 (89.5%) |
 | read | 82 of 114 (71.9%) | 106 of 157 (67.5%) | 91 of 116 (78.4%) | 11 of 16 (68.8%) |
 | transaction | 17 of 25 (68.0%) | 25 of 32 (78.1%) | 18 of 26 (69.2%) | 4 of 4 (100.0%) |
 | discovery | 10 of 26 (38.5%) | 1 of 3 (33.3%) | 6 of 8 (75.0%) | 9 of 9 (100.0%) |
-| all | 161 of 248 (64.9%) | 240 of 331 (72.5%) | 152 of 204 (74.5%) | 65 of 76 (85.5%) |
+| all | 161 of 248 (64.9%) | 240 of 331 (72.5%) | 152 of 204 (74.5%) | 65 of 73 (89.0%) |
 
 ## Every statement, by verdict
 
@@ -40,25 +40,22 @@ Volatile statements are included here.
 
 | verdict | meaning | agent scripts | probes | memory tasks | Python libraries |
 | --- | --- | ---: | ---: | ---: | ---: |
-| same | the same columns, rows, and count as PostgreSQL, or the same SQLSTATE | 171 | 260 | 155 | 78 |
+| same | the same columns, rows, and count as PostgreSQL, or the same SQLSTATE | 171 | 260 | 155 | 81 |
 | refused | the language fails where PostgreSQL succeeds | 26 | 66 | 37 | 7 |
 | other code | both fail, with different codes | 0 | 8 | 0 | 0 |
 | after an earlier failure | differs from PostgreSQL, and equals what PostgreSQL answers after it has run only what the language ran | 68 | 6 | 17 | 2 |
 | listed difference | succeeds with another answer that the list of kept differences names | 2 | 15 | 1 | 1 |
-| silent difference | succeeds where PostgreSQL answers otherwise or refuses | 0 | 0 | 2 | 3 |
+| silent difference | succeeds where PostgreSQL answers otherwise or refuses | 0 | 0 | 2 | 0 |
 | all | | 267 | 355 | 212 | 91 |
 
 ## M3: silent differences
 
-5 statements succeed where PostgreSQL answers otherwise or refuses, and are not in the list of kept differences. The rows of the agent scripts come first.
+2 statements succeed where PostgreSQL answers otherwise or refuses, and are not in the list of kept differences. The rows of the agent scripts come first.
 
 | id | statement | PostgreSQL 18 | `postgresql` |
 | --- | --- | --- | --- |
 | K266 | `SELECT current_database() AS db, current_schema() AS schema, current_user AS name` | `1 row: (postgresdb, public, postgres)` | `1 row: (postgresdb, public, root)` |
 | K269 | `SELECT current_setting('app.user_id', true) AS value` | `1 row: (u1)` | `1 row: (NULL)` |
-| L86 | `WITH passed_in AS ( SELECT unnest(?::text[]) AS key, unnest(?::bool[]) AS do_refresh ), updated AS ( UPDATE st ...` | `1 row: (k1, {"n": 3, "text": "likes tea"}, 2026-11-30 17:14:11.223315+00, 2026-11-30 17:14:11.223315+00)` | `1 row: (k1, {"n": 3, "text": "likes tea"}, 2026-11-30 17:14:11.225528+00, 2026-11-30 17:14:11.225528+00)` |
-| L87 | `WITH search_results AS ( SELECT store.prefix, store.key, store.value, store.created_at, store.updated_at, NULL ...` | `1 row: (users.u1, k1, {"n": 3, "text": "likes tea"}, 2026-11-30 17:14:11.223315+00, 2026-11-30 17:14:11.223315+00, NULL)` | `1 row: (users.u1, k1, {"n": 3, "text": "likes tea"}, 2026-11-30 17:14:11.225528+00, 2026-11-30 17:14:11.225528+00, NULL)` |
-| L88 | `WITH search_results AS ( SELECT store.prefix, store.key, store.value, store.created_at, store.updated_at, NULL ...` | `1 row: (users.u1, k1, {"n": 3, "text": "likes tea"}, 2026-11-30 17:14:11.223315+00, 2026-11-30 17:14:11.223315+00, NULL)` | `1 row: (users.u1, k1, {"n": 3, "text": "likes tea"}, 2026-11-30 17:14:11.225528+00, 2026-11-30 17:14:11.225528+00, NULL)` |
 
 ## Kept differences
 
