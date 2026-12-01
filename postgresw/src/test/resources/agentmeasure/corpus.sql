@@ -2362,7 +2362,7 @@ SET value = EXCLUDED.value,
 --! param string k1
 --! param jsonb {"text": "likes tea", "n": 3}
 --! param null -
---@ L86 read json
+--@ L86 read json volatile
 WITH passed_in AS (
     SELECT unnest(?::text[]) AS key,
         unnest(?::bool[])  AS do_refresh
@@ -2385,7 +2385,7 @@ WHERE s.prefix = ?
 --! param bool-array true
 --! param string users.u1
 --! param string users.u1
---@ L87 read json
+--@ L87 read json volatile
 WITH search_results AS (
 SELECT store.prefix, store.key, store.value, store.created_at, store.updated_at, NULL AS score
 FROM store
@@ -2410,7 +2410,7 @@ FROM search_results sr
 --! param string 2
 --! param int 5
 --! param int 0
---@ L88 read json
+--@ L88 read json volatile
 WITH search_results AS (
 SELECT store.prefix, store.key, store.value, store.created_at, store.updated_at, NULL AS score
 FROM store
