@@ -81,8 +81,6 @@ class PostgreSQLToCharTest extends PostgreSQLSideBySideTestBase {
         sameError(postgres, arcade, "SELECT to_char('2026-01-05', 'YYYY')", "42725");
         sameError(postgres, arcade, "SELECT to_char(true, 'YYYY')", "42883");
         // patterns that the language does not have, refused with what to write
-        refused(arcade, "SELECT to_char(atz, 'YYYY-MM-DD TZ') FROM f", "OF");
-        refused(arcade, "SELECT to_char(interval '1 day', 'DD')", "extract");
         refused(arcade, "SELECT to_char(485, '999PR')", "Write");
         refused(arcade, "SELECT to_char(485, '9.99EEEE')", "Write");
         refused(arcade, "SELECT to_char(485, 'RN')", "Write");

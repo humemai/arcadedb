@@ -106,6 +106,21 @@ public record TimeZoneSetting(String name, ZoneId zone) {
     return new TimeZoneSetting(text.toUpperCase(Locale.ENGLISH), ZoneOffset.ofTotalSeconds(-west));
   }
 
+  /**
+   * The abbreviation of an offset or of a POSIX value, which {@code to_char} writes for {@code TZ} (fork issue #242): the text
+   * between {@code <} and {@code >}, or the letters before the offset, which may be none. {@code null} for a named zone, whose
+   * abbreviation is the one of the time zone database.
+   */
+  public String abbreviation() {
+    if (equals(NAMES.get(name.toLowerCase(Locale.ENGLISH))))
+      return null;
+    final Matcher posix = POSIX.matcher(name);
+    if (!posix.matches())
+      return null;
+    final String text = posix.group(1);
+    return text.startsWith("<") ? text.substring(1, text.length() - 1) : text;
+  }
+
   /** The seconds of a sign, hours, and the minutes and seconds that may be absent. */
   private static int seconds(final String value, final String sign, final String hours, final String minutes, final String seconds) {
     final int h = Integer.parseInt(hours);
