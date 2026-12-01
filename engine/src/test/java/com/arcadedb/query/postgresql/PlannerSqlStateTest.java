@@ -126,6 +126,30 @@ class PlannerSqlStateTest extends TestHelper {
         .isEqualTo("1,1");
   }
 
+  /**
+   * Fork issue #372: an aggregate that belongs to the outer query, in a subquery with a FROM clause or in an operand of a set
+   * operation. PostgreSQL 18 answers each refused statement with one row, the aggregate over the rows of the table.
+   */
+  @Test
+  void anOuterAggregateUnderAFromClauseOrASetOperationIsNotSupported() {
+    expect("00000", "CREATE TABLE t2 (f1 int)", "INSERT INTO t2 VALUES (1), (2)");
+    final String s = " FROM (SELECT 1 AS y) AS s";
+    // the two statements of the issue (PostgreSQL: 2 and 1), then the other set operations (PostgreSQL: 2, 2, 1, 2)
+    expect("0A000", "SELECT (SELECT count((SELECT i.f1))" + s + ") FROM t2 AS i",
+        "SELECT (SELECT 1 UNION SELECT count(i.f1) ORDER BY 1 LIMIT 1) FROM t2 AS i",
+        "SELECT (SELECT count(i.f1) UNION ALL SELECT 5 ORDER BY 1 LIMIT 1) FROM t2 AS i",
+        "SELECT (SELECT 2 INTERSECT SELECT count(i.f1)) FROM t2 AS i", "SELECT (SELECT 1 EXCEPT SELECT count(i.f1)) FROM t2 AS i",
+        "SELECT (SELECT count(i.f1)" + s + " UNION SELECT 9 ORDER BY 1 LIMIT 1) FROM t2 AS i",
+        // two levels down (PostgreSQL: 1 and 2)
+        "SELECT (SELECT (SELECT 1 UNION SELECT count(i.f1) ORDER BY 1 LIMIT 1)" + s + ") FROM t2 AS i",
+        "SELECT (SELECT (SELECT count((SELECT i.f1))" + s + ")" + s + ") FROM t2 AS i");
+    // an aggregate that reads a column of the FROM clause of its own query is that query's: one row of s for each row of t2
+    assertThat(answer("SELECT (SELECT count((SELECT s.y))" + s + " WHERE i.f1 > 0) FROM t2 AS i")).isEqualTo("1,1");
+    assertThat(answer("SELECT (SELECT count((SELECT s.y + i.f1))" + s + ") FROM t2 AS i")).isEqualTo("1,1");
+    assertThat(answer("SELECT (SELECT count(s.y)" + s + " WHERE i.f1 > 0 UNION ALL SELECT 7 ORDER BY 1 LIMIT 1) FROM t2 AS i"))
+        .isEqualTo("1,1");
+  }
+
   /** Fork issue #195: the names of the constraints of a table, NOT NULL ones too, are different. */
   @Test
   void twoConstraintsOfOneNameAreRefused() {
