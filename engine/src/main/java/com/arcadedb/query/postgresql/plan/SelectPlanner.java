@@ -748,6 +748,13 @@ public class SelectPlanner {
       inside(outer).withNames(with).refuseAggregatesOfTheOuterQuery(with.body(), outer);
       return;
     }
+    if (query instanceof SetOperationStatement set) {
+      // an operand of a set operation is a query of this level: an aggregate over outer columns only, in either operand, is the
+      // outer query's too (fork issue #372)
+      refuseAggregatesOfTheOuterQuery(set.left(), outer);
+      refuseAggregatesOfTheOuterQuery(set.right(), outer);
+      return;
+    }
     if (!(query instanceof SelectStatement select))
       return;
     final List<Expression> expressions = new ArrayList<>();
@@ -760,20 +767,25 @@ public class SelectPlanner {
       expressions.add(item.expression());
     expressions.addAll(select.distinctOn());
     for (final Expression expression : expressions)
-      if (aggregateOfTheOuterQuery(expression, outer, select.from().isEmpty()))
+      if (aggregateOfTheOuterQuery(expression, outer, select))
         throw new PostgreSQLFeatureNotSupportedException(
             "An aggregate over columns of the outer query only, inside a subquery, is not supported");
   }
 
-  private boolean aggregateOfTheOuterQuery(final Expression expression, final OuterBindings outer, final boolean noFrom) {
+  private boolean aggregateOfTheOuterQuery(final Expression expression, final OuterBindings outer, final SelectStatement select) {
+    final boolean noFrom = select.from().isEmpty();
     if (expression instanceof Expression.FunctionCall call && ExpressionCompiler.isAggregate(call)) {
+      final List<Expression> arguments = ExpressionCompiler.children(call);
       final List<Expression.ColumnRef> references = new ArrayList<>();
-      for (final Expression argument : ExpressionCompiler.children(call)) {
+      for (final Expression argument : arguments) {
         // with no FROM clause, what a query inside the argument reads from outside itself is a column of a query further out
         if (noFrom && queryReadsOutside(argument, outer))
           return true;
         referencesIn(argument, references);
       }
+      // with a FROM clause, a query inside the arguments reads that clause or a query further out: two plans tell (fork issue #372)
+      if (!noFrom && hasQuery(arguments) && argumentsReadOnlyTheOuterQuery(arguments, select, outer))
+        return true;
       if (references.isEmpty())
         return false;
       for (final Expression.ColumnRef reference : references)
@@ -782,9 +794,54 @@ public class SelectPlanner {
       return true;
     }
     for (final Expression child : ExpressionCompiler.children(expression))
-      if (aggregateOfTheOuterQuery(child, outer, noFrom))
+      if (aggregateOfTheOuterQuery(child, outer, select))
         return true;
     return false;
+  }
+
+  /** Whether a query is written anywhere inside the expressions. */
+  private static boolean hasQuery(final List<Expression> expressions) {
+    for (final Expression expression : expressions) {
+      if (expression instanceof Expression.ScalarSubquery || expression instanceof Expression.InSubquery
+          || expression instanceof Expression.Exists)
+        return true;
+      if (hasQuery(ExpressionCompiler.children(expression)))
+        return true;
+    }
+    return false;
+  }
+
+  /**
+   * Whether the arguments of an aggregate of a query with a {@code FROM} clause read columns of the outer query and none of that
+   * clause, with what the queries inside them read from outside themselves (fork issue #372). The arguments are planned as a
+   * select list twice, over the {@code FROM} clause and over none. A column of the clause has no plan without it, or is then
+   * read from the outer query under the same name, which the plan over the clause did not read from there.
+   */
+  private boolean argumentsReadOnlyTheOuterQuery(final List<Expression> arguments, final SelectStatement select,
+      final OuterBindings outer) {
+    final List<SelectItem> items = new ArrayList<>();
+    for (final Expression argument : arguments)
+      items.add(new SelectItem.Projection(select.position(), argument, null));
+    final Set<String> alone = outerReads(select, items, List.of(), outer);
+    if (alone == null || alone.isEmpty())
+      return false;
+    final Set<String> overFrom = outerReads(select, items, select.from(), outer);
+    return overFrom != null && overFrom.containsAll(alone);
+  }
+
+  /** The columns of the outer query that a select list over a {@code FROM} clause reads, or {@code null} when it has no plan. */
+  private Set<String> outerReads(final SelectStatement select, final List<SelectItem> items, final List<TableReference> from,
+      final OuterBindings outer) {
+    // a copy: what is read here is no read of the subquery itself
+    final OuterBindings read = OuterBindings.discovering(new ExpressionCompiler(outer.copy(), parameters));
+    try {
+      inside(read).planQuery(
+          new SelectStatement(select.position(), false, List.of(), items, from, null, List.of(), null, List.of(), null, null), false);
+    } catch (final RuntimeException e) {
+      // a column of the FROM clause, planned without the clause, among others: the arguments are then not taken for outer ones
+      return null;
+    }
+    return read.names();
   }
 
   /** Whether a query inside the expression, planned against {@code outer}, reads a column that it does not have itself. */

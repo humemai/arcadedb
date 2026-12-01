@@ -29,6 +29,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 /**
@@ -65,6 +66,19 @@ final class OuterBindings implements ExpressionCompiler.Scope {
   /** Whether the subquery read this column from the outer query (the first planning saw it resolve there). */
   boolean reads(final Expression.ColumnRef reference) {
     return reads.containsKey(key(reference));
+  }
+
+  /**
+   * These bindings with the reads so far in a map of their own: a planning that only asks which columns an expression reads adds
+   * nothing to the columns that the subquery reads (fork issue #372).
+   */
+  OuterBindings copy() {
+    return new OuterBindings(outer, new LinkedHashMap<>(reads), outerRow);
+  }
+
+  /** The outer columns read so far, each as it was written. */
+  Set<String> names() {
+    return Set.copyOf(reads.keySet());
   }
 
   /** How to read each outer column that the subquery uses, from a row of the outer query, in the order they were first used. */
