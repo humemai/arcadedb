@@ -2761,6 +2761,11 @@ public final class ExpressionCompiler {
         default -> new Evaluable.Node(PgType.TEXT, row -> SessionIdentity.user(name));
       };
     }
+    case "inet_server_addr":
+      // the address of the server on the connection, as the text of the inet of one host; NULL without one (fork issue #242)
+      if (args.length != 0)
+        throw PostgreSQLEvaluationException.noFunction(name, types(args));
+      return new Evaluable.Node(PgType.TEXT, row -> SessionIdentity.serverAddress());
     case "to_regclass":
       // the relation a name names, or NULL (fork issue #247)
       if (args.length != 1)
@@ -3178,7 +3183,7 @@ public final class ExpressionCompiler {
 
   /**
    * {@code to_char(value, format)} of a date, a timestamp, a timestamptz, or a number (fork issue #242). A value of unknown type
-   * fits several forms, so it is {@code 42725}, as in PostgreSQL; the form of an interval is not here.
+   * fits several forms, so it is {@code 42725}, as in PostgreSQL.
    */
   private Evaluable toChar(final String name, final Evaluable[] args) {
     if (args.length != 2)
@@ -3187,15 +3192,14 @@ public final class ExpressionCompiler {
     if (given == PgType.UNKNOWN)
       throw new PostgreSQLEvaluationException("42725", "function to_char(unknown, " + args[1].type().displayName()
           + ") is not unique. Hint: Could not choose a best candidate function. You might need to add explicit type casts.");
-    if (given == PgType.INTERVAL)
-      throw PostgreSQLEvaluationException.unsupported("to_char of an interval is not supported by the postgresql language."
-          + " Write extract(...) of each field, or the interval cast to text");
-    if (!given.isDateTime() && !given.isNumber())
+    if (!given.isDateTime() && !given.isNumber() && given != PgType.INTERVAL)
       throw PostgreSQLEvaluationException.noFunction(name, types(args));
     final Evaluable format = require(args[1], PgType.TEXT, name, args);
-    final boolean number = given.isNumber();
-    return strictCall(PgType.TEXT, new Evaluable[] { args[0], format },
-        v -> number ? ToChar.number(v[0], given, (String) v[1]) : ToChar.dateTime(v[0], (String) v[1]));
+    if (given.isNumber())
+      return strictCall(PgType.TEXT, new Evaluable[] { args[0], format }, v -> ToChar.number(v[0], given, (String) v[1]));
+    // an empty format is a null for a date, a time, and an interval, as in PostgreSQL; for a number it is an empty text
+    return strictCall(PgType.TEXT, new Evaluable[] { args[0], format }, v -> ((String) v[1]).isEmpty() ? null
+        : given == PgType.INTERVAL ? ToChar.interval((PgInterval) v[0], (String) v[1]) : ToChar.dateTime(v[0], (String) v[1]));
   }
 
   // ---- COALESCE and the other keyword functions ----

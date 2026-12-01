@@ -71,6 +71,12 @@ public final class SessionTimeZone {
     SESSION.remove();
   }
 
+  /** The setting of the session, {@code null} without a session. */
+  public static TimeZoneSetting setting() {
+    final Session session = SESSION.get();
+    return session == null ? null : session.setting();
+  }
+
   /** The zone in which an instant is read and written: that of the session, and UTC without one. */
   public static ZoneId ofInstants() {
     final Session session = SESSION.get();

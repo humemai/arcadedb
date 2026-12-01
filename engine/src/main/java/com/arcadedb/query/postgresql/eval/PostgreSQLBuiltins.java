@@ -28,6 +28,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
@@ -58,8 +59,18 @@ final class PostgreSQLBuiltins {
   private final Set<String>                  implicitCasts = new HashSet<>();
   /** The category of every type that a call of one argument can name, as a cast. */
   private final Map<String, String>          types         = new HashMap<>();
+  /** The abbreviations of each time zone, by its name in lower case (fork issue #242). */
+  private final Map<String, Zone>            zones         = new HashMap<>();
 
-  /** Read on the first question, which only a statement that fails asks. */
+  /**
+   * @param from          the first instant, in seconds since 1970, from which the zone has only these offsets and abbreviations;
+   *                      {@link Long#MIN_VALUE} for always
+   * @param abbreviations the abbreviation of each offset that the zone has now, in seconds east of UTC
+   */
+  private record Zone(long from, Map<Integer, String> abbreviations) {
+  }
+
+  /** Read on the first question, which only a statement that fails asks, or {@code to_char} with {@code TZ}. */
   private static final class Holder {
     private static final PostgreSQLBuiltins CATALOG = load();
   }
@@ -144,8 +155,21 @@ final class PostgreSQLBuiltins {
     case "operator" -> operators.computeIfAbsent(fields[1], name -> new ArrayList<>())
         .add(new Operator(orNone(fields[2]), fields[3]));
     case "type" -> types.put(fields[1], fields[2]);
+    case "zone" -> zones.computeIfAbsent(fields[1].toLowerCase(Locale.ROOT),
+        zone -> new Zone(fields[4].equals("-") ? Long.MIN_VALUE : Long.parseLong(fields[4]), new HashMap<>()))
+        .abbreviations().put(Integer.parseInt(fields[2]), fields[3]);
     default -> throw new IllegalStateException("Unknown line in " + RESOURCE + ": " + fields[0]);
     }
+  }
+
+  /**
+   * The abbreviation that PostgreSQL 18 writes for {@code TZ} in the time zone {@code zone}, at an instant that has the offset
+   * {@code offset} there, or {@code null} when the list does not know it: a zone that PostgreSQL does not have, an offset that
+   * the zone does not have now, or an instant before the abbreviations of now held.
+   */
+  static String zoneAbbreviation(final String zone, final long epochSecond, final int offset) {
+    final Zone known = Holder.CATALOG.zones.get(zone.toLowerCase(Locale.ROOT));
+    return known == null || epochSecond < known.from() ? null : known.abbreviations().get(offset);
   }
 
   private static String orNone(final String field) {

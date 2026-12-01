@@ -6135,6 +6135,8 @@ public class PostgresNetworkExecutor extends Thread {
     final PostgreSQLQueryEngine engine = (PostgreSQLQueryEngine) database.getQueryEngine(PostgresQueryLanguages.POSTGRESQL);
     // a constant of the statement can be an instant, which is made as it is planned (fork issue #223), or current_setting (#247)
     SessionTimeZone.set(sessionSettings.show("timezone"));
+    // what inet_server_addr() answers (fork issue #242)
+    com.arcadedb.query.postgresql.SessionIdentity.serverAddress(channel.socket.getLocalAddress());
     SessionSettings.set(sessionSettings::showOrNull);
     final PostgreSQLQueryEngine.Description description = engine.describeStatement(portal.query, types, Arrays.asList(arrayNames));
     portal.inferredParameterTypes = IntStream.range(0, description.parameterTypes().size())
@@ -6814,6 +6816,8 @@ public class PostgresNetworkExecutor extends Thread {
           + "\" leaves out: send SET search_path TO " + RelationalCatalog.SCHEMA,
           PostgresSessionSettings.SQLSTATE_FEATURE_NOT_SUPPORTED);
     SessionTimeZone.set(sessionSettings.show("timezone"));
+    // what inet_server_addr() answers (fork issue #242)
+    com.arcadedb.query.postgresql.SessionIdentity.serverAddress(channel.socket.getLocalAddress());
     // what current_setting reads: the settings of this connection, as SHOW answers them (fork issue #247)
     SessionSettings.set(sessionSettings::showOrNull);
   }
