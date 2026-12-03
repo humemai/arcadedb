@@ -169,6 +169,10 @@ public enum PostgresType {
   ARRAY_UUID(2951, "_uuid", 2950, 0, Collection.class, -1, value -> parseArrayFromString(value, PostgresType::parseUuidText)),
   // the pseudo-type of a function that answers nothing (fork issue #422): the empty text, and no bytes in binary
   VOID(2278, "void", 0, 0, String.class, 4, value -> value),
+  // the bit string, which this protocol never produces: pgvector-python looks the type up by name when it registers its loaders
+  // (fork issue #463)
+  BIT(1560, "bit", 0, 1561, String.class, -1, value -> value),
+  ARRAY_BIT(1561, "_bit", 1560, 0, Collection.class, -1, value -> parseArrayFromString(value, s -> s)),
   // pgvector's type (fork issue #463). An extension gets an OID when it is made and a client finds it by the name in pg_type, so
   // the language, which has the type built in, gives it a fixed one, outside the range that PostgresCatalog derives for the
   // relations of a database. Text is [1,2,3], binary is pgvector's: the dimension and two unused bytes, then one float4 each.
@@ -2221,6 +2225,8 @@ public enum PostgresType {
       // int2vectorsend writes the array format of int2[], and the text format reads it as its "1 2 3" text: read the same way
       case INT2VECTOR -> deserializeBinaryArray(buffer).stream().map(String::valueOf).collect(Collectors.joining(" "));
       // vector_recv: the number of dimensions, two bytes that are not used, and a float4 for each
+      // the bit string is a type that this protocol never produces and does not read
+      case BIT, ARRAY_BIT -> throw new UnsupportedTypeException(code);
       case VECTOR -> {
         if (valueAsBytes.length < 4)
           throw new PostgresProtocolException("A binary vector has at least 4 bytes, not " + valueAsBytes.length);

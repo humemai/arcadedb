@@ -73,7 +73,7 @@ class PostgreSQLValuesWireTest extends PostgresWireProtocolTestBase {
       final List<String> types = new ArrayList<>();
       for (int i = 1; i <= parameters.getParameterCount(); i++)
         types.add(parameters.getParameterTypeName(i));
-      assertThat(types).containsExactly("int4", "_text", "_int4", "jsonb", "bytea", "_float4");
+      assertThat(types).containsExactly("int4", "_text", "_int4", "jsonb", "bytea", "vector");
     }
   }
 

@@ -676,6 +676,7 @@ public class PostgresTypeCatalog {
       case VARCHAR, TEXT, BPCHAR, NAME -> "S";
       case CHAR -> "Z"; // the single-byte internal "char", which PostgreSQL files as an internal-use type
       case INT2VECTOR -> "A";
+      case BIT -> "V"; // the bit-string types
       case VOID -> "P"; // a pseudo-type
       default -> "U"; // user-defined, which is where PostgreSQL itself files json, jsonb and bytea
     };
