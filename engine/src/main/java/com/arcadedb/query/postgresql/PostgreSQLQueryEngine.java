@@ -39,6 +39,9 @@ import com.arcadedb.query.postgresql.ast.CreateTableStatement;
 import com.arcadedb.query.postgresql.ast.DeleteStatement;
 import com.arcadedb.query.postgresql.ast.DropStatement;
 import com.arcadedb.query.postgresql.ast.MaintenanceStatement;
+import com.arcadedb.query.postgresql.ast.CloseStatement;
+import com.arcadedb.query.postgresql.ast.DeclareStatement;
+import com.arcadedb.query.postgresql.ast.FetchStatement;
 import com.arcadedb.query.postgresql.ast.TruncateStatement;
 import com.arcadedb.query.postgresql.ast.EmptyStatement;
 import com.arcadedb.query.postgresql.ast.ExplainStatement;
@@ -86,8 +89,10 @@ import com.arcadedb.utility.CollectionUtils;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -341,6 +346,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
   private static final class Block {
     private boolean open;
     private boolean failed;
+    /** the cursors of {@code DECLARE ... WITH HOLD}, which outlive the transaction that made them (fork issue #392) */
+    private final Map<String, Cursor> held = new HashMap<>();
   }
 
   private final ThreadLocal<Block> block = ThreadLocal.withInitial(Block::new);
@@ -493,6 +500,12 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       }
       // the time of the transaction, which every clock function and default of the statement answers (fork issue #222)
       final Parameters timed = parameters.at(TransactionClock.now(database));
+      if (statement instanceof DeclareStatement declare)
+        return declare(declare, state, timed);
+      if (statement instanceof FetchStatement fetch)
+        return fetch(fetch, state);
+      if (statement instanceof CloseStatement close)
+        return close(close, state);
       if (statement instanceof ExplainWriteStatement explain)
         return explain(new WritePlanner(database, catalog(), timed).plan(explain.statement()).steps());
       if (statement instanceof WriteStatement write)
@@ -592,6 +605,24 @@ public class PostgreSQLQueryEngine implements QueryEngine {
    */
   public static void afterCommit(final Database database) {
     afterEnd(database);
+  }
+
+  /** {@code DISCARD ALL} closes every cursor of the session, those that hold too (fork issue #392). */
+  public static void discardCursors(final Database database) {
+    if (database instanceof DatabaseInternal internal && internal.getQueryEngine(ENGINE_NAME) instanceof PostgreSQLQueryEngine engine)
+      engine.block.get().held.clear();
+  }
+
+  /**
+   * The columns of the cursor that {@code name} names for this session, or null when there is none. A cursor is a portal in
+   * PostgreSQL, and a client that declared one describes it by name (psycopg's named cursor does).
+   */
+  public static List<PostgreSQLResultSet.Column> cursorColumns(final Database database, final String name) {
+    if (database instanceof DatabaseInternal internal && internal.getQueryEngine(ENGINE_NAME) instanceof PostgreSQLQueryEngine engine) {
+      final Cursor found = engine.cursorNamed(name, engine.block.get());
+      return found == null ? null : found.columns();
+    }
+    return null;
   }
 
   private static void afterEnd(final Database database) {
@@ -720,6 +751,93 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     }
     }
     return new PostgreSQLResultSet(List.of(), new PostgreSQLResultSet.Plan(List.of(kind.name()))).withAffectedRows(0);
+  }
+
+  // ------------------------------------------------------------------------------------------------ cursors (fork issue #392)
+
+  /** The key under which a transaction keeps its cursors: they end with it, as in PostgreSQL. */
+  private static final String CURSORS = "postgresql:cursors";
+
+  @SuppressWarnings("unchecked")
+  private Map<String, Cursor> cursorsOfTransaction(final boolean create) {
+    if (!database.isTransactionActive())
+      return null;
+    final TransactionContext transaction = database.getTransaction();
+    if (transaction.getAttachment(CURSORS) instanceof Map<?, ?> kept)
+      return (Map<String, Cursor>) kept;
+    if (!create)
+      return null;
+    final Map<String, Cursor> made = new LinkedHashMap<>();
+    transaction.setAttachment(CURSORS, made);
+    return made;
+  }
+
+  private Cursor cursorNamed(final String name, final Block state) {
+    final Map<String, Cursor> own = cursorsOfTransaction(false);
+    final Cursor found = own == null ? null : own.get(name);
+    return found != null ? found : state.held.get(name);
+  }
+
+  /**
+   * {@code DECLARE}: the query runs now and its rows are kept, which is the snapshot that PostgreSQL gives a cursor. A cursor lives
+   * in a transaction block, and ends with it, unless it is {@code WITH HOLD}.
+   */
+  private ResultSet declare(final DeclareStatement declare, final Block state, final Parameters timed) {
+    final String name = declare.name().value();
+    if (declare.binary())
+      throw new PostgreSQLFeatureNotSupportedException("A BINARY cursor is not supported by the postgresql language ("
+          + declare.position() + ")", "Declare it without BINARY: a driver asks for the binary format of each column itself");
+    final boolean block = database.isTransactionActive() && (state.open || !database.getTransaction().isImplicit());
+    if (!declare.hold() && !block)
+      throw new PostgreSQLEvaluationException("25P01", "DECLARE CURSOR can only be used in transaction blocks");
+    if (cursorNamed(name, state) != null)
+      throw new PostgreSQLEvaluationException("42P03", "cursor \"" + name + "\" already exists");
+    final QueryPlan plan = new SelectPlanner(database, catalog(), timed).planQuery(declare.query());
+    final Cursor cursor = Cursor.of(name, inSessionZone(plan.execute(database)), Boolean.FALSE.equals(declare.scroll()));
+    if (block) {
+      cursorsOfTransaction(true).put(name, cursor);
+      if (declare.hold())
+        // a cursor that holds is kept past the commit, and is gone with a transaction that does not commit
+        database.getTransaction().addAfterCommitCallback(() -> state.held.put(name, cursor));
+    } else
+      state.held.put(name, cursor);
+    return new PostgreSQLResultSet(List.of(), new PostgreSQLResultSet.Plan(List.of("DECLARE " + name))).rowless().withAffectedRows(0);
+  }
+
+  /** {@code FETCH} answers the rows that the cursor passes; {@code MOVE} passes them and answers none. */
+  private ResultSet fetch(final FetchStatement fetch, final Block state) {
+    final String name = fetch.name().value();
+    final Cursor cursor = cursorNamed(name, state);
+    if (cursor == null)
+      throw new PostgreSQLEvaluationException("34000", "cursor \"" + name + "\" does not exist");
+    final List<Object[]> rows = cursor.move(fetch).rows();
+    final List<String> steps = List.of((fetch.move() ? "MOVE " : "FETCH ") + name);
+    if (fetch.move())
+      return new PostgreSQLResultSet(List.of(), new PostgreSQLResultSet.Plan(steps)).rowless().withAffectedRows(rows.size());
+    final PostgreSQLResultSet answer = new PostgreSQLResultSet(cursor.columns(), new PostgreSQLResultSet.Plan(steps));
+    final List<String> keys = PostgreSQLResultSet.uniqueKeys(cursor.columns());
+    for (final Object[] values : rows) {
+      final ResultInternal row = new ResultInternal(database);
+      for (int i = 0; i < keys.size(); i++)
+        row.setProperty(keys.get(i), values[i]);
+      answer.add(row);
+    }
+    return answer.withAffectedRows(rows.size());
+  }
+
+  private ResultSet close(final CloseStatement close, final Block state) {
+    final Map<String, Cursor> own = cursorsOfTransaction(false);
+    if (close.name() == null) {
+      if (own != null)
+        own.clear();
+      state.held.clear();
+    } else {
+      final String name = close.name().value();
+      final boolean closed = (own != null && own.remove(name) != null) | state.held.remove(name) != null;
+      if (!closed)
+        throw new PostgreSQLEvaluationException("34000", "cursor \"" + name + "\" does not exist");
+    }
+    return new PostgreSQLResultSet(List.of(), new PostgreSQLResultSet.Plan(List.of("CLOSE"))).rowless().withAffectedRows(0);
   }
 
   private static String statementName(final Statement statement) {
@@ -871,8 +989,14 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     if (statement instanceof TransactionStatement || statement instanceof CreateTableStatement
         || statement instanceof CreateIndexStatement || statement instanceof CreateExtensionStatement
         || statement instanceof AlterTableStatement || statement instanceof DropStatement
-        || statement instanceof TruncateStatement || statement instanceof MaintenanceStatement)
+        || statement instanceof TruncateStatement || statement instanceof MaintenanceStatement
+        || statement instanceof DeclareStatement || statement instanceof CloseStatement)
       return List.of();
+    // as PostgreSQL describes it: the columns of a cursor that exists, nothing for one that does not (yet)
+    if (statement instanceof FetchStatement fetch) {
+      final Cursor cursor = fetch.move() ? null : cursorNamed(fetch.name().value(), block.get());
+      return cursor == null ? List.of() : cursor.columns();
+    }
     if (statement instanceof ExplainWriteStatement explain)
       return new WritePlanner(database, catalog(), parameters).plan(explain.statement()).columns();
     if (statement instanceof WriteStatement write)

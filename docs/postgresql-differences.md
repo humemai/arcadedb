@@ -113,6 +113,18 @@ To make two writers wait for each other, take an advisory lock first: `SELECT pg
 | A write run again after a write conflict, whose run before released a lock | runs once | the lock stays released, also when the run again does not release it: another session may hold it by then |
 | `pg_locks` | lists the advisory locks | not listed |
 
+## Cursors
+
+`DECLARE`, `FETCH`, `MOVE`, and `CLOSE` of a cursor answer as PostgreSQL 18 does, over the simple and the extended protocol, and for the named cursors of psycopg (`PostgreSQLCursorTest`, fork issue [#392](https://github.com/humemai/arcadedb/issues/392)).
+
+| case | PostgreSQL 18 | `postgresql` |
+| --- | --- | --- |
+| The rows of a cursor | read as the cursor moves, from the snapshot of the `DECLARE` | all read at `DECLARE` and held in memory, so a cursor over a large result costs its size in memory, and an error of the query shows at `DECLARE` and not at the first `FETCH`. The rows are those of the `DECLARE` too |
+| `DECLARE` outside a transaction block | `25P01` | the same. `WITH HOLD` is the exception, and keeps the rows after the commit until `CLOSE` or `DISCARD ALL` |
+| A cursor with no `SCROLL` option | scrolls back only when its plan can, else `55000` `cursor can only scan forward` | always scrolls, as its rows are held. `NO SCROLL` refuses a backward move with that error and hint, as PostgreSQL does |
+| `DECLARE ... BINARY` | rows in the binary format | `0A000`: ask for the binary format in `Bind` instead |
+| A cursor in the extended protocol | a portal of its own name | `Describe` of the name answers with the columns of the cursor; `Execute` of the name is not built |
+
 ## Writes inside `WITH`
 
 In PostgreSQL every part of a statement with `INSERT`, `UPDATE`, or `DELETE` inside `WITH` reads the rows as they were before the statement. A transaction of the engine reads its own changes, so the language runs the parts in an order in which none reads a change, in one transaction: the plain queries of the `WITH` first, then the main query when it reads no write, then the writes in the order written, and the main query last when it reads a write. Where no such order exists, the statement is refused before anything runs (fork issue [#381](https://github.com/humemai/arcadedb/issues/381)).

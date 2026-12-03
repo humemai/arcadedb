@@ -66,6 +66,9 @@ stmt
   | truncateStmt SEMI?     # truncateCommand
   | vacuumStmt SEMI?       # vacuumCommand
   | analyzeStmt SEMI?      # analyzeCommand
+  | declareStmt SEMI?      # declareCommand
+  | fetchStmt SEMI?        # fetchCommand
+  | closeStmt SEMI?        # closeCommand
   | unsupportedTransactionStmt skipRest SEMI?   # unsupportedTransactionCommand
   | unsupportedStatement skipRest SEMI?   # unsupportedCommand
   | SEMI?                  # emptyCommand
@@ -95,14 +98,69 @@ unsupportedExplainOption
 // the first words of every other statement of PostgreSQL (WITH, VALUES, TABLE and a parenthesised query start a selectStmt)
 unsupportedStatement
   // ALTER of anything but a table, which alterTableStmt reads
-  : ALTER ~TABLE | CALL | CHECKPOINT | CLOSE | CLUSTER | COMMENT | COPY
+  : ALTER ~TABLE | CALL | CHECKPOINT | CLUSTER | COMMENT | COPY
   // CREATE of anything but a table, an index or an extension, which createTableStmt, createIndexStmt and createExtensionStmt
   // read
   | CREATE ~(TABLE | TEMP | TEMPORARY | UNLOGGED | LOCAL | GLOBAL | INDEX | UNIQUE | EXTENSION)
   // DROP of anything but a table or an index, which dropStmt reads
-  | DEALLOCATE | DECLARE | DISCARD | DO | DROP ~(TABLE | INDEX) | EXECUTE | FETCH | GRANT | IMPORT | LISTEN | LOAD
-  | LOCK | MERGE | MOVE | NOTIFY | PREPARE | REASSIGN | REFRESH | REINDEX | RELEASE | RESET | REVOKE | SAVEPOINT
+  | DEALLOCATE | DISCARD | DO | DROP ~(TABLE | INDEX) | EXECUTE | GRANT | IMPORT | LISTEN | LOAD
+  | LOCK | MERGE | NOTIFY | PREPARE | REASSIGN | REFRESH | REINDEX | RELEASE | RESET | REVOKE | SAVEPOINT
   | SECURITY | SET | SHOW | UNLISTEN
+  ;
+
+// ============================================================================
+// DECLARE, FETCH, MOVE and CLOSE of a cursor (DeclareCursorStmt, FetchStmt and ClosePortalStmt of gram.y), fork issue #392
+// ============================================================================
+
+declareStmt
+  : DECLARE name=colId options+=cursorOption* CURSOR hold=cursorHold? FOR selectStmt
+  ;
+
+cursorOption
+  : BINARY
+  | INSENSITIVE
+  | ASENSITIVE
+  | SCROLL
+  | NO SCROLL
+  ;
+
+cursorHold
+  : WITH HOLD
+  | WITHOUT HOLD
+  ;
+
+// FETCH and MOVE: a direction, then FROM or IN and the cursor; the direction and the FROM or IN may each be left out, as in gram.y
+fetchStmt
+  : verb=(FETCH | MOVE) direction=fetchDirection (FROM | IN) name=colId
+  | verb=(FETCH | MOVE) direction=fetchDirection name=colId
+  | verb=(FETCH | MOVE) (FROM | IN) name=colId
+  | verb=(FETCH | MOVE) name=colId
+  ;
+
+fetchDirection
+  : NEXT                                    # directionNext
+  | PRIOR                                   # directionPrior
+  | FIRST                                   # directionFirst
+  | LAST                                    # directionLast
+  | ABSOLUTE count=signedCount              # directionAbsolute
+  | RELATIVE count=signedCount              # directionRelative
+  | count=signedCount                       # directionCount
+  | ALL                                     # directionAll
+  | FORWARD                                 # directionForward
+  | FORWARD count=signedCount               # directionForwardCount
+  | FORWARD ALL                             # directionForwardAll
+  | BACKWARD                                # directionBackward
+  | BACKWARD count=signedCount              # directionBackwardCount
+  | BACKWARD ALL                            # directionBackwardAll
+  ;
+
+signedCount
+  : (PLUS | MINUS)? ICONST
+  ;
+
+closeStmt
+  : CLOSE name=colId
+  | CLOSE ALL
   ;
 
 // ============================================================================

@@ -397,6 +397,16 @@ final class PostgresLanguageAnswer {
     // fork issue #386
     if (words.startsWith("TRUNCATE"))
       return "TRUNCATE TABLE";
+    // fork issue #392
+    if (words.startsWith("DECLARE "))
+      return "DECLARE CURSOR";
+    if (words.startsWith("CLOSE "))
+      return words.startsWith("CLOSE ALL") && (words.length() == 9 || words.charAt(9) == ';' || words.charAt(9) == ' ')
+          ? "CLOSE CURSOR ALL" : "CLOSE CURSOR";
+    if (words.startsWith("FETCH "))
+      return "FETCH " + count;
+    if (words.startsWith("MOVE "))
+      return "MOVE " + count;
     if (words.startsWith("VACUUM"))
       return "VACUUM";
     if (words.startsWith("ANALYZE") || words.startsWith("ANALYSE"))

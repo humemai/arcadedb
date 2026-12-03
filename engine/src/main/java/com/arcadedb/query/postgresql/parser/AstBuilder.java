@@ -36,6 +36,9 @@ import com.arcadedb.query.postgresql.ast.Expression.SpecialFunctionKind;
 import com.arcadedb.query.postgresql.ast.Expression.UnaryOperator;
 import com.arcadedb.query.postgresql.ast.InsertStatement;
 import com.arcadedb.query.postgresql.ast.MaintenanceStatement;
+import com.arcadedb.query.postgresql.ast.CloseStatement;
+import com.arcadedb.query.postgresql.ast.DeclareStatement;
+import com.arcadedb.query.postgresql.ast.FetchStatement;
 import com.arcadedb.query.postgresql.ast.Name;
 import com.arcadedb.query.postgresql.ast.SelectItem;
 import com.arcadedb.query.postgresql.ast.SelectStatement;
@@ -109,6 +112,12 @@ final class AstBuilder {
       return vacuumStatement(command.vacuumStmt());
     if (stmt instanceof AnalyzeCommandContext command)
       return analyzeStatement(command.analyzeStmt());
+    if (stmt instanceof DeclareCommandContext command)
+      return declare(command.declareStmt());
+    if (stmt instanceof FetchCommandContext command)
+      return fetch(command.fetchStmt());
+    if (stmt instanceof CloseCommandContext command)
+      return new CloseStatement(position(command.getStart()), command.closeStmt().name == null ? null : name(command.closeStmt().name));
     if (stmt instanceof EmptyCommandContext)
       return new EmptyStatement(position(stmt.getStart()));
     throw new IllegalStateException("A statement the parser did not refuse has no tree: " + stmt.getText());
@@ -123,6 +132,68 @@ final class AstBuilder {
     return new TruncateStatement(position(context.getStart()), tables,
         context.identity != null && context.identity.getType() == PostgreSQLParser.RESTART,
         context.behavior != null && context.behavior.getType() == PostgreSQLParser.CASCADE);
+  }
+
+  /** {@code DECLARE} of a cursor (fork issue #392). */
+  private DeclareStatement declare(final DeclareStmtContext context) {
+    boolean binary = false;
+    Boolean scroll = null;
+    for (final CursorOptionContext option : context.options) {
+      if (option.BINARY() != null)
+        binary = true;
+      else if (option.SCROLL() != null)
+        scroll = option.NO() == null;
+    }
+    return new DeclareStatement(position(context.getStart()), name(context.name), query(context.selectStmt()), binary, scroll,
+        context.hold != null && context.hold.HOLD() != null && context.hold.WITHOUT() == null);
+  }
+
+  /** {@code FETCH} and {@code MOVE} of a cursor (fork issue #392): {@code FETCH n} is {@code FORWARD n}, a negative one is {@code BACKWARD}. */
+  private FetchStatement fetch(final FetchStmtContext context) {
+    final boolean move = context.verb.getType() == PostgreSQLParser.MOVE;
+    final Name cursor = name(context.name);
+    final SourcePosition position = position(context.getStart());
+    final FetchDirectionContext direction = context.direction;
+    if (direction == null)
+      return new FetchStatement(position, move, FetchStatement.Direction.NEXT, 1, cursor);
+    if (direction instanceof DirectionNextContext)
+      return new FetchStatement(position, move, FetchStatement.Direction.NEXT, 1, cursor);
+    if (direction instanceof DirectionPriorContext)
+      return new FetchStatement(position, move, FetchStatement.Direction.PRIOR, 1, cursor);
+    if (direction instanceof DirectionFirstContext)
+      return new FetchStatement(position, move, FetchStatement.Direction.FIRST, 1, cursor);
+    if (direction instanceof DirectionLastContext)
+      return new FetchStatement(position, move, FetchStatement.Direction.LAST, 1, cursor);
+    if (direction instanceof DirectionAbsoluteContext absolute)
+      return new FetchStatement(position, move, FetchStatement.Direction.ABSOLUTE, signedCount(absolute.count), cursor);
+    if (direction instanceof DirectionRelativeContext relative)
+      return new FetchStatement(position, move, FetchStatement.Direction.RELATIVE, signedCount(relative.count), cursor);
+    if (direction instanceof DirectionCountContext counted)
+      return forwardOrBackward(position, move, signedCount(counted.count), cursor);
+    if (direction instanceof DirectionAllContext)
+      return new FetchStatement(position, move, FetchStatement.Direction.FORWARD, FetchStatement.ALL, cursor);
+    if (direction instanceof DirectionForwardContext)
+      return new FetchStatement(position, move, FetchStatement.Direction.FORWARD, 1, cursor);
+    if (direction instanceof DirectionForwardCountContext counted)
+      return new FetchStatement(position, move, FetchStatement.Direction.FORWARD, signedCount(counted.count), cursor);
+    if (direction instanceof DirectionForwardAllContext)
+      return new FetchStatement(position, move, FetchStatement.Direction.FORWARD, FetchStatement.ALL, cursor);
+    if (direction instanceof DirectionBackwardContext)
+      return new FetchStatement(position, move, FetchStatement.Direction.BACKWARD, 1, cursor);
+    if (direction instanceof DirectionBackwardCountContext counted)
+      return new FetchStatement(position, move, FetchStatement.Direction.BACKWARD, signedCount(counted.count), cursor);
+    return new FetchStatement(position, move, FetchStatement.Direction.BACKWARD, FetchStatement.ALL, cursor);
+  }
+
+  private static FetchStatement forwardOrBackward(final SourcePosition position, final boolean move, final long count,
+      final Name cursor) {
+    return count < 0 ? new FetchStatement(position, move, FetchStatement.Direction.BACKWARD, count == Long.MIN_VALUE ? FetchStatement.ALL
+        : -count, cursor) : new FetchStatement(position, move, FetchStatement.Direction.FORWARD, count, cursor);
+  }
+
+  private static long signedCount(final SignedCountContext context) {
+    final long value = longValue(context.ICONST().getSymbol());
+    return context.MINUS() != null ? -value : value;
   }
 
   /** A table of {@code relation_expr} of {@code gram.y}, with no alias. */
