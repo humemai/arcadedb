@@ -97,6 +97,8 @@ final class AstBuilder {
       final ExplainStmtContext explain = command.explainStmt();
       if (explain.writeStmt() != null)
         return new ExplainWriteStatement(position(command.getStart()), write(explain.writeStmt()));
+      if (explain.mergeStmt() != null)
+        return new ExplainWriteStatement(position(command.getStart()), merge(explain.mergeStmt()));
       return new ExplainStatement(position(command.getStart()), query(explain.selectStmt()));
     }
     if (stmt instanceof CreateTableCommandContext command)
@@ -514,8 +516,6 @@ final class AstBuilder {
       return insert(context.insertStmt());
     if (context.updateStmt() != null)
       return update(context.updateStmt());
-    if (context.mergeStmt() != null)
-      return merge(context.mergeStmt());
     return delete(context.deleteStmt());
   }
 

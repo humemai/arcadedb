@@ -78,6 +78,7 @@ stmt
 explainStmt
   : EXPLAIN selectStmt
   | EXPLAIN writeStmt
+  | EXPLAIN mergeStmt
   | EXPLAIN unsupportedExplainOption skipRest
   | EXPLAIN unsupportedStatement skipRest
   | EXPLAIN unsupportedExplainedCreate skipRest
@@ -87,7 +88,6 @@ writeStmt
   : insertStmt
   | updateStmt
   | deleteStmt
-  | mergeStmt
   ;
 
 unsupportedExplainOption

@@ -1206,10 +1206,12 @@ public final class WritePlanner {
   private WritePlan merge(final MergeStatement merge) {
     final Table table = resolveTable(merge.table(), "MERGE");
     if (table.kind() == Table.Kind.EDGE)
-      throw new PostgreSQLFeatureNotSupportedException("MERGE into the edge table " + table.name() + " is not supported");
+      throw new PostgreSQLFeatureNotSupportedException("MERGE into the edge table " + table.name() + " is not supported",
+          "Write INSERT ... ON CONFLICT, UPDATE and DELETE on the link table");
     final Column identity = table.identityColumn();
     if (identity == null)
-      throw new PostgreSQLFeatureNotSupportedException("MERGE needs the record id column, which " + table.name() + " does not have");
+      throw new PostgreSQLFeatureNotSupportedException("MERGE needs the record id column, which " + table.name() + " does not have",
+          "Write INSERT ... ON CONFLICT, UPDATE and DELETE instead");
     final var position = merge.position();
     final String relation = relationOf(merge.table(), table);
     final TableSource shape = new TableSource(database, table, relation, false);
