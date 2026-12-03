@@ -217,6 +217,7 @@ class MissingObjectRefusalCensusTest {
       Map.entry("query/postgresql/PostgreSQLUndefinedColumnException#<init>", SQLSTATE),
       Map.entry("query/postgresql/PostgreSQLUndefinedSchemaException#<init>", SQLSTATE),
       Map.entry("query/postgresql/PostgreSQLUndefinedTableException#<init>", SQLSTATE),
+      Map.entry("query/postgresql/plan/WritePlanner$Upsert#<init>", SQLSTATE),
       Map.entry("query/postgresql/eval/PostgreSQLEvaluationException#noFunction", SQLSTATE),
       Map.entry("query/postgresql/eval/PostgreSQLEvaluationException#noOperator", SQLSTATE),
       Map.entry("query/postgresql/plan/AlterTablePlan#changeTypes", SQLSTATE),
