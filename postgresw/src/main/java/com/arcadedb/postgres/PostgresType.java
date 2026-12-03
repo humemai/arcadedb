@@ -961,7 +961,8 @@ public enum PostgresType {
     if (decimal.signum() == 0)
       return "0";
     final int exponent = decimal.precision() - decimal.scale() - 1;
-    if (exponent >= -5 && exponent < 16)
+    // plain for 0.0001 up to 15 digits before the point, as printf's %g does; the same bounds as float4out of PostgreSQL
+    if (exponent >= -4 && exponent < 15)
       return decimal.toPlainString();
     final String digits = decimal.unscaledValue().abs().toString();
     return (decimal.signum() < 0 ? "-" : "") + digits.charAt(0) + (digits.length() > 1 ? "." + digits.substring(1) : "") + "e"
