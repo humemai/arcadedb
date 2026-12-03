@@ -172,7 +172,7 @@ public final class AlterTablePlan {
         apply(table);
       done = true;
     } catch (final RuntimeException e) {
-      throw WriteErrors.translate(e);
+      throw WriteErrors.translate(e, database);
     } finally {
       // inside a transaction that goes on, the rows are still as this statement left them, and an index that it dropped would be
       // built over them: the caller then takes the schema back once that transaction has ended
@@ -1620,7 +1620,7 @@ public final class AlterTablePlan {
         }
       });
     } catch (final RuntimeException e) {
-      throw WriteErrors.translate(e);
+      throw WriteErrors.translate(e, database);
     }
   }
 

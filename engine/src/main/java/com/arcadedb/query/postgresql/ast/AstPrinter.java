@@ -186,6 +186,8 @@ public final class AstPrinter {
     if (insert.onConflict() != null) {
       final InsertStatement.OnConflict conflict = insert.onConflict();
       text.append(" ON CONFLICT");
+      if (conflict.constraint() != null)
+        text.append(" ON CONSTRAINT ").append(print(conflict.constraint()));
       if (!conflict.target().isEmpty())
         text.append(" (").append(conflict.target().stream().map(AstPrinter::print).collect(Collectors.joining(", "))).append(')');
       if (conflict.doNothing())

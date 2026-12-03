@@ -715,7 +715,6 @@ class WritePlanTest extends TestHelper {
 
   @Test
   void whatThePrototypeCannotRunOfOnConflictIsRefusedWith0A000() {
-    assertState(() -> command("INSERT INTO person (pid) VALUES (1) ON CONFLICT ON CONSTRAINT person_pkey DO NOTHING"), "0A000");
     assertState(() -> command("INSERT INTO person (pid) VALUES (1) ON CONFLICT (lower(name)) DO NOTHING"), "0A000");
     assertState(() -> command("INSERT INTO person (pid) VALUES (1) ON CONFLICT (pid) WHERE pid > 0 DO NOTHING"), "0A000");
     // a regular edge table takes ON CONFLICT (fork issue #429, LinkKeyWriteTest); a lightweight one has no record an index holds

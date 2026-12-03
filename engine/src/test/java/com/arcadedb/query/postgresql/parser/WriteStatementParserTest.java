@@ -94,6 +94,15 @@ class WriteStatementParserTest {
   }
 
   @Test
+  void onConflictOnConstraintKeepsTheNameAndPrintsAsItWasWritten() {
+    final Statement statement = StatementParser.parse("INSERT INTO t VALUES (1) ON CONFLICT ON CONSTRAINT t_a_key DO UPDATE SET b = 2");
+    final InsertStatement.OnConflict conflict = ((InsertStatement) statement).onConflict();
+    assertThat(conflict.target()).isEmpty();
+    assertThat(conflict.constraint().value()).isEqualTo("t_a_key");
+    assertThat(AstPrinter.print(statement)).isEqualTo("INSERT INTO t VALUES (1) ON CONFLICT ON CONSTRAINT t_a_key DO UPDATE SET b = 2");
+  }
+
+  @Test
   void doUpdateWithoutATargetIsASyntaxErrorAsInPostgreSQL() {
     assertThatThrownBy(() -> StatementParser.parse("INSERT INTO t VALUES (1) ON CONFLICT DO UPDATE SET a = 1"))
         .isInstanceOf(PostgreSQLSyntaxException.class)
@@ -191,8 +200,6 @@ class WriteStatementParserTest {
 
   static Stream<String[]> refusals() {
     return Stream.of(
-        new String[] { "INSERT INTO t VALUES (1) ON CONFLICT ON CONSTRAINT c DO NOTHING", "ON CONFLICT ON CONSTRAINT is not supported",
-            "ON CONSTRAINT" },
         new String[] { "INSERT INTO t VALUES (1) ON CONFLICT (lower(a)) DO NOTHING", "An expression in the target of ON CONFLICT is not supported",
             "lower(a)" },
         new String[] { "INSERT INTO t VALUES (1) ON CONFLICT (a) WHERE a > 0 DO NOTHING",

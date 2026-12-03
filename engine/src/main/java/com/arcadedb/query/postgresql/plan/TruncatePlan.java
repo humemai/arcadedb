@@ -131,7 +131,7 @@ public final class TruncatePlan {
         } catch (final RuntimeException suppressed) {
           e.addSuppressed(suppressed);
         }
-      throw WriteErrors.translate(e);
+      throw WriteErrors.translate(e, database);
     }
     if (statement.restartIdentity())
       for (final String type : tables.keySet())

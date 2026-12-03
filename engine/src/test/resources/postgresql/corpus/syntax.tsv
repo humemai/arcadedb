@@ -1603,7 +1603,7 @@ c5-exists-unclosed	syntax-error	error	-	SELECT EXISTS (SELECT 1	written for the 
 g1-on-conflict-target-do-nothing	ok	inside	-	INSERT INTO company (cid) VALUES (1) ON CONFLICT (cid) DO NOTHING	g1 (fork issue #55)	-
 g1-on-conflict-do-update	ok	inside	-	INSERT INTO company (cid, name) VALUES (1, 'x') ON CONFLICT (cid) DO UPDATE SET name = EXCLUDED.name WHERE company.cid > 0 RETURNING cid	g1 (fork issue #55)	-
 g1-on-conflict-returning	ok	inside	-	INSERT INTO company (cid) VALUES (1) ON CONFLICT DO NOTHING RETURNING cid	g1 (fork issue #55)	-
-g1-out-on-conflict-on-constraint	ok	outside	-	INSERT INTO company (cid) VALUES (1) ON CONFLICT ON CONSTRAINT c DO NOTHING	g1 (fork issue #55)	42704
+g1-out-on-conflict-on-constraint	ok	inside	-	INSERT INTO company (cid) VALUES (1) ON CONFLICT ON CONSTRAINT c DO NOTHING	g1 (fork issue #55)	42704
 g1-out-on-conflict-expression	ok	outside	-	INSERT INTO company (cid) VALUES (1) ON CONFLICT (lower(name)) DO NOTHING	g1 (fork issue #55)	-
 g1-out-on-conflict-predicate	ok	outside	-	INSERT INTO company (cid) VALUES (1) ON CONFLICT (cid) WHERE cid > 0 DO NOTHING	g1 (fork issue #55)	-
 g1-on-conflict-do-update-no-target	syntax-error	error	-	INSERT INTO company (cid) VALUES (1) ON CONFLICT DO UPDATE SET cid = 1	g1 (fork issue #55)	42601

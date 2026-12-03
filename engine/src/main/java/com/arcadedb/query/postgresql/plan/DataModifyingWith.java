@@ -215,7 +215,7 @@ final class DataModifyingWith implements QueryPlan {
           e.addSuppressed(suppressed);
         }
       }
-      throw WriteErrors.translate(e);
+      throw WriteErrors.translate(e, database);
     }
   }
 

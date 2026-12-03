@@ -168,7 +168,7 @@ public final class DropPlan {
         database.getSchema().dropType(type.getName());
       done = true;
     } catch (final RuntimeException e) {
-      throw WriteErrors.translate(e);
+      throw WriteErrors.translate(e, database);
     } finally {
       if (!done)
         while (!undo.isEmpty())
@@ -195,7 +195,7 @@ public final class DropPlan {
     } catch (final RuntimeException e) {
       setAside.forEach((hidden, name) -> TablesSetAside.putBack(database, hidden, name));
       setAside.clear();
-      throw WriteErrors.translate(e);
+      throw WriteErrors.translate(e, database);
     }
     return answer("DROP TABLE " + String.join(", ", dropped.keySet()));
   }
