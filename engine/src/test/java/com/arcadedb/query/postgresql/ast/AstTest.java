@@ -169,6 +169,9 @@ class AstTest {
       case DropStatement s -> "drop";
       case TruncateStatement s -> "truncate";
       case MaintenanceStatement s -> "maintenance";
+      case DeclareStatement s -> "declare";
+      case FetchStatement s -> "fetch";
+      case CloseStatement s -> "close";
     };
     assertThat(statementKind).isEqualTo("empty");
 

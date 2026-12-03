@@ -77,6 +77,8 @@ class TakenNameRefusalCensusTest {
       Map.entry("query/postgresql/plan/WriteErrors#translate", DUPLICATE_KEY),//
       Map.entry("query/postgresql/plan/WritePlanner#checkUnique", DUPLICATE_KEY),//
       Map.entry("query/postgresql/plan/WritePlanner#checkEdgeKeys", DUPLICATE_KEY),//
+      Map.entry("query/postgresql/PostgreSQLQueryEngine#declare", "a cursor name that the session already holds, answered by the "
+          + "PostgreSQL wire as SQLSTATE 42P03 (duplicate_cursor): a name in the session, not a schema object"),//
       // IF NOT EXISTS (OR ignoreIfExists) ANSWERED BY AN INDEX OF ANOTHER DEFINITION: A 400 BY DESIGN (#6921, #7228, #5765)
       Map.entry("query/sql/parser/CreateIndexStatement#executeDDL", ANOTHER_DEFINITION),//
       Map.entry("schema/IndexBuilder#conflictWithExistingIndex", ANOTHER_DEFINITION),//

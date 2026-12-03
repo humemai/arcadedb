@@ -76,6 +76,15 @@ public final class AstPrinter {
           .map(target -> " " + (target.table().only() ? "ONLY " : "") + dotted(target.table().name()) + (target.columns().isEmpty() ? ""
               : " (" + target.columns().stream().map(AstPrinter::print).collect(Collectors.joining(", ")) + ")"))
           .collect(Collectors.joining(","));
+      case DeclareStatement declare -> "DECLARE " + print(declare.name()) + (declare.binary() ? " BINARY" : "")
+          + (declare.scroll() == null ? "" : declare.scroll() ? " SCROLL" : " NO SCROLL") + " CURSOR"
+          + (declare.hold() ? " WITH HOLD" : "") + " FOR " + print(declare.query());
+      case FetchStatement fetch -> (fetch.move() ? "MOVE " : "FETCH ") + fetch.direction().name()
+          + (fetch.count() == FetchStatement.ALL ? " ALL" : switch (fetch.direction()) {
+            case ABSOLUTE, RELATIVE, FORWARD, BACKWARD -> " " + fetch.count();
+            default -> "";
+          }) + " FROM " + print(fetch.name());
+      case CloseStatement close -> "CLOSE " + (close.name() == null ? "ALL" : print(close.name()));
     };
   }
 

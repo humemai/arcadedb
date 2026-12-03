@@ -793,6 +793,16 @@ public class PostgresNetworkExecutor extends Thread {
       return;
     }
 
+    if (portal == null && type == 'P') {
+      // a cursor that DECLARE made is a portal in PostgreSQL, and a client describes it by name (fork issue #392)
+      final List<PostgreSQLResultSet.Column> cursor = com.arcadedb.query.postgresql.PostgreSQLQueryEngine.cursorColumns(database,
+          portalName);
+      if (cursor != null) {
+        writeRowDescription(PostgresLanguageAnswer.wireColumns(cursor), null, PostgresLanguageAnswer.origins(cursor));
+        return;
+      }
+    }
+
     if (portal == null) {
       // NoData would tell the client the statement/portal exists and returns no rows (issue #8211)
       if (type == 'S')
@@ -1772,7 +1782,8 @@ public class PostgresNetworkExecutor extends Thread {
         sessionSettings.apply(resolveSetCommand(query.language, query.query));
         answersNoRows = true;
         resultSet = new IteratorResultSet(Collections.emptyIterator());
-      } else if (PostgresQueryLanguages.isWireLanguage(query.language) && PostgresSessionCommand.isSessionCommand(upperCaseText)) {
+      } else if (PostgresQueryLanguages.isWireLanguage(query.language)
+          && PostgresSessionCommand.isSessionCommand(query.language, upperCaseText)) {
         // DISCARD ALL is what a connection pooler runs between two client sessions (issue #9328); none of these is a
         // production of the SQL grammar, so the engine would refuse them with a parse error
         final PostgresSessionCommand sessionCommand = PostgresSessionCommand.parse(query.query);
@@ -4581,7 +4592,8 @@ public class PostgresNetworkExecutor extends Thread {
         // nothing (issue #8392). The catch arms below answer the ErrorResponse and register no statement.
         portal.setting = resolveSetCommand(portal.language, portal.query);
         portal.ignoreExecution = true;
-      } else if (PostgresQueryLanguages.isWireLanguage(portal.language) && PostgresSessionCommand.isSessionCommand(upperCaseText)) {
+      } else if (PostgresQueryLanguages.isWireLanguage(portal.language)
+          && PostgresSessionCommand.isSessionCommand(portal.language, upperCaseText)) {
         // Parsed here, applied at Execute like a SET (issue #9328). The text becomes the command tag, which is what
         // PostgresCommandTag reads at Execute, and a statement this server cannot parse is refused here, at Parse
         portal.sessionCommand = PostgresSessionCommand.parse(portal.query);
@@ -5020,6 +5032,8 @@ public class PostgresNetworkExecutor extends Thread {
       sessionSettings.resetAll();
       preparedStatements.clear();
       dropPortals();
+      // the cursors of the postgresql language too (fork issue #392)
+      com.arcadedb.query.postgresql.PostgreSQLQueryEngine.discardCursors(database);
     }
     // The portals bound from a deallocated statement stay executable, as after a Close('S'): see closeCommand() (issue #11034)
     case DEALLOCATE_ALL -> preparedStatements.clear();
