@@ -1040,8 +1040,9 @@ public enum GlobalConfiguration {
       """
       Comma-separated list of CIDR ranges that LOAD CSV remote http(s) fetches are NOT allowed to reach. Enforced against the \
       resolved IP address of the target host and re-checked on every redirect hop to prevent Server-Side Request Forgery (SSRF). \
-      Defaults to loopback, private (RFC 1918), link-local (including the cloud metadata address 169.254.169.254), carrier-grade \
-      NAT, multicast and reserved ranges. Set to an empty string to disable IP filtering (not recommended).""",
+      Defaults to loopback, private (RFC 1918), link-local (including the cloud metadata address 169.254.169.254), the cloud \
+      host endpoint 168.63.129.16, IPv6 site-local, carrier-grade NAT, multicast and reserved ranges. Set to an empty string \
+      to disable IP filtering (not recommended).""",
       String.class, IPAddressBlocklist.DEFAULT_RESERVED_RANGES),
 
   OPENCYPHER_LOAD_CSV_MAX_RECORD_LENGTH("arcadedb.opencypher.loadCsv.maxRecordLength", SCOPE.DATABASE,
@@ -1146,6 +1147,14 @@ public enum GlobalConfiguration {
       Long.class, 30_000),
 
   // USER CODE
+  USER_CODE_MAX_NESTING("arcadedb.userCodeMaxNesting", SCOPE.DATABASE, """
+      Maximum number of user functions (SQL, OpenCypher, JavaScript) and triggers running inside one another on a thread: a function \
+      that calls itself, a trigger whose body writes a record of its own type, two triggers that write to each other's types. Past it the \
+      statement fails with a CommandSemanticException instead of overflowing the thread stack. Each level takes a large part of the \
+      stack (a JavaScript function the most), so raise it only together with the thread stack size (-Xss). 0 or a negative number \
+      means no limit.""",
+      Integer.class, 32),
+
   POLYGLOT_COMMAND_TIMEOUT("arcadedb.polyglotCommand.timeout", SCOPE.DATABASE, "Default timeout for polyglot commands (in ms)",
       Long.class, 10_000),
 
@@ -2659,6 +2668,30 @@ public enum GlobalConfiguration {
       again and again.""",
       Integer.class, 10_000),
 
+  HA_LEADER_HAND_OFF_ON_SHUTDOWN("arcadedb.ha.leaderHandOffOnShutdown", SCOPE.SERVER,
+      """
+      When true (the default), a leader that is shut down gracefully (SIGTERM, a Kubernetes pod eviction or rolling \
+      restart, server.stop(), or the 'disconnect cluster' server command run on the leader) first hands its \
+      leadership to a caught-up, reachable follower with a targeted Raft transfer, so the cluster keeps a leader instead of waiting one election timeout \
+      (arcadedb.ha.electionTimeoutMin/Max) for the followers to notice it is gone. Only leadership moves: the node \
+      stays a member of the Raft configuration. If no follower is eligible, or the transfer does not complete within \
+      arcadedb.ha.leaderHandOffOnShutdownTimeoutMs, the shutdown carries on as it would without the hand-off. Set to \
+      false to close Raft at once on shutdown.""",
+      Boolean.class, true),
+
+  HA_LEADER_HAND_OFF_ON_SHUTDOWN_TIMEOUT_MS("arcadedb.ha.leaderHandOffOnShutdownTimeoutMs", SCOPE.SERVER,
+      """
+      Budget in milliseconds of the leadership hand-off a leader attempts on a graceful shutdown \
+      (arcadedb.ha.leaderHandOffOnShutdown). The candidates are tried in turn within it, each with at most a quarter \
+      of it (never less than 1 s). A transfer to a healthy follower completes in well under a second; the budget only \
+      bounds the case where no follower can take the leadership. When a transfer leaves the cluster without a leader \
+      (the target loses its election), the hand-off waits a few seconds more for a leader to settle, so in the worst \
+      case it can end up to about 6 s after the budget. It is spent inside the shutdown, so the budget plus that \
+      margin has to fit, together with the rest of the shutdown, in the time the process is given to stop: on \
+      Kubernetes the pod's terminationGracePeriodSeconds, 30 s by default, after which the pod is killed. 0 or less \
+      disables the hand-off.""",
+      Long.class, 10_000L),
+
   HA_LOG_SEGMENT_SIZE("arcadedb.ha.logSegmentSize", SCOPE.SERVER,
       "Maximum Raft log segment size (e.g. '64MB', '128MB')", String.class, "64MB"),
 
@@ -3901,6 +3934,36 @@ public enum GlobalConfiguration {
       (topology plus the directed metric) and 20 more once undirected (BOTH) queries are served too, so the worst \
       case at the default is about 830 bytes, or 1.2 KB, per routed edge""",
       Integer.class, 16),
+
+  GAV_AUTO_CREATE("arcadedb.gavAutoCreate", SCOPE.DATABASE,
+      """
+      When true, opening a database that has no Graph Analytical View (GAV/CSR) of its own builds one automatically, named \
+      '_auto', so traversals, counts and the algo.* procedures are accelerated without a CREATE GRAPH ANALYTICAL VIEW. Only \
+      a small graph gets one: it must hold at least one edge, at most arcadedb.gavAutoCreateMaxEdges edges, and its \
+      estimated view must fit in arcadedb.gavAutoCreateMaxHeapPercent of the heap. The view covers every vertex and edge \
+      type, copies no property (topology only), and is kept up to date on every commit (SYNCHRONOUS). Its definition is \
+      not stored in the schema: the decision is taken again at every open, so the view (and its persisted CSR file) goes \
+      away once the graph has grown past the limits or the setting is turned off, and a database with a view created by \
+      hand never gets one. For the same reason DROP GRAPH ANALYTICAL VIEW _auto frees it only until the next open: turn \
+      the setting off for the database to keep it without one. \
+      Like any view, it is persisted on a clean close and reused on the next open when nothing was committed in between \
+      (see arcadedb.gavPersistCsr). The size and memory are checked when the database opens, not while it grows. A \
+      database that keeps ingesting edges pays for keeping the view up to date (the overlay, and a background rebuild \
+      every 10,000 changed edges), so leave the setting off for write-heavy loads (issue #11439)""",
+      Boolean.class, false),
+
+  GAV_AUTO_CREATE_MAX_EDGES("arcadedb.gavAutoCreateMaxEdges", SCOPE.DATABASE,
+      """
+      Largest graph, as its number of edges (every edge type counted), that gets an automatic Graph Analytical View when \
+      arcadedb.gavAutoCreate is on. Checked when the database opens. Lightweight edges have no record and are not counted""",
+      Long.class, 1_000_000L),
+
+  GAV_AUTO_CREATE_MAX_HEAP_PERCENT("arcadedb.gavAutoCreateMaxHeapPercent", SCOPE.DATABASE,
+      """
+      Memory budget of an automatic Graph Analytical View (arcadedb.gavAutoCreate), as a percentage of the maximum heap. \
+      When the view estimated from the vertex and edge counts at open (about 8 bytes per edge, plus 16 bytes per vertex \
+      and 8 more per vertex and edge type) does not fit, no view is built. Checked when the database opens""",
+      Integer.class, 10),
   ;
 
   /**
@@ -4987,8 +5050,9 @@ public enum GlobalConfiguration {
       if (iValue instanceof Class)
         return iValue;
       try {
-        return Class.forName(iValue.toString().trim());
-      } catch (final ClassNotFoundException e) {
+        // not initialized: naming a class in a setting must not run its static initializer
+        return Class.forName(iValue.toString().trim(), false, GlobalConfiguration.class.getClassLoader());
+      } catch (final ClassNotFoundException | LinkageError e) {
         throw new IllegalArgumentException(
             "Value '" + iValue + "' of setting '" + key + "' does not name a class that can be loaded", e);
       }
@@ -5042,8 +5106,8 @@ public enum GlobalConfiguration {
    * fractional one rather than truncating it.
    * <p>
    * Issue #6875: the {@code Integer.parseInt}/{@code Long.parseLong} this replaced threw on {@code "6.7"}, and
-   * both routes into here can carry a fraction - {@code FileUtils.getSizeAsNumber} reads a decimal mantissa as a
-   * {@code float} and keeps only the integral part of the result, and {@code ALTER DATABASE ... SETTING} hands
+   * both routes into here can carry a fraction - {@code FileUtils.getSizeAsNumber} scales a decimal mantissa
+   * exactly and keeps only the integral part of the product, and {@code ALTER DATABASE ... SETTING} hands
    * over whatever an arbitrary SQL expression evaluated to, so an unquoted {@code 6.7} arrives already boxed as a
    * {@code Double}.
    * <p>

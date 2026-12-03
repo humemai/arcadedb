@@ -5505,6 +5505,8 @@ public class PostgresNetworkExecutor extends Thread {
       return refusal.sqlState; // program_limit_exceeded (issue #10228), feature_not_supported (issue #10371)
     if (error instanceof PostgresQueryLanguages.Refusal refusal)
       return refusal.sqlState; // feature_not_supported: a language marker this protocol does not honour
+    if (error instanceof PostgresType.UnsupportedTypeException)
+      return PostgresType.UnsupportedTypeException.SQLSTATE; // feature_not_supported: a parameter type this protocol does not decode
     if (error instanceof PostgresProtocolException protocol && protocol.sqlState != null)
       return protocol.sqlState; // a value or a statement that the protocol layer refuses (fork issues #174 and #175)
     return switch (ErrorCategory.of(error)) {
@@ -5659,9 +5661,10 @@ public class PostgresNetworkExecutor extends Thread {
     // A refused SET/DISCARD is text the protocol layer wrote, with no user data in it, and the explanation is what the
     // client is owed; it is also a client mistake, never a server fault (issue #9327). A refused catalog query is the same: text
     // this server wrote, with at most the relation the client named in it (issue #10371). So is a refused language marker,
-    // with at most the language name the client sent
+    // with at most the language name the client sent. So is a refused parameter type, with only the OID the client sent (issue #12312)
     if (!server.isProductionMode() || cause instanceof PostgresSessionSettings.SettingException
         || cause instanceof PostgresCatalog.Refusal || cause instanceof PostgresQueryLanguages.Refusal
+        || cause instanceof PostgresType.UnsupportedTypeException
         || cause instanceof PostgresProtocolException protocol && protocol.sqlState != null)
       return message;
     // The client no longer sees the text, so the server log is the only copy the operator has. A routine, client-driven

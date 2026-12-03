@@ -181,16 +181,23 @@ class PostgreSQLLongStatementTest extends PostgresWireProtocolTestBase {
     }
   }
 
-  /** The same value as a parameter, which may be far longer than a statement. */
+  /**
+   * The same kind of value as a parameter. A parameter in the text format is read up to {@code NumberUtils.MAX_DECIMAL_TEXT_LENGTH}
+   * characters, the bound that upstream put on every numeric parameter of the wire module (ArcadeData/arcadedb#14614), so this
+   * language reads it too: a value inside the bound is answered as it is, a longer one is refused (the differences page lists it).
+   */
   @Test
-  void theSameValueIsTakenAsAParameter() throws Exception {
+  void aNumericParameterInTheTextFormatIsReadUpToTheUpstreamBound() throws Exception {
+    final String inside = "9".repeat(2_000) + "." + "9".repeat(2_000);
     try (final Connection connection = connect("extended");
         final PreparedStatement run = connection.prepareStatement("SELECT ?::numeric")) {
-      run.setBigDecimal(1, new BigDecimal(LITERAL));
+      run.setBigDecimal(1, new BigDecimal(inside));
       try (final java.sql.ResultSet rows = run.executeQuery()) {
         assertThat(rows.next()).isTrue();
-        assertThat(rows.getString(1)).isEqualTo(LITERAL);
+        assertThat(rows.getString(1)).isEqualTo(inside);
       }
+      run.setBigDecimal(1, new BigDecimal(LITERAL));
+      assertThatThrownBy(run::executeQuery).isInstanceOf(SQLException.class).hasMessageContaining("out of range");
     }
   }
 

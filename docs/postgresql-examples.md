@@ -79,8 +79,8 @@ The page starts from the nine tasks of the timed study on fork issue #13, with s
 | Rolling a transaction back | same | none | openCypher |
 | Committing a transaction | same | none | openCypher |
 | Syntax error | same | none | none |
-| A WHERE with no condition | same | `sql` | none |
-| A DELETE with no condition after WHERE | same | `sql` | none |
+| A WHERE with no condition | same | none | none |
+| A DELETE with no condition after WHERE | same | none | none |
 | Unknown column | same | `sql`, openCypher | none |
 | Unknown table | same | openCypher | none |
 | Duplicate key | same | none | none |
@@ -1861,7 +1861,7 @@ Result:
 
 ### A WHERE with no condition
 
-ArcadeDB `sql` allows `WHERE` as a name, so it reads the last word as an alias of `person` and returns every row. A statement that was cut off after `WHERE` is not an error there.
+A statement that was cut off after `WHERE` is a syntax error in every system. ArcadeDB `sql` refuses it too, since the engine stopped reading a clause keyword without `AS` as an alias.
 
 ArcadeDB `sql`, ArcadeDB `postgresql`, PostgreSQL 18:
 
@@ -1881,19 +1881,9 @@ Result:
 | --- |
 | 42601 |
 
-Result, ArcadeDB `sql` (differs):
-
-| name |
-| --- |
-| Ada |
-| Bo |
-| Cy |
-| Di |
-| Ed |
-
 ### A DELETE with no condition after WHERE
 
-The same alias rule applies to a write: in `sql` this statement deletes every person.
+The same holds for a write: every system refuses the statement, so nothing is deleted.
 
 ArcadeDB `sql`, ArcadeDB `postgresql`, PostgreSQL 18:
 
@@ -1914,12 +1904,6 @@ Result:
 | n |
 | --- |
 | 5 |
-
-Result, ArcadeDB `sql` (differs):
-
-| n |
-| --- |
-| 0 |
 
 ### Unknown column
 
