@@ -334,7 +334,8 @@ class PostgresParameterBindingTest {
         Arrays.asList(java.util.UUID.fromString("a3bb189e-8bf9-3888-9912-ace4e6543002"), null, new java.util.UUID(0, 0)));
 
     for (final PostgresType type : PostgresType.values()) {
-      if (!type.isArrayType())
+      // _bit is listed in pg_type for pgvector-python's register_vector; no value of it is read or written
+      if (!type.isArrayType() || type == PostgresType.ARRAY_BIT)
         continue;
       final List<Object> value = values.get(type);
       assertThat(value).as("a round-trip value for %s", type).isNotNull();
