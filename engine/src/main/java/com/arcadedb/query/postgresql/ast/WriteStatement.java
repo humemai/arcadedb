@@ -22,7 +22,7 @@ package com.arcadedb.query.postgresql.ast;
  * A statement that changes records: {@code INSERT}, {@code UPDATE} or {@code DELETE} (fork issue #29). Each names one table, may
  * return rows ({@code RETURNING}), and is a write whatever it does with the rows: the analysis of the language reports it as one.
  */
-public sealed interface WriteStatement extends Statement permits InsertStatement, UpdateStatement, DeleteStatement {
+public sealed interface WriteStatement extends Statement permits InsertStatement, UpdateStatement, DeleteStatement, MergeStatement {
   /** The table that the statement writes. */
   TableReference.Table table();
 

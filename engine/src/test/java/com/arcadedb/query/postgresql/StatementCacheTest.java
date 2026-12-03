@@ -80,7 +80,7 @@ class StatementCacheTest extends TestHelper {
   @Test
   void aRefusedTextIsNeverKeptAndIsTheSameRefusalEachTime() {
     for (int i = 0; i < 2; i++) {
-      assertThatThrownBy(() -> database.query("postgresql", "MERGE INTO t USING s ON t.a = s.a WHEN MATCHED THEN DELETE"))
+      assertThatThrownBy(() -> database.query("postgresql", "SAVEPOINT a"))
           .isInstanceOfSatisfying(
           PostgreSQLFeatureNotSupportedException.class, e -> assertThat(e.getSqlState()).isEqualTo("0A000"));
       assertThatThrownBy(() -> database.query("postgresql", "SELECTX 1")).isInstanceOfSatisfying(PostgreSQLSyntaxException.class,

@@ -37,6 +37,7 @@ import com.arcadedb.query.postgresql.PostgreSQLReferenceException;
 import com.arcadedb.query.postgresql.ast.DeleteStatement;
 import com.arcadedb.query.postgresql.ast.Expression;
 import com.arcadedb.query.postgresql.ast.InsertStatement;
+import com.arcadedb.query.postgresql.ast.MergeStatement;
 import com.arcadedb.query.postgresql.ast.Name;
 import com.arcadedb.query.postgresql.ast.SelectItem;
 import com.arcadedb.query.postgresql.ast.SelectStatement;
@@ -120,7 +121,11 @@ public final class WritePlanner {
   }
 
   /** The columns and the expressions of a {@code RETURNING} list. */
-  private record Returning(List<PostgreSQLResultSet.Column> columns, List<Evaluable> outputs) {
+  private record Returning(List<PostgreSQLResultSet.Column> columns, List<Evaluable> outputs, int xmaxSlot) {
+    Returning(final List<PostgreSQLResultSet.Column> columns, final List<Evaluable> outputs) {
+      this(columns, outputs, -1);
+    }
+
     boolean present() {
       return !outputs.isEmpty();
     }
@@ -183,6 +188,13 @@ public final class WritePlanner {
     }
     if (statement instanceof UpdateStatement update)
       return update(update);
+    if (statement instanceof MergeStatement merge) {
+      // the join reads the table
+      final Table table = resolveTable(merge.table(), "MERGE");
+      SecurityHelper.requireReadOfTable((DatabaseInternal) database, table.documentType(), true,
+          merge.table().name().get(merge.table().name().size() - 1).value());
+      return merge(merge);
+    }
     return delete((DeleteStatement) statement);
   }
 
@@ -298,7 +310,7 @@ public final class WritePlanner {
     if (upsert != null)
       steps.add(upsert.describe());
 
-    final Returning returning = returning(insert.returning(), shape);
+    final Returning returning = returning(insert.returning(), shape, true);
     if (returning.present())
       steps.add("RETURNING " + returning.columns().size() + " column(s)");
 
@@ -353,7 +365,7 @@ public final class WritePlanner {
               if (updated != null) {
                 made++;
                 if (returning.present())
-                  returned.add(project(returning, shape.rowOf(updated)));
+                  returned.add(project(returning, shape.rowOf(updated), UPDATED));
               }
               continue;
             }
@@ -371,27 +383,12 @@ public final class WritePlanner {
             upsert.inserted(table, db, edge);
           made++;
           if (returning.present())
-            returned.add(project(returning, shape.rowOf(edge)));
+            returned.add(project(returning, shape.rowOf(edge), INSERTED));
         }
         return answer(db, returning, returned, made, steps);
       }
       for (final Object[] values : rows) {
-        final MutableDocument record = table.kind() == Table.Kind.VERTEX ? db.newVertex(table.name())
-            : db.newDocument(table.name());
-        final Set<String> given = new HashSet<>();
-        for (int i = 0; i < values.length; i++) {
-          final Column column = targets.get(i);
-          if (values[i] == DEFAULT)
-            continue;
-          given.add(column.property());
-          if (values[i] != null)
-            record.set(column.property(), toEngine(db, table, column, values[i]));
-          else
-            setNull(table, record, column);
-        }
-        applyDefaults(table, record, given);
-        requireValues(table, record);
-        record.validate();
+        final MutableDocument record = newRecord(db, table, targets, values);
         if (upsert != null) {
           final Document conflicting = upsert.find(db, table, record);
           if (conflicting != null) {
@@ -401,7 +398,7 @@ public final class WritePlanner {
             if (updated != null) {
               written++;
               if (returning.present())
-                returned.add(project(returning, shape.rowOf(updated)));
+                returned.add(project(returning, shape.rowOf(updated), UPDATED));
             }
             continue;
           }
@@ -414,10 +411,30 @@ public final class WritePlanner {
           upsert.inserted(table, db, record);
         written++;
         if (returning.present())
-          returned.add(project(returning, shape.rowOf(record)));
+          returned.add(project(returning, shape.rowOf(record), INSERTED));
       }
       return answer(db, returning, returned, written, steps);
     });
+  }
+
+  /** The record that a row of values makes, checked but not saved. */
+  private MutableDocument newRecord(final Database db, final Table table, final List<Column> targets, final Object[] values) {
+    final MutableDocument record = table.kind() == Table.Kind.VERTEX ? db.newVertex(table.name()) : db.newDocument(table.name());
+    final Set<String> given = new HashSet<>();
+    for (int i = 0; i < values.length; i++) {
+      final Column column = targets.get(i);
+      if (values[i] == DEFAULT)
+        continue;
+      given.add(column.property());
+      if (values[i] != null)
+        record.set(column.property(), toEngine(db, table, column, values[i]));
+      else
+        setNull(table, record, column);
+    }
+    applyDefaults(table, record, given);
+    requireValues(table, record);
+    record.validate();
+    return record;
   }
 
   /**
@@ -1160,6 +1177,254 @@ public final class WritePlanner {
     });
   }
 
+  // ------------------------------------------------------------------------------------------------ MERGE
+
+  /**
+   * One {@code WHEN} clause of a {@code MERGE}, planned: its condition and its values are outputs of the query that reads the rows,
+   * by position in the row it gives.
+   */
+  private static final class Branch {
+    final MergeStatement.When when;
+    int         condition = -1;
+    List<Column> columns  = List.of();
+    int[]       slots     = new int[0];
+    PgType[]    types     = new PgType[0];
+    final Set<Integer> parameterColumns = new HashSet<>();
+
+    Branch(final MergeStatement.When when) {
+      this.when = when;
+    }
+  }
+
+  /**
+   * {@code MERGE}: the rows of the source are joined with the table by the {@code ON} condition, and for each row the first
+   * {@code WHEN} clause whose match kind and {@code AND} condition fit decides what happens. Every condition and value is an output
+   * of the query that reads the rows, so all are read as the statement began, and the changes follow. A row of the table that two
+   * rows of the source reach is changed or deleted once only: a second change is {@code 21000}, as in PostgreSQL. A
+   * {@code NOT MATCHED BY SOURCE} clause reads the rows of the table that no row of the source matches with a second query.
+   */
+  private WritePlan merge(final MergeStatement merge) {
+    final Table table = resolveTable(merge.table(), "MERGE");
+    if (table.kind() == Table.Kind.EDGE)
+      throw new PostgreSQLFeatureNotSupportedException("MERGE into the edge table " + table.name() + " is not supported",
+          "Write INSERT ... ON CONFLICT, UPDATE and DELETE on the link table");
+    final Column identity = table.identityColumn();
+    if (identity == null)
+      throw new PostgreSQLFeatureNotSupportedException("MERGE needs the record id column, which " + table.name() + " does not have",
+          "Write INSERT ... ON CONFLICT, UPDATE and DELETE instead");
+    final var position = merge.position();
+    final String relation = relationOf(merge.table(), table);
+    final TableSource shape = new TableSource(database, table, relation, false);
+    final Returning noReturning = returning(List.of(), shape);
+
+    final Expression rid = new Expression.ColumnRef(position, List.of(new Name(position, relation, true)),
+        new Name(position, identity.name(), true));
+    final List<SelectItem> joinedItems = new ArrayList<>();
+    final List<SelectItem> orphanItems = new ArrayList<>();
+    joinedItems.add(new SelectItem.Projection(position, rid, new Name(position, "__rid", true)));
+    orphanItems.add(new SelectItem.Projection(position, rid, new Name(position, "__rid", true)));
+
+    final List<Branch> branches = new ArrayList<>();
+    boolean joined = false;
+    boolean orphans = false;
+    boolean unmatched = false;
+    for (final MergeStatement.When when : merge.whens()) {
+      final Branch branch = new Branch(when);
+      branches.add(branch);
+      final boolean orphan = when.match() == MergeStatement.Match.NOT_MATCHED_BY_SOURCE;
+      final List<SelectItem> items = orphan ? orphanItems : joinedItems;
+      if (orphan)
+        orphans = true;
+      else
+        joined = true;
+      if (when.match() == MergeStatement.Match.NOT_MATCHED_BY_TARGET)
+        unmatched = true;
+      if (when.condition() != null) {
+        branch.condition = items.size();
+        items.add(new SelectItem.Projection(position, when.condition(), new Name(position, "__when" + branch.condition, true)));
+      }
+      if (when.action() instanceof MergeStatement.Update update) {
+        final List<Column> columns = new ArrayList<>();
+        final List<Integer> slots = new ArrayList<>();
+        for (final UpdateStatement.Assignment assignment : update.assignments()) {
+          final Column column = table.column(identifier(assignment.column()));
+          if (columns.contains(column))
+            throw new PostgreSQLEvaluationException("42601", "multiple assignments to the same column \"" + column.name() + "\"");
+          if ((column.isSynthetic() || column.isGeneratedAlways()) && !assignment.value().isDefault())
+            throw new PostgreSQLEvaluationException("428C9", "column \"" + column.name() + "\" can only be updated to DEFAULT. Detail: Column \""
+                + column.name() + "\" is an identity column defined as GENERATED ALWAYS.");
+          columns.add(column);
+          slots.add(mergeValue(items, position, assignment.value(), column, branch, columns.size() - 1));
+        }
+        branch.columns = columns;
+        branch.slots = slots.stream().mapToInt(Integer::intValue).toArray();
+      } else if (when.action() instanceof MergeStatement.Insert insert && !insert.defaultValues()) {
+        final List<Column> columns = new ArrayList<>();
+        for (final Name name : insert.columns()) {
+          final Column column = table.column(identifier(name));
+          if (columns.contains(column))
+            throw new PostgreSQLEvaluationException("42701", "column \"" + column.name() + "\" specified more than once");
+          columns.add(column);
+        }
+        if (columns.isEmpty()) {
+          final List<Column> all = table.insertColumns();
+          if (insert.values().size() > all.size())
+            throw new PostgreSQLEvaluationException("42601", "INSERT has more expressions than target columns");
+          columns.addAll(all.subList(0, insert.values().size()));
+        }
+        final List<Integer> slots = new ArrayList<>();
+        for (int i = 0; i < columns.size(); i++)
+          slots.add(mergeValue(items, position, insert.values().get(i), columns.get(i), branch, i));
+        branch.columns = columns;
+        branch.slots = slots.stream().mapToInt(Integer::intValue).toArray();
+      }
+    }
+
+    // the rows of the source, each with the row of the table it matches, if any
+    final SelectPlan joinedPlan = !joined ? null : selectPlanner.plan(new SelectStatement(position, false, List.of(), joinedItems,
+        List.of(new TableReference.Join(position, merge.source(), unmatched ? TableReference.JoinType.LEFT : TableReference.JoinType.INNER,
+            merge.table(), merge.on(), List.of())), null, List.of(), null, List.of(), null, null));
+    // the rows of the table that no row of the source matches
+    SelectPlan orphanPlan = null;
+    if (orphans) {
+      final Expression none = new Expression.UnaryOp(position, Expression.UnaryOperator.NOT, new Expression.Exists(position,
+          new SelectStatement(position, false, List.of(), List.of(new SelectItem.Projection(position,
+              new Expression.IntegerLiteral(position, java.math.BigInteger.ONE), null)), List.of(merge.source()), merge.on(),
+              List.of(), null, List.of(), null, null)));
+      orphanPlan = selectPlanner.plan(new SelectStatement(position, false, List.of(), orphanItems, List.of(merge.table()), none,
+          List.of(), null, List.of(), null, null));
+    }
+
+    for (final Branch branch : branches) {
+      final SelectPlan plan = branch.when.match() == MergeStatement.Match.NOT_MATCHED_BY_SOURCE ? orphanPlan : joinedPlan;
+      branch.types = new PgType[branch.columns.size()];
+      for (int i = 0; i < branch.types.length; i++) {
+        if (branch.slots[i] < 0)
+          continue;
+        final String typeName = plan.columns().get(branch.slots[i]).typeName();
+        final PgType type = PgType.byName(List.of(typeName));
+        branch.types[i] = type != null ? type : PgType.ARRAY;
+        // a bare parameter takes the type of its column, as in the SET list of a plain UPDATE
+        if (branch.parameterColumns.contains(i) && takesColumnType(branch.types[i]))
+          branch.types[i] = PgType.UNKNOWN;
+        Assignments.check(branch.types[i], typeName, branch.columns.get(i));
+      }
+    }
+
+    final List<String> steps = new ArrayList<>();
+    steps.add("MERGE INTO " + table.name() + ": " + branches.size() + " WHEN clause(s)");
+    for (final SelectPlan plan : new SelectPlan[] { joinedPlan, orphanPlan })
+      if (plan != null)
+        for (final String line : plan.steps())
+          steps.add("  " + line);
+    final SelectPlan readJoined = joinedPlan;
+    final SelectPlan readOrphans = orphanPlan;
+
+    return new WritePlan(steps, List.of(), db -> {
+      // every row is read before the first change, so the clauses see the table and the source as the statement found them
+      final List<Object[]> joinedRows = readRows(db, readJoined);
+      final List<Object[]> orphanRows = readRows(db, readOrphans);
+      final Set<RID> affected = new HashSet<>();
+      long count = 0;
+      for (final Object[] row : joinedRows)
+        count += mergeRow(db, table, branches, row, row[0] != null ? MergeStatement.Match.MATCHED
+            : MergeStatement.Match.NOT_MATCHED_BY_TARGET, affected);
+      for (final Object[] row : orphanRows)
+        count += mergeRow(db, table, branches, row, MergeStatement.Match.NOT_MATCHED_BY_SOURCE, affected);
+      return answer(db, noReturning, List.of(), count, steps);
+    });
+  }
+
+  /** The output at {@code items.size()} that gives a value, or {@code -1} for {@code DEFAULT}. */
+  private int mergeValue(final List<SelectItem> items, final com.arcadedb.query.postgresql.ast.SourcePosition position,
+      final WriteValue value, final Column column, final Branch branch, final int index) {
+    if (value.isDefault())
+      return -1;
+    // a bare parameter takes the type of its column before the query is planned
+    if (value.expression() instanceof Expression.ParameterRef reference) {
+      if (column.type().isArray())
+        parameters.inferDescribedArray(reference.index(), Assignments.arrayName(column));
+      else
+        parameters.inferDescribed(reference.index(), Assignments.typeOf(column));
+      branch.parameterColumns.add(index);
+    }
+    final int slot = items.size();
+    items.add(new SelectItem.Projection(position, value.expression(), new Name(position, "__v" + slot, true)));
+    return slot;
+  }
+
+  private static List<Object[]> readRows(final Database db, final SelectPlan plan) {
+    final List<Object[]> rows = new ArrayList<>();
+    if (plan == null)
+      return rows;
+    final List<String> keys = PostgreSQLResultSet.uniqueKeys(plan.columns());
+    try (final ResultSet resultSet = plan.execute(db)) {
+      while (resultSet.hasNext()) {
+        final Result result = resultSet.next();
+        final Object[] row = new Object[keys.size()];
+        for (int i = 0; i < row.length; i++)
+          row[i] = result.getProperty(keys.get(i));
+        rows.add(row);
+      }
+    }
+    return rows;
+  }
+
+  /** What the first clause that fits a row does to it; the number of records it inserted, changed, or deleted. */
+  private long mergeRow(final Database db, final Table table, final List<Branch> branches, final Object[] row,
+      final MergeStatement.Match match, final Set<RID> affected) {
+    for (final Branch branch : branches) {
+      if (branch.when.match() != match || branch.condition >= 0 && !Boolean.TRUE.equals(row[branch.condition]))
+        continue;
+      final MergeStatement.Action action = branch.when.action();
+      if (action instanceof MergeStatement.DoNothing)
+        return 0;
+      if (action instanceof MergeStatement.Insert) {
+        final Object[] values = mergeValues(branch, row);
+        final MutableDocument record = newRecord(db, table, branch.columns, values);
+        checkUnique(db, record, null);
+        record.save();
+        return 1;
+      }
+      final RID rid = new RID(row[0].toString());
+      if (!affected.add(rid))
+        throw new PostgreSQLEvaluationException("21000", "MERGE command cannot affect row a second time. Hint: Ensure that not more "
+            + "than one source row matches any one target row.");
+      final Document found = db.lookupByRID(rid, true).asDocument();
+      if (action instanceof MergeStatement.Delete) {
+        if (!linkKeys.isEmpty() && found instanceof Vertex vertex)
+          for (final Edge link : linkKeys.beforeDelete(db, Map.of(vertex.getIdentity(), vertex)))
+            link.delete();
+        if (found instanceof Edge edge)
+          edge.delete();
+        else
+          db.deleteRecord(found);
+        return 1;
+      }
+      final Object[] set = mergeValues(branch, row);
+      if (!linkKeys.isEmpty()) {
+        final List<LinkKeys.Change> keyChanges = new ArrayList<>();
+        addKeyChanges(keyChanges, db, table, found, branch.columns, set);
+        linkKeys.beforeUpdate(db, keyChanges);
+      }
+      final MutableDocument record = found.modify();
+      final Set<String> changed = applySet(db, table, record, branch.columns, set);
+      requireValues(table, record);
+      record.validate();
+      checkUnique(db, record, changed);
+      record.save();
+      return 1;
+    }
+    return 0;
+  }
+
+  private static Object[] mergeValues(final Branch branch, final Object[] row) {
+    final Object[] values = new Object[branch.columns.size()];
+    for (int i = 0; i < values.length; i++)
+      values[i] = branch.slots[i] < 0 ? DEFAULT : Assignments.convert(row[branch.slots[i]], branch.types[i], branch.columns.get(i));
+    return values;
+  }
+
   // ------------------------------------------------------------------------------------------------ values and checks
 
   /**
@@ -1300,7 +1565,25 @@ public final class WritePlanner {
   // ------------------------------------------------------------------------------------------------ RETURNING and the answer
 
   private Returning returning(final List<SelectItem> items, final TableSource shape) {
-    final RelationScope scope = new RelationScope(shape.columns(), catalog);
+    return returning(items, shape, false);
+  }
+
+  /** The value of {@code xmax} in the row that an {@code INSERT} inserted: PostgreSQL has no transaction that deleted or locked it. */
+  private static final long INSERTED = 0;
+  /** In a row that {@code ON CONFLICT DO UPDATE} changed: any other value, as PostgreSQL gives the transaction that updated it. */
+  private static final long UPDATED  = 1;
+
+  /**
+   * @param xmax whether the system column {@code xmax} can be read, as {@code RETURNING (xmax = 0) AS inserted} tells an inserted row
+   *             from one that {@code ON CONFLICT DO UPDATE} changed. A column of the table that is called {@code xmax} comes first
+   */
+  private Returning returning(final List<SelectItem> items, final TableSource shape, final boolean xmax) {
+    final List<RelationSource.Field> fields = new ArrayList<>(shape.columns());
+    final int xmaxSlot = xmax ? fields.size() : -1;
+    if (xmax)
+      fields.add(new RelationSource.Field(shape.columns().isEmpty() ? "" : shape.columns().get(0).relation(), "xmax", PgType.INT8,
+          "int8", true, false, RelationSource.RecordIds.NONE));
+    final RelationScope scope = new RelationScope(fields, catalog);
     final ExpressionCompiler compiler = new ExpressionCompiler(scope, parameters);
     final List<Evaluable> outputs = new ArrayList<>();
     final List<String> names = new ArrayList<>();
@@ -1324,7 +1607,7 @@ public final class WritePlanner {
       columns.add(origin == null ? new PostgreSQLResultSet.Column(names.get(i), outputs.get(i).typeName())
           : new PostgreSQLResultSet.Column(names.get(i), outputs.get(i).typeName(), origin.table(), origin.ordinal()));
     }
-    return new Returning(columns, outputs);
+    return new Returning(columns, outputs, xmaxSlot);
   }
 
   /** RETURNING of {@code UPDATE ... FROM} or {@code DELETE ... USING}: the columns of the target only, the rows of the items are gone by then. */
@@ -1336,6 +1619,14 @@ public final class WritePlanner {
           + " item of " + form + " is not supported by the postgresql language (" + e.getMessage() + ")",
           "Return the columns of the changed table, and join the other table in the query that reads them");
     }
+  }
+
+  private static Object[] project(final Returning returning, final Object[] row, final long xmax) {
+    if (returning.xmaxSlot() < 0)
+      return project(returning, row);
+    final Object[] read = Arrays.copyOf(row, returning.xmaxSlot() + 1);
+    read[returning.xmaxSlot()] = xmax;
+    return project(returning, read);
   }
 
   private static Object[] project(final Returning returning, final Object[] row) {
