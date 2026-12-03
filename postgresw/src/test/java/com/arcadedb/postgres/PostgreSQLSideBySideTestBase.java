@@ -217,24 +217,36 @@ abstract class PostgreSQLSideBySideTestBase extends PostgresWireProtocolTestBase
    * what it printed. The latest psycopg, SQLAlchemy, and asyncpg, from PyPI, with uv.
    */
   protected void python(final GenericContainer<?> postgres, final String script) throws Exception {
+    python(postgres, script, List.of());
+  }
+
+  /** As {@link #python(GenericContainer, String)}, with more packages of PyPI for the script. */
+  protected void python(final GenericContainer<?> postgres, final String script, final List<String> packages) throws Exception {
     Testcontainers.exposeHostPorts(getServerPostgresPort(), postgres.getMappedPort(5432));
     try (final GenericContainer<?> python = new GenericContainer<>(PYTHON_IMAGE)
         .withCreateContainerCmdModifier(cmd -> cmd.withEntrypoint("sleep", "infinity"))) {
       python.start();
       python.execInContainer("mkdir", "-p", "/work");
       python.copyFileToContainer(Transferable.of(script), "/work/clients.py");
-      final String expected = script(python, "host=host.testcontainers.internal port=" + postgres.getMappedPort(5432)
+      final String expected = script(python, packages, "host=host.testcontainers.internal port=" + postgres.getMappedPort(5432)
           + " dbname=sidebyside user=postgres password=" + PASSWORD + " sslmode=disable");
-      final String actual = script(python, "host=host.testcontainers.internal port=" + getServerPostgresPort() + " dbname="
+      final String actual = script(python, packages, "host=host.testcontainers.internal port=" + getServerPostgresPort() + " dbname="
           + getDatabaseName() + " user=root password=" + DEFAULT_PASSWORD_FOR_TESTS
           + " sslmode=disable options='-c arcadedb.language=postgresql'");
       assertThat(actual).isEqualTo(expected);
     }
   }
 
-  private static String script(final GenericContainer<?> python, final String connection) throws Exception {
-    final Container.ExecResult result = python.execInContainer("uv", "run", "--no-project", "--with", "psycopg[binary]", "--with",
-        "sqlalchemy", "--with", "asyncpg", "python", "-I", "/work/clients.py", connection);
+  private static String script(final GenericContainer<?> python, final List<String> packages, final String connection)
+      throws Exception {
+    final List<String> command = new ArrayList<>(
+        List.of("uv", "run", "--no-project", "--with", "psycopg[binary]", "--with", "sqlalchemy", "--with", "asyncpg"));
+    for (final String extra : packages) {
+      command.add("--with");
+      command.add(extra);
+    }
+    command.addAll(List.of("python", "-I", "/work/clients.py", connection));
+    final Container.ExecResult result = python.execInContainer(command.toArray(new String[0]));
     assertThat(result.getExitCode()).as(connection + "\n" + result.getStdout() + "\n" + result.getStderr()).isZero();
     return result.getStdout();
   }
