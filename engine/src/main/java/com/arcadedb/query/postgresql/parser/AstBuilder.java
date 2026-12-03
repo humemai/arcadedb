@@ -292,6 +292,8 @@ final class AstBuilder {
     final List<AlterTableStatement.Action> actions = new ArrayList<>();
     if (context.newName != null)
       actions.add(new AlterTableStatement.RenameTable(name(context.newName)));
+    else if (context.RENAME() != null && context.CONSTRAINT() != null)
+      actions.add(new AlterTableStatement.RenameConstraint(name(context.from), name(context.to)));
     else if (context.RENAME() != null)
       actions.add(new AlterTableStatement.RenameColumn(name(context.from), name(context.to)));
     for (final AlterTableActionContext action : context.actions) {

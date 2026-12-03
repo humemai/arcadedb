@@ -107,6 +107,7 @@ public final class AstPrinter {
       case AlterTableStatement.DropColumn drop -> "DROP COLUMN " + (drop.ifExists() ? "IF EXISTS " : "") + print(drop.column())
           + (drop.cascade() ? " CASCADE" : "");
       case AlterTableStatement.RenameColumn rename -> "RENAME COLUMN " + print(rename.from()) + " TO " + print(rename.to());
+      case AlterTableStatement.RenameConstraint rename -> "RENAME CONSTRAINT " + print(rename.from()) + " TO " + print(rename.to());
       case AlterTableStatement.RenameTable rename -> "RENAME TO " + print(rename.to());
       case AlterTableStatement.SetType set -> "ALTER COLUMN " + print(set.column()) + " TYPE " + print(set.type())
           + (set.using() == null ? "" : " USING (" + print(set.using()) + ")");

@@ -352,6 +352,7 @@ unsupportedConstraintOption
 alterTableStmt
   : ALTER TABLE unsupportedAlterTarget skipRest
   // a rename of a column, or of the table, is a statement of its own
+  | ALTER TABLE (IF EXISTS)? ONLY? table=qualifiedName RENAME CONSTRAINT from=colId TO to=colId
   | ALTER TABLE (IF EXISTS)? ONLY? table=qualifiedName RENAME COLUMN? from=colId TO to=colId
   | ALTER TABLE (IF EXISTS)? ONLY? table=qualifiedName RENAME TO newName=colId
   | ALTER TABLE (IF EXISTS)? ONLY? table=qualifiedName actions+=alterTableAction (COMMA actions+=alterTableAction)*
@@ -376,7 +377,7 @@ alterTableAction
   ;
 
 unsupportedAlterAction
-  : RENAME CONSTRAINT | SET | RESET | OWNER | VALIDATE | ENABLE | DISABLE | ATTACH | DETACH | INHERIT
+  : SET | RESET | OWNER | VALIDATE | ENABLE | DISABLE | ATTACH | DETACH | INHERIT
   | NO | CLUSTER | REPLICA
   | FORCE | OF | NOT OF
   | ALTER CONSTRAINT

@@ -200,6 +200,8 @@ public final class AlterTablePlan {
       case AlterTableStatement.DropConstraint ignored -> true;
       case AlterTableStatement.RenameColumn ignored -> true;
       case AlterTableStatement.SetType ignored -> true;
+      // only the names change
+      case AlterTableStatement.RenameConstraint ignored -> false;
       // the engine moves the files of the type, and no row changes
       case AlterTableStatement.RenameTable ignored -> false;
       case AlterTableStatement.AddConstraint ignored -> true;
@@ -225,6 +227,9 @@ public final class AlterTablePlan {
       } else if (action instanceof AlterTableStatement.RenameColumn rename) {
         renameColumn(typeName, rename);
         reshaped = true;
+      } else if (action instanceof AlterTableStatement.RenameConstraint rename) {
+        renameConstraint(typeName, rename);
+        return;
       } else if (action instanceof AlterTableStatement.RenameTable rename) {
         renameTable(found, rename);
         return;
@@ -267,6 +272,9 @@ public final class AlterTablePlan {
         // done above
       }
       case AlterTableStatement.RenameColumn ignored -> {
+        // done above
+      }
+      case AlterTableStatement.RenameConstraint ignored -> {
         // done above
       }
       case AlterTableStatement.AddColumn add -> {
@@ -671,10 +679,15 @@ public final class AlterTablePlan {
         return;
       throw PostgreSQLEvaluationException.duplicateColumn(name, table.name());
     }
-    if (CreateTablePlan.serialType(column.type()) != null)
-      throw refused("ADD COLUMN of a serial column", column.position(), "Declare the serial column in CREATE TABLE");
-    final CreateTablePlan.Spec spec = new CreateTablePlan.Spec(name, column.position(), CreateTablePlan.type(column.type()));
-    boolean defaultSeen = false;
+    final CreateTablePlan.Mapped serial = CreateTablePlan.serialType(column.type());
+    final CreateTablePlan.Spec spec = new CreateTablePlan.Spec(name, column.position(),
+        serial != null ? serial : CreateTablePlan.type(column.type()));
+    // as in CREATE TABLE: serial is a default of its own and says NOT NULL
+    if (serial != null) {
+      spec.counted = CreateTablePlan.Counted.SERIAL;
+      spec.notNull = true;
+    }
+    boolean defaultSeen = serial != null;
     for (final CreateTableStatement.Constraint constraint : column.constraints())
       switch (constraint.kind()) {
       case NOT_NULL, NULL -> {
@@ -686,6 +699,8 @@ public final class AlterTablePlan {
         spec.nullable |= !required;
       }
       case DEFAULT -> {
+        if (spec.counted == CreateTablePlan.Counted.ALWAYS || spec.counted == CreateTablePlan.Counted.BY_DEFAULT)
+          throw CreateTablePlan.defaultAndIdentity(table.name(), name);
         if (defaultSeen)
           throw new PostgreSQLEvaluationException("42601",
               "multiple default values specified for column \"" + name + "\" of table \"" + table.name() + "\"");
@@ -697,8 +712,20 @@ public final class AlterTablePlan {
           constraint.position(), constraint.kind(), constraint.name(),
           constraint.kind() == CreateTableStatement.Kind.CHECK ? List.of() : List.of(column.name()), constraint.value(),
           constraint.reference(), constraint.text()));
-      case IDENTITY_ALWAYS, IDENTITY_BY_DEFAULT -> throw refused("ADD COLUMN of an identity column", constraint.position(),
-          "Declare the identity column in CREATE TABLE");
+      case IDENTITY_ALWAYS, IDENTITY_BY_DEFAULT -> {
+        if (spec.counted == CreateTablePlan.Counted.ALWAYS || spec.counted == CreateTablePlan.Counted.BY_DEFAULT)
+          throw new PostgreSQLEvaluationException("42601",
+              "multiple identity specifications for column \"" + name + "\" of table \"" + table.name() + "\"");
+        if (defaultSeen)
+          throw CreateTablePlan.defaultAndIdentity(table.name(), name);
+        if (!CreateTablePlan.COUNTED_TYPES.containsKey(spec.mapped.type()))
+          throw new PostgreSQLEvaluationException("22023", "identity column type must be smallint, integer, or bigint");
+        if (spec.nullable)
+          throw CreateTablePlan.conflictingNull(table.name(), name);
+        spec.notNull = true;
+        spec.counted = constraint.kind() == CreateTableStatement.Kind.IDENTITY_ALWAYS ? CreateTablePlan.Counted.ALWAYS
+            : CreateTablePlan.Counted.BY_DEFAULT;
+      }
       }
     if (spec.literal != null)
       declarations.readDefault(spec);
@@ -710,7 +737,10 @@ public final class AlterTablePlan {
       final Map<String, State> changed) {
     final CreateTablePlan.Spec own = added.get(name.value());
     if (own != null)
-      return changed.computeIfAbsent(own.name, property -> new State(property, own.mapped, null, own.notNull));
+      return changed.computeIfAbsent(own.name, property -> new State(property, own.mapped,
+          own.counted == CreateTablePlan.Counted.ALWAYS ? Column.ALWAYS
+              : own.counted == CreateTablePlan.Counted.BY_DEFAULT ? Column.BY_DEFAULT : null,
+          own.notNull));
     final Column column = table.findColumn(CreateTablePlan.identifier(name));
     if (column == null)
       throw new PostgreSQLEvaluationException("42703",
@@ -741,7 +771,7 @@ public final class AlterTablePlan {
                 + " does not declare,", spec.position,
                 "Remove the property first, in the sql language: {sql}UPDATE `" + type.getName() + "` REMOVE `" + spec.name
                     + "`");
-          if (spec.notNull && spec.literal == null)
+          if (spec.notNull && spec.literal == null && spec.counted == null)
             throw containsNull(table, spec.name);
         }
         for (final String property : required)
@@ -785,6 +815,7 @@ public final class AlterTablePlan {
     final String typeName = type.getName();
     final Supplier<DocumentType> now = () -> database.getSchema().getType(typeName);
     final Map<CreateTablePlan.Spec, Property> created = new LinkedHashMap<>();
+    final Map<String, String> counters = new LinkedHashMap<>();
     for (final CreateTablePlan.Spec spec : added.values()) {
       // NOT NULL is set once every row has its value
       final boolean mandatory = spec.notNull;
@@ -793,6 +824,14 @@ public final class AlterTablePlan {
       spec.notNull = mandatory;
       created.put(spec, property);
       undo.push(() -> now.get().dropProperty(spec.name));
+      if (spec.counted != null) {
+        // the counter of a serial or identity column, which the rows that exist take their values from
+        final String counter = Sequences.create(database, table.name(), spec.name,
+            CreateTablePlan.COUNTED_TYPES.get(spec.mapped.type()));
+        counters.put(spec.name, counter);
+        undo.push(() -> Sequences.drop(database, List.of(counter)));
+        property.setDefaultValue(Sequences.defaultDefinition(counter));
+      }
     }
     for (final CreateTablePlan.Spec spec : defaults.values()) {
       final Property property = type.getPolymorphicPropertyIfExists(spec.name);
@@ -805,21 +844,24 @@ public final class AlterTablePlan {
         replacedCounters.add(counter);
     }
 
-    setCustomValue(typeName, TableDefinition.CUSTOM_KEY, changed(definition, added, defaults).toJson());
+    setCustomValue(typeName, TableDefinition.CUSTOM_KEY, changed(table.name(), definition, added, defaults).toJson());
 
     for (final Map.Entry<String, Boolean> each : notNull.entrySet())
       setNotNull(typeName, each.getKey(), each.getValue());
 
-    write(table, type, added, required);
+    write(table, type, added, required, counters);
     if (!later.isEmpty()) {
       // the undo of these columns drops them, so their defaults need none of their own
       for (final CreateTablePlan.Spec spec : later.values()) {
         final Property property = type.getPolymorphicPropertyIfExists(spec.name);
         property.setDefaultValue(null);
         CreateTablePlan.setDefault(property, spec);
+        // a serial column of this statement that gets another default no longer needs its counter
+        if (counters.containsKey(spec.name))
+          replacedCounters.add(counters.get(spec.name));
       }
       setCustomValue(typeName, TableDefinition.CUSTOM_KEY,
-          changed(TableDefinition.of(now.get()), Map.of(), later).toJson());
+          changed(table.name(), TableDefinition.of(now.get()), Map.of(), later).toJson());
     }
     created.forEach((spec, property) -> {
       if (spec.notNull) {
@@ -1237,14 +1279,109 @@ public final class AlterTablePlan {
       // sql dropped the index of the key: it is no key any more
     }
     // a NOT NULL has a name in PostgreSQL, the one written or table_column_not_null, which stays through a rename
-    final boolean required = type.getPropertyNames().stream().anyMatch(each -> type.getPropertyIfExists(each).isNotNull());
-    if (keptNotNullNames(type).contains(name)
-        || required && name.startsWith(table.name() + "_") && name.matches("(?s).*_not_null[0-9]*"))
-      throw refused("DROP CONSTRAINT of " + name + ", the name of a NOT NULL,", statement.position(),
-          "Name the column instead: ALTER TABLE " + table.name() + " ALTER COLUMN ... DROP NOT NULL");
+    final String notNullColumn = notNullColumnOf(table, type, name);
+    if (notNullColumn != null) {
+      if (table.primaryKey() != null && table.primaryKey().columns().contains(notNullColumn))
+        throw new PostgreSQLEvaluationException("42P16", "column \"" + notNullColumn + "\" is in a primary key");
+      final Column column = table.findColumn(Identifier.quoted(notNullColumn));
+      if (column != null && column.identityGeneration() != null)
+        throw new PostgreSQLEvaluationException("42601",
+            "column \"" + notNullColumn + "\" of relation \"" + table.name() + "\" is an identity column");
+      forgetNotNullNames(typeName, notNullColumn);
+      setNotNull(typeName, notNullColumn, false);
+      return;
+    }
+    if (keptNotNullNames(type).contains(name))
+      throw refused("DROP CONSTRAINT of " + name + ", the name of a NOT NULL that no column is recorded for,",
+          statement.position(), "Name the column instead: ALTER TABLE " + table.name() + " ALTER COLUMN ... DROP NOT NULL");
     if (!drop.ifExists())
       throw new PostgreSQLEvaluationException("42704",
           "constraint \"" + name + "\" of relation \"" + table.name() + "\" does not exist");
+  }
+
+  /**
+   * {@code RENAME CONSTRAINT}: a primary key, a unique constraint, a foreign key, a check, or the name of a {@code NOT NULL}. As in
+   * PostgreSQL, the name of a key is the one of its index too, so that no relation may have it; any other name has to be free among
+   * the constraints of the table.
+   */
+  private void renameConstraint(final String typeName, final AlterTableStatement.RenameConstraint rename) {
+    final Table table = current(typeName);
+    final DocumentType type = table.documentType();
+    final TableDefinition definition = TableDefinition.of(type);
+    final String from = rename.from().value();
+    final String to = rename.to().value();
+
+    final Table.Key primary = definition.primaryKey() != null && definition.primaryKey().name().equals(from)
+        ? definition.primaryKey() : null;
+    final boolean unique = definition.uniqueKeys().stream().anyMatch(key -> key.name().equals(from));
+    final boolean link = definition.foreignKeys().containsValue(from);
+    final boolean foreign = foreignKeys(type).stream().anyMatch(key -> key.name().equals(from));
+    final boolean check = checks(type).stream().anyMatch(each -> each.name().equals(from));
+    final String notNullColumn = primary != null || unique || link || foreign || check ? null : notNullColumnOf(table, type, from);
+    if (primary == null && !unique && !link && !foreign && !check && notNullColumn == null && !keptNotNullNames(type).contains(from))
+      throw new PostgreSQLEvaluationException("42704",
+          "constraint \"" + from + "\" for table \"" + table.name() + "\" does not exist");
+    if (primary != null || unique) {
+      // the index of the key has the name, and so no table, index or key of the schema may
+      if (relationNamed(database, to))
+        throw PostgreSQLEvaluationException.duplicateRelation(AlreadyExistsException.Kind.INDEX, to);
+    }
+    if (constraintNames(type).contains(to))
+      throw PostgreSQLEvaluationException.duplicateConstraint(to, table.name());
+
+    if (primary != null || unique || link) {
+      final Table.Key renamedPrimary = primary != null ? new Table.Key(to, primary.columns()) : definition.primaryKey();
+      final List<Table.Key> uniqueKeys = definition.uniqueKeys().stream()
+          .map(key -> key.name().equals(from) ? new Table.Key(to, key.columns()) : key).toList();
+      final Map<String, String> links = new LinkedHashMap<>();
+      definition.foreignKeys().forEach((end, name) -> links.put(end, name.equals(from) ? to : name));
+      setCustomValue(typeName, TableDefinition.CUSTOM_KEY,
+          new TableDefinition(definition.columns(), definition.textColumns(), renamedPrimary, uniqueKeys, definition.defaults(),
+              links, definition.timestamptzColumns(), definition.identity(), definition.uuidColumns(), definition.jsonColumns())
+              .toJson());
+    } else if (foreign) {
+      setCustomValue(typeName, ForeignKey.CUSTOM_KEY, ForeignKey.toJson(foreignKeys(type).stream()
+          .map(key -> key.name().equals(from) ? new ForeignKey(to, key.columns(), key.referencedType(), key.referencedColumns(),
+              key.onDelete(), key.onUpdate()) : key).toList()));
+    } else if (check) {
+      setCustomValue(typeName, CheckConstraint.CUSTOM_KEY, CheckConstraint.toJson(checks(type).stream()
+          .map(each -> each.name().equals(from) ? new CheckConstraint(to, each.expression()) : each).toList()));
+    } else {
+      // a NOT NULL keeps the name it has, and so the default name is written down first
+      final List<String> names = new ArrayList<>(keptNotNullNames(type));
+      final JSONObject columns = notNullColumns(type);
+      if (!names.contains(from))
+        names.add(from);
+      if (notNullColumn != null)
+        columns.put(from, notNullColumn);
+      names.replaceAll(each -> each.equals(from) ? to : each);
+      if (columns.has(from)) {
+        columns.put(to, columns.getString(from));
+        columns.remove(from);
+      }
+      setCustomValue(typeName, NOT_NULL_NAMES_KEY, new JSONArray(names).toString());
+      setCustomValue(typeName, NOT_NULL_COLUMNS_KEY, columns.toString());
+    }
+  }
+
+  /**
+   * The column whose {@code NOT NULL} has the name, or {@code null} when none has: the name that a statement gave it, else
+   * {@code table_column_not_null} with the number that makes it unique.
+   */
+  private static String notNullColumnOf(final Table table, final DocumentType type, final String name) {
+    final JSONObject columns = notNullColumns(type);
+    final String kept = columns.has(name) ? columns.getString(name) : null;
+    if (kept != null)
+      return type.getPropertyIfExists(kept) != null && type.getPropertyIfExists(kept).isNotNull() ? kept : null;
+    final Set<Object> named = new HashSet<>(notNullColumns(type).toMap().values());
+    for (final String property : type.getPropertyNames()) {
+      if (!type.getPropertyIfExists(property).isNotNull() || named.contains(property))
+        continue;
+      final String base = table.name() + "_" + property + "_not_null";
+      if (name.equals(base) || name.startsWith(base) && name.substring(base.length()).matches("[0-9]+"))
+        return property;
+    }
+    return null;
   }
 
   /**
@@ -1595,12 +1732,14 @@ public final class AlterTablePlan {
 
   /** Writes the default of each added column into the rows that exist, and looks again for the rows without a required value. */
   private void write(final Table table, final DocumentType type, final Map<String, CreateTablePlan.Spec> added,
-      final Set<String> required) {
-    final List<CreateTablePlan.Spec> filled = added.values().stream().filter(spec -> spec.literal != null).toList();
+      final Set<String> required, final Map<String, String> counters) {
+    final List<CreateTablePlan.Spec> filled = added.values().stream()
+        .filter(spec -> spec.literal != null || counters.containsKey(spec.name)).toList();
     if (filled.isEmpty() && required.isEmpty())
       return;
     final ExpressionCompiler compiler = new ExpressionCompiler(new RelationScope(List.of(), catalog), parameters);
-    final List<Evaluable> values = filled.stream().map(spec -> compiler.compile(spec.literal)).toList();
+    final List<Evaluable> values = filled.stream().map(spec -> spec.literal == null ? null : compiler.compile(spec.literal))
+        .toList();
     try {
       database.transaction(() -> {
         for (final Iterator<Record> records = database.iterateType(type.getName(), true); records.hasNext(); ) {
@@ -1613,7 +1752,11 @@ public final class AlterTablePlan {
           final MutableDocument changed = record.modify();
           for (int i = 0; i < filled.size(); i++) {
             final CreateTablePlan.Spec spec = filled.get(i);
-            changed.set(spec.name, stored(table, spec, values.get(i).eval(new Object[0]), values.get(i).type()));
+            if (values.get(i) == null)
+              // PostgreSQL fills the rows of a table in the order it reads them, each with the next value
+              changed.set(spec.name, Sequences.next(database, counters.get(spec.name)));
+            else
+              changed.set(spec.name, stored(table, spec, values.get(i).eval(new Object[0]), values.get(i).type()));
           }
           changed.save();
           rowsWritten = true;
@@ -1636,7 +1779,8 @@ public final class AlterTablePlan {
 
   // ------------------------------------------------------------------------------------------------ the definition
 
-  private static TableDefinition changed(final TableDefinition definition, final Map<String, CreateTablePlan.Spec> added,
+  private static TableDefinition changed(final String table, final TableDefinition definition,
+      final Map<String, CreateTablePlan.Spec> added,
       final Map<String, CreateTablePlan.Spec> defaults) {
     final Set<String> columns = new LinkedHashSet<>(definition.columns());
     final Set<String> text = new LinkedHashSet<>(definition.textColumns());
@@ -1665,6 +1809,10 @@ public final class AlterTablePlan {
         instants.add(spec.name);
       if (spec.hasDefault)
         texts.put(spec.name, spec.defaultText);
+      else if (spec.counted == CreateTablePlan.Counted.SERIAL)
+        texts.put(spec.name, CreateTablePlan.serialDefault(table, spec.name));
+      else if (spec.counted != null)
+        identity.put(spec.name, spec.counted == CreateTablePlan.Counted.ALWAYS ? Column.ALWAYS : Column.BY_DEFAULT);
     }
     defaults.forEach((name, spec) -> {
       if (spec.hasDefault)
