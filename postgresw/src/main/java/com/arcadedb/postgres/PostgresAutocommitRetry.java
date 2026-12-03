@@ -129,20 +129,20 @@ final class PostgresAutocommitRetry {
             database.rollback();
           } catch (final RuntimeException suppressed) {
             e.addSuppressed(suppressed);
-            throw WriteErrors.translate(e);
+            throw WriteErrors.translate(e, database);
           }
         final RuntimeException conflict = ((PostgreSQLQueryEngine) database.getQueryEngine(PostgresQueryLanguages.POSTGRESQL))
             .conflictOf(query, e);
         if (conflict == null || retry >= retries || TransactionContext.isPartiallyCommitted(transaction, commits)
             || !policy.mayRetry(conflict))
           // most conflicts are found by the commit, whose error the language has not translated yet
-          throw WriteErrors.translate(e);
+          throw WriteErrors.translate(e, database);
 
         if (locks != null)
           locks.runAgain();
         RetryBackoff.sleep(retry, delayBase, delayCap);
         if (Thread.currentThread().isInterrupted())
-          throw WriteErrors.translate(e);
+          throw WriteErrors.translate(e, database);
         final RunningQuery running = RunningQuery.current();
         if (running != null)
           running.checkNotTerminated("the statement");

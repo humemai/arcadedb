@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.postgresql.plan;
 
+import com.arcadedb.database.Database;
 import com.arcadedb.exception.CheckConstraintException;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.DuplicatedKeyException;
@@ -46,13 +47,18 @@ public final class WriteErrors {
   private WriteErrors() {
   }
 
-  /** @return the exception a client sees for an exception of the engine, see the class comment */
-  public static RuntimeException translate(final RuntimeException error) {
+  /**
+   * @param database the database the statement ran on, for the name of the constraint that a duplicate key broke (fork issue #246)
+   *
+   * @return the exception a client sees for an exception of the engine, see the class comment
+   */
+  public static RuntimeException translate(final RuntimeException error, final Database database) {
     if (error.getClass().getName().startsWith("com.arcadedb.query.postgresql."))
       return error;
     if (error instanceof DuplicatedKeyException duplicate)
       return new PostgreSQLEvaluationException("23505",
-          "duplicate key value violates unique constraint \"" + duplicate.getIndexName() + "\": key " + duplicate.getKeys()
+          "duplicate key value violates unique constraint \"" + ConstraintNames.of(database, duplicate.getIndexName()) + "\": key "
+              + duplicate.getKeys()
               + " already exists", duplicate);
     if (error instanceof ConcurrentModificationException)
       return new PostgreSQLEvaluationException("40001", "could not serialize access due to concurrent update: " + error.getMessage(),

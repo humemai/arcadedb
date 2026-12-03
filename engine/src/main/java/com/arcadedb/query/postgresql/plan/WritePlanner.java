@@ -363,7 +363,7 @@ public final class WritePlanner {
           try {
             edge = createEdge(db, table, ends.get(i)[0], ends.get(i)[1], edges.get(i));
           } catch (final DuplicatedKeyException e) {
-            throw WriteErrors.translate(e);
+            throw WriteErrors.translate(e, db);
           }
           if (changes != null)
             changes.inserted(edge);
@@ -450,6 +450,15 @@ public final class WritePlanner {
         throw new PostgreSQLFeatureNotSupportedException("ON CONFLICT on the lightweight edge table " + table.name()
             + " is not supported: its edges have no record, so no index holds their key (" + clause.position() + ")");
       target = new ArrayList<>();
+      if (clause.constraint() != null) {
+        // ON CONSTRAINT names a primary key or a unique key, which stands for its columns (fork issue #246)
+        final Table.Key key = ConstraintNames.key(table, identifier(clause.constraint()).text());
+        if (key == null)
+          throw new PostgreSQLEvaluationException("42704",
+              "constraint \"" + clause.constraint().value() + "\" for table \"" + table.name() + "\" does not exist");
+        for (final String name : key.columns())
+          target.add(table.column(Identifier.quoted(name)));
+      }
       for (final Name name : clause.target()) {
         final Column column = table.column(identifier(name));
         if (!target.contains(column))
@@ -761,7 +770,7 @@ public final class WritePlanner {
         continue;
       final IndexCursor cursor = index.get(keys);
       if (cursor.hasNext())
-        throw new PostgreSQLEvaluationException("23505", "duplicate key value violates unique constraint \"" + index.getName()
+        throw new PostgreSQLEvaluationException("23505", "duplicate key value violates unique constraint \"" + ConstraintNames.of(db, index.getName())
             + "\": the key already exists in " + type.getName(),
             new DuplicatedKeyException(index.getName(), Arrays.toString(keys), cursor.next().getIdentity()));
     }
@@ -1210,7 +1219,7 @@ public final class WritePlanner {
       while (cursor.hasNext()) {
         final Identifiable found = cursor.next();
         if (record.getIdentity() == null || !found.getIdentity().equals(record.getIdentity()))
-          throw new PostgreSQLEvaluationException("23505", "duplicate key value violates unique constraint \"" + index.getName()
+          throw new PostgreSQLEvaluationException("23505", "duplicate key value violates unique constraint \"" + ConstraintNames.of(db, index.getName())
               + "\": the key already exists in " + type.getName(),
               new DuplicatedKeyException(index.getName(), Arrays.toString(keys), found.getIdentity()));
       }

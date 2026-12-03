@@ -98,17 +98,17 @@ class PostgreSQLErrorCategoryTest extends TestHelper {
 
   @Test
   void whatTheEngineRefusesAtACommitKeepsItsVerdict() {
-    final Throwable duplicate = WriteErrors.translate(new DuplicatedKeyException("person[pid]", "[1]", new RID(1, 0)));
+    final Throwable duplicate = WriteErrors.translate(new DuplicatedKeyException("person[pid]", "[1]", new RID(1, 0)), database);
     assertThat(PostgreSQLErrors.sqlState(duplicate)).isEqualTo("23505");
     assertThat(ErrorCategory.of(duplicate)).isEqualTo(ErrorCategory.DUPLICATED_KEY);
 
-    final Throwable conflict = WriteErrors.translate(new ConcurrentModificationException("the page changed"));
+    final Throwable conflict = WriteErrors.translate(new ConcurrentModificationException("the page changed"), database);
     assertThat(PostgreSQLErrors.sqlState(conflict)).isEqualTo("40001");
     assertThat(ErrorCategory.of(conflict)).isEqualTo(ErrorCategory.RETRY);
     assertThat(CauseChain.find(conflict, NeedRetryException.class)).isNotNull();
 
     final ValidationException refused = new ValidationException(ValidationException.Kind.MIN, "too small");
-    final Throwable invalid = WriteErrors.translate(refused);
+    final Throwable invalid = WriteErrors.translate(refused, database);
     assertThat(PostgreSQLErrors.sqlState(invalid)).isEqualTo("23514");
     assertThat(ErrorCategory.of(invalid)).isEqualTo(ErrorCategory.VALIDATION);
     assertThat(ErrorCategory.classifiedCause(invalid)).isSameAs(refused);

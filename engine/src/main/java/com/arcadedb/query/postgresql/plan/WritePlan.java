@@ -90,7 +90,7 @@ public final class WritePlan {
           e.addSuppressed(suppressed);
         }
       }
-      throw WriteErrors.translate(e);
+      throw WriteErrors.translate(e, database);
     }
   }
 }

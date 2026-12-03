@@ -62,6 +62,7 @@ import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.postgresql.eval.TransactionClock;
 import com.arcadedb.query.postgresql.parser.StatementHints;
 import com.arcadedb.query.postgresql.parser.StatementParser;
+import com.arcadedb.query.postgresql.plan.ConstraintNames;
 import com.arcadedb.query.postgresql.plan.CreateIndexPlan;
 import com.arcadedb.query.postgresql.plan.AlterTablePlan;
 import com.arcadedb.query.postgresql.plan.CreateTablePlan;
@@ -705,7 +706,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
             }
           }
           settle();
-          throw WriteErrors.translate(e);
+          throw WriteErrors.translate(e, database);
         }
         settle();
       }
@@ -790,15 +791,16 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       return locked;
     final DuplicatedKeyException duplicate = CauseChain.find(error, DuplicatedKeyException.class);
     if (duplicate != null && parse(query) instanceof InsertStatement insert && insert.onConflict() != null
-        && answersFor(insert.onConflict(), duplicate))
+        && answersFor(insert, duplicate))
       return duplicate;
     return null;
   }
 
   /** Whether the unique index that holds the duplicate is one that the {@code ON CONFLICT} clause answers for. */
-  private boolean answersFor(final InsertStatement.OnConflict clause, final DuplicatedKeyException duplicate) {
+  private boolean answersFor(final InsertStatement insert, final DuplicatedKeyException duplicate) {
+    final InsertStatement.OnConflict clause = insert.onConflict();
     // with no target the clause answers for every unique index
-    if (clause.target().isEmpty())
+    if (clause.target().isEmpty() && clause.constraint() == null)
       return true;
     final Schema schema = database.getSchema();
     if (!schema.existsIndex(duplicate.getIndexName()))
@@ -808,6 +810,9 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     for (final String property : schema.getIndexByName(duplicate.getIndexName()).getPropertyNames())
       key.add(Property.OUT_PROPERTY.equals(property) ? Column.SOURCE_ID
           : Property.IN_PROPERTY.equals(property) ? Column.TARGET_ID : property.toLowerCase(Locale.ROOT));
+    if (clause.constraint() != null)
+      // ON CONSTRAINT answers for the unique index that PostgreSQL shows under that name (fork issue #246)
+      return clause.constraint().value().equals(ConstraintNames.of(database, duplicate.getIndexName()));
     final Set<String> target = new HashSet<>();
     for (final Name name : clause.target())
       target.add(name.value().toLowerCase(Locale.ROOT));

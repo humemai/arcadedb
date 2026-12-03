@@ -43,18 +43,21 @@ public record InsertStatement(SourcePosition position, TableReference.Table tabl
 
   /**
    * {@code ON CONFLICT [(column, ...)] DO NOTHING} or {@code ON CONFLICT (column, ...) DO UPDATE SET ... [WHERE ...]}: {@code
-   * OnConflictClause} of {@code gram.y} for a target of plain columns, without an index predicate, {@code ON CONSTRAINT} and an
-   * expression or a collation in the target, which are refused with SQLSTATE 0A000.
+   * OnConflictClause} of {@code gram.y} for a target of plain columns or {@code ON CONSTRAINT name}, without an index predicate and
+   * an expression or a collation in the target, which are refused with SQLSTATE 0A000.
    *
-   * @param target      the columns that name the unique index; empty when there is no target
+   * @param target      the columns that name the unique index; empty when there is no target or the target is a constraint
+   * @param constraint  the name after {@code ON CONSTRAINT}, {@code null} when the target is not a constraint (fork issue #246)
    * @param assignments the {@code SET} items of {@code DO UPDATE}; empty for {@code DO NOTHING}
    * @param where       the condition of {@code DO UPDATE}, or {@code null}
    */
-  public record OnConflict(SourcePosition position, List<Name> target, List<UpdateStatement.Assignment> assignments, Expression where)
-      implements Node {
+  public record OnConflict(SourcePosition position, List<Name> target, Name constraint, List<UpdateStatement.Assignment> assignments,
+                           Expression where) implements Node {
     public OnConflict {
       Objects.requireNonNull(position, "position");
       target = List.copyOf(target);
+      if (constraint != null && !target.isEmpty())
+        throw new IllegalArgumentException("ON CONSTRAINT has no column list");
       assignments = List.copyOf(assignments);
       if (assignments.isEmpty() && where != null)
         throw new IllegalArgumentException("DO NOTHING has no WHERE");
