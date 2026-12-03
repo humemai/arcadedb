@@ -1233,20 +1233,26 @@ public final class WritePlanner {
     final ExpressionCompiler compiler = new ExpressionCompiler(scope, parameters);
     final List<Evaluable> outputs = new ArrayList<>();
     final List<String> names = new ArrayList<>();
+    final List<Expression> asts = new ArrayList<>();
     for (final SelectItem item : items) {
       if (item instanceof SelectItem.Star star) {
         for (final Expression.ColumnRef reference : scope.expand(star)) {
           outputs.add(compiler.compile(reference));
           names.add(reference.column().value());
+          asts.add(reference);
         }
       } else if (item instanceof SelectItem.Projection projection) {
         outputs.add(compiler.resolveOutput(compiler.compile(projection.expression())));
         names.add(projection.alias() != null ? projection.alias().value() : SelectPlanner.outputName(projection.expression()));
+        asts.add(projection.expression());
       }
     }
     final List<PostgreSQLResultSet.Column> columns = new ArrayList<>();
-    for (int i = 0; i < outputs.size(); i++)
-      columns.add(new PostgreSQLResultSet.Column(names.get(i), outputs.get(i).typeName()));
+    for (int i = 0; i < outputs.size(); i++) {
+      final RelationSource.Field origin = scope.tableColumnOf(asts.get(i));
+      columns.add(origin == null ? new PostgreSQLResultSet.Column(names.get(i), outputs.get(i).typeName())
+          : new PostgreSQLResultSet.Column(names.get(i), outputs.get(i).typeName(), origin.table(), origin.ordinal()));
+    }
     return new Returning(columns, outputs);
   }
 

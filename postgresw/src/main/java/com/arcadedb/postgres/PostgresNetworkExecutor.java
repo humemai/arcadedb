@@ -943,7 +943,7 @@ public class PostgresNetworkExecutor extends Thread {
       }
 
       if (portal.columns != null && !portal.columns.isEmpty()) {
-        writeRowDescription(portal.columns);
+        writeRowDescription(portal.columns, null, portal.columnOrigins);
         // This IS the statement-level contract executeCommand() must honor for every future Bind/Execute of
         // this statement, whatever row each one actually returns (issue #6725) - unlike portal.columns being
         // non-null for some other reason (a catalog answer recomputed per-Bind, or bindCommand()'s fallback
@@ -998,7 +998,7 @@ public class PostgresNetworkExecutor extends Thread {
    * be correct for the first and would BREAK the second.
    */
   private void answerWithColumns(final PostgresPortal portal) {
-    writeRowDescription(portal.columns, portal.resultFormats);
+    writeRowDescription(portal.columns, portal.resultFormats, portal.columnOrigins);
   }
 
   /**
@@ -1172,6 +1172,7 @@ public class PostgresNetworkExecutor extends Thread {
     if (portal.languageColumns != null) {
       // The postgresql language names and types its columns, also when it has no row: nothing to infer, nothing to probe
       portal.columns = PostgresLanguageAnswer.wireColumns(portal.languageColumns);
+      portal.columnOrigins = PostgresLanguageAnswer.origins(portal.languageColumns);
       return;
     }
     final boolean stableLayout = announced && mayKeepDescribedLayout(portal);
@@ -1875,7 +1876,7 @@ public class PostgresNetworkExecutor extends Thread {
           admission.close();
         if (statement != null)
           statement.close();
-        writeRowDescription(columns);
+        writeRowDescription(columns, null, languageAnswer != null ? languageAnswer.wireOrigins() : null);
         writeDataRows(cachedResultSet, columns, null, query.language);
       }
       // query.query is the language-prefix-stripped text (the tag matches bare "BEGIN"/"COMMIT"/... against it); the raw
@@ -3451,10 +3452,15 @@ public class PostgresNetworkExecutor extends Thread {
   }
 
   private void writeRowDescription(final Map<String, PostgresType> columns) {
-    writeRowDescription(columns, null);
+    writeRowDescription(columns, null, null);
   }
 
-  private void writeRowDescription(final Map<String, PostgresType> columns, final List<Integer> resultFormats) {
+  /**
+   * @param origins for a column of a table (by the key of {@code columns}) the OID of the table and the number of the column, as the
+   *                catalog shows them; null when the answer has none (fork issue #425)
+   */
+  private void writeRowDescription(final Map<String, PostgresType> columns, final List<Integer> resultFormats,
+      final Map<String, int[]> origins) {
     if (columns == null)
       return;
 
@@ -3474,10 +3480,11 @@ public class PostgresNetworkExecutor extends Thread {
       bufferDescription.putByteArray(columnName.getBytes(DatabaseFactory.getDefaultCharset()));//The field name.
       bufferDescription.putByte((byte) 0);
 
-      //If the field can be identified as a column of a specific table, the object ID of the table; otherwise zero.
-      bufferDescription.putInt(0);
-      //If the field can be identified as a column of a specific table, the attribute number of the column; otherwise zero.
-      bufferDescription.putShort((short) 0);
+      // If the field can be identified as a column of a specific table, the object ID of the table; otherwise zero. Then, in the
+      // same case, the attribute number of the column; otherwise zero.
+      final int[] origin = origins == null ? null : origins.get(col.getKey());
+      bufferDescription.putInt(origin == null ? 0 : origin[0]);
+      bufferDescription.putShort((short) (origin == null ? 0 : origin[1]));
       // The object ID of the field's data type.
       bufferDescription.putInt(columnType.code);
       // The data type size (see pg_type.typlen). Note that negative values denote variable-width types.
@@ -6145,6 +6152,7 @@ public class PostgresNetworkExecutor extends Thread {
     portal.inferredParameterTypes = IntStream.range(0, description.parameterTypes().size())
         .mapToObj(i -> PostgresLanguageAnswer.parameterOid(description.parameterTypes().get(i), description.parameterTypeNames().get(i)))
         .toList();
+    portal.columnOrigins = PostgresLanguageAnswer.origins(description.columns());
     return description.columns().isEmpty() ? null : PostgresLanguageAnswer.wireColumns(description.columns());
   }
 

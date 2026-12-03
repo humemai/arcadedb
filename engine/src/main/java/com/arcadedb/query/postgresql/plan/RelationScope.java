@@ -324,6 +324,15 @@ public final class RelationScope implements ExpressionCompiler.Scope {
     return field == null || field.recordIds() == RelationSource.RecordIds.NONE ? null : qualified(field);
   }
 
+  /**
+   * The column of a table that an expression of this query reads, for the table and the column number of a {@code RowDescription}
+   * (fork issue #425), {@code null} for any other expression.
+   */
+  RelationSource.Field tableColumnOf(final Expression expression) {
+    final RelationSource.Field field = fieldOf(expression);
+    return field == null || field.table() == null || field.ordinal() == 0 ? null : field;
+  }
+
   /** The column of this query that a reference reads, {@code null} when it is not one or several could be meant. */
   private RelationSource.Field fieldOf(final Expression expression) {
     if (!(expression instanceof Expression.ColumnRef reference) || reference.qualifier().size() > 2)

@@ -3645,7 +3645,7 @@ public class PostgresCatalog {
    * matters is that the same name yields the same number for the life of the schema, not which number.
    * Deriving it from the name rather than from a position keeps it stable when another type is created.
    */
-  private static int oidOf(final String typeName) {
+  static int oidOf(final String typeName) {
     return FIRST_USER_OID + Math.floorMod(typeName.hashCode(), OID_SPACE);
   }
 

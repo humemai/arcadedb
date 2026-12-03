@@ -131,6 +131,7 @@ public final class TableSource implements RelationSource {
       endRecordSlots[i] = catalogColumns.get(i).endKey() != null ? width++ : -1;
     this.types = new PgType[width];
     final List<RelationSource.Field> described = new ArrayList<>(width);
+    int listed = 0;
     for (int i = 0; i < count; i++) {
       final Column column = catalogColumns.get(i);
       types[i] = PgType.of(column.type());
@@ -139,8 +140,10 @@ public final class TableSource implements RelationSource {
           // an end that refers to a key holds the key's value, not a record id
           : (column.kind() != Column.Kind.PROPERTY && column.endKey() == null) || column.isLink()
               ? RelationSource.RecordIds.REFERRED : RelationSource.RecordIds.NONE;
+      if (column.isListed())
+        ++listed;
       described.add(new RelationSource.Field(relation, column.name(), types[i], typeName, column.isHidden(), column.isListed(),
-          recordIds));
+          recordIds, table.name(), column.isListed() ? listed : 0));
     }
     // the slots after the columns, which no statement can name: they hold records for the walks of the join planner
     for (int i = count; i < width; i++) {

@@ -206,6 +206,30 @@ final class PostgresLanguageAnswer {
     return wire;
   }
 
+  /** The columns as the wire announces their origin, by the key of {@link #wireColumns}: see {@link #origins(List)}. */
+  Map<String, int[]> wireOrigins() {
+    return origins(columns);
+  }
+
+  /**
+   * For each column that is a column of a table, the object ID of the table (the one {@code pg_class.oid} shows) and the number of
+   * the column ({@code pg_attribute.attnum}), by the key {@link #wireColumns} gives it, as a {@code RowDescription} carries them
+   * (fork issue #425). A driver that finds a table and a column number there asks the catalog for the column. Null for no column.
+   */
+  static Map<String, int[]> origins(final List<PostgreSQLResultSet.Column> columns) {
+    Map<String, int[]> origins = null;
+    final List<String> keys = wireKeys(columns);
+    for (int i = 0; i < keys.size(); i++) {
+      final PostgreSQLResultSet.Column column = columns.get(i);
+      if (column.table() != null && column.ordinal() > 0) {
+        if (origins == null)
+          origins = new LinkedHashMap<>();
+        origins.put(keys.get(i), new int[] { PostgresCatalog.oidOf(column.table()), column.ordinal() });
+      }
+    }
+    return origins;
+  }
+
   /** The label of each column, and for a label that came before the same label plus a NUL and a number, see the class comment. */
   private static List<String> wireKeys(final List<PostgreSQLResultSet.Column> columns) {
     final List<String> keys = new ArrayList<>(columns.size());

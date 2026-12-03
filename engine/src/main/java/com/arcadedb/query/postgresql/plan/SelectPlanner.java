@@ -525,7 +525,9 @@ public class SelectPlanner {
     final List<PostgreSQLResultSet.Column> columns = new ArrayList<>();
     final BitSet recordIds = new BitSet();
     for (int i = 0; i < outputs.size(); i++) {
-      columns.add(new PostgreSQLResultSet.Column(names.get(i), outputs.get(i).typeName()));
+      final RelationSource.Field origin = scope.tableColumnOf(asts.get(i));
+      columns.add(origin == null ? new PostgreSQLResultSet.Column(names.get(i), outputs.get(i).typeName())
+          : new PostgreSQLResultSet.Column(names.get(i), outputs.get(i).typeName(), origin.table(), origin.ordinal()));
       recordIds.set(i, compiler.recordIdColumn(asts.get(i)) != null);
     }
 
@@ -1396,8 +1398,11 @@ public class SelectPlanner {
   /** A column of a derived table or of a {@code WITH} query, which holds record ids when the column it reads does. */
   private static RelationSource.Field passedOn(final String relation, final String name, final PgType type, final String typeName,
       final QueryPlan plan, final int index) {
+    // a column that the query inside reads from a table is that column of the table to a driver, as in PostgreSQL (fork issue #425)
+    final PostgreSQLResultSet.Column inner = plan.columns().get(index);
     return new RelationSource.Field(relation, name, type, typeName, false, true,
-        plan.holdsRecordIds(index) ? RelationSource.RecordIds.PASSED_ON : RelationSource.RecordIds.NONE);
+        plan.holdsRecordIds(index) ? RelationSource.RecordIds.PASSED_ON : RelationSource.RecordIds.NONE, inner.table(),
+        inner.ordinal());
   }
 
   private static MaterializedSource cteSource(final Cte cte, final String relation) {
