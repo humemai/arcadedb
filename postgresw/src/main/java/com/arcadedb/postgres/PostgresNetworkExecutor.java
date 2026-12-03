@@ -5083,7 +5083,7 @@ public class PostgresNetworkExecutor extends Thread {
    */
   private String systemQueryValue(final PostgresSystemQuery.Function function, final String language) {
     return switch (function) {
-      case VERSION -> buildServerVersionString();
+      case VERSION -> buildServerVersionString(language);
       case CURRENT_SCHEMA -> {
         if (!PostgresQueryLanguages.POSTGRESQL.equals(language))
           yield database.getName();
@@ -5094,9 +5094,12 @@ public class PostgresNetworkExecutor extends Thread {
     };
   }
 
-  private String buildServerVersionString() {
+  private String buildServerVersionString(final String language) {
     // the text that version() answers inside a query of the postgresql language too
-    return com.arcadedb.query.postgresql.SessionIdentity.version();
+    if (PostgresQueryLanguages.POSTGRESQL.equals(language))
+      return com.arcadedb.query.postgresql.SessionIdentity.version();
+    // the sql language reports the version its catalog emulates
+    return "PostgreSQL " + PG_SERVER_VERSION + " (ArcadeDB " + Constants.getRawVersion() + ")";
   }
 
   /**
