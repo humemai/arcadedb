@@ -76,6 +76,11 @@ final class OuterBindings implements ExpressionCompiler.Scope {
     return new OuterBindings(outer, new LinkedHashMap<>(reads), outerRow);
   }
 
+  /** These bindings with no read yet, over the same outer query: for one part of a subquery that is told apart from the rest. */
+  OuterBindings fresh() {
+    return new OuterBindings(outer, new LinkedHashMap<>(), outerRow);
+  }
+
   /** The outer columns read so far, each as it was written. */
   Set<String> names() {
     return Set.copyOf(reads.keySet());
