@@ -87,10 +87,15 @@ class PostgreSQLDropConstraintTest extends PostgreSQLSideBySideTestBase {
         sameValues(postgres, arcade, "SELECT word FROM tag");
         sameValues(postgres, arcade, CONSTRAINTS);
 
-        // PostgreSQL drops a NOT NULL by its name: the language says which statement to write, with IF EXISTS too
-        refused(arcade, "ALTER TABLE acc DROP CONSTRAINT name_set", "DROP NOT NULL");
-        refused(arcade, "ALTER TABLE acc DROP CONSTRAINT IF EXISTS acc_id_not_null", "DROP NOT NULL");
-        refused(arcade, "ALTER TABLE acc RENAME CONSTRAINT acc_pkey TO other", "Hint: ");
+        // PostgreSQL drops a NOT NULL by its name, the one written or table_column_not_null
+        for (final String change : List.of("ALTER TABLE acc DROP CONSTRAINT name_set",
+            "INSERT INTO acc VALUES (4, 'e', NULL, 1)", "ALTER TABLE acc DROP CONSTRAINT IF EXISTS acc_id_not_null",
+            "INSERT INTO acc VALUES (NULL, 'f', 'x', 1)"))
+          both(postgres, arcade, change);
+        sameError(postgres, arcade, "ALTER TABLE acc DROP CONSTRAINT name_set", "42704");
+        sameError(postgres, arcade, "ALTER TABLE acc DROP CONSTRAINT acc_id_not_null", "42704");
+        sameValues(postgres, arcade, "SELECT * FROM acc ORDER BY id, code");
+        sameValues(postgres, arcade, CONSTRAINTS);
         assertThat(failures).as(String.join("\n", failures)).isEmpty();
       }
     }

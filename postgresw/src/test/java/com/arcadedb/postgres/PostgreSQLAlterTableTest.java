@@ -85,10 +85,6 @@ class PostgreSQLAlterTableTest extends PostgreSQLSideBySideTestBase {
         sameValues(postgres, arcade, "SELECT column_name, data_type, is_nullable, column_default, character_maximum_length,"
             + " numeric_scale FROM information_schema.columns WHERE table_name = 'facts' ORDER BY ordinal_position");
 
-        // what PostgreSQL runs and the language does not yet says what to write
-        refused(arcade, "ALTER TABLE facts ADD COLUMN g int GENERATED ALWAYS AS IDENTITY", "CREATE TABLE");
-        refused(arcade, "ALTER TABLE facts ADD COLUMN s serial", "CREATE TABLE");
-
         // sql sees the columns and their values, and its writes keep them
         compare("sql reads", "    0|1.01|\n", answer(arcade, "{sql} SELECT importance, price.asString() AS price FROM facts"
             + " WHERE id = 1", false).replaceFirst("^[^\n]*\n", ""));

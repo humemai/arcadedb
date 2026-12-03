@@ -227,6 +227,7 @@ class MissingObjectRefusalCensusTest {
       Map.entry("query/postgresql/plan/AlterTablePlan#changeTypes", SQLSTATE),
       Map.entry("query/postgresql/plan/AlterTablePlan#column", SQLSTATE),
       Map.entry("query/postgresql/plan/AlterTablePlan#dropConstraint", SQLSTATE),
+      Map.entry("query/postgresql/plan/AlterTablePlan#renameConstraint", SQLSTATE),
       Map.entry("query/postgresql/plan/CreateIndexPlan#create", SQLSTATE),
       Map.entry("query/postgresql/plan/CreateIndexPlan#ginIndex", SQLSTATE),
       Map.entry("query/postgresql/plan/CreateTablePlan#readTableConstraint", SQLSTATE),

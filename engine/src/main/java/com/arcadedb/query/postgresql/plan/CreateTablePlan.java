@@ -120,7 +120,7 @@ public final class CreateTablePlan {
   private static final List<String> ENDS = List.of(Column.SOURCE_ID, Column.TARGET_ID);
 
   /** The types an identity column can have, each with the largest value it holds. */
-  private static final Map<ColumnType, Long> COUNTED_TYPES = Map.of(ColumnType.INT2, (long) Short.MAX_VALUE, ColumnType.INT4,
+  static final Map<ColumnType, Long> COUNTED_TYPES = Map.of(ColumnType.INT2, (long) Short.MAX_VALUE, ColumnType.INT4,
       (long) Integer.MAX_VALUE, ColumnType.INT8, Long.MAX_VALUE);
 
   /** The types of which a foreign key can refer from one to another, and those PostgreSQL compares besides (fork issue #228). */
@@ -141,7 +141,7 @@ public final class CreateTablePlan {
   }
 
   /** How a column that the engine counts was declared. */
-  private enum Counted {
+  enum Counted {
     SERIAL, ALWAYS, BY_DEFAULT
   }
 
@@ -810,7 +810,7 @@ public final class CreateTablePlan {
   }
 
   /** The default of a {@code serial} column as PostgreSQL 18 shows it, with the sequence it would make. */
-  private static String serialDefault(final String table, final String column) {
+  static String serialDefault(final String table, final String column) {
     String sequence = table + "_" + column + "_seq";
     if (!sequence.matches("[a-z_][a-z0-9_$]*"))
       sequence = "\"" + sequence.replace("\"", "\"\"") + "\"";
@@ -1322,12 +1322,12 @@ public final class CreateTablePlan {
 
   // ------------------------------------------------------------------------------------------------ errors
 
-  private static PostgreSQLEvaluationException defaultAndIdentity(final String table, final String column) {
+  static PostgreSQLEvaluationException defaultAndIdentity(final String table, final String column) {
     return new PostgreSQLEvaluationException("42601",
         "both default and identity specified for column \"" + column + "\" of table \"" + table + "\"");
   }
 
-  private static PostgreSQLEvaluationException conflictingNull(final String table, final String column) {
+  static PostgreSQLEvaluationException conflictingNull(final String table, final String column) {
     return new PostgreSQLEvaluationException("42601",
         "conflicting NULL/NOT NULL declarations for column \"" + column + "\" of table \"" + table + "\"");
   }

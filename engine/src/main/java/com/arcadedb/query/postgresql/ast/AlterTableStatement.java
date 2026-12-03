@@ -35,7 +35,7 @@ public record AlterTableStatement(SourcePosition position, List<Name> table, boo
 
   /** One change of a table. */
   public sealed interface Action
-      permits AddColumn, AddConstraint, DropColumn, DropConstraint, RenameColumn, RenameTable, SetDefault, SetNotNull, SetType {
+      permits AddColumn, AddConstraint, DropColumn, DropConstraint, RenameColumn, RenameConstraint, RenameTable, SetDefault, SetNotNull, SetType {
   }
 
   /** {@code RENAME TO name}, which is a statement of its own: the only action of one. */
@@ -56,6 +56,10 @@ public record AlterTableStatement(SourcePosition position, List<Name> table, boo
 
   /** {@code RENAME [COLUMN] a TO b}, which is a statement of its own: the only action of one. */
   public record RenameColumn(Name from, Name to) implements Action {
+  }
+
+  /** {@code RENAME CONSTRAINT a TO b}, which is a statement of its own: the only action of one. */
+  public record RenameConstraint(Name from, Name to) implements Action {
   }
 
   /** {@code ADD [CONSTRAINT name]} a table constraint: {@code UNIQUE}, {@code PRIMARY KEY}, {@code FOREIGN KEY} or {@code CHECK}. */

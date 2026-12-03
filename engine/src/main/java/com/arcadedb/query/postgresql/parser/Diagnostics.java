@@ -98,7 +98,7 @@ final class Diagnostics {
       Map.entry("unsupportedConstraintOption", "An option of a table constraint (INCLUDE, WITH, DEFERRABLE and the like)"),
       Map.entry("unsupportedDropConcurrently", "DROP INDEX CONCURRENTLY"),
       Map.entry("unsupportedAlterAction",
-          "This action of ALTER TABLE (a rename of the table or of a constraint, a change of a type and the like)"),
+          "This action of ALTER TABLE (SET, RESET, OWNER, VALIDATE, ENABLE and the like)"),
       Map.entry("unsupportedAlterTarget", "ALTER TABLE ALL IN TABLESPACE"),
       Map.entry("unsupportedIndexExpression", "An index on an expression"),
       Map.entry("unsupportedIndexElementOption",
