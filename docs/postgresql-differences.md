@@ -113,6 +113,23 @@ To make two writers wait for each other, take an advisory lock first: `SELECT pg
 | A write run again after a write conflict, whose run before released a lock | runs once | the lock stays released, also when the run again does not release it: another session may hold it by then |
 | `pg_locks` | lists the advisory locks | not listed |
 
+## MERGE
+
+`MERGE` runs as PostgreSQL 18 runs it, with these differences (`PostgreSQLMergeTest`, fork issue [#391](https://github.com/humemai/arcadedb/issues/391)).
+
+| case | PostgreSQL 18 | `postgresql` |
+| --- | --- | --- |
+| `RETURNING` and `merge_action()` | rows of what the statement did | `0A000`: read the rows with a `SELECT`, or write `INSERT ... ON CONFLICT ... RETURNING` |
+| A link table or a table without a record id column as the target | runs | `0A000` |
+| A column of the table in a `NOT MATCHED` clause | `42703`, since the table has no row there | reads `NULL` |
+| A value that fails in a clause that does not fire for the row | no error, as only the clause that fires is evaluated | the error, as every condition and value is read for every row with the rows |
+| `MERGE` inside `WITH` | runs | `0A000` |
+| Locks and concurrent writers | a concurrent change makes the clauses run again on the new row | the later commit fails with `40001`, as for every write of the language |
+
+## `xmax` of an upsert
+
+`INSERT ... ON CONFLICT DO UPDATE ... RETURNING (xmax = 0) AS inserted` tells an inserted row from a changed one. The column `xmax` reads `0` for an inserted row and `1` for a changed row, where PostgreSQL gives the number of the transaction. It is typed `int8`, where PostgreSQL types it `xid`, and `*` leaves it out. Only the `RETURNING` of an `INSERT` reads it: in `UPDATE` and `DELETE` it is `42703`, and no other system column (`xmin`, `ctid`, `tableoid`) is read.
+
 ## Cursors
 
 `DECLARE`, `FETCH`, `MOVE`, and `CLOSE` of a cursor answer as PostgreSQL 18 does, over the simple and the extended protocol, and for the named cursors of psycopg (`PostgreSQLCursorTest`, fork issue [#392](https://github.com/humemai/arcadedb/issues/392)).
