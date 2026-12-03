@@ -69,6 +69,10 @@ final class RegressRun {
     String failure;
     /** Whether the open transaction block of the file holds a write that was not judged. */
     private boolean blockedWrite;
+    /** The functions, procedures, aggregates, types and domains that a statement the side under test refused would have made (fork issue #260). */
+    final Set<String> refusedDefinitions = new HashSet<>();
+    /** The settings that change answers, which the server took and the side under test refused (fork issue #261). */
+    final Set<String> refusedSettings = new LinkedHashSet<>();
 
     FileResult(final String file) {
       this.file = file;
@@ -304,6 +308,10 @@ final class RegressRun {
     if (entry == null && blocked == null && result.blockedWrite && (word.equals("commit") || word.equals("end"))
         && database.transactionState() == 'T')
       blocked = "ends a transaction that holds a blocked write";
+    if (entry == null && blocked == null)
+      blocked = refusedDefinitionUsed(tokens, result.refusedDefinitions);
+    if (entry == null && blocked == null)
+      blocked = refusedSettingDiffers(tokens, result.refusedSettings);
     final boolean onCopy = uses.stream().anyMatch(subject::copied) || writes.stream().anyMatch(subject::copied);
 
     final String[] data = new String[1];
@@ -347,6 +355,8 @@ final class RegressRun {
           new Line(file, send.line(), RegressJudge.Verdict.BLOCKED, serverState, "-", blocked, "", false, sql));
     } else {
       final RegressSubject.Answer actual = subject.execute(send, sameData);
+      if (!expected.failed() && actual.failed())
+        noteRefusal(tokens, result);
       final boolean transaction = TRANSACTION.contains(word);
       // a statement that turns out to write a table which cannot be held is not judged either
       String late = null;
@@ -382,6 +392,67 @@ final class RegressRun {
     if (database.transactionState() == 'I')
       result.blockedWrite = false;
     return executed;
+  }
+
+  private static final java.util.regex.Pattern DEFINES = java.util.regex.Pattern.compile(
+      "^create (?:or replace )?(?:function|procedure|aggregate|type|domain) (?:[^ (]+ \\. )?\"?([^ \"(]+)\"?");
+  private static final java.util.regex.Pattern SETS_AN_ANSWER = java.util.regex.Pattern.compile(
+      "^set (?:session |local )?(extra_float_digits|datestyle|intervalstyle|standard_conforming_strings|bytea_output"
+          + "|escape_string_warning|lc_numeric|lc_time|lc_monetary|default_transaction_read_only|transaction_read_only)\\b");
+  private static final java.util.regex.Pattern RESETS = java.util.regex.Pattern.compile("^reset (?:session )?(\\S+)");
+  private static final String                   READ_ONLY_TRANSACTION = "transaction read only";
+
+  /**
+   * Remembers what a statement that the server ran and the side under test refused would have changed: the name of a function,
+   * procedure, aggregate, type or domain it would have made, a setting that changes answers, a read only transaction (fork issues
+   * #260 and #261).
+   */
+  private static void noteRefusal(final List<RegressSql.Token> tokens, final FileResult result) {
+    final String normalized = RegressSql.normalized(tokens);
+    final java.util.regex.Matcher defines = DEFINES.matcher(normalized);
+    if (defines.find())
+      result.refusedDefinitions.add(defines.group(1));
+    final java.util.regex.Matcher sets = SETS_AN_ANSWER.matcher(normalized);
+    if (sets.find())
+      result.refusedSettings.add(sets.group(1));
+    else if (normalized.matches("^(?:begin|start transaction|set transaction)(?: transaction)?(?: .*)? read only\\b.*"))
+      result.refusedSettings.add(READ_ONLY_TRANSACTION);
+  }
+
+  /** @return why a statement that calls or names something a refused statement would have made is not judged, else {@code null} */
+  private static String refusedDefinitionUsed(final List<RegressSql.Token> tokens, final Set<String> refused) {
+    if (refused.isEmpty() || DEFINES.matcher(RegressSql.normalized(tokens)).find())
+      return null;
+    for (final RegressSql.Token token : tokens)
+      if (token.name() != null && refused.contains(token.name()))
+        return "uses " + token.name() + ": the language refused the statement that makes it";
+    return null;
+  }
+
+  /**
+   * @return why a statement runs while a setting differs between the sides, else {@code null}. A {@code RESET} or {@code DISCARD
+   *         ALL} ends it for the setting, the end of a transaction for a read only transaction
+   */
+  private static String refusedSettingDiffers(final List<RegressSql.Token> tokens, final Set<String> refused) {
+    if (refused.isEmpty())
+      return null;
+    final String normalized = RegressSql.normalized(tokens);
+    final String word = RegressSql.firstWord(tokens);
+    if (normalized.startsWith("discard all") || normalized.equals("reset all")) {
+      refused.clear();
+      return null;
+    }
+    final java.util.regex.Matcher resets = RESETS.matcher(normalized);
+    if (resets.find() && refused.remove(resets.group(1)))
+      return null;
+    if (Set.of("commit", "end", "rollback", "abort").contains(word)) {
+      refused.remove(READ_ONLY_TRANSACTION);
+      return null;
+    }
+    // a statement that sets the same setting again is judged as the refusal it is
+    if (SETS_AN_ANSWER.matcher(normalized).find())
+      return null;
+    return "runs while " + refused.iterator().next() + " differs: the language refused the statement that sets it";
   }
 
   /** @return why a statement cannot read (or write) the relation of the reference that {@code key} names, else {@code null} */
