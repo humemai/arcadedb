@@ -120,7 +120,11 @@ public final class WritePlanner {
   }
 
   /** The columns and the expressions of a {@code RETURNING} list. */
-  private record Returning(List<PostgreSQLResultSet.Column> columns, List<Evaluable> outputs) {
+  private record Returning(List<PostgreSQLResultSet.Column> columns, List<Evaluable> outputs, int xmaxSlot) {
+    Returning(final List<PostgreSQLResultSet.Column> columns, final List<Evaluable> outputs) {
+      this(columns, outputs, -1);
+    }
+
     boolean present() {
       return !outputs.isEmpty();
     }
@@ -298,7 +302,7 @@ public final class WritePlanner {
     if (upsert != null)
       steps.add(upsert.describe());
 
-    final Returning returning = returning(insert.returning(), shape);
+    final Returning returning = returning(insert.returning(), shape, true);
     if (returning.present())
       steps.add("RETURNING " + returning.columns().size() + " column(s)");
 
@@ -353,7 +357,7 @@ public final class WritePlanner {
               if (updated != null) {
                 made++;
                 if (returning.present())
-                  returned.add(project(returning, shape.rowOf(updated)));
+                  returned.add(project(returning, shape.rowOf(updated), UPDATED));
               }
               continue;
             }
@@ -371,7 +375,7 @@ public final class WritePlanner {
             upsert.inserted(table, db, edge);
           made++;
           if (returning.present())
-            returned.add(project(returning, shape.rowOf(edge)));
+            returned.add(project(returning, shape.rowOf(edge), INSERTED));
         }
         return answer(db, returning, returned, made, steps);
       }
@@ -401,7 +405,7 @@ public final class WritePlanner {
             if (updated != null) {
               written++;
               if (returning.present())
-                returned.add(project(returning, shape.rowOf(updated)));
+                returned.add(project(returning, shape.rowOf(updated), UPDATED));
             }
             continue;
           }
@@ -414,7 +418,7 @@ public final class WritePlanner {
           upsert.inserted(table, db, record);
         written++;
         if (returning.present())
-          returned.add(project(returning, shape.rowOf(record)));
+          returned.add(project(returning, shape.rowOf(record), INSERTED));
       }
       return answer(db, returning, returned, written, steps);
     });
@@ -1300,7 +1304,25 @@ public final class WritePlanner {
   // ------------------------------------------------------------------------------------------------ RETURNING and the answer
 
   private Returning returning(final List<SelectItem> items, final TableSource shape) {
-    final RelationScope scope = new RelationScope(shape.columns(), catalog);
+    return returning(items, shape, false);
+  }
+
+  /** The value of {@code xmax} in the row that an {@code INSERT} inserted: PostgreSQL has no transaction that deleted or locked it. */
+  private static final long INSERTED = 0;
+  /** In a row that {@code ON CONFLICT DO UPDATE} changed: any other value, as PostgreSQL gives the transaction that updated it. */
+  private static final long UPDATED  = 1;
+
+  /**
+   * @param xmax whether the system column {@code xmax} can be read, as {@code RETURNING (xmax = 0) AS inserted} tells an inserted row
+   *             from one that {@code ON CONFLICT DO UPDATE} changed. A column of the table that is called {@code xmax} comes first
+   */
+  private Returning returning(final List<SelectItem> items, final TableSource shape, final boolean xmax) {
+    final List<RelationSource.Field> fields = new ArrayList<>(shape.columns());
+    final int xmaxSlot = xmax ? fields.size() : -1;
+    if (xmax)
+      fields.add(new RelationSource.Field(shape.columns().isEmpty() ? "" : shape.columns().get(0).relation(), "xmax", PgType.INT8,
+          "int8", false, false, RelationSource.RecordIds.NONE));
+    final RelationScope scope = new RelationScope(fields, catalog);
     final ExpressionCompiler compiler = new ExpressionCompiler(scope, parameters);
     final List<Evaluable> outputs = new ArrayList<>();
     final List<String> names = new ArrayList<>();
@@ -1324,7 +1346,7 @@ public final class WritePlanner {
       columns.add(origin == null ? new PostgreSQLResultSet.Column(names.get(i), outputs.get(i).typeName())
           : new PostgreSQLResultSet.Column(names.get(i), outputs.get(i).typeName(), origin.table(), origin.ordinal()));
     }
-    return new Returning(columns, outputs);
+    return new Returning(columns, outputs, xmaxSlot);
   }
 
   /** RETURNING of {@code UPDATE ... FROM} or {@code DELETE ... USING}: the columns of the target only, the rows of the items are gone by then. */
@@ -1336,6 +1358,14 @@ public final class WritePlanner {
           + " item of " + form + " is not supported by the postgresql language (" + e.getMessage() + ")",
           "Return the columns of the changed table, and join the other table in the query that reads them");
     }
+  }
+
+  private static Object[] project(final Returning returning, final Object[] row, final long xmax) {
+    if (returning.xmaxSlot() < 0)
+      return project(returning, row);
+    final Object[] read = Arrays.copyOf(row, returning.xmaxSlot() + 1);
+    read[returning.xmaxSlot()] = xmax;
+    return project(returning, read);
   }
 
   private static Object[] project(final Returning returning, final Object[] row) {
