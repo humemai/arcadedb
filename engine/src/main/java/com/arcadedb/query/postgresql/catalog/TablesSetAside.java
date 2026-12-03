@@ -25,8 +25,10 @@ import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Schema;
 
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 import java.util.logging.Level;
 
@@ -35,11 +37,22 @@ import java.util.logging.Level;
  * message as one transaction, so a later failure keeps the table. The schema of the engine is not transactional, so the table is
  * renamed to a hidden name, with its buckets and indexes, until the message ends: then it is dropped, or it gets its name back. The
  * catalogs and the checks for a taken name skip a hidden table, so a {@code CREATE TABLE} of the same name in the message gets the
- * names PostgreSQL gives it. One that a server left when it stopped inside a message is dropped when the database opens.
+ * names PostgreSQL gives it.
+ * <p>
+ * A server that stops inside a message leaves the tables set aside, and what happens to them when the database opens is what
+ * PostgreSQL does (fork issue #442): the message is one transaction, so a table of a message that did not commit is back under
+ * its name, with its rows, and one of a message that did commit is dropped. Each table keeps its name in a custom value of its type,
+ * which the schema writes at once, and the transaction of the message writes a marker record that commits with the rest.
  */
 public final class TablesSetAside {
   /** The start of the name of a table set aside. */
   public static final String PREFIX = "_postgresql_dropped_";
+  /** The type of the markers: one record for each table set aside, which commits or rolls back with the message. */
+  public static final String MARKS = PREFIX + "marks";
+
+  private static final String NAME_KEY = "postgresql_dropped_name";
+  private static final String HIDDEN   = "hidden";
+  private static final Object NEW_TYPE = new Object();
 
   private TablesSetAside() {
   }
@@ -49,11 +62,46 @@ public final class TablesSetAside {
     return typeName.startsWith(PREFIX);
   }
 
-  /** Renames the table to a hidden name, with its buckets and indexes, and gives that name. */
-  public static String setAside(final DocumentType type) {
+  /**
+   * Renames the table to a hidden name, with its buckets and indexes, and gives that name. The marker is written in the transaction
+   * that the caller has open, so that it is there after the message committed and not after a stop before that.
+   */
+  public static String setAside(final Database database, final DocumentType type) {
     final String hidden = PREFIX + UUID.randomUUID().toString().replace("-", "");
+    makeMarks(database);
+    type.setCustomValue(NAME_KEY, type.getName());
     type.rename(hidden);
+    database.newDocument(MARKS).set(HIDDEN, hidden).save();
     return hidden;
+  }
+
+  private static void makeMarks(final Database database) {
+    synchronized (NEW_TYPE) {
+      if (!database.getSchema().existsType(MARKS))
+        database.getSchema().buildDocumentType().withName(MARKS).withTotalBuckets(1).create();
+    }
+  }
+
+  /** The hidden names that a committed message wrote a marker for. */
+  private static Set<String> marked(final Database database) {
+    final Set<String> hidden = new HashSet<>();
+    if (database.getSchema().existsType(MARKS))
+      for (final Iterator<Record> records = database.iterateType(MARKS, false); records.hasNext(); )
+        hidden.add(records.next().asDocument().getString(HIDDEN));
+    return hidden;
+  }
+
+  /** Deletes the markers of tables that are gone, in a transaction of their own. */
+  private static void unmark(final Database database, final Set<String> gone) {
+    if (gone.isEmpty() || !database.getSchema().existsType(MARKS))
+      return;
+    database.transaction(() -> {
+      for (final Iterator<Record> records = database.iterateType(MARKS, false); records.hasNext(); ) {
+        final Record record = records.next();
+        if (gone.contains(record.asDocument().getString(HIDDEN)))
+          database.deleteRecord(record);
+      }
+    }, false);
   }
 
   /** Gives a table set aside its name back. */
@@ -62,13 +110,15 @@ public final class TablesSetAside {
     if (!schema.existsType(hidden))
       return;
     if (schema.existsType(name)) {
-      // another session made a table of the name meanwhile: the old one stays hidden, and goes when the database opens again
+      // another session made a table of the name meanwhile: the old one stays hidden, with its rows
       LogManager.instance().log(TablesSetAside.class, Level.SEVERE,
           "The table %s that a failed message dropped cannot get its name back, which another table has: it stays as %s", name,
           hidden);
       return;
     }
-    schema.getType(hidden).rename(name);
+    final DocumentType type = schema.getType(hidden);
+    type.rename(name);
+    schema.getType(name).setCustomValue(NAME_KEY, null);
   }
 
   /**
@@ -89,17 +139,38 @@ public final class TablesSetAside {
     }, false);
     schema.dropType(hidden);
     Sequences.drop(database, counters);
+    unmark(database, Set.of(hidden));
   }
 
-  /** Drops the tables that a server left set aside when it stopped inside a message; nothing is thrown. */
+  /**
+   * Settles the tables that a server left set aside when it stopped inside a message; nothing is thrown. A table whose message
+   * committed is dropped, one whose message did not is given its name back (and stays hidden, with a log line, when another table
+   * has the name by now), and one without a recorded name, which an older server left, is dropped.
+   */
   public static void dropLeftovers(final Database database) {
+    final Set<String> committed = marked(database);
+    final Set<String> seen = new HashSet<>();
     for (final DocumentType type : List.copyOf(database.getSchema().getTypes()))
-      if (isSetAside(type.getName()))
+      if (isSetAside(type.getName()) && !MARKS.equals(type.getName()))
         try {
-          drop(database, type.getName());
+          final String hidden = type.getName();
+          seen.add(hidden);
+          final Object name = type.getCustomValue(NAME_KEY);
+          if (committed.contains(hidden) || name == null)
+            drop(database, hidden);
+          else
+            putBack(database, hidden, name.toString());
         } catch (final RuntimeException e) {
-          LogManager.instance().log(TablesSetAside.class, Level.WARNING, "Cannot drop the table %s that a message left set aside", e,
+          LogManager.instance().log(TablesSetAside.class, Level.WARNING, "Cannot settle the table %s that a message left set aside", e,
               type.getName());
         }
+    // a marker of a message that failed after it wrote one, or of a table that is gone
+    try {
+      final Set<String> orphans = new HashSet<>(committed);
+      orphans.removeAll(seen);
+      unmark(database, orphans);
+    } catch (final RuntimeException e) {
+      LogManager.instance().log(TablesSetAside.class, Level.WARNING, "Cannot delete the markers of tables that are gone", e);
+    }
   }
 }

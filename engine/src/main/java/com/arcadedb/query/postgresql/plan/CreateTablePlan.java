@@ -208,6 +208,9 @@ public final class CreateTablePlan {
     if (Sequences.TYPE_NAME.equals(table))
       throw unsupported("A table named " + table + ", which holds the counters of serial and identity columns,",
           statement.position());
+    if (com.arcadedb.query.postgresql.catalog.TablesSetAside.isSetAside(table))
+      throw new PostgreSQLFeatureNotSupportedException("A table named " + table + ", a name that the tables set aside by a DROP TABLE"
+          + " have, is not supported by the postgresql language (" + statement.position() + ")", "Give the table another name");
     if (exists(statement.table().get(statement.table().size() - 1))) {
       if (statement.ifNotExists())
         return answer("CREATE TABLE " + table + ": the table exists, nothing to do");

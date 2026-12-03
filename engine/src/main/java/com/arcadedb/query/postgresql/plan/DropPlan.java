@@ -191,7 +191,7 @@ public final class DropPlan {
     try {
       // the name is read before the rename, which changes it
       for (final Map.Entry<String, DocumentType> each : dropped.entrySet())
-        setAside.put(TablesSetAside.setAside(each.getValue()), each.getKey());
+        setAside.put(TablesSetAside.setAside(database, each.getValue()), each.getKey());
     } catch (final RuntimeException e) {
       setAside.forEach((hidden, name) -> TablesSetAside.putBack(database, hidden, name));
       setAside.clear();
