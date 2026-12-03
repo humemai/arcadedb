@@ -168,7 +168,11 @@ public enum PostgresType {
   UUID(2950, "uuid", 0, 2951, java.util.UUID.class, 16, PostgresType::parseUuidText),
   ARRAY_UUID(2951, "_uuid", 2950, 0, Collection.class, -1, value -> parseArrayFromString(value, PostgresType::parseUuidText)),
   // the pseudo-type of a function that answers nothing (fork issue #422): the empty text, and no bytes in binary
-  VOID(2278, "void", 0, 0, String.class, 4, value -> value);
+  VOID(2278, "void", 0, 0, String.class, 4, value -> value),
+  // pgvector's type (fork issue #463). An extension gets an OID when it is made and a client finds it by the name in pg_type, so
+  // the language, which has the type built in, gives it a fixed one, outside the range that PostgresCatalog derives for the
+  // relations of a database. Text is [1,2,3], binary is pgvector's: the dimension and two unused bytes, then one float4 each.
+  VECTOR(1_100_001, "vector", 0, 0, Collection.class, -1, PostgresType::parseVectorText);
 
   private static final Map<Integer, PostgresType> CODE_MAP = Arrays.stream(values())
       .collect(Collectors.toMap(type -> type.code, type -> type));
@@ -934,6 +938,54 @@ public enum PostgresType {
     return name == null ? null : NAME_MAP.get(name.trim().toLowerCase(Locale.ENGLISH));
   }
 
+  /** The text of a vector as pgvector writes it: {@code [1,0.5,-2]}. */
+  static String vectorText(final Collection<?> elements) {
+    final StringBuilder text = new StringBuilder("[");
+    boolean first = true;
+    for (final Object element : elements) {
+      if (!first)
+        text.append(',');
+      first = false;
+      text.append(vectorElementText(toNumber(element).floatValue()));
+    }
+    return text.append(']').toString();
+  }
+
+  /** A float4 as pgvector writes it, the shortest digits that read back the same: {@code 1}, {@code 0.1}, {@code 1e-05}. */
+  static String vectorElementText(final float value) {
+    if (Float.isNaN(value))
+      return "NaN";
+    if (Float.isInfinite(value))
+      return value > 0 ? "Infinity" : "-Infinity";
+    final BigDecimal decimal = new BigDecimal(Float.toString(value)).stripTrailingZeros();
+    if (decimal.signum() == 0)
+      return "0";
+    final int exponent = decimal.precision() - decimal.scale() - 1;
+    if (exponent >= -5 && exponent < 16)
+      return decimal.toPlainString();
+    final String digits = decimal.unscaledValue().abs().toString();
+    return (decimal.signum() < 0 ? "-" : "") + digits.charAt(0) + (digits.length() > 1 ? "." + digits.substring(1) : "") + "e"
+        + (exponent < 0 ? "-" : "+") + (Math.abs(exponent) < 10 ? "0" : "") + Math.abs(exponent);
+  }
+
+  /** A vector from its text, {@code [1,2,3]} (whitespace around the numbers is allowed), as a list of float4. */
+  static ArrayList<Float> parseVectorText(final String text) {
+    final String trimmed = text.trim();
+    if (trimmed.length() < 2 || trimmed.charAt(0) != '[' || trimmed.charAt(trimmed.length() - 1) != ']')
+      throw new PostgresProtocolException("Invalid input syntax for type vector: \"" + text + "\"");
+    final String inner = trimmed.substring(1, trimmed.length() - 1).trim();
+    if (inner.isEmpty())
+      throw new PostgresProtocolException("Vector must have at least 1 dimension");
+    final ArrayList<Float> elements = new ArrayList<>();
+    for (final String item : inner.split(",", -1))
+      try {
+        elements.add(Float.parseFloat(item.trim()));
+      } catch (final NumberFormatException e) {
+        throw new PostgresProtocolException("Invalid input syntax for type vector: \"" + text + "\"");
+      }
+    return elements;
+  }
+
   /** Parses an array literal in text format: see {@link PostgresArrayLiteral} for the grammar (issue #10870). */
   private static ArrayList<Object> parseArrayFromString(final String arrayStr, final Function<String, ?> elementParser) {
     return PostgresArrayLiteral.parse(arrayStr, elementParser);
@@ -1164,6 +1216,8 @@ public enum PostgresType {
     final String temporalText = temporalText(pgType, value);
     if (temporalText != null) {
       serializedValue = temporalText;
+    } else if (pgType == VECTOR && value != null && (value instanceof Collection<?> || value.getClass().isArray())) {
+      serializedValue = vectorText(value instanceof Collection<?> collection ? collection : convertPrimitiveArrayToCollection(value));
     } else if (value instanceof PostgresLanguageArray array) {
       // an array of the postgresql language is written as PostgreSQL writes it (fork issue #234)
       serializedValue = array.literal();
@@ -1433,6 +1487,18 @@ public enum PostgresType {
       typeBuffer.putInt((int) toNumber(value).longValue());
     }
     case INT2VECTOR -> putInt2VectorBinary(typeBuffer, value);
+    case VECTOR -> {
+      final Collection<?> elements = value instanceof Collection<?> collection ? collection
+          : value.getClass().isArray() ? convertPrimitiveArrayToCollection(value) : null;
+      if (elements == null)
+        throw new PostgresProtocolException("Cannot send a " + value.getClass().getSimpleName() + " value as a binary vector: a collection "
+            + "or a Java array is expected");
+      typeBuffer.putInt(4 + 4 * elements.size());
+      typeBuffer.putShort((short) elements.size());
+      typeBuffer.putShort((short) 0);
+      for (final Object element : elements)
+        typeBuffer.putFloat(toNumber(element).floatValue());
+    }
     case UUID -> {
       final java.util.UUID uuid = value instanceof java.util.UUID given ? given : java.util.UUID.fromString(parseUuidText(value.toString()));
       typeBuffer.putInt(16);
@@ -2153,6 +2219,20 @@ public enum PostgresType {
       case OID -> Integer.toUnsignedLong(buffer.getInt());
       // int2vectorsend writes the array format of int2[], and the text format reads it as its "1 2 3" text: read the same way
       case INT2VECTOR -> deserializeBinaryArray(buffer).stream().map(String::valueOf).collect(Collectors.joining(" "));
+      // vector_recv: the number of dimensions, two bytes that are not used, and a float4 for each
+      case VECTOR -> {
+        if (valueAsBytes.length < 4)
+          throw new PostgresProtocolException("A binary vector has at least 4 bytes, not " + valueAsBytes.length);
+        final int dimensions = buffer.getShort() & 0xFFFF;
+        buffer.getShort();
+        if (valueAsBytes.length != 4 + 4 * dimensions)
+          throw new PostgresProtocolException("A binary vector of " + dimensions + " dimensions has " + (4 + 4 * dimensions)
+              + " bytes, not " + valueAsBytes.length);
+        final ArrayList<Float> elements = new ArrayList<>(dimensions);
+        for (int i = 0; i < dimensions; i++)
+          elements.add(buffer.getFloat());
+        yield elements;
+      }
     };
   }
 
