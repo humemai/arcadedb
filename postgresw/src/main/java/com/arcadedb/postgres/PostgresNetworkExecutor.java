@@ -6524,20 +6524,13 @@ public class PostgresNetworkExecutor extends Thread {
       return;
     }
     final boolean schemaChange = analyzed.isDDL();
+    // a write on a replica needs nothing here: the implicit block it runs in was declared one block when it began
+    // ({@link #keepTheBlocksWritesOnThisReplica}, issue #13760), which is all that keeps it from being forwarded
+    if (!schemaChange)
+      return;
     final boolean follower = isHAFollower();
-    if (!schemaChange && (!follower || analyzed.isIdempotent()))
-      return;
-    final TransactionContext transaction = ((DatabaseInternal) database).getTransaction();
-    // on a replica, only a write that statements followed has declared the transaction of this run the client's
-    final boolean writesWait = follower && transaction.isClientManaged();
-    if (writesWait && !schemaChange)
-      return;
+    final boolean writesWait = follower && writesWaitOnThisReplica();
     final boolean follow = moreThanSyncFollows(described);
-    if (!schemaChange) {
-      if (follow)
-        transaction.setClientManaged(true);
-      return;
-    }
     if (follow && follower)
       engine.checkSchemaChangeThatStatementsFollowOnReplica(portal.query);
     if (writesWait)
@@ -6547,23 +6540,26 @@ public class PostgresNetworkExecutor extends Thread {
 
   /**
    * {@link #noteStatementsThatFollow} for a statement of {@code sql}, where only a replica has something to do (fork issue
-   * #343): there a write is forwarded to the leader, which commits it at once. So when statements follow a write, the transaction
-   * of the run is declared the client's, and this write and the later ones run in it, for the Sync to commit as one. A schema
-   * change is forwarded as before, and stays when a later statement fails, as on the leader. One that follows writes that wait
-   * is refused, because the leader would commit it before them.
+   * #343): a write that statements follow runs in the implicit block of the run, which the Sync commits as one
+   * ({@link #keepTheBlocksWritesOnThisReplica}, issue #13760). A schema change is forwarded as before, and stays when a later
+   * statement fails, as on the leader. One that follows writes that wait is refused, because the leader would commit it before them.
    */
   private void noteSqlStatementOnReplica(final PostgresPortal portal, final String described) {
     if (portal.sqlStatement.isIdempotent() || !isHAFollower())
       return;
-    final TransactionContext transaction = ((DatabaseInternal) database).getTransaction();
-    final boolean writesWait = transaction.isClientManaged();
-    if (!portal.sqlStatement.isDDL()) {
-      if (!writesWait && moreThanSyncFollows(described))
-        transaction.setClientManaged(true);
-    } else if (writesWait)
+    if (portal.sqlStatement.isDDL() && writesWaitOnThisReplica())
       throw new PostgreSQLFeatureNotSupportedException("A schema change after other writes of the same batch or pipeline is not"
           + " supported on a replica of a high availability cluster, because it would run on the leader at once, before those"
           + " writes commit", "Send the statement on its own, in autocommit, or connect to the leader");
+  }
+
+  /**
+   * True when the transaction of this run holds writes that wait for the Sync, as one block of several statements (the implicit
+   * block of a pipeline declared so, or a transaction the client opened). The leader would commit a schema change before them.
+   */
+  private boolean writesWaitOnThisReplica() {
+    final TransactionContext transaction = ((DatabaseInternal) database).getTransaction();
+    return (transaction.isEndedAsOneBlock() || transaction.isClientManaged()) && !transaction.hasChangedNothing();
   }
 
   /**
