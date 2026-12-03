@@ -24,6 +24,7 @@ package com.arcadedb.query.sql.parser;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.schema.Type;
 import com.arcadedb.serializer.BinaryComparator;
+import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.DateUtils;
 
 public class GeOperator extends SimpleNode implements BinaryCompareOperator {
@@ -40,7 +41,7 @@ public class GeOperator extends SimpleNode implements BinaryCompareOperator {
     if (left == right)
       return true;
 
-    if (left == null || right == null)
+    if (left == null || right == null || left == JSONObject.NULL || right == JSONObject.NULL)
       return false;
 
     if (!left.getClass().equals(right.getClass())) {

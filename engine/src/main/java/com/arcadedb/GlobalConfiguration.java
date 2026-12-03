@@ -3584,9 +3584,11 @@ public enum GlobalConfiguration {
       Comma-separated query languages a statement received through the Postgres wire protocol may select with a \
       leading {language} marker, as in '{cypher}MATCH (n) RETURN n'. The marker is only read as the first token of the \
       statement (leading whitespace and comments aside). A statement without a marker is SQL, which is always \
-      permitted. A marker naming any other language, or one no query engine of this server answers, is refused. \
-      Leave empty to accept SQL only. Default is 'sqlscript,cypher,opencypher,gremlin,graphql,mongo'""", String.class,
-      "sqlscript,cypher,opencypher,gremlin,graphql,mongo"),
+      permitted, unless the connection chose another language of this list for itself with the setting \
+      'arcadedb.language' (the startup parameter 'options' of the client, or SET). A marker naming any other language, or one \
+      no query engine of this server answers, is refused. \
+      Leave empty to accept SQL only. Default is 'sqlscript,cypher,opencypher,gremlin,graphql,mongo,postgresql'""", String.class,
+      "sqlscript,cypher,opencypher,gremlin,graphql,mongo,postgresql"),
 
   POSTGRES_QUOTED_IDENTIFIERS("arcadedb.postgres.quotedIdentifiers", SCOPE.SERVER, """
       Interprets double-quoted tokens in SQL statements received through the Postgres wire protocol as identifiers, as \
@@ -3596,6 +3598,13 @@ public enum GlobalConfiguration {
   POSTGRES_MAX_PARAM_SIZE("arcadedb.postgres.maxParamSize", SCOPE.SERVER,
       "Maximum size in bytes accepted for a single bind-message parameter value on the Postgres wire protocol. Values declaring a larger size are rejected before allocation. Default is 16MB",
       Integer.class, 16 * 1024 * 1024),
+
+  POSTGRES_MAX_STATEMENT_SIZE("arcadedb.postgres.maxStatementSize", SCOPE.SERVER, """
+      Maximum size in bytes of the text of one statement (one Parse or simple Query message) that an authenticated \
+      connection may send over the Postgres wire protocol. A longer statement is read to its end and refused with \
+      SQLSTATE 54000, and the connection goes on. The server reads a statement into a buffer of 32 KiB and grows it only \
+      for a longer one, up to this size. Before a connection has authenticated, a string of a message stays at 32,767 \
+      bytes whatever this says. Default is 16MB""", Integer.class, 16 * 1024 * 1024),
 
   POSTGRES_QUERY_MAX_ROWS("arcadedb.postgres.queryMaxRows", SCOPE.SERVER, """
       Maximum number of rows the result of one statement is allowed to occupy server-side before the first row is \
@@ -3611,6 +3620,41 @@ public enum GlobalConfiguration {
       arcadedb.command.timeout (or statement_timeout) runs from when the query starts to its last fetch, the time \
       the client takes between two fetches included. \
       0 means unlimited. Default is 1000000""", Integer.class, 1_000_000),
+
+  // POSTGRESQL QUERY LANGUAGE (the prototype of the postgresql language, not the Postgres wire protocol above)
+  POSTGRESQL_TRAVERSAL_RULE("arcadedb.postgresql.traversalRule", SCOPE.DATABASE, """
+      Lets the planner of the postgresql query language run a join through an edge table as a traversal: for \
+      person JOIN works_at ON works_at.source_id = person.id JOIN company ON works_at.target_id = company.id it walks the \
+      stored edges of each person instead of joining the three tables by value. The walk is used only where its start is bound: \
+      the first table of the join is restricted by a term to the rows of a key (key = constant, or key IN (constants), where \
+      the key is the id or a unique key of the table alone and a constant is a literal or a parameter), or it is the continuation \
+      of such a walk. A join that reads all the rows of a table, or whose start is bound by a join with another table, stays the \
+      plain hash join, which is cheaper there; the plan line says so. The rows are the same with the rule on and off; \
+      only the cost and the plan differ. Set to false to plan every such join as a plain equality join, which is the control of \
+      a measurement. Default is true""", Boolean.class, true),
+
+  POSTGRESQL_STATEMENT_CACHE("arcadedb.postgresql.statementCache", SCOPE.DATABASE, """
+      Maximum number of parsed statements of the postgresql query language to keep in cache, by their text, as \
+      arcadedb.sqlStatementCache does for sql. A call with a text that is in the cache skips the parser: names are still bound \
+      and the plan is still made on every call, against the schema as it is then, so the answer never depends on the cache. \
+      A text that is refused is never kept, and a text longer than 4096 characters is not kept. 0 turns the cache off. \
+      Read when the language is first used on a database. Default is 300""", Integer.class, 300),
+
+  POSTGRESQL_JOIN_WARNING("arcadedb.postgresql.joinWarning", SCOPE.DATABASE, """
+      Writes one WARNING to the log, the first time a statement of the postgresql query language joins two tables that no edge, \
+      LINK or index supports: such a join usually means that a relationship is missing from the model. A statement is its \
+      parsed text with the literals replaced by a placeholder, so the same query run many times logs once; at most 10000 \
+      statements are remembered, the one used longest ago is forgotten first. The join still runs and the rows are the same. \
+      The plan of EXPLAIN lists the same sentence whatever this setting is. Set to false to log nothing. Default is true""",
+      Boolean.class, true),
+
+  POSTGRESQL_AUTOCOMMIT_RETRIES("arcadedb.postgresql.autocommitRetries", SCOPE.DATABASE, """
+      Maximum number of times the PostgreSQL protocol runs an INSERT, UPDATE, or DELETE of the postgresql query language again \
+      after a write conflict, when the statement is a transaction of its own (autocommit, and the only statement of its \
+      message). The wait before each run is that of arcadedb.txRetryDelayBase and arcadedb.txRetryDelay. A statement that \
+      conflicts every time answers SQLSTATE 40001, and statement_timeout bounds the runs together. Statements in a \
+      transaction block, a message of several statements, a database with a trigger, and a follower of a replicated database \
+      are not run again. 0 turns it off. Default is 50""", Integer.class, 50),
 
   // BOLT (Neo4j)
   BOLT_PORT("arcadedb.bolt.port", SCOPE.SERVER,

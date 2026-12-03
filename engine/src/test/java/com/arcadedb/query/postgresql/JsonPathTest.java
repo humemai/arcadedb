@@ -1,0 +1,175 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.query.postgresql;
+
+import com.arcadedb.TestHelper;
+import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
+import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.ResultSet;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import java.util.ArrayList;
+import java.util.List;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * The SQL/JSON path functions, the operators {@code @?} and {@code @@} of {@code jsonb}, and {@code jsonb_pretty} (fork issue
+ * #390). Every expected value, SQLSTATE, and message is the answer of PostgreSQL 18.7 on the same rows, except the parts of the
+ * path language that the language refuses ({@code 0A000}).
+ */
+class JsonPathTest extends TestHelper {
+  @BeforeEach
+  void rows() {
+    database.command("postgresql", "CREATE TABLE memories (id int PRIMARY KEY, metadata jsonb)").close();
+    database.command("postgresql", "INSERT INTO memories VALUES"
+        + " (1, '{\"score\": 0.3, \"topics\": [\"work\"], \"page\": 1, \"source\": \"a.txt\"}'),"
+        + " (2, '{\"score\": 0.9, \"topics\": [\"food\", \"travel\"], \"page\": 5, \"source\": \"b.txt\", \"nested\": {\"k\": \"v\", \"n\": [1, 2]}}'),"
+        + " (3, '{\"score\": 0.6, \"topics\": [], \"page\": 10, \"flag\": true}'), (4, '{}')").close();
+  }
+
+  /** Every row, its values as text joined by a space. */
+  private List<String> rows(final String statement) {
+    final List<String> out = new ArrayList<>();
+    try (final ResultSet rows = database.query("postgresql", statement)) {
+      while (rows.hasNext()) {
+        final Result row = rows.next();
+        final List<String> values = new ArrayList<>();
+        for (final String name : row.getPropertyNames())
+          values.add(String.valueOf((Object) row.getProperty(name)));
+        out.add(String.join(" ", values));
+      }
+    }
+    return out;
+  }
+
+  private List<String> ids(final String condition) {
+    return rows("SELECT id FROM memories WHERE " + condition + " ORDER BY id");
+  }
+
+  private String refusal(final String statement) {
+    try {
+      rows(statement);
+      return "no error";
+    } catch (final RuntimeException e) {
+      for (Throwable cause = e; cause != null; cause = cause.getCause()) {
+        if (cause instanceof PostgreSQLEvaluationException error)
+          return error.getSqlState() + " " + error.getMessage();
+        if (cause instanceof PostgreSQLFeatureNotSupportedException)
+          return "0A000 " + cause.getMessage();
+      }
+      throw e;
+    }
+  }
+
+  @Test
+  void theStatementsOfTheIssue() {
+    assertThat(rows("SELECT jsonb_path_query(metadata, '$.topics[*]') AS topic FROM memories WHERE id = 2"))
+        .containsExactly("\"food\"", "\"travel\"");
+    assertThat(ids("metadata @? '$.score ? (@ > 0.5)'")).containsExactly("2", "3");
+    assertThat(ids("jsonb_path_exists(metadata, '$.topics[*] ? (@ == \"food\")')")).containsExactly("2");
+    assertThat(rows("SELECT jsonb_pretty(metadata) AS text FROM memories WHERE id = 2")).containsExactly("""
+        {
+            "page": 5,
+            "score": 0.9,
+            "nested": {
+                "k": "v",
+                "n": [
+                    1,
+                    2
+                ]
+            },
+            "source": "b.txt",
+            "topics": [
+                "food",
+                "travel"
+            ]
+        }""");
+    assertThat(rows("SELECT jsonb_pretty(CAST('[]' AS jsonb)) AS a, jsonb_pretty(CAST('{}' AS jsonb)) AS b,"
+        + " jsonb_pretty(CAST('1' AS jsonb)) AS c, jsonb_pretty(CAST('[1,{\"a\":[]}]' AS jsonb)) AS d"))
+        .containsExactly("[\n] {\n} 1 [\n    1,\n    {\n        \"a\": [\n        ]\n    }\n]");
+  }
+
+  @Test
+  void matchAndTheOperators() {
+    assertThat(ids("metadata @@ '$.score > 0.5'")).containsExactly("2", "3");
+    // the filters of LangChain's PGVector
+    assertThat(ids("jsonb_path_match(metadata, CAST('$.page == $value' AS JSONPATH), CAST('{\"value\": 5}' AS JSONB))"))
+        .containsExactly("2");
+    assertThat(ids("jsonb_path_match(metadata, '$.source == $value', '{\"value\": \"b.txt\"}')")).containsExactly("2");
+    assertThat(ids("jsonb_path_match(metadata, '$.page != $value', '{\"value\": 5}')")).containsExactly("1", "3");
+    assertThat(ids("jsonb_path_match(metadata, '$.flag == $value', '{\"value\": true}')")).containsExactly("3");
+    assertThat(ids("metadata @@ '$.topics == \"food\"'")).containsExactly("2");
+    assertThat(ids("metadata @? '$.topics[*] ? (@ starts with \"tr\")'")).containsExactly("2");
+    assertThat(ids("metadata @? '$ ? (exists(@.nested))'")).containsExactly("2");
+    assertThat(ids("metadata @? '$ ? (@.score > 0.5 && @.page < 8 || !(@.page >= 0))'")).containsExactly("2", "4");
+    assertThat(ids("metadata @@ '$.page == \"5\"'")).isEmpty();
+    assertThat(rows("SELECT id, metadata @@ '$.page == 5' AS m, metadata @? '$.page' AS e, jsonb_path_match(metadata, '$.page < 6')"
+        + " AS lt FROM memories ORDER BY id")).containsExactly("1 false true true", "2 true true true", "3 false true false",
+        "4 false false false");
+  }
+
+  @Test
+  void queries() {
+    assertThat(rows("SELECT id, CAST(jsonb_path_query_array(metadata, '$.topics[*]') AS text) AS a,"
+        + " CAST(jsonb_path_query_first(metadata, '$.topics[0]') AS text) AS f,"
+        + " CAST(jsonb_path_query_first(metadata, '$.topics[last]') AS text) AS l FROM memories ORDER BY id"))
+        .containsExactly("1 [\"work\"] \"work\" \"work\"", "2 [\"food\", \"travel\"] \"food\" \"travel\"", "3 [] null null",
+            "4 [] null null");
+    assertThat(rows("SELECT jsonb_path_query(metadata, '$.nested.*') AS v FROM memories WHERE id = 2")).containsExactly("\"v\"",
+        "[1, 2]");
+    assertThat(rows("SELECT jsonb_path_query(metadata, '$.nested.n[*] ? (@ >= $min)', '{\"min\": 2}') AS v FROM memories WHERE id = 2"))
+        .containsExactly("2");
+    assertThat(rows("SELECT jsonb_path_query(metadata, '$.\"source\"') AS v FROM memories WHERE id = 2")).containsExactly("\"b.txt\"");
+    assertThat(rows("SELECT m.id, t FROM memories AS m, jsonb_path_query(m.metadata, '$.topics[*]') AS t"))
+        .containsExactlyInAnyOrder("1 \"work\"", "2 \"food\"", "2 \"travel\"");
+    assertThat(rows("SELECT CAST(jsonb_path_query_array('[1,2]', '$[*] ? (@ > 1)') AS text) AS a,"
+        + " CAST(jsonb_path_query_array('{\"a\":[[1],[2]]}', '$.a[*][*]') AS text) AS b,"
+        + " CAST(jsonb_path_query_array('[{\"a\":1},{\"a\":2}]', '$.a') AS text) AS c,"
+        + " CAST(jsonb_path_query_array('{\"a\":1}', '$[0]') AS text) AS d,"
+        + " CAST(jsonb_path_query_array('{\"a\":1}', '$.a[0]') AS text) AS e"))
+        .containsExactly("[2] [1, 2] [1, 2] [{\"a\": 1}] [1]");
+    assertThat(rows("SELECT CAST(jsonb_path_query_array('[1, \"1\", null, true, 1.0]', '$[*] ? (@ == 1)') AS text) AS a,"
+        + " CAST(jsonb_path_query_array('[null, 1]', '$[*] ? (@ == null)') AS text) AS b,"
+        + " CAST(jsonb_path_query_array('[\"b\",\"a\",\"B\"]', '$[*] ? (@ < \"b\")') AS text) AS c,"
+        + " CAST(jsonb_path_query_array('{\"a\":{\"b\":1}}', '$.a ? (@.b == 1).b') AS text) AS d,"
+        + " CAST(jsonb_path_query_array('[1,2,3]', '$[*] ? (@ != 2)') AS text) AS e,"
+        + " CAST(jsonb_path_query_array('[1,2,3]', '$[*] ? (@ <> 2)') AS text) AS f"))
+        .containsExactly("[1, 1.0] [null] [\"a\", \"B\"] [1] [1, 3] [1, 3]");
+  }
+
+  @Test
+  void errorsAndSilence() {
+    final String id2 = " FROM memories WHERE id = 2";
+    assertThat(refusal("SELECT jsonb_path_exists(metadata, 'strict $.missing') AS v" + id2))
+        .isEqualTo("2203A JSON object does not contain key \"missing\"");
+    assertThat(rows("SELECT jsonb_path_exists(metadata, 'strict $.topics[*]') AS v" + id2)).containsExactly("true");
+    assertThat(rows("SELECT metadata @? 'strict $.missing' AS v" + id2)).containsExactly("null");
+    assertThat(refusal("SELECT jsonb_path_match(metadata, '$.page') AS v" + id2)).isEqualTo("22038 single boolean result is expected");
+    assertThat(rows("SELECT metadata @@ '$.page' AS v" + id2)).containsExactly("null");
+    assertThat(refusal("SELECT jsonb_path_exists(metadata, '$.[') AS v" + id2))
+        .isEqualTo("42601 syntax error at or near \"[\" of jsonpath input");
+    assertThat(refusal("SELECT jsonb_path_exists(metadata, '$.page == $nope') AS v" + id2))
+        .isEqualTo("42704 could not find jsonpath variable \"nope\"");
+    // PostgreSQL runs these; the language refuses them and says what to write
+    for (final String path : List.of("lax $.topics.size()", "$.score.type()", "$.topics[0 to 1]", "$.page + 1"))
+      assertThat(refusal("SELECT jsonb_path_query_first(metadata, '" + path + "') AS v" + id2)).as(path).startsWith("0A000 ");
+  }
+}

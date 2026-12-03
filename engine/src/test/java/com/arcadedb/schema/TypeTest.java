@@ -54,7 +54,7 @@ class TypeTest extends TestHelper {
   @Test
   void getByIdOutOfRange() {
     assertThat(Type.getById((byte) -1)).isNull();
-    assertThat(Type.getById((byte) 28)).isNull();
+    assertThat(Type.getById((byte) 29)).isNull();
     assertThat(Type.getById((byte) 100)).isNull();
   }
 

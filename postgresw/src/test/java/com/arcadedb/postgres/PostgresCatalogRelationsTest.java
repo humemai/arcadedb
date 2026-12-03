@@ -1802,8 +1802,8 @@ class PostgresCatalogRelationsTest {
     /**
      * psql's own read of pg_depend (describe.c, the column that owns a sequence), which names the catalogs with a {@code regclass}
      * cast: its FROM and WHERE verbatim, answered now that pg_depend has rows to filter. Asked of an index, it names the column the
-     * index is on. The projection is psql's without its {@code quote_ident}, which this catalog does not evaluate (and which
-     * PostgresCatalogTest uses as its example of a function it cannot read); psql only asks this of a sequence, which ArcadeDB has none of.
+     * index is on. The projection is psql's without its {@code quote_ident}, which this catalog did not evaluate when this test was
+     * written; psql only asks this of a sequence, which ArcadeDB has none of.
      */
     @Test
     void psqlsDependencyQueryWithRegclassCastsIsAnswered() {
