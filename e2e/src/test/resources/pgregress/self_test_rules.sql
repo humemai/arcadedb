@@ -1,6 +1,6 @@
 --
 -- The script of the self-test of the rules of the regression harness that block a statement or put it out of scope (fork issue
--- #121, class PgRegressSelfIT). It is no file of PostgreSQL. 37 statements reach the server.
+-- #121, class PgRegressSelfIT). It is no file of PostgreSQL. 48 statements reach the server.
 --
 CREATE TABLE ruled (a int);
 CREATE RULE keep_out AS ON INSERT TO ruled DO INSTEAD NOTHING;
@@ -44,3 +44,9 @@ INSERT INTO published VALUES (1);
 CREATE PUBLICATION publishes FOR TABLE published;
 UPDATE published SET a = 2;
 SELECT a FROM published;
+CREATE FUNCTION declared_fn(int) RETURNS int LANGUAGE sql AS 'SELECT 1';
+SELECT declared_fn(1) AS calls_declared;
+SET datestyle TO dmy;
+SELECT 1 AS under_refused_set;
+RESET datestyle;
+SELECT 2 AS after_reset;

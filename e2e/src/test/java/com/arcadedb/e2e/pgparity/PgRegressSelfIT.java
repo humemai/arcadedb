@@ -44,7 +44,7 @@ class PgRegressSelfIT {
   private static final String FILE       = "self_test";
   private static final int    STATEMENTS = 27;
   private static final String RULES      = "self_test_rules";
-  private static final int    RULE_STATEMENTS = 42;
+  private static final int    RULE_STATEMENTS = 48;
 
   private static RegressServer first;
   private static RegressServer second;
@@ -226,6 +226,12 @@ class PgRegressSelfIT {
     assertJudged(line(result, "INSERT INTO published"));
     assertBlocked(line(result, "UPDATE published"), "a publication");
     assertJudged(line(result, "SELECT a FROM published"));
+    // a function that a refused CREATE FUNCTION would have made (fork issue #260), and a setting that was refused (fork issue #261)
+    assertJudged(line(result, "CREATE FUNCTION declared_fn"));
+    assertBlocked(line(result, "calls_declared"), "declared_fn");
+    assertBlocked(line(result, "under_refused_set"), "datestyle");
+    assertJudged(line(result, "RESET datestyle"));
+    assertJudged(line(result, "after_reset"));
   }
 
   private static RegressRun.Line startingWith(final RegressRun.FileResult result, final String word) {
