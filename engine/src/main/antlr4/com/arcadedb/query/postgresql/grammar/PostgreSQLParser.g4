@@ -490,11 +490,7 @@ unsupportedMultiAssign
   ;
 
 deleteStmt
-  : DELETE FROM target=updateTarget (unsupportedDeleteUsing skipRest)? writeWhereClause? returningClause?
-  ;
-
-unsupportedDeleteUsing
-  : USING
+  : DELETE FROM target=updateTarget (USING usingItems+=tableRef (COMMA usingItems+=tableRef)*)? writeWhereClause? returningClause?
   ;
 
 writeWhereClause
