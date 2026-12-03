@@ -81,7 +81,6 @@ final class Diagnostics {
       Map.entry("unsupportedTableAlias", "An alias after a subquery or a function in FROM"),
       Map.entry("unsupportedMultiAssign", "A multiple-column assignment"),
       Map.entry("unsupportedUpdateFrom", "UPDATE with FROM"),
-      Map.entry("unsupportedDeleteUsing", "DELETE with USING"),
       Map.entry("unsupportedCurrentOf", "WHERE CURRENT OF"),
       Map.entry("unsupportedTransactionMode", "A transaction mode (ISOLATION LEVEL, READ ONLY, DEFERRABLE)"),
       Map.entry("unsupportedTransactionChain", "AND CHAIN"),
@@ -222,7 +221,7 @@ final class Diagnostics {
       case "unsupportedAtTimeZone" -> "Leave AT TIME ZONE out and convert the time in your program";
       case "unsupportedStarArg" -> "Name the columns one by one";
       case "unsupportedMultiAssign" -> "Assign one column at a time";
-      case "unsupportedUpdateFrom", "unsupportedDeleteUsing" -> "Put the condition in WHERE with a subquery, as in"
+      case "unsupportedUpdateFrom" -> "Put the condition in WHERE with a subquery, as in"
           + " WHERE id IN (SELECT ...)";
       case "unsupportedCurrentOf" -> "Name the row in WHERE by its key";
       case "unsupportedTransactionMode" -> "Send BEGIN with no mode";

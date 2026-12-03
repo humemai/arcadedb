@@ -86,6 +86,7 @@ public final class PostgreSQLHints {
     rule("UPDATE ... FROM on the edge table", "Delete the rows and insert them again");
     rule("RETURNING with UPDATE ... FROM", "Leave RETURNING out and SELECT the rows after the UPDATE");
     rule("UPDATE ... FROM needs the record id column", "Run one UPDATE for each row, with the values as parameters");
+    rule("DELETE ... USING needs the record id column", "Delete with WHERE id IN (SELECT ...) on the key of the table");
     rule("is lightweight: its edges have no record", "Write it in the sql or openCypher language");
     rule("This value cannot be written to the column", SQL_WRITES);
     // CREATE TABLE

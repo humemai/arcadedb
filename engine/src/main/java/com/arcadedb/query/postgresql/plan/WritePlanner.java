@@ -863,7 +863,7 @@ public final class WritePlanner {
     final String relation = relationOf(update.table(), table);
     // RETURNING reads the columns of the target, as each record is after its change (fork issue #381)
     final TableSource shape = new TableSource(database, table, relation, false);
-    final Returning returning = returningOfTarget(update.returning(), shape);
+    final Returning returning = returningOfTarget(update.returning(), shape, "UPDATE ... FROM");
     final List<SelectItem> items = new ArrayList<>();
     items.add(new SelectItem.Projection(position, new Expression.ColumnRef(position, List.of(new Name(position, relation, true)),
         new Name(position, identity.name(), true)), new Name(position, "__rid", true)));
@@ -1034,6 +1034,8 @@ public final class WritePlanner {
 
   private WritePlan delete(final DeleteStatement delete) {
     final Table table = resolveTable(delete.table(), "DELETE");
+    if (!delete.using().isEmpty())
+      return deleteUsing(delete, table);
     TableSource source = new TableSource(database, table, relationOf(delete.table(), table), delete.table().only());
     final ExpressionCompiler compiler = new ExpressionCompiler(new RelationScope(source.columns(), catalog, selectPlanner.subqueries()),
         parameters);
@@ -1080,6 +1082,75 @@ public final class WritePlanner {
           link.delete();
       }
       for (final Document record : matched) {
+        if (record instanceof Edge edge)
+          edge.delete();
+        else
+          db.deleteRecord(record);
+      }
+      return answer(db, returning, returned, matched.size(), steps);
+    });
+  }
+
+  /**
+   * {@code DELETE FROM t USING items WHERE ...}: the join of the target with the {@code USING} items is a {@code SELECT} of the
+   * record id of the target, planned by the select planner (so joins, derived tables and subqueries are those of a query). A target
+   * row that several joined rows reach is deleted once. {@code RETURNING} reads the columns of the target as each row was; a column
+   * of a {@code USING} item there, and a table without a record id column, are refused.
+   */
+  private WritePlan deleteUsing(final DeleteStatement delete, final Table table) {
+    final Column identity = table.identityColumn();
+    if (identity == null)
+      throw new PostgreSQLFeatureNotSupportedException("DELETE ... USING needs the record id column, which " + table.name()
+          + " does not have");
+    final var position = delete.position();
+    final String relation = relationOf(delete.table(), table);
+    final TableSource shape = new TableSource(database, table, relation, false);
+    final Returning returning = returningOfTarget(delete.returning(), shape, "DELETE ... USING");
+    final List<SelectItem> items = List.of(new SelectItem.Projection(position, new Expression.ColumnRef(position,
+        List.of(new Name(position, relation, true)), new Name(position, identity.name(), true)), new Name(position, "__rid", true)));
+    final List<TableReference> from = new ArrayList<>();
+    from.add(delete.table());
+    from.addAll(delete.using());
+    final SelectPlan selectPlan = selectPlanner.plan(new SelectStatement(position, false, List.of(), items, from, delete.where(),
+        List.of(), null, List.of(), null, null));
+    final List<String> steps = new ArrayList<>();
+    steps.add("DELETE FROM " + table.name() + " USING" + (table.kind() == Table.Kind.VERTEX ? " (the edges of a deleted vertex go with it)" : ""));
+    for (final String line : selectPlan.steps())
+      steps.add("  " + line);
+    if (returning.present())
+      steps.add("RETURNING " + returning.columns().size() + " column(s)");
+
+    return new WritePlan(steps, returning.present() ? returning.columns() : List.of(), db -> {
+      final Map<RID, Document> matched = new LinkedHashMap<>();
+      final List<Object[]> returned = new ArrayList<>();
+      final String key = PostgreSQLResultSet.uniqueKeys(selectPlan.columns()).get(0);
+      try (final ResultSet resultSet = selectPlan.execute(db)) {
+        while (resultSet.hasNext()) {
+          final Object id = resultSet.next().getProperty(key);
+          if (id == null)
+            continue;
+          final RID rid = new RID(id.toString());
+          if (matched.containsKey(rid))
+            continue;
+          final Document record = db.lookupByRID(rid, true).asDocument();
+          if (changes != null && changes.insertedBefore(record))
+            continue;
+          if (changes != null)
+            changes.change(record);
+          matched.put(rid, record);
+          if (returning.present())
+            returned.add(project(returning, shape.rowOf(record)));
+        }
+      }
+      if (!linkKeys.isEmpty()) {
+        final Map<RID, Vertex> vertices = new LinkedHashMap<>();
+        for (final Document record : matched.values())
+          if (record instanceof Vertex vertex)
+            vertices.put(vertex.getIdentity(), vertex);
+        for (final Edge link : linkKeys.beforeDelete(db, vertices))
+          link.delete();
+      }
+      for (final Document record : matched.values()) {
         if (record instanceof Edge edge)
           edge.delete();
         else
@@ -1250,14 +1321,14 @@ public final class WritePlanner {
     return new Returning(columns, outputs);
   }
 
-  /** RETURNING of {@code UPDATE ... FROM}: the columns of the target only, the rows of a FROM item are gone by then. */
-  private Returning returningOfTarget(final List<SelectItem> items, final TableSource shape) {
+  /** RETURNING of {@code UPDATE ... FROM} or {@code DELETE ... USING}: the columns of the target only, the rows of the items are gone by then. */
+  private Returning returningOfTarget(final List<SelectItem> items, final TableSource shape, final String form) {
     try {
       return returning(items, shape);
     } catch (final PostgreSQLReferenceException e) {
-      throw new PostgreSQLFeatureNotSupportedException("RETURNING a column of a FROM item of UPDATE ... FROM is not supported by"
-          + " the postgresql language (" + e.getMessage() + ")", "Return the columns of the updated table, and join the other table"
-          + " in the query that reads them");
+      throw new PostgreSQLFeatureNotSupportedException("RETURNING a column of a " + (form.startsWith("UPDATE") ? "FROM" : "USING")
+          + " item of " + form + " is not supported by the postgresql language (" + e.getMessage() + ")",
+          "Return the columns of the changed table, and join the other table in the query that reads them");
     }
   }
 

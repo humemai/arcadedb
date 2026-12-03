@@ -215,6 +215,8 @@ public final class AstPrinter {
 
   private static String print(final DeleteStatement delete) {
     final StringBuilder text = new StringBuilder("DELETE FROM ").append(print(delete.table()));
+    if (!delete.using().isEmpty())
+      text.append(" USING ").append(delete.using().stream().map(AstPrinter::print).collect(Collectors.joining(", ")));
     if (delete.where() != null)
       text.append(" WHERE ").append(print(delete.where()));
     return text.append(printReturning(delete.returning())).toString();

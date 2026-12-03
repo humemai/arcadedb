@@ -534,7 +534,10 @@ final class AstBuilder {
 
   private DeleteStatement delete(final DeleteStmtContext context) {
     final Expression where = context.writeWhereClause() == null ? null : expression(context.writeWhereClause().aExpr());
-    return new DeleteStatement(position(context.getStart()), writeTarget(context.target), where,
+    final List<TableReference> using = new ArrayList<>();
+    for (final TableRefContext table : context.usingItems)
+      using.add(tableReference(table));
+    return new DeleteStatement(position(context.getStart()), writeTarget(context.target), using, where,
         returning(context.returningClause()));
   }
 

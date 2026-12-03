@@ -185,6 +185,26 @@ class WritePlanTest extends TestHelper {
   }
 
   @Test
+  void deleteUsingDeletesTheRowsTheJoinReachesOnce() {
+    command("INSERT INTO company (cid, name) VALUES (1, 'A'), (2, 'B')");
+    final long before = ((Number) value("SELECT count(*) FROM person")).longValue();
+    // no joined row: nothing is deleted
+    assertThat(command("DELETE FROM person p USING company c WHERE c.cid = 12345 AND p.pid = 1")).isEqualTo(0);
+    // one target row reached by two joined rows is deleted once
+    assertThat(command("DELETE FROM person p USING company c WHERE p.pid = 1")).isEqualTo(1);
+    assertThat(((Number) value("SELECT count(*) FROM person")).longValue()).isEqualTo(before - 1);
+    // a derived table in USING, and RETURNING of the target as it was
+    assertThat(command("DELETE FROM person USING (SELECT pid FROM person WHERE pid = 2) t WHERE person.pid = t.pid RETURNING person.pid"))
+        .isEqualTo(1);
+    assertThat(((Number) value("SELECT count(*) FROM person")).longValue()).isEqualTo(before - 2);
+  }
+
+  @Test
+  void deleteUsingRefusesAColumnOfAUsingItemInReturning() {
+    assertState(() -> command("DELETE FROM person p USING company c WHERE p.pid = c.cid RETURNING c.cid"), "0A000");
+  }
+
+  @Test
   void aValueForTheGeneratedRecordIdIsRefusedWithTheDetailAndTheHintOfPostgreSql() {
     assertThatThrownBy(() -> command("INSERT INTO person (rid, pid, name) VALUES ('#9:9', 20, 'X')"))
         .hasMessageContaining("cannot insert a non-DEFAULT value into column \"rid\"")

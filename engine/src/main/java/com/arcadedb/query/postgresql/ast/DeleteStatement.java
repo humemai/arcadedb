@@ -22,18 +22,21 @@ import java.util.List;
 import java.util.Objects;
 
 /**
- * {@code DELETE FROM [ONLY] table [[AS] alias] [WHERE condition] [RETURNING ...]}: {@code DeleteStmt} of {@code gram.y} without
- * {@code USING} and {@code WHERE CURRENT OF}, which are refused with SQLSTATE 0A000.
+ * {@code DELETE FROM [ONLY] table [[AS] alias] [USING item [, ...]] [WHERE condition] [RETURNING ...]}: {@code DeleteStmt} of
+ * {@code gram.y} without {@code WHERE CURRENT OF}, which is refused with SQLSTATE 0A000.
  *
  * @param table     the table; {@code only} is true for {@code DELETE FROM ONLY t}
+ * @param using     the {@code USING} items, empty when there are none
  * @param where     the condition, or {@code null} when every row is deleted
  * @param returning the {@code RETURNING} list, empty when there is none
  */
-public record DeleteStatement(SourcePosition position, TableReference.Table table, Expression where, List<SelectItem> returning)
+public record DeleteStatement(SourcePosition position, TableReference.Table table, List<TableReference> using, Expression where,
+                              List<SelectItem> returning)
     implements WriteStatement {
   public DeleteStatement {
     Objects.requireNonNull(position, "position");
     Objects.requireNonNull(table, "table");
+    using = List.copyOf(using);
     returning = List.copyOf(returning);
   }
 }
