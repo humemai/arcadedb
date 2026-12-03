@@ -19,6 +19,7 @@
 package com.arcadedb.query.postgresql.catalog;
 
 import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Record;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.log.LogManager;
@@ -63,15 +64,18 @@ public final class TablesSetAside {
   }
 
   /**
-   * Renames the table to a hidden name, with its buckets and indexes, and gives that name. The marker is written in the transaction
-   * that the caller has open, so that it is there after the message committed and not after a stop before that.
+   * Renames the table to a hidden name, with its buckets and indexes, and gives that name. The marker is written by the commit of
+   * the transaction that the caller has open, so that it is there after the message committed and not after a stop before that.
    */
   public static String setAside(final Database database, final DocumentType type) {
     final String hidden = PREFIX + UUID.randomUUID().toString().replace("-", "");
     makeMarks(database);
     type.setCustomValue(NAME_KEY, type.getName());
     type.rename(hidden);
-    database.newDocument(MARKS).set(HIDDEN, hidden).save();
+    // written when the commit starts, so that it is of the transaction that commits and yet no write of the statements: a run of
+    // messages that holds one stops being an implicit block once an earlier statement wrote into it
+    ((DatabaseInternal) database).getTransaction().addBeforeCommitCallbackIfAbsent(MARKS + hidden,
+        () -> database.newDocument(MARKS).set(HIDDEN, hidden).save());
     return hidden;
   }
 
