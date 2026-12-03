@@ -89,19 +89,62 @@ class DropInMessageTest extends TestHelper {
   }
 
   @Test
-  void aTableLeftAsideIsDroppedWhenTheDatabaseOpens() {
+  void aTableOfAMessageThatDidNotCommitIsBackWhenTheDatabaseOpens() {
     // a server that stops inside the message: the transaction ends, and nothing of the language runs after it
     database.begin();
     ((DatabaseInternal) database).getTransaction().setImplicit(true);
     PostgreSQLQueryEngine.statementsFollow(database, true);
     database.command("postgresql", "DROP TABLE t");
     database.rollback();
-    assertThat(database.getSchema().getTypes().stream().map(DocumentType::getName).filter(name -> name.startsWith(HIDDEN)))
-        .hasSize(1);
+    assertThat(hidden()).hasSize(1);
 
     reopenDatabase();
-    assertThat(database.getSchema().getTypes().stream().map(DocumentType::getName).filter(name -> name.startsWith(HIDDEN)))
-        .isEmpty();
+    assertThat(hidden()).isEmpty();
+    // PostgreSQL keeps the table of a transaction that did not commit, with its rows and its names
+    assertThat(rows("SELECT id, v FROM t")).containsExactly(List.of(1, "old"));
+    assertThat(rows("SELECT constraint_name FROM information_schema.table_constraints WHERE table_name = 't'"
+        + " AND constraint_type IN ('PRIMARY KEY', 'UNIQUE') ORDER BY constraint_name"))
+        .containsExactly(List.of("t_pkey"), List.of("t_v_key"));
+    assertThat(catchThrowable(() -> database.transaction(() -> database.command("postgresql", "INSERT INTO t VALUES (1, 'x')"))))
+        .isNotNull();
+    assertThat(typeNames()).containsExactly("t");
+  }
+
+  @Test
+  void aTableOfAMessageThatCommittedIsDroppedWhenTheDatabaseOpens() {
+    // the stop comes after the commit and before the end of the message drops the table
+    database.begin();
+    ((DatabaseInternal) database).getTransaction().setImplicit(true);
+    PostgreSQLQueryEngine.statementsFollow(database, true);
+    database.command("postgresql", "DROP TABLE t");
+    database.commit();
+    assertThat(hidden()).hasSize(1);
+
+    reopenDatabase();
+    assertThat(hidden()).isEmpty();
+    assertThat(typeNames()).isEmpty();
+    assertThat(catchThrowable(() -> database.query("postgresql", "SELECT * FROM t").close())).hasMessageContaining("does not exist");
+  }
+
+  @Test
+  void aTableThatAnotherTableTookTheNameOfStaysHidden() {
+    database.begin();
+    ((DatabaseInternal) database).getTransaction().setImplicit(true);
+    PostgreSQLQueryEngine.statementsFollow(database, true);
+    database.command("postgresql", "DROP TABLE t");
+    database.rollback();
+    // another session sees the name free as soon as the DROP ran
+    database.getSchema().createDocumentType("t");
+
+    reopenDatabase();
+    assertThat(hidden()).hasSize(1);
+    assertThat(database.getSchema().getType("t").getPropertyNames()).isEmpty();
+    assertThat(database.countType("t", false)).isZero();
+  }
+
+  private List<String> hidden() {
+    return database.getSchema().getTypes().stream().map(DocumentType::getName)
+        .filter(name -> name.startsWith(HIDDEN) && !name.equals(HIDDEN + "marks")).toList();
   }
 
   /** The statements as one message: in one transaction that the server opened, committed at the end, rolled back on an error. */
@@ -140,6 +183,6 @@ class DropInMessageTest extends TestHelper {
   /** The types of the database but the counters of the serial columns. */
   private List<String> typeNames() {
     return database.getSchema().getTypes().stream().map(DocumentType::getName)
-        .filter(name -> !name.equals("_postgresql_sequences")).sorted().toList();
+        .filter(name -> !name.equals("_postgresql_sequences") && !name.startsWith(HIDDEN)).sorted().toList();
   }
 }
