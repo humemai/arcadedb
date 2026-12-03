@@ -125,6 +125,7 @@ final class PostgresSessionSettings {
       "max_function_args", "100", "block_size", "8192");
   /** {@code server_version_num}: {@link PostgresNetworkExecutor#PG_SERVER_VERSION} as PostgreSQL 10+ spells it, major * 10000 + minor. */
   private static final String SERVER_VERSION_NUM = serverVersionNum(PostgresNetworkExecutor.PG_SERVER_VERSION);
+  private static final String LANGUAGE_VERSION_NUM = serverVersionNum(PostgresNetworkExecutor.PG_LANGUAGE_VERSION);
 
   private static final String  PARAMETERS_RESOURCE = "postgresql-parameters.txt";
   // PostgreSQL's parameters by lower-cased name: canonical spelling and pg_settings context (issue #8573)
@@ -566,7 +567,7 @@ final class PostgresSessionSettings {
   private String answer(final String key) {
     return switch (key) {
       // Server facts: nothing a client sets changes them.
-      case "server_version" -> PostgresNetworkExecutor.PG_SERVER_VERSION;
+      case "server_version" -> usesPostgreSqlLanguage() ? PostgresNetworkExecutor.PG_LANGUAGE_VERSION : PostgresNetworkExecutor.PG_SERVER_VERSION;
       case "server_encoding", "client_encoding" -> "UTF8";
       case "integer_datetimes" -> "on";
       case STANDARD_CONFORMING_STRINGS -> standardConformingStrings() ? "on" : "off";
@@ -580,7 +581,7 @@ final class PostgresSessionSettings {
       case "default_transaction_read_only" -> "off";
       // sql resolves names in the database whatever the client named (issue #9329); the postgresql language answers as PostgreSQL
       case SEARCH_PATH -> usesPostgreSqlLanguage() ? postgreSqlSearchPath() : currentSchema;
-      case "server_version_num" -> SERVER_VERSION_NUM;
+      case "server_version_num" -> usesPostgreSqlLanguage() ? LANGUAGE_VERSION_NUM : SERVER_VERSION_NUM;
       default -> {
         final String limit = SERVER_LIMITS.get(key);
         if (limit != null)

@@ -1000,6 +1000,7 @@ cExpr
   | PARAM                                                                      # paramExpr
   | LPAREN selectStmt RPAREN                                                   # scalarSubqueryExpr
   | LPAREN aExpr RPAREN                                                        # parenExpr
+  | LPAREN aExpr RPAREN subscripts+=subscript+                                 # parenSubscriptExpr
   | LPAREN aExpr RPAREN unsupportedIndirection                                 # unsupportedParenIndirectionExpr
   | LPAREN unsupportedStarArg RPAREN                                           # unsupportedParenStarExpr
   // (a, b): read in a comparison of two rows and in IN with a list of rows; refused everywhere else by the tree builder
@@ -1071,7 +1072,12 @@ unsupportedPrimary
   ;
 
 columnRef
-  : first=colId (DOT rest+=attrName)* unsupportedSubscript?
+  : first=colId (DOT rest+=attrName)* subscripts+=subscript* unsupportedSubscript?
+  ;
+
+// a[i]: read as the subscript of a jsonb value (fork issue #289); a slice, and a subscript of an array, are read by unsupportedSubscript
+subscript
+  : LBRACKET index=aExpr RBRACKET
   ;
 
 unsupportedSubscript

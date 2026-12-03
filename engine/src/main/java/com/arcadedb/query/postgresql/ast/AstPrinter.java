@@ -418,6 +418,7 @@ public final class AstPrinter {
       case Expression.UnaryOp unary -> "(" + unary.operator().symbol() + " " + print(unary.operand()) + ")";
       case Expression.BinaryOp binary ->
           "(" + print(binary.left()) + " " + binary.operator().symbol() + " " + print(binary.right()) + ")";
+      case Expression.Subscript subscript -> print(subscript.base()) + "[" + print(subscript.index()) + "]";
       case Expression.IsNull isNull -> "(" + print(isNull.operand()) + (isNull.negated() ? " IS NOT NULL)" : " IS NULL)");
       case Expression.InList in ->
           "(" + print(in.operand()) + (in.negated() ? " NOT IN (" : " IN (") + printAll(in.values()) + "))";

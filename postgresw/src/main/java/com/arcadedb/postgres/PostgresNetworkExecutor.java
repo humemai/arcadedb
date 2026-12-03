@@ -169,7 +169,9 @@ import static com.arcadedb.schema.Property.TYPE_PROPERTY;
 public class PostgresNetworkExecutor extends Thread {
   public enum ERROR_SEVERITY {FATAL, ERROR}
 
-  public static final String PG_SERVER_VERSION = com.arcadedb.query.postgresql.SessionIdentity.SERVER_VERSION;
+  public static final String PG_SERVER_VERSION = "12.0";
+  /** The version that a connection of the {@code postgresql} language reports, so that clients send what that language answers. */
+  public static final String PG_LANGUAGE_VERSION = com.arcadedb.query.postgresql.SessionIdentity.SERVER_VERSION;
 
   /**
    * The frontend protocol version this server speaks, as PostgreSQL names it: the major version in the high half of the
@@ -5081,7 +5083,7 @@ public class PostgresNetworkExecutor extends Thread {
    */
   private String systemQueryValue(final PostgresSystemQuery.Function function, final String language) {
     return switch (function) {
-      case VERSION -> buildServerVersionString();
+      case VERSION -> buildServerVersionString(language);
       case CURRENT_SCHEMA -> {
         if (!PostgresQueryLanguages.POSTGRESQL.equals(language))
           yield database.getName();
@@ -5092,9 +5094,12 @@ public class PostgresNetworkExecutor extends Thread {
     };
   }
 
-  private String buildServerVersionString() {
+  private String buildServerVersionString(final String language) {
     // the text that version() answers inside a query of the postgresql language too
-    return com.arcadedb.query.postgresql.SessionIdentity.version();
+    if (PostgresQueryLanguages.POSTGRESQL.equals(language))
+      return com.arcadedb.query.postgresql.SessionIdentity.version();
+    // the sql language reports the version its catalog emulates
+    return "PostgreSQL " + PG_SERVER_VERSION + " (ArcadeDB " + Constants.getRawVersion() + ")";
   }
 
   /**

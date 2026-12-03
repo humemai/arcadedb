@@ -213,6 +213,18 @@ public sealed interface Expression extends Node {
   }
 
   /**
+   * {@code base[index]}: the subscript of a {@code jsonb} value, which reads a member by its name or an element by its position
+   * and answers {@code jsonb}, as {@code ->} does (fork issue #289). The node starts at the bracket.
+   */
+  record Subscript(SourcePosition position, Expression base, Expression index) implements Expression {
+    public Subscript {
+      Objects.requireNonNull(position, "position");
+      Objects.requireNonNull(base, "base");
+      Objects.requireNonNull(index, "index");
+    }
+  }
+
+  /**
    * {@code a_expr IS NULL}, {@code a_expr IS NOT NULL}, and the postfix {@code ISNULL} and {@code NOTNULL} that mean the same.
    *
    * @param negated true for {@code IS NOT NULL} and {@code NOTNULL}

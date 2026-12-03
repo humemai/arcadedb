@@ -121,6 +121,11 @@ public final class Jsonb {
    * {@code -> integer}: the element of an array at the index, which counts from the end when it is negative, SQL {@code NULL}
    * when there is none. To this operator of PostgreSQL a scalar is an array of one element.
    */
+  /** The element of an array that a subscript names, SQL NULL for any other value: a scalar is no array to a subscript. */
+  static Object subscriptElement(final Object document, final long index) {
+    return view(document) instanceof List<?> ? element(document, index) : null;
+  }
+
   static Object element(final Object document, final long index) {
     final Object json = view(document);
     if (json instanceof List<?> list) {
