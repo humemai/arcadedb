@@ -27,6 +27,8 @@ import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import org.junit.jupiter.api.Test;
 
+import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.OffsetTime;
 import java.time.ZonedDateTime;
@@ -301,5 +303,35 @@ class ResultToJsonTest extends TestHelper {
 
     final JSONObject nested = (JSONObject) row.valueToJSON(Map.of("k", List.of(OffsetTime.parse(OFFSET))));
     assertThat(nested.getJSONArray("k").getString(0)).isEqualTo(OFFSET);
+  }
+
+  /**
+   * Regression test for issue #13129: a DATE and a DATETIME of a projection row were written in another unit and type than the
+   * same columns of a record row (epoch milliseconds and text without the milliseconds, against epoch days and epoch
+   * milliseconds), so a column changed form when a query went from {@code SELECT FROM} to {@code SELECT day, ts FROM}.
+   */
+  @Test
+  void aProjectionRowWritesADateAndADateTimeAsTheRecordRowDoes() throws Exception {
+    TestHelper.executeInNewDatabase("issue13129", (db) -> {
+      db.command("sql", "CREATE DOCUMENT TYPE T");
+      db.command("sql", "CREATE PROPERTY T.day DATE");
+      db.command("sql", "CREATE PROPERTY T.ts DATETIME");
+      db.transaction(() -> db.newDocument("T").set("day", LocalDate.of(2026, 1, 2))
+          .set("ts", LocalDateTime.of(2026, 1, 2, 3, 4, 5, 678_000_000)).save());
+
+      final JSONObject projection;
+      try (final ResultSet rs = db.query("sql", "SELECT day, ts FROM T")) {
+        projection = rs.next().toJSON();
+      }
+      final JSONObject record;
+      try (final ResultSet rs = db.query("sql", "SELECT FROM T")) {
+        record = rs.next().toJSON();
+      }
+
+      assertThat(record.getLong("day")).isEqualTo(20455L);
+      assertThat(record.getLong("ts")).isEqualTo(1767323045678L);
+      assertThat(projection.getLong("day")).isEqualTo(record.getLong("day"));
+      assertThat(projection.getLong("ts")).isEqualTo(record.getLong("ts"));
+    });
   }
 }
