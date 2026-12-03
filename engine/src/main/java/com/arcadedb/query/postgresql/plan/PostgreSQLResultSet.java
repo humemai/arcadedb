@@ -37,8 +37,15 @@ import java.util.function.Supplier;
  */
 public final class PostgreSQLResultSet extends InternalResultSet {
 
-  /** The label and the type of one output column; the label is the name PostgreSQL would send. */
-  public record Column(String name, String typeName) {
+  /**
+   * The label and the type of one output column; the label is the name PostgreSQL would send. {@code table} and {@code ordinal} say
+   * which column of which table the column is, for the {@code RowDescription} (fork issue #425): {@code null} and 0 for a column
+   * that is any other value.
+   */
+  public record Column(String name, String typeName, String table, int ordinal) {
+    public Column(final String name, final String typeName) {
+      this(name, typeName, null, 0);
+    }
   }
 
   /** The plan of a query as text: how the table is read, then the steps applied to its rows. */

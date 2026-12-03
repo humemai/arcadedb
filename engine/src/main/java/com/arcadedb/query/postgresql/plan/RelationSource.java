@@ -56,10 +56,19 @@ public interface RelationSource {
    *                 {@code FROM} clause (fork issue #163) and of a query around a subquery (fork issue #157)
    * @param recordIds whose record ids the column holds, for the hint of a comparison with a number (fork issue #241) and of an
    *                  unknown column {@code id} (fork issue #240)
+   * @param table     the table that the column is a column of, {@code null} for a column of anything else (fork issue #425)
+   * @param ordinal   the number of the column in the catalog of that table ({@code pg_attribute.attnum}), 0 when it has none
    */
-  record Field(String relation, String name, PgType type, String typeName, boolean hidden, boolean listed, RecordIds recordIds) {
+  record Field(String relation, String name, PgType type, String typeName, boolean hidden, boolean listed, RecordIds recordIds,
+               String table, int ordinal) {
     public Field(final String relation, final String name, final PgType type, final String typeName) {
       this(relation, name, type, typeName, false, true, RecordIds.NONE);
+    }
+
+    /** A column that is no column of a table: a derived table, a function, a value of a query. */
+    public Field(final String relation, final String name, final PgType type, final String typeName, final boolean hidden,
+        final boolean listed, final RecordIds recordIds) {
+      this(relation, name, type, typeName, hidden, listed, recordIds, null, 0);
     }
   }
 

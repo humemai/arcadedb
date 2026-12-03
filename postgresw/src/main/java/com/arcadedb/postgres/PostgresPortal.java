@@ -41,6 +41,8 @@ public class PostgresPortal {
    * portal has run, and for every other language.
    */
   public List<PostgreSQLResultSet.Column> languageColumns;
+  /** Where each of those columns comes from, by its key in {@link #columns}: table OID and column number (fork issue #425). */
+  public Map<String, int[]>        columnOrigins;
   public boolean                   languageRowless      = false;
   public long                      languageAffected     = 0;
   public Statement                 sqlStatement;
