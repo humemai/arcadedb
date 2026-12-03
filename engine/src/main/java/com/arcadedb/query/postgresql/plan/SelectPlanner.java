@@ -750,13 +750,18 @@ public class SelectPlanner {
     }
     if (query instanceof SetOperationStatement set) {
       // an operand of a set operation is a query of this level: an aggregate over outer columns only, in either operand, is the
-      // outer query's too (fork issue #372)
-      refuseAggregatesOfTheOuterQuery(set.left(), outer);
-      refuseAggregatesOfTheOuterQuery(set.right(), outer);
+      // outer query's too (fork issue #372). Each operand is told apart from the other by what it reads itself: a table of the
+      // same alias in one operand is no read of the outer query by the other (fork issue #450)
+      refuseAggregatesOfAnOperand(set.left(), outer);
+      refuseAggregatesOfAnOperand(set.right(), outer);
       return;
     }
     if (!(query instanceof SelectStatement select))
       return;
+    // a derived table is a query of its own, which reads of the outer query what it names there and nothing of its siblings
+    // (fork issue #450)
+    for (final TableReference reference : select.from())
+      refuseAggregatesOfDerivedTables(reference, outer);
     final List<Expression> expressions = new ArrayList<>();
     for (final SelectItem item : select.items())
       if (item instanceof SelectItem.Projection projection)
@@ -770,6 +775,23 @@ public class SelectPlanner {
       if (aggregateOfTheOuterQuery(expression, outer, select))
         throw new PostgreSQLFeatureNotSupportedException(
             "An aggregate over columns of the outer query only, inside a subquery, is not supported");
+  }
+
+  /** One operand or derived table, checked against what it reads of the outer query itself. */
+  private void refuseAggregatesOfAnOperand(final Statement operand, final OuterBindings outer) {
+    final OuterBindings own = outer.fresh();
+    inside(own).planQuery(operand, false);
+    if (!own.isEmpty())
+      refuseAggregatesOfTheOuterQuery(operand, own);
+  }
+
+  private void refuseAggregatesOfDerivedTables(final TableReference reference, final OuterBindings outer) {
+    if (reference instanceof TableReference.Subquery derived && !derived.lateral())
+      refuseAggregatesOfAnOperand(derived.query(), outer);
+    else if (reference instanceof TableReference.Join join) {
+      refuseAggregatesOfDerivedTables(join.left(), outer);
+      refuseAggregatesOfDerivedTables(join.right(), outer);
+    }
   }
 
   private boolean aggregateOfTheOuterQuery(final Expression expression, final OuterBindings outer, final SelectStatement select) {

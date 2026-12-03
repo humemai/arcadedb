@@ -23,7 +23,9 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -148,6 +150,41 @@ class PlannerSqlStateTest extends TestHelper {
     assertThat(answer("SELECT (SELECT count((SELECT s.y + i.f1))" + s + ") FROM t2 AS i")).isEqualTo("1,1");
     assertThat(answer("SELECT (SELECT count(s.y)" + s + " WHERE i.f1 > 0 UNION ALL SELECT 7 ORDER BY 1 LIMIT 1) FROM t2 AS i"))
         .isEqualTo("1,1");
+  }
+
+  /**
+   * Fork issue #450: edges of the check of #372, each with the answer of PostgreSQL 18. An aggregate of the outer query inside a
+   * derived table of the FROM clause is the outer query's (one row), and so is one in an operand of a set operation next to an
+   * operand that has a table of the same alias of its own.
+   */
+  @Test
+  void anOuterAggregateInADerivedTableOrNextToALocalAliasIsAnsweredAsPostgreSqlDoes() {
+    expect("00000", "CREATE TABLE t3 (f1 int)", "INSERT INTO t3 VALUES (1), (2)");
+    final Map<String, String> wanted = new LinkedHashMap<>();
+    // PostgreSQL: one row, the aggregate over the rows of t3 (2, 1, 2)
+    for (final String statement : List.of("SELECT (SELECT d.c FROM (SELECT count(i.f1) AS c) AS d) FROM t3 AS i",
+        "SELECT (SELECT 1 FROM (SELECT count(i.f1) AS c) AS d) FROM t3 AS i",
+        "SELECT (SELECT d.c FROM (SELECT count(i.f1) AS c) AS d, t3 AS j LIMIT 1) FROM t3 AS i",
+        "SELECT (SELECT count(i.f1) FROM t3 AS i WHERE i.f1 = 1 UNION ALL SELECT count(i.f1) ORDER BY 1 DESC LIMIT 1) FROM t3 AS i",
+        // a query inside the argument of the aggregate
+        "SELECT (SELECT count(EXISTS (SELECT 1 WHERE i.f1 = 1)) FROM (SELECT 1 AS y) AS s) FROM t3 AS i",
+        "SELECT (SELECT count(1 IN (SELECT i.f1)) FROM (SELECT 1 AS y) AS s) FROM t3 AS i"))
+      wanted.put(statement, "0A000");
+    // PostgreSQL: one row for each row of t3, the aggregate belongs to the query that has the table
+    wanted.put("SELECT (SELECT d.c FROM (SELECT count(i.f1) AS c FROM t3 AS i) AS d) FROM t3 AS i", "2,2");
+    wanted.put("SELECT (SELECT d.c FROM (SELECT count(j.f1) AS c FROM t3 AS j) AS d) FROM t3 AS i", "2,2");
+    wanted.put("SELECT (SELECT count(s.y IN (SELECT i.f1)) FROM (SELECT 1 AS y) AS s) FROM t3 AS i", "1,1");
+    wanted.put("SELECT (SELECT count(i.f1) FROM t3 AS i UNION ALL SELECT 5 ORDER BY 1 LIMIT 1) FROM t3 AS i", "2,2");
+    wanted.put("SELECT (SELECT count(i.f1) FROM t3 AS i UNION ALL SELECT i.f1 ORDER BY 1 LIMIT 1) FROM t3 AS i", "1,2");
+    wanted.put("SELECT (SELECT i.f1 UNION ALL SELECT count(i.f1) FROM t3 AS i ORDER BY 1 LIMIT 1) FROM t3 AS i ORDER BY 1", "1,2");
+    wanted.put("SELECT (SELECT count(i.f1) FROM t3 AS i WHERE i.f1 > 1 UNION ALL SELECT i.f1 ORDER BY 1 LIMIT 1) FROM t3 AS i", "1,1");
+    final List<String> different = new ArrayList<>();
+    for (final Map.Entry<String, String> entry : wanted.entrySet()) {
+      final String got = answer(entry.getKey());
+      if (!got.equals(entry.getValue()))
+        different.add(entry.getKey() + " -> " + got + ", PostgreSQL " + entry.getValue());
+    }
+    assertThat(different).isEmpty();
   }
 
   /** Fork issue #195: the names of the constraints of a table, NOT NULL ones too, are different. */
