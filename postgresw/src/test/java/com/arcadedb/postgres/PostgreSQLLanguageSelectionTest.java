@@ -98,8 +98,8 @@ class PostgreSQLLanguageSelectionTest {
     assertThat(PostgresLanguageAnswer.wireType("text[]")).isEqualTo(PostgresType.ARRAY_TEXT);
     assertThat(PostgresLanguageAnswer.wireType("_int8")).isEqualTo(PostgresType.ARRAY_LONG);
     assertThat(PostgresLanguageAnswer.wireType("int4[]")).isEqualTo(PostgresType.ARRAY_INT);
-    // no OID for pgvector's type, and the type of a constant that nothing decided
-    assertThat(PostgresLanguageAnswer.wireType("vector")).isEqualTo(PostgresType.ARRAY_REAL);
+    // pgvector's type has an OID of its own (fork issue #463), and a constant that nothing decided is text
+    assertThat(PostgresLanguageAnswer.wireType("vector")).isEqualTo(PostgresType.VECTOR);
     assertThat(PostgresLanguageAnswer.wireType("unknown")).isEqualTo(PostgresType.TEXT);
     assertThat(PostgresLanguageAnswer.wireType(null)).isEqualTo(PostgresType.VARCHAR);
   }

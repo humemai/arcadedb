@@ -244,16 +244,16 @@ final class PostgresLanguageAnswer {
 
   /**
    * The wire type of a type name of the language ({@code int4}, {@code text[]}, {@code _text}, {@code jsonb}). The language has two
-   * types the wire has no OID for: {@code vector} (pgvector's type, an extension with an OID of its own) is announced as
-   * {@code float4[]}, which is what the wire announces for an {@code ARRAY_OF_FLOATS} property, and {@code unknown}, the type of a
-   * string constant nothing has decided yet, as {@code text}, which is what PostgreSQL does for it in a select list.
+   * types that PostgreSQL has no fixed OID for: {@code vector} (pgvector's type) is announced under the OID that {@code pg_type} lists
+   * for it (fork issue #463), and {@code unknown}, the type of a string constant nothing has decided yet, as {@code text}, which is
+   * what PostgreSQL does for it in a select list.
    */
   static PostgresType wireType(final String typeName) {
     if (typeName == null)
       return PostgresType.VARCHAR;
     switch (typeName) {
     case "vector":
-      return PostgresType.ARRAY_REAL;
+      return PostgresType.VECTOR;
     case "array":
       return PostgresType.ARRAY_TEXT;
     case "unknown":

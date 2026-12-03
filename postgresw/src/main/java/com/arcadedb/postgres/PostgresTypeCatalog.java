@@ -589,7 +589,7 @@ public class PostgresTypeCatalog {
     if (type.isArrayType())
       return "array_" + suffix;
     return switch (type) {
-      case DATE, TIME, TIMETZ, TIMESTAMP, TIMESTAMPTZ, INTERVAL, JSON, JSONB, NUMERIC, UUID, VOID -> type.typeName + "_" + suffix;
+      case DATE, TIME, TIMETZ, TIMESTAMP, TIMESTAMPTZ, INTERVAL, JSON, JSONB, NUMERIC, UUID, VOID, BIT, VECTOR -> type.typeName + "_" + suffix;
       default -> type.typeName + suffix;
     };
   }
@@ -676,6 +676,7 @@ public class PostgresTypeCatalog {
       case VARCHAR, TEXT, BPCHAR, NAME -> "S";
       case CHAR -> "Z"; // the single-byte internal "char", which PostgreSQL files as an internal-use type
       case INT2VECTOR -> "A";
+      case BIT -> "V"; // the bit-string types
       case VOID -> "P"; // a pseudo-type
       default -> "U"; // user-defined, which is where PostgreSQL itself files json, jsonb and bytea
     };

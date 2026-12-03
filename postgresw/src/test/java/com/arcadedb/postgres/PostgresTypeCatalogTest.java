@@ -511,6 +511,11 @@ class PostgresTypeCatalogTest {
       "3807|_jsonb|-1|f|A|f|i|x|array_in|array_out|array_recv|array_send",
       "2950|uuid|16|f|U|f|c|p|uuid_in|uuid_out|uuid_recv|uuid_send",
       "2951|_uuid|-1|f|A|f|i|x|array_in|array_out|array_recv|array_send",
+      // the bit string, which pgvector-python looks up by name, and pgvector's own type (fork issue #463), whose OID is the fixed
+      // one that this protocol gives it
+      "1560|bit|-1|f|V|f|i|x|bit_in|bit_out|bit_recv|bit_send",
+      "1561|_bit|-1|f|A|f|i|x|array_in|array_out|array_recv|array_send",
+      "1100001|vector|-1|f|U|f|i|x|vector_in|vector_out|vector_recv|vector_send",
       "2278|void|4|t|P|f|i|p|void_in|void_out|void_recv|void_send");
 
   // Regression: #12313

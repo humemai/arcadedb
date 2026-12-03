@@ -130,6 +130,17 @@ To make two writers wait for each other, take an advisory lock first: `SELECT pg
 
 `INSERT ... ON CONFLICT DO UPDATE ... RETURNING (xmax = 0) AS inserted` tells an inserted row from a changed one. The column `xmax` reads `0` for an inserted row and `1` for a changed row, where PostgreSQL gives the number of the transaction. It is typed `int8`, where PostgreSQL types it `xid`, and `*` leaves it out. Only the `RETURNING` of an `INSERT` reads it: in `UPDATE` and `DELETE` it is `42703`, and no other system column (`xmin`, `ctid`, `tableoid`) is read.
 
+## The `vector` type on the wire
+
+A `vector` column is announced as pgvector's type `vector`, as PostgreSQL with pgvector does (fork issue [#463](https://github.com/humemai/arcadedb/issues/463), `PostgreSQLVectorWireTest`, `PostgreSQLLangchainTest`). A client with no pgvector driver reads the text `[1,2,3]`; pgvector-python and `langchain-postgres` read and write the type after `register_vector`, in text and in binary.
+
+| case | PostgreSQL with pgvector | `postgresql` |
+| --- | --- | --- |
+| The OID of `vector` | assigned when the extension is made, differs per database | the fixed `1100001`, which `pg_type` lists under the name `vector`; a client looks the type up by name |
+| `halfvec`, `sparsevec` | types of the extension | no row in `pg_type` and no type |
+| `bit` | a type | a row in `pg_type`, so `register_vector` finds it; no column has the type |
+| An array of `vector` | `_vector` | announced as `text[]` |
+
 ## Cursors
 
 `DECLARE`, `FETCH`, `MOVE`, and `CLOSE` of a cursor answer as PostgreSQL 18 does, over the simple and the extended protocol, and for the named cursors of psycopg (`PostgreSQLCursorTest`, fork issue [#392](https://github.com/humemai/arcadedb/issues/392)).
