@@ -1582,7 +1582,7 @@ public final class WritePlanner {
     final int xmaxSlot = xmax ? fields.size() : -1;
     if (xmax)
       fields.add(new RelationSource.Field(shape.columns().isEmpty() ? "" : shape.columns().get(0).relation(), "xmax", PgType.INT8,
-          "int8", false, false, RelationSource.RecordIds.NONE));
+          "int8", true, false, RelationSource.RecordIds.NONE));
     final RelationScope scope = new RelationScope(fields, catalog);
     final ExpressionCompiler compiler = new ExpressionCompiler(scope, parameters);
     final List<Evaluable> outputs = new ArrayList<>();

@@ -39,7 +39,8 @@ class PostgreSQLUpsertXmaxTest extends PostgreSQLSideBySideTestBase {
         final String upsert = "INSERT INTO users (id, email, full_name) VALUES (%s) ON CONFLICT (email) DO UPDATE SET full_name = EXCLUDED.full_name";
         same(postgres, arcade, upsert.formatted("1, 'ann@example.com', 'Ann'") + " RETURNING id, (xmax = 0) AS inserted");
         same(postgres, arcade, upsert.formatted("2, 'ann@example.com', 'Ann B. Lee'") + " RETURNING id, full_name, (xmax = 0) AS inserted");
-        same(postgres, arcade, upsert.formatted("3, 'bob@example.com', 'Bob'") + ", (4, 'ann@example.com', 'Ann C') RETURNING id, (xmax = 0) AS inserted");
+        same(postgres, arcade, "INSERT INTO users (id, email, full_name) VALUES (3, 'bob@example.com', 'Bob'), (4, 'ann@example.com', 'Ann C') "
+            + "ON CONFLICT (email) DO UPDATE SET full_name = EXCLUDED.full_name RETURNING id, (xmax = 0) AS inserted");
         sameValues(postgres, arcade, "SELECT id, email, full_name FROM users ORDER BY id");
         // a row that the condition leaves alone is not returned
         same(postgres, arcade, "INSERT INTO users (id, email, full_name) VALUES (5, 'bob@example.com', 'Robert') ON CONFLICT (email) DO UPDATE "
