@@ -63,10 +63,10 @@ Volatile statements are included here.
 
 | id | statement | listed as |
 | --- | --- | --- |
-| W88 | `SELECT version()` | Server version: 12.0, so that tools send what the language answers |
-| C20 | `SHOW server_version` | Server version: 12.0, so that tools send what the language answers |
+| W88 | `SELECT version()` | Server version: 18.7, where the reference reports its own minor version and build |
+| C20 | `SHOW server_version` | Server version: 18.7, where the reference reports its own minor version and build |
 | P24 | `CREATE TABLE p24 (source_id text NOT NULL REFERENCES parent(rid) ON DELETE CASCADE, target_id text NOT NULL RE ...` | `CREATE TABLE`: a table that an edge table refers to declares no column `rid`, its record id answers to it |
-| F87 | `SHOW server_version_num` | Server version: 12.0, so that tools send what the language answers |
+| F87 | `SHOW server_version_num` | Server version: 18.7, where the reference reports its own minor version and build |
 | D07 | `INSERT INTO knows (source_id, target_id, since) VALUES ((SELECT rid FROM person WHERE id = 2), (SELECT rid FRO ...` | Choices, 2: a record id is text |
 | D10 | `SELECT * FROM knows ORDER BY since` | Choices, 2 and 3: the ends of an edge hold record ids, which are text |
 | D11 | `SELECT rid, id, name FROM person ORDER BY id` | Choices, 2: a record id is text |
@@ -79,9 +79,9 @@ Volatile statements are included here.
 | D47 | `SELECT count(*) FROM knows` | After D44: deleting a vertex deletes its edges |
 | D48 | `SELECT constraint_name, table_name, enforced FROM information_schema.table_constraints WHERE constraint_type = ...` | From the engine: a foreign key on a `LINK` column is listed as not enforced |
 | D51 | `SELECT column_name, data_type, is_nullable, column_default, is_identity FROM information_schema.columns WHERE ...` | Choices, 2 and 10: a record id is text and is reported as an identity column |
-| G11 | `SELECT version()` | Server version: 12.0, so that tools send what the language answers |
+| G11 | `SELECT version()` | Server version: 18.7, where the reference reports its own minor version and build |
 | K271 | `SELECT extname FROM pg_extension WHERE extname = 'vector'` | `pg_extension`: `vector` alone, built in, so it is listed before any `CREATE EXTENSION vector`, which the test image never ran |
-| L01 | `select pg_catalog.version()` | Server version: 12.0, so that tools send what the language answers |
+| L01 | `select pg_catalog.version()` | Server version: 18.7, where the reference reports its own minor version and build |
 
 ## M2: errors that name no next step
 

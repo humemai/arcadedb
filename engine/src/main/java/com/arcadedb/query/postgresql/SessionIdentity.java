@@ -31,7 +31,7 @@ import com.arcadedb.Constants;
  */
 public final class SessionIdentity {
   /** The version of PostgreSQL that the server says it is, so that tools send what the language answers. */
-  public static final String SERVER_VERSION = "12.0";
+  public static final String SERVER_VERSION = "18.7";
 
   private record Session(String database, String user) {
   }

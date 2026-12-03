@@ -17,9 +17,9 @@ D48	From the engine: a foreign key on a `LINK` column is listed as not enforced
 D51	Choices, 2 and 10: a record id is text and is reported as an identity column
 C16	`pg_extension`: `vector` alone, built in, and no `plpgsql`, a language that the language does not have
 K271	`pg_extension`: `vector` alone, built in, so it is listed before any `CREATE EXTENSION vector`, which the test image never ran
-W88	Server version: 12.0, so that tools send what the language answers
-G11	Server version: 12.0, so that tools send what the language answers
-C20	Server version: 12.0, so that tools send what the language answers
-F87	Server version: 12.0, so that tools send what the language answers
-L01	Server version: 12.0, so that tools send what the language answers
-K270	Server version: 12.0, so that tools send what the language answers
+W88	Server version: 18.7, where the reference reports its own minor version and build
+G11	Server version: 18.7, where the reference reports its own minor version and build
+C20	Server version: 18.7, where the reference reports its own minor version and build
+F87	Server version: 18.7, where the reference reports its own minor version and build
+L01	Server version: 18.7, where the reference reports its own minor version and build
+K270	Server version: 18.7, where the reference reports its own minor version and build

@@ -360,6 +360,10 @@ public final class CheckExpression {
       children.add(e.left());
       children.add(e.right());
     }
+    case Expression.Subscript e -> {
+      children.add(e.base());
+      children.add(e.index());
+    }
     case Expression.IsNull e -> children.add(e.operand());
     case Expression.InList e -> {
       children.add(e.operand());

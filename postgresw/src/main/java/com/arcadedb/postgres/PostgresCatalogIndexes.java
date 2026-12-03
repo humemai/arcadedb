@@ -319,7 +319,7 @@ final class PostgresCatalogIndexes {
   static Object[] checkValues(final Check check, final int schemaOid) {
     final boolean local = check.constraint().declaring().getName().equals(check.type().getName());
     return new Object[] { "oid", check.oid(), "conname", check.constraint().name(), "connamespace", schemaOid, "contype", "c",
-        "condeferrable", Boolean.FALSE, "condeferred", Boolean.FALSE, "conenforced", Boolean.TRUE, "convalidated", Boolean.TRUE,
+        "condeferrable", Boolean.FALSE, "condeferred", Boolean.FALSE, "conenforced", Boolean.TRUE, "conperiod", Boolean.FALSE, "convalidated", Boolean.TRUE,
         "conrelid", check.tableOid(), "contypid", 0, "conindid", 0, "conparentid", 0, "confrelid", 0, "confupdtype", " ",
         "confdeltype", " ", "confmatchtype", " ", "conislocal", local, "coninhcount", local ? 0 : 1, "connoinherit", Boolean.FALSE,
         "conkey", check.attnums().length == 0 ? null : numbers(check.attnums()), "conbin", new CheckBin(check) };
@@ -738,7 +738,7 @@ final class PostgresCatalogIndexes {
   static Object[] constraintValues(final Info index, final int schemaOid) {
     return new Object[] { "oid", index.constraintOid(), "conname", index.name(), "connamespace", schemaOid, "contype",
         index.primary() ? "p" : "u",
-        "condeferrable", Boolean.FALSE, "condeferred", Boolean.FALSE, "conenforced", Boolean.TRUE, "convalidated", Boolean.TRUE,
+        "condeferrable", Boolean.FALSE, "condeferred", Boolean.FALSE, "conenforced", Boolean.TRUE, "conperiod", Boolean.FALSE, "convalidated", Boolean.TRUE,
         "conrelid", index.tableOid(),
         "contypid", 0, "conindid", index.oid(), "conparentid", 0, "confrelid", 0, "confupdtype", " ", "confdeltype", " ",
         "confmatchtype", " ", "conislocal", Boolean.TRUE, "coninhcount", 0, "connoinherit", Boolean.TRUE, "conkey",
@@ -775,7 +775,7 @@ final class PostgresCatalogIndexes {
    */
   static Object[] referenceValues(final Reference key, final int schemaOid) {
     return new Object[] { "oid", key.oid(), "conname", key.name(), "connamespace", schemaOid, "contype", "f", "condeferrable",
-        Boolean.FALSE, "condeferred", Boolean.FALSE, "conenforced", key.enforced(), "convalidated", key.enforced(), "conrelid",
+        Boolean.FALSE, "condeferred", Boolean.FALSE, "conenforced", key.enforced(), "conperiod", Boolean.FALSE, "convalidated", key.enforced(), "conrelid",
         key.tableOid(), "contypid", 0, "conindid", key.referencedIndex(), "conparentid", 0, "confrelid", key.referencedTableOid(),
         "confupdtype", actionCode(key.updateRule()), "confdeltype", actionCode(key.deleteRule()), "confmatchtype", "s",
         "conislocal", Boolean.TRUE,

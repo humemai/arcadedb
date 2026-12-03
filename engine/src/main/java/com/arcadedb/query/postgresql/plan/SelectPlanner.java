@@ -2109,6 +2109,9 @@ public class SelectPlanner {
   static String outputName(final Expression expression) {
     if (expression instanceof Expression.ColumnRef reference)
       return reference.column().value();
+    // a subscript keeps the name of what it subscripts
+    if (expression instanceof Expression.Subscript subscript)
+      return outputName(subscript.base());
     if (expression instanceof Expression.FunctionCall call)
       return call.name().get(call.name().size() - 1).value();
     if (expression instanceof Expression.SpecialFunction special)

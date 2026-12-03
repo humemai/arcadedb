@@ -192,6 +192,7 @@ public final class ExpressionCompiler {
       case Expression.ColumnRef e -> scope.column(e);
       case Expression.UnaryOp e -> unary(e);
       case Expression.BinaryOp e -> binary(e);
+      case Expression.Subscript e -> subscript(e);
       case Expression.IsNull e -> isNull(e);
       case Expression.InList e -> inList(e);
       case Expression.InSubquery e -> inSubquery(e);
@@ -294,6 +295,10 @@ public final class ExpressionCompiler {
     case Expression.BinaryOp e -> {
       out.add(e.left());
       out.add(e.right());
+    }
+    case Expression.Subscript e -> {
+      out.add(e.base());
+      out.add(e.index());
     }
     case Expression.IsNull e -> out.add(e.operand());
     case Expression.InList e -> {
@@ -855,6 +860,27 @@ public final class ExpressionCompiler {
     final boolean reversed = operator == Expression.BinaryOperator.CONTAINED_BY;
     return strictCall(PgType.BOOL, new Evaluable[] { l, r },
         v -> reversed ? Jsonb.contains(v[1], v[0]) : Jsonb.contains(v[0], v[1]));
+  }
+
+  /**
+   * {@code base[index]}: a member or an element of a {@code jsonb} value, as {@code ->} reads it (fork issue #289). PostgreSQL
+   * subscripts arrays too, which the language does not read yet.
+   */
+  private Evaluable subscript(final Expression.Subscript e) {
+    final Evaluable base = compile(e.base());
+    if (base.type() == PgType.JSONB || base.type() == PgType.UNKNOWN) {
+      final Evaluable index = compile(e.index());
+      // unlike ->, a subscript of a value that is no array answers NULL for a position
+      if (base.type() == PgType.JSONB && (index.type() == PgType.INT2 || index.type() == PgType.INT4))
+        return strictCall(PgType.JSONB, new Evaluable[] { base, index },
+            v -> Jsonb.subscriptElement(v[0], ((Number) v[1]).longValue()));
+      return jsonbAccess(Expression.BinaryOperator.JSON_FIELD, base, index);
+    }
+    if (base.type() == PgType.ARRAY)
+      throw new PostgreSQLFeatureNotSupportedException("A subscript of an array is not supported by the postgresql language ("
+          + e.position() + ")", "Select the whole array and read the element in your program, or use unnest");
+    throw new PostgreSQLEvaluationException("42804",
+        "cannot subscript type " + base.type().displayName() + " because it does not support subscripting");
   }
 
   /**

@@ -592,7 +592,7 @@ public class PostgresCatalog {
         "generation_expression", "is_updatable");
 
     relation("pg_database", Family.DATABASES, "oid", "datname", "datdba", "encoding", "datcollate", "datctype",
-        "datistemplate", "datallowconn", "datconnlimit", "dattablespace", "datacl");
+        "datistemplate", "datallowconn", "datconnlimit", "dattablespace", "datacl", "datlocprovider", "datlocale", "daticurules");
 
     relation("pg_roles", Family.ROLES, "oid", "rolname", "rolsuper", "rolinherit", "rolcreaterole", "rolcreatedb",
         "rolcanlogin", "rolreplication", "rolconnlimit", "rolpassword", "rolvaliduntil", "rolbypassrls", "rolconfig");
@@ -646,7 +646,7 @@ public class PostgresCatalog {
         "indislive", "indisreplident", "indkey", "indcollation", "indclass", "indoption", "indexprs", "indpred");
     relation("pg_constraint", null, "oid", "conname", "connamespace", "contype", "condeferrable", "condeferred", "conenforced",
         "convalidated", "conrelid", "contypid", "conindid", "conparentid", "confrelid", "confupdtype", "confdeltype", "confmatchtype",
-        "conislocal", "coninhcount", "connoinherit", "conkey", "confkey", "conpfeqop", "conppeqop", "conffeqop", "confdelsetcols",
+        "conislocal", "coninhcount", "connoinherit", "conperiod", "conkey", "confkey", "conpfeqop", "conppeqop", "conffeqop", "confdelsetcols",
         "conexclop", "conbin");
     relation("pg_indexes", null, "schemaname", "tablename", "indexname", "tablespace", "indexdef");
     relation("information_schema.table_constraints", null, "constraint_catalog", "constraint_schema", "constraint_name",
@@ -762,7 +762,7 @@ public class PostgresCatalog {
     columnTypes("pg_constraint", PostgresType.INTEGER, "oid", "connamespace", "conrelid", "contypid", "conindid", "conparentid",
         "confrelid", "coninhcount");
     columnTypes("pg_constraint", PostgresType.BOOLEAN, "condeferrable", "condeferred", "conenforced", "convalidated", "conislocal",
-        "connoinherit");
+        "connoinherit", "conperiod");
     columnTypes("pg_constraint", PostgresType.ARRAY_INT, "conkey", "confkey");
     columnTypes("information_schema.key_column_usage", PostgresType.INTEGER, "ordinal_position");
     columnTypes("pg_inherits", PostgresType.INTEGER, "inhrelid", "inhparent", "inhseqno");
@@ -2920,7 +2920,7 @@ public class PostgresCatalog {
         .with("pg_database", "oid", FIRST_USER_OID, "datname", schema, "datdba", OWNER_OID,//
             // 6 is UTF8 in PostgreSQL's pg_encoding table, which is the only encoding this protocol speaks.
             "encoding", 6, "datcollate", "C", "datctype", "C", "datistemplate", Boolean.FALSE, "datallowconn",
-            Boolean.TRUE, "datconnlimit", -1, "dattablespace", 0)//
+            Boolean.TRUE, "datconnlimit", -1, "dattablespace", 0, "datlocprovider", "c")//
         .with("information_schema.usage_privileges", "grantor", context.userName(), "grantee", context.userName(),//
             "object_catalog", schema, "object_schema", schema, "object_name", schema, "object_type", "SCHEMA",//
             "privilege_type", "USAGE", "is_grantable", "NO")//

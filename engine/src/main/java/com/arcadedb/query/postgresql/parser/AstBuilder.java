@@ -1253,7 +1253,17 @@ final class AstBuilder {
         parts.add(name(part));
       if (parts.size() > 3)
         throw Diagnostics.notSupported("A cross-database column reference", reference.getStart());
-      return new Expression.ColumnRef(position(e.getStart()), parts.subList(0, parts.size() - 1), parts.get(parts.size() - 1));
+      Expression base = new Expression.ColumnRef(position(e.getStart()), parts.subList(0, parts.size() - 1),
+          parts.get(parts.size() - 1));
+      for (final SubscriptContext subscript : reference.subscripts)
+        base = new Expression.Subscript(position(subscript.getStart()), base, expression(subscript.index));
+      return base;
+    }
+    if (context instanceof ParenSubscriptExprContext e) {
+      Expression base = expression(e.aExpr());
+      for (final SubscriptContext subscript : e.subscripts)
+        base = new Expression.Subscript(position(subscript.getStart()), base, expression(subscript.index));
+      return base;
     }
     if (context instanceof ConstExprContext e)
       return constant(e.aexprConst());

@@ -18,6 +18,12 @@
 \d person_pkey
 == describe-unique-index
 \d person_pid_key
+== describe-plus-person
+\d+ person
+== describe-plus-orders
+\d+ orders
+== list-databases
+\l
 == describe-missing
 \d nosuch
 == foreign-key-rules

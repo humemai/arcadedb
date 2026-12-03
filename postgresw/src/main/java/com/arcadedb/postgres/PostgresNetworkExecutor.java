@@ -169,7 +169,9 @@ import static com.arcadedb.schema.Property.TYPE_PROPERTY;
 public class PostgresNetworkExecutor extends Thread {
   public enum ERROR_SEVERITY {FATAL, ERROR}
 
-  public static final String PG_SERVER_VERSION = com.arcadedb.query.postgresql.SessionIdentity.SERVER_VERSION;
+  public static final String PG_SERVER_VERSION = "12.0";
+  /** The version that a connection of the {@code postgresql} language reports, so that clients send what that language answers. */
+  public static final String PG_LANGUAGE_VERSION = com.arcadedb.query.postgresql.SessionIdentity.SERVER_VERSION;
 
   /**
    * The frontend protocol version this server speaks, as PostgreSQL names it: the major version in the high half of the

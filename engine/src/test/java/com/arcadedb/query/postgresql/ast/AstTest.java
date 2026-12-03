@@ -136,6 +136,7 @@ class AstTest {
       case Expression.ColumnRef e -> "column";
       case Expression.UnaryOp e -> "unary";
       case Expression.BinaryOp e -> "binary";
+      case Expression.Subscript e -> "subscript";
       case Expression.IsNull e -> "isnull";
       case Expression.InList e -> "in";
       case Expression.InSubquery e -> "in-subquery";
