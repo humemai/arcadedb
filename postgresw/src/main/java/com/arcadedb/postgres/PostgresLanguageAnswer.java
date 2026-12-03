@@ -386,6 +386,8 @@ final class PostgresLanguageAnswer {
       return "UPDATE " + count;
     if (words.startsWith("DELETE ") || words.equals("DELETE"))
       return "DELETE " + count;
+    if (words.startsWith("MERGE ") || words.equals("MERGE"))
+      return "MERGE " + count;
     if (words.startsWith("EXPLAIN"))
       return "EXPLAIN";
     if (words.startsWith("CREATE TABLE"))

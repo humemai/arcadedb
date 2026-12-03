@@ -47,6 +47,7 @@ import com.arcadedb.query.postgresql.ast.EmptyStatement;
 import com.arcadedb.query.postgresql.ast.ExplainStatement;
 import com.arcadedb.query.postgresql.ast.ExplainWriteStatement;
 import com.arcadedb.query.postgresql.ast.InsertStatement;
+import com.arcadedb.query.postgresql.ast.MergeStatement;
 import com.arcadedb.query.postgresql.ast.Name;
 import com.arcadedb.query.postgresql.ast.Statement;
 import com.arcadedb.query.postgresql.ast.TransactionStatement;
@@ -235,6 +236,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       case InsertStatement ignored -> INSERT;
       case UpdateStatement ignored -> UPDATE;
       case DeleteStatement ignored -> DELETE;
+      // a merge may insert, change and delete: it is the widest of the three, and is analyzed as a change
+      case MergeStatement ignored -> UPDATE;
       case TruncateStatement ignored -> DELETE;
       case TransactionStatement ignored -> TRANSACTION;
       case CreateTableStatement ignored -> SCHEMA_CHANGE;
@@ -246,6 +249,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         case InsertStatement ignored -> INSERT;
         case UpdateStatement ignored -> UPDATE;
         case DeleteStatement ignored -> DELETE;
+        case MergeStatement ignored -> UPDATE;
       };
       default -> READ;
     };
@@ -845,6 +849,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       case InsertStatement ignored -> "INSERT";
       case UpdateStatement ignored -> "UPDATE";
       case DeleteStatement ignored -> "DELETE";
+      case MergeStatement ignored -> "MERGE";
       case ExplainWriteStatement ignored -> "EXPLAIN of a write";
       case WithStatement with when with.modifiesData() -> "a WITH with " + statementName(with.firstWrite());
       case CreateTableStatement ignored -> "CREATE TABLE";

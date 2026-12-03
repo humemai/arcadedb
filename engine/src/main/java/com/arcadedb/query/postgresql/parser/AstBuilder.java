@@ -36,6 +36,7 @@ import com.arcadedb.query.postgresql.ast.Expression.SpecialFunctionKind;
 import com.arcadedb.query.postgresql.ast.Expression.UnaryOperator;
 import com.arcadedb.query.postgresql.ast.InsertStatement;
 import com.arcadedb.query.postgresql.ast.MaintenanceStatement;
+import com.arcadedb.query.postgresql.ast.MergeStatement;
 import com.arcadedb.query.postgresql.ast.CloseStatement;
 import com.arcadedb.query.postgresql.ast.DeclareStatement;
 import com.arcadedb.query.postgresql.ast.FetchStatement;
@@ -88,6 +89,8 @@ final class AstBuilder {
       return update(command.updateStmt());
     if (stmt instanceof DeleteCommandContext command)
       return delete(command.deleteStmt());
+    if (stmt instanceof MergeCommandContext command)
+      return merge(command.mergeStmt());
     if (stmt instanceof TransactionCommandContext command)
       return transaction(command.transactionStmt());
     if (stmt instanceof ExplainCommandContext command) {
@@ -511,6 +514,8 @@ final class AstBuilder {
       return insert(context.insertStmt());
     if (context.updateStmt() != null)
       return update(context.updateStmt());
+    if (context.mergeStmt() != null)
+      return merge(context.mergeStmt());
     return delete(context.deleteStmt());
   }
 
@@ -610,6 +615,65 @@ final class AstBuilder {
       using.add(tableReference(table));
     return new DeleteStatement(position(context.getStart()), writeTarget(context.target), using, where,
         returning(context.returningClause()));
+  }
+
+  private MergeStatement merge(final MergeStmtContext context) {
+    if (context.returningClause() != null)
+      throw Diagnostics.notSupported("RETURNING of MERGE", context.returningClause().getStart());
+    final List<MergeStatement.When> whens = new ArrayList<>();
+    for (final MergeWhenContext when : context.whens) {
+      final MergeStatement.Match match;
+      final ParserRuleContext action;
+      final AExprContext condition;
+      if (when instanceof WhenMatchedContext matched) {
+        match = MergeStatement.Match.MATCHED;
+        action = matched.action;
+        condition = matched.condition;
+      } else if (when instanceof WhenNotMatchedBySourceContext bySource) {
+        match = MergeStatement.Match.NOT_MATCHED_BY_SOURCE;
+        action = bySource.action;
+        condition = bySource.condition;
+      } else {
+        final WhenNotMatchedByTargetContext byTarget = (WhenNotMatchedByTargetContext) when;
+        match = MergeStatement.Match.NOT_MATCHED_BY_TARGET;
+        action = byTarget.action;
+        condition = byTarget.condition;
+      }
+      final MergeStatement.Action built;
+      if (action instanceof MergeUpdateContext update) {
+        final List<UpdateStatement.Assignment> assignments = new ArrayList<>();
+        for (final SetClauseContext item : update.items) {
+          if (!(item instanceof SetSingleContext single))
+            throw Diagnostics.notSupported("A multiple-column assignment", item.getStart());
+          assignments.add(new UpdateStatement.Assignment(position(single.getStart()), name(single.column), writeValue(single.value)));
+        }
+        built = new MergeStatement.Update(assignments);
+      } else if (action instanceof MergeDeleteContext) {
+        built = new MergeStatement.Delete();
+      } else if (action instanceof MergeInsertValuesContext insert) {
+        final List<Name> columns = new ArrayList<>();
+        if (insert.columns != null)
+          for (final InsertColumnContext column : insert.columns.items) {
+            if (column.unsupportedIndirection() != null)
+              throw Diagnostics.notSupported("A subfield or an array element in the column list of an INSERT", column.getStart());
+            columns.add(name(column.colId()));
+          }
+        final List<WriteValue> values = new ArrayList<>();
+        for (final WriteValueContext value : insert.row.items)
+          values.add(writeValue(value));
+        if (!columns.isEmpty() && columns.size() != values.size())
+          throw Diagnostics.syntaxError(columns.size() > values.size() ? "INSERT has more target columns than expressions"
+              : "INSERT has more expressions than target columns", insert.getStart());
+        built = new MergeStatement.Insert(columns, values, false);
+      } else if (action instanceof MergeInsertDefaultContext) {
+        built = new MergeStatement.Insert(List.of(), List.of(), true);
+      } else {
+        built = new MergeStatement.DoNothing();
+      }
+      whens.add(new MergeStatement.When(position(when.getStart()), match, condition == null ? null : expression(condition), built));
+    }
+    return new MergeStatement(position(context.getStart()), writeTarget(context.target), tableReference(context.source),
+        expression(context.condition), whens);
   }
 
   /** The table of an {@code UPDATE} or a {@code DELETE}: {@code relation_expr_opt_alias} of {@code gram.y}. */

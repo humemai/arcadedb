@@ -62,6 +62,7 @@ public final class AstPrinter {
       case InsertStatement insert -> print(insert);
       case UpdateStatement update -> print(update);
       case DeleteStatement delete -> print(delete);
+      case MergeStatement merge -> print(merge);
       case TransactionStatement transaction -> transaction.kind().name();
       case CreateTableStatement create -> print(create);
       case CreateIndexStatement create -> print(create);
@@ -229,6 +230,39 @@ public final class AstPrinter {
     if (delete.where() != null)
       text.append(" WHERE ").append(print(delete.where()));
     return text.append(printReturning(delete.returning())).toString();
+  }
+
+  private static String print(final MergeStatement merge) {
+    final StringBuilder text = new StringBuilder("MERGE INTO ").append(print(merge.table())).append(" USING ")
+        .append(print(merge.source())).append(" ON ").append(print(merge.on()));
+    for (final MergeStatement.When when : merge.whens()) {
+      text.append(" WHEN ").append(switch (when.match()) {
+        case MATCHED -> "MATCHED";
+        case NOT_MATCHED_BY_TARGET -> "NOT MATCHED";
+        case NOT_MATCHED_BY_SOURCE -> "NOT MATCHED BY SOURCE";
+      });
+      if (when.condition() != null)
+        text.append(" AND ").append(print(when.condition()));
+      text.append(" THEN ");
+      switch (when.action()) {
+        case MergeStatement.Update update -> text.append("UPDATE SET ").append(update.assignments().stream()
+            .map(assignment -> print(assignment.column()) + " = " + print(assignment.value())).collect(Collectors.joining(", ")));
+        case MergeStatement.Delete ignored -> text.append("DELETE");
+        case MergeStatement.Insert insert -> {
+          text.append("INSERT");
+          if (insert.defaultValues())
+            text.append(" DEFAULT VALUES");
+          else {
+            if (!insert.columns().isEmpty())
+              text.append(" (").append(insert.columns().stream().map(AstPrinter::print).collect(Collectors.joining(", "))).append(')');
+            text.append(" VALUES (").append(insert.values().stream().map(AstPrinter::print).collect(Collectors.joining(", ")))
+                .append(')');
+          }
+        }
+        case MergeStatement.DoNothing ignored -> text.append("DO NOTHING");
+      }
+    }
+    return text.toString();
   }
 
   private static String printReturning(final List<SelectItem> returning) {

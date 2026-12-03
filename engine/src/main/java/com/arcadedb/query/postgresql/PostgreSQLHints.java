@@ -55,6 +55,7 @@ public final class PostgreSQLHints {
     rule("An index predicate in the target", "Leave the WHERE of the ON CONFLICT target out");
     rule("An expression in the target", "Name the columns of a unique index");
     rule("A multiple-column assignment", "Assign one column at a time");
+    rule("RETURNING of MERGE", "Read the rows with a SELECT before or after the MERGE, or use INSERT ... ON CONFLICT ... RETURNING");
     rule("A cross-database", "Leave the database name out: a connection reads one database");
     rule("A VALUES list of more than", "Send the rows in several statements");
     rule("A select list with no item", "Name a column, or write SELECT 1");

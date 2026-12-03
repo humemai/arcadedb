@@ -56,6 +56,7 @@ stmt
   | insertStmt SEMI?       # insertCommand
   | updateStmt SEMI?       # updateCommand
   | deleteStmt SEMI?       # deleteCommand
+  | mergeStmt SEMI?        # mergeCommand
   | transactionStmt SEMI?  # transactionCommand
   | explainStmt SEMI?      # explainCommand
   | createTableStmt SEMI?  # createTableCommand
@@ -86,6 +87,7 @@ writeStmt
   : insertStmt
   | updateStmt
   | deleteStmt
+  | mergeStmt
   ;
 
 unsupportedExplainOption
@@ -104,7 +106,7 @@ unsupportedStatement
   | CREATE ~(TABLE | TEMP | TEMPORARY | UNLOGGED | LOCAL | GLOBAL | INDEX | UNIQUE | EXTENSION)
   // DROP of anything but a table or an index, which dropStmt reads
   | DEALLOCATE | DISCARD | DO | DROP ~(TABLE | INDEX) | EXECUTE | GRANT | IMPORT | LISTEN | LOAD
-  | LOCK | MERGE | NOTIFY | PREPARE | REASSIGN | REFRESH | REINDEX | RELEASE | RESET | REVOKE | SAVEPOINT
+  | LOCK | NOTIFY | PREPARE | REASSIGN | REFRESH | REINDEX | RELEASE | RESET | REVOKE | SAVEPOINT
   | SECURITY | SET | SHOW | UNLISTEN
   ;
 
@@ -549,6 +551,29 @@ unsupportedMultiAssign
 
 deleteStmt
   : DELETE FROM target=updateTarget (USING usingItems+=tableRef (COMMA usingItems+=tableRef)*)? writeWhereClause? returningClause?
+  ;
+
+// MERGE of PostgreSQL 18 (MergeStmt of gram.y), fork issue #391. RETURNING is read and refused by the tree builder
+mergeStmt
+  : MERGE INTO target=updateTarget USING source=tableRef ON condition=aExpr whens+=mergeWhen+ returningClause?
+  ;
+
+mergeWhen
+  : WHEN MATCHED (AND condition=aExpr)? THEN action=mergeMatchedAction                          # whenMatched
+  | WHEN NOT MATCHED BY SOURCE (AND condition=aExpr)? THEN action=mergeMatchedAction            # whenNotMatchedBySource
+  | WHEN NOT MATCHED (BY TARGET)? (AND condition=aExpr)? THEN action=mergeInsertAction          # whenNotMatchedByTarget
+  ;
+
+mergeMatchedAction
+  : UPDATE SET items+=setClause (COMMA items+=setClause)*   # mergeUpdate
+  | DELETE                                                  # mergeDelete
+  | DO NOTHING                                              # mergeMatchedNothing
+  ;
+
+mergeInsertAction
+  : INSERT columns=insertColumnList? VALUES row=valuesRow   # mergeInsertValues
+  | INSERT DEFAULT VALUES                                   # mergeInsertDefault
+  | DO NOTHING                                              # mergeInsertNothing
   ;
 
 writeWhereClause
