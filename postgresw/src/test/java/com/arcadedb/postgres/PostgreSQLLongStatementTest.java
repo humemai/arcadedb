@@ -200,8 +200,6 @@ class PostgreSQLLongStatementTest extends PostgresWireProtocolTestBase {
       assertThatThrownBy(run::executeQuery).isInstanceOf(SQLException.class).hasMessageContaining("out of range");
     }
   }
-    }
-  }
 
   /** The language reads the literal: only the protocol limits it. */
   @Test
