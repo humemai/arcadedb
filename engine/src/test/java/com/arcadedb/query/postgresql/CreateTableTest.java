@@ -1,0 +1,556 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.query.postgresql;
+
+import com.arcadedb.TestHelper;
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.exception.AlreadyExistsException;
+import com.arcadedb.exception.ErrorCategory;
+import com.arcadedb.query.OperationType;
+import com.arcadedb.query.QueryEngine;
+import com.arcadedb.query.postgresql.catalog.Sequences;
+import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
+import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.EdgeType;
+import com.arcadedb.schema.Type;
+import com.arcadedb.schema.VertexType;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
+
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.List;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/**
+ * {@code CREATE TABLE} (fork issue #118): the type each accepted form makes, what the schema keeps for every language, and the
+ * SQLSTATE of each refusal. The comparison of the answers with PostgreSQL 18 is {@code PostgreSQLCreateTableTest} of the
+ * {@code postgresw} module.
+ */
+class CreateTableTest extends TestHelper {
+  private static final String PERSON = "CREATE TABLE person (id bigint PRIMARY KEY, name text NOT NULL, city varchar DEFAULT 'Delft')";
+  private static final String KNOWS = "CREATE TABLE knows (source_id text NOT NULL REFERENCES person (rid) ON DELETE CASCADE,"
+      + " target_id text NOT NULL REFERENCES person (rid) ON DELETE CASCADE, since int, PRIMARY KEY (source_id, target_id))";
+
+  @Test
+  void aTableIsAVertexTypeThatOpenCypherMatches() {
+    run(PERSON);
+    run("INSERT INTO person VALUES (1, 'Ada')");
+
+    assertThat(database.getSchema().getType("person")).isInstanceOf(VertexType.class);
+    assertThat(columns("SELECT * FROM person")).containsExactly("id", "name", "city");
+    assertThat(lines("SELECT * FROM person")).containsExactly("1|Ada|Delft");
+    assertThat(rows("SELECT rid FROM person").get(0).<String>getProperty("rid")).startsWith("#");
+    try (final ResultSet matched = database.query("opencypher", "MATCH (p:person) RETURN p.name AS name")) {
+      assertThat(matched.next().<String>getProperty("name")).isEqualTo("Ada");
+    }
+  }
+
+  @Test
+  void theSchemaKeepsTheConstraintsForEveryLanguage() {
+    run(PERSON);
+    database.transaction(() -> database.command("sql", "INSERT INTO person SET id = 1, name = 'Ada'").close());
+
+    assertThat(lines("SELECT city FROM person")).containsExactly("Delft");
+    assertThatThrownBy(() -> database.transaction(() -> database.command("sql", "INSERT INTO person SET id = 2").close()))
+        .hasMessageContaining("name");
+    assertThatThrownBy(() -> database.transaction(
+        () -> database.command("sql", "INSERT INTO person SET id = 1, name = 'Bob'").close())).hasMessageContaining("Duplicated");
+    assertState("INSERT INTO person (id, name) VALUES (1, 'Bob')", "23505");
+    assertState("INSERT INTO person (id) VALUES (2)", "23502");
+    assertState("INSERT INTO person (name) VALUES ('Cy')", "23502");
+  }
+
+  @Test
+  void theCatalogDescribesTheDeclarationAfterAReopen() {
+    run("CREATE TABLE t (b int, a text DEFAULT 'it''s \\ here', c int8 DEFAULT -5, d bool DEFAULT true, e numeric DEFAULT 1.5,"
+        + " f float8 DEFAULT 2, g text[], h jsonb, i timestamp, j date, k bytea, l smallint, m real,"
+        + " CONSTRAINT t_key PRIMARY KEY (b, a), UNIQUE (c))");
+    reopenDatabase();
+    run("INSERT INTO t (b) VALUES (1)");
+
+    assertThat(lines("SELECT a, c, d, e, f FROM t")).containsExactly("it's \\ here|-5|true|1.5|2.0");
+    assertThat(lines("SELECT column_name, data_type, is_nullable, column_default FROM information_schema.columns"
+        + " WHERE table_name = 't' ORDER BY ordinal_position")).containsExactly(
+        "b|integer|NO|null", "a|text|NO|'it''s \\ here'::text", "c|bigint|YES|'-5'::integer", "d|boolean|YES|true",
+        "e|numeric|YES|1.5", "f|double precision|YES|2", "g|ARRAY|YES|null", "h|jsonb|YES|null",
+        "i|timestamp without time zone|YES|null", "j|date|YES|null", "k|bytea|YES|null", "l|smallint|YES|null",
+        "m|real|YES|null");
+    assertThat(lines("SELECT constraint_name, constraint_type FROM information_schema.table_constraints"
+        + " WHERE table_name = 't' ORDER BY constraint_name")).containsExactly("t_c_key|UNIQUE", "t_key|PRIMARY KEY");
+    assertState("INSERT INTO t (b, a) VALUES (1, 'it''s \\ here')", "23505");
+    run("INSERT INTO t (b, a, c) VALUES (2, 'x', NULL), (3, 'y', NULL)");
+  }
+
+  @Test
+  void aTableThatDeclaresBothEndsIsAnEdgeType() {
+    run(PERSON);
+    run(KNOWS);
+    assertThat(database.getSchema().getType("knows")).isInstanceOf(EdgeType.class);
+    run("INSERT INTO person (id, name) VALUES (1, 'Ada'), (2, 'Bob')");
+    run("INSERT INTO knows SELECT a.rid, b.rid, 2020 FROM person a, person b WHERE a.id = 1 AND b.id = 2");
+
+    assertThat(columns("SELECT * FROM knows")).containsExactly("source_id", "target_id", "since");
+    assertState("INSERT INTO knows SELECT a.rid, b.rid, 2021 FROM person a, person b WHERE a.id = 1 AND b.id = 2", "23505");
+    try (final ResultSet matched = database.query("opencypher", "MATCH (:person {id: 1})-[k:knows]->(q:person) RETURN q.id AS id")) {
+      assertThat(matched.next().<Long>getProperty("id")).isEqualTo(2L);
+    }
+    assertThat(lines("SELECT table_name, constraint_name, constraint_type FROM information_schema.table_constraints"
+        + " ORDER BY table_name, constraint_name")).containsExactly("knows|knows_pkey|PRIMARY KEY",
+        "knows|knows_source_id_fkey|FOREIGN KEY", "knows|knows_target_id_fkey|FOREIGN KEY", "person|person_pkey|PRIMARY KEY",
+        "person|person_rid_key|UNIQUE");
+    // the record id is listed once an edge table refers to the table, and stays out of *
+    assertThat(lines("SELECT column_name FROM information_schema.columns WHERE table_name = 'person' ORDER BY ordinal_position"))
+        .containsExactly("id", "name", "city", "rid");
+    assertThat(columns("SELECT * FROM person")).containsExactly("id", "name", "city");
+
+    run("DELETE FROM person WHERE id = 2");
+    assertThat(lines("SELECT count(*) FROM knows")).containsExactly("0");
+  }
+
+  @Test
+  void theEndsCanBeTableConstraintsWithNames() {
+    run(PERSON);
+    run("CREATE TABLE likes (id bigint PRIMARY KEY, source_id text NOT NULL, target_id text NOT NULL,"
+        + " CONSTRAINT likes_from FOREIGN KEY (source_id) REFERENCES public.person (rid) ON DELETE CASCADE,"
+        + " FOREIGN KEY (target_id) REFERENCES person (rid) ON UPDATE NO ACTION ON DELETE CASCADE)");
+
+    assertThat(columns("SELECT * FROM likes")).containsExactly("id", "source_id", "target_id");
+    assertThat(lines("SELECT constraint_name FROM information_schema.table_constraints WHERE table_name = 'likes'"
+        + " ORDER BY constraint_name")).containsExactly("likes_from", "likes_pkey", "likes_target_id_fkey");
+  }
+
+  @Test
+  void anEdgeTableCanReferToATableWithoutAColumnId() {
+    run("CREATE TABLE tag (name text)");
+    run("CREATE TABLE topic (tid bigint PRIMARY KEY)");
+    run("INSERT INTO tag (name) VALUES ('red')");
+    run("INSERT INTO topic (tid) VALUES (7)");
+    // the record id reads as rid and not as id (fork issue #240), and the catalog lists it only once a foreign key refers to
+    // the table
+    assertThat(lines("SELECT rid IS NOT NULL, name FROM tag")).containsExactly("true|red");
+    assertState("SELECT id FROM tag", "42703");
+    assertThat(lines("SELECT column_name FROM information_schema.columns WHERE table_name = 'tag' ORDER BY ordinal_position"))
+        .containsExactly("name");
+
+    run("CREATE TABLE tagged (source_id text NOT NULL REFERENCES tag (rid) ON DELETE CASCADE,"
+        + " target_id text NOT NULL REFERENCES topic (rid) ON DELETE CASCADE)");
+    run("INSERT INTO tagged SELECT t.rid, p.rid FROM tag t, topic p");
+
+    assertThat(columns("SELECT * FROM tag")).containsExactly("name");
+    assertThat(lines("SELECT t.name, p.tid FROM tag t JOIN tagged x ON x.source_id = t.rid JOIN topic p ON x.target_id = p.rid"))
+        .containsExactly("red|7");
+    // the catalog lists the column that the foreign keys refer to
+    assertThat(lines("SELECT table_name, column_name FROM information_schema.columns WHERE table_name IN ('tag', 'topic')"
+        + " ORDER BY table_name, ordinal_position")).containsExactly("tag|name", "tag|rid", "topic|tid", "topic|rid");
+    assertThat(lines("SELECT constraint_name, unique_constraint_name FROM information_schema.referential_constraints"
+        + " ORDER BY constraint_name")).containsExactly("tagged_source_id_fkey|tag_rid_key", "tagged_target_id_fkey|topic_rid_key");
+    // the engine gives the record id, and there is no column id to write
+    assertState("INSERT INTO tag (rid, name) VALUES ('#1:0', 'x')", "428C9");
+    assertState("UPDATE tag SET rid = '#1:0'", "428C9");
+    assertState("INSERT INTO tag (id, name) VALUES ('#1:0', 'x')", "42703");
+    assertState("UPDATE tag SET id = '#1:0'", "42703");
+    // a record id needs no index: CREATE INDEX keeps the name only (fork issue #125)
+    run("CREATE UNIQUE INDEX tag_by_rid ON tag (rid)");
+    assertState("CREATE INDEX tag_by_rid ON tag (rid)", "42P07");
+    assertState("CREATE INDEX tag_by_id ON tag (id)", "42703");
+    assertThat(database.getSchema().getType("tag").getAllIndexes(true)).isEmpty();
+
+    run("DELETE FROM tag WHERE name = 'red'");
+    assertThat(lines("SELECT count(*) FROM tagged")).containsExactly("0");
+  }
+
+  @Test
+  void aTableWithAColumnRidOfItsOwnCannotBeReferredTo() {
+    run("CREATE TABLE tag (rid int, name text)");
+
+    // that rid is a column like another, and a key an end refers to has to be unique (fork issue #213)
+    assertState("CREATE TABLE tagged (source_id text NOT NULL REFERENCES tag (rid) ON DELETE CASCADE,"
+        + " target_id text NOT NULL REFERENCES tag (rid) ON DELETE CASCADE)", "42830");
+  }
+
+  @Test
+  void aTypeThatSqlMadeWithoutAPropertyIdHasTheRecordIdAsRid() {
+    database.command("sql", "CREATE VERTEX TYPE tag");
+    database.command("sql", "CREATE PROPERTY tag.name STRING");
+
+    run("CREATE TABLE tagged (source_id text NOT NULL REFERENCES tag (rid) ON DELETE CASCADE,"
+        + " target_id text NOT NULL REFERENCES tag (rid) ON DELETE CASCADE)");
+    try (final var inserted = database.command("postgresql", "INSERT INTO tag (name) VALUES ('red') RETURNING rid")) {
+      assertThat(inserted.next().<String>getProperty("rid")).startsWith("#");
+    }
+    run("INSERT INTO tagged SELECT rid, rid FROM tag");
+
+    assertThat(columns("SELECT * FROM tag")).containsExactly("rid", "name");
+    assertThat(lines("SELECT t.name FROM tagged x JOIN tag t ON x.source_id = t.rid")).containsExactly("red");
+    assertThat(lines("SELECT column_name FROM information_schema.key_column_usage WHERE constraint_name = 'tag_pkey'"))
+        .containsExactly("rid");
+    assertState("SELECT id FROM tag", "42703");
+  }
+
+  @Test
+  void aVectorKeepsItsDimensionsInEveryLanguage() {
+    run("CREATE TABLE memory (id int PRIMARY KEY, embedding vector(3))");
+    run("INSERT INTO memory VALUES (1, '[1,0,0]')");
+
+    assertState("INSERT INTO memory VALUES (2, '[1,0]')", "22000");
+    assertState("UPDATE memory SET embedding = '[1,0,0,0]'", "22000");
+    assertThatThrownBy(() -> database.transaction(
+        () -> database.command("sql", "INSERT INTO memory SET id = 3, embedding = [1.0, 2.0]").close())).hasMessageContaining(
+        "embedding");
+  }
+
+  /** {@code date[]} and {@code timestamp[]} are the lists that {@code sql} declares for them (fork issue #155). */
+  @Test
+  void aListOfDatesOrOfTimestampsIsAColumn() {
+    run("CREATE TABLE calendar (cid int PRIMARY KEY, days date[], moments timestamp[] NOT NULL)");
+
+    final DocumentType calendar = database.getSchema().getType("calendar");
+    assertThat(calendar.getProperty("days").getType()).isEqualTo(Type.LIST);
+    assertThat(calendar.getProperty("days").getOfType()).isEqualTo("DATE");
+    assertThat(calendar.getProperty("moments").getType()).isEqualTo(Type.LIST);
+    assertThat(calendar.getProperty("moments").getOfType()).isEqualTo("DATETIME_MICROS");
+    assertThat(lines("SELECT column_name, udt_name, is_nullable FROM information_schema.columns"
+        + " WHERE table_name = 'calendar' ORDER BY ordinal_position"))
+        .containsExactly("cid|int4|NO", "days|_date|YES", "moments|_timestamp|NO");
+
+    run("INSERT INTO calendar VALUES (1, '{2026-01-05,2026-02-01}', ARRAY['2026-01-05 10:20:30.123456'::timestamp])");
+    final Result row = rows("SELECT days, moments FROM calendar").get(0);
+    assertThat(row.<List<Object>>getProperty("days")).containsExactly(LocalDate.of(2026, 1, 5), LocalDate.of(2026, 2, 1));
+    // the record keeps the microsecond
+    assertThat(row.<List<Object>>getProperty("moments"))
+        .containsExactly(LocalDateTime.of(2026, 1, 5, 10, 20, 30, 123_456_000));
+    assertState("INSERT INTO calendar (cid, moments) VALUES (2, NULL)", "23502");
+    assertState("INSERT INTO calendar (cid) VALUES (2)", "23502");
+  }
+
+  @Test
+  void aNameThatIsTakenIsRefusedUnlessTheStatementAllowsIt() {
+    database.getSchema().createVertexType("Person");
+
+    assertTaken("CREATE TABLE person (a int)", "42P07", AlreadyExistsException.Kind.TYPE);
+    assertTaken("CREATE TABLE \"Person\" (a int)", "42P07", AlreadyExistsException.Kind.TYPE);
+    run("CREATE TABLE IF NOT EXISTS person (a int)");
+    assertThat(database.getSchema().getType("Person").getPropertyNames()).isEmpty();
+    run("CREATE TABLE other (a int CONSTRAINT other_a UNIQUE)");
+    assertTaken("CREATE TABLE t (a int CONSTRAINT other UNIQUE)", "42P07", AlreadyExistsException.Kind.TYPE);
+    assertTaken("CREATE TABLE t (a int CONSTRAINT k UNIQUE, b int CONSTRAINT k UNIQUE)", "42P07",
+        AlreadyExistsException.Kind.INDEX);
+    assertThat(database.getSchema().existsType("t")).isFalse();
+  }
+
+  @Test
+  void aConstraintNameThatIsTakenIsAConflict() {
+    run("CREATE TABLE tag (name text)");
+
+    assertTaken("CREATE TABLE tagged (source_id text NOT NULL CONSTRAINT ends REFERENCES tag (rid) ON DELETE CASCADE,"
+            + " target_id text NOT NULL CONSTRAINT ends REFERENCES tag (rid) ON DELETE CASCADE)", "42710",
+        AlreadyExistsException.Kind.CONSTRAINT);
+    assertThat(database.getSchema().existsType("tagged")).isFalse();
+  }
+
+  @ParameterizedTest
+  @CsvSource(delimiter = ';', quoteCharacter = '"', value = {
+      "CREATE TABLE t (a int, a text); 42701",
+      "CREATE TABLE t (xmin int); 42701",
+      "CREATE TABLE t (a int, UNIQUE (b)); 42703",
+      "CREATE TABLE t (a int, UNIQUE (a, a)); 42701",
+      "CREATE TABLE t (a int PRIMARY KEY, b int PRIMARY KEY); 42P16",
+      "CREATE TABLE t (a int NULL NOT NULL); 42601",
+      "CREATE TABLE t (a int NULL PRIMARY KEY); 42601",
+      "CREATE TABLE t (a int DEFAULT 1 DEFAULT 2); 42601",
+      "CREATE TABLE t (a int,); 42601",
+      "CREATE TABLE t (a int DEFAULT 'x'); 22P02",
+      "CREATE TABLE t (a smallint DEFAULT '100000'); 22003",
+      "CREATE TABLE t (a int DEFAULT true); 42804",
+      "CREATE TABLE t (a vector(0)); 22023", "CREATE TABLE t (a varchar(0)); 22023",
+      "CREATE TABLE t (a numeric(1001)); 22023", "CREATE TABLE t (a numeric(1, 2, 3)); 22023",
+      "CREATE TABLE nowhere.t (a int); 3F000",
+      "CREATE TABLE t (source_id text NOT NULL REFERENCES nobody (rid) ON DELETE CASCADE, target_id text NOT NULL REFERENCES nobody (rid) ON DELETE CASCADE); 42P01" })
+  void anErrorOfPostgreSqlKeepsItsState(final String statement, final String sqlState) {
+    assertState(statement, sqlState);
+    assertThat(database.getSchema().existsType("t")).isFalse();
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = { "CREATE TEMP TABLE t (a int)", "CREATE UNLOGGED TABLE t (a int)", "CREATE TABLE t ()",
+      "CREATE TABLE t (a serial[])", "CREATE TABLE t (a timetz)", "CREATE TABLE t (a char(3))",
+      "CREATE TABLE t (a varchar(5)[])", "CREATE TABLE t (a numeric(10, 2)[])", "CREATE TABLE t (a int[][])",
+      "CREATE TABLE t (a varchar(2) DEFAULT 'abc')", "CREATE TABLE t (a numeric(3, 1) DEFAULT 1234)",
+      "CREATE TABLE t (a timestamptz[])", "CREATE TABLE t (a date[][])", "CREATE TABLE t (a date[] UNIQUE)",
+      "CREATE TABLE t (a int CHECK (a > 0) NO INHERIT)", "CREATE TABLE t (a int, CHECK (a > 0) NOT ENFORCED)",
+      "CREATE TABLE t (a timestamptz CHECK (a < now()))",
+      "CREATE TABLE t (a int GENERATED ALWAYS AS (1) STORED)",
+      "CREATE TABLE t (a int GENERATED BY DEFAULT AS IDENTITY (START WITH 100))", "CREATE TABLE t (a int COLLATE \"C\")",
+      "CREATE TABLE t (a int UNIQUE DEFERRABLE)", "CREATE TABLE t (a int, UNIQUE (a) DEFERRABLE)",
+      "CREATE TABLE t (a int UNIQUE NULLS NOT DISTINCT)", "CREATE TABLE t (a int) INHERITS (u)",
+      "CREATE TABLE t (a int) PARTITION BY RANGE (a)", "CREATE TABLE t (a int) WITH (fillfactor = 70)",
+      "CREATE TABLE t (LIKE u)", "CREATE TABLE t AS SELECT 1", "CREATE TABLE t (a) AS SELECT 1", "CREATE TABLE t OF u",
+      "CREATE TABLE t PARTITION OF u FOR VALUES IN (1)", "CREATE TABLE t (a text DEFAULT now())",
+      "CREATE TABLE t (a timestamp DEFAULT CURRENT_TIMESTAMP(0))",
+      "CREATE TABLE t (a int DEFAULT 1 + 1)", "CREATE TABLE t (a smallint DEFAULT 100000)", "CREATE TABLE t (a jsonb UNIQUE)",
+      "CREATE TABLE t (a int REFERENCES person ON DELETE SET DEFAULT)",
+      "CREATE TABLE t (a int REFERENCES person ON DELETE SET NULL (a))",
+      "CREATE TABLE t (a int REFERENCES person (id) DEFERRABLE)", "CREATE TABLE t (a numeric REFERENCES person (id) MATCH FULL)",
+      "CREATE TABLE t (a int, FOREIGN KEY (a) REFERENCES person (rid) ON DELETE CASCADE)",
+      "CREATE TABLE t (source_id text NOT NULL REFERENCES person (rid) ON DELETE CASCADE)",
+      "CREATE TABLE t (source_id text NOT NULL REFERENCES person (rid), target_id text NOT NULL REFERENCES person (rid))",
+      "CREATE TABLE t (source_id text REFERENCES person (rid) ON DELETE CASCADE, target_id text REFERENCES person (rid) ON DELETE CASCADE)",
+      "CREATE TABLE t (source_id text NOT NULL REFERENCES person (rid) MATCH FULL, target_id text NOT NULL)" })
+  void whatTheEngineCannotKeepIsNotSupportedWithItsPosition(final String statement) {
+    run(PERSON);
+
+    assertThatThrownBy(() -> run(statement)).isInstanceOfSatisfying(PostgreSQLFeatureNotSupportedException.class, e -> {
+      assertThat(e.getSqlState()).isEqualTo("0A000");
+      assertThat(e.getMessage()).contains("(line 1, column ");
+    });
+    assertThat(database.getSchema().existsType("t")).isFalse();
+  }
+
+  /** Fork issue #229: it runs in a transaction block, and a rollback drops what it made and nobody wrote. */
+  @Test
+  void aRollbackDropsTheEmptyTablesOfItsBlock() {
+    run("BEGIN");
+    run("CREATE TABLE t (id serial PRIMARY KEY, a int)");
+    run("CREATE TABLE knows (source_id text NOT NULL REFERENCES t (rid) ON DELETE CASCADE,"
+        + " target_id text NOT NULL REFERENCES t (rid) ON DELETE CASCADE)");
+    run("INSERT INTO t (a) VALUES (1), (2)");
+    run("INSERT INTO knows (source_id, target_id) SELECT x.rid, y.rid FROM t x, t y WHERE x.a = 1 AND y.a = 2");
+    assertThat(lines("SELECT id, a FROM t ORDER BY id")).containsExactly("1|1", "2|2");
+    run("ROLLBACK");
+
+    assertThat(database.getSchema().existsType("t")).isFalse();
+    assertThat(database.getSchema().existsType("knows")).isFalse();
+    assertThat(database.countType(Sequences.TYPE_NAME, false)).isZero();
+  }
+
+  @Test
+  void aCommitKeepsTheTablesOfItsBlock() {
+    run("BEGIN");
+    run("CREATE TABLE t (id serial PRIMARY KEY, a int)");
+    run("INSERT INTO t (a) VALUES (1)");
+    run("COMMIT");
+    run("BEGIN");
+    run("ROLLBACK");
+
+    assertThat(lines("SELECT id, a FROM t")).containsExactly("1|1");
+  }
+
+  @Test
+  void aFailedBlockAndATransactionOfTheCallerDropThemToo() {
+    run("BEGIN");
+    run("CREATE TABLE t (a int)");
+    assertState("SELECT nope FROM t", "42703");
+    // the commit of a failed block is a rollback
+    run("COMMIT");
+    assertThat(database.getSchema().existsType("t")).isFalse();
+
+    database.begin();
+    run("CREATE TABLE u (a int)");
+    database.rollback();
+    // a rollback that did not pass through the language: its next statement looks at the table
+    run("CREATE TABLE IF NOT EXISTS u (b int)");
+    assertThat(columns("SELECT * FROM u")).containsExactly("b");
+
+    database.transaction(() -> {
+      ((DatabaseInternal) database).getTransaction().setImplicit(true);
+      run("CREATE TABLE v (a int PRIMARY KEY)");
+    });
+    assertThat(database.getSchema().existsType("v")).isTrue();
+  }
+
+  @Test
+  void aTableThatAnotherSessionWroteIsKept() throws InterruptedException {
+    run("BEGIN");
+    run("CREATE TABLE t (a int)");
+    final Thread other = new Thread(() -> run("INSERT INTO t VALUES (1)"));
+    other.start();
+    other.join();
+    run("ROLLBACK");
+
+    assertThat(lines("SELECT a FROM t")).containsExactly("1");
+  }
+
+  /** Fork issue #277: an index of a table that the block made runs, also over rows of the block, and goes with the table. */
+  @Test
+  void anIndexOfATableOfTheBlockRunsAndARollbackDropsBoth() {
+    run("BEGIN");
+    run("CREATE TABLE t (id serial PRIMARY KEY, a int, b text, e vector(3))");
+    run("CREATE INDEX t_a ON t (a)");
+    run("INSERT INTO t (a, b, e) VALUES (1, 'x', '[1,0,0]'), (2, 'y', '[0,1,0]')");
+    run("CREATE UNIQUE INDEX t_b ON t (b)");
+    run("CREATE INDEX t_e ON t USING hnsw (e vector_l2_ops)");
+    assertThat(lines("SELECT b FROM t WHERE a = 2")).containsExactly("y");
+    assertState("INSERT INTO t (a, b) VALUES (3, 'x')", "23505");
+    run("ROLLBACK");
+
+    assertThat(database.getSchema().existsType("t")).isFalse();
+    assertThat(database.getSchema().getIndexes()).noneMatch(index -> "t".equals(index.getTypeName()));
+    assertThat(database.countType(Sequences.TYPE_NAME, false)).isZero();
+
+    // the names are free again, and the indexes of a committed block answer for the rows written before and after them
+    run("BEGIN");
+    run("CREATE TABLE t (id serial PRIMARY KEY, a int, b text, e vector(3))");
+    run("INSERT INTO t (a, b, e) VALUES (1, 'x', '[1,0,0]'), (2, 'y', '[0,1,0]')");
+    run("CREATE INDEX t_a ON t (a)");
+    run("CREATE UNIQUE INDEX t_b ON t (b)");
+    run("CREATE INDEX t_e ON t USING hnsw (e vector_l2_ops)");
+    run("INSERT INTO t (a, b, e) VALUES (1, 'z', '[0,0,1]')");
+    run("COMMIT");
+
+    assertThat(lines("SELECT b FROM t WHERE a = 1 ORDER BY b")).containsExactly("x", "z");
+    assertThat(lines("SELECT a FROM t WHERE b = 'y'")).containsExactly("2");
+    assertThat(lines("SELECT b FROM t ORDER BY e <-> '[0,0,0.9]' LIMIT 1")).containsExactly("z");
+    assertState("INSERT INTO t (a, b) VALUES (3, 'x')", "23505");
+  }
+
+  @Test
+  void aUniqueIndexOverRowsOfTheBlockThatRepeatAKeyFailsTheBlock() {
+    run("BEGIN");
+    run("CREATE TABLE t (a int)");
+    run("INSERT INTO t VALUES (1), (1)");
+    assertState("CREATE UNIQUE INDEX ON t (a)", "23505");
+    assertState("SELECT 1", "25P02");
+    run("ROLLBACK");
+
+    assertThat(database.getSchema().existsType("t")).isFalse();
+  }
+
+  @Test
+  void anIndexOfATableThatTheTransactionDidNotMakeStaysRefused() {
+    run("CREATE TABLE old (a int)");
+    run("BEGIN");
+    run("CREATE TABLE t (a int)");
+    assertState("CREATE INDEX ON old (a)", "0A000");
+    run("ROLLBACK");
+    assertThat(database.getSchema().existsType("t")).isFalse();
+    assertThat(database.getSchema().getType("old").getPolymorphicIndexByProperties("a")).isNull();
+
+    // a name that is taken answers as outside a block, since nothing is changed
+    run("CREATE INDEX old_a ON old (a)");
+    run("BEGIN");
+    run("CREATE INDEX IF NOT EXISTS old_a ON old (a)");
+    assertState("CREATE INDEX old_a ON old (a)", "42P07");
+    run("ROLLBACK");
+
+    // a table that an earlier transaction of the caller made, and one that the caller's own transaction makes
+    database.begin();
+    run("CREATE TABLE u (a int)");
+    database.commit();
+    database.begin();
+    assertState("CREATE INDEX ON u (a)", "0A000");
+    run("CREATE TABLE v (a int)");
+    run("CREATE INDEX ON v (a)");
+    database.rollback();
+    run("CREATE TABLE IF NOT EXISTS v (b int)");
+    assertThat(columns("SELECT * FROM v")).containsExactly("b");
+  }
+
+  @Test
+  void aRollbackOfAServerTransactionTakesBackTheIndexOfATableThatWasThere() {
+    run("CREATE TABLE old (a int, b text, e vector(3))");
+    run("CREATE INDEX old_b ON old (b)");
+
+    database.begin();
+    ((DatabaseInternal) database).getTransaction().setImplicit(true);
+    run("CREATE UNIQUE INDEX old_a ON old (a)");
+    run("CREATE INDEX old_e ON old USING hnsw (e vector_l2_ops)");
+    // a second name over columns that have an index: only the name is taken back
+    run("CREATE INDEX old_b2 ON old (b)");
+    database.rollback();
+    run("SELECT 1");
+
+    final DocumentType old = database.getSchema().getType("old");
+    assertThat(old.getPolymorphicIndexByProperties("a")).isNull();
+    assertThat(old.getPolymorphicIndexByProperties("e")).isNull();
+    assertThat(old.getPolymorphicIndexByProperties("b")).isNotNull();
+    run("INSERT INTO old (a) VALUES (1), (1)");
+    // the name that was there stays, and the others are free
+    assertState("CREATE INDEX old_b ON old (b)", "42P07");
+    run("CREATE INDEX old_b2 ON old (b)");
+
+    run("DELETE FROM old");
+    database.begin();
+    ((DatabaseInternal) database).getTransaction().setImplicit(true);
+    run("CREATE INDEX old_a ON old (a)");
+    database.commit();
+    run("SELECT 1");
+    assertThat(database.getSchema().getType("old").getPolymorphicIndexByProperties("a")).isNotNull();
+    assertState("CREATE INDEX old_a ON old (a)", "42P07");
+  }
+
+  @Test
+  void itIsASchemaChangeThatAQueryRefuses() {
+    final QueryEngine.AnalyzedQuery analyzed = ((DatabaseInternal) database).getQueryEngine("postgresql")
+        .analyze("CREATE TABLE t (a int)");
+
+    assertThat(analyzed.isDDL()).isTrue();
+    assertThat(analyzed.isIdempotent()).isFalse();
+    assertThat(analyzed.getOperationTypes()).containsExactly(OperationType.SCHEMA);
+    assertThatThrownBy(() -> database.query("postgresql", "CREATE TABLE t (a int)")).isInstanceOfSatisfying(
+        PostgreSQLEvaluationException.class, e -> assertThat(e.getSqlState()).isEqualTo("25006"));
+  }
+
+  private void run(final String statement) {
+    database.command("postgresql", statement).close();
+  }
+
+  private List<Result> rows(final String statement) {
+    final List<Result> rows = new ArrayList<>();
+    try (final ResultSet resultSet = database.query("postgresql", statement)) {
+      while (resultSet.hasNext())
+        rows.add(resultSet.next());
+    }
+    return rows;
+  }
+
+  private List<String> columns(final String statement) {
+    return ((PostgreSQLQueryEngine) ((DatabaseInternal) database).getQueryEngine("postgresql")).describe(statement).stream()
+        .map(column -> column.name()).toList();
+  }
+
+  private List<String> lines(final String statement) {
+    final List<String> columns = columns(statement);
+    return rows(statement).stream()
+        .map(row -> String.join("|", columns.stream().map(column -> String.valueOf(row.<Object>getProperty(column))).toList()))
+        .toList();
+  }
+
+  private void assertState(final String statement, final String sqlState) {
+    assertThatThrownBy(() -> run(statement)).as(statement)
+        .satisfies(e -> assertThat(PostgreSQLErrors.sqlState(e)).as(e.getMessage()).isEqualTo(sqlState));
+  }
+
+  /** A taken name keeps PostgreSQL's SQLSTATE and is the conflict that every protocol answers (fork issue #160). */
+  private void assertTaken(final String statement, final String sqlState, final AlreadyExistsException.Kind holder) {
+    assertThatThrownBy(() -> run(statement)).as(statement).satisfies(e -> {
+      assertThat(PostgreSQLErrors.sqlState(e)).as(e.getMessage()).isEqualTo(sqlState);
+      assertThat(ErrorCategory.of(e)).isEqualTo(ErrorCategory.ALREADY_EXISTS);
+      assertThat(e.getCause()).isInstanceOfSatisfying(AlreadyExistsException.class,
+          taken -> assertThat(taken.getKind()).isEqualTo(holder));
+    });
+  }
+}

@@ -1,0 +1,17 @@
+# Refusals of the planner and the evaluator whose hint falls back to "no way yet" (fork issue #264), by file and the fixed
+# words of the message. The list can only shrink: RefusalHintCensusTest fails on a refusal that is not here and falls back,
+# and on one that is here and has a way now. Written with REFUSALS_WRITE=1 in the environment.
+#
+# Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+# SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+# SPDX-License-Identifier: Apache-2.0
+SessionIdentity.java	current_database() has no value outside a statement of a database
+SessionIdentity.java	has no value here: the statement runs without a user, which a connection over the PostgreS
+SessionSettings.java	current_setting has no value here: the statement runs outside a connection over the Postgr
+plan/CheckClause.java	The expression of the CHECK is not written as PostgreSQL writes it
+plan/CreateIndexPlan.java	is not supported by the postgresql language ( )
+plan/CreateTablePlan.java	is not supported by the postgresql language ( )
+plan/SelectPlanner.java	A correlated EXISTS with DISTINCT ON is not supported
+plan/WindowStage.java	FILTER is not implemented for non-aggregate window functions
+plan/WindowStage.java	The default of has to be of the type of its first argument ( )
+plan/WindowStage.java	aggregate ORDER BY is not implemented for window functions

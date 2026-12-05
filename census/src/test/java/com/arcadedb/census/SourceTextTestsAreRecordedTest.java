@@ -69,6 +69,10 @@ class SourceTextTestsAreRecordedTest {
           "this test: the convention it holds is about test sources, as its javadoc says"),
       entry("census/src/test/java/com/arcadedb/census/CompiledClasses.java",
           "reads no source text: names a module's first source file only to find its class root, and reads pom.xml"),
+      entry("engine/src/test/java/com/arcadedb/query/postgresql/RefusalHintCensusTest.java",
+          "reads the fixed words of each refusal call of the postgresql language and the number of its arguments, to list the "
+              + "refusals whose hint falls back to \"no way\" (fork issue #264); a baseline file of that list is its authority, "
+              + "and the words are what PostgreSQLHints.of matches, so the source literal is the thing under test"),
       // NAMED FILES
       entry("census/src/test/java/com/arcadedb/census/AdmissionSurfaceCensusTest.java",
           NAMED_FILES + ": each surface's conformance test, in another module's test sources"),
@@ -80,6 +84,8 @@ class SourceTextTestsAreRecordedTest {
           NAMED_FILES + ": OpenApiModelReflectionFeature and the native pom"),
       entry("server/src/test/java/com/arcadedb/server/support/SupportDiagnosticsConfigurationTest.java",
           NAMED_FILES + ": SupportDiagnostics"),
+      entry("postgresw/src/test/java/com/arcadedb/postgres/PostgreSQLSqlBranchCensusTest.java",
+          NAMED_FILES + ": PostgresNetworkExecutor, with a decision per source line that names sql"),
       // TEST SOURCES
       entry("server/src/test/java/com/arcadedb/server/HardcodedTestServerPortsTest.java", TEST_SOURCES + "; and ports are folded literals"),
       entry("server/src/test/java/com/arcadedb/server/InlineMocksOfJitWarmTypesTest.java", TEST_SOURCES),

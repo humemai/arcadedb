@@ -1,0 +1,20 @@
+                                          Table "public.orders"
+ Column  |  Type   | Collation | Nullable | Default | Storage  | Compression | Stats target | Description 
+---------+---------+-----------+----------+---------+----------+-------------+--------------+-------------
+ rid     | text    |           | not null |         | extended |             |              | 
+ address | jsonb   |           |          |         | extended |             |              | 
+ buyer   | text    |           |          |         | extended |             |              | 
+ oid     | integer |           |          |         | plain    |             |              | 
+ pid     | integer |           |          |         | plain    |             |              | 
+ placed  | date    |           |          |         | plain    |             |              | 
+ tags    | text[]  |           |          |         | extended |             |              | 
+ total   | numeric |           |          |         | main     |             |              | 
+Indexes:
+    "orders_pkey" PRIMARY KEY, btree (rid)
+    "orders_oid_key" UNIQUE CONSTRAINT, btree (oid)
+Foreign-key constraints:
+    "orders_buyer_fkey" FOREIGN KEY (buyer) REFERENCES person(rid) NOT ENFORCED
+Not-null constraints:
+    "orders_rid_not_null" NOT NULL "rid"
+Access method: heap
+
