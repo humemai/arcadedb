@@ -23,6 +23,7 @@ import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
+import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.NumberUtils;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.Timestamp;
@@ -225,7 +226,8 @@ class GrpcTypeConverter {
    * {@code null} when {@code o} is none of them (a {@code null} {@code o} is a value with no kind set, not "none").
    */
   static GrpcValue toGrpcScalar(final Object o) {
-    if (o == null)
+    // the JSON null of a JSON property goes out as null, not as its text "null"
+    if (o == null || o == JSONObject.NULL)
       return GrpcValue.getDefaultInstance();
 
     if (o instanceof Boolean v)

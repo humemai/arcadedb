@@ -20,6 +20,7 @@ package com.arcadedb.mongo;
 
 import com.arcadedb.log.LogManager;
 import com.arcadedb.serializer.BinaryTypes;
+import com.arcadedb.serializer.json.JSONObject;
 import de.bwaldvogel.mongo.bson.BinData;
 import de.bwaldvogel.mongo.bson.BsonJavaScript;
 import de.bwaldvogel.mongo.bson.BsonRegularExpression;
@@ -267,6 +268,9 @@ final class MongoBsonValues {
    * Turns a stored tagged map or DECIMAL back into the BSON object it was written from; any other value is returned as is.
    */
   static Object toBson(final Object value) {
+    // the JSON null of a JSON property goes out as null
+    if (value == JSONObject.NULL)
+      return null;
     if (value instanceof BigDecimal decimal)
       return decimalToBson(decimal);
     if (value instanceof String string && string.startsWith(ESCAPED_PREFIX))

@@ -32,6 +32,7 @@ import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
 import com.arcadedb.index.vector.LSMVectorIndex;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.ForeignKeys;
 import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.serializer.BinaryComparator;
@@ -147,6 +148,8 @@ public class TransactionIndexContext {
   private       RecordUndoEntry[]                                            recordUndo       = new RecordUndoEntry[0];
   /** How many holders {@link #recordUndo} has been given, the first of its slots: the others are null. */
   private       int                                                          recordUndoHolders;
+  /** What the foreign keys have to check, see {@link #noteForeignKeys}. */
+  private       ForeignKeyChecks                                             foreignKeyChecks;
   /** How many entries {@link #recordUndo} holds right now; -1 when nothing is journalled. */
   private       int                                                          recordUndoSize   = -1;
   /** Where the entries of the record being indexed right now begin: the ones before it belong to the statement (issue #10346). */
@@ -809,6 +812,12 @@ public class TransactionIndexContext {
       // NULL VALUES AND SKIP NUL VALUES
       return;
 
+    // fork issue #228: the index of a type holds a foreign key, so a change of an index that belongs to none asks the schema nothing,
+    // and this method keeps working on a transaction context that has no database behind it
+    final TypeIndex keyHolder = index.getTypeIndex();
+    if (keyHolder != null)
+      noteForeignKeys(keyHolder, operation, keysValues, rid);
+
     final String indexName = index.getName();
 
     if (!index.isTransactionKeyOrderRequired()) {
@@ -938,6 +947,48 @@ public class TransactionIndexContext {
     final IndexKey displaced = values.put(v, v);
     ++laneVersion;
     journalPut(indexName, keys, k, values, v, displaced);
+  }
+
+  /**
+   * Notes what a change of an index leaves to check for the foreign keys it holds (fork issue #228): a referring record that
+   * takes a key, or a referenced one that loses it.
+   */
+  private void noteForeignKeys(final TypeIndex typeIndex, final IndexKey.IndexKeyOperation operation, final Object[] keysValues,
+      final RID rid) {
+    final ForeignKeys keys = database.getSchema().getEmbedded().getForeignKeys();
+    if (keys.isEmpty())
+      return;
+    for (final ForeignKeys.Role role : keys.rolesOf(typeIndex.getName()))
+      if (role.referencedSide() == (operation == IndexKey.IndexKeyOperation.REMOVE)) {
+        if (foreignKeyChecks == null)
+          foreignKeyChecks = new ForeignKeyChecks(database, this);
+        foreignKeyChecks.note(role.key(), role.referencedSide(), keysValues, rid);
+      }
+  }
+
+  /** What the foreign keys have to check for this transaction, {@code null} when no change touched one. */
+  ForeignKeyChecks getForeignKeyChecks() {
+    return foreignKeyChecks;
+  }
+
+  /**
+   * Whether what this transaction has queued changes the key {@code value} of {@code index} for {@code rid}: it gives the record
+   * the key, or takes it away. Then what the record holds under that key is the work of this transaction, which writes the record,
+   * and not of another one. Asked by a {@link CommitCheck}, before the index changes reach the pages (fork issue #292).
+   */
+  public boolean isKeyChanged(final TypeIndex index, final Object[] value, final RID rid) {
+    for (final IndexInternal bucketIndex : index.getIndexesOnBuckets()) {
+      final var keys = getIndexKeys(bucketIndex.getName());
+      if (keys == null)
+        continue;
+      final var entries = keys.get(new ComparableKey(bucketIndex.convertLookupKeys(value)));
+      if (entries == null)
+        continue;
+      for (final IndexKey entry : entries.values())
+        if (rid.equals(entry.rid) || rid.equals(entry.oldRid))
+          return true;
+    }
+    return false;
   }
 
   /**
@@ -1123,6 +1174,7 @@ public class TransactionIndexContext {
   }
 
   public void reset() {
+    foreignKeyChecks = null;
     indexEntries.clear();
     unorderedEntries.clear();
     indexPerLane.clear();

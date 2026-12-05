@@ -482,6 +482,7 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
           property = type.getPolymorphicPropertyIfExists(rootPropertyName);
 
           if (property != null) {
+            JsonValues.checkIndexable(metadata.typeName, property);
             // Found root property - this is a nested path
             // For nested paths with BY ITEM, the root must be a LIST
             if (isByItem && property.getType() != Type.LIST) {
@@ -513,6 +514,8 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
               "Cannot create the index on type '" + metadata.typeName + "." + actualPropertyName
                   + "' because the property does not exist");
         }
+
+        JsonValues.checkIndexable(metadata.typeName, property);
 
         // Validate BY ITEM is only used with LIST type
         if (isByItem && property.getType() != Type.LIST) {
