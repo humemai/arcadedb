@@ -110,6 +110,7 @@ class MissingObjectRefusalCensusTest {
           "the page a restore targets is past the end of its bucket: the precondition of the restore protocol, not a name looked up"),
       Map.entry("query/sql/parser/RebuildIndexStatement#buildIndex",
           "the bucket of an index that exists is gone: an orphaned index, a database inconsistency the message says how to repair"),
+      Map.entry("query/opencypher/parser/VariableScopeValidator#checkPatternPredicateVariable", VARIABLE),
       Map.entry("query/opencypher/parser/FunctionValidator#unknownFunction",
           "a CommandParsingException carrying the UnknownFunctionException as its cause, which every protocol reads (issue #11115)"),
       Map.entry("function/sql/graph/SQLFunctionHeuristicPathFinderAbstract#bindCustomHeuristicFunction",
@@ -205,7 +206,6 @@ class MissingObjectRefusalCensusTest {
           "a column the YIELD names that the procedure (which exists) does not declare: the statement's own syntax error, worded "
               + "as Neo4j words it (Unknown procedure output), not a missing procedure (issue #11975)"),
       Map.entry("query/opencypher/parser/VariableScopeValidator#checkExpressionScope", VARIABLE),
-      Map.entry("query/opencypher/parser/VariableScopeValidator#checkPatternPredicateVariables", VARIABLE),
       Map.entry("query/opencypher/parser/VariableScopeValidator#checkVarNotShadowed", VARIABLE),
       Map.entry("query/opencypher/parser/VariableScopeValidator#validateDeleteClauseScope", VARIABLE),
       Map.entry("query/opencypher/parser/VariableScopeValidator#validateRemoveClauseScope", VARIABLE),
