@@ -27,19 +27,13 @@
 name: PostgreSQL prototype - regression files
 
 on:
+  # The slow tier of CI (fork issue #473): over 15 minutes, so not on every pull request check list. A pull request runs it when it changes the
+  # harness (the paths of the job `gate`) or carries the label `run-slow`; every push to the prototype branch runs it, and so does a run by hand.
+  # A failed run that is not a pull request opens one issue "slow CI: <workflow> failed" (.github/actions/pg-slow-ci-report).
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
     branches:
       - feat/postgresql-prototype
-    paths:
-      - ".github/workflows/pg-regress.yml"
-      - ".github/scripts/pg_regress.sh"
-      - "e2e/src/test/java/com/arcadedb/e2e/pgparity/Regress*.java"
-      - "e2e/src/test/java/com/arcadedb/e2e/pgparity/PgRegress*.java"
-      - "e2e/src/test/java/com/arcadedb/e2e/pgparity/ArcadeSide.java"
-      - "e2e/src/test/java/com/arcadedb/e2e/pgparity/PostgresServer.java"
-      - "e2e/src/test/resources/pgregress/**"
-  # Every push to the prototype branch records the verdict counts of the default set (fork issue #473). The job fails only when the harness
-  # fails, so nothing waits for it, and a pull request does not run it unless it changes the harness.
   push:
     branches:
       - feat/postgresql-prototype
@@ -60,10 +54,47 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # Decides whether a pull request runs the slow job: it changes the harness, or carries the label `run-slow`. A labeled event of another label
+  # runs nothing. A push and a run by hand always run.
+  gate:
+    name: Does this run need the regression files
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+    steps:
+      - id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          ACTION: ${{ github.event.action }}
+          LABEL: ${{ github.event.label.name }}
+          LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" != pull_request ]; then echo "run=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+          if [ "$ACTION" = labeled ] && [ "$LABEL" != run-slow ]; then echo "run=false" >> "$GITHUB_OUTPUT"; exit 0; fi
+          case ",$LABELS," in *,run-slow,*) echo "run=true" >> "$GITHUB_OUTPUT"; exit 0 ;; esac
+          if gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --paginate --jq '.[].filename' \
+            | grep -Eq '^(\.github/workflows/pg-regress\.yml|\.github/scripts/pg_regress\.sh|e2e/src/test/java/com/arcadedb/e2e/pgparity/(Regress.*\.java|PgRegress.*\.java|ArcadeSide\.java|PostgresServer\.java)|e2e/src/test/resources/pgregress/.*)$'; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
   regress:
     name: PostgreSQL regression files
+    needs: gate
+    if: ${{ needs.gate.outputs.run == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 330
+    permissions:
+      contents: read
+      issues: write
     env:
       PGREGRESS_FILES: ${{ inputs.files }}
       PGREGRESS_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -118,3 +149,10 @@ jobs:
       - name: Where the Maven files came from
         if: always()
         run: bash .github/scripts/pg_maven_report.sh
+
+      - name: Open or update the issue of this workflow
+        if: ${{ failure() && github.event_name != 'pull_request' }}
+        uses: ./.github/actions/pg-slow-ci-report
+        with:
+          workflow: PostgreSQL prototype - regression files
+          token: ${{ github.token }}
