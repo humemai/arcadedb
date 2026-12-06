@@ -11,7 +11,7 @@ The harness runs the files of PostgreSQL's `src/test/regress/sql` at tag `REL_18
 .github/scripts/pg_regress.sh --subject postgresql  # PostgreSQL on both sides
 ```
 
-It needs git, a JDK 21, and a container runtime. In CI it is the workflow "PostgreSQL prototype - regression files". The result is in `e2e/target/pgregress/<subject>/`: one `<file>.tsv` for each file, with one line for each statement (file, line, verdict, the SQLSTATE of PostgreSQL, the SQLSTATE of the other side, the reason, and the statement), and `summary.md` with the counts.
+It needs git, a JDK 21, and a container runtime. In CI it is the workflow "PostgreSQL prototype - regression files": it runs the eight files of the syntax corpus on every push to `feat/postgresql-prototype` and for a pull request that changes the harness, and any other set by hand. The result is in `e2e/target/pgregress/<subject>/`: one `<file>.tsv` for each file, with one line for each statement (file, line, verdict, the SQLSTATE of PostgreSQL, the SQLSTATE of the other side, the reason, and the statement), and `summary.md` with the counts.
 
 PostgreSQL's files are fetched by the script at the pinned tag and are not committed.
 

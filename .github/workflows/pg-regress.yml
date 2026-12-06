@@ -21,8 +21,8 @@
 # PostgreSQL 18.7 and on the postgresql language (fork issue #119, rules in docs/postgresql-regression-rules.md). The files are
 # fetched at the tag by .github/scripts/pg_regress.sh and are not committed.
 #
-# A pull request that changes the harness runs its self-tests and the eight files of the syntax corpus, with PostgreSQL on both
-# sides and with ArcadeDB. The job fails when the harness fails, never because of a verdict of ArcadeDB. Start it by hand for
+# A pull request that changes the harness, and every push to the prototype branch, runs its self-tests and the eight files of the syntax corpus,
+# with PostgreSQL on both sides and with ArcadeDB. The job fails when the harness fails, never because of a verdict of ArcadeDB. Start it by hand for
 # any other set of files ("all" for every file). Drop this file when anything goes upstream.
 name: PostgreSQL prototype - regression files
 
@@ -38,6 +38,11 @@ on:
       - "e2e/src/test/java/com/arcadedb/e2e/pgparity/ArcadeSide.java"
       - "e2e/src/test/java/com/arcadedb/e2e/pgparity/PostgresServer.java"
       - "e2e/src/test/resources/pgregress/**"
+  # Every push to the prototype branch records the verdict counts of the default set (fork issue #473). The job fails only when the harness
+  # fails, so nothing waits for it, and a pull request does not run it unless it changes the harness.
+  push:
+    branches:
+      - feat/postgresql-prototype
   workflow_dispatch:
     inputs:
       files:
