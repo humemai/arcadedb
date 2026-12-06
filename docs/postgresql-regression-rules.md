@@ -11,7 +11,7 @@ The harness runs the files of PostgreSQL's `src/test/regress/sql` at tag `REL_18
 .github/scripts/pg_regress.sh --subject postgresql  # PostgreSQL on both sides
 ```
 
-It needs git, a JDK 21, and a container runtime. In CI it is the workflow "PostgreSQL prototype - regression files". The result is in `e2e/target/pgregress/<subject>/`: one `<file>.tsv` for each file, with one line for each statement (file, line, verdict, the SQLSTATE of PostgreSQL, the SQLSTATE of the other side, the reason, and the statement), and `summary.md` with the counts.
+It needs git, a JDK 21, and a container runtime. In CI it is the workflow "PostgreSQL prototype - regression files": it runs the eight files of the syntax corpus on every push to `feat/postgresql-prototype`, for a pull request that changes the harness or carries the label `run-slow`, and any other set by hand. The result is in `e2e/target/pgregress/<subject>/`: one `<file>.tsv` for each file, with one line for each statement (file, line, verdict, the SQLSTATE of PostgreSQL, the SQLSTATE of the other side, the reason, and the statement), and `summary.md` with the counts.
 
 PostgreSQL's files are fetched by the script at the pinned tag and are not committed.
 
@@ -99,3 +99,7 @@ Each file starts on a fresh database on both sides. The files listed in [`setup.
 - With `ORDER BY`, a sort key that is no column of the answer is read from PostgreSQL by adding it to the select list. Where that is not possible (set operations, `DISTINCT`), the order must be the same.
 - Rows are compared as written. A `LIMIT` that cuts through rows which tie, or that has no `ORDER BY`, is not given any freedom: other rows than PostgreSQL's are wrong.
 - Floating point values are equal within a relative difference of 1e-9.
+
+## The two tiers of CI
+
+The checks of a pull request are the fast tier: 10 to 15 minutes of run time, sharded where needed, and they block the merge. A workflow that runs longer, up to about an hour, is the slow tier and is not on the check list of every pull request: it runs on every push to `feat/postgresql-prototype`, on a pull request only through its paths or the label `run-slow`, and by hand. A failed run of the slow tier that is not a pull request opens one issue "slow CI: <workflow> failed" (`.github/actions/pg-slow-ci-report`) and comments on it while it is open. This workflow is the first one of the slow tier. A schedule every 4 to 6 hours is not possible for a file that lives only on the prototype branch, because GitHub runs a schedule from the default branch (fork issue #473).
