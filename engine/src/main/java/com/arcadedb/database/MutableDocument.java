@@ -788,10 +788,14 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
   }
 
   protected Object convertValueToSchemaType(final String name, final Object value, final DocumentType type) {
-    if (value == null || value == JSONObject.NULL)
+    if (value == null)
       return null;
 
     final Property property = type.getPolymorphicPropertyIfExists(name);
+    // the JSON null is a value of a JSON property, and a missing value everywhere else
+    if (value == JSONObject.NULL)
+      return property != null && property.getType() == Type.JSON ? value : null;
+
     if (property != null) {
       // A TIMESERIES column is converted once, by ColumnDefinition.storableValue at the append, the contract every ingestion
       // surface shares: converting it here first would hand that contract a value already coerced to the declared class
@@ -987,6 +991,10 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
     final Object explicitType = CollectionUtils.getOrNullIfKeyRefused(map, TYPE_PROPERTY);
 
     final Property property = type != null ? type.getPolymorphicPropertyIfExists(propertyName) : null;
+    // a JSON object with a "@type" key is a JSON value, not an embedded document
+    if (property != null && property.getType() == Type.JSON)
+      return map;
+
     final boolean embeddedProperty = property != null && property.getType() == Type.EMBEDDED;
     final String ofType = embeddedProperty ? property.getOfType() : null;
 

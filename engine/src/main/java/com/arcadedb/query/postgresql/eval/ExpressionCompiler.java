@@ -1,0 +1,3319 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.query.postgresql.eval;
+
+import com.arcadedb.database.RID;
+import com.arcadedb.query.postgresql.AdvisoryLocks;
+import com.arcadedb.query.postgresql.PostgreSQLError;
+import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
+import com.arcadedb.query.postgresql.SessionIdentity;
+import com.arcadedb.query.postgresql.SessionSettings;
+import com.arcadedb.query.postgresql.SessionTimeZone;
+import com.arcadedb.query.postgresql.ast.Expression;
+import com.arcadedb.query.postgresql.PostgreSQLReferenceException;
+import com.arcadedb.query.postgresql.ast.Name;
+import com.arcadedb.query.postgresql.ast.SelectItem;
+import com.arcadedb.query.postgresql.ast.SelectStatement;
+import com.arcadedb.query.postgresql.ast.SetOperationStatement;
+import com.arcadedb.query.postgresql.ast.SortItem;
+import com.arcadedb.query.postgresql.ast.Statement;
+import com.arcadedb.query.postgresql.ast.TableReference;
+import com.arcadedb.query.postgresql.ast.WithStatement;
+import com.arcadedb.query.postgresql.ast.TypeName;
+import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
+import com.arcadedb.serializer.json.JSONObject;
+
+import java.math.BigDecimal;
+import java.math.BigInteger;
+import java.nio.charset.StandardCharsets;
+import java.time.DateTimeException;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
+import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.function.Function;
+import java.util.regex.Pattern;
+
+/**
+ * Types a syntax tree the way PostgreSQL's parser does and turns it into an {@link Evaluable}. This is the evaluator of the
+ * language: it knows nothing of the database, a {@link Scope} says what a column reference is.
+ *
+ * <p>The typing rules are those of chapter 10 of the manual:
+ * <ul>
+ * <li>An integer constant is {@code int4} if it fits, else {@code int8}, else {@code numeric}; a decimal constant is
+ * {@code numeric}; a string constant and a bare {@code NULL} are {@code unknown} until the other operand gives them a type, and
+ * a string constant that meets a type is read by the input function of that type at once, so {@code age = 'x'} is
+ * {@code 22P02} before any row is read. An {@code unknown} that nothing resolves is {@code text}.</li>
+ * <li>An operator needs both operands in one type: two numbers go to the type of {@link Numbers#common}, two strings to
+ * {@code text}, a date and a timestamp to {@code timestamp}. Anything else is no operator, see below.</li>
+ * <li>{@code AND}, {@code OR}, {@code NOT} and the {@code WHERE} condition need {@code boolean}: {@code 42804} otherwise.</li>
+ * <li>{@code CASE}, {@code COALESCE}, {@code GREATEST} and {@code LEAST} give their branches one type: the widest numeric type,
+ * {@code text} for strings, {@code timestamp} for dates and timestamps ({@code 42804} when they cannot be matched).</li>
+ * </ul>
+ * A type, a function or an operator outside the subset is {@code 0A000}, and one that PostgreSQL does not have either is
+ * {@code 42883} ({@link PostgreSQLBuiltins}), never a silent different answer.
+ */
+public final class ExpressionCompiler {
+  /** The name of the type of a whole row, which only the functions that build JSON of it take (fork issue #387). */
+  public static final String RECORD = "record";
+
+  /** What the compiler asks its caller: what a column is, and an optional hook that replaces the typing of some nodes. */
+  public interface Scope {
+    /**
+     * The expression that reads a column.
+     *
+     * @throws RuntimeException the exception of an unknown or ambiguous column, which has its own SQLSTATE
+     */
+    Evaluable column(Expression.ColumnRef reference);
+
+    /**
+     * The columns of a relation of this query, or of one around it, in their order: what a whole row of it holds (fork issue
+     * #387). {@code null} when the name is no such relation, or the scope cannot read its whole rows.
+     */
+    default List<Name> rowColumns(final Name relation) {
+      return null;
+    }
+
+    /**
+     * Whether this query, or one around it, has a column of this unqualified name that the catalog lists: a column that the catalog
+     * does not list, a hidden record id, gives way to such a column inside a subquery (fork issue #157).
+     */
+    default boolean shows(final Name column) {
+      return false;
+    }
+
+    /** {@link #shows} of the columns of this query alone. */
+    default boolean showsHere(final Name column) {
+      return false;
+    }
+
+    /**
+     * Called before every node is typed: a non-null answer replaces the node. A grouping query uses it to read a grouped
+     * expression and an aggregate from the group row.
+     */
+    default Evaluable intercept(final Expression expression, final ExpressionCompiler compiler) {
+      return null;
+    }
+
+    /** Plans a subquery of an expression; {@code null} where the clause has no subqueries. */
+    default SubqueryPlanner subqueries() {
+      return null;
+    }
+
+    /**
+     * The hint of a comparison of {@code ids} with the number {@code number}: what to compare instead when {@code ids} is a
+     * column that holds record ids, {@code null} for any other expression.
+     */
+    default String recordIdHint(final Expression ids, final Expression number) {
+      return null;
+    }
+
+    /**
+     * The name, with its relation, of the column of record ids that the expression reads (fork issue #240), {@code null} for any
+     * other expression.
+     */
+    default String recordIdColumn(final Expression expression) {
+      return null;
+    }
+
+    /** The catalog that names the relations of the statement, which {@code to_regclass} reads (fork issue #247), or null. */
+    default RelationalCatalog catalog() {
+      return null;
+    }
+  }
+
+  private record Unified(PgType type, Evaluable left, Evaluable right) {
+  }
+
+  private static final Object[] NO_ROW = new Object[0];
+
+  private final Scope      scope;
+  private final Parameters parameters;
+
+  public ExpressionCompiler(final Scope scope, final Parameters parameters) {
+    this.scope = scope;
+    this.parameters = parameters;
+  }
+
+  // ---- entry points ----
+
+  /** {@link Scope#shows} of the scope of this compiler. */
+  public boolean shows(final Name column) {
+    return scope.shows(column);
+  }
+
+  /** {@link Scope#showsHere} of the scope of this compiler. */
+  public boolean showsHere(final Name column) {
+    return scope.showsHere(column);
+  }
+
+  /** {@link Scope#catalog} of the scope of this compiler. */
+  public RelationalCatalog catalog() {
+    return scope.catalog();
+  }
+
+  public Evaluable compile(final Expression expression) {
+    final Evaluable replaced = scope.intercept(expression, this);
+    if (replaced != null)
+      return replaced;
+    return switch (expression) {
+      case Expression.IntegerLiteral e -> integerLiteral(e);
+      case Expression.DecimalLiteral e -> new Evaluable.Constant(PgType.NUMERIC, Numbers.normalizeScale(e.value()));
+      case Expression.StringLiteral e -> new Evaluable.Constant(PgType.UNKNOWN, e.value());
+      case Expression.BooleanLiteral e -> new Evaluable.Constant(PgType.BOOL, e.value());
+      case Expression.NullLiteral e -> new Evaluable.Constant(PgType.UNKNOWN, null);
+      case Expression.ParameterRef e -> parameter(e);
+      case Expression.ColumnRef e -> scope.column(e);
+      case Expression.UnaryOp e -> unary(e);
+      case Expression.BinaryOp e -> binary(e);
+      case Expression.Subscript e -> subscript(e);
+      case Expression.IsNull e -> isNull(e);
+      case Expression.InList e -> inList(e);
+      case Expression.InSubquery e -> inSubquery(e);
+      case Expression.Quantified e -> quantified(e);
+      case Expression.ScalarSubquery e -> scalarSubquery(e);
+      case Expression.Exists e -> exists(e);
+      case Expression.Between e -> between(e);
+      case Expression.Like e -> like(e);
+      case Expression.Case e -> caseExpression(e);
+      case Expression.Cast e -> cast(e);
+      case Expression.FunctionCall e -> function(e);
+      case Expression.ArrayConstructor e -> arrayConstructor(e);
+      case Expression.SpecialFunction e -> special(e);
+    };
+  }
+
+  /**
+   * A condition of {@code WHERE}, {@code HAVING} or {@code ON}: it has to be {@code boolean}.
+   *
+   * @param clause the clause for the message
+   */
+  public Evaluable compileCondition(final Expression expression, final String clause) {
+    final Evaluable compiled = compile(expression);
+    final Evaluable condition = implicit(compiled, PgType.BOOL);
+    if (condition == null)
+      throw PostgreSQLEvaluationException.mismatch(
+          "argument of " + clause + " must be type boolean, not type " + compiled.type().displayName());
+    return condition;
+  }
+
+  /** The expression in the given type if an implicit cast leads there, else {@code null}. */
+  public Evaluable coerce(final Evaluable expression, final PgType target) {
+    return implicit(expression, target);
+  }
+
+  /** What an output column of type {@code unknown} becomes: {@code text}, as PostgreSQL resolves it. */
+  public Evaluable resolveOutput(final Evaluable expression) {
+    if (expression.type() != PgType.UNKNOWN)
+      return expression;
+    // a described parameter is text here only if no other place of the statement gives it a type
+    if (expression instanceof Evaluable.Constant constant && constant.parameter() != null) {
+      constant.parameter().inferFromOutput(PgType.TEXT);
+      return new Evaluable.Constant(PgType.TEXT, null);
+    }
+    return implicit(expression, PgType.TEXT);
+  }
+
+  /**
+   * When {@code expression} is a parameter of a described statement that has no type yet, its context converts it to
+   * {@code type}, which is what a Describe then reports for it. Any other expression is left alone.
+   */
+  public static void inferParameter(final Evaluable expression, final PgType type) {
+    if (expression instanceof Evaluable.Constant constant && constant.parameter() != null)
+      constant.parameter().infer(type);
+  }
+
+  /** {@link #inferParameter} for a context that converts to the array type {@code typeName} ({@code _text}). */
+  public static void inferArrayParameter(final Evaluable expression, final String typeName) {
+    if (expression instanceof Evaluable.Constant constant && constant.parameter() != null)
+      constant.parameter().inferArray(typeName);
+  }
+
+  public static boolean isAggregate(final Expression.FunctionCall call) {
+    // an aggregate with OVER is a window function: the window stage computes it
+    if (call.over() != null)
+      return false;
+    if (call.name().size() > 2 || (call.name().size() == 2 && !"pg_catalog".equals(call.name().get(0).value())))
+      return false;
+    return switch (call.name().get(call.name().size() - 1).value()) {
+      case "count", "sum", "avg", "min", "max", "string_agg", "array_agg", "jsonb_agg", "json_agg", "jsonb_object_agg",
+          "json_object_agg" -> true;
+      default -> false;
+    };
+  }
+
+  /** The longest {@code varchar(n)} PostgreSQL declares. */
+  private static final int MAX_VARCHAR_LENGTH = 10_485_760;
+
+  /** Aggregates of PostgreSQL that the language does not have: refused with {@code 0A000}, not reported as unknown functions. */
+  private static final java.util.Set<String> UNSUPPORTED_AGGREGATES = java.util.Set.of("bool_and", "bool_or", "every",
+      "bit_and", "bit_or", "bit_xor", "stddev",
+      "stddev_pop", "stddev_samp", "variance", "var_pop", "var_samp", "corr", "covar_pop", "covar_samp", "mode",
+      "percentile_cont", "percentile_disc");
+
+  /** Whether the expression has an aggregate function call anywhere in it. */
+  public static boolean containsAggregate(final Expression expression) {
+    if (expression instanceof Expression.FunctionCall call && isAggregate(call))
+      return true;
+    for (final Expression child : children(expression))
+      if (containsAggregate(child))
+        return true;
+    return false;
+  }
+
+  /** The direct sub-expressions of an expression. */
+  public static List<Expression> children(final Expression expression) {
+    final List<Expression> out = new ArrayList<>();
+    switch (expression) {
+    case Expression.UnaryOp e -> out.add(e.operand());
+    case Expression.BinaryOp e -> {
+      out.add(e.left());
+      out.add(e.right());
+    }
+    case Expression.Subscript e -> {
+      out.add(e.base());
+      out.add(e.index());
+    }
+    case Expression.IsNull e -> out.add(e.operand());
+    case Expression.InList e -> {
+      out.add(e.operand());
+      out.addAll(e.values());
+    }
+    case Expression.InSubquery e -> out.add(e.operand());
+    case Expression.Quantified e -> {
+      out.add(e.operand());
+      out.add(e.array());
+    }
+    case Expression.Exists e -> collectReferences(e.query(), out);
+    case Expression.Between e -> {
+      out.add(e.operand());
+      out.add(e.low());
+      out.add(e.high());
+    }
+    case Expression.Like e -> {
+      out.add(e.operand());
+      out.add(e.pattern());
+      if (e.escape() != null)
+        out.add(e.escape());
+    }
+    case Expression.Case e -> {
+      if (e.operand() != null)
+        out.add(e.operand());
+      for (final Expression.WhenClause when : e.whens()) {
+        out.add(when.condition());
+        out.add(when.result());
+      }
+      if (e.otherwise() != null)
+        out.add(e.otherwise());
+    }
+    case Expression.Cast e -> out.add(e.operand());
+    case Expression.FunctionCall e -> {
+      out.addAll(e.args());
+      for (final SortItem sort : e.orderBy())
+        out.add(sort.expression());
+      if (e.filter() != null)
+        out.add(e.filter());
+    }
+    case Expression.ArrayConstructor e -> out.addAll(e.elements());
+    case Expression.SpecialFunction e -> out.addAll(e.args());
+    default -> {
+    }
+    }
+    return out;
+  }
+
+  /** Every column reference in a query, at any depth: the ones a correlated subquery can read from the query around it are among them. */
+  private static void collectReferences(final Statement query, final List<Expression> out) {
+    switch (query) {
+    case SelectStatement select -> {
+      for (final Expression key : select.distinctOn())
+        collectReferences(key, out);
+      for (final SelectItem item : select.items())
+        if (item instanceof SelectItem.Projection projection)
+          collectReferences(projection.expression(), out);
+      for (final TableReference from : select.from())
+        collectReferences(from, out);
+      if (select.where() != null)
+        collectReferences(select.where(), out);
+      for (final Expression group : select.groupBy())
+        collectReferences(group, out);
+      if (select.having() != null)
+        collectReferences(select.having(), out);
+      for (final SortItem sort : select.orderBy())
+        collectReferences(sort.expression(), out);
+    }
+    case SetOperationStatement set -> {
+      collectReferences(set.left(), out);
+      collectReferences(set.right(), out);
+      for (final SortItem sort : set.orderBy())
+        collectReferences(sort.expression(), out);
+    }
+    case WithStatement with -> {
+      for (final WithStatement.Cte cte : with.ctes())
+        collectReferences(cte.query(), out);
+      collectReferences(with.body(), out);
+    }
+    default -> {
+    }
+    }
+  }
+
+  private static void collectReferences(final TableReference from, final List<Expression> out) {
+    switch (from) {
+    case TableReference.Join join -> {
+      collectReferences(join.left(), out);
+      collectReferences(join.right(), out);
+      if (join.condition() != null)
+        collectReferences(join.condition(), out);
+    }
+    case TableReference.Subquery subquery -> collectReferences(subquery.query(), out);
+    case TableReference.Function function -> collectReferences((Expression) function.call(), out);
+    default -> {
+    }
+    }
+  }
+
+  /** Whether an expression names a column or has a subquery, which may name one (fork issue #243). */
+  public static boolean readsColumns(final Expression expression) {
+    if (expression instanceof Expression.ColumnRef || expression instanceof Expression.Exists
+        || expression instanceof Expression.ScalarSubquery || expression instanceof Expression.InSubquery)
+      return true;
+    for (final Expression child : children(expression))
+      if (readsColumns(child))
+        return true;
+    return false;
+  }
+
+  private static void collectReferences(final Expression expression, final List<Expression> out) {
+    if (expression instanceof Expression.ColumnRef)
+      out.add(expression);
+    else
+      for (final Expression child : children(expression))
+        collectReferences(child, out);
+  }
+
+  // ---- constants and parameters ----
+
+  private Evaluable integerLiteral(final Expression.IntegerLiteral literal) {
+    final BigInteger value = literal.value();
+    if (value.bitLength() <= 31)
+      return new Evaluable.Constant(PgType.INT4, value.intValue());
+    if (value.bitLength() <= 63)
+      return new Evaluable.Constant(PgType.INT8, value.longValue());
+    return new Evaluable.Constant(PgType.NUMERIC, new BigDecimal(value));
+  }
+
+  private Evaluable parameter(final Expression.ParameterRef reference) {
+    if (parameters.isDescribing())
+      return parameters.describedParameter(reference.index());
+    final Object value = parameters.get(reference.index());
+    // a value of a parameter whose type the client did not declare is typed by the expression it is in, as a string literal is
+    if (value instanceof UnknownText unknown)
+      return new Evaluable.Constant(PgType.UNKNOWN, unknown.text());
+    final PgType type = PgType.ofJavaValue(value);
+    if (type == null)
+      throw PostgreSQLEvaluationException.unsupported("The postgresql language has no type for the value of parameter $"
+          + reference.index() + missingType(value) + ": send it as text");
+    return new Evaluable.Constant(type, Casts.fromEngine(value, type));
+  }
+
+  /** The name PostgreSQL gives the type of a value that the language has no type for, in parentheses, when it is known. */
+  static String missingType(final Object value) {
+    if (value instanceof java.time.LocalTime)
+      return " (time)";
+    if (value instanceof java.time.OffsetTime)
+      return " (time with time zone)";
+    if (value instanceof java.util.UUID)
+      return " (uuid)";
+    if (value instanceof java.time.temporal.TemporalAmount || value instanceof com.arcadedb.query.opencypher.temporal.CypherDuration)
+      return " (interval)";
+    return "";
+  }
+
+  // ---- implicit casts ----
+
+  private static int rank(final PgType type) {
+    return switch (type) {
+      case INT2 -> 1;
+      case INT4 -> 2;
+      case INT8 -> 3;
+      case NUMERIC -> 4;
+      case FLOAT4 -> 5;
+      case FLOAT8 -> 6;
+      default -> 0;
+    };
+  }
+
+  /** The expression converted to {@code target} by an implicit cast, or {@code null} when there is none. */
+  private static Evaluable implicit(final Evaluable expression, final PgType target) {
+    final PgType from = expression.type();
+    if (from == target)
+      return expression;
+    if (from == PgType.UNKNOWN) {
+      if (!(expression instanceof Evaluable.Constant constant))
+        return null;
+      inferParameter(constant, target);
+      if (constant.value() == null)
+        return new Evaluable.Constant(target, null);
+      return new Evaluable.Constant(target, Casts.parse((String) constant.value(), target));
+    }
+    if (from.isString() && target.isString())
+      return expression;
+    if (from.isNumber() && target.isNumber() && rank(from) < rank(target))
+      return new Evaluable.Node(target, row -> Numbers.widen(expression.eval(row), target), expression);
+    if (from == PgType.DATE && target == PgType.TIMESTAMP || target == PgType.TIMESTAMPTZ && from.isDateTime())
+      return new Evaluable.Node(target, row -> Casts.cast(expression.eval(row), from, target, null), expression);
+    return null;
+  }
+
+  private static Evaluable require(final Evaluable expression, final PgType target, final String function,
+      final Evaluable... arguments) {
+    final Evaluable converted = implicit(expression, target);
+    if (converted == null)
+      throw PostgreSQLEvaluationException.noFunction(function, types(arguments));
+    return converted;
+  }
+
+  private static PgType[] types(final Evaluable... arguments) {
+    final PgType[] types = new PgType[arguments.length];
+    for (int i = 0; i < arguments.length; i++)
+      types[i] = arguments[i].type();
+    return types;
+  }
+
+  /** The type that {@code select_common_type} gives the branches of a {@code CASE} and the like. */
+  private static PgType commonType(final List<Evaluable> items, final String what) {
+    PgType result = null;
+    for (final Evaluable item : items) {
+      final PgType type = item.type();
+      if (type == PgType.UNKNOWN)
+        continue;
+      if (result == null || result == type)
+        result = type;
+      else if (result.isNumber() && type.isNumber())
+        result = rank(type) > rank(result) ? type : result;
+      else if (result.isString() && type.isString())
+        result = PgType.TEXT;
+      else if (result.isDateTime() && type.isDateTime())
+        result = PgType.commonDateTime(result, type);
+      else if (result == PgType.JSON && type == PgType.JSONB || result == PgType.JSONB && type == PgType.JSON)
+        // one category in PostgreSQL, without an implicit cast between them
+        throw new PostgreSQLEvaluationException("42846",
+            what + " could not convert type " + type.displayName() + " to " + result.displayName());
+      else
+        throw PostgreSQLEvaluationException.mismatch(
+            what + " types " + result.displayName() + " and " + type.displayName() + " cannot be matched");
+    }
+    return result == null ? PgType.TEXT : result;
+  }
+
+  private List<Evaluable> coerceAll(final List<Evaluable> items, final PgType type, final String what) {
+    final PgType element = type == PgType.ARRAY ? elementOfArrays(items, what) : null;
+    final List<Evaluable> out = new ArrayList<>(items.size());
+    for (final Evaluable item : items) {
+      // a literal among arrays is an array of the same elements, as in coalesce(array_agg(id), '{}')
+      final Evaluable converted = element != null && item.type() == PgType.UNKNOWN ? arrayOfUntyped(item, element)
+          : implicit(item, type);
+      if (converted == null)
+        throw PostgreSQLEvaluationException.mismatch(
+            what + " types " + type.displayName() + " and " + item.type().displayName() + " cannot be matched");
+      out.add(converted);
+    }
+    return out;
+  }
+
+  /** The element type of the arrays among the branches, {@code null} when none says it; two that differ do not match. */
+  private static PgType elementOfArrays(final List<Evaluable> items, final String what) {
+    PgType element = null;
+    for (final Evaluable item : items) {
+      final PgType found = item.type() == PgType.ARRAY ? ValueInput.elementType(item.typeName()) : null;
+      if (found == null)
+        continue;
+      if (element != null && element != found && !(element.isString() && found.isString()))
+        throw PostgreSQLEvaluationException.mismatch(what + " types " + element.displayName() + "[] and " + found.displayName()
+            + "[] cannot be matched");
+      if (element == null)
+        element = found;
+    }
+    return element;
+  }
+
+  /** The name of the type of a {@code CASE} or {@code COALESCE}, which for an array says the element type. */
+  private static String branchTypeName(final PgType type, final List<Evaluable> branches) {
+    final PgType element = type == PgType.ARRAY ? elementOfArrays(branches, "CASE") : null;
+    return element == null ? type.typeName() : "_" + element.typeName();
+  }
+
+  // ---- operators ----
+
+  private Evaluable unary(final Expression.UnaryOp e) {
+    final Evaluable operand = compile(e.operand());
+    switch (e.operator()) {
+    case NOT: {
+      final Evaluable condition = booleanOperand(operand, "NOT");
+      return new Evaluable.Node(PgType.BOOL, row -> Logic.not((Boolean) condition.eval(row)), condition);
+    }
+    case MINUS: {
+      final PgType type = operand.type();
+      if (type == PgType.INTERVAL)
+        return intervalNode(operand, new Evaluable.Constant(PgType.INTERVAL, PgInterval.ZERO),
+            (value, unused) -> ((PgInterval) value).opposite());
+      if (!type.isNumber())
+        throw PostgreSQLEvaluationException.noOperator("-", type);
+      return new Evaluable.Node(type, row -> {
+        final Object value = operand.eval(row);
+        return value == null ? null : Numbers.negate(type, value);
+      }, operand);
+    }
+    default: {
+      if (!operand.type().isNumber())
+        throw PostgreSQLEvaluationException.noOperator("+", operand.type());
+      return operand;
+    }
+    }
+  }
+
+  private static Evaluable booleanOperand(final Evaluable operand, final String operator) {
+    final Evaluable converted = implicit(operand, PgType.BOOL);
+    if (converted == null)
+      throw PostgreSQLEvaluationException.mismatch(
+          "argument of " + operator + " must be type boolean, not type " + operand.type().displayName());
+    return converted;
+  }
+
+  private Evaluable binary(final Expression.BinaryOp e) {
+    final Expression.BinaryOperator operator = e.operator();
+    switch (operator) {
+    case AND:
+    case OR: {
+      final Evaluable left = booleanOperand(compile(e.left()), operator.symbol());
+      final Evaluable right = booleanOperand(compile(e.right()), operator.symbol());
+      final boolean and = operator == Expression.BinaryOperator.AND;
+      return new Evaluable.Node(PgType.BOOL, row -> {
+        final Boolean a = (Boolean) left.eval(row);
+        // a false AND and a true OR need no right operand
+        if (and ? Boolean.FALSE.equals(a) : Boolean.TRUE.equals(a))
+          return a;
+        final Boolean b = (Boolean) right.eval(row);
+        return and ? Logic.and(a, b) : Logic.or(a, b);
+      }, left, right);
+    }
+    case EQUAL:
+    case NOT_EQUAL:
+    case LESS:
+    case LESS_OR_EQUAL:
+    case GREATER:
+    case GREATER_OR_EQUAL:
+    case IS_DISTINCT_FROM:
+    case IS_NOT_DISTINCT_FROM:
+      return comparison(operator, e.left(), compile(e.left()), e.right(), compile(e.right()));
+    case CONCAT:
+      return concat(compile(e.left()), compile(e.right()));
+    case CONTAINS:
+    case CONTAINED_BY:
+    case OVERLAPS: {
+      final Evaluable left = compile(e.left());
+      final Evaluable right = compile(e.right());
+      if (operator != Expression.BinaryOperator.OVERLAPS && (left.type() == PgType.JSONB || right.type() == PgType.JSONB))
+        return jsonbContainment(operator, left, right);
+      return arrayContainment(operator, left, right);
+    }
+    case JSON_FIELD:
+    case JSON_FIELD_TEXT:
+    case JSON_PATH:
+    case JSON_PATH_TEXT:
+      return jsonbAccess(operator, compile(e.left()), compile(e.right()));
+    case JSON_DELETE_PATH:
+      return jsonbDeletePath(compile(e.left()), compile(e.right()));
+    case REGEX_MATCH:
+    case REGEX_IMATCH:
+    case NOT_REGEX_MATCH:
+    case NOT_REGEX_IMATCH:
+      return regexMatch(operator, compile(e.left()), compile(e.right()));
+    case JSON_EXISTS:
+    case JSON_EXISTS_ANY:
+    case JSON_EXISTS_ALL:
+      return jsonbExists(operator, compile(e.left()), compile(e.right()));
+    case L2_DISTANCE:
+    case COSINE_DISTANCE:
+    case NEGATIVE_INNER_PRODUCT:
+      return VectorDistance.of(operator, compile(e.left()), compile(e.right()));
+    case ADD:
+    case SUBTRACT:
+    case MULTIPLY:
+    case DIVIDE:
+    case MODULO:
+    case POWER:
+      return arithmetic(operator, compile(e.left()), compile(e.right()));
+    default:
+      throw PostgreSQLEvaluationException.unsupported(
+          "The operator " + operator.symbol() + " is not supported by the postgresql language yet");
+    }
+  }
+
+  private Unified unify(final String operator, final Evaluable left, final Evaluable right) {
+    final PgType a = left.type();
+    final PgType b = right.type();
+    final PgType common;
+    if (a == PgType.UNKNOWN && b == PgType.UNKNOWN)
+      common = PgType.TEXT;
+    else if (a == PgType.UNKNOWN)
+      common = textual(b);
+    else if (b == PgType.UNKNOWN || a == b)
+      common = textual(a);
+    else if (a.isNumber() && b.isNumber())
+      common = Numbers.common(a, b);
+    else if (a.isString() && b.isString())
+      common = PgType.TEXT;
+    else if (a.isDateTime() && b.isDateTime())
+      common = PgType.commonDateTime(a, b);
+    else
+      throw PostgreSQLEvaluationException.noOperator(operator, a, b);
+    // json has no comparison operator in PostgreSQL
+    if (common == PgType.JSON)
+      throw PostgreSQLEvaluationException.noOperator(operator, a, b);
+    if (!Comparison.isComparable(common))
+      throw PostgreSQLEvaluationException.unsupported(
+          "The operator " + operator + " is not supported for type " + common.displayName());
+    return new Unified(common, implicit(left, common), implicit(right, common));
+  }
+
+  private static PgType textual(final PgType type) {
+    return type == PgType.VARCHAR ? PgType.TEXT : type;
+  }
+
+  /**
+   * {@link #comparison(Expression.BinaryOperator, Evaluable, Evaluable)} of two expressions as written: when a column of record
+   * ids is compared with a number, which no operator does, the hint says what to compare instead (fork issue #241), and a text
+   * that is no record id is an error (fork issue #240).
+   */
+  public Evaluable comparison(final Expression.BinaryOperator operator, final Expression leftExpression, final Evaluable left,
+      final Expression rightExpression, final Evaluable right) {
+    try {
+      final Evaluable compared = comparison(operator, left, right);
+      requireRecordId(leftExpression, rightExpression, right);
+      requireRecordId(rightExpression, leftExpression, left);
+      return compared;
+    } catch (final PostgreSQLEvaluationException e) {
+      String hint = null;
+      if ("42883".equals(e.getSqlState())) {
+        if (right.type().isNumber())
+          hint = scope.recordIdHint(leftExpression, rightExpression);
+        else if (left.type().isNumber())
+          hint = scope.recordIdHint(rightExpression, leftExpression);
+      }
+      if (hint == null)
+        throw e;
+      throw PostgreSQLEvaluationException.withHint("42883", PostgreSQLError.Text.of(e.getMessage()).message(), hint);
+    }
+  }
+
+  // ---- record ids ----
+
+  /** {@link Scope#recordIdColumn} of an expression, or of what it casts to a text. */
+  public String recordIdColumn(final Expression expression) {
+    Expression read = expression;
+    while (read instanceof Expression.Cast cast && cast.type().arrayDimensions() == 0) {
+      final PgType target = PgType.byName(cast.type().name());
+      if (target == null || !target.isString())
+        break;
+      read = cast.operand();
+    }
+    return scope.recordIdColumn(read);
+  }
+
+  /**
+   * A text that the statement writes or binds and that a column of record ids is compared with has to be a record id: any other
+   * text would match no row and say nothing (fork issue #240). A value that is read from a row is compared as it is.
+   *
+   * @param ids      the expression that can be a column of record ids
+   * @param written  the expression it is compared with
+   * @param compiled that expression, compiled
+   */
+  private void requireRecordId(final Expression ids, final Expression written, final Evaluable compiled) {
+    if (!isWritten(written) || !compiled.isConstant())
+      return;
+    final String column = recordIdColumn(ids);
+    if (column != null && compiled.eval(NO_ROW) instanceof String text && !RID.is(text))
+      throw notARecordId(column, text);
+  }
+
+  /** Whether the value of the expression is in the statement or in its parameters: a literal, a parameter, or a cast of one. */
+  private static boolean isWritten(final Expression expression) {
+    return switch (expression) {
+      case Expression.StringLiteral e -> true;
+      case Expression.ParameterRef e -> true;
+      case Expression.Cast e -> isWritten(e.operand());
+      case Expression.ArrayConstructor e -> e.elements().stream().allMatch(ExpressionCompiler::isWritten);
+      default -> false;
+    };
+  }
+
+  private static PostgreSQLEvaluationException notARecordId(final String column, final String text) {
+    return PostgreSQLEvaluationException.withHint("22P02", "invalid input syntax for type record id: \"" + text + "\"",
+        column + " holds record ids, which look like '#12:3' (bucket and position): compare it with a record id that a query"
+            + " returned, or name the row by another column of its table");
+  }
+
+  /** The comparison of two expressions, {@code operator} one of the six comparison operators. */
+  public Evaluable comparison(final Expression.BinaryOperator operator, final Evaluable left, final Evaluable right) {
+    if (left.type() == PgType.JSONB || right.type() == PgType.JSONB)
+      return jsonbEquality(operator, left, right);
+    if (left.type() == PgType.ARRAY || right.type() == PgType.ARRAY)
+      return arrayComparison(operator, left, right);
+    final Unified unified = unify(operator.symbol(), left, right);
+    final PgType type = unified.type();
+    final Evaluable l = unified.left();
+    final Evaluable r = unified.right();
+    if (operator == Expression.BinaryOperator.IS_DISTINCT_FROM || operator == Expression.BinaryOperator.IS_NOT_DISTINCT_FROM) {
+      // two NULLs are the same, a NULL and a value are not, and the answer is never NULL
+      final boolean wantSame = operator == Expression.BinaryOperator.IS_NOT_DISTINCT_FROM;
+      return new Evaluable.Node(PgType.BOOL, row -> {
+        final Object x = l.eval(row);
+        final Object y = r.eval(row);
+        final boolean same = x == null || y == null ? x == null && y == null : Comparison.compare(type, x, y) == 0;
+        return same == wantSame;
+      }, l, r);
+    }
+    return new Evaluable.Node(PgType.BOOL, row -> {
+      final Object x = l.eval(row);
+      if (x == null)
+        return null;
+      final Object y = r.eval(row);
+      if (y == null)
+        return null;
+      final int order = Comparison.compare(type, x, y);
+      return switch (operator) {
+        case EQUAL -> order == 0;
+        case NOT_EQUAL -> order != 0;
+        case LESS -> order < 0;
+        case LESS_OR_EQUAL -> order <= 0;
+        case GREATER -> order > 0;
+        default -> order >= 0;
+      };
+    }, l, r);
+  }
+
+  // ---- jsonb ----
+
+  /** An operand of an operator of two {@code jsonb} values: one, or an operand of no type, which is read as one. */
+  private static Evaluable jsonbOperand(final Evaluable operand, final String operator, final Evaluable left, final Evaluable right) {
+    if (operand.type() == PgType.JSONB)
+      return operand;
+    final Evaluable converted = operand.type() == PgType.UNKNOWN ? implicit(operand, PgType.JSONB) : null;
+    if (converted == null)
+      throw PostgreSQLEvaluationException.noOperator(operator, left.type(), right.type());
+    return converted;
+  }
+
+  /**
+   * {@code =}, {@code <>} and {@code IS [NOT] DISTINCT FROM} of two {@code jsonb} values, equal as PostgreSQL has them
+   * ({@link Jsonb#key}). The order of {@code jsonb} values is refused.
+   */
+  private static Evaluable jsonbEquality(final Expression.BinaryOperator operator, final Evaluable left, final Evaluable right) {
+    final Evaluable l = jsonbOperand(left, operator.symbol(), left, right);
+    final Evaluable r = jsonbOperand(right, operator.symbol(), left, right);
+    final boolean distinctness = operator == Expression.BinaryOperator.IS_DISTINCT_FROM
+        || operator == Expression.BinaryOperator.IS_NOT_DISTINCT_FROM;
+    if (!distinctness && operator != Expression.BinaryOperator.EQUAL && operator != Expression.BinaryOperator.NOT_EQUAL)
+      throw PostgreSQLEvaluationException.unsupported("The operator " + operator.symbol() + " is not supported for type jsonb");
+    final boolean whenSame = operator == Expression.BinaryOperator.EQUAL || operator == Expression.BinaryOperator.IS_NOT_DISTINCT_FROM;
+    return new Evaluable.Node(PgType.BOOL, row -> {
+      final Object x = l.eval(row);
+      final Object y = r.eval(row);
+      if (x == null || y == null)
+        return distinctness ? (Object) ((x == null && y == null) == whenSame) : null;
+      return Jsonb.equal(x, y) == whenSame;
+    }, l, r);
+  }
+
+  /** {@code @>} and {@code <@} of two {@code jsonb} values. */
+  private static Evaluable jsonbContainment(final Expression.BinaryOperator operator, final Evaluable left, final Evaluable right) {
+    final Evaluable l = jsonbOperand(left, operator.symbol(), left, right);
+    final Evaluable r = jsonbOperand(right, operator.symbol(), left, right);
+    final boolean reversed = operator == Expression.BinaryOperator.CONTAINED_BY;
+    return strictCall(PgType.BOOL, new Evaluable[] { l, r },
+        v -> reversed ? Jsonb.contains(v[1], v[0]) : Jsonb.contains(v[0], v[1]));
+  }
+
+  /**
+   * {@code base[index]}: a member or an element of a {@code jsonb} value, as {@code ->} reads it (fork issue #289). PostgreSQL
+   * subscripts arrays too, which the language does not read yet.
+   */
+  private Evaluable subscript(final Expression.Subscript e) {
+    final Evaluable base = compile(e.base());
+    if (base.type() == PgType.JSONB || base.type() == PgType.UNKNOWN) {
+      final Evaluable index = compile(e.index());
+      // unlike ->, a subscript of a value that is no array answers NULL for a position
+      if (base.type() == PgType.JSONB && (index.type() == PgType.INT2 || index.type() == PgType.INT4))
+        return strictCall(PgType.JSONB, new Evaluable[] { base, index },
+            v -> Jsonb.subscriptElement(v[0], ((Number) v[1]).longValue()));
+      return jsonbAccess(Expression.BinaryOperator.JSON_FIELD, base, index);
+    }
+    if (base.type() == PgType.ARRAY)
+      throw new PostgreSQLFeatureNotSupportedException("A subscript of an array is not supported by the postgresql language ("
+          + e.position() + ")", "Select the whole array and read the element in your program, or use unnest");
+    throw new PostgreSQLEvaluationException("42804",
+        "cannot subscript type " + base.type().displayName() + " because it does not support subscripting");
+  }
+
+  /**
+   * {@code ->} and {@code ->>} with the name of a member ({@code text}) or the index of an element ({@code integer}), and
+   * {@code #>} and {@code #>>} with a path ({@code text[]}). The operators with the second {@code >} give text.
+   */
+  private static Evaluable jsonbAccess(final Expression.BinaryOperator operator, final Evaluable left, final Evaluable right) {
+    final String symbol = operator.symbol();
+    final PgType a = left.type();
+    final PgType b = right.type();
+    // an untyped operand on the left could be json as well as jsonb: PostgreSQL does not choose either
+    if (a == PgType.UNKNOWN)
+      throw new PostgreSQLEvaluationException("42725", "operator is not unique: unknown " + symbol + " " + b.displayName());
+    if (a != PgType.JSONB)
+      throw PostgreSQLEvaluationException.noOperator(symbol, a, b);
+    final boolean text = operator == Expression.BinaryOperator.JSON_FIELD_TEXT
+        || operator == Expression.BinaryOperator.JSON_PATH_TEXT;
+    final PgType result = text ? PgType.TEXT : PgType.JSONB;
+    if (operator == Expression.BinaryOperator.JSON_PATH || operator == Expression.BinaryOperator.JSON_PATH_TEXT) {
+      final Evaluable steps = textArray(right);
+      if (steps == null)
+        throw PostgreSQLEvaluationException.noOperator(symbol, a, b);
+      return strictCall(result, new Evaluable[] { left, steps }, v -> {
+        final Object found = Jsonb.path(v[0], elements(v[1], PgType.TEXT));
+        return text ? Jsonb.asText(found) : found;
+      });
+    }
+    if (b == PgType.INT2 || b == PgType.INT4)
+      return strictCall(result, new Evaluable[] { left, right }, v -> {
+        final Object found = Jsonb.element(v[0], ((Number) v[1]).longValue());
+        return text ? Jsonb.asText(found) : found;
+      });
+    final Evaluable name = b.isString() || b == PgType.UNKNOWN ? implicit(right, PgType.TEXT) : null;
+    if (name == null)
+      throw PostgreSQLEvaluationException.noOperator(symbol, a, b);
+    return strictCall(result, new Evaluable[] { left, name }, v -> {
+      final Object found = Jsonb.field(v[0], (String) v[1]);
+      return text ? Jsonb.asText(found) : found;
+    });
+  }
+
+  /** {@code jsonb - text}, {@code jsonb - text[]} and {@code jsonb - integer}. */
+  private static Evaluable jsonbDelete(final Evaluable left, final Evaluable right) {
+    final PgType b = right.type();
+    if (b == PgType.INT2 || b == PgType.INT4)
+      return strictCall(PgType.JSONB, new Evaluable[] { left, right },
+          v -> Jsonb.deleteElement(v[0], ((Number) v[1]).longValue()));
+    if (b == PgType.ARRAY) {
+      final Evaluable names = textArray(right);
+      if (names != null)
+        return strictCall(PgType.JSONB, new Evaluable[] { left, names },
+            v -> Jsonb.delete(v[0], elements(v[1], PgType.TEXT)));
+    }
+    // an operand of no type is a name, the string category being the one PostgreSQL prefers
+    final Evaluable name = b.isString() || b == PgType.UNKNOWN ? implicit(right, PgType.TEXT) : null;
+    if (name == null)
+      throw PostgreSQLEvaluationException.noOperator("-", left.type(), b);
+    return strictCall(PgType.JSONB, new Evaluable[] { left, name }, v -> Jsonb.delete(v[0], List.of(v[1])));
+  }
+
+  /** {@code jsonb #- text[]}. */
+  private static Evaluable jsonbDeletePath(final Evaluable left, final Evaluable right) {
+    final String symbol = Expression.BinaryOperator.JSON_DELETE_PATH.symbol();
+    final Evaluable target = jsonbOperand(left, symbol, left, right);
+    final Evaluable steps = textArray(right);
+    if (steps == null)
+      throw PostgreSQLEvaluationException.noOperator(symbol, left.type(), right.type());
+    return strictCall(PgType.JSONB, new Evaluable[] { target, steps },
+        v -> Jsonb.deletePath(v[0], elements(v[1], PgType.TEXT)));
+  }
+
+  /**
+   * {@code jsonb ? text}, {@code jsonb ?| text[]} and {@code jsonb ?& text[]}, which PostgreSQL defines by {@code jsonb_exists},
+   * {@code jsonb_exists_any} and {@code jsonb_exists_all}: a {@code NULL} among the names says nothing.
+   */
+  private static Evaluable jsonbExists(final Expression.BinaryOperator operator, final Evaluable left, final Evaluable right) {
+    final String symbol = operator.symbol();
+    final PgType b = right.type();
+    final Evaluable target = jsonbOperand(left, symbol, left, right);
+    if (operator == Expression.BinaryOperator.JSON_EXISTS) {
+      // an operand of no type is a name, the string category being the one PostgreSQL prefers
+      final Evaluable name = b.isString() || b == PgType.UNKNOWN ? implicit(right, PgType.TEXT) : null;
+      if (name == null)
+        throw PostgreSQLEvaluationException.noOperator(symbol, left.type(), b);
+      return strictCall(PgType.BOOL, new Evaluable[] { target, name }, v -> Jsonb.exists(v[0], (String) v[1]));
+    }
+    final Evaluable names = textArray(right);
+    if (names == null) {
+      // an array of another element type is no text[]: 42883 by the names of the types, as jsonb ?& integer[]
+      final PgType element = b == PgType.ARRAY ? declaredElement(right) : null;
+      if (element != null)
+        throw PostgreSQLEvaluationException.noOperator(symbol, PgType.JSONB.displayName(), element.displayName() + "[]");
+      throw PostgreSQLEvaluationException.noOperator(symbol, left.type(), b);
+    }
+    final boolean all = operator == Expression.BinaryOperator.JSON_EXISTS_ALL;
+    return strictCall(PgType.BOOL, new Evaluable[] { target, names }, v -> {
+      for (final Object key : elements(v[1], PgType.TEXT))
+        if (key != null && Jsonb.exists(v[0], (String) key) != all)
+          return !all;
+      return all;
+    });
+  }
+
+  /** An argument of a function that makes JSON of any value; one of no type is {@code text}. */
+  private static Evaluable jsonInput(final String function, final Evaluable argument) {
+    final Evaluable typed = argument.type() == PgType.UNKNOWN ? implicit(argument, PgType.TEXT) : argument;
+    if (typed.type() == PgType.VECTOR || typed.type() == PgType.INTERVAL)
+      throw PostgreSQLEvaluationException.unsupported(
+          "The function " + function + " is not supported for a value of type " + typed.type().displayName());
+    return typed;
+  }
+
+  /** {@code jsonb_build_object} and {@code jsonb_build_array}: SQL {@code NULL} is the JSON {@code null}. */
+  private static Evaluable jsonbBuild(final String name, final Evaluable[] args) {
+    final boolean object = name.endsWith("object");
+    if (object && args.length % 2 != 0)
+      throw new PostgreSQLEvaluationException("22023", "argument list must have even number of elements");
+    final Evaluable[] values = new Evaluable[args.length];
+    for (int i = 0; i < values.length; i++) {
+      values[i] = jsonInput(name, args[i]);
+      if (object && i % 2 == 0 && Json.isNoKey(values[i].type()))
+        throw new PostgreSQLEvaluationException("22023", "key value must be scalar, not array, composite, or json");
+    }
+    return new Evaluable.Node(PgType.JSONB, row -> {
+      final List<Object> items = new ArrayList<>(values.length);
+      for (final Evaluable value : values) {
+        final Object found = value.eval(row);
+        items.add(found == null ? null : Jsonb.of(found, value.type(), value.typeName()));
+      }
+      if (!object)
+        return items;
+      final Map<String, Object> out = new LinkedHashMap<>();
+      for (int i = 0; i < values.length; i += 2) {
+        final Object key = values[i].eval(row);
+        if (key == null)
+          throw new PostgreSQLEvaluationException("22023", "argument " + (i + 1) + ": key must not be null");
+        final PgType type = values[i].type();
+        // a number or a boolean is named by its text, a date or a time as JSON writes it
+        out.put(type.isNumber() || type == PgType.BOOL ? Casts.toText(key, type) : String.valueOf(items.get(i)),
+            items.get(i + 1));
+      }
+      return out;
+    }, values);
+  }
+
+  /** {@code json_build_object} and {@code json_build_array}: the text that PostgreSQL writes, SQL {@code NULL} as {@code null}. */
+  private static Evaluable jsonBuild(final String name, final Evaluable[] args) {
+    final boolean object = name.endsWith("object");
+    if (object && args.length % 2 != 0)
+      throw new PostgreSQLEvaluationException("22023", "argument list must have even number of elements");
+    final Evaluable[] values = new Evaluable[args.length];
+    for (int i = 0; i < values.length; i++) {
+      values[i] = jsonInput(name, args[i]);
+      if (object && i % 2 == 0 && Json.isNoKey(values[i].type()))
+        throw new PostgreSQLEvaluationException("22023", "key value must be scalar, not array, composite, or json");
+    }
+    return new Evaluable.Node(PgType.JSON, row -> {
+      final StringBuilder out = new StringBuilder().append(object ? '{' : '[');
+      for (int i = 0; i < values.length; i++) {
+        final Object found = values[i].eval(row);
+        final boolean key = object && i % 2 == 0;
+        if (i > 0 && (key || !object))
+          out.append(", ");
+        if (key) {
+          if (found == null)
+            throw new PostgreSQLEvaluationException("22004", "null value not allowed for object key");
+          Json.appendKey(out, found, values[i].type(), values[i].typeName());
+          out.append(" : ");
+        } else
+          Json.append(out, found, values[i].type(), values[i].typeName());
+      }
+      return new Json.Value(out.append(object ? '}' : ']').toString());
+    }, values);
+  }
+
+  /** The operand as a {@code text[]}, also one of no type, or {@code null} when it is something else. */
+  private static Evaluable textArray(final Evaluable operand) {
+    if (operand.type() == PgType.UNKNOWN)
+      return arrayOfUntyped(operand, PgType.TEXT);
+    if (operand.type() != PgType.ARRAY)
+      return null;
+    final PgType element = declaredElement(operand);
+    return element == null || element.isString() ? operand : null;
+  }
+
+  /**
+   * The functions of the SQL/JSON path language (fork issue #390), and those that the operators {@code @?} and {@code @@} call,
+   * which are silent. A constant path is read when the statement is planned, so a text that is no path fails with no row too.
+   */
+  private Evaluable jsonbPath(final String name, final Evaluable[] args) {
+    final boolean operator = name.endsWith("_opr");
+    if (args.length < 2 || args.length > (operator ? 2 : 4))
+      throw PostgreSQLEvaluationException.noFunction(name, types(args));
+    final String function = operator ? name.substring(0, name.length() - "_opr".length()) : name;
+    final PgType[] wanted = { PgType.JSONB, PgType.TEXT, PgType.JSONB, PgType.BOOL };
+    final Evaluable[] a = new Evaluable[args.length];
+    for (int i = 0; i < a.length; i++)
+      a[i] = require(args[i], wanted[i], name, args);
+    final JsonPath constant = a[1] instanceof Evaluable.Constant fixed && fixed.value() instanceof String text ? JsonPath.parse(text)
+        : null;
+    final PgType type = function.endsWith("_array") || function.endsWith("_first") ? PgType.JSONB : PgType.BOOL;
+    return strictCall(type, a, v -> {
+      final JsonPath path = constant != null ? constant : JsonPath.parse((String) v[1]);
+      final Object vars = v.length > 2 ? v[2] : null;
+      final boolean silent = operator || v.length > 3 && (Boolean) v[3];
+      return switch (function) {
+        case "jsonb_path_exists" -> path.exists(v[0], vars, silent);
+        case "jsonb_path_match" -> path.match(v[0], vars, silent);
+        case "jsonb_path_query_array" -> path.queryArray(v[0], vars, silent);
+        default -> path.queryFirst(v[0], vars, silent);
+      };
+    });
+  }
+
+  /** A cast to {@code jsonpath} keeps the text, read once to refuse a text that is no path (fork issue #390). */
+  private static Evaluable jsonpath(final Evaluable operand) {
+    final Evaluable text = require(operand, PgType.TEXT, "jsonpath", operand);
+    if (text instanceof Evaluable.Constant constant && constant.value() instanceof String path)
+      JsonPath.parse(path);
+    return text;
+  }
+
+  /** The functions of {@code jsonb} that the language has. */
+  private Evaluable jsonbFunction(final String name, final Evaluable[] args) {
+    switch (name) {
+    case "jsonb_typeof": {
+      final Evaluable[] a = arguments(name, args, PgType.JSONB);
+      return strictCall(PgType.TEXT, a, v -> Jsonb.typeOf(v[0]));
+    }
+    case "jsonb_array_length": {
+      final Evaluable[] a = arguments(name, args, PgType.JSONB);
+      return strictCall(PgType.INT4, a, v -> Jsonb.arrayLength(v[0]));
+    }
+    case "jsonb_exists": {
+      final Evaluable[] a = arguments(name, args, PgType.JSONB, PgType.TEXT);
+      return strictCall(PgType.BOOL, a, v -> Jsonb.exists(v[0], (String) v[1]));
+    }
+    case "jsonb_exists_any":
+    case "jsonb_exists_all": {
+      final Evaluable names = args.length == 2 ? textArray(args[1]) : null;
+      if (names == null)
+        throw PostgreSQLEvaluationException.noFunction(name, types(args));
+      final boolean all = name.endsWith("_all");
+      return strictCall(PgType.BOOL, new Evaluable[] { require(args[0], PgType.JSONB, name, args), names }, v -> {
+        for (final Object key : elements(v[1], PgType.TEXT))
+          // a NULL name says nothing; one name that is there decides _any, one that is not decides _all
+          if (key != null && Jsonb.exists(v[0], (String) key) != all)
+            return !all;
+        return all;
+      });
+    }
+    case "jsonb_build_object":
+    case "jsonb_build_array":
+      return jsonbBuild(name, args);
+    case "to_jsonb": {
+      if (args.length != 1)
+        throw PostgreSQLEvaluationException.noFunction(name, types(args));
+      if (args[0].type() == PgType.UNKNOWN)
+        throw new PostgreSQLEvaluationException("42804", "could not determine polymorphic type because input has type unknown");
+      final Evaluable value = jsonInput(name, args[0]);
+      return strictCall(PgType.JSONB, new Evaluable[] { value },
+          v -> Jsonb.wrap(Jsonb.of(v[0], value.type(), value.typeName())));
+    }
+    case "jsonb_strip_nulls": {
+      final Evaluable[] a = args.length == 2 ? arguments(name, args, PgType.JSONB, PgType.BOOL)
+          : arguments(name, args, PgType.JSONB);
+      return strictCall(PgType.JSONB, a, v -> Jsonb.stripNulls(v[0], v.length > 1 && (Boolean) v[1]));
+    }
+    case "jsonb_pretty": {
+      final Evaluable[] a = arguments(name, args, PgType.JSONB);
+      return strictCall(PgType.TEXT, a, v -> Jsonb.pretty(v[0]));
+    }
+    case "jsonb_path_exists", "jsonb_path_match", "jsonb_path_query_array", "jsonb_path_query_first", "jsonb_path_exists_opr",
+         "jsonb_path_match_opr":
+      return jsonbPath(name, args);
+    case "jsonb_set": {
+      final Evaluable steps = args.length == 3 || args.length == 4 ? textArray(args[1]) : null;
+      if (steps == null)
+        throw PostgreSQLEvaluationException.noFunction(name, types(args));
+      final Evaluable[] a = { require(args[0], PgType.JSONB, name, args), steps, require(args[2], PgType.JSONB, name, args),
+          args.length == 4 ? require(args[3], PgType.BOOL, name, args) : new Evaluable.Constant(PgType.BOOL, Boolean.TRUE) };
+      return strictCall(PgType.JSONB, a, v -> Jsonb.set(v[0], elements(v[1], PgType.TEXT), v[2], (Boolean) v[3]));
+    }
+    default: {
+      // jsonb_extract_path and jsonb_extract_path_text, VARIADIC text
+      if (args.length < 2)
+        throw PostgreSQLEvaluationException.noFunction(name, types(args));
+      final Evaluable[] a = new Evaluable[args.length];
+      a[0] = require(args[0], PgType.JSONB, name, args);
+      for (int i = 1; i < a.length; i++)
+        a[i] = require(args[i], PgType.TEXT, name, args);
+      final boolean text = name.endsWith("_text");
+      return strictCall(text ? PgType.TEXT : PgType.JSONB, a, v -> {
+        final Object found = Jsonb.path(v[0], Arrays.asList(v).subList(1, v.length));
+        return text ? Jsonb.asText(found) : found;
+      });
+    }
+    }
+  }
+
+  // ---- arrays ----
+
+  /** Two array operands and the one element type that they have. */
+  private record ArrayPair(PgType element, Evaluable left, Evaluable right) {
+  }
+
+  /**
+   * The operands of an operator that PostgreSQL defines for two arrays of one element type ({@code anyarray}): an operand of no type
+   * (a literal, a parameter with no declared type) is an array of the type of the other one.
+   */
+  private static ArrayPair arrayPair(final String operator, final Evaluable left, final Evaluable right) {
+    final PgType a = left.type();
+    final PgType b = right.type();
+    if (a != PgType.ARRAY && a != PgType.UNKNOWN || b != PgType.ARRAY && b != PgType.UNKNOWN)
+      throw PostgreSQLEvaluationException.noOperator(operator, a, b);
+    final PgType first = declaredElement(left);
+    final PgType second = declaredElement(right);
+    if (first != null && second != null && textual(first) != textual(second))
+      throw PostgreSQLEvaluationException.noOperator(operator, first.displayName() + "[]", second.displayName() + "[]");
+    PgType element = first != null ? textual(first) : second != null ? textual(second) : null;
+    if (element == null) {
+      if (a == PgType.UNKNOWN && b == PgType.UNKNOWN)
+        throw new PostgreSQLEvaluationException("42725", "operator is not unique: unknown " + operator + " unknown");
+      element = PgType.TEXT;
+    }
+    if (!ValueInput.isElementType(element) || !Comparison.isComparable(element))
+      throw PostgreSQLEvaluationException.unsupported(
+          "The operator " + operator + " on arrays of " + element.displayName() + " is not supported");
+    return new ArrayPair(element, a == PgType.UNKNOWN ? arrayOfUntyped(left, element) : left,
+        b == PgType.UNKNOWN ? arrayOfUntyped(right, element) : right);
+  }
+
+  /** The element type that an array says it has, {@code null} for an operand of no type or an empty bound array. */
+  static PgType declaredElement(final Evaluable array) {
+    if (array.type() != PgType.ARRAY)
+      return null;
+    final PgType named = ValueInput.elementType(array.typeName());
+    if (named != null)
+      return named;
+    if (array instanceof Evaluable.Constant constant)
+      return elementTypeOfValues(constant.value());
+    throw PostgreSQLEvaluationException.unsupported(
+        "The element type of this array is not known to the language: cast it, as in x::text[]");
+  }
+
+  /**
+   * The comparisons and {@code IS [NOT] DISTINCT FROM} of two arrays, in the order of PostgreSQL's {@code array_cmp}: the first
+   * elements that differ decide, a {@code NULL} element is equal to a {@code NULL} element and above every value, and of two arrays
+   * that agree as far as the shorter one goes, that one is first.
+   */
+  private static Evaluable arrayComparison(final Expression.BinaryOperator operator, final Evaluable left, final Evaluable right) {
+    final boolean distinctness = operator == Expression.BinaryOperator.IS_DISTINCT_FROM
+        || operator == Expression.BinaryOperator.IS_NOT_DISTINCT_FROM;
+    final ArrayPair pair = arrayPair(operator.symbol(), left, right);
+    return new Evaluable.Node(PgType.BOOL, row -> {
+      final List<Object> x = elements(pair.left().eval(row), pair.element());
+      final List<Object> y = elements(pair.right().eval(row), pair.element());
+      if (x == null || y == null)
+        return distinctness ? (Object) ((x == null && y == null) == (operator == Expression.BinaryOperator.IS_NOT_DISTINCT_FROM))
+            : null;
+      final int order = order(x, y, pair.element());
+      return switch (operator) {
+        case EQUAL, IS_NOT_DISTINCT_FROM -> order == 0;
+        case NOT_EQUAL, IS_DISTINCT_FROM -> order != 0;
+        case LESS -> order < 0;
+        case LESS_OR_EQUAL -> order <= 0;
+        case GREATER -> order > 0;
+        case GREATER_OR_EQUAL -> order >= 0;
+        default -> throw new IllegalStateException("Not a comparison: " + operator);
+      };
+    }, pair.left(), pair.right());
+  }
+
+  private static int order(final List<Object> x, final List<Object> y, final PgType element) {
+    for (int i = 0; i < Math.min(x.size(), y.size()); i++) {
+      final Object p = x.get(i);
+      final Object q = y.get(i);
+      final int order = p == null || q == null ? Boolean.compare(p == null, q == null) : Comparison.compare(element, p, q);
+      if (order != 0)
+        return order;
+    }
+    return Integer.compare(x.size(), y.size());
+  }
+
+  /**
+   * {@code @>}, {@code <@} and {@code &&} of two arrays: {@code NULL} when an array is {@code NULL}. A {@code NULL} element is
+   * equal to nothing, so an array that has one is contained in no array.
+   */
+  private static Evaluable arrayContainment(final Expression.BinaryOperator operator, final Evaluable left, final Evaluable right) {
+    final ArrayPair pair = arrayPair(operator.symbol(), left, right);
+    return new Evaluable.Node(PgType.BOOL, row -> {
+      final List<Object> x = elements(pair.left().eval(row), pair.element());
+      final List<Object> y = elements(pair.right().eval(row), pair.element());
+      if (x == null || y == null)
+        return null;
+      final boolean reversed = operator == Expression.BinaryOperator.CONTAINED_BY;
+      final List<Object> holder = reversed ? y : x;
+      final List<Object> wanted = reversed ? x : y;
+      final boolean overlap = operator == Expression.BinaryOperator.OVERLAPS;
+      for (final Object item : wanted)
+        // one element that is held decides &&, one that is not decides @> and <@
+        if (holds(holder, item, pair.element()) == overlap)
+          return overlap;
+      return !overlap;
+    }, pair.left(), pair.right());
+  }
+
+  private static boolean holds(final List<Object> array, final Object value, final PgType element) {
+    if (value == null)
+      return false;
+    for (final Object item : array)
+      if (item != null && Comparison.compare(element, item, value) == 0)
+        return true;
+    return false;
+  }
+
+  private Evaluable concat(final Evaluable left, final Evaluable right) {
+    final PgType a = left.type();
+    final PgType b = right.type();
+    // two jsonb values, or one and an operand of no type, are not concatenated as text: PostgreSQL merges them
+    if (a == PgType.JSONB && (b == PgType.JSONB || b == PgType.UNKNOWN) || b == PgType.JSONB && a == PgType.UNKNOWN) {
+      final Evaluable first = jsonbOperand(left, "||", left, right);
+      final Evaluable second = jsonbOperand(right, "||", left, right);
+      return strictCall(PgType.JSONB, new Evaluable[] { first, second }, v -> Jsonb.concat(v[0], v[1]));
+    }
+    if (a == PgType.ARRAY || b == PgType.ARRAY)
+      return arrayConcat(left, right);
+    final boolean textLike = a.isString() || a == PgType.UNKNOWN || b.isString() || b == PgType.UNKNOWN;
+    if (!textLike)
+      throw PostgreSQLEvaluationException.noOperator("||", a, b);
+    final Evaluable l = asText(left);
+    final Evaluable r = asText(right);
+    return new Evaluable.Node(PgType.TEXT, row -> {
+      final Object x = l.eval(row);
+      if (x == null)
+        return null;
+      final Object y = r.eval(row);
+      return y == null ? null : (String) x + (String) y;
+    }, l, r);
+  }
+
+  /**
+   * {@code ||} with an array on a side: PostgreSQL's {@code array_cat}, {@code array_append} and {@code array_prepend}. An operand of
+   * no type beside an array is an array too, so {@code tags || 'x'} is a malformed array literal there and here. A {@code NULL} array
+   * adds nothing ({@code NULL} when both are), and a {@code NULL} element is appended as one. The element types are the one of the
+   * result, as {@code integer[] || bigint} is a {@code bigint[]}.
+   */
+  private static Evaluable arrayConcat(final Evaluable left, final Evaluable right) {
+    final PgType a = left.type();
+    final PgType b = right.type();
+    final boolean leftArray = a == PgType.ARRAY || a == PgType.UNKNOWN;
+    final boolean rightArray = b == PgType.ARRAY || b == PgType.UNKNOWN;
+    final PgType first = leftArray ? declaredElement(left) : a;
+    final PgType second = rightArray ? declaredElement(right) : b;
+    final PgType element;
+    if (first == null || second == null)
+      // a side that says no element type takes the one of the other
+      element = first != null ? first : second != null ? second : PgType.TEXT;
+    else if (first == second || first.isString() && second.isString())
+      // of text and character varying, which convert both ways, PostgreSQL keeps the one on the left
+      element = first;
+    else if (first.isNumber() && second.isNumber())
+      // PostgreSQL takes real beside an integer or a numeric here, where arithmetic takes double precision
+      element = first.isFloat() && !second.isFloat() ? first
+          : second.isFloat() && !first.isFloat() ? second : Numbers.common(first, second);
+    else if (first.isDateTime() && second.isDateTime())
+      element = PgType.commonDateTime(first, second);
+    else
+      throw PostgreSQLEvaluationException.noOperator("||", a == PgType.ARRAY ? first.displayName() + "[]" : a.displayName(),
+          b == PgType.ARRAY ? second.displayName() + "[]" : b.displayName());
+    if (!ValueInput.isElementType(element))
+      throw PostgreSQLEvaluationException.unsupported(
+          "The operator || on arrays of " + element.displayName() + " is not supported");
+    final Evaluable x = concatSide(left, leftArray, first, element);
+    final Evaluable y = concatSide(right, rightArray, second, element);
+    if (x == null || y == null)
+      throw PostgreSQLEvaluationException.noOperator("||", a, b);
+    return new Evaluable.Node(PgType.ARRAY, "_" + element.typeName(), row -> {
+      final List<Object> head = leftArray ? converted(x.eval(row), first, element) : Collections.singletonList(x.eval(row));
+      final List<Object> tail = rightArray ? converted(y.eval(row), second, element) : Collections.singletonList(y.eval(row));
+      if (head == null)
+        return tail;
+      if (tail == null)
+        return head;
+      final List<Object> out = new ArrayList<>(head.size() + tail.size());
+      out.addAll(head);
+      out.addAll(tail);
+      return out;
+    }, x, y);
+  }
+
+  /** One side of an array {@code ||}: an array as it is, or an element converted to the element type of the result. */
+  private static Evaluable concatSide(final Evaluable side, final boolean array, final PgType own, final PgType element) {
+    if (!array)
+      return implicit(side, element);
+    return side.type() == PgType.UNKNOWN ? arrayOfUntyped(side, element) : side;
+  }
+
+  /** The elements of an array of {@code from} as elements of {@code to}; {@code from} is {@code null} when the array says no type. */
+  /**
+   * The functions of arrays of one dimension (fork issue #242). The array argument has to have a type: a string literal there is
+   * {@code 42804}, as PostgreSQL cannot tell its type either. An array of two dimensions is refused when a row holds one.
+   */
+  private Evaluable arrayFunction(final String name, final Evaluable[] args) {
+    final PgType text = PgType.TEXT;
+    if (name.equals("string_to_array")) {
+      if (args.length != 2 && args.length != 3)
+        throw PostgreSQLEvaluationException.noFunction(name, types(args));
+      final Evaluable[] a = args.length == 2 ? arguments(name, args, text, text) : arguments(name, args, text, text, text);
+      // the delimiter and the text of a NULL element may be NULL; the text may not
+      return new Evaluable.Node(PgType.ARRAY, "_text", row -> {
+        final String value = (String) a[0].eval(row);
+        return value == null ? null
+            : stringToArray(value, (String) a[1].eval(row), a.length > 2 ? (String) a[2].eval(row) : null);
+      }, a);
+    }
+    final int arrayAt = name.equals("array_prepend") ? 1 : 0;
+    if (args.length < 1 || arrayAt >= args.length)
+      throw PostgreSQLEvaluationException.noFunction(name, types(args));
+    final Evaluable array = args[arrayAt];
+    if (array.type() == PgType.UNKNOWN)
+      throw new PostgreSQLEvaluationException("42804", "could not determine polymorphic type because input has type unknown");
+    if (array.type() != PgType.ARRAY)
+      throw PostgreSQLEvaluationException.noFunction(name, types(args));
+    final PgType element = ValueInput.elementType(array.typeName());
+    if (element == null || element == PgType.ARRAY)
+      throw PostgreSQLEvaluationException.unsupported("The function " + name + " of an array of " + array.typeName()
+          + " is not supported by the postgresql language");
+    final String arrayType = "_" + element.typeName();
+    switch (name) {
+    case "cardinality": {
+      if (args.length != 1)
+        throw PostgreSQLEvaluationException.noFunction(name, types(args));
+      return strictCall(PgType.INT4, args, v -> oneDimension(name, v[0], element).size());
+    }
+    case "array_length":
+    case "array_upper":
+    case "array_lower": {
+      final Evaluable[] a = new Evaluable[] { array, args.length == 2 ? require(args[1], PgType.INT4, name, args) : null };
+      if (args.length != 2)
+        throw PostgreSQLEvaluationException.noFunction(name, types(args));
+      return strictCall(PgType.INT4, a, v -> {
+        final int size = oneDimension(name, v[0], element).size();
+        if (size == 0 || (Integer) v[1] != 1)
+          return null;
+        return name.equals("array_lower") ? 1 : size;
+      });
+    }
+    case "array_to_string": {
+      if (args.length != 2 && args.length != 3)
+        throw PostgreSQLEvaluationException.noFunction(name, types(args));
+      final Evaluable separator = require(args[1], text, name, args);
+      final Evaluable nulls = args.length == 3 ? require(args[2], text, name, args) : null;
+      final Evaluable[] inputs = nulls == null ? new Evaluable[] { array, separator } : new Evaluable[] { array, separator, nulls };
+      return new Evaluable.Node(text, row -> {
+        final Object value = array.eval(row);
+        final Object between = separator.eval(row);
+        if (value == null || between == null)
+          return null;
+        final String forNull = nulls == null ? null : (String) nulls.eval(row);
+        final StringBuilder out = new StringBuilder();
+        boolean any = false;
+        for (final Object item : oneDimension(name, value, element)) {
+          if (item == null && forNull == null)
+            continue;
+          if (any)
+            out.append((String) between);
+          out.append(item == null ? forNull : elementText(item, element));
+          any = true;
+        }
+        return out.toString();
+      }, inputs);
+    }
+    case "array_append":
+    case "array_prepend":
+    case "array_remove":
+    case "array_position": {
+      final int itemAt = arrayAt == 0 ? 1 : 0;
+      if (args.length != 2 && !(name.equals("array_position") && args.length == 3))
+        throw PostgreSQLEvaluationException.noFunction(name, types(args));
+      final Evaluable item = require(args[itemAt], element, name, args);
+      final Evaluable start = args.length == 3 ? require(args[2], PgType.INT4, name, args) : null;
+      final Evaluable[] inputs = start == null ? new Evaluable[] { array, item } : new Evaluable[] { array, item, start };
+      return new Evaluable.Node(name.equals("array_position") ? PgType.INT4 : PgType.ARRAY,
+          name.equals("array_position") ? PgType.INT4.typeName() : arrayType, row -> {
+        final Object value = array.eval(row);
+        final Object one = item.eval(row);
+        if (value == null && !name.startsWith("array_append") && !name.equals("array_prepend"))
+          return null;
+        final List<Object> items = value == null ? new ArrayList<>() : new ArrayList<>(oneDimension(name, value, element));
+        switch (name) {
+        case "array_append" -> items.add(one);
+        case "array_prepend" -> items.add(0, one);
+        case "array_remove" -> items.removeIf(each -> sameElement(each, one));
+        default -> {
+          final Object from = start == null ? Integer.valueOf(1) : start.eval(row);
+          if (from == null)
+            throw new PostgreSQLEvaluationException("22004", "initial position must not be null");
+          for (int i = Math.max((Integer) from, 1) - 1; i < items.size(); i++)
+            if (sameElement(items.get(i), one))
+              return i + 1;
+          return null;
+        }
+        }
+        return items;
+      }, inputs);
+    }
+    case "array_cat": {
+      if (args.length != 2)
+        throw PostgreSQLEvaluationException.noFunction(name, types(args));
+      final Evaluable other = args[1].type() == PgType.UNKNOWN ? require(args[1], PgType.ARRAY, name, args) : args[1];
+      if (other.type() != PgType.ARRAY || ValueInput.elementType(other.typeName()) != element)
+        throw PostgreSQLEvaluationException.noFunction(name, types(args));
+      return new Evaluable.Node(PgType.ARRAY, arrayType, row -> {
+        final Object first = array.eval(row);
+        final Object second = other.eval(row);
+        if (first == null || second == null)
+          return first == null ? second : first;
+        final List<Object> items = new ArrayList<>(oneDimension(name, first, element));
+        items.addAll(oneDimension(name, second, element));
+        return items;
+      }, array, other);
+    }
+    default:
+      throw PostgreSQLEvaluationException.noFunction(name, types(args));
+    }
+  }
+
+  /**
+   * {@code string_to_array}: the parts of the text between the delimiters, each character for a {@code NULL} delimiter, the whole
+   * text for an empty one, and no part of an empty text. A part equal to {@code nullText} is {@code NULL}.
+   */
+  private static List<Object> stringToArray(final String value, final String delimiter, final String nullText) {
+    final List<Object> parts = new ArrayList<>();
+    if (value.isEmpty())
+      return parts;
+    if (delimiter == null)
+      value.codePoints().forEach(c -> parts.add(new String(Character.toChars(c))));
+    else if (delimiter.isEmpty())
+      parts.add(value);
+    else
+      for (int from = 0; ; ) {
+        final int at = value.indexOf(delimiter, from);
+        parts.add(value.substring(from, at < 0 ? value.length() : at));
+        if (at < 0)
+          break;
+        from = at + delimiter.length();
+      }
+    if (nullText != null)
+      parts.replaceAll(part -> nullText.equals(part) ? null : part);
+    return parts;
+  }
+
+  /** The elements of an array of one dimension; an array of two dimensions is refused. */
+  private static List<Object> oneDimension(final String function, final Object array, final PgType element) {
+    final List<Object> items = elements(array, element);
+    for (final Object item : items)
+      if (item instanceof List)
+        throw PostgreSQLEvaluationException.unsupported("The function " + function
+            + " of an array of two dimensions is not supported by the postgresql language");
+    return items;
+  }
+
+  /** Whether two elements are not distinct: two NULLs are the same, a number is compared by its value. */
+  private static boolean sameElement(final Object a, final Object b) {
+    if (a == null || b == null)
+      return a == b;
+    if (a instanceof Number x && b instanceof Number y)
+      return new BigDecimal(x.toString()).compareTo(new BigDecimal(y.toString())) == 0;
+    return a.equals(b);
+  }
+
+  /**
+   * The text of an array as {@code array_out} writes it: {@code NULL} for a null element, and an element in double quotes, with
+   * a backslash before a quote or a backslash, when it is empty, the word {@code NULL} in any case, or holds a brace, a comma, a
+   * double quote, a backslash, or white space.
+   */
+  private static String arrayText(final Object array, final PgType element) {
+    final StringBuilder out = new StringBuilder("{");
+    for (final Object item : ValueInput.asList(array)) {
+      if (out.length() > 1)
+        out.append(',');
+      if (item == null || item == JSONObject.NULL) {
+        out.append("NULL");
+        continue;
+      }
+      if (item instanceof java.util.Collection<?>) {
+        out.append(arrayText(item, element));
+        continue;
+      }
+      final String text = elementText(Casts.fromEngine(item, element), element);
+      boolean quoted = text.isEmpty() || text.equalsIgnoreCase("NULL");
+      for (int i = 0; !quoted && i < text.length(); i++) {
+        final char c = text.charAt(i);
+        quoted = c == '{' || c == '}' || c == ',' || c == '"' || c == '\\' || c == ' ' || c >= '\t' && c <= '\r';
+      }
+      if (!quoted) {
+        out.append(text);
+        continue;
+      }
+      out.append('"');
+      for (int i = 0; i < text.length(); i++) {
+        final char c = text.charAt(i);
+        if (c == '"' || c == '\\')
+          out.append('\\');
+        out.append(c);
+      }
+      out.append('"');
+    }
+    return out.append('}').toString();
+  }
+
+  /** The text of an element as the output function of its type writes it: a boolean is t or f. */
+  private static String elementText(final Object item, final PgType element) {
+    if (element == PgType.BOOL)
+      return (Boolean) item ? "t" : "f";
+    if (element == PgType.INTERVAL || element == PgType.JSONB)
+      return item.toString();
+    return element.isString() ? item.toString() : Casts.toText(item, element);
+  }
+
+  private static List<Object> converted(final Object array, final PgType from, final PgType to) {
+    final PgType source = from == null ? to : from;
+    final List<Object> items = elements(array, source);
+    if (items == null || source == to)
+      return items;
+    items.replaceAll(item -> item == null ? null : Casts.cast(item, source, to, null));
+    return items;
+  }
+
+  /** A value as text for {@code ||} and {@code concat}: the output function of its type. */
+  private static Evaluable asText(final Evaluable expression) {
+    final PgType type = expression.type();
+    if (type.isString() || type == PgType.UNKNOWN)
+      return implicit(expression, PgType.TEXT);
+    if (type.isOpaque() && type != PgType.JSONB && type != PgType.JSON)
+      throw PostgreSQLEvaluationException.unsupported("The text form of a value of type " + type.displayName() + " is not supported");
+    return new Evaluable.Node(PgType.TEXT, row -> {
+      final Object value = expression.eval(row);
+      return value == null ? null : Casts.toText(value, type);
+    }, expression);
+  }
+
+  Evaluable arithmetic(final Expression.BinaryOperator operator, final Evaluable left, final Evaluable right) {
+    final String symbol = operator.symbol();
+    if (operator == Expression.BinaryOperator.SUBTRACT && left.type() == PgType.JSONB)
+      return jsonbDelete(left, right);
+    if (left.type() == PgType.UNKNOWN && right.type() == PgType.UNKNOWN)
+      throw new PostgreSQLEvaluationException("42725", "operator is not unique: unknown " + symbol + " unknown");
+    Evaluable l = left;
+    Evaluable r = right;
+    // a string constant takes the type of a number it meets
+    if (left.type() == PgType.UNKNOWN && right.type().isNumber())
+      l = implicit(left, right.type());
+    else if (right.type() == PgType.UNKNOWN && left.type().isNumber())
+      r = implicit(right, left.type());
+    final PgType a = l.type();
+    final PgType b = r.type();
+    if (a.isNumber() && b.isNumber())
+      return numericArithmetic(operator, l, r);
+
+    final boolean plus = operator == Expression.BinaryOperator.ADD;
+    final boolean minus = operator == Expression.BinaryOperator.SUBTRACT;
+    // a date or a timestamp minus a constant or a parameter of no type: the operator of the same type on both sides, as in
+    // PostgreSQL (timestamp - timestamp, date - date)
+    if (minus && a.isDateTime() && b == PgType.UNKNOWN && r instanceof Evaluable.Constant)
+      return arithmetic(operator, l, implicit(r, a));
+    if (minus && a == PgType.UNKNOWN && b.isDateTime() && l instanceof Evaluable.Constant)
+      return arithmetic(operator, implicit(l, b), r);
+    if (minus && a.isDateTime() && b.isDateTime() && !(a == PgType.DATE && b == PgType.DATE))
+      return timestampDifference(l, r);
+    final Evaluable x = l;
+    final Evaluable y = r;
+    if ((plus || minus) && a == PgType.DATE && (b == PgType.INT2 || b == PgType.INT4))
+      return new Evaluable.Node(PgType.DATE, row -> {
+        final Object date = x.eval(row);
+        final Object days = y.eval(row);
+        return date == null || days == null ? null : shift((LocalDate) date, minus ? -((Number) days).longValue()
+            : ((Number) days).longValue());
+      }, x, y);
+    if (plus && (a == PgType.INT2 || a == PgType.INT4) && b == PgType.DATE)
+      return new Evaluable.Node(PgType.DATE, row -> {
+        final Object days = x.eval(row);
+        final Object date = y.eval(row);
+        return date == null || days == null ? null : shift((LocalDate) date, ((Number) days).longValue());
+      }, x, y);
+    if (minus && a == PgType.DATE && b == PgType.DATE)
+      return new Evaluable.Node(PgType.INT4, row -> {
+        final Object first = x.eval(row);
+        final Object second = y.eval(row);
+        return first == null || second == null ? null
+            : (Object) (int) ChronoUnit.DAYS.between((LocalDate) second, (LocalDate) first);
+      }, x, y);
+    if (a == PgType.INTERVAL || b == PgType.INTERVAL)
+      return intervalArithmetic(operator, x, y);
+    if (a.isDateTime() || b.isDateTime())
+      throw PostgreSQLEvaluationException.unsupported(
+          "The operator " + symbol + " on " + a.displayName() + " and " + b.displayName() + " is not supported");
+    throw PostgreSQLEvaluationException.noOperator(symbol, a, b);
+  }
+
+  /**
+   * {@code date + interval}, {@code date - interval}, {@code timestamp + interval}, {@code timestamp - interval} and
+   * {@code interval + date or timestamp}: the result is a {@code timestamp}, and a {@code timestamptz} for one, as in
+   * PostgreSQL ({@code date '1998-12-01' - interval '90' day} is {@code 1998-09-02 00:00:00}); {@code interval + interval},
+   * {@code interval - interval}, {@code number * interval}, {@code interval * number} and {@code interval / number} (fork issue #384).
+   * Any other operator on an interval is {@code 42883}, as in PostgreSQL. An expression over constants is computed once.
+   */
+  private Evaluable intervalArithmetic(final Expression.BinaryOperator operator, final Evaluable left, final Evaluable right) {
+    final boolean plus = operator == Expression.BinaryOperator.ADD;
+    final boolean minus = operator == Expression.BinaryOperator.SUBTRACT;
+    final PgType a = left.type();
+    final PgType b = right.type();
+    if (a == PgType.UNKNOWN || b == PgType.UNKNOWN) {
+      // the operand of no type is an interval beside + and -, and double precision beside * and /, as PostgreSQL resolves it
+      final PgType other = plus || minus ? PgType.INTERVAL : PgType.FLOAT8;
+      final Evaluable l = a == PgType.UNKNOWN ? implicit(left, other) : left;
+      final Evaluable r = b == PgType.UNKNOWN ? implicit(right, other) : right;
+      if (l == null || r == null)
+        throw PostgreSQLEvaluationException.noOperator(operator.symbol(), a, b);
+      return intervalArithmetic(operator, l, r);
+    }
+    if ((plus || minus) && a == PgType.INTERVAL && b == PgType.INTERVAL)
+      return intervalNode(left, right, (p, q) -> ((PgInterval) p).plus((PgInterval) q, minus));
+    if (operator == Expression.BinaryOperator.MULTIPLY && a == PgType.INTERVAL && b.isNumber())
+      return intervalNode(left, right, (p, q) -> ((PgInterval) p).times(((Number) q).doubleValue()));
+    if (operator == Expression.BinaryOperator.MULTIPLY && a.isNumber() && b == PgType.INTERVAL)
+      return intervalNode(left, right, (p, q) -> ((PgInterval) q).times(((Number) p).doubleValue()));
+    if (operator == Expression.BinaryOperator.DIVIDE && a == PgType.INTERVAL && b.isNumber())
+      return intervalNode(left, right, (p, q) -> ((PgInterval) p).dividedBy(((Number) q).doubleValue()));
+    final Evaluable moment;
+    final Evaluable span;
+    if ((plus || minus) && a.isDateTime() && b == PgType.INTERVAL) {
+      moment = left;
+      span = right;
+    } else if (plus && a == PgType.INTERVAL && b.isDateTime()) {
+      moment = right;
+      span = left;
+    } else
+      throw PostgreSQLEvaluationException.noOperator(operator.symbol(), a, b);
+    final boolean subtract = minus;
+    final PgType type = moment.type() == PgType.TIMESTAMPTZ ? PgType.TIMESTAMPTZ : PgType.TIMESTAMP;
+    final Evaluable result = new Evaluable.Node(type, row -> {
+      final Object when = moment.eval(row);
+      if (when == null)
+        return null;
+      final Object by = span.eval(row);
+      if (by == null)
+        return null;
+      if (when instanceof OffsetDateTime instant)
+        // months and days are counted on the calendar of the session, and the time is added to the instant
+        return PgInterval.add(instant, (PgInterval) by, subtract);
+      final LocalDateTime start = when instanceof LocalDate date ? date.atStartOfDay() : (LocalDateTime) when;
+      return PgInterval.add(start, (PgInterval) by, subtract);
+    }, moment, span);
+    return result.isConstant() ? new Evaluable.Constant(type, result.eval(new Object[0])) : result;
+  }
+
+  /** An interval of two operands that are not {@code NULL}, computed once when both are constants. */
+  private static Evaluable intervalNode(final Evaluable left, final Evaluable right,
+      final java.util.function.BinaryOperator<Object> function) {
+    final Evaluable result = new Evaluable.Node(PgType.INTERVAL, row -> {
+      final Object p = left.eval(row);
+      if (p == null)
+        return null;
+      final Object q = right.eval(row);
+      return q == null ? null : function.apply(p, q);
+    }, left, right);
+    return result.isConstant() ? new Evaluable.Constant(PgType.INTERVAL, result.eval(new Object[0])) : result;
+  }
+
+  /**
+   * {@code timestamp - timestamp} and {@code timestamptz - timestamptz}, a date being the timestamp of its midnight and a timestamp
+   * beside a {@code timestamptz} a time of the session, as the implicit casts of PostgreSQL make them (fork issue #384).
+   */
+  private Evaluable timestampDifference(final Evaluable left, final Evaluable right) {
+    final PgType common = PgType.commonDateTime(left.type(), right.type());
+    return intervalNode(implicit(left, common), implicit(right, common),
+        (p, q) -> PgInterval.between(timestampMicros(p), timestampMicros(q)));
+  }
+
+  private static long timestampMicros(final Object value) {
+    return PgInterval.micros(value instanceof OffsetDateTime instant
+        ? instant.atZoneSameInstant(ZoneOffset.UTC).toLocalDateTime() : (LocalDateTime) value);
+  }
+
+  private static LocalDate shift(final LocalDate date, final long days) {
+    try {
+      return date.plusDays(days);
+    } catch (final DateTimeException e) {
+      throw new PostgreSQLEvaluationException("22008", "date out of range");
+    }
+  }
+
+  private Evaluable numericArithmetic(final Expression.BinaryOperator operator, final Evaluable left, final Evaluable right) {
+    PgType common = Numbers.common(left.type(), right.type());
+    if (operator == Expression.BinaryOperator.POWER && common != PgType.NUMERIC)
+      common = PgType.FLOAT8;
+    if (operator == Expression.BinaryOperator.MODULO && common.isFloat())
+      throw PostgreSQLEvaluationException.noOperator("%", left.type(), right.type());
+    final PgType type = common;
+    final Evaluable x = implicit(left, type);
+    final Evaluable y = implicit(right, type);
+    return new Evaluable.Node(type, row -> {
+      final Object p = x.eval(row);
+      if (p == null)
+        return null;
+      final Object q = y.eval(row);
+      if (q == null)
+        return null;
+      return switch (operator) {
+        case ADD -> Numbers.add(type, p, q);
+        case SUBTRACT -> Numbers.subtract(type, p, q);
+        case MULTIPLY -> Numbers.multiply(type, p, q);
+        case DIVIDE -> Numbers.divide(type, p, q);
+        case MODULO -> Numbers.modulo(type, p, q);
+        default -> Numbers.power(type, p, q);
+      };
+    }, x, y);
+  }
+
+  // ---- predicates ----
+
+  private Evaluable isNull(final Expression.IsNull e) {
+    final Evaluable operand = compile(e.operand());
+    final boolean negated = e.negated();
+    return new Evaluable.Node(PgType.BOOL, row -> (operand.eval(row) == null) != negated, operand);
+  }
+
+  private Evaluable orChain(final List<Evaluable> comparisons) {
+    Evaluable result = comparisons.get(0);
+    for (int i = 1; i < comparisons.size(); i++) {
+      final Evaluable a = result;
+      final Evaluable b = comparisons.get(i);
+      result = new Evaluable.Node(PgType.BOOL, row -> {
+        final Boolean x = (Boolean) a.eval(row);
+        if (Boolean.TRUE.equals(x))
+          return x;
+        return Logic.or(x, (Boolean) b.eval(row));
+      }, a, b);
+    }
+    return result;
+  }
+
+  private static Evaluable negate(final Evaluable condition) {
+    return new Evaluable.Node(PgType.BOOL, row -> Logic.not((Boolean) condition.eval(row)), condition);
+  }
+
+  /** {@code x IN (a, b)} is {@code x = a OR x = b}, with the three-valued logic of those operators. */
+  private Subquery planSubquery(final com.arcadedb.query.postgresql.ast.Statement query) {
+    final SubqueryPlanner planner = scope.subqueries();
+    if (planner == null)
+      throw new PostgreSQLFeatureNotSupportedException("A subquery is not supported in this clause");
+    return planner.plan(query);
+  }
+
+  /**
+   * {@code operand [NOT] IN (subquery)}. The subquery is run once, on the first row. The answer is the one of the list form:
+   * true when a row is equal, else {@code NULL} when the operand or a row is {@code NULL}, else false; an empty subquery gives false
+   * even for a {@code NULL} operand. {@code NOT IN} is the negation, so a {@code NULL} row in the subquery makes it {@code NULL}
+   * for every operand that has no equal row.
+   */
+  private Evaluable inSubquery(final Expression.InSubquery e) {
+    final Evaluable compiled = compile(e.operand());
+    // a described parameter with no type yet waits for the column of the subquery, which is what types it
+    final boolean untyped = compiled instanceof Evaluable.Constant constant && constant.parameter() != null;
+    final Evaluable resolved = untyped ? compiled : resolveOutput(compiled);
+    final SubqueryPlanner planner = scope.subqueries();
+    final SubqueryPlanner.CorrelatedRows correlated = planner == null ? null : planner.correlated(e.query(), this);
+    final Subquery subquery = correlated != null ? null : planSubquery(e.query());
+    final List<PgType> columnTypes = correlated != null ? correlated.types() : subquery.types();
+    final List<String> columnTypeNames = correlated != null ? correlated.typeNames() : subquery.typeNames();
+    if (columnTypes.size() != 1)
+      throw new PostgreSQLEvaluationException("42601", "subquery has too many columns");
+    final PgType innerType = columnTypes.get(0);
+    final Evaluable operand = untyped ? implicit(resolved, innerType) : resolved;
+    final boolean negated = e.negated();
+
+    // the comparison of the operand with a row, typed as PostgreSQL types "operand = value"
+    final Evaluable equal = comparison(Expression.BinaryOperator.EQUAL, new Evaluable.Slot(operand.type(), operand.typeName(), 0),
+        new Evaluable.Slot(innerType, columnTypeNames.get(0), 1));
+
+    final Function<Object, Object> key = hashKey(operand.type(), innerType);
+    if (key != null && correlated == null) {
+      final InSet set = new InSet(subquery, key);
+      return new Evaluable.Node(PgType.BOOL, row -> {
+        final Object value = operand.eval(row);
+        set.load();
+        if (set.empty)
+          return negated;
+        if (value == null)
+          return null;
+        if (set.keys.contains(key.apply(value)))
+          return !negated;
+        return set.hasNull ? null : (Object) negated;
+      });
+    }
+
+    return new Evaluable.Node(PgType.BOOL, row -> {
+      final Object value = operand.eval(row);
+      final List<Object[]> rows = correlated != null ? correlated.rows(row) : subquery.rows();
+      if (rows.isEmpty())
+        return negated;
+      boolean unknown = false;
+      final Object[] pair = new Object[] { value, null };
+      for (final Object[] inner : rows) {
+        pair[1] = inner[0];
+        final Object result = equal.eval(pair);
+        if (Boolean.TRUE.equals(result))
+          return !negated;
+        if (result == null)
+          unknown = true;
+      }
+      return unknown ? null : (Object) negated;
+    });
+  }
+
+  /** {@code EXISTS (subquery)}: never {@code NULL}. The planner decides how the rows are found (see {@link SubqueryPlanner#exists}). */
+  private Evaluable exists(final Expression.Exists e) {
+    final SubqueryPlanner planner = scope.subqueries();
+    if (planner == null)
+      throw new PostgreSQLFeatureNotSupportedException("A subquery is not supported in this clause");
+    return planner.exists(e.query(), this);
+  }
+
+  /**
+   * {@code (subquery)} as a value: the one column of its one row, {@code NULL} for no row, SQLSTATE {@code 21000} for more than one
+   * row. It is run once, when the first row asks for it.
+   */
+  private Evaluable scalarSubquery(final Expression.ScalarSubquery e) {
+    final SubqueryPlanner planner = scope.subqueries();
+    final SubqueryPlanner.CorrelatedRows correlated = planner == null ? null : planner.correlated(e.query(), this);
+    final List<PgType> types;
+    final List<String> typeNames;
+    final Function<Object[], List<Object[]>> rowsOf;
+    if (correlated != null) {
+      types = correlated.types();
+      typeNames = correlated.typeNames();
+      rowsOf = correlated::rows;
+    } else {
+      final Subquery subquery = planSubquery(e.query());
+      types = subquery.types();
+      typeNames = subquery.typeNames();
+      rowsOf = row -> subquery.rows();
+    }
+    if (types.size() != 1)
+      throw new PostgreSQLEvaluationException("42601", "subquery must return only one column");
+    final PgType column = types.get(0);
+    if (e.array())
+      return arraySubquery(column, typeNames.get(0), rowsOf);
+    final String typeName = typeNames.get(0);
+    return new Evaluable() {
+      @Override
+      public PgType type() {
+        return column;
+      }
+
+      @Override
+      public String typeName() {
+        return typeName;
+      }
+
+      @Override
+      public Object eval(final Object[] row) {
+        final List<Object[]> rows = rowsOf.apply(row);
+        if (rows.size() > 1)
+          throw new PostgreSQLEvaluationException("21000", "more than one row returned by a subquery used as an expression");
+        return rows.isEmpty() ? null : rows.get(0)[0];
+      }
+    };
+  }
+
+  /**
+   * {@code ARRAY(select)}: the column of every row as one array, empty when there is no row (fork issue #389). A column of an
+   * array type gives an array of arrays, whose arrays have to be of one length, as in PostgreSQL.
+   */
+  private static Evaluable arraySubquery(final PgType column, final String columnTypeName,
+      final Function<Object[], List<Object[]>> rowsOf) {
+    final boolean nested = column == PgType.ARRAY;
+    final PgType element = column == PgType.UNKNOWN ? PgType.TEXT : column;
+    if (!nested && !ValueInput.isElementType(element))
+      throw PostgreSQLEvaluationException.unsupported("ARRAY(SELECT ...) of a value of type " + column.displayName()
+          + " is not supported: an array holds booleans, numbers, text, uuids, bytea, dates, timestamps, or arrays of them");
+    final String typeName = nested ? columnTypeName : "_" + element.typeName();
+    return new Evaluable.Node(PgType.ARRAY, typeName, row -> {
+      final List<Object[]> rows = rowsOf.apply(row);
+      final List<Object> out = new ArrayList<>(rows.size());
+      for (final Object[] one : rows)
+        out.add(one[0]);
+      return nested ? ValueInput.arrayOfArrays(out) : out;
+    });
+  }
+
+  /** The key under which two values of these types that are equal are the same, or {@code null} when equality needs a comparison. */
+  private static Function<Object, Object> hashKey(final PgType left, final PgType right) {
+    if (left.isInteger() && right.isInteger())
+      return value -> ((Number) value).longValue();
+    if (left.isString() && right.isString())
+      return value -> value;
+    if (left == right && (left.isDateTime() || left == PgType.BOOL || left == PgType.UUID))
+      return value -> value;
+    return null;
+  }
+
+  /** The rows of a subquery as a hash set of keys, loaded on the first use. */
+  private static final class InSet {
+    private final Subquery                subquery;
+    private final Function<Object, Object> key;
+    private Set<Object>                    keys;
+    private boolean                        hasNull;
+    private boolean                        empty;
+
+    InSet(final Subquery subquery, final Function<Object, Object> key) {
+      this.subquery = subquery;
+      this.key = key;
+    }
+
+    synchronized void load() {
+      if (keys != null)
+        return;
+      final Set<Object> loaded = new HashSet<>();
+      final List<Object[]> rows = subquery.rows();
+      empty = rows.isEmpty();
+      for (final Object[] row : rows)
+        if (row[0] == null)
+          hasNull = true;
+        else
+          loaded.add(key.apply(row[0]));
+      keys = loaded;
+    }
+  }
+
+  private Evaluable inList(final Expression.InList e) {
+    final Evaluable operand = compile(e.operand());
+    final List<Evaluable> comparisons = new ArrayList<>();
+    for (final Expression value : e.values())
+      comparisons.add(comparison(Expression.BinaryOperator.EQUAL, e.operand(), operand, value, compile(value)));
+    final Evaluable any = orChain(comparisons);
+    return e.negated() ? negate(any) : any;
+  }
+
+  /**
+   * {@code x op ANY (array)} and {@code x op ALL (array)} with the three-valued logic of PostgreSQL. A {@code NULL} array gives
+   * {@code NULL}; an empty one gives false for {@code ANY} and true for {@code ALL}, even for a {@code NULL} operand. Otherwise
+   * one true comparison decides {@code ANY} and one false comparison decides {@code ALL}, and without one the answer is
+   * {@code NULL} when a comparison was {@code NULL}. An array of no type (a literal, a parameter with no declared type) is one of
+   * the type of the operand.
+   */
+  private Evaluable quantified(final Expression.Quantified e) {
+    final Evaluable compiledOperand = compile(e.operand());
+    final Evaluable compiled = compile(e.array());
+    final PgType from = compiled.type();
+    if (from != PgType.UNKNOWN && from != PgType.ARRAY)
+      throw new PostgreSQLEvaluationException("42809", "op ANY/ALL (array) requires array on right side");
+
+    PgType element = from == PgType.ARRAY ? ValueInput.elementType(compiled.typeName()) : null;
+    // an array that a caller binds as a Java collection or array says what it holds with its values
+    if (element == null && compiled instanceof Evaluable.Constant constant && from == PgType.ARRAY)
+      element = elementTypeOfValues(constant.value());
+    if (element == null) {
+      // a literal or a parameter with no type, and an empty array that nothing else types
+      if (from == PgType.ARRAY && !(compiled instanceof Evaluable.Constant))
+        throw PostgreSQLEvaluationException.unsupported(
+            "The element type of this array is not known to the language: cast it, as in x::text[]");
+      element = compiledOperand.type() == PgType.UNKNOWN ? PgType.TEXT : textual(compiledOperand.type());
+    }
+    if (!ValueInput.isElementType(element))
+      throw PostgreSQLEvaluationException.unsupported("ANY and ALL over an array of " + element.displayName()
+          + " are not supported: one dimension of booleans, numbers, text, uuids, dates or timestamps");
+
+    final Evaluable operand = compiledOperand.type() == PgType.UNKNOWN ? implicit(compiledOperand, textual(element))
+        : compiledOperand;
+    if (operand == null)
+      throw PostgreSQLEvaluationException.noOperator(e.operator().symbol(), compiledOperand.type(), element);
+    final Evaluable array = from == PgType.UNKNOWN ? arrayOfUntyped(compiled, element) : compiled;
+    // the comparison of the operand with an element, typed as PostgreSQL types "operand op element"
+    final Evaluable compare = comparison(e.operator(), new Evaluable.Slot(operand.type(), operand.typeName(), 0),
+        new Evaluable.Slot(element, 1));
+    // as for one value: a text of a written or bound array that a column of record ids is compared with is a record id
+    if (isWritten(e.array()) && array.isConstant()) {
+      final String ids = recordIdColumn(e.operand());
+      final List<Object> items = ids == null ? null : elements(array.eval(NO_ROW), element);
+      if (items != null)
+        for (final Object item : items)
+          if (item instanceof String text && !RID.is(text))
+            throw notARecordId(ids, text);
+    }
+
+    final PgType elementType = element;
+    final boolean all = e.all();
+    // = ANY and <> ALL over an array that no row changes are a lookup in a set
+    final boolean membership = e.operator() == (all ? Expression.BinaryOperator.NOT_EQUAL : Expression.BinaryOperator.EQUAL);
+    final Function<Object, Object> key = membership && array.isConstant() ? hashKey(operand.type(), elementType) : null;
+    if (key != null) {
+      final List<Object> items = elements(array.eval(new Object[0]), elementType);
+      final Set<Object> keys = new HashSet<>();
+      boolean hasNull = false;
+      if (items != null)
+        for (final Object item : items)
+          if (item == null)
+            hasNull = true;
+          else
+            keys.add(key.apply(item));
+      final boolean unknown = hasNull;
+      return new Evaluable.Node(PgType.BOOL, row -> {
+        if (items == null)
+          return null;
+        if (items.isEmpty())
+          return all;
+        final Object value = operand.eval(row);
+        if (value == null)
+          return null;
+        if (keys.contains(key.apply(value)))
+          return !all;
+        return unknown ? null : (Object) all;
+      }, operand, array);
+    }
+
+    return new Evaluable.Node(PgType.BOOL, row -> {
+      final List<Object> items = elements(array.eval(row), elementType);
+      if (items == null)
+        return null;
+      if (items.isEmpty())
+        return all;
+      final Object[] pair = new Object[] { operand.eval(row), null };
+      boolean unknown = false;
+      for (final Object item : items) {
+        pair[1] = item;
+        final Object result = compare.eval(pair);
+        if (result == null)
+          unknown = true;
+        else if ((Boolean) result != all)
+          return !all;
+      }
+      return unknown ? null : (Object) all;
+    }, operand, array);
+  }
+
+  /** A literal, a {@code NULL} or a parameter of no declared type as an array of {@code element}. */
+  private static Evaluable arrayOfUntyped(final Evaluable expression, final PgType element) {
+    if (!(expression instanceof Evaluable.Constant constant))
+      throw PostgreSQLEvaluationException.unsupported(
+          "The element type of this array is not known to the language: cast it, as in x::text[]");
+    final String typeName = "_" + element.typeName();
+    inferArrayParameter(constant, typeName);
+    // a bad literal is an error before any row is read
+    final Object value = ValueInput.toArray(constant.value(), element);
+    return new Evaluable.Node(PgType.ARRAY, typeName, row -> value, constant);
+  }
+
+  /** The elements of an array value in the canonical class of {@code element}, {@code null} for the array {@code NULL}. */
+  static List<Object> elements(final Object array, final PgType element) {
+    if (array == null)
+      return null;
+    final List<?> items = ValueInput.asList(array);
+    if (items == null)
+      throw PostgreSQLEvaluationException.mismatch("a value of class " + array.getClass().getName() + " is not an array");
+    final List<Object> out = new ArrayList<>(items.size());
+    for (final Object item : items)
+      out.add(item == null || item == JSONObject.NULL ? null : Casts.fromEngine(item, element));
+    return out;
+  }
+
+  /** The element type that the class of a Java array says, as {@code String[]} does, {@code null} for a class that says none. */
+  private static PgType elementTypeOfClass(final Class<?> element) {
+    if (element == byte[].class)
+      return PgType.BYTEA;
+    if (element == String.class)
+      return PgType.TEXT;
+    if (element == Boolean.class)
+      return PgType.BOOL;
+    if (element == Short.class)
+      return PgType.INT2;
+    if (element == Integer.class)
+      return PgType.INT4;
+    if (element == Long.class)
+      return PgType.INT8;
+    if (element == java.math.BigDecimal.class)
+      return PgType.NUMERIC;
+    if (element == Float.class)
+      return PgType.FLOAT4;
+    if (element == Double.class)
+      return PgType.FLOAT8;
+    if (element == LocalDate.class)
+      return PgType.DATE;
+    if (element == java.time.LocalDateTime.class)
+      return PgType.TIMESTAMP;
+    if (element == java.util.UUID.class)
+      return PgType.UUID;
+    return element == java.time.OffsetDateTime.class ? PgType.TIMESTAMPTZ : null;
+  }
+
+  /** {@link #elementTypeOfValues}, {@code null} too for values that no array of the language holds. */
+  static PgType boundElementType(final Object array) {
+    try {
+      final PgType element = elementTypeOfValues(array);
+      return ValueInput.isElementType(element) ? element : null;
+    } catch (final PostgreSQLEvaluationException e) {
+      return null;
+    }
+  }
+
+  /**
+   * The type that the values of a bound array have in common; for a Java array with no value, the type that its class says;
+   * {@code null} for an array that says none.
+   */
+  private static PgType elementTypeOfValues(final Object array) {
+    final List<?> items = array == null ? null : ValueInput.asList(array);
+    if (items == null)
+      return null;
+    final List<Evaluable> values = new ArrayList<>(items.size());
+    for (final Object item : items) {
+      if (item == null || item == JSONObject.NULL)
+        continue;
+      final PgType type = PgType.ofJavaValue(item);
+      if (!ValueInput.isElementType(type))
+        throw PostgreSQLEvaluationException.unsupported(
+            "An element of a bound array has the unsupported class " + item.getClass().getName());
+      values.add(new Evaluable.Constant(type, null));
+    }
+    if (!values.isEmpty())
+      return commonType(values, "ARRAY");
+    return array.getClass().isArray() ? elementTypeOfClass(array.getClass().getComponentType()) : null;
+  }
+
+  /** {@code x BETWEEN a AND b} is {@code x >= a AND x <= b}. */
+  private Evaluable between(final Expression.Between e) {
+    final Evaluable operand = compile(e.operand());
+    final Evaluable low = comparison(Expression.BinaryOperator.GREATER_OR_EQUAL, e.operand(), operand, e.low(), compile(e.low()));
+    final Evaluable high = comparison(Expression.BinaryOperator.LESS_OR_EQUAL, e.operand(), operand, e.high(), compile(e.high()));
+    final Evaluable inside = new Evaluable.Node(PgType.BOOL,
+        row -> Logic.and((Boolean) low.eval(row), (Boolean) high.eval(row)), low, high);
+    return e.negated() ? negate(inside) : inside;
+  }
+
+  /** The last pattern that a regular expression operator compiled, which a constant pattern keeps. */
+  private record CompiledRegex(String text, Pattern pattern) {
+  }
+
+  /**
+   * {@code ~}, {@code ~*}, {@code !~}, and {@code !~*} on text: whether the regular expression matches a part of the text (fork
+   * issue #385). The pattern is translated to Java's, or refused where Java reads it differently ({@link Text#regex}).
+   */
+  private Evaluable regexMatch(final Expression.BinaryOperator operator, final Evaluable left, final Evaluable right) {
+    final Evaluable operand = implicit(left, PgType.TEXT);
+    final Evaluable pattern = implicit(right, PgType.TEXT);
+    if (operand == null || pattern == null)
+      throw PostgreSQLEvaluationException.noOperator(operator.symbol(), left.type(), right.type());
+    final boolean ignoreCase = operator == Expression.BinaryOperator.REGEX_IMATCH
+        || operator == Expression.BinaryOperator.NOT_REGEX_IMATCH;
+    final boolean negated = operator == Expression.BinaryOperator.NOT_REGEX_MATCH
+        || operator == Expression.BinaryOperator.NOT_REGEX_IMATCH;
+    final CompiledRegex[] last = new CompiledRegex[1];
+    return new Evaluable.Node(PgType.BOOL, row -> {
+      final Object text = operand.eval(row);
+      if (text == null)
+        return null;
+      final Object regex = pattern.eval(row);
+      if (regex == null)
+        return null;
+      CompiledRegex compiled = last[0];
+      if (compiled == null || !compiled.text().equals(regex)) {
+        compiled = new CompiledRegex((String) regex, Text.regex((String) regex, ignoreCase));
+        last[0] = compiled;
+      }
+      return compiled.pattern().matcher((String) text).find() != negated;
+    }, operand, pattern);
+  }
+
+  /**
+   * {@code LIKE ANY (patterns)} and {@code LIKE ALL (patterns)}, and the same of {@code ILIKE} and of {@code NOT}: the match of
+   * each pattern of a text array, with the three-valued logic of {@code ANY} and {@code ALL} (fork issue #385).
+   */
+  private Evaluable likeArray(final Expression.Like e, final String operator) {
+    final Evaluable left = compile(e.operand());
+    final Evaluable right = compile(e.pattern());
+    final Evaluable operand = implicit(left, PgType.TEXT);
+    final Evaluable patterns = textArray(right);
+    if (operand == null || patterns == null)
+      throw PostgreSQLEvaluationException.noOperator(operator, left.type(), right.type());
+    final boolean negated = e.negated();
+    final boolean ignoreCase = e.ignoreCase();
+    final boolean all = e.all();
+    return new Evaluable.Node(PgType.BOOL, row -> {
+      final Object text = operand.eval(row);
+      final Object array = patterns.eval(row);
+      if (array == null)
+        return null;
+      final List<?> items = ValueInput.asList(array);
+      if (items.isEmpty())
+        return all;
+      if (text == null)
+        return null;
+      boolean unknown = false;
+      for (final Object item : items) {
+        if (item == null) {
+          unknown = true;
+          continue;
+        }
+        final boolean match = Text.like((String) text, (String) item, null, ignoreCase) != negated;
+        if (match != all)
+          return match;
+      }
+      return unknown ? null : all;
+    }, operand, patterns);
+  }
+
+  private Evaluable like(final Expression.Like e) {
+    final String operator = (e.negated() ? "!~~" : "~~") + (e.ignoreCase() ? "*" : "");
+    if (e.array())
+      return likeArray(e, operator);
+    final Evaluable left = compile(e.operand());
+    final Evaluable right = compile(e.pattern());
+    final Evaluable operand = implicit(left, PgType.TEXT);
+    final Evaluable pattern = implicit(right, PgType.TEXT);
+    // the error names both operands as they are: PostgreSQL has this operator for bytea, so the pair decides the code
+    if (operand == null || pattern == null)
+      throw PostgreSQLEvaluationException.noOperator(operator, left.type(), right.type());
+    final Evaluable escape = e.escape() == null ? null : likeOperand(compile(e.escape()), operator);
+    final boolean negated = e.negated();
+    final boolean ignoreCase = e.ignoreCase();
+    final Evaluable[] inputs = escape == null ? new Evaluable[] { operand, pattern } : new Evaluable[] { operand, pattern, escape };
+    return new Evaluable.Node(PgType.BOOL, row -> {
+      final Object text = operand.eval(row);
+      if (text == null)
+        return null;
+      final Object regex = pattern.eval(row);
+      if (regex == null)
+        return null;
+      String escapeText = null;
+      if (escape != null) {
+        final Object value = escape.eval(row);
+        if (value == null)
+          return null;
+        escapeText = (String) value;
+      }
+      return Text.like((String) text, (String) regex, escapeText, ignoreCase) != negated;
+    }, inputs);
+  }
+
+  private static Evaluable likeOperand(final Evaluable expression, final String operator) {
+    final Evaluable text = implicit(expression, PgType.TEXT);
+    if (text == null)
+      throw PostgreSQLEvaluationException.noOperator(operator, expression.type(), PgType.TEXT);
+    return text;
+  }
+
+  // ---- CASE ----
+
+  private Evaluable caseExpression(final Expression.Case e) {
+    final Evaluable operand = e.operand() == null ? null : compile(e.operand());
+    final List<Evaluable> conditions = new ArrayList<>();
+    final List<Evaluable> results = new ArrayList<>();
+    for (final Expression.WhenClause when : e.whens()) {
+      final Evaluable condition = compile(when.condition());
+      if (operand == null)
+        conditions.add(booleanOperandOf(condition, "CASE/WHEN"));
+      else
+        conditions.add(comparison(Expression.BinaryOperator.EQUAL, e.operand(), operand, when.condition(), condition));
+      results.add(compile(when.result()));
+    }
+    results.add(e.otherwise() == null ? new Evaluable.Constant(PgType.UNKNOWN, null) : compile(e.otherwise()));
+    final PgType type = commonType(results, "CASE");
+    final List<Evaluable> coerced = coerceAll(results, type, "CASE");
+    final Evaluable[] whens = conditions.toArray(new Evaluable[0]);
+    final Evaluable[] thens = coerced.toArray(new Evaluable[0]);
+    final List<Evaluable> inputs = new ArrayList<>(conditions);
+    inputs.addAll(coerced);
+    return new Evaluable.Node(type, branchTypeName(type, coerced), row -> {
+      for (int i = 0; i < whens.length; i++)
+        if (Boolean.TRUE.equals(whens[i].eval(row)))
+          return thens[i].eval(row);
+      return thens[thens.length - 1].eval(row);
+    }, inputs.toArray(new Evaluable[0]));
+  }
+
+  private static Evaluable booleanOperandOf(final Evaluable condition, final String what) {
+    final Evaluable converted = implicit(condition, PgType.BOOL);
+    if (converted == null)
+      throw PostgreSQLEvaluationException.mismatch(
+          "argument of " + what + " must be type boolean, not type " + condition.type().displayName());
+    return converted;
+  }
+
+  // ---- cast ----
+
+  private Evaluable cast(final Expression.Cast e) {
+    final TypeName name = e.type();
+    if (isRegclass(name))
+      return regclass("regclass", compile(e.operand()), true);
+    final PgType target = PgType.byName(name.name());
+    if (target == PgType.INTERVAL)
+      return intervalCast(e);
+    if (name.arrayDimensions() > 0)
+      return arrayCast(e, target);
+    if (target == null && name.arrayDimensions() == 0 && "jsonpath".equals(name.name().get(name.name().size() - 1)))
+      return jsonpath(compile(e.operand()));
+    if (target == null || name.intervalFields() != null)
+      throw PostgreSQLEvaluationException.unsupported(
+          "The type " + String.join(".", name.name()) + " is not supported by the postgresql language");
+    final int[] typmod = typeModifiers(name, target);
+    final Evaluable operand = compile(e.operand());
+    // a Java value bound as a parameter takes the type of the cast, as a text parameter does
+    if (e.operand() instanceof Expression.ParameterRef && operand instanceof Evaluable.Constant constant && constant.value() != null
+        && (target == PgType.JSONB && constant.type() == PgType.ARRAY || target == PgType.VECTOR && constant.type() == PgType.ARRAY))
+      return new Evaluable.Constant(target,
+          target == PgType.JSONB ? ValueInput.toJson(constant.value()) : Casts.cast(constant.value(), PgType.ARRAY, target, typmod));
+    final PgType from = operand.type();
+    if (from == PgType.ARRAY && target.isString()) {
+      // the text that array_out writes, of one or two dimensions (fork issue #417)
+      final PgType element = ValueInput.elementType(operand.typeName());
+      if (element == null)
+        throw new PostgreSQLEvaluationException("42846", "cannot cast type " + operand.typeName() + " to " + target.displayName());
+      return new Evaluable.Node(target, row -> {
+        final Object value = operand.eval(row);
+        return value == null ? null : Casts.cast(arrayText(value, element), PgType.TEXT, target, typmod);
+      }, operand);
+    }
+    final boolean betweenJson = from == PgType.JSON && target == PgType.JSONB || from == PgType.JSONB && target == PgType.JSON;
+    final boolean possible = from == target || (target == PgType.VECTOR && from == PgType.ARRAY) || from == PgType.UNKNOWN
+        || (target.isString() && (!from.isOpaque() || from == PgType.JSONB || from == PgType.JSON)) || from.isString() || betweenJson
+        || (from == PgType.JSONB && (target.isNumber() || target == PgType.BOOL))
+        || (from.isNumber() && target.isNumber()) || (from == PgType.BOOL && target == PgType.INT4)
+        || (from == PgType.INT4 && target == PgType.BOOL) || (from.isDateTime() && target.isDateTime());
+    // the casts between these types that PostgreSQL 18 has and the language lacks (fork issue #203)
+    if (from.isInteger() && target == PgType.BYTEA || from == PgType.BYTEA && target.isInteger())
+      throw PostgreSQLEvaluationException.unsupported("A cast of " + from.displayName() + " to " + target.displayName()
+          + " is not supported by the postgresql language");
+    // text, and a string literal, is read by the input function of any type; another type has no cast to jsonb or bytea
+    if (!possible || (target.isOpaque() && from != target && from != PgType.UNKNOWN && !from.isString() && !betweenJson))
+      throw new PostgreSQLEvaluationException("42846", "cannot cast type " + from.displayName() + " to " + target.displayName());
+    inferParameter(operand, target);
+    if (operand instanceof Evaluable.Constant constant)
+      return new Evaluable.Constant(target, Casts.cast(constant.value(), from, target, typmod));
+    return new Evaluable.Node(target, row -> Casts.cast(operand.eval(row), from, target, typmod), operand);
+  }
+
+  /**
+   * The type modifiers of a cast, and of a {@code varchar(n)} or {@code numeric(p,s)} column, checked as the {@code typmodin}
+   * function of the type checks them, {@code null} for none. {@code numeric(p,s)}, {@code varchar(n)}, {@code timestamp(p)},
+   * {@code timestamptz(p)} and {@code vector(n)} take one, and {@link Casts#cast} applies it. Any other type with a modifier is
+   * {@code 42601}, so none is accepted and then ignored. A timestamp precision above 6 is 6, as in PostgreSQL (which also warns).
+   */
+  public static int[] typeModifiers(final TypeName name, final PgType target) {
+    if (name.modifiers().isEmpty())
+      return null;
+    if (target != PgType.NUMERIC && target != PgType.VARCHAR && target != PgType.TIMESTAMP && target != PgType.TIMESTAMPTZ
+        && target != PgType.VECTOR)
+      throw new PostgreSQLEvaluationException("42601",
+          "type modifier is not allowed for type \"" + String.join(".", name.name()) + "\"");
+    final int[] values = new int[name.modifiers().size()];
+    for (int i = 0; i < values.length; i++)
+      values[i] = integerModifier(name.modifiers().get(i));
+    if (values.length > (target == PgType.NUMERIC ? 2 : 1))
+      throw invalidModifier(target == PgType.NUMERIC ? "invalid NUMERIC type modifier" : "invalid type modifier");
+    final int first = values[0];
+    switch (target) {
+    case NUMERIC -> {
+      if (first < 1 || first > 1000)
+        throw invalidModifier("NUMERIC precision " + first + " must be between 1 and 1000");
+      if (values.length == 2 && (values[1] < -1000 || values[1] > 1000))
+        throw invalidModifier("NUMERIC scale " + values[1] + " must be between -1000 and 1000");
+    }
+    case VARCHAR -> {
+      if (first < 1)
+        throw invalidModifier("length for type varchar must be at least 1");
+      if (first > MAX_VARCHAR_LENGTH)
+        throw invalidModifier("length for type varchar cannot exceed " + MAX_VARCHAR_LENGTH);
+    }
+    case TIMESTAMP, TIMESTAMPTZ -> {
+      if (first < 0)
+        throw invalidModifier("TIMESTAMP(" + first + ")" + (target == PgType.TIMESTAMPTZ ? " WITH TIME ZONE" : "")
+            + " precision must not be negative");
+      values[0] = Math.min(first, Casts.MAX_TIMESTAMP_PRECISION);
+    }
+    default -> {
+      if (first < 1)
+        throw invalidModifier("dimensions for type vector must be at least 1");
+      if (first > VectorDistance.MAX_DIMENSIONS)
+        throw invalidModifier("dimensions for type vector cannot exceed " + VectorDistance.MAX_DIMENSIONS);
+    }
+    }
+    return values;
+  }
+
+  private static int integerModifier(final Expression modifier) {
+    if (!(modifier instanceof Expression.IntegerLiteral literal) || literal.value().bitLength() > 31)
+      throw PostgreSQLEvaluationException.unsupported("A type modifier has to be an integer constant");
+    return literal.value().intValue();
+  }
+
+  private static PostgreSQLEvaluationException invalidModifier(final String message) {
+    return new PostgreSQLEvaluationException("22023", message);
+  }
+
+  /**
+   * A cast to an array of one dimension: {@code '{a,b}'::text[]}, {@code ARRAY[1,2]::float8[]}, {@code $1::int4[]}. The value is
+   * a list, and the type name of the expression says its element type.
+   */
+  private Evaluable arrayCast(final Expression.Cast e, final PgType element) {
+    final TypeName name = e.type();
+    if (!ValueInput.isElementType(element) || name.arrayDimensions() > 1 || !name.modifiers().isEmpty()
+        || name.intervalFields() != null)
+      throw PostgreSQLEvaluationException.unsupported(
+          "The type " + String.join(".", name.name()) + "[] is not supported by the postgresql language");
+    final String typeName = "_" + element.typeName();
+    if (e.operand() instanceof Expression.ArrayConstructor array && array.elements().isEmpty())
+      return new Evaluable.Node(PgType.ARRAY, typeName, row -> List.of(), new Evaluable.Constant(PgType.UNKNOWN, null));
+    final Evaluable operand = compile(e.operand());
+    final PgType from = operand.type();
+    if (from != PgType.UNKNOWN && !from.isString() && from != PgType.ARRAY && !(from == PgType.VECTOR && element == PgType.FLOAT4))
+      throw new PostgreSQLEvaluationException("42846",
+          "cannot cast type " + from.displayName() + " to " + element.displayName() + "[]");
+    // a uuid casts to and from the text types only
+    final PgType source = from == PgType.ARRAY ? ValueInput.elementType(operand.typeName()) : null;
+    if (source != null && source != element
+        && (element == PgType.UUID && !source.isString() || source == PgType.UUID && !element.isString()))
+      throw new PostgreSQLEvaluationException("42846",
+          "cannot cast type " + source.displayName() + "[] to " + element.displayName() + "[]");
+    inferArrayParameter(operand, typeName);
+    if (operand instanceof Evaluable.Constant constant) {
+      // a bad literal is an error before any row is read
+      final Object value = ValueInput.toArray(constant.value(), element);
+      return new Evaluable.Node(PgType.ARRAY, typeName, row -> value, operand);
+    }
+    return new Evaluable.Node(PgType.ARRAY, typeName, row -> ValueInput.toArray(operand.eval(row), element), operand);
+  }
+
+  /** {@code ARRAY[a, b]}: the elements take their common type, as the branches of a {@code CASE} do. */
+  private Evaluable arrayConstructor(final Expression.ArrayConstructor e) {
+    if (e.elements().isEmpty())
+      throw new PostgreSQLEvaluationException("42P18",
+          "cannot determine type of empty array. Hint: Explicitly cast to the desired type, for example ARRAY[]::integer[]");
+    final List<Evaluable> items = new ArrayList<>(e.elements().size());
+    for (final Expression element : e.elements())
+      items.add(compile(element));
+    final PgType element = commonType(items, "ARRAY");
+    if (element == PgType.ARRAY)
+      return arrayOfArrays(items);
+    if (!ValueInput.isElementType(element))
+      throw PostgreSQLEvaluationException.unsupported("An array of " + element.displayName()
+          + " is not supported: one dimension of booleans, numbers, text, bytea, dates or timestamps");
+    final Evaluable[] converted = coerceAll(items, element, "ARRAY").toArray(new Evaluable[0]);
+    return new Evaluable.Node(PgType.ARRAY, "_" + element.typeName(), row -> {
+      final List<Object> out = new ArrayList<>(converted.length);
+      for (final Evaluable item : converted)
+        out.add(item.eval(row));
+      return out;
+    }, converted);
+  }
+
+  /**
+   * {@code ARRAY[ARRAY[...], ...]}: an array of two dimensions, whose arrays have the element type of the first and one length
+   * (fork issue #389). Arrays with no element give the empty array, as in PostgreSQL.
+   */
+  private Evaluable arrayOfArrays(final List<Evaluable> items) {
+    final PgType declared = elementOfArrays(items, "ARRAY");
+    if (declared == null || !ValueInput.isElementType(declared))
+      throw PostgreSQLEvaluationException.unsupported("An array of arrays of this element type is not supported");
+    final Evaluable[] arrays = items.toArray(new Evaluable[0]);
+    return new Evaluable.Node(PgType.ARRAY, "_" + declared.typeName(), row -> {
+      final List<Object> out = new ArrayList<>(arrays.length);
+      for (final Evaluable array : arrays)
+        out.add(ValueInput.toArray(array.eval(row), declared));
+      return ValueInput.matchingArrays(out);
+    }, arrays);
+  }
+
+  /**
+   * {@code interval 'text'}, {@code interval 'N' day} and {@code CAST('text' AS interval)}: a string read by the input function
+   * of {@code interval}, with the single field restriction of the literal, if any. A precision, an array, a range of fields
+   * ({@code day to second}) and any operand that is not a string are refused.
+   */
+  private Evaluable intervalCast(final Expression.Cast e) {
+    final TypeName name = e.type();
+    final String field = name.intervalFields();
+    if (name.arrayDimensions() > 0 || !name.modifiers().isEmpty() || !PgInterval.isSupportedField(field))
+      throw PostgreSQLEvaluationException.unsupported("The type interval"
+          + (field != null ? " " + field : name.arrayDimensions() > 0 ? "[]" : "(p)")
+          + " is not supported by the postgresql language: only a single field (year, month, day, hour, minute, second) is read");
+    final Evaluable operand = compile(e.operand());
+    final PgType from = operand.type();
+    if (from == PgType.INTERVAL && field == null)
+      return operand;
+    if (from != PgType.UNKNOWN && !from.isString())
+      throw new PostgreSQLEvaluationException("42846", "cannot cast type " + from.displayName() + " to interval");
+    inferParameter(operand, PgType.INTERVAL);
+    if (operand instanceof Evaluable.Constant constant)
+      return new Evaluable.Constant(PgType.INTERVAL, constant.value() == null ? null : PgInterval.parse((String) constant.value(), field));
+    return new Evaluable.Node(PgType.INTERVAL, row -> {
+      final Object value = operand.eval(row);
+      return value == null ? null : PgInterval.parse((String) value, field);
+    }, operand);
+  }
+
+  // ---- functions ----
+
+  /** The types of the arguments of a call, for the error of a call that the language cannot type. */
+  public PgType[] argumentTypes(final Expression.FunctionCall call) {
+    return types(compileArguments(call.args()));
+  }
+
+  /**
+   * An argument of a function that takes a whole row ({@code to_jsonb(m)}, {@code row_to_json(m)}, {@code json_agg(m)}): the
+   * value, or else, for the name of a relation that is no column, the row as the JSON object that {@code row_to_json} writes,
+   * of the type {@link #RECORD} (fork issue #387). A row whose columns are all {@code NULL} is refused, because the row that an
+   * outer join adds for no match is {@code NULL} itself in PostgreSQL and the language cannot tell the two apart.
+   */
+  public Evaluable rowOrValue(final Expression argument) {
+    return rowOrValue(argument, false);
+  }
+
+  /**
+   * As {@link #rowOrValue(Expression)}; with {@code jsonb}, for {@code to_jsonb} and {@code jsonb_agg}, a whole row is the
+   * {@code jsonb} object of its typed columns, so that a {@code numeric} keeps its scale ({@code 10.50}) as in PostgreSQL, which
+   * reading the JSON text again would not.
+   */
+  public Evaluable rowOrValue(final Expression argument, final boolean jsonb) {
+    try {
+      return compile(argument);
+    } catch (final PostgreSQLReferenceException notAColumn) {
+      if (!notAColumn.isWholeRow() || !(argument instanceof Expression.ColumnRef reference) || !reference.qualifier().isEmpty())
+        throw notAColumn;
+      final List<Name> columns = scope.rowColumns(reference.column());
+      if (columns == null || columns.isEmpty())
+        throw notAColumn;
+      final Evaluable[] values = new Evaluable[columns.size()];
+      for (int i = 0; i < values.length; i++)
+        values[i] = compile(new Expression.ColumnRef(reference.position(), List.of(reference.column()), columns.get(i)));
+      final String relation = reference.column().value();
+      if (jsonb)
+        return new Evaluable.Node(PgType.JSONB, row -> {
+          final Map<Object, Object> out = new LinkedHashMap<>();
+          boolean allNull = true;
+          for (int i = 0; i < values.length; i++) {
+            final Object value = values[i].eval(row);
+            allNull &= value == null;
+            out.put(columns.get(i).value(),
+                value == null ? JSONObject.NULL : Jsonb.of(value, values[i].type(), values[i].typeName()));
+          }
+          if (allNull)
+            throw PostgreSQLEvaluationException.unsupported("A whole row of \"" + relation + "\" whose columns are all NULL is not"
+                + " supported by the postgresql language, because the language cannot tell it from the NULL row of an outer join");
+          return out;
+        }, values);
+      return new Evaluable.Node(PgType.JSON, RECORD, row -> {
+        final StringBuilder out = new StringBuilder("{");
+        boolean allNull = true;
+        for (int i = 0; i < values.length; i++) {
+          if (i > 0)
+            out.append(',');
+          Jsonb.quote(columns.get(i).value(), out);
+          out.append(':');
+          final Object value = values[i].eval(row);
+          allNull &= value == null;
+          Json.append(out, value, values[i].type(), values[i].typeName());
+        }
+        if (allNull)
+          throw PostgreSQLEvaluationException.unsupported("A whole row of \"" + relation + "\" whose columns are all NULL is not"
+              + " supported by the postgresql language, because the language cannot tell it from the NULL row of an outer join");
+        return new Json.Value(out.append('}').toString());
+      }, values);
+    }
+  }
+
+  private Evaluable[] compileArguments(final List<Expression> arguments) {
+    final Evaluable[] out = new Evaluable[arguments.size()];
+    for (int i = 0; i < out.length; i++)
+      out[i] = compile(arguments.get(i));
+    return out;
+  }
+
+  /**
+   * An advisory lock function of a {@code bigint} key or of two {@code integer} keys (fork issue #382). The lock functions are void
+   * (a {@code void} column, fork issue #422), the others answer whether they took or released the lock. Strict, and evaluated each time: the node lists no
+   * input, so a call of constants is never folded into one value.
+   */
+  private static Evaluable advisoryLock(final String name, final Evaluable[] args) {
+    final boolean pair = args.length == 2;
+    final Evaluable[] keys = pair ? arguments(name, args, PgType.INT4, PgType.INT4) : arguments(name, args, PgType.INT8);
+    final boolean shared = name.endsWith("_shared");
+    final boolean transaction = name.contains("_xact_");
+    final boolean attempt = name.startsWith("pg_try_");
+    final boolean unlock = name.startsWith("pg_advisory_unlock");
+    return new Evaluable.Node(attempt || unlock ? PgType.BOOL : PgType.VOID, row -> {
+      final Object first = keys[0].eval(row);
+      final Object second = pair ? keys[1].eval(row) : null;
+      if (first == null || pair && second == null)
+        return null;
+      final long key = pair ?
+          ((long) ((Number) first).intValue() << 32) | (((Number) second).intValue() & 0xFFFFFFFFL) :
+          ((Number) first).longValue();
+      final int space = pair ? AdvisoryLocks.TWO_INTEGERS : AdvisoryLocks.BIGINT;
+      final AdvisoryLocks.Session session = AdvisoryLocks.session(name);
+      if (unlock)
+        return session.unlock(key, space, shared);
+      if (attempt)
+        return session.tryLock(key, space, shared, transaction);
+      session.lock(key, space, shared, transaction);
+      return "";
+    });
+  }
+
+  /** A function that returns {@code NULL} when an argument is {@code NULL}. */
+  private static Evaluable strictCall(final PgType type, final Evaluable[] arguments, final Function<Object[], Object> function) {
+    return new Evaluable.Node(type, row -> {
+      final Object[] values = new Object[arguments.length];
+      for (int i = 0; i < values.length; i++) {
+        values[i] = arguments[i].eval(row);
+        if (values[i] == null)
+          return null;
+      }
+      return function.apply(values);
+    }, arguments);
+  }
+
+  /** Whether a type name is {@code regclass}, bare or in {@code pg_catalog}, and no array of it. */
+  private static boolean isRegclass(final TypeName name) {
+    final List<String> parts = name.name();
+    return name.arrayDimensions() == 0 && "regclass".equalsIgnoreCase(parts.get(parts.size() - 1))
+        && (parts.size() == 1 || parts.size() == 2 && "pg_catalog".equals(parts.get(0)));
+  }
+
+  /**
+   * {@code to_regclass(text)} ({@code required} false) and the cast {@code ::regclass} (true) of a name, as {@link RegClass} reads it
+   * (fork issue #247). The language has no OIDs: the value is the name as PostgreSQL prints a {@code regclass}.
+   */
+  private Evaluable regclass(final String name, final Evaluable operand, final boolean required) {
+    final RelationalCatalog catalog = scope.catalog();
+    if (catalog == null)
+      throw PostgreSQLEvaluationException.unsupported((required ? "A regclass cast" : "to_regclass") + " in this place is not supported");
+    if (operand.type() != PgType.UNKNOWN && !operand.type().isString())
+      throw PostgreSQLEvaluationException.unsupported("A regclass of a " + operand.type().displayName()
+          + " value is not supported: the language has no OIDs, write the name of the relation as text");
+    final Evaluable[] a = arguments(name, new Evaluable[] { operand }, PgType.TEXT);
+    return strictCall(PgType.TEXT, a, v -> RegClass.lookup(catalog, (String) v[0], required));
+  }
+
+  /** The arguments converted to the given types, one each; a call with other arguments is no function of the language. */
+  private static Evaluable[] arguments(final String name, final Evaluable[] arguments, final PgType... types) {
+    if (arguments.length != types.length)
+      throw PostgreSQLEvaluationException.noFunction(name, types(arguments));
+    final Evaluable[] out = new Evaluable[arguments.length];
+    for (int i = 0; i < out.length; i++)
+      out[i] = require(arguments[i], types[i], name, arguments);
+    return out;
+  }
+
+  private Evaluable function(final Expression.FunctionCall call) {
+    if (call.over() != null)
+      throw new PostgreSQLEvaluationException("42P20", "window functions are not allowed in this context");
+    if (call.name().size() > 2 || (call.name().size() == 2 && !"pg_catalog".equals(call.name().get(0).value())))
+      throw PostgreSQLEvaluationException.unsupported("The function " + call.name().get(0).value() + "." + call.name().get(1).value()
+          + " is not supported");
+    final String name = call.name().get(call.name().size() - 1).value().toLowerCase(Locale.ROOT);
+    if (isAggregate(call))
+      throw new PostgreSQLEvaluationException("42803", "aggregate functions are not allowed in this context");
+    if (UNSUPPORTED_AGGREGATES.contains(name))
+      throw PostgreSQLEvaluationException.unsupported("The aggregate function " + name + " is not supported");
+    if (!call.orderBy().isEmpty() || call.filter() != null) {
+      // the call without them first, so that a function that does not exist answers as it would anyway
+      function(new Expression.FunctionCall(call.position(), call.name(), call.args(), call.distinct(), call.star()));
+      throw new PostgreSQLEvaluationException("42809", (call.orderBy().isEmpty() ? "FILTER" : "ORDER BY") + " specified, but "
+          + name + " is not an aggregate function");
+    }
+    if (call.distinct() || call.star())
+      throw PostgreSQLEvaluationException.noFunction(name, argumentTypes(call));
+    final boolean takesRow = call.args().size() == 1 && ("to_jsonb".equals(name) || "to_json".equals(name)
+        || "row_to_json".equals(name));
+    final Evaluable[] args = takesRow ? new Evaluable[] { rowOrValue(call.args().get(0), "to_jsonb".equals(name)) } : compileArguments(call.args());
+    if (takesRow && !"to_jsonb".equals(name) && RECORD.equals(args[0].typeName())) {
+      // row_to_json and to_json of a whole row: the object that the row is already
+      final Evaluable row = args[0];
+      return new Evaluable.Node(PgType.JSON, values -> row.eval(values), row);
+    }
+    final PgType text = PgType.TEXT;
+    final PgType int4 = PgType.INT4;
+    switch (name) {
+    case "current_schema":
+      // the one schema that the language has its tables in, as its catalog says (fork issue #377)
+      if (args.length != 0)
+        throw PostgreSQLEvaluationException.noFunction(name, types(args));
+      return new Evaluable.Node(PgType.TEXT, row -> RelationalCatalog.SCHEMA);
+    case "current_setting": {
+      // the value SHOW answers on the connection, NULL for no such setting with missing_ok, else 42704 (fork issue #247)
+      if (args.length == 1)
+        return strictCall(text, arguments(name, args, text), v -> SessionSettings.value((String) v[0], false));
+      final Evaluable[] a = arguments(name, args, text, PgType.BOOL);
+      return strictCall(text, a, v -> SessionSettings.value((String) v[0], (Boolean) v[1]));
+    }
+    case "current_user":
+    case "session_user":
+    case "user":
+    case "current_role":
+    case "current_database":
+    case "current_catalog":
+    case "version": {
+      // the values that the wire answers for these alone: the user of the connection, the database, the server (fork issue #242)
+      if (args.length != 0)
+        throw PostgreSQLEvaluationException.noFunction(name, types(args));
+      return switch (name) {
+        case "current_database", "current_catalog" -> new Evaluable.Node(PgType.TEXT, row -> SessionIdentity.database());
+        case "version" -> new Evaluable.Node(PgType.TEXT, row -> SessionIdentity.version());
+        default -> new Evaluable.Node(PgType.TEXT, row -> SessionIdentity.user(name));
+      };
+    }
+    case "inet_server_addr":
+      // the address of the server on the connection, as the text of the inet of one host; NULL without one (fork issue #242)
+      if (args.length != 0)
+        throw PostgreSQLEvaluationException.noFunction(name, types(args));
+      return new Evaluable.Node(PgType.TEXT, row -> SessionIdentity.serverAddress());
+    case "to_regclass":
+      // the relation a name names, or NULL (fork issue #247)
+      if (args.length != 1)
+        throw PostgreSQLEvaluationException.noFunction(name, types(args));
+      return regclass(name, args[0], false);
+    case "gen_random_uuid": {
+      // a version 4 uuid. Not strict and not constant: one per row
+      if (args.length != 0) {
+        final PgType[] types = new PgType[args.length];
+        for (int i = 0; i < types.length; i++)
+          types[i] = args[i].type();
+        throw PostgreSQLEvaluationException.noFunction(name, types);
+      }
+      return new Evaluable.Node(PgType.UUID, row -> java.util.UUID.randomUUID().toString());
+    }
+    case "lower": {
+      final Evaluable[] a = arguments(name, args, text);
+      return strictCall(text, a, v -> Text.lower((String) v[0]));
+    }
+    case "upper": {
+      final Evaluable[] a = arguments(name, args, text);
+      return strictCall(text, a, v -> Text.upper((String) v[0]));
+    }
+    case "initcap": {
+      final Evaluable[] a = arguments(name, args, text);
+      return strictCall(text, a, v -> Text.initcap((String) v[0]));
+    }
+    case "reverse": {
+      final Evaluable[] a = arguments(name, args, text);
+      return strictCall(text, a, v -> Text.reverse((String) v[0]));
+    }
+    case "length":
+    case "char_length":
+    case "character_length": {
+      final Evaluable[] a = arguments(name, args, text);
+      return strictCall(int4, a, v -> Text.length((String) v[0]));
+    }
+    case "octet_length": {
+      final Evaluable[] a = arguments(name, args, text);
+      return strictCall(int4, a, v -> Text.octetLength((String) v[0]));
+    }
+    case "strpos":
+    case "position": {
+      final Evaluable[] a = arguments(name, args, text, text);
+      return strictCall(int4, a, v -> Text.position((String) v[0], (String) v[1]));
+    }
+    case "btrim":
+    case "ltrim":
+    case "rtrim": {
+      final Evaluable[] a = args.length == 1 ? arguments(name, args, text) : arguments(name, args, text, text);
+      final boolean leading = !name.equals("rtrim");
+      final boolean trailing = !name.equals("ltrim");
+      return strictCall(text, a, v -> Text.trim((String) v[0], v.length > 1 ? (String) v[1] : " ", leading, trailing));
+    }
+    case "substring":
+    case "substr": {
+      final Evaluable[] a = args.length == 3 ? arguments(name, args, text, int4, int4) : arguments(name, args, text, int4);
+      return strictCall(text, a, v -> Text.substring((String) v[0], ((Number) v[1]).longValue(),
+          v.length > 2 ? Long.valueOf(((Number) v[2]).longValue()) : null));
+    }
+    case "replace": {
+      final Evaluable[] a = arguments(name, args, text, text, text);
+      return strictCall(text, a, v -> Text.replace((String) v[0], (String) v[1], (String) v[2]));
+    }
+    case "left": {
+      final Evaluable[] a = arguments(name, args, text, int4);
+      return strictCall(text, a, v -> Text.left((String) v[0], (Integer) v[1]));
+    }
+    case "right": {
+      final Evaluable[] a = arguments(name, args, text, int4);
+      return strictCall(text, a, v -> Text.right((String) v[0], (Integer) v[1]));
+    }
+    case "repeat": {
+      final Evaluable[] a = arguments(name, args, text, int4);
+      return strictCall(text, a, v -> Text.repeat((String) v[0], (Integer) v[1]));
+    }
+    case "split_part": {
+      final Evaluable[] a = arguments(name, args, text, text, int4);
+      return strictCall(text, a, v -> Text.splitPart((String) v[0], (String) v[1], (Integer) v[2]));
+    }
+    case "lpad":
+    case "rpad": {
+      final Evaluable[] a = args.length == 2 ? arguments(name, args, text, int4) : arguments(name, args, text, int4, text);
+      final boolean atStart = name.equals("lpad");
+      return strictCall(text, a,
+          v -> Text.pad((String) v[0], (Integer) v[1], v.length > 2 ? (String) v[2] : " ", atStart));
+    }
+    case "starts_with": {
+      final Evaluable[] a = arguments(name, args, text, text);
+      return strictCall(PgType.BOOL, a, v -> ((String) v[0]).startsWith((String) v[1]));
+    }
+    case "translate": {
+      final Evaluable[] a = arguments(name, args, text, text, text);
+      return strictCall(text, a, v -> Text.translate((String) v[0], (String) v[1], (String) v[2]));
+    }
+    case "ascii": {
+      final Evaluable[] a = arguments(name, args, text);
+      return strictCall(int4, a, v -> Text.ascii((String) v[0]));
+    }
+    case "chr": {
+      final Evaluable[] a = arguments(name, args, int4);
+      return strictCall(text, a, v -> Text.chr((Integer) v[0]));
+    }
+    case "md5": {
+      if (args.length == 1 && args[0].type() == PgType.BYTEA)
+        return strictCall(text, args, v -> Text.md5((byte[]) v[0]));
+      final Evaluable[] a = arguments(name, args, text);
+      return strictCall(text, a, v -> Text.md5(((String) v[0]).getBytes(StandardCharsets.UTF_8)));
+    }
+    case "regexp_replace":
+      return regexpReplace(name, args);
+    case "string_to_array":
+    case "array_to_string":
+    case "array_length":
+    case "array_upper":
+    case "array_lower":
+    case "cardinality":
+    case "array_append":
+    case "array_prepend":
+    case "array_cat":
+    case "array_remove":
+    case "array_position":
+      return arrayFunction(name, args);
+    case "date_trunc":
+      return dateTrunc(name, args);
+    case "to_char":
+      return toChar(name, args);
+    case "to_timestamp": {
+      // the seconds since 1970; the form with a format is not here
+      final Evaluable[] a = arguments(name, args, PgType.FLOAT8);
+      return strictCall(PgType.TIMESTAMPTZ, a, v -> Functions.toTimestamp((Double) v[0]));
+    }
+    case "concat":
+    case "concat_ws":
+      return concatFunction(name, args);
+    case "format":
+      return formatFunction(name, args);
+    case "abs": {
+      if (args.length != 1 || !args[0].type().isNumber())
+        throw PostgreSQLEvaluationException.noFunction(name, types(args));
+      final PgType type = args[0].type();
+      return strictCall(type, args, v -> Numbers.abs(type, v[0]));
+    }
+    case "round":
+      return round(name, args);
+    case "trunc": {
+      // toward zero, for the double precision that date_part answers too
+      if (args.length == 1 && args[0].type().isFloat()) {
+        final Evaluable[] a = arguments(name, args, PgType.FLOAT8);
+        return strictCall(PgType.FLOAT8, a, v -> (Double) v[0] < 0 ? Math.ceil((Double) v[0]) : Math.floor((Double) v[0]));
+      }
+      final Evaluable[] a = args.length == 1 ? arguments(name, args, PgType.NUMERIC) : arguments(name, args, PgType.NUMERIC, int4);
+      return strictCall(PgType.NUMERIC, a,
+          v -> Functions.truncate((BigDecimal) v[0], v.length > 1 ? (Integer) v[1] : 0));
+    }
+    case "floor":
+    case "ceil":
+    case "ceiling": {
+      final boolean floor = name.equals("floor");
+      if (args.length == 1 && args[0].type() == PgType.NUMERIC)
+        return strictCall(PgType.NUMERIC, args, v -> floor ? Functions.floor((BigDecimal) v[0]) : Functions.ceil((BigDecimal) v[0]));
+      final Evaluable[] a = arguments(name, args, PgType.FLOAT8);
+      return strictCall(PgType.FLOAT8, a, v -> floor ? Math.floor((Double) v[0]) : Math.ceil((Double) v[0]));
+    }
+    case "sqrt": {
+      // numeric has its own root; any other number takes the one of double precision
+      if (args.length == 1 && args[0].type() == PgType.NUMERIC)
+        return strictCall(PgType.NUMERIC, args, v -> Numbers.sqrt((BigDecimal) v[0]));
+      final Evaluable[] a = arguments(name, args, PgType.FLOAT8);
+      return strictCall(PgType.FLOAT8, a, v -> {
+        if ((Double) v[0] < 0.0)
+          throw new PostgreSQLEvaluationException("2201F", "cannot take square root of a negative number");
+        return Math.sqrt((Double) v[0]);
+      });
+    }
+    case "now":
+    case "transaction_timestamp":
+      if (args.length != 0)
+        throw PostgreSQLEvaluationException.noFunction(name, types(args));
+      return currentTimestamp(Casts.MAX_TIMESTAMP_PRECISION);
+    case "mod":
+      if (args.length != 2 || !args[0].type().isNumber() || !args[1].type().isNumber())
+        throw PostgreSQLEvaluationException.noFunction(name, types(args));
+      return numericArithmetic(Expression.BinaryOperator.MODULO, args[0], args[1]);
+    case "power":
+    case "pow":
+      if (args.length != 2 || !args[0].type().isNumber() || !args[1].type().isNumber())
+        throw PostgreSQLEvaluationException.noFunction(name, types(args));
+      return numericArithmetic(Expression.BinaryOperator.POWER, args[0], args[1]);
+    case "extract":
+    case "date_part":
+      return extract(name, args);
+    case "jsonb_typeof":
+    case "jsonb_array_length":
+    case "jsonb_exists":
+    case "jsonb_exists_any":
+    case "jsonb_exists_all":
+    case "jsonb_extract_path":
+    case "jsonb_extract_path_text":
+    case "jsonb_build_object":
+    case "jsonb_build_array":
+    case "to_jsonb":
+    case "jsonb_strip_nulls":
+    case "jsonb_pretty":
+    case "jsonb_path_exists":
+    case "jsonb_path_match":
+    case "jsonb_path_query_array":
+    case "jsonb_path_query_first":
+    case "jsonb_path_exists_opr":
+    case "jsonb_path_match_opr":
+    case "jsonb_set":
+      return jsonbFunction(name, args);
+    case "json_build_object":
+    case "json_build_array":
+      return jsonBuild(name, args);
+    case "to_json": {
+      // the text that json_build_array writes for its one element (fork issue #388): of a jsonb, its text
+      if (args.length != 1)
+        throw PostgreSQLEvaluationException.noFunction(name, types(args));
+      if (args[0].type() == PgType.UNKNOWN)
+        throw new PostgreSQLEvaluationException("42804", "could not determine polymorphic type because input has type unknown");
+      final Evaluable value = jsonInput(name, args[0]);
+      return strictCall(PgType.JSON, new Evaluable[] { value }, v -> {
+        final StringBuilder out = new StringBuilder();
+        Json.append(out, v[0], value.type(), value.typeName());
+        return new Json.Value(out.toString());
+      });
+    }
+    case "pg_advisory_lock":
+    case "pg_advisory_lock_shared":
+    case "pg_advisory_xact_lock":
+    case "pg_advisory_xact_lock_shared":
+    case "pg_try_advisory_lock":
+    case "pg_try_advisory_lock_shared":
+    case "pg_try_advisory_xact_lock":
+    case "pg_try_advisory_xact_lock_shared":
+    case "pg_advisory_unlock":
+    case "pg_advisory_unlock_shared":
+      return advisoryLock(name, args);
+    case "pg_advisory_unlock_all":
+      if (args.length != 0)
+        throw PostgreSQLEvaluationException.noFunction(name, types(args));
+      // a void function, whose value is written as the empty text, as PostgreSQL writes a void. No input, so never folded
+      return new Evaluable.Node(PgType.VOID, row -> {
+        AdvisoryLocks.session(name).unlockAll();
+        return "";
+      });
+    default:
+      throw PostgreSQLEvaluationException.noFunction(name, types(args));
+    }
+  }
+
+  /**
+   * {@code regexp_replace(source, pattern, replacement [, flags])} and {@code regexp_replace(source, pattern, replacement, start
+   * [, n [, flags]])} of PostgreSQL 18 (fork issue #242). A fourth argument that is a number is the start and any other the flags,
+   * as PostgreSQL resolves the call. The pattern reads as {@code ~} reads it ({@link Text#regex}), the flags as
+   * {@link Text#regexFlags} says. Without {@code n}, the flag {@code g} replaces every match and its absence the first.
+   */
+  private static Evaluable regexpReplace(final String name, final Evaluable[] args) {
+    final PgType text = PgType.TEXT;
+    final PgType int4 = PgType.INT4;
+    final boolean withStart = args.length >= 5 || args.length == 4 && args[3].type().isNumber();
+    final Evaluable[] a = switch (args.length) {
+      case 3 -> arguments(name, args, text, text, text);
+      case 4 -> withStart ? arguments(name, args, text, text, text, int4) : arguments(name, args, text, text, text, text);
+      case 5 -> arguments(name, args, text, text, text, int4, int4);
+      case 6 -> arguments(name, args, text, text, text, int4, int4, text);
+      default -> throw PostgreSQLEvaluationException.noFunction(name, types(args));
+    };
+    final int flagsAt = withStart ? (a.length == 6 ? 5 : -1) : (a.length == 4 ? 3 : -1);
+    final CompiledRegex[] last = new CompiledRegex[1];
+    return strictCall(text, a, v -> {
+      final int start = withStart ? (Integer) v[3] : 1;
+      if (start <= 0)
+        throw new PostgreSQLEvaluationException("22023", "invalid value for parameter \"start\": " + start);
+      final Integer n = v.length > 4 ? (Integer) v[4] : null;
+      if (n != null && n < 0)
+        throw new PostgreSQLEvaluationException("22023", "invalid value for parameter \"n\": " + n);
+      final Text.RegexFlags flags = Text.regexFlags(flagsAt < 0 ? "" : (String) v[flagsAt], !withStart);
+      final String key = (flags.ignoreCase() ? "i" : "c") + v[1];
+      CompiledRegex compiled = last[0];
+      if (compiled == null || !compiled.text().equals(key)) {
+        compiled = new CompiledRegex(key, Text.regex((String) v[1], flags.ignoreCase()));
+        last[0] = compiled;
+      }
+      return Text.regexpReplace((String) v[0], compiled.pattern(), (String) v[2], start,
+          n != null ? n : flags.global() ? 0 : 1);
+    });
+  }
+
+  private Evaluable round(final String name, final Evaluable[] args) {
+    if (args.length == 1) {
+      if (args[0].type() == PgType.NUMERIC)
+        return strictCall(PgType.NUMERIC, args, v -> Functions.round((BigDecimal) v[0], 0));
+      // an integer or a float goes to float8, the preferred type of the numeric category, as in PostgreSQL
+      final Evaluable[] a = arguments(name, args, PgType.FLOAT8);
+      return strictCall(PgType.FLOAT8, a, v -> Functions.round((Double) v[0]));
+    }
+    final Evaluable[] a = arguments(name, args, PgType.NUMERIC, PgType.INT4);
+    return strictCall(PgType.NUMERIC, a, v -> Functions.round((BigDecimal) v[0], (Integer) v[1]));
+  }
+
+  /**
+   * {@code format(formatstr [, arg ...])} (fork issue #242): each argument as the output function of its type writes it, as
+   * {@code concat} takes it; {@link Format} reads the format. A null format is a null; a null argument is not.
+   */
+  private static Evaluable formatFunction(final String name, final Evaluable[] args) {
+    if (args.length == 0 || !(args[0].type().isString() || args[0].type() == PgType.UNKNOWN))
+      throw PostgreSQLEvaluationException.noFunction(name, types(args));
+    final Evaluable[] texts = new Evaluable[args.length];
+    for (int i = 0; i < texts.length; i++)
+      texts[i] = outputText(args[i]);
+    return new Evaluable.Node(PgType.TEXT, row -> {
+      final Object format = texts[0].eval(row);
+      if (format == null)
+        return null;
+      final String[] values = new String[texts.length - 1];
+      for (int i = 1; i < texts.length; i++)
+        values[i - 1] = (String) texts[i].eval(row);
+      return Format.format((String) format, values);
+    }, texts);
+  }
+
+  /**
+   * A value as the output function of its type writes it: {@code t} and {@code f} for a boolean, the text of {@code array_out}
+   * for an array, else as {@link #asText}.
+   */
+  private static Evaluable outputText(final Evaluable expression) {
+    final PgType type = expression.type();
+    if (type == PgType.BOOL)
+      return new Evaluable.Node(PgType.TEXT, row -> {
+        final Object value = expression.eval(row);
+        return value == null ? null : (Boolean) value ? "t" : "f";
+      }, expression);
+    if (type == PgType.ARRAY) {
+      final PgType element = ValueInput.elementType(expression.typeName());
+      if (element != null)
+        return new Evaluable.Node(PgType.TEXT, row -> {
+          final Object value = expression.eval(row);
+          return value == null ? null : arrayText(value, element);
+        }, expression);
+    }
+    return asText(expression);
+  }
+
+  private Evaluable concatFunction(final String name, final Evaluable[] args) {
+    final boolean withSeparator = name.equals("concat_ws");
+    if (args.length < 1)
+      throw PostgreSQLEvaluationException.noFunction(name, types(args));
+    final Evaluable[] texts = new Evaluable[args.length];
+    for (int i = 0; i < texts.length; i++)
+      texts[i] = asText(args[i]);
+    return new Evaluable.Node(PgType.TEXT, row -> {
+      final StringBuilder out = new StringBuilder();
+      String separator = "";
+      int first = 0;
+      if (withSeparator) {
+        final Object value = texts[0].eval(row);
+        if (value == null)
+          return null;
+        separator = (String) value;
+        first = 1;
+      }
+      boolean any = false;
+      for (int i = first; i < texts.length; i++) {
+        final Object value = texts[i].eval(row);
+        if (value == null)
+          continue;
+        if (any)
+          out.append(separator);
+        out.append((String) value);
+        any = true;
+      }
+      return out.toString();
+    }, texts);
+  }
+
+  private Evaluable extract(final String name, final Evaluable[] args) {
+    if (args.length != 2 || !(args[0] instanceof Evaluable.Constant field) || !(field.value() instanceof String unit)
+        || !args[1].type().isDateTime() && args[1].type() != PgType.INTERVAL)
+      throw PostgreSQLEvaluationException.noFunction(name, types(args));
+    final Evaluable value = args[1];
+    // EXTRACT answers numeric, date_part the same value as double precision
+    final boolean part = "date_part".equals(name);
+    return new Evaluable.Node(part ? PgType.FLOAT8 : PgType.NUMERIC, row -> {
+      final Object v = value.eval(row);
+      if (v == null)
+        return null;
+      if (v instanceof PgInterval interval) {
+        final String read = DateUnits.read(unit, "interval", false);
+        return part ? (Object) interval.datePart(read) : interval.extract(read);
+      }
+      return part ? (Object) Functions.datePart(unit, v) : Functions.extract(unit, v);
+    }, value);
+  }
+
+  /**
+   * {@code date_trunc(field, value)} over a {@code timestamp} or a {@code timestamptz}. As in PostgreSQL, a {@code date} is read
+   * as a {@code timestamptz}, and a value of unknown type fits both forms, so it is {@code 42725}. The form with a time zone as
+   * third argument is not here.
+   */
+  private Evaluable dateTrunc(final String name, final Evaluable[] args) {
+    if (args.length != 2)
+      throw PostgreSQLEvaluationException.noFunction(name, types(args));
+    final Evaluable field = require(args[0], PgType.TEXT, name, args);
+    final PgType given = args[1].type();
+    if (given == PgType.UNKNOWN)
+      throw new PostgreSQLEvaluationException("42725", "function date_trunc(" + args[0].type().displayName()
+          + ", unknown) is not unique. Hint: Could not choose a best candidate function. You might need to add explicit type casts.");
+    if (!given.isDateTime())
+      throw PostgreSQLEvaluationException.noFunction(name, types(args));
+    final PgType type = given == PgType.TIMESTAMP ? PgType.TIMESTAMP : PgType.TIMESTAMPTZ;
+    return strictCall(type, new Evaluable[] { field, args[1] }, v -> Functions.dateTrunc((String) v[0], v[1]));
+  }
+
+  /**
+   * {@code to_char(value, format)} of a date, a timestamp, a timestamptz, or a number (fork issue #242). A value of unknown type
+   * fits several forms, so it is {@code 42725}, as in PostgreSQL.
+   */
+  private Evaluable toChar(final String name, final Evaluable[] args) {
+    if (args.length != 2)
+      throw PostgreSQLEvaluationException.noFunction(name, types(args));
+    final PgType given = args[0].type();
+    if (given == PgType.UNKNOWN)
+      throw new PostgreSQLEvaluationException("42725", "function to_char(unknown, " + args[1].type().displayName()
+          + ") is not unique. Hint: Could not choose a best candidate function. You might need to add explicit type casts.");
+    if (!given.isDateTime() && !given.isNumber() && given != PgType.INTERVAL)
+      throw PostgreSQLEvaluationException.noFunction(name, types(args));
+    final Evaluable format = require(args[1], PgType.TEXT, name, args);
+    if (given.isNumber())
+      return strictCall(PgType.TEXT, new Evaluable[] { args[0], format }, v -> ToChar.number(v[0], given, (String) v[1]));
+    // an empty format is a null for a date, a time, and an interval, as in PostgreSQL; for a number it is an empty text
+    return strictCall(PgType.TEXT, new Evaluable[] { args[0], format }, v -> ((String) v[1]).isEmpty() ? null
+        : given == PgType.INTERVAL ? ToChar.interval((PgInterval) v[0], (String) v[1]) : ToChar.dateTime(v[0], (String) v[1]));
+  }
+
+  // ---- COALESCE and the other keyword functions ----
+
+  private Evaluable special(final Expression.SpecialFunction call) {
+    final Evaluable[] args = compileArguments(call.args());
+    switch (call.kind()) {
+    case COALESCE: {
+      final List<Evaluable> all = List.of(args);
+      final PgType type = commonType(all, "COALESCE");
+      final Evaluable[] coerced = coerceAll(all, type, "COALESCE").toArray(new Evaluable[0]);
+      return new Evaluable.Node(type, branchTypeName(type, List.of(coerced)), row -> {
+        for (final Evaluable item : coerced) {
+          final Object value = item.eval(row);
+          if (value != null)
+            return value;
+        }
+        return null;
+      }, coerced);
+    }
+    case NULLIF: {
+      if (args.length != 2)
+        throw PostgreSQLEvaluationException.noFunction("nullif", types(args));
+      final Unified unified = unify("=", args[0], args[1]);
+      final PgType type = unified.type();
+      final Evaluable a = unified.left();
+      final Evaluable b = unified.right();
+      return new Evaluable.Node(type, row -> {
+        final Object x = a.eval(row);
+        if (x == null)
+          return null;
+        final Object y = b.eval(row);
+        return y != null && Comparison.compare(type, x, y) == 0 ? null : x;
+      }, a, b);
+    }
+    case GREATEST:
+    case LEAST: {
+      final List<Evaluable> all = List.of(args);
+      final PgType type = commonType(all, call.kind().name());
+      if (type == PgType.JSON)
+        throw new PostgreSQLEvaluationException("42883", "could not identify a comparison function for type json");
+      if (!Comparison.isComparable(type))
+        throw PostgreSQLEvaluationException.unsupported(call.kind().name() + " of type " + type.displayName() + " is not supported");
+      final Evaluable[] coerced = coerceAll(all, type, call.kind().name()).toArray(new Evaluable[0]);
+      final boolean greatest = call.kind() == Expression.SpecialFunctionKind.GREATEST;
+      return new Evaluable.Node(type, row -> {
+        Object best = null;
+        for (final Evaluable item : coerced) {
+          final Object value = item.eval(row);
+          if (value == null)
+            continue;
+          if (best == null || (greatest ? Comparison.compare(type, value, best) > 0 : Comparison.compare(type, value, best) < 0))
+            best = value;
+        }
+        return best;
+      }, coerced);
+    }
+    // the clock is read once for a transaction, so every row of the statement has the same value (fork issues #222 and #190)
+    case CURRENT_DATE: {
+      final LocalDate today = localTime().toLocalDate();
+      return new Evaluable.Node(PgType.DATE, row -> today);
+    }
+    case CURRENT_TIMESTAMP:
+      return currentTimestamp(precision(call));
+    case LOCALTIMESTAMP: {
+      final LocalDateTime now = Casts.roundTimestamp(localTime(), precision(call));
+      return new Evaluable.Node(PgType.TIMESTAMP, row -> now);
+    }
+    default:
+      throw PostgreSQLEvaluationException.unsupported(call.kind().name() + " is not supported by the postgresql language yet");
+    }
+  }
+
+  /** The digits of a second that {@code CURRENT_TIMESTAMP(p)} and {@code LOCALTIMESTAMP(p)} keep. */
+  private int precision(final Expression.SpecialFunction call) {
+    return call.args().isEmpty() ? Casts.MAX_TIMESTAMP_PRECISION
+        : Math.min(integerModifier(call.args().get(0)), Casts.MAX_TIMESTAMP_PRECISION);
+  }
+
+  /** The time of the transaction as a time of the session (fork issue #237). */
+  private LocalDateTime localTime() {
+    return LocalDateTime.ofInstant(parameters.time(), SessionTimeZone.ofClock());
+  }
+
+  /** {@code now()} and its other names: the time of the transaction as a {@code timestamptz}. */
+  private Evaluable currentTimestamp(final int precision) {
+    final OffsetDateTime now = Casts.instant(
+        Casts.roundTimestamp(LocalDateTime.ofInstant(parameters.time(), ZoneOffset.UTC), precision));
+    return new Evaluable.Node(PgType.TIMESTAMPTZ, row -> now);
+  }
+}
