@@ -1,0 +1,1481 @@
+{
+ "created_utc": "2026-11-24T15:35:43.778788+00:00",
+ "phase": "3b",
+ "models": [
+  "claude-haiku-5-5",
+  "claude-sonnet-5-5"
+ ],
+ "arms": [
+  "pg"
+ ],
+ "samples": 3,
+ "params": {
+  "max_tokens": 16000,
+  "output_config": {
+   "effort": "medium"
+  }
+ },
+ "n_requests": 240,
+ "ddl_sha256": "15d809ee2889621ebca9c80356039b3d79d288451f1341c946545dd2bfe40c81",
+ "engine": {
+  "arcadedb_version": "26.12.1-SNAPSHOT (build 7e390b463049/1795534184520/UNKNOWN_BRANCH)",
+  "engine_jar": "~/build-scratch/pg-llm-arm/art-p3b-7e390b4630/jars/arcadedb-engine-26.12.1-SNAPSHOT.jar",
+  "engine_jar_sha256": "8666a040024ee6f2bc94129b212b6ae8c83f25cf8693d78f6a0462d3419de62e"
+ },
+ "pg_version": "PostgreSQL 18.6 (Debian 18.6-1.pgdg13+2)",
+ "duck_version": "duckdb 1.5.6",
+ "frozen_sha256": {
+  "p3_questions.yaml": "b2a28aa1ec9aaddac6c08bb5296857768f4dc2f1fb567140151264e99ea707c2",
+  "prompts/pg3.txt": "687b4911724c87b3ce9b660f58b46d925763e0110bad27e37d745fcae0323815",
+  "prompts/sql3.txt": "5a34c0ae0511af01ddb945a909c8375f11fe9b771126ff9c1d59ad55b5ff1b21",
+  "seed3.py": "6747c164f252cfac01b5797bcfe88d884930d5df30407dc6fcbfe4d007576444"
+ },
+ "ref_sha256": "d7a95b5b86d32dd4f947faec5c981de36fefd9745d3d336525580f69f0502577",
+ "map": {
+  "r0000": [
+   "claude-haiku-5-5",
+   "pg",
+   "U01",
+   1
+  ],
+  "r0001": [
+   "claude-haiku-5-5",
+   "pg",
+   "U01",
+   2
+  ],
+  "r0002": [
+   "claude-haiku-5-5",
+   "pg",
+   "U01",
+   3
+  ],
+  "r0003": [
+   "claude-haiku-5-5",
+   "pg",
+   "U02",
+   1
+  ],
+  "r0004": [
+   "claude-haiku-5-5",
+   "pg",
+   "U02",
+   2
+  ],
+  "r0005": [
+   "claude-haiku-5-5",
+   "pg",
+   "U02",
+   3
+  ],
+  "r0006": [
+   "claude-haiku-5-5",
+   "pg",
+   "U03",
+   1
+  ],
+  "r0007": [
+   "claude-haiku-5-5",
+   "pg",
+   "U03",
+   2
+  ],
+  "r0008": [
+   "claude-haiku-5-5",
+   "pg",
+   "U03",
+   3
+  ],
+  "r0009": [
+   "claude-haiku-5-5",
+   "pg",
+   "U04",
+   1
+  ],
+  "r0010": [
+   "claude-haiku-5-5",
+   "pg",
+   "U04",
+   2
+  ],
+  "r0011": [
+   "claude-haiku-5-5",
+   "pg",
+   "U04",
+   3
+  ],
+  "r0012": [
+   "claude-haiku-5-5",
+   "pg",
+   "U05",
+   1
+  ],
+  "r0013": [
+   "claude-haiku-5-5",
+   "pg",
+   "U05",
+   2
+  ],
+  "r0014": [
+   "claude-haiku-5-5",
+   "pg",
+   "U05",
+   3
+  ],
+  "r0015": [
+   "claude-haiku-5-5",
+   "pg",
+   "W01",
+   1
+  ],
+  "r0016": [
+   "claude-haiku-5-5",
+   "pg",
+   "W01",
+   2
+  ],
+  "r0017": [
+   "claude-haiku-5-5",
+   "pg",
+   "W01",
+   3
+  ],
+  "r0018": [
+   "claude-haiku-5-5",
+   "pg",
+   "W02",
+   1
+  ],
+  "r0019": [
+   "claude-haiku-5-5",
+   "pg",
+   "W02",
+   2
+  ],
+  "r0020": [
+   "claude-haiku-5-5",
+   "pg",
+   "W02",
+   3
+  ],
+  "r0021": [
+   "claude-haiku-5-5",
+   "pg",
+   "W03",
+   1
+  ],
+  "r0022": [
+   "claude-haiku-5-5",
+   "pg",
+   "W03",
+   2
+  ],
+  "r0023": [
+   "claude-haiku-5-5",
+   "pg",
+   "W03",
+   3
+  ],
+  "r0024": [
+   "claude-haiku-5-5",
+   "pg",
+   "W04",
+   1
+  ],
+  "r0025": [
+   "claude-haiku-5-5",
+   "pg",
+   "W04",
+   2
+  ],
+  "r0026": [
+   "claude-haiku-5-5",
+   "pg",
+   "W04",
+   3
+  ],
+  "r0027": [
+   "claude-haiku-5-5",
+   "pg",
+   "W05",
+   1
+  ],
+  "r0028": [
+   "claude-haiku-5-5",
+   "pg",
+   "W05",
+   2
+  ],
+  "r0029": [
+   "claude-haiku-5-5",
+   "pg",
+   "W05",
+   3
+  ],
+  "r0030": [
+   "claude-haiku-5-5",
+   "pg",
+   "W06",
+   1
+  ],
+  "r0031": [
+   "claude-haiku-5-5",
+   "pg",
+   "W06",
+   2
+  ],
+  "r0032": [
+   "claude-haiku-5-5",
+   "pg",
+   "W06",
+   3
+  ],
+  "r0033": [
+   "claude-haiku-5-5",
+   "pg",
+   "E01",
+   1
+  ],
+  "r0034": [
+   "claude-haiku-5-5",
+   "pg",
+   "E01",
+   2
+  ],
+  "r0035": [
+   "claude-haiku-5-5",
+   "pg",
+   "E01",
+   3
+  ],
+  "r0036": [
+   "claude-haiku-5-5",
+   "pg",
+   "E02",
+   1
+  ],
+  "r0037": [
+   "claude-haiku-5-5",
+   "pg",
+   "E02",
+   2
+  ],
+  "r0038": [
+   "claude-haiku-5-5",
+   "pg",
+   "E02",
+   3
+  ],
+  "r0039": [
+   "claude-haiku-5-5",
+   "pg",
+   "E03",
+   1
+  ],
+  "r0040": [
+   "claude-haiku-5-5",
+   "pg",
+   "E03",
+   2
+  ],
+  "r0041": [
+   "claude-haiku-5-5",
+   "pg",
+   "E03",
+   3
+  ],
+  "r0042": [
+   "claude-haiku-5-5",
+   "pg",
+   "E04",
+   1
+  ],
+  "r0043": [
+   "claude-haiku-5-5",
+   "pg",
+   "E04",
+   2
+  ],
+  "r0044": [
+   "claude-haiku-5-5",
+   "pg",
+   "E04",
+   3
+  ],
+  "r0045": [
+   "claude-haiku-5-5",
+   "pg",
+   "E05",
+   1
+  ],
+  "r0046": [
+   "claude-haiku-5-5",
+   "pg",
+   "E05",
+   2
+  ],
+  "r0047": [
+   "claude-haiku-5-5",
+   "pg",
+   "E05",
+   3
+  ],
+  "r0048": [
+   "claude-haiku-5-5",
+   "pg",
+   "I01",
+   1
+  ],
+  "r0049": [
+   "claude-haiku-5-5",
+   "pg",
+   "I01",
+   2
+  ],
+  "r0050": [
+   "claude-haiku-5-5",
+   "pg",
+   "I01",
+   3
+  ],
+  "r0051": [
+   "claude-haiku-5-5",
+   "pg",
+   "I02",
+   1
+  ],
+  "r0052": [
+   "claude-haiku-5-5",
+   "pg",
+   "I02",
+   2
+  ],
+  "r0053": [
+   "claude-haiku-5-5",
+   "pg",
+   "I02",
+   3
+  ],
+  "r0054": [
+   "claude-haiku-5-5",
+   "pg",
+   "I03",
+   1
+  ],
+  "r0055": [
+   "claude-haiku-5-5",
+   "pg",
+   "I03",
+   2
+  ],
+  "r0056": [
+   "claude-haiku-5-5",
+   "pg",
+   "I03",
+   3
+  ],
+  "r0057": [
+   "claude-haiku-5-5",
+   "pg",
+   "L01",
+   1
+  ],
+  "r0058": [
+   "claude-haiku-5-5",
+   "pg",
+   "L01",
+   2
+  ],
+  "r0059": [
+   "claude-haiku-5-5",
+   "pg",
+   "L01",
+   3
+  ],
+  "r0060": [
+   "claude-haiku-5-5",
+   "pg",
+   "L02",
+   1
+  ],
+  "r0061": [
+   "claude-haiku-5-5",
+   "pg",
+   "L02",
+   2
+  ],
+  "r0062": [
+   "claude-haiku-5-5",
+   "pg",
+   "L02",
+   3
+  ],
+  "r0063": [
+   "claude-haiku-5-5",
+   "pg",
+   "L03",
+   1
+  ],
+  "r0064": [
+   "claude-haiku-5-5",
+   "pg",
+   "L03",
+   2
+  ],
+  "r0065": [
+   "claude-haiku-5-5",
+   "pg",
+   "L03",
+   3
+  ],
+  "r0066": [
+   "claude-haiku-5-5",
+   "pg",
+   "L04",
+   1
+  ],
+  "r0067": [
+   "claude-haiku-5-5",
+   "pg",
+   "L04",
+   2
+  ],
+  "r0068": [
+   "claude-haiku-5-5",
+   "pg",
+   "L04",
+   3
+  ],
+  "r0069": [
+   "claude-haiku-5-5",
+   "pg",
+   "R01",
+   1
+  ],
+  "r0070": [
+   "claude-haiku-5-5",
+   "pg",
+   "R01",
+   2
+  ],
+  "r0071": [
+   "claude-haiku-5-5",
+   "pg",
+   "R01",
+   3
+  ],
+  "r0072": [
+   "claude-haiku-5-5",
+   "pg",
+   "R02",
+   1
+  ],
+  "r0073": [
+   "claude-haiku-5-5",
+   "pg",
+   "R02",
+   2
+  ],
+  "r0074": [
+   "claude-haiku-5-5",
+   "pg",
+   "R02",
+   3
+  ],
+  "r0075": [
+   "claude-haiku-5-5",
+   "pg",
+   "R03",
+   1
+  ],
+  "r0076": [
+   "claude-haiku-5-5",
+   "pg",
+   "R03",
+   2
+  ],
+  "r0077": [
+   "claude-haiku-5-5",
+   "pg",
+   "R03",
+   3
+  ],
+  "r0078": [
+   "claude-haiku-5-5",
+   "pg",
+   "R04",
+   1
+  ],
+  "r0079": [
+   "claude-haiku-5-5",
+   "pg",
+   "R04",
+   2
+  ],
+  "r0080": [
+   "claude-haiku-5-5",
+   "pg",
+   "R04",
+   3
+  ],
+  "r0081": [
+   "claude-haiku-5-5",
+   "pg",
+   "X01",
+   1
+  ],
+  "r0082": [
+   "claude-haiku-5-5",
+   "pg",
+   "X01",
+   2
+  ],
+  "r0083": [
+   "claude-haiku-5-5",
+   "pg",
+   "X01",
+   3
+  ],
+  "r0084": [
+   "claude-haiku-5-5",
+   "pg",
+   "X02",
+   1
+  ],
+  "r0085": [
+   "claude-haiku-5-5",
+   "pg",
+   "X02",
+   2
+  ],
+  "r0086": [
+   "claude-haiku-5-5",
+   "pg",
+   "X02",
+   3
+  ],
+  "r0087": [
+   "claude-haiku-5-5",
+   "pg",
+   "X03",
+   1
+  ],
+  "r0088": [
+   "claude-haiku-5-5",
+   "pg",
+   "X03",
+   2
+  ],
+  "r0089": [
+   "claude-haiku-5-5",
+   "pg",
+   "X03",
+   3
+  ],
+  "r0090": [
+   "claude-haiku-5-5",
+   "pg",
+   "X04",
+   1
+  ],
+  "r0091": [
+   "claude-haiku-5-5",
+   "pg",
+   "X04",
+   2
+  ],
+  "r0092": [
+   "claude-haiku-5-5",
+   "pg",
+   "X04",
+   3
+  ],
+  "r0093": [
+   "claude-haiku-5-5",
+   "pg",
+   "T01",
+   1
+  ],
+  "r0094": [
+   "claude-haiku-5-5",
+   "pg",
+   "T01",
+   2
+  ],
+  "r0095": [
+   "claude-haiku-5-5",
+   "pg",
+   "T01",
+   3
+  ],
+  "r0096": [
+   "claude-haiku-5-5",
+   "pg",
+   "T02",
+   1
+  ],
+  "r0097": [
+   "claude-haiku-5-5",
+   "pg",
+   "T02",
+   2
+  ],
+  "r0098": [
+   "claude-haiku-5-5",
+   "pg",
+   "T02",
+   3
+  ],
+  "r0099": [
+   "claude-haiku-5-5",
+   "pg",
+   "T03",
+   1
+  ],
+  "r0100": [
+   "claude-haiku-5-5",
+   "pg",
+   "T03",
+   2
+  ],
+  "r0101": [
+   "claude-haiku-5-5",
+   "pg",
+   "T03",
+   3
+  ],
+  "r0102": [
+   "claude-haiku-5-5",
+   "pg",
+   "T04",
+   1
+  ],
+  "r0103": [
+   "claude-haiku-5-5",
+   "pg",
+   "T04",
+   2
+  ],
+  "r0104": [
+   "claude-haiku-5-5",
+   "pg",
+   "T04",
+   3
+  ],
+  "r0105": [
+   "claude-haiku-5-5",
+   "pg",
+   "T05",
+   1
+  ],
+  "r0106": [
+   "claude-haiku-5-5",
+   "pg",
+   "T05",
+   2
+  ],
+  "r0107": [
+   "claude-haiku-5-5",
+   "pg",
+   "T05",
+   3
+  ],
+  "r0108": [
+   "claude-haiku-5-5",
+   "pg",
+   "J01",
+   1
+  ],
+  "r0109": [
+   "claude-haiku-5-5",
+   "pg",
+   "J01",
+   2
+  ],
+  "r0110": [
+   "claude-haiku-5-5",
+   "pg",
+   "J01",
+   3
+  ],
+  "r0111": [
+   "claude-haiku-5-5",
+   "pg",
+   "J02",
+   1
+  ],
+  "r0112": [
+   "claude-haiku-5-5",
+   "pg",
+   "J02",
+   2
+  ],
+  "r0113": [
+   "claude-haiku-5-5",
+   "pg",
+   "J02",
+   3
+  ],
+  "r0114": [
+   "claude-haiku-5-5",
+   "pg",
+   "J03",
+   1
+  ],
+  "r0115": [
+   "claude-haiku-5-5",
+   "pg",
+   "J03",
+   2
+  ],
+  "r0116": [
+   "claude-haiku-5-5",
+   "pg",
+   "J03",
+   3
+  ],
+  "r0117": [
+   "claude-haiku-5-5",
+   "pg",
+   "J04",
+   1
+  ],
+  "r0118": [
+   "claude-haiku-5-5",
+   "pg",
+   "J04",
+   2
+  ],
+  "r0119": [
+   "claude-haiku-5-5",
+   "pg",
+   "J04",
+   3
+  ],
+  "r0120": [
+   "claude-sonnet-5-5",
+   "pg",
+   "U01",
+   1
+  ],
+  "r0121": [
+   "claude-sonnet-5-5",
+   "pg",
+   "U01",
+   2
+  ],
+  "r0122": [
+   "claude-sonnet-5-5",
+   "pg",
+   "U01",
+   3
+  ],
+  "r0123": [
+   "claude-sonnet-5-5",
+   "pg",
+   "U02",
+   1
+  ],
+  "r0124": [
+   "claude-sonnet-5-5",
+   "pg",
+   "U02",
+   2
+  ],
+  "r0125": [
+   "claude-sonnet-5-5",
+   "pg",
+   "U02",
+   3
+  ],
+  "r0126": [
+   "claude-sonnet-5-5",
+   "pg",
+   "U03",
+   1
+  ],
+  "r0127": [
+   "claude-sonnet-5-5",
+   "pg",
+   "U03",
+   2
+  ],
+  "r0128": [
+   "claude-sonnet-5-5",
+   "pg",
+   "U03",
+   3
+  ],
+  "r0129": [
+   "claude-sonnet-5-5",
+   "pg",
+   "U04",
+   1
+  ],
+  "r0130": [
+   "claude-sonnet-5-5",
+   "pg",
+   "U04",
+   2
+  ],
+  "r0131": [
+   "claude-sonnet-5-5",
+   "pg",
+   "U04",
+   3
+  ],
+  "r0132": [
+   "claude-sonnet-5-5",
+   "pg",
+   "U05",
+   1
+  ],
+  "r0133": [
+   "claude-sonnet-5-5",
+   "pg",
+   "U05",
+   2
+  ],
+  "r0134": [
+   "claude-sonnet-5-5",
+   "pg",
+   "U05",
+   3
+  ],
+  "r0135": [
+   "claude-sonnet-5-5",
+   "pg",
+   "W01",
+   1
+  ],
+  "r0136": [
+   "claude-sonnet-5-5",
+   "pg",
+   "W01",
+   2
+  ],
+  "r0137": [
+   "claude-sonnet-5-5",
+   "pg",
+   "W01",
+   3
+  ],
+  "r0138": [
+   "claude-sonnet-5-5",
+   "pg",
+   "W02",
+   1
+  ],
+  "r0139": [
+   "claude-sonnet-5-5",
+   "pg",
+   "W02",
+   2
+  ],
+  "r0140": [
+   "claude-sonnet-5-5",
+   "pg",
+   "W02",
+   3
+  ],
+  "r0141": [
+   "claude-sonnet-5-5",
+   "pg",
+   "W03",
+   1
+  ],
+  "r0142": [
+   "claude-sonnet-5-5",
+   "pg",
+   "W03",
+   2
+  ],
+  "r0143": [
+   "claude-sonnet-5-5",
+   "pg",
+   "W03",
+   3
+  ],
+  "r0144": [
+   "claude-sonnet-5-5",
+   "pg",
+   "W04",
+   1
+  ],
+  "r0145": [
+   "claude-sonnet-5-5",
+   "pg",
+   "W04",
+   2
+  ],
+  "r0146": [
+   "claude-sonnet-5-5",
+   "pg",
+   "W04",
+   3
+  ],
+  "r0147": [
+   "claude-sonnet-5-5",
+   "pg",
+   "W05",
+   1
+  ],
+  "r0148": [
+   "claude-sonnet-5-5",
+   "pg",
+   "W05",
+   2
+  ],
+  "r0149": [
+   "claude-sonnet-5-5",
+   "pg",
+   "W05",
+   3
+  ],
+  "r0150": [
+   "claude-sonnet-5-5",
+   "pg",
+   "W06",
+   1
+  ],
+  "r0151": [
+   "claude-sonnet-5-5",
+   "pg",
+   "W06",
+   2
+  ],
+  "r0152": [
+   "claude-sonnet-5-5",
+   "pg",
+   "W06",
+   3
+  ],
+  "r0153": [
+   "claude-sonnet-5-5",
+   "pg",
+   "E01",
+   1
+  ],
+  "r0154": [
+   "claude-sonnet-5-5",
+   "pg",
+   "E01",
+   2
+  ],
+  "r0155": [
+   "claude-sonnet-5-5",
+   "pg",
+   "E01",
+   3
+  ],
+  "r0156": [
+   "claude-sonnet-5-5",
+   "pg",
+   "E02",
+   1
+  ],
+  "r0157": [
+   "claude-sonnet-5-5",
+   "pg",
+   "E02",
+   2
+  ],
+  "r0158": [
+   "claude-sonnet-5-5",
+   "pg",
+   "E02",
+   3
+  ],
+  "r0159": [
+   "claude-sonnet-5-5",
+   "pg",
+   "E03",
+   1
+  ],
+  "r0160": [
+   "claude-sonnet-5-5",
+   "pg",
+   "E03",
+   2
+  ],
+  "r0161": [
+   "claude-sonnet-5-5",
+   "pg",
+   "E03",
+   3
+  ],
+  "r0162": [
+   "claude-sonnet-5-5",
+   "pg",
+   "E04",
+   1
+  ],
+  "r0163": [
+   "claude-sonnet-5-5",
+   "pg",
+   "E04",
+   2
+  ],
+  "r0164": [
+   "claude-sonnet-5-5",
+   "pg",
+   "E04",
+   3
+  ],
+  "r0165": [
+   "claude-sonnet-5-5",
+   "pg",
+   "E05",
+   1
+  ],
+  "r0166": [
+   "claude-sonnet-5-5",
+   "pg",
+   "E05",
+   2
+  ],
+  "r0167": [
+   "claude-sonnet-5-5",
+   "pg",
+   "E05",
+   3
+  ],
+  "r0168": [
+   "claude-sonnet-5-5",
+   "pg",
+   "I01",
+   1
+  ],
+  "r0169": [
+   "claude-sonnet-5-5",
+   "pg",
+   "I01",
+   2
+  ],
+  "r0170": [
+   "claude-sonnet-5-5",
+   "pg",
+   "I01",
+   3
+  ],
+  "r0171": [
+   "claude-sonnet-5-5",
+   "pg",
+   "I02",
+   1
+  ],
+  "r0172": [
+   "claude-sonnet-5-5",
+   "pg",
+   "I02",
+   2
+  ],
+  "r0173": [
+   "claude-sonnet-5-5",
+   "pg",
+   "I02",
+   3
+  ],
+  "r0174": [
+   "claude-sonnet-5-5",
+   "pg",
+   "I03",
+   1
+  ],
+  "r0175": [
+   "claude-sonnet-5-5",
+   "pg",
+   "I03",
+   2
+  ],
+  "r0176": [
+   "claude-sonnet-5-5",
+   "pg",
+   "I03",
+   3
+  ],
+  "r0177": [
+   "claude-sonnet-5-5",
+   "pg",
+   "L01",
+   1
+  ],
+  "r0178": [
+   "claude-sonnet-5-5",
+   "pg",
+   "L01",
+   2
+  ],
+  "r0179": [
+   "claude-sonnet-5-5",
+   "pg",
+   "L01",
+   3
+  ],
+  "r0180": [
+   "claude-sonnet-5-5",
+   "pg",
+   "L02",
+   1
+  ],
+  "r0181": [
+   "claude-sonnet-5-5",
+   "pg",
+   "L02",
+   2
+  ],
+  "r0182": [
+   "claude-sonnet-5-5",
+   "pg",
+   "L02",
+   3
+  ],
+  "r0183": [
+   "claude-sonnet-5-5",
+   "pg",
+   "L03",
+   1
+  ],
+  "r0184": [
+   "claude-sonnet-5-5",
+   "pg",
+   "L03",
+   2
+  ],
+  "r0185": [
+   "claude-sonnet-5-5",
+   "pg",
+   "L03",
+   3
+  ],
+  "r0186": [
+   "claude-sonnet-5-5",
+   "pg",
+   "L04",
+   1
+  ],
+  "r0187": [
+   "claude-sonnet-5-5",
+   "pg",
+   "L04",
+   2
+  ],
+  "r0188": [
+   "claude-sonnet-5-5",
+   "pg",
+   "L04",
+   3
+  ],
+  "r0189": [
+   "claude-sonnet-5-5",
+   "pg",
+   "R01",
+   1
+  ],
+  "r0190": [
+   "claude-sonnet-5-5",
+   "pg",
+   "R01",
+   2
+  ],
+  "r0191": [
+   "claude-sonnet-5-5",
+   "pg",
+   "R01",
+   3
+  ],
+  "r0192": [
+   "claude-sonnet-5-5",
+   "pg",
+   "R02",
+   1
+  ],
+  "r0193": [
+   "claude-sonnet-5-5",
+   "pg",
+   "R02",
+   2
+  ],
+  "r0194": [
+   "claude-sonnet-5-5",
+   "pg",
+   "R02",
+   3
+  ],
+  "r0195": [
+   "claude-sonnet-5-5",
+   "pg",
+   "R03",
+   1
+  ],
+  "r0196": [
+   "claude-sonnet-5-5",
+   "pg",
+   "R03",
+   2
+  ],
+  "r0197": [
+   "claude-sonnet-5-5",
+   "pg",
+   "R03",
+   3
+  ],
+  "r0198": [
+   "claude-sonnet-5-5",
+   "pg",
+   "R04",
+   1
+  ],
+  "r0199": [
+   "claude-sonnet-5-5",
+   "pg",
+   "R04",
+   2
+  ],
+  "r0200": [
+   "claude-sonnet-5-5",
+   "pg",
+   "R04",
+   3
+  ],
+  "r0201": [
+   "claude-sonnet-5-5",
+   "pg",
+   "X01",
+   1
+  ],
+  "r0202": [
+   "claude-sonnet-5-5",
+   "pg",
+   "X01",
+   2
+  ],
+  "r0203": [
+   "claude-sonnet-5-5",
+   "pg",
+   "X01",
+   3
+  ],
+  "r0204": [
+   "claude-sonnet-5-5",
+   "pg",
+   "X02",
+   1
+  ],
+  "r0205": [
+   "claude-sonnet-5-5",
+   "pg",
+   "X02",
+   2
+  ],
+  "r0206": [
+   "claude-sonnet-5-5",
+   "pg",
+   "X02",
+   3
+  ],
+  "r0207": [
+   "claude-sonnet-5-5",
+   "pg",
+   "X03",
+   1
+  ],
+  "r0208": [
+   "claude-sonnet-5-5",
+   "pg",
+   "X03",
+   2
+  ],
+  "r0209": [
+   "claude-sonnet-5-5",
+   "pg",
+   "X03",
+   3
+  ],
+  "r0210": [
+   "claude-sonnet-5-5",
+   "pg",
+   "X04",
+   1
+  ],
+  "r0211": [
+   "claude-sonnet-5-5",
+   "pg",
+   "X04",
+   2
+  ],
+  "r0212": [
+   "claude-sonnet-5-5",
+   "pg",
+   "X04",
+   3
+  ],
+  "r0213": [
+   "claude-sonnet-5-5",
+   "pg",
+   "T01",
+   1
+  ],
+  "r0214": [
+   "claude-sonnet-5-5",
+   "pg",
+   "T01",
+   2
+  ],
+  "r0215": [
+   "claude-sonnet-5-5",
+   "pg",
+   "T01",
+   3
+  ],
+  "r0216": [
+   "claude-sonnet-5-5",
+   "pg",
+   "T02",
+   1
+  ],
+  "r0217": [
+   "claude-sonnet-5-5",
+   "pg",
+   "T02",
+   2
+  ],
+  "r0218": [
+   "claude-sonnet-5-5",
+   "pg",
+   "T02",
+   3
+  ],
+  "r0219": [
+   "claude-sonnet-5-5",
+   "pg",
+   "T03",
+   1
+  ],
+  "r0220": [
+   "claude-sonnet-5-5",
+   "pg",
+   "T03",
+   2
+  ],
+  "r0221": [
+   "claude-sonnet-5-5",
+   "pg",
+   "T03",
+   3
+  ],
+  "r0222": [
+   "claude-sonnet-5-5",
+   "pg",
+   "T04",
+   1
+  ],
+  "r0223": [
+   "claude-sonnet-5-5",
+   "pg",
+   "T04",
+   2
+  ],
+  "r0224": [
+   "claude-sonnet-5-5",
+   "pg",
+   "T04",
+   3
+  ],
+  "r0225": [
+   "claude-sonnet-5-5",
+   "pg",
+   "T05",
+   1
+  ],
+  "r0226": [
+   "claude-sonnet-5-5",
+   "pg",
+   "T05",
+   2
+  ],
+  "r0227": [
+   "claude-sonnet-5-5",
+   "pg",
+   "T05",
+   3
+  ],
+  "r0228": [
+   "claude-sonnet-5-5",
+   "pg",
+   "J01",
+   1
+  ],
+  "r0229": [
+   "claude-sonnet-5-5",
+   "pg",
+   "J01",
+   2
+  ],
+  "r0230": [
+   "claude-sonnet-5-5",
+   "pg",
+   "J01",
+   3
+  ],
+  "r0231": [
+   "claude-sonnet-5-5",
+   "pg",
+   "J02",
+   1
+  ],
+  "r0232": [
+   "claude-sonnet-5-5",
+   "pg",
+   "J02",
+   2
+  ],
+  "r0233": [
+   "claude-sonnet-5-5",
+   "pg",
+   "J02",
+   3
+  ],
+  "r0234": [
+   "claude-sonnet-5-5",
+   "pg",
+   "J03",
+   1
+  ],
+  "r0235": [
+   "claude-sonnet-5-5",
+   "pg",
+   "J03",
+   2
+  ],
+  "r0236": [
+   "claude-sonnet-5-5",
+   "pg",
+   "J03",
+   3
+  ],
+  "r0237": [
+   "claude-sonnet-5-5",
+   "pg",
+   "J04",
+   1
+  ],
+  "r0238": [
+   "claude-sonnet-5-5",
+   "pg",
+   "J04",
+   2
+  ],
+  "r0239": [
+   "claude-sonnet-5-5",
+   "pg",
+   "J04",
+   3
+  ]
+ },
+ "batches": {
+  "claude-haiku-5-5": "msgbatch_013vHkYWJz7v3B6EkrVzpvdR",
+  "claude-sonnet-5-5": "msgbatch_01Dqa8iEqZ3GqZksCcQPiYJW"
+ },
+ "anthropic_sdk": "2.12.0"
+}
