@@ -28,6 +28,7 @@ import com.arcadedb.postgres.PostgresCatalogSyntax.Statement;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.query.postgresql.PostgreSQLQueryEngine;
+import com.arcadedb.query.postgresql.catalog.EnumTypes;
 import com.arcadedb.query.postgresql.catalog.Views;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
@@ -401,7 +402,6 @@ public class PostgresCatalog {
       Map.entry("pg_publication_namespace", "the schemas of a publication: there is no publication"),
       Map.entry("pg_range", "the range types: PostgreSQL's built-in ones (int4range, tsrange, ...) are rows of its pg_type, and the "
           + "pg_type of this catalog models no range type, so no row here could name one"),
-      Map.entry("pg_enum", "the labels of the enum types (CREATE TYPE ... AS ENUM): ArcadeDB has no enum type, and none is built in"),
       Map.entry("pg_proc", "the functions: PostgreSQL's rows are its built-in functions, all in pg_catalog, which psql's \\df "
           + "leaves out, and the pg_type of this catalog names its I/O functions by name only (typinput 'int4in'), never by an oid a "
           + "join could miss; the functions a user defines in ArcadeDB are not PostgreSQL routines (issue #10591)"),
@@ -2852,6 +2852,13 @@ public class PostgresCatalog {
     for (final DocumentType type : sortedTypes(context))
       rows.add(relationRow(context, type).complete());
 
+    // the enum types of the postgresql language (fork issue #492), in the schema of the database
+    for (final EnumTypes type : relationalEnums(context)) {
+      final Row row = singletonRow(context);
+      row.of("pg_type").putAll(enumTypeColumns(type.name()));
+      rows.add(row.complete());
+    }
+
     return rows;
   }
 
@@ -3179,7 +3186,8 @@ public class PostgresCatalog {
    */
   private static List<Map<String, Object>> buildJoinRows(final String relation, final Context context) {
     return switch (relation) {
-      case "pg_range", "pg_enum" -> List.of();
+      case "pg_range" -> List.of();
+      case "pg_enum" -> enumRows(context);
       case "pg_index" -> indexRows(context);
       case "pg_indexes" -> indexListRows(context);
       case "pg_constraint" -> constraintRows(context);
@@ -3770,6 +3778,36 @@ public class PostgresCatalog {
     return FIRST_USER_OID + Math.floorMod(("pg_sequence:" + name).hashCode(), OID_SPACE);
   }
 
+  /** The enum types of the language (fork issue #492), none for any other. */
+  private static List<EnumTypes> relationalEnums(final Context context) {
+    return context.relational ? EnumTypes.all(context.database()) : List.of();
+  }
+
+  /** The OID of an enum type: stable for the same reason {@link #oidOf} is, and drawn apart from the OIDs of the relations. */
+  private static int enumTypeOidOf(final String name) {
+    return FIRST_USER_OID + Math.floorMod(("pg_type:enum:" + name).hashCode(), OID_SPACE);
+  }
+
+  /** The OID of the label of an enum type, its {@code pg_enum.oid}. */
+  private static int enumLabelOidOf(final String type, final String label) {
+    return FIRST_USER_OID + Math.floorMod(("pg_enum:" + type + ":" + label).hashCode(), OID_SPACE);
+  }
+
+  /** The {@code pg_type} columns of an enum type (fork issue #492), the one answer of every path that reads it. */
+  private static Map<String, Object> enumTypeColumns(final String name) {
+    return PostgresTypeCatalog.enumTypeColumns(enumTypeOidOf(name), name, SCHEMA_OID);
+  }
+
+  /** {@code pg_enum}: one row per label, numbered in the order of the type (fork issue #492). */
+  private static List<Map<String, Object>> enumRows(final Context context) {
+    final List<Map<String, Object>> rows = new ArrayList<>();
+    for (final EnumTypes type : relationalEnums(context))
+      for (int i = 0; i < type.labels().size(); i++)
+        rows.add(completeMap("pg_enum", "oid", enumLabelOidOf(type.name(), type.labels().get(i)), "enumtypid",
+            enumTypeOidOf(type.name()), "enumsortorder", (float) (i + 1), "enumlabel", type.labels().get(i)));
+    return rows;
+  }
+
   /** The {@code pg_class} columns of a sequence, as PostgreSQL 18 lists one that was never analysed. */
   private static Object[] sequenceClassValues(final Sequence sequence) {
     return new Object[] { "oid", sequence.oid(), "relname", sequence.name(), "relnamespace", SCHEMA_OID, "relowner", OWNER_OID,
@@ -3800,6 +3838,8 @@ public class PostgresCatalog {
     final List<Map<String, Object>> rowTypes = new ArrayList<>(names.size());
     for (final String name : names)
       rowTypes.add(rowTypeColumns(name));
+    for (final EnumTypes type : EnumTypes.all(database))
+      rowTypes.add(enumTypeColumns(type.name()));
     return rowTypes;
   }
 

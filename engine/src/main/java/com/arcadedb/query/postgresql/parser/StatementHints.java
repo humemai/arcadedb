@@ -81,7 +81,9 @@ public final class StatementHints {
 
   private String hint() {
     return switch (word(0)) {
-      case "ALTER" -> "TABLE".equals(word(1)) ? alterTable() : NO_WAY;
+      case "ALTER" -> "TABLE".equals(word(1)) ? alterTable() : "TYPE".equals(word(1))
+          ? "ALTER TYPE adds a label with ADD VALUE and renames one with RENAME VALUE: drop the type and make it again for any other change"
+          : NO_WAY;
       // a table and an index are dropped by the language itself
       case "DROP" -> NO_WAY + ": the language makes no object of this kind, so it drops none";
       case "CREATE" -> create();
@@ -109,7 +111,8 @@ public final class StatementHints {
       case "VIEW" -> "Write CREATE VIEW name AS SELECT ...";
       case "MATERIALIZED" -> NO_WAY + ": the sql language has CREATE MATERIALIZED VIEW for a query that it reads";
       case "SCHEMA" -> "Leave the statement out and write table names without a schema: there is one schema, public";
-      case "TYPE", "DOMAIN" -> NO_WAY + ": declare the column text or jsonb and check the values in your program";
+      case "TYPE" -> "Write CREATE TYPE name AS ENUM ('a', 'b') for a closed set of values, or declare the column jsonb for a composite one";
+      case "DOMAIN" -> NO_WAY + ": declare the column with its own type and check the values with CHECK";
       case "SEQUENCE" -> "Leave the statement out and declare the key column bigserial or GENERATED ALWAYS AS IDENTITY:"
           + " there are no sequences of their own";
       case "FUNCTION", "PROCEDURE", "TRIGGER", "RULE", "AGGREGATE" -> NO_WAY + ": do the work in your program, in one transaction";

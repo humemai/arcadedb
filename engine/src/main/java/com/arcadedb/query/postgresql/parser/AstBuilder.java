@@ -26,6 +26,8 @@ import com.arcadedb.query.postgresql.ast.CreateExtensionStatement;
 import com.arcadedb.query.postgresql.ast.CreateIndexStatement;
 import com.arcadedb.query.postgresql.ast.CreateTableStatement;
 import com.arcadedb.query.postgresql.ast.DeleteStatement;
+import com.arcadedb.query.postgresql.ast.AlterTypeStatement;
+import com.arcadedb.query.postgresql.ast.CreateTypeStatement;
 import com.arcadedb.query.postgresql.ast.CreateViewStatement;
 import com.arcadedb.query.postgresql.ast.DropStatement;
 import com.arcadedb.query.postgresql.ast.EmptyStatement;
@@ -110,6 +112,10 @@ final class AstBuilder {
       return createExtension(command.createExtensionStmt());
     if (stmt instanceof CreateViewCommandContext command)
       return createView(command.createViewStmt());
+    if (stmt instanceof CreateTypeCommandContext command)
+      return createType(command.createTypeStmt());
+    if (stmt instanceof AlterTypeCommandContext command)
+      return alterType(command.alterTypeStmt());
     if (stmt instanceof AlterTableCommandContext command)
       return alterTable(command.alterTableStmt());
     if (stmt instanceof DropCommandContext command)
@@ -347,6 +353,24 @@ final class AstBuilder {
         qualifiedName(context.name, context.name.getStart()), columns, query(body), text);
   }
 
+  // ------------------------------------------------------------------------------------------------ CREATE TYPE, ALTER TYPE
+
+  private CreateTypeStatement createType(final CreateTypeStmtContext context) {
+    final List<String> labels = new ArrayList<>();
+    for (final SconstContext label : context.labels)
+      labels.add(string(label));
+    return new CreateTypeStatement(position(context.getStart()), qualifiedName(context.name, context.name.getStart()), labels);
+  }
+
+  private AlterTypeStatement alterType(final AlterTypeStmtContext context) {
+    final List<Name> name = qualifiedName(context.name, context.name.getStart());
+    if (context.RENAME() != null)
+      return new AlterTypeStatement(position(context.getStart()), name, AlterTypeStatement.Kind.RENAME_VALUE, string(context.from),
+          false, null, false, string(context.to));
+    return new AlterTypeStatement(position(context.getStart()), name, AlterTypeStatement.Kind.ADD_VALUE, string(context.label),
+        context.EXISTS() != null, context.neighbor == null ? null : string(context.neighbor), context.BEFORE() != null, null);
+  }
+
   // ------------------------------------------------------------------------------------------------ DROP
 
   private DropStatement drop(final DropStmtContext context) {
@@ -355,7 +379,8 @@ final class AstBuilder {
       names.add(qualifiedName(each, each.getStart()));
     return new DropStatement(position(context.getStart()),
         context.kind.getType() == PostgreSQLParser.TABLE ? DropStatement.Kind.TABLE
-            : context.kind.getType() == PostgreSQLParser.VIEW ? DropStatement.Kind.VIEW : DropStatement.Kind.INDEX,
+            : context.kind.getType() == PostgreSQLParser.VIEW ? DropStatement.Kind.VIEW
+            : context.kind.getType() == PostgreSQLParser.TYPE ? DropStatement.Kind.TYPE : DropStatement.Kind.INDEX,
         context.EXISTS() != null, names, context.behavior != null && context.behavior.getType() == PostgreSQLParser.CASCADE);
   }
 

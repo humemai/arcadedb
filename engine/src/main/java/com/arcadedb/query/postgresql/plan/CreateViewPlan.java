@@ -27,6 +27,7 @@ import com.arcadedb.query.postgresql.ast.CreateViewStatement;
 import com.arcadedb.query.postgresql.ast.Name;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.catalog.Sequences;
+import com.arcadedb.query.postgresql.catalog.EnumTypes;
 import com.arcadedb.query.postgresql.catalog.Views;
 import com.arcadedb.query.postgresql.eval.Parameters;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
@@ -83,9 +84,11 @@ public final class CreateViewPlan {
       catalog.requireSchema(CreateTablePlan.identifier(written.get(0)));
     }
     final String name = written.get(written.size() - 1).value();
-    if (Sequences.TYPE_NAME.equals(name) || Views.TYPE_NAME.equals(name))
+    if (Sequences.TYPE_NAME.equals(name) || Views.TYPE_NAME.equals(name) || EnumTypes.TYPE_NAME.equals(name))
       throw new PostgreSQLFeatureNotSupportedException("A view named " + name + ", which the language keeps its own data in, is not"
           + " supported by the postgresql language (" + statement.position() + ")", "Give the view another name");
+    if (EnumTypes.find(database, name) != null)
+      throw EnumTypePlan.duplicateType(name);
     final Views before = Views.find(database, name);
     // OR REPLACE onto a table is 42809, as in PostgreSQL, before the name is called taken
     if (before == null && statement.orReplace() && exists(written.get(written.size() - 1)))

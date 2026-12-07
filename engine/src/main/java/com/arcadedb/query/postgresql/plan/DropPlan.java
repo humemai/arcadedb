@@ -34,6 +34,7 @@ import com.arcadedb.query.postgresql.catalog.Sequences;
 import com.arcadedb.query.postgresql.catalog.Table;
 import com.arcadedb.query.postgresql.catalog.TableDefinition;
 import com.arcadedb.query.postgresql.catalog.TablesSetAside;
+import com.arcadedb.query.postgresql.catalog.EnumTypes;
 import com.arcadedb.query.postgresql.catalog.Views;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.schema.DocumentType;
@@ -115,6 +116,14 @@ public final class DropPlan {
     return setAside;
   }
 
+  /** The enum types that the statement dropped, for a transaction block that is rolled back to make them again. */
+  private final List<EnumTypes> droppedTypes = new ArrayList<>();
+
+  /** The definitions of the enum types that the statement dropped (fork issue #492), in the order it dropped them. */
+  public List<EnumTypes> droppedTypes() {
+    return droppedTypes;
+  }
+
   /** The definitions of the views that the statement dropped, in the order it dropped them. */
   public List<Views> droppedViews() {
     return droppedViews;
@@ -127,6 +136,7 @@ public final class DropPlan {
     return switch (statement.kind()) {
       case TABLE -> dropTables();
       case VIEW -> dropViews();
+      case TYPE -> dropTypes();
       case INDEX -> dropIndexes();
     };
   }
@@ -348,6 +358,35 @@ public final class DropPlan {
       droppedViews.add(view);
     }
     return answer("DROP VIEW " + String.join(", ", dropped.keySet()));
+  }
+
+  // ------------------------------------------------------------------------------------------------ DROP TYPE
+
+  /** {@code DROP TYPE} of an enum type (fork issue #492): the definition only, so nothing but the schema changes. */
+  private PostgreSQLResultSet dropTypes() {
+    final Map<String, EnumTypes> dropped = new LinkedHashMap<>();
+    for (final List<Name> written : statement.names()) {
+      requireSchema(written);
+      final Name last = written.get(written.size() - 1);
+      final EnumTypes type = EnumTypes.find(database, last.value());
+      if (type == null) {
+        if (catalog.findTable(CreateTablePlan.identifier(last)) != null || Views.find(database, last.value()) != null)
+          throw new PostgreSQLEvaluationException("2BP01", "cannot drop type " + last.value() + " because "
+              + (Views.find(database, last.value()) != null ? "view " : "table ") + last.value() + " requires it. Hint: You can drop "
+              + (Views.find(database, last.value()) != null ? "view " : "table ") + last.value() + " instead.");
+        if (statement.ifExists())
+          continue;
+        throw missing("42704", "type", last.value());
+      }
+      dropped.put(type.name(), type);
+    }
+    if (dropped.isEmpty())
+      return answer("DROP TYPE: no such type, nothing to do");
+    for (final EnumTypes type : dropped.values()) {
+      EnumTypes.remove(database, type.name());
+      droppedTypes.add(type);
+    }
+    return answer("DROP TYPE " + String.join(", ", dropped.keySet()));
   }
 
   // ------------------------------------------------------------------------------------------------ DROP INDEX

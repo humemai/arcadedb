@@ -401,6 +401,13 @@ final class PostgresLanguageAnswer {
       return "CREATE VIEW";
     if (words.startsWith("DROP VIEW"))
       return "DROP VIEW";
+    // fork issue #492
+    if (words.startsWith("CREATE TYPE"))
+      return "CREATE TYPE";
+    if (words.startsWith("ALTER TYPE"))
+      return "ALTER TYPE";
+    if (words.startsWith("DROP TYPE"))
+      return "DROP TYPE";
     // fork issue #386
     if (words.startsWith("TRUNCATE"))
       return "TRUNCATE TABLE";

@@ -1533,7 +1533,6 @@ class PostgresCatalogRelationsTest {
         Map.entry("pg_publication", "no publication is created by initdb"),
         Map.entry("pg_publication_rel", "there is no publication"),
         Map.entry("pg_publication_namespace", "there is no publication"),
-        Map.entry("pg_enum", "no enum type is built in"),
         Map.entry("pg_trigger", "no system catalog has a trigger"),
         Map.entry("pg_sequence", "no system object is a sequence"),
         Map.entry("pg_default_acl", "no ALTER DEFAULT PRIVILEGES has run"),
