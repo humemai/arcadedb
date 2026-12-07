@@ -137,6 +137,7 @@ A `vector` column is announced as pgvector's type `vector`, as PostgreSQL with p
 | case | PostgreSQL with pgvector | `postgresql` |
 | --- | --- | --- |
 | The OID of `vector` | assigned when the extension is made, differs per database | the fixed `1100001`, which `pg_type` lists under the name `vector`; a client looks the type up by name |
+| `vector` before `CREATE EXTENSION vector` | no row in `pg_type`, and `to_regtype('vector')` is `NULL` | the type is built in, so `pg_type` lists it from the first statement and `to_regtype('vector')` is `1100001`; psycopg's lookup `SELECT typname, oid, ... FROM pg_type t WHERE t.oid = to_regtype(?)` for `vector` answers one row where PostgreSQL answers none (`L05` of the [agent measure](postgresql-agent-measure.md)). After the extension is made, PostgreSQL answers the same row, so a client that asks for the type does not run into the difference |
 | `halfvec`, `sparsevec` | types of the extension | no row in `pg_type` and no type |
 | `bit` | a type | a row in `pg_type`, so `register_vector` finds it; no column has the type |
 | An array of `vector` | `_vector` | announced as `text[]` |

@@ -23,3 +23,4 @@ C20	Server version: 18.7, where the reference reports its own minor version and 
 F87	Server version: 18.7, where the reference reports its own minor version and build
 L01	Server version: 18.7, where the reference reports its own minor version and build
 K270	Server version: 18.7, where the reference reports its own minor version and build
+L05	The `vector` type on the wire: `vector` before `CREATE EXTENSION vector`, where `pg_type` lists the built-in type from the first statement
