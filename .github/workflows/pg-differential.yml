@@ -26,15 +26,16 @@
 name: PostgreSQL prototype - differential
 
 on:
+  # The fast tier (the groups marked fast) runs on every pull request into the prototype branch, so a regression is seen before it
+  # merges; every group runs after every merge (the times are in docs/postgresql-differential.md).
+  # No `schedule`: GitHub starts a scheduled run only from the default branch (main), and this file lives on the prototype branch,
+  # so "everything, after every merge" is the nightly run of this fork.
   pull_request:
     branches:
       - feat/postgresql-prototype
-    paths:
-      - ".github/workflows/pg-differential.yml"
-      - ".github/scripts/pg_differential*.py"
-      - "postgresw/src/test/java/com/arcadedb/postgres/PostgreSQLDifferentialTest.java"
-      - "postgresw/src/test/resources/differential/**"
-      - "docs/postgresql-differential.md"
+  push:
+    branches:
+      - feat/postgresql-prototype
   workflow_dispatch:
     inputs:
       tier:
@@ -77,7 +78,8 @@ jobs:
     env:
       # pgjdbc sends the zone of its Java process as the zone of the session, on both sides
       TZ: UTC
-      PGDIFF_TIER: ${{ inputs.tier || 'all' }}
+      # a pull request runs the fast tier, a push to the prototype branch and a run by hand run every group
+      PGDIFF_TIER: ${{ inputs.tier || (github.event_name == 'push' && 'all') || 'fast' }}
       PGDIFF_PG_HOST: localhost
       PGDIFF_PG_PORT: "5432"
       PGDIFF_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
