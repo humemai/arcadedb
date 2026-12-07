@@ -50,6 +50,17 @@ Rows (a multiset, unless the statement has an `ORDER BY` outside every parenthes
 
 A regression: a statement that the baseline has as `SAME` and that now differs, a statement of class `SAME` that differs, a refused statement (`refused:`) that now answers with other data (`rows`, `columns`, `count`, `shape`), a setup statement that differs, or a group that did not run to its end. A statement that is `KNOWN-DIFFERENT` and now the same is listed as improved: change its class to `SAME` and the baseline line with `pg_differential.py label` and `baseline`.
 
+## Tiers
+
+| tier | groups | statements | when |
+| --- | ---: | ---: | --- |
+| fast | 19 | 410 | every pull request into `feat/postgresql-prototype` |
+| all | 21 | 563 | every push to `feat/postgresql-prototype` (after each merge), and a run by hand (`tier` input) |
+
+The two slow groups are `windows` and `agent-fit` (139 statements that models wrote, 14 of window functions). The first full run of the job took 3 min 49 s in all, 3 min 15 s of it for the statements (CI run 47769189443), so the fast tier is far under the 15 minutes of a pull request check. GitHub starts a `schedule` only from the default branch, and this file is on the prototype branch, so "everything, every night" is the run after each merge. A failed run after a merge opens or comments on the issue "slow CI: PostgreSQL prototype - differential failed" (`.github/actions/pg-slow-ci-report`).
+
+A pull request judges only the statements of the tier it ran; the baseline lines of the other groups stay as they are.
+
 ## Run it
 
 The workflow runs it. By hand, with a Docker daemon: `./mvnw package -pl postgresw -am "-Dsurefire.includes=**/postgres/PostgreSQLDifferentialTest.java" -Dpgdiff.run=true -Dpgdiff.tier=fast`, then `uv run python .github/scripts/pg_differential.py judge postgresw/target/pg-differential`. `-Dpgdiff.groups=crud,joins` runs the named groups. After a run that was accepted, `uv run python .github/scripts/pg_differential.py baseline postgresw/target/pg-differential` writes the baseline.
