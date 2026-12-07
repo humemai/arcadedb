@@ -142,7 +142,7 @@ class PostgreSQLDropInRunTest extends PostgreSQLSideBySideTestBase {
 
         // there is no other way to drop in the language: nothing runs
         table(postgres, arcade, "spared");
-        for (final String change : List.of("DROP VIEW IF EXISTS spared_view", "DROP SEQUENCE IF EXISTS spared_seq",
+        for (final String change : List.of("DROP SEQUENCE IF EXISTS spared_seq",
             "DROP SCHEMA IF EXISTS spared_schema", "DROP TYPE IF EXISTS spared_type")) {
           refused(arcade, change + "; " + FAILS, "");
           assertThat(state(postgres, change + "; " + FAILS)).as(change).isEqualTo("42703");

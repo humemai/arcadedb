@@ -62,8 +62,8 @@ class PostgreSQLCreateViewTest extends PostgreSQLSideBySideTestBase {
       "SELECT schemaname, viewname FROM pg_views WHERE schemaname = 'public' ORDER BY viewname", //
       "SELECT c.relname, c.relkind, c.relnatts, c.relhasrules, c.relhasindex FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace"
           + " WHERE n.nspname = 'public' AND c.relkind = 'v' ORDER BY c.relname", //
-      "SELECT c.relname, a.attnum, a.attname FROM pg_class c JOIN pg_attribute a"
-          + " ON a.attrelid = c.oid WHERE c.relkind = 'v' AND a.attnum > 0 ORDER BY c.relname, a.attnum", //
+      "SELECT c.relname, a.attnum, a.attname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace JOIN pg_attribute a"
+          + " ON a.attrelid = c.oid WHERE n.nspname = 'public' AND c.relkind = 'v' AND a.attnum > 0 ORDER BY c.relname, a.attnum", //
       "SELECT table_name, column_name, ordinal_position, data_type, is_nullable FROM information_schema.columns"
           + " WHERE table_name IN ('revenue_by_country', 'big_orders') ORDER BY table_name, ordinal_position");
 
@@ -180,7 +180,8 @@ class PostgreSQLCreateViewTest extends PostgreSQLSideBySideTestBase {
     try (final GenericContainer<?> container = startPostgres()) {
       try (final Connection postgres = postgres(container, ""); final Connection arcade = arcade("")) {
         both(postgres, arcade, "CREATE TABLE t (id int PRIMARY KEY)");
-        refused(arcade, "CREATE TEMP VIEW tv AS SELECT id FROM t", "Create an ordinary view");
+        // plain CREATE TEMP VIEW is read by the temporary-table rule first, whose refusal names a table; with OR REPLACE the view rule reads it
+        refused(arcade, "CREATE OR REPLACE TEMP VIEW tv AS SELECT id FROM t", "Create an ordinary view");
         refused(arcade, "CREATE RECURSIVE VIEW rv (n) AS SELECT 1", "read a tree in a loop");
         refused(arcade, "CREATE VIEW cv AS SELECT id FROM t WITH CHECK OPTION", "Leave the option out");
         refused(arcade, "CREATE VIEW sv WITH (security_barrier) AS SELECT id FROM t", "Leave the option out");
