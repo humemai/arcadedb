@@ -38,6 +38,7 @@ import com.arcadedb.query.postgresql.catalog.EdgeEndpoints;
 import com.arcadedb.query.postgresql.catalog.Identifier;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.catalog.Sequences;
+import com.arcadedb.query.postgresql.catalog.EnumTypes;
 import com.arcadedb.query.postgresql.catalog.Views;
 import com.arcadedb.query.postgresql.catalog.Table;
 import com.arcadedb.query.postgresql.catalog.TableDefinition;
@@ -206,12 +207,15 @@ public final class CreateTablePlan {
     // are, and IF NOT EXISTS would answer for a table that is there (fork issue #357)
     ((DatabaseInternal) database).checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
     final String table = tableName(statement.table(), statement.position());
-    if (Sequences.TYPE_NAME.equals(table) || Views.TYPE_NAME.equals(table))
+    if (Sequences.TYPE_NAME.equals(table) || Views.TYPE_NAME.equals(table) || EnumTypes.TYPE_NAME.equals(table))
       throw unsupported("A table named " + table + ", which holds the counters of serial and identity columns,",
           statement.position());
     if (com.arcadedb.query.postgresql.catalog.TablesSetAside.isSetAside(table))
       throw new PostgreSQLFeatureNotSupportedException("A table named " + table + ", a name that the tables set aside by a DROP TABLE"
           + " have, is not supported by the postgresql language (" + statement.position() + ")", "Give the table another name");
+    // a table has a row type of its own name, so an enum type of that name is in the way, IF NOT EXISTS or not (fork issue #492)
+    if (EnumTypes.find(database, table) != null)
+      throw PostgreSQLEvaluationException.duplicateType(table);
     if (exists(statement.table().get(statement.table().size() - 1))) {
       if (statement.ifNotExists())
         return answer("CREATE TABLE " + table + ": the table exists, nothing to do");

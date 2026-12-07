@@ -35,6 +35,8 @@ import com.arcadedb.query.postgresql.ast.AstPrinter;
 import com.arcadedb.query.postgresql.ast.AlterTableStatement;
 import com.arcadedb.query.postgresql.ast.CreateExtensionStatement;
 import com.arcadedb.query.postgresql.ast.CreateIndexStatement;
+import com.arcadedb.query.postgresql.ast.AlterTypeStatement;
+import com.arcadedb.query.postgresql.ast.CreateTypeStatement;
 import com.arcadedb.query.postgresql.ast.CreateViewStatement;
 import com.arcadedb.query.postgresql.ast.CreateTableStatement;
 import com.arcadedb.query.postgresql.ast.DeleteStatement;
@@ -61,6 +63,7 @@ import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.catalog.Sequences;
 import com.arcadedb.query.postgresql.catalog.Table;
 import com.arcadedb.query.postgresql.catalog.TablesSetAside;
+import com.arcadedb.query.postgresql.catalog.EnumTypes;
 import com.arcadedb.query.postgresql.catalog.Views;
 import com.arcadedb.query.postgresql.eval.Parameters;
 import com.arcadedb.query.postgresql.eval.PgType;
@@ -71,6 +74,7 @@ import com.arcadedb.query.postgresql.parser.StatementParser;
 import com.arcadedb.query.postgresql.plan.ConstraintNames;
 import com.arcadedb.query.postgresql.plan.CreateIndexPlan;
 import com.arcadedb.query.postgresql.plan.CreateViewPlan;
+import com.arcadedb.query.postgresql.plan.EnumTypePlan;
 import com.arcadedb.query.postgresql.plan.AlterTablePlan;
 import com.arcadedb.query.postgresql.plan.CreateTablePlan;
 import com.arcadedb.query.postgresql.plan.DropPlan;
@@ -246,6 +250,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       case CreateTableStatement ignored -> SCHEMA_CHANGE;
       case CreateIndexStatement ignored -> SCHEMA_CHANGE;
       case CreateViewStatement ignored -> SCHEMA_CHANGE;
+      case CreateTypeStatement ignored -> SCHEMA_CHANGE;
+      case AlterTypeStatement ignored -> SCHEMA_CHANGE;
       case AlterTableStatement ignored -> SCHEMA_CHANGE;
       case DropStatement ignored -> SCHEMA_CHANGE;
       // a WITH with a write is a write, which a server runs through command and sends to the leader (fork issue #381)
@@ -412,7 +418,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       if (readOnly && (statement instanceof WriteStatement || statement instanceof TransactionStatement
           || statement instanceof WithStatement with && with.modifiesData()
           || statement instanceof CreateTableStatement || statement instanceof CreateIndexStatement
-          || statement instanceof CreateViewStatement
+          || statement instanceof CreateViewStatement || statement instanceof CreateTypeStatement
+          || statement instanceof AlterTypeStatement
           || statement instanceof AlterTableStatement || statement instanceof DropStatement
           || statement instanceof TruncateStatement))
         throw new PostgreSQLEvaluationException("25006", "cannot execute " + statementName(statement)
@@ -441,6 +448,15 @@ public class PostgreSQLQueryEngine implements QueryEngine {
             else
               Views.remove(database, plan.made().name());
           });
+        return made;
+      }
+      if (statement instanceof CreateTypeStatement || statement instanceof AlterTypeStatement) {
+        // a definition of the schema, which a rollback takes back (fork issue #492)
+        final EnumTypePlan plan = new EnumTypePlan(database, catalog());
+        final PostgreSQLResultSet made = statement instanceof CreateTypeStatement create ? plan.create(create)
+            : plan.alter((AlterTypeStatement) statement);
+        if (database.isTransactionActive())
+          owed().back.add(plan::takeBack);
         return made;
       }
       if (statement instanceof CreateIndexStatement create) {
@@ -484,6 +500,14 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         final PostgreSQLResultSet dropped = plan.execute();
         if (database.isTransactionActive())
           owed().back.add(() -> plan.droppedViews().forEach(view -> Views.put(database, view)));
+        return dropped;
+      }
+      if (statement instanceof DropStatement drop && drop.kind() == DropStatement.Kind.TYPE) {
+        // only definitions go, so a rollback can bring them back (fork issue #492)
+        final DropPlan plan = new DropPlan(database, catalog(), drop, false, false);
+        final PostgreSQLResultSet dropped = plan.execute();
+        if (database.isTransactionActive())
+          owed().back.add(() -> plan.droppedTypes().forEach(type -> EnumTypes.put(database, type)));
         return dropped;
       }
       if (statement instanceof DropStatement drop) {
@@ -881,6 +905,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       case CreateTableStatement ignored -> "CREATE TABLE";
       case CreateIndexStatement ignored -> "CREATE INDEX";
       case CreateViewStatement ignored -> "CREATE VIEW";
+      case CreateTypeStatement ignored -> "CREATE TYPE";
+      case AlterTypeStatement ignored -> "ALTER TYPE";
       case AlterTableStatement ignored -> "ALTER TABLE";
       case DropStatement drop -> "DROP " + drop.kind();
       case TruncateStatement ignored -> "TRUNCATE TABLE";
@@ -1020,7 +1046,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
   private List<PostgreSQLResultSet.Column> columnsOf(final Statement statement, final Parameters parameters) {
     if (statement instanceof TransactionStatement || statement instanceof CreateTableStatement
         || statement instanceof CreateIndexStatement || statement instanceof CreateExtensionStatement
-        || statement instanceof CreateViewStatement || statement instanceof AlterTableStatement || statement instanceof DropStatement
+        || statement instanceof CreateViewStatement || statement instanceof CreateTypeStatement
+        || statement instanceof AlterTypeStatement || statement instanceof AlterTableStatement || statement instanceof DropStatement
         || statement instanceof TruncateStatement || statement instanceof MaintenanceStatement
         || statement instanceof DeclareStatement || statement instanceof CloseStatement)
       return List.of();

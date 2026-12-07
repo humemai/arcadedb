@@ -63,6 +63,8 @@ stmt
   | createIndexStmt SEMI?  # createIndexCommand
   | createExtensionStmt SEMI?  # createExtensionCommand
   | createViewStmt SEMI?   # createViewCommand
+  | createTypeStmt SEMI?   # createTypeCommand
+  | alterTypeStmt SEMI?    # alterTypeCommand
   | alterTableStmt SEMI?   # alterTableCommand
   | dropStmt SEMI?         # dropCommand
   | truncateStmt SEMI?     # truncateCommand
@@ -104,10 +106,15 @@ unsupportedStatement
   : ALTER ~TABLE | CALL | CHECKPOINT | CLUSTER | COMMENT | COPY
   // CREATE of anything but a table, an index or an extension, which createTableStmt, createIndexStmt and createExtensionStmt
   // read
-  | CREATE ~(TABLE | TEMP | TEMPORARY | UNLOGGED | LOCAL | GLOBAL | INDEX | UNIQUE | EXTENSION | VIEW | OR)
+  | CREATE ~(TABLE | TEMP | TEMPORARY | UNLOGGED | LOCAL | GLOBAL | INDEX | UNIQUE | EXTENSION | VIEW | OR | TYPE)
   | CREATE OR REPLACE ~(VIEW | TEMP | TEMPORARY)
+  // CREATE TYPE of anything but an enum, which createTypeStmt reads: a composite, a range, a base type, and a shell. A malformed
+  // enum is a syntax error
+  | CREATE TYPE qualifiedName ~AS
+  | CREATE TYPE qualifiedName AS ~ENUM
+  | CREATE TYPE qualifiedName EOF
   // DROP of anything but a table, an index or a view, which dropStmt reads
-  | DEALLOCATE | DISCARD | DO | DROP ~(TABLE | INDEX | VIEW) | EXECUTE | GRANT | IMPORT | LISTEN | LOAD
+  | DEALLOCATE | DISCARD | DO | DROP ~(TABLE | INDEX | VIEW | TYPE) | EXECUTE | GRANT | IMPORT | LISTEN | LOAD
   | LOCK | NOTIFY | PREPARE | REASSIGN | REFRESH | REINDEX | RELEASE | RESET | REVOKE | SAVEPOINT
   | SECURITY | SET | SHOW | UNLISTEN
   ;
@@ -392,7 +399,7 @@ unsupportedAlterAction
 
 dropStmt
   : DROP INDEX unsupportedDropConcurrently skipRest
-  | DROP kind=(TABLE | INDEX | VIEW) (IF EXISTS)? names+=qualifiedName (COMMA names+=qualifiedName)* behavior=(CASCADE | RESTRICT)?
+  | DROP kind=(TABLE | INDEX | VIEW | TYPE) (IF EXISTS)? names+=qualifiedName (COMMA names+=qualifiedName)* behavior=(CASCADE | RESTRICT)?
   ;
 
 unsupportedDropConcurrently
@@ -472,6 +479,19 @@ unsupportedViewOption
 
 unsupportedViewCheckOption
   : WITH
+  ;
+
+// ============================================================================
+// CREATE TYPE ... AS ENUM and ALTER TYPE ... ADD VALUE, RENAME VALUE (CreateEnumStmt and AlterEnumStmt of gram.y), fork issue #492
+// ============================================================================
+
+createTypeStmt
+  : CREATE TYPE name=qualifiedName AS ENUM LPAREN (labels+=sconst (COMMA labels+=sconst)*)? RPAREN
+  ;
+
+alterTypeStmt
+  : ALTER TYPE name=qualifiedName ADD VALUE (IF NOT EXISTS)? label=sconst ((BEFORE | AFTER) neighbor=sconst)?
+  | ALTER TYPE name=qualifiedName RENAME VALUE from=sconst TO to=sconst
   ;
 
 createExtensionStmt

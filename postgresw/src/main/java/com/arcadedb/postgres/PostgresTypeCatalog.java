@@ -217,6 +217,25 @@ public class PostgresTypeCatalog {
   }
 
   /**
+   * The {@code pg_type} columns of an enum type of the {@code postgresql} language (fork issue #492): kind {@code e}, category
+   * {@code E}, four bytes passed by value, read and written by {@code enum_in} and {@code enum_out}.
+   */
+  static Map<String, Object> enumTypeColumns(final int oid, final String name, final int namespaceOid) {
+    final Map<String, Object> columns = rowTypeColumns(oid, name, namespaceOid, 0);
+    columns.put("typlen", 4);
+    columns.put("typbyval", Boolean.TRUE);
+    columns.put("typtype", "e");
+    columns.put("typcategory", "E");
+    columns.put("typinput", "enum_in");
+    columns.put("typoutput", "enum_out");
+    columns.put("typreceive", "enum_recv");
+    columns.put("typsend", "enum_send");
+    columns.put("typalign", "i");
+    columns.put("typstorage", "p");
+    return columns;
+  }
+
+  /**
    * Answers the driver lookup {@code SELECT e.typdelim, e.typname FROM pg_type t, pg_type e WHERE t.oid = ?
    * AND t.typelem = e.oid}: the projected columns describe the <i>element</i> type of the array whose OID
    * was given, which is what the join in the client's query asks for. Returns null when the query is not

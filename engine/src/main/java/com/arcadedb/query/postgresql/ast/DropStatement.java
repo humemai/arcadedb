@@ -22,7 +22,8 @@ import java.util.List;
 import java.util.Objects;
 
 /**
- * {@code DROP TABLE}, {@code DROP INDEX} and {@code DROP VIEW} ({@code DropStmt} of {@code gram.y}), fork issues #230 and #491.
+ * {@code DROP TABLE}, {@code DROP INDEX}, {@code DROP VIEW} and {@code DROP TYPE} ({@code DropStmt} of {@code gram.y}), fork issues
+ * #230, #491 and #492.
  *
  * @param position where the statement starts
  * @param kind     what to drop
@@ -35,7 +36,7 @@ public record DropStatement(SourcePosition position, Kind kind, boolean ifExists
 
   /** The kinds of object that the language drops. */
   public enum Kind {
-    TABLE, INDEX, VIEW
+    TABLE, INDEX, VIEW, TYPE
   }
 
   public DropStatement {

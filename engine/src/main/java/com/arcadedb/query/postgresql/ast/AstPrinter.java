@@ -69,6 +69,12 @@ public final class AstPrinter {
       case CreateViewStatement create -> "CREATE " + (create.orReplace() ? "OR REPLACE " : "") + "VIEW " + dotted(create.name())
           + (create.columns().isEmpty() ? "" : create.columns().stream().map(AstPrinter::print).collect(Collectors.joining(", ", " (", ")")))
           + " AS " + print(create.query());
+      case CreateTypeStatement create -> "CREATE TYPE " + dotted(create.name()) + " AS ENUM ("
+          + create.labels().stream().map(label -> "'" + label.replace("'", "''") + "'").collect(Collectors.joining(", ")) + ")";
+      case AlterTypeStatement alter -> "ALTER TYPE " + dotted(alter.name()) + (alter.kind() == AlterTypeStatement.Kind.ADD_VALUE
+          ? " ADD VALUE " + (alter.ifNotExists() ? "IF NOT EXISTS " : "") + "'" + alter.label().replace("'", "''") + "'"
+              + (alter.neighbor() == null ? "" : (alter.before() ? " BEFORE '" : " AFTER '") + alter.neighbor().replace("'", "''") + "'")
+          : " RENAME VALUE '" + alter.label().replace("'", "''") + "' TO '" + alter.renamedTo().replace("'", "''") + "'");
       case CreateExtensionStatement create -> "CREATE EXTENSION IF NOT EXISTS " + print(create.name());
       case AlterTableStatement alter -> print(alter);
       case DropStatement drop -> "DROP " + drop.kind().name() + (drop.ifExists() ? " IF EXISTS " : " ")

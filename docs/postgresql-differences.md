@@ -441,6 +441,37 @@ A view is a plain view: a stored query that reads like a table, and no copy of i
 | `ALTER VIEW`, `COMMENT ON VIEW`, `GRANT` on a view | allowed | `0A000` |
 | The notice of `IF EXISTS` | `NOTICE: view "v" does not exist, skipping` | no notice |
 
+## `CREATE TYPE ... AS ENUM`
+
+Fork issue [#492](https://github.com/humemai/arcadedb/issues/492), `PostgreSQLEnumTypeTest` (against PostgreSQL 18) and `EnumTypeTest`.
+
+```sql
+CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+ALTER TYPE mood ADD VALUE 'elated' AFTER 'happy';
+ALTER TYPE mood ADD VALUE IF NOT EXISTS 'angry' BEFORE 'sad';
+ALTER TYPE mood RENAME VALUE 'ok' TO 'fine';
+DROP TYPE IF EXISTS mood;
+```
+
+An enum type is a list of labels in a fixed order. It is kept in the schema as the custom values of the hidden type `_postgresql_types`, which holds no record, so it is there after a restart and goes with the schema. The order is the position in that list, so `ADD VALUE ... BEFORE | AFTER` is an insert into it. The first stage holds the type itself: a column can take the type from the second stage on, and comparison and sorting by the order of the labels come in the third.
+
+| topic | PostgreSQL 18 | `postgresql` |
+| --- | --- | --- |
+| A name that a type, a table, or a view has | `42710` for `CREATE TYPE`, and for `CREATE TABLE` or `CREATE VIEW` of the name of a type | the same |
+| Two equal labels in `CREATE TYPE` | `23505` | the same |
+| A label of more than 63 bytes | `42602` | the same |
+| `ADD VALUE` of a label that is there | `42710`, skipped with `IF NOT EXISTS` | the same |
+| `BEFORE` or `AFTER` a label that is not there, `RENAME VALUE` of one | `22023` | the same |
+| `RENAME VALUE` to a label that is there | `42710` | the same |
+| `ALTER TYPE` or `DROP TYPE` of a type that is not there | `42704`, `DROP TYPE IF EXISTS` skips it | the same |
+| `ALTER TYPE` of a table, `DROP TYPE` of a table or a view | `42809`, `2BP01` | the same |
+| `pg_type` | a row of kind `e` for each type, and one for the array of it | the row of kind `e` in `public`. No array type: `typarray` is `0` |
+| `pg_enum` | a row for each label, `enumsortorder` a real number that takes fractions when a label is put in between | a row for each label, `enumsortorder` the position, `1` to `n`, which changes when a label is put in between. Read the order, not the number |
+| A transaction block | the change follows the transaction. A label that the block added cannot be used before the commit (`55P04`) | the change follows the transaction, a rollback takes it back. A label that the block added can be used at once, which PostgreSQL refuses |
+| `CREATE TYPE ... AS (...)`, `AS RANGE`, a shell type, `ALTER TYPE ... OWNER TO`, `RENAME TO`, `SET SCHEMA`, `ADD ATTRIBUTE` | allowed | `0A000` with a hint: write `CREATE TYPE name AS ENUM`, or declare the column `jsonb`; `ALTER TYPE` adds and renames labels, and for any other change the type is dropped and made again |
+| A type in a schema other than `public` | allowed | `3F000` for a schema that is not there, as for a table |
+| The other languages | | `sql`, openCypher, and the Java API do not see an enum type. They see the hidden type `_postgresql_types` in the schema, with no record |
+
 ## `CREATE EXTENSION`
 
 ```sql
@@ -554,7 +585,7 @@ Limits:
 
 | area | state |
 | --- | --- |
-| `ALTER` other than [`ALTER TABLE` of columns](#alter-table), `DROP` other than [`DROP TABLE`, `DROP INDEX`](#drop-table-and-drop-index), and [`DROP VIEW`](#create-view), and every `CREATE` but `CREATE TABLE`, `CREATE INDEX`, [`CREATE VIEW`](#create-view), and `CREATE EXTENSION IF NOT EXISTS` of [what is built in](#create-extension) | refused; use ArcadeDB `sql`. `COPY`, `GRANT`, and `MERGE` are refused too ([`TRUNCATE`, `VACUUM`, and `ANALYZE`](#truncate-vacuum-and-analyze) run) |
+| `ALTER` other than [`ALTER TABLE` of columns](#alter-table) and [`ALTER TYPE` of an enum](#create-type--as-enum), `DROP` other than [`DROP TABLE`, `DROP INDEX`](#drop-table-and-drop-index), [`DROP VIEW`](#create-view), and [`DROP TYPE`](#create-type--as-enum), and every `CREATE` but `CREATE TABLE`, `CREATE INDEX`, [`CREATE VIEW`](#create-view), [`CREATE TYPE ... AS ENUM`](#create-type--as-enum), and `CREATE EXTENSION IF NOT EXISTS` of [what is built in](#create-extension) | refused; use ArcadeDB `sql`. `COPY`, `GRANT`, and `MERGE` are refused too ([`TRUNCATE`, `VACUUM`, and `ANALYZE`](#truncate-vacuum-and-analyze) run) |
 | Types | no `time`, `timetz`, `uuid[]` or `timestamptz[]` columns, or `char(n)` |
 | Syntax | a whole-row value such as `(t.*)`, `WITHOUT OVERLAPS`, `COALESCE`, `GREATEST`, `LEAST`, and `NULLIF` as functions in `FROM`, and an index parameter with a namespace are read and refused (`0A000`; fork issue [#202](https://github.com/humemai/arcadedb/issues/202)) |
 | Queries | refused: `array_agg` of `jsonb`, arrays of three or more dimensions, and an array of two dimensions in a column, a function, or an operator of arrays: such an array is a value that a query answers or builds JSON of, from `ARRAY[ARRAY[...], ...]`, `array_agg` of an array, or `ARRAY(SELECT ...)` of an array (fork issue [#389](https://github.com/humemai/arcadedb/issues/389)), the operators of `json`, most window frames, `ntile`, named windows, `WITH RECURSIVE`, `ANY` and `ALL` with an operator that is not a comparison, `LIKE`, or `ILIKE`, sorting by an array (`ORDER BY`), the order of `jsonb` values, functions that return rows outside `FROM` (write them there; `unnest` also works as a whole item of a select list without window functions or a bare `*`, and without grouping or aggregates unless the query groups by it, by its alias or its place in the select list as in `SELECT unnest(tags) AS tag, count(*) FROM t GROUP BY tag` (fork issue [#242](https://github.com/humemai/arcadedb/issues/242), `PostgreSQLGroupedUnnestTest`)), `ROWS FROM`, `NATURAL` joins, `SIMILAR TO`, the forms of a regular expression of `~`, `~*`, `!~`, and `!~*` that Java reads otherwise and that are not translated (collating elements and equivalence classes in brackets, embedded options, named groups, possessive quantifiers, the `***` directors, and escapes of a letter or a digit other than `\d`, `\s`, `\w`, their capitals, `\A`, `\Z`, `\m`, `\M`, `\y`, `\Y`, `\n`, `\t`, `\r`, `\f`, `\v`, `\e`, and back references; fork issue [#385](https://github.com/humemai/arcadedb/issues/385)), a reference to a whole row, as in `SELECT p FROM person AS p` or `count(p)` (fork issue [#205](https://github.com/humemai/arcadedb/issues/205)), except as the one argument of `to_jsonb`, `to_json`, `row_to_json`, `json_agg`, and `jsonb_agg` with a relation of the query itself, where a row whose columns are all `NULL` is refused because the language cannot tell it from the `NULL` row of an outer join (fork issue [#387](https://github.com/humemai/arcadedb/issues/387)), and an aggregate in a subquery that reads only columns of the outer query, which PostgreSQL computes over the outer rows (fork issue [#194](https://github.com/humemai/arcadedb/issues/194)), also when the subquery has a `FROM` clause and a query inside the aggregate reads the outer columns, and in an operand of `UNION`, `INTERSECT`, or `EXCEPT` (fork issue [#372](https://github.com/humemai/arcadedb/issues/372), `PostgreSQLOuterAggregateTest`) |
