@@ -4,7 +4,7 @@ These are the research records behind the `postgresql` query language that I pro
 
 The records are as of 2026-11-28, and the work they describe keeps moving. The scripts are kept for reading: many do not run from this branch, because run scripts, configuration files, jars, data, raw logs, and some imported modules are left out. Names such as `lane`, `compare1`, and `HUMEM_HOST_*` belong to the scheduler on my benchmark host.
 
-A [check](tools/check_records.py) runs on every pull request into this branch: no secret or home path, and every script parses. Run it by hand with `uv run python tools/check_records.py`.
+A [check](tools/check_records.py) runs on every pull request into this branch: no secret or home path, and every script parses. A second step, [`tools/reproduce.py`](tools/reproduce.py), recomputes the audit counts from the answers and checks the model-run files against their hashes. Run both by hand with `uv run python tools/check_records.py` and `uv run python tools/reproduce.py`.
 
 ## Folders
 
