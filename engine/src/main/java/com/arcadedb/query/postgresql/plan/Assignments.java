@@ -22,6 +22,7 @@ import com.arcadedb.exception.ValidationException;
 import com.arcadedb.query.postgresql.catalog.Column;
 import com.arcadedb.query.postgresql.catalog.ColumnType;
 import com.arcadedb.query.postgresql.eval.Casts;
+import com.arcadedb.query.postgresql.eval.EnumValue;
 import com.arcadedb.query.postgresql.eval.Evaluable;
 import com.arcadedb.query.postgresql.eval.ExpressionCompiler;
 import com.arcadedb.query.postgresql.eval.Json;
@@ -69,6 +70,13 @@ final class Assignments {
    */
   static void check(final PgType from, final String fromTypeName, final Column column) {
     final PgType to = typeOf(column);
+    if (to == PgType.ENUM) {
+      // a string literal is read by the input function of the type; text and the other enum types have no assignment cast to it
+      if (from == PgType.UNKNOWN || from == PgType.ENUM && column.typeName().equals(fromTypeName))
+        return;
+      throw PostgreSQLEvaluationException.mismatch("column \"" + column.name() + "\" is of type " + column.typeName()
+          + " but expression is of type " + (from == PgType.ENUM ? fromTypeName : from.displayName()));
+    }
     if (to == PgType.ARRAY || to == PgType.VECTOR) {
       if (from == PgType.UNKNOWN || (from == to && to == PgType.VECTOR) || assignableArray(from, fromTypeName, column))
         return;
@@ -140,6 +148,8 @@ final class Assignments {
       return ValueInput.toArray(value, PgType.of(column.type().elementType()));
     case VECTOR:
       return ValueInput.toVector(value);
+    case ENUM:
+      return enumLabel(value, column);
     default:
       break;
     }
@@ -154,6 +164,16 @@ final class Assignments {
     if (from.isString() && to.isString())
       return value;
     return Casts.cast(value, from, to, null);
+  }
+
+  /** What the {@code STRING} property of an enum column holds: the label, which has to be one of the type ({@code 22P02}). */
+  private static String enumLabel(final Object value, final Column column) {
+    if (value instanceof EnumValue enumValue)
+      return enumValue.label();
+    final String label = value.toString();
+    if (column.enumType() == null || column.enumType().indexOf(label) < 0)
+      throw PostgreSQLEvaluationException.invalidEnumLabel(label, column.typeName());
+    return label;
   }
 
   /**

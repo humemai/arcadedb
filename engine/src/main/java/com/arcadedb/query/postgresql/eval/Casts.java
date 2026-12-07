@@ -115,6 +115,8 @@ public final class Casts {
       return value.toString();
     case VOID:
       return "";
+    case ENUM:
+      return ((EnumValue) value).label();
     case DATE:
       return value.toString();
     case TIMESTAMP:

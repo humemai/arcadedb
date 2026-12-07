@@ -44,7 +44,9 @@ record ColumnAttributes(String dataType, String udtName, Integer characterOctetL
 
   /** The attributes of a column of a table, with its length or its precision and scale when it has them. */
   static ColumnAttributes of(final Column column) {
-    final ColumnAttributes bare = of(column.type());
+    // the type is a user-defined one that pg_type lists under the name that CREATE TYPE gave (fork issue #492)
+    final ColumnAttributes bare = column.type() == ColumnType.ENUM
+        ? new ColumnAttributes("USER-DEFINED", column.typeName(), null, null, null, null, null) : of(column.type());
     final TypeModifier modifier = column.modifier();
     if (modifier == null)
       return bare;

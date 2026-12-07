@@ -453,7 +453,7 @@ ALTER TYPE mood RENAME VALUE 'ok' TO 'fine';
 DROP TYPE IF EXISTS mood;
 ```
 
-An enum type is a list of labels in a fixed order. It is kept in the schema as the custom values of the hidden type `_postgresql_types`, which holds no record, so it is there after a restart and goes with the schema. The order is the position in that list, so `ADD VALUE ... BEFORE | AFTER` is an insert into it. The first stage holds the type itself: a column can take the type from the second stage on, and comparison and sorting by the order of the labels come in the third.
+An enum type is a list of labels in a fixed order. It is kept in the schema as the custom values of the hidden type `_postgresql_types`, which holds no record, so it is there after a restart and goes with the schema. The order is the position in that list, so `ADD VALUE ... BEFORE | AFTER` is an insert into it. A column can take the type ([below](#a-column-of-an-enum-type)). Comparison and sorting by the order of the labels are not there yet: they are refused with a hint (`m::text = 'sad'` compares the labels as text).
 
 | topic | PostgreSQL 18 | `postgresql` |
 | --- | --- | --- |
@@ -471,6 +471,37 @@ An enum type is a list of labels in a fixed order. It is kept in the schema as t
 | `CREATE TYPE ... AS (...)`, `AS RANGE`, a shell type, `ALTER TYPE ... OWNER TO`, `RENAME TO`, `SET SCHEMA`, `ADD ATTRIBUTE` | allowed | `0A000` with a hint: write `CREATE TYPE name AS ENUM`, or declare the column `jsonb`; `ALTER TYPE` adds and renames labels, and for any other change the type is dropped and made again |
 | A type in a schema other than `public` | allowed | `3F000` for a schema that is not there, as for a table |
 | The other languages | | `sql`, openCypher, and the Java API do not see an enum type. They see the hidden type `_postgresql_types` in the schema, with no record |
+
+### A column of an enum type
+
+`PostgreSQLEnumColumnTest` (against PostgreSQL 18) and `EnumColumnTest`.
+
+```sql
+CREATE TABLE person (id int PRIMARY KEY, m mood NOT NULL DEFAULT 'ok');
+ALTER TABLE person ADD COLUMN n mood;
+INSERT INTO person (id, m) VALUES (1, 'sad'), (2, 'happy'::mood);
+SELECT id, m::text FROM person;
+```
+
+The record holds the label as a `STRING` property, with a regular expression of the labels that the engine checks for every language, and a custom value that names the type. A write of the `sql` language or of the Java API with a label that the type has is a value of the column, and one with another label is refused by the engine. `ADD VALUE` changes the expression of the columns that use the type, and `RENAME VALUE` rewrites the rows that hold the label, in the same transaction.
+
+| topic | PostgreSQL 18 | `postgresql` |
+| --- | --- | --- |
+| A label that the type has not, in `INSERT`, `UPDATE`, a `DEFAULT`, or a cast `'x'::mood` (`COPY` is refused by the language for every column) | `22P02` | the same |
+| A value of another type in a column of the type (an integer, `text`, another enum type) | `42804` | the same |
+| `1::mood`, a cast from another enum type | `42846` | the same |
+| `'x'::text::mood`, a parameter | reads the label | the same |
+| `DROP TYPE` of a type that a column uses | `2BP01`, with the columns in the detail | the same |
+| `DROP TYPE ... CASCADE` | drops the columns that use the type | `0A000` with a hint: drop the table or the column first |
+| A column of `mood[]` | allowed | `0A000` with a hint: use a column of `text[]` |
+| `ALTER COLUMN ... TYPE` to or from an enum type | allowed | `0A000` with a hint: add a column of the new type, copy with `UPDATE`, drop the old column |
+| `information_schema.columns` | `data_type` is `USER-DEFINED`, `udt_name` the type | the same |
+| `pg_attribute`, `format_type` | the OID and the name of the type | the same |
+| The type of a result column on the wire | the OID of the enum type | `varchar`: the OID of an enum type is not one that a client can look up by name, and a client reads the label as text |
+| A type that PostgreSQL has not (`CREATE TABLE u (m nope)`) | `42704` | `0A000`: the language cannot tell a typo from a PostgreSQL type that it lacks. The hint says `CREATE TYPE nope AS ENUM (...)` |
+| A bare label as the operand of a function, `coalesce(m, 'ok')`, `CASE` | the label is read as the type | refused with a hint: write `'ok'::mood` |
+| `=`, `<>`, `<`, `ORDER BY`, `min`, `max`, `IN` of an enum column | allowed, in the order of the type | refused with a hint: compare the label as text. `GROUP BY` and `DISTINCT` work |
+| The other languages | | `sql` sees a `STRING` property with the labels as its regular expression |
 
 ## `CREATE EXTENSION`
 

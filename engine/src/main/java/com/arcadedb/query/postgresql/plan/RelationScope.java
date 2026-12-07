@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.postgresql.plan;
 
+import com.arcadedb.query.postgresql.catalog.EnumTypes;
 import com.arcadedb.query.postgresql.PostgreSQLAmbiguousIdentifierException;
 import com.arcadedb.query.postgresql.PostgreSQLCatalogException;
 import com.arcadedb.query.postgresql.PostgreSQLReferenceException;
@@ -263,6 +264,12 @@ public final class RelationScope implements ExpressionCompiler.Scope {
         throw "42P01".equals(notThereEither.getSqlState()) ? notHere : notThereEither;
       }
     }
+  }
+
+  @Override
+  public EnumTypes enumType(final String name) {
+    final EnumTypes found = catalog == null ? null : catalog.enumType(name);
+    return found != null || outer == null ? found : outer.enumType(name);
   }
 
   @Override

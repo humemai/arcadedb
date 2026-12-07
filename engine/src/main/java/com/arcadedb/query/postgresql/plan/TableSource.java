@@ -135,7 +135,7 @@ public final class TableSource implements RelationSource {
     for (int i = 0; i < count; i++) {
       final Column column = catalogColumns.get(i);
       types[i] = PgType.of(column.type());
-      final String typeName = column.type().isArray() ? "_" + column.type().elementType().typeName() : column.type().typeName();
+      final String typeName = column.type().isArray() ? "_" + column.type().elementType().typeName() : column.typeName();
       final RelationSource.RecordIds recordIds = column.kind() == Column.Kind.IDENTITY ? RelationSource.RecordIds.OWN
           // an end that refers to a key holds the key's value, not a record id
           : (column.kind() != Column.Kind.PROPERTY && column.endKey() == null) || column.isLink()

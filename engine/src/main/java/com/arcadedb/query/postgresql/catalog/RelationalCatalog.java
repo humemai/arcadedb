@@ -109,9 +109,13 @@ public final class RelationalCatalog {
   private final Map<String, Table> tablesByName;
   /** The views (fork issue #491), as the schema had them when the catalog was built. */
   private final List<Views>       views;
+  /** The enum types (fork issue #492) by name, as the schema had them when the catalog was built. */
+  private final Map<String, EnumTypes> enums;
 
-  private RelationalCatalog(final String databaseName, final List<Table> tables, final List<Views> views) {
+  private RelationalCatalog(final String databaseName, final List<Table> tables, final List<Views> views,
+      final Map<String, EnumTypes> enums) {
     this.databaseName = databaseName;
+    this.enums = Map.copyOf(enums);
     this.views = List.copyOf(views);
     this.tables = List.copyOf(tables);
     final Map<String, Table> byName = new LinkedHashMap<>();
@@ -138,9 +142,12 @@ public final class RelationalCatalog {
     for (final DocumentType type : types)
       tableNames.add(type.getName());
 
+    final Map<String, EnumTypes> enums = new HashMap<>();
+    for (final EnumTypes enumType : EnumTypes.all(database))
+      enums.put(enumType.name(), enumType);
     final Map<String, Draft> drafts = new LinkedHashMap<>();
     for (final DocumentType type : types)
-      drafts.put(type.getName(), draft(type, tableNames));
+      drafts.put(type.getName(), draft(type, tableNames, enums));
 
     // the tables whose record id a foreign key refers to: they list it, see the class comment. And the tables whose key an end of
     // an edge table refers to
@@ -168,7 +175,7 @@ public final class RelationalCatalog {
     for (final Draft draft : drafts.values())
       tables.add(table(draft, schema, drafts, referenced.contains(draft.name), ends.get(draft.name),
           referencedByKey.stream().anyMatch(draft.type::instanceOf)));
-    return new RelationalCatalog(database.getName(), tables, Views.all(database));
+    return new RelationalCatalog(database.getName(), tables, Views.all(database), enums);
   }
 
   /**
@@ -320,7 +327,12 @@ public final class RelationalCatalog {
       if (readable.contains(table.name()))
         visible.add(table.withForeignKeys(
             table.foreignKeys().stream().filter(key -> readable.contains(key.referencedTable())).toList()));
-    return new RelationalCatalog(databaseName, visible, views);
+    return new RelationalCatalog(databaseName, visible, views, enums);
+  }
+
+  /** The enum type of this name, {@code null} when there is none. */
+  public EnumTypes enumType(final String name) {
+    return enums.get(name);
   }
 
   public String databaseName() {
@@ -428,7 +440,7 @@ public final class RelationalCatalog {
     }
   }
 
-  private static Draft draft(final DocumentType type, final Set<String> tableNames) {
+  private static Draft draft(final DocumentType type, final Set<String> tableNames, final Map<String, EnumTypes> enums) {
     final String name = type.getName();
     final Table.Kind kind = type instanceof EdgeType ? Table.Kind.EDGE : type instanceof VertexType ? Table.Kind.VERTEX : Table.Kind.DOCUMENT;
     final EdgeType edgeType = type instanceof EdgeType edge ? edge : null;
@@ -476,6 +488,10 @@ public final class RelationalCatalog {
       if (columnType == ColumnType.TIMESTAMP && definition != null && definition.timestamptzColumns().contains(property.getName()))
         columnType = ColumnType.TIMESTAMPTZ;
       Column column = new Column(shown, columnType, !property.isNotNull(), Column.Kind.PROPERTY, property.getName(), link);
+      // a STRING property that names an enum type that is there (fork issue #492); one whose type is gone is a varchar
+      if (property.getType() == Type.STRING && property.getCustomValue(Column.ENUM_KEY) != null
+          && enums.get(property.getCustomValue(Column.ENUM_KEY).toString()) != null)
+        column = column.withEnum(enums.get(property.getCustomValue(Column.ENUM_KEY).toString()));
       // fork issue #226: the length of a varchar(n), the precision and scale of a numeric(p,s)
       if (columnType == ColumnType.VARCHAR || columnType == ColumnType.NUMERIC)
         column = column.withModifier(TypeModifier.of(property));

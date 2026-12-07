@@ -73,7 +73,9 @@ public enum ColumnType {
   DATE_ARRAY("date[]", DATE),
   TIMESTAMP_ARRAY("timestamp[]", TIMESTAMP),
   /** An {@code ARRAY_OF_FLOATS} property: a pgvector {@code vector}, a {@code float[]} of fixed length per column. */
-  VECTOR("vector");
+  VECTOR("vector"),
+  /** A {@code STRING} property that holds a label of an enum type (fork issue #492): the type is the custom value of the property. */
+  ENUM("enum");
 
   private final String     typeName;
   private final ColumnType elementType;

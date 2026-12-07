@@ -180,9 +180,14 @@ public class PostgresCatalog {
    * declared property of a table, or what the query of a materialized view projects (issue #10799).
    */
   private record Column(String name, PostgresType type, boolean notNull, Object defaultValue, Identity identity,
-      TypeModifier modifier) {
+      TypeModifier modifier, String enumName) {
     Column(final String name, final PostgresType type, final boolean notNull, final Object defaultValue) {
-      this(name, type, notNull, defaultValue, Identity.NONE, null);
+      this(name, type, notNull, defaultValue, Identity.NONE, null, null);
+    }
+
+    Column(final String name, final PostgresType type, final boolean notNull, final Object defaultValue, final Identity identity,
+        final TypeModifier modifier) {
+      this(name, type, notNull, defaultValue, identity, modifier, null);
     }
   }
 
@@ -2639,6 +2644,9 @@ public class PostgresCatalog {
         namesByRowTypeOid = new HashMap<>();
         for (final DocumentType type : sortedTypes(this))
           namesByRowTypeOid.putIfAbsent(rowTypeOidOf(type.getName()), type.getName());
+        // an enum type is named as format_type prints it too (fork issue #492)
+        for (final EnumTypes enumType : relationalEnums(this))
+          namesByRowTypeOid.putIfAbsent(enumTypeOidOf(enumType.name()), enumType.name());
       }
       return namesByRowTypeOid.get(oid);
     }
@@ -3095,14 +3103,19 @@ public class PostgresCatalog {
         final Row row = relationRow(context, type)//
             .with("pg_attribute", attributeValues(oidOf(type.getName()), column.name(), ordinal, pgType, notNull,
                 attributeDefault != null, local, inheritedCount, identity, typeModifierOf(column.modifier())));
+        if (column.enumName() != null)
+          // a column of an enum type is of that type: its OID, its size of four bytes (fork issue #492)
+          row.with("pg_attribute", "atttypid", enumTypeOidOf(column.enumName()), "attlen", 4, "attbyval", Boolean.TRUE);
         if (table)
           row.with("information_schema.columns", "table_catalog", schema, "table_schema", schema, "table_name",
                 type.getName(), "column_name", column.name(), "ordinal_position", ordinal,//
                 "column_default", defaultValue == null ? null : defaultValue.toString(),//
                 // data_type is the SQL standard name and udt_name the pg_type one: PostgreSQL keeps the two apart, and an
                 // array is the literal ARRAY in the first (its element type is another relation's business) - issue #10370
-                "is_nullable", notNull ? "NO" : "YES", "data_type", pgType.isArrayType() ? "ARRAY" : pgType.sqlName(),
-                "udt_catalog", schema, "udt_schema", PG_CATALOG_SCHEMA, "udt_name", pgType.typeName,
+                "is_nullable", notNull ? "NO" : "YES", "data_type",
+                column.enumName() != null ? "USER-DEFINED" : pgType.isArrayType() ? "ARRAY" : pgType.sqlName(),
+                "udt_catalog", schema, "udt_schema", column.enumName() != null ? schema : PG_CATALOG_SCHEMA, "udt_name",
+                column.enumName() != null ? column.enumName() : pgType.typeName,
                 // the record id of the language is GENERATED ALWAYS AS IDENTITY: the engine gives it and a statement cannot
                 "is_identity", identity == Identity.NONE ? "NO" : "YES", "identity_generation",
                 identity.generation(), "is_generated", "NEVER", "is_updatable", "YES",//
@@ -3126,7 +3139,10 @@ public class PostgresCatalog {
 
         // The type row a client joins pg_attribute to in order to name the column's type. It describes the
         // column's own type, which is the only reading of that join that makes sense.
-        rows.add(describeType(row, pgType).complete());
+        describeType(row, pgType);
+        if (column.enumName() != null)
+          row.of("pg_type").putAll(enumTypeColumns(column.enumName()));
+        rows.add(row.complete());
       }
     }
 
@@ -3588,7 +3604,8 @@ public class PostgresCatalog {
       // pg_attrdef holds the default that information_schema.columns of the language shows, whatever the type (fork issues
       // #221 and #378): a client that reads none concludes that the column has none
       columns.add(new Column(column.name(), PostgresLanguageAnswer.wireType(column.type().typeName()), !column.nullable(),
-          column.defaultText(), Identity.of(column), column.modifier()));
+          column.defaultText(), Identity.of(column), column.modifier(),
+          column.type() == com.arcadedb.query.postgresql.catalog.ColumnType.ENUM ? column.typeName() : null));
     return columns;
   }
 

@@ -129,6 +129,11 @@ public class PostgreSQLEvaluationException extends CommandExecutionException imp
     return new PostgreSQLEvaluationException("22P02", "invalid input syntax for type " + type.displayName() + ": \"" + text + "\"");
   }
 
+  /** {@code 22P02}: the text is not a label of the enum type, {@code invalid input value for enum mood: "x"}. */
+  public static PostgreSQLEvaluationException invalidEnumLabel(final String label, final String type) {
+    return new PostgreSQLEvaluationException("22P02", "invalid input value for enum " + type + ": \"" + label + "\"");
+  }
+
   /**
    * The language has no operator for these operands. {@code 42883}: {@code operator does not exist: integer = text}; or
    * {@code 0A000} when PostgreSQL has one, see {@link PostgreSQLBuiltins}.

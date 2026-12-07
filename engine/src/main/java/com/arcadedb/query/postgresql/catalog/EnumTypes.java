@@ -20,6 +20,7 @@ package com.arcadedb.query.postgresql.catalog;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.query.postgresql.eval.EnumValue;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.serializer.json.JSONArray;
@@ -95,8 +96,44 @@ public record EnumTypes(String name, List<String> labels) {
   }
 
   /** The position of the label in the order of the type, {@code -1} when it is none of the labels. */
+  /** The properties of the schema that hold a value of the enum type of this name, as {@code type.property}. */
+  public static java.util.List<Use> columnsOf(final Database database, final String name) {
+    final java.util.List<Use> found = new java.util.ArrayList<>();
+    for (final com.arcadedb.schema.DocumentType type : database.getSchema().getTypes())
+      for (final com.arcadedb.schema.Property property : type.getProperties())
+        if (property.getType() == com.arcadedb.schema.Type.STRING && name.equals(property.getCustomValue(Column.ENUM_KEY)))
+          found.add(new Use(type.getName(), property));
+    return found;
+  }
+
+  /** A column that holds the type: its table and its property. */
+  public record Use(String table, com.arcadedb.schema.Property property) {
+  }
+
+  /** Makes the engine's check of every column of this type say the labels of the definition (the check all languages share). */
+  public void applyToColumns(final Database database) {
+    for (final Use use : columnsOf(database, name))
+      use.property().setRegexp(pattern());
+  }
+
   public int indexOf(final String label) {
     return labels.indexOf(label);
+  }
+
+  /** The value of a label: a label that the type does not have, as a record of another language may hold, sorts last. */
+  public EnumValue valueOf(final String label) {
+    final int at = labels.indexOf(label);
+    return new EnumValue(name, label, at < 0 ? labels.size() : at);
+  }
+
+  /** The pattern of the property that keeps a column to the labels of the type: the engine checks it for every language. */
+  public String pattern() {
+    if (labels.isEmpty())
+      return "(?!)";
+    final StringBuilder pattern = new StringBuilder("(?:");
+    for (int i = 0; i < labels.size(); i++)
+      pattern.append(i > 0 ? "|" : "").append(java.util.regex.Pattern.quote(labels.get(i)));
+    return pattern.append(')').toString();
   }
 
   /** The text kept in the custom value. */

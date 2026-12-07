@@ -245,7 +245,7 @@ public final class InformationSchema {
         rows.add(row(view, db, RelationalCatalog.SCHEMA, table.name(), column.name(), position, column.defaultText(),
             yesNo(column.nullable()), a.dataType(), ColumnAttributes.characterMaximumLength(column), a.characterOctetLength(),
             a.numericPrecision(), a.numericPrecisionRadix(), a.numericScale(),
-            a.datetimePrecision(), null, null, null, null, null, null, null, null, null, null, null, db, PG_CATALOG, a.udtName(), null,
+            a.datetimePrecision(), null, null, null, null, null, null, null, null, null, null, null, db, column.type() == ColumnType.ENUM ? RelationalCatalog.SCHEMA : PG_CATALOG, a.udtName(), null,
             null, null, null, Integer.toString(position), "NO", yesNo(generation != null), generation, counted ? "1" : null,
             counted ? "1" : null, counted ? largest(column.type()) : null, counted ? "1" : null, "NO", "NEVER", null, "YES"));
       }

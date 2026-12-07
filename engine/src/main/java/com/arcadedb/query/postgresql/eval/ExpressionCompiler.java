@@ -36,6 +36,7 @@ import com.arcadedb.query.postgresql.ast.Statement;
 import com.arcadedb.query.postgresql.ast.TableReference;
 import com.arcadedb.query.postgresql.ast.WithStatement;
 import com.arcadedb.query.postgresql.ast.TypeName;
+import com.arcadedb.query.postgresql.catalog.EnumTypes;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.serializer.json.JSONObject;
 
@@ -118,6 +119,11 @@ public final class ExpressionCompiler {
      * expression and an aggregate from the group row.
      */
     default Evaluable intercept(final Expression expression, final ExpressionCompiler compiler) {
+      return null;
+    }
+
+    /** The enum type of this name (fork issue #492), {@code null} when there is none or this scope has no catalog to ask. */
+    default EnumTypes enumType(final String name) {
       return null;
     }
 
@@ -2371,6 +2377,9 @@ public final class ExpressionCompiler {
     final TypeName name = e.type();
     if (isRegclass(name))
       return regclass("regclass", compile(e.operand()), true);
+    final EnumTypes enumType = enumTypeOf(name);
+    if (enumType != null)
+      return enumCast(e, enumType);
     final PgType target = PgType.byName(name.name());
     if (target == PgType.INTERVAL)
       return intervalCast(e);
@@ -2416,6 +2425,46 @@ public final class ExpressionCompiler {
     if (operand instanceof Evaluable.Constant constant)
       return new Evaluable.Constant(target, Casts.cast(constant.value(), from, target, typmod));
     return new Evaluable.Node(target, row -> Casts.cast(operand.eval(row), from, target, typmod), operand);
+  }
+
+  /** The enum type of this name that the scope knows (fork issue #492), {@code null} for none. */
+  public EnumTypes enumType(final String name) {
+    return scope.enumType(name);
+  }
+
+  /** The enum type that a type name names (fork issue #492), {@code null} for any other name. */
+  private EnumTypes enumTypeOf(final TypeName name) {
+    if (name.arrayDimensions() > 0 || name.name().isEmpty() || name.name().size() > 2
+        || name.name().size() == 2 && !"public".equals(name.name().get(0)))
+      return null;
+    return scope.enumType(name.name().get(name.name().size() - 1));
+  }
+
+  /**
+   * {@code 'sad'::mood}: the label read by the input function of the enum type ({@code 22P02} for a label it has not), from a
+   * string constant or a text. Any other type has no cast to an enum type.
+   */
+  private Evaluable enumCast(final Expression.Cast e, final EnumTypes enumType) {
+    if (!e.type().modifiers().isEmpty())
+      throw new PostgreSQLEvaluationException("42601", "type modifier is not allowed for type \"" + enumType.name() + "\"");
+    final Evaluable operand = compile(e.operand());
+    final PgType from = operand.type();
+    if (from != PgType.ENUM && from != PgType.UNKNOWN && !from.isString())
+      throw new PostgreSQLEvaluationException("42846", "cannot cast type " + operand.typeName() + " to " + enumType.name());
+    if (from == PgType.ENUM && !enumType.name().equals(operand.typeName()))
+      throw new PostgreSQLEvaluationException("42846", "cannot cast type " + operand.typeName() + " to " + enumType.name());
+    final Evaluable.RowFunction read = row -> {
+      final Object value = operand.eval(row);
+      if (value == null || value instanceof EnumValue)
+        return value;
+      final String label = value.toString();
+      if (enumType.indexOf(label) < 0)
+        throw PostgreSQLEvaluationException.invalidEnumLabel(label, enumType.name());
+      return enumType.valueOf(label);
+    };
+    if (operand instanceof Evaluable.Constant constant)
+      return new Evaluable.Constant(PgType.ENUM, read.apply(null), null, enumType.name()); // the name rides as typeName
+    return new Evaluable.Node(PgType.ENUM, enumType.name(), read, operand);
   }
 
   /**

@@ -136,9 +136,13 @@ public final class CreateTablePlan {
    * The type of a column, in the engine and in the view; {@code dimensions} is 0 unless the column is a {@code vector(n)}, and
    * {@code modifier} is {@code null} unless it is a {@code varchar(n)} or a {@code numeric(p,s)}.
    */
-  record Mapped(ColumnType type, Type engine, String ofType, int dimensions, TypeModifier modifier) {
+  record Mapped(ColumnType type, Type engine, String ofType, int dimensions, TypeModifier modifier, EnumTypes enumType) {
     Mapped(final ColumnType type, final Type engine, final String ofType, final int dimensions) {
-      this(type, engine, ofType, dimensions, null);
+      this(type, engine, ofType, dimensions, null, null);
+    }
+
+    Mapped(final ColumnType type, final Type engine, final String ofType, final int dimensions, final TypeModifier modifier) {
+      this(type, engine, ofType, dimensions, modifier, null);
     }
   }
 
@@ -556,7 +560,7 @@ public final class CreateTablePlan {
     if (name.startsWith("@"))
       throw unsupported("A column name that starts with @", column.position());
     final Mapped serial = serialType(column.type());
-    final Spec spec = new Spec(name, column.position(), serial != null ? serial : type(column.type()));
+    final Spec spec = new Spec(name, column.position(), serial != null ? serial : type(database, column.type()));
     if (columns.put(name, spec) != null)
       throw new PostgreSQLEvaluationException("42701", "column \"" + name + "\" specified more than once");
     if (serial != null) {
@@ -826,7 +830,7 @@ public final class CreateTablePlan {
     return "nextval('" + sequence.replace("'", "''") + "'::regclass)";
   }
 
-  static Mapped type(final TypeName type) {
+  static Mapped type(final Database database, final TypeName type) {
     final List<String> parts = type.name();
     final String name = parts.get(parts.size() - 1);
     if (parts.size() > 2 || parts.size() == 2 && !"pg_catalog".equals(parts.get(0)) && !RelationalCatalog.SCHEMA.equals(parts.get(0))
@@ -858,8 +862,13 @@ public final class CreateTablePlan {
       throw new PostgreSQLFeatureNotSupportedException("A column of type timestamptz[] is not supported by the postgresql"
           + " language: write timestamp[] and keep its times in UTC (" + type.position() + ")");
     final Mapped mapped = array ? arrayType(name) : scalarType(name);
-    if (mapped == null)
+    if (mapped == null) {
+      // an enum type of the language (fork issue #492), held as the label in a STRING property
+      final EnumTypes enumType = array || database == null ? null : EnumTypes.find(database, name);
+      if (enumType != null)
+        return new Mapped(ColumnType.ENUM, Type.STRING, null, 0, null, enumType);
       throw unsupportedType(type);
+    }
     return mapped;
   }
 
@@ -906,7 +915,11 @@ public final class CreateTablePlan {
   }
 
   private static PostgreSQLFeatureNotSupportedException unsupportedType(final TypeName type) {
-    return unsupported("A column of type " + String.join(".", type.name()) + "[]".repeat(type.arrayDimensions()), type.position());
+    final String written = String.join(".", type.name()) + "[]".repeat(type.arrayDimensions());
+    return type.arrayDimensions() > 0 ? unsupported("A column of type " + written, type.position())
+        : new PostgreSQLFeatureNotSupportedException("A column of type " + written + " is not supported by the postgresql language ("
+            + type.position() + ")", "Make the type first with CREATE TYPE " + written + " AS ENUM ('a', 'b') if it is a set of labels,"
+            + " or declare the column text, jsonb or another type of the language");
   }
 
   // ------------------------------------------------------------------------------------------------ defaults
@@ -929,15 +942,19 @@ public final class CreateTablePlan {
     }
     // gen_random_uuid()::text, which a text column takes as its default
     if (literal instanceof Expression.Cast cast && isRandomUuid(cast.operand()) && cast.type().modifiers().isEmpty()
-        && cast.type().arrayDimensions() == 0 && TEXTS.contains(type(cast.type()).type())) {
-      final ColumnType written = type(cast.type()).type();
+        && cast.type().arrayDimensions() == 0 && TEXTS.contains(type(database, cast.type()).type())) {
+      final ColumnType written = type(database, cast.type()).type();
       readUuidDefault(spec, "(gen_random_uuid())::" + ContainerDefaults.typeName(written), TEXTS.contains(type), PgType.of(written));
       return;
     }
     // 'text'::the_type_of_the_column says what the bare string says
     if (literal instanceof Expression.Cast cast && cast.operand() instanceof Expression.StringLiteral operand
-        && cast.type().modifiers().isEmpty() && type(cast.type()).type() == type)
+        && cast.type().modifiers().isEmpty() && type(database, cast.type()).type() == type)
       literal = operand;
+    if (type == ColumnType.ENUM) {
+      readEnumDefault(spec, literal);
+      return;
+    }
     if (ContainerDefaults.isEmptyArray(literal)) {
       readEmptyArrayDefault(spec, (Expression.Cast) literal);
       return;
@@ -996,6 +1013,23 @@ public final class CreateTablePlan {
     spec.defaultText = defaultText(literal, type, value);
   }
 
+  /** {@code DEFAULT 'sad'} or {@code DEFAULT 'sad'::mood} on a column of an enum type, which PostgreSQL shows as {@code 'sad'::mood}. */
+  private static void readEnumDefault(final Spec spec, final Expression written) {
+    final EnumTypes enumType = spec.mapped.enumType();
+    Expression literal = written;
+    if (literal instanceof Expression.Cast cast && cast.operand() instanceof Expression.StringLiteral operand
+        && cast.type().modifiers().isEmpty() && cast.type().arrayDimensions() == 0
+        && enumType.name().equals(cast.type().name().get(cast.type().name().size() - 1)))
+      literal = operand;
+    if (!(literal instanceof Expression.StringLiteral text))
+      throw unsupported("A DEFAULT of an enum column that is not one of its labels as a string", written.position());
+    if (enumType.indexOf(text.value()) < 0)
+      throw PostgreSQLEvaluationException.invalidEnumLabel(text.value(), enumType.name());
+    spec.hasDefault = true;
+    spec.defaultValue = text.value();
+    spec.defaultText = "'" + text.value().replace("'", "''") + "'::" + enumType.name();
+  }
+
   /**
    * A constant default as a column with a length, or a precision and a scale, takes it. PostgreSQL makes the table with a
    * default that does not fit and refuses each row that takes it, which the language says at {@code CREATE TABLE} instead.
@@ -1039,7 +1073,7 @@ public final class CreateTablePlan {
   /** {@code DEFAULT ARRAY[]::text[]}, whose type has to be the one of the column. */
   private static void readEmptyArrayDefault(final Spec spec, final Expression.Cast cast) {
     final ColumnType type = spec.mapped.type();
-    final Mapped written = type(cast.type());
+    final Mapped written = type(null, cast.type());
     if (written.type() != type) {
       if (!type.isArray())
         throw PostgreSQLEvaluationException.mismatch("column \"" + spec.name + "\" is of type " + ContainerDefaults.typeName(type)
@@ -1295,6 +1329,11 @@ public final class CreateTablePlan {
     }
     if (mapped.type() == ColumnType.UUID)
       property.setRegexp(UUID_PATTERN);
+    if (mapped.enumType() != null) {
+      // the labels of the type, which the engine checks for every language, and the type, which the catalogs show (fork issue #492)
+      property.setRegexp(mapped.enumType().pattern());
+      property.setCustomValue(Column.ENUM_KEY, mapped.enumType().name());
+    }
     if (mapped.modifier() != null)
       // fork issue #226: the engine applies it to the writes of every language
       property.setCustomValue(TypeModifier.CUSTOM_KEY, mapped.modifier().declaration());
