@@ -58,7 +58,7 @@ DROP TABLE no_such_table
 SELECT 1 FROM customers WHERE id IN ()
 --@ errors-29 SAME
 UPDATE customers SET nope = 1
---@ errors-30 SAME
+--@ errors-30 REFUSED-EXPECTED issue:#488 an array subscript is refused with 0A000
 SELECT (ARRAY[1, 2])[3], (ARRAY[1, 2])[0]
 --@ errors-31 SAME
 SELECT 1; SELECT 2
