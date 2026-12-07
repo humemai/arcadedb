@@ -62,7 +62,9 @@ public enum PgType {
   FLOAT8("float8"), TEXT("text"), VARCHAR("varchar"), DATE("date"), TIMESTAMP("timestamp"), JSONB("jsonb"), BYTEA("bytea"),
   ARRAY("array"), VECTOR("vector"), INTERVAL("interval"), TIMESTAMPTZ("timestamptz"), UUID("uuid"), JSON("json"),
   /** The value of a function that answers nothing, as {@code pg_advisory_lock} (fork issue #422): written as the empty text. */
-  VOID("void");
+  VOID("void"),
+  /** A value of an enum type (fork issue #492), an {@link EnumValue}: the name of the type is the type name of the expression. */
+  ENUM("enum");
 
   private final String typeName;
 
@@ -143,6 +145,7 @@ public enum PgType {
       case JSONB -> JSONB;
       case JSON -> JSON;
       case VECTOR -> VECTOR;
+      case ENUM -> ENUM;
       default -> ARRAY;
     };
   }

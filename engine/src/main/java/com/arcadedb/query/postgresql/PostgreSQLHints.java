@@ -71,6 +71,7 @@ public final class PostgreSQLHints {
     rule("of the query around an EXISTS", "Join the table instead of reading its column from inside the EXISTS");
     rule("An aggregate over columns of the outer query", "Compute the aggregate in the outer query and compare with its result");
     rule("ORDER BY clause: only result column names", "Order by a result column name, or select the expression as a column");
+    rule("ORDER BY a value of type enum", "Order by the label as text, ORDER BY m::text, which is alphabetical, not the order of the type");
     rule("ORDER BY a value of type jsonb", "Order by a value taken from it, as in ORDER BY (value->>'a')::numeric");
     rule("ORDER BY a value of type", NO_WAY + ": sort the rows in your program");
     rule("which EXISTS can express", "Write it with NOT EXISTS: for a < ALL (SELECT b FROM t) write NOT EXISTS"
@@ -136,6 +137,7 @@ public final class PostgreSQLHints {
     rule("The type interval", "Name one field, as in interval '1 day'");
     rule("This form of a", "Write the value in ISO 8601 form, such as 2026-11-27 or 2026-11-27 12:00:00");
     // operators, functions and types
+    rule("not supported for type enum", "Compare the label as text, as in m::text = 'sad'");
     rule("not supported for type jsonb", "Compare a value taken from it, as in (value->>'a')::numeric > 5");
     for (final String match : new String[] { "~", "~*", "!~", "!~*" })
       rule("The operator " + match + " is not supported", "Match with LIKE or ILIKE");
@@ -144,6 +146,7 @@ public final class PostgreSQLHints {
     rule("The function", IN_THE_PROGRAM);
     rule("Comparing values of type", NO_WAY + ": compare the values in your program");
     rule("The text form of a value of type", IN_THE_PROGRAM);
+    rule("A value of type enum cannot be written as a literal", "Write the constant with its type, as in 'ok'::mood");
     rule("cannot be written as a literal", "Send the value as a parameter");
     rule("NaN and Infinity", "Use double precision for NaN and Infinity");
     rule("numeric ^ numeric", "Cast to double precision, as in x::double precision ^ y");

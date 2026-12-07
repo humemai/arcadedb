@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.postgresql.plan;
 
+import com.arcadedb.query.postgresql.catalog.EnumTypes;
 import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
 import com.arcadedb.query.postgresql.PostgreSQLReferenceException;
 import com.arcadedb.query.postgresql.ast.Expression;
@@ -46,6 +47,11 @@ final class UnreadableScope implements ExpressionCompiler.Scope {
   /** Whether no column of any query around can be read, so that the subquery is planned as a query of its own. */
   boolean readsNothing() {
     return beyond == null;
+  }
+
+  @Override
+  public EnumTypes enumType(final String name) {
+    return around.enumType(name);
   }
 
   @Override

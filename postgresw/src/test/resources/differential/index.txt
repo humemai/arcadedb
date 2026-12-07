@@ -17,5 +17,6 @@ txn.sql
 txn-savepoint.sql
 txn-isolation.sql
 ddl.sql
+enums.sql
 agent-fit.sql
 tpch.sql

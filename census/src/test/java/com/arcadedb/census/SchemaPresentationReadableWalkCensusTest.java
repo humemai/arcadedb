@@ -156,6 +156,9 @@ class SchemaPresentationReadableWalkCensusTest {
       Map.entry("query/postgresql/catalog/TablesSetAside#dropLeftovers",
           "runs when the database opens, with no caller: drops the tables that a message of the postgresql language set aside and"
               + " a stopped server left (fork issue #339), and answers nothing"),
+      Map.entry("query/postgresql/catalog/EnumTypes#columnsOf",
+          "finds the columns that hold an enum type, for the DROP TYPE guard and for ADD VALUE and RENAME VALUE: DDL of a user "
+              + "granted UPDATE_SCHEMA, and the answer is a count or the columns of the type that the statement itself names (fork issue #492)"),
       Map.entry("query/postgresql/catalog/RelationalCatalog#of",
           "the relational view the postgresql binder resolves names against, whose records are read through the per-bucket gate: "
               + "information_schema and the wire catalog present only RelationalCatalog#readableBy of it"),

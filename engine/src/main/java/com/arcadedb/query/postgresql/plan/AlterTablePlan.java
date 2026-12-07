@@ -436,7 +436,12 @@ public final class AlterTablePlan {
         throw new PostgreSQLEvaluationException("42704",
             "type \"" + change.type().name().get(change.type().name().size() - 1) + "\" does not exist");
       final CreateTablePlan.Spec spec = new CreateTablePlan.Spec(property, statement.position(),
-          CreateTablePlan.type(change.type()));
+          CreateTablePlan.type(database, change.type()));
+      if ((spec.mapped.enumType() != null || column.type() == ColumnType.ENUM) && !(change.using() == null
+          && spec.mapped.enumType() != null && spec.mapped.enumType().name().equals(column.typeName())))
+        throw refused("ALTER COLUMN TYPE to or from an enum type,", statement.position(),
+            "Add a column of the new type, copy the values with UPDATE (SET new_column = old_column::text::" + (spec.mapped.enumType() != null ? spec.mapped.enumType().name() : "the_type")
+                + "), and drop the old column");
       final Column target = Column.declaration(property, spec.mapped.type()).withModifier(spec.mapped.modifier());
       final PropertySnapshot before = PropertySnapshot.of(type.getPropertyIfExists(property));
       if (change.using() == null && spec.mapped.type() == column.type()
@@ -683,7 +688,7 @@ public final class AlterTablePlan {
     }
     final CreateTablePlan.Mapped serial = CreateTablePlan.serialType(column.type());
     final CreateTablePlan.Spec spec = new CreateTablePlan.Spec(name, column.position(),
-        serial != null ? serial : CreateTablePlan.type(column.type()));
+        serial != null ? serial : CreateTablePlan.type(database, column.type()));
     // as in CREATE TABLE: serial is a default of its own and says NOT NULL
     if (serial != null) {
       spec.counted = CreateTablePlan.Counted.SERIAL;
@@ -1773,7 +1778,8 @@ public final class AlterTablePlan {
   private Object stored(final Table table, final CreateTablePlan.Spec spec, final Object value, final PgType from) {
     final ColumnType type = spec.mapped.type();
     final Column column = Column.declaration(spec.name, type).withModifier(spec.mapped.modifier());
-    final Object converted = Assignments.convert(value, from, column);
+    final Column typed = spec.mapped.enumType() == null ? column : column.withEnum(spec.mapped.enumType());
+    final Object converted = Assignments.convert(value, from, typed);
     if (converted instanceof OffsetDateTime instant)
       return instant.withOffsetSameInstant(ZoneOffset.UTC).toLocalDateTime();
     return StoredValues.applies(column) ? StoredValues.of(database, table, column, converted) : converted;
@@ -1860,7 +1866,7 @@ public final class AlterTablePlan {
       hint = "Drop the column in the sql language, where FORCE also drops its indexes: {sql}DROP PROPERTY `"
           + table.documentType().getName() + "`.`" + (column == null ? drop.column().value() : column.name()) + "` FORCE";
     } else if (statement.actions().get(0) instanceof AlterTableStatement.AddColumn add) {
-      final CreateTablePlan.Mapped mapped = CreateTablePlan.type(add.column().type());
+      final CreateTablePlan.Mapped mapped = CreateTablePlan.type(database, add.column().type());
       hint = "Add the column in the sql language: {sql}CREATE PROPERTY `" + table.documentType().getName() + "`.`"
           + add.column().name().value() + "` " + mapped.engine().name() + (mapped.ofType() == null ? "" : " OF " + mapped.ofType());
     }

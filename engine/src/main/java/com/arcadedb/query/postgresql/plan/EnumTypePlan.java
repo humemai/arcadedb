@@ -20,6 +20,9 @@ package com.arcadedb.query.postgresql.plan;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.Document;
+import com.arcadedb.database.MutableDocument;
+import com.arcadedb.database.Record;
 import com.arcadedb.query.postgresql.PostgreSQLAmbiguousIdentifierException;
 import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
 import com.arcadedb.query.postgresql.ast.AlterTypeStatement;
@@ -31,11 +34,13 @@ import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.catalog.Sequences;
 import com.arcadedb.query.postgresql.catalog.Views;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
+import com.arcadedb.schema.Property;
 import com.arcadedb.security.SecurityDatabaseUser;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
 
@@ -119,6 +124,11 @@ public final class EnumTypePlan {
     before = type;
     after = new EnumTypes(name, labels);
     EnumTypes.put(database, after);
+    // the columns of the type: the check of the engine says the new labels, and a renamed label is rewritten in the rows that hold it
+    after.applyToColumns(database);
+    if (statement.kind() == AlterTypeStatement.Kind.RENAME_VALUE)
+      for (final EnumTypes.Use use : EnumTypes.columnsOf(database, name))
+        renameIn(use, statement.label(), statement.renamedTo());
     return answer("ALTER TYPE " + name);
   }
 
@@ -128,8 +138,30 @@ public final class EnumTypePlan {
       return;
     if (before == null)
       EnumTypes.remove(database, after.name());
-    else
+    else {
       EnumTypes.put(database, before);
+      before.applyToColumns(database);
+    }
+  }
+
+  /** The rows of a column that hold the old label hold the new one: the engine keeps the label, not a number. */
+  private void renameIn(final EnumTypes.Use use, final String from, final String to) {
+    final String table = use.table();
+    final Property property = use.property();
+    final List<MutableDocument> rows = new ArrayList<>();
+    final Iterator<Record> all = database.iterateType(table, true);
+    while (all.hasNext()) {
+      final Record record = all.next();
+      if (record instanceof Document document && from.equals(document.getString(property.getName())))
+        rows.add(document.modify());
+    }
+    // a transaction of its own, which joins the one of a transaction block
+    database.transaction(() -> {
+      for (final MutableDocument row : rows) {
+        row.set(property.getName(), to);
+        row.save();
+      }
+    });
   }
 
   private String typeName(final List<Name> written, final SourcePosition position) {

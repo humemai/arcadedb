@@ -37,6 +37,7 @@ import com.arcadedb.query.postgresql.ast.UpdateStatement;
 import com.arcadedb.query.postgresql.ast.WithStatement;
 import com.arcadedb.query.postgresql.ast.WriteStatement;
 import com.arcadedb.query.postgresql.catalog.Column;
+import com.arcadedb.query.postgresql.catalog.EnumTypes;
 import com.arcadedb.query.postgresql.catalog.Identifier;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.catalog.Table;
@@ -1324,6 +1325,11 @@ public class SelectPlanner {
     }
 
     @Override
+    public EnumTypes enumType(final String name) {
+      return inner.enumType(name);
+    }
+
+    @Override
     public boolean shows(final Name column) {
       return inner.shows(column) || outer.shows(column);
     }
@@ -1752,6 +1758,11 @@ public class SelectPlanner {
     }
 
     @Override
+    public EnumTypes enumType(final String name) {
+      return inputCompiler.enumType(name);
+    }
+
+    @Override
     public boolean shows(final Name column) {
       return inputCompiler.shows(column);
     }
@@ -2055,6 +2066,11 @@ public class SelectPlanner {
     @Override
     public List<Name> rowColumns(final Name relation) {
       return base.rowColumns(relation);
+    }
+
+    @Override
+    public EnumTypes enumType(final String name) {
+      return base.enumType(name);
     }
 
     @Override

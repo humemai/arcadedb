@@ -123,6 +123,9 @@ class ColumnTypeWireParityTest {
       // the wire module has no vector type yet
       if (type == ColumnType.VECTOR)
         continue;
+      // an enum column has the OID of its own type in pg_attribute and is announced as varchar in a result (fork issue #492)
+      if (type == ColumnType.ENUM)
+        continue;
       if (type.isArray()) {
         final PostgresType element = PostgresType.byName(type.elementType().typeName());
         assertThat(element).as(type.typeName()).isNotNull();

@@ -120,8 +120,7 @@ class PostgreSQLEnumTypeTest extends PostgreSQLSideBySideTestBase {
         both(postgres, arcade, "DROP TYPE gone");
         postgres.rollback();
         arcade.rollback();
-        // the take-back is made by the next statement of the language
-        run(arcade, "SELECT 1");
+        // a catalog read right after the rollback shows the rolled-back state, with no statement of the language in between
         sameValues(postgres, arcade, "SELECT t.typname, e.enumlabel FROM pg_enum e JOIN pg_type t ON t.oid = e.enumtypid"
             + " ORDER BY t.typname, e.enumsortorder");
         both(postgres, arcade, "ALTER TYPE kept ADD VALUE 'c' BEFORE 'b'");

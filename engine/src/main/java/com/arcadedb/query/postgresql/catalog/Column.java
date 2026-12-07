@@ -52,6 +52,9 @@ public final class Column {
     PROPERTY
   }
 
+  /** The custom value of the property of an enum column: the name of its type (fork issue #492). */
+  public static final String ENUM_KEY   = "postgresql_enum";
+
   public static final String ID         = "id";
   public static final String RID        = "rid";
   public static final String SOURCE_ID  = "source_id";
@@ -71,6 +74,7 @@ public final class Column {
   private final EndKey     endKey;
   /** the length of a {@code varchar(n)} or the precision and scale of a {@code numeric(p,s)}, {@code null} for none */
   private final TypeModifier modifier;
+  private final EnumTypes   enumType;
 
   /** The generation of an identity column that takes no value of a statement. */
   public static final String ALWAYS     = "ALWAYS";
@@ -79,12 +83,13 @@ public final class Column {
 
   Column(final String name, final ColumnType type, final boolean nullable, final Kind kind, final String property,
       final boolean link) {
-    this(name, type, nullable, kind, property, link, false, true, null, null, null, null);
+    this(name, type, nullable, kind, property, link, false, true, null, null, null, null, null);
   }
 
   private Column(final String name, final ColumnType type, final boolean nullable, final Kind kind, final String property,
       final boolean link, final boolean hidden, final boolean listed, final String defaultText, final String identity,
-      final EndKey endKey, final TypeModifier modifier) {
+      final EndKey endKey, final TypeModifier modifier, final EnumTypes enumType) {
+    this.enumType = enumType;
     this.endKey = endKey;
     this.modifier = modifier;
     this.name = Objects.requireNonNull(name);
@@ -109,33 +114,49 @@ public final class Column {
 
   /** The same column, not nullable: a property that is the primary key of its table. */
   Column notNull() {
-    return new Column(name, type, false, kind, property, link, hidden, listed, defaultText, identity, endKey, modifier);
+    return new Column(name, type, false, kind, property, link, hidden, listed, defaultText, identity, endKey, modifier, enumType);
   }
 
   /** The same column, hidden: see {@link #isHidden()} and, for {@code listInCatalog}, {@link #isListed()}. */
   Column hide(final boolean listInCatalog) {
-    return new Column(name, type, nullable, kind, property, link, true, listInCatalog, defaultText, identity, endKey, modifier);
+    return new Column(name, type, nullable, kind, property, link, true, listInCatalog, defaultText, identity, endKey, modifier, enumType);
   }
 
   /** The same column with the text that {@code column_default} shows for it. */
   Column withDefaultText(final String text) {
-    return new Column(name, type, nullable, kind, property, link, hidden, listed, text, identity, endKey, modifier);
+    return new Column(name, type, nullable, kind, property, link, hidden, listed, text, identity, endKey, modifier, enumType);
   }
 
   /** The same column as an identity column, {@value #ALWAYS} or {@value #BY_DEFAULT} (fork issue #221). */
   Column withIdentity(final String generation) {
-    return new Column(name, type, nullable, kind, property, link, hidden, listed, defaultText, generation, endKey, modifier);
+    return new Column(name, type, nullable, kind, property, link, hidden, listed, defaultText, generation, endKey, modifier, enumType);
   }
 
   /** The same column with a length, or a precision and a scale (fork issue #226). */
   public Column withModifier(final TypeModifier declared) {
-    return new Column(name, type, nullable, kind, property, link, hidden, listed, defaultText, identity, endKey, declared);
+    return new Column(name, type, nullable, kind, property, link, hidden, listed, defaultText, identity, endKey, declared, enumType);
   }
 
   /**
    * The length of a {@code varchar(n)} column, or the precision and scale of a {@code numeric(p,s)} column, {@code null} when the
    * column has neither (fork issue #226).
    */
+  /** The same column, of an enum type (fork issue #492). */
+  public Column withEnum(final EnumTypes declared) {
+    return new Column(name, ColumnType.ENUM, nullable, kind, property, link, hidden, listed, defaultText, identity, endKey, modifier,
+        declared);
+  }
+
+  /** The enum type of the column, {@code null} for a column of any other type. */
+  public EnumTypes enumType() {
+    return enumType;
+  }
+
+  /** The name of the type as {@code pg_type.typname} names it: the enum type for an enum column. */
+  public String typeName() {
+    return enumType != null ? enumType.name() : type.typeName();
+  }
+
   public TypeModifier modifier() {
     return modifier;
   }
@@ -155,7 +176,7 @@ public final class Column {
 
   /** The same end of a link table, which refers to a key and has its type. */
   Column referringTo(final EndKey key, final ColumnType keyType) {
-    return new Column(name, keyType, nullable, kind, property, link, hidden, listed, defaultText, identity, key, modifier);
+    return new Column(name, keyType, nullable, kind, property, link, hidden, listed, defaultText, identity, key, modifier, enumType);
   }
 
   /**
@@ -270,6 +291,8 @@ public final class Column {
       final Object value = record.get(property);
       if (link && value instanceof Identifiable identifiable)
         return identifiable.getIdentity().toString();
+      if (enumType != null && value instanceof String label)
+        return enumType.valueOf(label);
       if (type == ColumnType.JSONB && value != null)
         return EmbeddedValues.read(record.getType().getPolymorphicPropertyIfExists(property), value);
       return value;

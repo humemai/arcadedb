@@ -383,6 +383,20 @@ public final class DropPlan {
     if (dropped.isEmpty())
       return answer("DROP TYPE: no such type, nothing to do");
     for (final EnumTypes type : dropped.values()) {
+      final List<EnumTypes.Use> using = EnumTypes.columnsOf(database, type.name());
+      if (!using.isEmpty()) {
+        if (statement.cascade())
+          throw refused("DROP TYPE ... CASCADE, which drops the columns of the type", "Drop the table or the column that uses "
+              + type.name() + " first, then DROP TYPE " + type.name());
+        final StringBuilder detail = new StringBuilder();
+        for (final EnumTypes.Use use : using)
+          detail.append(detail.length() == 0 ? "" : "\n").append("column ").append(use.property().getName()).append(" of table ")
+              .append(use.table()).append(" depends on type ").append(type.name());
+        throw new PostgreSQLEvaluationException("2BP01", "cannot drop type " + type.name() + " because other objects depend on it."
+            + " Detail: " + detail + ". Hint: Use DROP ... CASCADE to drop the dependent objects too.");
+      }
+    }
+    for (final EnumTypes type : dropped.values()) {
       EnumTypes.remove(database, type.name());
       droppedTypes.add(type);
     }
