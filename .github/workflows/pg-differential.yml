@@ -77,7 +77,7 @@ jobs:
     env:
       # pgjdbc sends the zone of its Java process as the zone of the session, on both sides
       TZ: UTC
-      PGDIFF_TIER: ${{ inputs.tier || 'fast' }}
+      PGDIFF_TIER: ${{ inputs.tier || 'all' }}
       PGDIFF_PG_HOST: localhost
       PGDIFF_PG_PORT: "5432"
       PGDIFF_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
