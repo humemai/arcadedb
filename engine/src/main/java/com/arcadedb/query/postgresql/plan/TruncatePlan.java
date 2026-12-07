@@ -31,6 +31,7 @@ import com.arcadedb.query.postgresql.catalog.EdgeEndpoints;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.catalog.Sequences;
 import com.arcadedb.query.postgresql.catalog.Table;
+import com.arcadedb.query.postgresql.catalog.Views;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.ForeignKey;
@@ -73,6 +74,7 @@ public final class TruncatePlan {
     final Map<String, String> shown = new LinkedHashMap<>();
     for (final TableReference.Table reference : statement.tables()) {
       final List<Name> name = reference.name();
+      Views.requireNotView(database, name.get(name.size() - 1).value(), "TRUNCATE");
       final Table table = name.size() == 1 ? catalog.table(CreateTablePlan.identifier(name.get(0)))
           : catalog.table(CreateTablePlan.identifier(name.get(0)), CreateTablePlan.identifier(name.get(1)));
       final DocumentType type = table.documentType();

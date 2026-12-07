@@ -38,6 +38,7 @@ import com.arcadedb.query.postgresql.catalog.EdgeEndpoints;
 import com.arcadedb.query.postgresql.catalog.Identifier;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.catalog.Sequences;
+import com.arcadedb.query.postgresql.catalog.Views;
 import com.arcadedb.query.postgresql.catalog.Table;
 import com.arcadedb.query.postgresql.catalog.TableDefinition;
 import com.arcadedb.query.postgresql.eval.Evaluable;
@@ -205,7 +206,7 @@ public final class CreateTablePlan {
     // are, and IF NOT EXISTS would answer for a table that is there (fork issue #357)
     ((DatabaseInternal) database).checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
     final String table = tableName(statement.table(), statement.position());
-    if (Sequences.TYPE_NAME.equals(table))
+    if (Sequences.TYPE_NAME.equals(table) || Views.TYPE_NAME.equals(table))
       throw unsupported("A table named " + table + ", which holds the counters of serial and identity columns,",
           statement.position());
     if (com.arcadedb.query.postgresql.catalog.TablesSetAside.isSetAside(table))
@@ -534,7 +535,8 @@ public final class CreateTablePlan {
   /** Whether the name stands for a table already, by the rules the language looks names up with, or for any type. */
   private boolean exists(final Name name) {
     try {
-      return catalog.findTable(identifier(name)) != null || database.getSchema().existsType(name.value());
+      return catalog.findTable(identifier(name)) != null || database.getSchema().existsType(name.value())
+          || Views.find(database, name.value()) != null;
     } catch (final PostgreSQLAmbiguousIdentifierException severalMatch) {
       return true;
     }

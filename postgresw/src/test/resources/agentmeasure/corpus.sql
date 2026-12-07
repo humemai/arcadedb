@@ -2525,3 +2525,46 @@ WHERE langchain_pg_embedding.id IN (?::VARCHAR) AND langchain_pg_embedding.colle
 --@ L104 write
 DELETE FROM langchain_pg_embedding WHERE langchain_pg_embedding.id IN (?::VARCHAR)
 --! param string d1
+--# group views
+-- A report that an agent or an ORM keeps as a view (fork issue #491): a view over a filter, a view over a join and an aggregate, a
+-- view that is replaced, the lists that tools read, a write to a view that PostgreSQL refuses too, and the order that drops them.
+--@ V00 setup
+CREATE TABLE customers (id bigint PRIMARY KEY, name text NOT NULL, country text)
+--@ V01 setup
+CREATE TABLE orders (id bigint PRIMARY KEY, customer_id bigint NOT NULL REFERENCES customers (id), total numeric(10,2) NOT NULL, status text NOT NULL)
+--@ V02 setup
+INSERT INTO customers (id, name, country) VALUES (1, 'ann', 'NL'), (2, 'bob', 'KR'), (3, 'cy', 'NL')
+--@ V03 setup
+INSERT INTO orders (id, customer_id, total, status) VALUES (1, 1, 10.50, 'paid'), (2, 1, 20.00, 'paid'), (3, 2, 5.25, 'open'), (4, 3, 7.00, 'paid')
+--@ V10 schema
+CREATE VIEW paid_orders AS SELECT id, customer_id, total FROM orders WHERE status = 'paid'
+--@ V11 read
+SELECT count(*) AS n FROM paid_orders
+--@ V12 schema
+CREATE VIEW revenue_by_country AS SELECT c.country, count(*) AS orders, sum(o.total) AS revenue FROM customers c JOIN orders o ON o.customer_id = c.id WHERE o.status = 'paid' GROUP BY c.country
+--@ V13 read
+SELECT country, orders, revenue FROM revenue_by_country ORDER BY country
+--@ V14 schema
+CREATE OR REPLACE VIEW paid_orders AS SELECT id, customer_id, total, status FROM orders WHERE status = 'paid'
+--@ V15 read
+SELECT id, status FROM paid_orders ORDER BY id
+--@ V16 read
+SELECT table_name, table_type FROM information_schema.tables WHERE table_name IN ('paid_orders', 'revenue_by_country') ORDER BY table_name
+--@ V17 read
+SELECT viewname FROM pg_views WHERE schemaname = 'public' ORDER BY viewname
+--@ V18 read
+SELECT table_name FROM information_schema.views WHERE table_schema = 'public' ORDER BY table_name
+--@ V19 write
+UPDATE revenue_by_country SET orders = 0
+--@ V20 write
+DELETE FROM revenue_by_country
+--@ V30 schema
+DROP TABLE orders
+--@ V31 schema
+DROP VIEW revenue_by_country, paid_orders
+--@ V32 schema
+DROP VIEW IF EXISTS paid_orders
+--@ V33 schema
+DROP TABLE orders
+--@ V34 schema
+DROP TABLE customers

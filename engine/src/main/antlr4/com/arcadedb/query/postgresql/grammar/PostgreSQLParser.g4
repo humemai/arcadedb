@@ -62,6 +62,7 @@ stmt
   | createTableStmt SEMI?  # createTableCommand
   | createIndexStmt SEMI?  # createIndexCommand
   | createExtensionStmt SEMI?  # createExtensionCommand
+  | createViewStmt SEMI?   # createViewCommand
   | alterTableStmt SEMI?   # alterTableCommand
   | dropStmt SEMI?         # dropCommand
   | truncateStmt SEMI?     # truncateCommand
@@ -103,9 +104,10 @@ unsupportedStatement
   : ALTER ~TABLE | CALL | CHECKPOINT | CLUSTER | COMMENT | COPY
   // CREATE of anything but a table, an index or an extension, which createTableStmt, createIndexStmt and createExtensionStmt
   // read
-  | CREATE ~(TABLE | TEMP | TEMPORARY | UNLOGGED | LOCAL | GLOBAL | INDEX | UNIQUE | EXTENSION)
-  // DROP of anything but a table or an index, which dropStmt reads
-  | DEALLOCATE | DISCARD | DO | DROP ~(TABLE | INDEX) | EXECUTE | GRANT | IMPORT | LISTEN | LOAD
+  | CREATE ~(TABLE | TEMP | TEMPORARY | UNLOGGED | LOCAL | GLOBAL | INDEX | UNIQUE | EXTENSION | VIEW | OR)
+  | CREATE OR REPLACE ~(VIEW | TEMP | TEMPORARY)
+  // DROP of anything but a table, an index or a view, which dropStmt reads
+  | DEALLOCATE | DISCARD | DO | DROP ~(TABLE | INDEX | VIEW) | EXECUTE | GRANT | IMPORT | LISTEN | LOAD
   | LOCK | NOTIFY | PREPARE | REASSIGN | REFRESH | REINDEX | RELEASE | RESET | REVOKE | SAVEPOINT
   | SECURITY | SET | SHOW | UNLISTEN
   ;
@@ -390,7 +392,7 @@ unsupportedAlterAction
 
 dropStmt
   : DROP INDEX unsupportedDropConcurrently skipRest
-  | DROP kind=(TABLE | INDEX) (IF EXISTS)? names+=qualifiedName (COMMA names+=qualifiedName)* behavior=(CASCADE | RESTRICT)?
+  | DROP kind=(TABLE | INDEX | VIEW) (IF EXISTS)? names+=qualifiedName (COMMA names+=qualifiedName)* behavior=(CASCADE | RESTRICT)?
   ;
 
 unsupportedDropConcurrently
@@ -450,6 +452,27 @@ unsupportedIndexOption
 // CREATE EXTENSION (CreateExtensionStmt of gram.y), fork issue #231: what is built in needs no statement, so the ones that a
 // schema usually starts with run and change nothing. The tree builder refuses every other name
 // ============================================================================
+
+// ============================================================================
+// CREATE VIEW (ViewStmt of gram.y), fork issue #491: a plain view, a stored query that reads like a table
+// ============================================================================
+
+createViewStmt
+  : CREATE (OR REPLACE)? (unsupportedViewKind skipRest)? VIEW name=qualifiedName columns=cteColumnList?
+    (unsupportedViewOption skipRest)? AS body=selectStmt (unsupportedViewCheckOption skipRest)?
+  ;
+
+unsupportedViewKind
+  : TEMP | TEMPORARY
+  ;
+
+unsupportedViewOption
+  : WITH
+  ;
+
+unsupportedViewCheckOption
+  : WITH
+  ;
 
 createExtensionStmt
   : CREATE EXTENSION (IF NOT EXISTS)? name=colId WITH? (SCHEMA schema=colId)? (unsupportedExtensionOption skipRest)?

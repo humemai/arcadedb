@@ -107,9 +107,12 @@ public final class RelationalCatalog {
   private final String             databaseName;
   private final List<Table>        tables;
   private final Map<String, Table> tablesByName;
+  /** The views (fork issue #491), as the schema had them when the catalog was built. */
+  private final List<Views>       views;
 
-  private RelationalCatalog(final String databaseName, final List<Table> tables) {
+  private RelationalCatalog(final String databaseName, final List<Table> tables, final List<Views> views) {
     this.databaseName = databaseName;
+    this.views = List.copyOf(views);
     this.tables = List.copyOf(tables);
     final Map<String, Table> byName = new LinkedHashMap<>();
     for (final Table table : tables)
@@ -126,6 +129,7 @@ public final class RelationalCatalog {
       // the counters of the serial and identity columns are no table of the view (fork issue #221)
       // nor are the tables that a DROP TABLE set aside until its message ends (fork issue #339)
       if (!(type instanceof TimeSeriesType) && !Sequences.TYPE_NAME.equals(type.getName())
+          && !Views.TYPE_NAME.equals(type.getName())
           && !TablesSetAside.isSetAside(type.getName()))
         types.add(type);
     types.sort(Comparator.comparing(DocumentType::getName));
@@ -164,7 +168,7 @@ public final class RelationalCatalog {
     for (final Draft draft : drafts.values())
       tables.add(table(draft, schema, drafts, referenced.contains(draft.name), ends.get(draft.name),
           referencedByKey.stream().anyMatch(draft.type::instanceOf)));
-    return new RelationalCatalog(database.getName(), tables);
+    return new RelationalCatalog(database.getName(), tables, Views.all(database));
   }
 
   /**
@@ -316,11 +320,16 @@ public final class RelationalCatalog {
       if (readable.contains(table.name()))
         visible.add(table.withForeignKeys(
             table.foreignKeys().stream().filter(key -> readable.contains(key.referencedTable())).toList()));
-    return new RelationalCatalog(databaseName, visible);
+    return new RelationalCatalog(databaseName, visible, views);
   }
 
   public String databaseName() {
     return databaseName;
+  }
+
+  /** Every view, sorted by name (fork issue #491). */
+  public List<Views> views() {
+    return views;
   }
 
   /** Every table, sorted by name. */

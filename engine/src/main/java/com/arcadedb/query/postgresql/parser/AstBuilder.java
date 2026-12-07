@@ -26,6 +26,7 @@ import com.arcadedb.query.postgresql.ast.CreateExtensionStatement;
 import com.arcadedb.query.postgresql.ast.CreateIndexStatement;
 import com.arcadedb.query.postgresql.ast.CreateTableStatement;
 import com.arcadedb.query.postgresql.ast.DeleteStatement;
+import com.arcadedb.query.postgresql.ast.CreateViewStatement;
 import com.arcadedb.query.postgresql.ast.DropStatement;
 import com.arcadedb.query.postgresql.ast.EmptyStatement;
 import com.arcadedb.query.postgresql.ast.ExplainStatement;
@@ -107,6 +108,8 @@ final class AstBuilder {
       return createIndex(command.createIndexStmt());
     if (stmt instanceof CreateExtensionCommandContext command)
       return createExtension(command.createExtensionStmt());
+    if (stmt instanceof CreateViewCommandContext command)
+      return createView(command.createViewStmt());
     if (stmt instanceof AlterTableCommandContext command)
       return alterTable(command.alterTableStmt());
     if (stmt instanceof DropCommandContext command)
@@ -330,6 +333,20 @@ final class AstBuilder {
         context.EXISTS() != null, actions);
   }
 
+  // ------------------------------------------------------------------------------------------------ CREATE VIEW
+
+  private CreateViewStatement createView(final CreateViewStmtContext context) {
+    final List<Name> columns = new ArrayList<>();
+    if (context.columns != null)
+      for (final ColIdContext column : context.columns.names)
+        columns.add(name(column));
+    final SelectStmtContext body = context.body;
+    final String text = body.getStart().getInputStream()
+        .getText(Interval.of(body.getStart().getStartIndex(), body.getStop().getStopIndex()));
+    return new CreateViewStatement(position(context.getStart()), context.OR() != null,
+        qualifiedName(context.name, context.name.getStart()), columns, query(body), text);
+  }
+
   // ------------------------------------------------------------------------------------------------ DROP
 
   private DropStatement drop(final DropStmtContext context) {
@@ -337,7 +354,8 @@ final class AstBuilder {
     for (final QualifiedNameContext each : context.names)
       names.add(qualifiedName(each, each.getStart()));
     return new DropStatement(position(context.getStart()),
-        context.kind.getType() == PostgreSQLParser.TABLE ? DropStatement.Kind.TABLE : DropStatement.Kind.INDEX,
+        context.kind.getType() == PostgreSQLParser.TABLE ? DropStatement.Kind.TABLE
+            : context.kind.getType() == PostgreSQLParser.VIEW ? DropStatement.Kind.VIEW : DropStatement.Kind.INDEX,
         context.EXISTS() != null, names, context.behavior != null && context.behavior.getType() == PostgreSQLParser.CASCADE);
   }
 

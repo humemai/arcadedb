@@ -45,6 +45,7 @@ import com.arcadedb.query.postgresql.catalog.Identifier;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.catalog.Sequences;
 import com.arcadedb.query.postgresql.catalog.Table;
+import com.arcadedb.query.postgresql.catalog.Views;
 import com.arcadedb.query.postgresql.catalog.TableDefinition;
 import com.arcadedb.query.postgresql.eval.Casts;
 import com.arcadedb.query.postgresql.eval.Evaluable;
@@ -147,6 +148,7 @@ public final class AlterTablePlan {
     // asked before anything is looked up, as by DropPlan: a refusal names types and constraints (fork issue #355)
     ((DatabaseInternal) database).checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
     final String name = declarations.tableName(statement.table(), statement.position());
+    Views.requireNotView(database, name, "ALTER TABLE");
     final Table table = catalog.findTable(CreateTablePlan.identifier(statement.table().get(statement.table().size() - 1)));
     if (table == null) {
       if (statement.ifExists())

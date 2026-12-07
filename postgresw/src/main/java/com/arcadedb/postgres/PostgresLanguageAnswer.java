@@ -396,6 +396,11 @@ final class PostgresLanguageAnswer {
       return "CREATE INDEX";
     if (words.startsWith("CREATE EXTENSION"))
       return "CREATE EXTENSION";
+    // fork issue #491
+    if (words.startsWith("CREATE VIEW") || words.startsWith("CREATE OR REPLACE VIEW"))
+      return "CREATE VIEW";
+    if (words.startsWith("DROP VIEW"))
+      return "DROP VIEW";
     // fork issue #386
     if (words.startsWith("TRUNCATE"))
       return "TRUNCATE TABLE";

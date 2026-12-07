@@ -34,6 +34,7 @@ import com.arcadedb.query.postgresql.catalog.TablesSetAside;
 import com.arcadedb.query.postgresql.catalog.Identifier;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.catalog.Table;
+import com.arcadedb.query.postgresql.catalog.Views;
 import com.arcadedb.query.postgresql.catalog.TableDefinition;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
@@ -225,6 +226,7 @@ public final class CreateIndexPlan {
         throw unsupported("An index on a table of the schema " + schema, statement.position());
       catalog.requireSchema(identifier(name.get(0)));
     }
+    Views.requireNotView(database, name.get(name.size() - 1).value(), "CREATE INDEX");
     return catalog.table(identifier(name.get(name.size() - 1)));
   }
 

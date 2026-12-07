@@ -60,6 +60,7 @@ SCRIPTS = {
     "design": ("probes", ("design",)),
     "followups": ("probes", ("followups",)),
     "followups2": ("probes", ("followups2",)),
+    "views": ("probes", ("views",)),
     "tasks": ("tasks", ("tasks",)),
     "tools": ("tools", ("tools",)),
 }

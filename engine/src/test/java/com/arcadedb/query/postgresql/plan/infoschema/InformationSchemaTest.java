@@ -110,7 +110,7 @@ class InformationSchemaTest extends TestHelper {
         row("check_constraints", "VIEW", "NO"), row("columns", "VIEW", "NO"), row("constraint_column_usage", "VIEW", "NO"),
         row("key_column_usage", "VIEW", "NO"),
         row("referential_constraints", "VIEW", "NO"), row("schemata", "VIEW", "NO"), row("table_constraints", "VIEW", "NO"),
-        row("tables", "VIEW", "NO"));
+        row("tables", "VIEW", "NO"), row("views", "VIEW", "NO"));
   }
 
   @Test

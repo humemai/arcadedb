@@ -35,6 +35,7 @@ import com.arcadedb.query.postgresql.ast.AstPrinter;
 import com.arcadedb.query.postgresql.ast.AlterTableStatement;
 import com.arcadedb.query.postgresql.ast.CreateExtensionStatement;
 import com.arcadedb.query.postgresql.ast.CreateIndexStatement;
+import com.arcadedb.query.postgresql.ast.CreateViewStatement;
 import com.arcadedb.query.postgresql.ast.CreateTableStatement;
 import com.arcadedb.query.postgresql.ast.DeleteStatement;
 import com.arcadedb.query.postgresql.ast.DropStatement;
@@ -60,6 +61,7 @@ import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.catalog.Sequences;
 import com.arcadedb.query.postgresql.catalog.Table;
 import com.arcadedb.query.postgresql.catalog.TablesSetAside;
+import com.arcadedb.query.postgresql.catalog.Views;
 import com.arcadedb.query.postgresql.eval.Parameters;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
@@ -68,6 +70,7 @@ import com.arcadedb.query.postgresql.parser.StatementHints;
 import com.arcadedb.query.postgresql.parser.StatementParser;
 import com.arcadedb.query.postgresql.plan.ConstraintNames;
 import com.arcadedb.query.postgresql.plan.CreateIndexPlan;
+import com.arcadedb.query.postgresql.plan.CreateViewPlan;
 import com.arcadedb.query.postgresql.plan.AlterTablePlan;
 import com.arcadedb.query.postgresql.plan.CreateTablePlan;
 import com.arcadedb.query.postgresql.plan.DropPlan;
@@ -242,6 +245,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       case TransactionStatement ignored -> TRANSACTION;
       case CreateTableStatement ignored -> SCHEMA_CHANGE;
       case CreateIndexStatement ignored -> SCHEMA_CHANGE;
+      case CreateViewStatement ignored -> SCHEMA_CHANGE;
       case AlterTableStatement ignored -> SCHEMA_CHANGE;
       case DropStatement ignored -> SCHEMA_CHANGE;
       // a WITH with a write is a write, which a server runs through command and sends to the leader (fork issue #381)
@@ -408,6 +412,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       if (readOnly && (statement instanceof WriteStatement || statement instanceof TransactionStatement
           || statement instanceof WithStatement with && with.modifiesData()
           || statement instanceof CreateTableStatement || statement instanceof CreateIndexStatement
+          || statement instanceof CreateViewStatement
           || statement instanceof AlterTableStatement || statement instanceof DropStatement
           || statement instanceof TruncateStatement))
         throw new PostgreSQLEvaluationException("25006", "cannot execute " + statementName(statement)
@@ -423,6 +428,19 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         final PostgreSQLResultSet made = plan.execute();
         if (plan.created() != null && database.isTransactionActive())
           dropIfRolledBack(plan.created());
+        return made;
+      }
+      if (statement instanceof CreateViewStatement create) {
+        final CreateViewPlan plan = new CreateViewPlan(database, catalog(), create);
+        final PostgreSQLResultSet made = plan.execute();
+        // a view is a definition of the schema, which a rollback takes back: the one that was replaced comes back (fork issue #491)
+        if (database.isTransactionActive())
+          owed().back.add(() -> {
+            if (plan.replaced() != null)
+              Views.put(database, plan.replaced());
+            else
+              Views.remove(database, plan.made().name());
+          });
         return made;
       }
       if (statement instanceof CreateIndexStatement create) {
@@ -459,6 +477,14 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         } else
           plan.finish();
         return changed;
+      }
+      if (statement instanceof DropStatement drop && drop.kind() == DropStatement.Kind.VIEW) {
+        // only definitions go, so a rollback can bring them back: DROP VIEW runs in a transaction block (fork issue #491)
+        final DropPlan plan = new DropPlan(database, catalog(), drop, false, false);
+        final PostgreSQLResultSet dropped = plan.execute();
+        if (database.isTransactionActive())
+          owed().back.add(() -> plan.droppedViews().forEach(view -> Views.put(database, view)));
+        return dropped;
       }
       if (statement instanceof DropStatement drop) {
         final boolean active = database.isTransactionActive();
@@ -854,6 +880,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       case WithStatement with when with.modifiesData() -> "a WITH with " + statementName(with.firstWrite());
       case CreateTableStatement ignored -> "CREATE TABLE";
       case CreateIndexStatement ignored -> "CREATE INDEX";
+      case CreateViewStatement ignored -> "CREATE VIEW";
       case AlterTableStatement ignored -> "ALTER TABLE";
       case DropStatement drop -> "DROP " + drop.kind();
       case TruncateStatement ignored -> "TRUNCATE TABLE";
@@ -993,7 +1020,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
   private List<PostgreSQLResultSet.Column> columnsOf(final Statement statement, final Parameters parameters) {
     if (statement instanceof TransactionStatement || statement instanceof CreateTableStatement
         || statement instanceof CreateIndexStatement || statement instanceof CreateExtensionStatement
-        || statement instanceof AlterTableStatement || statement instanceof DropStatement
+        || statement instanceof CreateViewStatement || statement instanceof AlterTableStatement || statement instanceof DropStatement
         || statement instanceof TruncateStatement || statement instanceof MaintenanceStatement
         || statement instanceof DeclareStatement || statement instanceof CloseStatement)
       return List.of();

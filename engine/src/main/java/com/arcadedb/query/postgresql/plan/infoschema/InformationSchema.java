@@ -26,6 +26,7 @@ import com.arcadedb.query.postgresql.catalog.Column;
 import com.arcadedb.query.postgresql.catalog.ColumnType;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.catalog.Table;
+import com.arcadedb.query.postgresql.catalog.Views;
 import com.arcadedb.query.postgresql.plan.CheckClause;
 import com.arcadedb.query.postgresql.plan.RelationSource;
 
@@ -111,6 +112,10 @@ public final class InformationSchema {
           "identity_generation", CHARACTER_DATA, "identity_start", CHARACTER_DATA, "identity_increment", CHARACTER_DATA,
           "identity_maximum", CHARACTER_DATA, "identity_minimum", CHARACTER_DATA, "identity_cycle", YES_OR_NO, "is_generated",
           CHARACTER_DATA, "generation_expression", CHARACTER_DATA, "is_updatable", YES_OR_NO), InformationSchema::columnsRows),
+      new View("views", cols("table_catalog", SQL_IDENTIFIER, "table_schema", SQL_IDENTIFIER, "table_name", SQL_IDENTIFIER,
+          "view_definition", CHARACTER_DATA, "check_option", CHARACTER_DATA, "is_updatable", YES_OR_NO, "is_insertable_into",
+          YES_OR_NO, "is_trigger_updatable", YES_OR_NO, "is_trigger_deletable", YES_OR_NO, "is_trigger_insertable_into", YES_OR_NO),
+          InformationSchema::viewsRows),
       new View("table_constraints", cols("constraint_catalog", SQL_IDENTIFIER, "constraint_schema", SQL_IDENTIFIER,
           "constraint_name", SQL_IDENTIFIER, "table_catalog", SQL_IDENTIFIER, "table_schema", SQL_IDENTIFIER, "table_name",
           SQL_IDENTIFIER, "constraint_type", CHARACTER_DATA, "is_deferrable", YES_OR_NO, "initially_deferred", YES_OR_NO,
@@ -206,8 +211,20 @@ public final class InformationSchema {
     final List<Object[]> rows = new ArrayList<>();
     for (final Table table : catalog.tables())
       rows.add(row(view, db, RelationalCatalog.SCHEMA, table.name(), "BASE TABLE", null, null, null, null, null, "YES", "NO", null));
+    for (final Views stored : catalog.views())
+      rows.add(row(view, db, RelationalCatalog.SCHEMA, stored.name(), "VIEW", null, null, null, null, null, "NO", "NO", null));
     for (final View own : VIEWS)
       rows.add(row(view, db, SCHEMA, own.name(), "VIEW", null, null, null, null, null, "NO", "NO", null));
+    return rows;
+  }
+
+  private static List<Object[]> viewsRows(final RelationalCatalog catalog) {
+    final View view = view("views");
+    final String db = catalog.databaseName();
+    final List<Object[]> rows = new ArrayList<>();
+    // PostgreSQL shows the query as it parses it back, ending in a semicolon: the view shows the text as it was written
+    for (final Views stored : catalog.views())
+      rows.add(row(view, db, RelationalCatalog.SCHEMA, stored.name(), stored.query() + ";", "NONE", "NO", "NO", "NO", "NO", "NO"));
     return rows;
   }
 
@@ -233,6 +250,19 @@ public final class InformationSchema {
             counted ? "1" : null, counted ? largest(column.type()) : null, counted ? "1" : null, "NO", "NEVER", null, "YES"));
       }
     }
+    for (final Views stored : catalog.views()) {
+      int position = 0;
+      for (int i = 0; i < stored.columns().size(); i++) {
+        ++position;
+        final ColumnType type = columnType(stored.types().get(i));
+        final ColumnAttributes a = ColumnAttributes.of(type);
+        rows.add(row(view, db, RelationalCatalog.SCHEMA, stored.name(), stored.columns().get(i), position, null, "YES", a.dataType(),
+            null, a.characterOctetLength(), a.numericPrecision(), a.numericPrecisionRadix(),
+            a.numericScale(), a.datetimePrecision(), null, null, null, null, null, null, null, null, null, null, null, db, PG_CATALOG,
+            a.udtName(), null, null, null, null, Integer.toString(position), "NO", "NO", null, null, null, null, null, "NO", "NEVER",
+            null, "NO"));
+      }
+    }
     for (final View own : VIEWS) {
       int position = 0;
       for (final Col column : own.columns()) {
@@ -246,6 +276,14 @@ public final class InformationSchema {
       }
     }
     return rows;
+  }
+
+  /** The type of a column of a view, from the type name of its plan; {@code text} for one that has no type of the catalog. */
+  private static ColumnType columnType(final String typeName) {
+    for (final ColumnType type : ColumnType.values())
+      if (type.typeName().equals(typeName))
+        return type;
+    return ColumnType.TEXT;
   }
 
   /** {@code identity_maximum} of an identity column of an integer type. */

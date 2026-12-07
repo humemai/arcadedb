@@ -28,6 +28,7 @@ import com.arcadedb.postgres.PostgresCatalogSyntax.Statement;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.query.postgresql.PostgreSQLQueryEngine;
+import com.arcadedb.query.postgresql.catalog.Views;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.postgresql.catalog.Table;
@@ -2806,7 +2807,8 @@ public class PostgresCatalog {
       case ATTRDEFS -> defaultRows(context);
       // pg_views and information_schema.views list the relations of kind 'v', a view that stores nothing, and ArcadeDB has none:
       // a materialized view is kind 'm', which PostgreSQL lists in pg_matviews and in neither of these (issue #10691)
-      case VIEWS -> List.of();
+      // the views of the postgresql language are the only ones there are (fork issue #491)
+      case VIEWS -> viewRows(context);
     };
   }
 
@@ -2950,6 +2952,22 @@ public class PostgresCatalog {
    * statement reads them, alone or through a join (issue #10745): read alone, the relation had only the second one, so a client that
    * loads the schemas up front and resolves {@code typnamespace} against them resolved nothing.
    */
+  /** {@code pg_views} and {@code information_schema.views}: the views of the language, none for any other (fork issue #491). */
+  private static List<Row> viewRows(final Context context) {
+    final List<Row> rows = new ArrayList<>();
+    if (!context.relational)
+      return rows;
+    final String schema = context.schema();
+    for (final Views view : Views.all(context.database()))
+      rows.add(singletonRow(context)//
+          .with("pg_views", "schemaname", schema, "viewname", view.name(), "viewowner", context.userName(), "definition",
+              view.query() + ";")//
+          .with("information_schema.views", "table_catalog", schema, "table_schema", schema, "table_name", view.name(),
+              "view_definition", view.query() + ";", "check_option", "NONE", "is_updatable", "NO", "is_insertable_into", "NO")
+          .complete());
+    return rows;
+  }
+
   private static List<Row> schemaRows(final Context context) {
     final Row catalog = inSchema(singletonRow(context), PostgresTypeCatalog.PG_CATALOG_OID, PG_CATALOG_SCHEMA).complete();
     // the language lists information_schema too, as PostgreSQL does: SQLAlchemy's get_schema_names reads it (fork issue #247)

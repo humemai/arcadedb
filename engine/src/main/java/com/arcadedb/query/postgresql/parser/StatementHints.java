@@ -105,8 +105,8 @@ public final class StatementHints {
   private String create() {
     final int at = "OR".equals(word(1)) ? 3 : 1;
     return switch (word(at)) {
-      case "VIEW", "RECURSIVE" ->
-          "Write the query of the view in a WITH clause of each statement that reads it: WITH v AS (SELECT ...) SELECT ... FROM v";
+      case "RECURSIVE" -> NO_WAY + ": write CREATE VIEW name AS SELECT ..., and read a tree in a loop of your program";
+      case "VIEW" -> "Write CREATE VIEW name AS SELECT ...";
       case "MATERIALIZED" -> NO_WAY + ": the sql language has CREATE MATERIALIZED VIEW for a query that it reads";
       case "SCHEMA" -> "Leave the statement out and write table names without a schema: there is one schema, public";
       case "TYPE", "DOMAIN" -> NO_WAY + ": declare the column text or jsonb and check the values in your program";
