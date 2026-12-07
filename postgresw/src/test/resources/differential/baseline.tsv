@@ -1,0 +1,3 @@
+# Baseline of the differential job (docs/postgresql-differential.md): what the last accepted run observed for each
+# statement. Written by `pg_differential.py baseline`; the job fails when a statement is worse than its line here.
+# id	verdict	kind
