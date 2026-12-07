@@ -215,7 +215,7 @@ public final class CreateTablePlan {
           + " have, is not supported by the postgresql language (" + statement.position() + ")", "Give the table another name");
     // a table has a row type of its own name, so an enum type of that name is in the way, IF NOT EXISTS or not (fork issue #492)
     if (EnumTypes.find(database, table) != null)
-      throw EnumTypePlan.duplicateType(table);
+      throw PostgreSQLEvaluationException.duplicateType(table);
     if (exists(statement.table().get(statement.table().size() - 1))) {
       if (statement.ifNotExists())
         return answer("CREATE TABLE " + table + ": the table exists, nothing to do");

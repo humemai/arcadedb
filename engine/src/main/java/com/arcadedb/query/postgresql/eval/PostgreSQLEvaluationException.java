@@ -183,6 +183,17 @@ public class PostgreSQLEvaluationException extends CommandExecutionException imp
     return taken("42P07", new AlreadyExistsException(holder, "relation \"" + name + "\" already exists"));
   }
 
+  /** {@code 42710}: {@code type "x" already exists} (fork issue #492): a table, a view, and an enum type share one name space. */
+  public static PostgreSQLEvaluationException duplicateType(final String name) {
+    return taken("42710", new AlreadyExistsException(AlreadyExistsException.Kind.TYPE, "type \"" + name + "\" already exists. Hint: A"
+        + " relation has an associated type of the same name, so you must use a name that doesn't conflict with any existing type."));
+  }
+
+  /** {@code 42710}: {@code enum label "x" already exists} (fork issue #492). */
+  public static PostgreSQLEvaluationException duplicateEnumLabel(final String label) {
+    return taken("42710", new AlreadyExistsException(AlreadyExistsException.Kind.TYPE, "enum label \"" + label + "\" already exists"));
+  }
+
   /** {@code 42701}: {@code column "x" of relation "y" already exists}. */
   public static PostgreSQLEvaluationException duplicateColumn(final String name, final String table) {
     return taken("42701", new AlreadyExistsException(AlreadyExistsException.Kind.PROPERTY,

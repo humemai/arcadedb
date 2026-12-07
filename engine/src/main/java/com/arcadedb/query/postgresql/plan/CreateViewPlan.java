@@ -88,7 +88,7 @@ public final class CreateViewPlan {
       throw new PostgreSQLFeatureNotSupportedException("A view named " + name + ", which the language keeps its own data in, is not"
           + " supported by the postgresql language (" + statement.position() + ")", "Give the view another name");
     if (EnumTypes.find(database, name) != null)
-      throw EnumTypePlan.duplicateType(name);
+      throw PostgreSQLEvaluationException.duplicateType(name);
     final Views before = Views.find(database, name);
     // OR REPLACE onto a table is 42809, as in PostgreSQL, before the name is called taken
     if (before == null && statement.orReplace() && exists(written.get(written.size() - 1)))

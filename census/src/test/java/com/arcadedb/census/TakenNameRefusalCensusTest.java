@@ -76,6 +76,7 @@ class TakenNameRefusalCensusTest {
       // A DUPLICATE KEY OF A ROW IN THE postgresql LANGUAGE
       Map.entry("query/postgresql/plan/WriteErrors#translate", DUPLICATE_KEY),//
       Map.entry("query/postgresql/plan/WritePlanner#checkUnique", DUPLICATE_KEY),//
+      Map.entry("query/postgresql/plan/EnumTypePlan#create", DUPLICATE_KEY),//
       Map.entry("query/postgresql/plan/WritePlanner#checkEdgeKeys", DUPLICATE_KEY),//
       Map.entry("query/postgresql/PostgreSQLQueryEngine#declare", "a cursor name that the session already holds, answered by the "
           + "PostgreSQL wire as SQLSTATE 42P03 (duplicate_cursor): a name in the session, not a schema object"),//

@@ -70,7 +70,7 @@ public final class EnumTypePlan {
   public PostgreSQLResultSet create(final CreateTypeStatement statement) {
     final String name = typeName(statement.name(), statement.position());
     if (taken(statement.name().get(statement.name().size() - 1)))
-      throw duplicateType(name);
+      throw PostgreSQLEvaluationException.duplicateType(name);
     final Set<String> seen = new HashSet<>();
     for (final String label : statement.labels()) {
       requireLabel(label);
@@ -99,13 +99,13 @@ public final class EnumTypePlan {
         throw notALabel(statement.label());
       requireLabel(statement.renamedTo());
       if (labels.contains(statement.renamedTo()))
-        throw duplicateLabel(statement.renamedTo());
+        throw PostgreSQLEvaluationException.duplicateEnumLabel(statement.renamedTo());
       labels.set(at, statement.renamedTo());
     } else {
       if (labels.contains(statement.label())) {
         if (statement.ifNotExists())
           return answer("ALTER TYPE " + name + ": label already exists, nothing to do");
-        throw duplicateLabel(statement.label());
+        throw PostgreSQLEvaluationException.duplicateEnumLabel(statement.label());
       }
       int at = labels.size();
       if (statement.neighbor() != null) {
@@ -167,16 +167,6 @@ public final class EnumTypePlan {
     if (label.getBytes(StandardCharsets.UTF_8).length > EnumTypes.MAX_LABEL_BYTES)
       throw new PostgreSQLEvaluationException("42602", "invalid enum label \"" + label + "\". Detail: Labels must be "
           + EnumTypes.MAX_LABEL_BYTES + " bytes or less.");
-  }
-
-  /** {@code 42710}: {@code type "x" already exists}. */
-  public static PostgreSQLEvaluationException duplicateType(final String name) {
-    return new PostgreSQLEvaluationException("42710", "type \"" + name + "\" already exists. Hint: A relation has an associated"
-        + " type of the same name, so you must use a name that doesn't conflict with any existing type.");
-  }
-
-  private static PostgreSQLEvaluationException duplicateLabel(final String label) {
-    return new PostgreSQLEvaluationException("42710", "enum label \"" + label + "\" already exists");
   }
 
   private static PostgreSQLEvaluationException notALabel(final String label) {
