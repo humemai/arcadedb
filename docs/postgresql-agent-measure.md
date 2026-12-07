@@ -9,8 +9,8 @@ Statements that an LLM wrote ran on PostgreSQL 18 and on the `postgresql` langua
 | | |
 | --- | --- |
 | PostgreSQL | PostgreSQL 18.7 (Debian 18.7-1.pgdg12+2), `C` collation, time zone UTC |
-| engine | [`15e28496ec`](https://github.com/humemai/arcadedb/commit/15e28496ec950c0670e8d8c3777ed3892dd8e377) |
-| CI run | [47766300342](https://github.com/humemai/arcadedb/actions/runs/47766300342) |
+| engine | [`d12875b5ba`](https://github.com/humemai/arcadedb/commit/d12875b5ba5cae63140ba9b0239b6f4f863377b1) |
+| CI run | [47767503343](https://github.com/humemai/arcadedb/actions/runs/47767503343) |
 | date | 2026-12-07 (UTC) |
 
 ## Numbers
@@ -19,7 +19,7 @@ Statements that an LLM wrote ran on PostgreSQL 18 and on the `postgresql` langua
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | M1 | non-volatile statements that match PostgreSQL 18 as written | 170 of 248 (68.5%) | 262 of 351 (74.6%) | 162 of 204 (79.4%) | 69 of 73 (94.5%) | not set |
 | M2 | errors of the language's own that name a next step | 16 of 19 (84.2%) | 62 of 72 (86.1%) | 29 of 31 (93.5%) | 5 of 5 (100.0%) | 100% |
-| M3 | silent differences | 1 | 0 | 2 | 1 | 0 |
+| M3 | silent differences | 0 | 0 | 2 | 1 | 0 |
 
 ## M1 by class
 
@@ -43,18 +43,17 @@ Volatile statements are included here.
 | same | the same columns, rows, and count as PostgreSQL, or the same SQLSTATE | 180 | 283 | 165 | 84 |
 | refused | the language fails where PostgreSQL succeeds | 19 | 64 | 31 | 5 |
 | other code | both fail, with different codes | 0 | 8 | 0 | 0 |
-| after an earlier failure | differs from PostgreSQL, and equals what PostgreSQL answers after it has run only what the language ran | 65 | 6 | 13 | 0 |
+| after an earlier failure | differs from PostgreSQL, and equals what PostgreSQL answers after it has run only what the language ran | 66 | 6 | 13 | 0 |
 | listed difference | succeeds with another answer that the list of kept differences names | 2 | 14 | 1 | 1 |
-| silent difference | succeeds where PostgreSQL answers otherwise or refuses | 1 | 0 | 2 | 1 |
+| silent difference | succeeds where PostgreSQL answers otherwise or refuses | 0 | 0 | 2 | 1 |
 | all | | 267 | 375 | 212 | 91 |
 
 ## M3: silent differences
 
-4 statements succeed where PostgreSQL answers otherwise or refuses, and are not in the list of kept differences. The rows of the agent scripts come first.
+3 statements succeed where PostgreSQL answers otherwise or refuses, and are not in the list of kept differences. The rows of the agent scripts come first.
 
 | id | statement | PostgreSQL 18 | `postgresql` |
 | --- | --- | --- | --- |
-| C23 | `SELECT n.nspname AS table_schema, c.relname AS table_name, CASE WHEN c.relkind = 'r' THEN 'table' WHEN c.relki ...` | `6 rows: (public, active_users, view, f) (public, audit_log, table, f) (public, order_items, table, f) ...` | `3 rows: (public, audit_log, table, f) (public, products, table, f) (public, users, table, f)` |
 | K266 | `SELECT current_database() AS db, current_schema() AS schema, current_user AS name` | `1 row: (postgresdb, public, postgres)` | `1 row: (postgresdb, public, root)` |
 | K269 | `SELECT current_setting('app.user_id', true) AS value` | `1 row: (u1)` | `1 row: (NULL)` |
 | L05 | `SELECT typname AS name, oid, typarray AS array_oid, oid::regtype::text AS regtype, typdelim AS delimiter FROM ...` | `no rows (name, oid, array_oid, regtype, delimiter)` | `1 row: (vector, 1100001, 0, vector, ,)` |
