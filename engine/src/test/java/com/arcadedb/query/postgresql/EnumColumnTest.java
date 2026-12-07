@@ -128,4 +128,31 @@ class EnumColumnTest extends TestHelper {
     assertThat(column("SELECT m FROM t")).containsExactly(new EnumValue("mood", "ok", 1));
     fails("INSERT INTO t VALUES (2, 'x')", "22P02");
   }
+
+  @Test
+  void theOrderIsTheDeclaredOneAndFollowsAddValue() {
+    command("CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')");
+    command("CREATE TABLE t (id int PRIMARY KEY, m mood)");
+    command("INSERT INTO t VALUES (1, 'happy'), (2, 'sad'), (3, 'ok'), (4, NULL)");
+    assertThat(column("SELECT id FROM t ORDER BY m")).containsExactly(2, 3, 1, 4);
+    assertThat(column("SELECT id FROM t WHERE m > 'sad' ORDER BY id")).containsExactly(1, 3);
+    assertThat(column("SELECT max(m)::text FROM t")).containsExactly("happy");
+    command("ALTER TYPE mood ADD VALUE 'angry' BEFORE 'sad'");
+    command("UPDATE t SET m = 'angry' WHERE id = 1");
+    assertThat(column("SELECT id FROM t ORDER BY m DESC NULLS LAST")).containsExactly(3, 2, 1, 4);
+    assertThat(column("SELECT id FROM t WHERE m = 'ok'")).containsExactly(3);
+    fails("SELECT id FROM t WHERE m = 'nope'", "22P02");
+    fails("SELECT id FROM t WHERE m = 1", "42883");
+    fails("SELECT id FROM t WHERE m = 'ok'::text", "42883");
+  }
+
+  @Test
+  void anIndexOnTheColumnAnswersEquality() {
+    command("CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')");
+    command("CREATE TABLE t (id int PRIMARY KEY, m mood)");
+    command("CREATE INDEX t_m ON t (m)");
+    command("INSERT INTO t VALUES (1, 'happy'), (2, 'sad'), (3, 'ok'), (4, 'ok')");
+    assertThat(column("SELECT id FROM t WHERE m = 'ok' ORDER BY id")).containsExactly(3, 4);
+    assertThat(column("SELECT id FROM t WHERE m < 'happy' ORDER BY m, id")).containsExactly(2, 3, 4);
+  }
 }

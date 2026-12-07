@@ -453,7 +453,7 @@ ALTER TYPE mood RENAME VALUE 'ok' TO 'fine';
 DROP TYPE IF EXISTS mood;
 ```
 
-An enum type is a list of labels in a fixed order. It is kept in the schema as the custom values of the hidden type `_postgresql_types`, which holds no record, so it is there after a restart and goes with the schema. The order is the position in that list, so `ADD VALUE ... BEFORE | AFTER` is an insert into it. A column can take the type ([below](#a-column-of-an-enum-type)). Comparison and sorting by the order of the labels are not there yet: they are refused with a hint (`m::text = 'sad'` compares the labels as text).
+An enum type is a list of labels in a fixed order. It is kept in the schema as the custom values of the hidden type `_postgresql_types`, which holds no record, so it is there after a restart and goes with the schema. The order is the position in that list, so `ADD VALUE ... BEFORE | AFTER` is an insert into it. A column can take the type ([below](#a-column-of-an-enum-type)), and its values compare and sort in the order of the labels ([below](#comparison-and-order-of-an-enum)).
 
 | topic | PostgreSQL 18 | `postgresql` |
 | --- | --- | --- |
@@ -474,7 +474,7 @@ An enum type is a list of labels in a fixed order. It is kept in the schema as t
 
 ### A column of an enum type
 
-`PostgreSQLEnumColumnTest` (against PostgreSQL 18) and `EnumColumnTest`.
+`PostgreSQLEnumColumnTest` (against PostgreSQL 18) and `EnumColumnTest`. The order and the comparison are in [the next section](#comparison-and-order-of-an-enum).
 
 ```sql
 CREATE TABLE person (id int PRIMARY KEY, m mood NOT NULL DEFAULT 'ok');
@@ -500,8 +500,33 @@ The record holds the label as a `STRING` property, with a regular expression of 
 | The type of a result column on the wire | the OID of the enum type | `varchar`: the OID of an enum type is not one that a client can look up by name, and a client reads the label as text |
 | A type that PostgreSQL has not (`CREATE TABLE u (m nope)`) | `42704` | `0A000`: the language cannot tell a typo from a PostgreSQL type that it lacks. The hint says `CREATE TYPE nope AS ENUM (...)` |
 | A bare label as the operand of a function, `coalesce(m, 'ok')`, `CASE` | the label is read as the type | refused with a hint: write `'ok'::mood` |
-| `=`, `<>`, `<`, `ORDER BY`, `min`, `max`, `IN` of an enum column | allowed, in the order of the type | refused with a hint: compare the label as text. `GROUP BY` and `DISTINCT` work |
 | The other languages | | `sql` sees a `STRING` property with the labels as its regular expression |
+
+### Comparison and order of an enum
+
+`PostgreSQLEnumOrderTest` (against PostgreSQL 18), the differential groups `enums` and `enumorder`, and `EnumColumnTest`.
+
+```sql
+SELECT id FROM person WHERE m > 'ok' ORDER BY m DESC;
+SELECT m, count(*) FROM person GROUP BY m ORDER BY m;
+SELECT min(m), max(m) FROM person;
+CREATE INDEX person_m ON person (m);
+```
+
+The value that a scan returns is read with its position in the type as the type has it now, so `ADD VALUE ... BEFORE` and `RENAME VALUE` change the order of the rows at once and a row is not rewritten for it. Rows that hold `'ok'` and `'happy'` are ordered by the position of the label in the type (`sad`, `ok`, `happy`), not by the label as text (`happy`, `ok`, `sad`). The index on an enum column answers `=`; a range is read from the rows, so the order of the labels as text, which is the order of the index, is never the answer.
+
+| topic | PostgreSQL 18 | `postgresql` |
+| --- | --- | --- |
+| `=`, `<>`, `<`, `<=`, `>`, `>=`, `IN`, `BETWEEN`, `IS DISTINCT FROM` with an enum column and a string constant, a parameter, or another column of the type | in the order of the type | the same |
+| `ORDER BY` an enum column, `ASC`, `DESC`, `NULLS FIRST`, `NULLS LAST`, with a window | in the order of the type | the same |
+| `min`, `max`, `greatest`, `least`, `GROUP BY`, `DISTINCT`, `UNION` | in the order of the type | the same |
+| A label that the type has not as the operand (`m = 'angry'`) | `22P02` | the same |
+| An enum column and a number, `text`, or another enum type (`m = 1`, `m = 'ok'::text`) | `42883` | the same |
+| A bare string as the branch of `coalesce` or `CASE` next to an enum column | read as the type | `0A000` with a hint: write `'ok'::mood` |
+| An array of the type (`ARRAY[...]::mood[]`, `array_agg(m)`, `= ANY (...)`) | allowed | `0A000` with a hint: use `jsonb_agg` or a column of `text[]` |
+| `UNIQUE` and `PRIMARY KEY` over an enum column | allowed | the same |
+| `FOREIGN KEY` over an enum column | allowed | `0A000` with a hint: use a text column |
+| `COPY` | allowed | refused for every column of the language |
 
 ## `CREATE EXTENSION`
 

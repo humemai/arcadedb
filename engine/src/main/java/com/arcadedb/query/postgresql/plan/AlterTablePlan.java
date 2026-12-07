@@ -1495,7 +1495,7 @@ public final class AlterTablePlan {
     final TableDefinition definition = TableDefinition.of(type);
     final List<Column> columns = keyColumns(table, constraint, "named in key does not exist");
     for (final Column column : columns)
-      if (!RelationalCatalog.KEY_TYPES.contains(column.type()))
+      if (!RelationalCatalog.KEY_TYPES.contains(column.type()) && column.type() != ColumnType.ENUM)
         throw refused("A key over a column of type " + column.type(), constraint.position(),
             "Keep the values unique over columns of other types");
     if (primary && definition.primaryKey() != null)

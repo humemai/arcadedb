@@ -32,6 +32,7 @@ import com.arcadedb.query.postgresql.catalog.Column;
 import com.arcadedb.query.postgresql.catalog.EndKey;
 import com.arcadedb.query.postgresql.catalog.Table;
 import com.arcadedb.query.postgresql.eval.Casts;
+import com.arcadedb.query.postgresql.eval.EnumValue;
 import com.arcadedb.query.postgresql.eval.Evaluable;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
@@ -587,7 +588,7 @@ public final class TableSource implements RelationSource {
   /** The key as the index of a property of this type holds it, or {@link #NO_MATCH} when no value of the type is equal. */
   private static Object toIndexKey(final Object value, final Type propertyType) {
     if (propertyType == Type.STRING)
-      return value instanceof String ? value : NO_MATCH;
+      return value instanceof String ? value : value instanceof EnumValue label ? label.label() : NO_MATCH;
     final long number;
     if (value instanceof Number integral && !(value instanceof BigDecimal) && !(value instanceof Float)
         && !(value instanceof Double))

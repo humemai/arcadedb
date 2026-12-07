@@ -100,7 +100,7 @@ public final class CreateTablePlan {
   /** The types a key can be over. */
   private static final Set<ColumnType> KEY_TYPES = Set.of(ColumnType.BOOL, ColumnType.INT2, ColumnType.INT4, ColumnType.INT8,
       ColumnType.NUMERIC, ColumnType.FLOAT4, ColumnType.FLOAT8, ColumnType.TEXT, ColumnType.VARCHAR, ColumnType.DATE,
-      ColumnType.TIMESTAMP, ColumnType.TIMESTAMPTZ, ColumnType.UUID);
+      ColumnType.TIMESTAMP, ColumnType.TIMESTAMPTZ, ColumnType.UUID, ColumnType.ENUM);
 
   /** The types a column with a default can have, and every array type. */
   private static final Set<ColumnType> DEFAULT_TYPES = Set.of(ColumnType.BOOL, ColumnType.INT2, ColumnType.INT4, ColumnType.INT8,
@@ -378,7 +378,8 @@ public final class CreateTablePlan {
     for (int i = 0; i < properties.size(); i++) {
       final ColumnType referring = columns.get(key.columns().get(i)).mapped.type();
       checkTypes(name, referring, types.get(i), reference.position());
-      if (!KEY_TYPES.contains(referring))
+      // a unique key over an enum column is allowed, a foreign key over one is not (fork issue #492)
+      if (!KEY_TYPES.contains(referring) || referring == ColumnType.ENUM)
         throw unsupported("A key over a column of type " + referring, reference.position());
     }
     return new com.arcadedb.schema.ForeignKey(name, key.columns(), target, properties, onDelete, onUpdate);

@@ -1617,7 +1617,8 @@ public class SelectPlanner {
     final PgType columnType = slot.type();
     final PgType keyType = keySide.type();
     final boolean unknownText = keyType == PgType.UNKNOWN && keySide.eval(new Object[0]) instanceof String;
-    final boolean fits = (columnType.isInteger() && keyType.isInteger()) || (columnType.isString() && (keyType.isString() || unknownText));
+    final boolean fits = (columnType.isInteger() && keyType.isInteger()) || (columnType.isString() && (keyType.isString() || unknownText))
+        || columnType == PgType.ENUM && (keyType == PgType.ENUM || unknownText);
     if (!fits)
       return null;
     if (column.kind() == Column.Kind.IDENTITY && columnType.isString())
@@ -2009,6 +2010,10 @@ public class SelectPlanner {
         result = argumentType.isString() ? PgType.TEXT : argumentType;
         break;
       }
+      if (argumentType == PgType.ENUM)
+        // min and max of an enum column are of its type, which later operators ask for by name (fork issue #492)
+        return new SelectPlan.AggregateSpec(name, argumentType, result, argument.typeName(), argument, call.distinct(), null, null,
+            new Evaluable[0], List.of());
       return new SelectPlan.AggregateSpec(name, argumentType, result, argument, call.distinct(), null);
     }
   }

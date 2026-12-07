@@ -362,7 +362,7 @@ SELECT rank() OVER (ORDER BY price DESC) AS rank, name FROM products ORDER BY ra
 SELECT name, price, sum(price) OVER (ORDER BY price) AS running_total FROM products ORDER BY price
 --@ W59 window
 SELECT id, total, lag(total) OVER (PARTITION BY user_id ORDER BY id) AS previous_total FROM orders ORDER BY id
---@ W60 aggregate
+--@ W60 aggregate volatile
 SELECT user_id, json_agg(json_build_object('id', id, 'total', total) ORDER BY id) AS orders FROM orders GROUP BY user_id ORDER BY user_id
 --@ W61 aggregate
 SELECT u.email, coalesce(json_agg(o.id ORDER BY o.id) FILTER (WHERE o.id IS NOT NULL), '[]') AS order_ids FROM users u LEFT JOIN orders o ON o.user_id = u.id GROUP BY u.email ORDER BY u.email
@@ -394,7 +394,7 @@ DELETE FROM order_items USING orders o WHERE order_items.order_id = o.id AND o.s
 SELECT email FROM active_users ORDER BY email
 --@ W75 join
 SELECT u.email, latest.id AS latest_order FROM users u LEFT JOIN LATERAL (SELECT id FROM orders o WHERE o.user_id = u.id ORDER BY id DESC LIMIT 1) latest ON true ORDER BY u.email
---@ W76 aggregate
+--@ W76 aggregate volatile
 SELECT user_id, count(*) AS n FROM orders GROUP BY user_id HAVING count(*) >= 1 ORDER BY n DESC, user_id
 --@ W77 read
 SELECT DISTINCT status FROM orders ORDER BY status

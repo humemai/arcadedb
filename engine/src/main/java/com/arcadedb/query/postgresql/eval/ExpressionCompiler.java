@@ -573,6 +573,8 @@ public final class ExpressionCompiler {
   /** The name of the type of a {@code CASE} or {@code COALESCE}, which for an array says the element type. */
   private static String branchTypeName(final PgType type, final List<Evaluable> branches) {
     final PgType element = type == PgType.ARRAY ? elementOfArrays(branches, "CASE") : null;
+    if (type == PgType.ENUM)
+      return branches.stream().filter(branch -> branch.type() == PgType.ENUM).map(Evaluable::typeName).findFirst().orElse("enum");
     return element == null ? type.typeName() : "_" + element.typeName();
   }
 
@@ -686,6 +688,8 @@ public final class ExpressionCompiler {
   private Unified unify(final String operator, final Evaluable left, final Evaluable right) {
     final PgType a = left.type();
     final PgType b = right.type();
+    if (a == PgType.ENUM || b == PgType.ENUM)
+      return unifyEnum(operator, left, right);
     final PgType common;
     if (a == PgType.UNKNOWN && b == PgType.UNKNOWN)
       common = PgType.TEXT;
@@ -708,6 +712,43 @@ public final class ExpressionCompiler {
       throw PostgreSQLEvaluationException.unsupported(
           "The operator " + operator + " is not supported for type " + common.displayName());
     return new Unified(common, implicit(left, common), implicit(right, common));
+  }
+
+  /**
+   * An enum value compares with a value of its own type, and with a string constant or a parameter, which the input function of
+   * the type reads ({@code 22P02} for a label it has not). Any other pair has no operator ({@code 42883}), as in PostgreSQL: not
+   * {@code mood = text}, not two enum types (fork issue #492).
+   */
+  private Unified unifyEnum(final String operator, final Evaluable left, final Evaluable right) {
+    final PgType a = left.type();
+    final PgType b = right.type();
+    if (a == PgType.ENUM && b == PgType.ENUM) {
+      if (!left.typeName().equals(right.typeName()))
+        throw PostgreSQLEvaluationException.noOperator(operator, a, b);
+      return new Unified(PgType.ENUM, left, right);
+    }
+    final Evaluable typed = a == PgType.ENUM ? left : right;
+    final Evaluable other = a == PgType.ENUM ? right : left;
+    if (other.type() != PgType.UNKNOWN)
+      throw PostgreSQLEvaluationException.noOperator(operator, a, b);
+    final EnumTypes enumType = scope.enumType(typed.typeName());
+    final Evaluable converted = enumType == null ? null : enumOf(other, enumType);
+    if (converted == null)
+      throw PostgreSQLEvaluationException.noOperator(operator, a, b);
+    return a == PgType.ENUM ? new Unified(PgType.ENUM, left, converted) : new Unified(PgType.ENUM, converted, right);
+  }
+
+  /** A string constant of unknown type, or a parameter, read as a value of the enum type; {@code null} for anything else. */
+  private static Evaluable enumOf(final Evaluable operand, final EnumTypes enumType) {
+    if (!(operand instanceof Evaluable.Constant constant))
+      return null;
+    if (constant.value() == null)
+      return new Evaluable.Constant(PgType.ENUM, null, null, enumType.name());
+    if (!(constant.value() instanceof String label))
+      return null;
+    if (enumType.indexOf(label) < 0)
+      throw PostgreSQLEvaluationException.invalidEnumLabel(label, enumType.name());
+    return new Evaluable.Constant(PgType.ENUM, enumType.valueOf(label), null, enumType.name());
   }
 
   private static PgType textual(final PgType type) {
