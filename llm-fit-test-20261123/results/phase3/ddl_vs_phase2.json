@@ -1,0 +1,21 @@
+{
+ "graph_tables_identical_to_phase2": true,
+ "per_table": {
+  "\"City\"": true,
+  "\"Country\"": true,
+  "\"Forum\"": true,
+  "\"HAS_INTEREST\"": true,
+  "\"HAS_MODERATOR\"": true,
+  "\"HAS_TYPE\"": true,
+  "\"IS_LOCATED_IN\"": true,
+  "\"IS_PART_OF\"": true,
+  "\"KNOWS\"": true,
+  "\"Person\"": true,
+  "\"Tag\"": true,
+  "\"TagClass\"": true
+ },
+ "new_tables": [
+  "\"Memory\"",
+  "\"MemoryArchive\""
+ ]
+}

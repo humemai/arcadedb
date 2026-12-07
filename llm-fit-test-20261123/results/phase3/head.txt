@@ -1,0 +1,29 @@
+commit cc8179ab49a9fc31855cdfabf9a8cf124c0965ee
+date 2026-11-24 23:17:18 +0900
+subject CROSS JOIN, as a nested loop under the join memory cap (#63)
+--- first-parent log (newest 25)
+cc8179ab49 2026-11-24 23:17:18 +0900 CROSS JOIN, as a nested loop under the join memory cap (#63)
+7d5b09fec8 2026-11-24 23:01:39 +0900 The clients and the psql corpus against PostgreSQL 18 (W3 of #12) (#68)
+e9636558ea 2026-11-24 22:51:38 +0900 The default memory cap is a sixteenth of the heap, at least 64 MiB, at most 1 GiB (#62)
+fd839472d5 2026-11-24 22:46:21 +0900 The wire catalog of the postgresql language: tables, columns, primary and foreign keys (W2 of #12) (#65)
+68c4743aa9 2026-11-24 22:09:52 +0900 INSERT ... ON CONFLICT: DO NOTHING and DO UPDATE (#58)
+03aad9be31 2026-11-24 22:05:20 +0900 feat(postgresql): the wire reaches the language: session language, describe, tags, SQLSTATE and position (W1 of #12) (#54)
+d8f944c37a 2026-11-24 22:02:59 +0900 Window functions: row_number, rank, dense_rank, lag, lead and aggregates with OVER (#59)
+37fae37d79 2026-11-24 21:05:19 +0900 Merge pull request #53 from humemai/feat/pg-trav-bound-start
+3ebb25e786 2026-11-24 02:14:30 +0900 Merge pull request #49 from humemai/feat/pg-c5-exists
+346ee5a787 2026-11-24 02:14:11 +0900 Merge pull request #48 from humemai/feat/pg-c4-join-using
+8bb9057b4c 2026-11-24 02:13:54 +0900 Merge pull request #46 from humemai/feat/pg-c3-scalar-subquery
+8dc6d2bf76 2026-11-24 01:58:28 +0900 Merge pull request #47 from humemai/feat/pg-c2-in-subquery
+61b2e92b67 2026-11-24 01:49:51 +0900 Merge pull request #45 from humemai/feat/pg-c1-setops-ctes
+6c2eceb7f8 2026-11-24 01:10:22 +0900 Merge pull request #44 from humemai/feat/pg-id-rule-b
+69ab671a0b 2026-11-24 00:52:32 +0900 Merge pull request #43 from humemai/feat/pg-w5-cypher
+42808bb711 2026-11-24 00:52:09 +0900 Merge pull request #42 from humemai/feat/pg-w4-transactions
+58db1bee24 2026-11-24 00:51:45 +0900 Merge pull request #41 from humemai/feat/pg-w3-edges
+916ef91c30 2026-11-24 00:50:14 +0900 Merge pull request #40 from humemai/feat/pg-w2-executors
+5b8df8107c 2026-11-24 00:49:48 +0900 Merge pull request #39 from humemai/feat/pg-w1-grammar
+132525868a 2026-11-24 00:03:16 +0900 Merge pull request #32 from humemai/feat/pg-s7-join-warning
+4c5a5e3ff7 2026-11-24 00:02:48 +0900 Merge pull request #31 from humemai/feat/pg-s6-traversal
+bd7cd4aa18 2026-11-23 23:43:29 +0900 Merge pull request #30 from humemai/feat/pg-tpch-queries
+cffbec94b7 2026-11-23 23:40:10 +0900 Merge pull request #37 from humemai/feat/pg-capability-matrix
+f742063a49 2026-11-23 23:32:53 +0900 Merge pull request #24 from humemai/feat/pg-t2-pgvector
+8d7e997ed2 2026-11-23 23:30:49 +0900 Merge pull request #34 from humemai/feat/pg-agent-fit

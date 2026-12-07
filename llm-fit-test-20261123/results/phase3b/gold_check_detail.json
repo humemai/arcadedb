@@ -1,0 +1,363 @@
+{
+ "engine": {
+  "arcadedb_version": "26.12.1-SNAPSHOT (build 7e390b463049/1795534184520/UNKNOWN_BRANCH)",
+  "engine_jar": "/home/tk/build-scratch/pg-llm-arm/art-p3b-7e390b4630/jars/arcadedb-engine-26.12.1-SNAPSHOT.jar",
+  "engine_jar_sha256": "8666a040024ee6f2bc94129b212b6ae8c83f25cf8693d78f6a0462d3419de62e"
+ },
+ "ddl_sha256": "15d809ee2889621ebca9c80356039b3d79d288451f1341c946545dd2bfe40c81",
+ "pg_version": "PostgreSQL 18.6 (Debian 18.6-1.pgdg13+2)",
+ "duck_version": "duckdb 1.5.6",
+ "pg_counts": {
+  "City": 1343,
+  "Country": 111,
+  "Forum": 90492,
+  "HAS_INTEREST": 229166,
+  "HAS_MODERATOR": 90492,
+  "HAS_TYPE": 16080,
+  "IS_LOCATED_IN": 9892,
+  "IS_PART_OF": 1343,
+  "KNOWS": 180623,
+  "Memory": 400,
+  "MemoryArchive": 12,
+  "Person": 9892,
+  "Tag": 16080,
+  "TagClass": 71
+ },
+ "identity": true,
+ "probes": {
+  "probe::supplied": {
+   "prototype": [
+    "runtime",
+    "428C9",
+    null
+   ],
+   "pg18": [
+    "runtime",
+    "428C9",
+    null
+   ]
+  },
+  "probe::default": {
+   "prototype": [
+    "ok",
+    null,
+    [
+     [
+      [
+       1
+      ]
+     ]
+    ]
+   ],
+   "pg18": [
+    "ok",
+    null,
+    [
+     [
+      [
+       1
+      ]
+     ]
+    ]
+   ]
+  },
+  "probe::edge": {
+   "prototype": [
+    "runtime",
+    "428C9",
+    null
+   ],
+   "pg18": [
+    "runtime",
+    "428C9",
+    null
+   ]
+  }
+ },
+ "restarts": 0,
+ "verdict": {
+  "U01": "ok",
+  "U02": "ok",
+  "U03": "ok",
+  "U04": "ok",
+  "U05": "ok",
+  "W01": "ok",
+  "W02": "ok",
+  "W03": "ok",
+  "W04": "ok",
+  "W05": "ok",
+  "W06": "ok",
+  "E01": "ok",
+  "E02": "ok",
+  "E03": "ok",
+  "E04": "ok",
+  "E05": "ok",
+  "I01": "ok",
+  "I02": "ok",
+  "I03": "ok",
+  "L01": "ok",
+  "L02": "ok",
+  "L03": "ok",
+  "L04": "ok",
+  "R01": "ok",
+  "R02": "ok",
+  "R03": "ok",
+  "R04": "ok",
+  "X01": "ok",
+  "X02": "ok",
+  "X03": "ok",
+  "X04": "ok",
+  "T01": "ok",
+  "T02": "ok",
+  "T03": "ok",
+  "T04": "ok",
+  "T05": "ok",
+  "J01": "ok",
+  "J02": "ok",
+  "J03": "ok",
+  "J04": "ok"
+ },
+ "detail": {
+  "U01": {
+   "status": "ok",
+   "sqlstate": null,
+   "failed_index": null,
+   "error": ""
+  },
+  "U02": {
+   "status": "ok",
+   "sqlstate": null,
+   "failed_index": null,
+   "error": ""
+  },
+  "U03": {
+   "status": "ok",
+   "sqlstate": null,
+   "failed_index": null,
+   "error": ""
+  },
+  "U04": {
+   "status": "ok",
+   "sqlstate": null,
+   "failed_index": null,
+   "error": ""
+  },
+  "U05": {
+   "status": "ok",
+   "sqlstate": null,
+   "failed_index": null,
+   "error": ""
+  },
+  "W01": {
+   "status": "ok",
+   "sqlstate": null,
+   "failed_index": null,
+   "error": ""
+  },
+  "W02": {
+   "status": "ok",
+   "sqlstate": null,
+   "failed_index": null,
+   "error": ""
+  },
+  "W03": {
+   "status": "ok",
+   "sqlstate": null,
+   "failed_index": null,
+   "error": ""
+  },
+  "W04": {
+   "status": "ok",
+   "sqlstate": null,
+   "failed_index": null,
+   "error": ""
+  },
+  "W05": {
+   "status": "ok",
+   "sqlstate": null,
+   "failed_index": null,
+   "error": ""
+  },
+  "W06": {
+   "status": "ok",
+   "sqlstate": null,
+   "failed_index": null,
+   "error": ""
+  },
+  "E01": {
+   "status": "ok",
+   "sqlstate": null,
+   "failed_index": null,
+   "error": ""
+  },
+  "E02": {
+   "status": "ok",
+   "sqlstate": null,
+   "failed_index": null,
+   "error": ""
+  },
+  "E03": {
+   "status": "ok",
+   "sqlstate": null,
+   "failed_index": null,
+   "error": ""
+  },
+  "E04": {
+   "status": "ok",
+   "sqlstate": null,
+   "failed_index": null,
+   "error": ""
+  },
+  "E05": {
+   "status": "ok",
+   "sqlstate": null,
+   "failed_index": null,
+   "error": ""
+  },
+  "I01": {
+   "status": "ok",
+   "sqlstate": null,
+   "failed_index": null,
+   "error": ""
+  },
+  "I02": {
+   "status": "ok",
+   "sqlstate": null,
+   "failed_index": null,
+   "error": ""
+  },
+  "I03": {
+   "status": "ok",
+   "sqlstate": null,
+   "failed_index": null,
+   "error": ""
+  },
+  "L01": {
+   "status": "ok",
+   "sqlstate": null,
+   "failed_index": null,
+   "error": ""
+  },
+  "L02": {
+   "status": "ok",
+   "sqlstate": null,
+   "failed_index": null,
+   "error": ""
+  },
+  "L03": {
+   "status": "ok",
+   "sqlstate": null,
+   "failed_index": null,
+   "error": ""
+  },
+  "L04": {
+   "status": "ok",
+   "sqlstate": null,
+   "failed_index": null,
+   "error": ""
+  },
+  "R01": {
+   "status": "ok",
+   "sqlstate": null,
+   "failed_index": null,
+   "error": ""
+  },
+  "R02": {
+   "status": "ok",
+   "sqlstate": null,
+   "failed_index": null,
+   "error": ""
+  },
+  "R03": {
+   "status": "ok",
+   "sqlstate": null,
+   "failed_index": null,
+   "error": ""
+  },
+  "R04": {
+   "status": "ok",
+   "sqlstate": null,
+   "failed_index": null,
+   "error": ""
+  },
+  "X01": {
+   "status": "ok",
+   "sqlstate": null,
+   "failed_index": null,
+   "error": ""
+  },
+  "X02": {
+   "status": "ok",
+   "sqlstate": null,
+   "failed_index": null,
+   "error": ""
+  },
+  "X03": {
+   "status": "ok",
+   "sqlstate": null,
+   "failed_index": null,
+   "error": ""
+  },
+  "X04": {
+   "status": "ok",
+   "sqlstate": null,
+   "failed_index": null,
+   "error": ""
+  },
+  "T01": {
+   "status": "ok",
+   "sqlstate": null,
+   "failed_index": null,
+   "error": ""
+  },
+  "T02": {
+   "status": "ok",
+   "sqlstate": null,
+   "failed_index": null,
+   "error": ""
+  },
+  "T03": {
+   "status": "ok",
+   "sqlstate": null,
+   "failed_index": null,
+   "error": ""
+  },
+  "T04": {
+   "status": "ok",
+   "sqlstate": null,
+   "failed_index": null,
+   "error": ""
+  },
+  "T05": {
+   "status": "ok",
+   "sqlstate": null,
+   "failed_index": null,
+   "error": ""
+  },
+  "J01": {
+   "status": "ok",
+   "sqlstate": null,
+   "failed_index": null,
+   "error": ""
+  },
+  "J02": {
+   "status": "ok",
+   "sqlstate": null,
+   "failed_index": null,
+   "error": ""
+  },
+  "J03": {
+   "status": "ok",
+   "sqlstate": null,
+   "failed_index": null,
+   "error": ""
+  },
+  "J04": {
+   "status": "ok",
+   "sqlstate": null,
+   "failed_index": null,
+   "error": ""
+  }
+ },
+ "problems": []
+}

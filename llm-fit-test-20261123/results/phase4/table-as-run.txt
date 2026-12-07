@@ -1,0 +1,249 @@
+## reads: first try, correct within 3 attempts, mean attempts (95% Wilson, over episodes)
+
+| model | cell | episodes | first try correct | correct within 3 | first try, frozen rule F | mean attempts |
+|---|---|---|---|---|---|---|
+| haiku | pg0 | 390 | 375/390 = 96.2% [93.8, 97.7] | 382/390 = 97.9% [96.0, 99.0] | 375/390 = 96.2% [93.8, 97.7] | 1.07 |
+| haiku | pg1 | 390 | 384/390 = 98.5% [96.7, 99.3] | 388/390 = 99.5% [98.1, 99.9] | 384/390 = 98.5% [96.7, 99.3] | 1.02 |
+| haiku | pg2 | 390 | 383/390 = 98.2% [96.3, 99.1] | 386/390 = 99.0% [97.4, 99.6] | 383/390 = 98.2% [96.3, 99.1] | 1.02 |
+| haiku | sqln | 390 | 299/390 = 76.7% [72.2, 80.6] | 301/390 = 77.2% [72.8, 81.1] | 299/390 = 76.7% [72.2, 80.6] | 1.03 |
+| haiku | cyph | 390 | 377/390 = 96.7% [94.4, 98.0] | 382/390 = 97.9% [96.0, 99.0] | 377/390 = 96.7% [94.4, 98.0] | 1.04 |
+| haiku | duck | 390 | 388/390 = 99.5% [98.1, 99.9] | 390/390 = 100.0% [99.0, 100.0] | 385/390 = 98.7% [97.0, 99.5] | 1.01 |
+| sonnet | pg0 | 390 | 378/390 = 96.9% [94.7, 98.2] | 390/390 = 100.0% [99.0, 100.0] | 280/390 = 71.8% [67.1, 76.0] | 1.04 |
+| sonnet | pg1 | 390 | 367/390 = 94.1% [91.3, 96.0] | 388/390 = 99.5% [98.1, 99.9] | 231/390 = 59.2% [54.3, 64.0] | 1.06 |
+| sonnet | pg2 | 390 | 350/390 = 89.7% [86.3, 92.4] | 388/390 = 99.5% [98.1, 99.9] | 252/390 = 64.6% [59.7, 69.2] | 1.11 |
+| sonnet | sqln | 390 | 231/390 = 59.2% [54.3, 64.0] | 271/390 = 69.5% [64.7, 73.8] | 124/390 = 31.8% [27.4, 36.6] | 1.13 |
+| sonnet | cyph | 390 | 365/390 = 93.6% [90.7, 95.6] | 375/390 = 96.2% [93.8, 97.7] | 302/390 = 77.4% [73.0, 81.3] | 1.06 |
+| sonnet | duck | 390 | 386/390 = 99.0% [97.4, 99.6] | 390/390 = 100.0% [99.0, 100.0] | 360/390 = 92.3% [89.2, 94.6] | 1.01 |
+| opus | pg0 | 195 | 190/195 = 97.4% [94.1, 98.9] | 195/195 = 100.0% [98.1, 100.0] | 190/195 = 97.4% [94.1, 98.9] | 1.03 |
+| opus | pg1 | 195 | 193/195 = 99.0% [96.3, 99.7] | 195/195 = 100.0% [98.1, 100.0] | 193/195 = 99.0% [96.3, 99.7] | 1.01 |
+| opus | pg2 | 195 | 185/195 = 94.9% [90.8, 97.2] | 195/195 = 100.0% [98.1, 100.0] | 185/195 = 94.9% [90.8, 97.2] | 1.05 |
+| opus | sqln | 195 | 180/195 = 92.3% [87.7, 95.3] | 181/195 = 92.8% [88.3, 95.7] | 179/195 = 91.8% [87.1, 94.9] | 1.01 |
+| opus | cyph | 195 | 180/195 = 92.3% [87.7, 95.3] | 192/195 = 98.5% [95.6, 99.5] | 179/195 = 91.8% [87.1, 94.9] | 1.06 |
+| opus | duck | 195 | 195/195 = 100.0% [98.1, 100.0] | 195/195 = 100.0% [98.1, 100.0] | 195/195 = 100.0% [98.1, 100.0] | 1.00 |
+
+## reads: how the episodes ended (class of the last attempt; wrong = ran, answer or state differs, never repaired)
+
+| model | cell | correct | wrong | refused | syntax_error | runtime_error | timeout | not_a_query | failed_generation | engine_killed |
+|---|---|---|---|---|---|---|---|---|---|---|
+| haiku | pg0 | 382 | 0 | 0 | 0 | 5 | 0 | 0 | 0 | 3 |
+| haiku | pg1 | 388 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 1 |
+| haiku | pg2 | 386 | 1 | 0 | 0 | 1 | 0 | 0 | 0 | 2 |
+| haiku | sqln | 301 | 88 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
+| haiku | cyph | 382 | 3 | 0 | 0 | 1 | 3 | 0 | 0 | 1 |
+| haiku | duck | 390 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| sonnet | pg0 | 390 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| sonnet | pg1 | 388 | 0 | 0 | 0 | 1 | 0 | 1 | 0 | 0 |
+| sonnet | pg2 | 388 | 1 | 0 | 0 | 1 | 0 | 0 | 0 | 0 |
+| sonnet | sqln | 271 | 119 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| sonnet | cyph | 375 | 10 | 0 | 0 | 1 | 1 | 0 | 0 | 3 |
+| sonnet | duck | 390 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| opus | pg0 | 195 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| opus | pg1 | 195 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| opus | pg2 | 195 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| opus | sqln | 181 | 14 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| opus | cyph | 192 | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| opus | duck | 195 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+
+## reads: first attempt, what failed (syntax refused 0A000, syntax 42601, other runtime, wrong, prose or extraction)
+
+| model | cell | 0A000 | 42601 or parse error | other runtime | wrong | not_a_query (prose, extraction) | failed_generation | prose around the statement |
+|---|---|---|---|---|---|---|---|---|
+| haiku | pg0 | 0 | 0 | 15 | 0 | 0 | 0 | 0 of 390 |
+| haiku | pg1 | 0 | 0 | 6 | 0 | 0 | 0 | 0 of 390 |
+| haiku | pg2 | 0 | 0 | 6 | 1 | 0 | 0 | 0 of 390 |
+| haiku | sqln | 0 | 5 | 3 | 83 | 0 | 0 | 0 of 390 |
+| haiku | cyph | 0 | 0 | 9 | 3 | 1 | 0 | 0 of 390 |
+| haiku | duck | 0 | 0 | 0 | 0 | 2 | 0 | 3 of 390 |
+| sonnet | pg0 | 0 | 0 | 11 | 0 | 1 | 0 | 99 of 390 |
+| sonnet | pg1 | 0 | 15 | 1 | 0 | 7 | 0 | 137 of 390 |
+| sonnet | pg2 | 0 | 23 | 5 | 1 | 11 | 0 | 105 of 390 |
+| sonnet | sqln | 0 | 38 | 6 | 111 | 4 | 0 | 230 of 390 |
+| sonnet | cyph | 0 | 4 | 10 | 10 | 1 | 0 | 73 of 390 |
+| sonnet | duck | 0 | 0 | 0 | 0 | 4 | 0 | 26 of 390 |
+| opus | pg0 | 0 | 0 | 5 | 0 | 0 | 0 | 0 of 195 |
+| opus | pg1 | 0 | 0 | 2 | 0 | 0 | 0 | 0 of 195 |
+| opus | pg2 | 0 | 6 | 3 | 0 | 1 | 0 | 0 of 195 |
+| opus | sqln | 0 | 1 | 0 | 14 | 0 | 0 | 1 of 195 |
+| opus | cyph | 0 | 3 | 9 | 3 | 0 | 0 | 1 of 195 |
+| opus | duck | 0 | 0 | 0 | 0 | 0 | 0 | 0 of 195 |
+## writes: first try, correct within 3 attempts, mean attempts (95% Wilson, over episodes)
+
+| model | cell | episodes | first try correct | correct within 3 | first try, frozen rule F | mean attempts |
+|---|---|---|---|---|---|---|
+| haiku | pg0 | 400 | 312/400 = 78.0% [73.7, 81.8] | 382/400 = 95.5% [93.0, 97.1] | 312/400 = 78.0% [73.7, 81.8] | 1.25 |
+| haiku | pg1 | 400 | 375/400 = 93.8% [90.9, 95.7] | 390/400 = 97.5% [95.5, 98.6] | 375/400 = 93.8% [90.9, 95.7] | 1.04 |
+| haiku | pg2 | 400 | 370/400 = 92.5% [89.5, 94.7] | 390/400 = 97.5% [95.5, 98.6] | 370/400 = 92.5% [89.5, 94.7] | 1.05 |
+| haiku | sqln | 400 | 212/400 = 53.0% [48.1, 57.8] | 304/400 = 76.0% [71.6, 79.9] | 212/400 = 53.0% [48.1, 57.8] | 1.54 |
+| haiku | cyph | 400 | 381/400 = 95.2% [92.7, 96.9] | 381/400 = 95.2% [92.7, 96.9] | 381/400 = 95.2% [92.7, 96.9] | 1.02 |
+| haiku | duck | 400 | 390/400 = 97.5% [95.5, 98.6] | 390/400 = 97.5% [95.5, 98.6] | 390/400 = 97.5% [95.5, 98.6] | 1.00 |
+| sonnet | pg0 | 400 | 339/400 = 84.8% [80.9, 87.9] | 392/400 = 98.0% [96.1, 99.0] | 145/400 = 36.2% [31.7, 41.1] | 1.23 |
+| sonnet | pg1 | 400 | 358/400 = 89.5% [86.1, 92.1] | 400/400 = 100.0% [99.0, 100.0] | 151/400 = 37.8% [33.1, 42.6] | 1.11 |
+| sonnet | pg2 | 400 | 339/400 = 84.8% [80.9, 87.9] | 400/400 = 100.0% [99.0, 100.0] | 148/400 = 37.0% [32.4, 41.8] | 1.17 |
+| sonnet | sqln | 400 | 203/400 = 50.8% [45.9, 55.6] | 329/400 = 82.2% [78.2, 85.7] | 59/400 = 14.8% [11.6, 18.6] | 1.54 |
+| sonnet | cyph | 400 | 368/400 = 92.0% [88.9, 94.3] | 395/400 = 98.8% [97.1, 99.5] | 93/400 = 23.2% [19.4, 27.6] | 1.08 |
+| sonnet | duck | 400 | 382/400 = 95.5% [93.0, 97.1] | 395/400 = 98.8% [97.1, 99.5] | 252/400 = 63.0% [58.2, 67.6] | 1.03 |
+| opus | pg0 | 200 | 172/200 = 86.0% [80.5, 90.1] | 200/200 = 100.0% [98.1, 100.0] | 172/200 = 86.0% [80.5, 90.1] | 1.17 |
+| opus | pg1 | 200 | 188/200 = 94.0% [89.8, 96.5] | 199/200 = 99.5% [97.2, 99.9] | 188/200 = 94.0% [89.8, 96.5] | 1.05 |
+| opus | pg2 | 200 | 186/200 = 93.0% [88.6, 95.8] | 198/200 = 99.0% [96.4, 99.7] | 186/200 = 93.0% [88.6, 95.8] | 1.06 |
+| opus | sqln | 200 | 168/200 = 84.0% [78.3, 88.4] | 185/200 = 92.5% [88.0, 95.4] | 167/200 = 83.5% [77.7, 88.0] | 1.10 |
+| opus | cyph | 200 | 187/200 = 93.5% [89.2, 96.2] | 192/200 = 96.0% [92.3, 98.0] | 182/200 = 91.0% [86.2, 94.2] | 1.03 |
+| opus | duck | 200 | 197/200 = 98.5% [95.7, 99.5] | 197/200 = 98.5% [95.7, 99.5] | 192/200 = 96.0% [92.3, 98.0] | 1.00 |
+
+## writes: how the episodes ended (class of the last attempt; wrong = ran, answer or state differs, never repaired)
+
+| model | cell | correct | wrong | refused | syntax_error | runtime_error | timeout | not_a_query | failed_generation | engine_killed |
+|---|---|---|---|---|---|---|---|---|---|---|
+| haiku | pg0 | 382 | 15 | 1 | 0 | 2 | 0 | 0 | 0 | 0 |
+| haiku | pg1 | 390 | 10 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| haiku | pg2 | 390 | 10 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| haiku | sqln | 304 | 66 | 0 | 17 | 5 | 0 | 8 | 0 | 0 |
+| haiku | cyph | 381 | 19 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| haiku | duck | 390 | 10 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| sonnet | pg0 | 392 | 0 | 1 | 0 | 5 | 0 | 2 | 0 | 0 |
+| sonnet | pg1 | 400 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| sonnet | pg2 | 400 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| sonnet | sqln | 329 | 52 | 0 | 14 | 0 | 0 | 4 | 1 | 0 |
+| sonnet | cyph | 395 | 2 | 0 | 0 | 2 | 0 | 1 | 0 | 0 |
+| sonnet | duck | 395 | 5 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| opus | pg0 | 200 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| opus | pg1 | 199 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| opus | pg2 | 198 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| opus | sqln | 185 | 15 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| opus | cyph | 192 | 8 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| opus | duck | 197 | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+
+## writes: first attempt, what failed (syntax refused 0A000, syntax 42601, other runtime, wrong, prose or extraction)
+
+| model | cell | 0A000 | 42601 or parse error | other runtime | wrong | not_a_query (prose, extraction) | failed_generation | prose around the statement |
+|---|---|---|---|---|---|---|---|---|
+| haiku | pg0 | 20 | 0 | 57 | 11 | 0 | 0 | 0 of 400 |
+| haiku | pg1 | 1 | 0 | 14 | 10 | 0 | 0 | 0 of 400 |
+| haiku | pg2 | 3 | 2 | 15 | 10 | 0 | 0 | 0 of 400 |
+| haiku | sqln | 0 | 69 | 32 | 32 | 55 | 0 | 2 of 400 |
+| haiku | cyph | 0 | 0 | 0 | 10 | 9 | 0 | 1 of 400 |
+| haiku | duck | 0 | 0 | 0 | 10 | 0 | 0 | 0 of 400 |
+| sonnet | pg0 | 18 | 5 | 27 | 0 | 11 | 0 | 224 of 400 |
+| sonnet | pg1 | 7 | 11 | 0 | 0 | 24 | 0 | 214 of 400 |
+| sonnet | pg2 | 5 | 9 | 0 | 0 | 47 | 0 | 196 of 400 |
+| sonnet | sqln | 0 | 46 | 2 | 26 | 123 | 0 | 266 of 400 |
+| sonnet | cyph | 0 | 4 | 0 | 1 | 27 | 0 | 284 of 400 |
+| sonnet | duck | 0 | 0 | 0 | 5 | 13 | 0 | 135 of 400 |
+| opus | pg0 | 10 | 0 | 18 | 0 | 0 | 0 | 0 of 200 |
+| opus | pg1 | 1 | 0 | 10 | 1 | 0 | 0 | 0 of 200 |
+| opus | pg2 | 2 | 0 | 10 | 2 | 0 | 0 | 0 of 200 |
+| opus | sqln | 0 | 4 | 0 | 11 | 17 | 0 | 1 of 200 |
+| opus | cyph | 0 | 0 | 0 | 8 | 5 | 0 | 7 of 200 |
+| opus | duck | 0 | 0 | 0 | 3 | 0 | 0 | 5 of 200 |
+
+## Sensitivity: only the questions whose gold runs on this jar in the cell's language (the gold check of the run)
+
+| sub-run | model | cell | questions with a running gold | first try correct | correct within 3 |
+|---|---|---|---|---|---|
+| reads | haiku | pg0 | 39 | 375/390 = 96.2% [93.8, 97.7] | 382/390 = 97.9% [96.0, 99.0] |
+| reads | haiku | pg1 | 39 | 384/390 = 98.5% [96.7, 99.3] | 388/390 = 99.5% [98.1, 99.9] |
+| reads | haiku | pg2 | 39 | 383/390 = 98.2% [96.3, 99.1] | 386/390 = 99.0% [97.4, 99.6] |
+| reads | haiku | sqln | 34 | 279/340 = 82.1% [77.6, 85.8] | 281/340 = 82.6% [78.3, 86.3] |
+| reads | haiku | cyph | 39 | 377/390 = 96.7% [94.4, 98.0] | 382/390 = 97.9% [96.0, 99.0] |
+| reads | haiku | duck | 39 | 388/390 = 99.5% [98.1, 99.9] | 390/390 = 100.0% [99.0, 100.0] |
+| reads | sonnet | pg0 | 39 | 378/390 = 96.9% [94.7, 98.2] | 390/390 = 100.0% [99.0, 100.0] |
+| reads | sonnet | pg1 | 39 | 367/390 = 94.1% [91.3, 96.0] | 388/390 = 99.5% [98.1, 99.9] |
+| reads | sonnet | pg2 | 39 | 350/390 = 89.7% [86.3, 92.4] | 388/390 = 99.5% [98.1, 99.9] |
+| reads | sonnet | sqln | 34 | 219/340 = 64.4% [59.2, 69.3] | 254/340 = 74.7% [69.8, 79.0] |
+| reads | sonnet | cyph | 39 | 365/390 = 93.6% [90.7, 95.6] | 375/390 = 96.2% [93.8, 97.7] |
+| reads | sonnet | duck | 39 | 386/390 = 99.0% [97.4, 99.6] | 390/390 = 100.0% [99.0, 100.0] |
+| reads | opus | pg0 | 39 | 190/195 = 97.4% [94.1, 98.9] | 195/195 = 100.0% [98.1, 100.0] |
+| reads | opus | pg1 | 39 | 193/195 = 99.0% [96.3, 99.7] | 195/195 = 100.0% [98.1, 100.0] |
+| reads | opus | pg2 | 39 | 185/195 = 94.9% [90.8, 97.2] | 195/195 = 100.0% [98.1, 100.0] |
+| reads | opus | sqln | 34 | 169/170 = 99.4% [96.7, 99.9] | 170/170 = 100.0% [97.8, 100.0] |
+| reads | opus | cyph | 39 | 180/195 = 92.3% [87.7, 95.3] | 192/195 = 98.5% [95.6, 99.5] |
+| reads | opus | duck | 39 | 195/195 = 100.0% [98.1, 100.0] | 195/195 = 100.0% [98.1, 100.0] |
+| writes | haiku | pg0 | 40 | 312/400 = 78.0% [73.7, 81.8] | 382/400 = 95.5% [93.0, 97.1] |
+| writes | haiku | pg1 | 40 | 375/400 = 93.8% [90.9, 95.7] | 390/400 = 97.5% [95.5, 98.6] |
+| writes | haiku | pg2 | 40 | 370/400 = 92.5% [89.5, 94.7] | 390/400 = 97.5% [95.5, 98.6] |
+| writes | haiku | sqln | 38 | 212/380 = 55.8% [50.8, 60.7] | 292/380 = 76.8% [72.3, 80.8] |
+| writes | haiku | cyph | 39 | 381/390 = 97.7% [95.7, 98.8] | 381/390 = 97.7% [95.7, 98.8] |
+| writes | haiku | duck | 40 | 390/400 = 97.5% [95.5, 98.6] | 390/400 = 97.5% [95.5, 98.6] |
+| writes | sonnet | pg0 | 40 | 339/400 = 84.8% [80.9, 87.9] | 392/400 = 98.0% [96.1, 99.0] |
+| writes | sonnet | pg1 | 40 | 358/400 = 89.5% [86.1, 92.1] | 400/400 = 100.0% [99.0, 100.0] |
+| writes | sonnet | pg2 | 40 | 339/400 = 84.8% [80.9, 87.9] | 400/400 = 100.0% [99.0, 100.0] |
+| writes | sonnet | sqln | 38 | 199/380 = 52.4% [47.3, 57.3] | 315/380 = 82.9% [78.8, 86.3] |
+| writes | sonnet | cyph | 39 | 368/390 = 94.4% [91.6, 96.2] | 389/390 = 99.7% [98.6, 100.0] |
+| writes | sonnet | duck | 40 | 382/400 = 95.5% [93.0, 97.1] | 395/400 = 98.8% [97.1, 99.5] |
+| writes | opus | pg0 | 40 | 172/200 = 86.0% [80.5, 90.1] | 200/200 = 100.0% [98.1, 100.0] |
+| writes | opus | pg1 | 40 | 188/200 = 94.0% [89.8, 96.5] | 199/200 = 99.5% [97.2, 99.9] |
+| writes | opus | pg2 | 40 | 186/200 = 93.0% [88.6, 95.8] | 198/200 = 99.0% [96.4, 99.7] |
+| writes | opus | sqln | 38 | 163/190 = 85.8% [80.1, 90.0] | 175/190 = 92.1% [87.4, 95.2] |
+| writes | opus | cyph | 39 | 187/195 = 95.9% [92.1, 97.9] | 187/195 = 95.9% [92.1, 97.9] |
+| writes | opus | duck | 40 | 197/200 = 98.5% [95.7, 99.5] | 197/200 = 98.5% [95.7, 99.5] |
+
+## Documentation ablation (pg arm): difference of cheat sheet variants against the baseline, per model, paired by question
+
+| sub-run | model | metric | variant | variant vs pg0 (mean per-question difference, 95% bootstrap over questions) |
+|---|---|---|---|---|
+| reads | haiku | first try | pg1 | +2.3 points [+0.3, +5.1] |
+| reads | haiku | first try | pg2 | +2.1 points [-0.5, +5.6] |
+| reads | haiku | within 3 | pg1 | +1.5 points [+0.0, +3.8] |
+| reads | haiku | within 3 | pg2 | +1.0 points [-0.8, +3.6] |
+| reads | sonnet | first try | pg1 | -2.8 points [-11.3, +3.6] |
+| reads | sonnet | first try | pg2 | -7.2 points [-13.1, -2.3] |
+| reads | sonnet | within 3 | pg1 | -0.5 points [-1.5, +0.0] |
+| reads | sonnet | within 3 | pg2 | -0.5 points [-1.3, +0.0] |
+| reads | opus | first try | pg1 | +1.5 points [-2.1, +7.7] |
+| reads | opus | first try | pg2 | -2.6 points [-7.2, +1.0] |
+| reads | opus | within 3 | pg1 | +0.0 points [+0.0, +0.0] |
+| reads | opus | within 3 | pg2 | +0.0 points [+0.0, +0.0] |
+| writes | haiku | first try | pg1 | +15.8 points [+6.5, +26.0] |
+| writes | haiku | first try | pg2 | +14.5 points [+5.0, +25.2] |
+| writes | haiku | within 3 | pg1 | +2.0 points [-2.0, +7.2] |
+| writes | haiku | within 3 | pg2 | +2.0 points [-2.0, +7.2] |
+| writes | sonnet | first try | pg1 | +4.8 points [-6.5, +16.0] |
+| writes | sonnet | first try | pg2 | -0.0 points [-9.2, +9.7] |
+| writes | sonnet | within 3 | pg1 | +2.0 points [+0.2, +4.8] |
+| writes | sonnet | within 3 | pg2 | +2.0 points [+0.2, +4.8] |
+| writes | opus | first try | pg1 | +8.0 points [+1.5, +16.5] |
+| writes | opus | first try | pg2 | +7.0 points [-0.0, +15.5] |
+| writes | opus | within 3 | pg1 | -0.5 points [-1.5, +0.0] |
+| writes | opus | within 3 | pg2 | -1.0 points [-3.0, +0.0] |
+
+## Failed attempts of the pg cells: what the prototype refused or errored on (first attempts; message stem, count, how many ran on PostgreSQL 18 and were correct there)
+
+| class | SQLSTATE | message stem | attempts | correct on PostgreSQL 18 |
+|---|---|---|---|---|
+| runtime_error | 42804 | column "subject" is of type bigint but expression is of type text | 78 | 78 |
+| runtime_error | 42P01 | missing FROM-clause entry for table "m" | 38 | 37 |
+| runtime_error | 53200 | out of memory: an EXISTS subquery holds more than N bytes of rows in memory | 36 | 36 |
+| syntax_error | 42601 | syntax error at or near "The" | 29 | 0 |
+| runtime_error | 42P01 | missing FROM-clause entry for table "Memory" | 28 | 24 |
+| refused | 0A000 | OVER is not supported by the postgresql language | 21 | 21 |
+| refused | 0A000 | IS DISTINCT FROM is not supported by the postgresql language | 20 | 20 |
+| refused | 0A000 | UPDATE ... FROM on the edge table KNOWS is not supported | 19 | 19 |
+| syntax_error | 42601 | syntax error at or near "This" | 15 | 0 |
+| syntax_error | 42601 | syntax error at or near "Hmm" | 6 | 0 |
+| runtime_error | 42P01 | missing FROM-clause entry for table "p" | 5 | 4 |
+| runtime_error | 53200 | out of memory: a derived table holds more than N bytes of rows in memory | 5 | 5 |
+| refused | 0A000 | VALUES is not supported by the postgresql language | 5 | 5 |
+| syntax_error | 42601 | syntax error at or near "Note" | 4 | 0 |
+| syntax_error | 42601 | syntax error at or near "A" | 3 | 0 |
+| syntax_error | 42601 | syntax error at or near "with" | 3 | 0 |
+| syntax_error | 42601 | syntax error at or near "That" | 2 | 0 |
+| syntax_error | 42601 | syntax error at or near "\" | 2 | 0 |
+| syntax_error | 42601 | syntax error at or near "each" | 2 | 0 |
+| runtime_error | 42P01 | missing FROM-clause entry for table "k" | 1 | 0 |
+| runtime_error | 42P01 | relation "person_placeholder" does not exist | 1 | 0 |
+| syntax_error | 42601 | syntax error at or near "Two" | 1 | 0 |
+| syntax_error | 42601 | syntax error at or near "." | 1 | 0 |
+| runtime_error | 53200 | out of memory: a join holds more than N bytes of rows in memory | 1 | 1 |
+| refused | 0A000 | OVERRIDING is not supported by the postgresql language | 1 | 0 |
+
+## Cost (ledger, batch prices) and cost per correct episode
+
+| model | USD | episodes | correct within 3 | USD per correct episode |
+|---|---|---|---|---|
+| haiku | 1.334 | 4740 | 4466 | 0.0003 |
+| sonnet | 18.865 | 4740 | 4513 | 0.0042 |
+| opus | 18.709 | 2370 | 2324 | 0.0081 |
+
+## Reading rule (pre-registered)
+
+Two cells differ when their Wilson intervals are disjoint; overlapping intervals are reported as not distinguishable. A doc-variant difference is reported when its bootstrap interval excludes 0.
+
