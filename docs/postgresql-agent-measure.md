@@ -19,7 +19,7 @@ Statements that an LLM wrote ran on PostgreSQL 18 and on the `postgresql` langua
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | M1 | non-volatile statements that match PostgreSQL 18 as written | 170 of 248 (68.5%) | 262 of 351 (74.6%) | 162 of 204 (79.4%) | 69 of 73 (94.5%) | not set |
 | M2 | errors of the language's own that name a next step | 16 of 19 (84.2%) | 62 of 72 (86.1%) | 29 of 31 (93.5%) | 5 of 5 (100.0%) | 100% |
-| M3 | silent differences | 0 | 0 | 2 | 1 | 0 |
+| M3 | silent differences | 0 | 0 | 2 | 0 | 0 |
 
 ## M1 by class
 
@@ -44,23 +44,22 @@ Volatile statements are included here.
 | refused | the language fails where PostgreSQL succeeds | 19 | 64 | 31 | 5 |
 | other code | both fail, with different codes | 0 | 8 | 0 | 0 |
 | after an earlier failure | differs from PostgreSQL, and equals what PostgreSQL answers after it has run only what the language ran | 66 | 6 | 13 | 0 |
-| listed difference | succeeds with another answer that the list of kept differences names | 2 | 14 | 1 | 1 |
-| silent difference | succeeds where PostgreSQL answers otherwise or refuses | 0 | 0 | 2 | 1 |
+| listed difference | succeeds with another answer that the list of kept differences names | 2 | 14 | 1 | 2 |
+| silent difference | succeeds where PostgreSQL answers otherwise or refuses | 0 | 0 | 2 | 0 |
 | all | | 267 | 375 | 212 | 91 |
 
 ## M3: silent differences
 
-3 statements succeed where PostgreSQL answers otherwise or refuses, and are not in the list of kept differences. The rows of the agent scripts come first.
+2 statements succeed where PostgreSQL answers otherwise or refuses, and are not in the list of kept differences. The rows of the agent scripts come first.
 
 | id | statement | PostgreSQL 18 | `postgresql` |
 | --- | --- | --- | --- |
 | K266 | `SELECT current_database() AS db, current_schema() AS schema, current_user AS name` | `1 row: (postgresdb, public, postgres)` | `1 row: (postgresdb, public, root)` |
 | K269 | `SELECT current_setting('app.user_id', true) AS value` | `1 row: (u1)` | `1 row: (NULL)` |
-| L05 | `SELECT typname AS name, oid, typarray AS array_oid, oid::regtype::text AS regtype, typdelim AS delimiter FROM ...` | `no rows (name, oid, array_oid, regtype, delimiter)` | `1 row: (vector, 1100001, 0, vector, ,)` |
 
 ## Kept differences
 
-18 statements succeed with another answer on purpose and are not in M3. Each has a line in [listed.tsv](../postgresw/src/test/resources/agentmeasure/listed.tsv) that names its place on the [differences page](postgresql-differences.md). A difference that is planned to change is not in the list.
+19 statements succeed with another answer on purpose and are not in M3. Each has a line in [listed.tsv](../postgresw/src/test/resources/agentmeasure/listed.tsv) that names its place on the [differences page](postgresql-differences.md). A difference that is planned to change is not in the list.
 
 | id | statement | listed as |
 | --- | --- | --- |
@@ -82,6 +81,7 @@ Volatile statements are included here.
 | G11 | `SELECT version()` | Server version: 18.7, where the reference reports its own minor version and build |
 | K271 | `SELECT extname FROM pg_extension WHERE extname = 'vector'` | `pg_extension`: `vector` alone, built in, so it is listed before any `CREATE EXTENSION vector`, which the test image never ran |
 | L01 | `select pg_catalog.version()` | Server version: 18.7, where the reference reports its own minor version and build |
+| L05 | `SELECT typname AS name, oid, typarray AS array_oid, oid::regtype::text AS regtype, typdelim AS delimiter FROM ...` | The `vector` type on the wire: `vector` before `CREATE EXTENSION vector`, where `pg_type` lists the built-in type from the first statement |
 
 ## M2: errors that name no next step
 

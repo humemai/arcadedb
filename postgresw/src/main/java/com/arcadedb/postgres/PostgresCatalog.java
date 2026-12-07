@@ -3795,7 +3795,11 @@ public class PostgresCatalog {
       return List.of();
     final List<String> names = new ArrayList<>();
     for (final DocumentType type : readableTypes(database))
-      names.add(type.getName());
+      if (!Views.TYPE_NAME.equals(type.getName()))
+        names.add(type.getName());
+    // a view has a row type too: pg_class.reltype of a view names it, so a read of pg_type has to list it (fork issue #491)
+    for (final Views view : Views.all(database))
+      names.add(view.name());
     names.sort(null);
     final List<Map<String, Object>> rowTypes = new ArrayList<>(names.size());
     for (final String name : names)

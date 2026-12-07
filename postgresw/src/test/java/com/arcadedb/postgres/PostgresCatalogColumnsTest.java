@@ -872,6 +872,27 @@ class PostgresCatalogColumnsTest {
           + " AND t.typelem = e.oid", () -> PostgresCatalog.rowTypes(database))).isEmpty();
     }
 
+    /**
+     * The row type of a view, which {@code pg_class.reltype} of the view names, is listed by a read of {@code pg_type} (fork issue
+     * #491); the holder of the definitions is no relation and has none.
+     */
+    @Test
+    void aViewHasARowTypeThatPgTypeListsAndTheHolderOfViewsHasNone() {
+      com.arcadedb.query.postgresql.catalog.Views.put(database, new com.arcadedb.query.postgresql.catalog.Views("PersonNames",
+          "SELECT name FROM Person", List.of("name"), List.of("text"), List.of("Person")));
+
+      final List<Map<String, Object>> recognised = PostgresTypeCatalog.resolve("SELECT oid, typname, typtype FROM pg_type",
+          () -> PostgresCatalog.rowTypes(database));
+      assertThat(recognised).filteredOn(row -> "c".equals(row.get("typtype"))).extracting(row -> row.get("typname"))
+          .containsExactly("Employee", "Person", "PersonNames", "PersonView");
+
+      final PostgresCatalog.Answer reltype = PostgresCatalog.resolveForStatement(
+          "SELECT reltype FROM pg_class WHERE relname = 'PersonNames'", database, USER, null, true);
+      assertThat(reltype.rows).hasSize(1);
+      assertThat(PostgresTypeCatalog.resolve("SELECT typname FROM pg_type WHERE oid = " + number(reltype.rows.getFirst(), "reltype"),
+          () -> PostgresCatalog.rowTypes(database))).extracting(row -> row.get("typname")).containsExactly("PersonNames");
+    }
+
     // Regression: #10873
     /** {@code format_type} and {@code regtype} name a row type as PostgreSQL prints it: the relation's name, quoted as needed. */
     @Test
