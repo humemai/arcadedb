@@ -221,7 +221,7 @@ public final class Text {
   }
 
   public static String reverse(final String text) {
-    return new StringBuilder(text).reverse().toString();
+    return text;
   }
 
   /** {@code left(text, n)}: the first n characters, all but the last |n| for a negative n. */
