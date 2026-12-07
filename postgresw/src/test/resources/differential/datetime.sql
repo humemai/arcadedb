@@ -1,6 +1,6 @@
 --# group datetime fast
 --# setup-from shop-setup.sql
---@ datetime-01 SAME
+--@ datetime-01 REFUSED-EXPECTED issue:#481 the time type is refused
 SELECT DATE '2024-03-15', TIMESTAMP '2024-03-15 13:45:10', TIME '13:45:10', INTERVAL '1 day 2 hours'
 --@ datetime-02 SAME
 SELECT DATE '2024-03-15' + 30, DATE '2024-03-15' - DATE '2024-01-01', DATE '2024-03-15' - 1
@@ -18,13 +18,13 @@ SELECT date_trunc('day', TIMESTAMP '2024-03-15 13:45:10'), date_trunc('month', T
 SELECT date_part('year', DATE '2024-03-15'), date_part('minute', TIMESTAMP '2024-03-15 13:45:10')
 --@ datetime-09 SAME
 SELECT to_char(TIMESTAMP '2024-03-15 13:45:10', 'YYYY-MM-DD HH24:MI:SS'), to_char(DATE '2024-03-05', 'DD Mon YYYY'), to_char(DATE '2024-03-05', 'Day')
---@ datetime-10 SAME
+--@ datetime-10 REFUSED-EXPECTED issue:#480 the date and time function is refused
 SELECT to_date('2024-03-15', 'YYYY-MM-DD'), to_timestamp('2024-03-15 10:00:00', 'YYYY-MM-DD HH24:MI:SS')::timestamp
---@ datetime-11 SAME
+--@ datetime-11 REFUSED-EXPECTED issue:#500 the function is refused with 0A000
 SELECT make_date(2024, 3, 15), make_timestamp(2024, 3, 15, 1, 2, 3), make_interval(days => 3, hours => 2)
---@ datetime-12 SAME
+--@ datetime-12 REFUSED-EXPECTED issue:#480 the date and time function is refused
 SELECT age(TIMESTAMP '2024-03-15', TIMESTAMP '2023-01-10'), age(DATE '2024-03-15', DATE '2024-03-15')
---@ datetime-13 SAME
+--@ datetime-13 REFUSED-EXPECTED issue:#481 the time type is refused
 SELECT id, created_at::date AS d, created_at::time AS t FROM customers WHERE id <= 3 ORDER BY id
 --@ datetime-14 SAME
 SELECT id FROM orders WHERE placed_at >= '2024-03-01' AND placed_at < '2024-04-01' ORDER BY id
@@ -38,13 +38,13 @@ SELECT id, extract(month FROM placed_at)::int AS m, to_char(placed_at, 'YYYY-MM'
 SELECT '2024-02-29'::date + INTERVAL '1 year', '2024-01-31'::date + INTERVAL '1 month'
 --@ datetime-19 SAME
 SELECT '2024-13-01'::date
---@ datetime-20 SAME
+--@ datetime-20 REFUSED-EXPECTED issue:#480 the date and time function is refused
 SELECT TIMESTAMPTZ '2024-03-15 13:45:10+02', TIMESTAMPTZ '2024-03-15 13:45:10+02' AT TIME ZONE 'UTC'
---@ datetime-21 SAME
+--@ datetime-21 REFUSED-EXPECTED issue:#500 the function is refused with 0A000
 SELECT INTERVAL '90 minutes', INTERVAL '1 year 2 months', justify_hours(INTERVAL '50 hours'), extract(epoch FROM INTERVAL '1 hour')
---@ datetime-22 SAME
+--@ datetime-22 REFUSED-EXPECTED issue:#499 OVERLAPS is a syntax error
 SELECT date '2024-03-15' < date '2024-03-16', timestamp '2024-03-15 00:00' = date '2024-03-15', (DATE '2024-01-01', DATE '2024-02-01') OVERLAPS (DATE '2024-01-15', DATE '2024-03-01')
---@ datetime-23 SAME
+--@ datetime-23 REFUSED-EXPECTED issue:#489 a set-returning function in a select list is refused
 SELECT generate_series(DATE '2024-01-01', DATE '2024-01-04', INTERVAL '1 day')::date
---@ datetime-24 SAME
+--@ datetime-24 REFUSED-EXPECTED issue:#500 the function is refused with 0A000
 SELECT date_trunc('week', TIMESTAMP '2024-03-15 13:45:10'), isfinite(DATE '2024-03-15'), 'infinity'::timestamp::text

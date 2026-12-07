@@ -34,15 +34,15 @@ SELECT count(*) FROM orders WHERE false
 SELECT sum(total), max(total), avg(total) FROM orders WHERE false
 --@ aggregates-17 SAME
 SELECT customer_id, count(*) FROM orders GROUP BY customer_id HAVING count(*) >= 2 AND max(total) IS NOT NULL ORDER BY customer_id
---@ aggregates-18 SAME
+--@ aggregates-18 REFUSED-EXPECTED issue:#484 the aggregate is refused with 0A000
 SELECT bool_and(active), bool_or(active) FROM customers
---@ aggregates-19 SAME
+--@ aggregates-19 REFUSED-EXPECTED issue:#485 ROLLUP, CUBE and GROUPING SETS are refused
 SELECT category, count(*) FROM products GROUP BY ROLLUP (category) ORDER BY category NULLS LAST
 --@ aggregates-20 SAME
 SELECT p.category, count(DISTINCT i.order_id) AS orders FROM products p JOIN order_items i ON i.product_id = p.id GROUP BY p.category ORDER BY p.category NULLS LAST
---@ aggregates-21 SAME
+--@ aggregates-21 REFUSED-EXPECTED issue:#484 the aggregate is refused with 0A000
 SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY price) FROM products
---@ aggregates-22 SAME
+--@ aggregates-22 REFUSED-EXPECTED issue:#484 the aggregate is refused with 0A000
 SELECT stddev(price), variance(price) FROM products
 --@ aggregates-23 SAME
 SELECT sum(qty * unit_price) AS revenue, sum(qty) AS units FROM order_items

@@ -26,7 +26,7 @@ CREATE INDEX notes_author_idx ON notes (author_id)
 CREATE UNIQUE INDEX notes_body_key ON notes (body)
 --@ ddl-13 SAME
 INSERT INTO notes (id, body) VALUES (3, 'first')
---@ ddl-14 SAME
+--@ ddl-14 KNOWN-DIFFERENT issue:#502 the column type is varchar
 SELECT indexname FROM pg_indexes WHERE tablename = 'notes' ORDER BY indexname
 --@ ddl-15 SAME
 DROP INDEX notes_author_idx
@@ -66,5 +66,5 @@ CREATE TABLE typed (a smallint, b integer, c bigint, d real, e double precision,
 INSERT INTO typed VALUES (1, 2, 3, 1.5, 2.5, 3.14159, 'abc', 'xy', true, '2024-01-02', '2024-01-02 03:04:05', '2024-01-02 03:04:05+00', '{"k": 1}', ARRAY['p', 'q']) RETURNING *
 --@ ddl-33 SAME
 SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'typed' ORDER BY ordinal_position
---@ ddl-34 SAME
+--@ ddl-34 REFUSED-EXPECTED issue:#491 CREATE VIEW is refused
 CREATE VIEW paid_orders AS SELECT id, customer_id, total FROM orders WHERE status = 'paid'

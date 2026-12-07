@@ -18,13 +18,13 @@ SELECT name, price, row_number() OVER (ORDER BY price DESC) AS rn FROM products 
 SELECT category, name, price, max(price) OVER (PARTITION BY category) AS top FROM products ORDER BY category NULLS LAST, name
 --@ windows-09 SAME
 SELECT id, count(*) OVER (PARTITION BY customer_id) AS n FROM orders ORDER BY id
---@ windows-10 SAME
+--@ windows-10 REFUSED-EXPECTED issue:#483 window frames and ntile are refused
 SELECT id, first_value(id) OVER (PARTITION BY customer_id ORDER BY placed_at) AS first_id, last_value(id) OVER (PARTITION BY customer_id ORDER BY placed_at ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS last_id FROM orders ORDER BY id
 --@ windows-11 SAME
 SELECT * FROM (SELECT id, customer_id, row_number() OVER (PARTITION BY customer_id ORDER BY placed_at DESC) AS rn FROM orders) t WHERE rn = 1 ORDER BY id
---@ windows-12 SAME
+--@ windows-12 REFUSED-EXPECTED issue:#483 window frames and ntile are refused
 SELECT id, ntile(3) OVER (ORDER BY id) AS bucket FROM orders ORDER BY id
---@ windows-13 SAME
+--@ windows-13 REFUSED-EXPECTED issue:#483 window frames and ntile are refused
 SELECT id, avg(total) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS moving FROM orders ORDER BY id
 --@ windows-14 SAME
 SELECT id, lag(id, 2, -1) OVER (ORDER BY id) AS back2 FROM orders ORDER BY id

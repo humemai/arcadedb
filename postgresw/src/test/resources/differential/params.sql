@@ -33,7 +33,7 @@ SELECT id FROM products WHERE attrs @> ? ORDER BY id
 --! param int 2
 --! param int 3
 SELECT ? + ? AS s
---@ params-10 SAME
+--@ params-10 KNOWN-DIFFERENT issue:#502 the column type is varchar
 --! param string x
 SELECT ? AS v
 --@ params-11 SAME

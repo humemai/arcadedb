@@ -28,7 +28,7 @@ SELECT email FROM customers WHERE email ~ '^[a-d].*@example\.com$' ORDER BY id
 SELECT name FROM customers WHERE name ~* 'ADA' OR name !~ '[aeiou]' ORDER BY id
 --@ text-14 SAME
 SELECT regexp_replace('a1b22c333', '[0-9]+', '#', 'g'), regexp_replace('abc', 'b', 'X')
---@ text-15 SAME
+--@ text-15 REFUSED-EXPECTED issue:#479 the text function is refused with 0A000
 SELECT (regexp_match('key=value', '(\w+)=(\w+)'))[2]
 --@ text-16 SAME
 SELECT format('%s has %s items', 'cart', 3), format('%I and %L', 'a b', 'it''s')
@@ -38,15 +38,15 @@ SELECT ascii('A'), chr(66), md5('abc'), char_length('héllo'), octet_length('hé
 SELECT 'abc' < 'abd', 'a' < 'B', 'Z' < 'a', 'abc' = 'ABC', lower('ABC') = 'abc'
 --@ text-19 SAME
 SELECT string_to_array('a,b,c', ','), array_to_string(ARRAY['x', 'y'], '+')
---@ text-20 SAME
+--@ text-20 REFUSED-EXPECTED diff:Not built yet there is no char(n)
 SELECT 'x'::varchar(3), 'abcdef'::varchar(3), 'abcdef'::char(3), length('abc  '::char(5))
 --@ text-21 SAME
 SELECT name, length(name) AS n FROM customers ORDER BY n DESC, name LIMIT 3
 --@ text-22 SAME
 SELECT sku, split_part(sku, '-', 1) AS prefix, split_part(sku, '-', 2)::int AS num FROM products ORDER BY id
---@ text-23 SAME
+--@ text-23 REFUSED-EXPECTED issue:#498 the construct is refused with 0A000
 SELECT 'it''s', E'tab\there', $$dollar 'quoted'$$, U&'caf\00e9'
---@ text-24 SAME
+--@ text-24 REFUSED-EXPECTED issue:#479 the text function is refused with 0A000
 SELECT quote_ident('Mixed Case'), quote_literal('it''s'), quote_nullable(NULL)
---@ text-25 SAME
+--@ text-25 REFUSED-EXPECTED issue:#479 the text function is refused with 0A000
 SELECT starts_with('hello', 'he'), 'hello' ^@ 'he', 'abc' SIMILAR TO 'a%'

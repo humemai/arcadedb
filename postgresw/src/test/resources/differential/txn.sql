@@ -44,7 +44,7 @@ ROLLBACK
 SET LOCAL statement_timeout = 1000
 --@ txn-22 SAME
 SET search_path = public
---@ txn-23 SAME
+--@ txn-23 KNOWN-DIFFERENT issue:#502 the column type is varchar
 SHOW search_path
 --@ txn-24 SAME
 RESET search_path

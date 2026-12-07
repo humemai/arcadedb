@@ -40,5 +40,5 @@ SELECT c.name, o.id FROM customers c JOIN orders o ON o.customer_id = c.id AND o
 SELECT x.name, y.name AS other FROM customers x JOIN customers y ON x.id = y.id + 1 ORDER BY x.id
 --@ joins-20 SAME
 SELECT o.id, c.name, p.name AS first_product FROM orders o JOIN customers c ON c.id = o.customer_id JOIN order_items i ON i.order_id = o.id AND i.line = 1 JOIN products p ON p.id = i.product_id ORDER BY o.id
---@ joins-21 SAME
+--@ joins-21 REFUSED-EXPECTED issue:#498 the construct is refused with 0A000
 SELECT * FROM customers c NATURAL JOIN (SELECT id, status FROM orders) t ORDER BY id

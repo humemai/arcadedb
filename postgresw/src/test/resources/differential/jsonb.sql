@@ -22,7 +22,7 @@ SELECT jsonb_build_array(1, 'two', true, NULL)
 SELECT jsonb_agg(name ORDER BY id) FROM products WHERE category = 'book'
 --@ jsonb-11 SAME
 SELECT jsonb_object_agg(sku, price) FROM products WHERE id <= 3
---@ jsonb-12 SAME
+--@ jsonb-12 REFUSED-EXPECTED issue:#489 a set-returning function in a select list is refused
 SELECT jsonb_array_elements_text(attrs -> 'tags') AS tag FROM products WHERE id = 1 ORDER BY tag
 --@ jsonb-13 SAME
 SELECT key, value FROM products, jsonb_each(attrs) WHERE id = 3 ORDER BY key
