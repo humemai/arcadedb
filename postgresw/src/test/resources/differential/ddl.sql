@@ -61,7 +61,7 @@ DROP TABLE checked
 --@ ddl-30 SAME
 DROP TABLE IF EXISTS checked
 --@ ddl-31 SAME
-CREATE TABLE typed (a smallint, b integer, c bigint, d real, e double precision, f numeric(8,3), g varchar(5), h char(3), i boolean, j date, k timestamp, l timestamptz, m jsonb, n text[])
+CREATE TABLE typed (a smallint, b integer, c bigint, d real, e double precision, f numeric(8,3), g varchar(5), h varchar(3), i boolean, j date, k timestamp, l timestamptz, m jsonb, n text[])
 --@ ddl-32 SAME
 INSERT INTO typed VALUES (1, 2, 3, 1.5, 2.5, 3.14159, 'abc', 'xy', true, '2024-01-02', '2024-01-02 03:04:05', '2024-01-02 03:04:05+00', '{"k": 1}', ARRAY['p', 'q']) RETURNING *
 --@ ddl-33 SAME

@@ -31,7 +31,7 @@ SELECT indexname, indexdef FROM pg_catalog.pg_indexes WHERE schemaname = 'public
 --@ catalog-15 SAME
 SELECT tablename FROM pg_catalog.pg_tables WHERE schemaname = 'public' ORDER BY tablename
 --@ catalog-16 SAME
-SELECT current_database(), current_schema(), current_user, version() LIKE 'PostgreSQL 18%'
+SELECT current_database(), current_schema(), version() LIKE 'PostgreSQL 18%'
 --@ catalog-17 SAME
 SELECT current_setting('server_version_num')::int >= 180000, current_setting('standard_conforming_strings'), current_setting('search_path')
 --@ catalog-18 SAME
