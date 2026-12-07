@@ -1,0 +1,459 @@
+{
+ "dir": "build-scratch/pg14-mem/calib/pg14-main",
+ "extra_s_per_round": 0.583750464,
+ "forced_gc_n": 54,
+ "forced_gc_s": 2.95654785798979,
+ "probe": {
+  "enabled": true,
+  "gc": [
+   "G1 Young Generation",
+   "G1 Concurrent GC",
+   "G1 Old Generation"
+  ],
+  "java_version": "25.0.5",
+  "moves_by_1mib_array": 1052336,
+  "moves_ok": true,
+  "null_pair_bytes_max": 0,
+  "null_pair_bytes_median": 0.0,
+  "ok": true,
+  "others_ok": true,
+  "others_sample_ns_median": 24564.5,
+  "read_ns_median": 594.0,
+  "supported": true,
+  "thread": "main",
+  "threads_live": 14
+ },
+ "process": {
+  "t1": {
+   "forced_gc_s_median": 0.04809715399824199,
+   "heap_used_after_gc_median": 102400360,
+   "hwm_kb_median": 4248888,
+   "hwm_reset_all": true,
+   "rss_kb_after_gc_median": 694032
+  },
+  "t2": {
+   "forced_gc_s_median": 0.04845431399735389,
+   "heap_used_after_gc_median": 102492936,
+   "hwm_kb_median": 755480,
+   "hwm_reset_all": true,
+   "rss_kb_after_gc_median": 650572
+  },
+  "t3": {
+   "forced_gc_s_median": 0.04690868000034243,
+   "heap_used_after_gc_median": 102500040,
+   "hwm_kb_median": 650460,
+   "hwm_reset_all": true,
+   "rss_kb_after_gc_median": 627100
+  },
+  "t4": {
+   "forced_gc_s_median": 0.04601280700080679,
+   "heap_used_after_gc_median": 102479960,
+   "hwm_kb_median": 650460,
+   "hwm_reset_all": true,
+   "rss_kb_after_gc_median": 650460
+  },
+  "t5": {
+   "forced_gc_s_median": 0.04476864900061628,
+   "heap_used_after_gc_median": 102574568,
+   "hwm_kb_median": 681372,
+   "hwm_reset_all": true,
+   "rss_kb_after_gc_median": 651312
+  },
+  "t6": {
+   "forced_gc_s_median": 0.05311335800070083,
+   "heap_used_after_gc_median": 102548344,
+   "hwm_kb_median": 860252,
+   "hwm_reset_all": true,
+   "rss_kb_after_gc_median": 862876
+  },
+  "t7": {
+   "forced_gc_s_median": 0.05060242699983064,
+   "heap_used_after_gc_median": 102599784,
+   "hwm_kb_median": 862596,
+   "hwm_reset_all": true,
+   "rss_kb_after_gc_median": 681572
+  },
+  "t8": {
+   "forced_gc_s_median": 0.04935544899853994,
+   "heap_used_after_gc_median": 102405096,
+   "hwm_kb_median": 824496,
+   "hwm_reset_all": true,
+   "rss_kb_after_gc_median": 828464
+  },
+  "t9": {
+   "forced_gc_s_median": 0.09443592999741668,
+   "heap_used_after_gc_median": 111232328,
+   "hwm_kb_median": 3779792,
+   "hwm_reset_all": true,
+   "rss_kb_after_gc_median": 3819244
+  }
+ },
+ "summary": {
+  "band": 0.1,
+  "max_dev_alloc_of_medians": 8.683304119516677e-06,
+  "max_dev_alloc_per_round": 4.7078971353808896e-05,
+  "max_dev_time_per_round": 0.16750749486892802,
+  "max_other_share": 0.003671064774197932,
+  "max_other_share_task": "t9",
+  "max_ratio_alloc": 1.0000470789713538,
+  "max_ratio_time": 1.1529061649889036,
+  "min_ratio_alloc": 0.9999634385043387,
+  "min_ratio_time": 0.832492505131072,
+  "tasks_with_a_round_outside_band": [],
+  "values": 45
+ },
+ "tasks": {
+  "t1": {
+   "A_bytes": {
+    "C": 7080.5772,
+    "P": 65657.08,
+    "S": 10716.1918,
+    "Z": 10716.19
+   },
+   "C/S alloc": 0.6607363261266003,
+   "P/S alloc": 6.126904148916036,
+   "P/S time": 4.506674415521037,
+   "Z/S alloc median": 1.0000363948561937,
+   "Z/S alloc of the medians": 0.9999998320298821,
+   "Z/S alloc per round": [
+    1.0000470789713538,
+    0.9999634385043387,
+    1.0000363948561937,
+    1.0000363948561937,
+    0.9999634385043387
+   ],
+   "Z/S time median": 0.96274609355296,
+   "Z/S time per round": [
+    0.8939315203657574,
+    0.96274609355296,
+    1.0106638279737359,
+    0.9376301834298256,
+    1.0142686692722487
+   ],
+   "alloc per call of S relative to the null offset": 10716.1918,
+   "alloc_min_call_bytes_min": 6952,
+   "calls_per_turn": 40000,
+   "other_bytes": {
+    "C": 0.0048,
+    "P": 0.0296,
+    "S": 0.0072,
+    "Z": 0.0032
+   },
+   "other_share_max": 6.779103751640755e-07,
+   "rounds": 5
+  },
+  "t2": {
+   "A_bytes": {
+    "C": 2564267.224,
+    "P": 4865323.44,
+    "S": 3039915.4,
+    "Z": 3039915.4
+   },
+   "C/S alloc": 0.8435324298827527,
+   "P/S alloc": 1.6004798817756576,
+   "P/S time": 1.913727285887833,
+   "Z/S alloc median": 1.0,
+   "Z/S alloc of the medians": 1.0,
+   "Z/S alloc per round": [
+    1.00000071317429,
+    1.0,
+    1.0,
+    1.0,
+    1.0
+   ],
+   "Z/S time median": 0.9932891724017502,
+   "Z/S time per round": [
+    0.9610744691873663,
+    0.9920058936145434,
+    0.9989344070453997,
+    0.9950141666475318,
+    0.9932891724017502
+   ],
+   "alloc per call of S relative to the null offset": 3039915.4,
+   "alloc_min_call_bytes_min": 2562168,
+   "calls_per_turn": 4000,
+   "other_bytes": {
+    "C": 1.04,
+    "P": 2.0,
+    "S": 1.168,
+    "Z": 1.184
+   },
+   "other_share_max": 4.110721933536269e-07,
+   "rounds": 5
+  },
+  "t3": {
+   "A_bytes": {
+    "C": 4532703.728,
+    "P": 6041597.424,
+    "S": 2731679.056,
+    "Z": 2731702.776
+   },
+   "C/S alloc": 1.6593104955152536,
+   "P/S alloc": 2.211679080941052,
+   "P/S time": 1.4561962767136587,
+   "Z/S alloc median": 1.0,
+   "Z/S alloc of the medians": 1.0000086833041195,
+   "Z/S alloc per round": [
+    0.9999981024401214,
+    1.0000014525262557,
+    1.0000086833041195,
+    1.0,
+    1.0
+   ],
+   "Z/S time median": 0.9937993782175694,
+   "Z/S time per round": [
+    0.9587261005201972,
+    1.0136342370215392,
+    1.0091648853797919,
+    0.9875074627414869,
+    0.9937993782175694
+   ],
+   "alloc per call of S relative to the null offset": 2731679.056,
+   "alloc_min_call_bytes_min": 2731672,
+   "calls_per_turn": 1000,
+   "other_bytes": {
+    "C": 1.888,
+    "P": 2.496,
+    "S": 1.184,
+    "Z": 1.28
+   },
+   "other_share_max": 4.6857198794597394e-07,
+   "rounds": 5
+  },
+  "t4": {
+   "A_bytes": {
+    "C": 2554689.148,
+    "P": 4859237.12,
+    "S": 3023914.56,
+    "Z": 3023917.61
+   },
+   "C/S alloc": 0.8448284821909783,
+   "P/S alloc": 1.6069359843288693,
+   "P/S time": 1.939917838299175,
+   "Z/S alloc median": 1.0000010086263813,
+   "Z/S alloc of the medians": 1.0000010086263813,
+   "Z/S alloc per round": [
+    1.0000010086263813,
+    0.9999989913746361,
+    1.0000010086263813,
+    1.0000010086263813,
+    0.9999989913746361
+   ],
+   "Z/S time median": 0.9988486691646595,
+   "Z/S time per round": [
+    0.9427291709812027,
+    1.0058118738477833,
+    0.9988486691646595,
+    0.9936147174835331,
+    1.011973630054322
+   ],
+   "alloc per call of S relative to the null offset": 3023914.56,
+   "alloc_min_call_bytes_min": 2547624,
+   "calls_per_turn": 4000,
+   "other_bytes": {
+    "C": 1.096,
+    "P": 2.008,
+    "S": 1.312,
+    "Z": 1.176
+   },
+   "other_share_max": 4.338745042970561e-07,
+   "rounds": 5
+  },
+  "t5": {
+   "A_bytes": {
+    "C": 45126.4528,
+    "P": 188532.64,
+    "S": 60598.16,
+    "Z": 60598.16
+   },
+   "C/S alloc": 0.7446835481473364,
+   "P/S alloc": 3.1111941352674735,
+   "P/S time": 3.1201190385788022,
+   "Z/S alloc median": 1.0,
+   "Z/S alloc of the medians": 1.0,
+   "Z/S alloc per round": [
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0
+   ],
+   "Z/S time median": 0.9969769767872153,
+   "Z/S time per round": [
+    0.9858996433384535,
+    0.9969769767872153,
+    1.0106893915349544,
+    1.0127685618168738,
+    0.9597934310384261
+   ],
+   "alloc per call of S relative to the null offset": 60598.16,
+   "alloc_min_call_bytes_min": 13704,
+   "calls_per_turn": 40000,
+   "other_bytes": {
+    "C": 0.02,
+    "P": 0.08,
+    "S": 0.0264,
+    "Z": 0.0272
+   },
+   "other_share_max": 4.488583117219057e-07,
+   "rounds": 5
+  },
+  "t6": {
+   "A_bytes": {
+    "C": 419444.544,
+    "P": 462079.002,
+    "S": 418998.104,
+    "Z": 418997.882
+   },
+   "C/S alloc": 1.0010654940815675,
+   "P/S alloc": 1.1028188375764105,
+   "P/S time": 1.1762309282181858,
+   "Z/S alloc median": 0.9999971229731582,
+   "Z/S alloc of the medians": 0.9999994701646668,
+   "Z/S alloc per round": [
+    0.9999949365495802,
+    0.9999959770719287,
+    0.9999994701646668,
+    1.000000642642641,
+    0.9999971229731582
+   ],
+   "Z/S time median": 1.0019462147693956,
+   "Z/S time per round": [
+    0.8946547041214213,
+    1.0815240200779561,
+    1.043744396763363,
+    1.0019462147693956,
+    0.9737047727550019
+   ],
+   "alloc per call of S relative to the null offset": 418998.104,
+   "alloc_min_call_bytes_min": 378048,
+   "calls_per_turn": 4000,
+   "other_bytes": {
+    "C": 143.656,
+    "P": 143.796,
+    "S": 143.818,
+    "Z": 144.254
+   },
+   "other_share_max": 0.0003441648729871434,
+   "rounds": 5
+  },
+  "t7": {
+   "A_bytes": {
+    "C": 131324.232,
+    "P": 176040.388,
+    "S": 134654.424,
+    "Z": 134654.258
+   },
+   "C/S alloc": 0.9752686031318213,
+   "P/S alloc": 1.3073494562644299,
+   "P/S time": 1.3606426003367775,
+   "Z/S alloc median": 1.0000028053517382,
+   "Z/S alloc of the medians": 0.9999987672146591,
+   "Z/S alloc per round": [
+    1.0000221540932195,
+    1.0000010253064961,
+    0.9999987672146591,
+    1.0000028053517382,
+    1.0000051188023582
+   ],
+   "Z/S time median": 1.0158881107663162,
+   "Z/S time per round": [
+    1.0046915671809311,
+    1.0158881107663162,
+    1.1529061649889036,
+    0.832492505131072,
+    1.0489314903146125
+   ],
+   "alloc per call of S relative to the null offset": 134654.424,
+   "alloc_min_call_bytes_min": 117344,
+   "calls_per_turn": 4000,
+   "other_bytes": {
+    "C": 86.736,
+    "P": 86.252,
+    "S": 86.372,
+    "Z": 86.582
+   },
+   "other_share_max": 0.0006600362307657608,
+   "rounds": 5
+  },
+  "t8": {
+   "A_bytes": {
+    "C": 491298.922,
+    "P": 532417.024,
+    "S": 489539.622,
+    "Z": 489538.512
+   },
+   "C/S alloc": 1.0035937846926721,
+   "P/S alloc": 1.0875871943211166,
+   "P/S time": 1.351764960814554,
+   "Z/S alloc median": 0.99999723461232,
+   "Z/S alloc of the medians": 0.9999977325635145,
+   "Z/S alloc per round": [
+    0.9999969193096226,
+    0.99999723461232,
+    0.9999973515521148,
+    0.9999977325635145,
+    0.9999923057185033
+   ],
+   "Z/S time median": 0.9981285883079251,
+   "Z/S time per round": [
+    1.0847554454433526,
+    1.1106608926590917,
+    0.9787408018644119,
+    0.9981285883079251,
+    0.9158477323163707
+   ],
+   "alloc per call of S relative to the null offset": 489539.622,
+   "alloc_min_call_bytes_min": 394912,
+   "calls_per_turn": 4000,
+   "other_bytes": {
+    "C": 144.2,
+    "P": 143.89,
+    "S": 143.63,
+    "Z": 143.012
+   },
+   "other_share_max": 0.0002934215447215069,
+   "rounds": 5
+  },
+  "t9": {
+   "A_bytes": {
+    "C": 1157437378.0,
+    "P": 116369492.0,
+    "S": 158151866.0,
+    "Z": 158151866.0
+   },
+   "C/S alloc": 7.318518631958475,
+   "P/S alloc": 0.7358085297583526,
+   "P/S time": 0.8215626224825128,
+   "Z/S alloc median": 1.0,
+   "Z/S alloc of the medians": 1.0,
+   "Z/S alloc per round": [
+    0.9999961770339941,
+    1.0000034527499047,
+    1.0,
+    1.0,
+    1.000003388193796
+   ],
+   "Z/S time median": 1.0578509827960705,
+   "Z/S time per round": [
+    0.9577490272959637,
+    1.0578509827960705,
+    1.0670380336021144,
+    0.9103272696739219,
+    1.0997855276262598
+   ],
+   "alloc per call of S relative to the null offset": 158151866.0,
+   "alloc_min_call_bytes_min": 105713520,
+   "calls_per_turn": 8,
+   "other_bytes": {
+    "C": 2677152.0,
+    "P": 428774.0,
+    "S": 398898.0,
+    "Z": 68481.0
+   },
+   "other_share_max": 0.003671064774197932,
+   "rounds": 5
+  }
+ },
+ "wall_s": 820.0
+}

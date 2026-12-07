@@ -1,0 +1,128 @@
+{
+ "probe": {
+  "cpu": {
+   "agrees_with_python_thread_time": true,
+   "cpu_read_wall_ns_median": 924.0,
+   "enabled": true,
+   "idle_cores_busy_1s": 0.278,
+   "null_pair_cpu_ns_max": 42153,
+   "null_pair_cpu_ns_median": 1195.5,
+   "null_pair_cpu_ns_p90": 1728,
+   "ok": true,
+   "spin_jvm_ns": 19967553,
+   "spin_python_ns": 20001234,
+   "supported": true
+  },
+  "enabled": true,
+  "gc": [
+   "G1 Young Generation",
+   "G1 Concurrent GC",
+   "G1 Old Generation"
+  ],
+  "java_version": "25.0.5",
+  "moves_by_1mib_array": 1052336,
+  "moves_ok": true,
+  "null_pair_bytes_max": 0,
+  "null_pair_bytes_median": 0.0,
+  "ok": true,
+  "others_ok": true,
+  "others_sample_ns_median": 24504.5,
+  "read_ns_median": 638.0,
+  "supported": true,
+  "thread": "main",
+  "threads_live": 12
+ },
+ "reps_read": 5,
+ "tasks": {
+  "t1": {
+   "extra_ns_per_call_median": -4132.885625000003,
+   "off_ns": [
+    46702.041666666664,
+    75073.105,
+    34103.63208333334,
+    31897.435833333333,
+    17019.282083333335
+   ],
+   "on/off median": 0.864039995615757,
+   "on/off per repetition": [
+    0.9482994230266522,
+    0.5887615228516259,
+    0.8788139159224695,
+    0.6473565351634979,
+    0.864039995615757
+   ],
+   "on_ns": [
+    44287.519166666665,
+    44200.15562500001,
+    29970.746458333335,
+    20649.013541666667,
+    14705.340416666666
+   ],
+   "pass median extra_ns": -1411.7150000000038,
+   "pass median off_ns": 31020.1425,
+   "pass median on/off": 0.9544903766963674,
+   "passes_per_variant": 24,
+   "passes_read_per_variant": 120
+  },
+  "t4": {
+   "extra_ns_per_call_median": -306618.7793749999,
+   "off_ns": [
+    2366501.988125,
+    3547157.126875,
+    4485189.161875,
+    3810314.5,
+    4055584.020625
+   ],
+   "on/off median": 0.917630584458376,
+   "on/off per repetition": [
+    1.0267580041418731,
+    0.917630584458376,
+    0.6950388563593608,
+    0.919529272616473,
+    0.9123756640060351
+   ],
+   "on_ns": [
+    2429824.858125,
+    3254979.8675,
+    3117380.745625,
+    3503695.720625,
+    3700216.16375
+   ],
+   "pass median extra_ns": -402378.0850000004,
+   "pass median off_ns": 3465834.3775000004,
+   "pass median on/off": 0.883901525239574,
+   "passes_per_variant": 8,
+   "passes_read_per_variant": 40
+  },
+  "t7": {
+   "extra_ns_per_call_median": -124853.70000000001,
+   "off_ns": [
+    640358.714375,
+    619410.155,
+    452707.504375,
+    510171.799375,
+    399401.898125
+   ],
+   "on/off median": 0.8050253753134926,
+   "on/off per repetition": [
+    0.8050253753134926,
+    0.5893400865780123,
+    1.1122987514204932,
+    0.9991425572218302,
+    0.635119385550867
+   ],
+   "on_ns": [
+    515505.01437499997,
+    365043.234375,
+    503545.991875,
+    509734.35625,
+    253667.888125
+   ],
+   "pass median extra_ns": -111508.00499999995,
+   "pass median off_ns": 498459.51749999996,
+   "pass median on/off": 0.7762947619913788,
+   "passes_per_variant": 8,
+   "passes_read_per_variant": 40
+  }
+ }
+}
