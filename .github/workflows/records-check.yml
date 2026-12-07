@@ -1,5 +1,6 @@
-# Static check of the research records: no secrets or private paths, every script parses. Takes about a minute.
-# Run by hand: uv run python tools/check_records.py
+# Static check of the research records (no secrets or private paths, every script parses) and reproduction of the small
+# results (the audit counts, the hashes of the model runs). Takes about a minute.
+# Run by hand: uv run python tools/check_records.py && uv run python tools/reproduce.py
 name: records check
 
 on:
@@ -19,3 +20,4 @@ jobs:
         with:
           version: "0.13.4"
       - run: uv run python tools/check_records.py
+      - run: uv run python tools/reproduce.py
