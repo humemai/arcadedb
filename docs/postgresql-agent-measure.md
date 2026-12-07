@@ -17,9 +17,9 @@ Statements that an LLM wrote ran on PostgreSQL 18 and on the `postgresql` langua
 
 | number | what it counts | agent scripts | probes | memory tasks | Python libraries | target |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| M1 | non-volatile statements that match PostgreSQL 18 as written | 227 of 248 (91.5%) | 262 of 351 (74.6%) | 163 of 204 (79.9%) | 69 of 73 (94.5%) | not set |
+| M1 | non-volatile statements that match PostgreSQL 18 as written | 227 of 246 (92.3%) | 262 of 351 (74.6%) | 163 of 204 (79.9%) | 69 of 73 (94.5%) | not set |
 | M2 | errors of the language's own that name a next step | 14 of 17 (82.4%) | 62 of 72 (86.1%) | 28 of 30 (93.3%) | 5 of 5 (100.0%) | 100% |
-| M3 | silent differences | 3 | 0 | 2 | 0 | 0 |
+| M3 | silent differences | 1 | 0 | 2 | 0 | 0 |
 
 ## M1 by class
 
@@ -29,10 +29,10 @@ One refused `CREATE TABLE` hides every later statement on its table, so the clas
 | --- | ---: | ---: | ---: | ---: |
 | schema | 28 of 33 (84.8%) | 73 of 91 (80.2%) | 16 of 21 (76.2%) | 24 of 25 (96.0%) |
 | write | 50 of 50 (100.0%) | 50 of 62 (80.6%) | 27 of 33 (81.8%) | 19 of 19 (100.0%) |
-| read | 106 of 114 (93.0%) | 111 of 161 (68.9%) | 93 of 116 (80.2%) | 13 of 16 (81.2%) |
+| read | 106 of 112 (94.6%) | 111 of 161 (68.9%) | 93 of 116 (80.2%) | 13 of 16 (81.2%) |
 | transaction | 20 of 25 (80.0%) | 25 of 32 (78.1%) | 21 of 26 (80.8%) | 4 of 4 (100.0%) |
 | discovery | 23 of 26 (88.5%) | 3 of 5 (60.0%) | 6 of 8 (75.0%) | 9 of 9 (100.0%) |
-| all | 227 of 248 (91.5%) | 262 of 351 (74.6%) | 163 of 204 (79.9%) | 69 of 73 (94.5%) |
+| all | 227 of 246 (92.3%) | 262 of 351 (74.6%) | 163 of 204 (79.9%) | 69 of 73 (94.5%) |
 
 ## Every statement, by verdict
 
@@ -40,22 +40,20 @@ Volatile statements are included here.
 
 | verdict | meaning | agent scripts | probes | memory tasks | Python libraries |
 | --- | --- | ---: | ---: | ---: | ---: |
-| same | the same columns, rows, and count as PostgreSQL, or the same SQLSTATE | 242 | 283 | 166 | 84 |
+| same | the same columns, rows, and count as PostgreSQL, or the same SQLSTATE | 244 | 283 | 166 | 84 |
 | refused | the language fails where PostgreSQL succeeds | 17 | 64 | 30 | 5 |
 | other code | both fail, with different codes | 0 | 8 | 0 | 0 |
 | after an earlier failure | differs from PostgreSQL, and equals what PostgreSQL answers after it has run only what the language ran | 3 | 6 | 13 | 0 |
 | listed difference | succeeds with another answer that the list of kept differences names | 2 | 14 | 1 | 2 |
-| silent difference | succeeds where PostgreSQL answers otherwise or refuses | 3 | 0 | 2 | 0 |
+| silent difference | succeeds where PostgreSQL answers otherwise or refuses | 1 | 0 | 2 | 0 |
 | all | | 267 | 375 | 212 | 91 |
 
 ## M3: silent differences
 
-5 statements succeed where PostgreSQL answers otherwise or refuses, and are not in the list of kept differences. The rows of the agent scripts come first.
+3 statements succeed where PostgreSQL answers otherwise or refuses, and are not in the list of kept differences. The rows of the agent scripts come first.
 
 | id | statement | PostgreSQL 18 | `postgresql` |
 | --- | --- | --- | --- |
-| W60 | `SELECT user_id, json_agg(json_build_object('id', id, 'total', total) ORDER BY id) AS orders FROM orders GROUP ...` | `2 rows: (11111111-1111-1111-1111-111111111111, [{"id" : 1, "total" : 119.30}]) (2ef429ec-6ce1-4863-a6c8-681ec6d68b16, [{"id" : 2, "total" : 283.00}])` | `2 rows: (022f41c9-2a02-4717-91fb-7aa9f7c3036f, [{"id" : 2, "total" : 283.00}]) (11111111-1111-1111-1111-111111111111, [{"id" : 1, "total" : 119.30}])` |
-| W76 | `SELECT user_id, count(*) AS n FROM orders GROUP BY user_id HAVING count(*) >= 1 ORDER BY n DESC, user_id` | `2 rows: (11111111-1111-1111-1111-111111111111, 1) (2ef429ec-6ce1-4863-a6c8-681ec6d68b16, 1)` | `2 rows: (022f41c9-2a02-4717-91fb-7aa9f7c3036f, 1) (11111111-1111-1111-1111-111111111111, 1)` |
 | C13 | `SELECT conname, contype, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'order_items'::regclass ...` | `8 rows: (order_items_order_id_fkey, f, FOREIGN KEY (order_id) REFERENCES orders(id) ON DELETE CASCADE) (order_items_order_id_not_null, n, NOT NULL ord ...` | `4 rows: (order_items_order_id_fkey, f, FOREIGN KEY (order_id) REFERENCES orders(id) ON DELETE CASCADE) (order_items_pkey, p, PRIMARY KEY (order_id, pr ...` |
 | K266 | `SELECT current_database() AS db, current_schema() AS schema, current_user AS name` | `1 row: (postgresdb, public, postgres)` | `1 row: (postgresdb, public, root)` |
 | K269 | `SELECT current_setting('app.user_id', true) AS value` | `1 row: (u1)` | `1 row: (NULL)` |
