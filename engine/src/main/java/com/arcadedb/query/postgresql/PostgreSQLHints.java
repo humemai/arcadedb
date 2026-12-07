@@ -109,6 +109,8 @@ public final class PostgreSQLHints {
     rule("A column of type timestamptz[]", "Declare timestamp[] and keep its times in UTC");
     rule("A column of type uuid", "Declare the column text and send the UUID as text");
     rule("A table named", "Choose another name");
+    rule("A CHECK that reads an end of a link table", "Check a column of the table, not source_id or target_id");
+    rule("A CHECK with the name", "Give the CHECK a name that no key of the table has");
     rule("A column of type", "Declare one of boolean, smallint, integer, bigint, serial, bigserial, real, double precision,"
         + " numeric, text, bytea, date, timestamp, timestamptz, json, jsonb or vector(n)");
     rule("DEFAULT", "Write a constant as the DEFAULT, or leave it out and give the value in each INSERT");
@@ -121,6 +123,9 @@ public final class PostgreSQLHints {
     rule("An index over a column of type", NO_WAY + ": index a column of another type");
     rule("A unique index over columns that have an index", NO_WAY + ": leave UNIQUE out, or index other columns");
     rule("A unique hnsw index", "Leave UNIQUE out");
+    rule("A WHERE clause of an hnsw index", "Leave the WHERE clause out and filter in the query that searches the index");
+    rule("A parameter of a gin index", "Leave the WITH clause out");
+    rule("A gin index over a column of type", "Index a jsonb column with gin, or store the values as jsonb");
     rule("An hnsw index over several columns", "Create one index for each vector column");
     rule("An hnsw index over a column that is not a vector", "Index a column of type vector(n), or leave USING hnsw out");
     rule("An hnsw index over a column without", "Declare the column vector(n) in CREATE TABLE");
