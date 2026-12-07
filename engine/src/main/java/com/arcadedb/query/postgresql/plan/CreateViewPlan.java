@@ -87,13 +87,14 @@ public final class CreateViewPlan {
       throw new PostgreSQLFeatureNotSupportedException("A view named " + name + ", which the language keeps its own data in, is not"
           + " supported by the postgresql language (" + statement.position() + ")", "Give the view another name");
     final Views before = Views.find(database, name);
+    // OR REPLACE onto a table is 42809, as in PostgreSQL, before the name is called taken
+    if (before == null && statement.orReplace() && exists(written.get(written.size() - 1)))
+      throw new PostgreSQLEvaluationException("42809", "\"" + name + "\" is not a view. Hint: Use DROP TABLE to remove a table,"
+          + " then create the view");
     if (before == null && exists(written.get(written.size() - 1)))
       throw PostgreSQLEvaluationException.duplicateRelation(AlreadyExistsException.Kind.TYPE, name);
     if (before != null && !statement.orReplace())
       throw PostgreSQLEvaluationException.duplicateRelation(AlreadyExistsException.Kind.TYPE, name);
-    if (before == null && statement.orReplace() && exists(written.get(written.size() - 1)))
-      throw new PostgreSQLEvaluationException("42809", "\"" + name + "\" is not a view. Hint: Use DROP TABLE to remove a table,"
-          + " then create the view");
 
     final SelectPlanner planner = new SelectPlanner(database, catalog, Parameters.NONE);
     final QueryPlan plan = planner.planQuery(statement.query());
