@@ -117,7 +117,7 @@ web	W31	agent	write	no	same	00000	00000	-	-	INSERT INTO order_items (order_id, p
 web	W32	agent	write	no	same	00000	00000	-	-	UPDATE orders o SET total = (SELECT coalesce(sum(i.quantity * i.unit_price), 0) FROM order_items i WHERE i.order_id = o.id) WHERE o.id = 1 RETURNING total	-	-	-
 web	W33	agent	write	no	same	00000	00000	-	-	UPDATE orders SET total = s.total FROM (SELECT order_id, sum(quantity * unit_price) AS total FROM order_items GROUP BY order_id) s WHERE orders.id = s.order_id RETURNING orders.id, orders.total	-	-	-
 web	W34	agent	write	no	same	00000	00000	-	-	UPDATE products p SET stock = p.stock - i.quantity FROM order_items i WHERE i.product_id = p.id AND i.order_id = 1	-	-	-
-web	W35	agent	write	no	refused	00000	0A000	yes	yes	UPDATE orders SET status = 'shipped' WHERE id = 2 AND status = 'paid' RETURNING id, status	-	-	The operator = is not supported for type enum
+web	W35	agent	write	no	same	00000	00000	-	-	UPDATE orders SET status = 'shipped' WHERE id = 2 AND status = 'paid' RETURNING id, status	-	-	-
 web	W36	agent	write	no	same	00000	00000	-	-	UPDATE users SET last_login = now() WHERE email = 'ann@example.com'	-	-	-
 web	W37	agent	read	no	same	00000	00000	-	-	SELECT u.email, count(o.id) AS orders, coalesce(sum(o.total), 0) AS revenue FROM users u LEFT JOIN orders o ON o.user_id = u.id GROUP BY u.email ORDER BY revenue DESC, u.email	-	-	-
 web	W38	agent	read	no	same	00000	00000	-	-	SELECT p.name, sum(i.quantity) AS sold FROM order_items i JOIN products p ON p.id = i.product_id GROUP BY p.id, p.name ORDER BY sold DESC, p.name LIMIT 5	-	-	-
@@ -137,12 +137,12 @@ web	W51	agent	read	no	same	00000	00000	-	-	SELECT concat(coalesce(full_name, 'un
 web	W52	agent	read	no	same	00000	00000	-	-	SELECT full_name || ' (' || id || ')' AS label FROM users WHERE email = 'ann@example.com'	-	-	-
 web	W53	agent	read	yes	same	00000	00000	-	-	SELECT d::date AS day, count(o.id) FROM generate_series(current_date - 6, current_date, interval '1 day') AS d LEFT JOIN orders o ON o.created_at::date = d::date GROUP BY 1 ORDER BY 1	-	-	-
 web	W54	agent	read	no	same	00000	00000	-	-	SELECT * FROM generate_series(1, 5) AS n	-	-	-
-web	W55	agent	read	no	refused	00000	0A000	yes	yes	SELECT count(*) AS total, count(*) FILTER (WHERE status = 'paid') AS paid, count(*) FILTER (WHERE status = 'shipped') AS shipped FROM orders	-	-	The operator = is not supported for type enum
-web	W56	agent	read	no	refused	00000	0A000	yes	yes	SELECT status, count(*) FROM orders GROUP BY status ORDER BY status	-	-	ORDER BY a value of type enum is not supported
+web	W55	agent	read	no	same	00000	00000	-	-	SELECT count(*) AS total, count(*) FILTER (WHERE status = 'paid') AS paid, count(*) FILTER (WHERE status = 'shipped') AS shipped FROM orders	-	-	-
+web	W56	agent	read	no	same	00000	00000	-	-	SELECT status, count(*) FROM orders GROUP BY status ORDER BY status	-	-	-
 web	W57	agent	read	no	same	00000	00000	-	-	SELECT rank() OVER (ORDER BY price DESC) AS rank, name FROM products ORDER BY rank	-	-	-
 web	W58	agent	read	no	same	00000	00000	-	-	SELECT name, price, sum(price) OVER (ORDER BY price) AS running_total FROM products ORDER BY price	-	-	-
 web	W59	agent	read	no	same	00000	00000	-	-	SELECT id, total, lag(total) OVER (PARTITION BY user_id ORDER BY id) AS previous_total FROM orders ORDER BY id	-	-	-
-web	W60	agent	read	no	silent	00000	00000	-	-	SELECT user_id, json_agg(json_build_object('id', id, 'total', total) ORDER BY id) AS orders FROM orders GROUP BY user_id ORDER BY user_id	2 rows: (020834da-115c-41c8-97c9-a529ed725fba, [{"id" : 2, "total" : 283.00}]) (11111111-1111-1111-1111-111111111111, [{"id" : 1, "total" : 119.30}])	2 rows: (11111111-1111-1111-1111-111111111111, [{"id" : 1, "total" : 119.30}]) (a35c9c5b-ec72-4464-8539-7481645838ea, [{"id" : 2, "total" : 283.00}])	-
+web	W60	agent	read	no	silent	00000	00000	-	-	SELECT user_id, json_agg(json_build_object('id', id, 'total', total) ORDER BY id) AS orders FROM orders GROUP BY user_id ORDER BY user_id	2 rows: (11111111-1111-1111-1111-111111111111, [{"id" : 1, "total" : 119.30}]) (2ef429ec-6ce1-4863-a6c8-681ec6d68b16, [{"id" : 2, "total" : 283.00}])	2 rows: (022f41c9-2a02-4717-91fb-7aa9f7c3036f, [{"id" : 2, "total" : 283.00}]) (11111111-1111-1111-1111-111111111111, [{"id" : 1, "total" : 119.30}])	-
 web	W61	agent	read	no	same	00000	00000	-	-	SELECT u.email, coalesce(json_agg(o.id ORDER BY o.id) FILTER (WHERE o.id IS NOT NULL), '[]') AS order_ids FROM users u LEFT JOIN orders o ON o.user_id = u.id GROUP BY u.email ORDER BY u.email	-	-	-
 web	W62	agent	read	no	same	00000	00000	-	-	SELECT u.email, array_agg(DISTINCT p.sku) AS skus FROM users u JOIN orders o ON o.user_id = u.id JOIN order_items i ON i.order_id = o.id JOIN products p ON p.id = i.product_id GROUP BY u.email ORDER BY u.email	-	-	-
 web	W63	agent	read	no	same	00000	00000	-	-	WITH spend AS (SELECT user_id, sum(total) AS spent FROM orders GROUP BY user_id) SELECT u.email, s.spent FROM spend s JOIN users u ON u.id = s.user_id ORDER BY s.spent DESC	-	-	-
@@ -155,11 +155,11 @@ web	W69	agent	write	no	same	00000	00000	-	-	INSERT INTO users (email, full_name)
 web	W70	agent	write	no	same	00000	00000	-	-	INSERT INTO products (sku, name, price) VALUES ('A-1', 'Keyboard', 59.90) ON CONFLICT ON CONSTRAINT products_sku_key DO UPDATE SET price = EXCLUDED.price RETURNING sku, price	-	-	-
 web	W71	agent	write	no	same	00000	00000	-	-	INSERT INTO products AS p (sku, name, price, stock) VALUES ('B-2', 'Mouse', 19.50, 5) ON CONFLICT (sku) DO UPDATE SET stock = p.stock + EXCLUDED.stock RETURNING sku, stock	-	-	-
 web	W72	agent	write	no	same	00000	00000	-	-	DELETE FROM orders WHERE id = 999 RETURNING *	-	-	-
-web	W73	agent	write	no	refused	00000	0A000	yes	yes	DELETE FROM order_items USING orders o WHERE order_items.order_id = o.id AND o.status = 'cancelled'	-	-	The operator = is not supported for type enum
+web	W73	agent	write	no	same	00000	00000	-	-	DELETE FROM order_items USING orders o WHERE order_items.order_id = o.id AND o.status = 'cancelled'	-	-	-
 web	W74	agent	read	no	same	00000	00000	-	-	SELECT email FROM active_users ORDER BY email	-	-	-
 web	W75	agent	read	no	same	00000	00000	-	-	SELECT u.email, latest.id AS latest_order FROM users u LEFT JOIN LATERAL (SELECT id FROM orders o WHERE o.user_id = u.id ORDER BY id DESC LIMIT 1) latest ON true ORDER BY u.email	-	-	-
-web	W76	agent	read	no	silent	00000	00000	-	-	SELECT user_id, count(*) AS n FROM orders GROUP BY user_id HAVING count(*) >= 1 ORDER BY n DESC, user_id	2 rows: (020834da-115c-41c8-97c9-a529ed725fba, 1) (11111111-1111-1111-1111-111111111111, 1)	2 rows: (11111111-1111-1111-1111-111111111111, 1) (a35c9c5b-ec72-4464-8539-7481645838ea, 1)	-
-web	W77	agent	read	no	refused	00000	0A000	yes	yes	SELECT DISTINCT status FROM orders ORDER BY status	-	-	ORDER BY a value of type enum is not supported
+web	W76	agent	read	no	silent	00000	00000	-	-	SELECT user_id, count(*) AS n FROM orders GROUP BY user_id HAVING count(*) >= 1 ORDER BY n DESC, user_id	2 rows: (11111111-1111-1111-1111-111111111111, 1) (2ef429ec-6ce1-4863-a6c8-681ec6d68b16, 1)	2 rows: (022f41c9-2a02-4717-91fb-7aa9f7c3036f, 1) (11111111-1111-1111-1111-111111111111, 1)	-
+web	W77	agent	read	no	same	00000	00000	-	-	SELECT DISTINCT status FROM orders ORDER BY status	-	-	-
 web	W78	agent	read	no	refused	00000	0A000	no	no way	SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY price) AS median_price FROM products	-	-	WITHIN GROUP is not supported by the postgresql language
 web	W79	agent	read	no	same	00000	00000	-	-	SELECT name, greatest(stock, 10) AS restock_to, least(price, 100) AS capped FROM products ORDER BY name	-	-	-
 web	W80	agent	read	no	same	00000	00000	-	-	SELECT count(*) FROM orders WHERE created_at + interval '30 days' > now()	-	-	-
