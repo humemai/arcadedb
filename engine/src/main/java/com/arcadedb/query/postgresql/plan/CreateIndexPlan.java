@@ -73,7 +73,7 @@ public final class CreateIndexPlan {
   /** The types a column of a tree index can be of. */
   private static final List<ColumnType> TREE_TYPES = List.of(ColumnType.BOOL, ColumnType.INT2, ColumnType.INT4, ColumnType.INT8,
       ColumnType.NUMERIC, ColumnType.FLOAT4, ColumnType.FLOAT8, ColumnType.TEXT, ColumnType.VARCHAR, ColumnType.DATE,
-      ColumnType.TIMESTAMP, ColumnType.TIMESTAMPTZ, ColumnType.UUID);
+      ColumnType.TIMESTAMP, ColumnType.TIMESTAMPTZ, ColumnType.UUID, ColumnType.ENUM);
 
   /** The operator classes of {@code gin} over {@code jsonb}; the first is the default one, which PostgreSQL does not write back. */
   private static final List<String> JSONB_OPERATOR_CLASSES = List.of("jsonb_ops", "jsonb_path_ops");

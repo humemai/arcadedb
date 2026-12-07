@@ -54,8 +54,8 @@ A regression: a statement that the baseline has as `SAME` and that now differs, 
 
 | tier | groups | statements | when |
 | --- | ---: | ---: | --- |
-| fast | 20 | 447 | every pull request into `feat/postgresql-prototype` |
-| all | 22 | 600 | every push to `feat/postgresql-prototype` (after each merge), and a run by hand (`tier` input) |
+| fast | 21 | 474 | every pull request into `feat/postgresql-prototype` |
+| all | 23 | 627 | every push to `feat/postgresql-prototype` (after each merge), and a run by hand (`tier` input) |
 
 The two slow groups are `windows` and `agent-fit` (139 statements that models wrote, 14 of window functions). The first full run of the job took 3 min 49 s in all, 3 min 15 s of it for the statements (CI run 47769189443), so the fast tier is far under the 15 minutes of a pull request check. GitHub starts a `schedule` only from the default branch, and this file is on the prototype branch, so "everything, every night" is the run after each merge. A failed run after a merge opens or comments on the issue "slow CI: PostgreSQL prototype - differential failed" (`.github/actions/pg-slow-ci-report`).
 
