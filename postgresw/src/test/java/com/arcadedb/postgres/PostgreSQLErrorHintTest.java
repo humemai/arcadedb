@@ -47,7 +47,7 @@ class PostgreSQLErrorHintTest extends PostgreSQLSessionAgainstPostgresTestBase {
 
   /** PostgreSQL runs these: here each is a refusal with a hint that holds the second text. */
   private static final List<List<String>> REFUSED = List.of(
-      List.of("CREATE VIEW v AS SELECT id FROM acc", "WITH clause"),
+      List.of("CREATE SEQUENCE s", "bigserial"),
       List.of("WITH RECURSIVE t(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM t WHERE x < 3) SELECT x FROM t", "{opencypher}"),
       List.of("SELECT v FROM acc WHERE id = 1 FOR UPDATE", "40001"),
       List.of("CREATE TABLE gen (id bigint PRIMARY KEY, twice bigint GENERATED ALWAYS AS (id * 2) STORED)", "GENERATED"),

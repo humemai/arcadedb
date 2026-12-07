@@ -49,6 +49,7 @@ import com.arcadedb.query.postgresql.catalog.Column;
 import com.arcadedb.query.postgresql.catalog.Identifier;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.catalog.Table;
+import com.arcadedb.query.postgresql.catalog.Views;
 import com.arcadedb.query.postgresql.eval.Evaluable;
 import com.arcadedb.query.postgresql.eval.ExpressionCompiler;
 import com.arcadedb.query.postgresql.eval.Parameters;
@@ -208,6 +209,14 @@ public final class WritePlanner {
     final List<Name> name = reference.name();
     if (InformationSchema.resolve(reference, catalog, database) != null)
       throw new PostgreSQLEvaluationException("55000", "cannot change view \"" + name.get(name.size() - 1).value() + "\"");
+    final String written = name.get(name.size() - 1).value();
+    if ((name.size() == 1 || catalog.isSchema(identifier(name.get(0)))) && Views.find(database, written) != null)
+      throw new PostgreSQLEvaluationException("55000", (switch (verb) {
+        case "INSERT" -> "cannot insert into view \"" + written + "\"";
+        case "UPDATE" -> "cannot update view \"" + written + "\"";
+        case "DELETE" -> "cannot delete from view \"" + written + "\"";
+        default -> "cannot change view \"" + written + "\"";
+      }) + ". Hint: A view is read only: write to the table that the view reads");
     final Table table = name.size() == 1 ? catalog.table(identifier(name.get(0)))
         : catalog.table(identifier(name.get(0)), identifier(name.get(1)));
     // an UPDATE and a DELETE read the rows they change (fork issue #361)

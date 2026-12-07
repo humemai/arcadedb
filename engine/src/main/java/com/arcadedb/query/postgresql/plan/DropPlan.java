@@ -34,6 +34,7 @@ import com.arcadedb.query.postgresql.catalog.Sequences;
 import com.arcadedb.query.postgresql.catalog.Table;
 import com.arcadedb.query.postgresql.catalog.TableDefinition;
 import com.arcadedb.query.postgresql.catalog.TablesSetAside;
+import com.arcadedb.query.postgresql.catalog.Views;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
@@ -104,16 +105,30 @@ public final class DropPlan {
     this.aside = aside;
   }
 
+  /** The views that the statement is to drop with a table of it (CASCADE), found by {@link #dependencies}. */
+  private final List<Views> cascadedViews = new ArrayList<>();
+  /** The views that the statement dropped, for a transaction block that is rolled back to make them again. */
+  private final List<Views> droppedViews = new ArrayList<>();
+
   /** The tables that the statement set aside, hidden name to name, in the order it named them. */
   public Map<String, String> setAside() {
     return setAside;
+  }
+
+  /** The definitions of the views that the statement dropped, in the order it dropped them. */
+  public List<Views> droppedViews() {
+    return droppedViews;
   }
 
   /** Drops what the statement names; the answer has no column and no row. */
   public PostgreSQLResultSet execute() {
     // asked before anything is looked up: a refusal names types and constraints
     ((DatabaseInternal) database).checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
-    return statement.kind() == DropStatement.Kind.TABLE ? dropTables() : dropIndexes();
+    return switch (statement.kind()) {
+      case TABLE -> dropTables();
+      case VIEW -> dropViews();
+      case INDEX -> dropIndexes();
+    };
   }
 
   // ------------------------------------------------------------------------------------------------ DROP TABLE
@@ -125,6 +140,8 @@ public final class DropPlan {
       final Name last = written.get(written.size() - 1);
       final Table table = catalog.findTable(CreateTablePlan.identifier(last));
       if (table == null) {
+        if (Views.find(database, last.value()) != null)
+          throw wrongKind(last.value(), "a table", "Use DROP VIEW to remove a view.");
         if (findIndex(last.value()) != null || tableWithKey(last.value()) != null)
           throw wrongKind(last.value(), "a table", "Use DROP INDEX to remove an index.");
         if (statement.ifExists())
@@ -166,6 +183,11 @@ public final class DropPlan {
       for (final DocumentType type : dropped.values().stream()
           .sorted(Comparator.comparing(each -> each instanceof EdgeType ? 0 : 1)).toList())
         database.getSchema().dropType(type.getName());
+      // the views that read them go with them (CASCADE, fork issue #491)
+      for (final Views view : cascadedViews) {
+        Views.remove(database, view.name());
+        droppedViews.add(view);
+      }
       done = true;
     } catch (final RuntimeException e) {
       throw WriteErrors.translate(e, database);
@@ -184,7 +206,7 @@ public final class DropPlan {
    */
   private PostgreSQLResultSet setAside(final Map<String, DocumentType> dropped, final List<Dependency> keys) {
     for (final DocumentType type : dropped.values())
-      if (type instanceof EdgeType || !keys.isEmpty() || !declaredKeys(type).isEmpty())
+      if (type instanceof EdgeType || !keys.isEmpty() || !declaredKeys(type).isEmpty() || !cascadedViews.isEmpty())
         throw refused("DROP TABLE of a link table or of a table with a foreign key, followed by other statements of the same"
                 + " message, batch, or pipeline",
             "A failure of a later statement would not bring back what it drops: send the DROP on its own, in autocommit");
@@ -241,6 +263,16 @@ public final class DropPlan {
         throw dependent(name, e.getMessage(), "Drop what depends on the table first, in the sql language");
       }
 
+    // the views that read a table of the statement, which depend on it as a foreign key does (fork issue #491)
+    final List<Views> readers = new ArrayList<>();
+    for (final Views view : Views.all(database))
+      for (final String name : dropped.keySet())
+        if (view.depends().contains(name)) {
+          readers.add(view);
+          found.add("view " + view.name() + " depends on table " + ReadPermission.shown(database, name));
+          break;
+        }
+
     if (found.isEmpty())
       return keys;
     final String first = dropped.keySet().iterator().next();
@@ -253,6 +285,7 @@ public final class DropPlan {
       throw refused("DROP TABLE CASCADE of a table that a link table refers to, whose rows cannot stay without their ends,",
           "Drop the link table in the same statement: DROP TABLE " + shownList(linkTables) + ", "
               + shownList(dropped.keySet()));
+    cascadedViews.addAll(readers);
     return keys;
   }
 
@@ -270,6 +303,51 @@ public final class DropPlan {
               && vertex.getEdges(Vertex.DIRECTION.BOTH).iterator().hasNext())
             database.deleteRecord(record.asDocument(true));
         }
+  }
+
+  // ------------------------------------------------------------------------------------------------ DROP VIEW
+
+  /**
+   * {@code DROP VIEW} (fork issue #491): the definitions only, so nothing but the schema changes. A view that another view reads
+   * is {@code 2BP01} without {@code CASCADE}, which drops the readers too, as PostgreSQL does.
+   */
+  private PostgreSQLResultSet dropViews() {
+    final Map<String, Views> dropped = new LinkedHashMap<>();
+    for (final List<Name> written : statement.names()) {
+      requireSchema(written);
+      final Name last = written.get(written.size() - 1);
+      final Views view = Views.find(database, last.value());
+      if (view == null) {
+        if (catalog.findTable(CreateTablePlan.identifier(last)) != null)
+          throw wrongKind(last.value(), "a view", "Use DROP TABLE to remove a table.");
+        if (statement.ifExists())
+          continue;
+        throw missing("42P01", "view", last.value());
+      }
+      dropped.put(view.name(), view);
+    }
+    if (dropped.isEmpty())
+      return answer("DROP VIEW: no such view, nothing to do");
+    final Map<String, Views> readers = new LinkedHashMap<>();
+    final List<String> found = new ArrayList<>();
+    for (final Views other : Views.all(database))
+      if (!dropped.containsKey(other.name()))
+        for (final String name : dropped.keySet())
+          if (other.depends().contains(name)) {
+            readers.put(other.name(), other);
+            found.add("view " + other.name() + " depends on view " + name);
+            break;
+          }
+    if (!found.isEmpty() && !statement.cascade())
+      throw new PostgreSQLEvaluationException("2BP01", (dropped.size() == 1 ? "cannot drop view " + dropped.keySet().iterator().next()
+          : "cannot drop desired object(s)") + " because other objects depend on it: " + String.join("; ", found)
+          + ". Hint: Use DROP ... CASCADE to drop the dependent objects too.");
+    dropped.putAll(readers);
+    for (final Views view : dropped.values()) {
+      Views.remove(database, view.name());
+      droppedViews.add(view);
+    }
+    return answer("DROP VIEW " + String.join(", ", dropped.keySet()));
   }
 
   // ------------------------------------------------------------------------------------------------ DROP INDEX

@@ -40,6 +40,8 @@ import com.arcadedb.query.postgresql.catalog.Column;
 import com.arcadedb.query.postgresql.catalog.Identifier;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.catalog.Table;
+import com.arcadedb.query.postgresql.catalog.Views;
+import com.arcadedb.query.postgresql.parser.StatementParser;
 import com.arcadedb.query.postgresql.eval.Casts;
 import com.arcadedb.query.postgresql.eval.Comparison;
 import com.arcadedb.query.postgresql.eval.Evaluable;
@@ -109,10 +111,13 @@ public class SelectPlanner {
   static final class Reads {
     final Set<String>  ctes   = new HashSet<>();
     final List<String> tables = new ArrayList<>();
+    /** The views that were read (fork issue #491), a view once for each time it is read. */
+    final List<String> views  = new ArrayList<>();
 
     void clear() {
       ctes.clear();
       tables.clear();
+      views.clear();
     }
   }
 
@@ -271,7 +276,46 @@ public class SelectPlanner {
       }
     }
     final RelationSource view = InformationSchema.resolve(reference, catalog, database);
-    return view != null ? view : planTable(reference);
+    if (view != null)
+      return view;
+    final Views own = viewOf(reference);
+    return own != null ? planView(reference, own) : planTable(reference);
+  }
+
+  /** The view that the name of a {@code FROM} item names, {@code null} when it names none (a table, then). */
+  private Views viewOf(final TableReference.Table reference) {
+    final List<Name> name = reference.name();
+    if (name.size() == 2 && !catalog.isSchema(identifier(name.get(0))))
+      return null;
+    return Views.find(database, name.get(name.size() - 1).value());
+  }
+
+  /**
+   * A view (fork issue #491): its query is planned as a derived table, read once when the statement runs. It is planned by a
+   * planner that sees no {@code WITH} name of the statement that reads it, and its columns are named as they were when the view was
+   * made. A table that gained columns since, under a {@code SELECT *}, adds columns at the end, which the view does not show, as
+   * in PostgreSQL; a column that is gone is an error that says so.
+   */
+  private RelationSource planView(final TableReference.Table reference, final Views view) {
+    final SelectPlanner inner = new SelectPlanner(database, catalog, parameters, joinMemoryCap, Map.of(), null, reads);
+    final QueryPlan plan = inner.planQuery(StatementParser.parse(view.query()), false);
+    if (plan.columns().size() < view.columns().size())
+      throw new PostgreSQLEvaluationException("55000", "the view \"" + view.name() + "\" reads a column that no longer exists."
+          + " Hint: drop the view and create it again: DROP VIEW " + view.name());
+    reads.views.add(view.name());
+    final String relation = reference.alias() != null ? reference.alias().value() : view.name();
+    final List<RelationSource.Field> fields = new ArrayList<>();
+    for (int i = 0; i < view.columns().size(); i++)
+      fields.add(passedOn(relation, view.columns().get(i), plan.outputTypes().get(i), plan.columns().get(i).typeName(), plan, i));
+    return new MaterializedSource(new MaterializedSource.Materialization(plan, joinMemoryCap, "a view"), fields,
+        "SCAN VIEW " + view.name() + (relation.equals(view.name()) ? "" : " AS " + relation));
+  }
+
+  /** What the planning has read so far: every table and every view, in the order they were read, each once. */
+  public List<String> relationsRead() {
+    final Set<String> names = new LinkedHashSet<>(reads.tables);
+    names.addAll(reads.views);
+    return List.copyOf(names);
   }
 
   /** The rows of one table of the {@code FROM} clause, read by a scan until the {@code WHERE} clause picks an index. */

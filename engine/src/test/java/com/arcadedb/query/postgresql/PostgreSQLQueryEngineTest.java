@@ -82,7 +82,7 @@ class PostgreSQLQueryEngineTest extends TestHelper {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = { "CREATE VIEW v AS SELECT 1", "DROP VIEW person","WITH RECURSIVE x AS (SELECT 1) SELECT * FROM x", "(TABLE person)",
+  @ValueSource(strings = { "CREATE SEQUENCE s", "DROP SEQUENCE s","WITH RECURSIVE x AS (SELECT 1) SELECT * FROM x", "(TABLE person)",
       "SET search_path = x", "SAVEPOINT a", "ROLLBACK TO a",
       "", "   " })
   void analyzeRefusesEverythingOutsideTheLanguageWithFeatureNotSupported(final String statement) {
@@ -101,11 +101,11 @@ class PostgreSQLQueryEngineTest extends TestHelper {
 
   @Test
   void theRefusalNamesTheWordItsPositionAndTheWayOut() {
-    assertThatThrownBy(() -> engine().analyze("\n  CREATE VIEW v AS SELECT 1"))
+    assertThatThrownBy(() -> engine().analyze("\n  CREATE SEQUENCE s"))
         .isInstanceOf(PostgreSQLFeatureNotSupportedException.class)
-        .hasMessageContaining("CREATE VIEW is not supported by the postgresql language")
+        .hasMessageContaining("CREATE SEQUENCE is not supported by the postgresql language")
         .hasMessageContaining("line 2, column 3")
-        .hasMessageContaining("Hint: Write the query of the view in a WITH clause");
+        .hasMessageContaining("Hint: Leave the statement out and declare the key column");
   }
 
   // stage 1 of fork issue #29: the parser reads the writes and the analysis classifies them, the executors come in the next stages

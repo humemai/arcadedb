@@ -106,6 +106,9 @@ final class Diagnostics {
       Map.entry("unsupportedIndexParameter", "An index parameter that is not a whole number"),
       Map.entry("unsupportedParameterNamespace", "An index parameter name with a namespace"),
       Map.entry("unsupportedIndexOption", "This clause of CREATE INDEX (INCLUDE, NULLS NOT DISTINCT or TABLESPACE)"),
+      Map.entry("unsupportedViewKind", "A temporary view"),
+      Map.entry("unsupportedViewOption", "A view option (WITH (security_barrier ...) and the like)"),
+      Map.entry("unsupportedViewCheckOption", "WITH CHECK OPTION"),
       Map.entry("unsupportedExtensionOption", "This option of CREATE EXTENSION (VERSION, FROM or CASCADE)"));
 
   private static final Set<Integer> NOT_WRITES = Set.of(PostgreSQLParser.WITH, PostgreSQLParser.VALUES, PostgreSQLParser.TABLE,
@@ -231,6 +234,8 @@ final class Diagnostics {
       case "unsupportedTableForm" -> "Write CREATE TABLE name (column type, ...) and fill it with INSERT INTO name SELECT ...";
       case "unsupportedTableOption", "unsupportedIndexOption", "unsupportedDropConcurrently",
           "unsupportedReferenceOption", "unsupportedParameterNamespace" -> "Leave the clause out";
+      case "unsupportedViewKind" -> "Create an ordinary view: CREATE VIEW name AS SELECT ..., and drop it when you are done";
+      case "unsupportedViewOption", "unsupportedViewCheckOption" -> "Leave the option out: a view has no options, and it is read only";
       case "unsupportedExtensionOption" -> "Leave the option out: write CREATE EXTENSION IF NOT EXISTS name";
       case "unsupportedTableElement" -> "Write the columns out";
       case "unsupportedIdentityOption" -> "Leave the options out: the values start at 1 and increase by 1";

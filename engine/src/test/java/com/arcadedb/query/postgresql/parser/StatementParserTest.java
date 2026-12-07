@@ -443,10 +443,10 @@ class StatementParserTest {
 
   static Stream<String[]> refusals() {
     return Stream.of(
-        new String[] { "\n  create view a as select 1", "CREATE VIEW is not supported by the postgresql language (line 2, column 3)" },
+        new String[] { "\n  create sequence a", "CREATE SEQUENCE is not supported by the postgresql language (line 2, column 3)" },
         new String[] { "CREATE TEMP TABLE t (a int)",
             "A temporary or unlogged table is not supported by the postgresql language (line 1, column 8)" },
-        new String[] { "DROP VIEW v", "DROP VIEW is not supported" },
+        new String[] { "DROP SEQUENCE s", "DROP SEQUENCE is not supported" },
         new String[] { "DROP INDEX CONCURRENTLY i",
             "DROP INDEX CONCURRENTLY is not supported by the postgresql language (line 1, column 12)" },
         new String[] { "SET search_path = x", "SET is not supported" },
@@ -503,8 +503,8 @@ class StatementParserTest {
 
   @Test
   void aStatementOutsideTheLanguageIsToldWhatToWriteInstead() {
-    assertThatThrownBy(() -> StatementParser.parse("CREATE VIEW a AS SELECT 1")).hasMessageContaining("Hint: ")
-        .hasMessageContaining("WITH clause");
+    assertThatThrownBy(() -> StatementParser.parse("CREATE SEQUENCE a")).hasMessageContaining("Hint: ")
+        .hasMessageContaining("bigserial");
     assertThatThrownBy(() -> StatementParser.parse("WITH RECURSIVE x AS (SELECT 1) SELECT 1")).hasMessageNotContaining("{sql}")
         .hasMessageContaining("{opencypher}");
   }
@@ -517,14 +517,14 @@ class StatementParserTest {
   @ValueSource(strings = { "SELECT * FROM t TABLESAMPLE SYSTEM (10)", "SELECT B'101'", "SELECT x::bit(3)",
       "SELECT mode() WITHIN GROUP (ORDER BY a) FROM t",
       "CREATE TYPE mood AS ENUM ('a')", "CREATE FUNCTION f() RETURNS int AS 'select 1' LANGUAGE sql",
-      "GRANT SELECT ON t TO u", "DROP VIEW v", "LISTEN c", "ALTER TABLE t ALTER COLUMN c RESTART" })
+      "GRANT SELECT ON t TO u", "DROP SEQUENCE s", "LISTEN c", "ALTER TABLE t ALTER COLUMN c RESTART" })
   void theRefusalsThatNameNoWayOut(final String text) {
     assertThat(hintOf(text)).as(text).startsWith(PostgreSQLHints.NO_WAY);
   }
 
   /** Every other refusal of {@link #refusals()} and each statement of the language's DDL says what to write instead. */
   @ParameterizedTest
-  @ValueSource(strings = { "CREATE VIEW a AS SELECT 1", "CREATE TEMP TABLE t (a int)", "DROP INDEX CONCURRENTLY i",
+  @ValueSource(strings = { "CREATE SEQUENCE a", "CREATE TEMP TABLE t (a int)", "DROP INDEX CONCURRENTLY i",
       "SET search_path = x",
       "WITH x AS (MERGE INTO t USING s ON t.a = s.a WHEN MATCHED THEN DELETE) SELECT 1",
       "SELECT * FROM (WITH x AS (DELETE FROM t RETURNING a) SELECT a FROM x) s", "TABLE t", "EXPLAIN ANALYZE SELECT 1",

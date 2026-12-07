@@ -169,6 +169,11 @@ class PostgreSQLAgentMeasureTest extends PostgresWireProtocolTestBase {
   }
 
   @Test
+  void views() throws Exception {
+    measure("views", List.of("views"));
+  }
+
+  @Test
   void tasks() throws Exception {
     measure("tasks", List.of("tasks"));
   }

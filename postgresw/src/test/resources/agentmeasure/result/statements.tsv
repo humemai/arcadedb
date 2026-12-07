@@ -14,8 +14,8 @@ memory	M12	agent	write	no	same	00000	00000	-	-	INSERT INTO facts (entity_id, con
 memory	M13	agent	write	yes	same	00000	00000	-	-	INSERT INTO facts (entity_id, content) VALUES (2, 'Bob dislikes meetings') RETURNING *	-	-	-
 memory	M14	agent	write	no	same	00000	00000	-	-	INSERT INTO relations (source_id, target_id, relation_type) VALUES (1, 3, 'works_at'), (2, 3, 'works_at'), (1, 2, 'knows') RETURNING id, source_id, target_id	-	-	-
 memory	M15	agent	write	no	same	00000	00000	-	-	INSERT INTO entities (name, type, metadata) VALUES ('Alice', 'person', '{"team": "platform"}') ON CONFLICT (name) DO UPDATE SET metadata = entities.metadata || EXCLUDED.metadata, updated_at = now() RETURNING id, name, metadata	-	-	-
-memory	M16	agent	write	no	refused	00000	0A000	yes	yes	INSERT INTO relations (source_id, target_id, relation_type) VALUES (1, 2, 'knows') ON CONFLICT DO NOTHING	-	-	ON CONFLICT on the edge table relations is not supported: an edge is inserted between two vertices, delete it and insert it again
-memory	M17	agent	write	no	refused	00000	0A000	yes	yes	INSERT INTO relations (source_id, target_id, relation_type, weight) VALUES (1, 2, 'knows', 0.5) ON CONFLICT (source_id, target_id, relation_type) DO UPDATE SET weight = relations.weight + EXCLUDED.weight RETURNING weight	-	-	ON CONFLICT on the edge table relations is not supported: an edge is inserted between two vertices, delete it and insert it again
+memory	M16	agent	write	no	same	00000	00000	-	-	INSERT INTO relations (source_id, target_id, relation_type) VALUES (1, 2, 'knows') ON CONFLICT DO NOTHING	-	-	-
+memory	M17	agent	write	no	same	00000	00000	-	-	INSERT INTO relations (source_id, target_id, relation_type, weight) VALUES (1, 2, 'knows', 0.5) ON CONFLICT (source_id, target_id, relation_type) DO UPDATE SET weight = relations.weight + EXCLUDED.weight RETURNING weight	-	-	-
 memory	M18	agent	read	no	same	00000	00000	-	-	SELECT id, name, metadata->>'role' AS role FROM entities WHERE type = 'person' ORDER BY id	-	-	-
 memory	M19	agent	read	no	same	00000	00000	-	-	SELECT name FROM entities WHERE metadata @> '{"role": "engineer"}'	-	-	-
 memory	M20	agent	read	no	same	00000	00000	-	-	SELECT name FROM entities WHERE metadata ? 'city' ORDER BY name	-	-	-
@@ -90,7 +90,7 @@ web	W04	agent	schema	no	refused	00000	0A000	yes	yes	CREATE TABLE orders (     id
 web	W05	agent	schema	no	follows	00000	42P01	no	no	CREATE TABLE order_items (     order_id bigint NOT NULL REFERENCES orders(id) ON DELETE CASCADE,     product_id integer NOT NULL REFERENCES products(id),     quantity integer NOT NULL CHECK (quantity > 0),     unit_price numeric(10,2) NOT NULL,     PRIMARY KEY (order_id, product_id) )	-	-	relation "orders" does not exist
 web	W06	agent	schema	no	follows	00000	42P01	no	no	CREATE INDEX idx_orders_user_id ON orders(user_id)	-	-	relation "orders" does not exist
 web	W07	agent	schema	no	refused	00000	0A000	yes	yes	CREATE UNIQUE INDEX users_email_lower_idx ON users (lower(email))	-	-	An index on an expression is not supported by the postgresql language
-web	W08	agent	schema	no	refused	00000	0A000	yes	yes	CREATE VIEW active_users AS SELECT id, email, full_name FROM users WHERE is_active	-	-	CREATE VIEW is not supported by the postgresql language
+web	W08	agent	schema	no	same	00000	00000	-	-	CREATE VIEW active_users AS SELECT id, email, full_name FROM users WHERE is_active	-	-	-
 web	W09	agent	schema	no	same	00000	00000	-	-	ALTER TABLE users ADD COLUMN IF NOT EXISTS last_login timestamptz	-	-	-
 web	W10	agent	schema	no	same	00000	00000	-	-	ALTER TABLE products ADD COLUMN description text	-	-	-
 web	W11	agent	schema	no	same	00000	00000	-	-	ALTER TABLE products ALTER COLUMN price TYPE numeric(12,2)	-	-	-
@@ -104,7 +104,7 @@ web	W18	agent	schema	no	same	00000	00000	-	-	CREATE TABLE IF NOT EXISTS audit_lo
 web	W19	agent	schema	no	refused	00000	0A000	no	no way	COMMENT ON TABLE users IS 'Application users'	-	-	COMMENT is not supported by the postgresql language
 web	W20	agent	schema	no	refused	00000	0A000	yes	yes	CREATE TEMP TABLE tmp_import (sku text, qty int)	-	-	A temporary or unlogged table is not supported by the postgresql language
 web	W21	agent	schema	no	same	00000	00000	-	-	DROP TABLE IF EXISTS tmp_import	-	-	-
-web	W22	agent	schema	no	refused	00000	0A000	yes	no way	CREATE OR REPLACE FUNCTION set_last_login() RETURNS trigger AS $$ BEGIN NEW.last_login = now(); RETURN NEW; END; $$ LANGUAGE plpgsql	-	-	CREATE OR is not supported by the postgresql language
+web	W22	agent	schema	no	refused	00000	0A000	yes	no way	CREATE OR REPLACE FUNCTION set_last_login() RETURNS trigger AS $$ BEGIN NEW.last_login = now(); RETURN NEW; END; $$ LANGUAGE plpgsql	-	-	CREATE OR REPLACE FUNCTION is not supported by the postgresql language
 web	W23	agent	write	no	same	00000	00000	-	-	INSERT INTO users (id, email, full_name) VALUES ('11111111-1111-1111-1111-111111111111', 'ann@example.com', 'Ann Lee') RETURNING id, email, is_active	-	-	-
 web	W24	agent	write	yes	same	00000	00000	-	-	INSERT INTO users (email, full_name) VALUES ('ben@example.com', 'Ben Ode') RETURNING id	-	-	-
 web	W25	agent	write	no	same	00000	00000	-	-	INSERT INTO users (id, email, full_name, is_active) VALUES ('33333333-3333-3333-3333-333333333333', 'cy@example.org', NULL, false)	-	-	-
@@ -151,12 +151,12 @@ web	W65	agent	read	no	same	00000	00000	-	-	SELECT count(*) OVER () AS full_count
 web	W66	agent	read	no	same	00000	00000	-	-	SELECT email FROM users WHERE id = '11111111-1111-1111-1111-111111111111'::uuid	-	-	-
 web	W67	agent	read	no	same	00000	00000	-	-	SELECT email FROM users WHERE id::text LIKE '3333%'	-	-	-
 web	W68	agent	read	no	same	00000	00000	-	-	SELECT email FROM users WHERE id = ANY(ARRAY['11111111-1111-1111-1111-111111111111', '33333333-3333-3333-3333-333333333333']::uuid[]) ORDER BY email	-	-	-
-web	W69	agent	write	no	refused	00000	42703	yes	yes	INSERT INTO users (email, full_name) VALUES ('ann@example.com', 'Ann B. Lee') ON CONFLICT (email) DO UPDATE SET full_name = EXCLUDED.full_name RETURNING email, full_name, (xmax = 0) AS inserted	-	-	column "xmax" does not exist
-web	W70	agent	write	no	refused	00000	0A000	yes	yes	INSERT INTO products (sku, name, price) VALUES ('A-1', 'Keyboard', 59.90) ON CONFLICT ON CONSTRAINT products_sku_key DO UPDATE SET price = EXCLUDED.price RETURNING sku, price	-	-	ON CONFLICT ON CONSTRAINT is not supported by the postgresql language
+web	W69	agent	write	no	same	00000	00000	-	-	INSERT INTO users (email, full_name) VALUES ('ann@example.com', 'Ann B. Lee') ON CONFLICT (email) DO UPDATE SET full_name = EXCLUDED.full_name RETURNING email, full_name, (xmax = 0) AS inserted	-	-	-
+web	W70	agent	write	no	same	00000	00000	-	-	INSERT INTO products (sku, name, price) VALUES ('A-1', 'Keyboard', 59.90) ON CONFLICT ON CONSTRAINT products_sku_key DO UPDATE SET price = EXCLUDED.price RETURNING sku, price	-	-	-
 web	W71	agent	write	no	follows	00000	00000	-	-	INSERT INTO products AS p (sku, name, price, stock) VALUES ('B-2', 'Mouse', 19.50, 5) ON CONFLICT (sku) DO UPDATE SET stock = p.stock + EXCLUDED.stock RETURNING sku, stock	-	-	-
 web	W72	agent	write	no	follows	00000	42P01	no	no	DELETE FROM orders WHERE id = 999 RETURNING *	-	-	relation "orders" does not exist
-web	W73	agent	write	no	refused	00000	0A000	yes	yes	DELETE FROM order_items USING orders o WHERE order_items.order_id = o.id AND o.status = 'cancelled'	-	-	DELETE with USING is not supported by the postgresql language
-web	W74	agent	read	no	follows	00000	42P01	no	no	SELECT email FROM active_users ORDER BY email	-	-	relation "active_users" does not exist
+web	W73	agent	write	no	follows	00000	42P01	no	no	DELETE FROM order_items USING orders o WHERE order_items.order_id = o.id AND o.status = 'cancelled'	-	-	relation "order_items" does not exist
+web	W74	agent	read	no	same	00000	00000	-	-	SELECT email FROM active_users ORDER BY email	-	-	-
 web	W75	agent	read	no	follows	00000	42P01	no	no	SELECT u.email, latest.id AS latest_order FROM users u LEFT JOIN LATERAL (SELECT id FROM orders o WHERE o.user_id = u.id ORDER BY id DESC LIMIT 1) latest ON true ORDER BY u.email	-	-	relation "orders" does not exist
 web	W76	agent	read	no	follows	00000	42P01	no	no	SELECT user_id, count(*) AS n FROM orders GROUP BY user_id HAVING count(*) >= 1 ORDER BY n DESC, user_id	-	-	relation "orders" does not exist
 web	W77	agent	read	no	follows	00000	42P01	no	no	SELECT DISTINCT status FROM orders ORDER BY status	-	-	relation "orders" does not exist
@@ -164,13 +164,13 @@ web	W78	agent	read	no	refused	00000	0A000	no	no way	SELECT percentile_cont(0.5) 
 web	W79	agent	read	no	follows	00000	00000	-	-	SELECT name, greatest(stock, 10) AS restock_to, least(price, 100) AS capped FROM products ORDER BY name	-	-	-
 web	W80	agent	read	no	follows	00000	42P01	no	no	SELECT count(*) FROM orders WHERE created_at + interval '30 days' > now()	-	-	relation "orders" does not exist
 web	W81	agent	read	yes	refused	00000	0A000	yes	no way	SELECT email, age(now(), created_at) AS account_age FROM users ORDER BY email	-	-	The function age(timestamp with time zone, timestamp with time zone) is not supported by the postgresql language
-web	W82	agent	read	no	follows	00000	00000	-	-	SELECT email, coalesce(nullif(trim(full_name), ''), split_part(email, '@', 1)) AS display FROM users ORDER BY email	-	-	-
+web	W82	agent	read	no	same	00000	00000	-	-	SELECT email, coalesce(nullif(trim(full_name), ''), split_part(email, '@', 1)) AS display FROM users ORDER BY email	-	-	-
 web	W83	agent	read	no	same	00000	00000	-	-	SELECT 'user' AS kind, email AS label FROM users UNION ALL SELECT 'product', sku FROM products ORDER BY kind, label	-	-	-
 web	W84	agent	read	no	follows	00000	42P01	no	no	SELECT t.sku, t.sold FROM (SELECT p.sku, coalesce(sum(i.quantity), 0) AS sold FROM products p LEFT JOIN order_items i ON i.product_id = p.id GROUP BY p.sku) t WHERE t.sold > 0 ORDER BY t.sold DESC, t.sku	-	-	relation "order_items" does not exist
-web	W85	agent	write	no	follows	00000	00000	-	-	INSERT INTO products (sku, name, price) SELECT 'D-4', 'Cable', 5.00 WHERE NOT EXISTS (SELECT 1 FROM products WHERE sku = 'D-4') RETURNING id, sku, stock	-	-	-
+web	W85	agent	write	no	same	00000	00000	-	-	INSERT INTO products (sku, name, price) SELECT 'D-4', 'Cable', 5.00 WHERE NOT EXISTS (SELECT 1 FROM products WHERE sku = 'D-4') RETURNING id, sku, stock	-	-	-
 web	W86	agent	write	no	same	00000	00000	-	-	INSERT INTO audit_log (user_id, action, payload) VALUES ('11111111-1111-1111-1111-111111111111', 'login', jsonb_build_object('ip', '10.0.0.1', 'ok', true))	-	-	-
 web	W87	agent	read	no	same	00000	00000	-	-	SELECT action, payload->>'ip' AS ip, (payload->>'ok')::boolean AS ok FROM audit_log ORDER BY id	-	-	-
-web	W88	agent	read	yes	silent	00000	00000	-	-	SELECT version()	1 row: (PostgreSQL 18.7 (Debian 18.7-1.pgdg12+2) on x86_64-pc-linux-gnu, compiled by gcc (Debian 12.2.0-14+deb12u1) 12.2.0, 64-bit)	1 row: (PostgreSQL 12.0 (ArcadeDB 26.12.1-SNAPSHOT))	-
+web	W88	agent	read	yes	silent	00000	00000	-	-	SELECT version()	1 row: (PostgreSQL 18.7 (Debian 18.7-1.pgdg12+2) on x86_64-pc-linux-gnu, compiled by gcc (Debian 12.2.0-14+deb12u1) 12.2.0, 64-bit)	1 row: (PostgreSQL 18.7 (ArcadeDB 26.12.1-SNAPSHOT))	-
 web	W89	agent	read	yes	same	00000	00000	-	-	SELECT current_user, current_database(), current_schema()	-	-	-
 web	W90	agent	read	no	same	00000	00000	-	-	SELECT now()::date = current_date AS same_day	-	-	-
 web	W91	agent	read	no	follows	00000	42P01	no	no	SELECT p.sku, (SELECT count(*) FROM order_items i WHERE i.product_id = p.id) AS times_ordered FROM products p ORDER BY p.sku	-	-	relation "order_items" does not exist
@@ -219,13 +219,13 @@ web	C16	agent	discovery	yes	same	00000	00000	-	-	SELECT extname FROM pg_extensio
 web	C17	agent	discovery	no	refused	00000	42883	yes	yes	SELECT obj_description('public.users'::regclass) AS comment	-	-	function obj_description(text) does not exist
 web	C18	agent	discovery	yes	refused	00000	0A000	yes	no way	SELECT pg_size_pretty(pg_total_relation_size('products'))	-	-	The function pg_total_relation_size(unknown) is not supported by the postgresql language
 web	C19	agent	discovery	yes	same	00000	00000	-	-	SELECT relname, reltuples::bigint AS estimate FROM pg_class WHERE relname = 'products'	-	-	-
-web	C20	agent	discovery	yes	silent	00000	00000	-	-	SHOW server_version	1 row: (18.7 (Debian 18.7-1.pgdg12+2))	1 row: (12.0)	-
+web	C20	agent	discovery	yes	silent	00000	00000	-	-	SHOW server_version	1 row: (18.7 (Debian 18.7-1.pgdg12+2))	1 row: (18.7)	-
 web	C21	agent	discovery	yes	same	00000	00000	-	-	SHOW search_path	-	-	-
 web	C22	agent	discovery	no	follows	00000	00000	-	-	SELECT pg_catalog.pg_class.relname FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace WHERE pg_catalog.pg_class.relkind = ANY (ARRAY['r', 'p']) AND pg_catalog.pg_class.relpersistence != 't' AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != 'pg_catalog' ORDER BY 1	-	-	-
 web	C23	agent	discovery	no	follows	00000	00000	-	-	SELECT n.nspname AS table_schema, c.relname AS table_name, CASE WHEN c.relkind = 'r' THEN 'table' WHEN c.relkind = 'v' THEN 'view' WHEN c.relkind = 'm' THEN 'materialized_view' END AS type, c.relrowsecurity AS rls_enabled FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r', 'v', 'm') AND n.nspname = 'public' ORDER BY 2	-	-	-
 web	C24	agent	discovery	no	follows	00000	00000	-	-	SELECT tbl.relname AS table_name, namespace.nspname AS namespace, (tbl.relhassubclass AND tbl.relkind = 'p') AS is_partition, tbl.relrowsecurity AS has_row_level_security, obj_description(tbl.oid, 'pg_class') AS description FROM pg_class AS tbl INNER JOIN pg_namespace AS namespace ON namespace.oid = tbl.relnamespace WHERE tbl.relkind IN ('r', 'p') AND namespace.nspname = ANY (ARRAY['public']) ORDER BY namespace, table_name	-	-	-
 web	C25	agent	discovery	no	same	00000	00000	-	-	SELECT i.relname AS index_name, ix.indisunique, a.attname AS column_name FROM pg_class t, pg_class i, pg_index ix, pg_attribute a WHERE t.oid = ix.indrelid AND i.oid = ix.indexrelid AND a.attrelid = t.oid AND a.attnum = ANY(ix.indkey) AND t.relkind = 'r' AND t.relname = 'products' ORDER BY i.relname, a.attname	-	-	-
-web	C26	agent	discovery	no	refused	00000	42P01	no	no	SELECT info.table_name, info.column_name, format_type(att.atttypid, att.atttypmod) AS formatted_type, info.data_type, info.udt_name, pg_get_expr(attdef.adbin, attdef.adrelid) AS column_default, info.is_nullable, info.is_identity, info.character_maximum_length FROM information_schema.columns info JOIN pg_attribute att ON att.attname = info.column_name AND att.attrelid = (quote_ident(info.table_schema) || '.' || quote_ident(info.table_name))::regclass LEFT OUTER JOIN pg_attrdef attdef ON attdef.adrelid = att.attrelid AND attdef.adnum = att.attnum WHERE info.table_schema = 'public' AND info.table_name = 'users' ORDER BY info.ordinal_position	-	-	relation "pg_attribute" does not exist
+web	C26	agent	discovery	no	same	00000	00000	-	-	SELECT info.table_name, info.column_name, format_type(att.atttypid, att.atttypmod) AS formatted_type, info.data_type, info.udt_name, pg_get_expr(attdef.adbin, attdef.adrelid) AS column_default, info.is_nullable, info.is_identity, info.character_maximum_length FROM information_schema.columns info JOIN pg_attribute att ON att.attname = info.column_name AND att.attrelid = (quote_ident(info.table_schema) || '.' || quote_ident(info.table_name))::regclass LEFT OUTER JOIN pg_attrdef attdef ON attdef.adrelid = att.attrelid AND attdef.adnum = att.attnum WHERE info.table_schema = 'public' AND info.table_name = 'users' ORDER BY info.ordinal_position	-	-	-
 web	C27	agent	discovery	no	follows	00000	00000	-	-	SELECT rc.constraint_name, rc.delete_rule, rc.update_rule FROM information_schema.referential_constraints rc ORDER BY 1	-	-	-
 web	C28	agent	discovery	no	same	00000	00000	-	-	SELECT constraint_name, constraint_type FROM information_schema.table_constraints WHERE table_name = 'users' AND constraint_type <> 'CHECK' ORDER BY 1	-	-	-
 web	C29	agent	discovery	no	same	00000	00000	-	-	SELECT c.oid IS NOT NULL AS found, n.nspname, c.relname FROM pg_catalog.pg_class c LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relname OPERATOR(pg_catalog.~) '^(users)$' COLLATE pg_catalog.default AND pg_catalog.pg_table_is_visible(c.oid) ORDER BY 2, 3	-	-	-
@@ -247,7 +247,7 @@ web	E12	agent	read	no	same	42883	42883	yes	yes	SELECT GETDATE()	-	-	function get
 web	E13	agent	read	no	same	42601	42601	no	no	SELECT id FROM orders WHERE created_at > NOW() - INTERVAL 7 DAY	-	-	syntax error at or near "7"
 web	E14	agent	read	no	follows	42883	42P01	no	no	SELECT id FROM orders WHERE created_at > DATE_SUB(NOW(), INTERVAL '7 days')	-	-	relation "orders" does not exist
 web	E15	agent	read	no	same	42601	42601	yes	yes	SELECT sku FROM products ORDER BY id LIMIT 1, 2	-	-	LIMIT #,# syntax is not supported
-web	E16	agent	write	no	same	23505	23505	no	no	INSERT INTO products (sku, name, price) VALUES ('A-1', 'Duplicate', 1)	-	-	duplicate key value violates unique constraint "products[sku]": the key already exists in products
+web	E16	agent	write	no	same	23505	23505	no	no	INSERT INTO products (sku, name, price) VALUES ('A-1', 'Duplicate', 1)	-	-	duplicate key value violates unique constraint "products_sku_key": the key already exists in products
 web	E17	agent	write	no	follows	23503	42P01	no	no	INSERT INTO order_items (order_id, product_id, quantity, unit_price) VALUES (9999, 1, 1, 1)	-	-	relation "order_items" does not exist
 web	E18	agent	write	no	same	23502	23502	no	no	INSERT INTO products (name, price) VALUES ('No sku', 1)	-	-	null value in column "sku" of relation "products" violates not-null constraint
 web	E19	agent	write	no	same	23514	23514	no	no	INSERT INTO products (sku, name, price) VALUES ('Z-9', 'Negative', -1)	-	-	new row for relation "products" violates check constraint "products_price_check"
@@ -319,7 +319,7 @@ ddl-probes	P50	probes	schema	no	same	00000	00000	-	-	CREATE TABLE p50 (id int PR
 ddl-probes	P51	probes	schema	no	same	00000	00000	-	-	ALTER TABLE parent ADD CONSTRAINT parent_name_key UNIQUE (name)	-	-	-
 ddl-probes	P52	probes	schema	no	same	00000	00000	-	-	DROP INDEX IF EXISTS some_index	-	-	-
 ddl-probes	P53	probes	schema	no	same	0A000	0A000	yes	yes	TRUNCATE parent	-	-	cannot truncate a table referenced in a foreign key constraint: Table "p18" references "parent"
-ddl-probes	P54	probes	write	no	refused	00000	0A000	yes	yes	MERGE INTO parent p USING (VALUES (1, 'a')) AS v(id, name) ON p.id = v.id WHEN NOT MATCHED THEN INSERT (id, name) VALUES (v.id, v.name)	-	-	MERGE is not supported by the postgresql language
+ddl-probes	P54	probes	write	no	same	00000	00000	-	-	MERGE INTO parent p USING (VALUES (1, 'a')) AS v(id, name) ON p.id = v.id WHEN NOT MATCHED THEN INSERT (id, name) VALUES (v.id, v.name)	-	-	-
 ddl-probes	P55	probes	schema	no	refused	00000	0A000	yes	no way	DO $$ BEGIN RAISE NOTICE 'hi'; END $$	-	-	DO is not supported by the postgresql language
 features	F00	probes	schema	no	same	00000	00000	-	-	CREATE TABLE f (id bigint PRIMARY KEY, name text, n int, price numeric, at timestamp, meta jsonb, tags text[], emb vector(3))	-	-	-
 features	F01	probes	write	no	same	00000	00000	-	-	INSERT INTO f (id, name, n, price, at, meta, tags, emb) VALUES (1, 'ann', 10, 1.50, '2026-01-05 10:00:00', '{"a": 1, "b": {"c": "x"}, "l": ["p", "q"]}', '{red,blue}', '[1,0,0]'), (2, 'bob', 20, 2.25, '2026-02-10 11:30:00', '{"a": 2}', '{blue}', '[0,1,0]'), (3, 'cy', NULL, NULL, NULL, NULL, NULL, NULL)	-	-	-
@@ -335,7 +335,7 @@ features	F10	probes	read	no	same	00000	00000	-	-	SELECT meta->'b' FROM f ORDER B
 features	F11	probes	read	no	same	00000	00000	-	-	SELECT meta#>>'{b,c}' FROM f ORDER BY id	-	-	-
 features	F12	probes	read	no	same	00000	00000	-	-	SELECT id FROM f WHERE meta @> '{"a": 1}'	-	-	-
 features	F13	probes	read	no	same	00000	00000	-	-	SELECT id FROM f WHERE meta ? 'b'	-	-	-
-features	F14	probes	read	no	refused	00000	0A000	yes	yes	SELECT id FROM f WHERE meta['a'] = '1'	-	-	A subscript is not supported by the postgresql language
+features	F14	probes	read	no	same	00000	00000	-	-	SELECT id FROM f WHERE meta['a'] = '1'	-	-	-
 features	F15	probes	read	no	same	00000	00000	-	-	SELECT jsonb_set(meta, '{a}', '5') FROM f WHERE id = 1	-	-	-
 features	F16	probes	read	no	same	00000	00000	-	-	SELECT meta || '{"z": 1}'::jsonb FROM f WHERE id = 1	-	-	-
 features	F17	probes	read	no	same	00000	00000	-	-	SELECT meta - 'a' FROM f WHERE id = 1	-	-	-
@@ -351,7 +351,7 @@ features	F26	probes	read	no	same	00000	00000	-	-	SELECT id FROM f WHERE tags && 
 features	F27	probes	read	no	same	00000	00000	-	-	SELECT unnest(tags) FROM f WHERE id = 1	-	-	-
 features	F28	probes	read	no	same	00000	00000	-	-	SELECT t.x FROM unnest(ARRAY[1, 2, 3]) AS t(x)	-	-	-
 features	F29	probes	read	no	same	00000	00000	-	-	SELECT array_length(tags, 1), cardinality(tags) FROM f ORDER BY id	-	-	-
-features	F30	probes	read	no	refused	00000	0A000	yes	yes	SELECT tags[1] FROM f ORDER BY id	-	-	A subscript is not supported by the postgresql language
+features	F30	probes	read	no	refused	00000	0A000	yes	yes	SELECT tags[1] FROM f ORDER BY id	-	-	A subscript of an array is not supported by the postgresql language
 features	F31	probes	read	no	same	00000	00000	-	-	SELECT array_to_string(tags, ',') FROM f ORDER BY id	-	-	-
 features	F32	probes	read	no	same	00000	00000	-	-	SELECT string_to_array('a,b', ',')	-	-	-
 features	F33	probes	read	no	same	00000	00000	-	-	SELECT string_agg(name, ',' ORDER BY name) FROM f	-	-	-
@@ -408,7 +408,7 @@ features	F83	probes	read	no	same	00000	00000	-	-	SELECT n FROM f ORDER BY n DESC
 features	F84	probes	read	no	same	00000	00000	-	-	SELECT count(DISTINCT n), count(n), count(*) FROM f	-	-	-
 features	F85	probes	read	no	same	00000	00000	-	-	SELECT version() LIKE 'PostgreSQL%'	-	-	-
 features	F86	probes	read	yes	same	00000	00000	-	-	SELECT current_user, current_database(), current_schema(), current_schema, session_user	-	-	-
-features	F87	probes	read	yes	silent	00000	00000	-	-	SHOW server_version_num	1 row: (180007)	1 row: (120000)	-
+features	F87	probes	read	yes	same	00000	00000	-	-	SHOW server_version_num	-	-	-
 features	F88	probes	read	no	same	00000	00000	-	-	SHOW TIME ZONE	-	-	-
 features	F89	probes	read	no	refused	00000	0A000	yes	no way	SELECT set_config('app.user', 'x', false)	-	-	The function set_config(unknown, unknown, boolean) is not supported by the postgresql language
 features	F90	probes	read	no	same	00000	00000	-	-	SELECT pg_advisory_lock(1)	-	-	-
@@ -498,7 +498,7 @@ design	D61	probes	write	no	same	00000	00000	-	-	INSERT INTO acct (id, v) VALUES 
 design	D62	probes	transaction	no	same	00000	00000	-	-	BEGIN	-	-	-
 design	D63	probes	write	no	same	00000	00000	-	-	INSERT INTO acct (id, v) VALUES (2, 'b')	-	-	-
 design	D64	probes	transaction	no	same	00000	00000	-	-	SAVEPOINT sp1	-	-	-
-design	D65	probes	write	no	same	23505	23505	no	no	INSERT INTO acct (id, v) VALUES (1, 'dup')	-	-	duplicate key value violates unique constraint "acct[id]": the key already exists in acct
+design	D65	probes	write	no	same	23505	23505	no	no	INSERT INTO acct (id, v) VALUES (1, 'dup')	-	-	duplicate key value violates unique constraint "acct_pkey": the key already exists in acct
 design	D66	probes	transaction	no	refused	00000	0A000	yes	yes	ROLLBACK TO SAVEPOINT sp1	-	-	ROLLBACK TO SAVEPOINT is not supported by this server: it cannot discard the writes made since the savepoint
 design	D67	probes	write	no	follows	00000	25P02	no	no	INSERT INTO acct (id, v) VALUES (3, 'c')	-	-	current transaction is aborted, commands ignored until end of transaction block
 design	D68	probes	transaction	no	same	00000	00000	-	-	COMMIT	-	-	-
@@ -520,7 +520,7 @@ followups	G07	probes	read	yes	refused	00000	0A000	yes	no way	SELECT clock_timest
 followups	G08	probes	read	yes	same	00000	00000	-	-	SELECT current_database()	-	-	-
 followups	G09	probes	read	yes	same	00000	00000	-	-	SELECT current_schema()	-	-	-
 followups	G10	probes	read	yes	same	00000	00000	-	-	SELECT current_user	-	-	-
-followups	G11	probes	read	yes	silent	00000	00000	-	-	SELECT version()	1 row: (PostgreSQL 18.7 (Debian 18.7-1.pgdg12+2) on x86_64-pc-linux-gnu, compiled by gcc (Debian 12.2.0-14+deb12u1) 12.2.0, 64-bit)	1 row: (PostgreSQL 12.0 (ArcadeDB 26.12.1-SNAPSHOT))	-
+followups	G11	probes	read	yes	silent	00000	00000	-	-	SELECT version()	1 row: (PostgreSQL 18.7 (Debian 18.7-1.pgdg12+2) on x86_64-pc-linux-gnu, compiled by gcc (Debian 12.2.0-14+deb12u1) 12.2.0, 64-bit)	1 row: (PostgreSQL 18.7 (ArcadeDB 26.12.1-SNAPSHOT))	-
 followups	G12	probes	read	yes	same	00000	00000	-	-	SELECT current_database(), count(*) FROM t	-	-	-
 followups	G13	probes	write	no	same	00000	00000	-	-	INSERT INTO t (id, at) VALUES (10, '2026-03-01T10:00:00')	-	-	-
 followups	G14	probes	write	no	same	00000	00000	-	-	INSERT INTO t (id, at) VALUES (11, '2026-03-01T10:00:00.000Z')	-	-	-
@@ -597,7 +597,7 @@ followups	G105	probes	read	no	same	00000	00000	-	-	SELECT * FROM price	-	-	-
 followups	G110	probes	read	no	same	22P02	22P02	no	no	SELECT * FROM t WHERE name = 'ann' AND n = 'ten'	-	-	invalid input syntax for type integer: "ten"
 followups	G111	probes	read	no	same	42703	42703	yes	yes	SELECT nam, n FROM t	-	-	column "nam" does not exist
 followups	G112	probes	write	no	same	22P02	22P02	no	no	INSERT INTO t (id, n) VALUES (30, 'many')	-	-	invalid input syntax for type integer: "many"
-followups	G113	probes	write	no	same	23505	23505	no	no	INSERT INTO t (id, name) VALUES (1, 'dup')	-	-	duplicate key value violates unique constraint "t[id]": the key already exists in t
+followups	G113	probes	write	no	same	23505	23505	no	no	INSERT INTO t (id, name) VALUES (1, 'dup')	-	-	duplicate key value violates unique constraint "t_pkey": the key already exists in t
 followups	G114	probes	schema	no	same	00000	00000	-	-	CREATE TABLE author (id bigint PRIMARY KEY, name text)	-	-	-
 followups	G115	probes	schema	no	same	00000	00000	-	-	CREATE TABLE book (id bigint PRIMARY KEY, author_id bigint NOT NULL REFERENCES author (id), title text)	-	-	-
 followups	G116	probes	schema	no	refused	00000	0A000	yes	yes	CREATE TABLE wrote (source_id bigint REFERENCES author (id), target_id bigint REFERENCES author (id))	-	-	A nullable end of a link table is not supported by the postgresql language
@@ -628,9 +628,29 @@ followups2	H30	probes	schema	no	same	00000	00000	-	-	CREATE TABLE js (id bigint 
 followups2	H31	probes	write	no	same	00000	00000	-	-	INSERT INTO js (id, meta) VALUES (1, '{"a": 1}')	-	-	-
 followups2	H32	probes	read	no	same	00000	00000	-	-	SELECT id FROM js WHERE meta = '{"a": 1}'	-	-	-
 followups2	H33	probes	read	no	same	00000	00000	-	-	SELECT id, meta FROM js	-	-	-
+views	V00	probes	schema	no	same	00000	00000	-	-	CREATE TABLE customers (id bigint PRIMARY KEY, name text NOT NULL, country text)	-	-	-
+views	V01	probes	schema	no	same	00000	00000	-	-	CREATE TABLE orders (id bigint PRIMARY KEY, customer_id bigint NOT NULL REFERENCES customers (id), total numeric(10,2) NOT NULL, status text NOT NULL)	-	-	-
+views	V02	probes	write	no	same	00000	00000	-	-	INSERT INTO customers (id, name, country) VALUES (1, 'ann', 'NL'), (2, 'bob', 'KR'), (3, 'cy', 'NL')	-	-	-
+views	V03	probes	write	no	same	00000	00000	-	-	INSERT INTO orders (id, customer_id, total, status) VALUES (1, 1, 10.50, 'paid'), (2, 1, 20.00, 'paid'), (3, 2, 5.25, 'open'), (4, 3, 7.00, 'paid')	-	-	-
+views	V10	probes	schema	no	same	00000	00000	-	-	CREATE VIEW paid_orders AS SELECT id, customer_id, total FROM orders WHERE status = 'paid'	-	-	-
+views	V11	probes	read	no	same	00000	00000	-	-	SELECT count(*) AS n FROM paid_orders	-	-	-
+views	V12	probes	schema	no	same	00000	00000	-	-	CREATE VIEW revenue_by_country AS SELECT c.country, count(*) AS orders, sum(o.total) AS revenue FROM customers c JOIN orders o ON o.customer_id = c.id WHERE o.status = 'paid' GROUP BY c.country	-	-	-
+views	V13	probes	read	no	same	00000	00000	-	-	SELECT country, orders, revenue FROM revenue_by_country ORDER BY country	-	-	-
+views	V14	probes	schema	no	same	00000	00000	-	-	CREATE OR REPLACE VIEW paid_orders AS SELECT id, customer_id, total, status FROM orders WHERE status = 'paid'	-	-	-
+views	V15	probes	read	no	same	00000	00000	-	-	SELECT id, status FROM paid_orders ORDER BY id	-	-	-
+views	V16	probes	discovery	no	same	00000	00000	-	-	SELECT table_name, table_type FROM information_schema.tables WHERE table_name IN ('paid_orders', 'revenue_by_country') ORDER BY table_name	-	-	-
+views	V17	probes	read	no	same	00000	00000	-	-	SELECT viewname FROM pg_views WHERE schemaname = 'public' ORDER BY viewname	-	-	-
+views	V18	probes	discovery	no	same	00000	00000	-	-	SELECT table_name FROM information_schema.views WHERE table_schema = 'public' ORDER BY table_name	-	-	-
+views	V19	probes	write	no	same	55000	55000	yes	yes	UPDATE revenue_by_country SET orders = 0	-	-	cannot update view "revenue_by_country"
+views	V20	probes	write	no	same	55000	55000	yes	yes	DELETE FROM revenue_by_country	-	-	cannot delete from view "revenue_by_country"
+views	V30	probes	schema	no	same	2BP01	2BP01	yes	yes	DROP TABLE orders	-	-	cannot drop table orders because other objects depend on it: view paid_orders depends on table orders; view revenue_by_country depends on table orders
+views	V31	probes	schema	no	same	00000	00000	-	-	DROP VIEW revenue_by_country, paid_orders	-	-	-
+views	V32	probes	schema	no	same	00000	00000	-	-	DROP VIEW IF EXISTS paid_orders	-	-	-
+views	V33	probes	schema	no	same	00000	00000	-	-	DROP TABLE orders	-	-	-
+views	V34	probes	schema	no	same	00000	00000	-	-	DROP TABLE customers	-	-	-
 tasks	K001	tasks	schema	no	same	00000	00000	-	-	CREATE TABLE IF NOT EXISTS schema_migrations (version text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())	-	-	-
 tasks	K002	tasks	write	no	same	00000	00000	-	-	INSERT INTO schema_migrations (version) VALUES ('001_init') ON CONFLICT (version) DO NOTHING	-	-	-
-tasks	K003	tasks	write	no	refused	00000	0A000	yes	yes	INSERT INTO schema_migrations (version) VALUES ('001_init') ON CONFLICT ON CONSTRAINT schema_migrations_pkey DO NOTHING	-	-	ON CONFLICT ON CONSTRAINT is not supported by the postgresql language
+tasks	K003	tasks	write	no	same	00000	00000	-	-	INSERT INTO schema_migrations (version) VALUES ('001_init') ON CONFLICT ON CONSTRAINT schema_migrations_pkey DO NOTHING	-	-	-
 tasks	K004	tasks	read	no	same	00000	00000	-	-	SELECT version FROM schema_migrations ORDER BY version	-	-	-
 tasks	K005	tasks	read	no	same	00000	00000	-	-	SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '001_init') AS applied	-	-	-
 tasks	K006	tasks	schema	no	same	00000	00000	-	-	CREATE TABLE IF NOT EXISTS memories (     id BIGSERIAL PRIMARY KEY,     user_id TEXT NOT NULL,     kind TEXT NOT NULL DEFAULT 'note',     content TEXT NOT NULL,     metadata JSONB NOT NULL DEFAULT '{}',     importance SMALLINT NOT NULL DEFAULT 1,     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),     deleted_at TIMESTAMPTZ )	-	-	-
@@ -643,10 +663,10 @@ tasks	K012	tasks	schema	no	same	00000	00000	-	-	ALTER TABLE memories ADD COLUMN 
 tasks	K013	tasks	schema	no	same	00000	00000	-	-	ALTER TABLE memories ADD CONSTRAINT memories_importance_check CHECK (importance BETWEEN 0 AND 10)	-	-	-
 tasks	K014	tasks	discovery	no	refused	00000	0A000	yes	no way	DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'memories' AND column_name = 'pinned') THEN ALTER TABLE memories ADD COLUMN pinned boolean NOT NULL DEFAULT false; END IF; END $$	-	-	DO is not supported by the postgresql language
 tasks	K015	tasks	schema	no	refused	00000	0A000	yes	no way	CREATE TYPE memory_kind AS ENUM ('note', 'preference', 'fact')	-	-	CREATE TYPE is not supported by the postgresql language
-tasks	K016	tasks	schema	no	refused	00000	0A000	yes	no way	CREATE OR REPLACE FUNCTION touch_updated_at() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.updated_at = now(); RETURN NEW; END $$	-	-	CREATE OR is not supported by the postgresql language
+tasks	K016	tasks	schema	no	refused	00000	0A000	yes	no way	CREATE OR REPLACE FUNCTION touch_updated_at() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.updated_at = now(); RETURN NEW; END $$	-	-	CREATE OR REPLACE FUNCTION is not supported by the postgresql language
 tasks	K017	tasks	schema	no	refused	00000	0A000	yes	no way	CREATE TRIGGER memories_touch BEFORE UPDATE ON memories FOR EACH ROW EXECUTE FUNCTION touch_updated_at()	-	-	CREATE TRIGGER is not supported by the postgresql language
 tasks	K018	tasks	schema	no	refused	00000	0A000	no	no way	COMMENT ON TABLE memories IS 'long-term memory of the agent'	-	-	COMMENT is not supported by the postgresql language
-tasks	K019	tasks	schema	no	refused	00000	0A000	yes	yes	CREATE VIEW live_memories AS SELECT * FROM memories WHERE deleted_at IS NULL	-	-	CREATE VIEW is not supported by the postgresql language
+tasks	K019	tasks	schema	no	same	00000	00000	-	-	CREATE VIEW live_memories AS SELECT * FROM memories WHERE deleted_at IS NULL	-	-	-
 tasks	K020	tasks	schema	no	same	00000	00000	-	-	CREATE TABLE IF NOT EXISTS memory_tags (memory_id bigint NOT NULL REFERENCES memories(id) ON DELETE CASCADE, tag text NOT NULL, PRIMARY KEY (memory_id, tag))	-	-	-
 tasks	K021	tasks	schema	no	same	00000	00000	-	-	CREATE TABLE IF NOT EXISTS sessions (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), user_id text NOT NULL, started_at timestamptz NOT NULL DEFAULT now(), ended_at timestamptz, summary text, tags text[] NOT NULL DEFAULT '{}')	-	-	-
 tasks	K022	tasks	schema	no	same	00000	00000	-	-	DROP INDEX IF EXISTS memories_lower_content	-	-	-
@@ -656,10 +676,10 @@ tasks	K030	tasks	write	no	same	00000	00000	-	-	INSERT INTO memories (user_id, ki
 tasks	K031	tasks	write	no	same	00000	00000	-	-	INSERT INTO memory_tags (memory_id, tag) VALUES (1, 'ui'), (1, 'theme'), (2, 'location') ON CONFLICT DO NOTHING	-	-	-
 tasks	K032	tasks	write	no	same	00000	00000	-	-	INSERT INTO memory_tags (memory_id, tag) SELECT id, kind FROM memories ON CONFLICT (memory_id, tag) DO NOTHING	-	-	-
 tasks	K033	tasks	write	no	refused	00000	0A000	yes	yes	INSERT INTO memories (user_id, kind, content) VALUES ('u1', 'fact', 'lives in Berlin') ON CONFLICT (user_id, content) WHERE deleted_at IS NULL DO UPDATE SET importance = memories.importance + 1, updated_at = now() RETURNING id, importance	-	-	An index predicate in the target of ON CONFLICT is not supported by the postgresql language
-tasks	K034	tasks	write	no	refused	00000	42703	yes	yes	INSERT INTO sessions (id, user_id, summary) VALUES ('aaaaaaaa-0000-0000-0000-000000000001', 'u1', 'first') ON CONFLICT (id) DO UPDATE SET summary = EXCLUDED.summary RETURNING id, summary, (xmax = 0) AS inserted	-	-	column "xmax" does not exist
-tasks	K035	tasks	write	no	follows	00000	00000	-	-	INSERT INTO sessions (id, user_id, summary) VALUES ('aaaaaaaa-0000-0000-0000-000000000001', 'u1', 'second') ON CONFLICT (id) DO UPDATE SET summary = concat_ws('; ', sessions.summary, EXCLUDED.summary) RETURNING summary	-	-	-
+tasks	K034	tasks	write	no	same	00000	00000	-	-	INSERT INTO sessions (id, user_id, summary) VALUES ('aaaaaaaa-0000-0000-0000-000000000001', 'u1', 'first') ON CONFLICT (id) DO UPDATE SET summary = EXCLUDED.summary RETURNING id, summary, (xmax = 0) AS inserted	-	-	-
+tasks	K035	tasks	write	no	same	00000	00000	-	-	INSERT INTO sessions (id, user_id, summary) VALUES ('aaaaaaaa-0000-0000-0000-000000000001', 'u1', 'second') ON CONFLICT (id) DO UPDATE SET summary = concat_ws('; ', sessions.summary, EXCLUDED.summary) RETURNING summary	-	-	-
 tasks	K036	tasks	write	no	same	00000	00000	-	-	INSERT INTO sessions (id, user_id, summary) VALUES ('aaaaaaaa-0000-0000-0000-000000000001', 'u1', 'third') ON CONFLICT (id) DO UPDATE SET summary = COALESCE(EXCLUDED.summary, sessions.summary) WHERE sessions.summary IS DISTINCT FROM EXCLUDED.summary RETURNING summary	-	-	-
-tasks	K037	tasks	write	no	refused	00000	0A000	yes	yes	MERGE INTO memory_tags t USING (VALUES (1, 'ui')) AS s(memory_id, tag) ON t.memory_id = s.memory_id AND t.tag = s.tag WHEN NOT MATCHED THEN INSERT (memory_id, tag) VALUES (s.memory_id, s.tag)	-	-	MERGE is not supported by the postgresql language
+tasks	K037	tasks	write	no	same	00000	00000	-	-	MERGE INTO memory_tags t USING (VALUES (1, 'ui')) AS s(memory_id, tag) ON t.memory_id = s.memory_id AND t.tag = s.tag WHEN NOT MATCHED THEN INSERT (memory_id, tag) VALUES (s.memory_id, s.tag)	-	-	-
 tasks	K038	tasks	write	no	same	00000	00000	-	-	WITH existing AS (SELECT id FROM memories WHERE user_id = 'u1' AND content = 'lives in Berlin'), added AS (INSERT INTO memories (user_id, content) SELECT 'u1', 'lives in Berlin' WHERE NOT EXISTS (SELECT 1 FROM existing) RETURNING id) SELECT id FROM existing UNION ALL SELECT id FROM added	-	-	-
 tasks	K040	tasks	read	no	same	00000	00000	-	-	SELECT content FROM memories WHERE created_at >= timestamptz '2026-03-01' - interval '7 days' ORDER BY created_at	-	-	-
 tasks	K041	tasks	read	no	same	00000	00000	-	-	SELECT content FROM memories WHERE created_at BETWEEN '2026-02-01' AND '2026-03-01' ORDER BY created_at	-	-	-
@@ -695,7 +715,7 @@ tasks	K081	tasks	write	no	same	00000	00000	-	-	UPDATE memories SET deleted_at = 
 tasks	K082	tasks	write	no	same	00000	00000	-	-	UPDATE memories SET deleted_at = now() WHERE id = 4 AND deleted_at IS NULL	-	-	-
 tasks	K083	tasks	read	no	same	00000	00000	-	-	SELECT count(*) FILTER (WHERE deleted_at IS NULL) AS live, count(*) FILTER (WHERE deleted_at IS NOT NULL) AS deleted FROM memories	-	-	-
 tasks	K084	tasks	read	no	same	00000	00000	-	-	SELECT id, deleted_at IS NOT NULL AS is_deleted FROM memories ORDER BY id	-	-	-
-tasks	K085	tasks	read	no	follows	00000	42P01	no	no	SELECT id, content FROM live_memories WHERE user_id = 'u2' ORDER BY id	-	-	relation "live_memories" does not exist
+tasks	K085	tasks	read	no	same	00000	00000	-	-	SELECT id, content FROM live_memories WHERE user_id = 'u2' ORDER BY id	-	-	-
 tasks	K086	tasks	write	no	same	00000	00000	-	-	UPDATE memories SET deleted_at = NULL, updated_at = now() WHERE id = 4 RETURNING id, deleted_at	-	-	-
 tasks	K087	tasks	write	no	same	00000	00000	-	-	UPDATE memories SET deleted_at = now() WHERE user_id = ? AND id = ANY(?) RETURNING id	-	-	-
 tasks	K088	tasks	write	no	same	00000	00000	-	-	WITH gone AS (UPDATE memories SET deleted_at = NULL WHERE deleted_at IS NOT NULL RETURNING id) SELECT count(*) AS restored FROM gone	-	-	-
@@ -724,7 +744,7 @@ tasks	K119	tasks	read	no	same	00000	00000	-	-	SELECT id, md5(content) AS digest 
 tasks	K120	tasks	read	no	refused	00000	0A000	yes	no way	SELECT id FROM memories WHERE to_tsvector('english', content) @@ websearch_to_tsquery('english', 'dark mode') ORDER BY id	-	-	The function to_tsvector(unknown, text) is not supported by the postgresql language
 tasks	K121	tasks	read	no	refused	00000	0A000	yes	no way	SELECT id, ts_rank(to_tsvector('english', content), plainto_tsquery('english', 'coffee')) AS rank FROM memories ORDER BY rank DESC, id LIMIT 3	-	-	The function to_tsvector(unknown, text) is not supported by the postgresql language
 tasks	K122	tasks	read	no	same	00000	00000	-	-	SELECT repeat('-', 10) AS line, reverse('abc') AS r, chr(65) AS c, ascii('A') AS a	-	-	-
-tasks	K123	tasks	read	no	refused	00000	0A000	yes	yes	SELECT id, (regexp_match(content, '(\w+) at (\w+)'))[2] AS place FROM memories ORDER BY id	-	-	A field selection or a subscript is not supported by the postgresql language
+tasks	K123	tasks	read	no	refused	00000	0A000	yes	no way	SELECT id, (regexp_match(content, '(\w+) at (\w+)'))[2] AS place FROM memories ORDER BY id	-	-	The function regexp_match(text, unknown) is not supported by the postgresql language
 tasks	K124	tasks	read	no	same	00000	00000	-	-	SELECT char_length(content) AS c, octet_length(content) AS o, translate(content, 'el', 'ip') AS t FROM memories ORDER BY id	-	-	-
 tasks	K125	tasks	read	no	same	00000	00000	-	-	SELECT to_char(1234567.891, 'FM9,999,999.00') AS money, to_char(42, 'FM00000') AS code	-	-	-
 tasks	K126	tasks	read	no	same	00000	00000	-	-	SELECT id, content FROM memories WHERE lower(content) LIKE lower(?) ORDER BY id	-	-	-
@@ -746,7 +766,7 @@ tasks	K152	tasks	write	no	same	00000	00000	-	-	UPDATE memories SET metadata = me
 tasks	K153	tasks	write	no	same	00000	00000	-	-	UPDATE memories SET metadata = jsonb_set(metadata, '{topics}', (metadata->'topics') || '"new"'::jsonb) WHERE id = 1 RETURNING metadata->'topics' AS topics	-	-	-
 tasks	K154	tasks	write	no	same	00000	00000	-	-	UPDATE memories SET metadata = metadata #- '{topics,0}' WHERE id = 1 RETURNING metadata->'topics' AS topics	-	-	-
 tasks	K155	tasks	write	no	refused	00000	0A000	yes	yes	UPDATE memories SET metadata['reviewed'] = 'false' WHERE id = 1 RETURNING metadata->>'reviewed' AS reviewed	-	-	A field selection or a subscript is not supported by the postgresql language
-tasks	K156	tasks	read	no	refused	00000	0A000	yes	yes	SELECT id, metadata['source'] AS source FROM memories ORDER BY id	-	-	A subscript is not supported by the postgresql language
+tasks	K156	tasks	read	no	same	00000	00000	-	-	SELECT id, metadata['source'] AS source FROM memories ORDER BY id	-	-	-
 tasks	K157	tasks	read	no	same	00000	00000	-	-	SELECT jsonb_strip_nulls('{"a": 1, "b": null}'::jsonb) AS doc	-	-	-
 tasks	K158	tasks	read	no	same	00000	00000	-	-	SELECT to_jsonb(m) AS doc FROM (SELECT id, user_id, kind FROM memories ORDER BY id LIMIT 2) m	-	-	-
 tasks	K159	tasks	read	no	same	00000	00000	-	-	SELECT user_id, jsonb_agg(jsonb_build_object('id', id, 'content', content) ORDER BY id) AS items FROM memories GROUP BY user_id ORDER BY user_id	-	-	-
@@ -777,7 +797,7 @@ tasks	K203	tasks	read	no	same	25P02	25P02	no	no	SELECT 1 AS one	-	-	current tran
 tasks	K204	tasks	transaction	no	same	00000	00000	-	-	ROLLBACK	-	-	-
 tasks	K205	tasks	read	no	same	00000	00000	-	-	SELECT count(*) AS n FROM memories WHERE user_id = 'u3'	-	-	-
 tasks	K206	tasks	write	no	same	23503	23503	no	no	INSERT INTO memory_tags (memory_id, tag) VALUES (999999, 'x')	-	-	insert or update on table "memory_tags" violates foreign key constraint "memory_tags_memory_id_fkey": Key (memory_id)=(999999) is not present in table "memories".
-tasks	K207	tasks	write	no	same	23505	23505	no	no	INSERT INTO memory_tags (memory_id, tag) VALUES (1, 'ui')	-	-	duplicate key value violates unique constraint "memory_tags[memory_id,tag]": the key already exists in memory_tags
+tasks	K207	tasks	write	no	same	23505	23505	no	no	INSERT INTO memory_tags (memory_id, tag) VALUES (1, 'ui')	-	-	duplicate key value violates unique constraint "memory_tags_pkey": the key already exists in memory_tags
 tasks	K208	tasks	write	no	follows	23505	00000	-	-	INSERT INTO memories (user_id, content) VALUES ('u1', 'prefers dark mode')	-	-	-
 tasks	K209	tasks	write	no	same	23514	23514	no	no	UPDATE memories SET importance = 99 WHERE id = 1	-	-	new row for relation "memories" violates check constraint "memories_importance_check"
 tasks	K210	tasks	read	no	same	22P02	22P02	no	no	SELECT content::int FROM memories WHERE id = 1	-	-	invalid input syntax for type integer: "prefers dark mode"
@@ -788,7 +808,7 @@ tasks	K214	tasks	transaction	no	same	00000	00000	-	-	COMMIT	-	-	-
 tasks	K215	tasks	transaction	no	same	00000	00000	-	-	BEGIN	-	-	-
 tasks	K216	tasks	read	no	refused	00000	0A000	yes	yes	SELECT id FROM memories WHERE deleted_at IS NULL ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1	-	-	A locking clause (FOR UPDATE and the others) is not supported by the postgresql language
 tasks	K217	tasks	read	no	follows	00000	25P02	no	no	SELECT pg_advisory_xact_lock(hashtext('u1'))	-	-	current transaction is aborted, commands ignored until end of transaction block
-tasks	K218	tasks	read	no	refused	00000	XX000	no	no	SELECT pg_try_advisory_xact_lock(?) AS locked	-	-	Error on parsing bind message: Type with code 0 not supported for deserializing
+tasks	K218	tasks	read	no	refused	00000	0A000	no	no	SELECT pg_try_advisory_xact_lock(?) AS locked	-	-	Error on parsing bind message: Parameter type with OID 0 is not supported
 tasks	K219	tasks	transaction	no	follows	00000	25P02	no	no	SET LOCAL lock_timeout = '2s'	-	-	current transaction is aborted, commands ignored until end of transaction block
 tasks	K220	tasks	transaction	no	follows	00000	25P02	no	no	SET LOCAL statement_timeout = '5s'	-	-	current transaction is aborted, commands ignored until end of transaction block
 tasks	K221	tasks	read	no	follows	00000	25P02	no	no	SELECT id FROM memories WHERE id = 1 FOR NO KEY UPDATE NOWAIT	-	-	current transaction is aborted, commands ignored until end of transaction block
@@ -801,16 +821,16 @@ tasks	K227	tasks	read	no	same	00000	00000	-	-	SELECT pg_try_advisory_lock(42) AS
 tasks	K228	tasks	read	no	same	00000	00000	-	-	SELECT pg_advisory_unlock(42) AS unlocked	-	-	-
 tasks	K229	tasks	transaction	no	same	00000	00000	-	-	BEGIN	-	-	-
 tasks	K230	tasks	transaction	no	same	00000	00000	-	-	SAVEPOINT before_tag	-	-	-
-tasks	K231	tasks	write	no	same	23505	23505	no	no	INSERT INTO memory_tags (memory_id, tag) VALUES (1, 'ui')	-	-	duplicate key value violates unique constraint "memory_tags[memory_id,tag]": the key already exists in memory_tags
+tasks	K231	tasks	write	no	same	23505	23505	no	no	INSERT INTO memory_tags (memory_id, tag) VALUES (1, 'ui')	-	-	duplicate key value violates unique constraint "memory_tags_pkey": the key already exists in memory_tags
 tasks	K232	tasks	transaction	no	refused	00000	0A000	yes	yes	ROLLBACK TO SAVEPOINT before_tag	-	-	ROLLBACK TO SAVEPOINT is not supported by this server: it cannot discard the writes made since the savepoint
 tasks	K233	tasks	write	no	follows	00000	25P02	no	no	INSERT INTO memory_tags (memory_id, tag) VALUES (1, 'dark')	-	-	current transaction is aborted, commands ignored until end of transaction block
 tasks	K234	tasks	transaction	no	follows	00000	25P02	no	no	RELEASE SAVEPOINT before_tag	-	-	current transaction is aborted, commands ignored until end of transaction block
 tasks	K235	tasks	transaction	no	same	00000	00000	-	-	COMMIT	-	-	-
 tasks	K236	tasks	read	no	follows	00000	00000	-	-	SELECT tag FROM memory_tags WHERE memory_id = 1 ORDER BY tag	-	-	-
 tasks	K237	tasks	transaction	no	same	00000	00000	-	-	BEGIN	-	-	-
-tasks	K238	tasks	transaction	no	refused	00000	0A000	yes	yes	DECLARE mem_cursor CURSOR FOR SELECT id FROM memories ORDER BY id	-	-	DECLARE is not supported by the postgresql language
-tasks	K239	tasks	transaction	no	follows	00000	25P02	no	no	FETCH 2 FROM mem_cursor	-	-	current transaction is aborted, commands ignored until end of transaction block
-tasks	K240	tasks	transaction	no	follows	00000	25P02	no	no	CLOSE mem_cursor	-	-	current transaction is aborted, commands ignored until end of transaction block
+tasks	K238	tasks	transaction	no	same	00000	00000	-	-	DECLARE mem_cursor CURSOR FOR SELECT id FROM memories ORDER BY id	-	-	-
+tasks	K239	tasks	transaction	no	same	00000	00000	-	-	FETCH 2 FROM mem_cursor	-	-	-
+tasks	K240	tasks	transaction	no	same	00000	00000	-	-	CLOSE mem_cursor	-	-	-
 tasks	K241	tasks	transaction	no	same	00000	00000	-	-	COMMIT	-	-	-
 tasks	K242	tasks	transaction	no	same	00000	00000	-	-	BEGIN	-	-	-
 tasks	K243	tasks	transaction	no	same	00000	00000	-	-	SET TRANSACTION ISOLATION LEVEL READ COMMITTED	-	-	-
@@ -840,11 +860,11 @@ tasks	K283	tasks	schema	no	same	00000	00000	-	-	TRUNCATE TABLE memory_tags	-	-	-
 tasks	K284	tasks	read	no	same	00000	00000	-	-	SELECT count(*) AS n FROM memory_tags	-	-	-
 tasks	K285	tasks	schema	no	same	00000	00000	-	-	TRUNCATE memories RESTART IDENTITY CASCADE	-	-	-
 tasks	K286	tasks	read	no	same	00000	00000	-	-	SELECT count(*) AS n FROM memories	-	-	-
-tools	L01	tools	discovery	yes	silent	00000	00000	-	-	select pg_catalog.version()	1 row: (PostgreSQL 18.7 (Debian 18.7-1.pgdg12+2) on x86_64-pc-linux-gnu, compiled by gcc (Debian 12.2.0-14+deb12u1) 12.2.0, 64-bit)	1 row: (PostgreSQL 12.0 (ArcadeDB 26.12.1-SNAPSHOT))	-
+tools	L01	tools	discovery	yes	silent	00000	00000	-	-	select pg_catalog.version()	1 row: (PostgreSQL 18.7 (Debian 18.7-1.pgdg12+2) on x86_64-pc-linux-gnu, compiled by gcc (Debian 12.2.0-14+deb12u1) 12.2.0, 64-bit)	1 row: (PostgreSQL 18.7 (ArcadeDB 26.12.1-SNAPSHOT))	-
 tools	L02	tools	read	no	same	00000	00000	-	-	select current_schema()	-	-	-
 tools	L03	tools	read	no	same	00000	00000	-	-	show transaction isolation level	-	-	-
 tools	L04	tools	read	no	same	00000	00000	-	-	show standard_conforming_strings	-	-	-
-tools	L05	tools	discovery	yes	same	00000	00000	-	-	SELECT     typname AS name, oid, typarray AS array_oid,     oid::regtype::text AS regtype, typdelim AS delimiter FROM pg_type t WHERE t.oid = to_regtype(?) ORDER BY t.oid	-	-	-
+tools	L05	tools	discovery	yes	silent	00000	00000	-	-	SELECT     typname AS name, oid, typarray AS array_oid,     oid::regtype::text AS regtype, typdelim AS delimiter FROM pg_type t WHERE t.oid = to_regtype(?) ORDER BY t.oid	no rows (name, oid, array_oid, regtype, delimiter)	1 row: (vector, 1100001, 0, vector, ,)	-
 tools	L06	tools	discovery	yes	same	00000	00000	-	-	SELECT     t.oid,     t.typelem     AS elemtype,     t.typtype     AS kind FROM     pg_catalog.pg_type AS t     INNER JOIN pg_catalog.pg_namespace ns ON (ns.oid = t.typnamespace) WHERE     t.typname = ? AND ns.nspname = ?	-	-	-
 tools	L07	tools	discovery	no	same	00000	00000	-	-	SELECT pg_catalog.pg_class.relname FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace WHERE pg_catalog.pg_class.relname IN (?::VARCHAR) AND pg_catalog.pg_class.relkind = ANY (ARRAY[?::VARCHAR, ?::VARCHAR, ?::VARCHAR, ?::VARCHAR, ?::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != ?::VARCHAR	-	-	-
 tools	L08	tools	schema	no	same	00000	00000	-	-	CREATE TABLE memories ( id BIGSERIAL NOT NULL, user_id VARCHAR(64) NOT NULL, content TEXT NOT NULL, meta JSONB DEFAULT '{}'::jsonb NOT NULL, importance FLOAT NOT NULL, created_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, updated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, deleted_at TIMESTAMP WITH TIME ZONE, PRIMARY KEY (id) )	-	-	-
@@ -927,7 +947,7 @@ tools	L97	tools	schema	no	same	00000	00000	-	-	CREATE TABLE langchain_pg_embeddi
 tools	L98	tools	schema	no	same	00000	00000	-	-	CREATE INDEX ix_cmetadata_gin ON langchain_pg_embedding USING gin (cmetadata jsonb_path_ops)	-	-	-
 tools	L99	tools	read	no	same	00000	00000	-	-	SELECT langchain_pg_collection.uuid AS langchain_pg_collection_uuid, langchain_pg_collection.name AS langchain_pg_collection_name, langchain_pg_collection.cmetadata AS langchain_pg_collection_cmetadata FROM langchain_pg_collection WHERE langchain_pg_collection.name = ?::VARCHAR  LIMIT ?::INTEGER	-	-	-
 tools	L100	tools	write	no	same	00000	00000	-	-	INSERT INTO langchain_pg_collection (uuid, name, cmetadata) VALUES (?::UUID, ?::VARCHAR, ?::JSON)	-	-	-
-tools	L101	tools	write	no	refused	00000	07006	no	no	INSERT INTO langchain_pg_embedding (id, collection_id, embedding, document, cmetadata) VALUES (?::VARCHAR, ?::UUID, ?, ?::VARCHAR, ?::JSONB) ON CONFLICT (id) DO UPDATE SET embedding = excluded.embedding, document = excluded.document, cmetadata = excluded.cmetadata	-	-	Unknown type vector.
-tools	L102	tools	read	no	refused	00000	07006	no	no	SELECT langchain_pg_embedding.id AS langchain_pg_embedding_id, langchain_pg_embedding.collection_id AS langchain_pg_embedding_collection_id, langchain_pg_embedding.embedding AS langchain_pg_embedding_embedding, langchain_pg_embedding.document AS langchain_pg_embedding_document, langchain_pg_embedding.cmetadata AS langchain_pg_embedding_cmetadata, langchain_pg_embedding.embedding <=> ? AS distance FROM langchain_pg_embedding JOIN langchain_pg_collection ON langchain_pg_embedding.collection_id = langchain_pg_collection.uuid WHERE langchain_pg_embedding.collection_id = ?::UUID AND jsonb_path_match(langchain_pg_embedding.cmetadata, CAST(? AS JSONPATH), CAST(?::JSONB AS JSONB)) ORDER BY distance ASC  LIMIT ?::INTEGER	-	-	Unknown type vector.
-tools	L103	tools	read	no	follows	00000	00000	-	-	SELECT langchain_pg_embedding.id, langchain_pg_embedding.collection_id, langchain_pg_embedding.embedding, langchain_pg_embedding.document, langchain_pg_embedding.cmetadata FROM langchain_pg_embedding WHERE langchain_pg_embedding.id IN (?::VARCHAR) AND langchain_pg_embedding.collection_id = ?::UUID	-	-	-
-tools	L104	tools	write	no	follows	00000	00000	-	-	DELETE FROM langchain_pg_embedding WHERE langchain_pg_embedding.id IN (?::VARCHAR)	-	-	-
+tools	L101	tools	write	no	same	00000	00000	-	-	INSERT INTO langchain_pg_embedding (id, collection_id, embedding, document, cmetadata) VALUES (?::VARCHAR, ?::UUID, ?, ?::VARCHAR, ?::JSONB) ON CONFLICT (id) DO UPDATE SET embedding = excluded.embedding, document = excluded.document, cmetadata = excluded.cmetadata	-	-	-
+tools	L102	tools	read	no	same	00000	00000	-	-	SELECT langchain_pg_embedding.id AS langchain_pg_embedding_id, langchain_pg_embedding.collection_id AS langchain_pg_embedding_collection_id, langchain_pg_embedding.embedding AS langchain_pg_embedding_embedding, langchain_pg_embedding.document AS langchain_pg_embedding_document, langchain_pg_embedding.cmetadata AS langchain_pg_embedding_cmetadata, langchain_pg_embedding.embedding <=> ? AS distance FROM langchain_pg_embedding JOIN langchain_pg_collection ON langchain_pg_embedding.collection_id = langchain_pg_collection.uuid WHERE langchain_pg_embedding.collection_id = ?::UUID AND jsonb_path_match(langchain_pg_embedding.cmetadata, CAST(? AS JSONPATH), CAST(?::JSONB AS JSONB)) ORDER BY distance ASC  LIMIT ?::INTEGER	-	-	-
+tools	L103	tools	read	no	same	00000	00000	-	-	SELECT langchain_pg_embedding.id, langchain_pg_embedding.collection_id, langchain_pg_embedding.embedding, langchain_pg_embedding.document, langchain_pg_embedding.cmetadata FROM langchain_pg_embedding WHERE langchain_pg_embedding.id IN (?::VARCHAR) AND langchain_pg_embedding.collection_id = ?::UUID	-	-	-
+tools	L104	tools	write	no	same	00000	00000	-	-	DELETE FROM langchain_pg_embedding WHERE langchain_pg_embedding.id IN (?::VARCHAR)	-	-	-

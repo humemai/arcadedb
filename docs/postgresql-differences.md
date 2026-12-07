@@ -410,6 +410,36 @@ Every refusal below is `0A000`.
 | `pg_extension` | `plpgsql` in every database, and `vector` once `CREATE EXTENSION vector` made it | `vector` alone, in `public`, relocatable, version `0.8.7` (pgvector's on the `pgvector/pgvector:pg18` image the tests compare with), as the language has it built in. `plpgsql` is not listed, because it names a language that the language does not have (`DO` is refused). So `SELECT extname FROM pg_extension` answers `vector` where PostgreSQL answers `plpgsql`, and a test for `vector` finds it before any `CREATE EXTENSION` (fork issue [#247](https://github.com/humemai/arcadedb/issues/247), decided). Another language refuses `pg_extension` with `0A000` |
 | Transactions | a rollback takes the index back, and nobody else sees it before the commit | runs in a transaction block on a table that the same block made, so `create_all` of SQLAlchemy works on its defaults for a model with an index. A rollback drops the table together with its indexes, under the rules of [`CREATE TABLE`](#create-table): a table that another session has written stays, with its index. In a block, on a table that the block did not make, `CREATE INDEX` is refused: send it on its own, in autocommit. A simple query with several statements is such a block, so it is refused there too. In a run of messages before one `Sync` (a JDBC batch, a JDBC statement string with several statements, a pipeline) it runs, and an error later in the run drops the index again; other sessions see it until then (`PostgreSQLCreateTableInBlockTest`, fork issue [#293](https://github.com/humemai/arcadedb/issues/293)) |
 
+## `CREATE VIEW`
+
+Fork issue [#491](https://github.com/humemai/arcadedb/issues/491), `PostgreSQLCreateViewTest` (against PostgreSQL 18) and `CreateViewTest`.
+
+```sql
+CREATE VIEW paid_orders AS SELECT id, customer_id, total FROM orders WHERE status = 'paid';
+CREATE OR REPLACE VIEW paid_orders AS SELECT id, customer_id, total, status FROM orders WHERE status = 'paid';
+DROP VIEW IF EXISTS paid_orders;
+```
+
+A view is a plain view: a stored query that reads like a table, and no copy of its rows. The query is planned when the view is made, so a name that does not exist is an error of `CREATE VIEW`, and the text is kept in the schema (the custom values of the hidden type `_postgresql_views`, which holds no record), so it is there after a restart, and it goes with the schema.
+
+| topic | PostgreSQL 18 | `postgresql` |
+| --- | --- | --- |
+| A write to a view | runs for a simple view (one table, no `GROUP BY`, no `DISTINCT`, no aggregate) | `55000` for every view, with the hint to write to the table that the view reads |
+| `TEMPORARY`, `RECURSIVE`, `WITH (options)`, `WITH CHECK OPTION` | allowed | `0A000` with a hint |
+| `MATERIALIZED` | `CREATE MATERIALIZED VIEW` | `0A000`; the `sql` language has `CREATE MATERIALIZED VIEW` |
+| Columns of `SELECT *` | fixed when the view is made | the names and types are kept, and a column that the table gains later is not shown. A column that the table loses is an error at the read (`42703`, or `55000` with the hint to drop the view and make it again); PostgreSQL refuses the `DROP COLUMN` (`2BP01`) |
+| `DROP TABLE` of a table that a view reads | `2BP01` without `CASCADE`, which drops the view | the same. Inside a transaction block `DROP TABLE` is refused as it is for every table |
+| `DROP VIEW` of a view that another view reads | `2BP01` without `CASCADE`, which drops the reader | the same |
+| A transaction block | `CREATE VIEW` and `DROP VIEW` follow the transaction | the same: a rollback takes back a new view, a replaced one, and a dropped one |
+| `information_schema.views`, `pg_views` | list the view, with the query as it is parsed back | list it, with the text as it was written, followed by `;` |
+| `information_schema.tables`, `.columns` | the view, `table_type` `VIEW` | the same; `character_maximum_length` and the numeric precision of a view column are not filled in |
+| `pg_class`, `pg_attribute` | a row of kind `v` | no row: `psql` `\dv` and the view listing of an ORM's inspector do not show the view yet |
+| `ALTER TABLE`, `TRUNCATE`, `CREATE INDEX` on a view | `42809` | the same |
+| The other languages | a view is a relation | `sql`, openCypher, and the Java API do not see a view: it is no type, so `SELECT FROM paid_orders` in `sql` is an error, and a record cannot be written to it. They see the hidden type `_postgresql_views` in the schema, with no record |
+| A view that reads itself, a name that a table has | `42P16`, `42P07` | the same |
+| `ALTER VIEW`, `COMMENT ON VIEW`, `GRANT` on a view | allowed | `0A000` |
+| The notice of `IF EXISTS` | `NOTICE: view "v" does not exist, skipping` | no notice |
+
 ## `CREATE EXTENSION`
 
 ```sql
@@ -523,7 +553,7 @@ Limits:
 
 | area | state |
 | --- | --- |
-| `ALTER` other than [`ALTER TABLE` of columns](#alter-table), `DROP` other than [`DROP TABLE` and `DROP INDEX`](#drop-table-and-drop-index), and every `CREATE` but `CREATE TABLE`, `CREATE INDEX`, and `CREATE EXTENSION IF NOT EXISTS` of [what is built in](#create-extension) | refused; use ArcadeDB `sql`. `COPY`, `GRANT`, and `MERGE` are refused too ([`TRUNCATE`, `VACUUM`, and `ANALYZE`](#truncate-vacuum-and-analyze) run) |
+| `ALTER` other than [`ALTER TABLE` of columns](#alter-table), `DROP` other than [`DROP TABLE`, `DROP INDEX`](#drop-table-and-drop-index), and [`DROP VIEW`](#create-view), and every `CREATE` but `CREATE TABLE`, `CREATE INDEX`, [`CREATE VIEW`](#create-view), and `CREATE EXTENSION IF NOT EXISTS` of [what is built in](#create-extension) | refused; use ArcadeDB `sql`. `COPY`, `GRANT`, and `MERGE` are refused too ([`TRUNCATE`, `VACUUM`, and `ANALYZE`](#truncate-vacuum-and-analyze) run) |
 | Types | no `time`, `timetz`, `uuid[]` or `timestamptz[]` columns, or `char(n)` |
 | Syntax | a whole-row value such as `(t.*)`, `WITHOUT OVERLAPS`, `COALESCE`, `GREATEST`, `LEAST`, and `NULLIF` as functions in `FROM`, and an index parameter with a namespace are read and refused (`0A000`; fork issue [#202](https://github.com/humemai/arcadedb/issues/202)) |
 | Queries | refused: `array_agg` of `jsonb`, arrays of three or more dimensions, and an array of two dimensions in a column, a function, or an operator of arrays: such an array is a value that a query answers or builds JSON of, from `ARRAY[ARRAY[...], ...]`, `array_agg` of an array, or `ARRAY(SELECT ...)` of an array (fork issue [#389](https://github.com/humemai/arcadedb/issues/389)), the operators of `json`, most window frames, `ntile`, named windows, `WITH RECURSIVE`, `ANY` and `ALL` with an operator that is not a comparison, `LIKE`, or `ILIKE`, sorting by an array (`ORDER BY`), the order of `jsonb` values, functions that return rows outside `FROM` (write them there; `unnest` also works as a whole item of a select list without window functions or a bare `*`, and without grouping or aggregates unless the query groups by it, by its alias or its place in the select list as in `SELECT unnest(tags) AS tag, count(*) FROM t GROUP BY tag` (fork issue [#242](https://github.com/humemai/arcadedb/issues/242), `PostgreSQLGroupedUnnestTest`)), `ROWS FROM`, `NATURAL` joins, `SIMILAR TO`, the forms of a regular expression of `~`, `~*`, `!~`, and `!~*` that Java reads otherwise and that are not translated (collating elements and equivalence classes in brackets, embedded options, named groups, possessive quantifiers, the `***` directors, and escapes of a letter or a digit other than `\d`, `\s`, `\w`, their capitals, `\A`, `\Z`, `\m`, `\M`, `\y`, `\Y`, `\n`, `\t`, `\r`, `\f`, `\v`, `\e`, and back references; fork issue [#385](https://github.com/humemai/arcadedb/issues/385)), a reference to a whole row, as in `SELECT p FROM person AS p` or `count(p)` (fork issue [#205](https://github.com/humemai/arcadedb/issues/205)), except as the one argument of `to_jsonb`, `to_json`, `row_to_json`, `json_agg`, and `jsonb_agg` with a relation of the query itself, where a row whose columns are all `NULL` is refused because the language cannot tell it from the `NULL` row of an outer join (fork issue [#387](https://github.com/humemai/arcadedb/issues/387)), and an aggregate in a subquery that reads only columns of the outer query, which PostgreSQL computes over the outer rows (fork issue [#194](https://github.com/humemai/arcadedb/issues/194)), also when the subquery has a `FROM` clause and a query inside the aggregate reads the outer columns, and in an operand of `UNION`, `INTERSECT`, or `EXCEPT` (fork issue [#372](https://github.com/humemai/arcadedb/issues/372), `PostgreSQLOuterAggregateTest`) |

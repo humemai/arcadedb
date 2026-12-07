@@ -22,7 +22,7 @@ import java.util.List;
 import java.util.Objects;
 
 /**
- * {@code DROP TABLE} and {@code DROP INDEX} ({@code DropStmt} of {@code gram.y}), fork issue #230.
+ * {@code DROP TABLE}, {@code DROP INDEX} and {@code DROP VIEW} ({@code DropStmt} of {@code gram.y}), fork issues #230 and #491.
  *
  * @param position where the statement starts
  * @param kind     what to drop
@@ -35,7 +35,7 @@ public record DropStatement(SourcePosition position, Kind kind, boolean ifExists
 
   /** The kinds of object that the language drops. */
   public enum Kind {
-    TABLE, INDEX
+    TABLE, INDEX, VIEW
   }
 
   public DropStatement {

@@ -9,17 +9,17 @@ Statements that an LLM wrote ran on PostgreSQL 18 and on the `postgresql` langua
 | | |
 | --- | --- |
 | PostgreSQL | PostgreSQL 18.7 (Debian 18.7-1.pgdg12+2), `C` collation, time zone UTC |
-| engine | [`e1118bde55`](https://github.com/humemai/arcadedb/commit/e1118bde55f41ecca537d3a9f7f2c76bed3b38b4) |
-| CI run | [46468080005](https://github.com/humemai/arcadedb/actions/runs/46468080005) |
-| date | 2026-11-30 (UTC) |
+| engine | [`d12875b5ba`](https://github.com/humemai/arcadedb/commit/d12875b5ba5cae63140ba9b0239b6f4f863377b1) |
+| CI run | [47767503343](https://github.com/humemai/arcadedb/actions/runs/47767503343) |
+| date | 2026-12-07 (UTC) |
 
 ## Numbers
 
 | number | what it counts | agent scripts | probes | memory tasks | Python libraries | target |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| M1 | non-volatile statements that match PostgreSQL 18 as written | 161 of 248 (64.9%) | 240 of 331 (72.5%) | 152 of 204 (74.5%) | 65 of 73 (89.0%) | not set |
-| M2 | errors of the language's own that name a next step | 22 of 26 (84.6%) | 64 of 74 (86.5%) | 35 of 37 (94.6%) | 5 of 7 (71.4%) | 100% |
-| M3 | silent differences | 0 | 0 | 2 | 0 | 0 |
+| M1 | non-volatile statements that match PostgreSQL 18 as written | 170 of 248 (68.5%) | 262 of 351 (74.6%) | 162 of 204 (79.4%) | 69 of 73 (94.5%) | not set |
+| M2 | errors of the language's own that name a next step | 16 of 19 (84.2%) | 62 of 72 (86.1%) | 29 of 31 (93.5%) | 5 of 5 (100.0%) | 100% |
+| M3 | silent differences | 0 | 0 | 2 | 1 | 0 |
 
 ## M1 by class
 
@@ -27,12 +27,12 @@ One refused `CREATE TABLE` hides every later statement on its table, so the clas
 
 | class | agent scripts | probes | memory tasks | Python libraries |
 | --- | ---: | ---: | ---: | ---: |
-| schema | 22 of 33 (66.7%) | 63 of 81 (77.8%) | 14 of 21 (66.7%) | 24 of 25 (96.0%) |
-| write | 30 of 50 (60.0%) | 45 of 58 (77.6%) | 23 of 33 (69.7%) | 17 of 19 (89.5%) |
-| read | 82 of 114 (71.9%) | 106 of 157 (67.5%) | 91 of 116 (78.4%) | 11 of 16 (68.8%) |
-| transaction | 17 of 25 (68.0%) | 25 of 32 (78.1%) | 18 of 26 (69.2%) | 4 of 4 (100.0%) |
-| discovery | 10 of 26 (38.5%) | 1 of 3 (33.3%) | 6 of 8 (75.0%) | 9 of 9 (100.0%) |
-| all | 161 of 248 (64.9%) | 240 of 331 (72.5%) | 152 of 204 (74.5%) | 65 of 73 (89.0%) |
+| schema | 23 of 33 (69.7%) | 73 of 91 (80.2%) | 15 of 21 (71.4%) | 24 of 25 (96.0%) |
+| write | 35 of 50 (70.0%) | 50 of 62 (80.6%) | 27 of 33 (81.8%) | 19 of 19 (100.0%) |
+| read | 84 of 114 (73.7%) | 111 of 161 (68.9%) | 93 of 116 (80.2%) | 13 of 16 (81.2%) |
+| transaction | 17 of 25 (68.0%) | 25 of 32 (78.1%) | 21 of 26 (80.8%) | 4 of 4 (100.0%) |
+| discovery | 11 of 26 (42.3%) | 3 of 5 (60.0%) | 6 of 8 (75.0%) | 9 of 9 (100.0%) |
+| all | 170 of 248 (68.5%) | 262 of 351 (74.6%) | 162 of 204 (79.4%) | 69 of 73 (94.5%) |
 
 ## Every statement, by verdict
 
@@ -40,33 +40,33 @@ Volatile statements are included here.
 
 | verdict | meaning | agent scripts | probes | memory tasks | Python libraries |
 | --- | --- | ---: | ---: | ---: | ---: |
-| same | the same columns, rows, and count as PostgreSQL, or the same SQLSTATE | 171 | 260 | 155 | 81 |
-| refused | the language fails where PostgreSQL succeeds | 26 | 66 | 37 | 7 |
+| same | the same columns, rows, and count as PostgreSQL, or the same SQLSTATE | 180 | 283 | 165 | 84 |
+| refused | the language fails where PostgreSQL succeeds | 19 | 64 | 31 | 5 |
 | other code | both fail, with different codes | 0 | 8 | 0 | 0 |
-| after an earlier failure | differs from PostgreSQL, and equals what PostgreSQL answers after it has run only what the language ran | 68 | 6 | 17 | 2 |
-| listed difference | succeeds with another answer that the list of kept differences names | 2 | 15 | 1 | 1 |
-| silent difference | succeeds where PostgreSQL answers otherwise or refuses | 0 | 0 | 2 | 0 |
-| all | | 267 | 355 | 212 | 91 |
+| after an earlier failure | differs from PostgreSQL, and equals what PostgreSQL answers after it has run only what the language ran | 66 | 6 | 13 | 0 |
+| listed difference | succeeds with another answer that the list of kept differences names | 2 | 14 | 1 | 1 |
+| silent difference | succeeds where PostgreSQL answers otherwise or refuses | 0 | 0 | 2 | 1 |
+| all | | 267 | 375 | 212 | 91 |
 
 ## M3: silent differences
 
-2 statements succeed where PostgreSQL answers otherwise or refuses, and are not in the list of kept differences. The rows of the agent scripts come first.
+3 statements succeed where PostgreSQL answers otherwise or refuses, and are not in the list of kept differences. The rows of the agent scripts come first.
 
 | id | statement | PostgreSQL 18 | `postgresql` |
 | --- | --- | --- | --- |
 | K266 | `SELECT current_database() AS db, current_schema() AS schema, current_user AS name` | `1 row: (postgresdb, public, postgres)` | `1 row: (postgresdb, public, root)` |
 | K269 | `SELECT current_setting('app.user_id', true) AS value` | `1 row: (u1)` | `1 row: (NULL)` |
+| L05 | `SELECT typname AS name, oid, typarray AS array_oid, oid::regtype::text AS regtype, typdelim AS delimiter FROM ...` | `no rows (name, oid, array_oid, regtype, delimiter)` | `1 row: (vector, 1100001, 0, vector, ,)` |
 
 ## Kept differences
 
-19 statements succeed with another answer on purpose and are not in M3. Each has a line in [listed.tsv](../postgresw/src/test/resources/agentmeasure/listed.tsv) that names its place on the [differences page](postgresql-differences.md). A difference that is planned to change is not in the list.
+18 statements succeed with another answer on purpose and are not in M3. Each has a line in [listed.tsv](../postgresw/src/test/resources/agentmeasure/listed.tsv) that names its place on the [differences page](postgresql-differences.md). A difference that is planned to change is not in the list.
 
 | id | statement | listed as |
 | --- | --- | --- |
 | W88 | `SELECT version()` | Server version: 18.7, where the reference reports its own minor version and build |
 | C20 | `SHOW server_version` | Server version: 18.7, where the reference reports its own minor version and build |
 | P24 | `CREATE TABLE p24 (source_id text NOT NULL REFERENCES parent(rid) ON DELETE CASCADE, target_id text NOT NULL RE ...` | `CREATE TABLE`: a table that an edge table refers to declares no column `rid`, its record id answers to it |
-| F87 | `SHOW server_version_num` | Server version: 18.7, where the reference reports its own minor version and build |
 | D07 | `INSERT INTO knows (source_id, target_id, since) VALUES ((SELECT rid FROM person WHERE id = 2), (SELECT rid FRO ...` | Choices, 2: a record id is text |
 | D10 | `SELECT * FROM knows ORDER BY since` | Choices, 2 and 3: the ends of an edge hold record ids, which are text |
 | D11 | `SELECT rid, id, name FROM person ORDER BY id` | Choices, 2: a record id is text |
@@ -85,24 +85,23 @@ Volatile statements are included here.
 
 ## M2: errors that name no next step
 
-18 errors of the language name no next step. Of all 144 errors of its own, 129 use the hint field of the protocol, and 42 of those hints say that there is no way yet. Names and values are taken out of the messages.
+15 errors of the language name no next step. Of all 127 errors of its own, 115 use the hint field of the protocol, and 43 of those hints say that there is no way yet. Names and values are taken out of the messages.
 
 | message | statements |
 | --- | ---: |
 | `COMMENT is not supported by the postgresql language` | 2 |
-| `Unknown type vector.` | 2 |
 | `WITHIN GROUP is not supported by the postgresql language` | 2 |
 | `insert or update on table "..." violates foreign key constraint on column "...": the value "..." is not a vertex of the table person` | 2 |
-| `relation "..." does not exist` | 2 |
 | `Error on executing query: prepared statement "..." does not exist` | 1 |
 | `Error on executing query: read-only transactions are not supported by this server: a transaction declared READ ONLY would still accept writes` | 1 |
 | `Error on executing query: transaction isolation level "..." is not supported here: transactions run at "..."` | 1 |
-| `Error on parsing bind message: Type with code 0 not supported for deserializing` | 1 |
+| `Error on parsing bind message: Parameter type with OID 0 is not supported` | 1 |
 | `GRANT is not supported by the postgresql language` | 1 |
 | `LISTEN is not supported by the postgresql language` | 1 |
 | `Syntax error on parsing query: SQL syntax error at line 1, column 6: no viable alternative at input '...' ALTER TABLE acc ADD COLUMN extra text ^` | 1 |
+| `relation "..." does not exist` | 1 |
 | `syntax error at or near "..."` | 1 |
-| all | 18 |
+| all | 15 |
 
 ## Rules
 
