@@ -1,0 +1,115 @@
+{
+ "probe": {
+  "enabled": true,
+  "gc": [
+   "G1 Young Generation",
+   "G1 Concurrent GC",
+   "G1 Old Generation"
+  ],
+  "java_version": "25.0.5",
+  "moves_by_1mib_array": 1052336,
+  "moves_ok": true,
+  "null_pair_bytes_max": 0,
+  "null_pair_bytes_median": 0.0,
+  "ok": true,
+  "others_ok": true,
+  "others_sample_ns_median": 23011.5,
+  "read_ns_median": 598.5,
+  "supported": true,
+  "thread": "main",
+  "threads_live": 12
+ },
+ "reps_read": 5,
+ "tasks": {
+  "t1": {
+   "extra_ns_per_call_median": 2203.5256249999984,
+   "off_ns": [
+    24752.861875,
+    20012.742749999998,
+    15359.353500000001,
+    11551.429375,
+    11380.3885
+   ],
+   "on/off median": 1.1208164670482261,
+   "on/off per repetition": [
+    1.5080056475287869,
+    1.1208164670482261,
+    0.929923303738012,
+    1.19075783207998,
+    0.9001256964997286
+   ],
+   "on_ns": [
+    37327.4555,
+    22430.611624999998,
+    14283.02075,
+    13754.954999999998,
+    10243.780125000001
+   ],
+   "pass median extra_ns": 292.84000000000015,
+   "pass median off_ns": 14374.9175,
+   "pass median on/off": 1.0203715951761114,
+   "passes_per_variant": 40,
+   "passes_read_per_variant": 200
+  },
+  "t4": {
+   "extra_ns_per_call_median": -16967.88562499988,
+   "off_ns": [
+    1730041.0071875,
+    1772953.163125,
+    1846157.589375,
+    1845894.5690625,
+    1808784.7325
+   ],
+   "on/off median": 0.9906191790984725,
+   "on/off per repetition": [
+    1.0282296117459642,
+    1.000957693975123,
+    0.9834574575386931,
+    0.9730275364059461,
+    0.9906191790984725
+   ],
+   "on_ns": [
+    1778879.393125,
+    1774651.1096875,
+    1815617.4490625,
+    1796106.2449999999,
+    1791816.846875
+   ],
+   "pass median extra_ns": -11943.007499999832,
+   "pass median off_ns": 1777183.3975,
+   "pass median on/off": 0.993279811460764,
+   "passes_per_variant": 16,
+   "passes_read_per_variant": 80
+  },
+  "t7": {
+   "extra_ns_per_call_median": -8070.798750000002,
+   "off_ns": [
+    196786.8565625,
+    156185.1903125,
+    92821.9178125,
+    77735.5015625,
+    97415.1234375
+   ],
+   "on/off median": 0.9130507218531835,
+   "on/off per repetition": [
+    1.0112732122396366,
+    0.8705650006921172,
+    0.9130507218531835,
+    1.1400682816234966,
+    0.8063302318032337
+   ],
+   "on_ns": [
+    199005.2765625,
+    135969.3603125,
+    84751.1190625,
+    88623.7796875,
+    78548.7590625
+   ],
+   "pass median extra_ns": -7280.417499999981,
+   "pass median off_ns": 102765.8375,
+   "pass median on/off": 0.9291552749716073,
+   "passes_per_variant": 16,
+   "passes_read_per_variant": 80
+  }
+ }
+}
