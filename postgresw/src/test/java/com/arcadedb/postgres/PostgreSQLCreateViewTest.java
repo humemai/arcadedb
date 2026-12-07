@@ -60,6 +60,10 @@ class PostgreSQLCreateViewTest extends PostgreSQLSideBySideTestBase {
       "SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name", //
       "SELECT table_name FROM information_schema.views WHERE table_schema = 'public' ORDER BY table_name", //
       "SELECT schemaname, viewname FROM pg_views WHERE schemaname = 'public' ORDER BY viewname", //
+      "SELECT c.relname, c.relkind, c.relnatts, c.relhasrules, c.relhasindex FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace"
+          + " WHERE n.nspname = 'public' AND c.relkind = 'v' ORDER BY c.relname", //
+      "SELECT c.relname, a.attnum, a.attname FROM pg_class c JOIN pg_attribute a"
+          + " ON a.attrelid = c.oid WHERE c.relkind = 'v' AND a.attnum > 0 ORDER BY c.relname, a.attnum", //
       "SELECT table_name, column_name, ordinal_position, data_type, is_nullable FROM information_schema.columns"
           + " WHERE table_name IN ('revenue_by_country', 'big_orders') ORDER BY table_name, ordinal_position");
 

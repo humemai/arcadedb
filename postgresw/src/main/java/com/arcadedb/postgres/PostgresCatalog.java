@@ -161,6 +161,8 @@ public class PostgresCatalog {
   private static final String RELKIND_TABLE             = "r";
   /** {@code pg_class.relkind} of a materialized view: the backing type of one, or of a continuous aggregate (issue #10691). */
   private static final String RELKIND_MATERIALIZED_VIEW = "m";
+  /** {@code pg_class.relkind} of a view of the language (fork issue #491): not a type, so {@link Context#relkindOf} never answers it. */
+  private static final String RELKIND_VIEW              = "v";
 
   /**
    * What the catalog says of a type that holds the rows of a materialized view or a continuous aggregate (issue #10691), and the
@@ -3233,11 +3235,42 @@ public class PostgresCatalog {
    */
   private static List<Row> classRows(final Context context) {
     final List<Row> rows = new ArrayList<>(relationRows(context, null));
+    for (final Views view : relationalViews(context))
+      rows.add(viewClassRow(context, view).complete());
     for (final PostgresCatalogIndexes.Info index : context.indexes())
       rows.add(indexRow(context, index).complete());
     for (final Sequence sequence : context.sequences())
       rows.add(singletonRow(context).with("pg_class", sequenceClassValues(sequence)).complete());
     return rows;
+  }
+
+  /** The views of the language, none for any other (fork issue #491): what {@code pg_class} and {@code pg_attribute} add to the types. */
+  private static List<Views> relationalViews(final Context context) {
+    return context.relational ? Views.all(context.database()) : List.of();
+  }
+
+  /** The type of a column of a view, from the type name its plan recorded; text for one this protocol has no name for. */
+  private static PostgresType viewColumnType(final String typeName) {
+    final PostgresType type = PostgresType.byName(typeName);
+    return type == null ? PostgresType.TEXT : type;
+  }
+
+  /**
+   * The row of a view as a relation, as PostgreSQL 18 lists one: {@code relkind v}, a {@code _RETURN} rule, no storage and no access
+   * method, and the {@code pg_type} row of its row type. It is in {@code pg_class} and {@code pg_attribute} only: {@code pg_tables}
+   * and the table half of {@code information_schema} leave a view out, as PostgreSQL does.
+   */
+  private static Row viewClassRow(final Context context, final Views view) {
+    final String name = view.name();
+    final Row row = singletonRow(context)//
+        .with("pg_class", "oid", oidOf(name), "relname", name, "relnamespace", SCHEMA_OID, "relowner", OWNER_OID, "relkind",
+            RELKIND_VIEW, "relpersistence", "p", "relnatts", view.columns().size(), "relhasindex", Boolean.FALSE, "relhasrules",
+            Boolean.TRUE, "relhastriggers", Boolean.FALSE, "relhassubclass", Boolean.FALSE, "relispartition", Boolean.FALSE,
+            "relisshared", Boolean.FALSE, "relispopulated", Boolean.TRUE, "relrowsecurity", Boolean.FALSE, "relforcerowsecurity",
+            Boolean.FALSE, "relchecks", 0, "reltuples", 0, "relpages", 0, "relam", 0, "reltype", rowTypeOidOf(name), "relfilenode", 0,
+            "reltablespace", 0, "reloftype", 0, "reltoastrelid", 0, "relreplident", "n", "relrewrite", 0);
+    row.of("pg_type").putAll(rowTypeColumns(name));
+    return row;
   }
 
   /** The row of an index as a relation: the schema it lives in and its owner, its {@code pg_class} and its access method. */
@@ -3254,6 +3287,14 @@ public class PostgresCatalog {
    */
   private static List<Row> attributeRows(final Context context) {
     final List<Row> rows = new ArrayList<>(columnRows(context, false));
+    for (final Views view : relationalViews(context))
+      for (int i = 0; i < view.columns().size(); i++) {
+        final PostgresType pgType = viewColumnType(view.types().get(i));
+        rows.add(describeType(viewClassRow(context, view)//
+            .with("pg_attribute", attributeValues(oidOf(view.name()), view.columns().get(i), i + 1, pgType, false, false, true, 0,
+                Identity.NONE, -1)),
+            pgType).complete());
+      }
     for (final PostgresCatalogIndexes.Info index : context.indexes()) {
       final PostgresType[] keyTypes = keyTypes(context, index);
       for (int k = 0; k < index.columns().length; k++) {
