@@ -201,7 +201,7 @@ class InformationSchemaTest extends TestHelper {
             "character_data", db, "pg_catalog", "varchar", null, null, null, null, "7", "NO", "NO", null, null, null, null, null,
             "NO", "NEVER", null, "NO"));
     assertThat(rows("SELECT count(*) FROM information_schema.columns WHERE table_schema = 'information_schema'"))
-        .containsExactly(row(103L));
+        .containsExactly(row(113L));
   }
 
   @Test
