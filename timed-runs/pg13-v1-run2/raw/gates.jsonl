@@ -1,0 +1,22 @@
+{"detail": "ref caps {'lineitem_limit': '0', 'p1_starts': '200', 'person_limit': '0', 'snb_scale': 'sf1', 'tpch_sf': '1'} now {'tpch_sf': '1', 'snb_scale': 'sf1', 'lineitem_limit': '0', 'person_limit': '0', 'p1_starts': '200'}; digest equal True", "name": "reference was made with these caps and these statements", "ok": true, "t": 1795507588.000721}
+{"detail": "~/humem-drill/repros/pg13-20261124r2/pg13-main/arm/arcadedb/__init__.py", "name": "the arcadedb package is the arm's copy", "ok": true, "t": 1795507588.8471363}
+{"detail": "code source ~/humem-drill/repros/pg13-20261124r2/pg13-main/arm/arcadedb/jars/arcadedb-engine-26.12.1-SNAPSHOT.jar, expected ~/humem-drill/repros/pg13-20261124r2/pg13-main/arm/arcadedb/jars/arcadedb-engine-26.12.1-SNAPSHOT.jar", "name": "engine class in the swapped jar: com.arcadedb.Constants", "ok": true, "t": 1795507588.8568113}
+{"detail": "code source ~/humem-drill/repros/pg13-20261124r2/pg13-main/arm/arcadedb/jars/arcadedb-engine-26.12.1-SNAPSHOT.jar, expected ~/humem-drill/repros/pg13-20261124r2/pg13-main/arm/arcadedb/jars/arcadedb-engine-26.12.1-SNAPSHOT.jar", "name": "engine class in the swapped jar: com.arcadedb.query.postgresql.PostgreSQLQueryEngine", "ok": true, "t": 1795507588.8707547}
+{"detail": "property 256, engine reads 268435456 bytes, pinned 256 MiB", "name": "the join memory cap is the pinned one", "ok": true, "t": 1795507588.8929653}
+{"detail": "{'java_version': '25.0.5', 'vm': 'OpenJDK 64-Bit Server VM', 'vendor': 'Eclipse Adoptium', 'processors': 2, 'max_heap_mib': 8192, 'join_memory_property': '256', 'join_memory_cap_bytes': 268435456}", "name": "the JVM sees the lane's two processors", "ok": true, "t": 1795507588.8994322}
+{"detail": "8192 MiB against 8192 MiB", "name": "the JVM heap is the pinned heap", "ok": true, "t": 1795507588.9057515}
+{"detail": "{'version': '26.12.1-SNAPSHOT (build 132525868a0956b962f60466c5c50b485ee1f308/1795446295906/feat/postgresql-prototype)', 'branch': 'feat/postgresql-prototype', 'build': '132525868a0956b962f60466c5c50b485ee1f308'}", "name": "the engine says which commit and version it is", "ok": true, "t": 1795507588.9121742}
+{"detail": "{'persons_streamed': 9892, 'knows_streamed': 180623, 'persons': 9892, 'knows': 180623, 'endpoints': ('Person', 'Person')}", "name": "SNB load stored every streamed row", "ok": true, "t": 1795507592.8333232}
+{"detail": "('Person', 'Person')", "name": "edge endpoints declared in the edge type", "ok": true, "t": 1795507592.841603}
+{"detail": "True", "name": "the traversal rule is on by default", "ok": true, "t": 1795507592.8530326}
+{"detail": "(['n'], [[9892]])", "name": "language `postgresql` is registered and finds `person`", "ok": true, "t": 1795507593.029791}
+{"detail": "200 statements", "name": "answers of pair p1 equal as multisets (join on, join off, Cypher, PostgreSQL 18)", "ok": true, "t": 1795507606.6125968}
+{"detail": "on-has-token=True off-has-token=False off-text-len=456", "name": "plan p1: the traversal step (TRAVERSE) is in the plan with the rule on and not with it off", "ok": true, "t": 1795507606.6850927}
+{"detail": "1 statements", "name": "answers of pair p2 equal as multisets (join on, join off, Cypher, PostgreSQL 18)", "ok": true, "t": 1795507607.741975}
+{"detail": "on-has-token=True off-has-token=False off-text-len=455", "name": "plan p2: the traversal step (TRAVERSE) is in the plan with the rule on and not with it off", "ok": true, "t": 1795507608.5327275}
+{"detail": "1 statements", "name": "answers of pair p3 equal as multisets (join on, join off, Cypher, PostgreSQL 18)", "ok": true, "t": 1795507610.2680726}
+{"detail": "on-has-token=True off-has-token=False off-text-len=490", "name": "plan p3: the traversal step (TRAVERSE) is in the plan with the rule on and not with it off", "ok": true, "t": 1795507610.9700825}
+{"detail": "4 rows", "name": "TPC-H q1 answers equal PostgreSQL 18 as a multiset", "ok": true, "t": 1795507803.4950035}
+{"detail": "1 rows", "name": "TPC-H q6 answers equal PostgreSQL 18 as a multiset", "ok": true, "t": 1795507809.2381573}
+{"detail": "1 rows", "name": "TPC-H q14 answers equal PostgreSQL 18 as a multiset", "ok": true, "t": 1795507815.2090576}
+{"detail": "1 rows", "name": "TPC-H q19 answers equal PostgreSQL 18 as a multiset", "ok": true, "t": 1795507821.4256747}

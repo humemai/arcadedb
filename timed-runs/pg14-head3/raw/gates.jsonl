@@ -1,0 +1,33 @@
+{"detail": "ref caps {'batch_rows': '10000', 'params_k': '200', 'person_limit': '0', 'snb_scale': 'sf1', 't3_calls': '50', 'write_k': '200'} now {'snb_scale': 'sf1', 'person_limit': '0', 'params_k': '200', 't3_calls': '50', 'write_k': '200', 'batch_rows': '10000'}; digest equal True", "name": "reference was made with these caps and these statements", "ok": true, "t": 1795548616.7584662}
+{"detail": "~/humem-drill/repros/pg14-20261127-head3/pg14-main/arm/arcadedb/__init__.py", "name": "the arcadedb package is the arm's copy", "ok": true, "t": 1795548617.6569455}
+{"detail": "code source ~/humem-drill/repros/pg14-20261127-head3/pg14-main/arm/arcadedb/jars/arcadedb-engine-26.12.1-SNAPSHOT.jar, expected ~/humem-drill/repros/pg14-20261127-head3/pg14-main/arm/arcadedb/jars/arcadedb-engine-26.12.1-SNAPSHOT.jar", "name": "engine class in the swapped jar: com.arcadedb.Constants", "ok": true, "t": 1795548617.6768272}
+{"detail": "code source ~/humem-drill/repros/pg14-20261127-head3/pg14-main/arm/arcadedb/jars/arcadedb-engine-26.12.1-SNAPSHOT.jar, expected ~/humem-drill/repros/pg14-20261127-head3/pg14-main/arm/arcadedb/jars/arcadedb-engine-26.12.1-SNAPSHOT.jar", "name": "engine class in the swapped jar: com.arcadedb.query.postgresql.PostgreSQLQueryEngine", "ok": true, "t": 1795548617.6954412}
+{"detail": "property 256, engine reads 268435456 bytes, pinned 256 MiB", "name": "the join memory cap is the pinned one", "ok": true, "t": 1795548617.7200305}
+{"detail": "{'java_version': '25.0.5', 'vm': 'OpenJDK 64-Bit Server VM', 'vendor': 'Eclipse Adoptium', 'processors': 2, 'max_heap_mib': 8192, 'join_memory_property': '256', 'join_memory_cap_bytes': 268435456}", "name": "the JVM sees the lane's two processors", "ok": true, "t": 1795548617.73379}
+{"detail": "8192 MiB against 8192 MiB", "name": "the JVM heap is the pinned heap", "ok": true, "t": 1795548617.7429402}
+{"detail": "engine says {'version': '26.12.1-SNAPSHOT (build 8bac9613925e/1795515701934/UNKNOWN_BRANCH)', 'branch': 'UNKNOWN_BRANCH', 'build': '8bac9613925e'}, pinned 8bac9613925e", "name": "the engine reports the pinned commit as its build number", "ok": true, "t": 1795548617.7563608}
+{"detail": "{'persons_streamed': 9892, 'knows_streamed': 180623, 'persons': 9892, 'knows': 180623, 'endpoints': ('Person', 'Person')}", "name": "SNB load stored every streamed row", "ok": true, "t": 1795548621.333831}
+{"detail": "('Person', 'Person')", "name": "edge endpoints declared in the edge type", "ok": true, "t": 1795548621.3443668}
+{"detail": "True", "name": "the traversal rule is on by default and stays on", "ok": true, "t": 1795548621.355299}
+{"detail": "(['n'], [[9892]])", "name": "language `postgresql` is registered and finds `person`", "ok": true, "t": 1795548621.5448291}
+{"detail": "all equal", "name": "answers of t1 equal as multisets (P, S, C, PostgreSQL 18), 200 statements", "ok": true, "t": 1795548622.3555617}
+{"detail": "all equal", "name": "answers of t2 equal as multisets (P, S, C, PostgreSQL 18), 200 statements", "ok": true, "t": 1795548625.1085873}
+{"detail": "all equal", "name": "answers of t3 equal as multisets (P, S, C, PostgreSQL 18), 1 statements", "ok": true, "t": 1795548625.2697494}
+{"detail": "all equal", "name": "answers of t4 equal as multisets (P, S, C, PostgreSQL 18), 200 statements", "ok": true, "t": 1795548627.6147215}
+{"detail": "all equal", "name": "answers of t5 equal as multisets (P, S, C, PostgreSQL 18), 200 statements", "ok": true, "t": 1795548628.3968263}
+{"detail": "5 read-backs equal the oracle", "name": "write check of arm P (PostgreSQL language (prototype)): the read-back equals the oracle after every step, in both readers", "ok": true, "t": 1795548631.6207278}
+{"detail": "5 read-backs equal the oracle", "name": "write check of arm S (ArcadeDB native SQL): the read-back equals the oracle after every step, in both readers", "ok": true, "t": 1795548633.9685986}
+{"detail": "5 read-backs equal the oracle", "name": "write check of arm C (Cypher): the read-back equals the oracle after every step, in both readers", "ok": true, "t": 1795548637.784964}
+{"detail": "5 read-backs equal the oracle", "name": "write check of arm Z (native SQL again (A/A control)): the read-back equals the oracle after every step, in both readers", "ok": true, "t": 1795548639.779125}
+{"detail": "5 checkpoints", "name": "the reference's read-backs are the oracle's", "ok": true, "t": 1795548639.9258666}
+{"detail": "token=True walk-note=True unbound-note=False hash-join=False", "name": "plan of t5 (bound-start): the join walks from the bound start (the rule at its default)", "ok": true, "t": 1795548640.0030448}
+{"detail": "9892 rows expected", "name": "every write table is back to its seed size after round 0", "ok": true, "t": 1795548806.9809186}
+{"detail": "9892 rows expected", "name": "every write table is back to its seed size after round 1", "ok": true, "t": 1795548963.2380595}
+{"detail": "9892 rows expected", "name": "every write table is back to its seed size after round 2", "ok": true, "t": 1795549119.162165}
+{"detail": "9892 rows expected", "name": "every write table is back to its seed size after round 3", "ok": true, "t": 1795549275.7248993}
+{"detail": "9892 rows expected", "name": "every write table is back to its seed size after round 4", "ok": true, "t": 1795549431.7051876}
+{"detail": "9892 rows expected", "name": "every write table is back to its seed size after round 5", "ok": true, "t": 1795549587.127505}
+{"detail": "read 0d6d935c5e62, oracle 0d6d935c5e62", "name": "final table of arm C equals the oracle", "ok": true, "t": 1795549587.8510702}
+{"detail": "read 0d6d935c5e62, oracle 0d6d935c5e62", "name": "final table of arm P equals the oracle", "ok": true, "t": 1795549588.1995583}
+{"detail": "read 0d6d935c5e62, oracle 0d6d935c5e62", "name": "final table of arm S equals the oracle", "ok": true, "t": 1795549588.4805481}
+{"detail": "read 0d6d935c5e62, oracle 0d6d935c5e62", "name": "final table of arm Z equals the oracle", "ok": true, "t": 1795549588.7592306}

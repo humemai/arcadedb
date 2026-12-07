@@ -1,0 +1,162 @@
+pg14 run pg14-main: engine 8bac9613925ef1fb876e943789f65332f6ecdb9f, 33 gates, 0 failed
+
+task what                                                              M_P us    M_S us    M_Z us    M_C us    M_R us    Z/S    P/S    C/S    P/C  verdict
+t1   point lookup by the indexed key                                     68.4      12.3      12.6      12.0      75.7  1.028  5.563  0.978  5.689  OUTSIDE THE RANGE
+t2   the latest 10 rows of one kind by timestamp (filter, ORDER B     4,660.8   2,265.3   2,259.7   2,310.5     965.6  0.998  2.058  1.020  2.017  OUTSIDE THE RANGE
+t3   count and sum with GROUP BY over one table                       5,106.4   3,458.4   3,477.6   3,307.9   1,639.3  1.006  1.477  0.956  1.544  REPORTED, NOT CLAIMED
+t4   filtered scan on a property without an index                     4,664.1   2,219.7   2,219.4   2,330.3     984.0  1.000  2.101  1.050  2.001  OUTSIDE THE RANGE
+t5   one-hop neighbour list (join through the edge table)               191.7      55.5      55.4      43.3     588.6  0.998  3.453  0.780  4.430  OUTSIDE THE RANGE
+t6   single-row INSERT, one transaction each                            204.4     165.4     179.9     160.6      69.2  1.088  1.236  0.971  1.273  NOT READABLE (A/A control out of band)
+t7   UPDATE by key, one transaction each                                154.4     106.7     110.0     105.6      73.5  1.031  1.447  0.990  1.461  NOT READABLE (A/A control out of band)
+t8   DELETE by key, one transaction each                                241.3     201.9     207.8     205.2      68.3  1.029  1.195  1.016  1.176  IN THE RANGE
+t9   one batch INSERT of 10,000 rows in one transaction             159,809.5 232,465.7 209,391.61,340,833.9  44,594.2  0.901  0.687  5.768  0.119  NOT READABLE (A/A control out of band)
+
+Comparisons below 0.90 or above 1.10 (listed with the control rows): t1 P/S = 5.563; t1 P/C = 5.689; t2 P/S = 2.058; t2 P/C = 2.017; t3 P/S = 1.477; t3 P/C = 1.544; t4 P/S = 2.101; t4 P/C = 2.001; t5 P/S = 3.453; t5 C/S = 0.780; t5 P/C = 4.430; t6 P/S = 1.236; t6 P/C = 1.273; t7 P/S = 1.447; t7 P/C = 1.461; t8 P/S = 1.195; t8 P/C = 1.176; t9 P/S = 0.687; t9 C/S = 5.768; t9 P/C = 0.119
+
+Z/S of each round (diagnostic, no rule reads it), calls per turn, passes:
+  t1: r1: 1.026, r2: 1.028, r3: 1.003, r4: 1.077, r5: 0.949   calls 40000, passes 200
+  t2: r1: 0.995, r2: 1.006, r3: 0.998, r4: 0.998, r5: 0.991   calls 4000, passes 20
+  t3: r1: 1.005, r2: 1.005, r3: 1.009, r4: 1.003, r5: 1.006   calls 1000, passes 20
+  t4: r1: 0.997, r2: 0.997, r3: 1.004, r4: 1.005, r5: 0.995   calls 4000, passes 20
+  t5: r1: 1.006, r2: 0.996, r3: 0.954, r4: 0.998, r5: 0.998   calls 40000, passes 200
+  t6: r1: 1.088, r2: 1.024, r3: 0.911, r4: 0.960, r5: 1.007   calls 4000, passes 20
+  t7: r1: 0.942, r2: 1.020, r3: 1.043, r4: 0.955, r5: 1.033   calls 4000, passes 20
+  t8: r1: 0.942, r2: 1.118, r3: 0.895, r4: 1.185, r5: 1.021   calls 4000, passes 20
+  t9: r1: 0.967, r2: 0.911, r3: 1.019, r4: 0.769, r5: 0.923   calls 8, passes 8
+
+M_R is PostgreSQL 18 over a socket in another process (a fifth of the passes): a reference row, never a claim.
+
+MEMORY, a second reading (bytes the calling thread allocated per call, median over the measured rounds of the turn's mean; it never changes a verdict above)
+instrument: counter ok True, a read costs 959.0 ns outside the timed window, two reads with nothing between them see 0.0 bytes (median), the counter moved by 1052336 bytes for a 1 MiB array; runtime 25.0.5; other threads sampled: 14 live at the probe, 0 failed samples
+task         A_P B        A_S B        A_Z B        A_C B    Z/S    P/S    C/S    P/C  other thr %  P/S all thr  verdict
+t1          67,305       10,716       10,716        7,081  1.000  6.281  0.661  9.506         0.0%        6.281  OUTSIDE THE RANGE
+t2       5,104,379    3,039,987    3,039,987    2,564,267  1.000  1.679  0.844  1.991         0.0%        1.679  REPORTED, NOT CLAIMED
+t3       6,280,613    2,731,692    2,731,715    4,532,643  1.000  2.299  1.659  1.386         0.0%        2.299  OUTSIDE THE RANGE
+t4       5,098,245    3,023,915    3,023,918    2,554,689  1.000  1.686  0.845  1.996         0.0%        1.686  REPORTED, NOT CLAIMED
+t5         191,219       59,317       59,317       44,249  1.000  3.224  0.746  4.321         0.0%        3.224  OUTSIDE THE RANGE
+t6         463,696      419,118      419,118      419,476  1.000  1.106  1.001  1.105         0.0%        1.106  IN THE RANGE
+t7         177,492      134,636      134,636      131,340  1.000  1.318  0.976  1.351         0.1%        1.318  REPORTED, NOT CLAIMED
+t8         533,911      489,516      489,515      491,305  1.000  1.091  1.004  1.087         0.0%        1.091  IN THE RANGE
+t9     116,756,968  158,071,754  158,071,7541,157,357,186  1.000  0.739  7.322  0.101         1.6%        0.734  IN THE RANGE
+
+Z/S of the allocation in each round (diagnostic, no rule reads it):
+  t1: r1: 1.000, r2: 1.000, r3: 1.000, r4: 1.000, r5: 1.000
+  t2: r1: 1.000, r2: 1.000, r3: 1.000, r4: 1.000, r5: 1.000
+  t3: r1: 1.000, r2: 1.000, r3: 1.000, r4: 1.000, r5: 1.000
+  t4: r1: 1.000, r2: 1.000, r3: 1.000, r4: 1.000, r5: 1.000
+  t5: r1: 1.000, r2: 1.000, r3: 1.000, r4: 1.000, r5: 1.000
+  t6: r1: 1.000, r2: 1.000, r3: 1.000, r4: 1.000, r5: 1.000
+  t7: r1: 1.000, r2: 1.000, r3: 1.000, r4: 1.000, r5: 1.000
+  t8: r1: 1.000, r2: 1.000, r3: 1.000, r4: 1.000, r5: 1.000
+  t9: r1: 1.000, r2: 1.000, r3: 1.000, r4: 1.000, r5: 1.000
+
+The reference arm R (PostgreSQL 18) runs in another process and has no memory figure.
+
+PROCESS figures per task block (median over the measured rounds; whole process, the arms of a block share it; no rule reads them):
+task   peak RSS MiB  RSS after GC MiB  heap after GC MiB  notes
+t1            3,962               689                 98  
+t2              757               760                 98  
+t3              760               714                 98  
+t4              714               714                 98  
+t5              714               617                 98  
+t6              952               958                 98  
+t7              958               826                 98  
+t8              953               958                 98  
+t9            3,906             3,962                106  
+
+CPU TIME, a further reading (microseconds of CPU the calling thread used per call, the null pair subtracted, median over the measured rounds; it never changes a verdict above)
+instrument: clock ok True, agrees with the thread clock of Python over a spin True, null pair 1655.0 ns (median, subtracted), a read costs 1430.0 ns; the idle process (this thread asleep for 1 s) used 0.02 cores; band 0.90 to 1.10; other-thread share limit 50%
+task      X_P us     X_S us     X_Z us     X_C us    Z/S    P/S    C/S    P/C  other cpu %  P/S all thr  verdict
+t1          64.5       11.9       12.0       11.7  1.003  5.396  0.979  5.512        14.1%        3.820  OUTSIDE THE RANGE
+t2       4,518.8    2,152.2    2,146.3    2,222.0  0.997  2.100  1.032  2.034         6.0%        2.074  OUTSIDE THE RANGE
+t3       4,881.2    3,376.4    3,380.3    3,103.5  1.001  1.446  0.919  1.573         8.1%        1.515  REPORTED, NOT CLAIMED
+t4       4,494.9    2,122.3    2,118.8    2,249.7  0.998  2.118  1.060  1.998         5.5%        2.098  OUTSIDE THE RANGE
+t5         181.1       52.6       52.6       41.2  1.000  3.444  0.783  4.400         6.6%        3.253  OUTSIDE THE RANGE
+t6         196.4      152.7      148.1      148.6  0.970  1.286  0.973  1.322        30.7%        1.154  IN THE RANGE
+t7         149.7      101.8      104.0      100.3  1.022  1.471  0.986  1.493        20.5%        1.340  REPORTED, NOT CLAIMED
+t8         228.6      185.9      190.6      193.2  1.025  1.229  1.039  1.183        27.5%        1.225  IN THE RANGE
+t9     145,496.8  201,699.5  196,369.61,164,198.8  0.974  0.721  5.772  0.125        28.1%        0.614  IN THE RANGE
+
+LOAD per arm (process CPU over the wall time of the arm's passes = cores busy; microseconds of process CPU per call; whole process, no rule):
+task    busy P   busy S   busy Z   busy C   proc us P   proc us S   proc us Z   proc us C
+t1        1.05     1.15     1.09     1.01        78.0        20.4        20.3        17.9
+t2        1.01     1.01     1.01     1.01     4,764.9     2,297.2     2,298.9     2,370.8
+t3        1.04     1.01     1.03     1.02     5,318.9     3,510.1     3,621.1     3,373.2
+t4        1.01     1.01     1.01     1.01     4,733.9     2,256.4     2,245.8     2,358.2
+t5        1.01     1.01     1.01     1.01       201.7        62.0        62.2        50.1
+t6        1.22     1.26     1.30     1.29       272.9       236.6       240.4       219.0
+t7        1.11     1.18     1.16     1.14       182.7       136.3       134.7       149.3
+t8        1.23     1.26     1.24     1.25       328.1       267.8       272.6       264.8
+t9        1.13     1.25     1.12     1.15   178,497.1   290,839.2   237,586.8 1,547,461.7
+
+Z/S of the CPU time in each round (diagnostic, no rule reads it):
+  t1: r1: 1.006, r2: 1.000, r3: 1.002, r4: 1.004, r5: 0.997
+  t2: r1: 0.994, r2: 1.008, r3: 1.000, r4: 1.000, r5: 0.995
+  t3: r1: 1.001, r2: 1.000, r3: 1.001, r4: 1.000, r5: 1.002
+  t4: r1: 0.994, r2: 0.994, r3: 1.005, r4: 1.004, r5: 0.996
+  t5: r1: 1.001, r2: 0.998, r3: 0.999, r4: 1.001, r5: 1.000
+  t6: r1: 0.998, r2: 0.970, r3: 1.008, r4: 0.954, r5: 0.981
+  t7: r1: 1.020, r2: 0.992, r3: 1.004, r4: 0.981, r5: 1.022
+  t8: r1: 0.935, r2: 1.061, r3: 1.011, r4: 1.012, r5: 1.025
+  t9: r1: 0.915, r2: 0.915, r3: 1.066, r4: 0.977, r5: 0.944
+
+The reference arm R (PostgreSQL 18) runs in another process and has no CPU figure.
+
+WRITE, a further reading (bytes the process passed to write calls per call: wchar of /proc/self/io around each pass; t6 to t9; it never changes a verdict above)
+instrument: probe ok True, database folder ~/humem-drill/repros/pg14-20261127-head3/pg14-main/db on / (ext4, ram backed False); a 4 MiB write moved wchar by 4194304 and write_bytes by 4194304; bands 0.97 to 1.03 (t6 to t8) and 0.70 to 1.30 (t9)
+task        W_P B       W_S B       W_Z B       W_C B    Z/S    P/S    C/S    P/C   amp P   amp S  verdict
+t6        368,273     368,273     368,273     368,273  1.000  1.000  1.000  1.000  8005.9  8005.9  IN THE RANGE
+t7         73,080      73,010      73,084      73,035  1.001  1.001  1.000  1.001  1588.7  1587.2  IN THE RANGE
+t8        413,767     414,094     413,439     413,111  0.998  0.999  0.998  1.002  8994.9  9002.0  IN THE RANGE
+t9      3,153,815   3,358,024   2,785,400   3,154,136  0.829  0.939  0.939  1.000     6.9     7.3  IN THE RANGE
+amp = bytes written per row over the logical bytes of a row (id, created, age, name, city = 46 bytes), per row of the call (t7 and t8 touch one row, t9 10,000 rows)
+
+Storage layer and write calls per call (write_bytes reaches the storage layer once per dirtied page until the kernel cleans it, so it is lumpy per call; no rule):
+task         wb P        wb S        wb Z        wb C   syscw P   syscw S   syscw Z   syscw C
+t6         40,790      40,871      40,874      40,873       3.0       3.0       3.0       3.0
+t7          7,991       7,989       7,992       7,791       2.0       2.0       2.0       2.0
+t8         86,366      86,366      86,365      86,351       3.0       3.0       3.0       3.0
+t9      1,817,600   2,124,288   1,662,976   1,835,520      24.1      25.2      20.6      24.0
+
+TASK BLOCKS (median over the measured rounds, whole process, all arms of the block; cores busy = CPU seconds over wall seconds; no rule reads them):
+task    wall s    cpu s   busy   user s   sys s  read MiB  write_bytes MiB  wchar MiB     syscw    db disk MiB (before > after)
+t1        5.46     5.89   1.08     5.59    0.31       0.0              0.1        0.0         4            69.8 >        69.8
+t2       46.50    47.22   1.02    47.04    0.15       0.0              0.0        0.0         4            69.8 >        69.8
+t3       15.47    15.79   1.03    15.68    0.07       0.0              0.0        0.0         5            69.8 >        54.1
+t4       45.98    46.46   1.01    46.35    0.13       0.0              0.0        0.0         4            54.1 >        54.1
+t5       15.22    15.29   1.00    15.11    0.16       0.0              0.1        0.0         4            54.1 >        54.1
+t6        3.12     3.87   1.23     3.11    0.63       0.0            623.4     5619.4    48,006            54.1 >       172.5
+t7        2.20     2.45   1.12     2.15    0.26       0.0            121.0     1115.1    32,005           172.5 >       148.9
+t8        3.65     4.43   1.22     3.53    0.89       0.0           1317.8     6313.6    48,007           148.9 >       546.9
+t9       17.49    19.93   1.15    18.66    1.31       0.0            105.8      189.0     1,446           494.1 >        79.5
+
+DATABASE FOLDER across the write tasks of each measured round (size on disk, MiB, from the start of the t6 block to the end of the t9 block; the rows t6 and t9 add are deleted again):
+  round 1: 38.27 > 49.21 MiB (change +10.94 MiB on disk, +10.94 MiB apparent)
+  round 2: 45.71 > 116.46 MiB (change +70.75 MiB on disk, +70.75 MiB apparent)
+  round 3: 54.15 > 69.82 MiB (change +15.68 MiB on disk, +15.67 MiB apparent)
+  round 4: 62.59 > 79.47 MiB (change +16.89 MiB on disk, +16.89 MiB apparent)
+  round 5: 70.02 > 85.80 MiB (change +15.78 MiB on disk, +15.78 MiB apparent)
+The database folder is on the data disk of the host (see the probe above); read_bytes is zero or small where the page cache serves the reads, and a tmpfs would say so in the probe.
+
+Plans of arm P (the first statement of each read task, as the engine ran it):
+  t1: + FETCH FROM INDEX Person[id] (id = key)
++ FILTER WHERE
++ PROJECT 5 column(s)
+  t2: + SCAN TYPE Person (polymorphic)
++ FILTER WHERE
++ PROJECT 3 column(s)
++ SORT 2 key(s)
++ LIMIT
+  t3: + SCAN TYPE Person (polymorphic)
++ AGGREGATE 1 group key(s), 2 aggregate(s)
++ PROJECT 3 column(s)
+  t4: + SCAN TYPE Person (polymorphic)
++ FILTER WHERE
++ PROJECT 3 column(s)
+  t5: + TRAVERSE TO q INNER ON (k.target_id = q.rid) (read q by rid from the edge) = MATCH (p:Person)-[k:KNOWS]->(q:Person) [supported by edge: KNOWS.target_id = Person.rid joins an edge endpoint to an id] [traversal: start bound by p.id = 471]
++   TRAVERSE INNER ON (k.source_id = p.rid) (out KNOWS AS k FROM p) = MATCH (p:Person)-[k:KNOWS]->() [supported by edge: Person.rid = KNOWS.source_id joins an edge endpoint to an id] [traversal: start bound by p.id = 471]
++     FETCH FROM INDEX Person[id] (id = key)
++     FILTER pushed to p: (p.id = 471)
++     WALK out EDGES KNOWS AS k of each left row
++   READ RECORD BY ID Person AS q (rid = key) for each left row
++ PROJECT 3 column(s)

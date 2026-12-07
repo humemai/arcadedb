@@ -4,16 +4,19 @@ These are the research records behind the `postgresql` query language that I pro
 
 The records are as of 2026-11-28, and the work they describe keeps moving. The scripts are kept for reading: many do not run from this branch, because run scripts, configuration files, jars, data, raw logs, and some imported modules are left out. Names such as `lane`, `compare1`, and `HUMEM_HOST_*` belong to the scheduler on my benchmark host.
 
+A [check](tools/check_records.py) runs on every pull request into this branch: no secret or home path, and every script parses. Run it by hand with `uv run python tools/check_records.py`.
+
 ## Folders
 
 | folder | what it holds |
 | --- | --- |
 | [`design/`](design/) | my agent-first design recommendation of 2026-11-27 (sections 5 and 6 left out) |
 | [`feasibility-20261106/`](feasibility-20261106/) | the study before the prototype, from reading code and web pages only: whether a separate `postgresql` language can be added, with evidence notes and one small script |
-| [`agent-audit-20261127/`](agent-audit-20261127/) | the audit of what agent-written statements run into: my hand replacements (`fallbacks.sql`), analysis scripts, and the answers of PostgreSQL 18 and of the language, statement by statement |
-| [`llm-fit-test-20261123/`](llm-fit-test-20261123/) | questions, gold statements, memory tasks with their system prompt and tool text, engine runners, a check of one phase, and three result tables of the model runs on [issue 35](https://github.com/humemai/arcadedb/issues/35) |
+| [`agent-audit-20261127/`](agent-audit-20261127/) | the audit of what agent-written statements run into: the blind corpus and extra probes, my hand replacements, the harness as a patch, analysis scripts, the answers of PostgreSQL 18 and of the language statement by statement, and a [README](agent-audit-20261127/README.md) with the method and the counts |
+| [`llm-fit-test-20261123/`](llm-fit-test-20261123/) | the model runs of [issue 35](https://github.com/humemai/arcadedb/issues/35): registrations, addenda and results of phases 3 to 5 (`protocol/`), the code of every phase, questions, gold statements, prompts, and result tables with generations and scored rows (`results/`); see its [README](llm-fit-test-20261123/README.md) |
+| [`timed-prereg/`](timed-prereg/) | the registrations and amendments of the timed studies on [issue 13](https://github.com/humemai/arcadedb/issues/13), as I wrote them before each run, and the calibration behind the control bands |
 | [`timed-kit/`](timed-kit/) | the Python part of the timed measurements on [issue 13](https://github.com/humemai/arcadedb/issues/13), last version: join patterns (`study.py`) and core tasks (`study14.py`) |
-| [`timed-runs/`](timed-runs/) | summaries of timed runs: `verdict.json`, and `analysis.txt` for the join pattern runs |
+| [`timed-runs/`](timed-runs/) | the timed runs: verdicts, analyses, lane evidence, raw calls and turns, the PostgreSQL 18 reference, and my checks (see its [README](timed-runs/README.md)) |
 | [`traversal-ab/`](traversal-ab/) | runs before and after two changes to the one-hop join ([PR 116](https://github.com/humemai/arcadedb/pull/116), [PR 117](https://github.com/humemai/arcadedb/pull/117)) |
 | [`profiling-20261125/`](profiling-20261125/) | harnesses and scripts for profiling the language against ArcadeDB `sql` |
 
@@ -61,12 +64,12 @@ The runs in `traversal-ab/` are relative figures from my development machine and
 
 ## Model runs
 
-The registrations and results of all phases are comments on [issue 35](https://github.com/humemai/arcadedb/issues/35). In [`llm-fit-test-20261123/results/`](llm-fit-test-20261123/results/), `phase5-table-runs.md` belongs to the [registered result](https://github.com/humemai/arcadedb/issues/35#issuecomment-7137656733). The [`sql_script` arm](https://github.com/humemai/arcadedb/issues/35#issuecomment-7138825618) and the [re-run on a newer engine](https://github.com/humemai/arcadedb/issues/35#issuecomment-7139427191) were added after the fact and do not replace it. The code that calls the model API and the raw model outputs are not in this branch.
+The registrations and results of all phases are comments on [issue 35](https://github.com/humemai/arcadedb/issues/35). In [`llm-fit-test-20261123/results/`](llm-fit-test-20261123/results/), `phase5-table-runs.md` belongs to the [registered result](https://github.com/humemai/arcadedb/issues/35#issuecomment-7137656733). The [`sql_script` arm](https://github.com/humemai/arcadedb/issues/35#issuecomment-7138825618) and the [re-run on a newer engine](https://github.com/humemai/arcadedb/issues/35#issuecomment-7139427191) were added after the fact and do not replace it. The code that calls the model API is in the folder, and the generations and scored rows are in `results/` (see its README). No key and no key file path is part of it.
 
 ## Already public, so not repeated here
 
-- The audit statements and probes are in [`corpus.sql`](https://github.com/humemai/arcadedb/blob/5cc12c50024d112e0809694ef89ba13b23d4b470/postgresw/src/test/resources/agentmeasure/corpus.sql) of the agent measure. `agent-audit-20261127/merge_corpus.py` reads two input files that are not here, `corpus-blind.sql` and `extra.sql`, whose statements are in that corpus. The [measure page](https://github.com/humemai/arcadedb/blob/feat/postgresql-prototype/docs/postgresql-agent-measure.md) has newer numbers, from another engine and without replacements, so do not compare them directly with the results here.
-- The audit harness, in Java with one Python script for the ORM check, ran on engine `d88fa5c59b` plus test files only. Its last version is commit [`47e8d0a682`](https://github.com/humemai/arcadedb/commit/47e8d0a682), made on a temporary branch that is gone. The results in `agent-audit-20261127/results/` are the ones that [issue 248](https://github.com/humemai/arcadedb/issues/248) counts. Section 1 of the design note counted an earlier run of the harness.
+- The audit statements and probes are in [`corpus.sql`](https://github.com/humemai/arcadedb/blob/5cc12c50024d112e0809694ef89ba13b23d4b470/postgresw/src/test/resources/agentmeasure/corpus.sql) of the agent measure. The two input files of `agent-audit-20261127/merge_corpus.py`, `corpus-blind.sql` and `extra.sql`, are in that folder. The [measure page](https://github.com/humemai/arcadedb/blob/feat/postgresql-prototype/docs/postgresql-agent-measure.md) has newer numbers, from another engine and without replacements, so do not compare them directly with the results here.
+- The audit harness, in Java with one Python script for the ORM check, ran on engine `d88fa5c59b` plus test files only; it is kept as `agent-audit-20261127/harness-on-d88fa5c59b.patch`. Its last version is commit [`47e8d0a682`](https://github.com/humemai/arcadedb/commit/47e8d0a682), made on a temporary branch that is gone. The results in `agent-audit-20261127/results/` are the ones that [issue 248](https://github.com/humemai/arcadedb/issues/248) counts. Section 1 of the design note counted an earlier run of the harness.
 - The prompts of phases 1 to 4 of the model runs are quoted in their registrations on [issue 35](https://github.com/humemai/arcadedb/issues/35).
 - The profile table of the engine before the fixes, the other profiling findings, and the fixes are in issues [76](https://github.com/humemai/arcadedb/issues/76), [85](https://github.com/humemai/arcadedb/issues/85), [88](https://github.com/humemai/arcadedb/issues/88), [90](https://github.com/humemai/arcadedb/issues/90), and [92](https://github.com/humemai/arcadedb/issues/92) and their pull requests.
 
