@@ -99,7 +99,9 @@ class RefusalStatementsTest extends TestHelper {
             "Leave the WITH clause out"), //
         Arguments.of(
             "CREATE TABLE l (source_id bigint NOT NULL REFERENCES person (id), target_id bigint NOT NULL REFERENCES person (id), CHECK (source_id > 0))",
-            "A CHECK that reads an end of a link table", "Check a column of the table"));
+            "A CHECK that reads an end of a link table", "Check a column of the table"), //
+        Arguments.of("CREATE TABLE k (id int, CONSTRAINT k_pkey CHECK (id > 0), PRIMARY KEY (id))", "A CHECK with the name k_pkey",
+            "Give the CHECK a name that no key"));
   }
 
   @ParameterizedTest
