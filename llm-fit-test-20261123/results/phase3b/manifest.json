@@ -19,7 +19,7 @@
  "ddl_sha256": "15d809ee2889621ebca9c80356039b3d79d288451f1341c946545dd2bfe40c81",
  "engine": {
   "arcadedb_version": "26.12.1-SNAPSHOT (build 7e390b463049/1795534184520/UNKNOWN_BRANCH)",
-  "engine_jar": "/home/tk/build-scratch/pg-llm-arm/art-p3b-7e390b4630/jars/arcadedb-engine-26.12.1-SNAPSHOT.jar",
+  "engine_jar": "~/build-scratch/pg-llm-arm/art-p3b-7e390b4630/jars/arcadedb-engine-26.12.1-SNAPSHOT.jar",
   "engine_jar_sha256": "8666a040024ee6f2bc94129b212b6ae8c83f25cf8693d78f6a0462d3419de62e"
  },
  "pg_version": "PostgreSQL 18.6 (Debian 18.6-1.pgdg13+2)",

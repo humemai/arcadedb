@@ -3,7 +3,7 @@
   "pg": {
    "engine": {
     "arcadedb_version": "26.12.1-SNAPSHOT (build cc8179ab49a9/1795529860151/UNKNOWN_BRANCH)",
-    "engine_jar": "/home/tk/build-scratch/pg-llm-arm/art-p3-cc8179ab49/jars/arcadedb-engine-26.12.1-SNAPSHOT.jar",
+    "engine_jar": "~/build-scratch/pg-llm-arm/art-p3-cc8179ab49/jars/arcadedb-engine-26.12.1-SNAPSHOT.jar",
     "engine_jar_sha256": "6402d97f625b45e3b6ad1a45dbdd411b7bf2e7406f15975cfa2796f6bcec19c7"
    },
    "ddl_sha256": "de9ed50841b6c6fc81024c9d6963e05fb4468038e27eb6f98cc0714c3d374a84",
