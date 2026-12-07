@@ -1,0 +1,40 @@
+{
+ "cpus_allowed": "0,2",
+ "cpuset": "0,2",
+ "foreign_cpu_max": 0.024,
+ "foreign_trees": 0,
+ "freq_khz_end": {
+  "0": 956511,
+  "2": 1043768
+ },
+ "freq_khz_start": {
+  "0": 400000,
+  "2": 400000
+ },
+ "gate_max_c": 70.0,
+ "gate_ok": true,
+ "gate_temp_c": 70.0,
+ "gate_wait_s": 121.0,
+ "governor": "powersave",
+ "governor_ok": true,
+ "halted_by": null,
+ "host_co_runners": [],
+ "host_lane": "compare1",
+ "host_lane_class": "compare",
+ "host_lane_mode": "solo",
+ "humemops_worker_cpu_pct": 0.963,
+ "idle": "1,3",
+ "latency_ok": null,
+ "latency_us_max": null,
+ "layout_sha": "8fd9c1242f5fec19875460234a70084423481f554f43e84393d7ecf36065ff0f",
+ "locks": [],
+ "mem_avail_gb_start": 59.44,
+ "no_turbo": 1,
+ "pkg_c_end": 63.0,
+ "pkg_c_start": 70.0,
+ "qualification": "mini-2026-11-19-1b62305a8e21",
+ "sampled_s": 422.422,
+ "throttle_max_ms": 4224,
+ "throttle_ms": 0,
+ "turbo_ok": true
+}

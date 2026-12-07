@@ -1,0 +1,3 @@
+removed arcadedb-engine-26.11.1.jar b88f8a7b0d5423df31a99e3c5ba4a416d935f01e32094f28dfac3f2c565318ac
+engine_jar arcadedb-engine-26.12.1-SNAPSHOT.jar 7a9e87a383122f277cdf74bbf30d5e9177dfa0b3ba5b3a1984947c2f82673a1a
+wheel_pkg ~/.cache/uv/archive-v0/h9JxLIo7LrmxlZID/lib/python3.12/site-packages/arcadedb
