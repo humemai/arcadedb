@@ -44,7 +44,7 @@ SELECT to_regclass('public.orders') IS NOT NULL, to_regclass('public.nope') IS N
 SELECT pg_get_constraintdef(oid) FROM pg_catalog.pg_constraint WHERE conrelid = 'public.orders'::regclass AND contype = 'f'
 --@ catalog-22 REFUSED-EXPECTED issue:#500 the function is refused with 0A000
 SELECT pg_typeof(1), pg_typeof(1.5), pg_typeof('a'), pg_typeof(now()), pg_typeof(true), pg_typeof(1::bigint)
---@ catalog-23 REFUSED-EXPECTED issue:#501 the catalog answers differently
+--@ catalog-23 SAME
 SELECT table_name FROM information_schema.views WHERE table_schema = 'public'
 --@ catalog-24 SAME
 SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = 'public' AND data_type = 'jsonb'

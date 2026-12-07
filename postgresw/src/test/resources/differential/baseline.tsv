@@ -186,7 +186,7 @@ catalog-19	DIFFERENT	types
 catalog-20	SAME	-
 catalog-21	DIFFERENT	types
 catalog-22	DIFFERENT	refused:0A000
-catalog-23	DIFFERENT	refused:42P01
+catalog-23	SAME	-
 catalog-24	SAME	-
 crud-01	SAME	-
 crud-02	SAME	-
@@ -275,7 +275,7 @@ ddl-30	SAME	-
 ddl-31	SAME	-
 ddl-32	SAME	-
 ddl-33	SAME	-
-ddl-34	DIFFERENT	refused:0A000
+ddl-34	SAME	-
 distinct-limit-01	SAME	-
 distinct-limit-02	SAME	-
 distinct-limit-03	SAME	-
