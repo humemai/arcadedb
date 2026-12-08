@@ -378,9 +378,9 @@ public final class SelectPlan implements QueryPlan {
       return keys.length;
     }
 
-    /** The values in a group row: the keys, the aggregates, and the columns that the keys determine. */
+    /** The values in a group row: the keys, the aggregates, the columns that the keys determine, and the ordinal of the set. */
     int rowWidth() {
-      return keys.length + specs.size() + determined.length;
+      return keys.length + specs.size() + determined.length + (sets == null ? 0 : 1);
     }
 
     int aggregateCount() {
