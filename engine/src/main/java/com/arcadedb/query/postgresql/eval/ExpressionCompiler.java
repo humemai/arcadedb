@@ -3082,6 +3082,39 @@ public final class ExpressionCompiler {
       return numericArithmetic(Expression.BinaryOperator.POWER, args[0], args[1]);
     case "overlaps":
       return overlaps(name, args);
+    case "sign":
+    case "exp":
+    case "ln":
+    case "log":
+    case "log10":
+    case "cbrt":
+    case "pi":
+    case "degrees":
+    case "radians":
+    case "sin":
+    case "cos":
+    case "tan":
+    case "cot":
+    case "asin":
+    case "acos":
+    case "atan":
+    case "atan2":
+    case "sinh":
+    case "cosh":
+    case "tanh":
+    case "asinh":
+    case "acosh":
+    case "atanh":
+    case "div":
+    case "gcd":
+    case "lcm":
+    case "factorial":
+    case "width_bucket":
+    case "scale":
+    case "min_scale":
+    case "trim_scale":
+    case "to_hex":
+      return mathFunction(name, args);
     case "extract":
     case "date_part":
       return extract(name, args);
@@ -3288,6 +3321,117 @@ public final class ExpressionCompiler {
       return te2 < te1;
     }
     return te1 == null || te2 == null ? null : Boolean.TRUE;
+  }
+
+  /**
+   * The mathematical functions of {@link MathFunctions} (fork issues #478 and #500). A one-argument function that has a {@code numeric}
+   * form ({@code sign}, {@code exp}, {@code ln}, {@code log}, {@code log10}) takes it for a {@code numeric} argument and the
+   * {@code float8} form for any other number, as PostgreSQL resolves the call.
+   */
+  private static Evaluable mathFunction(final String name, final Evaluable[] args) {
+    final PgType float8 = PgType.FLOAT8;
+    final PgType numeric = PgType.NUMERIC;
+    final PgType int4 = PgType.INT4;
+    final boolean oneNumeric = args.length == 1 && args[0].type() == numeric;
+    switch (name) {
+    case "pi":
+      if (args.length != 0)
+        throw PostgreSQLEvaluationException.noFunction(name, types(args));
+      return new Evaluable.Node(float8, row -> Math.PI);
+    case "sign":
+      if (oneNumeric)
+        return strictCall(numeric, args, v -> MathFunctions.sign((BigDecimal) v[0]));
+      return strictCall(float8, arguments(name, args, float8), v -> MathFunctions.sign((Double) v[0]));
+    case "exp":
+      if (oneNumeric)
+        return strictCall(numeric, args, v -> MathFunctions.exp((BigDecimal) v[0]));
+      return strictCall(float8, arguments(name, args, float8), v -> MathFunctions.exp((Double) v[0]));
+    case "ln":
+      if (oneNumeric)
+        return strictCall(numeric, args, v -> MathFunctions.ln((BigDecimal) v[0]));
+      return strictCall(float8, arguments(name, args, float8), v -> MathFunctions.ln((Double) v[0]));
+    case "log":
+    case "log10":
+      if (name.equals("log") && args.length == 2) {
+        final Evaluable[] a = arguments(name, args, numeric, numeric);
+        return strictCall(numeric, a, v -> MathFunctions.log((BigDecimal) v[0], (BigDecimal) v[1]));
+      }
+      if (oneNumeric)
+        return strictCall(numeric, args, v -> MathFunctions.log10((BigDecimal) v[0]));
+      return strictCall(float8, arguments(name, args, float8), v -> MathFunctions.log10((Double) v[0]));
+    case "cbrt":
+      return strictCall(float8, arguments(name, args, float8), v -> MathFunctions.cbrt((Double) v[0]));
+    case "degrees":
+      return strictCall(float8, arguments(name, args, float8), v -> (Double) v[0] / (Math.PI / 180.0));
+    case "radians":
+      return strictCall(float8, arguments(name, args, float8), v -> (Double) v[0] * (Math.PI / 180.0));
+    case "atan2":
+      return strictCall(float8, arguments(name, args, float8, float8), v -> MathFunctions.atan2((Double) v[0], (Double) v[1]));
+    case "sin", "cos", "tan", "cot", "asin", "acos", "atan", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh":
+      return strictCall(float8, arguments(name, args, float8), v -> MathFunctions.trigonometric(name, (Double) v[0]));
+    case "div":
+      return strictCall(numeric, arguments(name, args, numeric, numeric),
+          v -> MathFunctions.div((BigDecimal) v[0], (BigDecimal) v[1]));
+    case "gcd":
+    case "lcm": {
+      if (args.length != 2 || !(args[0].type().isNumber() || args[0].type() == PgType.UNKNOWN)
+          || !(args[1].type().isNumber() || args[1].type() == PgType.UNKNOWN) || args[0].type().isFloat() || args[1].type().isFloat())
+        throw PostgreSQLEvaluationException.noFunction(name, types(args));
+      final boolean gcd = name.equals("gcd");
+      if (args[0].type() == numeric || args[1].type() == numeric) {
+        final Evaluable[] a = arguments(name, args, numeric, numeric);
+        return strictCall(numeric, a, v -> gcd ? MathFunctions.gcd((BigDecimal) v[0], (BigDecimal) v[1])
+            : MathFunctions.lcm((BigDecimal) v[0], (BigDecimal) v[1]));
+      }
+      final boolean big = args[0].type() == PgType.INT8 || args[1].type() == PgType.INT8;
+      final PgType type = big ? PgType.INT8 : int4;
+      final Evaluable[] a = arguments(name, args, type, type);
+      final int bits = big ? 64 : 32;
+      return strictCall(type, a, v -> {
+        final long x = ((Number) v[0]).longValue();
+        final long y = ((Number) v[1]).longValue();
+        final long result = gcd ? MathFunctions.gcd(x, y, bits) : MathFunctions.lcm(x, y, bits);
+        return big ? (Object) result : (Object) (int) result;
+      });
+    }
+    case "factorial":
+      return strictCall(numeric, arguments(name, args, PgType.INT8), v -> MathFunctions.factorial(((Number) v[0]).longValue()));
+    case "width_bucket": {
+      if (args.length != 4)
+        throw PostgreSQLEvaluationException.noFunction(name, types(args));
+      for (int i = 0; i < 3; i++)
+        if (!args[i].type().isNumber() && args[i].type() != PgType.UNKNOWN)
+          throw PostgreSQLEvaluationException.noFunction(name, types(args));
+      boolean floating = false;
+      boolean exactNumber = false;
+      for (int i = 0; i < 3; i++) {
+        floating |= args[i].type().isFloat();
+        exactNumber |= args[i].type() == numeric;
+      }
+      // a float8 among them takes the float8 form, as numeric converts to float8 and not the other way
+      final boolean exact = exactNumber && !floating;
+      if (exact) {
+        final Evaluable[] a = arguments(name, args, numeric, numeric, numeric, int4);
+        return strictCall(int4, a, v -> MathFunctions.widthBucket((BigDecimal) v[0], (BigDecimal) v[1], (BigDecimal) v[2],
+            (Integer) v[3]));
+      }
+      final Evaluable[] a = arguments(name, args, float8, float8, float8, int4);
+      return strictCall(int4, a, v -> MathFunctions.widthBucket((Double) v[0], (Double) v[1], (Double) v[2], (Integer) v[3]));
+    }
+    case "scale":
+      return strictCall(int4, arguments(name, args, numeric), v -> MathFunctions.scale((BigDecimal) v[0]));
+    case "min_scale":
+      return strictCall(int4, arguments(name, args, numeric), v -> MathFunctions.minScale((BigDecimal) v[0]));
+    case "trim_scale":
+      return strictCall(numeric, arguments(name, args, numeric), v -> MathFunctions.trimScale((BigDecimal) v[0]));
+    case "to_hex": {
+      if (args.length == 1 && args[0].type() == PgType.INT8)
+        return strictCall(PgType.TEXT, args, v -> Long.toHexString((Long) v[0]));
+      return strictCall(PgType.TEXT, arguments(name, args, int4), v -> Integer.toHexString((Integer) v[0]));
+    }
+    default:
+      throw PostgreSQLEvaluationException.noFunction(name, types(args));
+    }
   }
 
   private Evaluable round(final String name, final Evaluable[] args) {
