@@ -44,7 +44,6 @@ final class Diagnostics {
   private static final Map<String, String> DESCRIPTIONS = Map.ofEntries(
       Map.entry("unsupportedExplainOption", "EXPLAIN with an option"),
       Map.entry("unsupportedIntoKind", "A temporary or unlogged table"),
-      Map.entry("unsupportedWindowClause", "A WINDOW clause"),
       Map.entry("unsupportedLockingClause", "A locking clause (FOR UPDATE and the others)"),
       Map.entry("unsupportedGroupByQuantifier", "GROUP BY ALL and GROUP BY DISTINCT"),
       Map.entry("unsupportedSortUsing", "ORDER BY with USING"),
@@ -190,7 +189,6 @@ final class Diagnostics {
           "Leave " + first + " and what belongs to it out; UNIQUE (columns) and PRIMARY KEY (columns) keep values unique";
       case "unsupportedExplainOption" -> "Write EXPLAIN SELECT ... with no option: it plans the statement and runs nothing";
       case "unsupportedIntoKind" -> "Create an ordinary table, or name the query in a WITH clause";
-      case "unsupportedWindowClause" -> "Write the window inside the OVER (...) of each function";
       case "unsupportedLockingClause" -> "Leave the clause out: no row is locked. Of two transactions that change one row the later"
           + " commit fails with SQLSTATE 40001, run it again. To make writers wait for each other, take an advisory lock first,"
           + " as in SELECT pg_advisory_xact_lock(key)";
@@ -255,7 +253,6 @@ final class Diagnostics {
       return "Name the query in a WITH clause and read it by that name";
     return switch (what.split(" ")[0]) {
       case "IS" -> "Write a comparison, as in x = true, or coalesce(x, false)";
-      case "OVER" -> "Write the window inside OVER (...)";
       case "TABLE" -> "Write SELECT * FROM name";
       case "SYSTEM_USER" -> PostgreSQLHints.NO_WAY + ": write current_user for the user of the connection";
       default -> PostgreSQLHints.NO_WAY;

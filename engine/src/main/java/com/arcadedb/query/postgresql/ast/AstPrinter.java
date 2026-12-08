@@ -383,8 +383,12 @@ public final class AstPrinter {
       parts.add("PARTITION BY " + printAll(window.partitionBy()));
     if (!window.orderBy().isEmpty())
       parts.add("ORDER BY " + window.orderBy().stream().map(AstPrinter::print).collect(Collectors.joining(", ")));
-    if (window.rowsFrame())
-      parts.add("ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW");
+    if (window.frame() != null) {
+      final Expression.Frame frame = window.frame();
+      parts.add(frame.mode() + " BETWEEN " + printBound(frame.start()) + " AND " + printBound(frame.end())
+          + (frame.exclusion() == Expression.Exclusion.NO_OTHERS ? ""
+          : " EXCLUDE " + (frame.exclusion() == Expression.Exclusion.CURRENT_ROW ? "CURRENT ROW" : frame.exclusion().name())));
+    }
     return String.join(" ", parts);
   }
 
@@ -411,6 +415,16 @@ public final class AstPrinter {
       }
     }
     return print(item);
+  }
+
+  private static String printBound(final Expression.Bound bound) {
+    return switch (bound.kind()) {
+      case UNBOUNDED_PRECEDING -> "UNBOUNDED PRECEDING";
+      case UNBOUNDED_FOLLOWING -> "UNBOUNDED FOLLOWING";
+      case CURRENT_ROW -> "CURRENT ROW";
+      case PRECEDING -> print(bound.offset()) + " PRECEDING";
+      case FOLLOWING -> print(bound.offset()) + " FOLLOWING";
+    };
   }
 
   private static String printAll(final List<Expression> expressions) {

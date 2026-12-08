@@ -73,6 +73,8 @@ class TakenNameRefusalCensusTest {
           + "the path is built from a fresh file id, so it is an internal invariant, not a name a caller chose"),//
       Map.entry("schema/LocalSchema#createBucketIndex", "a bucket index named after the bucket and System.nanoTime(): an internal "
           + "invariant, not a caller's name"),//
+      Map.entry("query/postgresql/parser/AstBuilder#windowMap", "a window name written twice in one WINDOW clause (42P20): a name of "
+          + "the statement, not a schema object"),//
       // A DUPLICATE KEY OF A ROW IN THE postgresql LANGUAGE
       Map.entry("query/postgresql/plan/WriteErrors#translate", DUPLICATE_KEY),//
       Map.entry("query/postgresql/plan/WritePlanner#checkUnique", DUPLICATE_KEY),//

@@ -1609,8 +1609,8 @@ g1-out-on-conflict-predicate	ok	outside	-	INSERT INTO company (cid) VALUES (1) O
 g1-on-conflict-do-update-no-target	syntax-error	error	-	INSERT INTO company (cid) VALUES (1) ON CONFLICT DO UPDATE SET cid = 1	g1 (fork issue #55)	42601
 g2-window-partition-order	ok	inside	-	SELECT row_number() OVER (PARTITION BY a ORDER BY b DESC NULLS LAST) FROM t	g2 (fork issue #56)	42P01
 g2-window-empty	ok	inside	-	SELECT count(*) OVER () FROM t	g2 (fork issue #56)	42P01
-g2-out-window-frame	ok	outside	-	SELECT sum(a) OVER (ORDER BY a ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t	g2 (fork issue #56)	42P01
-g2-out-window-named	ok	outside	-	SELECT sum(a) OVER w FROM t WINDOW w AS (ORDER BY a)	g2 (fork issue #56)	42P01
+g2-out-window-frame	ok	inside	-	SELECT sum(a) OVER (ORDER BY a ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t	g2 (fork issue #56)	42P01
+g2-out-window-named	ok	inside	-	SELECT sum(a) OVER w FROM t WINDOW w AS (ORDER BY a)	g2 (fork issue #56)	42P01
 g2-out-window-filter	ok	inside	-	SELECT count(*) FILTER (WHERE a > 1) OVER () FROM t	g2 (fork issue #56)	42P01
 g2-cross-join-chain	ok	inside	-	SELECT * FROM a CROSS JOIN b CROSS JOIN c	g2 (fork issue #61)	42P01
 g2-cross-join-then-inner	ok	inside	-	SELECT * FROM a CROSS JOIN b JOIN c ON a.x = c.x	g2 (fork issue #61)	42P01
@@ -1625,7 +1625,7 @@ g3-natural-full-join-stays-out	ok	inside	-	SELECT * FROM a NATURAL FULL JOIN b	g
 is-not-distinct-from	ok	inside	-	SELECT 1 IS NOT DISTINCT FROM 2	written for the parser	-
 over-rows-unbounded-preceding	ok	inside	-	SELECT sum(pid) OVER (ORDER BY pid ROWS UNBOUNDED PRECEDING) FROM person	written for the parser	-
 over-rows-between-unbounded-preceding-and-current-row	ok	inside	-	SELECT sum(pid) OVER (ORDER BY pid ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM person	written for the parser	-
-over-rows-between-unbounded-following	ok	outside	-	SELECT sum(pid) OVER (ORDER BY pid ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM person	written for the parser	-
+over-rows-between-unbounded-following	ok	inside	-	SELECT sum(pid) OVER (ORDER BY pid ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM person	written for the parser	-
 not-ilike	ok	inside	-	SELECT name FROM person WHERE name NOT ILIKE 'a%'	written for the parser	-
 ilike-escape	ok	inside	-	SELECT name FROM person WHERE name ILIKE 'a!%' ESCAPE '!'	written for the parser	-
 not-similar-to	ok	outside	-	SELECT name FROM person WHERE name NOT SIMILAR TO 'a%'	written for the parser	-
