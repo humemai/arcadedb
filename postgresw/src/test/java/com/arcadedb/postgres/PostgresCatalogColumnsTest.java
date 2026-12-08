@@ -557,7 +557,7 @@ class PostgresCatalogColumnsTest {
             if (value.getValue() == null)
               continue;
             assertThat(typeOf(value.getValue())).as("%s.%s = %s", relation, value.getKey(), value.getValue())
-                .isEqualTo(PostgresCatalog.declaredType(relation, value.getKey()));
+                .isEqualTo(sampledAs(PostgresCatalog.declaredType(relation, value.getKey())));
             ++typedValues;
           }
       }
@@ -580,7 +580,7 @@ class PostgresCatalogColumnsTest {
       final PostgresCatalog.Answer typed = PostgresCatalog.resolve(
           "SELECT oid, relnatts, relhasindex, relkind FROM pg_class WHERE relname = 'NoSuchRelation'", database, USER);
       assertThat(typed.columns).containsExactly(Map.entry("oid", PostgresType.INTEGER), Map.entry("relnatts", PostgresType.INTEGER),
-          Map.entry("relhasindex", PostgresType.BOOLEAN), Map.entry("relkind", PostgresType.VARCHAR));
+          Map.entry("relhasindex", PostgresType.BOOLEAN), Map.entry("relkind", PostgresType.CHAR));
     }
 
     // Regression: #10869
@@ -632,6 +632,18 @@ class PostgresCatalogColumnsTest {
       assertThat(some.rows).as(matching).isNotEmpty();
       assertThat(none.rows).as(empty).isEmpty();
       assertThat(none.columns).as(empty).containsExactlyEntriesOf(some.columns);
+    }
+
+    /**
+     * The type a value of a declared type is sampled as: a name, a text and a "char" are strings, and the keys of a constraint are
+     * numbers whichever width the array announces (fork issue #502).
+     */
+    private static PostgresType sampledAs(final PostgresType declared) {
+      return switch (declared) {
+        case NAME, TEXT, CHAR -> PostgresType.VARCHAR;
+        case ARRAY_SMALLINT -> PostgresType.ARRAY_INT;
+        default -> declared;
+      };
     }
 
     /** The type a catalog value is announced as when it is sampled: what the declarations must agree with. */

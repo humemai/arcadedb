@@ -1403,8 +1403,9 @@ public class PostgresNetworkExecutor extends Thread {
         if (portal.isExpectingResult && portal.cachedResultSet != null && !portal.cachedResultSet.isEmpty()) {
           final long serStart = System.nanoTime();
           // Query returned results - send them
-          final Map<String, PostgresType> dataRowColumns = getColumns(portal.cachedResultSet, resolveQueryTargetType(portal),
+          final Map<String, PostgresType> inferredColumns = getColumns(portal.cachedResultSet, resolveQueryTargetType(portal),
               resolveAliasToSourceProperty(portal));
+          final Map<String, PostgresType> dataRowColumns = portal.showName != null ? textColumns(inferredColumns) : inferredColumns;
 
           if (DEBUG)
             LogManager.instance().log(this, Level.INFO,
@@ -1886,6 +1887,8 @@ public class PostgresNetworkExecutor extends Thread {
                 : getColumns(cachedResultSet, resolveQueryTargetType(parsedStatement), resolveAliasToSourceProperty(parsedStatement));
         if (catalogAnswer == null && languageAnswer == null)
           applyDeclaredColumns(parsedStatement, cachedResultSet, columns);
+        if (systemQuery == null && upperCaseText.startsWith("SHOW "))
+          columns = textColumns(columns);
         if (columns.isEmpty() && cachedResultSet.isEmpty()) {
           final Map<String, PostgresType> schemaColumns = resolveEmptyResultSchemaColumns(query.query, query.language, NO_PARAMETERS,
               parsedStatement);
@@ -2395,6 +2398,13 @@ public class PostgresNetworkExecutor extends Thread {
       if (row.getProperty(property) != null)
         return false;
     return true;
+  }
+
+  /** SHOW answers text, as PostgreSQL does, where the rows alone would be announced as varchar (fork issue #502). */
+  private static Map<String, PostgresType> textColumns(final Map<String, PostgresType> columns) {
+    final Map<String, PostgresType> text = new LinkedHashMap<>(columns);
+    text.replaceAll((name, type) -> type == PostgresType.VARCHAR ? PostgresType.TEXT : type);
+    return text;
   }
 
   private Map<String, PostgresType> getColumns(final List<Result> resultSet) {
@@ -4625,7 +4635,7 @@ public class PostgresNetworkExecutor extends Thread {
         // Held as the portal's full result, so the one slicing path in executeCommand honours the Execute row limit
         // for SHOW ALL as for any other multi-row answer (issue #8708)
         portal.fullResultSet = showResultSet(portal.showName);
-        portal.columns = getColumns(portal.fullResultSet);
+        portal.columns = textColumns(getColumns(portal.fullResultSet));
 
       } else if (PostgresCopyStatement.isCopy(portal.query)) {
         // COPY ... TO STDOUT (issue #7188): the Arrow ADBC driver sends it through Parse/Bind/Describe/Execute

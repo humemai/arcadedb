@@ -22,6 +22,7 @@ import com.arcadedb.function.text.TrimFunction;
 import com.arcadedb.utility.TimeBoundRegex;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -74,6 +75,15 @@ abstract class PostgresCatalogExpression {
    * in a catalog query where {@code ::} carries meaning this evaluator has to reproduce.
    */
   private static final Set<String> LOOKUP_CASTS = Set.of("regclass", "regtype", "regproc");
+
+  /** The function that {@code conkey::text} and {@code confkey::text} stand for: the array as PostgreSQL prints it, {@code {1,2}}. */
+  static final String KEYS_AS_TEXT = "::keys_text";
+
+  /** Whether {@code operand::castType} is the text of the key columns of a constraint, the one cast that changes a value. */
+  private static boolean isKeyArray(final String castType, final PostgresCatalogExpression operand) {
+    return "text".equals(castType) && operand instanceof ColumnReference reference
+        && ("conkey".equalsIgnoreCase(reference.name) || "confkey".equalsIgnoreCase(reference.name));
+  }
 
   /** Stands for a cast type that is more than a bare name, and so is never one of {@link #LOOKUP_CASTS}. */
   private static final String COMPOUND_CAST_TYPE = "";
@@ -671,6 +681,15 @@ abstract class PostgresCatalogExpression {
    * substring).
    */
   private static Object scalarFunction(final Resolver resolver, final String name, final List<Object> values) {
+    if (KEYS_AS_TEXT.equals(name)) {
+      final Object value = values.size() == 1 ? values.get(0) : UNKNOWN;
+      if (!(value instanceof Collection<?> elements))
+        return value;
+      final StringBuilder text = new StringBuilder("{");
+      for (final Object element : elements)
+        text.append(text.length() > 1 ? "," : "").append(element);
+      return text.append('}').toString();
+    }
     switch (name) {
     case "lower", "upper", "length", "abs", "trim", "btrim", "ltrim", "rtrim", "replace", "concat", "substring", "substr",
          "array_upper", "array_lower", "array_length", "cardinality", "like_escape" -> {
@@ -2021,6 +2040,8 @@ abstract class PostgresCatalogExpression {
           // they are, which is also how PostgreSQL spells them when written out: to_regclass('Article').
           if (LOOKUP_CASTS.contains(castType))
             operand = new FunctionCall(castType, List.of(operand));
+          else if (isKeyArray(castType, operand))
+            operand = new FunctionCall(KEYS_AS_TEXT, List.of(operand));
         } else if (token != null && token.isSymbol("[")) {
           ++position;
           final PostgresCatalogExpression index = parseExpression();
@@ -2199,7 +2220,8 @@ abstract class PostgresCatalogExpression {
       final String castType = skipCastType();
       if (castType == null || !skipSymbol(")"))
         return null;
-      return LOOKUP_CASTS.contains(castType) ? new FunctionCall(castType, List.of(operand)) : operand;
+      return LOOKUP_CASTS.contains(castType) ? new FunctionCall(castType, List.of(operand))
+          : isKeyArray(castType, operand) ? new FunctionCall(KEYS_AS_TEXT, List.of(operand)) : operand;
     }
 
     /**

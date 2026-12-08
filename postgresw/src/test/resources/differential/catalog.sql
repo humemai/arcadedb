@@ -22,25 +22,25 @@ SELECT table_name, column_name, ordinal_position FROM information_schema.key_col
 SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public'
 --@ catalog-11 SAME
 SELECT schema_name FROM information_schema.schemata WHERE schema_name = 'public'
---@ catalog-12 KNOWN-DIFFERENT issue:#502 the column type is varchar
+--@ catalog-12 SAME
 SELECT c.relname, c.relkind FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relkind = 'r' ORDER BY c.relname
---@ catalog-13 KNOWN-DIFFERENT issue:#502 the column type is varchar
+--@ catalog-13 SAME
 SELECT a.attname, format_type(a.atttypid, a.atttypmod) AS type, a.attnotnull FROM pg_catalog.pg_attribute a WHERE a.attrelid = 'public.customers'::regclass AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum
---@ catalog-14 KNOWN-DIFFERENT issue:#502 the column type is varchar
+--@ catalog-14 SAME
 SELECT indexname, indexdef FROM pg_catalog.pg_indexes WHERE schemaname = 'public' AND tablename = 'customers' ORDER BY indexname
---@ catalog-15 KNOWN-DIFFERENT issue:#502 the column type is varchar
+--@ catalog-15 SAME
 SELECT tablename FROM pg_catalog.pg_tables WHERE schemaname = 'public' ORDER BY tablename
 --@ catalog-16 KNOWN-DIFFERENT diff:Session functions current_database() is text where PostgreSQL has name
 SELECT current_database(), current_schema(), version() LIKE 'PostgreSQL 18%'
 --@ catalog-17 SAME
 SELECT current_setting('server_version_num')::int >= 180000, current_setting('standard_conforming_strings'), current_setting('search_path')
---@ catalog-18 KNOWN-DIFFERENT issue:#502 the column type is varchar
+--@ catalog-18 SAME
 SHOW server_encoding
---@ catalog-19 KNOWN-DIFFERENT issue:#502 the column type is varchar
+--@ catalog-19 SAME
 SHOW transaction_isolation
 --@ catalog-20 SAME
 SELECT to_regclass('public.orders') IS NOT NULL, to_regclass('public.nope') IS NULL, 'public.orders'::regclass::text
---@ catalog-21 KNOWN-DIFFERENT issue:#502 the column type is varchar
+--@ catalog-21 SAME
 SELECT pg_get_constraintdef(oid) FROM pg_catalog.pg_constraint WHERE conrelid = 'public.orders'::regclass AND contype = 'f'
 --@ catalog-22 KNOWN-DIFFERENT issue:#500 regtype is answered as text, the values are the same
 SELECT pg_typeof(1), pg_typeof(1.5), pg_typeof('a'), pg_typeof(now()), pg_typeof(true), pg_typeof(1::bigint)
@@ -60,3 +60,7 @@ SELECT constraint_name, check_clause FROM information_schema.check_constraints W
 SELECT table_name, column_name, constraint_name FROM information_schema.constraint_column_usage WHERE table_name = 'orders' ORDER BY constraint_name, column_name
 --@ catalog-30 SAME
 SELECT count(*) FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid WHERE c.contype = 'n' AND t.relname IN ('customers', 'orders', 'products', 'order_items')
+--@ catalog-31 SAME
+SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'order_items'::regclass AND contype <> 'n' ORDER BY conname
+--@ catalog-32 SAME
+SELECT conkey::text, confkey::text, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'order_items'::regclass AND contype = 'p'

@@ -529,6 +529,9 @@ public class PostgresCatalog {
    * varchar, which is also what a column every row answers NULL in is.
    */
   private static final Map<String, Map<String, PostgresType>> COLUMN_TYPES = new HashMap<>();
+  /** The functions that answer text, not varchar (fork issue #502). */
+  private static final Set<String> TEXT_FUNCTIONS = Set.of("format_type", "pg_get_constraintdef", "pg_get_indexdef", "pg_get_expr",
+      "pg_get_viewdef", "version", "current_setting", PostgresCatalogExpression.KEYS_AS_TEXT);
 
   /**
    * The answer to a catalog query: the columns to announce, in the order the client projected them, and the
@@ -772,7 +775,21 @@ public class PostgresCatalog {
         "confrelid", "coninhcount");
     columnTypes("pg_constraint", PostgresType.BOOLEAN, "condeferrable", "condeferred", "conenforced", "convalidated", "conislocal",
         "connoinherit", "conperiod");
-    columnTypes("pg_constraint", PostgresType.ARRAY_INT, "conkey", "confkey");
+    columnTypes("pg_constraint", PostgresType.ARRAY_SMALLINT, "conkey", "confkey");
+    // The identifier columns are name and the one-letter codes "char" (fork issue #502); the printed definitions are text
+    columnTypes("pg_namespace", PostgresType.NAME, "nspname");
+    columnTypes("pg_class", PostgresType.NAME, "relname");
+    columnTypes("pg_class", PostgresType.CHAR, "relpersistence", "relkind", "relreplident");
+    columnTypes("pg_tables", PostgresType.NAME, "schemaname", "tablename", "tableowner");
+    columnTypes("pg_indexes", PostgresType.NAME, "schemaname", "tablename", "indexname");
+    columnTypes("pg_indexes", PostgresType.TEXT, "indexdef");
+    columnTypes("pg_views", PostgresType.NAME, "schemaname", "viewname", "viewowner");
+    columnTypes("pg_views", PostgresType.TEXT, "definition");
+    columnTypes("pg_attribute", PostgresType.NAME, "attname");
+    columnTypes("pg_database", PostgresType.NAME, "datname");
+    columnTypes("pg_roles", PostgresType.NAME, "rolname");
+    columnTypes("pg_constraint", PostgresType.NAME, "conname");
+    columnTypes("pg_constraint", PostgresType.CHAR, "contype", "confupdtype", "confdeltype", "confmatchtype");
     columnTypes("information_schema.key_column_usage", PostgresType.INTEGER, "ordinal_position");
     columnTypes("pg_inherits", PostgresType.INTEGER, "inhrelid", "inhparent", "inhseqno");
     columnTypes("pg_inherits", PostgresType.BOOLEAN, "inhdetachpending");
@@ -4030,8 +4047,24 @@ public class PostgresCatalog {
       result = distinct;
     }
 
-    if (statement.orderBy != null)
-      result = sort(context, statement.orderBy, result, projection);
+    if (statement.orderBy != null) {
+      // an ORDER BY of a column the projection does not carry sorts the rows it was projected from (fork issue: ORDER BY conname)
+      final List<Joined> inputOrder = projection.aggregated || statement.groupBy != null || statement.distinct
+          || !projection.expansions.isEmpty() || !windows.isEmpty() ? null :
+          sortedInput(context, statement.orderBy, projection, surviving, from, outer);
+      if (inputOrder != null) {
+        result = new ArrayList<>(inputOrder.size());
+        for (int i = 0; i < inputOrder.size(); i++) {
+          final Joined joined = inputOrder.get(i);
+          final Map<String, Object> projected = projectRow(projection,
+              new RowResolver(joined.row(), joined.nulled(), from, context, outer).withWindows(windows, i).withExpansion(0));
+          if (projected == null)
+            return DECLINED;
+          result.add(projected);
+        }
+      } else
+        result = sort(context, statement.orderBy, result, projection);
+    }
     if (result == null)
       return DECLINED;
 
@@ -4039,6 +4072,94 @@ public class PostgresCatalog {
       result = new ArrayList<>(result.subList(0, statement.limit));
 
     return new Answer(columnsOf(projection, from, columnsByRelation, result), result, !toleratesUnreadableFilter);
+  }
+
+  /**
+   * The rows in the order of an ORDER BY that names a column the projection does not carry ({@code SELECT pg_get_constraintdef(oid)
+   * FROM pg_constraint ORDER BY conname}), or null when every item names an output column, which {@link #sort} sorts, or when an
+   * item cannot be read as an expression.
+   */
+  private static List<Joined> sortedInput(final Context context, final List<PostgresCatalogToken> orderBy, final Projection projection,
+      final List<Joined> surviving, final List<FromEntry> from, final RowResolver outer) {
+    final List<List<PostgresCatalogToken>> items = splitTopLevel(orderBy);
+    if (items == null || items.isEmpty())
+      return null;
+    final List<PostgresCatalogExpression> keys = new ArrayList<>();
+    final List<Boolean> descending = new ArrayList<>();
+    boolean outside = false;
+    for (final List<PostgresCatalogToken> item : items) {
+      final List<PostgresCatalogToken> key = new ArrayList<>(item);
+      boolean desc = false;
+      while (!key.isEmpty()) {
+        final PostgresCatalogToken last = key.get(key.size() - 1);
+        if (last.isKeyword("ASC") || last.isKeyword("DESC") || last.isKeyword("NULLS") || last.isKeyword("FIRST")
+            || last.isKeyword("LAST")) {
+          desc |= last.isKeyword("DESC");
+          key.remove(key.size() - 1);
+        } else
+          break;
+      }
+      if (key.isEmpty())
+        return null;
+      PostgresCatalogExpression expression = null;
+      if (key.size() == 1 && key.get(0).type == PostgresCatalogToken.Type.NUMBER) {
+        try {
+          final int position = Integer.parseInt(key.get(0).text) - 1;
+          if (position < 0 || position >= projection.items.size())
+            return null;
+          expression = projection.items.get(position).expression;
+        } catch (final NumberFormatException e) {
+          return null;
+        }
+      } else {
+        if (key.size() == 1)
+          for (final ProjectionItem projected : projection.items)
+            if (announcedName(projected.alias).equalsIgnoreCase(key.get(0).text)) {
+              expression = projected.expression;
+              break;
+            }
+        if (expression == null) {
+          final boolean carried = key.size() == 1 ? projectedColumn(projection, null, key.get(0).text) >= 0
+              : key.size() == 3 && key.get(1).isSymbol(".")
+                  && projectedColumn(projection, key.get(0).text.toLowerCase(Locale.ENGLISH), key.get(2).text.toLowerCase(Locale.ENGLISH)) >= 0;
+          if (!carried)
+            outside = true;
+          expression = PostgresCatalogExpression.parse(key);
+        }
+      }
+      if (expression == null)
+        return null;
+      keys.add(expression);
+      descending.add(desc);
+    }
+    if (!outside)
+      return null;
+    context.charge(sortCost(surviving.size(), keys.size()));
+    final Map<Joined, List<Object>> values = new java.util.IdentityHashMap<>();
+    for (final Joined joined : surviving) {
+      final RowResolver resolver = new RowResolver(joined.row(), joined.nulled(), from, context, outer);
+      final List<Object> row = new ArrayList<>(keys.size());
+      for (final PostgresCatalogExpression expression : keys) {
+        final Object value = expression.evaluateCharged(resolver);
+        if (value == PostgresCatalogExpression.UNKNOWN)
+          return null;
+        row.add(value);
+      }
+      values.put(joined, row);
+    }
+    final List<Joined> sorted = new ArrayList<>(surviving);
+    sorted.sort((left, right) -> {
+      context.charge(0);
+      for (int i = 0; i < keys.size(); i++) {
+        final Object a = values.get(left).get(i);
+        final Object b = values.get(right).get(i);
+        final int order = a == null ? b == null ? 0 : 1 : b == null ? -1 : compareValues(a, b);
+        if (order != 0)
+          return descending.get(i) ? -order : order;
+      }
+      return 0;
+    });
+    return sorted;
   }
 
   /** The projected row, or null when one of its columns cannot be computed. */
@@ -4266,7 +4387,8 @@ public class PostgresCatalog {
           relationOf(reference, from, columnsByRelation) : null;
       columns.put(item.alias, relation != null ?
           declaredType(relation, ((PostgresCatalogExpression.ColumnReference) item.expression).name) :
-          sampledType(item.alias, rows));
+          item.expression instanceof PostgresCatalogExpression.FunctionCall call && TEXT_FUNCTIONS.contains(call.name.toLowerCase(Locale.ENGLISH)) ?
+              PostgresType.TEXT : sampledType(item.alias, rows));
     }
     return columns;
   }
@@ -4582,8 +4704,12 @@ public class PostgresCatalog {
   private static String defaultAlias(final PostgresCatalogExpression expression) {
     if (expression instanceof PostgresCatalogExpression.ColumnReference reference)
       return reference.name;
-    if (expression instanceof PostgresCatalogExpression.FunctionCall call)
+    if (expression instanceof PostgresCatalogExpression.FunctionCall call) {
+      // conkey::text is named conkey, as a cast of a column is in PostgreSQL
+      if (PostgresCatalogExpression.KEYS_AS_TEXT.equals(call.name) && call.arguments.get(0) instanceof PostgresCatalogExpression.ColumnReference key)
+        return key.name;
       return call.name;
+    }
     if (expression instanceof PostgresCatalogExpression.WindowCall call)
       // PostgreSQL names an un-aliased window column after its function, exactly as it does a plain call.
       return call.name;
