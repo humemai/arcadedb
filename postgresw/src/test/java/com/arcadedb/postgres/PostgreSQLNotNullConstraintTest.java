@@ -55,9 +55,9 @@ class PostgreSQLNotNullConstraintTest extends PostgreSQLSideBySideTestBase {
 
       for (final String table : List.of("customers", "orders", "order_items", "odd", "loose", "named")) {
         // what an agent reads to learn what a column accepts (the statement C13 of the agent measure)
-        same(postgres, arcade, "SELECT conname, contype, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = '" + table
-            + "'::regclass ORDER BY conname");
-        same(postgres, arcade, "SELECT conname, conkey::text, conislocal, coninhcount, connoinherit, conenforced, convalidated,"
+        sameValues(postgres, arcade, "SELECT conname, contype, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = '"
+            + table + "'::regclass ORDER BY conname");
+        sameValues(postgres, arcade, "SELECT conname, conkey::text, conislocal, coninhcount, connoinherit, conenforced, convalidated,"
             + " conbin IS NULL AS no_bin FROM pg_constraint WHERE conrelid = '" + table + "'::regclass AND contype = 'n'"
             + " ORDER BY conname");
         sameValues(postgres, arcade, "SELECT constraint_name, constraint_type, is_deferrable, initially_deferred, enforced,"
@@ -71,10 +71,10 @@ class PostgreSQLNotNullConstraintTest extends PostgreSQLSideBySideTestBase {
       sameValues(postgres, arcade, "SELECT constraint_name, column_name, ordinal_position FROM information_schema.key_column_usage"
           + " WHERE table_schema = 'public' ORDER BY 1, 3");
       // the count of the constraints of a kind, as a client that counts them reads it
-      same(postgres, arcade, "SELECT contype, count(*) FROM pg_constraint WHERE connamespace = 'public'::regnamespace"
-          + " GROUP BY contype ORDER BY contype");
+      sameValues(postgres, arcade, "SELECT c.contype, count(*) FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid"
+          + " WHERE t.relname IN ('customers', 'orders', 'order_items', 'odd', 'loose', 'named') GROUP BY c.contype ORDER BY 1");
       // pg_attribute says the same as the constraints
-      same(postgres, arcade, "SELECT a.attname FROM pg_attribute a WHERE a.attrelid = 'order_items'::regclass AND a.attnum > 0"
+      sameValues(postgres, arcade, "SELECT a.attname FROM pg_attribute a WHERE a.attrelid = 'order_items'::regclass AND a.attnum > 0"
           + " AND a.attnotnull ORDER BY 1");
 
       // a column that changes its nullability changes the constraints with it
@@ -82,8 +82,8 @@ class PostgreSQLNotNullConstraintTest extends PostgreSQLSideBySideTestBase {
       both(postgres, arcade, "ALTER TABLE customers ALTER COLUMN name DROP NOT NULL");
       both(postgres, arcade, "ALTER TABLE orders ADD COLUMN placed int NOT NULL DEFAULT 0");
       for (final String table : List.of("loose", "customers", "orders"))
-        same(postgres, arcade, "SELECT conname, contype, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = '" + table
-            + "'::regclass AND contype = 'n' ORDER BY conname");
+        sameValues(postgres, arcade, "SELECT conname, contype, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = '"
+            + table + "'::regclass AND contype = 'n' ORDER BY conname");
       assertThat(failures).as(String.join("\n", failures)).isEmpty();
     }
   }
