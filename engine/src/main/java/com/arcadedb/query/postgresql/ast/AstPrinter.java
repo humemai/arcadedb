@@ -327,7 +327,7 @@ public final class AstPrinter {
   }
 
   private static String print(final WithStatement with) {
-    final StringBuilder text = new StringBuilder("WITH ");
+    final StringBuilder text = new StringBuilder(with.recursive() ? "WITH RECURSIVE " : "WITH ");
     for (int i = 0; i < with.ctes().size(); i++) {
       final WithStatement.Cte cte = with.ctes().get(i);
       if (i > 0)
@@ -364,10 +364,10 @@ public final class AstPrinter {
           + (function.alias() == null ? "" : " AS " + print(function.alias()))
           + (function.columns().isEmpty() ? "" : " (" + function.columns().stream().map(AstPrinter::print)
           .collect(Collectors.joining(", ")) + ")");
-      case TableReference.Join join -> print(join.left()) + " " + join.type() + " JOIN "
+      case TableReference.Join join -> print(join.left()) + (join.natural() ? " NATURAL " : " ") + join.type() + " JOIN "
           // a join on the right has to be in parentheses to keep its shape: joins group to the left
           + (join.right() instanceof TableReference.Join ? "(" + print(join.right()) + ")" : print(join.right()))
-          + (join.using().isEmpty() ? " ON " + print(join.condition())
+          + (join.natural() ? "" : join.using().isEmpty() ? " ON " + print(join.condition())
           : " USING (" + join.using().stream().map(AstPrinter::print).collect(Collectors.joining(", ")) + ")");
     };
   }

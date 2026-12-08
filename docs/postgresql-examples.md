@@ -713,7 +713,7 @@ Result:
 
 ### Everyone reachable from one vertex
 
-A path of any length needs `WITH RECURSIVE` in SQL, which the prototype refuses. The other two ArcadeDB languages walk the graph.
+A path of any length needs `WITH RECURSIVE` in SQL. The other two ArcadeDB languages walk the graph.
 
 ArcadeDB `postgresql`, PostgreSQL 18:
 
@@ -741,12 +741,6 @@ Result:
 | 2 | Bo |
 | 3 | Cy |
 | 4 | Di |
-
-Result, ArcadeDB `postgresql` (differs):
-
-| SQLSTATE |
-| --- |
-| 0A000 |
 
 ### Correlated EXISTS
 

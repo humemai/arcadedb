@@ -82,7 +82,7 @@ class PostgreSQLQueryEngineTest extends TestHelper {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = { "CREATE SEQUENCE s", "DROP SEQUENCE s","WITH RECURSIVE x AS (SELECT 1) SELECT * FROM x", "(TABLE person)",
+  @ValueSource(strings = { "CREATE SEQUENCE s", "DROP SEQUENCE s","(TABLE person)",
       "SET search_path = x", "SAVEPOINT a", "ROLLBACK TO a",
       "", "   " })
   void analyzeRefusesEverythingOutsideTheLanguageWithFeatureNotSupported(final String statement) {

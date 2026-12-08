@@ -1440,6 +1440,14 @@ public class SelectPlanner {
       final String name = definition.name().value();
       if (!defined.add(name))
         throw PostgreSQLReferenceException.duplicateAlias(name);
+      if (with.recursive() && definition.query() instanceof SetOperationStatement set
+          && set.kind() == SetOperationStatement.Kind.UNION) {
+        final Cte recursive = scoped.recursiveCte(definition, set, scope);
+        if (recursive != null) {
+          scope.put(name, recursive);
+          continue;
+        }
+      }
       final QueryPlan plan = scoped.planQuery(definition.query(), false);
       final List<String> names = columnNames(plan, definition.columns(), "WITH query \"" + name + "\"");
       final List<String> typeNames = new ArrayList<>();
@@ -1449,6 +1457,51 @@ public class SelectPlanner {
           "a common table expression"), names, plan.outputTypes(), typeNames));
     }
     return scoped;
+  }
+
+  /**
+   * {@code name AS (non_recursive_term UNION [ALL] recursive_term)} of a {@code WITH RECURSIVE} (fork issue #498): the term on the
+   * left is planned without the name, the term on the right with the name standing for the rows of the last round. {@code null}
+   * when the right term does not read the name, which makes the query an ordinary one.
+   */
+  private Cte recursiveCte(final WithStatement.Cte definition, final SetOperationStatement set, final Map<String, Cte> scope) {
+    final String name = definition.name().value();
+    final QueryPlan anchor = planQuery(set.left(), false);
+    final List<String> names = columnNames(anchor, definition.columns(), "WITH query \"" + name + "\"");
+    final List<String> typeNames = new ArrayList<>();
+    for (final PostgreSQLResultSet.Column column : anchor.columns())
+      typeNames.add(column.typeName());
+    final MaterializedSource.Materialization working = new MaterializedSource.Materialization(anchor, joinMemoryCap,
+        "a recursive query");
+    working.set(List.of());
+    scope.put(name, new Cte(definition.name(), anchor, working, names, anchor.outputTypes(), typeNames));
+    final boolean read = reads.ctes.remove(name);
+    final QueryPlan recursive;
+    try {
+      recursive = planQuery(set.right(), false);
+    } finally {
+      scope.remove(name);
+    }
+    final boolean readHere = reads.ctes.remove(name);
+    if (read)
+      reads.ctes.add(name);
+    if (!readHere)
+      return null;
+    if (!set.orderBy().isEmpty() || set.limit() != null || set.offset() != null)
+      throw new PostgreSQLFeatureNotSupportedException("ORDER BY, LIMIT and OFFSET on a recursive query are not supported by the"
+          + " postgresql language", "Put them on the query that reads the name: WITH RECURSIVE t AS (...) SELECT * FROM t ORDER BY"
+          + " ... LIMIT ...");
+    if (recursive.columns().size() != anchor.columns().size())
+      throw new PostgreSQLEvaluationException("42601", "each UNION query must have the same number of columns");
+    for (int i = 0; i < names.size(); i++)
+      if (recursive.outputTypes().get(i) != anchor.outputTypes().get(i))
+        throw new PostgreSQLEvaluationException("42804", "recursive query \"" + name + "\" column " + (i + 1) + " has type "
+            + anchor.outputTypes().get(i).displayName() + " in non-recursive term but type "
+            + recursive.outputTypes().get(i).displayName() + " overall. Hint: Cast the output of the non-recursive term to the"
+            + " correct type.");
+    final RecursiveCtePlan plan = new RecursiveCtePlan(name, set.all(), anchor, recursive, working, joinMemoryCap);
+    return new Cte(definition.name(), plan, new MaterializedSource.Materialization(plan, joinMemoryCap,
+        "a common table expression"), names, anchor.outputTypes(), typeNames);
   }
 
   /** The names a reader sees: the ones of the select list, the first ones replaced by a list of names when there is one. */

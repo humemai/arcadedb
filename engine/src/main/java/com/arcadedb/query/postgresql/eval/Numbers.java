@@ -18,6 +18,8 @@
  */
 package com.arcadedb.query.postgresql.eval;
 
+import com.arcadedb.query.postgresql.ast.Expression;
+
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.math.MathContext;
@@ -396,6 +398,45 @@ public final class Numbers {
       return Math.log1p(value.subtract(BigDecimal.ONE).doubleValue()) / LN_10;
     final int exponent = value.precision() - value.scale() - 1;
     return Math.log10(value.movePointLeft(exponent).doubleValue()) + exponent;
+  }
+
+  /** {@code ~a}: the complement of the bits of an integer. */
+  public static Object bitNot(final PgType type, final Object a) {
+    return switch (type) {
+      case INT2 -> (short) ~i(a);
+      case INT4 -> ~i(a);
+      default -> ~l(a);
+    };
+  }
+
+  /**
+   * {@code &}, {@code |}, {@code #}, {@code <<} and {@code >>} of two integers of {@code type}. A shift count is taken as the
+   * machine takes it, modulo the width of the type, as PostgreSQL's {@code int4shl} and the others do; a right shift keeps the
+   * sign.
+   */
+  public static Object bitwise(final Expression.BinaryOperator operator, final PgType type, final Object a, final Object b) {
+    final long x = l(a);
+    final long y = l(b);
+    switch (operator) {
+    case BIT_AND:
+      return narrow(type, x & y);
+    case BIT_OR:
+      return narrow(type, x | y);
+    case BIT_XOR:
+      return narrow(type, x ^ y);
+    case SHIFT_LEFT:
+      return type == PgType.INT8 ? (Object) (x << (int) y) : narrow(type, (long) (i(a) << (int) y));
+    default:
+      return type == PgType.INT8 ? (Object) (x >> (int) y) : narrow(type, (long) (i(a) >> (int) y));
+    }
+  }
+
+  private static Object narrow(final PgType type, final long value) {
+    return switch (type) {
+      case INT2 -> (short) value;
+      case INT4 -> (int) value;
+      default -> value;
+    };
   }
 
   public static Object negate(final PgType type, final Object a) {

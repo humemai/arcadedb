@@ -109,7 +109,7 @@ public sealed interface TableReference extends Node {
    * @param using     the column names of {@code USING (a, b)}, empty for a join with {@code ON}
    */
   record Join(SourcePosition position, TableReference left, JoinType type, TableReference right, Expression condition,
-              List<Name> using) implements TableReference {
+              List<Name> using, boolean natural) implements TableReference {
     public Join {
       Objects.requireNonNull(position, "position");
       Objects.requireNonNull(left, "left");
@@ -120,6 +120,15 @@ public sealed interface TableReference extends Node {
         throw new IllegalArgumentException("A join has an ON condition or a USING list");
       if (condition != null && !using.isEmpty())
         throw new IllegalArgumentException("A join has an ON condition or a USING list, not both");
+    }
+
+    /**
+     * A join with a {@code USING} list or an {@code ON} condition. A {@code NATURAL} join has the condition {@code true}, and the
+     * planner reads its {@code USING} list off the columns of the two sides.
+     */
+    public Join(final SourcePosition position, final TableReference left, final JoinType type, final TableReference right,
+        final Expression condition, final List<Name> using) {
+      this(position, left, type, right, condition, using, false);
     }
 
     /** A join with an {@code ON} condition. */

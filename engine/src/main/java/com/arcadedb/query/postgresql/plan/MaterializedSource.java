@@ -52,6 +52,11 @@ final class MaterializedSource implements RelationSource {
       return plan;
     }
 
+    /** Replaces the rows: the rows of the last round, which the recursive term of a recursive query reads through its name. */
+    synchronized void set(final List<Object[]> kept) {
+      this.rows = kept;
+    }
+
     synchronized List<Object[]> rows() {
       if (rows == null)
         rows = plan.rows(new BuildMemory(capBytes, holder, "the rows are kept in memory and do not spill to disk; narrow "

@@ -27,9 +27,14 @@ import java.util.Objects;
  * {@code WITH RECURSIVE}, MERGE in a {@code WITH}, and {@code SEARCH} and {@code CYCLE} are refused with SQLSTATE 0A000.
  *
  * @param ctes the common table expressions in the order written, at least one; a later one can read an earlier one
+ * @param recursive whether {@code RECURSIVE} is written: a query may then read its own name from its second term (fork issue #498)
  * @param body a {@link SelectStatement}, a {@link SetOperationStatement} or a {@link WithStatement}: the query the names are for
  */
-public record WithStatement(SourcePosition position, List<Cte> ctes, Statement body) implements Statement {
+public record WithStatement(SourcePosition position, List<Cte> ctes, Statement body, boolean recursive) implements Statement {
+  public WithStatement(final SourcePosition position, final List<Cte> ctes, final Statement body) {
+    this(position, ctes, body, false);
+  }
+
   /**
    * One common table expression.
    *
