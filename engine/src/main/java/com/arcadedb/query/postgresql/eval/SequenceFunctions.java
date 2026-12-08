@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.postgresql.eval;
 
+import com.arcadedb.query.postgresql.PostgreSQLUndefinedColumnException;
 import com.arcadedb.query.postgresql.PostgreSQLUndefinedTableException;
 import com.arcadedb.query.postgresql.catalog.Identifier;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
@@ -59,8 +60,8 @@ final class SequenceFunctions {
     if (table == null)
       throw new PostgreSQLUndefinedTableException(tableName);
     if (table.listedColumns().stream().noneMatch(column -> column.name().equals(columnName)))
-      throw new PostgreSQLEvaluationException("42703",
-          "column \"" + columnName + "\" of relation \"" + table.name() + "\" does not exist");
+      throw new PostgreSQLUndefinedColumnException(columnName, table.name(),
+          table.listedColumns().stream().map(column -> column.name()).toList(), false);
     final RegClass.Sequence sequence = RegClass.sequenceOf(table, columnName);
     return sequence == null ? null : RelationalCatalog.SCHEMA + "." + RegClass.printed(sequence.name());
   }
