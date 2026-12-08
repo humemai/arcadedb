@@ -1919,6 +1919,8 @@ public final class ExpressionCompiler {
     final PgType innerType = columnTypes.get(0);
     final Evaluable operand = untyped ? implicit(resolved, innerType) : resolved;
     final boolean negated = e.negated();
+    if (e.comparison() != null)
+      return quantifiedSubquery(e, operand, innerType, columnTypeNames.get(0), subquery, correlated);
 
     // the comparison of the operand with a row, typed as PostgreSQL types "operand = value"
     final Evaluable equal = comparison(Expression.BinaryOperator.EQUAL, new Evaluable.Slot(operand.type(), operand.typeName(), 0),
@@ -1956,6 +1958,34 @@ public final class ExpressionCompiler {
           unknown = true;
       }
       return unknown ? null : (Object) negated;
+    });
+  }
+
+  /**
+   * {@code operand op ANY (subquery)} and {@code operand op ALL (subquery)} for a comparison operator other than the ones that are
+   * {@code IN} and {@code NOT IN} (fork issue #490), with the three-valued logic of PostgreSQL. {@code ANY}: true as soon as a row
+   * compares true, else {@code NULL} when a comparison was {@code NULL}, else false; no row is false. {@code ALL}: false as soon as a
+   * row compares false, else {@code NULL} when a comparison was {@code NULL}, else true; no row is true.
+   */
+  private Evaluable quantifiedSubquery(final Expression.InSubquery e, final Evaluable operand, final PgType innerType,
+      final String innerTypeName, final Subquery subquery, final SubqueryPlanner.CorrelatedRows correlated) {
+    final Evaluable compare = comparison(e.comparison(), new Evaluable.Slot(operand.type(), operand.typeName(), 0),
+        new Evaluable.Slot(innerType, innerTypeName, 1));
+    final boolean all = e.all();
+    return new Evaluable.Node(PgType.BOOL, row -> {
+      final Object value = operand.eval(row);
+      final List<Object[]> rows = correlated != null ? correlated.rows(row) : subquery.rows();
+      boolean unknown = false;
+      final Object[] pair = new Object[] { value, null };
+      for (final Object[] inner : rows) {
+        pair[1] = inner[0];
+        final Object result = compare.eval(pair);
+        if (result == null)
+          unknown = true;
+        else if (Boolean.TRUE.equals(result) != all)
+          return !all;
+      }
+      return unknown ? null : (Object) all;
     });
   }
 

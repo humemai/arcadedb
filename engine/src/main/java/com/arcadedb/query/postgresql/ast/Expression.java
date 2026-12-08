@@ -289,14 +289,26 @@ public sealed interface Expression extends Node {
    * {@code a_expr [NOT] IN (select)}: true when the operand equals a row of the subquery, with the three-valued logic of
    * PostgreSQL: {@code NULL} when no row is equal and a comparison was {@code NULL}, false for an empty subquery.
    *
-   * @param query   a {@link SelectStatement}, a {@link SetOperationStatement} or a {@link WithStatement} that has one column
-   * @param negated true for {@code NOT IN}
+   * <p>With a {@code comparison}, it is {@code operand op ANY (select)} or {@code operand op ALL (select)} for any comparison
+   * operator (fork issue #490): {@code ANY} is true when a row compares true, {@code NULL} when none does and a comparison was
+   * {@code NULL}, false otherwise (and for no row); {@code ALL} is false when a row compares false, {@code NULL} when none does and
+   * a comparison was {@code NULL}, true otherwise (and for no row).
+   *
+   * @param query      a {@link SelectStatement}, a {@link SetOperationStatement} or a {@link WithStatement} that has one column
+   * @param negated    true for {@code NOT IN}; false for a quantified comparison
+   * @param comparison the operator of {@code op ANY} and {@code op ALL} that is no {@code IN} or {@code NOT IN}, else {@code null}
+   * @param all        true for {@code ALL}, with a {@code comparison}
    */
-  record InSubquery(SourcePosition position, Expression operand, Statement query, boolean negated) implements Expression {
+  record InSubquery(SourcePosition position, Expression operand, Statement query, boolean negated, BinaryOperator comparison,
+                    boolean all) implements Expression {
     public InSubquery {
       Objects.requireNonNull(position, "position");
       Objects.requireNonNull(operand, "operand");
       Objects.requireNonNull(query, "query");
+    }
+
+    public InSubquery(final SourcePosition position, final Expression operand, final Statement query, final boolean negated) {
+      this(position, operand, query, negated, null, false);
     }
   }
 
