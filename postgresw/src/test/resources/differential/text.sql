@@ -50,3 +50,9 @@ SELECT 'it''s', E'tab\there', $$dollar 'quoted'$$, U&'caf\00e9'
 SELECT quote_ident('Mixed Case'), quote_literal('it''s'), quote_nullable(NULL)
 --@ text-25 REFUSED-EXPECTED issue:#479 the text function is refused with 0A000
 SELECT starts_with('hello', 'he'), 'hello' ^@ 'he', 'abc' SIMILAR TO 'a%'
+--@ text-26 SAME
+SELECT substring('foobar' from 'o(.)b'), substring('foobar', 'o+'), substring('foobar' from 'x'), substring('foobar' from 'o.b'), substring('foobar' from '(x)?o')
+--@ text-27 SAME
+SELECT substring(name from '^[A-Z]'), substring(email, '@(.*)$'), substring(name, 2), substring(name from 2 for 2) FROM customers ORDER BY id
+--@ text-28 SAME
+SELECT substring(NULL::text, 'a'), substring('abc', NULL::text), substring('abc' from '\w+$')
