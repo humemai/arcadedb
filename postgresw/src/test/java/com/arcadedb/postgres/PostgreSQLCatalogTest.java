@@ -245,8 +245,11 @@ class PostgreSQLCatalogTest extends PostgresWireProtocolTestBase {
     try (final Connection connection = connect(LANGUAGE_OPTION)) {
       assertThat(query(connection, "SELECT conname, pg_catalog.pg_get_constraintdef(oid, true) FROM pg_catalog.pg_constraint "
           + "WHERE conrelid = 'works_at'::regclass ORDER BY conname")).containsExactly("works_at_pkey|PRIMARY KEY (rid)",
+          "works_at_rid_not_null|NOT NULL rid",
           "works_at_source_id_fkey|FOREIGN KEY (source_id) REFERENCES person(rid) ON DELETE CASCADE",
-          "works_at_target_id_fkey|FOREIGN KEY (target_id) REFERENCES company(rid) ON DELETE CASCADE");
+          "works_at_source_id_not_null|NOT NULL source_id",
+          "works_at_target_id_fkey|FOREIGN KEY (target_id) REFERENCES company(rid) ON DELETE CASCADE",
+          "works_at_target_id_not_null|NOT NULL target_id");
       assertThat(query(connection, "SELECT conname, pg_catalog.pg_get_constraintdef(oid, true) FROM pg_catalog.pg_constraint "
           + "WHERE conname = 'orders_buyer_fkey'")).containsExactly(
           "orders_buyer_fkey|FOREIGN KEY (buyer) REFERENCES person(rid) NOT ENFORCED");

@@ -49,7 +49,7 @@ public final class NotNullConstraints {
   public record NotNull(String name, String column, String declaring, boolean local, int inheritedCount) {
     /** The expression {@code information_schema.check_constraints} shows. */
     public String clause() {
-      return CheckClause.written(column) + " IS NOT NULL";
+      return column + " IS NOT NULL";
     }
   }
 
