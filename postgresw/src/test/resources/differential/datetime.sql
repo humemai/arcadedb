@@ -44,7 +44,7 @@ SELECT TIMESTAMPTZ '2024-03-15 13:45:10+02', TIMESTAMPTZ '2024-03-15 13:45:10+02
 SELECT INTERVAL '90 minutes', INTERVAL '1 year 2 months', justify_hours(INTERVAL '50 hours'), extract(epoch FROM INTERVAL '1 hour')
 --@ datetime-22 SAME
 SELECT date '2024-03-15' < date '2024-03-16', timestamp '2024-03-15 00:00' = date '2024-03-15', (DATE '2024-01-01', DATE '2024-02-01') OVERLAPS (DATE '2024-01-15', DATE '2024-03-01')
---@ datetime-23 REFUSED-EXPECTED issue:#489 a set-returning function in a select list is refused
+--@ datetime-23 REFUSED-EXPECTED issue:#489 a set-returning function inside a cast in a select list is refused
 SELECT generate_series(DATE '2024-01-01', DATE '2024-01-04', INTERVAL '1 day')::date
 --@ datetime-24 SAME
 SELECT date_trunc('week', TIMESTAMP '2024-03-15 13:45:10'), isfinite(DATE '2024-03-15')

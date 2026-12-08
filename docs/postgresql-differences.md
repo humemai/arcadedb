@@ -248,7 +248,7 @@ Fork issue [#390](https://github.com/humemai/arcadedb/issues/390), `JsonPathTest
 | Item methods (`.size()`, `.type()`, `.double()`, `.datetime()`, and the others), arithmetic, `**`, ranges (`[0 to 2]`), `like_regex`, `is unknown` | run | `0A000`, with what to write instead |
 | The type `jsonpath` | a type of its own | a cast to `jsonpath` checks the path and keeps it as `text`, and a `text` path is taken where PostgreSQL wants `jsonpath` |
 | The `_tz` functions | run | `0A000` |
-| `jsonb_path_query` beside another function that returns rows in a select list | runs | `0A000`: write it in `FROM` |
+| `jsonb_path_query`, `generate_series`, `jsonb_array_elements` and the other functions that return rows, beside another function that returns rows in a select list | run in step, the shorter padded with `NULL` | `0A000`: write one of them in `FROM` |
 
 ### ALTER TABLE
 

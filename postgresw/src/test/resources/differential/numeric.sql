@@ -24,7 +24,7 @@ SELECT '12'::int + 1, '1.5'::numeric * 2, 3::text || 'x', 4.0::int, 4.6::int, 4.
 SELECT price, price * 1.21 AS with_vat, round(price * 1.21, 2) AS rounded FROM products WHERE id <= 4 ORDER BY id
 --@ numeric-12 SAME
 SELECT sum(price), avg(price), sum(price) / count(*) FROM products
---@ numeric-13 REFUSED-EXPECTED issue:#489 a set-returning function in a select list is refused
+--@ numeric-13 SAME
 SELECT generate_series(1, 5)
 --@ numeric-14 SAME
 SELECT n, n * n AS sq FROM generate_series(1, 5) AS n ORDER BY n DESC
