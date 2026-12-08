@@ -38,7 +38,13 @@ import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Property;
+import com.arcadedb.schema.TimeSeriesType;
 import com.arcadedb.schema.Type;
+import com.arcadedb.database.MutableDocument;
+import com.arcadedb.engine.timeseries.TimeSeriesEngine;
+import com.arcadedb.engine.timeseries.TimeSeriesGateway;
+import com.arcadedb.security.SecurityDatabaseUser;
+import java.io.IOException;
 
 import java.math.BigDecimal;
 import java.util.ArrayList;
@@ -471,6 +477,8 @@ public final class TableSource implements RelationSource {
   }
 
   private Iterator<Document> scan() {
+    if (table.documentType() instanceof TimeSeriesType timeSeries)
+      return samples(timeSeries);
     if (table.kind() == Table.Kind.EDGE && table.edgeScan() == Table.EdgeScan.VERTEX_WALK)
       return walk();
     final Iterator<Record> records = database.iterateType(table.name(), !only);
@@ -483,6 +491,39 @@ public final class TableSource implements RelationSource {
       @Override
       public Document next() {
         return (Document) records.next();
+      }
+    };
+  }
+
+  /**
+   * The samples of a time series type, each as a document that is not stored (fork issue #36). The engine hands over a row of the
+   * timestamp and then the other columns in the order of the schema; the whole series is read, and the planner's filter on top
+   * keeps the answer right. A bound on the timestamp is not pushed into the engine yet.
+   */
+  private Iterator<Document> samples(final TimeSeriesType type) {
+    final TimeSeriesEngine engine = ((com.arcadedb.schema.LocalTimeSeriesType) type).getEngine(SecurityDatabaseUser.ACCESS.READ_RECORD);
+    if (engine == null)
+      throw new PostgreSQLEvaluationException("55000", "The time series engine of \"" + type.getName() + "\" is not available");
+    final List<String> names = TimeSeriesGateway.columnNames(type.getTsColumns(), null);
+    final Iterator<Object[]> rows;
+    try {
+      rows = engine.iterateQuery(Long.MIN_VALUE, Long.MAX_VALUE, null, null);
+    } catch (final IOException e) {
+      throw new PostgreSQLEvaluationException("XX000", "The samples of \"" + type.getName() + "\" cannot be read: " + e.getMessage());
+    }
+    return new Iterator<>() {
+      @Override
+      public boolean hasNext() {
+        return rows.hasNext();
+      }
+
+      @Override
+      public Document next() {
+        final Object[] row = rows.next();
+        final MutableDocument sample = database.newDocument(type.getName());
+        for (int i = 0; i < names.size() && i < row.length; i++)
+          sample.set(names.get(i), row[i]);
+        return sample;
       }
     };
   }
