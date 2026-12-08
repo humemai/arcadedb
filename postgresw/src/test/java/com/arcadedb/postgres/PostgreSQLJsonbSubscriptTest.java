@@ -83,7 +83,7 @@ class PostgreSQLJsonbSubscriptTest extends PostgreSQLSideBySideTestBase {
           sameValues(postgres, arcade, query);
         // what cannot be subscripted, and what the language does not read yet
         sameError(postgres, arcade, "SELECT id[1] FROM docs", "42804");
-        refused(arcade, "SELECT (ARRAY[1, 2])[1]", "Select the whole array");
+        sameValues(postgres, arcade, "SELECT (ARRAY[1, 2])[1]");
         refused(arcade, "SELECT data[1:2] FROM docs", "");
         assertThat(failures).as(String.join("\n", failures)).isEmpty();
       }
