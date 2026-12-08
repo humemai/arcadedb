@@ -900,20 +900,19 @@ groupClause
   : GROUP BY unsupportedGroupByQuantifier? items+=groupByItem (COMMA items+=groupByItem)*
   ;
 
+// ROLLUP, CUBE, GROUPING SETS and () (fork issue #485): a composite element (a, b) is read as a row by aExpr and unpacked by the builder
 groupByItem
-  : unsupportedGroupingSet
-  | aExpr
+  : ROLLUP LPAREN elements+=aExpr (COMMA elements+=aExpr)* RPAREN                          # rollupGroupItem
+  | CUBE LPAREN elements+=aExpr (COMMA elements+=aExpr)* RPAREN                            # cubeGroupItem
+  | GROUPING SETS LPAREN sets+=groupByItem (COMMA sets+=groupByItem)* RPAREN                # groupingSetsGroupItem
+  | LPAREN RPAREN                                                                          # emptyGroupItem
+  | aExpr                                                                                  # plainGroupItem
   ;
+
 
 unsupportedGroupByQuantifier
   : ALL
   | DISTINCT
-  ;
-
-unsupportedGroupingSet
-  : (ROLLUP | CUBE) parenGroup
-  | GROUPING SETS parenGroup
-  | LPAREN RPAREN
   ;
 
 havingClause
@@ -1059,6 +1058,7 @@ cExpr
   // (a, b): read in a comparison of two rows and in IN with a list of rows; refused everywhere else by the tree builder
   | LPAREN items+=aExpr (COMMA items+=aExpr)+ RPAREN                          # implicitRowExpr
   | LPAREN aExpr unsupportedRowComma RPAREN                                   # unsupportedRowExpr
+  | GROUPING LPAREN exprList RPAREN                                              # groupingCallExpr
   | caseExpr                                                                   # caseExprAlt
   | CAST LPAREN aExpr AS typename RPAREN                                       # castExpr
   | funcApplication filterClause? overClause                                   # windowCallExpr
@@ -1123,7 +1123,6 @@ unsupportedPrimary
   | EXISTS parenGroup
   | ARRAY (bracketGroup | parenGroup)
   | ROW parenGroup
-  | GROUPING parenGroup
   | SYSTEM_USER
   | COLLATION FOR parenGroup
   | (OVERLAY | NORMALIZE | TREAT | XMLCONCAT | XMLELEMENT | XMLEXISTS | XMLFOREST | XMLPARSE | XMLPI | XMLROOT | XMLSERIALIZE

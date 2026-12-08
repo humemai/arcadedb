@@ -355,8 +355,19 @@ public final class SelectPlan implements QueryPlan {
     /** The columns that the keys determine through a primary key: a group row holds them after the aggregates. */
     private final Evaluable[]          determined;
     private final long                 capBytes;
+    /**
+     * The grouping sets of {@code ROLLUP}, {@code CUBE} and {@code GROUPING SETS}, as the indexes of the keys each one groups by, or
+     * {@code null} for a plain {@code GROUP BY}. The group row then ends with the ordinal of its set (read by {@code GROUPING}).
+     */
+    private final int[][]                sets;
 
     GroupStage(final Evaluable[] keys, final List<AggregateSpec> specs, final Evaluable[] determined, final long capBytes) {
+      this(keys, specs, determined, capBytes, null);
+    }
+
+    GroupStage(final Evaluable[] keys, final List<AggregateSpec> specs, final Evaluable[] determined, final long capBytes,
+        final int[][] sets) {
+      this.sets = sets;
       this.keys = keys;
       this.specs = List.copyOf(specs);
       this.determined = determined;
@@ -367,9 +378,9 @@ public final class SelectPlan implements QueryPlan {
       return keys.length;
     }
 
-    /** The values in a group row: the keys, the aggregates, and the columns that the keys determine. */
+    /** The values in a group row: the keys, the aggregates, the columns that the keys determine, and the ordinal of the set. */
     int rowWidth() {
-      return keys.length + specs.size() + determined.length;
+      return keys.length + specs.size() + determined.length + (sets == null ? 0 : 1);
     }
 
     int aggregateCount() {
@@ -388,6 +399,8 @@ public final class SelectPlan implements QueryPlan {
       final Map<List<Object>, Object[]> keyValues = new LinkedHashMap<>();
       final Map<List<Object>, Accumulator[]> accumulators = new LinkedHashMap<>();
       final Map<List<Object>, Object[]> determinedValues = new HashMap<>();
+      if (sets != null)
+        return groupsOfSets(rows, memory);
       while (rows.hasNext()) {
         final Object[] row = rows.next();
         final Object[] values = new Object[keys.length];
@@ -427,6 +440,60 @@ public final class SelectPlan implements QueryPlan {
         if (determined.length > 0)
           System.arraycopy(determinedValues.get(entry.getKey()), 0, row, keys.length + specs.size(), determined.length);
         out.add(row);
+      }
+      return out;
+    }
+
+    /**
+     * The groups of {@code GROUPING SETS}: each input row joins one group of every set, whose key is the set and the values of the
+     * keys in it (the others are {@code NULL} in the group row). A set that is empty has a group even when the input is, as the
+     * aggregates of a query with no {@code GROUP BY}. The rows come set by set, and the group row ends with the ordinal of its set.
+     */
+    private List<Object[]> groupsOfSets(final Iterator<Object[]> rows, final BuildMemory memory) {
+      final List<Map<List<Object>, Object[]>> keyValues = new ArrayList<>();
+      final List<Map<List<Object>, Accumulator[]>> accumulators = new ArrayList<>();
+      for (int s = 0; s < sets.length; s++) {
+        keyValues.add(new LinkedHashMap<>());
+        accumulators.add(new LinkedHashMap<>());
+      }
+      while (rows.hasNext()) {
+        final Object[] row = rows.next();
+        final Object[] all = new Object[keys.length];
+        for (int i = 0; i < keys.length; i++)
+          all[i] = keys[i].eval(row);
+        for (int s = 0; s < sets.length; s++) {
+          final Object[] values = new Object[keys.length];
+          for (final int index : sets[s])
+            values[index] = all[index];
+          final List<Object> key = distinctKey(values, values.length);
+          Accumulator[] group = accumulators.get(s).get(key);
+          if (group == null) {
+            if (sets[s].length > 0) {
+              memory.charge(values);
+              memory.chargeBytes(GROUP_BYTES + ACCUMULATOR_BYTES * specs.size());
+            }
+            group = newAccumulators();
+            accumulators.get(s).put(key, group);
+            keyValues.get(s).put(key, values);
+          }
+          for (int a = 0; a < specs.size(); a++)
+            group[a].addRow(specs.get(a), row, memory);
+        }
+      }
+      final List<Object[]> out = new ArrayList<>();
+      for (int s = 0; s < sets.length; s++) {
+        if (sets[s].length == 0 && accumulators.get(s).isEmpty()) {
+          accumulators.get(s).put(List.of(), newAccumulators());
+          keyValues.get(s).put(List.of(), new Object[keys.length]);
+        }
+        for (final Map.Entry<List<Object>, Accumulator[]> entry : accumulators.get(s).entrySet()) {
+          final Object[] row = new Object[keys.length + specs.size() + determined.length + 1];
+          System.arraycopy(keyValues.get(s).get(entry.getKey()), 0, row, 0, keys.length);
+          for (int a = 0; a < specs.size(); a++)
+            row[keys.length + a] = entry.getValue()[a].result();
+          row[row.length - 1] = s;
+          out.add(row);
+        }
       }
       return out;
     }

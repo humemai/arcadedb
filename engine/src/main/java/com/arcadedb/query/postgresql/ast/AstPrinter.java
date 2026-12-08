@@ -299,7 +299,8 @@ public final class AstPrinter {
     if (select.where() != null)
       text.append(" WHERE ").append(print(select.where()));
     if (!select.groupBy().isEmpty())
-      text.append(" GROUP BY ").append(printAll(select.groupBy()));
+      text.append(" GROUP BY ").append(select.groupBy().stream().map(item -> printGroupItem(item, false))
+          .collect(Collectors.joining(", ")));
     if (select.having() != null)
       text.append(" HAVING ").append(print(select.having()));
     if (!select.orderBy().isEmpty())
@@ -385,6 +386,31 @@ public final class AstPrinter {
     if (window.rowsFrame())
       parts.add("ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW");
     return String.join(" ", parts);
+  }
+
+  /**
+   * An item of {@code GROUP BY}: the calls of the names {@code $rollup}, {@code $cube}, {@code $sets} and {@code $row} are what the
+   * parser makes of {@code ROLLUP}, {@code CUBE}, {@code GROUPING SETS} and a composite element (fork issue #485).
+   */
+  private static String printGroupItem(final Expression item, final boolean inSets) {
+    if (item instanceof Expression.FunctionCall call && call.name().size() == 1 && call.over() == null) {
+      final String name = call.name().get(0).value();
+      final String inner = call.args().stream().map(argument -> printGroupItem(argument, "$sets".equals(name)))
+          .collect(Collectors.joining(", "));
+      switch (name) {
+      case "$rollup":
+        return "ROLLUP (" + inner + ")";
+      case "$cube":
+        return "CUBE (" + inner + ")";
+      case "$sets":
+        return "GROUPING SETS (" + inner + ")";
+      case "$row":
+        return "(" + call.args().stream().map(AstPrinter::print).collect(Collectors.joining(", ")) + ")";
+      default:
+        break;
+      }
+    }
+    return print(item);
   }
 
   private static String printAll(final List<Expression> expressions) {

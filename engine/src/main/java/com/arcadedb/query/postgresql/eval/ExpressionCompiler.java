@@ -273,7 +273,7 @@ public final class ExpressionCompiler {
           "json_object_agg", "bool_and", "bool_or", "every", "bit_and", "bit_or", "bit_xor", "variance", "var_samp", "var_pop",
           "stddev", "stddev_samp", "stddev_pop", "corr", "covar_pop", "covar_samp", "regr_slope", "regr_intercept", "regr_r2",
           "regr_count", "regr_avgx", "regr_avgy", "regr_sxx", "regr_syy", "regr_sxy", "any_value", "percentile_cont within group",
-          "percentile_disc within group", "mode within group" -> true;
+          "percentile_disc within group", "mode within group", "grouping" -> true;
       default -> false;
     };
   }
