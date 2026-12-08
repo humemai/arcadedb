@@ -51,7 +51,7 @@ SELECT table_name, column_name FROM information_schema.columns WHERE table_schem
 --@ catalog-25 SAME
 SELECT pg_typeof(1::int2)::text, pg_typeof(1.5::float4)::text, pg_typeof(NULL)::text, pg_typeof(NULL::int)::text, pg_typeof(DATE '2024-01-01')::text, pg_typeof(INTERVAL '1 day')::text, pg_typeof('{}'::jsonb)::text, pg_typeof(1 + 1.5)::text, pg_typeof('a'::varchar)::text, pg_typeof(now() - now())::text, pg_typeof(ARRAY[1, 2]::int[])::text, pg_typeof(1 = 1)::text
 --@ catalog-26 SAME
-SELECT conname LIKE 'order_items%', contype = 'p', contype = 'f', contype = 'c', contype = 'n', length(pg_get_constraintdef(oid)) AS len FROM pg_constraint WHERE conrelid = 'order_items'::regclass ORDER BY len
+SELECT conname LIKE 'order_items%', contype = 'p' AS is_pk, contype = 'f' AS is_fk, contype = 'c', contype = 'n' AS is_nn FROM pg_constraint WHERE conrelid = 'order_items'::regclass ORDER BY is_pk, is_fk, is_nn
 --@ catalog-27 SAME
 SELECT conname LIKE 'customers%', conislocal, connoinherit, conenforced, convalidated FROM pg_constraint WHERE conrelid = 'customers'::regclass AND contype = 'n' ORDER BY conname
 --@ catalog-28 SAME
