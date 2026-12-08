@@ -466,10 +466,10 @@ strings:394	ok	inside	-	SELECT POSITION('\\x33'::bytea IN '\\x1122'::bytea) = 0 
 strings:395	ok	inside	-	SELECT POSITION(''::bytea IN '\\x1122'::bytea) = 1 AS "1"	src/test/regress/sql/strings.sql:395; src/test/regress/expected/strings.out:1444	-
 strings:396	ok	inside	-	SELECT POSITION('\\x22'::bytea IN '\\x1122'::bytea) = 2 AS "2"	src/test/regress/sql/strings.sql:396; src/test/regress/expected/strings.out:1450	-
 strings:397	ok	inside	-	SELECT POSITION('\\x5678'::bytea IN '\\x1234567890'::bytea) = 3 AS "3"	src/test/regress/sql/strings.sql:397; src/test/regress/expected/strings.out:1456	-
-strings:400	ok	outside	-	SELECT OVERLAY('abcdef' PLACING '45' FROM 4) AS "abc45f"	src/test/regress/sql/strings.sql:400; src/test/regress/expected/strings.out:1463	-
-strings:402	ok	outside	-	SELECT OVERLAY('yabadoo' PLACING 'daba' FROM 5) AS "yabadaba"	src/test/regress/sql/strings.sql:402; src/test/regress/expected/strings.out:1469	-
-strings:404	ok	outside	-	SELECT OVERLAY('yabadoo' PLACING 'daba' FROM 5 FOR 0) AS "yabadabadoo"	src/test/regress/sql/strings.sql:404; src/test/regress/expected/strings.out:1475	-
-strings:406	ok	outside	-	SELECT OVERLAY('babosa' PLACING 'ubb' FROM 2 FOR 4) AS "bubba"	src/test/regress/sql/strings.sql:406; src/test/regress/expected/strings.out:1481	-
+strings:400	ok	inside	-	SELECT OVERLAY('abcdef' PLACING '45' FROM 4) AS "abc45f"	src/test/regress/sql/strings.sql:400; src/test/regress/expected/strings.out:1463	-
+strings:402	ok	inside	-	SELECT OVERLAY('yabadoo' PLACING 'daba' FROM 5) AS "yabadaba"	src/test/regress/sql/strings.sql:402; src/test/regress/expected/strings.out:1469	-
+strings:404	ok	inside	-	SELECT OVERLAY('yabadoo' PLACING 'daba' FROM 5 FOR 0) AS "yabadabadoo"	src/test/regress/sql/strings.sql:404; src/test/regress/expected/strings.out:1475	-
+strings:406	ok	inside	-	SELECT OVERLAY('babosa' PLACING 'ubb' FROM 2 FOR 4) AS "bubba"	src/test/regress/sql/strings.sql:406; src/test/regress/expected/strings.out:1481	-
 strings:415	ok	inside	-	SELECT 'hawkeye' LIKE 'h%' AS "true"	src/test/regress/sql/strings.sql:415; src/test/regress/expected/strings.out:1493	-
 strings:416	ok	inside	-	SELECT 'hawkeye' NOT LIKE 'h%' AS "false"	src/test/regress/sql/strings.sql:416; src/test/regress/expected/strings.out:1499	-
 strings:418	ok	inside	-	SELECT 'hawkeye' LIKE 'H%' AS "false"	src/test/regress/sql/strings.sql:418; src/test/regress/expected/strings.out:1505	-
@@ -669,9 +669,9 @@ strings:896	ok	inside	-	SELECT trim(trailing E'\\\\000'::bytea from E'\\\\000Tom
 strings:897	ok	inside	-	SELECT btrim(E'\\\\000trim\\\\000'::bytea, E'\\\\000'::bytea)	src/test/regress/sql/strings.sql:897; src/test/regress/expected/strings.out:2865	-
 strings:898	ok	inside	-	SELECT btrim(''::bytea, E'\\\\000'::bytea)	src/test/regress/sql/strings.sql:898; src/test/regress/expected/strings.out:2871	-
 strings:899	ok	inside	-	SELECT btrim(E'\\\\000trim\\\\000'::bytea, ''::bytea)	src/test/regress/sql/strings.sql:899; src/test/regress/expected/strings.out:2877	-
-strings:900	ok	outside	-	SELECT encode(overlay(E'Th\\\\000omas'::bytea placing E'Th\\\\001omas'::bytea from 2),'escape')	src/test/regress/sql/strings.sql:900; src/test/regress/expected/strings.out:2883	-
-strings:901	ok	outside	-	SELECT encode(overlay(E'Th\\\\000omas'::bytea placing E'\\\\002\\\\003'::bytea from 8),'escape')	src/test/regress/sql/strings.sql:901; src/test/regress/expected/strings.out:2889	-
-strings:902	ok	outside	-	SELECT encode(overlay(E'Th\\\\000omas'::bytea placing E'\\\\002\\\\003'::bytea from 5 for 3),'escape')	src/test/regress/sql/strings.sql:902; src/test/regress/expected/strings.out:2895	-
+strings:900	ok	inside	-	SELECT encode(overlay(E'Th\\\\000omas'::bytea placing E'Th\\\\001omas'::bytea from 2),'escape')	src/test/regress/sql/strings.sql:900; src/test/regress/expected/strings.out:2883	-
+strings:901	ok	inside	-	SELECT encode(overlay(E'Th\\\\000omas'::bytea placing E'\\\\002\\\\003'::bytea from 8),'escape')	src/test/regress/sql/strings.sql:901; src/test/regress/expected/strings.out:2889	-
+strings:902	ok	inside	-	SELECT encode(overlay(E'Th\\\\000omas'::bytea placing E'\\\\002\\\\003'::bytea from 5 for 3),'escape')	src/test/regress/sql/strings.sql:902; src/test/regress/expected/strings.out:2895	-
 strings:904	ok	inside	-	SELECT bit_count('\\x1234567890'::bytea)	src/test/regress/sql/strings.sql:904; src/test/regress/expected/strings.out:2901	-
 strings:906	ok	inside	-	SELECT unistr('\\0064at\\+0000610')	src/test/regress/sql/strings.sql:906; src/test/regress/expected/strings.out:2907	-
 strings:907	ok	inside	-	SELECT unistr('d\\u0061t\\U000000610')	src/test/regress/sql/strings.sql:907; src/test/regress/expected/strings.out:2913	-

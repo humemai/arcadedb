@@ -1430,6 +1430,13 @@ final class AstBuilder {
     if (context instanceof PositionExprContext e)
       // position(substring IN string) is position(string, substring), as in gram.y
       return catalogFunction(e.getStart(), "position", List.of(bExpression(e.r), bExpression(e.l)));
+    if (context instanceof OverlayExprContext e) {
+      // overlay(s PLACING r FROM n FOR m) is pg_catalog.overlay(s, r, n, m)
+      final List<Expression> arguments = new ArrayList<>(List.of(expression(e.s), expression(e.r), expression(e.n)));
+      if (e.m != null)
+        arguments.add(expression(e.m));
+      return catalogFunction(e.getStart(), "overlay", arguments);
+    }
     if (context instanceof SubstringFromExprContext e)
       return catalogFunction(e.getStart(), "substring", substringArguments(e.substrList()));
     if (context instanceof SubstringCallExprContext e) {

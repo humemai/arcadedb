@@ -2788,6 +2788,20 @@ public final class ExpressionCompiler {
     });
   }
 
+  /** {@link #strictCall} with a type name that says more than the type: an array of text is {@code _text}. */
+  private static Evaluable strictCall(final PgType type, final String typeName, final Evaluable[] arguments,
+      final Function<Object[], Object> function) {
+    return new Evaluable.Node(type, typeName == null ? type.typeName() : typeName, row -> {
+      final Object[] values = new Object[arguments.length];
+      for (int i = 0; i < values.length; i++) {
+        values[i] = arguments[i].eval(row);
+        if (values[i] == null)
+          return null;
+      }
+      return function.apply(values);
+    }, arguments);
+  }
+
   /** A function that returns {@code NULL} when an argument is {@code NULL}. */
   private static Evaluable strictCall(final PgType type, final Evaluable[] arguments, final Function<Object[], Object> function) {
     return new Evaluable.Node(type, row -> {
@@ -3015,6 +3029,67 @@ public final class ExpressionCompiler {
     }
     case "regexp_replace":
       return regexpReplace(name, args);
+    case "regexp_match":
+    case "regexp_count":
+    case "regexp_instr":
+    case "regexp_substr":
+    case "regexp_split_to_array":
+      return regexpFunction(name, args);
+    case "overlay": {
+      final Evaluable[] a = args.length == 4 ? arguments(name, args, text, text, int4, int4) : arguments(name, args, text, text, int4);
+      return strictCall(text, a, v -> TextFunctions.overlay((String) v[0], (String) v[1], (Integer) v[2],
+          v.length > 3 ? (Integer) v[3] : null));
+    }
+    case "quote_ident": {
+      final Evaluable[] a = arguments(name, args, text);
+      return strictCall(text, a, v -> TextFunctions.quoteIdent((String) v[0]));
+    }
+    case "quote_literal": {
+      final Evaluable[] a = arguments(name, args, text);
+      return strictCall(text, a, v -> TextFunctions.quoteLiteral((String) v[0]));
+    }
+    case "quote_nullable": {
+      // not strict: NULL is the text NULL
+      final Evaluable[] a = arguments(name, args, text);
+      return new Evaluable.Node(text, row -> {
+        final Object value = a[0].eval(row);
+        return value == null ? "NULL" : TextFunctions.quoteLiteral((String) value);
+      }, a);
+    }
+    case "bit_length": {
+      if (args.length == 1 && args[0].type() == PgType.BYTEA)
+        return strictCall(int4, args, v -> ((byte[]) v[0]).length * 8);
+      final Evaluable[] a = arguments(name, args, text);
+      return strictCall(int4, a, v -> Text.octetLength((String) v[0]) * 8);
+    }
+    case "encode": {
+      final Evaluable[] a = arguments(name, args, PgType.BYTEA, text);
+      return strictCall(text, a, v -> TextFunctions.encode((byte[]) v[0], (String) v[1]));
+    }
+    case "decode": {
+      final Evaluable[] a = arguments(name, args, text, text);
+      return strictCall(PgType.BYTEA, a, v -> TextFunctions.decode((String) v[0], (String) v[1]));
+    }
+    case "convert_from": {
+      final Evaluable[] a = arguments(name, args, PgType.BYTEA, text);
+      return strictCall(text, a, v -> {
+        TextFunctions.requireUtf8((String) v[1]);
+        return new String((byte[]) v[0], StandardCharsets.UTF_8);
+      });
+    }
+    case "convert_to": {
+      final Evaluable[] a = arguments(name, args, text, text);
+      return strictCall(PgType.BYTEA, a, v -> {
+        TextFunctions.requireUtf8((String) v[1]);
+        return ((String) v[0]).getBytes(StandardCharsets.UTF_8);
+      });
+    }
+    case "sha256":
+    case "sha512": {
+      final Evaluable[] a = arguments(name, args, PgType.BYTEA);
+      final String algorithm = name.equals("sha256") ? "SHA-256" : "SHA-512";
+      return strictCall(PgType.BYTEA, a, v -> TextFunctions.sha(algorithm, (byte[]) v[0]));
+    }
     case "string_to_array":
     case "array_to_string":
     case "array_length":
@@ -3327,6 +3402,44 @@ public final class ExpressionCompiler {
    * as PostgreSQL resolves the call. The pattern reads as {@code ~} reads it ({@link Text#regex}), the flags as
    * {@link Text#regexFlags} says. Without {@code n}, the flag {@code g} replaces every match and its absence the first.
    */
+  /** {@code regexp_match}, {@code regexp_count}, {@code regexp_instr}, {@code regexp_substr} and {@code regexp_split_to_array}. */
+  private static Evaluable regexpFunction(final String name, final Evaluable[] args) {
+    final PgType text = PgType.TEXT;
+    final PgType int4 = PgType.INT4;
+    final PgType[] all = switch (name) {
+      case "regexp_match", "regexp_split_to_array" -> new PgType[] { text, text, text };
+      case "regexp_count" -> new PgType[] { text, text, int4, text };
+      case "regexp_instr" -> new PgType[] { text, text, int4, int4, int4, text, int4 };
+      default -> new PgType[] { text, text, int4, int4, text, int4 };
+    };
+    if (args.length < 2 || args.length > all.length)
+      throw PostgreSQLEvaluationException.noFunction(name, types(args));
+    final Evaluable[] a = arguments(name, args, java.util.Arrays.copyOf(all, args.length));
+    final int flagsAt = switch (name) {
+      case "regexp_match", "regexp_split_to_array" -> 2;
+      case "regexp_count" -> 3;
+      case "regexp_instr" -> 5;
+      default -> 4;
+    };
+    final boolean list = name.equals("regexp_match") || name.equals("regexp_split_to_array");
+    final PgType result = list ? PgType.ARRAY : name.equals("regexp_substr") ? text : int4;
+    final Function<Object[], Object> run = v -> {
+      final String flags = v.length > flagsAt ? (String) v[flagsAt] : null;
+      final Pattern pattern = TextFunctions.pattern((String) v[1], flags, !name.equals("regexp_match"), name);
+      final String source = (String) v[0];
+      return switch (name) {
+        case "regexp_match" -> TextFunctions.match(source, pattern);
+        case "regexp_split_to_array" -> TextFunctions.split(source, pattern);
+        case "regexp_count" -> TextFunctions.count(source, pattern, v.length > 2 ? (Integer) v[2] : 1);
+        case "regexp_instr" -> TextFunctions.instr(source, pattern, v.length > 2 ? (Integer) v[2] : 1, v.length > 3 ? (Integer) v[3] : 1,
+            v.length > 4 ? (Integer) v[4] : 0, v.length > 6 ? (Integer) v[6] : 0);
+        default -> TextFunctions.substr(source, pattern, v.length > 2 ? (Integer) v[2] : 1, v.length > 3 ? (Integer) v[3] : 1,
+            v.length > 5 ? (Integer) v[5] : 0);
+      };
+    };
+    return strictCall(result, list ? "_text" : null, a, run);
+  }
+
   private static Evaluable regexpReplace(final String name, final Evaluable[] args) {
     final PgType text = PgType.TEXT;
     final PgType int4 = PgType.INT4;
