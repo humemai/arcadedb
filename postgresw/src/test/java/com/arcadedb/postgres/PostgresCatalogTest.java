@@ -511,7 +511,7 @@ class PostgresCatalogTest {
   void theColumnsOfAnAnswerAreTypedFromItsValues() {
     final PostgresCatalog.Answer answer = resolve("SELECT relname, oid, relhasindex FROM pg_class");
 
-    assertThat(answer.columns.get("relname")).isEqualTo(PostgresType.VARCHAR);
+    assertThat(answer.columns.get("relname")).isEqualTo(PostgresType.NAME);
     assertThat(answer.columns.get("oid")).isEqualTo(PostgresType.INTEGER);
     assertThat(answer.columns.get("relhasindex")).isEqualTo(PostgresType.BOOLEAN);
   }

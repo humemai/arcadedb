@@ -531,7 +531,7 @@ public class PostgresCatalog {
   private static final Map<String, Map<String, PostgresType>> COLUMN_TYPES = new HashMap<>();
   /** The functions that answer text, not varchar (fork issue #502). */
   private static final Set<String> TEXT_FUNCTIONS = Set.of("format_type", "pg_get_constraintdef", "pg_get_indexdef", "pg_get_expr",
-      "pg_get_viewdef", "version", "current_setting");
+      "pg_get_viewdef", "version", "current_setting", PostgresCatalogExpression.KEYS_AS_TEXT);
 
   /**
    * The answer to a catalog query: the columns to announce, in the order the client projected them, and the

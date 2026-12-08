@@ -269,9 +269,9 @@ class PostgreSQLAsyncpgTest extends PostgresWireProtocolTestBase {
       assertThat(out).contains("language|\"postgresql\"",
           "join|[[\"Ada\", 100], [\"Ada\", 101], [\"Bo\", 102], [\"Di\", 103], [\"Di\", 104]]",
           "describe|[[\"name\", \"varchar\"], [\"age\", \"int4\"]]",
-          "constraints|[[\"company_cid_key\", \"u\"], [\"company_pkey\", \"p\"], [\"orders_buyer_fkey\", \"f\"], "
-              + "[\"orders_oid_key\", \"u\"], [\"orders_pkey\", \"p\"], [\"person_pid_key\", \"u\"], [\"person_pkey\", \"p\"], "
-              + "[\"works_at_pkey\", \"p\"], [\"works_at_source_id_fkey\", \"f\"], [\"works_at_target_id_fkey\", \"f\"]]",
+          "constraints|[[\"company_cid_key\", \"b'u'\"], [\"company_pkey\", \"b'p'\"], [\"orders_buyer_fkey\", \"b'f'\"], "
+              + "[\"orders_oid_key\", \"b'u'\"], [\"orders_pkey\", \"b'p'\"], [\"person_pid_key\", \"b'u'\"], [\"person_pkey\", \"b'p'\"], "
+              + "[\"works_at_pkey\", \"b'p'\"], [\"works_at_source_id_fkey\", \"b'f'\"], [\"works_at_target_id_fkey\", \"b'f'\"]]",
           "columns|[[\"rid\", \"text\"], [\"source_id\", \"text\"], [\"target_id\", \"text\"], [\"since\", \"int4\"]]",
           "tables|[[\"company\"], [\"orders\"], [\"person\"], [\"works_at\"]]",
           "crud|[\"INSERT 0 1\", \"UPDATE 1\", [[\"As\", 2]], \"DELETE 1\"]", "error|[\"42703\"]", "still usable|5",
