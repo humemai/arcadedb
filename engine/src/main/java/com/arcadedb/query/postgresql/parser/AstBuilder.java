@@ -1350,6 +1350,15 @@ final class AstBuilder {
     };
   }
 
+  /** {@code base[i]} or the slice {@code base[lower:upper]}. */
+  private Expression subscript(final Expression base, final SubscriptContext subscript) {
+    if (subscript.COLON() == null)
+      return new Expression.Subscript(position(subscript.getStart()), base, expression(subscript.index));
+    return new Expression.Subscript(position(subscript.getStart()), base,
+        subscript.lower == null ? null : expression(subscript.lower), true,
+        subscript.upper == null ? null : expression(subscript.upper));
+  }
+
   private Expression primary(final CExprContext context) {
     // a row is read only where two rows are compared; anywhere else it would be a value of a record type
     if (context instanceof ImplicitRowExprContext)
@@ -1365,13 +1374,13 @@ final class AstBuilder {
       Expression base = new Expression.ColumnRef(position(e.getStart()), parts.subList(0, parts.size() - 1),
           parts.get(parts.size() - 1));
       for (final SubscriptContext subscript : reference.subscripts)
-        base = new Expression.Subscript(position(subscript.getStart()), base, expression(subscript.index));
+        base = subscript(base, subscript);
       return base;
     }
     if (context instanceof ParenSubscriptExprContext e) {
       Expression base = expression(e.aExpr());
       for (final SubscriptContext subscript : e.subscripts)
-        base = new Expression.Subscript(position(subscript.getStart()), base, expression(subscript.index));
+        base = subscript(base, subscript);
       return base;
     }
     if (context instanceof ConstExprContext e)

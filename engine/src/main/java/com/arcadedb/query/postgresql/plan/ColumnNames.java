@@ -138,7 +138,8 @@ final class ColumnNames {
       case Expression.ColumnRef reference -> names.add(reference.column().value().toLowerCase(Locale.ROOT)) || true;
       case Expression.UnaryOp op -> expression(op.operand(), names);
       case Expression.BinaryOp op -> expression(op.left(), names) && expression(op.right(), names);
-      case Expression.Subscript subscript -> expression(subscript.base(), names) && expression(subscript.index(), names);
+      case Expression.Subscript subscript -> expression(subscript.base(), names) && (subscript.index() == null || expression(subscript.index(), names))
+          && (subscript.upper() == null || expression(subscript.upper(), names));
       case Expression.IsNull test -> expression(test.operand(), names);
       case Expression.InList in -> expression(in.operand(), names) && all(in.values(), names);
       case Expression.Quantified quantified -> expression(quantified.operand(), names) && expression(quantified.array(), names);

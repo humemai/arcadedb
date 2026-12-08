@@ -306,7 +306,10 @@ public final class ExpressionCompiler {
     }
     case Expression.Subscript e -> {
       out.add(e.base());
-      out.add(e.index());
+      if (e.index() != null)
+        out.add(e.index());
+      if (e.upper() != null)
+        out.add(e.upper());
     }
     case Expression.IsNull e -> out.add(e.operand());
     case Expression.InList e -> {
@@ -920,10 +923,12 @@ public final class ExpressionCompiler {
   /**
    * {@code base[index]}: a member or an element of a {@code jsonb} value, as {@code ->} reads it (fork issue #289). PostgreSQL
    * subscripts arrays too: {@code arr[i]} is the element at a position counted from 1 and {@code NULL} outside the array; a slice
-   * ({@code arr[1:2]}) is refused by the parser.
+   * ({@code arr[1:2]}) is the part between two positions, clipped to the array (fork issue #488).
    */
   private Evaluable subscript(final Expression.Subscript e) {
     final Evaluable base = compile(e.base());
+    if (e.slice())
+      return slice(e, base);
     if (base.type() == PgType.JSONB || base.type() == PgType.UNKNOWN) {
       final Evaluable index = compile(e.index());
       // unlike ->, a subscript of a value that is no array answers NULL for a position
@@ -1488,6 +1493,19 @@ public final class ExpressionCompiler {
         throw PostgreSQLEvaluationException.noFunction(name, types(args));
       return strictCall(PgType.INT4, args, v -> oneDimension(name, v[0], element).size());
     }
+    case "array_ndims": {
+      if (args.length != 1)
+        throw PostgreSQLEvaluationException.noFunction(name, types(args));
+      return strictCall(PgType.INT4, args, v -> oneDimension(name, v[0], element).isEmpty() ? null : 1);
+    }
+    case "array_dims": {
+      if (args.length != 1)
+        throw PostgreSQLEvaluationException.noFunction(name, types(args));
+      return strictCall(PgType.TEXT, args, v -> {
+        final int size = oneDimension(name, v[0], element).size();
+        return size == 0 ? null : "[1:" + size + "]";
+      });
+    }
     case "array_length":
     case "array_upper":
     case "array_lower": {
@@ -1604,6 +1622,46 @@ public final class ExpressionCompiler {
     if (nullText != null)
       parts.replaceAll(part -> nullText.equals(part) ? null : part);
     return parts;
+  }
+
+  /**
+   * {@code arr[lower:upper]}: as PostgreSQL, positions count from 1 and both ends are included, a bound outside the array is cut to
+   * it, an empty or reversed range gives the empty array, an omitted bound is the end of the array, and a NULL bound gives NULL.
+   */
+  private Evaluable slice(final Expression.Subscript e, final Evaluable base) {
+    if (base.type() == PgType.JSONB)
+      throw new PostgreSQLEvaluationException("42804", "jsonb subscript does not support slices");
+    if (base.type() != PgType.ARRAY)
+      throw new PostgreSQLEvaluationException("42804",
+          "cannot subscript type " + base.type().displayName() + " because it does not support subscripting");
+    if (e.base() instanceof Expression.Subscript)
+      throw new PostgreSQLFeatureNotSupportedException("A subscript after a slice is not supported by the postgresql language ("
+          + e.position() + ")", "Take the slice and the element in two steps, or use unnest");
+    final PgType element = ValueInput.elementType(base.typeName());
+    if (element == null)
+      throw new PostgreSQLFeatureNotSupportedException("A slice of this array is not supported by the postgresql language ("
+          + e.position() + ")", "Select the whole array and read the elements in your program, or use unnest");
+    final Evaluable lower = e.index() == null ? null : implicit(compile(e.index()), PgType.INT4);
+    final Evaluable upper = e.upper() == null ? null : implicit(compile(e.upper()), PgType.INT4);
+    if (e.index() != null && lower == null || e.upper() != null && upper == null)
+      throw new PostgreSQLEvaluationException("42804", "array subscript must have type integer");
+    final List<Evaluable> children = new ArrayList<>();
+    children.add(base);
+    if (lower != null)
+      children.add(lower);
+    if (upper != null)
+      children.add(upper);
+    return new Evaluable.Node(PgType.ARRAY, base.typeName(), row -> {
+      final Object array = base.eval(row);
+      final Object from = lower == null ? Integer.valueOf(1) : lower.eval(row);
+      final Object to = upper == null ? Integer.valueOf(Integer.MAX_VALUE) : upper.eval(row);
+      if (array == null || from == null || to == null)
+        return null;
+      final List<Object> items = oneDimension("subscript", array, element);
+      final long first = Math.max(1L, ((Number) from).longValue());
+      final long last = Math.min(items.size(), ((Number) to).longValue());
+      return first > last ? new ArrayList<Object>() : new ArrayList<>(items.subList((int) first - 1, (int) last));
+    }, children.toArray(new Evaluable[0]));
   }
 
   /** The elements of an array of one dimension; an array of two dimensions is refused. */
@@ -3180,6 +3238,8 @@ public final class ExpressionCompiler {
     case "string_to_array":
     case "array_to_string":
     case "array_length":
+    case "array_ndims":
+    case "array_dims":
     case "array_upper":
     case "array_lower":
     case "cardinality":

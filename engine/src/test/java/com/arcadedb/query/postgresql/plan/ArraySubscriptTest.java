@@ -86,4 +86,26 @@ class ArraySubscriptTest extends TestHelper {
     assertThat(rows("SELECT scores[1] FROM users ORDER BY scores[3] NULLS LAST, id"))
         .containsExactly(row("1"), row("10"), row("5"), row("null"));
   }
+
+  @Test
+  void aSliceIsClippedToTheArray() {
+    assertThat(rows("SELECT name, tags[1:2], tags[2:], tags[:1] FROM users ORDER BY id"))
+        .containsExactly(row("ann", "[a, b]", "[b]", "[a]"), row("bob", "[b]", "[]", "[b]"), row("cy", "[]", "[]", "[]"),
+            row("di", "null", "null", "null"));
+    assertThat(rows("SELECT scores[2:5], scores[0:1], scores[3:2], scores[4:9], scores[:] FROM users WHERE name = 'ann'"))
+        .containsExactly(row("[20, 30]", "[10]", "[]", "[]", "[10, 20, 30]"));
+    assertThat(rows("SELECT scores[NULL:2], scores[1:NULL] FROM users WHERE name = 'ann'"))
+        .containsExactly(row("null", "null"));
+    assertThat(rows("SELECT (ARRAY[1, 2, 3, 4])[2:3]")).containsExactly(row("[2, 3]"));
+  }
+
+  @Test
+  void theSizeFunctionsAnswerNullForAnEmptyArray() {
+    assertThat(rows("SELECT name, array_ndims(tags), array_length(tags, 1), array_lower(tags, 1), array_upper(tags, 1),"
+        + " cardinality(tags), array_dims(tags) FROM users ORDER BY id"))
+        .containsExactly(row("ann", "1", "2", "1", "2", "2", "[1:2]"), row("bob", "1", "1", "1", "1", "1", "[1:1]"),
+            row("cy", "null", "null", "null", "null", "0", "null"), row("di", "null", "null", "null", "null", "null", "null"));
+    assertThat(rows("SELECT array_length(scores, 2), array_upper(scores, 0), array_length(scores, NULL) FROM users WHERE name = 'ann'"))
+        .containsExactly(row("null", "null", "null"));
+  }
 }
