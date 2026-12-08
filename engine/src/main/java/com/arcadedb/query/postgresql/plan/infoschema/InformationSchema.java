@@ -28,6 +28,7 @@ import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.catalog.Table;
 import com.arcadedb.query.postgresql.catalog.Views;
 import com.arcadedb.query.postgresql.plan.CheckClause;
+import com.arcadedb.query.postgresql.plan.NotNullConstraints;
 import com.arcadedb.query.postgresql.plan.RelationSource;
 
 import java.util.ArrayList;
@@ -69,8 +70,9 @@ import static com.arcadedb.query.postgresql.plan.infoschema.InfoType.YES_OR_NO;
  * engine does: the foreign keys of the ends of an edge are {@code CASCADE}, because deleting a vertex deletes its edges, and the
  * foreign key of a {@code LINK} property has {@code enforced = 'NO'} (delete rule {@code NO ACTION}), because the record a link
  * points at can be deleted.
- * Not-null columns are {@code is_nullable = 'NO'}; PostgreSQL also lists each of them as a {@code CHECK} constraint in
- * {@code table_constraints}, with a name made of object ids, and the engine does not. The check constraints that a table
+ * Not-null columns are {@code is_nullable = 'NO'}, and each of them is also a {@code CHECK} constraint named
+ * {@code <table>_<column>_not_null} in {@code table_constraints}, {@code check_constraints} and {@code constraint_column_usage}, as
+ * PostgreSQL 18 lists it (see {@link NotNullConstraints}). The check constraints that a table
  * declares are listed there and in {@code constraint_column_usage} (fork issue #227), and in {@code check_constraints} with its
  * expression as {@link CheckClause} writes it (fork issue #297), or as it was declared when it does not write its shape.
  */
@@ -329,10 +331,13 @@ public final class InformationSchema {
     final View view = view("check_constraints");
     final String db = catalog.databaseName();
     final List<Object[]> rows = new ArrayList<>();
-    for (final Table table : catalog.tables())
+    for (final Table table : catalog.tables()) {
       for (final CheckClause.Declared check : CheckClause.declaredOn(table.documentType()))
         rows.add(row(view, db, RelationalCatalog.SCHEMA, check.name(),
             CheckClause.of(check, table.documentType(), false)));
+      for (final NotNullConstraints.NotNull notNull : NotNullConstraints.of(table))
+        rows.add(row(view, db, RelationalCatalog.SCHEMA, notNull.name(), notNull.clause()));
+    }
     return rows;
   }
 

@@ -21,6 +21,7 @@ package com.arcadedb.query.postgresql.plan.infoschema;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.catalog.Table;
 import com.arcadedb.query.postgresql.plan.CheckClause;
+import com.arcadedb.query.postgresql.plan.NotNullConstraints;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -115,6 +116,10 @@ record Constraint(String name, String table, String type, List<String> columns, 
       // the check constraints of the table, its own and those it inherits (fork issue #227), each with the columns it reads
       for (final CheckClause.Declared check : CheckClause.declaredOn(table.documentType()))
         out.add(new Constraint(check.name(), table.name(), CHECK, check.columns(), null, List.of(), null, null, null, true));
+      // PostgreSQL lists each NOT NULL column as a check constraint too (fork issue #519, #501)
+      for (final NotNullConstraints.NotNull notNull : NotNullConstraints.of(table))
+        out.add(new Constraint(notNull.name(), table.name(), CHECK, List.of(notNull.column()), null, List.of(), null, null, null,
+            true));
     }
     return out;
   }

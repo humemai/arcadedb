@@ -223,9 +223,31 @@ class InformationSchemaTest extends TestHelper {
   // ---- constraints ----
 
   @Test
+  void everyNotNullColumnIsACheckConstraintNamedAfterTableAndColumn() {
+    // PostgreSQL 18 lists a CHECK row for each NOT NULL column, the primary key's columns included (fork issues #519, #501)
+    final List<List<Object>> notNull = rows("SELECT table_name, column_name FROM information_schema.columns"
+        + " WHERE is_nullable = 'NO' AND table_schema = 'public' ORDER BY table_name, column_name");
+    assertThat(notNull).isNotEmpty();
+    assertThat(rows("SELECT table_name, column_name FROM information_schema.constraint_column_usage"
+        + " WHERE constraint_name LIKE '%_not_null' ORDER BY table_name, column_name")).isEqualTo(notNull);
+    for (final List<Object> each : notNull) {
+      final String table = (String) each.get(0);
+      final String column = (String) each.get(1);
+      final String name = table + "_" + column + "_not_null";
+      assertThat(rows("SELECT constraint_type FROM information_schema.table_constraints WHERE constraint_name = '" + name
+          + "' AND table_name = '" + table + "'")).as(name).containsExactly(List.of("CHECK"));
+      assertThat(rows("SELECT check_clause FROM information_schema.check_constraints WHERE constraint_name = '" + name + "'"))
+          .as(name).containsExactly(List.of(column + " IS NOT NULL"));
+      // a not-null constraint constrains no key
+      assertThat(rows("SELECT 1 FROM information_schema.key_column_usage WHERE constraint_name = '" + name + "'")).isEmpty();
+    }
+  }
+
+  @Test
   void tableConstraintsListTheTenKeysOfTheFixtureByTheNamingRule() {
     final String db = database.getName();
-    assertThat(rows("SELECT * FROM information_schema.table_constraints ORDER BY constraint_name")).containsExactly(
+    assertThat(rows("SELECT * FROM information_schema.table_constraints WHERE constraint_type <> 'CHECK'"
+        + " ORDER BY constraint_name")).containsExactly(
         row(db, "public", "company_cid_key", db, "public", "company", "UNIQUE", "NO", "NO", "YES", "YES"),
         row(db, "public", "company_pkey", db, "public", "company", "PRIMARY KEY", "NO", "NO", "YES", null),
         // the engine does not hold a link when the record it points at is deleted
@@ -267,7 +289,8 @@ class InformationSchemaTest extends TestHelper {
   @Test
   void constraintColumnUsageListsReferencedColumnsForForeignKeysAndOwnColumnsForOtherKeys() {
     final String db = database.getName();
-    assertThat(rows("SELECT * FROM information_schema.constraint_column_usage ORDER BY constraint_name, table_name, column_name"))
+    assertThat(rows("SELECT * FROM information_schema.constraint_column_usage WHERE constraint_name NOT LIKE '%_not_null'"
+        + " ORDER BY constraint_name, table_name, column_name"))
         .containsExactly(row(db, "public", "company", "cid", db, "public", "company_cid_key"),
             row(db, "public", "company", "rid", db, "public", "company_pkey"),
             row(db, "public", "person", "rid", db, "public", "orders_buyer_fkey"),
@@ -371,7 +394,8 @@ class InformationSchemaTest extends TestHelper {
   void theKeysOfATypeWithItsOwnIdArePrimaryOnIdAndUniqueOnRid() {
     declareTypesWithTheirOwnId();
     assertThat(rows("SELECT constraint_name, table_name, constraint_type FROM information_schema.table_constraints"
-        + " WHERE table_name IN ('account', 'topic', 'follows', 'post') ORDER BY constraint_name")).containsExactly(
+        + " WHERE table_name IN ('account', 'topic', 'follows', 'post') AND constraint_type <> 'CHECK'"
+        + " ORDER BY constraint_name")).containsExactly(
         row("account_pkey", "account", "PRIMARY KEY"), row("account_rid_key", "account", "UNIQUE"),
         row("follows_pkey", "follows", "PRIMARY KEY"), row("follows_source_id_fkey", "follows", "FOREIGN KEY"),
         row("follows_target_id_fkey", "follows", "FOREIGN KEY"), row("post_about_fkey", "post", "FOREIGN KEY"),

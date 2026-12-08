@@ -188,7 +188,7 @@ catalog-03	SAME	-
 catalog-04	SAME	-
 catalog-05	SAME	-
 catalog-06	SAME	-
-catalog-07	DIFFERENT	rows
+catalog-07	SAME	-
 catalog-08	SAME	-
 catalog-09	SAME	-
 catalog-10	SAME	-
@@ -207,6 +207,11 @@ catalog-22	DIFFERENT	types
 catalog-23	SAME	-
 catalog-24	SAME	-
 catalog-25	SAME	-
+catalog-26	SAME	-
+catalog-27	SAME	-
+catalog-28	SAME	-
+catalog-29	SAME	-
+catalog-30	SAME	-
 crud-01	SAME	-
 crud-02	SAME	-
 crud-03	SAME	-

@@ -240,8 +240,12 @@ public final class CheckClause {
     final Column column = columns.apply(name);
     if (column == null)
       throw refused();
-    final String written = COLUMN_KEYWORDS.contains(name) ? Identifier.quoted(name).toString() : Identifier.written(name);
-    return word(PgType.of(column.type()), written);
+    return word(PgType.of(column.type()), written(name));
+  }
+
+  /** A column name as PostgreSQL writes it in an expression: in double quotes when a statement could not read it bare. */
+  public static String written(final String name) {
+    return COLUMN_KEYWORDS.contains(name) ? Identifier.quoted(name).toString() : Identifier.written(name);
   }
 
   private static Part word(final PgType type, final String text) {

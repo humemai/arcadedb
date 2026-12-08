@@ -27,6 +27,7 @@ import com.arcadedb.postgres.PostgresCatalogSyntax.SetOperation;
 import com.arcadedb.postgres.PostgresCatalogSyntax.Statement;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.WorkGuard;
+import com.arcadedb.query.postgresql.plan.CheckClause;
 import com.arcadedb.query.postgresql.PostgreSQLQueryEngine;
 import com.arcadedb.query.postgresql.catalog.EnumTypes;
 import com.arcadedb.query.postgresql.catalog.Views;
@@ -2340,6 +2341,7 @@ public class PostgresCatalog {
     private Map<String, Table> tablesByName;
     private List<PostgresCatalogIndexes.Reference>                  references = List.of();
     private List<PostgresCatalogIndexes.Check>                      checks     = List.of();
+    private List<PostgresCatalogIndexes.NotNull>                    notNulls   = List.of();
 
     /** The types the session's principal may read, in name order: every relation of this catalog is built off it, once per statement. */
     private List<DocumentType>        readableTypes;
@@ -2416,6 +2418,12 @@ public class PostgresCatalog {
       return references;
     }
 
+    /** The {@code NOT NULL} constraints of the relational view (fork issue #519): none for a statement that is not relational. */
+    List<PostgresCatalogIndexes.NotNull> notNulls() {
+      indexes();
+      return notNulls;
+    }
+
     /** The check constraints of the relational view (fork issue #297): none for a statement that is not relational. */
     List<PostgresCatalogIndexes.Check> checks() {
       indexes();
@@ -2450,6 +2458,7 @@ public class PostgresCatalog {
           indexes = keys.indexes();
           references = keys.references();
           checks = keys.checks();
+          notNulls = keys.notNulls();
         } else
           indexes = PostgresCatalogIndexes.of(types, type -> oidOf(type.getName()), this::columnNames, typeOids, FIRST_USER_OID,
               OID_SPACE);
@@ -3390,6 +3399,8 @@ public class PostgresCatalog {
       rows.add(completeMap("pg_constraint", PostgresCatalogIndexes.referenceValues(key, SCHEMA_OID)));
     for (final PostgresCatalogIndexes.Check check : context.checks())
       rows.add(completeMap("pg_constraint", PostgresCatalogIndexes.checkValues(check, SCHEMA_OID)));
+    for (final PostgresCatalogIndexes.NotNull notNull : context.notNulls())
+      rows.add(completeMap("pg_constraint", PostgresCatalogIndexes.notNullValues(notNull, SCHEMA_OID)));
     return rows;
   }
 
@@ -4980,6 +4991,9 @@ public class PostgresCatalog {
       for (final PostgresCatalogIndexes.Check check : context.checks())
         if (check.oid() == oid.intValue())
           return "CHECK (" + check.written(arguments.size() == 2 && Boolean.TRUE.equals(arguments.get(1))) + ")";
+      for (final PostgresCatalogIndexes.NotNull notNull : context.notNulls())
+        if (notNull.oid() == oid.intValue())
+          return "NOT NULL " + CheckClause.written(notNull.constraint().column());
       return null;
     }
 
