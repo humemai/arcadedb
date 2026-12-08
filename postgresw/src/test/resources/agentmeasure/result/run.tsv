@@ -1,0 +1,5 @@
+key	value
+PostgreSQL	PostgreSQL 18.7 (Debian 18.7-1.pgdg12+2) on x86_64-pc-linux-gnu, compiled by gcc (Debian 12.2.0-14+deb12u1) 12.2.0, 64-bit
+engine	9e651030b692f96229d833067a804a64693650f3
+CI run	https://github.com/humemai/arcadedb/actions/runs/47799567262
+date	2026-12-07T10:26:38Z

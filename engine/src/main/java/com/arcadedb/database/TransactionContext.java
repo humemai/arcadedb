@@ -77,6 +77,7 @@ import java.io.UncheckedIOException;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
 import java.util.logging.Level;
 import java.util.stream.Collectors;
 
@@ -580,6 +581,8 @@ public class TransactionContext implements Transaction {
   private       Thread                               afterCompletionOwner        = null;
   // Issue #11937: work that reads what the transaction is about to commit, run when the commit starts, see addBeforeCommitCallbackIfAbsent()
   private       Map<String, Runnable>                beforeCommitCallbacks       = null;
+  // Fork issue #292: the checks a query language runs inside the commit, under its file locks, see commitCheck()
+  private       Map<String, CommitCheck>             commitChecks                = null;
   // Read by begin() on the thread that runs the callbacks, which is the one that sets it
   private       boolean                              runningAfterCompletion      = false;
   // Issue #12251: a commit that runs the callbacks its transaction owes somewhere else than where the transaction concludes, see
@@ -1973,6 +1976,70 @@ public class TransactionContext implements Transaction {
     beforeCommitCallbacks = null;
     for (final Runnable callback : callbacks.values())
       callback.run();
+  }
+
+  /**
+   * The check of this transaction registered under {@code key}, made by {@code create} the first time it is asked for (fork issue
+   * #292). The commit of the transaction locks the files it names and runs it under those locks, see {@link CommitCheck}. It is
+   * dropped with the transaction. A statement that is taken back takes with it the checks it registered and what it added to
+   * the others, see {@link CommitCheck#mark}.
+   */
+  @SuppressWarnings("unchecked")
+  public <T extends CommitCheck> T commitCheck(final String key, final Supplier<T> create) {
+    if (commitChecks == null)
+      commitChecks = new LinkedHashMap<>(2);
+    return (T) commitChecks.computeIfAbsent(key, k -> create.get());
+  }
+
+  /** The mark of each registered check, in the order of their registration, or null when none is registered. */
+  CommitCheck.Mark[] markCommitChecks() {
+    if (commitChecks == null)
+      return null;
+    final CommitCheck.Mark[] marks = new CommitCheck.Mark[commitChecks.size()];
+    int next = 0;
+    for (final CommitCheck check : commitChecks.values())
+      marks[next++] = check.mark();
+    return marks;
+  }
+
+  /** Whether a check was registered, or one took something in, since {@link #markCommitChecks} answered {@code marks}. */
+  boolean haveCommitChecksGrown(final CommitCheck.Mark[] marks) {
+    if (commitChecks == null)
+      return false;
+    if (marks == null || commitChecks.size() > marks.length)
+      return true;
+    for (final CommitCheck.Mark mark : marks)
+      if (mark.hasGrown())
+        return true;
+    return false;
+  }
+
+  /** A failed statement takes back the checks it registered, and what it added to those registered before it. */
+  void restoreCommitChecks(final CommitCheck.Mark[] marks) {
+    if (marks == null) {
+      commitChecks = null;
+      return;
+    }
+    // registration order: the checks the statement registered come after the marked ones
+    int index = 0;
+    for (final Iterator<CommitCheck> checks = commitChecks.values().iterator(); checks.hasNext(); ++index) {
+      checks.next();
+      if (index >= marks.length)
+        checks.remove();
+    }
+    for (final CommitCheck.Mark mark : marks)
+      mark.restore();
+  }
+
+  /** Runs the registered checks in a transaction of their own, which reads the pages as they are committed. */
+  private void runCommitChecks() {
+    database.begin(Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED);
+    try {
+      for (final CommitCheck check : commitChecks.values())
+        check.checkCommitted();
+    } finally {
+      database.rollback();
+    }
   }
 
   /**
@@ -4901,6 +4968,39 @@ public class TransactionContext implements Transaction {
     // Issue #12483: the values of the relationships this transaction created are final now, the SET that followed a CREATE included
     markRelationshipsOfIndexedTypes();
 
+    // Fork issue #228: the referential actions and the checks of the foreign keys, while the transaction can still write and read
+    // its own view. The files of the referenced records are locked with the others
+    final ForeignKeyChecks foreignKeys = indexChanges.getForeignKeyChecks();
+    IntHashSet referencedFiles = null;
+    if (foreignKeys != null)
+      try {
+        if (!isLeader)
+          // the second check is only safe where the commits are ordered
+          throw new TransactionException("A commit that starts on a replica cannot write what a foreign key has to check:"
+              + " run the transaction on the leader");
+        foreignKeys.checkStatement();
+        referencedFiles = foreignKeys.referencedFiles();
+      } catch (final RuntimeException e) {
+        rollback();
+        throw e;
+      }
+
+    // Fork issue #292: the files the checks of a query language read under, locked with the others
+    IntHashSet checkedFiles = null;
+    if (commitChecks != null)
+      try {
+        checkedFiles = new IntHashSet();
+        for (final CommitCheck check : commitChecks.values()) {
+          if (!isLeader)
+            // as for the foreign keys: the check is only safe where the commits are ordered
+            throw new TransactionException(check.replicaRefusal());
+          check.filesToLock(checkedFiles);
+        }
+      } catch (final RuntimeException e) {
+        rollback();
+        throw e;
+      }
+
     // Acquire file locks BEFORE processing updatedRecords so that updateRecordNoLock
     // (which loads pages and follows multi-page record chunk chains) is serialized.
     // Without this, concurrent updateRecordNoLock calls could both load the same page
@@ -4933,6 +5033,10 @@ public class TransactionContext implements Transaction {
       // re-applied the second onto it through the equal-version repair path (#4926), splicing two partial
       // page images together and dropping the records the first delta carried.
       final IntHashSet modifiedFiles = lockFilesFromChanges();
+      if (referencedFiles != null)
+        referencedFiles.forEach(modifiedFiles::add);
+      if (checkedFiles != null)
+        checkedFiles.forEach(modifiedFiles::add);
 
       // checkExplicitLocks nulls explicitLockedFiles on success, so remember the mode now for the
       // late-joiner check further down (#4937): otherwise that check always sees null and would
@@ -5012,6 +5116,13 @@ public class TransactionContext implements Transaction {
       // no version check backs is repeated under the new set.
       if (relockForLateJoiningFiles(explicitLockMode))
         checkUnidirectionalEdgesAgainstConcurrentDeletes();
+
+      // Fork issue #228: under the locks this commit keeps to its end, and before its own index changes reach the pages
+      if (foreignKeys != null)
+        foreignKeys.checkCommitted();
+      // Fork issue #292: the checks of a query language, at the same place
+      if (commitChecks != null)
+        runCommitChecks();
 
       // COMMIT INDEX CHANGES: always, on whichever node originates this commit (#6964) - see the note on
       // indexChangesReplayed above.
@@ -6018,6 +6129,7 @@ public class TransactionContext implements Transaction {
     afterCompletionCallbacks = null;
     afterCompletionOwner = null;
     beforeCommitCallbacks = null;
+    commitChecks = null;
     attachments = null;
     clientManaged = false;
     implicit = false;
@@ -6084,6 +6196,18 @@ public class TransactionContext implements Transaction {
     final PaginatedComponent component = (PaginatedComponent) database.getSchema().getFileByIdIfExists(fileId);
     if (component instanceof LSMTreeIndexAbstract)
       indexChanges.removeIndex(component.getName());
+  }
+
+  /**
+   * Runs the referential actions of the foreign keys for what was written since the last call, and checks it, as PostgreSQL does at
+   * the end of a statement (fork issue #228). The commit does the same for what no call has checked.
+   *
+   * @throws com.arcadedb.exception.ForeignKeyException when a key does not hold
+   */
+  public void checkForeignKeys() {
+    final ForeignKeyChecks checks = indexChanges.getForeignKeyChecks();
+    if (checks != null && status == STATUS.BEGUN)
+      checks.checkStatement();
   }
 
   public TransactionIndexContext getIndexChanges() {

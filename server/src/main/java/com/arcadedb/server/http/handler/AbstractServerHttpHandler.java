@@ -31,6 +31,8 @@ import com.arcadedb.index.fulltext.FullTextQueryParseException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.network.binary.ServerIsNotTheLeaderException;
 import com.arcadedb.query.RunningQuery;
+import com.arcadedb.query.postgresql.PostgreSQLErrors;
+import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.sql.executor.CommandTimeoutOverride;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONException;
@@ -213,6 +215,11 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
   static final         String     RETRY_WHEN_LESS_BUSY          = "1";
   // The same back-off in band, on the error line of a streamed response that can no longer send the header (#8899).
   public static final  String     STREAMED_RETRY_AFTER_MEMBER   = "retryAfter";
+  /**
+   * The member of an error body that carries the message of an error of the {@code postgresql} language, as the language words
+   * it, to the replica that forwarded the statement (fork issue #344). No other request is sent it.
+   */
+  public static final  String     SQL_MESSAGE_MEMBER            = "sqlMessage";
   // Tags the forward-ordinal section of an idempotency key (issue #8323).
   private static final byte[]     FORWARD_ORDINAL_KEY_TAG = "forward-ordinal".getBytes(StandardCharsets.US_ASCII);
   // Ends that section: non-zero, so its input can never equal an untagged key's, which always ends in a zero byte.
@@ -1210,6 +1217,16 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
    * @return the status, label, reported throwable, {@code exceptionArgs} and log treatment for {@code e}; never null
    */
   protected ErrorClassification classifyError(final Throwable e) {
+    final ErrorClassification classification = classifyByType(e);
+    // The SQLSTATE of an error of the postgresql language, read off the whole chain because the throwable reported is not always
+    // the language's: a duplicate key is reported as the DuplicatedKeyException it carries. For every other failure the arm that
+    // classified it decides, and only the one of a foreign key or a check constraint names a state
+    final String sqlState = PostgreSQLErrors.sqlState(e);
+    return sqlState == null ? classification : classification.withSqlState(sqlState);
+  }
+
+  /** The status, label, reported throwable, {@code exceptionArgs} and log treatment of {@link #classifyError}. */
+  private ErrorClassification classifyByType(final Throwable e) {
     // Exactly one level of unwrapping, and only for the generic wrappers - which is what the three former
     // chains did, since only their wrapper arms ever consulted getCause(). Unwrapping unconditionally would
     // change what a mapping keyed on the OUTER type answers: an IllegalArgumentException that happens to carry
@@ -1663,9 +1680,21 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     final ValidationException invalid = firstOf(e, cause, ValidationException.class);
     if (invalid != null) {
       final ValidationException.Kind kind = invalid.getKind();
-      return new ErrorClassification(400, kind != null ? "Constraint violated (" + kind.name() + ")" : "Validation error", invalid,
+      final ErrorClassification refused = new ErrorClassification(400,
+          kind != null ? "Constraint violated (" + kind.name() + ")" : "Validation error", invalid,
           kind != null ? kind.name() : null, ErrorLogKind.USER);
+      // A foreign key or a check constraint says in its SQLSTATE which refusal it is, whatever the language of the statement
+      // (fork issues #227 and #228)
+      return invalid instanceof SqlStateValidationException constraint ? refused.withSqlState(constraint.getSqlState()) : refused;
     }
+
+    // A statement of the postgresql language refused while it was typed, evaluated or written - a division by zero, a missing
+    // function, a missing required value: the caller's to correct. Before the generic CommandExecutionException arm, which it
+    // extends and which answers 500. A duplicate key, a concurrent update and a violated constraint carry the engine's exception
+    // as their cause and were answered above, as that exception is; a refusal for resources stays a 500
+    final PostgreSQLEvaluationException statementError = CauseChain.find(e, PostgreSQLEvaluationException.class);
+    if (statementError != null && statementError.isStatementError())
+      return new ErrorClassification(400, "Cannot execute command", statementError, null, ErrorLogKind.USER);
 
     // The request payload is missing a property, carries a null where a value is required, or holds the wrong
     // type for it: a malformed request, not a server fault. Without this it degraded to 500 (issue #5935).
@@ -1765,9 +1794,13 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     logClassifiedError(classification);
     if (classification.retryAfter() != null && !exchange.isResponseStarted())
       exchange.getResponseHeaders().put(RETRY_AFTER_HEADER, classification.retryAfter());
+    // A replica that forwarded the statement answers its client in the words of this node, which the 'detail' of the body does
+    // not carry in production mode, nor for an error that stands for an exception of the engine (fork issue #344). A peer only:
+    // the marker is honoured under the cluster token
+    final String sqlMessage = LeaderForwardContext.isAlreadyForwarded() ? PostgreSQLErrors.languageMessage(e) : null;
     // A body refused mid-stream is discarded for a bounded budget at most, then cut off (issue #8081)
     sendErrorResponse(exchange, classification.status(), classification.message(), classification.reported(),
-        classification.exceptionArgs(),
+        classification.exceptionArgs(), classification.sqlState(), sqlMessage,
         classification.reported() instanceof RequestTooBigException ? DISCARD_REFUSED_BODY_THEN_END_EXCHANGE : null);
   }
 
@@ -1849,14 +1882,26 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
    * What {@link #classifyError} decided for a failure: the HTTP status, the client-facing label (the body's
    * {@code error} field), the throwable reported on the wire contract's {@code exception} field (not always the
    * one raised: a {@code TransactionException} is reported as its cause), the structured {@code exceptionArgs},
-   * how the failure is logged, and the {@code Retry-After} header to send with it, or null for none.
+   * how the failure is logged, the {@code Retry-After} header to send with it, or null for none, and the SQLSTATE
+   * of an error of the {@code postgresql} language or of a {@link SqlStateValidationException} (the body's {@code sqlState}
+   * field), null for every other failure.
    */
   protected record ErrorClassification(int status, String message, Throwable reported, String exceptionArgs,
-                                       ErrorLogKind logKind, String retryAfter) {
+                                       ErrorLogKind logKind, String retryAfter, String sqlState) {
     /** A classification that sends no {@code Retry-After}: every arm but the in-flight and retry-later refusals. */
     protected ErrorClassification(final int status, final String message, final Throwable reported,
         final String exceptionArgs, final ErrorLogKind logKind) {
       this(status, message, reported, exceptionArgs, logKind, null);
+    }
+
+    /** A classification of a failure that names no SQLSTATE. */
+    protected ErrorClassification(final int status, final String message, final Throwable reported,
+        final String exceptionArgs, final ErrorLogKind logKind, final String retryAfter) {
+      this(status, message, reported, exceptionArgs, logKind, retryAfter, null);
+    }
+
+    ErrorClassification withSqlState(final String state) {
+      return new ErrorClassification(status, message, reported, exceptionArgs, logKind, retryAfter, state);
     }
   }
 
@@ -3114,21 +3159,25 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
 
   private void sendErrorResponse(final HttpServerExchange exchange, final int code, final String errorMessage, final Throwable e,
                                  final String exceptionArgs) {
-    sendErrorResponse(exchange, code, errorMessage, e, exceptionArgs, null);
+    sendErrorResponse(exchange, code, errorMessage, e, exceptionArgs, null, null, null);
   }
 
   /**
+   * @param sqlState      the SQLSTATE the body carries, null for none
+   * @param sqlMessage    the {@link #SQL_MESSAGE_MEMBER} of the body, null for none
    * @param afterResponse what runs once the whole response is written, in place of ending the exchange; null to end it
    */
   private void sendErrorResponse(final HttpServerExchange exchange, final int code, final String errorMessage, final Throwable e,
-                                 final String exceptionArgs, final IoCallback afterResponse) {
+                                 final String exceptionArgs, final String sqlState, final String sqlMessage,
+                                 final IoCallback afterResponse) {
     if (!exchange.isResponseStarted())
       exchange.setStatusCode(code);
 
     // Reuse the correlation id already echoed in the response header so operators can cross-reference a
     // concealed production error with the detailed server log entry.
     final String correlationId = exchange.getResponseHeaders().getFirst(REQUEST_ID_HEADER);
-    final String body = buildErrorBody(!isProductionMode(), errorMessage, e, exceptionArgs, correlationId);
+    final String body = buildErrorBody(!isProductionMode(), errorMessage, e, exceptionArgs, correlationId, sqlState,
+        sqlMessage);
 
     if (afterResponse == null) {
       exchange.getResponseSender().send(body);
@@ -3156,6 +3205,15 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
    */
   String buildErrorBody(final boolean verbose, final String errorMessage, final Throwable e, final String exceptionArgs,
                         final String correlationId) {
+    return buildErrorBody(verbose, errorMessage, e, exceptionArgs, correlationId, null, null);
+  }
+
+  /**
+   * The body of {@link #buildErrorBody(boolean, String, Throwable, String, String)} with the SQLSTATE of the failure, a bounded
+   * code that is sent in every mode, or null for none, and the {@link #SQL_MESSAGE_MEMBER}, sent in every mode too, or null.
+   */
+  private String buildErrorBody(final boolean verbose, final String errorMessage, final Throwable e, final String exceptionArgs,
+                                final String correlationId, final String sqlState, final String sqlMessage) {
     final JSONObject json = new JSONObject();
     json.put("error", errorMessage);
     if (correlationId != null && !correlationId.isEmpty())
@@ -3165,6 +3223,10 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
       json.put("exception", e.getClass().getName());
     if (exceptionArgs != null)
       json.put("exceptionArgs", exceptionArgs);
+    if (sqlState != null)
+      json.put("sqlState", sqlState);
+    if (sqlMessage != null)
+      json.put(SQL_MESSAGE_MEMBER, sqlMessage);
 
     // The cause chain is the only free-form field: conceal it outside development/test to avoid leaking
     // internal file paths and engine errors to a client probing endpoints.
@@ -3183,7 +3245,7 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
    */
   protected JSONObject buildStreamedErrorLine(final HttpServerExchange exchange, final ErrorClassification classification) {
     final JSONObject error = new JSONObject(buildErrorBody(!isProductionMode(), classification.message(),
-        classification.reported(), classification.exceptionArgs(), getCorrelationId(exchange)))
+        classification.reported(), classification.exceptionArgs(), getCorrelationId(exchange), classification.sqlState(), null))
         .put("status", classification.status());
     if (classification.retryAfter() != null)
       // Defensive: the value doubles as the raw header, which HTTP also allows as a date. Every producer sends

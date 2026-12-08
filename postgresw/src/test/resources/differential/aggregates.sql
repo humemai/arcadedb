@@ -1,0 +1,50 @@
+--# group aggregates fast
+--# setup-from shop-setup.sql
+--@ aggregates-01 SAME
+SELECT count(*), count(country), count(DISTINCT country) FROM customers
+--@ aggregates-02 SAME
+SELECT sum(balance), avg(balance), min(balance), max(balance) FROM customers
+--@ aggregates-03 SAME
+SELECT country, count(*) AS n FROM customers GROUP BY country ORDER BY country NULLS FIRST
+--@ aggregates-04 SAME
+SELECT country, count(*) AS n FROM customers GROUP BY country HAVING count(*) > 1 ORDER BY country
+--@ aggregates-05 SAME
+SELECT status, count(*) AS n, sum(total) AS total FROM orders GROUP BY status ORDER BY status
+--@ aggregates-06 SAME
+SELECT category, avg(price) AS avg_price, max(price) AS top FROM products GROUP BY category ORDER BY category NULLS LAST
+--@ aggregates-07 SAME
+SELECT category, string_agg(name, ', ' ORDER BY name) AS names FROM products GROUP BY category ORDER BY category NULLS LAST
+--@ aggregates-08 SAME
+SELECT country, array_agg(id ORDER BY id) AS ids FROM customers GROUP BY country ORDER BY country NULLS LAST
+--@ aggregates-09 SAME
+SELECT count(*) FILTER (WHERE active) AS active, count(*) FILTER (WHERE NOT active) AS inactive FROM customers
+--@ aggregates-10 SAME
+SELECT customer_id, sum(total) AS spent FROM orders WHERE status = 'paid' GROUP BY customer_id HAVING sum(total) > 40 ORDER BY spent DESC
+--@ aggregates-11 SAME
+SELECT date_trunc('month', placed_at) AS month, count(*) FROM orders GROUP BY date_trunc('month', placed_at) ORDER BY month
+--@ aggregates-12 SAME
+SELECT extract(year FROM created_at) AS y, count(*) FROM customers GROUP BY y ORDER BY y
+--@ aggregates-13 SAME
+SELECT 1 AS one, count(*) FROM orders GROUP BY 1
+--@ aggregates-14 SAME
+SELECT country, active, count(*) FROM customers GROUP BY country, active ORDER BY country NULLS LAST, active
+--@ aggregates-15 SAME
+SELECT count(*) FROM orders WHERE false
+--@ aggregates-16 SAME
+SELECT sum(total), max(total), avg(total) FROM orders WHERE false
+--@ aggregates-17 SAME
+SELECT customer_id, count(*) FROM orders GROUP BY customer_id HAVING count(*) >= 2 AND max(total) IS NOT NULL ORDER BY customer_id
+--@ aggregates-18 REFUSED-EXPECTED issue:#484 the aggregate is refused with 0A000
+SELECT bool_and(active), bool_or(active) FROM customers
+--@ aggregates-19 REFUSED-EXPECTED issue:#485 ROLLUP, CUBE and GROUPING SETS are refused
+SELECT category, count(*) FROM products GROUP BY ROLLUP (category) ORDER BY category NULLS LAST
+--@ aggregates-20 SAME
+SELECT p.category, count(DISTINCT i.order_id) AS orders FROM products p JOIN order_items i ON i.product_id = p.id GROUP BY p.category ORDER BY p.category NULLS LAST
+--@ aggregates-21 REFUSED-EXPECTED issue:#484 the aggregate is refused with 0A000
+SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY price) FROM products
+--@ aggregates-22 REFUSED-EXPECTED issue:#484 the aggregate is refused with 0A000
+SELECT stddev(price), variance(price) FROM products
+--@ aggregates-23 SAME
+SELECT sum(qty * unit_price) AS revenue, sum(qty) AS units FROM order_items
+--@ aggregates-24 SAME
+SELECT count(*) AS n FROM (SELECT customer_id FROM orders GROUP BY customer_id) t

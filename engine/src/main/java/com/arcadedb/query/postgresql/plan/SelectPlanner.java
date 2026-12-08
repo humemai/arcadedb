@@ -1,0 +1,2209 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.query.postgresql.plan;
+
+import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.query.postgresql.PostgreSQLAmbiguousIdentifierException;
+import com.arcadedb.query.postgresql.PostgreSQLCatalogException;
+import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
+import com.arcadedb.query.postgresql.PostgreSQLReferenceException;
+import com.arcadedb.query.postgresql.PostgreSQLSyntaxException;
+import com.arcadedb.query.postgresql.ast.Expression;
+import com.arcadedb.query.postgresql.ast.Name;
+import com.arcadedb.query.postgresql.ast.SelectItem;
+import com.arcadedb.query.postgresql.ast.SelectStatement;
+import com.arcadedb.query.postgresql.ast.SetOperationStatement;
+import com.arcadedb.query.postgresql.ast.SortItem;
+import com.arcadedb.query.postgresql.ast.Statement;
+import com.arcadedb.query.postgresql.ast.TableReference;
+import com.arcadedb.query.postgresql.ast.UpdateStatement;
+import com.arcadedb.query.postgresql.ast.WithStatement;
+import com.arcadedb.query.postgresql.ast.WriteStatement;
+import com.arcadedb.query.postgresql.catalog.Column;
+import com.arcadedb.query.postgresql.catalog.EnumTypes;
+import com.arcadedb.query.postgresql.catalog.Identifier;
+import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
+import com.arcadedb.query.postgresql.catalog.Table;
+import com.arcadedb.query.postgresql.catalog.Views;
+import com.arcadedb.query.postgresql.parser.StatementParser;
+import com.arcadedb.query.postgresql.eval.Casts;
+import com.arcadedb.query.postgresql.eval.Comparison;
+import com.arcadedb.query.postgresql.eval.Evaluable;
+import com.arcadedb.query.postgresql.eval.ExpressionCompiler;
+import com.arcadedb.query.postgresql.eval.Json;
+import com.arcadedb.query.postgresql.eval.Parameters;
+import com.arcadedb.query.postgresql.eval.PgType;
+import com.arcadedb.query.postgresql.eval.Subquery;
+import com.arcadedb.query.postgresql.eval.SubqueryPlanner;
+import com.arcadedb.query.postgresql.eval.ValueInput;
+import com.arcadedb.query.postgresql.eval.VectorDistance;
+import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
+import com.arcadedb.query.postgresql.plan.infoschema.InformationSchema;
+import com.arcadedb.query.postgresql.plan.join.BuildMemory;
+import com.arcadedb.query.postgresql.plan.join.JoinPlanner;
+import com.arcadedb.query.postgresql.plan.join.JoinWarnings;
+import com.arcadedb.security.SecurityHelper;
+
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.BitSet;
+import java.util.Comparator;
+import java.util.Deque;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.function.Function;
+import java.util.function.Supplier;
+
+/**
+ * Turns a {@code SELECT} of the subset into a {@link SelectPlan}: binds the names, types every expression with the evaluator,
+ * and picks how the table is read.
+ *
+ * <p>Access paths for one table, chosen from the top level {@code AND} terms of the {@code WHERE} clause (the whole clause stays
+ * as a filter, so the path never changes the answer): {@code id = <constant>} reads one record by its record id;
+ * {@code column = <constant>} on a property that has an index of its own reads through the index; anything else scans the type,
+ * with its subtypes unless the statement says {@code ONLY}.
+ *
+ * <p><b>Joins (S5).</b> A {@code FROM} clause with a join or with several items is planned by the
+ * {@link JoinPlanner}, which gets the {@code WHERE} clause as well because it moves the terms of it below the joins: it hands
+ * back one {@link RelationSource} and the terms that stay above. Everything after that works on the columns of that source.
+ *
+ * <p><b>Queries inside queries.</b> A derived table (a subquery in {@code FROM}) and a common table expression ({@code WITH}) are
+ * planned by this class too, and read as a {@link MaterializedSource}: the answer of the inner query, computed once and kept in
+ * memory under the same cap as a join. A set operation ({@code UNION}, {@code INTERSECT}, {@code EXCEPT}) is a
+ * {@link SetOperationPlan} over two such plans. {@link #planQuery} is the entry for every shape of query.
+ */
+public class SelectPlanner {
+  private final Database           database;
+  private final RelationalCatalog  catalog;
+  private final Parameters         parameters;
+  private final long               joinMemoryCap;
+  /** The common table expressions that are visible here, by name; a query that has a {@code WITH} gets a planner of its own. */
+  private final Map<String, Cte>   ctes;
+  /** The scope of the query around this one when this is a correlated subquery run for one row of it; {@code null} otherwise. */
+  private final ExpressionCompiler.Scope outerScope;
+  private       int                unnamedSubqueries;
+  /** What the planning reads, for the order of the parts of a data-modifying {@code WITH} (fork issue #381); shared by copies. */
+  private final Reads              reads;
+
+  /** The names of a {@code WITH} and the tables that the planning of one part resolved, a table once for each time it is read. */
+  static final class Reads {
+    final Set<String>  ctes   = new HashSet<>();
+    final List<String> tables = new ArrayList<>();
+    /** The views that were read (fork issue #491), a view once for each time it is read. */
+    final List<String> views  = new ArrayList<>();
+
+    void clear() {
+      ctes.clear();
+      tables.clear();
+      views.clear();
+    }
+  }
+
+  /** A common table expression of a {@code WITH}: its kept rows, and the names and types its readers see. */
+  private record Cte(Name name, QueryPlan plan, MaterializedSource.Materialization rows, List<String> names, List<PgType> types,
+                     List<String> typeNames) {
+  }
+
+  public SelectPlanner(final Database database, final Parameters parameters) {
+    this(database, parameters, BuildMemory.configuredCapBytes());
+  }
+
+  /**
+   * @param joinMemoryCap the bytes of rows that one operator that keeps rows (a join, the groups of a {@code GROUP BY}, a derived
+   *     table) may keep in memory before it stops with SQLSTATE {@code 53200}
+   */
+  public SelectPlanner(final Database database, final Parameters parameters, final long joinMemoryCap) {
+    this(database, RelationalCatalog.of(database), parameters, joinMemoryCap, Map.of());
+  }
+
+  /** A planner over a catalog that the caller keeps while the schema does not change (fork issue #88). */
+  public SelectPlanner(final Database database, final RelationalCatalog catalog, final Parameters parameters) {
+    this(database, catalog, parameters, BuildMemory.configuredCapBytes(), Map.of());
+  }
+
+  private SelectPlanner(final Database database, final RelationalCatalog catalog, final Parameters parameters,
+      final long joinMemoryCap, final Map<String, Cte> ctes) {
+    this(database, catalog, parameters, joinMemoryCap, ctes, null, new Reads());
+  }
+
+  private SelectPlanner(final Database database, final RelationalCatalog catalog, final Parameters parameters,
+      final long joinMemoryCap, final Map<String, Cte> ctes, final ExpressionCompiler.Scope outerScope, final Reads reads) {
+    this.database = database;
+    this.catalog = catalog;
+    this.parameters = parameters;
+    this.joinMemoryCap = joinMemoryCap;
+    this.ctes = ctes;
+    this.outerScope = outerScope;
+    this.reads = reads;
+  }
+
+  /** A planner for a query inside this one that reads columns of the query around it through {@code outer}. */
+  private SelectPlanner inside(final ExpressionCompiler.Scope outer) {
+    return new SelectPlanner(database, catalog, parameters, joinMemoryCap, ctes, outer, reads);
+  }
+
+  public RelationalCatalog catalog() {
+    return catalog;
+  }
+
+  // ---- FROM ----
+
+  /** The source of a {@code FROM} clause that has no join: no item ({@code SELECT 1}) or one table. */
+  protected RelationSource planFrom(final List<TableReference> from) {
+    if (from.isEmpty())
+      return RelationSource.singleRow();
+    if (from.size() == 1 && from.get(0) instanceof TableReference.Table table)
+      return planRelation(table);
+    if (from.size() == 1 && from.get(0) instanceof TableReference.Subquery subquery)
+      return planDerived(subquery);
+    if (from.size() == 1 && from.get(0) instanceof TableReference.Function function)
+      // the only item of FROM: its arguments read no table of this query, only the queries around it
+      return FunctionSource.of(function,
+          new ExpressionCompiler(new RelationScope(List.of(), catalog, subqueryPlanner(), null, outerScope), parameters));
+    throw new IllegalArgumentException("A FROM clause with a join is planned by the JoinPlanner");
+  }
+
+  /** The name of a derived table: its alias, or the name PostgreSQL 16 and later give one without. */
+  private String derivedName(final TableReference.Subquery reference) {
+    if (reference.alias() != null)
+      return reference.alias().value();
+    return unnamedSubqueries++ == 0 ? "unnamed_subquery" : "unnamed_subquery_" + (unnamedSubqueries - 1);
+  }
+
+  /**
+   * A {@code LATERAL} subquery that reads columns of the tables before it (fork issue #243): it is run as a correlated subquery
+   * for each row of them. {@code null} when it reads none.
+   */
+  private RelationSource planLateral(final TableReference.Subquery reference, final ExpressionCompiler before) {
+    final SubqueryPlanner.CorrelatedRows rows = planCorrelated(reference.query(), before);
+    if (rows == null)
+      return null;
+    final String relation = derivedName(reference);
+    final List<String> names = columnNames(rows.names(), reference.columns(), "table \"" + relation + "\"");
+    final List<RelationSource.Field> fields = new ArrayList<>();
+    for (int i = 0; i < names.size(); i++)
+      fields.add(new RelationSource.Field(relation, names.get(i), rows.types().get(i), rows.typeNames().get(i), false, true,
+          rows.holdsRecordIds(i) ? RelationSource.RecordIds.PASSED_ON : RelationSource.RecordIds.NONE));
+    return new LateralSubquerySource(rows, fields, "LATERAL SUBQUERY " + relation);
+  }
+
+  private static boolean hasJoin(final List<TableReference> from) {
+    return from.size() > 1 || (from.size() == 1 && from.get(0) instanceof TableReference.Join);
+  }
+
+  /** What an expression of a write asks for a subquery ({@code WHERE}, {@code SET}, {@code VALUES}): the planner of a {@code SELECT}. */
+  public SubqueryPlanner subqueries() {
+    return subqueryPlanner();
+  }
+
+  /** What the join planner needs from this planner: the source of one table, and the access path for the terms pushed to it. */
+  private JoinPlanner.Tables joinTables() {
+    return new JoinPlanner.Tables() {
+      @Override
+      public RelationSource table(final TableReference.Table reference) {
+        return planRelation(reference);
+      }
+
+      @Override
+      public SubqueryPlanner subqueries() {
+        return subqueryPlanner();
+      }
+
+      @Override
+      public RelationSource derived(final TableReference.Subquery reference) {
+        return planDerived(reference);
+      }
+
+      @Override
+      public RelationSource lateral(final TableReference.Subquery reference, final ExpressionCompiler before) {
+        return planLateral(reference, before);
+      }
+
+      @Override
+      public RelationSource function(final TableReference.Function reference, final ExpressionCompiler before) {
+        return FunctionSource.of(reference, before);
+      }
+
+      @Override
+      public ExpressionCompiler.Scope outer() {
+        return outerScope;
+      }
+
+      @Override
+      public TableSource narrow(final TableSource table, final List<Expression> terms, final ExpressionCompiler compiler) {
+        return chooseAccessPath(table, terms, compiler);
+      }
+    };
+  }
+
+  /**
+   * The source of one name of the {@code FROM} clause: a view of {@code information_schema}, which is answered before the tables
+   * of the catalog, or else a table ({@link #planTable}). Every leaf of a join goes through here, so that the views can be joined
+   * to tables and to each other.
+   */
+  protected RelationSource planRelation(final TableReference.Table reference) {
+    // a name that a WITH defines hides a table of that name
+    if (reference.name().size() == 1) {
+      final Cte cte = ctes.get(reference.name().get(0).value());
+      if (cte != null) {
+        if (cte.plan() instanceof DataModifyingWith.Write write && write.columns().isEmpty())
+          throw new PostgreSQLFeatureNotSupportedException("WITH query \"" + cte.name().value() + "\" does not have a RETURNING clause",
+              "Add RETURNING to the write, as in RETURNING id, to read the rows it changed");
+        reads.ctes.add(cte.name().value());
+        return cteSource(cte, reference.alias() != null ? reference.alias().value() : cte.name().value());
+      }
+    }
+    final RelationSource view = InformationSchema.resolve(reference, catalog, database);
+    if (view != null)
+      return view;
+    final Views own = viewOf(reference);
+    return own != null ? planView(reference, own) : planTable(reference);
+  }
+
+  /** The view that the name of a {@code FROM} item names, {@code null} when it names none (a table, then). */
+  private Views viewOf(final TableReference.Table reference) {
+    final List<Name> name = reference.name();
+    if (name.size() == 2 && !catalog.isSchema(identifier(name.get(0))))
+      return null;
+    return Views.find(database, name.get(name.size() - 1).value());
+  }
+
+  /**
+   * A view (fork issue #491): its query is planned as a derived table, read once when the statement runs. It is planned by a
+   * planner that sees no {@code WITH} name of the statement that reads it, and its columns are named as they were when the view was
+   * made. A table that gained columns since, under a {@code SELECT *}, adds columns at the end, which the view does not show, as
+   * in PostgreSQL; a column that is gone is an error that says so.
+   */
+  private RelationSource planView(final TableReference.Table reference, final Views view) {
+    final SelectPlanner inner = new SelectPlanner(database, catalog, parameters, joinMemoryCap, Map.of(), null, reads);
+    final QueryPlan plan = inner.planQuery(StatementParser.parse(view.query()), false);
+    if (plan.columns().size() < view.columns().size())
+      throw new PostgreSQLEvaluationException("55000", "the view \"" + view.name() + "\" reads a column that no longer exists."
+          + " Hint: drop the view and create it again: DROP VIEW " + view.name());
+    reads.views.add(view.name());
+    final String relation = reference.alias() != null ? reference.alias().value() : view.name();
+    final List<RelationSource.Field> fields = new ArrayList<>();
+    for (int i = 0; i < view.columns().size(); i++)
+      fields.add(passedOn(relation, view.columns().get(i), plan.outputTypes().get(i), plan.columns().get(i).typeName(), plan, i));
+    return new MaterializedSource(new MaterializedSource.Materialization(plan, joinMemoryCap, "a view"), fields,
+        "SCAN VIEW " + view.name() + (relation.equals(view.name()) ? "" : " AS " + relation));
+  }
+
+  /** What the planning has read so far: every table and every view, in the order they were read, each once. */
+  public List<String> relationsRead() {
+    final Set<String> names = new LinkedHashSet<>(reads.tables);
+    names.addAll(reads.views);
+    return List.copyOf(names);
+  }
+
+  /** The rows of one table of the {@code FROM} clause, read by a scan until the {@code WHERE} clause picks an index. */
+  protected TableSource planTable(final TableReference.Table reference) {
+    final List<Name> name = reference.name();
+    final Table table = name.size() == 1 ? catalog.table(identifier(name.get(0)))
+        : catalog.table(identifier(name.get(0)), identifier(name.get(1)));
+    // before any of its columns is looked up, and any of its rows: an index finds no row without reading one (fork issue #361)
+    SecurityHelper.requireReadOfTable((DatabaseInternal) database, table.documentType(), !reference.only(),
+        name.get(name.size() - 1).value());
+    reads.tables.add(table.name());
+    final String relation = reference.alias() != null ? reference.alias().value() : table.name();
+    final TableSource source = new TableSource(database, table, relation, reference.only());
+    return namedColumns == null ? source : source.withColumnNames(namedColumns);
+  }
+
+  /** The column names of the query being planned, {@code null} when its tables read every column (fork issue #90). */
+  private Set<String> namedColumns;
+
+  private static Identifier identifier(final Name name) {
+    return new Identifier(name.value(), name.quoted());
+  }
+
+  // ---- the plan ----
+
+  /**
+   * The plan of a query of any shape: a {@code SELECT}, a set operation, or either with a {@code WITH}.
+   *
+   * @param statement a {@link SelectStatement}, a {@link SetOperationStatement} or a {@link WithStatement}
+   */
+  public QueryPlan planQuery(final Statement statement) {
+    return planQuery(statement, false);
+  }
+
+  /**
+   * @param operand true for an operand of a set operation: a column that is only a string literal or {@code NULL} then keeps the
+   *                type {@code unknown}, which the set operation resolves together with the other operand
+   */
+  private QueryPlan planQuery(final Statement statement, final boolean operand) {
+    return switch (statement) {
+      case SelectStatement select -> plan(select, operand);
+      case SetOperationStatement set -> planSetOperation(set);
+      case WithStatement with -> planWith(with, operand);
+      default -> throw new IllegalArgumentException("Not a query: " + statement);
+    };
+  }
+
+  public SelectPlan plan(final SelectStatement select) {
+    return plan(select, false);
+  }
+
+  /**
+   * The plan of the {@code SELECT} of an {@code INSERT ... SELECT}: an output that is only a string literal or {@code NULL} keeps the
+   * type {@code unknown}, and the column that takes it decides what it is, as PostgreSQL resolves it (a {@code NULL} is a
+   * {@code bigint} for a {@code bigint} column, {@code '5'} is a number for a number column).
+   */
+  public SelectPlan planForInsert(final SelectStatement select) {
+    return plan(select, true);
+  }
+
+  private SelectPlan plan(final SelectStatement written, final boolean keepUnknown) {
+    final SelectStatement select = SelectListUnnest.rewrite(written);
+    // the tables of this query read only the columns that it names anywhere (fork issue #90); a nested query sets its own
+    final Set<String> outerNames = namedColumns;
+    namedColumns = ColumnNames.of(select);
+    try {
+      return planSelect(select, keepUnknown);
+    } finally {
+      namedColumns = outerNames;
+    }
+  }
+
+  /**
+   * The lines of a plan: those of the source, then one for each step applied to its rows, then the warnings. They are built when
+   * they are read, from these values alone.
+   *
+   * @param exactReason why a nearest neighbour search is an exact scan, {@code null} for none
+   * @param groupKeys   the number of group keys, -1 for a statement that does not group
+   * @param windows     the number of window functions, 0 for none
+   */
+  private record PlanSteps(Supplier<List<String>> source, String exactReason, boolean where, int groupKeys, int aggregates,
+      boolean having, int windows, int outputs, boolean distinct, int sortKeys, int distinctOnKeys, boolean offset, boolean limit,
+      List<String> warnings) implements Supplier<List<String>> {
+    @Override
+    public List<String> get() {
+      final List<String> steps = new ArrayList<>(source.get());
+      if (exactReason != null)
+        steps.add("SCAN + SORT exact distance (" + exactReason + ")");
+      if (where)
+        steps.add("FILTER WHERE");
+      if (groupKeys >= 0)
+        steps.add("AGGREGATE " + groupKeys + " group key(s), " + aggregates + " aggregate(s)");
+      if (having)
+        steps.add("FILTER HAVING");
+      if (windows > 0)
+        steps.add("WINDOW " + windows + " function(s)");
+      steps.add("PROJECT " + outputs + " column(s)");
+      if (distinct)
+        steps.add("DISTINCT");
+      if (sortKeys > 0)
+        steps.add("SORT " + sortKeys + " key(s)");
+      if (distinctOnKeys > 0)
+        steps.add("DISTINCT ON " + distinctOnKeys + " key(s)");
+      if (offset)
+        steps.add("OFFSET");
+      if (limit)
+        steps.add("LIMIT");
+      for (final String warning : warnings)
+        steps.add("WARNING: " + warning);
+      return steps;
+    }
+  }
+
+  private SelectPlan planSelect(final SelectStatement select, final boolean keepUnknown) {
+    // PostgreSQL takes the terms that every branch of an OR has in common out of it before it plans (prepqual.c)
+    final Expression whereClause = OrFactoring.factor(select.where());
+    final boolean grouping = !select.groupBy().isEmpty() || select.having() != null || hasAggregate(select);
+
+    RelationSource source;
+    JoinPlanner.Result joined = null;
+    if (hasJoin(select.from())) {
+      joined = new JoinPlanner(database, catalog, parameters, joinTables(), joinMemoryCap).plan(select.from(), whereClause);
+      source = joined.source();
+    } else
+      source = planFrom(select.from());
+    final RelationScope scope = new RelationScope(source.columns(), catalog, subqueryPlanner(), source.outputs(), outerScope);
+    final ExpressionCompiler compiler = new ExpressionCompiler(scope, parameters);
+
+    Evaluable where = null;
+    if (whereClause != null) {
+      where = compiler.compileCondition(whereClause, "WHERE");
+      if (joined != null) {
+        // the join planner applied the terms it could place below the joins; the others are the filter on top
+        final List<Evaluable> above = new ArrayList<>();
+        for (final Expression term : joined.remaining())
+          above.add(compiler.compileCondition(term, "WHERE"));
+        where = above.isEmpty() ? null : JoinPlanner.allOf(above);
+      } else if (source instanceof TableSource tableSource)
+        source = chooseAccessPath(tableSource, whereClause, compiler);
+    }
+    // the columns the WHERE clause reads, now that nothing else is compiled (fork issue #85)
+    final BitSet whereColumns = scope.usedColumns();
+    final boolean whereAskedForSubquery = scope.askedForSubquery();
+
+    // grouping: the select list, HAVING and ORDER BY are then typed over the group rows
+    SelectPlan.GroupStage group = null;
+    GroupingScope groupingScope = null;
+    ExpressionCompiler outputCompiler = compiler;
+    if (grouping) {
+      final List<Expression> groupAsts = groupExpressions(select, compiler);
+      final List<Evaluable> groupEvaluables = new ArrayList<>();
+      for (final Expression expression : groupAsts) {
+        final Evaluable key = compiler.compile(expression);
+        Comparison.requireEquality(key.type());
+        groupEvaluables.add(key);
+      }
+      final List<RelationSource.Field> fields = source.columns();
+      // the same columns in this query alone, to tell a column of FROM from one of a query around it
+      final ExpressionCompiler local = new ExpressionCompiler(
+          new RelationScope(fields, catalog, subqueryPlanner(), source.outputs()), parameters);
+      groupingScope = new GroupingScope(groupAsts, groupEvaluables, compiler, local,
+          () -> determinedByPrimaryKey(select.from(), fields, groupEvaluables), subqueryPlanner());
+      outputCompiler = new ExpressionCompiler(groupingScope, parameters);
+    }
+
+    // window functions: the select list and ORDER BY compile one to a slot after the input row, which the window stage fills;
+    // WHERE, GROUP BY and HAVING refuse it (42P20), and a grouping query refuses it with 0A000
+    WindowScope windowScope = null;
+    ExpressionCompiler listCompiler = outputCompiler;
+    if (!grouping) {
+      windowScope = new WindowScope(scope, compiler, source.columns().size());
+      listCompiler = new ExpressionCompiler(windowScope, parameters);
+    }
+
+    // the select list
+    final List<Evaluable> outputs = new ArrayList<>();
+    final List<String> names = new ArrayList<>();
+    final List<Expression> asts = new ArrayList<>();
+    for (final SelectItem item : select.items()) {
+      if (item instanceof SelectItem.Star star) {
+        for (final Expression.ColumnRef reference : scope.expand(star)) {
+          outputs.add(listCompiler.compile(reference));
+          names.add(reference.column().value());
+          asts.add(reference);
+        }
+      } else if (item instanceof SelectItem.Projection projection) {
+        final Evaluable compiled = listCompiler.compile(projection.expression());
+        final Evaluable output = keepUnknown ? compiled : listCompiler.resolveOutput(compiled);
+        outputs.add(output);
+        names.add(projection.alias() != null ? projection.alias().value() : outputName(projection.expression()));
+        asts.add(projection.expression());
+      }
+    }
+    if (select.distinct())
+      for (final Evaluable output : outputs)
+        Comparison.requireEquality(output.type());
+
+    Evaluable having = null;
+    if (select.having() != null)
+      having = outputCompiler.compileCondition(select.having(), "HAVING");
+
+    // ORDER BY: a key is an output column (by position or name) or an expression over the input row
+    final List<SelectPlan.SortKey> sortKeys = new ArrayList<>();
+    final List<Evaluable> extras = new ArrayList<>();
+    final KeyTargets targets = new KeyTargets(outputs, extras, new ArrayList<>(asts), listCompiler);
+    final boolean distinctOn = !select.distinctOn().isEmpty();
+    for (final SortItem item : select.orderBy()) {
+      int position = outputIndex(item.expression(), names, "ORDER BY");
+      if (position < 0) {
+        refuseConstantKey(item.expression(), "ORDER BY");
+        if (select.distinct()) {
+          position = asts.indexOf(item.expression());
+          if (position < 0)
+            throw PostgreSQLReferenceException.invalidReference("for SELECT DISTINCT, ORDER BY expressions must appear in select list");
+        } else
+          // with DISTINCT ON an expression that is already a column of the row is that column, so that the two clauses meet on it
+          position = targets.add(item.expression(), distinctOn);
+      }
+      final Boolean nullsFirst = item.nulls() == SortItem.Nulls.FIRST ? Boolean.TRUE
+          : item.nulls() == SortItem.Nulls.LAST ? Boolean.FALSE : null;
+      sortKeys.add(sortKey(position, targets.value(position), item.direction() == SortItem.Direction.DESC, nullsFirst));
+    }
+    final int[] distinctKeys = distinctOn ? distinctOnKeys(select.distinctOn(), names, targets, sortKeys) : new int[0];
+
+    // LIMIT and OFFSET: constants, typed bigint
+    final ExpressionCompiler constants = new ExpressionCompiler(reference -> {
+      throw PostgreSQLReferenceException.invalidReference("argument of LIMIT or OFFSET must not contain variables");
+    }, parameters);
+    final Evaluable limit = countOf(select.limit(), "LIMIT", constants);
+    final Evaluable offset = countOf(select.offset(), "OFFSET", constants);
+
+    // ORDER BY <distance> LIMIT k: an index search when an LSM_VECTOR index of the metric exists, else the exact scan and sort
+    String exactReason = null;
+    final VectorDistance nearest = nearestNeighbourKey(select, grouping, sortKeys, outputs, extras);
+    if (nearest != null) {
+      if (where != null)
+        exactReason = "a WHERE clause is an exact scan";
+      else if (source instanceof TableSource tableSource) {
+        final VectorSearchSource.Choice choice = VectorSearchSource.choose(database, tableSource, nearest, limit, offset);
+        if (choice.source() != null)
+          source = choice.source();
+        else
+          exactReason = choice.reason();
+      } else
+        exactReason = "the statement does not read one table";
+    }
+
+    if (groupingScope != null)
+      group = groupingScope.stage(joinMemoryCap);
+
+    final List<PostgreSQLResultSet.Column> columns = new ArrayList<>();
+    final BitSet recordIds = new BitSet();
+    for (int i = 0; i < outputs.size(); i++) {
+      final RelationSource.Field origin = scope.tableColumnOf(asts.get(i));
+      columns.add(origin == null ? new PostgreSQLResultSet.Column(names.get(i), outputs.get(i).typeName())
+          : new PostgreSQLResultSet.Column(names.get(i), outputs.get(i).typeName(), origin.table(), origin.ordinal()));
+      recordIds.set(i, compiler.recordIdColumn(asts.get(i)) != null);
+    }
+
+    // a join that no edge, link or index supports: the plan says so, and the engine writes the log line once per statement
+    final List<String> warnings = JoinWarnings.of(source);
+    final WindowStage windows = windowScope == null || windowScope.isEmpty() ? null : windowScope.stage();
+    // the plan lines are built when they are read (EXPLAIN, the plan of a result set): a statement is planned on every call
+    final PlanSteps steps = new PlanSteps(source.planLines(), exactReason, where != null, group == null ? -1 : group.keyCount(),
+        group == null ? 0 : group.aggregateCount(), having != null, windows == null ? 0 : windows.count(), outputs.size(),
+        select.distinct(), sortKeys.size(), distinctKeys.length, offset != null, limit != null, warnings);
+
+    // A scan of one table reads only the columns that the compiled expressions read, and applies the WHERE clause to a row that holds
+    // only its own columns, reading the rest for the records that pass (fork issue #85). The plan lines above are those of the
+    // statement, whatever the scan does. Not for a join, a subquery (either way), a window function or a source that is not a scan.
+    Evaluable filter = where;
+    if (joined == null && !readsAQueryAround() && windows == null && !scope.askedForSubquery() && source instanceof TableSource scan
+        && scan.access() == TableSource.Access.SCAN) {
+      if (where != null && !whereAskedForSubquery) {
+        source = scan.withScanFilter(where, whereColumns, scope.usedColumns());
+        filter = null;
+      } else
+        source = scan.withReadColumns(scope.usedColumns());
+    }
+
+    return new SelectPlan(source, filter, group, having, outputs.toArray(new Evaluable[0]), extras.toArray(new Evaluable[0]), columns,
+        select.distinct(), sortKeys, distinctKeys, limit, offset, steps, warnings, windows, recordIds);
+  }
+
+  // ---- the keys of ORDER BY and DISTINCT ON ----
+
+  /**
+   * The values that the keys of {@code ORDER BY} and {@code DISTINCT ON} read in a row: the output values, then the extra keys.
+   *
+   * @param asts the expression of each of those values, in the same order
+   */
+  private record KeyTargets(List<Evaluable> outputs, List<Evaluable> extras, List<Expression> asts, ExpressionCompiler compiler) {
+    Evaluable value(final int position) {
+      return position < outputs.size() ? outputs.get(position) : extras.get(position - outputs.size());
+    }
+
+    /**
+     * Where the value of a key that names no output column is. With {@code reuse} the first value that is the same expression
+     * answers, as in {@code findTargetlistEntrySQL99} of PostgreSQL: equal as written, or two names of one column of the input.
+     * Otherwise, and when there is none, the key is a new extra value.
+     */
+    int add(final Expression expression, final boolean reuse) {
+      final Evaluable key = compiler.resolveOutput(compiler.compile(expression));
+      if (reuse)
+        for (int i = 0; i < asts.size(); i++)
+          if (asts.get(i).equals(expression) || expression instanceof Expression.ColumnRef
+              && asts.get(i) instanceof Expression.ColumnRef && key instanceof Evaluable.Slot slot
+              && value(i) instanceof Evaluable.Slot other && slot.index() == other.index())
+            return i;
+      asts.add(expression);
+      extras.add(key);
+      return asts.size() - 1;
+    }
+  }
+
+  /** A constant that is not an integer is no key of a query's {@code ORDER BY} or {@code DISTINCT ON}: SQLSTATE {@code 42601}. */
+  private static void refuseConstantKey(final Expression expression, final String clause) {
+    if (expression instanceof Expression.StringLiteral || expression instanceof Expression.DecimalLiteral
+        || expression instanceof Expression.BooleanLiteral || expression instanceof Expression.NullLiteral)
+      throw new PostgreSQLSyntaxException("non-integer constant in " + clause);
+  }
+
+  private static SelectPlan.SortKey sortKey(final int position, final Evaluable key, final boolean descending,
+      final Boolean nullsFirst) {
+    Comparison.refuseJsonOrder(key.type());
+    if (!Comparison.isComparable(key.type()))
+      throw new PostgreSQLFeatureNotSupportedException("ORDER BY a value of type " + key.type().displayName() + " is not supported");
+    return new SelectPlan.SortKey(position, Comparison.ordering(key.type(), descending, nullsFirst));
+  }
+
+  /**
+   * The positions of the keys of {@code DISTINCT ON}, and the sort that puts the rows of one value of them together
+   * ({@code transformDistinctOnClause} of PostgreSQL): {@code ORDER BY} starts with keys of {@code DISTINCT ON}, in any order,
+   * and the keys that it lacks are added to the sort, ascending, which they can be only when it has no other key before.
+   *
+   * @throws PostgreSQLReferenceException with SQLSTATE {@code 42P10} when {@code ORDER BY} does not start so
+   */
+  private static int[] distinctOnKeys(final List<Expression> keys, final List<String> names, final KeyTargets targets,
+      final List<SelectPlan.SortKey> sortKeys) {
+    final Set<Integer> wanted = new LinkedHashSet<>();
+    for (final Expression expression : keys) {
+      int position = outputIndex(expression, names, "DISTINCT ON");
+      if (position < 0) {
+        refuseConstantKey(expression, "DISTINCT ON");
+        position = targets.add(expression, true);
+      }
+      wanted.add(position);
+    }
+
+    boolean otherKeys = false;
+    final Set<Integer> sorted = new HashSet<>();
+    for (final SelectPlan.SortKey key : sortKeys) {
+      // a value that is sorted by already decides nothing more, so PostgreSQL drops a repeated key
+      if (!sorted.add(key.position()))
+        continue;
+      if (!wanted.contains(key.position()))
+        otherKeys = true;
+      else if (otherKeys)
+        throw distinctOnOrder();
+    }
+    for (final int position : wanted)
+      if (!sorted.contains(position)) {
+        if (otherKeys)
+          throw distinctOnOrder();
+        final Evaluable key = targets.value(position);
+        Comparison.requireEquality(key.type());
+        sortKeys.add(sortKey(position, key, false, null));
+      }
+    return wanted.stream().mapToInt(Integer::intValue).toArray();
+  }
+
+  private static PostgreSQLReferenceException distinctOnOrder() {
+    return PostgreSQLReferenceException.invalidReference("SELECT DISTINCT ON expressions must match initial ORDER BY expressions");
+  }
+
+  /** Whether an expression of this planner's query can read a column of a query around it. */
+  private boolean readsAQueryAround() {
+    return outerScope != null && !(outerScope instanceof UnreadableScope unreadable && unreadable.readsNothing());
+  }
+
+  // ---- queries inside queries ----
+
+  /**
+   * What the expressions of this {@code SELECT} ask for a subquery: it is planned with the common table expressions that are visible
+   * here, run once when the first row needs it, and its rows are kept under the memory cap of the joins (SQLSTATE {@code 53200}).
+   */
+  private SubqueryPlanner subqueryPlanner() {
+    return new SubqueryPlanner() {
+      @Override
+      public Subquery plan(final Statement query) {
+        return planSubquery(query);
+      }
+
+      @Override
+      public Evaluable exists(final Statement query, final ExpressionCompiler outer) {
+        return planExists(query, outer);
+      }
+
+      @Override
+      public CorrelatedRows correlated(final Statement query, final ExpressionCompiler outer) {
+        return planCorrelated(query, outer);
+      }
+    };
+  }
+
+  /**
+   * A subquery that reads columns of the query around it: planned once with placeholders to learn which columns it reads (none:
+   * it is no correlated subquery, {@code null}), then planned again for each different row of values of those columns, run, and
+   * remembered under the values. Each plan is the plan of a query whose outer columns are constants, so a key equality on an
+   * indexed column is an index lookup. The answers kept are bounded in number; a subquery that reads many different rows of the
+   * outer query costs one plan and one run for each.
+   */
+  private SubqueryPlanner.CorrelatedRows planCorrelated(final Statement query, final ExpressionCompiler outer) {
+    final OuterBindings discovery = OuterBindings.discovering(outer);
+    final QueryPlan probe = inside(discovery).planQuery(query, false);
+    if (discovery.isEmpty())
+      return null;
+    refuseAggregatesOfTheOuterQuery(query, discovery);
+    final List<Evaluable> readers = discovery.readers();
+    final List<PgType> types = probe.outputTypes();
+    final List<String> typeNames = new ArrayList<>();
+    for (final PostgreSQLResultSet.Column column : probe.columns())
+      typeNames.add(column.typeName());
+    final Map<List<Object>, List<Object[]>> answers = new java.util.LinkedHashMap<>(16, 0.75f, true) {
+      @Override
+      protected boolean removeEldestEntry(final Map.Entry<List<Object>, List<Object[]>> eldest) {
+        return size() > MAX_REMEMBERED_ANSWERS;
+      }
+    };
+    return new SubqueryPlanner.CorrelatedRows() {
+      @Override
+      public List<PgType> types() {
+        return types;
+      }
+
+      @Override
+      public List<String> typeNames() {
+        return typeNames;
+      }
+
+      @Override
+      public List<String> names() {
+        return probe.columns().stream().map(PostgreSQLResultSet.Column::name).toList();
+      }
+
+      @Override
+      public boolean holdsRecordIds(final int column) {
+        return probe.holdsRecordIds(column);
+      }
+
+      @Override
+      public synchronized List<Object[]> rows(final Object[] outerRow) {
+        final List<Object> key = new ArrayList<>(readers.size());
+        for (final Evaluable reader : readers)
+          key.add(SelectPlan.normalize(reader.eval(outerRow)));
+        List<Object[]> rows = answers.get(key);
+        if (rows == null) {
+          final QueryPlan plan = inside(discovery.bind(outerRow)).planQuery(query, false);
+          rows = new MaterializedSource.Materialization(plan, joinMemoryCap, "a correlated subquery").rows();
+          answers.put(key, rows);
+        }
+        return rows;
+      }
+    };
+  }
+
+  /**
+   * An aggregate whose arguments read only columns of the outer query ({@code (SELECT max(p.pid))}) is computed by the outer query in
+   * PostgreSQL, over the rows of its group. Here the subquery would compute it over its own rows, which is another answer, so the
+   * statement is refused. This holds for the body of a {@code WITH} too, and, in a query with no {@code FROM} clause, for the
+   * columns that a query inside an argument reads (fork issue #194).
+   */
+  private void refuseAggregatesOfTheOuterQuery(final Statement query, final OuterBindings outer) {
+    if (query instanceof WithStatement with) {
+      // the queries inside the body can read the names of the WITH
+      inside(outer).withNames(with).refuseAggregatesOfTheOuterQuery(with.body(), outer);
+      return;
+    }
+    if (query instanceof SetOperationStatement set) {
+      // an operand of a set operation is a query of this level: an aggregate over outer columns only, in either operand, is the
+      // outer query's too (fork issue #372). Each operand is told apart from the other by what it reads itself: a table of the
+      // same alias in one operand is no read of the outer query by the other (fork issue #450)
+      refuseAggregatesOfAnOperand(set.left(), outer);
+      refuseAggregatesOfAnOperand(set.right(), outer);
+      return;
+    }
+    if (!(query instanceof SelectStatement select))
+      return;
+    // a derived table is a query of its own, which reads of the outer query what it names there and nothing of its siblings
+    // (fork issue #450)
+    for (final TableReference reference : select.from())
+      refuseAggregatesOfDerivedTables(reference, outer);
+    final List<Expression> expressions = new ArrayList<>();
+    for (final SelectItem item : select.items())
+      if (item instanceof SelectItem.Projection projection)
+        expressions.add(projection.expression());
+    if (select.having() != null)
+      expressions.add(select.having());
+    for (final SortItem item : select.orderBy())
+      expressions.add(item.expression());
+    expressions.addAll(select.distinctOn());
+    for (final Expression expression : expressions)
+      if (aggregateOfTheOuterQuery(expression, outer, select))
+        throw new PostgreSQLFeatureNotSupportedException(
+            "An aggregate over columns of the outer query only, inside a subquery, is not supported");
+  }
+
+  /** One operand or derived table, checked against what it reads of the outer query itself. */
+  private void refuseAggregatesOfAnOperand(final Statement operand, final OuterBindings outer) {
+    final OuterBindings own = outer.fresh();
+    inside(own).planQuery(operand, false);
+    if (!own.isEmpty())
+      refuseAggregatesOfTheOuterQuery(operand, own);
+  }
+
+  private void refuseAggregatesOfDerivedTables(final TableReference reference, final OuterBindings outer) {
+    if (reference instanceof TableReference.Subquery derived && !derived.lateral())
+      refuseAggregatesOfAnOperand(derived.query(), outer);
+    else if (reference instanceof TableReference.Join join) {
+      refuseAggregatesOfDerivedTables(join.left(), outer);
+      refuseAggregatesOfDerivedTables(join.right(), outer);
+    }
+  }
+
+  private boolean aggregateOfTheOuterQuery(final Expression expression, final OuterBindings outer, final SelectStatement select) {
+    final boolean noFrom = select.from().isEmpty();
+    if (expression instanceof Expression.FunctionCall call && ExpressionCompiler.isAggregate(call)) {
+      final List<Expression> arguments = ExpressionCompiler.children(call);
+      final List<Expression.ColumnRef> references = new ArrayList<>();
+      for (final Expression argument : arguments) {
+        // with no FROM clause, what a query inside the argument reads from outside itself is a column of a query further out
+        if (noFrom && queryReadsOutside(argument, outer))
+          return true;
+        referencesIn(argument, references);
+      }
+      // with a FROM clause, a query inside the arguments reads that clause or a query further out: two plans tell (fork issue #372)
+      if (!noFrom && hasQuery(arguments) && argumentsReadOnlyTheOuterQuery(arguments, select, outer))
+        return true;
+      if (references.isEmpty())
+        return false;
+      for (final Expression.ColumnRef reference : references)
+        if (!outer.reads(reference))
+          return false;
+      return true;
+    }
+    for (final Expression child : ExpressionCompiler.children(expression))
+      if (aggregateOfTheOuterQuery(child, outer, select))
+        return true;
+    return false;
+  }
+
+  /** Whether a query is written anywhere inside the expressions. */
+  private static boolean hasQuery(final List<Expression> expressions) {
+    for (final Expression expression : expressions) {
+      if (expression instanceof Expression.ScalarSubquery || expression instanceof Expression.InSubquery
+          || expression instanceof Expression.Exists)
+        return true;
+      if (hasQuery(ExpressionCompiler.children(expression)))
+        return true;
+    }
+    return false;
+  }
+
+  /**
+   * Whether the arguments of an aggregate of a query with a {@code FROM} clause read columns of the outer query and none of that
+   * clause, with what the queries inside them read from outside themselves (fork issue #372). The arguments are planned as a
+   * select list twice, over the {@code FROM} clause and over none. A column of the clause has no plan without it, or is then
+   * read from the outer query under the same name, which the plan over the clause did not read from there.
+   */
+  private boolean argumentsReadOnlyTheOuterQuery(final List<Expression> arguments, final SelectStatement select,
+      final OuterBindings outer) {
+    final List<SelectItem> items = new ArrayList<>();
+    for (final Expression argument : arguments)
+      items.add(new SelectItem.Projection(select.position(), argument, null));
+    final Set<String> alone = outerReads(select, items, List.of(), outer);
+    if (alone == null || alone.isEmpty())
+      return false;
+    final Set<String> overFrom = outerReads(select, items, select.from(), outer);
+    return overFrom != null && overFrom.containsAll(alone);
+  }
+
+  /** The columns of the outer query that a select list over a {@code FROM} clause reads, or {@code null} when it has no plan. */
+  private Set<String> outerReads(final SelectStatement select, final List<SelectItem> items, final List<TableReference> from,
+      final OuterBindings outer) {
+    // a copy: what is read here is no read of the subquery itself
+    final OuterBindings read = OuterBindings.discovering(new ExpressionCompiler(outer.copy(), parameters));
+    try {
+      inside(read).planQuery(
+          new SelectStatement(select.position(), false, List.of(), items, from, null, List.of(), null, List.of(), null, null), false);
+    } catch (final RuntimeException e) {
+      // a column of the FROM clause, planned without the clause, among others: the arguments are then not taken for outer ones
+      return null;
+    }
+    return read.names();
+  }
+
+  /** Whether a query inside the expression, planned against {@code outer}, reads a column that it does not have itself. */
+  private boolean queryReadsOutside(final Expression expression, final OuterBindings outer) {
+    final Statement query = switch (expression) {
+      case Expression.ScalarSubquery scalar -> scalar.query();
+      case Expression.InSubquery in -> in.query();
+      case Expression.Exists exists -> exists.query();
+      default -> null;
+    };
+    if (query != null) {
+      final OuterBindings read = OuterBindings.discovering(new ExpressionCompiler(outer, parameters));
+      inside(read).planQuery(query, false);
+      if (!read.isEmpty())
+        return true;
+    }
+    // the children of EXISTS are the references inside its query, which the planning above has told apart
+    if (!(expression instanceof Expression.Exists))
+      for (final Expression child : ExpressionCompiler.children(expression))
+        if (queryReadsOutside(child, outer))
+          return true;
+    return false;
+  }
+
+  /** How many answers of a correlated subquery are kept, by the values of the outer columns it reads. */
+  private static final int MAX_REMEMBERED_ANSWERS = 10_000;
+
+  private Subquery planSubquery(final Statement query) {
+    final QueryPlan plan = planQuery(query, false);
+    final MaterializedSource.Materialization kept = new MaterializedSource.Materialization(plan, joinMemoryCap, "a subquery");
+    final List<PgType> types = plan.outputTypes();
+    final List<String> typeNames = new ArrayList<>();
+    for (final PostgreSQLResultSet.Column column : plan.columns())
+      typeNames.add(column.typeName());
+    return new Subquery() {
+      @Override
+      public List<PgType> types() {
+        return types;
+      }
+
+      @Override
+      public List<String> typeNames() {
+        return typeNames;
+      }
+
+      @Override
+      public List<Object[]> rows() {
+        return kept.rows();
+      }
+    };
+  }
+
+  // ---- EXISTS ----
+
+  /** Which query a column reference belongs to, for the references of a term of the {@code WHERE} clause of a subquery. */
+  private enum Side {
+    NONE, INNER, OUTER, MIXED;
+
+    /** The side of what reads this side and {@code other}. */
+    Side and(final Side other) {
+      return other == NONE || other == this ? this : this == NONE ? other : MIXED;
+    }
+  }
+
+  /**
+   * {@code EXISTS (query)}. A subquery that reads no column of the query around it is run once, with {@code LIMIT 1}, and the answer
+   * is whether it had a row. A correlated one is a hash semi join: its {@code WHERE} terms that read the outer query must be
+   * equalities between an expression of the subquery and an expression of the outer query; those are taken out, the subquery runs
+   * once for the expressions of its side of them, and the rows are kept in a hash set (under the memory cap). An outer row is then a
+   * probe: its keys are in the set or not, and a {@code NULL} key never is, because no equality with {@code NULL} is true.
+   * {@code NOT EXISTS} is the negation, an anti join, and keeps the rows with a {@code NULL} key.
+   *
+   * @throws PostgreSQLFeatureNotSupportedException for any other correlation
+   */
+  private Evaluable planExists(final Statement written, final ExpressionCompiler outer) {
+    // an unnest in the select list decides whether there is a row, so the paths below have to see it in FROM
+    final Statement query = written instanceof SelectStatement select ? SelectListUnnest.rewrite(select) : written;
+    // the subquery is planned apart from the query around it; the terms taken out as keys are compiled by that query's compiler
+    final SelectPlanner apart = inside(new UnreadableScope(outer, outerScope));
+    if (query instanceof SelectStatement select && !select.from().isEmpty() && select.where() != null
+        && !readsInFrom(select.from())) {
+      final Evaluable correlated = apart.correlatedExists(select, outer);
+      if (correlated != null)
+        return correlated;
+    }
+    final Statement asked = query instanceof SelectStatement select && select.limit() == null && select.offset() == null
+        ? new SelectStatement(select.position(), select.distinct(), select.distinctOn(), existsItems(select, outer), select.from(),
+        select.where(), select.groupBy(), select.having(), select.orderBy(),
+        new Expression.IntegerLiteral(select.position(), java.math.BigInteger.ONE), null)
+        : query;
+    if (query instanceof SelectStatement select && readsInFrom(select.from())) {
+      // a function or a LATERAL subquery that reads the query around, as in EXISTS (SELECT 1 FROM unnest(t.tags) u ...)
+      final SubqueryPlanner.CorrelatedRows rows = planCorrelated(asked, outer);
+      if (rows != null)
+        return new Evaluable.Node(PgType.BOOL, row -> !rows.rows(row).isEmpty());
+    }
+    final Subquery subquery = apart.planSubquery(asked);
+    return new Evaluable.Node(PgType.BOOL, row -> !subquery.rows().isEmpty());
+  }
+
+  /** Whether an item of {@code FROM} reads columns: a function that names one, or a {@code LATERAL} subquery. */
+  private static boolean readsInFrom(final List<TableReference> from) {
+    for (final TableReference reference : from)
+      if (reference instanceof TableReference.Function function
+          && function.call().args().stream().anyMatch(ExpressionCompiler::readsColumns)
+          || reference instanceof TableReference.Subquery subquery && subquery.lateral()
+          || reference instanceof TableReference.Join join && readsInFrom(List.of(join.left(), join.right())))
+        return true;
+    return false;
+  }
+
+  /**
+   * The select list of an {@code EXISTS} subquery, whose values nobody reads: a bare column name that the query around shows becomes a
+   * constant. PostgreSQL accepts such a name whichever query it takes it from, and {@link UnreadableScope} would refuse it where a
+   * table of the subquery hides a column of that name. Not for a grouping or {@code DISTINCT} query, where the name can matter.
+   */
+  private static List<SelectItem> existsItems(final SelectStatement select, final ExpressionCompiler outer) {
+    if (select.distinct() || !select.distinctOn().isEmpty() || !select.groupBy().isEmpty() || select.having() != null
+        || hasAggregate(select))
+      return select.items();
+    final List<SelectItem> items = new ArrayList<>(select.items().size());
+    for (final SelectItem item : select.items())
+      if (item instanceof SelectItem.Projection projection && projection.expression() instanceof Expression.ColumnRef reference
+          && reference.qualifier().isEmpty() && outer.showsHere(reference.column()))
+        items.add(new SelectItem.Projection(projection.position(),
+            new Expression.IntegerLiteral(projection.position(), java.math.BigInteger.ONE), projection.alias()));
+      else
+        items.add(item);
+    return items;
+  }
+
+  private Evaluable correlatedExists(final SelectStatement select, final ExpressionCompiler outer) {
+    // the columns that the subquery's own FROM clause offers decide which references are its own and which are the outer query's
+    final RelationSource innerSource = hasJoin(select.from())
+        ? new JoinPlanner(database, catalog, parameters, joinTables(), joinMemoryCap).plan(select.from(), null).source()
+        : planFrom(select.from());
+    final RelationScope innerScope = new RelationScope(innerSource.columns(), catalog, subqueryPlanner(), innerSource.outputs());
+    final Sides sides = new Sides(innerScope, outer);
+
+    final List<Expression> local = new ArrayList<>();
+    final List<Expression> innerKeys = new ArrayList<>();
+    final List<Expression> outerKeys = new ArrayList<>();
+    final List<Expression> residual = new ArrayList<>();
+    for (final Expression term : conjuncts(select.where())) {
+      if (hasExists(term)) {
+        local.add(term);
+        continue;
+      }
+      final Side whole = sides.of(term);
+      if (whole == Side.NONE || whole == Side.INNER) {
+        local.add(term);
+        continue;
+      }
+      if (term instanceof Expression.BinaryOp equality && equality.operator() == Expression.BinaryOperator.EQUAL) {
+        final Side left = sides.of(equality.left());
+        final Side right = sides.of(equality.right());
+        if (left == Side.INNER && right == Side.OUTER) {
+          innerKeys.add(equality.left());
+          outerKeys.add(equality.right());
+          continue;
+        }
+        if (left == Side.OUTER && right == Side.INNER) {
+          innerKeys.add(equality.right());
+          outerKeys.add(equality.left());
+          continue;
+        }
+      }
+      // any other term that reads the outer query (a comparison, an OR, a term of the outer query alone) is tested on the rows that
+      // the equalities select
+      residual.add(term);
+    }
+    if (outerKeys.isEmpty() && residual.isEmpty())
+      return null;
+
+    if (!select.groupBy().isEmpty() || select.having() != null || select.limit() != null || select.offset() != null)
+      throw new PostgreSQLFeatureNotSupportedException("A correlated EXISTS with GROUP BY, HAVING, LIMIT or OFFSET is not supported");
+    if (!select.distinctOn().isEmpty())
+      throw new PostgreSQLFeatureNotSupportedException("A correlated EXISTS with DISTINCT ON is not supported");
+    for (final SelectItem item : select.items())
+      if (item instanceof SelectItem.Projection projection && ExpressionCompiler.containsAggregate(projection.expression()))
+        throw new PostgreSQLFeatureNotSupportedException("A correlated EXISTS with an aggregate is not supported");
+
+    // the residual terms, with each maximal expression of the subquery's side and of the outer side taken out as a column of a
+    // combined row: the outer ones first, then the subquery's
+    final List<Expression> innerLeaves = new ArrayList<>();
+    final List<Expression> outerLeaves = new ArrayList<>();
+    final List<Expression> tests = new ArrayList<>();
+    for (final Expression term : residual)
+      tests.add(splitResidual(term, sides, innerLeaves, outerLeaves));
+
+    // the subquery that gives the keys and the columns that the residual terms read: its own terms
+    final List<SelectItem> items = new ArrayList<>();
+    for (int i = 0; i < innerKeys.size(); i++)
+      items.add(new SelectItem.Projection(select.position(), innerKeys.get(i), new Name(select.position(), "k" + i, true)));
+    for (int i = 0; i < innerLeaves.size(); i++)
+      items.add(new SelectItem.Projection(select.position(), innerLeaves.get(i), new Name(select.position(), "l" + i, true)));
+    if (items.isEmpty())
+      items.add(new SelectItem.Projection(select.position(), new Expression.IntegerLiteral(select.position(), java.math.BigInteger.ONE),
+          new Name(select.position(), "one", true)));
+    Expression rest = null;
+    for (final Expression term : local)
+      rest = rest == null ? term : new Expression.BinaryOp(select.position(), Expression.BinaryOperator.AND, rest, term);
+    final QueryPlan plan = planQuery(new SelectStatement(select.position(), false, List.of(), items, select.from(), rest, List.of(),
+        null, List.of(), null, null), false);
+    final MaterializedSource.Materialization kept = new MaterializedSource.Materialization(plan, joinMemoryCap, "an EXISTS subquery");
+
+    final int count = outerKeys.size();
+    final Evaluable[] outerEvaluables = new Evaluable[count];
+    final List<Function<Object, Object>> innerToCommon = new ArrayList<>();
+    final List<Function<Object, Object>> outerToCommon = new ArrayList<>();
+    for (int i = 0; i < count; i++) {
+      final Evaluable key = outer.resolveOutput(outer.compile(outerKeys.get(i)));
+      final PgType innerType = plan.outputTypes().get(i);
+      final PgType outerType = key.type();
+      // "inner = outer" is typed as PostgreSQL types it: no such operator is 42883
+      outer.comparison(Expression.BinaryOperator.EQUAL, new Evaluable.Slot(innerType, plan.columns().get(i).typeName(), 0),
+          new Evaluable.Slot(outerType, key.typeName(), 1));
+      final PgType common = SetTypes.resolve(innerType, outerType, "EXISTS");
+      outerEvaluables[i] = key;
+      innerToCommon.add(value -> SelectPlan.normalize(SetTypes.convert(value, innerType, common)));
+      outerToCommon.add(value -> SelectPlan.normalize(SetTypes.convert(value, outerType, common)));
+    }
+
+    // the terms that are not equalities, compiled over the combined row [outer leaves..., subquery leaves...]
+    Evaluable test = null;
+    final Evaluable[] outerLeafValues = new Evaluable[outerLeaves.size()];
+    if (!tests.isEmpty()) {
+      final List<RelationSource.Field> fields = new ArrayList<>();
+      for (int i = 0; i < outerLeaves.size(); i++) {
+        outerLeafValues[i] = outer.resolveOutput(outer.compile(outerLeaves.get(i)));
+        fields.add(new RelationSource.Field("__exists", "__o" + i, outerLeafValues[i].type(), outerLeafValues[i].typeName()));
+      }
+      for (int i = 0; i < innerLeaves.size(); i++)
+        fields.add(new RelationSource.Field("__exists", "__i" + i, plan.outputTypes().get(count + i),
+            plan.columns().get(count + i).typeName()));
+      Expression whole = null;
+      for (final Expression term : tests)
+        whole = whole == null ? term : new Expression.BinaryOp(select.position(), Expression.BinaryOperator.AND, whole, term);
+      test = new ExpressionCompiler(new RelationScope(fields, catalog), parameters).compileCondition(whole, "WHERE");
+    }
+    final Evaluable residualTest = test;
+    final int outerWidth = outerLeaves.size();
+
+    final ExistsKeys probe = new ExistsKeys(kept, innerToCommon, innerLeaves.size());
+    return new Evaluable.Node(PgType.BOOL, row -> {
+      final List<Object> key = new ArrayList<>(count);
+      for (int i = 0; i < count; i++) {
+        final Object value = outerEvaluables[i].eval(row);
+        if (value == null)
+          return Boolean.FALSE;
+        key.add(outerToCommon.get(i).apply(value));
+      }
+      final List<Object[]> candidates = probe.load().get(key);
+      if (candidates == null)
+        return Boolean.FALSE;
+      if (residualTest == null)
+        return Boolean.TRUE;
+      final Object[] combined = new Object[outerWidth + innerLeaves.size()];
+      for (int i = 0; i < outerWidth; i++)
+        combined[i] = outerLeafValues[i].eval(row);
+      for (final Object[] leaves : candidates) {
+        System.arraycopy(leaves, 0, combined, outerWidth, leaves.length);
+        if (Boolean.TRUE.equals(residualTest.eval(combined)))
+          return Boolean.TRUE;
+      }
+      return Boolean.FALSE;
+    });
+  }
+
+  /**
+   * A term of the {@code WHERE} clause of an {@code EXISTS} subquery that reads the outer query and is no key equality, rewritten
+   * so that it reads columns of a combined row: each maximal expression that reads only the subquery's columns becomes {@code __i<k>}
+   * (collected in {@code innerLeaves}), each that reads only the outer query's becomes {@code __o<j>} ({@code outerLeaves}), and the
+   * operators between them stay: comparisons, {@code AND}, {@code OR}, {@code NOT}, {@code IS NULL}. A scalar or {@code IN}
+   * subquery is part of one such expression, with every column that it reads ({@link Sides}).
+   *
+   * @throws PostgreSQLFeatureNotSupportedException for a term that mixes both sides inside any other expression
+   */
+  private Expression splitResidual(final Expression term, final Sides sides, final List<Expression> innerLeaves,
+      final List<Expression> outerLeaves) {
+    final Side side = sides.of(term);
+    final var position = term.position();
+    if (side == Side.NONE)
+      return term;
+    if (side == Side.INNER || side == Side.OUTER) {
+      final List<Expression> leaves = side == Side.INNER ? innerLeaves : outerLeaves;
+      leaves.add(term);
+      return new Expression.ColumnRef(position, List.of(), new Name(position, (side == Side.INNER ? "__i" : "__o")
+          + (leaves.size() - 1), true));
+    }
+    if (term instanceof Expression.BinaryOp binary)
+      return new Expression.BinaryOp(position, binary.operator(), splitResidual(binary.left(), sides, innerLeaves, outerLeaves),
+          splitResidual(binary.right(), sides, innerLeaves, outerLeaves));
+    if (term instanceof Expression.UnaryOp unary)
+      return new Expression.UnaryOp(position, unary.operator(), splitResidual(unary.operand(), sides, innerLeaves, outerLeaves));
+    if (term instanceof Expression.IsNull isNull)
+      return new Expression.IsNull(position, splitResidual(isNull.operand(), sides, innerLeaves, outerLeaves), isNull.negated());
+    throw new PostgreSQLFeatureNotSupportedException("A correlated subquery is supported in EXISTS and NOT EXISTS when a term of its "
+        + "WHERE clause that reads a column of the outer query is a comparison, AND, OR or NOT of expressions that each read the "
+        + "subquery or the outer query, not both");
+  }
+
+  /**
+   * The rows of a correlated subquery by their key, loaded on the first probe: for each key the values of the columns that the
+   * residual terms read. A row with a {@code NULL} key matches nothing. Without key equalities every row is under the empty key.
+   */
+  private static final class ExistsKeys {
+    private final MaterializedSource.Materialization rows;
+    private final List<Function<Object, Object>>      toCommon;
+    private final int                                 leaves;
+    private       Map<List<Object>, List<Object[]>>   buckets;
+
+    ExistsKeys(final MaterializedSource.Materialization rows, final List<Function<Object, Object>> toCommon, final int leaves) {
+      this.rows = rows;
+      this.toCommon = toCommon;
+      this.leaves = leaves;
+    }
+
+    synchronized Map<List<Object>, List<Object[]>> load() {
+      if (buckets == null) {
+        final Map<List<Object>, List<Object[]>> loaded = new HashMap<>();
+        for (final Object[] row : rows.rows()) {
+          final List<Object> key = new ArrayList<>(toCommon.size());
+          boolean complete = true;
+          for (int i = 0; i < toCommon.size() && complete; i++)
+            if (row[i] == null)
+              complete = false;
+            else
+              key.add(toCommon.get(i).apply(row[i]));
+          if (complete)
+            loaded.computeIfAbsent(key, k -> new ArrayList<>()).add(java.util.Arrays.copyOfRange(row, toCommon.size(), toCommon.size() + leaves));
+        }
+        buckets = loaded;
+      }
+      return buckets;
+    }
+  }
+
+  private static boolean hasExists(final Expression expression) {
+    if (expression instanceof Expression.Exists)
+      return true;
+    for (final Expression child : ExpressionCompiler.children(expression))
+      if (hasExists(child))
+        return true;
+    return false;
+  }
+
+  private static void referencesIn(final Expression expression, final List<Expression.ColumnRef> out) {
+    if (expression instanceof Expression.ColumnRef reference)
+      out.add(reference);
+    else
+      for (final Expression child : ExpressionCompiler.children(expression))
+        referencesIn(child, out);
+  }
+
+  /**
+   * Says which query the columns that an expression of an {@code EXISTS} subquery reads belong to: the subquery, the query
+   * around it, both, or neither. The columns that a scalar or {@code IN} subquery of the expression reads of either query count
+   * too (fork issue #164): such a subquery is planned with placeholders, and each name that neither it nor a query inside it has
+   * is resolved for the two queries, so it is never looked up in the query around alone.
+   */
+  private final class Sides {
+    private final RelationScope        inner;
+    private final ExpressionCompiler   outer;
+    /** What each subquery reads, found once: a term is asked about again for each of its parts. */
+    private final Map<Statement, Side> subqueries = new IdentityHashMap<>();
+
+    Sides(final RelationScope inner, final ExpressionCompiler outer) {
+      this.inner = inner;
+      this.outer = outer;
+    }
+
+    Side of(final Expression expression) {
+      final SideScope scope = new SideScope(inner, outer);
+      read(expression, scope);
+      return scope.side;
+    }
+
+    private void read(final Expression expression, final SideScope scope) {
+      if (expression instanceof Expression.ColumnRef reference) {
+        scope.column(reference);
+        return;
+      }
+      final Statement subquery = switch (expression) {
+        case Expression.ScalarSubquery scalar -> scalar.query();
+        case Expression.InSubquery in -> in.query();
+        default -> null;
+      };
+      if (subquery != null)
+        scope.side = scope.side.and(subqueries.computeIfAbsent(subquery, this::ofSubquery));
+      // of an IN subquery this is its operand
+      for (final Expression child : ExpressionCompiler.children(expression))
+        read(child, scope);
+    }
+
+    private Side ofSubquery(final Statement subquery) {
+      final SideScope scope = new SideScope(inner, outer);
+      inside(OuterBindings.discovering(new ExpressionCompiler(scope, parameters))).planQuery(subquery, false);
+      return scope.side;
+    }
+  }
+
+  /** The two queries as one scope, which remembers in {@link #side} whose columns it was asked for. */
+  private static final class SideScope implements ExpressionCompiler.Scope {
+    private final RelationScope      inner;
+    private final ExpressionCompiler outer;
+    private       Side               side = Side.NONE;
+
+    SideScope(final RelationScope inner, final ExpressionCompiler outer) {
+      this.inner = inner;
+      this.outer = outer;
+    }
+
+    @Override
+    public EnumTypes enumType(final String name) {
+      return inner.enumType(name);
+    }
+
+    @Override
+    public boolean shows(final Name column) {
+      return inner.shows(column) || outer.shows(column);
+    }
+
+    @Override
+    public RelationalCatalog catalog() {
+      return inner.catalog();
+    }
+
+    @Override
+    public String recordIdColumn(final Expression expression) {
+      final String own = inner.recordIdColumn(expression);
+      return own != null ? own : outer.recordIdColumn(expression);
+    }
+
+    @Override
+    public Evaluable column(final Expression.ColumnRef reference) {
+      // a column that the subquery only hides gives way to one that the query around shows (fork issue #157)
+      if (inner.givesWay(reference, outer))
+        return around(reference);
+      try {
+        final Evaluable own = inner.column(reference);
+        side = side.and(Side.INNER);
+        return own;
+      } catch (final PostgreSQLReferenceException notTheSubquerys) {
+        try {
+          return around(reference);
+        } catch (final PostgreSQLReferenceException neither) {
+          // the name of a relation of the query around says more than that the subquery has no such column
+          throw neither.isWholeRow() && !notTheSubquerys.isWholeRow() ? neither : notTheSubquerys;
+        }
+      }
+    }
+
+    private Evaluable around(final Expression.ColumnRef reference) {
+      final Evaluable column = outer.compile(reference);
+      side = side.and(Side.OUTER);
+      return column;
+    }
+  }
+
+  /** The constants of {@code LIMIT} and {@code OFFSET}: no column is in scope. */
+  private ExpressionCompiler constants() {
+    return new ExpressionCompiler(reference -> {
+      throw PostgreSQLReferenceException.invalidReference("argument of LIMIT or OFFSET must not contain variables");
+    }, parameters);
+  }
+
+  /** {@code WITH}: each name is planned in order, and the ones after it can read it; the body reads all of them. */
+  private QueryPlan planWith(final WithStatement with, final boolean operand) {
+    for (final WithStatement.Cte definition : with.ctes())
+      if (definition.query() instanceof WriteStatement)
+        return planDataModifyingWith(with);
+    return withNames(with).planQuery(with.body(), operand);
+  }
+
+  /**
+   * A {@code WITH} with an INSERT, UPDATE or DELETE in it (fork issue #381): each part is planned with the names before it, a write
+   * by the write planner, and {@link DataModifyingWith} runs them in an order in which none reads a change that PostgreSQL would
+   * not show it. The parser allows one only at the top level of the statement, as PostgreSQL does.
+   */
+  private QueryPlan planDataModifyingWith(final WithStatement with) {
+    final Map<String, Cte> scope = new HashMap<>(ctes);
+    final Reads recorded = new Reads();
+    final SelectPlanner scoped = new SelectPlanner(database, catalog, parameters, joinMemoryCap, scope, outerScope, recorded);
+    final StatementChanges changes = new StatementChanges();
+    final List<DataModifyingWith.Part> parts = new ArrayList<>();
+    final Set<String> defined = new HashSet<>();
+    for (final WithStatement.Cte definition : with.ctes()) {
+      final String name = definition.name().value();
+      if (!defined.add(name))
+        throw PostgreSQLReferenceException.duplicateAlias(name);
+      recorded.clear();
+      final QueryPlan plan;
+      DataModifyingWith.Write write = null;
+      if (definition.query() instanceof WriteStatement statement) {
+        final List<Name> target = statement.table().name();
+        final Table table = target.size() == 1 ? catalog.table(identifier(target.get(0)))
+            : catalog.table(identifier(target.get(0)), identifier(target.get(1)));
+        write = new DataModifyingWith.Write(name, new WritePlanner(database, scoped, parameters, changes).plan(statement),
+            table.name());
+        // UPDATE ... FROM reads its target as the first item of a join: that read is the write's own, not a read of the table
+        if (statement instanceof UpdateStatement update && !update.from().isEmpty())
+          recorded.tables.remove(table.name());
+        plan = write;
+      } else
+        plan = scoped.planQuery(definition.query(), false);
+      final List<String> names = columnNames(plan, definition.columns(), "WITH query \"" + name + "\"");
+      final List<String> typeNames = new ArrayList<>();
+      for (final PostgreSQLResultSet.Column column : plan.columns())
+        typeNames.add(column.typeName());
+      final MaterializedSource.Materialization rows = new MaterializedSource.Materialization(plan, joinMemoryCap,
+          "a common table expression");
+      scope.put(name, new Cte(definition.name(), plan, rows, names, plan.outputTypes(), typeNames));
+      parts.add(new DataModifyingWith.Part(name, write, rows, Set.copyOf(recorded.ctes), List.copyOf(recorded.tables)));
+    }
+    recorded.clear();
+    final QueryPlan body = scoped.planQuery(with.body(), false);
+    return new DataModifyingWith(parts, body, Set.copyOf(recorded.ctes), List.copyOf(recorded.tables));
+  }
+
+  /** The planner of the body of a {@code WITH}: this one with the names that it defines. */
+  private SelectPlanner withNames(final WithStatement with) {
+    final Map<String, Cte> scope = new HashMap<>(ctes);
+    final SelectPlanner scoped = new SelectPlanner(database, catalog, parameters, joinMemoryCap, scope, outerScope, reads);
+    final Set<String> defined = new HashSet<>();
+    for (final WithStatement.Cte definition : with.ctes()) {
+      final String name = definition.name().value();
+      if (!defined.add(name))
+        throw PostgreSQLReferenceException.duplicateAlias(name);
+      final QueryPlan plan = scoped.planQuery(definition.query(), false);
+      final List<String> names = columnNames(plan, definition.columns(), "WITH query \"" + name + "\"");
+      final List<String> typeNames = new ArrayList<>();
+      for (final PostgreSQLResultSet.Column column : plan.columns())
+        typeNames.add(column.typeName());
+      scope.put(name, new Cte(definition.name(), plan, new MaterializedSource.Materialization(plan, joinMemoryCap,
+          "a common table expression"), names, plan.outputTypes(), typeNames));
+    }
+    return scoped;
+  }
+
+  /** The names a reader sees: the ones of the select list, the first ones replaced by a list of names when there is one. */
+  private static List<String> columnNames(final QueryPlan plan, final List<Name> given, final String what) {
+    return columnNames(plan.columns().stream().map(PostgreSQLResultSet.Column::name).toList(), given, what);
+  }
+
+  private static List<String> columnNames(final List<String> selected, final List<Name> given, final String what) {
+    final int available = selected.size();
+    if (given.size() > available)
+      throw new PostgreSQLEvaluationException("42P10",
+          what + " has " + available + " columns available but " + given.size() + " columns specified");
+    final List<String> names = new ArrayList<>(available);
+    for (int i = 0; i < available; i++)
+      names.add(i < given.size() ? given.get(i).value() : selected.get(i));
+    return names;
+  }
+
+  /** A column of a derived table or of a {@code WITH} query, which holds record ids when the column it reads does. */
+  private static RelationSource.Field passedOn(final String relation, final String name, final PgType type, final String typeName,
+      final QueryPlan plan, final int index) {
+    // a column that the query inside reads from a table is that column of the table to a driver, as in PostgreSQL (fork issue #425)
+    final PostgreSQLResultSet.Column inner = plan.columns().get(index);
+    return new RelationSource.Field(relation, name, type, typeName, false, true,
+        plan.holdsRecordIds(index) ? RelationSource.RecordIds.PASSED_ON : RelationSource.RecordIds.NONE, inner.table(),
+        inner.ordinal());
+  }
+
+  private static MaterializedSource cteSource(final Cte cte, final String relation) {
+    final List<RelationSource.Field> fields = new ArrayList<>();
+    for (int i = 0; i < cte.names().size(); i++)
+      fields.add(passedOn(relation, cte.names().get(i), cte.types().get(i), cte.typeNames().get(i), cte.plan(), i));
+    final String name = cte.name().value();
+    return new MaterializedSource(cte.rows(), fields, "SCAN CTE " + name + (relation.equals(name) ? "" : " AS " + relation));
+  }
+
+  /** A subquery in {@code FROM}: its answer is read once, and its columns carry the alias as their relation. */
+  private RelationSource planDerived(final TableReference.Subquery reference) {
+    final QueryPlan plan = planQuery(reference.query(), false);
+    final String relation = derivedName(reference);
+    final List<String> names = columnNames(plan, reference.columns(), "table \"" + relation + "\"");
+    final List<RelationSource.Field> fields = new ArrayList<>();
+    for (int i = 0; i < names.size(); i++)
+      fields.add(passedOn(relation, names.get(i), plan.outputTypes().get(i), plan.columns().get(i).typeName(), plan, i));
+    return new MaterializedSource(new MaterializedSource.Materialization(plan, joinMemoryCap, "a derived table"), fields,
+        "SCAN SUBQUERY " + relation);
+  }
+
+  /**
+   * {@code UNION}, {@code INTERSECT} and {@code EXCEPT}: both operands are planned first, then each result column gets the type
+   * PostgreSQL resolves for its two inputs ({@link SetTypes}). {@code ORDER BY} of the whole names an output column, by name or
+   * by position: an expression is refused, as PostgreSQL does.
+   */
+  private QueryPlan planSetOperation(final SetOperationStatement set) {
+    final QueryPlan left = planQuery(set.left(), true);
+    final QueryPlan right = planQuery(set.right(), true);
+    final String operation = set.kind().name();
+    if (left.columns().size() != right.columns().size())
+      throw new PostgreSQLSyntaxException("each " + operation + " query must have the same number of columns");
+
+    final List<PgType> types = new ArrayList<>();
+    final List<String> names = new ArrayList<>();
+    final List<PostgreSQLResultSet.Column> columns = new ArrayList<>();
+    for (int i = 0; i < left.columns().size(); i++) {
+      final PgType leftType = left.outputTypes().get(i);
+      final PgType rightType = right.outputTypes().get(i);
+      final PgType type = SetTypes.resolve(leftType, rightType, operation);
+      // every set operation but UNION ALL looks for equal rows
+      if (set.kind() != SetOperationStatement.Kind.UNION || !set.all())
+        Comparison.requireEquality(type);
+      left.inferParameter(i, type);
+      right.inferParameter(i, type);
+      final String typeName = leftType == type ? left.columns().get(i).typeName()
+          : rightType == type ? right.columns().get(i).typeName() : type.typeName();
+      types.add(type);
+      names.add(left.columns().get(i).name());
+      columns.add(new PostgreSQLResultSet.Column(left.columns().get(i).name(), typeName));
+    }
+
+    final List<SelectPlan.SortKey> sortKeys = new ArrayList<>();
+    for (final SortItem item : set.orderBy()) {
+      final int position = outputIndex(item.expression(), names, "ORDER BY");
+      if (position < 0) {
+        if (item.expression() instanceof Expression.ColumnRef reference)
+          throw PostgreSQLReferenceException.undefinedColumn(reference.column().value(),
+              PostgreSQLCatalogException.unknownColumnHint(reference.column().value(), Map.of("", names),
+                  PostgreSQLCatalogException.columnList("the " + operation + " result", names)));
+        throw new PostgreSQLFeatureNotSupportedException("invalid " + operation + " ORDER BY clause: only result column names "
+            + "and positions can be used, not expressions or functions");
+      }
+      Comparison.refuseJsonOrder(types.get(position));
+      if (!Comparison.isComparable(types.get(position)))
+        throw new PostgreSQLFeatureNotSupportedException(
+            "ORDER BY a value of type " + types.get(position).displayName() + " is not supported");
+      final Boolean nullsFirst = item.nulls() == SortItem.Nulls.FIRST ? Boolean.TRUE
+          : item.nulls() == SortItem.Nulls.LAST ? Boolean.FALSE : null;
+      sortKeys.add(new SelectPlan.SortKey(position,
+          Comparison.ordering(types.get(position), item.direction() == SortItem.Direction.DESC, nullsFirst)));
+    }
+
+    final ExpressionCompiler constants = constants();
+    return new SetOperationPlan(set.kind(), set.all(), left, right, types, columns, sortKeys,
+        countOf(set.limit(), "LIMIT", constants), countOf(set.offset(), "OFFSET", constants), joinMemoryCap);
+  }
+
+  /**
+   * The distance of a statement that orders by exactly one pgvector distance, ascending, {@code null} for any other statement.
+   * Only the shape is tested here; {@link VectorSearchSource#choose} decides whether an index can answer it.
+   */
+  private static VectorDistance nearestNeighbourKey(final SelectStatement select, final boolean grouping,
+      final List<SelectPlan.SortKey> sortKeys, final List<Evaluable> outputs, final List<Evaluable> extras) {
+    // DISTINCT ON drops rows before the LIMIT, so the nearest k rows are not the answer
+    if (sortKeys.size() != 1 || select.orderBy().size() != 1 || grouping || select.distinct() || !select.distinctOn().isEmpty())
+      return null;
+    final SortItem item = select.orderBy().get(0);
+    if (item.direction() == SortItem.Direction.DESC || item.nulls() == SortItem.Nulls.FIRST)
+      return null;
+    final int position = sortKeys.get(0).position();
+    final Evaluable key = position < outputs.size() ? outputs.get(position) : extras.get(position - outputs.size());
+    return key instanceof VectorDistance distance ? distance : null;
+  }
+
+  // ---- access path ----
+
+  private static List<Expression> conjuncts(final Expression expression) {
+    final List<Expression> out = new ArrayList<>();
+    if (expression instanceof Expression.BinaryOp op && op.operator() == Expression.BinaryOperator.AND) {
+      out.addAll(conjuncts(op.left()));
+      out.addAll(conjuncts(op.right()));
+    } else
+      out.add(expression);
+    return out;
+  }
+
+  /** The access path of the table for a {@code WHERE} clause; the write planner uses it for {@code UPDATE} and {@code DELETE}. */
+  TableSource chooseAccessPath(final TableSource table, final Expression where, final ExpressionCompiler compiler) {
+    return chooseAccessPath(table, conjuncts(where), compiler);
+  }
+
+  /** The access path for a list of {@code AND} terms; the join planner calls it with the terms it pushed to one table. */
+  private TableSource chooseAccessPath(final TableSource table, final List<Expression> terms, final ExpressionCompiler compiler) {
+    TableSource best = table;
+    for (final Expression conjunct : terms) {
+      if (!(conjunct instanceof Expression.BinaryOp op) || op.operator() != Expression.BinaryOperator.EQUAL)
+        continue;
+      final Evaluable left = compiler.compile(op.left());
+      final Evaluable right = compiler.compile(op.right());
+      TableSource candidate = accessFor(table, left, right);
+      if (candidate == null)
+        candidate = accessFor(table, right, left);
+      if (candidate == null)
+        continue;
+      if (candidate.access() == TableSource.Access.ID)
+        return candidate;
+      if (best.access() == TableSource.Access.SCAN)
+        best = candidate;
+    }
+    return best;
+  }
+
+  /** The table read through {@code column = key}, or {@code null} when that is not an access path. */
+  private static TableSource accessFor(final TableSource table, final Evaluable columnSide, final Evaluable keySide) {
+    if (!(columnSide instanceof Evaluable.Slot slot) || !keySide.isConstant())
+      return null;
+    final Column column = table.table().columns().get(slot.index());
+    final PgType columnType = slot.type();
+    final PgType keyType = keySide.type();
+    final boolean unknownText = keyType == PgType.UNKNOWN && keySide.eval(new Object[0]) instanceof String;
+    final boolean fits = (columnType.isInteger() && keyType.isInteger()) || (columnType.isString() && (keyType.isString() || unknownText))
+        || columnType == PgType.ENUM && (keyType == PgType.ENUM || unknownText);
+    if (!fits)
+      return null;
+    if (column.kind() == Column.Kind.IDENTITY && columnType.isString())
+      return table.withIdLookup(column, keySide);
+    if (table.hasIndexOn(column))
+      return table.withIndexLookup(column, keySide);
+    return null;
+  }
+
+  // ---- grouping ----
+
+  private static boolean hasAggregate(final SelectStatement select) {
+    for (final SelectItem item : select.items())
+      if (item instanceof SelectItem.Projection projection && ExpressionCompiler.containsAggregate(projection.expression()))
+        return true;
+    for (final SortItem item : select.orderBy())
+      if (ExpressionCompiler.containsAggregate(item.expression()))
+        return true;
+    return select.distinctOn().stream().anyMatch(ExpressionCompiler::containsAggregate);
+  }
+
+  /**
+   * The {@code GROUP BY} expressions. A position stands for the select list item it names, and so does a name that no column of
+   * {@code FROM} has and an output column has ({@code findTargetlistEntrySQL92} of PostgreSQL: here a column of {@code FROM} wins).
+   */
+  private static List<Expression> groupExpressions(final SelectStatement select, final ExpressionCompiler input) {
+    final List<Expression> out = new ArrayList<>();
+    for (final Expression expression : select.groupBy()) {
+      if (expression instanceof Expression.IntegerLiteral position) {
+        final int index = position.value().bitLength() > 31 ? 0 : position.value().intValue();
+        if (index < 1 || index > select.items().size())
+          throw PostgreSQLReferenceException.invalidReference("GROUP BY position " + position.value() + " is not in select list");
+        if (!(select.items().get(index - 1) instanceof SelectItem.Projection projection))
+          throw new PostgreSQLFeatureNotSupportedException("GROUP BY the position of a * item is not supported");
+        out.add(projection.expression());
+      } else if (expression instanceof Expression.ColumnRef reference && reference.qualifier().isEmpty()
+          && !input.showsHere(reference.column()))
+        out.add(outputNamed(select, reference));
+      else
+        out.add(expression);
+    }
+    return out;
+  }
+
+  /** The expression of the output column that a name of {@code GROUP BY} is, the name itself when there is none. */
+  private static Expression outputNamed(final SelectStatement select, final Expression.ColumnRef reference) {
+    final String name = reference.column().value();
+    Expression found = null;
+    for (final SelectItem item : select.items())
+      if (item instanceof SelectItem.Projection projection && name.equals(
+          projection.alias() != null ? projection.alias().value() : outputName(projection.expression()))) {
+        if (found != null && !found.equals(projection.expression()))
+          throw new PostgreSQLEvaluationException("42702", "GROUP BY \"" + name + "\" is ambiguous");
+        found = projection.expression();
+      }
+    return found == null ? reference : found;
+  }
+
+  /**
+   * The columns of the input row that the {@code GROUP BY} keys determine: every column of a table whose primary key is among
+   * them ({@code check_functional_grouping} of PostgreSQL). Only a table has a primary key, not a view of
+   * {@code information_schema}, a derived table, or a {@code WITH} query, and a unique key does not count.
+   */
+  private BitSet determinedByPrimaryKey(final List<TableReference> from, final List<RelationSource.Field> fields,
+      final List<Evaluable> keys) {
+    final BitSet grouped = new BitSet();
+    for (final Evaluable key : keys)
+      if (key instanceof Evaluable.Slot slot)
+        grouped.set(slot.index());
+
+    final BitSet determined = new BitSet();
+    final Deque<TableReference> pending = new ArrayDeque<>(from);
+    while (!pending.isEmpty()) {
+      final TableReference next = pending.pop();
+      if (next instanceof TableReference.Join join) {
+        pending.push(join.left());
+        pending.push(join.right());
+      }
+      if (!(next instanceof TableReference.Table reference)
+          || reference.name().size() == 1 && ctes.containsKey(reference.name().get(0).value())
+          || InformationSchema.resolve(reference, catalog, database) != null)
+        continue;
+      final Table table = planTable(reference).table();
+      if (table.primaryKey() == null)
+        continue;
+      final String relation = reference.alias() != null ? reference.alias().value() : table.name();
+      final BitSet columns = new BitSet();
+      int keyColumns = 0;
+      for (int i = 0; i < fields.size(); i++)
+        if (fields.get(i).relation().equals(relation)) {
+          columns.set(i);
+          if (grouped.get(i) && table.primaryKey().columns().contains(fields.get(i).name()))
+            keyColumns++;
+        }
+      if (keyColumns == table.primaryKey().columns().size())
+        determined.or(columns);
+    }
+    return determined;
+  }
+
+  /**
+   * The scope of the expressions of a grouping query. An expression equal to a {@code GROUP BY} expression reads that key from
+   * the group row, so does another name of a column that is a key, an aggregate call is computed per group and read from the
+   * group row, a column of a table whose primary key is grouped is read from the group row too, and any other column reference is
+   * the error PostgreSQL gives: {@code 42803}.
+   */
+  private static final class GroupingScope implements ExpressionCompiler.Scope {
+    private final List<Expression>                groupAsts;
+    private final List<Evaluable>                 groupEvaluables;
+    private final ExpressionCompiler              inputCompiler;
+    private final ExpressionCompiler              localCompiler;
+    private final Supplier<BitSet>                determinedColumns;
+    private final SubqueryPlanner                 subqueries;
+    private final List<SelectPlan.AggregateSpec>  specs = new ArrayList<>();
+    private final List<Expression.FunctionCall>   calls = new ArrayList<>();
+    /** The determined columns that the statement reads, in the order a group row holds them after the aggregates. */
+    private final List<Evaluable.Slot>            determined = new ArrayList<>();
+    private       BitSet                          determinable;
+
+    GroupingScope(final List<Expression> groupAsts, final List<Evaluable> groupEvaluables, final ExpressionCompiler inputCompiler,
+        final ExpressionCompiler localCompiler, final Supplier<BitSet> determinedColumns, final SubqueryPlanner subqueries) {
+      this.groupAsts = groupAsts;
+      this.groupEvaluables = groupEvaluables;
+      this.inputCompiler = inputCompiler;
+      this.localCompiler = localCompiler;
+      this.determinedColumns = determinedColumns;
+      this.subqueries = subqueries;
+    }
+
+    @Override
+    public SubqueryPlanner subqueries() {
+      return subqueries;
+    }
+
+    SelectPlan.GroupStage stage(final long capBytes) {
+      return new SelectPlan.GroupStage(groupEvaluables.toArray(new Evaluable[0]), specs, determined.toArray(new Evaluable[0]),
+          capBytes);
+    }
+
+    @Override
+    public EnumTypes enumType(final String name) {
+      return inputCompiler.enumType(name);
+    }
+
+    @Override
+    public boolean shows(final Name column) {
+      return inputCompiler.shows(column);
+    }
+
+    @Override
+    public boolean showsHere(final Name column) {
+      return inputCompiler.showsHere(column);
+    }
+
+    @Override
+    public RelationalCatalog catalog() {
+      return inputCompiler.catalog();
+    }
+
+    @Override
+    public String recordIdColumn(final Expression expression) {
+      return inputCompiler.recordIdColumn(expression);
+    }
+
+    @Override
+    public Evaluable column(final Expression.ColumnRef reference) {
+      // a column of the query around a correlated subquery is a constant for it, grouped or not
+      try {
+        final Evaluable value = inputCompiler.compile(reference);
+        if (value instanceof Evaluable.Constant outer)
+          return outer;
+        if (value instanceof Evaluable.Slot input && localCompiler.compile(reference) instanceof Evaluable.Slot local
+            && local.index() == input.index()) {
+          for (int i = 0; i < groupEvaluables.size(); i++)
+            if (groupEvaluables.get(i) instanceof Evaluable.Slot key && key.index() == input.index())
+              return new Evaluable.Slot(key.type(), key.typeName(), i);
+          if (determinable == null)
+            determinable = determinedColumns.get();
+          if (determinable.get(input.index()))
+            return determined(input);
+        }
+      } catch (final PostgreSQLReferenceException notAColumn) {
+        // the error below is the one this scope has always given
+      }
+      throw new PostgreSQLEvaluationException("42803", "column \"" + reference.column().value()
+          + "\" must appear in the GROUP BY clause or be used in an aggregate function");
+    }
+
+    private Evaluable determined(final Evaluable.Slot input) {
+      int known = determined.indexOf(input);
+      if (known < 0) {
+        determined.add(input);
+        known = determined.size() - 1;
+      }
+      final int position = known;
+      // after the keys and the aggregates, whose number is known only when the whole statement is compiled
+      return new Evaluable.Node(input.type(), input.typeName(), row -> row[groupAsts.size() + specs.size() + position]);
+    }
+
+    @Override
+    public Evaluable intercept(final Expression expression, final ExpressionCompiler compiler) {
+      if (expression instanceof Expression.FunctionCall window && window.over() != null)
+        throw new PostgreSQLFeatureNotSupportedException(
+            "A window function in a query with GROUP BY, HAVING or an aggregate is not supported");
+      for (int i = 0; i < groupAsts.size(); i++)
+        if (groupAsts.get(i).equals(expression)) {
+          final Evaluable key = groupEvaluables.get(i);
+          return new Evaluable.Slot(key.type(), key.typeName(), i);
+        }
+      if (expression instanceof Expression.FunctionCall call && ExpressionCompiler.isAggregate(call))
+        return aggregate(call);
+      return null;
+    }
+
+    private Evaluable aggregate(final Expression.FunctionCall call) {
+      int known = calls.indexOf(call);
+      final SelectPlan.AggregateSpec spec;
+      if (known >= 0)
+        spec = specs.get(known);
+      else {
+        spec = specOf(call);
+        calls.add(call);
+        specs.add(spec);
+        known = specs.size() - 1;
+      }
+      return new Evaluable.Slot(spec.resultType(), spec.resultTypeName(), groupAsts.size() + known);
+    }
+
+    private SelectPlan.AggregateSpec specOf(final Expression.FunctionCall call) {
+      return aggregateSpec(call, inputCompiler);
+    }
+  }
+
+  /** Types an aggregate call (a grouping query's, or a window aggregate's) against the compiler of its input row. */
+  static SelectPlan.AggregateSpec aggregateSpec(final Expression.FunctionCall call, final ExpressionCompiler inputCompiler) {
+    final String name = call.name().get(call.name().size() - 1).value();
+    final SelectPlan.AggregateSpec spec = switch (name) {
+      case "string_agg" -> stringAggSpec(call, inputCompiler);
+      case "array_agg", "jsonb_agg", "json_agg" -> listAggSpec(name, call, inputCompiler);
+      case "json_object_agg", "jsonb_object_agg" -> objectAggSpec(name, call, inputCompiler);
+      default -> scalarAggSpec(name, call, inputCompiler);
+    };
+    if (call.distinct())
+      Comparison.requireEquality(spec.argumentType());
+    if (call.distinct() && call.orderBy().isEmpty() && spec.collects() && !Comparison.isComparable(spec.argumentType()))
+      throw new PostgreSQLFeatureNotSupportedException(
+          name + "(DISTINCT ...) of a value of type " + spec.argumentType().displayName() + " is not supported",
+          "Make the values distinct in a subquery in FROM, and aggregate its rows");
+    final Evaluable filter = call.filter() == null ? null : inputCompiler.compileCondition(call.filter(), "FILTER");
+    final Evaluable[] keys = new Evaluable[call.orderBy().size()];
+    final List<Comparator<Object>> orderings = new ArrayList<>(keys.length);
+    for (int i = 0; i < keys.length; i++) {
+      final SortItem item = call.orderBy().get(i);
+      // an integer here is a constant, not the position of an argument, as in PostgreSQL
+      keys[i] = inputCompiler.resolveOutput(inputCompiler.compile(item.expression()));
+      if (call.distinct() && !isArgument(item.expression(), keys[i], call, inputCompiler))
+        throw PostgreSQLReferenceException.invalidReference(
+            "in an aggregate with DISTINCT, ORDER BY expressions must appear in argument list");
+      Comparison.refuseJsonOrder(keys[i].type());
+      if (!Comparison.isComparable(keys[i].type()))
+        throw new PostgreSQLFeatureNotSupportedException(
+            "ORDER BY a value of type " + keys[i].type().displayName() + " is not supported");
+      final Boolean nullsFirst = item.nulls() == SortItem.Nulls.FIRST ? Boolean.TRUE
+          : item.nulls() == SortItem.Nulls.LAST ? Boolean.FALSE : null;
+      orderings.add(Comparison.ordering(keys[i].type(), item.direction() == SortItem.Direction.DESC, nullsFirst));
+    }
+    return filter == null && keys.length == 0 ? spec : spec.with(filter, keys, orderings);
+  }
+
+  /** Whether a sort key of an aggregate is one of its arguments: the same expression, or the same column written another way. */
+  private static boolean isArgument(final Expression key, final Evaluable compiled, final Expression.FunctionCall call,
+      final ExpressionCompiler inputCompiler) {
+    for (final Expression argument : call.args())
+      if (argument.equals(key) || compiled instanceof Evaluable.Slot slot && argument instanceof Expression.ColumnRef
+          && inputCompiler.compile(argument) instanceof Evaluable.Slot other && other.index() == slot.index())
+        return true;
+    return false;
+  }
+
+  /**
+   * {@code array_agg(value)} and {@code jsonb_agg(value)}: the values of the rows as one array, or one JSON array. An argument of
+   * no type is the error PostgreSQL gives for each.
+   */
+  private static SelectPlan.AggregateSpec listAggSpec(final String name, final Expression.FunctionCall call,
+      final ExpressionCompiler inputCompiler) {
+    if (call.star() || call.args().size() != 1)
+      throw PostgreSQLEvaluationException.noFunction(name, inputCompiler.argumentTypes(call));
+    final boolean array = name.equals("array_agg");
+    // jsonb_agg and json_agg take a whole row too (fork issue #387)
+    final Evaluable argument = array ? inputCompiler.compile(call.args().get(0)) : inputCompiler.rowOrValue(call.args().get(0), name.equals("jsonb_agg"));
+    final PgType type = argument.type();
+    if (type == PgType.UNKNOWN)
+      throw array ? new PostgreSQLEvaluationException("42725", "function array_agg(unknown) is not unique. Hint: Could not choose a"
+          + " best candidate function. You might need to add explicit type casts.")
+          : new PostgreSQLEvaluationException("42804", "could not determine polymorphic type because input has type unknown");
+    if (array) {
+      // an array of arrays: two dimensions, from arrays of one dimension (fork issue #389)
+      if (type == PgType.ARRAY && ValueInput.isElementType(ValueInput.elementType(argument.typeName())))
+        return new SelectPlan.AggregateSpec(name, type, PgType.ARRAY, argument.typeName(), argument, call.distinct(), null, null,
+            new Evaluable[0], List.of());
+      if (!ValueInput.isElementType(type))
+        throw new PostgreSQLFeatureNotSupportedException(
+            "array_agg of a value of type " + type.displayName() + " is not supported: an array has one dimension of booleans,"
+                + " numbers, text, uuids, bytea, dates or timestamps",
+            "Use jsonb_agg, which collects any value");
+      return new SelectPlan.AggregateSpec(name, type, PgType.ARRAY, "_" + type.typeName(), argument, call.distinct(), null, null,
+          new Evaluable[0], List.of());
+    }
+    if (type == PgType.VECTOR || type == PgType.INTERVAL)
+      throw new PostgreSQLFeatureNotSupportedException(
+          "The function " + name + " is not supported for a value of type " + type.displayName());
+    return new SelectPlan.AggregateSpec(name, type, name.equals("json_agg") ? PgType.JSON : PgType.JSONB, argument,
+        call.distinct(), null);
+  }
+
+  /**
+   * {@code json_object_agg(name, value)} and {@code jsonb_object_agg(name, value)}: one object of the rows. The name is the
+   * argument of the specification, the value its second argument.
+   */
+  private static SelectPlan.AggregateSpec objectAggSpec(final String name, final Expression.FunctionCall call,
+      final ExpressionCompiler inputCompiler) {
+    if (call.star() || call.args().size() != 2)
+      throw PostgreSQLEvaluationException.noFunction(name, inputCompiler.argumentTypes(call));
+    final Evaluable key = inputCompiler.resolveOutput(inputCompiler.compile(call.args().get(0)));
+    final Evaluable value = inputCompiler.resolveOutput(inputCompiler.compile(call.args().get(1)));
+    if (Json.isNoKey(key.type()))
+      throw new PostgreSQLEvaluationException("22023", "key value must be scalar, not array, composite, or json");
+    if (value.type() == PgType.VECTOR || value.type() == PgType.INTERVAL || key.type() == PgType.INTERVAL)
+      throw new PostgreSQLFeatureNotSupportedException(
+          "The function " + name + " is not supported for a value of type "
+              + (key.type() == PgType.INTERVAL ? key : value).type().displayName());
+    if (call.distinct())
+      throw new PostgreSQLFeatureNotSupportedException(name + "(DISTINCT ...) is not supported",
+          "Make the rows distinct in a subquery in FROM, and aggregate its rows");
+    return new SelectPlan.AggregateSpec(name, key.type(), name.startsWith("jsonb") ? PgType.JSONB : PgType.JSON, key, false, value);
+  }
+
+  /** {@code count}, {@code sum}, {@code avg}, {@code min} and {@code max}. */
+  private static SelectPlan.AggregateSpec scalarAggSpec(final String name, final Expression.FunctionCall call,
+      final ExpressionCompiler inputCompiler) {
+    {
+      Evaluable argument = null;
+      PgType argumentType = PgType.UNKNOWN;
+      if (call.star()) {
+        if (!name.equals("count"))
+          throw PostgreSQLEvaluationException.noFunction(name);
+      } else {
+        if (call.args().size() != 1)
+          throw PostgreSQLEvaluationException.noFunction(name, inputCompiler.argumentTypes(call));
+        argument = inputCompiler.resolveOutput(inputCompiler.compile(call.args().get(0)));
+        argumentType = argument.type();
+      }
+      final PgType result;
+      switch (name) {
+      case "count":
+        result = PgType.INT8;
+        break;
+      case "sum":
+        if (argumentType == PgType.INT2 || argumentType == PgType.INT4)
+          result = PgType.INT8;
+        else if (argumentType == PgType.INT8 || argumentType == PgType.NUMERIC)
+          result = PgType.NUMERIC;
+        else if (argumentType.isFloat())
+          result = argumentType;
+        else
+          throw PostgreSQLEvaluationException.noFunction(name, argumentType);
+        break;
+      case "avg":
+        if (argumentType.isInteger() || argumentType == PgType.NUMERIC)
+          result = PgType.NUMERIC;
+        else if (argumentType.isFloat())
+          result = PgType.FLOAT8;
+        else
+          throw PostgreSQLEvaluationException.noFunction(name, argumentType);
+        break;
+      default:
+        // PostgreSQL 18 has no max or min of a uuid
+        if (!Comparison.isComparable(argumentType) || argumentType == PgType.UUID)
+          throw PostgreSQLEvaluationException.noFunction(name, argumentType);
+        // the largest record id is not the newest row, which is what max of a key means (fork issue #240)
+        final String ids = inputCompiler.recordIdColumn(call.args().get(0));
+        if (ids != null)
+          throw new PostgreSQLFeatureNotSupportedException(
+              name + " of " + ids + ", which holds record ids, is not supported by the postgresql language: record ids have no"
+                  + " creation order",
+              "For the newest or the oldest row, order by a column that grows with each row, such as an id bigserial PRIMARY KEY"
+                  + " or a creation time. To pick one row of each group, number the rows with row_number() OVER (PARTITION BY"
+                  + " ... ORDER BY ...)");
+        result = argumentType.isString() ? PgType.TEXT : argumentType;
+        break;
+      }
+      if (argumentType == PgType.ENUM)
+        // min and max of an enum column are of its type, which later operators ask for by name (fork issue #492)
+        return new SelectPlan.AggregateSpec(name, argumentType, result, argument.typeName(), argument, call.distinct(), null, null,
+            new Evaluable[0], List.of());
+      return new SelectPlan.AggregateSpec(name, argumentType, result, argument, call.distinct(), null);
+    }
+  }
+
+  /**
+   * {@code string_agg(value, delimiter)}: {@code text}. PostgreSQL has the two overloads {@code (text, text)} and
+   * {@code (bytea, bytea)}; an {@code unknown} literal resolves to the string category, so {@code string_agg(name, ', ')} is the
+   * text one. There is no implicit cast from a number to text: {@code string_agg(pid, ',')} is {@code 42883}, as in PostgreSQL.
+   */
+  private static SelectPlan.AggregateSpec stringAggSpec(final Expression.FunctionCall call, final ExpressionCompiler inputCompiler) {
+    if (call.star() || call.args().size() != 2)
+      throw PostgreSQLEvaluationException.noFunction("string_agg", inputCompiler.argumentTypes(call));
+    final Evaluable value = inputCompiler.compile(call.args().get(0));
+    final Evaluable delimiter = inputCompiler.compile(call.args().get(1));
+    if (value.type() == PgType.BYTEA || delimiter.type() == PgType.BYTEA)
+      throw PostgreSQLEvaluationException.unsupported("string_agg over bytea is not supported");
+    final Evaluable text = inputCompiler.coerce(value, PgType.TEXT);
+    final Evaluable separator = inputCompiler.coerce(delimiter, PgType.TEXT);
+    if (text == null || separator == null)
+      throw PostgreSQLEvaluationException.noFunction("string_agg", value.type(), delimiter.type());
+    return new SelectPlan.AggregateSpec("string_agg", PgType.TEXT, PgType.TEXT, text, call.distinct(), separator);
+  }
+
+  /**
+   * The scope of the select list and {@code ORDER BY} of a query without grouping: a call with {@code OVER} is typed here and
+   * becomes a slot after the columns of the input row, which {@link WindowStage} fills; everything else is the scope of the input.
+   */
+  private static final class WindowScope implements ExpressionCompiler.Scope {
+    private final ExpressionCompiler.Scope     base;
+    private final ExpressionCompiler           input;
+    private final int                          width;
+    private final List<Expression.FunctionCall> seen  = new ArrayList<>();
+    private final List<WindowStage.Call>       calls = new ArrayList<>();
+
+    WindowScope(final ExpressionCompiler.Scope base, final ExpressionCompiler input, final int width) {
+      this.base = base;
+      this.input = input;
+      this.width = width;
+    }
+
+    boolean isEmpty() {
+      return calls.isEmpty();
+    }
+
+    WindowStage stage() {
+      return new WindowStage(width, calls);
+    }
+
+    @Override
+    public Evaluable column(final Expression.ColumnRef reference) {
+      return base.column(reference);
+    }
+
+    /** The whole row of {@code to_jsonb(m)} and {@code row_to_json(m)} in a select list without grouping (fork issue #387). */
+    @Override
+    public List<Name> rowColumns(final Name relation) {
+      return base.rowColumns(relation);
+    }
+
+    @Override
+    public EnumTypes enumType(final String name) {
+      return base.enumType(name);
+    }
+
+    @Override
+    public boolean shows(final Name column) {
+      return base.shows(column);
+    }
+
+    @Override
+    public boolean showsHere(final Name column) {
+      return base.showsHere(column);
+    }
+
+    /** The catalog of the input, which {@code to_regclass} in the select list reads (fork issue #247). */
+    @Override
+    public RelationalCatalog catalog() {
+      return base.catalog();
+    }
+
+    @Override
+    public String recordIdColumn(final Expression expression) {
+      return base.recordIdColumn(expression);
+    }
+
+    @Override
+    public SubqueryPlanner subqueries() {
+      return base.subqueries();
+    }
+
+    @Override
+    public Evaluable intercept(final Expression expression, final ExpressionCompiler compiler) {
+      if (expression instanceof Expression.FunctionCall call && call.over() != null) {
+        int known = seen.indexOf(call);
+        if (known < 0) {
+          calls.add(WindowStage.call(call, input));
+          seen.add(call);
+          known = calls.size() - 1;
+        }
+        final WindowStage.Call typed = calls.get(known);
+        return new Evaluable.Slot(typed.resultType(), typed.resultTypeName(), width + known);
+      }
+      return base.intercept(expression, compiler);
+    }
+  }
+
+  // ---- ORDER BY, LIMIT and names ----
+
+  /** The output column a key of {@code clause} names by position or by output name, {@code -1} for neither. */
+  private static int outputIndex(final Expression expression, final List<String> names, final String clause) {
+    if (expression instanceof Expression.IntegerLiteral position) {
+      final int index = position.value().bitLength() > 31 ? 0 : position.value().intValue();
+      if (index < 1 || index > names.size())
+        throw PostgreSQLReferenceException.invalidReference(clause + " position " + position.value() + " is not in select list");
+      return index - 1;
+    }
+    if (expression instanceof Expression.ColumnRef reference && reference.qualifier().isEmpty()) {
+      int found = -1;
+      for (int i = 0; i < names.size(); i++)
+        if (names.get(i).equals(reference.column().value())) {
+          if (found >= 0)
+            throw PostgreSQLAmbiguousIdentifierException.column(reference.column().value(),
+                List.of(names.get(found), names.get(i)));
+          found = i;
+        }
+      return found;
+    }
+    return -1;
+  }
+
+  private Evaluable countOf(final Expression expression, final String clause, final ExpressionCompiler constants) {
+    if (expression == null)
+      return null;
+    final Evaluable count = constants.compile(expression);
+    final Evaluable coerced = constants.coerce(count, PgType.INT8);
+    if (coerced != null)
+      return coerced;
+    if (count.type().isNumber()) {
+      final PgType from = count.type();
+      return new Evaluable.Node(PgType.INT8, row -> Casts.cast(count.eval(row), from, PgType.INT8, null), count);
+    }
+    throw PostgreSQLEvaluationException.mismatch(
+        "argument of " + clause + " must be type bigint, not type " + count.type().displayName());
+  }
+
+  /** The name of the first column of a query: PostgreSQL names the column of a scalar subquery after it. */
+  private static String firstColumnName(final Statement query) {
+    return switch (query) {
+      case SelectStatement select -> select.items().get(0) instanceof SelectItem.Projection projection
+          ? (projection.alias() != null ? projection.alias().value() : outputName(projection.expression())) : "?column?";
+      case SetOperationStatement set -> firstColumnName(set.left());
+      case WithStatement with -> firstColumnName(with.body());
+      default -> "?column?";
+    };
+  }
+
+  /** The name PostgreSQL gives an output column that has no alias ({@code FigureColname} of {@code parse_target.c}). */
+  static String outputName(final Expression expression) {
+    if (expression instanceof Expression.ColumnRef reference)
+      return reference.column().value();
+    // a subscript keeps the name of what it subscripts
+    if (expression instanceof Expression.Subscript subscript)
+      return outputName(subscript.base());
+    if (expression instanceof Expression.FunctionCall call)
+      return call.name().get(call.name().size() - 1).value();
+    if (expression instanceof Expression.SpecialFunction special)
+      return special.kind().name().toLowerCase(Locale.ROOT);
+    if (expression instanceof Expression.Case when)
+      return keepsItsName(when.otherwise()) ? outputName(when.otherwise()) : "case";
+    if (expression instanceof Expression.ArrayConstructor)
+      return "array";
+    if (expression instanceof Expression.Exists)
+      return "exists";
+    if (expression instanceof Expression.ScalarSubquery subquery)
+      return subquery.array() ? "array" : firstColumnName(subquery.query());
+    if (expression instanceof Expression.Cast cast)
+      return keepsItsName(cast.operand()) ? outputName(cast.operand()) : cast.type().name().get(cast.type().name().size() - 1);
+    return "?column?";
+  }
+
+  /**
+   * Whether a cast around {@code expression}, or a {@code CASE} that has it as its {@code ELSE}, takes its name. A name that comes
+   * from a cast or from a {@code CASE} itself gives way to the one around it; the name of a column, a function or a subquery, also
+   * one below such a cast or {@code CASE}, stays.
+   */
+  private static boolean keepsItsName(final Expression expression) {
+    if (expression instanceof Expression.Cast cast)
+      return keepsItsName(cast.operand());
+    if (expression instanceof Expression.Case when)
+      return keepsItsName(when.otherwise());
+    return expression instanceof Expression.ScalarSubquery || expression != null && !"?column?".equals(outputName(expression));
+  }
+}

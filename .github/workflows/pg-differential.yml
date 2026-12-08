@@ -1,0 +1,146 @@
+#
+# Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+# SPDX-License-Identifier: Apache-2.0
+
+# Fork only (humemai/arcadedb, PostgreSQL-style SQL prototype): the differential job. The statements of
+# postgresw/src/test/resources/differential run on PostgreSQL 18 (a `postgres:18` service container) and on the postgresql language
+# of an in-process server, both over the PostgreSQL wire protocol (pgjdbc, PostgreSQLDifferentialTest). The job summary has the
+# counts of the run, and .github/scripts/pg_differential.py judges the answers against the committed baseline: the job fails
+# only on a regression (a statement that was the same on both sides is not, or a statement that the language refused answers
+# with other rows), or when a group cannot run to its end. Rules and format: docs/postgresql-differential.md. Drop this file
+# when anything goes upstream.
+name: PostgreSQL prototype - differential
+
+on:
+  # The fast tier (the groups marked fast) runs on every pull request into the prototype branch, so a regression is seen before it
+  # merges; every group runs after every merge (the times are in docs/postgresql-differential.md).
+  # No `schedule`: GitHub starts a scheduled run only from the default branch (main), and this file lives on the prototype branch,
+  # so "everything, after every merge" is the nightly run of this fork.
+  pull_request:
+    branches:
+      - feat/postgresql-prototype
+  push:
+    branches:
+      - feat/postgresql-prototype
+  workflow_dispatch:
+    inputs:
+      tier:
+        description: "fast (the groups marked fast) or all"
+        type: string
+        default: "all"
+
+permissions:
+  contents: read
+
+# A newer push to a pull request cancels the run of the older one; every other run has a group of its own and is never cancelled
+# (fork issue #430).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  differential:
+    name: Same statements on PostgreSQL 18 and on the postgresql language
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      issues: write
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: differential
+          POSTGRES_DB: postgres
+          # the engine orders text by code point, which is the C collation of PostgreSQL
+          POSTGRES_INITDB_ARGS: "--locale=C --encoding=UTF8"
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      # pgjdbc sends the zone of its Java process as the zone of the session, on both sides
+      TZ: UTC
+      # a pull request runs the fast tier, a push to the prototype branch and a run by hand run every group
+      PGDIFF_TIER: ${{ inputs.tier || (github.event_name == 'push' && 'all') || 'fast' }}
+      PGDIFF_PG_HOST: localhost
+      PGDIFF_PG_PORT: "5432"
+      PGDIFF_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+      PGDIFF_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      PGDIFF_UV_VERSION: "0.13.4"
+    steps:
+      # the head of a pull request itself, not its merge with the base: the report names the commit that was measured
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - name: Set up JDK 21 and Maven
+        uses: ./.github/actions/pg-maven-setup
+
+      - name: Install uv
+        run: curl -LsSf "https://astral.sh/uv/${PGDIFF_UV_VERSION}/install.sh" | sh && echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      # before the build: a corpus file that does not parse, or a judge that is wrong, is known in a minute
+      - name: Check the corpus and the judge
+        run: |
+          uv run --no-project --python 3.12 python .github/scripts/pg_differential.py selftest
+          uv run --no-project --python 3.12 python .github/scripts/pg_differential.py lint
+
+      # A package-phase build: the in-process server discovers the Gremlin plugin on its class path, which needs the shaded
+      # gremlin jar (see pg-prototype-engine-tests.yml).
+      - name: Run the statements on PostgreSQL 18 and on the postgresql language
+        id: run
+        run: ./mvnw package --batch-mode --errors --show-version -pl postgresw -am "-Dsurefire.includes=**/postgres/PostgreSQLDifferentialTest.java" -Dpgdiff.run=true "-Dpgdiff.tier=${PGDIFF_TIER}"
+
+      - name: Judge the answers against the baseline
+        id: judge
+        if: ${{ !cancelled() && steps.run.outcome != 'skipped' }}
+        run: |
+          set -o pipefail
+          uv run --no-project --python 3.12 python .github/scripts/pg_differential.py judge postgresw/target/pg-differential | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload what both sides answered
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pg-differential
+          path: postgresw/target/pg-differential/
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload the test reports of a red run
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pg-differential-test-reports
+          path: postgresw/target/surefire-reports/*
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Where the Maven files came from
+        if: always()
+        run: bash .github/scripts/pg_maven_report.sh
+
+      - name: Open or update the issue of this workflow
+        if: ${{ failure() && github.event_name != 'pull_request' }}
+        uses: ./.github/actions/pg-slow-ci-report
+        with:
+          workflow: PostgreSQL prototype - differential
+          token: ${{ github.token }}
