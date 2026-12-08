@@ -913,7 +913,8 @@ public final class ExpressionCompiler {
 
   /**
    * {@code base[index]}: a member or an element of a {@code jsonb} value, as {@code ->} reads it (fork issue #289). PostgreSQL
-   * subscripts arrays too, which the language does not read yet.
+   * subscripts arrays too: {@code arr[i]} is the element at a position counted from 1 and {@code NULL} outside the array; a slice
+   * ({@code arr[1:2]}) is refused by the parser.
    */
   private Evaluable subscript(final Expression.Subscript e) {
     final Evaluable base = compile(e.base());
@@ -925,9 +926,25 @@ public final class ExpressionCompiler {
             v -> Jsonb.subscriptElement(v[0], ((Number) v[1]).longValue()));
       return jsonbAccess(Expression.BinaryOperator.JSON_FIELD, base, index);
     }
-    if (base.type() == PgType.ARRAY)
-      throw new PostgreSQLFeatureNotSupportedException("A subscript of an array is not supported by the postgresql language ("
-          + e.position() + ")", "Select the whole array and read the element in your program, or use unnest");
+    if (base.type() == PgType.ARRAY) {
+      // arr[i]: the element at a position counted from 1, NULL outside the array or for a NULL position (fork issue #488)
+      final PgType element = ValueInput.elementType(base.typeName());
+      if (element == null)
+        throw new PostgreSQLFeatureNotSupportedException("A subscript of this array is not supported by the postgresql language ("
+            + e.position() + ")", "Select the whole array and read the element in your program, or use unnest");
+      final Evaluable position = implicit(compile(e.index()), PgType.INT4);
+      if (position == null)
+        throw new PostgreSQLEvaluationException("42804", "array subscript must have type integer");
+      return new Evaluable.Node(element, element.typeName(), row -> {
+        final Object array = base.eval(row);
+        final Object at = position.eval(row);
+        if (array == null || at == null)
+          return null;
+        final List<Object> items = oneDimension("subscript", array, element);
+        final int index = ((Number) at).intValue();
+        return index >= 1 && index <= items.size() ? items.get(index - 1) : null;
+      }, base, position);
+    }
     throw new PostgreSQLEvaluationException("42804",
         "cannot subscript type " + base.type().displayName() + " because it does not support subscripting");
   }
