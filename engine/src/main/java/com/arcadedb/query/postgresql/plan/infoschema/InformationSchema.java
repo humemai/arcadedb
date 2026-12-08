@@ -25,6 +25,7 @@ import com.arcadedb.query.postgresql.ast.TableReference;
 import com.arcadedb.query.postgresql.catalog.Column;
 import com.arcadedb.query.postgresql.catalog.ColumnType;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
+import com.arcadedb.query.postgresql.catalog.Sequences;
 import com.arcadedb.query.postgresql.catalog.Table;
 import com.arcadedb.query.postgresql.catalog.Views;
 import com.arcadedb.query.postgresql.plan.CheckClause;
@@ -118,6 +119,11 @@ public final class InformationSchema {
           "view_definition", CHARACTER_DATA, "check_option", CHARACTER_DATA, "is_updatable", YES_OR_NO, "is_insertable_into",
           YES_OR_NO, "is_trigger_updatable", YES_OR_NO, "is_trigger_deletable", YES_OR_NO, "is_trigger_insertable_into", YES_OR_NO),
           InformationSchema::viewsRows),
+      new View("sequences", cols("sequence_catalog", SQL_IDENTIFIER, "sequence_schema", SQL_IDENTIFIER, "sequence_name",
+          SQL_IDENTIFIER, "data_type", CHARACTER_DATA, "numeric_precision", CARDINAL_NUMBER, "numeric_precision_radix",
+          CARDINAL_NUMBER, "numeric_scale", CARDINAL_NUMBER, "start_value", CHARACTER_DATA, "minimum_value", CHARACTER_DATA,
+          "maximum_value", CHARACTER_DATA, "increment", CHARACTER_DATA, "cycle_option", YES_OR_NO),
+          InformationSchema::sequencesRows),
       new View("table_constraints", cols("constraint_catalog", SQL_IDENTIFIER, "constraint_schema", SQL_IDENTIFIER,
           "constraint_name", SQL_IDENTIFIER, "table_catalog", SQL_IDENTIFIER, "table_schema", SQL_IDENTIFIER, "table_name",
           SQL_IDENTIFIER, "constraint_type", CHARACTER_DATA, "is_deferrable", YES_OR_NO, "initially_deferred", YES_OR_NO,
@@ -227,6 +233,21 @@ public final class InformationSchema {
     // PostgreSQL shows the query as it parses it back, ending in a semicolon: the view shows the text as it was written
     for (final Views stored : catalog.views())
       rows.add(row(view, db, RelationalCatalog.SCHEMA, stored.name(), stored.query() + ";", "NONE", "NO", "NO", "NO", "NO", "NO"));
+    return rows;
+  }
+
+  /** The sequences that {@code CREATE SEQUENCE} made (fork issue #477), as PostgreSQL 18 lists them. */
+  private static List<Object[]> sequencesRows(final RelationalCatalog catalog) {
+    final View view = view("sequences");
+    final String db = catalog.databaseName();
+    final List<Object[]> rows = new ArrayList<>();
+    for (final Sequences.Named named : Sequences.named(catalog.database())) {
+      final boolean small = "smallint".equals(named.type());
+      final boolean integer = "integer".equals(named.type());
+      rows.add(row(view, db, RelationalCatalog.SCHEMA, named.name(), named.type(), small ? 16 : integer ? 32 : 64, 2, 0,
+          Long.toString(named.start()), Long.toString(named.minimum()), Long.toString(named.maximum()),
+          Long.toString(named.increment()), yesNo(named.cycle())));
+    }
     return rows;
   }
 

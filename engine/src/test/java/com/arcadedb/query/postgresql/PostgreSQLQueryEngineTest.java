@@ -82,7 +82,7 @@ class PostgreSQLQueryEngineTest extends TestHelper {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = { "CREATE SEQUENCE s", "DROP SEQUENCE s","(TABLE person)",
+  @ValueSource(strings = { "CREATE SCHEMA s", "DROP FUNCTION s","(TABLE person)",
       "SET search_path = x", "SAVEPOINT a", "ROLLBACK TO a",
       "", "   " })
   void analyzeRefusesEverythingOutsideTheLanguageWithFeatureNotSupported(final String statement) {
@@ -101,11 +101,11 @@ class PostgreSQLQueryEngineTest extends TestHelper {
 
   @Test
   void theRefusalNamesTheWordItsPositionAndTheWayOut() {
-    assertThatThrownBy(() -> engine().analyze("\n  CREATE SEQUENCE s"))
+    assertThatThrownBy(() -> engine().analyze("\n  CREATE SCHEMA s"))
         .isInstanceOf(PostgreSQLFeatureNotSupportedException.class)
-        .hasMessageContaining("CREATE SEQUENCE is not supported by the postgresql language")
+        .hasMessageContaining("CREATE SCHEMA is not supported by the postgresql language")
         .hasMessageContaining("line 2, column 3")
-        .hasMessageContaining("Hint: Leave the statement out and declare the key column");
+        .hasMessageContaining("Hint: Leave the statement out and write table names without a schema");
   }
 
   // stage 1 of fork issue #29: the parser reads the writes and the analysis classifies them, the executors come in the next stages

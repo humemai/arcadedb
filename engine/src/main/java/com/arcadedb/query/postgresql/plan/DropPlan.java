@@ -136,6 +136,7 @@ public final class DropPlan {
     return switch (statement.kind()) {
       case TABLE -> dropTables();
       case VIEW -> dropViews();
+      case SEQUENCE -> throw new IllegalStateException("DROP SEQUENCE is run by SequencePlan");
       case TYPE -> dropTypes();
       case INDEX -> dropIndexes();
     };

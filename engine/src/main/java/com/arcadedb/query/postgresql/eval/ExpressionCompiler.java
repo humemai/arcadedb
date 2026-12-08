@@ -3004,7 +3004,8 @@ public final class ExpressionCompiler {
     if (catalog == null || catalog.database() == null)
       throw PostgreSQLEvaluationException.unsupported("The function " + name + " in this place is not supported");
     final Evaluable[] a = switch (name) {
-      case "nextval" -> arguments(name, args, PgType.TEXT);
+      case "nextval", "currval" -> arguments(name, args, PgType.TEXT);
+      case "lastval" -> arguments(name, args);
       case "pg_get_serial_sequence" -> arguments(name, args, PgType.TEXT, PgType.TEXT);
       default -> args.length == 3 ? arguments(name, args, PgType.TEXT, PgType.INT8, PgType.BOOL)
           : arguments(name, args, PgType.TEXT, PgType.INT8);
@@ -3019,6 +3020,8 @@ public final class ExpressionCompiler {
       }
       return switch (name) {
         case "nextval" -> SequenceFunctions.next(catalog, (String) values[0]);
+        case "currval" -> SequenceFunctions.current(catalog, (String) values[0]);
+        case "lastval" -> SequenceFunctions.lastValue();
         case "pg_get_serial_sequence" -> SequenceFunctions.serialSequence(catalog, (String) values[0], (String) values[1]);
         default -> SequenceFunctions.set(catalog, (String) values[0], ((Number) values[1]).longValue(),
             values.length < 3 || Boolean.TRUE.equals(values[2]));
@@ -3104,7 +3107,7 @@ public final class ExpressionCompiler {
       if (args.length != 1)
         throw PostgreSQLEvaluationException.noFunction(name, types(args));
       return regclass(name, args[0], false);
-    case "nextval", "setval", "pg_get_serial_sequence":
+    case "nextval", "setval", "currval", "lastval", "pg_get_serial_sequence":
       return sequenceFunction(name, args);
     case "gen_random_uuid": {
       // a version 4 uuid. Not strict and not constant: one per row

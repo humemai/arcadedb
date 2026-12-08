@@ -169,6 +169,8 @@ class AstTest {
       case CreateExtensionStatement s -> "create extension";
       case CreateViewStatement s -> "create view";
       case CreateTypeStatement s -> "create type";
+      case CreateSequenceStatement s -> "create sequence";
+      case AlterSequenceStatement s -> "alter sequence";
       case AlterTypeStatement s -> "alter type";
       case AlterTableStatement s -> "alter table";
       case DropStatement s -> "drop";

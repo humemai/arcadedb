@@ -19,6 +19,7 @@
 package com.arcadedb.query.postgresql.eval;
 
 import com.arcadedb.query.postgresql.PostgreSQLUndefinedColumnException;
+import com.arcadedb.query.postgresql.SessionSequences;
 import com.arcadedb.query.postgresql.PostgreSQLUndefinedTableException;
 import com.arcadedb.query.postgresql.catalog.Identifier;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
@@ -39,7 +40,27 @@ final class SequenceFunctions {
 
   /** {@code nextval(sequence)}: the next value, taken in a transaction of its own that commits at once. */
   static Long next(final RelationalCatalog catalog, final String written) {
-    return Sequences.next(catalog.database(), RegClass.sequence(catalog, written).key());
+    final String key = RegClass.sequence(catalog, written).key();
+    final long value = Sequences.next(catalog.database(), key);
+    SessionSequences.given(key, value);
+    return value;
+  }
+
+  /** {@code currval(sequence)}: the value {@code nextval} gave last in this session. */
+  static Long current(final RelationalCatalog catalog, final String written) {
+    final RegClass.Sequence sequence = RegClass.sequence(catalog, written);
+    final Long value = SessionSequences.current(sequence.key());
+    if (value == null)
+      throw new PostgreSQLEvaluationException("55000", "currval of sequence \"" + sequence.name() + "\" is not yet defined in this session");
+    return value;
+  }
+
+  /** {@code lastval()}: the value {@code nextval} gave last in this session, for any sequence. */
+  static Long lastValue() {
+    final Long value = SessionSequences.last();
+    if (value == null)
+      throw new PostgreSQLEvaluationException("55000", "lastval is not yet defined in this session");
+    return value;
   }
 
   /** {@code setval(sequence, value [, is_called])}: the value. */

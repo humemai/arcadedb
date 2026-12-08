@@ -415,7 +415,7 @@ public class PostgresCatalog {
           + "with no trigger function in pg_proc for tgfoid to name (issue #10591)"),
       Map.entry("pg_auth_members", "role memberships: PostgreSQL's built-in rows join its predefined roles (pg_monitor and the "
           + "pg_read_all_* it includes), which the pg_roles of this catalog does not list, and ArcadeDB has no role in a role"),
-      Map.entry("pg_sequence", "sequences: ArcadeDB has none (a record id is allocated by its bucket), and a stock PostgreSQL holds none"),
+      Map.entry("pg_sequence", "sequences: a stock PostgreSQL holds none, and a sequence of this language is a row only after CREATE SEQUENCE"),
       Map.entry("pg_shdescription", "comments on shared objects: PostgreSQL's built-in rows describe its template databases, which "
           + "the pg_database of this catalog does not list, and nothing in ArcadeDB carries a comment"),
       Map.entry("pg_default_acl", "default privileges (ALTER DEFAULT PRIVILEGES): ArcadeDB has none, nor a stock PostgreSQL"),
@@ -2712,6 +2712,11 @@ public class PostgresCatalog {
                 list.add(new Sequence(name, sequenceOidOf(name), oidOf(type.getName()), attnum));
             }
           }
+        // the sequences that CREATE SEQUENCE made (fork issue #477): in the schema, owned by no column
+        if (relational)
+          for (final com.arcadedb.query.postgresql.catalog.Sequences.Named named
+              : com.arcadedb.query.postgresql.catalog.Sequences.named(database()))
+            list.add(new Sequence(named.name(), sequenceOidOf(named.name()), 0, 0));
         sequences = list;
       }
       return sequences;
@@ -3238,6 +3243,7 @@ public class PostgresCatalog {
       case "pg_inherits" -> inheritanceRows(context);
       case "pg_depend" -> dependRows(context);
       case "pg_rewrite" -> rewriteRows(context);
+      case "pg_sequence" -> sequenceRows(context);
       case "pg_tablespace" -> tablespaceRows();
       case "pg_settings" -> settingRows(context);
       default -> familyRows(relation, context);
@@ -3461,7 +3467,8 @@ public class PostgresCatalog {
     // the sequence of a serial column is in the schema, and belongs to its column (fork issue #247): Alembic reads this row
     for (final Sequence sequence : context.sequences()) {
       rows.add(dependRow(PG_CLASS_RELATION_OID, sequence.oid(), PG_NAMESPACE_RELATION_OID, SCHEMA_OID, 0, "n"));
-      rows.add(dependRow(PG_CLASS_RELATION_OID, sequence.oid(), PG_CLASS_RELATION_OID, sequence.tableOid(), sequence.attnum(), "a"));
+      if (sequence.tableOid() != 0)
+        rows.add(dependRow(PG_CLASS_RELATION_OID, sequence.oid(), PG_CLASS_RELATION_OID, sequence.tableOid(), sequence.attnum(), "a"));
     }
     for (final PostgresCatalogIndexes.Info index : context.indexes()) {
       final int dependentClass = index.hasConstraint() ? PG_CONSTRAINT_RELATION_OID : PG_CLASS_RELATION_OID;
@@ -3841,6 +3848,19 @@ public class PostgresCatalog {
   /** The {@code pg_type} columns of an enum type (fork issue #492), the one answer of every path that reads it. */
   private static Map<String, Object> enumTypeColumns(final String name) {
     return PostgresTypeCatalog.enumTypeColumns(enumTypeOidOf(name), name, SCHEMA_OID);
+  }
+
+  /** {@code pg_sequence}: one row per sequence that {@code CREATE SEQUENCE} made (fork issue #477). */
+  private static List<Map<String, Object>> sequenceRows(final Context context) {
+    final List<Map<String, Object>> rows = new ArrayList<>();
+    if (context.relational)
+      for (final com.arcadedb.query.postgresql.catalog.Sequences.Named named
+          : com.arcadedb.query.postgresql.catalog.Sequences.named(context.database()))
+        rows.add(completeMap("pg_sequence", "seqrelid", sequenceOidOf(named.name()), "seqtypid",
+            "smallint".equals(named.type()) ? 21 : "integer".equals(named.type()) ? 23 : 20, "seqstart", named.start(),
+            "seqincrement", named.increment(), "seqmax", named.maximum(), "seqmin", named.minimum(), "seqcache", 1L,
+            "seqcycle", named.cycle()));
+    return rows;
   }
 
   /** {@code pg_enum}: one row per label, numbered in the order of the type (fork issue #492). */

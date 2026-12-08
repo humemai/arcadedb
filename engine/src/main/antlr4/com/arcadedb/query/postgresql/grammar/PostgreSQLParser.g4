@@ -64,6 +64,8 @@ stmt
   | createExtensionStmt SEMI?  # createExtensionCommand
   | createViewStmt SEMI?   # createViewCommand
   | createTypeStmt SEMI?   # createTypeCommand
+  | createSequenceStmt SEMI?   # createSequenceCommand
+  | alterSequenceStmt SEMI?    # alterSequenceCommand
   | alterTypeStmt SEMI?    # alterTypeCommand
   | alterTableStmt SEMI?   # alterTableCommand
   | dropStmt SEMI?         # dropCommand
@@ -106,7 +108,7 @@ unsupportedStatement
   : ALTER ~TABLE | CALL | CHECKPOINT | CLUSTER | COMMENT | COPY
   // CREATE of anything but a table, an index or an extension, which createTableStmt, createIndexStmt and createExtensionStmt
   // read
-  | CREATE ~(TABLE | TEMP | TEMPORARY | UNLOGGED | LOCAL | GLOBAL | INDEX | UNIQUE | EXTENSION | VIEW | OR | TYPE)
+  | CREATE ~(TABLE | TEMP | TEMPORARY | UNLOGGED | LOCAL | GLOBAL | INDEX | UNIQUE | EXTENSION | VIEW | OR | TYPE | SEQUENCE)
   | CREATE OR REPLACE ~(VIEW | TEMP | TEMPORARY)
   // CREATE TYPE of anything but an enum, which createTypeStmt reads: a composite, a range, a base type, and a shell. A malformed
   // enum is a syntax error
@@ -114,7 +116,7 @@ unsupportedStatement
   | CREATE TYPE qualifiedName AS ~ENUM
   | CREATE TYPE qualifiedName EOF
   // DROP of anything but a table, an index or a view, which dropStmt reads
-  | DEALLOCATE | DISCARD | DO | DROP ~(TABLE | INDEX | VIEW | TYPE) | EXECUTE | GRANT | IMPORT | LISTEN | LOAD
+  | DEALLOCATE | DISCARD | DO | DROP ~(TABLE | INDEX | VIEW | TYPE | SEQUENCE) | EXECUTE | GRANT | IMPORT | LISTEN | LOAD
   | LOCK | NOTIFY | PREPARE | REASSIGN | REFRESH | REINDEX | RELEASE | RESET | REVOKE | SAVEPOINT
   | SECURITY | SET | SHOW | UNLISTEN
   ;
@@ -400,7 +402,7 @@ unsupportedAlterAction
 
 dropStmt
   : DROP INDEX unsupportedDropConcurrently skipRest
-  | DROP kind=(TABLE | INDEX | VIEW | TYPE) (IF EXISTS)? names+=qualifiedName (COMMA names+=qualifiedName)* behavior=(CASCADE | RESTRICT)?
+  | DROP kind=(TABLE | INDEX | VIEW | TYPE | SEQUENCE) (IF EXISTS)? names+=qualifiedName (COMMA names+=qualifiedName)* behavior=(CASCADE | RESTRICT)?
   ;
 
 unsupportedDropConcurrently
@@ -480,6 +482,39 @@ unsupportedViewOption
 
 unsupportedViewCheckOption
   : WITH
+  ;
+
+// ============================================================================
+// CREATE SEQUENCE and ALTER SEQUENCE (CreateSeqStmt and AlterSeqStmt of gram.y), fork issue #477
+// ============================================================================
+
+createSequenceStmt
+  : CREATE (unsupportedSequenceKind skipRest)? SEQUENCE (IF NOT EXISTS)? name=qualifiedName options+=sequenceOption*
+  ;
+
+alterSequenceStmt
+  : ALTER SEQUENCE (IF EXISTS)? name=qualifiedName (RENAME TO newName=colId | options+=sequenceOption+)
+  ;
+
+unsupportedSequenceKind
+  : TEMP | TEMPORARY | UNLOGGED
+  ;
+
+sequenceOption
+  : AS seqType=simpleTypename                       # seqAsOption
+  | START WITH? signedInteger                       # seqStartOption
+  | INCREMENT BY? signedInteger                     # seqIncrementOption
+  | MINVALUE signedInteger                          # seqMinOption
+  | MAXVALUE signedInteger                          # seqMaxOption
+  | CACHE signedInteger                             # seqCacheOption
+  | NO (MINVALUE | MAXVALUE | CYCLE)                # seqNoOption
+  | CYCLE                                           # seqCycleOption
+  | RESTART (WITH? signedInteger)?                  # seqRestartOption
+  | unsupportedSequenceOption skipRest              # seqOtherOption
+  ;
+
+unsupportedSequenceOption
+  : OWNED | LOGGED | UNLOGGED | SEQUENCE | OWNER | SET
   ;
 
 // ============================================================================

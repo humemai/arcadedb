@@ -113,8 +113,6 @@ public final class StatementHints {
       case "SCHEMA" -> "Leave the statement out and write table names without a schema: there is one schema, public";
       case "TYPE" -> "Write CREATE TYPE name AS ENUM ('a', 'b') for a closed set of values, or declare the column jsonb for a composite one";
       case "DOMAIN" -> NO_WAY + ": declare the column with its own type and check the values with CHECK";
-      case "SEQUENCE" -> "Leave the statement out and declare the key column bigserial or GENERATED ALWAYS AS IDENTITY:"
-          + " there are no sequences of their own";
       case "FUNCTION", "PROCEDURE", "TRIGGER", "RULE", "AGGREGATE" -> NO_WAY + ": do the work in your program, in one transaction";
       case "USER", "ROLE", "GROUP", "DATABASE" -> NO_WAY + ": the ArcadeDB server manages users and databases";
       default -> NO_WAY;

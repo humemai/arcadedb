@@ -142,11 +142,12 @@ class PostgreSQLDropInRunTest extends PostgreSQLSideBySideTestBase {
 
         // there is no other way to drop in the language: nothing runs
         table(postgres, arcade, "spared");
-        for (final String change : List.of("DROP SEQUENCE IF EXISTS spared_seq",
-            "DROP SCHEMA IF EXISTS spared_schema")) {
+        for (final String change : List.of("DROP SCHEMA IF EXISTS spared_schema")) {
           refused(arcade, change + "; " + FAILS, "");
           assertThat(state(postgres, change + "; " + FAILS)).as(change).isEqualTo("42703");
         }
+        // DROP SEQUENCE drops a definition only, which a failure of the run takes back (fork issue #477)
+        sameError(postgres, arcade, "DROP SEQUENCE IF EXISTS spared_seq; " + FAILS, "42703");
         // DROP TYPE of an enum type drops a definition only, which a failure of the run takes back (fork issue #492)
         sameError(postgres, arcade, "DROP TYPE IF EXISTS spared_type; " + FAILS, "42703");
         // TRUNCATE deletes in the transaction of the run, so the failure of a later statement takes it back (fork issue #386)

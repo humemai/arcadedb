@@ -402,6 +402,9 @@ final class PostgresLanguageAnswer {
       return "CREATE VIEW";
     if (words.startsWith("DROP VIEW"))
       return "DROP VIEW";
+    // fork issue #477
+    if (words.startsWith("CREATE SEQUENCE") || words.startsWith("ALTER SEQUENCE") || words.startsWith("DROP SEQUENCE"))
+      return words.substring(0, words.indexOf("SEQUENCE") + 8);
     // fork issue #492
     if (words.startsWith("CREATE TYPE"))
       return "CREATE TYPE";

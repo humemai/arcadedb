@@ -108,6 +108,9 @@ final class RegClass {
       for (final Sequence sequence : sequencesOf(table))
         if (printed(sequence.name()).equals(printed))
           return sequence;
+    for (final Sequences.Named named : Sequences.named(catalog.database()))
+      if (printed(named.name()).equals(printed))
+        return new Sequence(named.name(), named.key(), null, null);
     throw new PostgreSQLEvaluationException("42809", "cannot open relation \"" + printed + "\"");
   }
 
@@ -147,6 +150,9 @@ final class RegClass {
         if (matches(sequence.name(), relation))
           return sequence.name();
     }
+    for (final Sequences.Named named : Sequences.named(catalog.database()))
+      if (matches(named.name(), relation))
+        return named.name();
     return null;
   }
 

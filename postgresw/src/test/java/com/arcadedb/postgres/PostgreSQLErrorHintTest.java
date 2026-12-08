@@ -47,7 +47,7 @@ class PostgreSQLErrorHintTest extends PostgreSQLSessionAgainstPostgresTestBase {
 
   /** PostgreSQL runs these: here each is a refusal with a hint that holds the second text. */
   private static final List<List<String>> REFUSED = List.of(
-      List.of("CREATE SEQUENCE s", "bigserial"),
+      List.of("CREATE SCHEMA s", "one schema"),
       List.of("SELECT v FROM acc WHERE id = 1 FOR UPDATE", "40001"),
       List.of("CREATE TABLE gen (id bigint PRIMARY KEY, twice bigint GENERATED ALWAYS AS (id * 2) STORED)", "GENERATED"),
       List.of("SELECT make_date(year => 2024, month => 3, day => 15)", "interval '3 days'"),
