@@ -1811,6 +1811,18 @@ public final class ExpressionCompiler {
         (p, q) -> PgInterval.between(timestampMicros(p), timestampMicros(q)));
   }
 
+  /** The time of a timestamp, and for a timestamptz the local time of the session. */
+  private static LocalDateTime localOf(final Object value) {
+    return value instanceof OffsetDateTime instant ? instant.atZoneSameInstant(SessionTimeZone.ofInstants()).toLocalDateTime()
+        : (LocalDateTime) value;
+  }
+
+  /** The time of a timestamp, and for a timestamptz the time in UTC. */
+  private static LocalDateTime utc(final Object value) {
+    return value instanceof OffsetDateTime instant ? instant.atZoneSameInstant(ZoneOffset.UTC).toLocalDateTime()
+        : (LocalDateTime) value;
+  }
+
   private static long timestampMicros(final Object value) {
     return PgInterval.micros(value instanceof OffsetDateTime instant
         ? instant.atZoneSameInstant(ZoneOffset.UTC).toLocalDateTime() : (LocalDateTime) value);
@@ -3020,7 +3032,12 @@ public final class ExpressionCompiler {
     case "to_char":
       return toChar(name, args);
     case "to_timestamp": {
-      // the seconds since 1970; the form with a format is not here
+      if (args.length == 2) {
+        // the text read by a format, as a time of the session (fork issue #480)
+        final Evaluable[] f = arguments(name, args, text, text);
+        return strictCall(PgType.TIMESTAMPTZ, f, v -> SessionTimeZone.instant(DateTimeFunctions.parse((String) v[0], (String) v[1])));
+      }
+      // the seconds since 1970
       final Evaluable[] a = arguments(name, args, PgType.FLOAT8);
       return strictCall(PgType.TIMESTAMPTZ, a, v -> Functions.toTimestamp((Double) v[0]));
     }
@@ -3131,6 +3148,82 @@ public final class ExpressionCompiler {
       } else
         typeName = given.displayName();
       return new Evaluable.Constant(text, typeName);
+    }
+    case "to_date": {
+      final Evaluable[] a = arguments(name, args, text, text);
+      return strictCall(PgType.DATE, a, v -> DateTimeFunctions.parse((String) v[0], (String) v[1]).toLocalDate());
+    }
+    case "make_date": {
+      final Evaluable[] a = arguments(name, args, int4, int4, int4);
+      return strictCall(PgType.DATE, a, v -> DateTimeFunctions.makeDate((Integer) v[0], (Integer) v[1], (Integer) v[2]));
+    }
+    case "make_timestamp": {
+      final Evaluable[] a = arguments(name, args, int4, int4, int4, int4, int4, PgType.FLOAT8);
+      return strictCall(PgType.TIMESTAMP, a, v -> DateTimeFunctions.makeTimestamp((Integer) v[0], (Integer) v[1], (Integer) v[2],
+          (Integer) v[3], (Integer) v[4], (Double) v[5]));
+    }
+    case "make_timestamptz": {
+      final Evaluable[] a = args.length == 7 ? arguments(name, args, int4, int4, int4, int4, int4, PgType.FLOAT8, text)
+          : arguments(name, args, int4, int4, int4, int4, int4, PgType.FLOAT8);
+      return strictCall(PgType.TIMESTAMPTZ, a, v -> DateTimeFunctions.makeTimestamptz(DateTimeFunctions.makeTimestamp(
+          (Integer) v[0], (Integer) v[1], (Integer) v[2], (Integer) v[3], (Integer) v[4], (Double) v[5]),
+          v.length > 6 ? DateTimeFunctions.zone((String) v[6]) : SessionTimeZone.ofInstants()));
+    }
+    case "clock_timestamp":
+    case "statement_timestamp": {
+      if (args.length != 0)
+        throw PostgreSQLEvaluationException.noFunction(name, types(args));
+      if (name.equals("statement_timestamp")) {
+        final OffsetDateTime started = Casts.instant(LocalDateTime.now(ZoneOffset.UTC).truncatedTo(java.time.temporal.ChronoUnit.MICROS));
+        return new Evaluable.Node(PgType.TIMESTAMPTZ, row -> started);
+      }
+      // read for each row: a node with no input is never folded
+      return new Evaluable.Node(PgType.TIMESTAMPTZ, row -> Casts.instant(
+          LocalDateTime.now(ZoneOffset.UTC).truncatedTo(java.time.temporal.ChronoUnit.MICROS)));
+    }
+    case "timezone": {
+      if (args.length != 2 || args[0].type() != PgType.INTERVAL && args[0].type() != PgType.UNKNOWN && !args[0].type().isString())
+        throw PostgreSQLEvaluationException.noFunction(name, types(args));
+      final PgType valueType = args[1].type() == PgType.TIMESTAMP ? PgType.TIMESTAMP : PgType.TIMESTAMPTZ;
+      if (!args[1].type().isDateTime() && args[1].type() != PgType.UNKNOWN)
+        throw PostgreSQLEvaluationException.noFunction(name, types(args));
+      final Evaluable value = require(args[1], valueType, name, args);
+      final boolean interval = args[0].type() == PgType.INTERVAL;
+      final Evaluable zone = interval ? args[0] : require(args[0], text, name, args);
+      return strictCall(valueType == PgType.TIMESTAMP ? PgType.TIMESTAMPTZ : PgType.TIMESTAMP, new Evaluable[] { zone, value },
+          v -> DateTimeFunctions.atTimeZone(v[1], interval ? DateTimeFunctions.zone((PgInterval) v[0]) : DateTimeFunctions.zone((String) v[0])));
+    }
+    case "age": {
+      if (args.length < 1 || args.length > 2)
+        throw PostgreSQLEvaluationException.noFunction(name, types(args));
+      for (final Evaluable arg : args)
+        if (!arg.type().isDateTime() && arg.type() != PgType.UNKNOWN)
+          throw PostgreSQLEvaluationException.noFunction(name, types(args));
+      final boolean zoned = args[0].type() == PgType.TIMESTAMPTZ || args.length == 2 && args[1].type() == PgType.TIMESTAMPTZ;
+      final PgType moment = zoned ? PgType.TIMESTAMPTZ : PgType.TIMESTAMP;
+      final Evaluable second = args.length == 2 ? implicit(args[1], moment) : null;
+      final Evaluable first = implicit(args[0], moment);
+      final LocalDate today = localTime().toLocalDate();
+      return new Evaluable.Node(PgType.INTERVAL, row -> {
+        final Object x = first.eval(row);
+        final Object y = second == null ? null : second.eval(row);
+        if (x == null || second != null && y == null)
+          return null;
+        if (second == null)
+          return DateTimeFunctions.age(zoned ? today.atStartOfDay() : today.atStartOfDay(), localOf(x));
+        return DateTimeFunctions.age(localOf(x), localOf(y));
+      }, args.length == 2 ? new Evaluable[] { first, second } : new Evaluable[] { first });
+    }
+    case "date_bin": {
+      if (args.length != 3 || !args[1].type().isDateTime() || !args[2].type().isDateTime())
+        throw PostgreSQLEvaluationException.noFunction(name, types(args));
+      final PgType moment = args[1].type() == PgType.TIMESTAMPTZ ? PgType.TIMESTAMPTZ : PgType.TIMESTAMP;
+      final Evaluable[] a = { require(args[0], PgType.INTERVAL, name, args), require(args[1], moment, name, args),
+          require(args[2], moment, name, args) };
+      return strictCall(moment, a, v -> {
+        final LocalDateTime binned = DateTimeFunctions.dateBin((PgInterval) v[0], utc(v[1]), utc(v[2]));
+        return moment == PgType.TIMESTAMPTZ ? (Object) Casts.instant(binned) : binned;
+      });
     }
     case "sign":
     case "exp":

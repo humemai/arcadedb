@@ -482,7 +482,7 @@ class StatementParserTest {
         new String[] { "SELECT a < ALL (SELECT b FROM t)", "A comparison < ALL of a subquery, which EXISTS can express, is not supported" },
         new String[] { "SELECT a BETWEEN SYMMETRIC 1 AND 2", "BETWEEN SYMMETRIC is not supported" },
         new String[] { "SELECT a COLLATE \"C\"", "COLLATE is not supported" },
-        new String[] { "SELECT a AT TIME ZONE 'UTC'", "AT TIME ZONE is not supported" },
+        new String[] { "SELECT a AT LOCAL", "AT LOCAL is not supported" },
         new String[] { "SELECT B'101'", "A bit string constant is not supported" },
         new String[] { "SELECT U&'d\\0061t'", "A Unicode escape string is not supported" },
         new String[] { "SELECT a[1:2] FROM t", "A subscript is not supported" },

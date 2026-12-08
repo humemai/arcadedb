@@ -972,6 +972,7 @@ aExpr
   | op=(PLUS | MINUS) aExpr                                                   # unaryExpr
   | aExpr unsupportedCollate                                                  # unsupportedCollateExpr
   | aExpr unsupportedAtTimeZone                                               # unsupportedAtTimeZoneExpr
+  | l=aExpr AT TIME ZONE r=aExpr                                               # atTimeZoneExpr
   | l=aExpr CARET r=aExpr                                                     # powerExpr
   | l=aExpr op=(STAR | SLASH | PERCENT) r=aExpr                               # multiplicativeExpr
   | l=aExpr op=(PLUS | MINUS) r=aExpr                                         # additiveExpr
@@ -1377,7 +1378,6 @@ unsupportedCollate
 
 unsupportedAtTimeZone
   : AT LOCAL
-  | AT TIME ZONE aExpr
   ;
 
 unsupportedStarArg
