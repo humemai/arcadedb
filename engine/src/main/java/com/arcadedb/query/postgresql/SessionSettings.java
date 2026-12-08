@@ -32,6 +32,13 @@ public final class SessionSettings {
   public static final String UNDEFINED_OBJECT = "42704";
 
   private static final ThreadLocal<Function<String, String>> SESSION = new ThreadLocal<>();
+  private static final ThreadLocal<Setter>                   SETTER  = new ThreadLocal<>();
+
+  /** How the connection applies {@code set_config(name, value, is_local)}: as {@code SET} or {@code SET LOCAL} does. */
+  @FunctionalInterface
+  public interface Setter {
+    void apply(String name, String value, boolean local);
+  }
 
   private SessionSettings() {
   }
@@ -44,9 +51,31 @@ public final class SessionSettings {
     SESSION.set(settings);
   }
 
+  /** How the statements of this thread apply {@code set_config} from now on (fork issue #547). */
+  public static void setter(final Setter setter) {
+    SETTER.set(setter);
+  }
+
   /** No session. */
   public static void clear() {
     SESSION.remove();
+    SETTER.remove();
+  }
+
+  /**
+   * {@code set_config(name, value, is_local)}: the setting is kept for the session, or for the open transaction when {@code local},
+   * as {@code SET} and {@code SET LOCAL} keep it, and the value is the answer.
+   *
+   * @throws PostgreSQLFeatureNotSupportedException outside a session of the PostgreSQL protocol, which holds the settings
+   */
+  public static String assign(final String name, final String value, final boolean local) {
+    final Setter setter = SETTER.get();
+    if (setter == null)
+      throw new PostgreSQLFeatureNotSupportedException(
+          "set_config has no effect here: the statement runs outside a connection over the PostgreSQL protocol, which holds the settings",
+          "Connect over the PostgreSQL protocol to the server, or send SET name = value as a statement of its own");
+    setter.apply(name, value, local);
+    return value;
   }
 
   /**
