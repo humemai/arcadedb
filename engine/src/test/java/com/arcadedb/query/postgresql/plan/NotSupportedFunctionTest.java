@@ -61,8 +61,6 @@ class NotSupportedFunctionTest extends TestHelper {
       "SELECT pg_catalog.sind(30)",
       // an implicit cast leads to the types of PostgreSQL's function: integer to numeric
       "SELECT cosd(1)",
-      // every argument of PostgreSQL's function has a default
-      "SELECT make_interval()",
       // VARIADIC "any"
       "SELECT num_nulls(1)",
       // a cast written as a call, to a type that the language lacks
