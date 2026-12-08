@@ -483,13 +483,11 @@ public class SelectPlanner {
     }
 
     // window functions: the select list and ORDER BY compile one to a slot after the input row, which the window stage fills;
-    // WHERE, GROUP BY and HAVING refuse it (42P20), and a grouping query refuses it with 0A000
-    WindowScope windowScope = null;
-    ExpressionCompiler listCompiler = outputCompiler;
-    if (!grouping) {
-      windowScope = new WindowScope(scope, compiler, source.columns().size());
-      listCompiler = new ExpressionCompiler(windowScope, parameters);
-    }
+    // WHERE, GROUP BY and HAVING refuse it (42P20). In a grouping query the input row of the windows is the group row (keys, then
+    // aggregates), whose width is known when the statement is compiled, and the windows may read the keys and the aggregates.
+    final WindowScope windowScope = grouping ? new WindowScope(groupingScope, outputCompiler, -1)
+        : new WindowScope(scope, compiler, source.columns().size());
+    final ExpressionCompiler listCompiler = new ExpressionCompiler(windowScope, parameters);
 
     // the select list
     final List<Evaluable> outputs = new ArrayList<>();
@@ -578,7 +576,7 @@ public class SelectPlanner {
 
     // a join that no edge, link or index supports: the plan says so, and the engine writes the log line once per statement
     final List<String> warnings = JoinWarnings.of(source);
-    final WindowStage windows = windowScope == null || windowScope.isEmpty() ? null : windowScope.stage();
+    final WindowStage windows = windowScope.isEmpty() ? null : windowScope.stage(group == null ? -1 : group.rowWidth());
     // the plan lines are built when they are read (EXPLAIN, the plan of a result set): a statement is planned on every call
     final PlanSteps steps = new PlanSteps(source.planLines(), exactReason, where != null, group == null ? -1 : group.keyCount(),
         group == null ? 0 : group.aggregateCount(), having != null, windows == null ? 0 : windows.count(), outputs.size(),
@@ -1821,8 +1819,7 @@ public class SelectPlanner {
     @Override
     public Evaluable intercept(final Expression expression, final ExpressionCompiler compiler) {
       if (expression instanceof Expression.FunctionCall window && window.over() != null)
-        throw new PostgreSQLFeatureNotSupportedException(
-            "A window function in a query with GROUP BY, HAVING or an aggregate is not supported");
+        throw new PostgreSQLEvaluationException("42P20", "window functions are not allowed in HAVING");
       for (int i = 0; i < groupAsts.size(); i++)
         if (groupAsts.get(i).equals(expression)) {
           final Evaluable key = groupEvaluables.get(i);
@@ -2143,7 +2140,8 @@ public class SelectPlanner {
   private static final class WindowScope implements ExpressionCompiler.Scope {
     private final ExpressionCompiler.Scope     base;
     private final ExpressionCompiler           input;
-    private final int                          width;
+    /** The columns of the input row; {@code -1} while the width of a group row is not known (the statement is being compiled). */
+    private       int                          width;
     private final List<Expression.FunctionCall> seen  = new ArrayList<>();
     private final List<WindowStage.Call>       calls = new ArrayList<>();
 
@@ -2157,7 +2155,10 @@ public class SelectPlanner {
       return calls.isEmpty();
     }
 
-    WindowStage stage() {
+    /** The stage; {@code groupWidth} is the width of a group row when the input is grouped, otherwise ignored. */
+    WindowStage stage(final int groupWidth) {
+      if (width < 0)
+        width = groupWidth;
       return new WindowStage(width, calls);
     }
 
@@ -2213,7 +2214,11 @@ public class SelectPlanner {
           known = calls.size() - 1;
         }
         final WindowStage.Call typed = calls.get(known);
-        return new Evaluable.Slot(typed.resultType(), typed.resultTypeName(), width + known);
+        if (width >= 0)
+          return new Evaluable.Slot(typed.resultType(), typed.resultTypeName(), width + known);
+        // a grouped input: the group row is as wide as the whole statement needs, known only after it is compiled
+        final int slot = known;
+        return new Evaluable.Node(typed.resultType(), typed.resultTypeName(), row -> row[width + slot]);
       }
       return base.intercept(expression, compiler);
     }

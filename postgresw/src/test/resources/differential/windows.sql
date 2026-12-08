@@ -28,3 +28,13 @@ SELECT id, ntile(3) OVER (ORDER BY id) AS bucket FROM orders ORDER BY id
 SELECT id, avg(total) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS moving FROM orders ORDER BY id
 --@ windows-14 SAME
 SELECT id, lag(id, 2, -1) OVER (ORDER BY id) AS back2 FROM orders ORDER BY id
+--@ windows-15 SAME
+SELECT status, count(*) AS n, rank() OVER (ORDER BY count(*) DESC) AS r FROM orders GROUP BY status ORDER BY r, status
+--@ windows-16 SAME
+SELECT status, sum(total) AS s, sum(sum(total)) OVER () AS grand FROM orders GROUP BY status ORDER BY status
+--@ windows-17 SAME
+SELECT customer_id, count(*) AS n, row_number() OVER (ORDER BY customer_id) AS rn, lag(count(*)) OVER (ORDER BY customer_id) AS prev FROM orders GROUP BY customer_id ORDER BY customer_id
+--@ windows-18 SAME
+SELECT status, customer_id, count(*) AS n, rank() OVER (PARTITION BY status ORDER BY count(*) DESC, customer_id) AS r FROM orders GROUP BY status, customer_id ORDER BY status, r
+--@ windows-19 SAME
+SELECT status FROM orders GROUP BY status HAVING rank() OVER (ORDER BY count(*)) = 1

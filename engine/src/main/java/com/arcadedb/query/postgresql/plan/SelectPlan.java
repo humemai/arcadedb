@@ -367,6 +367,11 @@ public final class SelectPlan implements QueryPlan {
       return keys.length;
     }
 
+    /** The values in a group row: the keys, the aggregates, and the columns that the keys determine. */
+    int rowWidth() {
+      return keys.length + specs.size() + determined.length;
+    }
+
     int aggregateCount() {
       return specs.size();
     }
