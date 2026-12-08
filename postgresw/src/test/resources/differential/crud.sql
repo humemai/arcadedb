@@ -60,3 +60,19 @@ SELECT id, email FROM customers WHERE id > 100 ORDER BY id
 TRUNCATE order_items
 --@ crud-30 SAME
 SELECT count(*) FROM order_items
+--@ crud-31 SAME
+UPDATE customers SET (name, country) = ('Zed', 'XX') WHERE id = 2 RETURNING id, name, country
+--@ crud-32 SAME
+UPDATE customers SET (name, country) = ROW('Yan', NULL) WHERE id = 3 RETURNING name, country
+--@ crud-33 SAME
+UPDATE customers SET (country) = ROW('QQ') WHERE id = 4 RETURNING country
+--@ crud-34 SAME
+UPDATE customers SET (name, country) = (country, name) WHERE id = 6 RETURNING name, country
+--@ crud-35 SAME
+UPDATE customers SET (name, country) = ('a') WHERE id = 1
+--@ crud-36 SAME
+UPDATE customers SET (name, country) = ('a', 'b', 'c') WHERE id = 1
+--@ crud-37 SAME
+UPDATE customers SET (name) = (name || 'x') WHERE id = 1
+--@ crud-38 SAME
+SELECT id, name, country FROM customers WHERE id IN (1, 2, 3, 4, 6) ORDER BY id

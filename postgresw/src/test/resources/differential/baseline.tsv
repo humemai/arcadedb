@@ -237,6 +237,14 @@ crud-27	SAME	-
 crud-28	SAME	-
 crud-29	SAME	-
 crud-30	SAME	-
+crud-31	SAME	-
+crud-32	SAME	-
+crud-33	SAME	-
+crud-34	SAME	-
+crud-35	SAME	-
+crud-36	SAME	-
+crud-37	SAME	-
+crud-38	SAME	-
 datetime-01	DIFFERENT	refused:0A000
 datetime-02	SAME	-
 datetime-03	SAME	-
@@ -703,6 +711,8 @@ upsert-13	SAME	-
 upsert-14	SAME	-
 upsert-15	SAME	-
 upsert-16	SAME	-
+upsert-17	SAME	-
+upsert-18	SAME	-
 windows-01	SAME	-
 windows-02	SAME	-
 windows-03	SAME	-
