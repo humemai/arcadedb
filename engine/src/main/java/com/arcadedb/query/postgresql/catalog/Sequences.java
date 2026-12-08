@@ -177,6 +177,27 @@ public final class Sequences {
     return value[0];
   }
 
+  /**
+   * {@code setval}: the counter has given {@code value} when {@code called}, else the next value it gives is {@code value}.
+   *
+   * @param name the name of the sequence, as the error of a value out of bounds names it
+   *
+   * @return {@code value}
+   *
+   * @throws PostgreSQLEvaluationException with SQLSTATE {@code 22003} when the value is below 1 or above the largest of the column
+   */
+  public static long setValue(final Database database, final String key, final String name, final long value, final boolean called) {
+    committed(database, () -> {
+      final MutableDocument counter = counter(database, key).modify();
+      final long maximum = counter.getLong(MAXIMUM);
+      if (value < 1 || value > maximum)
+        throw new PostgreSQLEvaluationException("22003",
+            "setval: value " + value + " is out of bounds for sequence \"" + name + "\" (1.." + maximum + ")");
+      counter.set(LAST, called ? value : value - 1).save();
+    });
+    return value;
+  }
+
   private static Document counter(final Database database, final String key) {
     if (database.getSchema().existsType(TYPE_NAME)) {
       final IndexCursor found = database.lookupByKey(TYPE_NAME, KEY, key);

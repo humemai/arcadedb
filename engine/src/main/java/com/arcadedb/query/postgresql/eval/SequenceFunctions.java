@@ -1,0 +1,67 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.query.postgresql.eval;
+
+import com.arcadedb.query.postgresql.PostgreSQLUndefinedTableException;
+import com.arcadedb.query.postgresql.catalog.Identifier;
+import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
+import com.arcadedb.query.postgresql.catalog.Sequences;
+import com.arcadedb.query.postgresql.catalog.Table;
+
+import java.util.List;
+
+/**
+ * {@code nextval}, {@code setval} and {@code pg_get_serial_sequence} over the counters behind the {@code serial} and identity
+ * columns (fork issue #477). The language has no sequence of its own: the sequence a name such as {@code users_id_seq} names is the
+ * counter of one column ({@link Sequences}), and these functions are the ways an agent reaches it. The usual one is
+ * {@code SELECT setval(pg_get_serial_sequence('users', 'id'), max(id)) FROM users} after rows were loaded with chosen ids.
+ */
+final class SequenceFunctions {
+  private SequenceFunctions() {
+  }
+
+  /** {@code nextval(sequence)}: the next value, taken in a transaction of its own that commits at once. */
+  static Long next(final RelationalCatalog catalog, final String written) {
+    return Sequences.next(catalog.database(), RegClass.sequence(catalog, written).key());
+  }
+
+  /** {@code setval(sequence, value [, is_called])}: the value. */
+  static Long set(final RelationalCatalog catalog, final String written, final long value, final boolean called) {
+    final RegClass.Sequence sequence = RegClass.sequence(catalog, written);
+    return Sequences.setValue(catalog.database(), sequence.key(), sequence.name(), value, called);
+  }
+
+  /** {@code pg_get_serial_sequence(table, column)}: {@code public.users_id_seq}, or NULL for a column with no sequence. */
+  static String serialSequence(final RelationalCatalog catalog, final String tableName, final String columnName) {
+    final List<Identifier> parts = RegClass.parse(tableName);
+    if (parts == null)
+      throw new PostgreSQLEvaluationException("42602", "invalid name syntax");
+    final Identifier relation = parts.get(parts.size() - 1);
+    if (parts.size() > 2 || parts.size() == 2 && !catalog.isSchema(parts.get(0)))
+      throw new PostgreSQLUndefinedTableException(tableName);
+    final Table table = catalog.findTable(relation);
+    if (table == null)
+      throw new PostgreSQLUndefinedTableException(tableName);
+    if (table.listedColumns().stream().noneMatch(column -> column.name().equals(columnName)))
+      throw new PostgreSQLEvaluationException("42703",
+          "column \"" + columnName + "\" of relation \"" + table.name() + "\" does not exist");
+    final RegClass.Sequence sequence = RegClass.sequenceOf(table, columnName);
+    return sequence == null ? null : RelationalCatalog.SCHEMA + "." + RegClass.printed(sequence.name());
+  }
+}

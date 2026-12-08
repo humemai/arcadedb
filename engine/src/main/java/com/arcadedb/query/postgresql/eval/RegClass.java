@@ -24,6 +24,7 @@ import com.arcadedb.query.postgresql.catalog.Column;
 import com.arcadedb.query.postgresql.catalog.DeclaredIndexes;
 import com.arcadedb.query.postgresql.catalog.Identifier;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
+import com.arcadedb.query.postgresql.catalog.Sequences;
 import com.arcadedb.query.postgresql.catalog.Table;
 
 import java.util.ArrayList;
@@ -84,6 +85,55 @@ final class RegClass {
     return null;
   }
 
+  /**
+   * The sequence of a {@code serial} or identity column (fork issue #477).
+   *
+   * @param name   the name as PostgreSQL prints it, {@code users_id_seq}
+   * @param key    the key of the counter ({@link Sequences})
+   * @param table  the table of the column
+   * @param column the column
+   */
+  record Sequence(String name, String key, String table, String column) {
+  }
+
+  /**
+   * The sequence that {@code written} names, as {@code nextval('users_id_seq')} writes it.
+   *
+   * @throws PostgreSQLUndefinedTableException ({@code 42P01}) when no relation has the name, and a {@code 42809} error when the
+   *                                           relation is no sequence
+   */
+  static Sequence sequence(final RelationalCatalog catalog, final String written) {
+    final String printed = lookup(catalog, written, true);
+    for (final Table table : catalog.tables())
+      for (final Sequence sequence : sequencesOf(table))
+        if (printed(sequence.name()).equals(printed))
+          return sequence;
+    throw new PostgreSQLEvaluationException("42809", "cannot open relation \"" + printed + "\"");
+  }
+
+  /** The sequence of the column of the table, {@code null} for a column that has none. */
+  static Sequence sequenceOf(final Table table, final String column) {
+    for (final Sequence sequence : sequencesOf(table))
+      if (sequence.column().equals(column))
+        return sequence;
+    return null;
+  }
+
+  private static List<Sequence> sequencesOf(final Table table) {
+    final List<Sequence> out = new ArrayList<>();
+    for (final Column column : table.listedColumns()) {
+      if (column.property() == null || table.documentType().getPropertyIfExists(column.property()) == null)
+        continue;
+      final String key = Sequences.keyOf(table.documentType().getProperty(column.property()).getDefaultValueDefinition());
+      if (key == null)
+        continue;
+      final String name = column.isSerial() ? sequenceOf(column.defaultText()) : table.name() + "_" + column.name() + "_seq";
+      if (name != null)
+        out.add(new Sequence(name, key, table.name(), column.name()));
+    }
+    return out;
+  }
+
   /** The name of the table, index, or sequence that {@code relation} names, or null. */
   private static String find(final RelationalCatalog catalog, final Identifier relation) {
     final Table table = catalog.findTable(relation);
@@ -93,11 +143,9 @@ final class RegClass {
       for (final String index : DeclaredIndexes.of(each.documentType()).keySet())
         if (matches(index, relation))
           return index;
-      for (final Column column : each.listedColumns()) {
-        final String sequence = column.isSerial() ? sequenceOf(column.defaultText()) : null;
-        if (sequence != null && matches(sequence, relation))
-          return sequence;
-      }
+      for (final Sequence sequence : sequencesOf(each))
+        if (matches(sequence.name(), relation))
+          return sequence.name();
     }
     return null;
   }
@@ -117,7 +165,7 @@ final class RegClass {
   }
 
   /** A name as a {@code regclass} prints it: quoted unless it is lower case letters, digits, and underscores. */
-  private static String printed(final String name) {
+  static String printed(final String name) {
     return name.matches("[a-z_][a-z0-9_$]*") ? name : "\"" + name.replace("\"", "\"\"") + "\"";
   }
 

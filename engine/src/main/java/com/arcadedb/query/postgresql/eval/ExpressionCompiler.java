@@ -2837,6 +2837,38 @@ public final class ExpressionCompiler {
     return strictCall(PgType.TEXT, a, v -> RegClass.lookup(catalog, (String) v[0], required));
   }
 
+  /**
+   * {@code nextval(sequence)}, {@code setval(sequence, value [, is_called])} and {@code pg_get_serial_sequence(table, column)}
+   * (fork issue #477): the counter of a {@code serial} or identity column. Strict, as in PostgreSQL, and never folded: each call
+   * on each row takes a value or sets one, so the node has no input.
+   */
+  private Evaluable sequenceFunction(final String name, final Evaluable[] args) {
+    final RelationalCatalog catalog = scope.catalog();
+    if (catalog == null || catalog.database() == null)
+      throw PostgreSQLEvaluationException.unsupported("The function " + name + " in this place is not supported");
+    final Evaluable[] a = switch (name) {
+      case "nextval" -> arguments(name, args, PgType.TEXT);
+      case "pg_get_serial_sequence" -> arguments(name, args, PgType.TEXT, PgType.TEXT);
+      default -> args.length == 3 ? arguments(name, args, PgType.TEXT, PgType.INT8, PgType.BOOL)
+          : arguments(name, args, PgType.TEXT, PgType.INT8);
+    };
+    final PgType type = "pg_get_serial_sequence".equals(name) ? PgType.TEXT : PgType.INT8;
+    return new Evaluable.Node(type, row -> {
+      final Object[] values = new Object[a.length];
+      for (int i = 0; i < values.length; i++) {
+        values[i] = a[i].eval(row);
+        if (values[i] == null)
+          return null;
+      }
+      return switch (name) {
+        case "nextval" -> SequenceFunctions.next(catalog, (String) values[0]);
+        case "pg_get_serial_sequence" -> SequenceFunctions.serialSequence(catalog, (String) values[0], (String) values[1]);
+        default -> SequenceFunctions.set(catalog, (String) values[0], ((Number) values[1]).longValue(),
+            values.length < 3 || Boolean.TRUE.equals(values[2]));
+      };
+    });
+  }
+
   /** The arguments converted to the given types, one each; a call with other arguments is no function of the language. */
   private static Evaluable[] arguments(final String name, final Evaluable[] arguments, final PgType... types) {
     if (arguments.length != types.length)
@@ -2915,6 +2947,8 @@ public final class ExpressionCompiler {
       if (args.length != 1)
         throw PostgreSQLEvaluationException.noFunction(name, types(args));
       return regclass(name, args[0], false);
+    case "nextval", "setval", "pg_get_serial_sequence":
+      return sequenceFunction(name, args);
     case "gen_random_uuid": {
       // a version 4 uuid. Not strict and not constant: one per row
       if (args.length != 0) {

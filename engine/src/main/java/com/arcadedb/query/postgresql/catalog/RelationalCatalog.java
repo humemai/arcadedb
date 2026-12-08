@@ -109,12 +109,15 @@ public final class RelationalCatalog {
   private final Map<String, Table> tablesByName;
   /** The views (fork issue #491), as the schema had them when the catalog was built. */
   private final List<Views>       views;
+  /** The database the catalog was built from, which {@code nextval} and {@code setval} write the counters of (fork issue #477). */
+  private final Database          database;
   /** The enum types (fork issue #492) by name, as the schema had them when the catalog was built. */
   private final Map<String, EnumTypes> enums;
 
-  private RelationalCatalog(final String databaseName, final List<Table> tables, final List<Views> views,
+  private RelationalCatalog(final String databaseName, final Database database, final List<Table> tables, final List<Views> views,
       final Map<String, EnumTypes> enums) {
     this.databaseName = databaseName;
+    this.database = database;
     this.enums = Map.copyOf(enums);
     this.views = List.copyOf(views);
     this.tables = List.copyOf(tables);
@@ -175,7 +178,7 @@ public final class RelationalCatalog {
     for (final Draft draft : drafts.values())
       tables.add(table(draft, schema, drafts, referenced.contains(draft.name), ends.get(draft.name),
           referencedByKey.stream().anyMatch(draft.type::instanceOf)));
-    return new RelationalCatalog(database.getName(), tables, Views.all(database), enums);
+    return new RelationalCatalog(database.getName(), database, tables, Views.all(database), enums);
   }
 
   /**
@@ -327,7 +330,7 @@ public final class RelationalCatalog {
       if (readable.contains(table.name()))
         visible.add(table.withForeignKeys(
             table.foreignKeys().stream().filter(key -> readable.contains(key.referencedTable())).toList()));
-    return new RelationalCatalog(databaseName, visible, views, enums);
+    return new RelationalCatalog(databaseName, this.database, visible, views, enums);
   }
 
   /** The enum type of this name, {@code null} when there is none. */
@@ -337,6 +340,11 @@ public final class RelationalCatalog {
 
   public String databaseName() {
     return databaseName;
+  }
+
+  /** The database the catalog was built from. */
+  public Database database() {
+    return database;
   }
 
   /** Every view, sorted by name (fork issue #491). */
