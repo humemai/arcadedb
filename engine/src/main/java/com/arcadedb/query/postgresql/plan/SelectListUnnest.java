@@ -39,6 +39,11 @@ import java.util.stream.Stream;
  * {@code NULL} gives no row, and several calls run side by side, the shorter ones padded with {@code NULL}, as the arguments of one
  * {@code unnest} in {@code FROM} do. A call inside another expression stays refused.
  * <p>
+ * The functions that return one column, {@code generate_series}, {@code jsonb_array_elements}, {@code jsonb_array_elements_text},
+ * {@code jsonb_object_keys} and {@code jsonb_path_query}, are read the same way (fork issues #390 and #489), one of them in a select
+ * list: {@code SELECT id, generate_series(1, 3) FROM t} is {@code SELECT id, g.x FROM t, generate_series(1, 3) AS g(x)}. A second
+ * call that returns rows beside it is refused, because PostgreSQL runs them in step and a function in {@code FROM} cannot.
+ * <p>
  * PostgreSQL expands the arrays after it has grouped the rows and computed the window functions, which a function in {@code FROM}
  * comes before, so a query with either is refused, unless it groups by each call (its alias or its place in the select list):
  * PostgreSQL then expands the arrays before it groups, as a function in {@code FROM} does. A bare {@code *} is refused, which
@@ -91,20 +96,21 @@ final class SelectListUnnest {
       final SourcePosition position = call.position();
       if (first == null)
         first = call;
-      else if (isPathQuery(first) || isPathQuery(call))
-        throw PostgreSQLEvaluationException.unsupported("jsonb_path_query beside another function that returns rows in a select"
-            + " list is not supported by the postgresql language: write it in FROM, as in SELECT t.id, v FROM t,"
-            + " jsonb_path_query(t.doc, '$.a[*]') AS v");
+      else if (isWholeCall(first) || isWholeCall(call))
+        throw PostgreSQLEvaluationException.unsupported(functionName(isWholeCall(first) ? first : call)
+            + " beside another function that returns rows in a select list is not supported by the postgresql language:"
+            + " write one of them in FROM, as in SELECT t.id, v FROM t, " + functionName(isWholeCall(first) ? first : call)
+            + "(...) AS v");
       final Name column = new Name(position, COLUMN + (columns.size() + 1), true);
       columns.add(column);
-      if (isPathQuery(call))
+      if (isWholeCall(call))
         arrays.addAll(call.args());
       else
         arrays.add(call.args().get(0));
       items.add(new SelectItem.Projection(projection.position(),
           new Expression.ColumnRef(position, List.of(new Name(position, RELATION, true)), column),
           projection.alias() != null ? projection.alias()
-              : new Name(position, isPathQuery(call) ? "jsonb_path_query" : "unnest", true)));
+              : new Name(position, isWholeCall(call) ? functionName(call) : "unnest", true)));
     }
     final SourcePosition position = first.position();
     final List<TableReference> from = new ArrayList<>(select.from());
@@ -121,14 +127,41 @@ final class SelectListUnnest {
       return false;
     final List<Name> name = call.name();
     return (name.size() == 1 || name.size() == 2 && "pg_catalog".equals(name.get(0).value()))
-        && ("unnest".equals(name.get(name.size() - 1).value().toLowerCase(Locale.ROOT)) && call.args().size() == 1
-        || isPathQuery(call) && call.args().size() >= 2 && call.args().size() <= 4) && !call.distinct()
+        && ("unnest".equals(functionName(call)) && call.args().size() == 1
+        || isWholeCall(call) && call.args().size() >= minimumArguments(call) && call.args().size() <= maximumArguments(call))
+        && !call.distinct()
         && !call.star() && call.over() == null && call.orderBy().isEmpty() && call.filter() == null;
   }
 
-  /** Whether the call is of {@code jsonb_path_query} (fork issue #390), which a select list reads as it reads {@code unnest}. */
-  private static boolean isPathQuery(final Expression.FunctionCall call) {
-    return "jsonb_path_query".equals(call.name().get(call.name().size() - 1).value().toLowerCase(Locale.ROOT));
+  private static String functionName(final Expression.FunctionCall call) {
+    return call.name().get(call.name().size() - 1).value().toLowerCase(Locale.ROOT);
+  }
+
+  /**
+   * Whether the call is of a function that returns one column and that a select list reads as it reads {@code unnest}, with all
+   * its arguments in the function of {@code FROM}: {@code jsonb_path_query} (fork issue #390), {@code generate_series},
+   * {@code jsonb_array_elements}, {@code jsonb_array_elements_text}, and {@code jsonb_object_keys} (fork issue #489).
+   */
+  private static boolean isWholeCall(final Expression.FunctionCall call) {
+    return switch (functionName(call)) {
+      case "jsonb_path_query", "generate_series", "jsonb_array_elements", "jsonb_array_elements_text", "jsonb_object_keys" -> true;
+      default -> false;
+    };
+  }
+
+  private static int minimumArguments(final Expression.FunctionCall call) {
+    return switch (functionName(call)) {
+      case "jsonb_path_query", "generate_series" -> 2;
+      default -> 1;
+    };
+  }
+
+  private static int maximumArguments(final Expression.FunctionCall call) {
+    return switch (functionName(call)) {
+      case "jsonb_path_query" -> 4;
+      case "generate_series" -> 3;
+      default -> 1;
+    };
   }
 
   /** Whether the expression has a window function anywhere in it. */

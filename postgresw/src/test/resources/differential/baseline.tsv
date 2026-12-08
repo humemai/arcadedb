@@ -497,6 +497,9 @@ jsonb-21	SAME	-
 jsonb-22	SAME	-
 jsonb-23	SAME	-
 jsonb-24	SAME	-
+jsonb-25	SAME	-
+jsonb-26	SAME	-
+jsonb-27	SAME	-
 nulls-01	SAME	-
 nulls-02	SAME	-
 nulls-03	SAME	-
@@ -527,7 +530,7 @@ numeric-09	SAME	-
 numeric-10	SAME	-
 numeric-11	SAME	-
 numeric-12	SAME	-
-numeric-13	DIFFERENT	refused:0A000
+numeric-13	SAME	-
 numeric-14	SAME	-
 numeric-15	SAME	-
 numeric-16	SAME	-

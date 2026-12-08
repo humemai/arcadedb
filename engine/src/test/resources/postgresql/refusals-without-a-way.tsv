@@ -35,7 +35,6 @@ eval/ToChar.java	The pattern of to_char has no value for in the postgresql langu
 eval/ToChar.java	The pattern of to_char of a number is not supported by the postgresql language. Write the 
 plan/CheckClause.java	The expression of the CHECK is not written as PostgreSQL writes it
 plan/SelectListUnnest.java	SELECT * beside unnest in a select list is not supported by the postgresql language: name 
-plan/SelectListUnnest.java	jsonb_path_query beside another function that returns rows in a select list is not support
 plan/SelectListUnnest.java	unnest in the select list of a query with GROUP BY, HAVING, an aggregate or a window funct
 plan/SelectPlanner.java	A correlated EXISTS with DISTINCT ON is not supported
 plan/SelectPlanner.java	string_agg over bytea is not supported

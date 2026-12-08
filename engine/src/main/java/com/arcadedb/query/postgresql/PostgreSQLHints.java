@@ -59,6 +59,7 @@ public final class PostgreSQLHints {
     rule("A cross-database", "Leave the database name out: a connection reads one database");
     rule("A VALUES list of more than", "Send the rows in several statements");
     rule("A select list with no item", "Name a column, or write SELECT 1");
+    rule("beside another function that returns rows in a select list", "Write one of them in FROM, as in SELECT t.id, v FROM t, unnest(t.tags) AS v");
     rule("A row constructor", "Compare two rows with =, <>, <, <=, >, >= or IN with a list of rows, or write the columns one by one");
     rule("A row comparison with", "Run the subquery or the function first and send its value as a parameter");
     rule("rows after IN", "Send the rows in several statements");

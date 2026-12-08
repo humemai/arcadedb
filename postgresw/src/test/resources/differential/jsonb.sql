@@ -48,3 +48,9 @@ SELECT '{bad json}'::jsonb
 SELECT '[1, 2, 3]'::jsonb @> '[2]', '{"a": 1}'::jsonb ?| ARRAY['a', 'z'], '{"a": 1}'::jsonb ?& ARRAY['a', 'z']
 --@ jsonb-24 SAME
 SELECT '{"a": 1, "b": null}'::jsonb ->> 'b', '{"a": 1, "b": null}'::jsonb -> 'b', jsonb_strip_nulls('{"a": 1, "b": null}'::jsonb)
+--@ jsonb-25 SAME
+SELECT DISTINCT jsonb_object_keys(attrs) AS key FROM products ORDER BY key
+--@ jsonb-26 SAME
+SELECT id, jsonb_array_elements_text(attrs -> 'tags') AS tag FROM products ORDER BY id, tag
+--@ jsonb-27 SAME
+SELECT id, generate_series(1, stock % 3) AS g FROM products ORDER BY id, g
