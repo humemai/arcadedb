@@ -88,7 +88,7 @@ class StatementParserTest {
   @Test
   void anErrorThatIsNotAboutAQuestionMarkParameterKeepsItsMessage() {
     // a prefix operator, a ? in a string, an error before the ?, and a ? after an expression, where it is an operator
-    for (final String statement : List.of("SELECT ~ 5", "SELECT '?' FROM FROM person", "SELECT name FROM FROM person WHERE pid = ?",
+    for (final String statement : List.of("SELECT @ 5", "SELECT '?' FROM FROM person", "SELECT name FROM FROM person WHERE pid = ?",
         "SELECT name FROM person WHERE address ? 'city' AND )"))
       assertThatThrownBy(() -> StatementParser.parse(statement)).as(statement).message().doesNotContain("$1, $2");
     assertThat(StatementParser.parse("SELECT '?', \"a?\" FROM person")).isNotNull();
@@ -450,7 +450,6 @@ class StatementParserTest {
         new String[] { "DROP INDEX CONCURRENTLY i",
             "DROP INDEX CONCURRENTLY is not supported by the postgresql language (line 1, column 12)" },
         new String[] { "SET search_path = x", "SET is not supported" },
-        new String[] { "WITH RECURSIVE x AS (SELECT 1) SELECT * FROM x", "WITH RECURSIVE is not supported by the postgresql language (line 1, column 6)" },
         new String[] { "WITH x AS (MERGE INTO t USING s ON t.a = s.a WHEN MATCHED THEN DELETE) SELECT 1", "MERGE in WITH is not supported" },
         new String[] { "SELECT * FROM (WITH x AS (DELETE FROM t RETURNING a) SELECT a FROM x) s",
             "WITH clause containing a data-modifying statement must be at the top level" },
@@ -459,8 +458,6 @@ class StatementParserTest {
         new String[] { "TABLE t", "TABLE is not supported" },
         new String[] { "EXPLAIN ANALYZE SELECT 1", "EXPLAIN with an option is not supported by the postgresql language (line 1, column 9)" },
         new String[] { "EXPLAIN CREATE TABLE t (a int)", "CREATE is not supported" },
-        new String[] { "SELECT * FROM a NATURAL JOIN b", "NATURAL JOIN is not supported" },
-        new String[] { "SELECT * FROM a NATURAL FULL JOIN b", "NATURAL FULL JOIN is not supported" },
         new String[] { "SELECT * FROM a JOIN b USING (x) AS j", "A join alias (USING ... AS name) is not supported" },
         new String[] { "WITH x AS (SELECT 1) DELETE FROM t", "A WITH clause on INSERT, UPDATE, DELETE or MERGE is not supported" },
         new String[] { "SELECT * FROM ROWS FROM (generate_series(1, 3))", "ROWS FROM" },
@@ -482,7 +479,6 @@ class StatementParserTest {
         new String[] { "SELECT a COLLATE \"C\"", "COLLATE is not supported" },
         new String[] { "SELECT a AT LOCAL", "AT LOCAL is not supported" },
         new String[] { "SELECT B'101'", "A bit string constant is not supported" },
-        new String[] { "SELECT U&'d\\0061t'", "A Unicode escape string is not supported" },
         new String[] { "SELECT f(VARIADIC a)", "VARIADIC is not supported" },
         new String[] { "SELECT f(a => 1)", "A named argument is not supported" },
         new String[] { "SELECT x::bit(3)", "BIT is not supported" },
@@ -502,8 +498,6 @@ class StatementParserTest {
   void aStatementOutsideTheLanguageIsToldWhatToWriteInstead() {
     assertThatThrownBy(() -> StatementParser.parse("CREATE SEQUENCE a")).hasMessageContaining("Hint: ")
         .hasMessageContaining("bigserial");
-    assertThatThrownBy(() -> StatementParser.parse("WITH RECURSIVE x AS (SELECT 1) SELECT 1")).hasMessageNotContaining("{sql}")
-        .hasMessageContaining("{opencypher}");
   }
 
   /**
@@ -524,7 +518,7 @@ class StatementParserTest {
       "SET search_path = x",
       "WITH x AS (MERGE INTO t USING s ON t.a = s.a WHEN MATCHED THEN DELETE) SELECT 1",
       "SELECT * FROM (WITH x AS (DELETE FROM t RETURNING a) SELECT a FROM x) s", "TABLE t", "EXPLAIN ANALYZE SELECT 1",
-      "EXPLAIN CREATE TABLE t (a int)", "SELECT * FROM a NATURAL JOIN b", "SELECT * FROM a JOIN b USING (x) AS j",
+      "EXPLAIN CREATE TABLE t (a int)", "SELECT * FROM a JOIN b USING (x) AS j",
       "SELECT * FROM ROWS FROM (generate_series(1, 3))", "SELECT (1, 2)", "SELECT count(*) OVER w FROM t",
       "SELECT 1 INTO TEMP t", "SELECT 1 FOR UPDATE",
       "SELECT a FROM t ORDER BY a FETCH FIRST 1 ROWS WITH TIES", "SELECT a SIMILAR TO b", "SELECT a IS TRUE", "SELECT 1 + ANY (ARRAY[1])",
@@ -625,7 +619,7 @@ class StatementParserTest {
 
   @ParameterizedTest
   @ValueSource(strings = {
-      "SELECT U&'d\\0061t'", "SELECT U&'d!0061t' UESCAPE '!'", "SELECT 1 AS U&\"\\\" UESCAPE '!'",
+      "SELECT 1 AS U&\"\\\" UESCAPE '!'",
       "SELECT * FROM (a JOIN b USING (i)) AS x WHERE a.t = 1", "SELECT * FROM (a JOIN b USING (i) AS x) AS xx WHERE x.i = 1",
       "SELECT * FROM (t1 a (x, y, z) CROSS JOIN t2 b (d, e)) AS tx (i, j, k, l, m)",
       "SELECT t1.q2, count(t2.*) FROM t1 LEFT JOIN (SELECT * FROM t3 OFFSET 0) t2 ON (t1.q2 = t2.q1) GROUP BY t1.q2",

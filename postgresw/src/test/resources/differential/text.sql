@@ -44,7 +44,7 @@ SELECT 'x'::varchar(3), 'abcdef'::varchar(3), 'abcdef'::char(3), length('abc  ':
 SELECT name, length(name) AS n FROM customers ORDER BY n DESC, name LIMIT 3
 --@ text-22 SAME
 SELECT sku, split_part(sku, '-', 1) AS prefix, split_part(sku, '-', 2)::int AS num FROM products ORDER BY id
---@ text-23 REFUSED-EXPECTED issue:#498 the construct is refused with 0A000
+--@ text-23 SAME
 SELECT 'it''s', E'tab\there', $$dollar 'quoted'$$, U&'caf\00e9'
 --@ text-24 SAME
 SELECT quote_ident('Mixed Case'), quote_literal('it''s'), quote_nullable(NULL)

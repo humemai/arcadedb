@@ -150,6 +150,9 @@ LE: '<=';
 GE: '>=';
 NE: '<>' | '!=';
 
+// The prefix operator ~ (bitwise not) and the operator ~ (regular expression match): a run of one character; a longer run is an OP
+TILDE: '~';
+
 // Any other run of operator characters. The first alternative ends in a character that is not a plus or a minus sign. The
 // second has a character of the special set in it, and may end in a plus or a minus sign. A run that has neither is cut
 // before its trailing plus and minus signs, which the single character tokens above then read. A slash that starts a block

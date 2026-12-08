@@ -456,9 +456,10 @@ public final class JoinPlanner {
       final String name = source instanceof TableSource tableSource ? tableSource.table().name() : source.columns().get(0).relation();
       return new Leaf(source, table.alias() != null ? table.alias().value() : name);
     }
-    final TableReference.Join join = (TableReference.Join) reference;
-    final Node left = analyze(join.left(), null);
-    final Node right = analyze(join.right(), left);
+    final TableReference.Join written = (TableReference.Join) reference;
+    final Node left = analyze(written.left(), null);
+    final Node right = analyze(written.right(), left);
+    final TableReference.Join join = written.natural() ? naturalAsUsing(written, left, right) : written;
     for (final String name : right.relations())
       if (left.relations().contains(name))
         throw PostgreSQLReferenceException.duplicateAlias(name);
@@ -477,6 +478,30 @@ public final class JoinPlanner {
       if (!(term.expression() instanceof Expression.BooleanLiteral literal && literal.value()))
         on.add(term);
     return new JoinNode(join.type(), left, right, on, using);
+  }
+
+  private static boolean listed(final Node node, final RelationSource.Output output) {
+    final RelationSource.Field field = node.fields().get(output.index());
+    return field.listed() && !field.hidden();
+  }
+
+  /**
+   * {@code a NATURAL JOIN b} is {@code a JOIN b USING (c, ...)} over every column name that both sides have, in the order of the
+   * left side, and a join on {@code true} when they have none (fork issue #498).
+   */
+  private static TableReference.Join naturalAsUsing(final TableReference.Join join, final Node left, final Node right) {
+    final java.util.Set<String> onRight = new java.util.HashSet<>();
+    // only the columns that `SELECT *` lists: the record id of a table is no column that PostgreSQL has
+    for (final RelationSource.Output output : right.outputs())
+      if (listed(right, output))
+        onRight.add(output.name());
+    final List<Name> common = new ArrayList<>();
+    final java.util.Set<String> seen = new java.util.HashSet<>();
+    for (final RelationSource.Output output : left.outputs())
+      if (listed(left, output) && onRight.contains(output.name()) && seen.add(output.name()))
+        common.add(new Name(join.position(), output.name(), true));
+    return common.isEmpty() ? new TableReference.Join(join.position(), join.left(), join.type(), join.right(), join.condition())
+        : new TableReference.Join(join.position(), join.left(), join.type(), join.right(), null, common);
   }
 
   /**

@@ -479,7 +479,7 @@ joins-17	SAME	-
 joins-18	SAME	-
 joins-19	SAME	-
 joins-20	SAME	-
-joins-21	DIFFERENT	refused:0A000
+joins-21	SAME	-
 jsonb-01	SAME	-
 jsonb-02	SAME	-
 jsonb-03	SAME	-
@@ -542,7 +542,7 @@ numeric-14	SAME	-
 numeric-15	SAME	-
 numeric-16	SAME	-
 numeric-17	SAME	-
-numeric-18	DIFFERENT	refused:0A000
+numeric-18	SAME	-
 numeric-19	SAME	-
 numeric-20	SAME	-
 numeric-21	SAME	-
@@ -616,7 +616,7 @@ subqueries-07	SAME	-
 subqueries-08	SAME	-
 subqueries-09	SAME	-
 subqueries-10	SAME	-
-subqueries-11	DIFFERENT	refused:0A000
+subqueries-11	SAME	-
 subqueries-12	SAME	-
 subqueries-13	SAME	-
 subqueries-14	SAME	-
@@ -654,7 +654,7 @@ text-19	SAME	-
 text-20	DIFFERENT	refused:0A000
 text-21	SAME	-
 text-22	SAME	-
-text-23	DIFFERENT	refused:0A000
+text-23	SAME	-
 text-24	SAME	-
 text-25	DIFFERENT	refused:0A000
 text-26	SAME	-

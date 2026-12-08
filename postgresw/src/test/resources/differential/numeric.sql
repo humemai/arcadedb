@@ -34,7 +34,7 @@ SELECT * FROM generate_series(10, 1, -3)
 SELECT 10 BETWEEN 1 AND 10, 10 NOT BETWEEN 1 AND 9, 5 > 3 AND 2 > 3, NOT (1 = 1)
 --@ numeric-17 SAME
 SELECT 1 = 1.0, 1::float8 = 1::numeric, 0.1::float4 = 0.1::float8, 'NaN'::float8 = 'NaN'::float8
---@ numeric-18 REFUSED-EXPECTED issue:#498 the construct is refused with 0A000
+--@ numeric-18 SAME
 SELECT 5 & 3, 5 | 3, 5 # 3, ~5, 1 << 4, 256 >> 2
 --@ numeric-19 SAME
 SELECT 1 / 0

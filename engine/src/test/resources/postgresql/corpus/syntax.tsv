@@ -70,7 +70,7 @@ division	ok	inside	-	SELECT total / 2, oid / 2 FROM orders WHERE oid = 101	writt
 right-join	ok	inside	-	SELECT * FROM a RIGHT JOIN b ON a.x = b.x	written for the parser	42P01
 full-join	ok	inside	-	SELECT * FROM a FULL OUTER JOIN b ON a.x = b.x	written for the parser	42P01
 cross-join	ok	inside	-	SELECT * FROM a CROSS JOIN b	written for the parser	42P01
-natural-join	ok	outside	-	SELECT * FROM a NATURAL JOIN b	written for the parser	42P01
+natural-join	ok	inside	-	SELECT * FROM a NATURAL JOIN b	written for the parser	42P01
 join-using	ok	inside	-	SELECT * FROM a JOIN b USING (x)	written for the parser	42P01
 insert	ok	inside	-	INSERT INTO a VALUES (1)	written for the parser	42P01
 update	ok	inside	-	UPDATE a SET x = 1	written for the parser	42P01
@@ -254,8 +254,8 @@ strings:8	ok	inside	-	SELECT 'first line'\n' - next line'\n\t' - third line'\n\t
 strings:14	syntax-error	error	-	SELECT 'first line'\n' - next line' /* this comment is not allowed here */\n' - third line'\n\tAS "Illegal comment within continuation"	src/test/regress/sql/strings.sql:14; src/test/regress/expected/strings.out:17	42601
 strings:22	ok	outside	-	SELECT U&'d\\0061t\\+000061' AS U&"d\\0061t\\+000061"	src/test/regress/sql/strings.sql:22; src/test/regress/expected/strings.out:26	-
 strings:23	ok	outside	-	SELECT U&'d!0061t\\+000061' UESCAPE '!' AS U&"d*0061t\\+000061" UESCAPE '*'	src/test/regress/sql/strings.sql:23; src/test/regress/expected/strings.out:32	-
-strings:24	ok	outside	-	SELECT U&'a\\\\b' AS "a\\b"	src/test/regress/sql/strings.sql:24; src/test/regress/expected/strings.out:38	-
-strings:26	ok	outside	-	SELECT U&' \\' UESCAPE '!' AS "tricky"	src/test/regress/sql/strings.sql:26; src/test/regress/expected/strings.out:44	-
+strings:24	ok	inside	-	SELECT U&'a\\\\b' AS "a\\b"	src/test/regress/sql/strings.sql:24; src/test/regress/expected/strings.out:38	-
+strings:26	ok	inside	-	SELECT U&' \\' UESCAPE '!' AS "tricky"	src/test/regress/sql/strings.sql:26; src/test/regress/expected/strings.out:44	-
 strings:27	ok	outside	-	SELECT 'tricky' AS U&"\\" UESCAPE '!'	src/test/regress/sql/strings.sql:27; src/test/regress/expected/strings.out:50	-
 strings:29	syntax-error	error	-	SELECT U&'wrong: \\061'	src/test/regress/sql/strings.sql:29; src/test/regress/expected/strings.out:56	42601
 strings:30	syntax-error	error	-	SELECT U&'wrong: \\+0061'	src/test/regress/sql/strings.sql:30; src/test/regress/expected/strings.out:61	42601
@@ -710,7 +710,7 @@ join:136	ok	outside	-	SELECT * FROM J1_TBL a1 JOIN J2_TBL a2 USING (i) AS a1	src
 join:137	ok	outside	-	SELECT x.* FROM J1_TBL JOIN J2_TBL USING (i) AS x WHERE J1_TBL.t = 'one'	src/test/regress/sql/join.sql:137; src/test/regress/expected/join.out:1658	42P01
 join:138	ok	outside	-	SELECT ROW(x.*) FROM J1_TBL JOIN J2_TBL USING (i) AS x WHERE J1_TBL.t = 'one'	src/test/regress/sql/join.sql:138; src/test/regress/expected/join.out:1664	42P01
 join:139	ok	outside	-	SELECT row_to_json(x.*) FROM J1_TBL JOIN J2_TBL USING (i) AS x WHERE J1_TBL.t = 'one'	src/test/regress/sql/join.sql:139; src/test/regress/expected/join.out:1670	42P01
-join:146	ok	outside	-	SELECT *\n  FROM J1_TBL NATURAL JOIN J2_TBL	src/test/regress/sql/join.sql:146; src/test/regress/expected/join.out:1680	42P01
+join:146	ok	inside	-	SELECT *\n  FROM J1_TBL NATURAL JOIN J2_TBL	src/test/regress/sql/join.sql:146; src/test/regress/expected/join.out:1680	42P01
 join:149	ok	outside	-	SELECT *\n  FROM J1_TBL t1 (a, b, c) NATURAL JOIN J2_TBL t2 (a, d)	src/test/regress/sql/join.sql:149; src/test/regress/expected/join.out:1693	42P01
 join:152	ok	outside	-	SELECT *\n  FROM J1_TBL t1 (a, b, c) NATURAL JOIN J2_TBL t2 (d, a)	src/test/regress/sql/join.sql:152; src/test/regress/expected/join.out:1706	42P01
 join:157	ok	outside	-	SELECT *\n  FROM J1_TBL t1 (a, b) NATURAL JOIN J2_TBL t2 (a)	src/test/regress/sql/join.sql:157; src/test/regress/expected/join.out:1717	42P01
@@ -730,13 +730,13 @@ join:243	ok	inside	-	SELECT * FROM t1 FULL JOIN t2 USING (name) FULL JOIN t3 USI
 join:250	ok	inside	-	SELECT * FROM\n(SELECT * FROM t2) as s2\nINNER JOIN\n(SELECT * FROM t3) s3\nUSING (name)	src/test/regress/sql/join.sql:250; src/test/regress/expected/join.out:1956	42P01
 join:256	ok	inside	-	SELECT * FROM\n(SELECT * FROM t2) as s2\nLEFT JOIN\n(SELECT * FROM t3) s3\nUSING (name)	src/test/regress/sql/join.sql:256; src/test/regress/expected/join.out:1967	42P01
 join:262	ok	inside	-	SELECT * FROM\n(SELECT * FROM t2) as s2\nFULL JOIN\n(SELECT * FROM t3) s3\nUSING (name)	src/test/regress/sql/join.sql:262; src/test/regress/expected/join.out:1979	42P01
-join:270	ok	outside	-	SELECT * FROM\n(SELECT name, n as s2_n, 2 as s2_2 FROM t2) as s2\nNATURAL INNER JOIN\n(SELECT name, n as s3_n, 3 as s3_2 FROM t3) s3	src/test/regress/sql/join.sql:270; src/test/regress/expected/join.out:1994	42P01
-join:275	ok	outside	-	SELECT * FROM\n(SELECT name, n as s2_n, 2 as s2_2 FROM t2) as s2\nNATURAL LEFT JOIN\n(SELECT name, n as s3_n, 3 as s3_2 FROM t3) s3	src/test/regress/sql/join.sql:275; src/test/regress/expected/join.out:2004	42P01
-join:280	ok	outside	-	SELECT * FROM\n(SELECT name, n as s2_n, 2 as s2_2 FROM t2) as s2\nNATURAL FULL JOIN\n(SELECT name, n as s3_n, 3 as s3_2 FROM t3) s3	src/test/regress/sql/join.sql:280; src/test/regress/expected/join.out:2015	42P01
-join:285	ok	outside	-	SELECT * FROM\n(SELECT name, n as s1_n, 1 as s1_1 FROM t1) as s1\nNATURAL INNER JOIN\n(SELECT name, n as s2_n, 2 as s2_2 FROM t2) as s2\nNATURAL INNER JOIN\n(SELECT name, n as s3_n, 3 as s3_2 FROM t3) s3	src/test/regress/sql/join.sql:285; src/test/regress/expected/join.out:2027	42P01
-join:292	ok	outside	-	SELECT * FROM\n(SELECT name, n as s1_n, 1 as s1_1 FROM t1) as s1\nNATURAL FULL JOIN\n(SELECT name, n as s2_n, 2 as s2_2 FROM t2) as s2\nNATURAL FULL JOIN\n(SELECT name, n as s3_n, 3 as s3_2 FROM t3) s3	src/test/regress/sql/join.sql:292; src/test/regress/expected/join.out:2038	42P01
-join:299	ok	outside	-	SELECT * FROM\n(SELECT name, n as s1_n FROM t1) as s1\nNATURAL FULL JOIN\n  (SELECT * FROM\n    (SELECT name, n as s2_n FROM t2) as s2\n    NATURAL FULL JOIN\n    (SELECT name, n as s3_n FROM t3) as s3\n  ) ss2	src/test/regress/sql/join.sql:299; src/test/regress/expected/join.out:2052	42P01
-join:308	ok	outside	-	SELECT * FROM\n(SELECT name, n as s1_n FROM t1) as s1\nNATURAL FULL JOIN\n  (SELECT * FROM\n    (SELECT name, n as s2_n, 2 as s2_2 FROM t2) as s2\n    NATURAL FULL JOIN\n    (SELECT name, n as s3_n FROM t3) as s3\n  ) ss2	src/test/regress/sql/join.sql:308; src/test/regress/expected/join.out:2068	42P01
+join:270	ok	inside	-	SELECT * FROM\n(SELECT name, n as s2_n, 2 as s2_2 FROM t2) as s2\nNATURAL INNER JOIN\n(SELECT name, n as s3_n, 3 as s3_2 FROM t3) s3	src/test/regress/sql/join.sql:270; src/test/regress/expected/join.out:1994	42P01
+join:275	ok	inside	-	SELECT * FROM\n(SELECT name, n as s2_n, 2 as s2_2 FROM t2) as s2\nNATURAL LEFT JOIN\n(SELECT name, n as s3_n, 3 as s3_2 FROM t3) s3	src/test/regress/sql/join.sql:275; src/test/regress/expected/join.out:2004	42P01
+join:280	ok	inside	-	SELECT * FROM\n(SELECT name, n as s2_n, 2 as s2_2 FROM t2) as s2\nNATURAL FULL JOIN\n(SELECT name, n as s3_n, 3 as s3_2 FROM t3) s3	src/test/regress/sql/join.sql:280; src/test/regress/expected/join.out:2015	42P01
+join:285	ok	inside	-	SELECT * FROM\n(SELECT name, n as s1_n, 1 as s1_1 FROM t1) as s1\nNATURAL INNER JOIN\n(SELECT name, n as s2_n, 2 as s2_2 FROM t2) as s2\nNATURAL INNER JOIN\n(SELECT name, n as s3_n, 3 as s3_2 FROM t3) s3	src/test/regress/sql/join.sql:285; src/test/regress/expected/join.out:2027	42P01
+join:292	ok	inside	-	SELECT * FROM\n(SELECT name, n as s1_n, 1 as s1_1 FROM t1) as s1\nNATURAL FULL JOIN\n(SELECT name, n as s2_n, 2 as s2_2 FROM t2) as s2\nNATURAL FULL JOIN\n(SELECT name, n as s3_n, 3 as s3_2 FROM t3) s3	src/test/regress/sql/join.sql:292; src/test/regress/expected/join.out:2038	42P01
+join:299	ok	inside	-	SELECT * FROM\n(SELECT name, n as s1_n FROM t1) as s1\nNATURAL FULL JOIN\n  (SELECT * FROM\n    (SELECT name, n as s2_n FROM t2) as s2\n    NATURAL FULL JOIN\n    (SELECT name, n as s3_n FROM t3) as s3\n  ) ss2	src/test/regress/sql/join.sql:299; src/test/regress/expected/join.out:2052	42P01
+join:308	ok	inside	-	SELECT * FROM\n(SELECT name, n as s1_n FROM t1) as s1\nNATURAL FULL JOIN\n  (SELECT * FROM\n    (SELECT name, n as s2_n, 2 as s2_2 FROM t2) as s2\n    NATURAL FULL JOIN\n    (SELECT name, n as s3_n FROM t3) as s3\n  ) ss2	src/test/regress/sql/join.sql:308; src/test/regress/expected/join.out:2068	42P01
 join:318	ok	inside	-	SELECT * FROM\n  (SELECT name, n as s1_n FROM t1) as s1\nFULL JOIN\n  (SELECT name, 2 as s2_n FROM t2) as s2\nON (s1_n = s2_n)	src/test/regress/sql/join.sql:318; src/test/regress/expected/join.out:2085	42P01
 join:340	ok	inside	-	select * from x	src/test/regress/sql/join.sql:340; src/test/regress/expected/join.out:2110	42P01
 join:341	ok	inside	-	select * from y	src/test/regress/sql/join.sql:341; src/test/regress/expected/join.out:2120	42P01
@@ -1448,7 +1448,7 @@ out-right-join	ok	inside	-	SELECT * FROM person p RIGHT JOIN company c ON p.pid 
 out-full-join	ok	inside	-	SELECT * FROM person p FULL JOIN company c ON p.pid = c.cid	s3	-
 out-cross-join	ok	inside	-	SELECT * FROM person CROSS JOIN company	s3	-
 out-join-using	ok	inside	-	SELECT * FROM person p JOIN orders o USING (pid)	s3	-
-out-natural-join	ok	outside	-	SELECT * FROM person NATURAL JOIN orders	s3	-
+out-natural-join	ok	inside	-	SELECT * FROM person NATURAL JOIN orders	s3	-
 out-lateral	ok	inside	-	SELECT * FROM person p, LATERAL (SELECT 1) AS l	s3	-
 out-insert	ok	inside	-	INSERT INTO company VALUES (40, 'Dune')	s3	22P02
 out-update	ok	inside	-	UPDATE person SET age = 1 WHERE pid = 1	s3	-
@@ -1566,7 +1566,7 @@ c1-with-two	ok	inside	-	WITH a AS (SELECT 1), b (x) AS (SELECT 2) SELECT * FROM 
 c1-with-materialized	ok	inside	-	WITH a AS MATERIALIZED (SELECT 1) SELECT * FROM a	written for the parser	-
 c1-with-not-materialized	ok	inside	-	WITH a AS NOT MATERIALIZED (SELECT 1) SELECT * FROM a	written for the parser	-
 c1-with-in-parentheses	ok	inside	-	(WITH a AS (SELECT 1) SELECT * FROM a) UNION SELECT 2	written for the parser	-
-c1-with-recursive	ok	outside	-	WITH RECURSIVE a AS (SELECT 1) SELECT * FROM a	written for the parser	-
+c1-with-recursive	ok	inside	-	WITH RECURSIVE a AS (SELECT 1) SELECT * FROM a	written for the parser	-
 c1-with-insert	ok	inside	-	WITH a AS (INSERT INTO t VALUES (1) RETURNING x) SELECT * FROM a	written for the parser	42P01
 c1-multiple-order-by	syntax-error	error	-	(SELECT 1 ORDER BY 1) ORDER BY 1	written for the parser	42601
 c1-union-missing-operand	syntax-error	error	-	SELECT 1 UNION	written for the parser	42601
@@ -1621,7 +1621,7 @@ g3-right-outer-join-using	ok	inside	-	SELECT * FROM a RIGHT OUTER JOIN b USING (
 g3-full-outer-join-using	ok	inside	-	SELECT * FROM a FULL OUTER JOIN b USING (x, y)	g3 (fork issue #57)	42P01
 g3-join-chain-all-kinds	ok	inside	-	SELECT * FROM a LEFT JOIN b ON a.x = b.x RIGHT JOIN c ON b.y = c.y FULL JOIN d ON c.z = d.z INNER JOIN e ON d.w = e.w	g3 (fork issue #57)	42P01
 g3-full-join-no-condition	syntax-error	error	-	SELECT * FROM a FULL JOIN b	g3 (fork issue #57)	42601
-g3-natural-full-join-stays-out	ok	outside	-	SELECT * FROM a NATURAL FULL JOIN b	g3 (fork issue #57)	42P01
+g3-natural-full-join-stays-out	ok	inside	-	SELECT * FROM a NATURAL FULL JOIN b	g3 (fork issue #57)	42P01
 is-not-distinct-from	ok	inside	-	SELECT 1 IS NOT DISTINCT FROM 2	written for the parser	-
 over-rows-unbounded-preceding	ok	inside	-	SELECT sum(pid) OVER (ORDER BY pid ROWS UNBOUNDED PRECEDING) FROM person	written for the parser	-
 over-rows-between-unbounded-preceding-and-current-row	ok	inside	-	SELECT sum(pid) OVER (ORDER BY pid ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM person	written for the parser	-

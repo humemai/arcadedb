@@ -56,12 +56,10 @@ final class Diagnostics {
       Map.entry("unsupportedColumnAliases", "A column alias list"),
       Map.entry("unsupportedTableRef", "This form of FROM (ROWS FROM, XMLTABLE, JSON_TABLE and the like)"),
       Map.entry("unsupportedColumnDefinitions", "A column definition list of a function in FROM"),
-      Map.entry("unsupportedRecursive", "WITH RECURSIVE"),
       Map.entry("unsupportedWithWrite", "A WITH clause on INSERT, UPDATE, DELETE or MERGE"),
       Map.entry("unsupportedCteBody", "MERGE in WITH"),
       Map.entry("unsupportedCteClause", "SEARCH and CYCLE in WITH"),
       Map.entry("unsupportedInSubquery", "A subquery"),
-      Map.entry("unsupportedPrefixOperator", "A prefix operator"),
       Map.entry("unsupportedSymmetric", "BETWEEN SYMMETRIC"),
       Map.entry("unsupportedQuantifiedComparison", "ANY, SOME or ALL with an operator that is not a comparison"),
       Map.entry("unsupportedIndirection", "A field selection or a subscript"),
@@ -72,7 +70,6 @@ final class Diagnostics {
       Map.entry("unsupportedVariadic", "VARIADIC"),
       Map.entry("unsupportedSimilarEscape", "SUBSTRING with SIMILAR"),
       Map.entry("unsupportedBitString", "A bit string constant"),
-      Map.entry("unsupportedUnicodeString", "A Unicode escape string"),
       Map.entry("unsupportedSetof", "SETOF"),
       Map.entry("unsupportedCollate", "COLLATE"),
       Map.entry("unsupportedAtTimeZone", "AT LOCAL"),
@@ -205,8 +202,6 @@ final class Diagnostics {
       case "unsupportedTableRef" -> "Write a subquery, as in FROM (SELECT ...) AS s, or a function that returns rows, as in"
           + " FROM generate_series(1, 3) AS g";
       case "unsupportedColumnDefinitions" -> "Name the columns only, as in AS t(a, b), and cast them where they are read";
-      case "unsupportedRecursive" -> "Write paths of any length in openCypher, where a table is a vertex type and a link table is an"
-          + " edge type, as in {opencypher}MATCH (a:person)-[:knows*]->(b:person) RETURN b.name";
       case "unsupportedWithWrite" -> "Put the write in the WITH and select from its RETURNING, as in WITH a AS (...), b AS"
           + " (INSERT INTO t SELECT ... FROM a RETURNING id) SELECT count(*) FROM b";
       case "unsupportedCteBody" -> "Write INSERT ... ON CONFLICT DO UPDATE in the WITH, or UPDATE and INSERT as two parts of it";
@@ -219,7 +214,7 @@ final class Diagnostics {
       case "unsupportedNamedArg" -> "Pass the arguments by position; an interval is written interval '3 days'";
       case "unsupportedVariadic" -> "Pass the values one by one";
       case "unsupportedSimilarEscape" -> "Use substring(value FROM start FOR length), or match with LIKE";
-      case "unsupportedUnicodeString", "unsupportedUnicodeIdent" -> "Write the characters themselves";
+      case "unsupportedUnicodeIdent" -> "Write the characters themselves";
       case "unsupportedCollate" -> "Leave COLLATE out: text compares as in the C collation";
       case "unsupportedAtTimeZone" -> "Write AT TIME ZONE with the name of the zone, as in AT TIME ZONE 'UTC'";
       case "unsupportedStarArg" -> "Name the columns one by one";

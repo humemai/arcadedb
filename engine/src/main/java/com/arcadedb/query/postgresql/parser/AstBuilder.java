@@ -853,7 +853,7 @@ final class AstBuilder {
             + " level (" + Diagnostics.position(cte.getStart()) + ")", "Move the write to the WITH clause of the statement itself");
       ctes.add(new WithStatement.Cte(name(cte.name), columns, cte.write != null ? write(cte.write) : query(cte.body)));
     }
-    return new WithStatement(position(with.getStart()), ctes, body);
+    return new WithStatement(position(with.getStart()), ctes, body, with.RECURSIVE() != null);
   }
 
   /** A query that is the statement itself, or the query of its {@code EXPLAIN}: not a subquery, nor a part of a {@code WITH}. */
@@ -941,7 +941,7 @@ final class AstBuilder {
             offset == null ? set.offset() : offset);
       }
       case WithStatement with -> new WithStatement(with.position(), with.ctes(),
-          withOrderAndLimit(with.body(), orderBy, limit, offset, start));
+          withOrderAndLimit(with.body(), orderBy, limit, offset, start), with.recursive());
       default -> throw new IllegalStateException("Not a query: " + body);
     };
   }
@@ -1089,6 +1089,17 @@ final class AstBuilder {
         using.add(name(column));
       return new TableReference.Join(position(context.getStart()), left, type, right, null, using);
     }
+    if (context instanceof NaturalJoinRefContext natural) {
+      final TableReference left = tableReference(natural.tableRef(0));
+      final TableReference right = tableReference(natural.tableRef(1));
+      final NaturalJoinKindContext kind = natural.naturalJoinKind();
+      final TableReference.JoinType type = has(kind, PostgreSQLParser.LEFT) ? TableReference.JoinType.LEFT
+          : has(kind, PostgreSQLParser.RIGHT) ? TableReference.JoinType.RIGHT
+          : has(kind, PostgreSQLParser.FULL) ? TableReference.JoinType.FULL : TableReference.JoinType.INNER;
+      // the columns that the two sides have in common are known when the tables are, in the planner (fork issue #498)
+      return new TableReference.Join(position(context.getStart()), left, type, right,
+          new Expression.BooleanLiteral(position(context.getStart()), true), List.of(), true);
+    }
     if (context instanceof DerivedRefContext derived) {
       final DerivedAliasContext alias = derived.derivedAlias();
       final List<Name> columns = new ArrayList<>();
@@ -1127,6 +1138,8 @@ final class AstBuilder {
       return new Expression.Cast(position(e.getStart()), expression(e.aExpr()), typeName(e.typename()));
     if (context instanceof UnaryExprContext e)
       return unary(e.op, expression(e.aExpr()));
+    if (context instanceof BitNotExprContext e)
+      return new Expression.UnaryOp(position(e.getStart()), Expression.UnaryOperator.BIT_NOT, expression(e.aExpr()));
     if (context instanceof PowerExprContext e)
       return binary(BinaryOperator.POWER, e.CARET().getSymbol(), expression(e.l), expression(e.r));
     if (context instanceof MultiplicativeExprContext e)
@@ -1134,8 +1147,8 @@ final class AstBuilder {
     if (context instanceof AdditiveExprContext e)
       return binary(arithmetic(e.op), e.op, expression(e.l), expression(e.r));
     if (context instanceof OperatorExprContext e)
-      return pathOperator(e.OP().getSymbol()) != null ? pathCall(e.OP().getSymbol(), expression(e.l), expression(e.r))
-          : binary(operator(e.OP().getSymbol()), e.OP().getSymbol(), expression(e.l), expression(e.r));
+      return pathOperator(e.op) != null ? pathCall(e.op, expression(e.l), expression(e.r))
+          : binary(operator(e.op), e.op, expression(e.l), expression(e.r));
     if (context instanceof InListExprContext e) {
       final ImplicitRowExprContext row = row(e.aExpr());
       if (row != null) {
@@ -1155,9 +1168,15 @@ final class AstBuilder {
         values.add(expression(value));
       return new Expression.InList(position(e.getStart()), expression(e.aExpr()), values, has(e, PostgreSQLParser.NOT));
     }
-    if (context instanceof InSubqueryExprContext e)
+    if (context instanceof InSubqueryExprContext e) {
+      if (row(e.aExpr()) != null)
+        throw new PostgreSQLFeatureNotSupportedException("A row on the left of IN (SELECT ...) is not supported by the postgresql"
+            + " language (" + Diagnostics.position(e.getStart()) + ")",
+            "Write EXISTS (SELECT 1 FROM (SELECT ...) AS s WHERE s.a = x AND s.b = y) with the columns of the row, or join the"
+                + " subquery on them (a NOT IN needs NOT EXISTS, and a NULL in a column then counts as no match)");
       return new Expression.InSubquery(position(e.getStart()), expression(e.aExpr()), query(e.selectStmt()),
           has(e, PostgreSQLParser.NOT));
+    }
     if (context instanceof BetweenExprContext e)
       return new Expression.Between(position(e.getStart()), expression(e.aExpr(0)), bExpression(e.low), expression(e.high),
           has(e, PostgreSQLParser.NOT));
@@ -1292,6 +1311,8 @@ final class AstBuilder {
       return new Expression.Cast(position(e.getStart()), bExpression(e.bExpr()), typeName(e.typename()));
     if (context instanceof BUnaryExprContext e)
       return unary(e.op, bExpression(e.bExpr()));
+    if (context instanceof BBitNotExprContext e)
+      return new Expression.UnaryOp(position(e.getStart()), Expression.UnaryOperator.BIT_NOT, bExpression(e.bExpr()));
     if (context instanceof BPowerExprContext e)
       return binary(BinaryOperator.POWER, e.CARET().getSymbol(), bExpression(e.l), bExpression(e.r));
     if (context instanceof BMultiplicativeExprContext e)
@@ -1299,8 +1320,8 @@ final class AstBuilder {
     if (context instanceof BAdditiveExprContext e)
       return binary(arithmetic(e.op), e.op, bExpression(e.l), bExpression(e.r));
     if (context instanceof BOperatorExprContext e)
-      return pathOperator(e.OP().getSymbol()) != null ? pathCall(e.OP().getSymbol(), bExpression(e.l), bExpression(e.r))
-          : binary(operator(e.OP().getSymbol()), e.OP().getSymbol(), bExpression(e.l), bExpression(e.r));
+      return pathOperator(e.op) != null ? pathCall(e.op, bExpression(e.l), bExpression(e.r))
+          : binary(operator(e.op), e.op, bExpression(e.l), bExpression(e.r));
     if (context instanceof BComparisonExprContext e) {
       if (e.l instanceof BComparisonExprContext)
         throw Diagnostics.syntaxError(e.op);
@@ -1379,6 +1400,11 @@ final class AstBuilder {
       case "#>>" -> BinaryOperator.JSON_PATH_TEXT;
       case "#-" -> BinaryOperator.JSON_DELETE_PATH;
       case "~" -> BinaryOperator.REGEX_MATCH;
+      case "&" -> BinaryOperator.BIT_AND;
+      case "|" -> BinaryOperator.BIT_OR;
+      case "#" -> BinaryOperator.BIT_XOR;
+      case "<<" -> BinaryOperator.SHIFT_LEFT;
+      case ">>" -> BinaryOperator.SHIFT_RIGHT;
       case "~*" -> BinaryOperator.REGEX_IMATCH;
       case "!~" -> BinaryOperator.NOT_REGEX_MATCH;
       case "!~*" -> BinaryOperator.NOT_REGEX_IMATCH;
@@ -1754,8 +1780,52 @@ final class AstBuilder {
         final int tagLength = raw.indexOf('$', 1) + 1;
         yield raw.substring(tagLength, raw.length() - tagLength);
       }
-      default -> throw Diagnostics.notSupported("A Unicode escape string", token);
+      default -> unicodeString(raw, context.unicodeString());
     };
+  }
+
+  /**
+   * {@code U&'d\0061t\+000061'}: the escape character (a backslash, or the character of {@code UESCAPE}) followed by four hex digits or by
+   * {@code +} and six, is that code point; twice it is itself; two escapes that are the halves of a surrogate pair are one code
+   * point. The text was checked by {@link StatementChecks}.
+   */
+  private static String unicodeString(final String raw, final UnicodeStringContext context) {
+    int escape = '\\';
+    if (context.SCONST() != null) {
+      final String written = context.SCONST().getText();
+      escape = written.codePointAt(1);
+    }
+    final String content = raw.substring(3, raw.length() - 1).replace("''", "'");
+    final StringBuilder value = new StringBuilder();
+    int position = 0;
+    int high = -1;
+    while (position < content.length()) {
+      final int c = content.codePointAt(position);
+      if (c != escape) {
+        value.appendCodePoint(c);
+        position += Character.charCount(c);
+        continue;
+      }
+      final int after = position + Character.charCount(c);
+      if (after < content.length() && content.codePointAt(after) == escape) {
+        value.appendCodePoint(escape);
+        position = after + Character.charCount(escape);
+        continue;
+      }
+      final boolean longForm = content.charAt(after) == '+';
+      final int digits = longForm ? 6 : 4;
+      final int start = longForm ? after + 1 : after;
+      final int code = Integer.parseInt(content.substring(start, start + digits), 16);
+      position = start + digits;
+      if (code >= 0xD800 && code <= 0xDBFF)
+        high = code;
+      else if (high >= 0) {
+        value.appendCodePoint(Character.toCodePoint((char) high, (char) code));
+        high = -1;
+      } else
+        value.appendCodePoint(code);
+    }
+    return value.toString();
   }
 
   /**

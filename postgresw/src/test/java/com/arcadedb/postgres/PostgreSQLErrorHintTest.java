@@ -48,7 +48,6 @@ class PostgreSQLErrorHintTest extends PostgreSQLSessionAgainstPostgresTestBase {
   /** PostgreSQL runs these: here each is a refusal with a hint that holds the second text. */
   private static final List<List<String>> REFUSED = List.of(
       List.of("CREATE SEQUENCE s", "bigserial"),
-      List.of("WITH RECURSIVE t(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM t WHERE x < 3) SELECT x FROM t", "{opencypher}"),
       List.of("SELECT v FROM acc WHERE id = 1 FOR UPDATE", "40001"),
       List.of("CREATE TABLE gen (id bigint PRIMARY KEY, twice bigint GENERATED ALWAYS AS (id * 2) STORED)", "GENERATED"),
       List.of("SELECT make_date(year => 2024, month => 3, day => 15)", "interval '3 days'"),
@@ -117,7 +116,6 @@ class PostgreSQLErrorHintTest extends PostgreSQLSessionAgainstPostgresTestBase {
         WAYS_OUT.forEach(statement -> assertThat(answer(own, statement)).as(statement).doesNotStartWith("error"));
 
         // each suggestion of a statement of another language is sent exactly as the hint writes it
-        runSuggestion(own, "WITH RECURSIVE t AS (SELECT 1) SELECT * FROM t");
         assertThat(answer(own, "ALTER TABLE acc ADD COLUMN extra text")).doesNotStartWith("error");
         assertThat(answer(own, "SELECT extra FROM acc WHERE id = 1")).isEqualTo("rows [null]");
         assertThat(answer(own, "ALTER TABLE acc DROP COLUMN IF EXISTS extra")).doesNotStartWith("error");

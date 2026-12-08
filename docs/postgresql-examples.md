@@ -44,7 +44,7 @@ The page starts from the nine tasks of the timed study on fork issue #13, with s
 | LEFT JOIN with an unmatched row | different | none | none |
 | Join with aggregation | different | none | none |
 | Two-hop join | different | none | none |
-| Everyone reachable from one vertex | different | `postgresql` | none |
+| Everyone reachable from one vertex | different | none | none |
 | Correlated EXISTS | different | none | none |
 | Correlated scalar subquery | different | none | none |
 | WITH, a common table expression | different | none | none |
@@ -713,7 +713,7 @@ Result:
 
 ### Everyone reachable from one vertex
 
-A path of any length needs `WITH RECURSIVE` in SQL, which the prototype refuses. The other two ArcadeDB languages walk the graph.
+A path of any length needs `WITH RECURSIVE` in SQL. The other two ArcadeDB languages walk the graph.
 
 ArcadeDB `postgresql`, PostgreSQL 18:
 
@@ -741,12 +741,6 @@ Result:
 | 2 | Bo |
 | 3 | Cy |
 | 4 | Di |
-
-Result, ArcadeDB `postgresql` (differs):
-
-| SQLSTATE |
-| --- |
-| 0A000 |
 
 ### Correlated EXISTS
 

@@ -610,12 +610,52 @@ public final class ExpressionCompiler {
         return value == null ? null : Numbers.negate(type, value);
       }, operand);
     }
+    case BIT_NOT: {
+      final PgType type = operand.type();
+      if (!type.isInteger())
+        throw PostgreSQLEvaluationException.noOperator("~", type);
+      return new Evaluable.Node(type, row -> {
+        final Object value = operand.eval(row);
+        return value == null ? null : Numbers.bitNot(type, value);
+      }, operand);
+    }
     default: {
       if (!operand.type().isNumber())
         throw PostgreSQLEvaluationException.noOperator("+", operand.type());
       return operand;
     }
     }
+  }
+
+  /**
+   * {@code &}, {@code |}, {@code #}, {@code <<} and {@code >>} of the integer types: both sides of a bit operator are made the
+   * wider of the two types, as PostgreSQL's implicit casts make them; the left side of a shift keeps its type, and the count is an
+   * {@code integer}.
+   */
+  private Evaluable bitwise(final Expression.BinaryOperator operator, final Evaluable left, final Evaluable right) {
+    final String symbol = operator.symbol();
+    final boolean shift = operator == Expression.BinaryOperator.SHIFT_LEFT || operator == Expression.BinaryOperator.SHIFT_RIGHT;
+    PgType a = left.type();
+    PgType b = right.type();
+    // a literal in quotes takes the type of the other side; a shift count is an integer
+    if (a == PgType.UNKNOWN && b != PgType.UNKNOWN)
+      a = shift ? PgType.INT4 : b;
+    if (b == PgType.UNKNOWN && a != PgType.UNKNOWN)
+      b = shift ? PgType.INT4 : a;
+    if (!a.isInteger() || !b.isInteger() || shift && b == PgType.INT8)
+      throw PostgreSQLEvaluationException.noOperator(symbol, left.type(), right.type());
+    final PgType type = shift ? a : Numbers.common(a, b);
+    final Evaluable x = implicit(left, type);
+    final Evaluable y = implicit(right, shift ? PgType.INT4 : type);
+    return new Evaluable.Node(type, row -> {
+      final Object p = x.eval(row);
+      if (p == null)
+        return null;
+      final Object q = y.eval(row);
+      if (q == null)
+        return null;
+      return Numbers.bitwise(operator, type, p, q);
+    }, x, y);
   }
 
   private static Evaluable booleanOperand(final Evaluable operand, final String operator) {
@@ -683,6 +723,12 @@ public final class ExpressionCompiler {
     case COSINE_DISTANCE:
     case NEGATIVE_INNER_PRODUCT:
       return VectorDistance.of(operator, compile(e.left()), compile(e.right()));
+    case BIT_AND:
+    case BIT_OR:
+    case BIT_XOR:
+    case SHIFT_LEFT:
+    case SHIFT_RIGHT:
+      return bitwise(operator, compile(e.left()), compile(e.right()));
     case ADD:
     case SUBTRACT:
     case MULTIPLY:

@@ -20,7 +20,7 @@ SELECT id FROM customers WHERE id NOT IN (SELECT customer_id FROM orders) ORDER 
 WITH paid AS (SELECT customer_id, sum(total) AS spent FROM orders WHERE status = 'paid' GROUP BY customer_id) SELECT c.name, paid.spent FROM customers c JOIN paid ON paid.customer_id = c.id ORDER BY paid.spent DESC, c.name
 --@ subqueries-10 SAME
 WITH a AS (SELECT id FROM customers WHERE active), b AS (SELECT customer_id, count(*) AS n FROM orders GROUP BY customer_id) SELECT a.id, coalesce(b.n, 0) AS n FROM a LEFT JOIN b ON b.customer_id = a.id ORDER BY a.id
---@ subqueries-11 REFUSED-EXPECTED issue:#498 the construct is refused with 0A000
+--@ subqueries-11 SAME
 WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 5) SELECT n FROM t ORDER BY n
 --@ subqueries-12 SAME
 SELECT t.country, t.n FROM (SELECT country, count(*) AS n FROM customers GROUP BY country) t WHERE t.n > 1 ORDER BY t.country

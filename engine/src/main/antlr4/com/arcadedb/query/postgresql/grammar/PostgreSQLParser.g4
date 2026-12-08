@@ -675,14 +675,9 @@ unsupportedWithWrite
   : INSERT | UPDATE | DELETE | MERGE
   ;
 
-// WITH RECURSIVE is refused: the first alternative takes the rest of the statement
+// WITH RECURSIVE (fork issue #498): a query of the form non_recursive_term UNION [ALL] recursive_term may read its own name
 withClause
-  : WITH unsupportedRecursive skipRest
-  | WITH items+=commonTableExpr (COMMA items+=commonTableExpr)*
-  ;
-
-unsupportedRecursive
-  : RECURSIVE
+  : WITH RECURSIVE? items+=commonTableExpr (COMMA items+=commonTableExpr)*
   ;
 
 commonTableExpr
@@ -801,7 +796,7 @@ tableRef
   : relationExpr aliasClause? unsupportedTablesample?     # tableNameRef
   | tableRef CROSS JOIN tableRef                          # crossJoinRef
   | tableRef joinKind? JOIN tableRef joinQual             # joinRef
-  | tableRef unsupportedJoinKind JOIN tableRef joinQual?  # unsupportedJoinRef
+  | tableRef naturalJoinKind JOIN tableRef                 # naturalJoinRef
   | LATERAL? LPAREN selectStmt RPAREN derivedAlias?       # derivedRef
   | LPAREN tableRef RPAREN                                # parenRef
   | LPAREN tableRef RPAREN unsupportedJoinAlias           # unsupportedParenAliasRef
@@ -836,8 +831,9 @@ unsupportedJoinUsingAlias
   : AS colId
   ;
 
-unsupportedJoinKind
-  : NATURAL (INNER | LEFT | RIGHT | FULL)? OUTER?
+// NATURAL JOIN: USING over the columns that both sides have, fork issue #498
+naturalJoinKind
+  : NATURAL (INNER | LEFT OUTER? | RIGHT OUTER? | FULL OUTER?)?
   ;
 
 unsupportedJoinAlias
@@ -931,7 +927,7 @@ sortBy
   ;
 
 unsupportedSortUsing
-  : USING (LT | GT | EQ | LE | GE | NE | OP | PLUS | MINUS | STAR | SLASH | PERCENT | CARET)
+  : USING (LT | GT | EQ | LE | GE | NE | OP | TILDE | PLUS | MINUS | STAR | SLASH | PERCENT | CARET)
   ;
 
 nullsOrder
@@ -983,8 +979,9 @@ aExpr
   | l=aExpr CARET r=aExpr                                                     # powerExpr
   | l=aExpr op=(STAR | SLASH | PERCENT) r=aExpr                               # multiplicativeExpr
   | l=aExpr op=(PLUS | MINUS) r=aExpr                                         # additiveExpr
+  | TILDE aExpr                                                               # bitNotExpr
   | unsupportedPrefixOperator aExpr                                           # unsupportedPrefixExpr
-  | l=aExpr OP r=aExpr                                                  # operatorExpr
+  | l=aExpr op=(OP | TILDE) r=aExpr                                           # operatorExpr
   | aExpr NOT? IN LPAREN selectStmt RPAREN                                    # inSubqueryExpr
   | aExpr NOT? IN LPAREN exprList RPAREN                                      # inListExpr
   | aExpr NOT? IN unsupportedInSubquery                                       # unsupportedInExpr
@@ -1017,8 +1014,9 @@ bExpr
   | l=bExpr CARET r=bExpr                                                     # bPowerExpr
   | l=bExpr op=(STAR | SLASH | PERCENT) r=bExpr                               # bMultiplicativeExpr
   | l=bExpr op=(PLUS | MINUS) r=bExpr                                         # bAdditiveExpr
+  | TILDE bExpr                                                               # bBitNotExpr
   | unsupportedPrefixOperator bExpr                                           # bUnsupportedPrefixExpr
-  | l=bExpr OP r=bExpr                                                  # bOperatorExpr
+  | l=bExpr op=(OP | TILDE) r=bExpr                                           # bOperatorExpr
   | l=bExpr op=(LT | GT | EQ | LE | GE | NE) r=bExpr                          # bComparisonExpr
   ;
 
@@ -1039,7 +1037,7 @@ unsupportedPatternOperator
   ;
 
 unsupportedQuantifiedComparison
-  : (PLUS | MINUS | STAR | SLASH | PERCENT | CARET | OP) (ANY | SOME | ALL) parenGroup
+  : (PLUS | MINUS | STAR | SLASH | PERCENT | CARET | OP | TILDE) (ANY | SOME | ALL) parenGroup
   ;
 
 unsupportedIsForm
@@ -1241,10 +1239,11 @@ sconst
   : SCONST
   | ESTRING
   | DOLLAR_STRING
-  | unsupportedUnicodeString
+  | unicodeString
   ;
 
-unsupportedUnicodeString
+// U&'d\0061t\+000061' with an optional UESCAPE (fork issue #498)
+unicodeString
   : USCONST (UESCAPE SCONST)?
   ;
 

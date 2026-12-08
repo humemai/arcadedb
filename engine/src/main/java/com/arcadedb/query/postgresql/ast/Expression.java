@@ -116,7 +116,9 @@ public sealed interface Expression extends Node {
 
   /** The unary operators of {@code a_expr}: {@code NOT a_expr}, {@code '+' a_expr} and {@code '-' a_expr}. */
   enum UnaryOperator {
-    NOT("NOT"), PLUS("+"), MINUS("-");
+    NOT("NOT"), PLUS("+"), MINUS("-"),
+    /** {@code ~a}: the bitwise complement of an integer (fork issue #498). */
+    BIT_NOT("~");
 
     private final String symbol;
 
@@ -183,7 +185,11 @@ public sealed interface Expression extends Node {
     /** {@code jsonb ?| text[]}: one of the names is there, as {@link #JSON_EXISTS} reads it. */
     JSON_EXISTS_ANY("?|"),
     /** {@code jsonb ?& text[]}: every name is there. */
-    JSON_EXISTS_ALL("?&");
+    JSON_EXISTS_ALL("?&"),
+    /** {@code a & b}, {@code a | b}, {@code a # b}: the bitwise and, or and exclusive or of two integers (fork issue #498). */
+    BIT_AND("&"), BIT_OR("|"), BIT_XOR("#"),
+    /** {@code a << n}, {@code a >> n}: an integer shifted by n places (fork issue #498). */
+    SHIFT_LEFT("<<"), SHIFT_RIGHT(">>");
 
     private final String symbol;
 
