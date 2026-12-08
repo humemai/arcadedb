@@ -6214,6 +6214,7 @@ public class PostgresNetworkExecutor extends Thread {
     // what inet_server_addr() answers (fork issue #242)
     com.arcadedb.query.postgresql.SessionIdentity.serverAddress(channel.socket.getLocalAddress());
     SessionSettings.set(sessionSettings::showOrNull);
+    SessionSettings.setter(this::assignSetting);
     final PostgreSQLQueryEngine.Description description = engine.describeStatement(portal.query, types, Arrays.asList(arrayNames));
     portal.inferredParameterTypes = IntStream.range(0, description.parameterTypes().size())
         .mapToObj(i -> PostgresLanguageAnswer.parameterOid(description.parameterTypes().get(i), description.parameterTypeNames().get(i)))
@@ -6870,6 +6871,15 @@ public class PostgresNetworkExecutor extends Thread {
     statement.checkSupported();
   }
 
+  /** {@code set_config} of a statement of the language: the {@code SET} of this connection, refused with the SQLSTATE of PostgreSQL. */
+  private void assignSetting(final String name, final String value, final boolean local) {
+    try {
+      sessionSettings.set(name, value, local);
+    } catch (final PostgresSessionSettings.SettingException e) {
+      throw new com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException(e.sqlState, e.getMessage());
+    }
+  }
+
   /**
    * What a statement of the {@code postgresql} language takes from the session before it runs (fork issue #237): its time
    * zone, and a refusal when its {@code search_path} leaves out the one schema the language reads, where PostgreSQL would find
@@ -6893,6 +6903,7 @@ public class PostgresNetworkExecutor extends Thread {
     com.arcadedb.query.postgresql.SessionIdentity.serverAddress(channel.socket.getLocalAddress());
     // what current_setting reads: the settings of this connection, as SHOW answers them (fork issue #247)
     SessionSettings.set(sessionSettings::showOrNull);
+    SessionSettings.setter(this::assignSetting);
   }
 
   /**

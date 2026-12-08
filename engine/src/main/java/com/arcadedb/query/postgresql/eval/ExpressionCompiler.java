@@ -3081,6 +3081,11 @@ public final class ExpressionCompiler {
       final Evaluable[] a = arguments(name, args, text, PgType.BOOL);
       return strictCall(text, a, v -> SessionSettings.value((String) v[0], (Boolean) v[1]));
     }
+    case "set_config": {
+      // the setting kept for the session, or for the open transaction with is_local, and its value as the answer (fork issue #547)
+      final Evaluable[] a = arguments(name, args, text, text, PgType.BOOL);
+      return strictCall(text, a, v -> SessionSettings.assign((String) v[0], (String) v[1], (Boolean) v[2]));
+    }
     case "current_user":
     case "session_user":
     case "user":

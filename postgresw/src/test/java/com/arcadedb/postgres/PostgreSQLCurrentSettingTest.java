@@ -64,4 +64,45 @@ class PostgreSQLCurrentSettingTest extends PostgreSQLSideBySideTestBase {
     }
     assertThat(failures).as(String.join("\n", failures)).isEmpty();
   }
+
+  /** {@code set_config} sets the setting as {@code SET} does (fork issue #547): the session, the open transaction, and a rollback. */
+  @Test
+  void setConfigIsKeptAsPostgreSQLKeepsIt() throws Exception {
+    try (final GenericContainer<?> server = startPostgres()) {
+      try (final Connection postgres = postgres(server, ""); final Connection arcade = arcade("")) {
+        same(postgres, arcade, "SELECT set_config('app.user_id', 'u1', false) AS value");
+        same(postgres, arcade, "SELECT current_setting('app.user_id', true) AS value");
+        same(postgres, arcade, "SELECT current_setting('app.user_id') AS value");
+        same(postgres, arcade, "SHOW app.user_id");
+        // a later call replaces it, and a SET reads back through set_config's own reader
+        same(postgres, arcade, "SELECT set_config('app.user_id', 'u2', false) AS value");
+        same(postgres, arcade, "SELECT current_setting('app.user_id') AS value");
+        both(postgres, arcade, "SET app.other = 'x'");
+        same(postgres, arcade, "SELECT set_config('app.other', 'y', false) AS value, current_setting('app.other') AS read_in_the_same_statement");
+        same(postgres, arcade, "SELECT current_setting('app.other') AS value");
+        // a setting that no one has set
+        same(postgres, arcade, "SELECT current_setting('app.never', true) IS NULL AS missing");
+        sameError(postgres, arcade, "SELECT current_setting('app.never')", "42704");
+        // is_local: the open transaction only
+        postgres.setAutoCommit(false);
+        arcade.setAutoCommit(false);
+        same(postgres, arcade, "SELECT set_config('app.local_one', 'l1', true) AS value");
+        same(postgres, arcade, "SELECT current_setting('app.local_one') AS value");
+        postgres.commit();
+        arcade.commit();
+        same(postgres, arcade, "SELECT current_setting('app.local_one', true) AS value");
+        // a session set inside a rolled back transaction is undone
+        same(postgres, arcade, "SELECT set_config('app.user_id', 'rolled', false) AS value");
+        postgres.rollback();
+        arcade.rollback();
+        same(postgres, arcade, "SELECT current_setting('app.user_id') AS value");
+        postgres.setAutoCommit(true);
+        arcade.setAutoCommit(true);
+        // RESET: a custom setting that was set reads as the empty string afterwards, not as missing
+        both(postgres, arcade, "RESET app.user_id");
+        same(postgres, arcade, "SELECT current_setting('app.user_id', true) AS value");
+      }
+    }
+    assertThat(failures).as(String.join("\n", failures)).isEmpty();
+  }
 }
