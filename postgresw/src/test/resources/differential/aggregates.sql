@@ -36,8 +36,8 @@ SELECT sum(total), max(total), avg(total) FROM orders WHERE false
 SELECT customer_id, count(*) FROM orders GROUP BY customer_id HAVING count(*) >= 2 AND max(total) IS NOT NULL ORDER BY customer_id
 --@ aggregates-18 SAME
 SELECT bool_and(active), bool_or(active) FROM customers
---@ aggregates-19 REFUSED-EXPECTED issue:#485 ROLLUP, CUBE and GROUPING SETS are refused
-SELECT category, count(*) FROM products GROUP BY ROLLUP (category) ORDER BY category NULLS LAST
+--@ aggregates-19 SAME
+SELECT category, count(*), grouping(category) FROM products GROUP BY ROLLUP (category) ORDER BY category NULLS LAST, 3
 --@ aggregates-20 SAME
 SELECT p.category, count(DISTINCT i.order_id) AS orders FROM products p JOIN order_items i ON i.product_id = p.id GROUP BY p.category ORDER BY p.category NULLS LAST
 --@ aggregates-21 SAME

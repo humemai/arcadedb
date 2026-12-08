@@ -1967,7 +1967,7 @@ public class SelectPlanner {
      */
     private Evaluable grouping(final Expression.FunctionCall call) {
       if (call.args().isEmpty() || call.star() || call.distinct())
-        throw new PostgreSQLEvaluationException("42883", "function grouping() does not exist");
+        throw PostgreSQLEvaluationException.noFunction("grouping");
       if (call.args().size() > 31)
         throw new PostgreSQLEvaluationException("54023", "GROUPING must have fewer than 32 arguments");
       final int[] keyOf = new int[call.args().size()];
