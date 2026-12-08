@@ -74,6 +74,10 @@ public final class AstPrinter {
           + " AS " + print(create.query());
       case CreateTypeStatement create -> "CREATE TYPE " + dotted(create.name()) + " AS ENUM ("
           + create.labels().stream().map(label -> "'" + label.replace("'", "''") + "'").collect(Collectors.joining(", ")) + ")";
+      case CreateSequenceStatement create -> "CREATE SEQUENCE " + (create.ifNotExists() ? "IF NOT EXISTS " : "")
+          + dotted(create.name()) + options(create.options());
+      case AlterSequenceStatement alter -> "ALTER SEQUENCE " + (alter.ifExists() ? "IF EXISTS " : "") + dotted(alter.name())
+          + (alter.rename() != null ? " RENAME TO " + print(alter.rename()) : options(alter.options()));
       case AlterTypeStatement alter -> "ALTER TYPE " + dotted(alter.name()) + (alter.kind() == AlterTypeStatement.Kind.ADD_VALUE
           ? " ADD VALUE " + (alter.ifNotExists() ? "IF NOT EXISTS " : "") + "'" + alter.label().replace("'", "''") + "'"
               + (alter.neighbor() == null ? "" : (alter.before() ? " BEFORE '" : " AFTER '") + alter.neighbor().replace("'", "''") + "'")
@@ -502,5 +506,30 @@ public final class AstPrinter {
     final String text = value.toString();
     final String signed = text.contains(".") || text.contains("E") ? text : text + ".";
     return value.signum() < 0 ? "(" + signed + ")" : signed;
+  }
+
+  private static String options(final SequenceOptions o) {
+    final StringBuilder out = new StringBuilder();
+    if (o.type() != null)
+      out.append(" AS ").append(o.type());
+    if (o.increment() != null)
+      out.append(" INCREMENT BY ").append(o.increment());
+    if (o.minimum() != null)
+      out.append(" MINVALUE ").append(o.minimum());
+    if (o.noMinimum())
+      out.append(" NO MINVALUE");
+    if (o.maximum() != null)
+      out.append(" MAXVALUE ").append(o.maximum());
+    if (o.noMaximum())
+      out.append(" NO MAXVALUE");
+    if (o.start() != null)
+      out.append(" START WITH ").append(o.start());
+    if (o.cache() != null)
+      out.append(" CACHE ").append(o.cache());
+    if (o.cycle() != null)
+      out.append(o.cycle() ? " CYCLE" : " NO CYCLE");
+    if (o.restart())
+      out.append(" RESTART").append(o.restartValue() == null ? "" : " WITH " + o.restartValue());
+    return out.toString();
   }
 }

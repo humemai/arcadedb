@@ -38,6 +38,8 @@ import com.arcadedb.query.postgresql.ast.CreateIndexStatement;
 import com.arcadedb.query.postgresql.ast.AlterTypeStatement;
 import com.arcadedb.query.postgresql.ast.CreateTypeStatement;
 import com.arcadedb.query.postgresql.ast.CreateTableAsStatement;
+import com.arcadedb.query.postgresql.ast.AlterSequenceStatement;
+import com.arcadedb.query.postgresql.ast.CreateSequenceStatement;
 import com.arcadedb.query.postgresql.ast.CreateViewStatement;
 import com.arcadedb.query.postgresql.ast.CreateTableStatement;
 import com.arcadedb.query.postgresql.ast.DeleteStatement;
@@ -75,6 +77,7 @@ import com.arcadedb.query.postgresql.parser.StatementParser;
 import com.arcadedb.query.postgresql.plan.ConstraintNames;
 import com.arcadedb.query.postgresql.plan.CreateIndexPlan;
 import com.arcadedb.query.postgresql.plan.CreateViewPlan;
+import com.arcadedb.query.postgresql.plan.SequencePlan;
 import com.arcadedb.query.postgresql.plan.EnumTypePlan;
 import com.arcadedb.query.postgresql.plan.AlterTablePlan;
 import com.arcadedb.query.postgresql.plan.CreateTableAsPlan;
@@ -253,6 +256,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       case CreateIndexStatement ignored -> SCHEMA_CHANGE;
       case CreateViewStatement ignored -> SCHEMA_CHANGE;
       case CreateTableAsStatement ignored -> SCHEMA_CHANGE;
+      case CreateSequenceStatement ignored -> SCHEMA_CHANGE;
+      case AlterSequenceStatement ignored -> SCHEMA_CHANGE;
       case CreateTypeStatement ignored -> SCHEMA_CHANGE;
       case AlterTypeStatement ignored -> SCHEMA_CHANGE;
       case AlterTableStatement ignored -> SCHEMA_CHANGE;
@@ -423,6 +428,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
           || statement instanceof CreateTableStatement || statement instanceof CreateIndexStatement
           || statement instanceof CreateViewStatement || statement instanceof CreateTypeStatement
           || statement instanceof AlterTypeStatement || statement instanceof CreateTableAsStatement
+          || statement instanceof CreateSequenceStatement || statement instanceof AlterSequenceStatement
           || statement instanceof AlterTableStatement || statement instanceof DropStatement
           || statement instanceof TruncateStatement))
         throw new PostgreSQLEvaluationException("25006", "cannot execute " + statementName(statement)
@@ -458,6 +464,19 @@ public class PostgreSQLQueryEngine implements QueryEngine {
               Views.put(database, plan.replaced());
             else
               Views.remove(database, plan.made().name());
+          });
+        return made;
+      }
+      if (statement instanceof CreateSequenceStatement || statement instanceof AlterSequenceStatement
+          || statement instanceof DropStatement dropped && dropped.kind() == DropStatement.Kind.SEQUENCE) {
+        // a definition of the schema, which a rollback takes back (fork issue #477)
+        final SequencePlan plan = new SequencePlan(database, catalog());
+        final PostgreSQLResultSet made = statement instanceof CreateSequenceStatement create ? plan.create(create)
+            : statement instanceof AlterSequenceStatement alter ? plan.alter(alter) : plan.drop((DropStatement) statement);
+        if (database.isTransactionActive())
+          owed().back.add(() -> {
+            for (int i = plan.takeBack().size() - 1; i >= 0; i--)
+              plan.takeBack().get(i).run();
           });
         return made;
       }
@@ -917,6 +936,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       case CreateIndexStatement ignored -> "CREATE INDEX";
       case CreateViewStatement ignored -> "CREATE VIEW";
       case CreateTableAsStatement ignored -> "CREATE TABLE AS";
+      case CreateSequenceStatement ignored -> "CREATE SEQUENCE";
+      case AlterSequenceStatement ignored -> "ALTER SEQUENCE";
       case CreateTypeStatement ignored -> "CREATE TYPE";
       case AlterTypeStatement ignored -> "ALTER TYPE";
       case AlterTableStatement ignored -> "ALTER TABLE";
@@ -1060,6 +1081,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         || statement instanceof CreateTableAsStatement || statement instanceof CreateIndexStatement || statement instanceof CreateExtensionStatement
         || statement instanceof CreateViewStatement || statement instanceof CreateTypeStatement
         || statement instanceof AlterTypeStatement || statement instanceof AlterTableStatement || statement instanceof DropStatement
+        || statement instanceof CreateSequenceStatement || statement instanceof AlterSequenceStatement
         || statement instanceof TruncateStatement || statement instanceof MaintenanceStatement
         || statement instanceof DeclareStatement || statement instanceof CloseStatement)
       return List.of();

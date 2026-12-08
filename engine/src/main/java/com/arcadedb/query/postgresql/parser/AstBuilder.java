@@ -29,6 +29,9 @@ import com.arcadedb.query.postgresql.ast.CreateTableStatement;
 import com.arcadedb.query.postgresql.ast.DeleteStatement;
 import com.arcadedb.query.postgresql.ast.AlterTypeStatement;
 import com.arcadedb.query.postgresql.ast.CreateTypeStatement;
+import com.arcadedb.query.postgresql.ast.CreateSequenceStatement;
+import com.arcadedb.query.postgresql.ast.AlterSequenceStatement;
+import com.arcadedb.query.postgresql.ast.SequenceOptions;
 import com.arcadedb.query.postgresql.ast.CreateViewStatement;
 import com.arcadedb.query.postgresql.ast.DropStatement;
 import com.arcadedb.query.postgresql.ast.EmptyStatement;
@@ -59,6 +62,7 @@ import com.arcadedb.query.postgresql.ast.UpdateStatement;
 import com.arcadedb.query.postgresql.ast.WithStatement;
 import com.arcadedb.query.postgresql.ast.WriteStatement;
 import com.arcadedb.query.postgresql.ast.WriteValue;
+import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.postgresql.grammar.PostgreSQLParser;
 import com.arcadedb.query.postgresql.grammar.PostgreSQLParser.*;
 import org.antlr.v4.runtime.ParserRuleContext;
@@ -121,6 +125,10 @@ final class AstBuilder {
       return createView(command.createViewStmt());
     if (stmt instanceof CreateTypeCommandContext command)
       return createType(command.createTypeStmt());
+    if (stmt instanceof CreateSequenceCommandContext command)
+      return createSequence(command.createSequenceStmt());
+    if (stmt instanceof AlterSequenceCommandContext command)
+      return alterSequence(command.alterSequenceStmt());
     if (stmt instanceof AlterTypeCommandContext command)
       return alterType(command.alterTypeStmt());
     if (stmt instanceof AlterTableCommandContext command)
@@ -360,6 +368,82 @@ final class AstBuilder {
         qualifiedName(context.name, context.name.getStart()), columns, query(body), text);
   }
 
+  // ------------------------------------------------------------------------------------------------ CREATE SEQUENCE, ALTER SEQUENCE
+
+  private CreateSequenceStatement createSequence(final CreateSequenceStmtContext context) {
+    return new CreateSequenceStatement(position(context.getStart()), context.NOT() != null,
+        qualifiedName(context.name, context.name.getStart()), sequenceOptions(context.options));
+  }
+
+  private AlterSequenceStatement alterSequence(final AlterSequenceStmtContext context) {
+    return new AlterSequenceStatement(position(context.getStart()), context.EXISTS() != null,
+        qualifiedName(context.name, context.name.getStart()), context.newName == null ? null : name(context.newName),
+        sequenceOptions(context.options));
+  }
+
+  private static long integer(final SignedIntegerContext context) {
+    try {
+      return Long.parseLong(context.getText().startsWith("+") ? context.getText().substring(1) : context.getText());
+    } catch (final NumberFormatException tooBig) {
+      throw new PostgreSQLEvaluationException("22003", "\"" + context.ICONST().getText() + "\" is out of range for type bigint");
+    }
+  }
+
+  private static SequenceOptions sequenceOptions(final List<SequenceOptionContext> written) {
+    String type = null;
+    Long start = null;
+    Long increment = null;
+    Long minimum = null;
+    Long maximum = null;
+    Long cache = null;
+    Boolean cycle = null;
+    boolean noMinimum = false;
+    boolean noMaximum = false;
+    boolean restart = false;
+    Long restartValue = null;
+    final java.util.Set<String> seen = new java.util.HashSet<>();
+    for (final SequenceOptionContext option : written) {
+      final String kind = option.getClass().getSimpleName();
+      final String group = option instanceof SeqNoOptionContext no ? (no.CYCLE() != null ? "cycle" : no.MINVALUE() != null ? "min" : "max")
+          : option instanceof SeqCycleOptionContext ? "cycle" : option instanceof SeqMinOptionContext ? "min"
+          : option instanceof SeqMaxOptionContext ? "max" : kind;
+      if (!seen.add(group))
+        throw new PostgreSQLEvaluationException("42601", "conflicting or redundant options");
+      if (option instanceof SeqAsOptionContext as) {
+        type = switch (as.seqType.getText().toLowerCase(java.util.Locale.ROOT)) {
+          case "smallint", "int2" -> "smallint";
+          case "integer", "int", "int4" -> "integer";
+          case "bigint", "int8" -> "bigint";
+          default -> throw new PostgreSQLEvaluationException("22023", "sequence type must be smallint, integer, or bigint");
+        };
+      } else if (option instanceof SeqStartOptionContext o)
+        start = integer(o.signedInteger());
+      else if (option instanceof SeqIncrementOptionContext o)
+        increment = integer(o.signedInteger());
+      else if (option instanceof SeqMinOptionContext o)
+        minimum = integer(o.signedInteger());
+      else if (option instanceof SeqMaxOptionContext o)
+        maximum = integer(o.signedInteger());
+      else if (option instanceof SeqCacheOptionContext o)
+        cache = integer(o.signedInteger());
+      else if (option instanceof SeqCycleOptionContext)
+        cycle = Boolean.TRUE;
+      else if (option instanceof SeqRestartOptionContext o) {
+        restart = true;
+        restartValue = o.signedInteger() == null ? null : integer(o.signedInteger());
+      } else if (option instanceof SeqNoOptionContext no) {
+        if (no.CYCLE() != null)
+          cycle = Boolean.FALSE;
+        else if (no.MINVALUE() != null)
+          noMinimum = true;
+        else
+          noMaximum = true;
+      } else
+        throw new IllegalStateException("An option the parser did not refuse has no tree: " + option.getText());
+    }
+    return new SequenceOptions(type, start, increment, minimum, noMinimum, maximum, noMaximum, cache, cycle, restart, restartValue);
+  }
+
   // ------------------------------------------------------------------------------------------------ CREATE TYPE, ALTER TYPE
 
   private CreateTypeStatement createType(final CreateTypeStmtContext context) {
@@ -387,7 +471,8 @@ final class AstBuilder {
     return new DropStatement(position(context.getStart()),
         context.kind.getType() == PostgreSQLParser.TABLE ? DropStatement.Kind.TABLE
             : context.kind.getType() == PostgreSQLParser.VIEW ? DropStatement.Kind.VIEW
-            : context.kind.getType() == PostgreSQLParser.TYPE ? DropStatement.Kind.TYPE : DropStatement.Kind.INDEX,
+            : context.kind.getType() == PostgreSQLParser.TYPE ? DropStatement.Kind.TYPE
+            : context.kind.getType() == PostgreSQLParser.SEQUENCE ? DropStatement.Kind.SEQUENCE : DropStatement.Kind.INDEX,
         context.EXISTS() != null, names, context.behavior != null && context.behavior.getType() == PostgreSQLParser.CASCADE);
   }
 

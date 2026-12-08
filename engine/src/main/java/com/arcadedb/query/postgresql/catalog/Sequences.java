@@ -58,6 +58,7 @@ public final class Sequences {
   private static final String  KEY       = "key";
   private static final String  LAST      = "last";
   private static final String  MAXIMUM   = "maximum";
+  private static final String  NAME      = "name";
   private static final String  FUNCTION  = "postgresql_nextval(";
   private static final Pattern DEFAULT   = Pattern.compile("postgresql_nextval\\('([0-9a-f]{32})'\\)");
   private static final int     ATTEMPTS  = 10;
@@ -166,6 +167,11 @@ public final class Sequences {
     final long[] value = new long[1];
     committed(database, () -> {
       final MutableDocument counter = counter(database, key).modify();
+      if (counter.getString(NAME) != null) {
+        value[0] = Named.advance(counter);
+        counter.save();
+        return;
+      }
       final long last = counter.getLong(LAST);
       final long maximum = counter.getLong(MAXIMUM);
       if (last >= maximum)
@@ -189,6 +195,11 @@ public final class Sequences {
   public static long setValue(final Database database, final String key, final String name, final long value, final boolean called) {
     committed(database, () -> {
       final MutableDocument counter = counter(database, key).modify();
+      if (counter.getString(NAME) != null) {
+        Named.set(counter, value, called);
+        counter.save();
+        return;
+      }
       final long maximum = counter.getLong(MAXIMUM);
       if (value < 1 || value > maximum)
         throw new PostgreSQLEvaluationException("22003",
@@ -196,6 +207,133 @@ public final class Sequences {
       counter.set(LAST, called ? value : value - 1).save();
     });
     return value;
+  }
+
+  // ------------------------------------------------------------------------------------------------ sequences of their own
+
+  /**
+   * A sequence made by {@code CREATE SEQUENCE} (fork issue #477): the record of a counter that has a name. Its values follow
+   * PostgreSQL: the first {@code nextval} gives {@code start}, the next ones add {@code increment}, and a bound that is passed
+   * ends in an error, or in the other bound with {@code cycle}.
+   *
+   * @param key       the key of the counter
+   * @param name      the name, as written ({@code s1}) or unquoted-folded
+   * @param type      {@code smallint}, {@code integer} or {@code bigint}
+   * @param last      the last value given, or the value that comes next when {@code called} is false
+   * @param called    whether a value was given since the last restart or {@code setval} with {@code false}
+   */
+  public record Named(String key, String name, String type, long start, long increment, long minimum, long maximum,
+                      boolean cycle, long last, boolean called) {
+
+    /** The smallest value of the type of a sequence. */
+    public static long lowest(final String type) {
+      return switch (type) {
+        case "smallint" -> Short.MIN_VALUE;
+        case "integer" -> Integer.MIN_VALUE;
+        default -> Long.MIN_VALUE;
+      };
+    }
+
+    /** The largest value of the type of a sequence. */
+    public static long highest(final String type) {
+      return switch (type) {
+        case "smallint" -> Short.MAX_VALUE;
+        case "integer" -> Integer.MAX_VALUE;
+        default -> Long.MAX_VALUE;
+      };
+    }
+
+    static Named of(final Document document) {
+      return new Named(document.getString(KEY), document.getString(NAME), document.getString("seqtype"), document.getLong("start"),
+          document.getLong("increment"), document.getLong("minimum"), document.getLong("maximum"),
+          Boolean.TRUE.equals(document.getBoolean("cycle")), document.getLong(LAST), Boolean.TRUE.equals(document.getBoolean("called")));
+    }
+
+    private static void write(final MutableDocument document, final Named named) {
+      document.set(KEY, named.key()).set(NAME, named.name()).set("seqtype", named.type()).set("start", named.start())
+          .set("increment", named.increment()).set("minimum", named.minimum()).set(MAXIMUM, named.maximum())
+          .set("cycle", named.cycle()).set(LAST, named.last()).set("called", named.called());
+    }
+
+    /** The next value, which the record then holds as its last. */
+    static long advance(final MutableDocument counter) {
+      final Named named = of(counter);
+      long next;
+      if (!named.called())
+        next = named.last();
+      else {
+        final long step = named.increment();
+        final long last = named.last();
+        final boolean over = step > 0 ? last > named.maximum() - step : last < named.minimum() - step;
+        next = last + step;
+        if (over || step > 0 && next > named.maximum() || step < 0 && next < named.minimum()) {
+          if (!named.cycle())
+            throw new PostgreSQLEvaluationException("2200H", "nextval: reached " + (step > 0 ? "maximum" : "minimum")
+                + " value of sequence \"" + named.name() + "\" (" + (step > 0 ? named.maximum() : named.minimum()) + ")");
+          next = step > 0 ? named.minimum() : named.maximum();
+        }
+      }
+      counter.set(LAST, next).set("called", true);
+      return next;
+    }
+
+    /** {@code setval}: {@code value} is the last value given when {@code called}, else the next one. */
+    static void set(final MutableDocument counter, final long value, final boolean called) {
+      final Named named = of(counter);
+      if (value < named.minimum() || value > named.maximum())
+        throw new PostgreSQLEvaluationException("22003", "setval: value " + value + " is out of bounds for sequence \""
+            + named.name() + "\" (" + named.minimum() + ".." + named.maximum() + ")");
+      counter.set(LAST, value).set("called", called);
+    }
+  }
+
+  /** Every sequence of its own, in name order. */
+  public static List<Named> named(final Database database) {
+    final List<Named> out = new ArrayList<>();
+    if (database == null || !database.getSchema().existsType(TYPE_NAME))
+      return out;
+    final var iterator = database.iterateType(TYPE_NAME, false);
+    while (iterator.hasNext()) {
+      final Document document = iterator.next().asDocument();
+      if (document.getString(NAME) != null)
+        out.add(Named.of(document));
+    }
+    out.sort(java.util.Comparator.comparing(Named::name));
+    return out;
+  }
+
+  /** The sequence of its own with this name, {@code null} when there is none. */
+  public static Named named(final Database database, final String name) {
+    for (final Named each : named(database))
+      if (each.name().equals(name))
+        return each;
+    return null;
+  }
+
+  /** Makes the sequence, committed at once. */
+  public static void put(final Database database, final Named named) {
+    makeType(database);
+    committed(database, () -> {
+      final IndexCursor found = database.lookupByKey(TYPE_NAME, KEY, named.key());
+      final MutableDocument document = found.hasNext() ? found.next().asDocument().modify() : database.newDocument(TYPE_NAME);
+      Named.write(document, named);
+      document.save();
+    });
+  }
+
+  /** Takes the sequence away. */
+  public static void remove(final Database database, final String key) {
+    drop(database, List.of(key));
+  }
+
+  /** A key for a new sequence of its own. */
+  public static String newKey() {
+    return UUID.randomUUID().toString().replace("-", "");
+  }
+
+  /** The value {@code lastval}-state needs: the last value of the record, read now. */
+  public static Named reread(final Database database, final String key) {
+    return Named.of(counter(database, key));
   }
 
   private static Document counter(final Database database, final String key) {

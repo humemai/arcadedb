@@ -109,7 +109,7 @@ class InformationSchemaTest extends TestHelper {
         + " WHERE table_schema = 'information_schema' ORDER BY table_name")).containsExactly(
         row("check_constraints", "VIEW", "NO"), row("columns", "VIEW", "NO"), row("constraint_column_usage", "VIEW", "NO"),
         row("key_column_usage", "VIEW", "NO"),
-        row("referential_constraints", "VIEW", "NO"), row("schemata", "VIEW", "NO"), row("table_constraints", "VIEW", "NO"),
+        row("referential_constraints", "VIEW", "NO"), row("schemata", "VIEW", "NO"), row("sequences", "VIEW", "NO"), row("table_constraints", "VIEW", "NO"),
         row("tables", "VIEW", "NO"), row("views", "VIEW", "NO"));
   }
 
@@ -201,7 +201,7 @@ class InformationSchemaTest extends TestHelper {
             "character_data", db, "pg_catalog", "varchar", null, null, null, null, "7", "NO", "NO", null, null, null, null, null,
             "NO", "NEVER", null, "NO"));
     assertThat(rows("SELECT count(*) FROM information_schema.columns WHERE table_schema = 'information_schema'"))
-        .containsExactly(row(113L));
+        .containsExactly(row(125L));
   }
 
   @Test

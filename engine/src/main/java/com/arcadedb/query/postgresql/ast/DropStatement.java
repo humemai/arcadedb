@@ -36,7 +36,7 @@ public record DropStatement(SourcePosition position, Kind kind, boolean ifExists
 
   /** The kinds of object that the language drops. */
   public enum Kind {
-    TABLE, INDEX, VIEW, TYPE
+    TABLE, INDEX, VIEW, TYPE, SEQUENCE
   }
 
   public DropStatement {

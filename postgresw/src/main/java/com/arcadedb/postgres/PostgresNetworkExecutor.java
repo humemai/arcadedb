@@ -676,6 +676,7 @@ public class PostgresNetworkExecutor extends Thread {
         // a session's advisory locks end with its connection, the ones of a transaction it left open included
         advisoryLocks.close();
         AdvisoryLocks.clear();
+        com.arcadedb.query.postgresql.SessionSequences.clear();
       }
 
     } finally {
