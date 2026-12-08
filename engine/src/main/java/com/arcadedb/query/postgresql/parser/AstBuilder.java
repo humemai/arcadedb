@@ -1361,6 +1361,19 @@ final class AstBuilder {
           new Expression.Window(position(over.getStart()), partition, order, over.rowsFrame() != null), call.orderBy(),
           call.filter());
     }
+    if (context instanceof WithinGroupCallExprContext e) {
+      // f(args) WITHIN GROUP (ORDER BY keys): the aggregate of the name "f within group", which has the keys as its ORDER BY
+      final Expression.FunctionCall call = (Expression.FunctionCall) functionCall(e.funcApplication(), e.filterClause());
+      final String function = call.name().get(call.name().size() - 1).value().toLowerCase(Locale.ROOT);
+      if (!List.of("percentile_cont", "percentile_disc", "mode").contains(function) || !call.orderBy().isEmpty() || call.distinct())
+        throw Diagnostics.refusal("unsupportedWithinGroup", e.withinGroupClause());
+      final List<SortItem> keys = new ArrayList<>();
+      for (final SortByContext item : e.withinGroupClause().sortClause().items)
+        keys.add(sortItem((SortKeyContext) item));
+      final Name last = call.name().get(call.name().size() - 1);
+      return new Expression.FunctionCall(call.position(), List.of(new Name(last.position(), function + " within group", false)),
+          call.args(), false, false, null, keys, call.filter());
+    }
     if (context instanceof VariadicSpecialExprContext e) {
       final SpecialFunctionKind kind = switch (e.fn.getType()) {
         case PostgreSQLParser.COALESCE -> SpecialFunctionKind.COALESCE;

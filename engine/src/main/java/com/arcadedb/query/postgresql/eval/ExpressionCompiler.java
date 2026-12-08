@@ -270,7 +270,10 @@ public final class ExpressionCompiler {
       return false;
     return switch (call.name().get(call.name().size() - 1).value()) {
       case "count", "sum", "avg", "min", "max", "string_agg", "array_agg", "jsonb_agg", "json_agg", "jsonb_object_agg",
-          "json_object_agg" -> true;
+          "json_object_agg", "bool_and", "bool_or", "every", "bit_and", "bit_or", "bit_xor", "variance", "var_samp", "var_pop",
+          "stddev", "stddev_samp", "stddev_pop", "corr", "covar_pop", "covar_samp", "regr_slope", "regr_intercept", "regr_r2",
+          "regr_count", "regr_avgx", "regr_avgy", "regr_sxx", "regr_syy", "regr_sxy", "any_value", "percentile_cont within group",
+          "percentile_disc within group", "mode within group" -> true;
       default -> false;
     };
   }
@@ -279,10 +282,8 @@ public final class ExpressionCompiler {
   private static final int MAX_VARCHAR_LENGTH = 10_485_760;
 
   /** Aggregates of PostgreSQL that the language does not have: refused with {@code 0A000}, not reported as unknown functions. */
-  private static final java.util.Set<String> UNSUPPORTED_AGGREGATES = java.util.Set.of("bool_and", "bool_or", "every",
-      "bit_and", "bit_or", "bit_xor", "stddev",
-      "stddev_pop", "stddev_samp", "variance", "var_pop", "var_samp", "corr", "covar_pop", "covar_samp", "mode",
-      "percentile_cont", "percentile_disc");
+  private static final java.util.Set<String> UNSUPPORTED_AGGREGATES = java.util.Set.of("mode", "percentile_cont",
+      "percentile_disc");
 
   /** Whether the expression has an aggregate function call anywhere in it. */
   public static boolean containsAggregate(final Expression expression) {

@@ -1854,8 +1854,14 @@ public class SelectPlanner {
 
   /** Types an aggregate call (a grouping query's, or a window aggregate's) against the compiler of its input row. */
   static SelectPlan.AggregateSpec aggregateSpec(final Expression.FunctionCall call, final ExpressionCompiler inputCompiler) {
-    final String name = call.name().get(call.name().size() - 1).value();
+    final String written = call.name().get(call.name().size() - 1).value();
+    final String name = written.endsWith(" within group") ? written.substring(0, written.length() - " within group".length()) : written;
     final SelectPlan.AggregateSpec spec = switch (name) {
+      case "bool_and", "bool_or", "every", "bit_and", "bit_or", "bit_xor", "variance", "var_samp", "var_pop", "stddev",
+          "stddev_samp", "stddev_pop", "any_value" -> oneArgumentStatistic(name, call, inputCompiler);
+      case "corr", "covar_pop", "covar_samp", "regr_slope", "regr_intercept", "regr_r2", "regr_count", "regr_avgx", "regr_avgy",
+          "regr_sxx", "regr_syy", "regr_sxy" -> twoArgumentStatistic(name, call, inputCompiler);
+      case "percentile_cont", "percentile_disc", "mode" -> orderedSetSpec(name, call, inputCompiler);
       case "string_agg" -> stringAggSpec(call, inputCompiler);
       case "array_agg", "jsonb_agg", "json_agg" -> listAggSpec(name, call, inputCompiler);
       case "json_object_agg", "jsonb_object_agg" -> objectAggSpec(name, call, inputCompiler);
@@ -1886,6 +1892,99 @@ public class SelectPlanner {
       orderings.add(Comparison.ordering(keys[i].type(), item.direction() == SortItem.Direction.DESC, nullsFirst));
     }
     return filter == null && keys.length == 0 ? spec : spec.with(filter, keys, orderings);
+  }
+
+  /** {@code bool_and}, {@code bit_and}, {@code variance}, {@code stddev}, {@code any_value} and the like: one argument. */
+  private static SelectPlan.AggregateSpec oneArgumentStatistic(final String name, final Expression.FunctionCall call,
+      final ExpressionCompiler inputCompiler) {
+    if (call.star() || call.args().size() != 1)
+      throw PostgreSQLEvaluationException.noFunction(name, inputCompiler.argumentTypes(call));
+    final Evaluable argument = inputCompiler.resolveOutput(inputCompiler.compile(call.args().get(0)));
+    final PgType type = argument.type();
+    final PgType result;
+    switch (name) {
+    case "bool_and", "bool_or", "every":
+      if (type != PgType.BOOL)
+        throw PostgreSQLEvaluationException.noFunction(name, type);
+      result = PgType.BOOL;
+      break;
+    case "bit_and", "bit_or", "bit_xor":
+      if (!type.isInteger())
+        throw PostgreSQLEvaluationException.noFunction(name, type);
+      result = type;
+      break;
+    case "any_value":
+      if (type == PgType.UNKNOWN)
+        throw new PostgreSQLEvaluationException("42725", "function any_value(unknown) is not unique. Hint: Could not choose a best"
+            + " candidate function. You might need to add explicit type casts.");
+      result = type;
+      break;
+    default:
+      if (type.isInteger() || type == PgType.NUMERIC)
+        result = PgType.NUMERIC;
+      else if (type.isFloat())
+        result = PgType.FLOAT8;
+      else
+        throw PostgreSQLEvaluationException.noFunction(name, type);
+    }
+    return new SelectPlan.AggregateSpec(name, type, result, name.equals("any_value") ? argument.typeName() : result.typeName(), argument,
+        call.distinct(), null, null, new Evaluable[0], List.of());
+  }
+
+  /** {@code corr(Y, X)}, {@code covar_*}, and {@code regr_*}: two numbers per row; the second is the delimiter of the spec. */
+  private static SelectPlan.AggregateSpec twoArgumentStatistic(final String name, final Expression.FunctionCall call,
+      final ExpressionCompiler inputCompiler) {
+    if (call.star() || call.args().size() != 2)
+      throw PostgreSQLEvaluationException.noFunction(name, inputCompiler.argumentTypes(call));
+    final Evaluable y = inputCompiler.resolveOutput(inputCompiler.compile(call.args().get(0)));
+    final Evaluable x = inputCompiler.resolveOutput(inputCompiler.compile(call.args().get(1)));
+    if (!y.type().isNumber() || !x.type().isNumber())
+      throw PostgreSQLEvaluationException.noFunction(name, y.type(), x.type());
+    if (call.distinct())
+      throw new PostgreSQLFeatureNotSupportedException(name + "(DISTINCT ...) is not supported",
+          "Make the rows distinct in a subquery in FROM, and aggregate its rows");
+    return new SelectPlan.AggregateSpec(name, y.type(), name.equals("regr_count") ? PgType.INT8 : PgType.FLOAT8, y, false, x);
+  }
+
+  /**
+   * {@code percentile_cont(p) WITHIN GROUP (ORDER BY v)}: {@code double precision} of numbers, {@code interval} of intervals;
+   * {@code percentile_disc(p)}: the type of {@code v}; {@code mode()}: the type of {@code v}. The value is the argument of the
+   * specification, the fraction its second argument, and the sort key of the group its {@code ORDER BY}.
+   */
+  private static SelectPlan.AggregateSpec orderedSetSpec(final String name, final Expression.FunctionCall call,
+      final ExpressionCompiler inputCompiler) {
+    final boolean mode = name.equals("mode");
+    if (call.star() || call.args().size() != (mode ? 0 : 1) || call.orderBy().size() != 1)
+      throw PostgreSQLEvaluationException.noFunction(name, inputCompiler.argumentTypes(call));
+    final Evaluable value = inputCompiler.resolveOutput(inputCompiler.compile(call.orderBy().get(0).expression()));
+    final PgType type = value.type();
+    Evaluable fraction = null;
+    if (!mode) {
+      fraction = inputCompiler.resolveOutput(inputCompiler.compile(call.args().get(0)));
+      if (fraction.type() == PgType.ARRAY)
+        throw new PostgreSQLFeatureNotSupportedException(name + " with an array of fractions is not supported",
+            "Call it once for each fraction");
+      if (!fraction.type().isNumber() && fraction.type() != PgType.UNKNOWN)
+        throw PostgreSQLEvaluationException.noFunction(name, fraction.type());
+      if (fraction.type() == PgType.UNKNOWN)
+        throw new PostgreSQLEvaluationException("42725", "function " + name + "(unknown) is not unique. Hint: Could not choose a"
+            + " best candidate function. You might need to add explicit type casts.");
+    }
+    final PgType result;
+    if (name.equals("percentile_cont")) {
+      if (type.isNumber())
+        result = PgType.FLOAT8;
+      else if (type == PgType.INTERVAL)
+        result = PgType.INTERVAL;
+      else
+        throw PostgreSQLEvaluationException.noFunction(name, PgType.FLOAT8, type);
+    } else {
+      if (!Comparison.isComparable(type))
+        throw PostgreSQLEvaluationException.noFunction(name, type);
+      result = type;
+    }
+    return new SelectPlan.AggregateSpec(name, type, result, result == PgType.FLOAT8 || result == PgType.INTERVAL ? result.typeName()
+        : value.typeName(), value, false, fraction, null, new Evaluable[0], List.of());
   }
 
   /** Whether a sort key of an aggregate is one of its arguments: the same expression, or the same column written another way. */
@@ -2177,8 +2276,11 @@ public class SelectPlanner {
     // a subscript keeps the name of what it subscripts
     if (expression instanceof Expression.Subscript subscript)
       return outputName(subscript.base());
-    if (expression instanceof Expression.FunctionCall call)
-      return call.name().get(call.name().size() - 1).value();
+    if (expression instanceof Expression.FunctionCall call) {
+      // the column of percentile_cont(0.5) WITHIN GROUP (...) is named percentile_cont
+      final String function = call.name().get(call.name().size() - 1).value();
+      return function.endsWith(" within group") ? function.substring(0, function.length() - " within group".length()) : function;
+    }
     if (expression instanceof Expression.SpecialFunction special)
       return special.kind().name().toLowerCase(Locale.ROOT);
     if (expression instanceof Expression.Case when)

@@ -467,7 +467,7 @@ class StatementParserTest {
         new String[] { "SELECT ROW(1, 2)", "ROW is not supported" },
         new String[] { "SELECT (1, 2)", "A row constructor is not supported" },
         new String[] { "SELECT count(*) OVER w FROM t", "OVER W is not supported by the postgresql language (line 1, column 17)" },
-        new String[] { "SELECT mode() WITHIN GROUP (ORDER BY a) FROM t", "WITHIN GROUP is not supported" },
+        new String[] { "SELECT string_agg(a, ',') WITHIN GROUP (ORDER BY a) FROM t", "WITHIN GROUP is not supported" },
         new String[] { "SELECT 1 INTO t", "SELECT INTO is not supported" },
         new String[] { "SELECT 1 FROM t WINDOW w AS ()", "A WINDOW clause is not supported" },
         new String[] { "SELECT 1 FOR UPDATE", "A locking clause (FOR UPDATE and the others) is not supported by the postgresql language (line 1, column 10)" },
@@ -515,7 +515,6 @@ class StatementParserTest {
    */
   @ParameterizedTest
   @ValueSource(strings = { "SELECT * FROM t TABLESAMPLE SYSTEM (10)", "SELECT B'101'", "SELECT x::bit(3)",
-      "SELECT mode() WITHIN GROUP (ORDER BY a) FROM t",
       "CREATE FUNCTION f() RETURNS int AS 'select 1' LANGUAGE sql",
       "GRANT SELECT ON t TO u", "DROP SEQUENCE s", "LISTEN c", "ALTER TABLE t ALTER COLUMN c RESTART" })
   void theRefusalsThatNameNoWayOut(final String text) {
@@ -524,7 +523,7 @@ class StatementParserTest {
 
   /** Every other refusal of {@link #refusals()} and each statement of the language's DDL says what to write instead. */
   @ParameterizedTest
-  @ValueSource(strings = { "CREATE SEQUENCE a", "CREATE TEMP TABLE t (a int)", "DROP INDEX CONCURRENTLY i",
+  @ValueSource(strings = { "SELECT string_agg(a, ',') WITHIN GROUP (ORDER BY a) FROM t", "CREATE SEQUENCE a", "CREATE TEMP TABLE t (a int)", "DROP INDEX CONCURRENTLY i",
       "SET search_path = x",
       "WITH x AS (MERGE INTO t USING s ON t.a = s.a WHEN MATCHED THEN DELETE) SELECT 1",
       "SELECT * FROM (WITH x AS (DELETE FROM t RETURNING a) SELECT a FROM x) s", "TABLE t", "EXPLAIN ANALYZE SELECT 1",

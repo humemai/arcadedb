@@ -66,10 +66,6 @@ class NotSupportedFunctionTest extends TestHelper {
       // a cast written as a call, to a type that the language lacks
       "SELECT regrole('x')",
       // aggregates and window functions
-      "SELECT regr_count(1, 2) FROM person",
-      "SELECT regr_count(DISTINCT 1, 2) FROM person",
-      "SELECT regr_count(1, 2) OVER () FROM person",
-      "SELECT stddev(age) OVER () FROM person",
       "SELECT rank(1) OVER () FROM person",
       // functions that the language has, with types that only PostgreSQL's function takes
       "SELECT substr('a'::bytea, 1, 1)",
