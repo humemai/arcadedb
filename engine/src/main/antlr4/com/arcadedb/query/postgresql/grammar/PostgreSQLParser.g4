@@ -1053,6 +1053,7 @@ cExpr
   | caseExpr                                                                   # caseExprAlt
   | CAST LPAREN aExpr AS typename RPAREN                                       # castExpr
   | funcApplication filterClause? overClause                                   # windowCallExpr
+  | funcApplication withinGroupClause filterClause?                             # withinGroupCallExpr
   | funcApplication filterClause? unsupportedFunctionSuffix?                   # functionCallExpr
   | fn=(COALESCE | GREATEST | LEAST) LPAREN exprList RPAREN                    # variadicSpecialExpr
   | NULLIF LPAREN l=aExpr COMMA r=aExpr RPAREN                                 # nullIfExpr
@@ -1081,6 +1082,11 @@ unsupportedRowComma
   ;
 
 // FILTER (WHERE condition) of an aggregate (filter_clause of gram.y), fork issue #234
+// the ordered-set aggregates: percentile_cont, percentile_disc and mode (fork issue #484)
+withinGroupClause
+  : WITHIN GROUP LPAREN sortClause RPAREN
+  ;
+
 filterClause
   : FILTER LPAREN WHERE aExpr RPAREN
   ;

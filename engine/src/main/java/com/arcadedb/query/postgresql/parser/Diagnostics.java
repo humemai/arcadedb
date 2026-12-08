@@ -69,6 +69,7 @@ final class Diagnostics {
       Map.entry("unsupportedRowComma", "A row constructor"),
       Map.entry("unsupportedSubscript", "A subscript"),
       Map.entry("unsupportedNamedArg", "A named argument"),
+      Map.entry("unsupportedWithinGroup", "WITHIN GROUP"),
       Map.entry("unsupportedVariadic", "VARIADIC"),
       Map.entry("unsupportedSimilarEscape", "SUBSTRING with SIMILAR"),
       Map.entry("unsupportedBitString", "A bit string constant"),
@@ -216,6 +217,7 @@ final class Diagnostics {
       case "unsupportedQuantifiedComparison" -> "Write ANY or ALL after a comparison: =, <>, <, <=, > or >=";
       case "unsupportedIndirection", "unsupportedSubscript" -> "Select the whole value and read the field or element in your program";
       case "unsupportedRowComma" -> "Compare the columns one by one, as in a < $1 OR (a = $1 AND b < $2)";
+      case "unsupportedWithinGroup" -> "Only percentile_cont, percentile_disc and mode take WITHIN GROUP (ORDER BY ...)";
       case "unsupportedNamedArg" -> "Pass the arguments by position; an interval is written interval '3 days'";
       case "unsupportedVariadic" -> "Pass the values one by one";
       case "unsupportedSimilarEscape" -> "Use substring(value FROM start FOR length), or match with LIKE";

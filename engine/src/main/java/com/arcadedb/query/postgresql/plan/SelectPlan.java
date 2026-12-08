@@ -502,6 +502,8 @@ public final class SelectPlan implements QueryPlan {
 
     /** The accumulator of an aggregate over its rows as they come, without {@code DISTINCT}. */
     private static Accumulator plain(final AggregateSpec spec) {
+      if (StatisticalAggregates.handles(spec.name()))
+        return StatisticalAggregates.create(spec);
       return switch (spec.name()) {
         case "count" -> new Accumulator() {
           private long count;

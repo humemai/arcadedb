@@ -173,8 +173,8 @@ class IlikeAndStringAggTest extends TestHelper {
 
   @Test
   void aggregatesTheLanguageDoesNotHaveAreRefusedAsNotSupported() {
-    assertState("SELECT bool_and(age > 1) FROM person", "0A000");
-    assertState("SELECT every(age > 1) FROM person", "0A000");
+    assertState("SELECT mode(age) FROM person", "0A000");
+    assertState("SELECT percentile_cont(0.5) FROM person", "0A000");
     assertState("SELECT no_such_aggregate(name) FROM person", "42883");
   }
 }
