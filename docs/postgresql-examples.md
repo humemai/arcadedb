@@ -53,7 +53,7 @@ The page starts from the nine tasks of the timed study on fork issue #13, with s
 | FULL JOIN on a value | no `sql` query | none | `sql` |
 | Window functions over a partition | no `sql` query | none | `sql` |
 | Running totals with the default frame and a ROWS frame | no `sql` query | none | `sql` |
-| A moving window frame | no `sql` query | `postgresql` | `sql` |
+| A moving window frame | no `sql` query | none | `sql` |
 | Reading an array and a jsonb value | same | none | none |
 | Filtering on an element of an array | different | none | none |
 | Filtering on a field of a jsonb value | different | none | none |
@@ -1019,7 +1019,7 @@ Result:
 
 ### A moving window frame
 
-The prototype refuses a frame with an offset. openCypher adds the row before by its position in the ordered list.
+A frame with an offset holds the rows around the current one. openCypher adds the row before by its position in the ordered list.
 
 ArcadeDB `postgresql`, PostgreSQL 18:
 
@@ -1055,12 +1055,6 @@ Result:
 | Cy | 500 |
 | Di | 700 |
 | Ed | 900 |
-
-Result, ArcadeDB `postgresql` (differs):
-
-| SQLSTATE |
-| --- |
-| 0A000 |
 
 ## Documents, arrays and vectors
 
