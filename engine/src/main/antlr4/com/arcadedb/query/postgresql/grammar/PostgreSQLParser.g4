@@ -990,6 +990,7 @@ aExpr
   | l=aExpr op=(LT | GT | EQ | LE | GE | NE) quantifier=(ANY | SOME | ALL) LPAREN selectStmt RPAREN   # quantifiedSubqueryExpr
   | l=aExpr op=(LT | GT | EQ | LE | GE | NE) quantifier=(ANY | SOME | ALL) LPAREN r=aExpr RPAREN      # quantifiedArrayExpr
   | aExpr unsupportedQuantifiedComparison                                     # unsupportedQuantifiedExpr
+  | l=aExpr OVERLAPS r=aExpr                                                  # overlapsExpr
   | l=aExpr op=(LT | GT | EQ | LE | GE | NE) r=aExpr                          # comparisonExpr
   | aExpr IS NOT? NULL                                                        # isNullExpr
   | aExpr op=(ISNULL | NOTNULL)                                               # isNullPostfixExpr

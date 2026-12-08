@@ -3075,6 +3075,8 @@ public final class ExpressionCompiler {
       if (args.length != 2 || !args[0].type().isNumber() || !args[1].type().isNumber())
         throw PostgreSQLEvaluationException.noFunction(name, types(args));
       return numericArithmetic(Expression.BinaryOperator.POWER, args[0], args[1]);
+    case "overlaps":
+      return overlaps(name, args);
     case "extract":
     case "date_part":
       return extract(name, args);
@@ -3195,6 +3197,92 @@ public final class ExpressionCompiler {
         return null;
       return matcher.groupCount() > 0 ? matcher.group(1) : matcher.group();
     });
+  }
+
+  /**
+   * {@code (start1, end1) OVERLAPS (start2, end2)} as the call {@code overlaps(start1, end1, start2, end2)} (fork issue #499), on
+   * dates and timestamps. Either end may be an interval, which is added to the start. The rules of {@code overlaps_timestamp}: the
+   * two ends of a period are put in order, and a period that only touches the other does not overlap it, except when both start at the same
+   * moment. A {@code NULL} gives {@code NULL} unless the other values already decide the answer.
+   */
+  private Evaluable overlaps(final String name, final Evaluable[] args) {
+    if (args.length != 4)
+      throw PostgreSQLEvaluationException.noFunction(name, types(args));
+    boolean zoned = false;
+    for (int i = 0; i < 4; i++) {
+      final PgType type = args[i].type();
+      final boolean ok = type.isDateTime() || type == PgType.UNKNOWN || (i % 2 == 1 && type == PgType.INTERVAL);
+      if (!ok)
+        throw PostgreSQLEvaluationException.noFunction(name, types(args));
+      zoned |= type == PgType.TIMESTAMPTZ;
+    }
+    final PgType moment = zoned ? PgType.TIMESTAMPTZ : PgType.TIMESTAMP;
+    final Evaluable[] a = new Evaluable[4];
+    final boolean[] interval = new boolean[4];
+    for (int i = 0; i < 4; i++) {
+      interval[i] = args[i].type() == PgType.INTERVAL;
+      a[i] = interval[i] ? args[i] : require(args[i], moment, name, args);
+    }
+    return new Evaluable.Node(PgType.BOOL, row -> {
+      final Long[] at = new Long[4];
+      for (int pair = 0; pair < 4; pair += 2) {
+        final Object start = a[pair].eval(row);
+        final Object end = a[pair + 1].eval(row);
+        at[pair] = start == null ? null : timestampMicros(start);
+        if (end == null || interval[pair + 1] && start == null)
+          at[pair + 1] = null;
+        else if (interval[pair + 1]) {
+          final PgInterval by = (PgInterval) end;
+          at[pair + 1] = timestampMicros(start instanceof OffsetDateTime instant ? PgInterval.add(instant, by, false)
+              : PgInterval.add((LocalDateTime) start, by, false));
+        } else
+          at[pair + 1] = timestampMicros(end);
+      }
+      return overlapsResult(at[0], at[1], at[2], at[3]);
+    }, a);
+  }
+
+  /** {@code overlaps_timestamp} of {@code timestamp.c}, over the microseconds of the four values. */
+  private static Boolean overlapsResult(Long ts1, Long te1, Long ts2, Long te2) {
+    if (ts1 == null) {
+      if (te1 == null)
+        return null;
+      ts1 = te1;
+      te1 = null;
+    } else if (te1 != null && ts1 > te1) {
+      final Long swap = ts1;
+      ts1 = te1;
+      te1 = swap;
+    }
+    if (ts2 == null) {
+      if (te2 == null)
+        return null;
+      ts2 = te2;
+      te2 = null;
+    } else if (te2 != null && ts2 > te2) {
+      final Long swap = ts2;
+      ts2 = te2;
+      te2 = swap;
+    }
+    if (ts1 > ts2) {
+      if (te2 == null)
+        return null;
+      if (ts1 < te2)
+        return true;
+      if (te1 == null)
+        return null;
+      return te1 < te2;
+    }
+    if (ts1 < ts2) {
+      if (te1 == null)
+        return null;
+      if (ts2 < te1)
+        return true;
+      if (te2 == null)
+        return null;
+      return te2 < te1;
+    }
+    return te1 == null || te2 == null ? null : Boolean.TRUE;
   }
 
   private Evaluable round(final String name, final Evaluable[] args) {

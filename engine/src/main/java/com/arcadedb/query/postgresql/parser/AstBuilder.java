@@ -1144,6 +1144,19 @@ final class AstBuilder {
         return RowComparisons.compare(position(e.op), comparison(e.op), expressions(left.items), expressions(right.items), e.op);
       return binary(comparison(e.op), e.op, expression(e.l), expression(e.r));
     }
+    if (context instanceof OverlapsExprContext e) {
+      // (a, b) OVERLAPS (c, d) is the call overlaps(a, b, c, d), as PostgreSQL's grammar makes it (fork issue #499)
+      final ImplicitRowExprContext left = row(e.l);
+      final ImplicitRowExprContext right = row(e.r);
+      if (left == null || left.items.size() != 2)
+        throw Diagnostics.syntaxError("wrong number of parameters on left side of OVERLAPS expression", e.OVERLAPS().getSymbol());
+      if (right == null || right.items.size() != 2)
+        throw Diagnostics.syntaxError("wrong number of parameters on right side of OVERLAPS expression", e.OVERLAPS().getSymbol());
+      final SourcePosition at = position(e.OVERLAPS().getSymbol());
+      final List<Expression> arguments = new ArrayList<>(expressions(left.items));
+      arguments.addAll(expressions(right.items));
+      return new Expression.FunctionCall(at, List.of(new Name(at, "overlaps", false)), arguments, false, false);
+    }
     if (context instanceof IsDistinctExprContext e)
       return new Expression.BinaryOp(position(e.getStart()),
           has(e, PostgreSQLParser.NOT) ? Expression.BinaryOperator.IS_NOT_DISTINCT_FROM : Expression.BinaryOperator.IS_DISTINCT_FROM,
