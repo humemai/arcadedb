@@ -1,0 +1,1668 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.query.postgresql.plan;
+
+import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.Document;
+import com.arcadedb.database.Identifiable;
+import com.arcadedb.database.MutableDocument;
+import com.arcadedb.database.RID;
+import com.arcadedb.database.Record;
+import com.arcadedb.exception.DuplicatedKeyException;
+import com.arcadedb.graph.Edge;
+import com.arcadedb.graph.MutableEdge;
+import com.arcadedb.graph.Vertex;
+import com.arcadedb.index.ConsistentKeyLookup;
+import com.arcadedb.index.IndexCursor;
+import com.arcadedb.index.TypeIndex;
+import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
+import com.arcadedb.query.postgresql.PostgreSQLReferenceException;
+import com.arcadedb.query.postgresql.ast.DeleteStatement;
+import com.arcadedb.query.postgresql.ast.Expression;
+import com.arcadedb.query.postgresql.ast.InsertStatement;
+import com.arcadedb.query.postgresql.ast.MergeStatement;
+import com.arcadedb.query.postgresql.ast.Name;
+import com.arcadedb.query.postgresql.ast.SelectItem;
+import com.arcadedb.query.postgresql.ast.SelectStatement;
+import com.arcadedb.query.postgresql.ast.TableReference;
+import com.arcadedb.query.postgresql.ast.UpdateStatement;
+import com.arcadedb.query.postgresql.ast.WriteStatement;
+import com.arcadedb.query.postgresql.ast.WriteValue;
+import com.arcadedb.query.postgresql.catalog.Column;
+import com.arcadedb.query.postgresql.catalog.Identifier;
+import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
+import com.arcadedb.query.postgresql.catalog.Table;
+import com.arcadedb.query.postgresql.catalog.Views;
+import com.arcadedb.query.postgresql.eval.Evaluable;
+import com.arcadedb.query.postgresql.eval.ExpressionCompiler;
+import com.arcadedb.query.postgresql.eval.Parameters;
+import com.arcadedb.query.postgresql.eval.PgType;
+import com.arcadedb.query.postgresql.eval.TransactionClock;
+import com.arcadedb.query.postgresql.catalog.ClockDefault;
+import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
+import com.arcadedb.query.postgresql.plan.infoschema.InformationSchema;
+import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.ResultInternal;
+import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.EdgeType;
+import com.arcadedb.schema.Property;
+import com.arcadedb.security.SecurityHelper;
+
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.function.Function;
+import java.util.Set;
+
+/**
+ * Turns an {@code INSERT}, an {@code UPDATE} or a {@code DELETE} on a document or a vertex table into a {@link WritePlan}
+ * (fork issue #29). The rows are the records of the type: nothing is copied or converted, and the table view is written through
+ * the same records that {@code sql} and Cypher read.
+ *
+ * <ul>
+ * <li><b>INSERT</b> creates one record per row of {@code VALUES} or of the {@code SELECT}. A column that is not given, or given as
+ * {@code DEFAULT}, takes the default of its property, else it is absent, which reads as {@code NULL}; an explicit {@code NULL} is
+ * not replaced by the default. The record id column {@code rid} is never settable ({@code 428C9}; a property of the user is an
+ * ordinary column and is set like any other, one named {@code id} included), a column that the table does not have is
+ * {@code 42703}, a property that is {@code NOTNULL} or {@code MANDATORY} and has no value is {@code 23502}, a unique index that
+ * already holds the key is {@code 23505}, and a {@code LINK} that does not name an existing record of its type is {@code 23503}.</li>
+ * <li><b>UPDATE</b> and <b>DELETE</b> find their rows with the access path of the read side ({@link SelectPlanner}: the record id
+ * for {@code id = ...}, an index for {@code column = ...}, else a scan of the type, with its subtypes unless {@code ONLY}), and
+ * keep the whole {@code WHERE} clause as a filter, so the path never changes the answer. The rows are found first and changed
+ * after, so a statement sees the table as it was when it started. A vertex that is deleted takes its edges with it, as in
+ * ArcadeDB, which is what {@code ON DELETE CASCADE} does.</li>
+ * <li><b>ON CONFLICT</b> on an {@code INSERT} (document, vertex, and regular edge tables) is the upsert: a row that would break a
+ * unique index is skipped ({@code DO NOTHING}) or changes the row that is there ({@code DO UPDATE}, which reads that row by the table name or its
+ * alias and the proposed one as {@code EXCLUDED}); see {@link Upsert}.</li>
+ * <li>An edge table is written through its two endpoint columns. {@code INSERT} creates one edge between the vertices named by
+ * {@code source_id} and {@code target_id}, both required (else {@code 23502}), both an existing vertex (else {@code 23503}), and
+ * for a type with declared endpoint tables a vertex of that table; an end that refers to a key (fork issue #213) names the vertex
+ * by the key, and the rules of the reference hold for the writes of the referenced table ({@link LinkKeys}); the edge properties are
+ * given as for any record. A
+ * lightweight edge type is written the same way and keeps no record, so it has no property to give. {@code UPDATE} changes edge
+ * properties only: {@code source_id} and {@code target_id} are {@code 0A000} with the hint to delete the edge and insert it
+ * again, and the record id column is {@code 428C9}. {@code DELETE} deletes the edges.</li>
+ * </ul>
+ * The answer is the number of rows in the column {@code count}, or the rows of {@code RETURNING}; see
+ * {@link PostgreSQLResultSet#affectedRows()}.
+ */
+public final class WritePlanner {
+  /** The value of a {@code DEFAULT} between the slots of a row. */
+  private static final Object DEFAULT = new Object();
+
+  private static final List<PostgreSQLResultSet.Column> COUNT_COLUMN = List.of(new PostgreSQLResultSet.Column("count", "int8"));
+
+  /** One value of a row of {@code VALUES}: an expression of no row, or {@code null} for {@code DEFAULT}, and the type it counts as. */
+  private record Slot(Evaluable value, PgType type) {
+  }
+
+  /** The columns and the expressions of a {@code RETURNING} list. */
+  private record Returning(List<PostgreSQLResultSet.Column> columns, List<Evaluable> outputs, int xmaxSlot) {
+    Returning(final List<PostgreSQLResultSet.Column> columns, final List<Evaluable> outputs) {
+      this(columns, outputs, -1);
+    }
+
+    boolean present() {
+      return !outputs.isEmpty();
+    }
+  }
+
+  /** A row of an {@code UPDATE} or a {@code DELETE} that the {@code WHERE} clause let through, with what it will be set to. */
+  private record Match(Document record, Object[] values) {
+  }
+
+  /** A row of an {@code INSERT} on an edge table: the values of its two ends and the properties of its edge. */
+  private record NewEdge(Object source, Object target, Map<String, Object> properties) {
+  }
+
+  private final Database           database;
+  private final Parameters         parameters;
+  private final SelectPlanner      selectPlanner;
+  private final RelationalCatalog  catalog;
+  /** The rules of the ends of link tables that refer to a key (fork issue #213). */
+  private final LinkKeys           linkKeys;
+  /** The rows that the other writes of the same {@code WITH} wrote, {@code null} for a statement of its own (fork issue #381). */
+  private final StatementChanges   changes;
+
+  public WritePlanner(final Database database, final Parameters parameters) {
+    this(database, RelationalCatalog.of(database), parameters);
+  }
+
+  /** A planner over a catalog that the caller keeps while the schema does not change (fork issue #88). */
+  public WritePlanner(final Database database, final RelationalCatalog catalog, final Parameters parameters) {
+    this.database = database;
+    this.parameters = parameters;
+    this.selectPlanner = new SelectPlanner(database, catalog, parameters);
+    this.catalog = selectPlanner.catalog();
+    this.linkKeys = new LinkKeys(this.catalog);
+    this.changes = null;
+  }
+
+  /**
+   * A planner of a write inside a {@code WITH} (fork issue #381): its queries read the names of the {@code WITH} that the planner
+   * of the select side knows, and it skips and refuses rows by what the other writes of the statement wrote.
+   */
+  WritePlanner(final Database database, final SelectPlanner selectPlanner, final Parameters parameters,
+      final StatementChanges changes) {
+    this.database = database;
+    this.parameters = parameters;
+    this.selectPlanner = selectPlanner;
+    this.catalog = selectPlanner.catalog();
+    this.linkKeys = new LinkKeys(this.catalog);
+    this.changes = changes;
+  }
+
+  public WritePlan plan(final WriteStatement statement) {
+    if (statement instanceof InsertStatement insert) {
+      final Table table = resolveTable(insert.table(), "INSERT");
+      final String written = insert.table().name().get(insert.table().name().size() - 1).value();
+      // RETURNING and ON CONFLICT read the table
+      if (insert.onConflict() == null && insert.returning().isEmpty())
+        return ReadPermission.withoutDescribing(database, table.name(), written, "42", () -> insert(insert));
+      SecurityHelper.requireReadOfTable((DatabaseInternal) database, table.documentType(), true, written);
+      return insert(insert);
+    }
+    if (statement instanceof UpdateStatement update)
+      return update(update);
+    if (statement instanceof MergeStatement merge) {
+      // the join reads the table
+      final Table table = resolveTable(merge.table(), "MERGE");
+      SecurityHelper.requireReadOfTable((DatabaseInternal) database, table.documentType(), true,
+          merge.table().name().get(merge.table().name().size() - 1).value());
+      return merge(merge);
+    }
+    return delete((DeleteStatement) statement);
+  }
+
+  // ------------------------------------------------------------------------------------------------ the table
+
+  private static Identifier identifier(final Name name) {
+    return new Identifier(name.value(), name.quoted());
+  }
+
+  private Table resolveTable(final TableReference.Table reference, final String verb) {
+    final List<Name> name = reference.name();
+    if (InformationSchema.resolve(reference, catalog, database) != null)
+      throw new PostgreSQLEvaluationException("55000", "cannot change view \"" + name.get(name.size() - 1).value() + "\"");
+    final String written = name.get(name.size() - 1).value();
+    if ((name.size() == 1 || catalog.isSchema(identifier(name.get(0)))) && Views.find(database, written) != null)
+      throw new PostgreSQLEvaluationException("55000", (switch (verb) {
+        case "INSERT" -> "cannot insert into view \"" + written + "\"";
+        case "UPDATE" -> "cannot update view \"" + written + "\"";
+        case "DELETE" -> "cannot delete from view \"" + written + "\"";
+        default -> "cannot change view \"" + written + "\"";
+      }) + ". Hint: A view is read only: write to the table that the view reads");
+    final Table table = name.size() == 1 ? catalog.table(identifier(name.get(0)))
+        : catalog.table(identifier(name.get(0)), identifier(name.get(1)));
+    // an UPDATE and a DELETE read the rows they change (fork issue #361)
+    if (!"INSERT".equals(verb))
+      SecurityHelper.requireReadOfTable((DatabaseInternal) database, table.documentType(), !reference.only(),
+          name.get(name.size() - 1).value());
+    return table;
+  }
+
+  private static String relationOf(final TableReference.Table reference, final Table table) {
+    return reference.alias() != null ? reference.alias().value() : table.name();
+  }
+
+  // ------------------------------------------------------------------------------------------------ INSERT
+
+  private WritePlan insert(final InsertStatement insert) {
+    final Table table = resolveTable(insert.table(), "INSERT");
+    final TableSource shape = new TableSource(database, table, relationOf(insert.table(), table), false);
+    final ExpressionCompiler constants = new ExpressionCompiler(new RelationScope(List.of(), catalog, selectPlanner.subqueries()), parameters);
+
+    final List<Column> targets = new ArrayList<>();
+    for (final Name name : insert.columns()) {
+      final Column column = table.column(identifier(name));
+      if (targets.contains(column))
+        throw new PostgreSQLEvaluationException("42701", "column \"" + column.name() + "\" specified more than once");
+      targets.add(column);
+    }
+    final boolean explicitColumns = !targets.isEmpty();
+
+    final List<String> steps = new ArrayList<>();
+    List<Slot[]> valueRows = null;
+    SelectPlan selectPlan = null;
+    PgType[] selectTypes = null;
+    final int width;
+
+    if (insert.source() instanceof InsertStatement.DefaultValues) {
+      width = 0;
+      valueRows = new ArrayList<>();
+      valueRows.add(new Slot[0]);
+      steps.add("INSERT INTO " + table.name() + " DEFAULT VALUES");
+    } else if (insert.source() instanceof InsertStatement.Values values) {
+      width = values.rows().get(0).size();
+      valueRows = new ArrayList<>();
+      for (final List<WriteValue> row : values.rows()) {
+        final Slot[] slots = new Slot[row.size()];
+        for (int i = 0; i < slots.length; i++) {
+          final WriteValue item = row.get(i);
+          if (item.isDefault())
+            slots[i] = new Slot(null, PgType.UNKNOWN);
+          else {
+            final Evaluable value = constants.compile(item.expression());
+            slots[i] = new Slot(value, effectiveType(item.expression(), value));
+          }
+        }
+        valueRows.add(slots);
+      }
+      steps.add("INSERT INTO " + table.name() + ": " + valueRows.size() + " row(s) of VALUES"
+          + (table.kind() == Table.Kind.EDGE ? ", one edge each between source_id and target_id" : ""));
+    } else {
+      final InsertStatement.Query query = (InsertStatement.Query) insert.source();
+      selectPlan = selectPlanner.planForInsert(query.select());
+      width = selectPlan.columns().size();
+      selectTypes = new PgType[width];
+      for (int i = 0; i < width; i++) {
+        final PgType named = PgType.byName(List.of(selectPlan.columns().get(i).typeName()));
+        // an unknown output (a string literal or NULL) takes the type of the column it goes into
+        selectTypes[i] = selectPlan.outputTypes().get(i) == PgType.UNKNOWN ? PgType.UNKNOWN : named != null ? named : PgType.ARRAY;
+      }
+      steps.add("INSERT INTO " + table.name() + " FROM");
+      for (final String line : selectPlan.steps())
+        steps.add("  " + line);
+    }
+
+    // no column list: the first columns of the table, as many as the rows have
+    if (!explicitColumns && !(insert.source() instanceof InsertStatement.DefaultValues)) {
+      final List<Column> all = table.insertColumns();
+      if (width > all.size())
+        throw new PostgreSQLEvaluationException("42601", "INSERT has more expressions than target columns");
+      targets.addAll(all.subList(0, width));
+    }
+    if (!(insert.source() instanceof InsertStatement.DefaultValues) && explicitColumns) {
+      if (width > targets.size())
+        throw new PostgreSQLEvaluationException("42601", "INSERT has more expressions than target columns");
+      if (width < targets.size())
+        throw new PostgreSQLEvaluationException("42601", "INSERT has more target columns than expressions");
+    }
+
+    // what can go into each column, checked before a row is read
+    if (valueRows != null)
+      for (final Slot[] row : valueRows)
+        for (int i = 0; i < row.length; i++)
+          checkSlot(targets.get(i), row[i].value(), row[i].type());
+    if (selectTypes != null)
+      for (int i = 0; i < width; i++) {
+        selectPlan.inferParameter(i, Assignments.typeOf(targets.get(i)));
+        checkSlot(targets.get(i), new Evaluable.Slot(selectTypes[i], selectPlan.columns().get(i).typeName(), i), selectTypes[i]);
+      }
+
+    final Upsert upsert = insert.onConflict() == null ? null : new Upsert(insert.onConflict(), table, shape);
+    if (upsert != null)
+      steps.add(upsert.describe());
+
+    final Returning returning = returning(insert.returning(), shape, true);
+    if (returning.present())
+      steps.add("RETURNING " + returning.columns().size() + " column(s)");
+
+    final List<Slot[]> plannedRows = valueRows;
+    final SelectPlan plannedSelect = selectPlan;
+    final PgType[] plannedTypes = selectTypes;
+    return new WritePlan(steps, returning.present() ? returning.columns() : List.of(), db -> {
+      // the rows are all found before the first is written, so INSERT INTO t SELECT ... FROM t sees the table as it was
+      final List<Object[]> rows = new ArrayList<>();
+      if (plannedRows != null) {
+        for (final Slot[] slots : plannedRows) {
+          final Object[] values = new Object[slots.length];
+          for (int i = 0; i < slots.length; i++)
+            values[i] = slots[i].value() == null ? DEFAULT
+                : Assignments.convert(slots[i].value().eval(new Object[0]), slots[i].type(), targets.get(i));
+          rows.add(values);
+        }
+      } else {
+        final List<String> keys = PostgreSQLResultSet.uniqueKeys(plannedSelect.columns());
+        try (final ResultSet resultSet = plannedSelect.execute(db)) {
+          while (resultSet.hasNext()) {
+            final Result result = resultSet.next();
+            final Object[] values = new Object[keys.size()];
+            for (int i = 0; i < values.length; i++)
+              values[i] = Assignments.convert(result.getProperty(keys.get(i)), plannedTypes[i], targets.get(i));
+            rows.add(values);
+          }
+        }
+      }
+
+      final List<Object[]> returned = new ArrayList<>();
+      long written = 0;
+      if (table.kind() == Table.Kind.EDGE) {
+        // as PostgreSQL does it: the values of every row are checked, then the rows its ends name, before an edge is made
+        final List<NewEdge> edges = new ArrayList<>(rows.size());
+        for (final Object[] values : rows)
+          edges.add(readEdge(db, table, targets, values));
+        final List<Vertex[]> ends = new ArrayList<>(edges.size());
+        for (final NewEdge edge : edges)
+          ends.add(new Vertex[] { endpoint(db, table, Column.Kind.SOURCE, edge.source()),
+              endpoint(db, table, Column.Kind.TARGET, edge.target()) });
+        long made = 0;
+        for (int i = 0; i < edges.size(); i++) {
+          if (upsert != null) {
+            // the link that holds the key of the proposed one (fork issue #429): found by its ends and the other columns
+            final MutableEdge proposal = upsert.proposal(db, table, ends.get(i)[0], ends.get(i)[1], edges.get(i));
+            final Document conflicting = upsert.find(db, table, proposal);
+            if (conflicting != null) {
+              if (changes != null && !upsert.doNothing())
+                changes.change(conflicting);
+              final MutableDocument updated = upsert.doNothing() ? null : upsert.update(db, table, conflicting, proposal);
+              if (updated != null) {
+                made++;
+                if (returning.present())
+                  returned.add(project(returning, shape.rowOf(updated), UPDATED));
+              }
+              continue;
+            }
+          }
+          checkEdgeKeys(db, table, ends.get(i)[0], ends.get(i)[1], edges.get(i));
+          final Edge edge;
+          try {
+            edge = createEdge(db, table, ends.get(i)[0], ends.get(i)[1], edges.get(i));
+          } catch (final DuplicatedKeyException e) {
+            throw WriteErrors.translate(e, db);
+          }
+          if (changes != null)
+            changes.inserted(edge);
+          if (upsert != null)
+            upsert.inserted(table, db, edge);
+          made++;
+          if (returning.present())
+            returned.add(project(returning, shape.rowOf(edge), INSERTED));
+        }
+        return answer(db, returning, returned, made, steps);
+      }
+      for (final Object[] values : rows) {
+        final MutableDocument record = newRecord(db, table, targets, values);
+        if (upsert != null) {
+          final Document conflicting = upsert.find(db, table, record);
+          if (conflicting != null) {
+            if (changes != null && !upsert.doNothing())
+              changes.change(conflicting);
+            final MutableDocument updated = upsert.doNothing() ? null : upsert.update(db, table, conflicting, record);
+            if (updated != null) {
+              written++;
+              if (returning.present())
+                returned.add(project(returning, shape.rowOf(updated), UPDATED));
+            }
+            continue;
+          }
+        }
+        checkUnique(db, record, null);
+        record.save();
+        if (changes != null)
+          changes.inserted(record);
+        if (upsert != null)
+          upsert.inserted(table, db, record);
+        written++;
+        if (returning.present())
+          returned.add(project(returning, shape.rowOf(record), INSERTED));
+      }
+      return answer(db, returning, returned, written, steps);
+    });
+  }
+
+  /** The record that a row of values makes, checked but not saved. */
+  private MutableDocument newRecord(final Database db, final Table table, final List<Column> targets, final Object[] values) {
+    final MutableDocument record = table.kind() == Table.Kind.VERTEX ? db.newVertex(table.name()) : db.newDocument(table.name());
+    final Set<String> given = new HashSet<>();
+    for (int i = 0; i < values.length; i++) {
+      final Column column = targets.get(i);
+      if (values[i] == DEFAULT)
+        continue;
+      given.add(column.property());
+      if (values[i] != null)
+        record.set(column.property(), toEngine(db, table, column, values[i]));
+      else
+        setNull(table, record, column);
+    }
+    applyDefaults(table, record, given);
+    requireValues(table, record);
+    record.validate();
+    return record;
+  }
+
+  /**
+   * The {@code ON CONFLICT} clause of an {@code INSERT}, planned. A row is in conflict when a unique index already holds its key: the
+   * one index that the target names, or, with no target (which {@code DO NOTHING} allows), any unique index of the type. A key with
+   * a {@code NULL} in it conflicts with nothing, as in PostgreSQL. {@code DO NOTHING} skips the row. {@code DO UPDATE} changes the
+   * row that is there: its {@code SET} items and {@code WHERE} read it by the table name (or the alias) and the proposed row as
+   * {@code excluded}, so a bare column name that both have is {@code 42702}, as in PostgreSQL, and a column written with
+   * {@code excluded} before it, where the table or its alias has that name, is {@code 42P09}. A row whose {@code WHERE} is not true is
+   * left as it is and not counted. A row that would change what the same statement inserted or changed is {@code 21000}.
+   *
+   * <p>The rows that the statement itself inserted are kept by key, so a conflict inside one statement is found whether or not the
+   * index shows a row of the open transaction.
+   */
+  private final class Upsert {
+    private final List<Column>     target;
+    private final TableSource      existing;
+    private final TableSource      proposed;
+    private final SetList          set;
+    private final Evaluable        where;
+    private final String           text;
+    /** the rows this statement inserted, by index name and key: a second row with the key is a conflict with them */
+    private final Map<String, Map<List<Object>, Document>> own     = new HashMap<>();
+    /** the rows this statement inserted or changed under {@code DO UPDATE} */
+    private final Set<RID>                                 touched = new HashSet<>();
+
+    Upsert(final InsertStatement.OnConflict clause, final Table table, final TableSource shape) {
+      // a lightweight edge has no record, so no index holds its key (fork issue #429)
+      if (table.kind() == Table.Kind.EDGE && ((EdgeType) database.getSchema().getType(table.name())).isLightweight())
+        throw new PostgreSQLFeatureNotSupportedException("ON CONFLICT on the lightweight edge table " + table.name()
+            + " is not supported: its edges have no record, so no index holds their key (" + clause.position() + ")");
+      target = new ArrayList<>();
+      if (clause.constraint() != null) {
+        // ON CONSTRAINT names a primary key or a unique key, which stands for its columns (fork issue #246)
+        final Table.Key key = ConstraintNames.key(table, identifier(clause.constraint()).text());
+        if (key == null)
+          throw new PostgreSQLEvaluationException("42704",
+              "constraint \"" + clause.constraint().value() + "\" for table \"" + table.name() + "\" does not exist");
+        for (final String name : key.columns())
+          target.add(table.column(Identifier.quoted(name)));
+      }
+      for (final Name name : clause.target()) {
+        final Column column = table.column(identifier(name));
+        if (!target.contains(column))
+          target.add(column);
+      }
+      // a target has to name a unique index, as PostgreSQL's inference does, also for DO NOTHING and also for an empty table
+      if (!target.isEmpty() && matching(table).isEmpty())
+        throw new PostgreSQLEvaluationException("42P10",
+            "there is no unique or exclusion constraint matching the ON CONFLICT specification");
+      existing = shape;
+      if (clause.doNothing()) {
+        proposed = null;
+        set = null;
+        where = null;
+      } else {
+        proposed = new TableSource(database, table, "excluded", false);
+        final List<RelationSource.Field> fields = new ArrayList<>(shape.columns());
+        fields.addAll(proposed.columns());
+        RelationScope scope = new RelationScope(fields, catalog, selectPlanner.subqueries());
+        // a table, or an alias, called excluded: the name stands for it and for the proposed row (fork issue #207)
+        if (shape.columns().stream().anyMatch(field -> "excluded".equals(field.relation())))
+          scope = scope.ambiguous("excluded");
+        final ExpressionCompiler compiler = new ExpressionCompiler(scope, parameters);
+        set = setList(clause.assignments(), table, compiler);
+        where = clause.where() == null ? null : compiler.compileCondition(clause.where(), "WHERE");
+      }
+      text = "ON CONFLICT" + (target.isEmpty() ? "" : " (" + String.join(", ", target.stream().map(Column::name).toList()) + ")")
+          + (clause.doNothing() ? " DO NOTHING" : " DO UPDATE SET " + set.columns().size() + " column(s)"
+          + (where == null ? "" : " WHERE"));
+    }
+
+    String describe() {
+      return text;
+    }
+
+    boolean doNothing() {
+      return set == null;
+    }
+
+    /** The unique indexes whose key is the target, or every unique index when the clause has no target. */
+    private List<TypeIndex> matching(final Table table) {
+      final List<TypeIndex> found = new ArrayList<>();
+      final Set<String> wanted = new HashSet<>();
+      // the ends of a link table are the endpoints @out and @in of the index (fork issue #429)
+      for (final Column column : target)
+        wanted.add(column.kind() == Column.Kind.PROPERTY ? column.property()
+            : column.kind() == Column.Kind.SOURCE ? Property.OUT_PROPERTY
+            : column.kind() == Column.Kind.TARGET ? Property.IN_PROPERTY : "#" + column.name());
+      for (final TypeIndex index : database.getSchema().getType(table.name()).getAllIndexes(true))
+        if (index.isUnique() && (target.isEmpty() || new HashSet<>(index.getPropertyNames()).equals(wanted)))
+          found.add(index);
+      return found;
+    }
+
+    /**
+     * The proposed row of a link table, as an edge that is not saved: its endpoints are the two vertices, so the keys over
+     * {@code @out} and {@code @in} read them, and it is the row that {@code EXCLUDED} reads.
+     */
+    MutableEdge proposal(final Database db, final Table table, final Vertex from, final Vertex to, final NewEdge edge) {
+      final MutableEdge proposed = new MutableEdge(db, (EdgeType) db.getSchema().getType(table.name()), from.getIdentity(),
+          to.getIdentity());
+      for (final Map.Entry<String, Object> property : edge.properties().entrySet())
+        proposed.set(property.getKey(), property.getValue());
+      return proposed;
+    }
+
+    /** The row that holds the key of the proposed one, {@code null} when there is none. */
+    Document find(final Database db, final Table table, final MutableDocument record) {
+      for (final TypeIndex index : matching(table)) {
+        final List<String> properties = index.getPropertyNames();
+        final Object[] keys = new Object[properties.size()];
+        boolean complete = true;
+        for (int i = 0; i < keys.length; i++) {
+          keys[i] = record.get(properties.get(i));
+          complete &= keys[i] != null;
+        }
+        if (!complete)
+          continue;
+        final Document previous = own.getOrDefault(index.getName(), Map.of()).get(Arrays.asList(keys));
+        final Document found;
+        if (previous != null)
+          found = previous;
+        else {
+          // the entry and its record are read from one commit: a commit makes its pages visible one at a time (fork issue #371)
+          final IndexCursor cursor = ConsistentKeyLookup.get(db, index, keys);
+          if (!cursor.hasNext())
+            continue;
+          found = cursor.next().asDocument();
+        }
+        if (!doNothing() && touched.contains(found.getIdentity()))
+          throw new PostgreSQLEvaluationException("21000", "ON CONFLICT DO UPDATE command cannot affect row a second time");
+        return found;
+      }
+      return null;
+    }
+
+    /** Remembers a row that the statement inserted, under the key of every unique index it can conflict on. */
+    void inserted(final Table table, final Database db, final Document record) {
+      for (final TypeIndex index : matching(table)) {
+        final List<String> properties = index.getPropertyNames();
+        final List<Object> keys = new ArrayList<>();
+        for (final String property : properties)
+          keys.add(record.get(property));
+        if (keys.contains(null))
+          continue;
+        own.computeIfAbsent(index.getName(), name -> new HashMap<>()).put(keys, record);
+      }
+      if (!doNothing())
+        touched.add(record.getIdentity());
+    }
+
+    /** {@code DO UPDATE}: the changed row, or {@code null} when the {@code WHERE} is not true and the row is left as it is. */
+    MutableDocument update(final Database db, final Table table, final Document found, final MutableDocument record) {
+      final Object[] there = existing.rowOf(found);
+      final Object[] proposal = proposed.rowOf(record);
+      final Object[] both = Arrays.copyOf(there, there.length + proposal.length);
+      System.arraycopy(proposal, 0, both, there.length, proposal.length);
+      if (where != null && !Boolean.TRUE.equals(where.eval(both)))
+        return null;
+      final Object[] values = new Object[set.columns().size()];
+      for (int i = 0; i < values.length; i++)
+        values[i] = set.values().get(i) == null ? DEFAULT
+            : Assignments.convert(set.values().get(i).eval(both), set.types().get(i), set.columns().get(i));
+      if (!linkKeys.isEmpty()) {
+        final List<LinkKeys.Change> changes = new ArrayList<>();
+        addKeyChanges(changes, db, table, found, set.columns(), values);
+        linkKeys.beforeUpdate(db, changes);
+      }
+      final MutableDocument changed = found.modify();
+      final Set<String> properties = applySet(db, table, changed, set.columns(), values);
+      requireValues(table, changed);
+      changed.validate();
+      checkUnique(db, changed, properties);
+      changed.save();
+      touched.add(changed.getIdentity());
+      return changed;
+    }
+  }
+
+  /** The {@code SET} list of an {@code UPDATE} or of a {@code DO UPDATE}: the columns, what they are set to and the type of each. */
+  private record SetList(List<Column> columns, List<Evaluable> values, List<PgType> types) {
+  }
+
+  private SetList setList(final List<UpdateStatement.Assignment> assignments, final Table table, final ExpressionCompiler compiler) {
+    final List<Column> columns = new ArrayList<>();
+    final List<Evaluable> values = new ArrayList<>();
+    final List<PgType> types = new ArrayList<>();
+    for (final UpdateStatement.Assignment assignment : assignments) {
+      final Column column = table.column(identifier(assignment.column()));
+      if (columns.contains(column))
+        throw new PostgreSQLEvaluationException("42601", "multiple assignments to the same column \"" + column.name() + "\"");
+      if (column.kind() == Column.Kind.SOURCE || column.kind() == Column.Kind.TARGET)
+        throw new PostgreSQLFeatureNotSupportedException("UPDATE of the column " + column.name() + " of the edge table " + table.name()
+            + " is not supported: delete the edge and insert it again (" + assignment.position() + ")");
+      if ((column.isSynthetic() || column.isGeneratedAlways()) && !assignment.value().isDefault())
+        throw new PostgreSQLEvaluationException("428C9", "column \"" + column.name() + "\" can only be updated to DEFAULT. Detail: Column \""
+            + column.name() + "\" is an identity column defined as GENERATED ALWAYS.");
+      Evaluable value = null;
+      PgType type = PgType.UNKNOWN;
+      if (!assignment.value().isDefault()) {
+        value = compiler.compile(assignment.value().expression());
+        type = effectiveType(assignment.value().expression(), value);
+        Assignments.inferParameter(value, column);
+        if (!(value instanceof Evaluable.Constant constant && constant.value() == null))
+          Assignments.check(type, value.typeName(), column);
+      }
+      columns.add(column);
+      values.add(value);
+      types.add(type);
+    }
+    return new SetList(columns, values, types);
+  }
+
+  /** Sets the columns of a record to the values computed for them; the result is the properties that were set. */
+  private Set<String> applySet(final Database db, final Table table, final MutableDocument record, final List<Column> columns,
+      final Object[] values) {
+    final Set<String> changed = new HashSet<>();
+    for (int i = 0; i < columns.size(); i++) {
+      final Column column = columns.get(i);
+      if (column.isSynthetic())
+        continue;
+      Object value = values[i];
+      if (value == DEFAULT) {
+        value = defaultOf(table, column);
+        changed.add(column.property());
+        if (value == null)
+          setNull(table, record, column);
+        else
+          record.set(column.property(), value);
+      } else {
+        changed.add(column.property());
+        if (value == null)
+          setNull(table, record, column);
+        else
+          record.set(column.property(), toEngine(db, table, column, value));
+      }
+    }
+    return changed;
+  }
+
+  /**
+   * Adds the values that a {@code SET} list is about to give the properties that ends of link tables refer to. A {@code DEFAULT}
+   * of such a property is read here and put in its place among the values, once: a serial column takes its next number.
+   */
+  private void addKeyChanges(final List<LinkKeys.Change> changes, final Database db, final Table table, final Document record,
+      final List<Column> columns, final Object[] values) {
+    for (int i = 0; i < columns.size(); i++) {
+      final Column column = columns.get(i);
+      if (column.isSynthetic() || !linkKeys.isKey(column.property()))
+        continue;
+      if (values[i] == DEFAULT)
+        values[i] = defaultOf(table, column);
+      changes.add(new LinkKeys.Change(record, column.property(),
+          values[i] == null ? null : toEngine(db, table, column, values[i])));
+    }
+  }
+
+  /** The type a slot counts as: a text parameter is {@code unknown} as it is in PostgreSQL, which gives it the type of its column. */
+  private static PgType effectiveType(final Expression expression, final Evaluable value) {
+    if (expression instanceof Expression.ParameterRef && takesColumnType(value.type()))
+      return PgType.UNKNOWN;
+    return value.type();
+  }
+
+  /** The types of a bound value that the column decides: text, and the Java values of the types that have no Java class of their own. */
+  private static boolean takesColumnType(final PgType type) {
+    return type.isString() || type.isOpaque() || type == PgType.VECTOR;
+  }
+
+  /** The checks of one value against its column that need no row: {@code id}, the types the language does not write yet, the cast. */
+  private static void checkSlot(final Column column, final Evaluable value, final PgType type) {
+    if (value == null)
+      return;
+    if (column.isGeneratedAlways())
+      throw new PostgreSQLEvaluationException("428C9", "cannot insert a non-DEFAULT value into column \"" + column.name()
+          + "\". Detail: Column \"" + column.name() + "\" is an identity column defined as GENERATED ALWAYS. Hint: leave the column"
+          + " out of the column list or write DEFAULT: " + (column.kind() == Column.Kind.IDENTITY
+          ? "the engine gives the record id of the new row"
+          : "the next number is given. To write values of your own, declare it GENERATED BY DEFAULT AS IDENTITY"));
+    Assignments.inferParameter(value, column);
+    if (value instanceof Evaluable.Constant constant && constant.value() == null)
+      return;
+    Assignments.check(type, value.typeName(), column);
+  }
+
+  /**
+   * One edge of an {@code INSERT} on an edge table: between the vertices {@code source_id} and {@code target_id} name, with the
+   * properties given. A lightweight edge type keeps no record, a regular one gets its record from the engine. This reads and
+   * checks one row; {@link #createEdge} makes its edge.
+   */
+  private NewEdge readEdge(final Database db, final Table table, final List<Column> targets, final Object[] values) {
+    Object source = null;
+    Object target = null;
+    final Map<String, Object> properties = new LinkedHashMap<>();
+    final Set<String> given = new HashSet<>();
+    for (int i = 0; i < values.length; i++) {
+      final Column column = targets.get(i);
+      if (values[i] == DEFAULT)
+        continue;
+      switch (column.kind()) {
+      case SOURCE -> source = values[i];
+      case TARGET -> target = values[i];
+      case PROPERTY -> {
+        given.add(column.property());
+        if (values[i] != null)
+          properties.put(column.property(), toEngine(db, table, column, values[i]));
+      }
+      default -> {
+      }
+      }
+    }
+    if (source == null)
+      throw notNull(table, nameOf(table, Column.Kind.SOURCE));
+    if (target == null)
+      throw notNull(table, nameOf(table, Column.Kind.TARGET));
+
+    for (final Column column : table.columns()) {
+      if (column.kind() != Column.Kind.PROPERTY || given.contains(column.property()))
+        continue;
+      final Object value = defaultOf(table, column);
+      if (value != null)
+        properties.put(column.property(), value);
+    }
+    requireValues(table, properties::get);
+    return new NewEdge(source, target, properties);
+  }
+
+  /**
+   * The unique indexes of an edge type, checked before the edge is made as {@link #checkUnique} checks a vertex before it is saved
+   * (once the edge is saved, a unique index reads the key as the new edge's within the transaction): a key over the endpoints and
+   * other columns (fork issue #228) takes the two vertices for {@code @out} and {@code @in}. A key with a column that the row
+   * leaves to its default is left to the commit.
+   */
+  private static void checkEdgeKeys(final Database db, final Table table, final Vertex from, final Vertex to, final NewEdge edge) {
+    final DocumentType type = db.getSchema().getType(table.name());
+    for (final TypeIndex index : type.getAllIndexes(true)) {
+      if (!index.isUnique())
+        continue;
+      final List<String> properties = index.getPropertyNames();
+      final Object[] keys = new Object[properties.size()];
+      boolean complete = true;
+      for (int i = 0; i < keys.length; i++) {
+        final String property = properties.get(i);
+        keys[i] = Property.OUT_PROPERTY.equals(property) ? from.getIdentity()
+            : Property.IN_PROPERTY.equals(property) ? to.getIdentity() : edge.properties().get(property);
+        complete &= keys[i] != null;
+      }
+      if (!complete)
+        continue;
+      final IndexCursor cursor = index.get(keys);
+      if (cursor.hasNext())
+        throw new PostgreSQLEvaluationException("23505", "duplicate key value violates unique constraint \"" + ConstraintNames.of(db, index.getName())
+            + "\": the key already exists in " + type.getName(),
+            new DuplicatedKeyException(index.getName(), Arrays.toString(keys), cursor.next().getIdentity()));
+    }
+  }
+
+  /** The edge of one new row: between the two vertices its ends name, with the properties of the row. */
+  private Edge createEdge(final Database db, final Table table, final Vertex from, final Vertex to, final NewEdge edge) {
+    final Map<String, Object> properties = edge.properties();
+    final EdgeType type = (EdgeType) db.getSchema().getType(table.name());
+    if (type.isLightweight()) {
+      if (!properties.isEmpty())
+        throw new PostgreSQLFeatureNotSupportedException("The edge type " + table.name() + " is lightweight: its edges have no record, "
+            + "so no property can be given");
+      return from.newLightEdge(table.name(), to);
+    }
+    final Object[] flat = new Object[properties.size() * 2];
+    int next = 0;
+    for (final Map.Entry<String, Object> property : properties.entrySet()) {
+      flat[next++] = property.getKey();
+      flat[next++] = property.getValue();
+    }
+    return from.newEdge(table.name(), to, flat);
+  }
+
+  /**
+   * The name the catalog gives the synthetic column of this kind in this table. The executors never spell {@code rid},
+   * {@code source_id} or {@code target_id}: they find the record id, the source and the target by their kind, so a rule of the
+   * catalog about which column carries which name (fork issue #240) changes no executor.
+   */
+  private static String nameOf(final Table table, final Column.Kind kind) {
+    for (final Column column : table.columns())
+      if (column.kind() == kind)
+        return column.name();
+    throw new IllegalStateException("The table " + table.name() + " has no column of the kind " + kind);
+  }
+
+  private static PostgreSQLEvaluationException notNull(final Table table, final String column) {
+    return new PostgreSQLEvaluationException("23502",
+        "null value in column \"" + column + "\" of relation \"" + table.name() + "\" violates not-null constraint");
+  }
+
+  /**
+   * The vertex at one end of a new edge: for an end that refers to a key, the row of the referenced table that has the key (fork
+   * issue #213), else the vertex whose record id the value is.
+   */
+  private Vertex endpoint(final Database db, final Table table, final Column.Kind kind, final Object value) {
+    for (final Column column : table.columns())
+      if (column.kind() == kind && column.endKey() != null)
+        return linkKeys.row(db, table, column, value, toEngine(db, table, column, value));
+    return endpoint(db, table, nameOf(table, kind), (String) value,
+        kind == Column.Kind.SOURCE ? table.sourceTable() : table.targetTable());
+  }
+
+  /** The vertex that an endpoint column names: it has to exist, and to be of the declared endpoint table when there is one. */
+  private static Vertex endpoint(final Database db, final Table table, final String column, final String text, final String declared) {
+    if (declared != null)
+      requireRead(db, declared);
+    Record found = null;
+    try {
+      found = db.lookupByRID(new RID(text), true);
+    } catch (final RuntimeException notFound) {
+      // reported below with the one SQLSTATE of a reference that has no target
+    }
+    if (!(found instanceof Vertex vertex) || (declared != null && !vertex.getTypeName().equals(declared)
+        && !db.getSchema().getType(vertex.getTypeName()).instanceOf(declared)))
+      throw new PostgreSQLEvaluationException("23503", "insert or update on table \"" + table.name() + "\" violates foreign key "
+          + "constraint on column \"" + column + "\": the value \"" + text + "\" is not a vertex"
+          + (declared == null ? "" : " of the table " + declared));
+    return vertex;
+  }
+
+  // ------------------------------------------------------------------------------------------------ UPDATE
+
+  /**
+   * {@code UPDATE t SET ... FROM items WHERE ...}: the join of the target with the {@code FROM} items is a {@code SELECT} of the
+   * record id of the target and of each {@code SET} value, planned by the select planner (so joins, derived tables and subqueries
+   * are those of a query). A target row that no joined row reaches is not changed. A row reached by several is changed once, by the
+   * first, as PostgreSQL does (it says that which one is used is not predictable). The values are all found before the first row is
+   * written, so no row sees another's change. {@code RETURNING}, an edge table and a table without a record id column are refused.
+   */
+  private WritePlan updateFrom(final UpdateStatement update, final Table table) {
+    if (table.kind() == Table.Kind.EDGE)
+      throw new PostgreSQLFeatureNotSupportedException("UPDATE ... FROM on the edge table " + table.name() + " is not supported");
+    final Column identity = table.identityColumn();
+    if (identity == null)
+      throw new PostgreSQLFeatureNotSupportedException("UPDATE ... FROM needs the record id column, which " + table.name()
+          + " does not have");
+
+    final var position = update.position();
+    final String relation = relationOf(update.table(), table);
+    // RETURNING reads the columns of the target, as each record is after its change (fork issue #381)
+    final TableSource shape = new TableSource(database, table, relation, false);
+    final Returning returning = returningOfTarget(update.returning(), shape, "UPDATE ... FROM");
+    final List<SelectItem> items = new ArrayList<>();
+    items.add(new SelectItem.Projection(position, new Expression.ColumnRef(position, List.of(new Name(position, relation, true)),
+        new Name(position, identity.name(), true)), new Name(position, "__rid", true)));
+    final List<Column> columns = new ArrayList<>();
+    final List<Boolean> defaults = new ArrayList<>();
+    final Set<Integer> parameterColumns = new HashSet<>();
+    for (final UpdateStatement.Assignment assignment : update.assignments()) {
+      final Column column = table.column(identifier(assignment.column()));
+      if (columns.contains(column))
+        throw new PostgreSQLEvaluationException("42601", "multiple assignments to the same column \"" + column.name() + "\"");
+      if ((column.isSynthetic() || column.isGeneratedAlways()) && !assignment.value().isDefault())
+        throw new PostgreSQLEvaluationException("428C9", "column \"" + column.name() + "\" can only be updated to DEFAULT. Detail: Column \""
+            + column.name() + "\" is an identity column defined as GENERATED ALWAYS.");
+      columns.add(column);
+      defaults.add(assignment.value().isDefault());
+      if (!assignment.value().isDefault()) {
+        // the value is planned as an output of a query: a bare parameter takes the type of its column before that
+        if (assignment.value().expression() instanceof Expression.ParameterRef reference) {
+          if (column.type().isArray())
+            parameters.inferDescribedArray(reference.index(), Assignments.arrayName(column));
+          else
+            parameters.inferDescribed(reference.index(), Assignments.typeOf(column));
+          parameterColumns.add(columns.size() - 1);
+        }
+        items.add(new SelectItem.Projection(position, assignment.value().expression(),
+            new Name(position, "__set" + (items.size() - 1), true)));
+      }
+    }
+    final List<TableReference> from = new ArrayList<>();
+    from.add(update.table());
+    from.addAll(update.from());
+    final SelectPlan selectPlan = selectPlanner.plan(new SelectStatement(position, false, List.of(), items, from, update.where(),
+        List.of(), null, List.of(), null, null));
+
+    final PgType[] types = new PgType[columns.size()];
+    int next = 1;
+    for (int i = 0; i < types.length; i++) {
+      if (defaults.get(i))
+        continue;
+      final String typeName = selectPlan.columns().get(next++).typeName();
+      final PgType type = PgType.byName(List.of(typeName));
+      types[i] = type != null ? type : PgType.ARRAY;
+      // a bare parameter takes the type of its column, as in the SET list of a plain UPDATE
+      if (parameterColumns.contains(i) && takesColumnType(types[i]))
+        types[i] = PgType.UNKNOWN;
+      Assignments.check(types[i], typeName, columns.get(i));
+    }
+    final List<String> steps = new ArrayList<>();
+    steps.add("UPDATE " + table.name() + " SET " + columns.size() + " column(s) FROM");
+    for (final String line : selectPlan.steps())
+      steps.add("  " + line);
+    if (returning.present())
+      steps.add("RETURNING " + returning.columns().size() + " column(s)");
+
+    return new WritePlan(steps, returning.present() ? returning.columns() : List.of(), db -> {
+      final Map<RID, Object[]> chosen = new LinkedHashMap<>();
+      final List<Object[]> returned = new ArrayList<>();
+      final List<String> keys = PostgreSQLResultSet.uniqueKeys(selectPlan.columns());
+      try (final ResultSet resultSet = selectPlan.execute(db)) {
+        while (resultSet.hasNext()) {
+          final Result result = resultSet.next();
+          final Object id = result.getProperty(keys.get(0));
+          if (id == null)
+            continue;
+          final RID rid = new RID(id.toString());
+          if (chosen.containsKey(rid) || changes != null && changes.insertedBefore(rid))
+            continue;
+          if (changes != null)
+            changes.change(rid);
+          final Object[] set = new Object[columns.size()];
+          int slot = 1;
+          for (int i = 0; i < set.length; i++)
+            set[i] = defaults.get(i) ? DEFAULT : Assignments.convert(result.getProperty(keys.get(slot++)), types[i], columns.get(i));
+          chosen.put(rid, set);
+        }
+      }
+      if (!linkKeys.isEmpty()) {
+        final List<LinkKeys.Change> changes = new ArrayList<>();
+        for (final Map.Entry<RID, Object[]> match : chosen.entrySet())
+          addKeyChanges(changes, db, table, db.lookupByRID(match.getKey(), true).asDocument(), columns, match.getValue());
+        linkKeys.beforeUpdate(db, changes);
+      }
+      for (final Map.Entry<RID, Object[]> match : chosen.entrySet()) {
+        final MutableDocument record = db.lookupByRID(match.getKey(), true).asDocument().modify();
+        final Set<String> changed = applySet(db, table, record, columns, match.getValue());
+        requireValues(table, record);
+        record.validate();
+        checkUnique(db, record, changed);
+        record.save();
+        if (returning.present())
+          returned.add(project(returning, shape.rowOf(record)));
+      }
+      return answer(db, returning, returned, chosen.size(), steps);
+    });
+  }
+
+  private WritePlan update(final UpdateStatement update) {
+    final Table table = resolveTable(update.table(), "UPDATE");
+    if (!update.from().isEmpty())
+      return updateFrom(update, table);
+    TableSource source = new TableSource(database, table, relationOf(update.table(), table), update.table().only());
+    final ExpressionCompiler compiler = new ExpressionCompiler(new RelationScope(source.columns(), catalog, selectPlanner.subqueries()),
+        parameters);
+
+    final Expression whereClause = OrFactoring.factor(update.where());
+    final Evaluable where = whereClause == null ? null : compiler.compileCondition(whereClause, "WHERE");
+    if (whereClause != null)
+      source = selectPlanner.chooseAccessPath(source, whereClause, compiler);
+
+    final SetList assigned = setList(update.assignments(), table, compiler);
+    final List<Column> columns = assigned.columns();
+    final List<Evaluable> values = assigned.values();
+    final List<PgType> types = assigned.types();
+
+    final TableSource found = source;
+    final Returning returning = returning(update.returning(), found);
+    final List<String> steps = new ArrayList<>();
+    steps.add("UPDATE " + table.name() + " SET " + columns.size() + " column(s)");
+    steps.addAll(found.describeTree().stream().map(line -> "  " + line).toList());
+    if (where != null)
+      steps.add("  FILTER WHERE");
+    if (returning.present())
+      steps.add("RETURNING " + returning.columns().size() + " column(s)");
+
+    return new WritePlan(steps, returning.present() ? returning.columns() : List.of(), db -> {
+      // find the rows first and compute what each is set to from the row as it is now, so no row sees another's change
+      final List<Match> matches = new ArrayList<>();
+      final Iterator<Document> records = found.openRecords();
+      while (records.hasNext()) {
+        final Document record = records.next();
+        // a row that another write of the same WITH inserted is not in the rows as they were (fork issue #381)
+        if (changes != null && changes.insertedBefore(record))
+          continue;
+        final Object[] row = found.rowOf(record);
+        if (where != null && !Boolean.TRUE.equals(where.eval(row)))
+          continue;
+        if (changes != null)
+          changes.change(record);
+        final Object[] set = new Object[columns.size()];
+        for (int i = 0; i < set.length; i++)
+          set[i] = values.get(i) == null ? DEFAULT : Assignments.convert(values.get(i).eval(row), types.get(i), columns.get(i));
+        matches.add(new Match(record, set));
+      }
+      if (!linkKeys.isEmpty()) {
+        // a key that links point at cannot change: checked for all the rows before the first is written
+        final List<LinkKeys.Change> changes = new ArrayList<>();
+        for (final Match match : matches)
+          addKeyChanges(changes, db, table, match.record(), columns, match.values());
+        linkKeys.beforeUpdate(db, changes);
+      }
+
+      final List<Object[]> returned = new ArrayList<>();
+      for (final Match match : matches) {
+        final MutableDocument record = match.record().modify();
+        final Set<String> changed = applySet(db, table, record, columns, match.values());
+        requireValues(table, record);
+        record.validate();
+        checkUnique(db, record, changed);
+        record.save();
+        if (returning.present())
+          returned.add(project(returning, found.rowOf(record)));
+      }
+      return answer(db, returning, returned, matches.size(), steps);
+    });
+  }
+
+  // ------------------------------------------------------------------------------------------------ DELETE
+
+  private WritePlan delete(final DeleteStatement delete) {
+    final Table table = resolveTable(delete.table(), "DELETE");
+    if (!delete.using().isEmpty())
+      return deleteUsing(delete, table);
+    TableSource source = new TableSource(database, table, relationOf(delete.table(), table), delete.table().only());
+    final ExpressionCompiler compiler = new ExpressionCompiler(new RelationScope(source.columns(), catalog, selectPlanner.subqueries()),
+        parameters);
+
+    final Expression whereClause = OrFactoring.factor(delete.where());
+    final Evaluable where = whereClause == null ? null : compiler.compileCondition(whereClause, "WHERE");
+    if (whereClause != null)
+      source = selectPlanner.chooseAccessPath(source, whereClause, compiler);
+
+    final TableSource found = source;
+    final Returning returning = returning(delete.returning(), found);
+    final List<String> steps = new ArrayList<>();
+    steps.add("DELETE FROM " + table.name() + (table.kind() == Table.Kind.VERTEX ? " (the edges of a deleted vertex go with it)" : ""));
+    steps.addAll(found.describeTree().stream().map(line -> "  " + line).toList());
+    if (where != null)
+      steps.add("  FILTER WHERE");
+    if (returning.present())
+      steps.add("RETURNING " + returning.columns().size() + " column(s)");
+
+    return new WritePlan(steps, returning.present() ? returning.columns() : List.of(), db -> {
+      final List<Document> matched = new ArrayList<>();
+      final List<Object[]> returned = new ArrayList<>();
+      final Iterator<Document> records = found.openRecords();
+      while (records.hasNext()) {
+        final Document record = records.next();
+        if (changes != null && changes.insertedBefore(record))
+          continue;
+        final Object[] row = found.rowOf(record);
+        if (where != null && !Boolean.TRUE.equals(where.eval(row)))
+          continue;
+        if (changes != null)
+          changes.change(record);
+        matched.add(record);
+        if (returning.present())
+          returned.add(project(returning, row));
+      }
+      if (!linkKeys.isEmpty()) {
+        // the rules of the ends that refer to a key, checked for all the rows before the first is deleted
+        final Map<RID, Vertex> vertices = new LinkedHashMap<>();
+        for (final Document record : matched)
+          if (record instanceof Vertex vertex)
+            vertices.put(vertex.getIdentity(), vertex);
+        for (final Edge link : linkKeys.beforeDelete(db, vertices))
+          link.delete();
+      }
+      for (final Document record : matched) {
+        if (record instanceof Edge edge)
+          edge.delete();
+        else
+          db.deleteRecord(record);
+      }
+      return answer(db, returning, returned, matched.size(), steps);
+    });
+  }
+
+  /**
+   * {@code DELETE FROM t USING items WHERE ...}: the join of the target with the {@code USING} items is a {@code SELECT} of the
+   * record id of the target, planned by the select planner (so joins, derived tables and subqueries are those of a query). A target
+   * row that several joined rows reach is deleted once. {@code RETURNING} reads the columns of the target as each row was; a column
+   * of a {@code USING} item there, and a table without a record id column, are refused.
+   */
+  private WritePlan deleteUsing(final DeleteStatement delete, final Table table) {
+    final Column identity = table.identityColumn();
+    if (identity == null)
+      throw new PostgreSQLFeatureNotSupportedException("DELETE ... USING needs the record id column, which " + table.name()
+          + " does not have");
+    final var position = delete.position();
+    final String relation = relationOf(delete.table(), table);
+    final TableSource shape = new TableSource(database, table, relation, false);
+    final Returning returning = returningOfTarget(delete.returning(), shape, "DELETE ... USING");
+    final List<SelectItem> items = List.of(new SelectItem.Projection(position, new Expression.ColumnRef(position,
+        List.of(new Name(position, relation, true)), new Name(position, identity.name(), true)), new Name(position, "__rid", true)));
+    final List<TableReference> from = new ArrayList<>();
+    from.add(delete.table());
+    from.addAll(delete.using());
+    final SelectPlan selectPlan = selectPlanner.plan(new SelectStatement(position, false, List.of(), items, from, delete.where(),
+        List.of(), null, List.of(), null, null));
+    final List<String> steps = new ArrayList<>();
+    steps.add("DELETE FROM " + table.name() + " USING" + (table.kind() == Table.Kind.VERTEX ? " (the edges of a deleted vertex go with it)" : ""));
+    for (final String line : selectPlan.steps())
+      steps.add("  " + line);
+    if (returning.present())
+      steps.add("RETURNING " + returning.columns().size() + " column(s)");
+
+    return new WritePlan(steps, returning.present() ? returning.columns() : List.of(), db -> {
+      final Map<RID, Document> matched = new LinkedHashMap<>();
+      final List<Object[]> returned = new ArrayList<>();
+      final String key = PostgreSQLResultSet.uniqueKeys(selectPlan.columns()).get(0);
+      try (final ResultSet resultSet = selectPlan.execute(db)) {
+        while (resultSet.hasNext()) {
+          final Object id = resultSet.next().getProperty(key);
+          if (id == null)
+            continue;
+          final RID rid = new RID(id.toString());
+          if (matched.containsKey(rid))
+            continue;
+          final Document record = db.lookupByRID(rid, true).asDocument();
+          if (changes != null && changes.insertedBefore(record))
+            continue;
+          if (changes != null)
+            changes.change(record);
+          matched.put(rid, record);
+          if (returning.present())
+            returned.add(project(returning, shape.rowOf(record)));
+        }
+      }
+      if (!linkKeys.isEmpty()) {
+        final Map<RID, Vertex> vertices = new LinkedHashMap<>();
+        for (final Document record : matched.values())
+          if (record instanceof Vertex vertex)
+            vertices.put(vertex.getIdentity(), vertex);
+        for (final Edge link : linkKeys.beforeDelete(db, vertices))
+          link.delete();
+      }
+      for (final Document record : matched.values()) {
+        if (record instanceof Edge edge)
+          edge.delete();
+        else
+          db.deleteRecord(record);
+      }
+      return answer(db, returning, returned, matched.size(), steps);
+    });
+  }
+
+  // ------------------------------------------------------------------------------------------------ MERGE
+
+  /**
+   * One {@code WHEN} clause of a {@code MERGE}, planned: its condition and its values are outputs of the query that reads the rows,
+   * by position in the row it gives.
+   */
+  private static final class Branch {
+    final MergeStatement.When when;
+    int         condition = -1;
+    List<Column> columns  = List.of();
+    int[]       slots     = new int[0];
+    PgType[]    types     = new PgType[0];
+    final Set<Integer> parameterColumns = new HashSet<>();
+
+    Branch(final MergeStatement.When when) {
+      this.when = when;
+    }
+  }
+
+  /**
+   * {@code MERGE}: the rows of the source are joined with the table by the {@code ON} condition, and for each row the first
+   * {@code WHEN} clause whose match kind and {@code AND} condition fit decides what happens. Every condition and value is an output
+   * of the query that reads the rows, so all are read as the statement began, and the changes follow. A row of the table that two
+   * rows of the source reach is changed or deleted once only: a second change is {@code 21000}, as in PostgreSQL. A
+   * {@code NOT MATCHED BY SOURCE} clause reads the rows of the table that no row of the source matches with a second query.
+   */
+  private WritePlan merge(final MergeStatement merge) {
+    final Table table = resolveTable(merge.table(), "MERGE");
+    if (table.kind() == Table.Kind.EDGE)
+      throw new PostgreSQLFeatureNotSupportedException("MERGE into the edge table " + table.name() + " is not supported",
+          "Write INSERT ... ON CONFLICT, UPDATE and DELETE on the link table");
+    final Column identity = table.identityColumn();
+    if (identity == null)
+      throw new PostgreSQLFeatureNotSupportedException("MERGE needs the record id column, which " + table.name() + " does not have",
+          "Write INSERT ... ON CONFLICT, UPDATE and DELETE instead");
+    final var position = merge.position();
+    final String relation = relationOf(merge.table(), table);
+    final TableSource shape = new TableSource(database, table, relation, false);
+    final Returning noReturning = returning(List.of(), shape);
+
+    final Expression rid = new Expression.ColumnRef(position, List.of(new Name(position, relation, true)),
+        new Name(position, identity.name(), true));
+    final List<SelectItem> joinedItems = new ArrayList<>();
+    final List<SelectItem> orphanItems = new ArrayList<>();
+    joinedItems.add(new SelectItem.Projection(position, rid, new Name(position, "__rid", true)));
+    orphanItems.add(new SelectItem.Projection(position, rid, new Name(position, "__rid", true)));
+
+    final List<Branch> branches = new ArrayList<>();
+    boolean joined = false;
+    boolean orphans = false;
+    boolean unmatched = false;
+    for (final MergeStatement.When when : merge.whens()) {
+      final Branch branch = new Branch(when);
+      branches.add(branch);
+      final boolean orphan = when.match() == MergeStatement.Match.NOT_MATCHED_BY_SOURCE;
+      final List<SelectItem> items = orphan ? orphanItems : joinedItems;
+      if (orphan)
+        orphans = true;
+      else
+        joined = true;
+      if (when.match() == MergeStatement.Match.NOT_MATCHED_BY_TARGET)
+        unmatched = true;
+      if (when.condition() != null) {
+        branch.condition = items.size();
+        items.add(new SelectItem.Projection(position, when.condition(), new Name(position, "__when" + branch.condition, true)));
+      }
+      if (when.action() instanceof MergeStatement.Update update) {
+        final List<Column> columns = new ArrayList<>();
+        final List<Integer> slots = new ArrayList<>();
+        for (final UpdateStatement.Assignment assignment : update.assignments()) {
+          final Column column = table.column(identifier(assignment.column()));
+          if (columns.contains(column))
+            throw new PostgreSQLEvaluationException("42601", "multiple assignments to the same column \"" + column.name() + "\"");
+          if ((column.isSynthetic() || column.isGeneratedAlways()) && !assignment.value().isDefault())
+            throw new PostgreSQLEvaluationException("428C9", "column \"" + column.name() + "\" can only be updated to DEFAULT. Detail: Column \""
+                + column.name() + "\" is an identity column defined as GENERATED ALWAYS.");
+          columns.add(column);
+          slots.add(mergeValue(items, position, assignment.value(), column, branch, columns.size() - 1));
+        }
+        branch.columns = columns;
+        branch.slots = slots.stream().mapToInt(Integer::intValue).toArray();
+      } else if (when.action() instanceof MergeStatement.Insert insert && !insert.defaultValues()) {
+        final List<Column> columns = new ArrayList<>();
+        for (final Name name : insert.columns()) {
+          final Column column = table.column(identifier(name));
+          if (columns.contains(column))
+            throw new PostgreSQLEvaluationException("42701", "column \"" + column.name() + "\" specified more than once");
+          columns.add(column);
+        }
+        if (columns.isEmpty()) {
+          final List<Column> all = table.insertColumns();
+          if (insert.values().size() > all.size())
+            throw new PostgreSQLEvaluationException("42601", "INSERT has more expressions than target columns");
+          columns.addAll(all.subList(0, insert.values().size()));
+        }
+        final List<Integer> slots = new ArrayList<>();
+        for (int i = 0; i < columns.size(); i++)
+          slots.add(mergeValue(items, position, insert.values().get(i), columns.get(i), branch, i));
+        branch.columns = columns;
+        branch.slots = slots.stream().mapToInt(Integer::intValue).toArray();
+      }
+    }
+
+    // the rows of the source, each with the row of the table it matches, if any
+    final SelectPlan joinedPlan = !joined ? null : selectPlanner.plan(new SelectStatement(position, false, List.of(), joinedItems,
+        List.of(new TableReference.Join(position, merge.source(), unmatched ? TableReference.JoinType.LEFT : TableReference.JoinType.INNER,
+            merge.table(), merge.on(), List.of())), null, List.of(), null, List.of(), null, null));
+    // the rows of the table that no row of the source matches
+    SelectPlan orphanPlan = null;
+    if (orphans) {
+      final Expression none = new Expression.UnaryOp(position, Expression.UnaryOperator.NOT, new Expression.Exists(position,
+          new SelectStatement(position, false, List.of(), List.of(new SelectItem.Projection(position,
+              new Expression.IntegerLiteral(position, java.math.BigInteger.ONE), null)), List.of(merge.source()), merge.on(),
+              List.of(), null, List.of(), null, null)));
+      orphanPlan = selectPlanner.plan(new SelectStatement(position, false, List.of(), orphanItems, List.of(merge.table()), none,
+          List.of(), null, List.of(), null, null));
+    }
+
+    for (final Branch branch : branches) {
+      final SelectPlan plan = branch.when.match() == MergeStatement.Match.NOT_MATCHED_BY_SOURCE ? orphanPlan : joinedPlan;
+      branch.types = new PgType[branch.columns.size()];
+      for (int i = 0; i < branch.types.length; i++) {
+        if (branch.slots[i] < 0)
+          continue;
+        final String typeName = plan.columns().get(branch.slots[i]).typeName();
+        final PgType type = PgType.byName(List.of(typeName));
+        branch.types[i] = type != null ? type : PgType.ARRAY;
+        // a bare parameter takes the type of its column, as in the SET list of a plain UPDATE
+        if (branch.parameterColumns.contains(i) && takesColumnType(branch.types[i]))
+          branch.types[i] = PgType.UNKNOWN;
+        Assignments.check(branch.types[i], typeName, branch.columns.get(i));
+      }
+    }
+
+    final List<String> steps = new ArrayList<>();
+    steps.add("MERGE INTO " + table.name() + ": " + branches.size() + " WHEN clause(s)");
+    for (final SelectPlan plan : new SelectPlan[] { joinedPlan, orphanPlan })
+      if (plan != null)
+        for (final String line : plan.steps())
+          steps.add("  " + line);
+    final SelectPlan readJoined = joinedPlan;
+    final SelectPlan readOrphans = orphanPlan;
+
+    return new WritePlan(steps, List.of(), db -> {
+      // every row is read before the first change, so the clauses see the table and the source as the statement found them
+      final List<Object[]> joinedRows = readRows(db, readJoined);
+      final List<Object[]> orphanRows = readRows(db, readOrphans);
+      final Set<RID> affected = new HashSet<>();
+      long count = 0;
+      for (final Object[] row : joinedRows)
+        count += mergeRow(db, table, branches, row, row[0] != null ? MergeStatement.Match.MATCHED
+            : MergeStatement.Match.NOT_MATCHED_BY_TARGET, affected);
+      for (final Object[] row : orphanRows)
+        count += mergeRow(db, table, branches, row, MergeStatement.Match.NOT_MATCHED_BY_SOURCE, affected);
+      return answer(db, noReturning, List.of(), count, steps);
+    });
+  }
+
+  /** The output at {@code items.size()} that gives a value, or {@code -1} for {@code DEFAULT}. */
+  private int mergeValue(final List<SelectItem> items, final com.arcadedb.query.postgresql.ast.SourcePosition position,
+      final WriteValue value, final Column column, final Branch branch, final int index) {
+    if (value.isDefault())
+      return -1;
+    // a bare parameter takes the type of its column before the query is planned
+    if (value.expression() instanceof Expression.ParameterRef reference) {
+      if (column.type().isArray())
+        parameters.inferDescribedArray(reference.index(), Assignments.arrayName(column));
+      else
+        parameters.inferDescribed(reference.index(), Assignments.typeOf(column));
+      branch.parameterColumns.add(index);
+    }
+    final int slot = items.size();
+    items.add(new SelectItem.Projection(position, value.expression(), new Name(position, "__v" + slot, true)));
+    return slot;
+  }
+
+  private static List<Object[]> readRows(final Database db, final SelectPlan plan) {
+    final List<Object[]> rows = new ArrayList<>();
+    if (plan == null)
+      return rows;
+    final List<String> keys = PostgreSQLResultSet.uniqueKeys(plan.columns());
+    try (final ResultSet resultSet = plan.execute(db)) {
+      while (resultSet.hasNext()) {
+        final Result result = resultSet.next();
+        final Object[] row = new Object[keys.size()];
+        for (int i = 0; i < row.length; i++)
+          row[i] = result.getProperty(keys.get(i));
+        rows.add(row);
+      }
+    }
+    return rows;
+  }
+
+  /** What the first clause that fits a row does to it; the number of records it inserted, changed, or deleted. */
+  private long mergeRow(final Database db, final Table table, final List<Branch> branches, final Object[] row,
+      final MergeStatement.Match match, final Set<RID> affected) {
+    for (final Branch branch : branches) {
+      if (branch.when.match() != match || branch.condition >= 0 && !Boolean.TRUE.equals(row[branch.condition]))
+        continue;
+      final MergeStatement.Action action = branch.when.action();
+      if (action instanceof MergeStatement.DoNothing)
+        return 0;
+      if (action instanceof MergeStatement.Insert) {
+        final Object[] values = mergeValues(branch, row);
+        final MutableDocument record = newRecord(db, table, branch.columns, values);
+        checkUnique(db, record, null);
+        record.save();
+        return 1;
+      }
+      final RID rid = new RID(row[0].toString());
+      if (!affected.add(rid))
+        throw new PostgreSQLEvaluationException("21000", "MERGE command cannot affect row a second time. Hint: Ensure that not more "
+            + "than one source row matches any one target row.");
+      final Document found = db.lookupByRID(rid, true).asDocument();
+      if (action instanceof MergeStatement.Delete) {
+        if (!linkKeys.isEmpty() && found instanceof Vertex vertex)
+          for (final Edge link : linkKeys.beforeDelete(db, Map.of(vertex.getIdentity(), vertex)))
+            link.delete();
+        if (found instanceof Edge edge)
+          edge.delete();
+        else
+          db.deleteRecord(found);
+        return 1;
+      }
+      final Object[] set = mergeValues(branch, row);
+      if (!linkKeys.isEmpty()) {
+        final List<LinkKeys.Change> keyChanges = new ArrayList<>();
+        addKeyChanges(keyChanges, db, table, found, branch.columns, set);
+        linkKeys.beforeUpdate(db, keyChanges);
+      }
+      final MutableDocument record = found.modify();
+      final Set<String> changed = applySet(db, table, record, branch.columns, set);
+      requireValues(table, record);
+      record.validate();
+      checkUnique(db, record, changed);
+      record.save();
+      return 1;
+    }
+    return 0;
+  }
+
+  private static Object[] mergeValues(final Branch branch, final Object[] row) {
+    final Object[] values = new Object[branch.columns.size()];
+    for (int i = 0; i < values.length; i++)
+      values[i] = branch.slots[i] < 0 ? DEFAULT : Assignments.convert(row[branch.slots[i]], branch.types[i], branch.columns.get(i));
+    return values;
+  }
+
+  // ------------------------------------------------------------------------------------------------ values and checks
+
+  /**
+   * The value as the record holds it: a {@code LINK} is the record id, after the record has been found to exist; the values of
+   * {@code jsonb}, arrays and {@code vector} as {@link StoredValues} has them.
+   */
+  private Object toEngine(final Database db, final Table table, final Column column, final Object value) {
+    // an instant of a timestamptz column is held as its time in UTC
+    if (value instanceof OffsetDateTime instant)
+      return instant.withOffsetSameInstant(ZoneOffset.UTC).toLocalDateTime();
+    if (StoredValues.applies(column))
+      return StoredValues.of(db, table, column, value);
+    if (!column.isLink())
+      return value;
+    final String text = (String) value;
+    final Property property = table.documentType().getPolymorphicPropertyIfExists(column.property());
+    final String linked = property == null ? null : property.getOfType();
+    if (linked != null)
+      requireRead(db, linked);
+    Record target = null;
+    RID rid = null;
+    try {
+      rid = new RID(text);
+      target = db.lookupByRID(rid, true);
+    } catch (final RuntimeException notFound) {
+      // reported below with the one SQLSTATE of a reference that has no target
+    }
+    if (!(target instanceof Document document) || (linked != null && !document.getTypeName().equals(linked)
+        && !db.getSchema().getType(document.getTypeName()).instanceOf(linked)))
+      throw new PostgreSQLEvaluationException("23503", "insert or update on table \"" + table.name() + "\" violates foreign key "
+          + "constraint on column \"" + column.name() + "\": the value \"" + text + "\" is not a record"
+          + (linked == null ? "" : " of the type " + linked));
+    return rid;
+  }
+
+  /**
+   * A reference to a table is checked only for a user who may read it: the answer says whether the table holds what the reference
+   * names (fork issue #359).
+   */
+  private static void requireRead(final Database db, final String table) {
+    if (db.getSchema().existsType(table))
+      SecurityHelper.requireReadOfTable((DatabaseInternal) db, db.getSchema().getType(table), true, table);
+  }
+
+  /**
+   * {@code NULL} in a column: the property is absent, which reads as {@code NULL}. A property that has a default is given an
+   * explicit null instead, because the engine fills an absent property with its default when it saves the record, and an explicit
+   * {@code NULL} is not replaced by the default.
+   */
+  private static void setNull(final Table table, final MutableDocument record, final Column column) {
+    final Property property = table.documentType().getPolymorphicPropertyIfExists(column.property());
+    // asked without reading the default, which would take the next value of a serial or identity column
+    if (property != null && property.hasDefaultFillingInAValue())
+      record.set(column.property(), null);
+    else
+      record.remove(column.property());
+  }
+
+  /** A column that is not given, or given as {@code DEFAULT}, takes the default of its property. */
+  private void applyDefaults(final Table table, final MutableDocument record, final Set<String> given) {
+    for (final Column column : table.columns()) {
+      if (column.kind() != Column.Kind.PROPERTY || given.contains(column.property()))
+        continue;
+      final Object value = defaultOf(table, column);
+      if (value != null)
+        record.set(column.property(), value);
+    }
+  }
+
+  /**
+   * The value of the default of a column: that of its property, and for a default that reads the clock the time of the
+   * transaction of this write (fork issue #222). A default that a later statement of {@code sql} changed is that one.
+   */
+  private Object defaultOf(final Table table, final Column column) {
+    final Property property = table.documentType().getPolymorphicPropertyIfExists(column.property());
+    if (property == null)
+      return null;
+    final ClockDefault clock = ClockDefault.of(column.defaultText());
+    if (clock != null && ClockDefault.SCHEMA_DEFAULT.equals(property.getDefaultValueDefinition()))
+      return TransactionClock.defaultValue(parameters.time(), clock, column.type());
+    final Object value = property.getDefaultValue();
+    // the default of a DATE property is a java.util.Date at the start of its day in UTC (fork issue #412)
+    if (column.type() == com.arcadedb.query.postgresql.catalog.ColumnType.DATE && value instanceof java.util.Date date)
+      return java.time.LocalDate.ofEpochDay(Math.floorDiv(date.getTime(), 86_400_000L));
+    return value;
+  }
+
+  /** A {@code NOTNULL} or {@code MANDATORY} property with no value: {@code 23502}, as a {@code NOT NULL} column has it. */
+  private static void requireValues(final Table table, final MutableDocument record) {
+    requireValues(table, record::get);
+  }
+
+  private static void requireValues(final Table table, final Function<String, Object> valueOf) {
+    for (final Column column : table.columns()) {
+      if (column.kind() != Column.Kind.PROPERTY || valueOf.apply(column.property()) != null)
+        continue;
+      final Property property = table.documentType().getPolymorphicPropertyIfExists(column.property());
+      if (!column.nullable() || (property != null && property.isMandatory()))
+        throw new PostgreSQLEvaluationException("23502",
+            "null value in column \"" + column.name() + "\" of relation \"" + table.name() + "\" violates not-null constraint");
+    }
+  }
+
+  /**
+   * A unique index that already holds the key of the record: {@code 23505} now, so that a statement inside a transaction fails
+   * where PostgreSQL fails it and not at the commit. The engine checks again at the commit, which finds what two statements wrote
+   * at once, and {@link WriteErrors} gives that the same SQLSTATE.
+   *
+   * @param changed the properties an {@code UPDATE} set, {@code null} for an {@code INSERT}: only an index on one of them is looked at
+   */
+  private static void checkUnique(final Database db, final MutableDocument record, final Set<String> changed) {
+    final DocumentType type = db.getSchema().getType(record.getTypeName());
+    for (final TypeIndex index : type.getAllIndexes(true)) {
+      if (!index.isUnique())
+        continue;
+      final List<String> properties = index.getPropertyNames();
+      if (changed != null && properties.stream().noneMatch(changed::contains))
+        continue;
+      final Object[] keys = new Object[properties.size()];
+      boolean complete = true;
+      for (int i = 0; i < keys.length; i++) {
+        keys[i] = record.get(properties.get(i));
+        complete &= keys[i] != null;
+      }
+      if (!complete)
+        continue;
+      final IndexCursor cursor = index.get(keys);
+      while (cursor.hasNext()) {
+        final Identifiable found = cursor.next();
+        if (record.getIdentity() == null || !found.getIdentity().equals(record.getIdentity()))
+          throw new PostgreSQLEvaluationException("23505", "duplicate key value violates unique constraint \"" + ConstraintNames.of(db, index.getName())
+              + "\": the key already exists in " + type.getName(),
+              new DuplicatedKeyException(index.getName(), Arrays.toString(keys), found.getIdentity()));
+      }
+    }
+  }
+
+  // ------------------------------------------------------------------------------------------------ RETURNING and the answer
+
+  private Returning returning(final List<SelectItem> items, final TableSource shape) {
+    return returning(items, shape, false);
+  }
+
+  /** The value of {@code xmax} in the row that an {@code INSERT} inserted: PostgreSQL has no transaction that deleted or locked it. */
+  private static final long INSERTED = 0;
+  /** In a row that {@code ON CONFLICT DO UPDATE} changed: any other value, as PostgreSQL gives the transaction that updated it. */
+  private static final long UPDATED  = 1;
+
+  /**
+   * @param xmax whether the system column {@code xmax} can be read, as {@code RETURNING (xmax = 0) AS inserted} tells an inserted row
+   *             from one that {@code ON CONFLICT DO UPDATE} changed. A column of the table that is called {@code xmax} comes first
+   */
+  private Returning returning(final List<SelectItem> items, final TableSource shape, final boolean xmax) {
+    final List<RelationSource.Field> fields = new ArrayList<>(shape.columns());
+    final int xmaxSlot = xmax ? fields.size() : -1;
+    if (xmax)
+      fields.add(new RelationSource.Field(shape.columns().isEmpty() ? "" : shape.columns().get(0).relation(), "xmax", PgType.INT8,
+          "int8", true, false, RelationSource.RecordIds.NONE));
+    final RelationScope scope = new RelationScope(fields, catalog);
+    final ExpressionCompiler compiler = new ExpressionCompiler(scope, parameters);
+    final List<Evaluable> outputs = new ArrayList<>();
+    final List<String> names = new ArrayList<>();
+    final List<Expression> asts = new ArrayList<>();
+    for (final SelectItem item : items) {
+      if (item instanceof SelectItem.Star star) {
+        for (final Expression.ColumnRef reference : scope.expand(star)) {
+          outputs.add(compiler.compile(reference));
+          names.add(reference.column().value());
+          asts.add(reference);
+        }
+      } else if (item instanceof SelectItem.Projection projection) {
+        outputs.add(compiler.resolveOutput(compiler.compile(projection.expression())));
+        names.add(projection.alias() != null ? projection.alias().value() : SelectPlanner.outputName(projection.expression()));
+        asts.add(projection.expression());
+      }
+    }
+    final List<PostgreSQLResultSet.Column> columns = new ArrayList<>();
+    for (int i = 0; i < outputs.size(); i++) {
+      final RelationSource.Field origin = scope.tableColumnOf(asts.get(i));
+      columns.add(origin == null ? new PostgreSQLResultSet.Column(names.get(i), outputs.get(i).typeName())
+          : new PostgreSQLResultSet.Column(names.get(i), outputs.get(i).typeName(), origin.table(), origin.ordinal()));
+    }
+    return new Returning(columns, outputs, xmaxSlot);
+  }
+
+  /** RETURNING of {@code UPDATE ... FROM} or {@code DELETE ... USING}: the columns of the target only, the rows of the items are gone by then. */
+  private Returning returningOfTarget(final List<SelectItem> items, final TableSource shape, final String form) {
+    try {
+      return returning(items, shape);
+    } catch (final PostgreSQLReferenceException e) {
+      throw new PostgreSQLFeatureNotSupportedException("RETURNING a column of a " + (form.startsWith("UPDATE") ? "FROM" : "USING")
+          + " item of " + form + " is not supported by the postgresql language (" + e.getMessage() + ")",
+          "Return the columns of the changed table, and join the other table in the query that reads them");
+    }
+  }
+
+  private static Object[] project(final Returning returning, final Object[] row, final long xmax) {
+    if (returning.xmaxSlot() < 0)
+      return project(returning, row);
+    final Object[] read = Arrays.copyOf(row, returning.xmaxSlot() + 1);
+    read[returning.xmaxSlot()] = xmax;
+    return project(returning, read);
+  }
+
+  private static Object[] project(final Returning returning, final Object[] row) {
+    final Object[] out = new Object[returning.outputs().size()];
+    for (int i = 0; i < out.length; i++)
+      out[i] = returning.outputs().get(i).eval(row);
+    return out;
+  }
+
+  private static PostgreSQLResultSet answer(final Database db, final Returning returning, final List<Object[]> returned,
+      final long count, final List<String> steps) {
+    final PostgreSQLResultSet result;
+    if (returning.present()) {
+      result = new PostgreSQLResultSet(returning.columns(), new PostgreSQLResultSet.Plan(steps));
+      final List<String> keys = PostgreSQLResultSet.uniqueKeys(returning.columns());
+      for (final Object[] values : returned) {
+        final ResultInternal row = new ResultInternal(db);
+        for (int i = 0; i < keys.size(); i++)
+          row.setProperty(keys.get(i), values[i]);
+        result.add(row);
+      }
+    } else {
+      result = new PostgreSQLResultSet(COUNT_COLUMN, new PostgreSQLResultSet.Plan(steps)).rowless();
+      final ResultInternal row = new ResultInternal(db);
+      row.setProperty("count", count);
+      result.add(row);
+    }
+    return result.withAffectedRows(count);
+  }
+}

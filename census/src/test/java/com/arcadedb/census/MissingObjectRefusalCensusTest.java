@@ -95,6 +95,9 @@ class MissingObjectRefusalCensusTest {
       + "language, a database setting, a JSON element), refused in that protocol's terms";
   private static final String DATA       = "a row of the imported data referencing a vertex the import did not create: a data error";
 
+  private static final String SQLSTATE   = "a name or operator a postgresql statement does not resolve: the statement's own error, "
+      + "which the PostgreSQL wire answers with the SQLSTATE PostgreSQL gives it";
+
   /** The reviewed constructions, as {@code class#method} relative to {@code com/arcadedb}, each with why it stays. */
   private static final Map<String, String> REVIEWED = new TreeMap<>(Map.ofEntries(//
       Map.entry("bench/data/DatasetGenerator#loadWords",
@@ -107,6 +110,7 @@ class MissingObjectRefusalCensusTest {
           "the page a restore targets is past the end of its bucket: the precondition of the restore protocol, not a name looked up"),
       Map.entry("query/sql/parser/RebuildIndexStatement#buildIndex",
           "the bucket of an index that exists is gone: an orphaned index, a database inconsistency the message says how to repair"),
+      Map.entry("query/opencypher/parser/VariableScopeValidator#checkPatternPredicateVariable", VARIABLE),
       Map.entry("query/opencypher/parser/FunctionValidator#unknownFunction",
           "a CommandParsingException carrying the UnknownFunctionException as its cause, which every protocol reads (issue #11115)"),
       Map.entry("function/sql/graph/SQLFunctionHeuristicPathFinderAbstract#bindCustomHeuristicFunction",
@@ -202,7 +206,6 @@ class MissingObjectRefusalCensusTest {
           "a column the YIELD names that the procedure (which exists) does not declare: the statement's own syntax error, worded "
               + "as Neo4j words it (Unknown procedure output), not a missing procedure (issue #11975)"),
       Map.entry("query/opencypher/parser/VariableScopeValidator#checkExpressionScope", VARIABLE),
-      Map.entry("query/opencypher/parser/VariableScopeValidator#checkPatternPredicateVariable", VARIABLE),
       Map.entry("query/opencypher/parser/VariableScopeValidator#checkVarNotShadowed", VARIABLE),
       Map.entry("query/opencypher/parser/VariableScopeValidator#validateDeleteClauseScope", VARIABLE),
       Map.entry("query/opencypher/parser/VariableScopeValidator#validateRemoveClauseScope", VARIABLE),
@@ -212,7 +215,28 @@ class MissingObjectRefusalCensusTest {
       Map.entry("query/sql/parser/CreateIndexStatement#executeDDL", VARIABLE),
       Map.entry("query/sql/parser/CreatePropertyStatement#resolveTypeName", VARIABLE),
       Map.entry("query/sql/parser/CreateTypeAbstractStatement#executeDDL", VARIABLE),
-      Map.entry("integration/importer/format/JsonlImporterFormat#loadEdge", DATA)));
+      Map.entry("integration/importer/format/JsonlImporterFormat#loadEdge", DATA),
+      Map.entry("query/postgresql/PostgreSQLReferenceException#undefinedColumn", SQLSTATE),
+      Map.entry("query/postgresql/PostgreSQLUndefinedColumnException#<init>", SQLSTATE),
+      Map.entry("query/postgresql/PostgreSQLUndefinedSchemaException#<init>", SQLSTATE),
+      Map.entry("query/postgresql/PostgreSQLUndefinedTableException#<init>", SQLSTATE),
+      Map.entry("query/postgresql/plan/WritePlanner$Upsert#<init>", SQLSTATE),
+      Map.entry("query/postgresql/PostgreSQLQueryEngine#close", SQLSTATE),
+      Map.entry("query/postgresql/PostgreSQLQueryEngine#fetch", SQLSTATE),
+      Map.entry("query/postgresql/eval/PostgreSQLEvaluationException#noFunction", SQLSTATE),
+      Map.entry("query/postgresql/eval/PostgreSQLEvaluationException#noNamedParameter", SQLSTATE),
+      Map.entry("query/postgresql/eval/PostgreSQLEvaluationException#noOperator", SQLSTATE),
+      Map.entry("query/postgresql/plan/AlterTablePlan#changeTypes", SQLSTATE),
+      Map.entry("query/postgresql/plan/AlterTablePlan#column", SQLSTATE),
+      Map.entry("query/postgresql/plan/AlterTablePlan#dropConstraint", SQLSTATE),
+      Map.entry("query/postgresql/plan/AlterTablePlan#renameConstraint", SQLSTATE),
+      Map.entry("query/postgresql/plan/CreateIndexPlan#create", SQLSTATE),
+      Map.entry("query/postgresql/plan/CreateIndexPlan#ginIndex", SQLSTATE),
+      Map.entry("query/postgresql/plan/CreateTablePlan#readTableConstraint", SQLSTATE),
+      Map.entry("query/postgresql/plan/CreateTablePlan#referencedColumn", SQLSTATE),
+      Map.entry("query/postgresql/plan/DropPlan#missing", SQLSTATE),
+      Map.entry("query/postgresql/plan/EnumTypePlan#alter", SQLSTATE),
+      Map.entry("query/postgresql/plan/join/JoinPlanner#usingOutput", SQLSTATE)));
 
   @Test
   void noRefusalOfAMissingObjectIsAnUnclassifiedException() throws Exception {

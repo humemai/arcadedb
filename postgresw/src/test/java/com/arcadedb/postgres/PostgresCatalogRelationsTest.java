@@ -1533,7 +1533,6 @@ class PostgresCatalogRelationsTest {
         Map.entry("pg_publication", "no publication is created by initdb"),
         Map.entry("pg_publication_rel", "there is no publication"),
         Map.entry("pg_publication_namespace", "there is no publication"),
-        Map.entry("pg_enum", "no enum type is built in"),
         Map.entry("pg_trigger", "no system catalog has a trigger"),
         Map.entry("pg_sequence", "no system object is a sequence"),
         Map.entry("pg_default_acl", "no ALTER DEFAULT PRIVILEGES has run"),
@@ -1802,8 +1801,8 @@ class PostgresCatalogRelationsTest {
     /**
      * psql's own read of pg_depend (describe.c, the column that owns a sequence), which names the catalogs with a {@code regclass}
      * cast: its FROM and WHERE verbatim, answered now that pg_depend has rows to filter. Asked of an index, it names the column the
-     * index is on. The projection is psql's without its {@code quote_ident}, which this catalog does not evaluate (and which
-     * PostgresCatalogTest uses as its example of a function it cannot read); psql only asks this of a sequence, which ArcadeDB has none of.
+     * index is on. The projection is psql's without its {@code quote_ident}, which this catalog did not evaluate when this test was
+     * written; psql only asks this of a sequence, which ArcadeDB has none of.
      */
     @Test
     void psqlsDependencyQueryWithRegclassCastsIsAnswered() {

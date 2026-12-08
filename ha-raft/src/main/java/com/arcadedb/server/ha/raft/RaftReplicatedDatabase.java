@@ -78,7 +78,9 @@ import com.arcadedb.exception.ImplicitTransactionRequiredException;
 import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.exception.ObjectInUseException;
 import com.arcadedb.exception.UnknownFunctionException;
+import com.arcadedb.exception.SqlStateValidationException;
 import com.arcadedb.exception.ValidationException;
+import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.function.sql.misc.SQLFunctionEnsureLabelTypes;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.GraphBatch;
@@ -98,6 +100,9 @@ import com.arcadedb.query.facet.FacetResults;
 import com.arcadedb.query.opencypher.optimizer.statistics.GraphStatisticsCache;
 import com.arcadedb.query.opencypher.query.CypherPlanCache;
 import com.arcadedb.query.opencypher.query.CypherStatementCache;
+import com.arcadedb.query.postgresql.PostgreSQLQueryEngine;
+import com.arcadedb.query.postgresql.eval.ForwardedParameters;
+import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.select.Select;
 import com.arcadedb.query.sql.executor.CommandTimeoutOverride;
 import com.arcadedb.query.sql.executor.InternalResultSet;
@@ -1942,7 +1947,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       // see issue #4039), where the local page cache lags behind the asynchronous state
       // machine apply and produces inconsistent IDs across the cluster.
       if (queryEngine.isExecutedByTheLeader() || analyzed.isDDL() || !analyzed.isIdempotent()) {
-        if (!runsInTheClientTransaction(queryEngine, analyzed))
+        if (!runsInTheClientTransaction(queryEngine, analyzed, query))
           return forwardCommandToLeaderViaRaft(language, query, null, args, analyzed.isDDL() || !analyzed.isIdempotent());
         ForwardedRequestIdContext.markExecutedLocally();
         return proxied.command(language, query, configuration, args);
@@ -1999,9 +2004,12 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
    * <p>
    * DDL keeps being forwarded: a schema change is not transactional anywhere - a ROLLBACK does not undo one on the
    * leader either - and a follower cannot write the schema at all. A script carrying DDL is refused, because it cannot
-   * be honoured either way: forwarded, its writes would escape the transaction; run here, its DDL could not.
+   * be honoured either way: forwarded, its writes would escape the transaction; run here, its DDL could not. A language
+   * that keeps a schema change in the transaction on a single server refuses it here too
+   * ({@link QueryEngine#checkSchemaChangeOutsideClientTransaction}).
    */
-  private boolean runsInTheClientTransaction(final QueryEngine queryEngine, final QueryEngine.AnalyzedQuery analyzed) {
+  private boolean runsInTheClientTransaction(final QueryEngine queryEngine, final QueryEngine.AnalyzedQuery analyzed,
+      final String query) {
     final TransactionContext tx = proxied.getTransactionIfExists();
     if (tx == null || !tx.isActive() || !tx.isEndedAsOneBlock())
       return false;
@@ -2015,6 +2023,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       throw new TransactionException("A script that changes the schema cannot run inside a transaction on a replica server: "
           + "its writes would commit outside the transaction. Run it outside the transaction, or send its schema changes "
           + "as separate commands");
+    queryEngine.checkSchemaChangeOutsideClientTransaction(query);
     return false;
   }
 
@@ -2204,7 +2213,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       if (analyzed.inspectsTheLocalNode())
         return runInspectionOfThisNode(language, query, configuration, args);
       if (queryEngine.isExecutedByTheLeader() || analyzed.isDDL() || !analyzed.isIdempotent()) {
-        if (!runsInTheClientTransaction(queryEngine, analyzed))
+        if (!runsInTheClientTransaction(queryEngine, analyzed, query))
           return forwardCommandToLeaderViaRaft(language, query, args, null, analyzed.isDDL() || !analyzed.isIdempotent());
         ForwardedRequestIdContext.markExecutedLocally();
         return proxied.command(language, query, configuration, args);
@@ -6546,7 +6555,8 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       if (wholeRequest != null)
         ForwardedRequestIdContext.publishWholeRequestAnswer(response.body());
       return resultSet;
-    } catch (final ArcadeDBException e) {
+    } catch (final ArcadeDBException | SecurityException e) {
+      // A SecurityException is the leader's refusal of the permission, rebuilt above as it was raised there
       throw e;
     } catch (final InterruptedException e) {
       Thread.currentThread().interrupt();
@@ -6657,7 +6667,11 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     final JSONObject body = new JSONObject();
     body.put("language", language);
     body.put("command", query);
-    if (mapArgs != null && !mapArgs.isEmpty())
+    if (PostgreSQLQueryEngine.ENGINE_NAME.equalsIgnoreCase(language)) {
+      // The postgresql language types a parameter by its Java class, which plain JSON loses (fork issue #341)
+      if (mapArgs != null && !mapArgs.isEmpty() || positionalArgs != null && positionalArgs.length > 0)
+        body.put(ForwardedParameters.REQUEST_FIELD, ForwardedParameters.encode(mapArgs, positionalArgs));
+    } else if (mapArgs != null && !mapArgs.isEmpty())
       body.put("params", new JSONObject(mapArgs));
     else if (positionalArgs != null && positionalArgs.length > 0) {
       // Use ordinal-map format {"0": v0, "1": v1, ...} so the leader's PostCommandHandler
@@ -6842,6 +6856,8 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     String reason = null;
     String exceptionClass = null;
     String exceptionArgs = null;
+    String sqlState = null;
+    String sqlMessage = null;
 
     try {
       if (body != null && !body.isEmpty()) {
@@ -6850,6 +6866,8 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
         detail = json.getString("detail", reason);
         exceptionClass = json.getString("exception", null);
         exceptionArgs = json.getString("exceptionArgs", null);
+        sqlState = json.getString("sqlState", null);
+        sqlMessage = json.getString(AbstractServerHttpHandler.SQL_MESSAGE_MEMBER, null);
       }
     } catch (final Exception ignored) {
       return new TransactionException(message);
@@ -6884,21 +6902,19 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     if (RetryLaterException.class.getName().equals(exceptionClass))
       return new RetryLaterException(detail != null ? detail : message, parseRetryAfterSeconds(exceptionArgs));
 
-    // DuplicatedKeyException carries structured args (index name, keys, existing RID), so it is
-    // reconstructed explicitly rather than from a plain message. The same parser the remote client uses, so a key value
-    // containing the '|' separator survives the hop typed (issue #9473); malformed args fall through.
-    if (DuplicatedKeyException.class.getName().equals(exceptionClass)
-        && DuplicatedKeyException.fromExceptionArgs(exceptionArgs) instanceof final DuplicatedKeyException duplicatedKey)
-      return duplicatedKey;
+    final RuntimeException engineError = reconstructEngineException(exceptionClass, exceptionArgs, sqlState,
+        detail != null ? detail : message);
 
-    // A refused value carries the constraint it violates in exceptionArgs (issue #11314), so this node answers its client with
-    // the same kind the leader would have
-    if (ValidationException.class.getName().equals(exceptionClass))
-      return new ValidationException(ValidationException.Kind.fromName(exceptionArgs), detail != null ? detail : message);
+    // An error of the postgresql language (fork issue #344): rebuilt with its SQLSTATE and its words, over the engine's
+    // exception it stands for, as where it was raised, so this node's client reads what a client of the leader reads. A
+    // conflict that a retry resolves stays the engine's exception, which the retry loops of this node know
+    if (sqlState != null && sqlMessage != null && !(engineError instanceof NeedRetryException))
+      return engineError == null ?
+          new PostgreSQLEvaluationException(sqlState, sqlMessage) :
+          new PostgreSQLEvaluationException(sqlState, sqlMessage, engineError);
 
-    final Function<String, RuntimeException> factory = LEADER_EXCEPTION_FACTORIES.get(exceptionClass);
-    if (factory != null)
-      return factory.apply(detail != null ? detail : message);
+    if (engineError != null)
+      return engineError;
 
     // A refusal of the client's own statement (issue #12931): a name that is taken (409), a value that does not convert or
     // divides by zero (400), a record or a function that does not exist (404/400). The leader answered it with its status and
@@ -6917,6 +6933,38 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     }
 
     return new TransactionException(message);
+  }
+
+  /** The leader's exception of the engine, rebuilt from the fields of its answer, or {@code null} when the class is not one. */
+  private static RuntimeException reconstructEngineException(final String exceptionClass, final String exceptionArgs,
+      final String sqlState, final String text) {
+    // DuplicatedKeyException carries structured args (index name, keys, existing RID), so it is
+    // reconstructed explicitly rather than from a plain message. The same parser the remote client uses, so a key value
+    // containing the '|' separator survives the hop typed (issue #9473); malformed args fall through.
+    if (DuplicatedKeyException.class.getName().equals(exceptionClass)
+        && DuplicatedKeyException.fromExceptionArgs(exceptionArgs) instanceof final DuplicatedKeyException duplicatedKey)
+      return duplicatedKey;
+
+    // A foreign key or a check constraint the leader refused the forwarded write for (fork issues #227 and #228), with its
+    // SQLSTATE: as a plain TransactionException this node would answer a caller's mistake as a server fault
+    final SqlStateValidationException constraint = SqlStateValidationException.fromRemote(exceptionClass, sqlState, text);
+    if (constraint != null)
+      return constraint;
+
+    // A refused value carries the constraint it violates in exceptionArgs (issue #11314), so this node answers its client with
+    // the same kind the leader would have
+    if (ValidationException.class.getName().equals(exceptionClass))
+      return new ValidationException(ValidationException.Kind.fromName(exceptionArgs), text);
+
+    // A taken name, with the kind of what holds it, and a refused permission (fork issue #344): the caller's to resolve, and
+    // as a plain TransactionException a server fault
+    if (AlreadyExistsException.class.getName().equals(exceptionClass))
+      return new AlreadyExistsException(AlreadyExistsException.Kind.fromName(exceptionArgs), text);
+    if (SecurityException.class.getName().equals(exceptionClass))
+      return new SecurityException(text);
+
+    final Function<String, RuntimeException> factory = LEADER_EXCEPTION_FACTORIES.get(exceptionClass);
+    return factory != null ? factory.apply(text) : null;
   }
 
   /**
