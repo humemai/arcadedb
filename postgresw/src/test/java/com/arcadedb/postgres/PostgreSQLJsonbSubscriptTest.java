@@ -84,7 +84,13 @@ class PostgreSQLJsonbSubscriptTest extends PostgreSQLSideBySideTestBase {
         // what cannot be subscripted, and what the language does not read yet
         sameError(postgres, arcade, "SELECT id[1] FROM docs", "42804");
         sameValues(postgres, arcade, "SELECT (ARRAY[1, 2])[1]");
-        refused(arcade, "SELECT data[1:2] FROM docs", "");
+        sameError(postgres, arcade, "SELECT data[1:2] FROM docs", "42804");
+        for (final String query : List.of("SELECT (ARRAY[1, 2, 3])[2:5], (ARRAY[1, 2, 3])[:2], (ARRAY[1, 2, 3])[3:2]",
+            "SELECT (ARRAY[1, 2, 3])[0:1], (ARRAY[1, 2, 3])[4:5], (ARRAY[1, 2, 3])[:], (ARRAY[1, 2, 3])[NULL:2]",
+            "SELECT array_ndims(ARRAY[1, 2]), array_ndims('{}'::int[]), array_dims(ARRAY[1, 2]), array_dims('{}'::int[])",
+            "SELECT array_length(ARRAY[1, 2], 1), array_length(ARRAY[1, 2], 2), array_length('{}'::int[], 1), cardinality('{}'::int[])",
+            "SELECT array_lower(ARRAY[1, 2], 1), array_upper(ARRAY[1, 2], 1), array_upper(ARRAY[1, 2], 0)"))
+          sameValues(postgres, arcade, query);
         assertThat(failures).as(String.join("\n", failures)).isEmpty();
       }
       python(container, SCRIPT);
