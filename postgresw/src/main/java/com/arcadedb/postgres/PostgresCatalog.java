@@ -4704,8 +4704,12 @@ public class PostgresCatalog {
   private static String defaultAlias(final PostgresCatalogExpression expression) {
     if (expression instanceof PostgresCatalogExpression.ColumnReference reference)
       return reference.name;
-    if (expression instanceof PostgresCatalogExpression.FunctionCall call)
+    if (expression instanceof PostgresCatalogExpression.FunctionCall call) {
+      // conkey::text is named conkey, as a cast of a column is in PostgreSQL
+      if (PostgresCatalogExpression.KEYS_AS_TEXT.equals(call.name) && call.arguments.get(0) instanceof PostgresCatalogExpression.ColumnReference key)
+        return key.name;
       return call.name;
+    }
     if (expression instanceof PostgresCatalogExpression.WindowCall call)
       // PostgreSQL names an un-aliased window column after its function, exactly as it does a plain call.
       return call.name;
