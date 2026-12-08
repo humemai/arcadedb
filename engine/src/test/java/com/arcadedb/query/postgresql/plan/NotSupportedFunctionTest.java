@@ -52,8 +52,8 @@ class NotSupportedFunctionTest extends TestHelper {
   @ParameterizedTest
   @ValueSource(strings = {
       // functions that the language does not have at all
-      "SELECT make_date(2013, 2, 30)",
-      "SELECT to_date('1', 'YYYY')",
+      "SELECT make_time(1, 2, 3)",
+      "SELECT date_add(now(), INTERVAL '1 day')",
       "SELECT parse_ident(' ')",
       "SELECT jsonb_path_query_tz('[1]', 'strict $[1]')",
       "SELECT pg_size_bytes('1')",

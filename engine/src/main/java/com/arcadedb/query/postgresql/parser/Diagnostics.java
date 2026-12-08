@@ -76,7 +76,7 @@ final class Diagnostics {
       Map.entry("unsupportedUnicodeString", "A Unicode escape string"),
       Map.entry("unsupportedSetof", "SETOF"),
       Map.entry("unsupportedCollate", "COLLATE"),
-      Map.entry("unsupportedAtTimeZone", "AT TIME ZONE"),
+      Map.entry("unsupportedAtTimeZone", "AT LOCAL"),
       Map.entry("unsupportedStarArg", "A whole-row reference such as t.*"),
       Map.entry("unsupportedUnicodeIdent", "A Unicode escape identifier"),
       Map.entry("unsupportedTableAlias", "An alias after a subquery or a function in FROM"),
@@ -223,7 +223,7 @@ final class Diagnostics {
       case "unsupportedSimilarEscape" -> "Use substring(value FROM start FOR length), or match with LIKE";
       case "unsupportedUnicodeString", "unsupportedUnicodeIdent" -> "Write the characters themselves";
       case "unsupportedCollate" -> "Leave COLLATE out: text compares as in the C collation";
-      case "unsupportedAtTimeZone" -> "Leave AT TIME ZONE out and convert the time in your program";
+      case "unsupportedAtTimeZone" -> "Write AT TIME ZONE with the name of the zone, as in AT TIME ZONE 'UTC'";
       case "unsupportedStarArg" -> "Name the columns one by one";
       case "unsupportedMultiAssign" -> "Assign one column at a time";
       case "unsupportedUpdateFrom" -> "Put the condition in WHERE with a subquery, as in"

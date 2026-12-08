@@ -1144,6 +1144,12 @@ final class AstBuilder {
         return RowComparisons.compare(position(e.op), comparison(e.op), expressions(left.items), expressions(right.items), e.op);
       return binary(comparison(e.op), e.op, expression(e.l), expression(e.r));
     }
+    if (context instanceof AtTimeZoneExprContext e) {
+      // x AT TIME ZONE z is the call timezone(z, x), as PostgreSQL's grammar makes it (fork issue #480)
+      final SourcePosition at = position(e.getStart());
+      return new Expression.FunctionCall(at, List.of(new Name(at, "timezone", false)), List.of(expression(e.r), expression(e.l)),
+          false, false);
+    }
     if (context instanceof OverlapsExprContext e) {
       // (a, b) OVERLAPS (c, d) is the call overlaps(a, b, c, d), as PostgreSQL's grammar makes it (fork issue #499)
       final ImplicitRowExprContext left = row(e.l);
