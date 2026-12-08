@@ -28,13 +28,4 @@ public class PostgreSQLUndefinedTableException extends PostgreSQLCatalogExceptio
   public PostgreSQLUndefinedTableException(final String table) {
     super(SQLSTATE, "relation " + quote(table) + " does not exist", null);
   }
-
-  private PostgreSQLUndefinedTableException(final String message, final boolean sequence) {
-    super(SQLSTATE, message, null);
-  }
-
-  /** {@code sequence "s" does not exist}, which {@code ALTER SEQUENCE} and {@code DROP SEQUENCE} answer (fork issue #477). */
-  public static PostgreSQLUndefinedTableException sequence(final String name) {
-    return new PostgreSQLUndefinedTableException("sequence " + quote(name) + " does not exist", true);
-  }
 }

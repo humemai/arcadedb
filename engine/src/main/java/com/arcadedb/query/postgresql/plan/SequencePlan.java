@@ -245,7 +245,7 @@ public final class SequencePlan {
   }
 
   private static RuntimeException missing(final String name, final Name written) {
-    return PostgreSQLUndefinedTableException.sequence(name);
+    return new PostgreSQLUndefinedTableException(name);
   }
 
   private static PostgreSQLResultSet answer(final String step) {
