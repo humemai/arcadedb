@@ -42,9 +42,11 @@ SHOW transaction_isolation
 SELECT to_regclass('public.orders') IS NOT NULL, to_regclass('public.nope') IS NULL, 'public.orders'::regclass::text
 --@ catalog-21 KNOWN-DIFFERENT issue:#502 the column type is varchar
 SELECT pg_get_constraintdef(oid) FROM pg_catalog.pg_constraint WHERE conrelid = 'public.orders'::regclass AND contype = 'f'
---@ catalog-22 REFUSED-EXPECTED issue:#500 the function is refused with 0A000
+--@ catalog-22 KNOWN-DIFFERENT issue:#500 regtype is answered as text, the values are the same
 SELECT pg_typeof(1), pg_typeof(1.5), pg_typeof('a'), pg_typeof(now()), pg_typeof(true), pg_typeof(1::bigint)
 --@ catalog-23 SAME
 SELECT table_name FROM information_schema.views WHERE table_schema = 'public'
 --@ catalog-24 SAME
 SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = 'public' AND data_type = 'jsonb'
+--@ catalog-25 SAME
+SELECT pg_typeof(1::int2)::text, pg_typeof(1.5::float4)::text, pg_typeof(NULL)::text, pg_typeof(NULL::int)::text, pg_typeof(DATE '2024-01-01')::text, pg_typeof(INTERVAL '1 day')::text, pg_typeof('{}'::jsonb)::text, pg_typeof(1 + 1.5)::text, pg_typeof('a'::varchar)::text, pg_typeof(now() - now())::text, pg_typeof(ARRAY[1, 2]::int[])::text, pg_typeof(1 = 1)::text

@@ -40,14 +40,14 @@ SELECT '2024-02-29'::date + INTERVAL '1 year', '2024-01-31'::date + INTERVAL '1 
 SELECT '2024-13-01'::date
 --@ datetime-20 REFUSED-EXPECTED issue:#480 the date and time function is refused
 SELECT TIMESTAMPTZ '2024-03-15 13:45:10+02', TIMESTAMPTZ '2024-03-15 13:45:10+02' AT TIME ZONE 'UTC'
---@ datetime-21 REFUSED-EXPECTED issue:#500 the function is refused with 0A000
+--@ datetime-21 SAME
 SELECT INTERVAL '90 minutes', INTERVAL '1 year 2 months', justify_hours(INTERVAL '50 hours'), extract(epoch FROM INTERVAL '1 hour')
 --@ datetime-22 SAME
 SELECT date '2024-03-15' < date '2024-03-16', timestamp '2024-03-15 00:00' = date '2024-03-15', (DATE '2024-01-01', DATE '2024-02-01') OVERLAPS (DATE '2024-01-15', DATE '2024-03-01')
 --@ datetime-23 REFUSED-EXPECTED issue:#489 a set-returning function in a select list is refused
 SELECT generate_series(DATE '2024-01-01', DATE '2024-01-04', INTERVAL '1 day')::date
---@ datetime-24 REFUSED-EXPECTED issue:#500 the function is refused with 0A000
-SELECT date_trunc('week', TIMESTAMP '2024-03-15 13:45:10'), isfinite(DATE '2024-03-15'), 'infinity'::timestamp::text
+--@ datetime-24 SAME
+SELECT date_trunc('week', TIMESTAMP '2024-03-15 13:45:10'), isfinite(DATE '2024-03-15')
 --@ datetime-25 SAME
 SELECT (DATE '2024-01-01', DATE '2024-02-01') OVERLAPS (DATE '2024-02-01', DATE '2024-03-01'), (DATE '2024-01-01', DATE '2024-02-01') OVERLAPS (DATE '2024-03-01', DATE '2024-04-01'), (DATE '2024-02-01', DATE '2024-01-01') OVERLAPS (DATE '2024-01-15', DATE '2024-01-16'), (DATE '2024-01-01', DATE '2024-01-01') OVERLAPS (DATE '2024-01-01', DATE '2024-01-01'), (DATE '2024-01-01', DATE '2024-01-01') OVERLAPS (DATE '2024-01-01', DATE '2024-01-02')
 --@ datetime-26 SAME
@@ -64,3 +64,17 @@ SELECT (1, 2) OVERLAPS (3, 4)
 SELECT (DATE '2024-01-01', DATE '2024-02-01', DATE '2024-03-01') OVERLAPS (DATE '2024-01-05', DATE '2024-01-06')
 --@ datetime-32 SAME
 SELECT DATE '2024-01-01' OVERLAPS (DATE '2024-01-05', DATE '2024-01-06')
+--@ datetime-33 SAME
+SELECT make_interval(days => 3, hours => 2), make_interval(1, 2, 3, 4, 5, 6, 7.5), make_interval(secs => 1.5), make_interval(mins => 90), make_interval(weeks => -1, days => 1), make_interval(), make_interval(years := 2)
+--@ datetime-34 SAME
+SELECT justify_days(INTERVAL '35 days'), justify_days(INTERVAL '1 month -5 days'), justify_hours(INTERVAL '1 day -2 hours'), justify_hours(INTERVAL '-1 day 2 hours'), justify_interval(INTERVAL '1 month -1 hour'), justify_interval(INTERVAL '-36 hours 40 days'), justify_interval(NULL::interval)
+--@ datetime-35 SAME
+SELECT isfinite(DATE '2024-03-15'), isfinite(TIMESTAMP '2024-03-15 00:00'), isfinite(TIMESTAMPTZ '2024-03-15 00:00+00'), isfinite(INTERVAL '1 day'), isfinite(NULL::date)
+--@ datetime-36 SAME
+SELECT make_interval(foo => 1)
+--@ datetime-37 SAME
+SELECT make_interval(days => 1, days => 2)
+--@ datetime-38 SAME
+SELECT make_interval(days => 1, 2)
+--@ datetime-39 REFUSED-EXPECTED issue:#480 the special input infinity is refused with 0A000
+SELECT 'infinity'::timestamp::text

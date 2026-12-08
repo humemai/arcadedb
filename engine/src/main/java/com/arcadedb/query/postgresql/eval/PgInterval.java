@@ -318,6 +318,91 @@ public record PgInterval(int months, int days, long micros) {
   }
 
   /**
+   * {@code justify_hours}: each 24 hours of the time are a day, and the days and the time get the same sign
+   * ({@code interval_justify_hours}).
+   */
+  public PgInterval justifyHours() {
+    try {
+      long d = Math.addExact((long) days, micros / MICROS_PER_DAY);
+      long t = micros % MICROS_PER_DAY;
+      if (d > 0 && t < 0) {
+        t += MICROS_PER_DAY;
+        d--;
+      } else if (d < 0 && t > 0) {
+        t -= MICROS_PER_DAY;
+        d++;
+      }
+      return new PgInterval(months, Math.toIntExact(d), t);
+    } catch (final ArithmeticException e) {
+      throw intervalOutOfRange();
+    }
+  }
+
+  /** {@code justify_days}: each 30 days are a month, and the months and the days get the same sign. */
+  public PgInterval justifyDays() {
+    try {
+      long m = Math.addExact((long) months, days / 30L);
+      long d = days % 30L;
+      if (m > 0 && d < 0) {
+        d += 30;
+        m--;
+      } else if (m < 0 && d > 0) {
+        d -= 30;
+        m++;
+      }
+      return new PgInterval(Math.toIntExact(m), (int) d, micros);
+    } catch (final ArithmeticException e) {
+      throw intervalOutOfRange();
+    }
+  }
+
+  /** {@code justify_interval}: the hours into days, the days into months, and all three fields with one sign. */
+  public PgInterval justifyInterval() {
+    try {
+      long d = Math.addExact((long) days, micros / MICROS_PER_DAY);
+      long t = micros % MICROS_PER_DAY;
+      long m = Math.addExact((long) months, d / 30L);
+      d %= 30L;
+      if (m > 0 && (d < 0 || d == 0 && t < 0)) {
+        d += 30;
+        m--;
+      } else if (m < 0 && (d > 0 || d == 0 && t > 0)) {
+        d -= 30;
+        m++;
+      }
+      if (d > 0 && t < 0) {
+        t += MICROS_PER_DAY;
+        d--;
+      } else if (d < 0 && t > 0) {
+        t -= MICROS_PER_DAY;
+        d++;
+      }
+      return new PgInterval(Math.toIntExact(m), (int) d, t);
+    } catch (final ArithmeticException e) {
+      throw intervalOutOfRange();
+    }
+  }
+
+  /** {@code make_interval(years, months, weeks, days, hours, mins, secs)}, as {@code make_interval} of timestamp.c computes it. */
+  public static PgInterval make(final int years, final int months, final int weeks, final int days, final int hours, final int mins,
+      final double secs) {
+    if (Double.isNaN(secs) || Double.isInfinite(secs))
+      throw intervalOutOfRange();
+    try {
+      final long m = Math.addExact(Math.multiplyExact((long) years, 12L), months);
+      final long d = Math.addExact(Math.multiplyExact((long) weeks, 7L), days);
+      final double scaled = Math.rint(secs * MICROS_PER_SECOND);
+      if (Math.abs(scaled) >= 9.2e18)
+        throw intervalOutOfRange();
+      final long t = Math.addExact(Math.addExact(Math.multiplyExact((long) hours, MICROS_PER_HOUR),
+          Math.multiplyExact((long) mins, MICROS_PER_MINUTE)), (long) scaled);
+      return new PgInterval(Math.toIntExact(m), Math.toIntExact(d), t);
+    } catch (final ArithmeticException e) {
+      throw intervalOutOfRange();
+    }
+  }
+
+  /**
    * A timestamp plus or minus this interval, in the order of {@code timestamp_pl_interval}: the months first, with the day of the
    * month clamped to the last day of the month it lands in ({@code 31 January + 1 month} is 28 or 29 February), then the days,
    * then the time.

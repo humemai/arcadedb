@@ -1401,8 +1401,11 @@ final class AstBuilder {
     if (context instanceof SubstringCallExprContext e) {
       final List<Expression> arguments = new ArrayList<>();
       if (e.funcArgList() != null)
-        for (final FuncArgExprContext argument : e.funcArgList().items)
+        for (final FuncArgExprContext argument : e.funcArgList().items) {
+          if (argument.namedArg() != null)
+            throw Diagnostics.refusal("unsupportedNamedArg", argument.namedArg());
           arguments.add(expression(argument.aExpr()));
+        }
       return catalogFunction(e.getStart(), "substring", arguments);
     }
     if (context instanceof TrimExprContext e) {
@@ -1440,8 +1443,27 @@ final class AstBuilder {
     } else {
       final FuncWithArgsContext withArguments = (FuncWithArgsContext) context;
       name = functionName(withArguments.name);
-      for (final FuncArgExprContext argument : withArguments.args.items)
-        arguments.add(expression(argument.aExpr()));
+      final List<String> names = new ArrayList<>();
+      for (final FuncArgExprContext argument : withArguments.args.items) {
+        if (argument.namedArg() != null) {
+          names.add(name(argument.namedArg().paramName().typeFunctionName()).value());
+          arguments.add(expression(argument.namedArg().aExpr()));
+        } else {
+          if (names.size() > 0)
+            throw Diagnostics.syntaxError("positional argument cannot follow named argument",
+                argument.aExpr().getStart());
+          arguments.add(expression(argument.aExpr()));
+        }
+      }
+      if (!names.isEmpty()) {
+        // only make_interval has parameters that a call can name; any other function refuses a named argument
+        final String function = name.get(name.size() - 1).value().toLowerCase(Locale.ROOT);
+        final FuncArgExprContext first = withArguments.args.items.stream().filter(x -> x.namedArg() != null).findFirst().get();
+        if (!"make_interval".equals(function) || name.size() > 1 && !"pg_catalog".equals(name.get(0).value()))
+          throw Diagnostics.refusal("unsupportedNamedArg", first.namedArg());
+        arguments.clear();
+        arguments.addAll(makeIntervalArguments(position, withArguments.args.items, names));
+      }
       distinct = withArguments.q != null && withArguments.q.getType() == PostgreSQLParser.DISTINCT;
       if (withArguments.order != null)
         for (final SortByContext item : withArguments.order.items)
@@ -1449,6 +1471,39 @@ final class AstBuilder {
     }
     return new Expression.FunctionCall(position, name, arguments, distinct, allRows, null, order,
         filterClause == null ? null : expression(filterClause.aExpr()));
+  }
+
+  private static final List<String> MAKE_INTERVAL_PARAMETERS = List.of("years", "months", "weeks", "days", "hours", "mins", "secs");
+
+  /** The seven arguments of {@code make_interval}, in order, from the positional and the named ones; 0 for each one left out. */
+  private List<Expression> makeIntervalArguments(final SourcePosition at, final List<FuncArgExprContext> items,
+      final List<String> names) {
+    final Expression[] slots = new Expression[MAKE_INTERVAL_PARAMETERS.size()];
+    int next = 0;
+    for (final FuncArgExprContext item : items) {
+      final int index;
+      final Expression value;
+      if (item.namedArg() == null) {
+        index = next++;
+        value = expression(item.aExpr());
+      } else {
+        final String parameter = name(item.namedArg().paramName().typeFunctionName()).value();
+        index = MAKE_INTERVAL_PARAMETERS.indexOf(parameter);
+        if (index < 0)
+          throw com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException.noNamedParameter("make_interval", parameter);
+        if (slots[index] != null)
+          throw new PostgreSQLSyntaxException("argument name \"" + parameter + "\" used more than once ("
+              + position(item.namedArg().getStart()) + ")");
+        value = expression(item.namedArg().aExpr());
+      }
+      if (slots[index] != null)
+        throw new PostgreSQLSyntaxException("function make_interval has an argument given twice (" + at + ")");
+      slots[index] = value;
+    }
+    final List<Expression> out = new ArrayList<>();
+    for (final Expression slot : slots)
+      out.add(slot != null ? slot : new Expression.IntegerLiteral(at, java.math.BigInteger.ZERO));
+    return out;
   }
 
   private List<Name> functionName(final FuncNameContext context) {

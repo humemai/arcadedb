@@ -51,7 +51,7 @@ class PostgreSQLErrorHintTest extends PostgreSQLSessionAgainstPostgresTestBase {
       List.of("WITH RECURSIVE t(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM t WHERE x < 3) SELECT x FROM t", "{opencypher}"),
       List.of("SELECT v FROM acc WHERE id = 1 FOR UPDATE", "40001"),
       List.of("CREATE TABLE gen (id bigint PRIMARY KEY, twice bigint GENERATED ALWAYS AS (id * 2) STORED)", "GENERATED"),
-      List.of("SELECT make_interval(days => 3)", "interval '3 days'"),
+      List.of("SELECT make_date(year => 2024, month => 3, day => 15)", "interval '3 days'"),
       List.of("SELECT '{\"a\": 1}'::jsonb AS v ORDER BY v", "->>"),
       List.of("CREATE EXTENSION IF NOT EXISTS plpgsql", "Leave the statement out"));
 

@@ -1159,13 +1159,14 @@ funcArgList
   ;
 
 funcArgExpr
-  : unsupportedNamedArg
+  : namedArg
   | unsupportedVariadic
   | unsupportedStarArg
   | aExpr
   ;
 
-unsupportedNamedArg
+// a named argument is read for make_interval; any other function refuses it (AstBuilder, fork issue #500)
+namedArg
   : paramName (COLON_EQUALS | EQUALS_GREATER) aExpr
   ;
 

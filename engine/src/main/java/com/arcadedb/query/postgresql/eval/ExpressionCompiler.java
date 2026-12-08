@@ -3082,6 +3082,55 @@ public final class ExpressionCompiler {
       return numericArithmetic(Expression.BinaryOperator.POWER, args[0], args[1]);
     case "overlaps":
       return overlaps(name, args);
+    case "justify_hours":
+    case "justify_days":
+    case "justify_interval": {
+      final Evaluable[] a = arguments(name, args, PgType.INTERVAL);
+      return strictCall(PgType.INTERVAL, a, v -> {
+        final PgInterval interval = (PgInterval) v[0];
+        return name.equals("justify_hours") ? interval.justifyHours()
+            : name.equals("justify_days") ? interval.justifyDays() : interval.justifyInterval();
+      });
+    }
+    case "make_interval": {
+      // years, months, weeks, days, hours, mins (integers) and secs (double precision), each 0 when it is left out
+      if (args.length > 7)
+        throw PostgreSQLEvaluationException.noFunction(name, types(args));
+      final PgType[] wanted = { int4, int4, int4, int4, int4, int4, PgType.FLOAT8 };
+      final Evaluable[] a = new Evaluable[7];
+      for (int i = 0; i < 7; i++)
+        a[i] = i < args.length ? require(args[i], wanted[i], name, args) : new Evaluable.Constant(wanted[i], i == 6 ? (Object) 0.0 : (Object) 0);
+      return strictCall(PgType.INTERVAL, a, v -> PgInterval.make((Integer) v[0], (Integer) v[1], (Integer) v[2], (Integer) v[3],
+          (Integer) v[4], (Integer) v[5], (Double) v[6]));
+    }
+    case "isfinite": {
+      // no value of the language is infinite: a date, a timestamp, a timestamptz or an interval is finite when it is not NULL
+      if (args.length == 1 && args[0].type() == PgType.UNKNOWN)
+        throw new PostgreSQLEvaluationException("42725", "function isfinite(unknown) is not unique. Hint: Could not choose a best"
+            + " candidate function. You might need to add explicit type casts.");
+      if (args.length != 1 || !args[0].type().isDateTime() && args[0].type() != PgType.INTERVAL)
+        throw PostgreSQLEvaluationException.noFunction(name, types(args));
+      return strictCall(PgType.BOOL, args, v -> Boolean.TRUE);
+    }
+    case "pg_typeof": {
+      // the name of the type of the argument, known when the statement is compiled; the value is not read
+      if (args.length != 1)
+        throw PostgreSQLEvaluationException.noFunction(name, types(args));
+      final PgType given = args[0].type();
+      final String typeName;
+      if (given == PgType.ENUM)
+        typeName = args[0].typeName();
+      else if (given == PgType.ARRAY) {
+        final String element = args[0].typeName();
+        final PgType elementType = element.startsWith("_") ? PgType.byName(List.of(element.substring(1))) : null;
+        if (elementType == null)
+          throw PostgreSQLEvaluationException.unsupported("pg_typeof of an array whose element type is not known is not supported"
+              + " by the postgresql language. Hint: Cast the array to a type with its element type, as in pg_typeof(x::int[])");
+        typeName = elementType.displayName() + "[]";
+      } else
+        typeName = given.displayName();
+      return new Evaluable.Constant(text, typeName);
+    }
     case "sign":
     case "exp":
     case "ln":
