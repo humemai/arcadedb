@@ -22,6 +22,7 @@ import com.arcadedb.index.TypeIndex;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.postgresql.catalog.DeclaredIndexes;
 import com.arcadedb.query.postgresql.plan.CheckClause;
+import com.arcadedb.query.postgresql.plan.NotNullConstraints;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.ForeignKey;
 import com.arcadedb.schema.Schema;
@@ -290,6 +291,13 @@ final class PostgresCatalogIndexes {
     }
   }
 
+  /**
+   * A {@code NOT NULL} constraint, as a {@code pg_constraint} row of kind {@code n} (fork issue #519): one per column that is not
+   * nullable, the primary key's columns included, as PostgreSQL 18 lists them.
+   */
+  record NotNull(int tableOid, int oid, int attnum, DocumentType type, NotNullConstraints.NotNull constraint) {
+  }
+
   /** {@code pg_constraint.conbin} of a check: the expression that {@code pg_get_expr()} prints, written when it is asked for. */
   record CheckBin(Check check) {
     @Override
@@ -315,6 +323,17 @@ final class PostgresCatalogIndexes {
     }
   }
 
+  /** The {@code pg_constraint} columns of a {@code NOT NULL} constraint, name and value in turn. */
+  static Object[] notNullValues(final NotNull notNull, final int schemaOid) {
+    final NotNullConstraints.NotNull constraint = notNull.constraint();
+    return new Object[] { "oid", notNull.oid(), "conname", constraint.name(), "connamespace", schemaOid, "contype", "n",
+        "condeferrable", Boolean.FALSE, "condeferred", Boolean.FALSE, "conenforced", Boolean.TRUE, "conperiod", Boolean.FALSE,
+        "convalidated", Boolean.TRUE, "conrelid", notNull.tableOid(), "contypid", 0, "conindid", 0, "conparentid", 0, "confrelid", 0,
+        "confupdtype", " ", "confdeltype", " ", "confmatchtype", " ", "conislocal", constraint.local(), "coninhcount",
+        constraint.inheritedCount(), "connoinherit", Boolean.FALSE, "conkey", numbers(new int[] { notNull.attnum() }),
+        "conbin", null };
+  }
+
   /** The {@code pg_constraint} columns of a check constraint, name and value in turn. */
   static Object[] checkValues(final Check check, final int schemaOid) {
     final boolean local = check.constraint().declaring().getName().equals(check.type().getName());
@@ -329,7 +348,7 @@ final class PostgresCatalogIndexes {
    * The indexes, the foreign keys and the check constraints of a database as a statement of the {@code postgresql} language sees
    * them.
    */
-  record Keys(List<Info> indexes, List<Reference> references, List<Check> checks) {
+  record Keys(List<Info> indexes, List<Reference> references, List<Check> checks, List<NotNull> notNulls) {
   }
 
   /**
@@ -481,7 +500,17 @@ final class PostgresCatalogIndexes {
             freeOid("check:" + type.getName() + ":" + check.name(), used, firstOid, oidSpace),
             numbersOf(table, check.columns().toArray(new String[0])), type, check));
     }
-    return new Keys(infos, references, checks);
+    final List<NotNull> notNulls = new ArrayList<>();
+    for (final DocumentType type : types) {
+      final com.arcadedb.query.postgresql.catalog.Table table = tables.get(type.getName());
+      if (table == null)
+        continue;
+      for (final NotNullConstraints.NotNull notNull : NotNullConstraints.of(table))
+        notNulls.add(new NotNull(tableOid.applyAsInt(type),
+            freeOid("notnull:" + type.getName() + ":" + notNull.name(), used, firstOid, oidSpace),
+            numbersOf(table, new String[] { notNull.column() })[0], type, notNull));
+    }
+    return new Keys(infos, references, checks, notNulls);
   }
 
   private static int[] numbersOf(final com.arcadedb.query.postgresql.catalog.Table table, final String[] names) {

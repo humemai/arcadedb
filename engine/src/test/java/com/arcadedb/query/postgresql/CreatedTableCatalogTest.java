@@ -92,7 +92,7 @@ class CreatedTableCatalogTest extends TestHelper {
         "tag|label|character varying|YES", "tag|code|character varying|YES");
 
     assertThat(lines("SELECT table_name, constraint_name, constraint_type FROM information_schema.table_constraints"
-        + " ORDER BY table_name, constraint_name")).containsExactly(
+        + " WHERE constraint_type <> 'CHECK' ORDER BY table_name, constraint_name")).containsExactly(
         "knows|knows_from|FOREIGN KEY", "knows|knows_target_id_fkey|FOREIGN KEY",
         "person|person_pk|PRIMARY KEY", "person|person_rid_key|UNIQUE");
   }

@@ -105,7 +105,7 @@ class CreateIndexTest extends TestHelper {
     assertConflict("CREATE INDEX person ON memory (id)", AlreadyExistsException.Kind.TYPE);
     run("CREATE INDEX IF NOT EXISTS memory_body ON memory (id)");
     assertThat(values("SELECT constraint_name FROM information_schema.table_constraints WHERE table_name = 'memory'"
-        + " ORDER BY constraint_name", "constraint_name")).containsExactly("memory_pkey", "memory_rid_key");
+        + " AND constraint_type <> 'CHECK' ORDER BY constraint_name", "constraint_name")).containsExactly("memory_pkey", "memory_rid_key");
     assertState("INSERT INTO memory (id, body) VALUES (1, 'a'), (2, 'a')", "23505");
   }
 

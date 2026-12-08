@@ -100,7 +100,8 @@ class CreateTableTest extends TestHelper {
         "i|timestamp without time zone|YES|null", "j|date|YES|null", "k|bytea|YES|null", "l|smallint|YES|null",
         "m|real|YES|null");
     assertThat(lines("SELECT constraint_name, constraint_type FROM information_schema.table_constraints"
-        + " WHERE table_name = 't' ORDER BY constraint_name")).containsExactly("t_c_key|UNIQUE", "t_key|PRIMARY KEY");
+        + " WHERE table_name = 't' AND constraint_type <> 'CHECK' ORDER BY constraint_name")).containsExactly("t_c_key|UNIQUE",
+        "t_key|PRIMARY KEY");
     assertState("INSERT INTO t (b, a) VALUES (1, 'it''s \\ here')", "23505");
     run("INSERT INTO t (b, a, c) VALUES (2, 'x', NULL), (3, 'y', NULL)");
   }
@@ -119,7 +120,7 @@ class CreateTableTest extends TestHelper {
       assertThat(matched.next().<Long>getProperty("id")).isEqualTo(2L);
     }
     assertThat(lines("SELECT table_name, constraint_name, constraint_type FROM information_schema.table_constraints"
-        + " ORDER BY table_name, constraint_name")).containsExactly("knows|knows_pkey|PRIMARY KEY",
+        + " WHERE constraint_type <> 'CHECK' ORDER BY table_name, constraint_name")).containsExactly("knows|knows_pkey|PRIMARY KEY",
         "knows|knows_source_id_fkey|FOREIGN KEY", "knows|knows_target_id_fkey|FOREIGN KEY", "person|person_pkey|PRIMARY KEY",
         "person|person_rid_key|UNIQUE");
     // the record id is listed once an edge table refers to the table, and stays out of *
@@ -140,7 +141,7 @@ class CreateTableTest extends TestHelper {
 
     assertThat(columns("SELECT * FROM likes")).containsExactly("id", "source_id", "target_id");
     assertThat(lines("SELECT constraint_name FROM information_schema.table_constraints WHERE table_name = 'likes'"
-        + " ORDER BY constraint_name")).containsExactly("likes_from", "likes_pkey", "likes_target_id_fkey");
+        + " AND constraint_type <> 'CHECK' ORDER BY constraint_name")).containsExactly("likes_from", "likes_pkey", "likes_target_id_fkey");
   }
 
   @Test

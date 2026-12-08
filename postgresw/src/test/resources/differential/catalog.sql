@@ -12,7 +12,7 @@ SELECT column_name, column_default FROM information_schema.columns WHERE table_s
 SELECT column_name, character_maximum_length, numeric_precision, numeric_scale FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'products' ORDER BY ordinal_position
 --@ catalog-06 SAME
 SELECT table_name, column_name, ordinal_position FROM information_schema.columns WHERE table_schema = 'public' AND table_name IN ('orders', 'order_items') ORDER BY table_name, ordinal_position
---@ catalog-07 KNOWN-DIFFERENT issue:#501 the catalog answers differently
+--@ catalog-07 SAME
 SELECT constraint_name, constraint_type FROM information_schema.table_constraints WHERE table_schema = 'public' AND table_name = 'customers' ORDER BY constraint_type, constraint_name
 --@ catalog-08 SAME
 SELECT table_name, constraint_type FROM information_schema.table_constraints WHERE table_schema = 'public' AND constraint_type IN ('PRIMARY KEY', 'FOREIGN KEY') ORDER BY table_name, constraint_type
@@ -50,3 +50,13 @@ SELECT table_name FROM information_schema.views WHERE table_schema = 'public'
 SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = 'public' AND data_type = 'jsonb'
 --@ catalog-25 SAME
 SELECT pg_typeof(1::int2)::text, pg_typeof(1.5::float4)::text, pg_typeof(NULL)::text, pg_typeof(NULL::int)::text, pg_typeof(DATE '2024-01-01')::text, pg_typeof(INTERVAL '1 day')::text, pg_typeof('{}'::jsonb)::text, pg_typeof(1 + 1.5)::text, pg_typeof('a'::varchar)::text, pg_typeof(now() - now())::text, pg_typeof(ARRAY[1, 2]::int[])::text, pg_typeof(1 = 1)::text
+--@ catalog-26 SAME
+SELECT conname LIKE 'order_items%', contype = 'p' AS is_pk, contype = 'f' AS is_fk, contype = 'c', contype = 'n' AS is_nn FROM pg_constraint WHERE conrelid = 'order_items'::regclass ORDER BY is_pk, is_fk, is_nn
+--@ catalog-27 SAME
+SELECT conname LIKE 'customers%', conislocal, connoinherit, conenforced, convalidated FROM pg_constraint WHERE conrelid = 'customers'::regclass AND contype = 'n' ORDER BY conname
+--@ catalog-28 SAME
+SELECT constraint_name, check_clause FROM information_schema.check_constraints WHERE constraint_schema = 'public' ORDER BY constraint_name
+--@ catalog-29 SAME
+SELECT table_name, column_name, constraint_name FROM information_schema.constraint_column_usage WHERE table_name = 'orders' ORDER BY constraint_name, column_name
+--@ catalog-30 SAME
+SELECT count(*) FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid WHERE c.contype = 'n' AND t.relname IN ('customers', 'orders', 'products', 'order_items')

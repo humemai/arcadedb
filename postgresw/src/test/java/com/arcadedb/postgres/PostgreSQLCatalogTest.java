@@ -217,9 +217,26 @@ class PostgreSQLCatalogTest extends PostgresWireProtocolTestBase {
   @Test
   void pgConstraintHasTheKeysOfTheView() throws Exception {
     try (final Connection connection = connect(LANGUAGE_OPTION)) {
-      assertThat(query(connection, "SELECT conname, contype FROM pg_catalog.pg_constraint ORDER BY conname")).containsExactly(
+      assertThat(query(connection, "SELECT conname, contype FROM pg_catalog.pg_constraint WHERE contype <> 'n' ORDER BY conname")).containsExactly(
           "company_cid_key|u", "company_pkey|p", "orders_buyer_fkey|f", "orders_oid_key|u", "orders_pkey|p", "person_pid_key|u",
           "person_pkey|p", "works_at_pkey|p", "works_at_source_id_fkey|f", "works_at_target_id_fkey|f");
+    }
+  }
+
+  /** A {@code NOT NULL} constraint for each column that pg_attribute says is not null (fork issues #519 and #501). */
+  @Test
+  void pgConstraintHasANotNullForEachNotNullColumn() throws Exception {
+    try (final Connection connection = connect(LANGUAGE_OPTION)) {
+      final List<String> notNull = query(connection, "SELECT c.relname || '_' || a.attname || '_not_null' FROM "
+          + "pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = a.attrelid WHERE c.relkind = 'r' AND a.attnum > 0 "
+          + "AND a.attnotnull ORDER BY 1");
+      assertThat(notNull).isNotEmpty();
+      assertThat(query(connection, "SELECT conname FROM pg_catalog.pg_constraint WHERE contype = 'n' ORDER BY 1"))
+          .isEqualTo(notNull);
+      assertThat(query(connection, "SELECT conname, pg_catalog.pg_get_constraintdef(oid) FROM pg_catalog.pg_constraint "
+          + "WHERE conrelid = 'works_at'::regclass AND contype = 'n' ORDER BY conname")).containsExactly(
+          "works_at_rid_not_null|NOT NULL rid", "works_at_source_id_not_null|NOT NULL source_id",
+          "works_at_target_id_not_null|NOT NULL target_id");
     }
   }
 
@@ -228,8 +245,11 @@ class PostgreSQLCatalogTest extends PostgresWireProtocolTestBase {
     try (final Connection connection = connect(LANGUAGE_OPTION)) {
       assertThat(query(connection, "SELECT conname, pg_catalog.pg_get_constraintdef(oid, true) FROM pg_catalog.pg_constraint "
           + "WHERE conrelid = 'works_at'::regclass ORDER BY conname")).containsExactly("works_at_pkey|PRIMARY KEY (rid)",
+          "works_at_rid_not_null|NOT NULL rid",
           "works_at_source_id_fkey|FOREIGN KEY (source_id) REFERENCES person(rid) ON DELETE CASCADE",
-          "works_at_target_id_fkey|FOREIGN KEY (target_id) REFERENCES company(rid) ON DELETE CASCADE");
+          "works_at_source_id_not_null|NOT NULL source_id",
+          "works_at_target_id_fkey|FOREIGN KEY (target_id) REFERENCES company(rid) ON DELETE CASCADE",
+          "works_at_target_id_not_null|NOT NULL target_id");
       assertThat(query(connection, "SELECT conname, pg_catalog.pg_get_constraintdef(oid, true) FROM pg_catalog.pg_constraint "
           + "WHERE conname = 'orders_buyer_fkey'")).containsExactly(
           "orders_buyer_fkey|FOREIGN KEY (buyer) REFERENCES person(rid) NOT ENFORCED");
@@ -282,7 +302,7 @@ class PostgreSQLCatalogTest extends PostgresWireProtocolTestBase {
           + "information_schema.table_constraints WHERE constraint_type IN ('PRIMARY KEY', 'UNIQUE', 'FOREIGN KEY') "
           + "ORDER BY constraint_name");
       final List<String> fromWire = new ArrayList<>();
-      for (final String row : query(connection, "SELECT conname, contype FROM pg_catalog.pg_constraint ORDER BY conname")) {
+      for (final String row : query(connection, "SELECT conname, contype FROM pg_catalog.pg_constraint WHERE contype <> 'n' ORDER BY conname")) {
         final String[] parts = row.split("\\|");
         fromWire.add(parts[0] + "|" + switch (parts[1]) {
           case "p" -> "PRIMARY KEY";

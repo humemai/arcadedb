@@ -194,7 +194,7 @@ class PostgreSQLAsyncpgTest extends PostgresWireProtocolTestBase {
               return count
 
           async def constraints():
-              return rows(await conn.fetch("SELECT conname, contype FROM pg_catalog.pg_constraint ORDER BY conname"))
+              return rows(await conn.fetch("SELECT conname, contype FROM pg_catalog.pg_constraint WHERE contype <> 'n' ORDER BY conname"))
 
           async def columns():
               return rows(await conn.fetch(
