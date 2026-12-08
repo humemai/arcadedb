@@ -43,7 +43,7 @@ final class Diagnostics {
   /** What the construct matched by a rule of the parser grammar whose name starts with {@code unsupported} is called. */
   private static final Map<String, String> DESCRIPTIONS = Map.ofEntries(
       Map.entry("unsupportedExplainOption", "EXPLAIN with an option"),
-      Map.entry("unsupportedInto", "SELECT INTO"),
+      Map.entry("unsupportedIntoKind", "A temporary or unlogged table"),
       Map.entry("unsupportedWindowClause", "A WINDOW clause"),
       Map.entry("unsupportedLockingClause", "A locking clause (FOR UPDATE and the others)"),
       Map.entry("unsupportedGroupByQuantifier", "GROUP BY ALL and GROUP BY DISTINCT"),
@@ -87,7 +87,7 @@ final class Diagnostics {
       Map.entry("unsupportedTransactionChain", "AND CHAIN"),
       Map.entry("unsupportedTableKind", "A temporary or unlogged table"),
       Map.entry("unsupportedExplainedCreate", "CREATE"),
-      Map.entry("unsupportedTableForm", "This form of CREATE TABLE (OF, PARTITION OF, AS or a table option)"),
+      Map.entry("unsupportedTableForm", "This form of CREATE TABLE (OF, PARTITION OF, or a table option)"),
       Map.entry("unsupportedTableOption",
           "A table option (INHERITS, PARTITION BY, USING, WITH, ON COMMIT or TABLESPACE)"),
       Map.entry("unsupportedTableElement", "LIKE in CREATE TABLE"),
@@ -193,7 +193,7 @@ final class Diagnostics {
       case "unsupportedTableConstraint", "unsupportedConstraintOption" ->
           "Leave " + first + " and what belongs to it out; UNIQUE (columns) and PRIMARY KEY (columns) keep values unique";
       case "unsupportedExplainOption" -> "Write EXPLAIN SELECT ... with no option: it plans the statement and runs nothing";
-      case "unsupportedInto" -> "Create the table with CREATE TABLE, then write INSERT INTO name SELECT ...";
+      case "unsupportedIntoKind" -> "Create an ordinary table, or name the query in a WITH clause";
       case "unsupportedWindowClause" -> "Write the window inside the OVER (...) of each function";
       case "unsupportedLockingClause" -> "Leave the clause out: no row is locked. Of two transactions that change one row the later"
           + " commit fails with SQLSTATE 40001, run it again. To make writers wait for each other, take an advisory lock first,"
@@ -233,7 +233,8 @@ final class Diagnostics {
       case "unsupportedTransactionChain" -> "Send COMMIT, then BEGIN";
       case "unsupportedTableKind" -> "Create an ordinary table, or name the query in a WITH clause";
       case "unsupportedExplainedCreate" -> "Run the CREATE statement without EXPLAIN";
-      case "unsupportedTableForm" -> "Write CREATE TABLE name (column type, ...) and fill it with INSERT INTO name SELECT ...";
+      case "unsupportedTableForm" -> "Write CREATE TABLE name (column type, ...), or CREATE TABLE name AS SELECT ... to take the columns from"
+          + " a query";
       case "unsupportedTableOption", "unsupportedIndexOption", "unsupportedDropConcurrently",
           "unsupportedReferenceOption", "unsupportedParameterNamespace" -> "Leave the clause out";
       case "unsupportedViewKind" -> "Create an ordinary view: CREATE VIEW name AS SELECT ..., and drop it when you are done";

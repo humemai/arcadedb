@@ -309,7 +309,7 @@ class CreateTableTest extends TestHelper {
       "CREATE TABLE t (a int UNIQUE DEFERRABLE)", "CREATE TABLE t (a int, UNIQUE (a) DEFERRABLE)",
       "CREATE TABLE t (a int UNIQUE NULLS NOT DISTINCT)", "CREATE TABLE t (a int) INHERITS (u)",
       "CREATE TABLE t (a int) PARTITION BY RANGE (a)", "CREATE TABLE t (a int) WITH (fillfactor = 70)",
-      "CREATE TABLE t (LIKE u)", "CREATE TABLE t AS SELECT 1", "CREATE TABLE t (a) AS SELECT 1", "CREATE TABLE t OF u",
+      "CREATE TABLE t (LIKE u)", "CREATE TABLE t OF u",
       "CREATE TABLE t PARTITION OF u FOR VALUES IN (1)", "CREATE TABLE t (a text DEFAULT now())",
       "CREATE TABLE t (a timestamp DEFAULT CURRENT_TIMESTAMP(0))",
       "CREATE TABLE t (a int DEFAULT 1 + 1)", "CREATE TABLE t (a smallint DEFAULT 100000)", "CREATE TABLE t (a jsonb UNIQUE)",

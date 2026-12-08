@@ -88,7 +88,7 @@ is-distinct-from	ok	inside	-	SELECT 1 IS DISTINCT FROM 2	written for the parser	
 any-array	ok	inside	-	SELECT 1 = ANY (ARRAY[1, 2])	written for the parser	-
 lateral	ok	inside	-	SELECT * FROM person p, LATERAL (SELECT 1) s	written for the parser	-
 for-update	ok	outside	-	SELECT * FROM person FOR UPDATE	written for the parser	-
-select-into	ok	outside	-	SELECT 1 INTO t	written for the parser	-
+select-into	ok	inside	-	SELECT 1 INTO t	written for the parser	-
 select:8	ok	inside	-	SELECT * FROM onek\n   WHERE onek.unique1 < 10\n   ORDER BY onek.unique1	src/test/regress/sql/select.sql:8; src/test/regress/expected/select.out:7	42P01
 select:15	ok	outside	-	SELECT onek.unique1, onek.stringu1 FROM onek\n   WHERE onek.unique1 < 20\n   ORDER BY unique1 using >	src/test/regress/sql/select.sql:15; src/test/regress/expected/select.out:27	42P01
 select:22	ok	outside	-	SELECT onek.unique1, onek.stringu1 FROM onek\n   WHERE onek.unique1 > 980\n   ORDER BY stringu1 using <	src/test/regress/sql/select.sql:22; src/test/regress/expected/select.out:57	42P01
