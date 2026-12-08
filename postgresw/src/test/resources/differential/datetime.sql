@@ -20,7 +20,7 @@ SELECT date_part('year', DATE '2024-03-15'), date_part('minute', TIMESTAMP '2024
 SELECT to_char(TIMESTAMP '2024-03-15 13:45:10', 'YYYY-MM-DD HH24:MI:SS'), to_char(DATE '2024-03-05', 'DD Mon YYYY'), to_char(DATE '2024-03-05', 'Day')
 --@ datetime-10 SAME
 SELECT to_date('2024-03-15', 'YYYY-MM-DD'), to_timestamp('2024-03-15 10:00:00', 'YYYY-MM-DD HH24:MI:SS')::timestamp
---@ datetime-11 REFUSED-EXPECTED issue:#500 the function is refused with 0A000
+--@ datetime-11 SAME
 SELECT make_date(2024, 3, 15), make_timestamp(2024, 3, 15, 1, 2, 3), make_interval(days => 3, hours => 2)
 --@ datetime-12 SAME
 SELECT age(TIMESTAMP '2024-03-15', TIMESTAMP '2023-01-10'), age(DATE '2024-03-15', DATE '2024-03-15')
@@ -77,7 +77,7 @@ SELECT make_interval(foo => 1)
 SELECT make_interval(days => 1, days => 2)
 --@ datetime-38 SAME
 SELECT make_interval(days => 1, 2)
---@ datetime-39 REFUSED-EXPECTED issue:#480 the special input infinity is refused with 0A000
+--@ datetime-39 SAME
 SELECT 'infinity'::timestamp::text
 =======
 --@ datetime-40 SAME
