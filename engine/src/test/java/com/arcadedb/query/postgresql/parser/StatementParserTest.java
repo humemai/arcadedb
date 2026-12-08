@@ -471,7 +471,6 @@ class StatementParserTest {
         new String[] { "SELECT 1 INTO t", "SELECT INTO is not supported" },
         new String[] { "SELECT 1 FROM t WINDOW w AS ()", "A WINDOW clause is not supported" },
         new String[] { "SELECT 1 FOR UPDATE", "A locking clause (FOR UPDATE and the others) is not supported by the postgresql language (line 1, column 10)" },
-        new String[] { "SELECT a FROM t GROUP BY ROLLUP (a)", "ROLLUP, CUBE, GROUPING SETS and the empty grouping set is not supported" },
         new String[] { "SELECT a FROM t ORDER BY a FETCH FIRST 1 ROWS WITH TIES", "FETCH FIRST ... WITH TIES is not supported" },
         new String[] { "SELECT FROM t", "A select list with no item is not supported" },
         new String[] { "SELECT a FROM t ORDER BY a USING <", "ORDER BY with USING is not supported" },

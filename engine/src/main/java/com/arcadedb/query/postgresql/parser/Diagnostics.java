@@ -47,7 +47,6 @@ final class Diagnostics {
       Map.entry("unsupportedWindowClause", "A WINDOW clause"),
       Map.entry("unsupportedLockingClause", "A locking clause (FOR UPDATE and the others)"),
       Map.entry("unsupportedGroupByQuantifier", "GROUP BY ALL and GROUP BY DISTINCT"),
-      Map.entry("unsupportedGroupingSet", "ROLLUP, CUBE, GROUPING SETS and the empty grouping set"),
       Map.entry("unsupportedSortUsing", "ORDER BY with USING"),
       Map.entry("unsupportedLimitComma", "LIMIT with two values"),
       Map.entry("unsupportedWithTies", "FETCH FIRST ... WITH TIES"),
@@ -199,7 +198,6 @@ final class Diagnostics {
           + " commit fails with SQLSTATE 40001, run it again. To make writers wait for each other, take an advisory lock first,"
           + " as in SELECT pg_advisory_xact_lock(key)";
       case "unsupportedGroupByQuantifier" -> "List the columns after GROUP BY";
-      case "unsupportedGroupingSet" -> "Write one SELECT for each grouping and put them together with UNION ALL";
       case "unsupportedSortUsing" -> "Write ASC or DESC";
       case "unsupportedWithTies" -> "Write ONLY, or keep the tied rows with rank() OVER (ORDER BY ...) in a WITH query";
       case "unsupportedJoinUsingAlias", "unsupportedJoinAlias" -> "Leave the alias out and name the columns by their tables";

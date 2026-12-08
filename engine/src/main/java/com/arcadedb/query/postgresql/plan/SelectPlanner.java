@@ -466,7 +466,8 @@ public class SelectPlanner {
     GroupingScope groupingScope = null;
     ExpressionCompiler outputCompiler = compiler;
     if (grouping) {
-      final List<Expression> groupAsts = groupExpressions(select, compiler);
+      final GroupBy groupBy = groupBy(select, compiler);
+      final List<Expression> groupAsts = groupBy.keys();
       final List<Evaluable> groupEvaluables = new ArrayList<>();
       for (final Expression expression : groupAsts) {
         final Evaluable key = compiler.compile(expression);
@@ -478,7 +479,8 @@ public class SelectPlanner {
       final ExpressionCompiler local = new ExpressionCompiler(
           new RelationScope(fields, catalog, subqueryPlanner(), source.outputs()), parameters);
       groupingScope = new GroupingScope(groupAsts, groupEvaluables, compiler, local,
-          () -> determinedByPrimaryKey(select.from(), fields, groupEvaluables), subqueryPlanner());
+          () -> groupBy.sets() != null ? new BitSet() : determinedByPrimaryKey(select.from(), fields, groupEvaluables),
+          subqueryPlanner(), groupBy.sets());
       outputCompiler = new ExpressionCompiler(groupingScope, parameters);
     }
 
@@ -1644,21 +1646,143 @@ public class SelectPlanner {
    */
   private static List<Expression> groupExpressions(final SelectStatement select, final ExpressionCompiler input) {
     final List<Expression> out = new ArrayList<>();
-    for (final Expression expression : select.groupBy()) {
-      if (expression instanceof Expression.IntegerLiteral position) {
-        final int index = position.value().bitLength() > 31 ? 0 : position.value().intValue();
-        if (index < 1 || index > select.items().size())
-          throw PostgreSQLReferenceException.invalidReference("GROUP BY position " + position.value() + " is not in select list");
-        if (!(select.items().get(index - 1) instanceof SelectItem.Projection projection))
-          throw new PostgreSQLFeatureNotSupportedException("GROUP BY the position of a * item is not supported");
-        out.add(projection.expression());
-      } else if (expression instanceof Expression.ColumnRef reference && reference.qualifier().isEmpty()
-          && !input.showsHere(reference.column()))
-        out.add(outputNamed(select, reference));
+    for (final Expression expression : select.groupBy())
+      out.add(groupKey(select, input, expression));
+    return out;
+  }
+
+  private static Expression groupKey(final SelectStatement select, final ExpressionCompiler input, final Expression expression) {
+    if (expression instanceof Expression.IntegerLiteral position) {
+      final int index = position.value().bitLength() > 31 ? 0 : position.value().intValue();
+      if (index < 1 || index > select.items().size())
+        throw PostgreSQLReferenceException.invalidReference("GROUP BY position " + position.value() + " is not in select list");
+      if (!(select.items().get(index - 1) instanceof SelectItem.Projection projection))
+        throw new PostgreSQLFeatureNotSupportedException("GROUP BY the position of a * item is not supported");
+      return projection.expression();
+    }
+    if (expression instanceof Expression.ColumnRef reference && reference.qualifier().isEmpty() && !input.showsHere(reference.column()))
+      return outputNamed(select, reference);
+    return expression;
+  }
+
+  /** The keys of a {@code GROUP BY}, and for {@code ROLLUP}, {@code CUBE} and {@code GROUPING SETS} the keys of each set. */
+  private record GroupBy(List<Expression> keys, int[][] sets) {
+  }
+
+  /** The most grouping sets one query has (PostgreSQL: {@code MAX_GROUPING_SETS}). */
+  private static final int MAX_GROUPING_SETS = 4096;
+
+  private static boolean isGroupingMarker(final Expression expression) {
+    if (!(expression instanceof Expression.FunctionCall call) || call.name().size() != 1)
+      return false;
+    return switch (call.name().get(0).value()) {
+      case "$rollup", "$cube", "$sets" -> true;
+      default -> false;
+    };
+  }
+
+  /**
+   * The {@code GROUP BY} list with the grouping sets expanded as {@code expandGroupingSets} of PostgreSQL does: the sets of the items
+   * are multiplied, a set keeps the order of its keys, and a set that is written twice is two sets (it gives its rows twice).
+   */
+  private static GroupBy groupBy(final SelectStatement select, final ExpressionCompiler input) {
+    if (select.groupBy().stream().noneMatch(SelectPlanner::isGroupingMarker))
+      return new GroupBy(groupExpressions(select, input), null);
+    final List<Expression> keys = new ArrayList<>();
+    List<List<Integer>> product = List.of(List.of());
+    for (final Expression item : select.groupBy()) {
+      final List<List<Integer>> sets = setsOf(item, select, input, keys);
+      final List<List<Integer>> next = new ArrayList<>();
+      for (final List<Integer> left : product)
+        for (final List<Integer> right : sets) {
+          final List<Integer> merged = new ArrayList<>(left);
+          for (final Integer key : right)
+            if (!merged.contains(key))
+              merged.add(key);
+          next.add(merged);
+          if (next.size() > MAX_GROUPING_SETS)
+            throw new PostgreSQLEvaluationException("54001", "too many grouping sets present (maximum " + MAX_GROUPING_SETS + ")");
+        }
+      product = next;
+    }
+    final int[][] sets = new int[product.size()][];
+    for (int s = 0; s < sets.length; s++)
+      sets[s] = product.get(s).stream().mapToInt(Integer::intValue).toArray();
+    return new GroupBy(keys, sets);
+  }
+
+  private static List<List<Integer>> setsOf(final Expression item, final SelectStatement select, final ExpressionCompiler input,
+      final List<Expression> keys) {
+    if (item instanceof Expression.FunctionCall call && call.name().size() == 1) {
+      final String name = call.name().get(0).value();
+      switch (name) {
+      case "$rollup" -> {
+        final List<List<Integer>> elements = elementsOf(call.args(), select, input, keys);
+        final List<List<Integer>> out = new ArrayList<>();
+        for (int n = elements.size(); n >= 0; n--)
+          out.add(concat(elements.subList(0, n)));
+        return out;
+      }
+      case "$cube" -> {
+        final List<List<Integer>> elements = elementsOf(call.args(), select, input, keys);
+        if (elements.size() > 12)
+          throw new PostgreSQLEvaluationException("54011", "CUBE is limited to 12 elements");
+        final List<List<Integer>> out = new ArrayList<>();
+        for (int mask = (1 << elements.size()) - 1; mask >= 0; mask--) {
+          final List<List<Integer>> chosen = new ArrayList<>();
+          for (int i = 0; i < elements.size(); i++)
+            if ((mask & (1 << (elements.size() - 1 - i))) != 0)
+              chosen.add(elements.get(i));
+          out.add(concat(chosen));
+        }
+        return out;
+      }
+      case "$sets" -> {
+        final List<List<Integer>> out = new ArrayList<>();
+        for (final Expression each : call.args())
+          out.addAll(setsOf(each, select, input, keys));
+        return out;
+      }
+      case "$row" -> {
+        return List.of(concat(elementsOf(call.args(), select, input, keys)));
+      }
+      default -> {
+      }
+      }
+    }
+    return List.of(List.of(keyIndex(select, input, keys, item)));
+  }
+
+  /** The keys of each element of a {@code ROLLUP} or {@code CUBE}: a composite {@code (a, b)} is one element of two keys. */
+  private static List<List<Integer>> elementsOf(final List<Expression> args, final SelectStatement select,
+      final ExpressionCompiler input, final List<Expression> keys) {
+    final List<List<Integer>> out = new ArrayList<>();
+    for (final Expression arg : args) {
+      if (arg instanceof Expression.FunctionCall call && call.name().size() == 1 && "$row".equals(call.name().get(0).value()))
+        out.add(concat(elementsOf(call.args(), select, input, keys)));
       else
-        out.add(expression);
+        out.add(List.of(keyIndex(select, input, keys, arg)));
     }
     return out;
+  }
+
+  private static List<Integer> concat(final List<List<Integer>> lists) {
+    final List<Integer> out = new ArrayList<>();
+    for (final List<Integer> list : lists)
+      for (final Integer key : list)
+        if (!out.contains(key))
+          out.add(key);
+    return out;
+  }
+
+  private static int keyIndex(final SelectStatement select, final ExpressionCompiler input, final List<Expression> keys,
+      final Expression expression) {
+    final Expression key = groupKey(select, input, expression);
+    final int known = keys.indexOf(key);
+    if (known >= 0)
+      return known;
+    keys.add(key);
+    return keys.size() - 1;
   }
 
   /** The expression of the output column that a name of {@code GROUP BY} is, the name itself when there is none. */
@@ -1735,9 +1859,13 @@ public class SelectPlanner {
     /** The determined columns that the statement reads, in the order a group row holds them after the aggregates. */
     private final List<Evaluable.Slot>            determined = new ArrayList<>();
     private       BitSet                          determinable;
+    /** The keys of each grouping set, or {@code null} for a plain {@code GROUP BY}. */
+    private final int[][]                         sets;
 
     GroupingScope(final List<Expression> groupAsts, final List<Evaluable> groupEvaluables, final ExpressionCompiler inputCompiler,
-        final ExpressionCompiler localCompiler, final Supplier<BitSet> determinedColumns, final SubqueryPlanner subqueries) {
+        final ExpressionCompiler localCompiler, final Supplier<BitSet> determinedColumns, final SubqueryPlanner subqueries,
+        final int[][] sets) {
+      this.sets = sets;
       this.groupAsts = groupAsts;
       this.groupEvaluables = groupEvaluables;
       this.inputCompiler = inputCompiler;
@@ -1753,7 +1881,7 @@ public class SelectPlanner {
 
     SelectPlan.GroupStage stage(final long capBytes) {
       return new SelectPlan.GroupStage(groupEvaluables.toArray(new Evaluable[0]), specs, determined.toArray(new Evaluable[0]),
-          capBytes);
+          capBytes, sets);
     }
 
     @Override
@@ -1825,9 +1953,44 @@ public class SelectPlanner {
           final Evaluable key = groupEvaluables.get(i);
           return new Evaluable.Slot(key.type(), key.typeName(), i);
         }
+      if (expression instanceof Expression.FunctionCall call && call.over() == null && call.name().size() == 1
+          && "grouping".equals(call.name().get(0).value()))
+        return grouping(call);
       if (expression instanceof Expression.FunctionCall call && ExpressionCompiler.isAggregate(call))
         return aggregate(call);
       return null;
+    }
+
+    /**
+     * {@code GROUPING(a, b)}: a bit mask with a bit for each argument, the first one the highest, set when the group row is of a set
+     * that does not group by it. A plain {@code GROUP BY} gives 0. The set ordinal is the last value of a group row.
+     */
+    private Evaluable grouping(final Expression.FunctionCall call) {
+      if (call.args().isEmpty() || call.star() || call.distinct())
+        throw new PostgreSQLEvaluationException("42883", "function grouping() does not exist");
+      if (call.args().size() > 31)
+        throw new PostgreSQLEvaluationException("54023", "GROUPING must have fewer than 32 arguments");
+      final int[] keyOf = new int[call.args().size()];
+      for (int a = 0; a < keyOf.length; a++) {
+        keyOf[a] = groupAsts.indexOf(call.args().get(a));
+        if (keyOf[a] < 0)
+          throw new PostgreSQLEvaluationException("42803", "arguments to GROUPING must be grouping expressions of the associated"
+              + " query level");
+      }
+      if (sets == null)
+        return new Evaluable.Constant(PgType.INT4, 0);
+      final int[] masks = new int[sets.length];
+      for (int s = 0; s < sets.length; s++) {
+        int mask = 0;
+        for (int a = 0; a < keyOf.length; a++) {
+          boolean in = false;
+          for (final int key : sets[s])
+            in |= key == keyOf[a];
+          mask = (mask << 1) | (in ? 0 : 1);
+        }
+        masks[s] = mask;
+      }
+      return new Evaluable.Node(PgType.INT4, row -> masks[(Integer) row[groupAsts.size() + specs.size() + determined.size()]]);
     }
 
     private Evaluable aggregate(final Expression.FunctionCall call) {

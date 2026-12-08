@@ -971,7 +971,7 @@ final class AstBuilder {
     final List<Expression> groupBy = new ArrayList<>();
     if (context.groupClause() != null)
       for (final GroupByItemContext item : context.groupClause().items)
-        groupBy.add(expression(item.aExpr()));
+        groupBy.add(groupItem(item, false));
 
     final Expression having = context.havingClause() == null ? null : expression(context.havingClause().aExpr());
 
@@ -1194,6 +1194,46 @@ final class AstBuilder {
     throw new IllegalStateException("An expression the parser did not refuse has no tree: " + context.getText());
   }
 
+  /**
+   * An item of {@code GROUP BY}: an expression, or {@code ROLLUP}, {@code CUBE}, {@code GROUPING SETS} and {@code ()} as a call of
+   * the function of that name, which no query can write (the planner reads them; a composite element {@code (a, b)} is the call
+   * {@code $row(a, b)}). Fork issue #485.
+   */
+  private Expression groupItem(final GroupByItemContext item, final boolean inSets) {
+    final SourcePosition at = position(item.getStart());
+    if (item instanceof RollupGroupItemContext rollup)
+      return groupingCall(at, "$rollup", groupElements(rollup.elements));
+    if (item instanceof CubeGroupItemContext cube)
+      return groupingCall(at, "$cube", groupElements(cube.elements));
+    if (item instanceof GroupingSetsGroupItemContext sets) {
+      final List<Expression> each = new ArrayList<>();
+      for (final GroupByItemContext set : sets.sets)
+        each.add(groupItem(set, true));
+      return groupingCall(at, "$sets", each);
+    }
+    if (item instanceof EmptyGroupItemContext)
+      return inSets ? groupingCall(at, "$row", List.of()) : groupingCall(at, "$sets", List.of(groupingCall(at, "$row", List.of())));
+    final AExprContext plain = ((PlainGroupItemContext) item).aExpr();
+    return inSets ? groupElement(plain) : expression(plain);
+  }
+
+  private List<Expression> groupElements(final List<AExprContext> contexts) {
+    final List<Expression> out = new ArrayList<>();
+    for (final AExprContext context : contexts)
+      out.add(groupElement(context));
+    return out;
+  }
+
+  /** One element of {@code ROLLUP}, {@code CUBE} or {@code GROUPING SETS}: an expression, or a composite {@code (a, b)}. */
+  private Expression groupElement(final AExprContext context) {
+    final ImplicitRowExprContext row = row(context);
+    return row == null ? expression(context) : groupingCall(position(row.getStart()), "$row", expressions(row.items));
+  }
+
+  private static Expression groupingCall(final SourcePosition at, final String name, final List<Expression> args) {
+    return new Expression.FunctionCall(at, List.of(new Name(at, name, false)), args, false, false);
+  }
+
   /** The row {@code (a, b)} that an operand is, in parentheses of its own or not, or {@code null}. */
   private static ImplicitRowExprContext row(final AExprContext context) {
     if (!(context instanceof PrimaryExprContext primary))
@@ -1361,6 +1401,8 @@ final class AstBuilder {
       return new Expression.ScalarSubquery(position(e.getStart()), query(e.selectStmt()), true);
     if (context instanceof ParenExprContext e)
       return expression(e.aExpr());
+    if (context instanceof GroupingCallExprContext e)
+      return groupingCall(position(e.getStart()), "grouping", expressions(e.exprList().items));
     if (context instanceof CaseExprAltContext e)
       return caseExpression(e.caseExpr());
     if (context instanceof CastExprContext e)

@@ -868,7 +868,7 @@ join:1527	ok	outside	-	select * from (values (1),(2)) v(x)\n  left join (select 
 join:1533	ok	outside	-	explain (verbose, costs off)\nselect ss.z\nfrom (select 1) s1 left join\n  ((select 1) s2 left join (select 1 as x) v on true\n   cross join (lateral (select coalesce(v.x, 0) as z, f1 from int4_tbl) ss\n               cross join lateral (select ss.f1 offset 0) g))\n  on true	src/test/regress/sql/join.sql:1533; src/test/regress/expected/join.out:4554	42P01
 join:1540	ok	inside	-	select ss.z\nfrom (select 1) s1 left join\n  ((select 1) s2 left join (select 1 as x) v on true\n   cross join (lateral (select coalesce(v.x, 0) as z, f1 from int4_tbl) ss\n               cross join lateral (select ss.f1 offset 0) g))\n  on true	src/test/regress/sql/join.sql:1540; src/test/regress/expected/join.out:4578	42P01
 join:1548	ok	outside	-	explain (costs off)\nselect s1.x\nfrom (values (1)) as v(x),\n     lateral (select v.x + 1, 2) as s1(x, y)\n     cross join generate_series(s1.y, s1.y) as g\ngroup by grouping sets (1, 1)	src/test/regress/sql/join.sql:1548; src/test/regress/expected/join.out:4594	-
-join:1554	ok	outside	-	select s1.x\nfrom (values (1)) as v(x),\n     lateral (select v.x + 1, 2) as s1(x, y)\n     cross join generate_series(s1.y, s1.y) as g\ngroup by grouping sets (1, 1)	src/test/regress/sql/join.sql:1554; src/test/regress/expected/join.out:4612	-
+join:1554	ok	inside	-	select s1.x\nfrom (values (1)) as v(x),\n     lateral (select v.x + 1, 2) as s1(x, y)\n     cross join generate_series(s1.y, s1.y) as g\ngroup by grouping sets (1, 1)	src/test/regress/sql/join.sql:1554; src/test/regress/expected/join.out:4612	-
 join:1561	ok	outside	-	explain (costs off)\nselect s.y from (values (1)) v(x), lateral (select v.x + f1 as y from int4_tbl) s\ngroup by grouping sets (1, ())	src/test/regress/sql/join.sql:1561; src/test/regress/expected/join.out:4624	42P01
 join:1568	ok	outside	-	explain (verbose, costs off)\nselect * from int8_tbl t1\n  left join\n    (select coalesce(t2.q1 + x, 0) from int8_tbl t2,\n       lateral (select t3.q1 as x from int8_tbl t3,\n                  lateral (select t2.q1, t3.q1 offset 0) s))\n  on true	src/test/regress/sql/join.sql:1568; src/test/regress/expected/join.out:4638	42P01
 join:1581	ok	outside	-	explain (verbose, costs off)\nselect * from t t1\n    left join (select 1 as x, * from t t2(i2)) t2ss on t1.i = t2ss.i2\n    left join t t3(i3) on false\n    left join t t4(i4) on t4.i4 > t2ss.x	src/test/regress/sql/join.sql:1581; src/test/regress/expected/join.out:4669	42P01
@@ -1470,7 +1470,7 @@ out-window	ok	inside	-	SELECT row_number() OVER (ORDER BY pid) FROM person	s3	-
 out-distinct-on	ok	inside	-	SELECT DISTINCT ON (city) city, name FROM person ORDER BY city, pid	s3	-
 out-for-update	ok	outside	-	SELECT name FROM person FOR UPDATE	s3	-
 out-tablesample	ok	outside	-	SELECT * FROM person TABLESAMPLE SYSTEM (10)	s3	-
-out-rollup	ok	outside	-	SELECT city, count(*) FROM person GROUP BY ROLLUP (city)	s3	-
+out-rollup	ok	inside	-	SELECT city, count(*) FROM person GROUP BY ROLLUP (city)	s3	-
 out-similar-to	ok	outside	-	SELECT name FROM person WHERE name SIMILAR TO 'A%'	s3	-
 out-is-true	ok	outside	-	SELECT true IS TRUE	s3	-
 out-array-constructor	ok	inside	-	SELECT ARRAY[1, 2]	s3	-
