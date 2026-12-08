@@ -162,6 +162,8 @@ class PostgreSQLDBeaverCatalogTest extends PostgreSQLSideBySideTestBase {
           + "WHERE t.oid=20 ", Bind.NONE, true, TYPE_COLUMNS.subList(0, 27).toArray(new String[0])),//
       q("browse-14", "SELECT definition FROM PG_CATALOG.PG_VIEWS WHERE SchemaName='public' and ViewName='person_names'", Bind.NONE, true,
           "definition"),//
+      q("browse-15", "SELECT sequence_name,data_type,start_value,minimum_value,maximum_value,increment,cycle_option"
+          + " FROM information_schema.sequences WHERE sequence_schema='public'", Bind.NONE, true),//
       q("browse-16", "SELECT trigger_name,event_manipulation,action_order,action_condition,action_statement,action_orientation"
           + " FROM information_schema.triggers WHERE event_object_schema='public'", Bind.NONE, true));
 
