@@ -40,7 +40,7 @@ memory	M38	agent	read	no	same	00000	00000	-	-	SELECT t.name, r.relation_type FRO
 memory	M39	agent	read	no	same	00000	00000	-	-	SELECT DISTINCT t.name FROM entities s JOIN relations r1 ON r1.source_id = s.id JOIN relations r2 ON r2.source_id = r1.target_id JOIN entities t ON t.id = r2.target_id WHERE s.name = 'Alice'	-	-	-
 memory	M40	agent	read	no	same	00000	00000	-	-	SELECT CASE WHEN r.source_id = e.id THEN r.target_id ELSE r.source_id END AS neighbor_id, r.relation_type FROM relations r JOIN entities e ON e.id IN (r.source_id, r.target_id) WHERE e.name = 'Acme' ORDER BY neighbor_id	-	-	-
 memory	M41	agent	read	no	same	00000	00000	-	-	SELECT id, name FROM entities WHERE id IN (SELECT target_id FROM relations WHERE source_id = 1) ORDER BY id	-	-	-
-memory	M42	agent	read	no	refused	00000	0A000	yes	yes	WITH RECURSIVE reachable AS (SELECT target_id, 1 AS depth FROM relations WHERE source_id = 1 UNION SELECT r.target_id, reachable.depth + 1 FROM relations r JOIN reachable ON r.source_id = reachable.target_id WHERE reachable.depth < 3) SELECT DISTINCT e.name FROM reachable JOIN entities e ON e.id = reachable.target_id ORDER BY e.name	-	-	WITH RECURSIVE is not supported by the postgresql language
+memory	M42	agent	read	no	same	00000	00000	-	-	WITH RECURSIVE reachable AS (SELECT target_id, 1 AS depth FROM relations WHERE source_id = 1 UNION SELECT r.target_id, reachable.depth + 1 FROM relations r JOIN reachable ON r.source_id = reachable.target_id WHERE reachable.depth < 3) SELECT DISTINCT e.name FROM reachable JOIN entities e ON e.id = reachable.target_id ORDER BY e.name	-	-	-
 memory	M43	agent	read	no	same	00000	00000	-	-	SELECT e.name, count(f.id) AS fact_count FROM entities e LEFT JOIN facts f ON f.entity_id = e.id GROUP BY e.id ORDER BY fact_count DESC, e.name	-	-	-
 memory	M44	agent	read	no	same	00000	00000	-	-	SELECT e.name, array_agg(f.content ORDER BY f.id) AS facts FROM entities e JOIN facts f ON f.entity_id = e.id GROUP BY e.name ORDER BY e.name	-	-	-
 memory	M45	agent	read	no	same	00000	00000	-	-	SELECT e.name, json_agg(json_build_object('content', f.content, 'confidence', f.confidence) ORDER BY f.id) AS facts FROM entities e JOIN facts f ON f.entity_id = e.id GROUP BY e.name ORDER BY e.name	-	-	-
@@ -67,8 +67,8 @@ memory	M65	agent	read	no	same	00000	00000	-	-	SELECT e.name, string_agg(f.conten
 memory	M66	agent	read	no	same	00000	00000	-	-	SELECT jsonb_agg(name ORDER BY name) AS names FROM entities	-	-	-
 memory	M67	agent	read	no	same	00000	00000	-	-	SELECT jsonb_object_agg(name, type) AS types FROM entities	-	-	-
 memory	M68	agent	read	no	same	00000	00000	-	-	SELECT key, value FROM entities, jsonb_each_text(metadata) WHERE name = 'Bob' ORDER BY key	-	-	-
-memory	M69	agent	read	no	refused	00000	0A000	yes	no way	SELECT DISTINCT jsonb_object_keys(metadata) AS key FROM entities ORDER BY key	-	-	The function jsonb_object_keys(jsonb) is not supported by the postgresql language here: it returns a set of rows, so write it in FROM, as in SELECT t.id, x FROM t, jsonb_object_keys(...) AS x
-memory	M70	agent	read	no	refused	00000	0A000	yes	no way	SELECT jsonb_array_elements_text(metadata->'aliases') AS alias FROM entities WHERE name = 'Alice'	-	-	The function jsonb_array_elements_text(jsonb) is not supported by the postgresql language here: it returns a set of rows, so write it in FROM, as in SELECT t.id, x FROM t, jsonb_array_elements_text(...) AS x
+memory	M69	agent	read	no	same	00000	00000	-	-	SELECT DISTINCT jsonb_object_keys(metadata) AS key FROM entities ORDER BY key	-	-	-
+memory	M70	agent	read	no	same	00000	00000	-	-	SELECT jsonb_array_elements_text(metadata->'aliases') AS alias FROM entities WHERE name = 'Alice'	-	-	-
 memory	M71	agent	write	no	same	00000	00000	-	-	UPDATE facts SET confidence = confidence + 0.05 WHERE entity_id = (SELECT id FROM entities WHERE name = 'Bob') AND confidence < 0.9 RETURNING id	-	-	-
 memory	M72	agent	write	no	same	00000	00000	-	-	UPDATE facts f SET source = e.type FROM entities e WHERE e.id = f.entity_id AND f.source IS NULL RETURNING f.id, f.source	-	-	-
 memory	M73	agent	write	no	same	00000	00000	-	-	DELETE FROM facts WHERE confidence < 0.3 RETURNING id, content	-	-	-
@@ -160,17 +160,17 @@ web	W74	agent	read	no	same	00000	00000	-	-	SELECT email FROM active_users ORDER 
 web	W75	agent	read	no	same	00000	00000	-	-	SELECT u.email, latest.id AS latest_order FROM users u LEFT JOIN LATERAL (SELECT id FROM orders o WHERE o.user_id = u.id ORDER BY id DESC LIMIT 1) latest ON true ORDER BY u.email	-	-	-
 web	W76	agent	read	yes	same	00000	00000	-	-	SELECT user_id, count(*) AS n FROM orders GROUP BY user_id HAVING count(*) >= 1 ORDER BY n DESC, user_id	-	-	-
 web	W77	agent	read	no	same	00000	00000	-	-	SELECT DISTINCT status FROM orders ORDER BY status	-	-	-
-web	W78	agent	read	no	refused	00000	0A000	no	no way	SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY price) AS median_price FROM products	-	-	WITHIN GROUP is not supported by the postgresql language
+web	W78	agent	read	no	same	00000	00000	-	-	SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY price) AS median_price FROM products	-	-	-
 web	W79	agent	read	no	same	00000	00000	-	-	SELECT name, greatest(stock, 10) AS restock_to, least(price, 100) AS capped FROM products ORDER BY name	-	-	-
 web	W80	agent	read	no	same	00000	00000	-	-	SELECT count(*) FROM orders WHERE created_at + interval '30 days' > now()	-	-	-
-web	W81	agent	read	yes	refused	00000	0A000	yes	no way	SELECT email, age(now(), created_at) AS account_age FROM users ORDER BY email	-	-	The function age(timestamp with time zone, timestamp with time zone) is not supported by the postgresql language
+web	W81	agent	read	yes	same	00000	00000	-	-	SELECT email, age(now(), created_at) AS account_age FROM users ORDER BY email	-	-	-
 web	W82	agent	read	no	same	00000	00000	-	-	SELECT email, coalesce(nullif(trim(full_name), ''), split_part(email, '@', 1)) AS display FROM users ORDER BY email	-	-	-
 web	W83	agent	read	no	same	00000	00000	-	-	SELECT 'user' AS kind, email AS label FROM users UNION ALL SELECT 'product', sku FROM products ORDER BY kind, label	-	-	-
 web	W84	agent	read	no	same	00000	00000	-	-	SELECT t.sku, t.sold FROM (SELECT p.sku, coalesce(sum(i.quantity), 0) AS sold FROM products p LEFT JOIN order_items i ON i.product_id = p.id GROUP BY p.sku) t WHERE t.sold > 0 ORDER BY t.sold DESC, t.sku	-	-	-
 web	W85	agent	write	no	same	00000	00000	-	-	INSERT INTO products (sku, name, price) SELECT 'D-4', 'Cable', 5.00 WHERE NOT EXISTS (SELECT 1 FROM products WHERE sku = 'D-4') RETURNING id, sku, stock	-	-	-
 web	W86	agent	write	no	same	00000	00000	-	-	INSERT INTO audit_log (user_id, action, payload) VALUES ('11111111-1111-1111-1111-111111111111', 'login', jsonb_build_object('ip', '10.0.0.1', 'ok', true))	-	-	-
 web	W87	agent	read	no	same	00000	00000	-	-	SELECT action, payload->>'ip' AS ip, (payload->>'ok')::boolean AS ok FROM audit_log ORDER BY id	-	-	-
-web	W88	agent	read	yes	silent	00000	00000	-	-	SELECT version()	1 row: (PostgreSQL 18.7 (Debian 18.7-1.pgdg12+2) on x86_64-pc-linux-gnu, compiled by gcc (Debian 12.2.0-14+deb12u1) 12.2.0, 64-bit)	1 row: (PostgreSQL 18.7 (ArcadeDB 26.12.1-SNAPSHOT))	-
+web	W88	agent	read	yes	silent	00000	00000	-	-	SELECT version()	1 row: (PostgreSQL 18.7 (Debian 18.7-1.pgdg13+5) on x86_64-pc-linux-gnu, compiled by gcc (Debian 14.2.0-19) 14.2.0, 64-bit)	1 row: (PostgreSQL 18.7 (ArcadeDB 26.12.1-SNAPSHOT))	-
 web	W89	agent	read	yes	same	00000	00000	-	-	SELECT current_user, current_database(), current_schema()	-	-	-
 web	W90	agent	read	no	same	00000	00000	-	-	SELECT now()::date = current_date AS same_day	-	-	-
 web	W91	agent	read	no	same	00000	00000	-	-	SELECT p.sku, (SELECT count(*) FROM order_items i WHERE i.product_id = p.id) AS times_ordered FROM products p ORDER BY p.sku	-	-	-
@@ -212,14 +212,14 @@ web	C09	agent	discovery	no	same	00000	00000	-	-	SELECT c.relname FROM pg_catalog
 web	C10	agent	discovery	no	same	00000	00000	-	-	SELECT a.attname, format_type(a.atttypid, a.atttypmod) AS type, a.attnotnull FROM pg_attribute a WHERE a.attrelid = 'products'::regclass AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum	-	-	-
 web	C11	agent	discovery	no	same	00000	00000	-	-	SELECT to_regclass('public.users') IS NOT NULL AS users_exists, to_regclass('public.nope') IS NOT NULL AS nope_exists	-	-	-
 web	C12	agent	discovery	no	same	00000	00000	-	-	SELECT EXISTS (SELECT FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'users')	-	-	-
-web	C13	agent	discovery	no	silent	00000	00000	-	-	SELECT conname, contype, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'order_items'::regclass ORDER BY conname	8 rows: (order_items_order_id_fkey, f, FOREIGN KEY (order_id) REFERENCES orders(id) ON DELETE CASCADE) (order_items_order_id_not_null, n, NOT NULL ord ...	4 rows: (order_items_order_id_fkey, f, FOREIGN KEY (order_id) REFERENCES orders(id) ON DELETE CASCADE) (order_items_pkey, p, PRIMARY KEY (order_id, pr ...	-
+web	C13	agent	discovery	no	same	00000	00000	-	-	SELECT conname, contype, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'order_items'::regclass ORDER BY conname	-	-	-
 web	C14	agent	discovery	no	same	00000	00000	-	-	SELECT schema_name FROM information_schema.schemata WHERE schema_name NOT LIKE 'pg_%' ORDER BY 1	-	-	-
 web	C15	agent	discovery	no	same	00000	00000	-	-	SELECT t.typname, e.enumlabel FROM pg_type t JOIN pg_enum e ON t.oid = e.enumtypid ORDER BY t.typname, e.enumsortorder	-	-	-
 web	C16	agent	discovery	yes	same	00000	00000	-	-	SELECT extname FROM pg_extension ORDER BY 1	-	-	-
 web	C17	agent	discovery	no	refused	00000	42883	yes	yes	SELECT obj_description('public.users'::regclass) AS comment	-	-	function obj_description(text) does not exist
 web	C18	agent	discovery	yes	refused	00000	0A000	yes	no way	SELECT pg_size_pretty(pg_total_relation_size('products'))	-	-	The function pg_total_relation_size(unknown) is not supported by the postgresql language
 web	C19	agent	discovery	yes	same	00000	00000	-	-	SELECT relname, reltuples::bigint AS estimate FROM pg_class WHERE relname = 'products'	-	-	-
-web	C20	agent	discovery	yes	silent	00000	00000	-	-	SHOW server_version	1 row: (18.7 (Debian 18.7-1.pgdg12+2))	1 row: (18.7)	-
+web	C20	agent	discovery	yes	silent	00000	00000	-	-	SHOW server_version	1 row: (18.7 (Debian 18.7-1.pgdg13+5))	1 row: (18.7)	-
 web	C21	agent	discovery	yes	same	00000	00000	-	-	SHOW search_path	-	-	-
 web	C22	agent	discovery	no	same	00000	00000	-	-	SELECT pg_catalog.pg_class.relname FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace WHERE pg_catalog.pg_class.relkind = ANY (ARRAY['r', 'p']) AND pg_catalog.pg_class.relpersistence != 't' AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != 'pg_catalog' ORDER BY 1	-	-	-
 web	C23	agent	discovery	no	same	00000	00000	-	-	SELECT n.nspname AS table_schema, c.relname AS table_name, CASE WHEN c.relkind = 'r' THEN 'table' WHEN c.relkind = 'v' THEN 'view' WHEN c.relkind = 'm' THEN 'materialized_view' END AS type, c.relrowsecurity AS rls_enabled FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r', 'v', 'm') AND n.nspname = 'public' ORDER BY 2	-	-	-
@@ -303,7 +303,7 @@ ddl-probes	P34	probes	schema	no	refused	00000	0A000	yes	yes	CREATE TABLE p34 (id
 ddl-probes	P35	probes	schema	no	same	00000	00000	-	-	CREATE TABLE p35 (id int PRIMARY KEY, a double precision, b real, c smallint, d integer, e bigint, f decimal, g boolean, h bytea)	-	-	-
 ddl-probes	P36	probes	schema	no	same	00000	00000	-	-	CREATE TABLE p36 (id int PRIMARY KEY, a int[], b bigint[], c numeric[])	-	-	-
 ddl-probes	P37	probes	schema	no	refused	00000	0A000	yes	yes	CREATE TABLE p37 (id int PRIMARY KEY, a int, b int GENERATED ALWAYS AS (a * 2) STORED)	-	-	This column option (CHECK, a generated column, COLLATE, storage, a deferrable or unenforced constraint and the like) is not supported by the postgresql language
-ddl-probes	P38	probes	schema	no	refused	00000	0A000	yes	yes	CREATE TABLE p38 AS SELECT * FROM parent	-	-	This form of CREATE TABLE (OF, PARTITION OF, AS or a table option) is not supported by the postgresql language
+ddl-probes	P38	probes	schema	no	same	00000	00000	-	-	CREATE TABLE p38 AS SELECT * FROM parent	-	-	-
 ddl-probes	P39	probes	schema	no	refused	00000	0A000	yes	yes	CREATE SCHEMA app	-	-	CREATE SCHEMA is not supported by the postgresql language
 ddl-probes	P40	probes	schema	no	refused	00000	0A000	yes	yes	CREATE SEQUENCE order_seq	-	-	CREATE SEQUENCE is not supported by the postgresql language
 ddl-probes	P41	probes	schema	no	same	00000	00000	-	-	ALTER TABLE parent ADD COLUMN extra text	-	-	-
@@ -341,8 +341,8 @@ features	F16	probes	read	no	same	00000	00000	-	-	SELECT meta || '{"z": 1}'::json
 features	F17	probes	read	no	same	00000	00000	-	-	SELECT meta - 'a' FROM f WHERE id = 1	-	-	-
 features	F18	probes	read	no	same	00000	00000	-	-	SELECT jsonb_typeof(meta) FROM f ORDER BY id	-	-	-
 features	F19	probes	read	no	same	00000	00000	-	-	SELECT id, k.key, k.value FROM f, jsonb_each(meta) k WHERE id = 2	-	-	-
-features	F20	probes	read	no	refused	00000	0A000	yes	no way	SELECT jsonb_object_keys(meta) FROM f WHERE id = 1 ORDER BY 1	-	-	The function jsonb_object_keys(jsonb) is not supported by the postgresql language here: it returns a set of rows, so write it in FROM, as in SELECT t.id, x FROM t, jsonb_object_keys(...) AS x
-features	F21	probes	read	no	refused	00000	0A000	yes	no way	SELECT jsonb_array_elements_text(meta->'l') FROM f WHERE id = 1	-	-	The function jsonb_array_elements_text(jsonb) is not supported by the postgresql language here: it returns a set of rows, so write it in FROM, as in SELECT t.id, x FROM t, jsonb_array_elements_text(...) AS x
+features	F20	probes	read	no	same	00000	00000	-	-	SELECT jsonb_object_keys(meta) FROM f WHERE id = 1 ORDER BY 1	-	-	-
+features	F21	probes	read	no	same	00000	00000	-	-	SELECT jsonb_array_elements_text(meta->'l') FROM f WHERE id = 1	-	-	-
 features	F22	probes	read	no	same	00000	00000	-	-	SELECT id FROM f WHERE id = ANY(ARRAY[1, 2]) ORDER BY id	-	-	-
 features	F23	probes	read	no	same	00000	00000	-	-	SELECT id FROM f WHERE 'red' = ANY(tags) ORDER BY id	-	-	-
 features	F24	probes	read	no	same	00000	00000	-	-	SELECT id FROM f WHERE id <> ALL(ARRAY[1, 2]) ORDER BY id	-	-	-
@@ -351,7 +351,7 @@ features	F26	probes	read	no	same	00000	00000	-	-	SELECT id FROM f WHERE tags && 
 features	F27	probes	read	no	same	00000	00000	-	-	SELECT unnest(tags) FROM f WHERE id = 1	-	-	-
 features	F28	probes	read	no	same	00000	00000	-	-	SELECT t.x FROM unnest(ARRAY[1, 2, 3]) AS t(x)	-	-	-
 features	F29	probes	read	no	same	00000	00000	-	-	SELECT array_length(tags, 1), cardinality(tags) FROM f ORDER BY id	-	-	-
-features	F30	probes	read	no	refused	00000	0A000	yes	yes	SELECT tags[1] FROM f ORDER BY id	-	-	A subscript of an array is not supported by the postgresql language
+features	F30	probes	read	no	same	00000	00000	-	-	SELECT tags[1] FROM f ORDER BY id	-	-	-
 features	F31	probes	read	no	same	00000	00000	-	-	SELECT array_to_string(tags, ',') FROM f ORDER BY id	-	-	-
 features	F32	probes	read	no	same	00000	00000	-	-	SELECT string_to_array('a,b', ',')	-	-	-
 features	F33	probes	read	no	same	00000	00000	-	-	SELECT string_agg(name, ',' ORDER BY name) FROM f	-	-	-
@@ -368,8 +368,8 @@ features	F43	probes	read	no	same	00000	00000	-	-	SELECT EXTRACT(YEAR FROM at), d
 features	F44	probes	read	no	same	00000	00000	-	-	SELECT to_char(at, 'YYYY-MM-DD HH24:MI') FROM f ORDER BY id	-	-	-
 features	F45	probes	read	no	refused	00000	0A000	yes	yes	SELECT at::date, at::time FROM f ORDER BY id	-	-	The type time is not supported by the postgresql language
 features	F46	probes	read	no	same	00000	00000	-	-	SELECT current_date - at::date FROM f WHERE id = 99	-	-	-
-features	F47	probes	read	no	refused	00000	0A000	yes	yes	SELECT make_interval(days => 3)	-	-	A named argument is not supported by the postgresql language
-features	F48	probes	read	no	refused	00000	0A000	yes	no way	SELECT age(timestamp '2026-03-01', at) FROM f WHERE id = 1	-	-	The function age(timestamp without time zone, timestamp without time zone) is not supported by the postgresql language
+features	F47	probes	read	no	same	00000	00000	-	-	SELECT make_interval(days => 3)	-	-	-
+features	F48	probes	read	no	same	00000	00000	-	-	SELECT age(timestamp '2026-03-01', at) FROM f WHERE id = 1	-	-	-
 features	F49	probes	read	no	same	00000	00000	-	-	SELECT '2026-03-01T10:00:00Z'::timestamptz	-	-	-
 features	F50	probes	read	no	same	00000	00000	-	-	SELECT id FROM f WHERE at >= '2026-01-01T00:00:00Z' ORDER BY id	-	-	-
 features	F51	probes	read	no	same	00000	00000	-	-	SELECT id FROM f WHERE at BETWEEN '2026-01-01' AND '2026-01-31' ORDER BY id	-	-	-
@@ -380,13 +380,13 @@ features	F55	probes	read	no	same	00000	00000	-	-	SELECT count(*) FILTER (WHERE n
 features	F56	probes	read	no	refused	00000	0A000	yes	yes	SELECT sum(n) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM f	-	-	OVER is not supported by the postgresql language
 features	F57	probes	read	no	refused	00000	0A000	yes	no way	SELECT ntile(2) OVER (ORDER BY id) FROM f	-	-	The window function ntile is not supported
 features	F58	probes	read	no	refused	00000	0A000	yes	yes	SELECT id, count(*) OVER (), row_number() OVER w FROM f WINDOW w AS (ORDER BY id)	-	-	OVER W is not supported by the postgresql language
-features	F59	probes	read	no	refused	00000	0A000	yes	yes	SELECT name, rank() OVER (ORDER BY sum(n)) FROM f GROUP BY name ORDER BY name	-	-	A window function in a query with GROUP BY, HAVING or an aggregate is not supported
-features	F60	probes	read	no	refused	00000	0A000	yes	yes	WITH RECURSIVE t(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM t WHERE x < 3) SELECT x FROM t	-	-	WITH RECURSIVE is not supported by the postgresql language
+features	F59	probes	read	no	same	00000	00000	-	-	SELECT name, rank() OVER (ORDER BY sum(n)) FROM f GROUP BY name ORDER BY name	-	-	-
+features	F60	probes	read	no	same	00000	00000	-	-	WITH RECURSIVE t(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM t WHERE x < 3) SELECT x FROM t	-	-	-
 features	F61	probes	read	no	same	00000	00000	-	-	SELECT * FROM generate_series(1, 3) g(x)	-	-	-
 features	F62	probes	read	no	same	00000	00000	-	-	SELECT d::date FROM generate_series('2026-01-01'::timestamp, '2026-01-03'::timestamp, interval '1 day') d	-	-	-
 features	F63	probes	read	no	same	00000	00000	-	-	SELECT f.id, x.m FROM f, LATERAL (SELECT f.n * 2 AS m) x ORDER BY f.id	-	-	-
-features	F64	probes	read	no	refused	00000	0A000	yes	no way	SELECT bool_or(n > 10), bool_and(n > 0) FROM f	-	-	The aggregate function bool_or is not supported
-features	F65	probes	read	no	refused	00000	0A000	no	no way	SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY n), stddev(n) FROM f	-	-	WITHIN GROUP is not supported by the postgresql language
+features	F64	probes	read	no	same	00000	00000	-	-	SELECT bool_or(n > 10), bool_and(n > 0) FROM f	-	-	-
+features	F65	probes	read	no	same	00000	00000	-	-	SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY n), stddev(n) FROM f	-	-	-
 features	F66	probes	read	no	same	00000	00000	-	-	SELECT round(avg(price), 2), round(2.5), ceil(1.2), floor(1.8), abs(-3), mod(7, 3), power(2, 10), sqrt(16) FROM f	-	-	-
 features	F67	probes	read	no	same	00000	00000	-	-	SELECT lower(name), upper(name), length(name), substr(name, 1, 2), substring(name FROM 1 FOR 2), position('o' IN name), strpos(name, 'o'), replace(name, 'o', '0'), trim('  x '), left(name, 1), right(name, 1), lpad(name, 5, '*'), initcap(name), reverse(name) FROM f ORDER BY id	-	-	-
 features	F68	probes	read	no	same	00000	00000	-	-	SELECT concat(name, '-', n), concat_ws(', ', name, n), format('%s=%s', name, n), name || '-' || n FROM f ORDER BY id	-	-	-
@@ -412,13 +412,13 @@ features	F87	probes	read	yes	same	00000	00000	-	-	SHOW server_version_num	-	-	-
 features	F88	probes	read	no	same	00000	00000	-	-	SHOW TIME ZONE	-	-	-
 features	F89	probes	read	no	refused	00000	0A000	yes	no way	SELECT set_config('app.user', 'x', false)	-	-	The function set_config(unknown, unknown, boolean) is not supported by the postgresql language
 features	F90	probes	read	no	same	00000	00000	-	-	SELECT pg_advisory_lock(1)	-	-	-
-features	F91	probes	read	no	other-code	42P01	0A000	yes	no way	SELECT nextval('f_id_seq')	-	-	The function nextval(unknown) is not supported by the postgresql language
-features	F92	probes	read	no	refused	00000	0A000	yes	no way	SELECT currval(pg_get_serial_sequence('f', 'id'))	-	-	The function pg_get_serial_sequence(unknown, unknown) is not supported by the postgresql language
+features	F91	probes	read	no	same	42P01	42P01	no	no	SELECT nextval('f_id_seq')	-	-	relation "f_id_seq" does not exist
+features	F92	probes	read	no	refused	00000	0A000	yes	no way	SELECT currval(pg_get_serial_sequence('f', 'id'))	-	-	The function currval(text) is not supported by the postgresql language
 features	F93	probes	read	no	refused	00000	0A000	yes	yes	SELECT * FROM f WHERE id = 1 FOR UPDATE	-	-	A locking clause (FOR UPDATE and the others) is not supported by the postgresql language
 features	F94	probes	read	no	refused	00000	0A000	yes	yes	SELECT * FROM f WHERE id = 1 FOR SHARE	-	-	A locking clause (FOR UPDATE and the others) is not supported by the postgresql language
 features	F95	probes	read	no	same	00000	00000	-	-	EXPLAIN SELECT * FROM f WHERE id = 1	-	-	-
 features	F96	probes	read	yes	refused	00000	0A000	yes	yes	EXPLAIN ANALYZE SELECT * FROM f WHERE id = 1	-	-	EXPLAIN with an option is not supported by the postgresql language
-features	F97	probes	read	no	refused	00000	0A000	yes	yes	SELECT * FROM f NATURAL JOIN f g	-	-	NATURAL JOIN is not supported by the postgresql language
+features	F97	probes	read	no	refused	00000	0A000	yes	no way	SELECT * FROM f NATURAL JOIN f g	-	-	The operator = is not supported for type vector
 features	F98	probes	read	no	same	00000	00000	-	-	SELECT t.id FROM f AS t WHERE EXISTS (SELECT 1 FROM f u WHERE u.id = t.id AND u.n > 10) ORDER BY t.id	-	-	-
 features	F99	probes	read	yes	same	00000	00000	-	-	SELECT (SELECT array_agg(g.name) FROM f g) AS names	-	-	-
 features	F100	probes	read	no	same	00000	00000	-	-	SELECT ARRAY(SELECT name FROM f ORDER BY id)	-	-	-
@@ -516,11 +516,11 @@ followups	G03	probes	read	yes	same	00000	00000	-	-	SELECT CURRENT_TIMESTAMP	-	-	
 followups	G04	probes	read	yes	same	00000	00000	-	-	SELECT LOCALTIMESTAMP	-	-	-
 followups	G05	probes	read	yes	same	00000	00000	-	-	SELECT current_date	-	-	-
 followups	G06	probes	read	yes	same	00000	00000	-	-	SELECT now() AS server_time	-	-	-
-followups	G07	probes	read	yes	refused	00000	0A000	yes	no way	SELECT clock_timestamp()	-	-	The function clock_timestamp() is not supported by the postgresql language
+followups	G07	probes	read	yes	same	00000	00000	-	-	SELECT clock_timestamp()	-	-	-
 followups	G08	probes	read	yes	same	00000	00000	-	-	SELECT current_database()	-	-	-
 followups	G09	probes	read	yes	same	00000	00000	-	-	SELECT current_schema()	-	-	-
 followups	G10	probes	read	yes	same	00000	00000	-	-	SELECT current_user	-	-	-
-followups	G11	probes	read	yes	silent	00000	00000	-	-	SELECT version()	1 row: (PostgreSQL 18.7 (Debian 18.7-1.pgdg12+2) on x86_64-pc-linux-gnu, compiled by gcc (Debian 12.2.0-14+deb12u1) 12.2.0, 64-bit)	1 row: (PostgreSQL 18.7 (ArcadeDB 26.12.1-SNAPSHOT))	-
+followups	G11	probes	read	yes	silent	00000	00000	-	-	SELECT version()	1 row: (PostgreSQL 18.7 (Debian 18.7-1.pgdg13+5) on x86_64-pc-linux-gnu, compiled by gcc (Debian 14.2.0-19) 14.2.0, 64-bit)	1 row: (PostgreSQL 18.7 (ArcadeDB 26.12.1-SNAPSHOT))	-
 followups	G12	probes	read	yes	same	00000	00000	-	-	SELECT current_database(), count(*) FROM t	-	-	-
 followups	G13	probes	write	no	same	00000	00000	-	-	INSERT INTO t (id, at) VALUES (10, '2026-03-01T10:00:00')	-	-	-
 followups	G14	probes	write	no	same	00000	00000	-	-	INSERT INTO t (id, at) VALUES (11, '2026-03-01T10:00:00.000Z')	-	-	-
@@ -684,7 +684,7 @@ tasks	K038	tasks	write	no	same	00000	00000	-	-	WITH existing AS (SELECT id FROM 
 tasks	K040	tasks	read	no	same	00000	00000	-	-	SELECT content FROM memories WHERE created_at >= timestamptz '2026-03-01' - interval '7 days' ORDER BY created_at	-	-	-
 tasks	K041	tasks	read	no	same	00000	00000	-	-	SELECT content FROM memories WHERE created_at BETWEEN '2026-02-01' AND '2026-03-01' ORDER BY created_at	-	-	-
 tasks	K042	tasks	read	no	same	00000	00000	-	-	SELECT content FROM memories WHERE created_at > now() - interval '100 years' ORDER BY id	-	-	-
-tasks	K043	tasks	read	no	refused	00000	0A000	yes	yes	SELECT content FROM memories WHERE created_at > now() - make_interval(days => 36500) ORDER BY id	-	-	A named argument is not supported by the postgresql language
+tasks	K043	tasks	read	no	same	00000	00000	-	-	SELECT content FROM memories WHERE created_at > now() - make_interval(days => 36500) ORDER BY id	-	-	-
 tasks	K044	tasks	read	no	same	00000	00000	-	-	SELECT content FROM memories WHERE created_at > now() - 36500 * interval '1 day' ORDER BY id	-	-	-
 tasks	K045	tasks	read	no	same	00000	00000	-	-	SELECT content FROM memories WHERE created_at > now() - ?::interval ORDER BY id	-	-	-
 tasks	K046	tasks	read	no	same	00000	00000	-	-	SELECT content FROM memories WHERE created_at > now() - (? || ' days')::interval ORDER BY id	-	-	-
@@ -696,18 +696,18 @@ tasks	K051	tasks	read	no	same	00000	00000	-	-	SELECT to_char(created_at, 'YYYY-M
 tasks	K052	tasks	read	no	same	00000	00000	-	-	SELECT to_char(created_at, 'Mon DD, YYYY') AS day FROM memories ORDER BY id	-	-	-
 tasks	K053	tasks	read	no	same	00000	00000	-	-	SELECT extract(year FROM created_at) AS y, count(*) FROM memories GROUP BY y ORDER BY y	-	-	-
 tasks	K054	tasks	read	no	same	00000	00000	-	-	SELECT id, extract(epoch FROM (timestamptz '2026-04-01' - created_at)) / 86400 AS age_days FROM memories ORDER BY id	-	-	-
-tasks	K055	tasks	read	no	refused	00000	0A000	yes	no way	SELECT id, round((importance * exp(-extract(epoch FROM (timestamptz '2026-04-01' - created_at)) / (86400 * 30)))::numeric, 4) AS score FROM memories ORDER BY score DESC, id	-	-	The function exp(numeric) is not supported by the postgresql language
-tasks	K056	tasks	read	no	refused	00000	0A000	yes	no way	SELECT id, age(timestamptz '2026-04-01', created_at) AS age FROM memories ORDER BY id	-	-	The function age(timestamp with time zone, timestamp with time zone) is not supported by the postgresql language
+tasks	K055	tasks	read	no	follows	00000	00000	-	-	SELECT id, round((importance * exp(-extract(epoch FROM (timestamptz '2026-04-01' - created_at)) / (86400 * 30)))::numeric, 4) AS score FROM memories ORDER BY score DESC, id	-	-	-
+tasks	K056	tasks	read	no	same	00000	00000	-	-	SELECT id, age(timestamptz '2026-04-01', created_at) AS age FROM memories ORDER BY id	-	-	-
 tasks	K057	tasks	read	no	same	00000	00000	-	-	SELECT id, date_part('hour', created_at) AS hour FROM memories ORDER BY id	-	-	-
-tasks	K058	tasks	read	no	refused	00000	0A000	yes	no way	SELECT date_bin('1 day', created_at, timestamptz '2001-01-01') AS bucket, count(*) FROM memories GROUP BY bucket ORDER BY bucket	-	-	The function date_bin(unknown, timestamp with time zone, timestamp with time zone) is not supported by the postgresql language
+tasks	K058	tasks	read	no	same	00000	00000	-	-	SELECT date_bin('1 day', created_at, timestamptz '2001-01-01') AS bucket, count(*) FROM memories GROUP BY bucket ORDER BY bucket	-	-	-
 tasks	K059	tasks	read	no	same	00000	00000	-	-	SELECT d::date AS day, count(m.id) AS n FROM generate_series(date '2026-02-26', date '2026-03-02', interval '1 day') d LEFT JOIN memories m ON m.created_at::date = d::date GROUP BY d ORDER BY d	-	-	-
 tasks	K060	tasks	read	no	same	00000	00000	-	-	SELECT user_id, max(created_at) AS last_seen FROM memories GROUP BY user_id HAVING max(created_at) < now() - interval '1 day' ORDER BY user_id	-	-	-
-tasks	K061	tasks	read	no	refused	00000	0A000	yes	yes	SELECT id FROM memories WHERE created_at AT TIME ZONE 'Europe/Berlin' >= '2026-03-01' ORDER BY id	-	-	AT TIME ZONE is not supported by the postgresql language
+tasks	K061	tasks	read	no	same	00000	00000	-	-	SELECT id FROM memories WHERE created_at AT TIME ZONE 'Europe/Berlin' >= '2026-03-01' ORDER BY id	-	-	-
 tasks	K062	tasks	read	yes	same	00000	00000	-	-	SELECT now() - created_at AS age, current_date - created_at::date AS days FROM memories ORDER BY id	-	-	-
 tasks	K063	tasks	read	no	same	00000	00000	-	-	SELECT id, created_at + interval '90 days' AS expires FROM memories ORDER BY id	-	-	-
 tasks	K064	tasks	read	no	same	00000	00000	-	-	SELECT id, EXTRACT(DOW FROM created_at) AS weekday, EXTRACT(WEEK FROM created_at) AS week FROM memories ORDER BY id	-	-	-
 tasks	K065	tasks	write	no	same	00000	00000	-	-	UPDATE memories SET expires_at = created_at + interval '90 days' WHERE kind = 'note' RETURNING id, expires_at	-	-	-
-tasks	K066	tasks	write	no	refused	00000	0A000	yes	yes	UPDATE memories SET expires_at = now() + make_interval(secs => ?) WHERE id = ? RETURNING id	-	-	A named argument is not supported by the postgresql language
+tasks	K066	tasks	write	no	same	00000	00000	-	-	UPDATE memories SET expires_at = now() + make_interval(secs => ?) WHERE id = ? RETURNING id	-	-	-
 tasks	K067	tasks	read	no	same	00000	00000	-	-	SELECT to_timestamp(1767225600) AS at, extract(epoch FROM timestamptz '2026-01-01')::bigint AS seconds	-	-	-
 tasks	K068	tasks	read	no	same	00000	00000	-	-	SELECT id FROM memories WHERE created_at >= date_trunc('day', now()) ORDER BY id	-	-	-
 tasks	K080	tasks	read	no	follows	00000	00000	-	-	SELECT id, content FROM memories WHERE user_id = 'u1' AND deleted_at IS NULL ORDER BY importance DESC, created_at DESC LIMIT 5	-	-	-
@@ -737,14 +737,14 @@ tasks	K112	tasks	read	no	same	00000	00000	-	-	SELECT regexp_replace(content, '\s
 tasks	K113	tasks	read	no	same	00000	00000	-	-	SELECT id FROM memories WHERE content ~* 'berlin|coffee' ORDER BY id	-	-	-
 tasks	K114	tasks	read	no	same	00000	00000	-	-	SELECT id FROM memories WHERE content ILIKE ANY (ARRAY['%berlin%', '%coffee%']) ORDER BY id	-	-	-
 tasks	K115	tasks	read	no	same	00000	00000	-	-	SELECT id FROM memories WHERE content ILIKE '%' || ? || '%' ORDER BY id	-	-	-
-tasks	K116	tasks	read	no	refused	00000	0A000	yes	no way	SELECT id, regexp_split_to_array(content, '\s+') AS words FROM memories ORDER BY id	-	-	The function regexp_split_to_array(text, unknown) is not supported by the postgresql language
+tasks	K116	tasks	read	no	same	00000	00000	-	-	SELECT id, regexp_split_to_array(content, '\s+') AS words FROM memories ORDER BY id	-	-	-
 tasks	K117	tasks	read	no	same	00000	00000	-	-	SELECT string_to_array('a,b,c', ',') AS parts, array_to_string(ARRAY['a', 'b'], ', ') AS joined	-	-	-
 tasks	K118	tasks	read	no	same	00000	00000	-	-	SELECT id FROM memories WHERE starts_with(content, 'lives') ORDER BY id	-	-	-
 tasks	K119	tasks	read	no	same	00000	00000	-	-	SELECT id, md5(content) AS digest FROM memories ORDER BY id	-	-	-
 tasks	K120	tasks	read	no	refused	00000	0A000	yes	no way	SELECT id FROM memories WHERE to_tsvector('english', content) @@ websearch_to_tsquery('english', 'dark mode') ORDER BY id	-	-	The function to_tsvector(unknown, text) is not supported by the postgresql language
 tasks	K121	tasks	read	no	refused	00000	0A000	yes	no way	SELECT id, ts_rank(to_tsvector('english', content), plainto_tsquery('english', 'coffee')) AS rank FROM memories ORDER BY rank DESC, id LIMIT 3	-	-	The function to_tsvector(unknown, text) is not supported by the postgresql language
 tasks	K122	tasks	read	no	same	00000	00000	-	-	SELECT repeat('-', 10) AS line, reverse('abc') AS r, chr(65) AS c, ascii('A') AS a	-	-	-
-tasks	K123	tasks	read	no	refused	00000	0A000	yes	no way	SELECT id, (regexp_match(content, '(\w+) at (\w+)'))[2] AS place FROM memories ORDER BY id	-	-	The function regexp_match(text, unknown) is not supported by the postgresql language
+tasks	K123	tasks	read	no	same	00000	00000	-	-	SELECT id, (regexp_match(content, '(\w+) at (\w+)'))[2] AS place FROM memories ORDER BY id	-	-	-
 tasks	K124	tasks	read	no	same	00000	00000	-	-	SELECT char_length(content) AS c, octet_length(content) AS o, translate(content, 'el', 'ip') AS t FROM memories ORDER BY id	-	-	-
 tasks	K125	tasks	read	no	same	00000	00000	-	-	SELECT to_char(1234567.891, 'FM9,999,999.00') AS money, to_char(42, 'FM00000') AS code	-	-	-
 tasks	K126	tasks	read	no	same	00000	00000	-	-	SELECT id, content FROM memories WHERE lower(content) LIKE lower(?) ORDER BY id	-	-	-
@@ -788,7 +788,7 @@ tasks	K184	tasks	read	no	same	00000	00000	-	-	SELECT id, content FROM (SELECT id
 tasks	K185	tasks	read	no	same	00000	00000	-	-	SELECT id FROM memories ORDER BY deleted_at DESC NULLS LAST, id LIMIT 3	-	-	-
 tasks	K186	tasks	read	no	same	00000	00000	-	-	SELECT id FROM memories ORDER BY id LIMIT ALL OFFSET 3	-	-	-
 tasks	K187	tasks	read	no	same	00000	00000	-	-	SELECT id FROM memories WHERE id > ? ORDER BY id LIMIT ?	-	-	-
-tasks	K188	tasks	read	yes	refused	00000	0A000	yes	no way	SELECT id FROM memories ORDER BY random() LIMIT 2	-	-	The function random() is not supported by the postgresql language
+tasks	K188	tasks	read	yes	same	00000	00000	-	-	SELECT id FROM memories ORDER BY random() LIMIT 2	-	-	-
 tasks	K189	tasks	read	no	same	00000	00000	-	-	WITH page AS (SELECT id, content FROM memories ORDER BY id LIMIT 2) SELECT (SELECT count(*) FROM memories) AS total, json_agg(page ORDER BY page.id) AS items FROM page	-	-	-
 tasks	K200	tasks	transaction	no	same	00000	00000	-	-	BEGIN	-	-	-
 tasks	K201	tasks	write	no	same	00000	00000	-	-	INSERT INTO memories (user_id, content) VALUES ('u3', 'temporary one')	-	-	-
@@ -860,7 +860,7 @@ tasks	K283	tasks	schema	no	same	00000	00000	-	-	TRUNCATE TABLE memory_tags	-	-	-
 tasks	K284	tasks	read	no	same	00000	00000	-	-	SELECT count(*) AS n FROM memory_tags	-	-	-
 tasks	K285	tasks	schema	no	same	00000	00000	-	-	TRUNCATE memories RESTART IDENTITY CASCADE	-	-	-
 tasks	K286	tasks	read	no	same	00000	00000	-	-	SELECT count(*) AS n FROM memories	-	-	-
-tools	L01	tools	discovery	yes	silent	00000	00000	-	-	select pg_catalog.version()	1 row: (PostgreSQL 18.7 (Debian 18.7-1.pgdg12+2) on x86_64-pc-linux-gnu, compiled by gcc (Debian 12.2.0-14+deb12u1) 12.2.0, 64-bit)	1 row: (PostgreSQL 18.7 (ArcadeDB 26.12.1-SNAPSHOT))	-
+tools	L01	tools	discovery	yes	silent	00000	00000	-	-	select pg_catalog.version()	1 row: (PostgreSQL 18.7 (Debian 18.7-1.pgdg13+5) on x86_64-pc-linux-gnu, compiled by gcc (Debian 14.2.0-19) 14.2.0, 64-bit)	1 row: (PostgreSQL 18.7 (ArcadeDB 26.12.1-SNAPSHOT))	-
 tools	L02	tools	read	no	same	00000	00000	-	-	select current_schema()	-	-	-
 tools	L03	tools	read	no	same	00000	00000	-	-	show transaction isolation level	-	-	-
 tools	L04	tools	read	no	same	00000	00000	-	-	show standard_conforming_strings	-	-	-
@@ -926,8 +926,8 @@ tools	L69	tools	schema	no	same	00000	00000	-	-	ALTER TABLE checkpoint_writes ADD
 tools	L70	tools	write	no	same	00000	00000	-	-	INSERT INTO checkpoint_blobs (thread_id, checkpoint_ns, channel, version, type, blob) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (thread_id, checkpoint_ns, channel, version) DO NOTHING	-	-	-
 tools	L71	tools	write	no	same	00000	00000	-	-	INSERT INTO checkpoints (thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id, checkpoint, metadata) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (thread_id, checkpoint_ns, checkpoint_id) DO UPDATE SET     checkpoint = EXCLUDED.checkpoint,     metadata = EXCLUDED.metadata;	-	-	-
 tools	L72	tools	write	no	same	00000	00000	-	-	INSERT INTO checkpoint_writes (thread_id, checkpoint_ns, checkpoint_id, task_id, task_path, idx, channel, type, blob) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (thread_id, checkpoint_ns, checkpoint_id, task_id, idx) DO NOTHING	-	-	-
-tools	L73	tools	read	no	refused	00000	0A000	yes	no way	select     thread_id,     checkpoint,     checkpoint_ns,     checkpoint_id,     parent_checkpoint_id,     metadata,     (         select array_agg(array[bl.channel::bytea, bl.type::bytea, bl.blob])         from jsonb_each_text(checkpoint -> 'channel_versions')         inner join checkpoint_blobs bl             on bl.thread_id = checkpoints.thread_id             and bl.checkpoint_ns = checkpoints.checkpoint_ns             and bl.channel = jsonb_each_text.key             and bl.version = jsonb_each_text.value     ) as channel_values,     (         select         array_agg(array[cw.task_id::text::bytea, cw.channel::bytea, cw.type::bytea, cw.blob, convert_to(cw.task_path, 'UTF8'), cw.idx::text::bytea])         from checkpoint_writes cw         where cw.thread_id = checkpoints.thread_id             and cw.checkpoint_ns = checkpoints.checkpoint_ns             and cw.checkpoint_id = checkpoints.checkpoint_id     ) as pending_writes from checkpoints WHERE thread_id = ? AND checkpoint_ns = ? ORDER BY checkpoint_id DESC LIMIT 1	-	-	The function convert_to(text, unknown) is not supported by the postgresql language
-tools	L74	tools	read	no	refused	00000	0A000	yes	no way	select     thread_id,     checkpoint,     checkpoint_ns,     checkpoint_id,     parent_checkpoint_id,     metadata,     (         select array_agg(array[bl.channel::bytea, bl.type::bytea, bl.blob])         from jsonb_each_text(checkpoint -> 'channel_versions')         inner join checkpoint_blobs bl             on bl.thread_id = checkpoints.thread_id             and bl.checkpoint_ns = checkpoints.checkpoint_ns             and bl.channel = jsonb_each_text.key             and bl.version = jsonb_each_text.value     ) as channel_values,     (         select         array_agg(array[cw.task_id::text::bytea, cw.channel::bytea, cw.type::bytea, cw.blob, convert_to(cw.task_path, 'UTF8'), cw.idx::text::bytea])         from checkpoint_writes cw         where cw.thread_id = checkpoints.thread_id             and cw.checkpoint_ns = checkpoints.checkpoint_ns             and cw.checkpoint_id = checkpoints.checkpoint_id     ) as pending_writes from checkpoints WHERE thread_id = ?  AND checkpoint_ns = ? AND metadata @> ?  AND checkpoint_id < ?  ORDER BY checkpoint_id DESC LIMIT ?	-	-	The function convert_to(text, unknown) is not supported by the postgresql language
+tools	L73	tools	read	no	same	00000	00000	-	-	select     thread_id,     checkpoint,     checkpoint_ns,     checkpoint_id,     parent_checkpoint_id,     metadata,     (         select array_agg(array[bl.channel::bytea, bl.type::bytea, bl.blob])         from jsonb_each_text(checkpoint -> 'channel_versions')         inner join checkpoint_blobs bl             on bl.thread_id = checkpoints.thread_id             and bl.checkpoint_ns = checkpoints.checkpoint_ns             and bl.channel = jsonb_each_text.key             and bl.version = jsonb_each_text.value     ) as channel_values,     (         select         array_agg(array[cw.task_id::text::bytea, cw.channel::bytea, cw.type::bytea, cw.blob, convert_to(cw.task_path, 'UTF8'), cw.idx::text::bytea])         from checkpoint_writes cw         where cw.thread_id = checkpoints.thread_id             and cw.checkpoint_ns = checkpoints.checkpoint_ns             and cw.checkpoint_id = checkpoints.checkpoint_id     ) as pending_writes from checkpoints WHERE thread_id = ? AND checkpoint_ns = ? ORDER BY checkpoint_id DESC LIMIT 1	-	-	-
+tools	L74	tools	read	no	same	00000	00000	-	-	select     thread_id,     checkpoint,     checkpoint_ns,     checkpoint_id,     parent_checkpoint_id,     metadata,     (         select array_agg(array[bl.channel::bytea, bl.type::bytea, bl.blob])         from jsonb_each_text(checkpoint -> 'channel_versions')         inner join checkpoint_blobs bl             on bl.thread_id = checkpoints.thread_id             and bl.checkpoint_ns = checkpoints.checkpoint_ns             and bl.channel = jsonb_each_text.key             and bl.version = jsonb_each_text.value     ) as channel_values,     (         select         array_agg(array[cw.task_id::text::bytea, cw.channel::bytea, cw.type::bytea, cw.blob, convert_to(cw.task_path, 'UTF8'), cw.idx::text::bytea])         from checkpoint_writes cw         where cw.thread_id = checkpoints.thread_id             and cw.checkpoint_ns = checkpoints.checkpoint_ns             and cw.checkpoint_id = checkpoints.checkpoint_id     ) as pending_writes from checkpoints WHERE thread_id = ?  AND checkpoint_ns = ? AND metadata @> ?  AND checkpoint_id < ?  ORDER BY checkpoint_id DESC LIMIT ?	-	-	-
 tools	L75	tools	write	no	same	00000	00000	-	-	DELETE FROM checkpoint_writes WHERE thread_id = ?	-	-	-
 tools	L80	tools	schema	no	same	00000	00000	-	-	CREATE TABLE IF NOT EXISTS store_migrations (     v INTEGER PRIMARY KEY )	-	-	-
 tools	L81	tools	schema	no	same	00000	00000	-	-	CREATE TABLE IF NOT EXISTS store (     -- 'prefix' represents the doc's 'namespace'     prefix text NOT NULL,     key text NOT NULL,     value jsonb NOT NULL,     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,     updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,     PRIMARY KEY (prefix, key) );	-	-	-
@@ -938,7 +938,7 @@ tools	L85	tools	write	no	same	00000	00000	-	-	INSERT INTO store (prefix, key, va
 tools	L86	tools	write	yes	same	00000	00000	-	-	WITH passed_in AS (     SELECT unnest(?::text[]) AS key,         unnest(?::bool[])  AS do_refresh ), updated AS (     UPDATE store s     SET expires_at = NOW() + (s.ttl_minutes || ' minutes')::interval     FROM passed_in p     WHERE s.prefix = ?     AND s.key    = p.key     AND p.do_refresh = TRUE     AND s.ttl_minutes IS NOT NULL     RETURNING s.key ) SELECT s.key, s.value, s.created_at, s.updated_at FROM store s JOIN passed_in p ON s.key = p.key WHERE s.prefix = ?	-	-	-
 tools	L87	tools	write	yes	same	00000	00000	-	-	WITH search_results AS ( SELECT store.prefix, store.key, store.value, store.created_at, store.updated_at, NULL AS score FROM store WHERE (store.prefix = ? OR store.prefix LIKE ? ESCAPE '\')  AND value->>? > ? ORDER BY store.updated_at DESC LIMIT ? OFFSET ? ), updated AS (     UPDATE store s     SET expires_at = NOW() + (s.ttl_minutes || ' minutes')::interval     FROM search_results sr     WHERE s.prefix = sr.prefix     AND s.key = sr.key     AND s.ttl_minutes IS NOT NULL ) SELECT sr.prefix, sr.key, sr.value, sr.created_at, sr.updated_at, sr.score FROM search_results sr	-	-	-
 tools	L88	tools	write	yes	same	00000	00000	-	-	WITH search_results AS ( SELECT store.prefix, store.key, store.value, store.created_at, store.updated_at, NULL AS score FROM store WHERE (store.prefix = ? OR store.prefix LIKE ? ESCAPE '\')  AND value->? = ?::jsonb ORDER BY store.updated_at DESC LIMIT ? OFFSET ? ), updated AS (     UPDATE store s     SET expires_at = NOW() + (s.ttl_minutes || ' minutes')::interval     FROM search_results sr     WHERE s.prefix = sr.prefix     AND s.key = sr.key     AND s.ttl_minutes IS NOT NULL ) SELECT sr.prefix, sr.key, sr.value, sr.created_at, sr.updated_at, sr.score FROM search_results sr	-	-	-
-tools	L89	tools	read	no	refused	00000	0A000	yes	no way	SELECT DISTINCT ON (truncated_prefix) truncated_prefix, prefix    FROM (        SELECT            prefix,            CASE                WHEN ?::integer IS NOT NULL THEN                    (SELECT STRING_AGG(part, '.' ORDER BY idx)                     FROM (                         SELECT part, ROW_NUMBER() OVER () AS idx                         FROM UNNEST(REGEXP_SPLIT_TO_ARRAY(prefix, '\.')) AS part                         LIMIT ?::integer                     ) subquery                    )                ELSE prefix            END AS truncated_prefix        FROM store WHERE prefix ~ ?) AS subquery  ORDER BY truncated_prefix LIMIT ? OFFSET ?	-	-	The function regexp_split_to_array(text, unknown) is not supported by the postgresql language
+tools	L89	tools	read	no	same	00000	00000	-	-	SELECT DISTINCT ON (truncated_prefix) truncated_prefix, prefix    FROM (        SELECT            prefix,            CASE                WHEN ?::integer IS NOT NULL THEN                    (SELECT STRING_AGG(part, '.' ORDER BY idx)                     FROM (                         SELECT part, ROW_NUMBER() OVER () AS idx                         FROM UNNEST(REGEXP_SPLIT_TO_ARRAY(prefix, '\.')) AS part                         LIMIT ?::integer                     ) subquery                    )                ELSE prefix            END AS truncated_prefix        FROM store WHERE prefix ~ ?) AS subquery  ORDER BY truncated_prefix LIMIT ? OFFSET ?	-	-	-
 tools	L90	tools	write	no	same	00000	00000	-	-	DELETE FROM store WHERE prefix = ? AND key IN (?)	-	-	-
 tools	L91	tools	write	no	same	00000	00000	-	-	DELETE FROM store WHERE expires_at IS NOT NULL AND expires_at < NOW()	-	-	-
 tools	L95	tools	read	no	same	00000	00000	-	-	SELECT pg_advisory_xact_lock(1573678846307946496);CREATE EXTENSION IF NOT EXISTS vector;	-	-	-
