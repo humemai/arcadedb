@@ -548,6 +548,9 @@ text-22	SAME	-
 text-23	DIFFERENT	refused:0A000
 text-24	DIFFERENT	refused:0A000
 text-25	DIFFERENT	refused:0A000
+text-26	SAME	-
+text-27	SAME	-
+text-28	SAME	-
 tpch-q1	SAME	-
 tpch-q14	SAME	-
 tpch-q19	SAME	-

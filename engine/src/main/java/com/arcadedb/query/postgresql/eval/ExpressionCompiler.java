@@ -59,6 +59,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Function;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
@@ -2938,6 +2939,9 @@ public final class ExpressionCompiler {
     }
     case "substring":
     case "substr": {
+      if (name.equals("substring") && args.length == 2 && (args[1].type().isString()
+          || args[1].type() == PgType.UNKNOWN && args[1].isConstant()))
+        return substringRegex(name, args);
       final Evaluable[] a = args.length == 3 ? arguments(name, args, text, int4, int4) : arguments(name, args, text, int4);
       return strictCall(text, a, v -> Text.substring((String) v[0], ((Number) v[1]).longValue(),
           v.length > 2 ? Long.valueOf(((Number) v[2]).longValue()) : null));
@@ -3169,6 +3173,27 @@ public final class ExpressionCompiler {
       }
       return Text.regexpReplace((String) v[0], compiled.pattern(), (String) v[2], start,
           n != null ? n : flags.global() ? 0 : 1);
+    });
+  }
+
+  /**
+   * {@code substring(source, pattern)} and {@code substring(source FROM pattern)}: the part of the source that the POSIX regular
+   * expression matches, the part that its first parenthesized group matches when it has one, NULL for no match (fork issue #476).
+   */
+  private static Evaluable substringRegex(final String name, final Evaluable[] args) {
+    final PgType text = PgType.TEXT;
+    final Evaluable[] a = arguments(name, args, text, text);
+    final CompiledRegex[] last = new CompiledRegex[1];
+    return strictCall(text, a, v -> {
+      CompiledRegex compiled = last[0];
+      if (compiled == null || !compiled.text().equals(v[1])) {
+        compiled = new CompiledRegex((String) v[1], Text.regex((String) v[1], false));
+        last[0] = compiled;
+      }
+      final Matcher matcher = compiled.pattern().matcher((String) v[0]);
+      if (!matcher.find())
+        return null;
+      return matcher.groupCount() > 0 ? matcher.group(1) : matcher.group();
     });
   }
 
