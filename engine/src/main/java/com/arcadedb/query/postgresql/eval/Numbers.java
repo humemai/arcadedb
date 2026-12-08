@@ -123,7 +123,11 @@ public final class Numbers {
       final double number = ((Number) value).doubleValue();
       if (Double.isNaN(number) || Double.isInfinite(number))
         throw PostgreSQLEvaluationException.unsupported("NaN and Infinity are not supported as numeric");
-      return new BigDecimal(value instanceof Float ? Float.toString(((Number) value).floatValue()) : Double.toString(number));
+      if (number == 0.0)
+        return BigDecimal.ZERO;
+      // as float8_numeric and float4_numeric: the digits that "%.15g" and "%.6g" keep, which is what the type can hold exactly
+      final BigDecimal rounded = new BigDecimal(number).round(new MathContext(value instanceof Float ? 6 : 15, RoundingMode.HALF_EVEN));
+      return normalizeScale(rounded.stripTrailingZeros());
     }
     return BigDecimal.valueOf(((Number) value).longValue());
   }
@@ -336,16 +340,14 @@ public final class Numbers {
    *                                       of any other base, and an exponent above {@code int4} whose result {@code numeric} holds
    */
   private static BigDecimal powerNumeric(final BigDecimal base, final BigDecimal exponent) {
-    if (exponent.stripTrailingZeros().scale() > 0)
-      throw PostgreSQLEvaluationException.unsupported("numeric ^ numeric is supported for an integer exponent only");
     final int sign = base.signum();
     if (sign == 0 && exponent.signum() < 0)
       throw new PostgreSQLEvaluationException("2201F", "zero raised to a negative power is undefined");
     final BigDecimal magnitude = base.abs();
     final boolean one = magnitude.compareTo(BigDecimal.ONE) == 0;
-    if (sign != 0 && !one && exponent.signum() < 0)
-      throw PostgreSQLEvaluationException.unsupported(
-          "numeric ^ numeric is supported for a negative exponent only when the base is 1, -1 or 0");
+    // an exponent that is no integer, and a negative one of a base other than 1, -1 and 0: through the logarithm
+    if (exponent.stripTrailingZeros().scale() > 0 || sign != 0 && !one && exponent.signum() < 0)
+      return MathFunctions.power(base, exponent);
     // the decimal logarithm of the result; 0 stands for it where the result is 0 or has the magnitude 1
     final double weight = sign == 0 || one ? 0.0 : exponent.doubleValue() * log10(magnitude);
     final boolean aboveInt = exponent.compareTo(MAX_INT_EXPONENT) > 0;
@@ -484,7 +486,7 @@ public final class Numbers {
   }
 
   /** The weight of the first non-zero base-10000 digit of a number and that digit; {@code 0, 0} for zero. */
-  private static int[] weightAndFirstDigit(final BigDecimal value) {
+  static int[] weightAndFirstDigit(final BigDecimal value) {
     if (value.signum() == 0)
       return new int[] { 0, 0 };
     final BigDecimal magnitude = value.abs();

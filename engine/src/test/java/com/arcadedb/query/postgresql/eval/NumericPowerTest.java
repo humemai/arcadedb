@@ -82,8 +82,9 @@ class NumericPowerTest {
 
   @Test
   void whatStaysOutsideTheSubset() {
-    assertThat(sqlState(bin("^", dec("2.0"), dec("0.5")))).isEqualTo("0A000");
-    assertThat(sqlState(bin("^", dec("2.0"), i(-1)))).isEqualTo("0A000");
+    // a fraction and a negative exponent go through exp and ln, with the digits that PostgreSQL 18 answers (fork issue #478)
+    assertThat(value(bin("^", dec("2.0"), dec("0.5")))).isEqualTo(new BigDecimal("1.4142135623730950"));
+    assertThat(value(bin("^", dec("2.0"), i(-1)))).isEqualTo(new BigDecimal("0.5000000000000000"));
     // an exponent above int4 whose result numeric can hold
     assertThat(sqlState(bin("^", dec("1.000000001"), big("3000000000")))).isEqualTo("0A000");
   }

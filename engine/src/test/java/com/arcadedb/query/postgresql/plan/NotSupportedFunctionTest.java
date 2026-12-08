@@ -58,9 +58,9 @@ class NotSupportedFunctionTest extends TestHelper {
       "SELECT jsonb_path_query_tz('[1]', 'strict $[1]')",
       "SELECT pg_size_bytes('1')",
       "SELECT setseed(0.5)",
-      "SELECT pg_catalog.ln(2.0)",
+      "SELECT pg_catalog.sind(30)",
       // an implicit cast leads to the types of PostgreSQL's function: integer to numeric
-      "SELECT lcm(1.5, 2)",
+      "SELECT cosd(1)",
       // every argument of PostgreSQL's function has a default
       "SELECT make_interval()",
       // VARIADIC "any"
