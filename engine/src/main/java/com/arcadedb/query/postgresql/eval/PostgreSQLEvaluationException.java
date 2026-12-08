@@ -164,6 +164,13 @@ public class PostgreSQLEvaluationException extends CommandExecutionException imp
         + ". Hint: No operator matches the given name and argument types. You might need to add explicit type casts.");
   }
 
+  /** {@code 42883}: a call that names a parameter that the function does not have, as {@code make_interval(foo => 1)}. */
+  public static PostgreSQLEvaluationException noNamedParameter(final String function, final String parameter) {
+    return new PostgreSQLEvaluationException("42883", "function " + function + "(" + parameter
+        + " => integer) does not exist. Hint: No function matches the given name and argument types. You might need to add explicit"
+        + " type casts.");
+  }
+
   /**
    * The language has no function of this name for these arguments. {@code 42883}: {@code function sum(text) does not exist}; or
    * {@code 0A000} when PostgreSQL has one, see {@link PostgreSQLBuiltins}.

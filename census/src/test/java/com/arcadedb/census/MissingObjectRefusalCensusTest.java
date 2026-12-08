@@ -224,6 +224,7 @@ class MissingObjectRefusalCensusTest {
       Map.entry("query/postgresql/PostgreSQLQueryEngine#close", SQLSTATE),
       Map.entry("query/postgresql/PostgreSQLQueryEngine#fetch", SQLSTATE),
       Map.entry("query/postgresql/eval/PostgreSQLEvaluationException#noFunction", SQLSTATE),
+      Map.entry("query/postgresql/eval/PostgreSQLEvaluationException#noNamedParameter", SQLSTATE),
       Map.entry("query/postgresql/eval/PostgreSQLEvaluationException#noOperator", SQLSTATE),
       Map.entry("query/postgresql/plan/AlterTablePlan#changeTypes", SQLSTATE),
       Map.entry("query/postgresql/plan/AlterTablePlan#column", SQLSTATE),

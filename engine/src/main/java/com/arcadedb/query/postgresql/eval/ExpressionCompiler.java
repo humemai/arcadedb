@@ -3125,7 +3125,7 @@ public final class ExpressionCompiler {
         final PgType elementType = element.startsWith("_") ? PgType.byName(List.of(element.substring(1))) : null;
         if (elementType == null)
           throw PostgreSQLEvaluationException.unsupported("pg_typeof of an array whose element type is not known is not supported"
-              + " by the postgresql language: cast the array, as in pg_typeof(x::int[])");
+              + " by the postgresql language. Hint: Cast the array to a type with its element type, as in pg_typeof(x::int[])");
         typeName = elementType.displayName() + "[]";
       } else
         typeName = given.displayName();

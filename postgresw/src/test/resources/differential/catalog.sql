@@ -42,7 +42,7 @@ SHOW transaction_isolation
 SELECT to_regclass('public.orders') IS NOT NULL, to_regclass('public.nope') IS NULL, 'public.orders'::regclass::text
 --@ catalog-21 KNOWN-DIFFERENT issue:#502 the column type is varchar
 SELECT pg_get_constraintdef(oid) FROM pg_catalog.pg_constraint WHERE conrelid = 'public.orders'::regclass AND contype = 'f'
---@ catalog-22 KNOWN-DIFFERENT regtype is answered as text, the answers are the same
+--@ catalog-22 KNOWN-DIFFERENT issue:#500 regtype is answered as text, the values are the same
 SELECT pg_typeof(1), pg_typeof(1.5), pg_typeof('a'), pg_typeof(now()), pg_typeof(true), pg_typeof(1::bigint)
 --@ catalog-23 SAME
 SELECT table_name FROM information_schema.views WHERE table_schema = 'public'

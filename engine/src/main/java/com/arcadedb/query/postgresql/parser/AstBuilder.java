@@ -1490,9 +1490,7 @@ final class AstBuilder {
         final String parameter = name(item.namedArg().paramName().typeFunctionName()).value();
         index = MAKE_INTERVAL_PARAMETERS.indexOf(parameter);
         if (index < 0)
-          throw new com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException("42883", "function make_interval(" + parameter
-              + " => integer) does not exist. Hint: No function matches the given name and argument types. You might need to add"
-              + " explicit type casts.");
+          throw com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException.noNamedParameter("make_interval", parameter);
         if (slots[index] != null)
           throw new PostgreSQLSyntaxException("argument name \"" + parameter + "\" used more than once ("
               + position(item.namedArg().getStart()) + ")");
