@@ -362,7 +362,10 @@ public final class CheckExpression {
     }
     case Expression.Subscript e -> {
       children.add(e.base());
-      children.add(e.index());
+      if (e.index() != null)
+        children.add(e.index());
+      if (e.upper() != null)
+        children.add(e.upper());
     }
     case Expression.IsNull e -> children.add(e.operand());
     case Expression.InList e -> {

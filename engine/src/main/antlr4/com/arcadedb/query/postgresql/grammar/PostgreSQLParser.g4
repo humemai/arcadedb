@@ -1138,6 +1138,7 @@ columnRef
 // a[i]: read as the subscript of a jsonb value (fork issue #289); a slice, and a subscript of an array, are read by unsupportedSubscript
 subscript
   : LBRACKET index=aExpr RBRACKET
+  | LBRACKET lower=aExpr? COLON upper=aExpr? RBRACKET
   ;
 
 unsupportedSubscript

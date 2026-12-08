@@ -213,14 +213,21 @@ public sealed interface Expression extends Node {
   }
 
   /**
-   * {@code base[index]}: the subscript of a {@code jsonb} value, which reads a member by its name or an element by its position
+   * {@code base[index]} and the slice {@code base[lower:upper]} ({@code index} is the lower bound, either bound may be absent): the subscript of a {@code jsonb} value, which reads a member by its name or an element by its position
    * and answers {@code jsonb}, as {@code ->} does (fork issue #289). The node starts at the bracket.
    */
-  record Subscript(SourcePosition position, Expression base, Expression index) implements Expression {
+  record Subscript(SourcePosition position, Expression base, Expression index, boolean slice, Expression upper)
+      implements Expression {
     public Subscript {
       Objects.requireNonNull(position, "position");
       Objects.requireNonNull(base, "base");
-      Objects.requireNonNull(index, "index");
+      if (!slice)
+        Objects.requireNonNull(index, "index");
+    }
+
+    /** {@code base[index]}. */
+    public Subscript(final SourcePosition position, final Expression base, final Expression index) {
+      this(position, base, index, false, null);
     }
   }
 
