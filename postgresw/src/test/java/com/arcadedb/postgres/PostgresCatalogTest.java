@@ -288,10 +288,12 @@ class PostgresCatalogTest {
 
   @Test
   void aProjectionThisCatalogCannotComputeIsDeclinedRatherThanAnsweredWithHoles() {
-    // A row for every table with a made-up size in it would be worse than no answer, because the client
-    // believes what a system catalog tells it.
-    assertThat(resolveRaw("SELECT relname, pg_total_relation_size(c.oid) FROM pg_class c")).isSameAs(
-        PostgresCatalog.DECLINED);
+    // A row for every table with a made-up size in it would be worse than no answer, because the client believes what a system
+    // catalog tells it: a size is NULL (not known), never a number (fork issue #141), and a function this catalog does not
+    // evaluate is still declined.
+    final PostgresCatalog.Answer sizes = resolve("SELECT relname, pg_total_relation_size(c.oid) AS size FROM pg_class c");
+    assertThat(sizes.rows).isNotEmpty().allSatisfy(row -> assertThat(row.get("size")).isNull());
+    assertThat(resolveRaw("SELECT relname, pg_table_is_unknowable(c.oid) FROM pg_class c")).isSameAs(PostgresCatalog.DECLINED);
   }
 
   @Test

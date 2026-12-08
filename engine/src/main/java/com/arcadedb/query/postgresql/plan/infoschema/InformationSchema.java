@@ -139,6 +139,14 @@ public final class InformationSchema {
       new View("constraint_column_usage", cols("table_catalog", SQL_IDENTIFIER, "table_schema", SQL_IDENTIFIER, "table_name",
           SQL_IDENTIFIER, "column_name", SQL_IDENTIFIER, "constraint_catalog", SQL_IDENTIFIER, "constraint_schema",
           SQL_IDENTIFIER, "constraint_name", SQL_IDENTIFIER), InformationSchema::constraintColumnUsageRows),
+      // no triggers: the engine has none that a PostgreSQL trigger would be (fork issue #141, DBeaver reads the view for every table)
+      new View("triggers", cols("trigger_catalog", SQL_IDENTIFIER, "trigger_schema", SQL_IDENTIFIER, "trigger_name", SQL_IDENTIFIER,
+          "event_manipulation", CHARACTER_DATA, "event_object_catalog", SQL_IDENTIFIER, "event_object_schema", SQL_IDENTIFIER,
+          "event_object_table", SQL_IDENTIFIER, "action_order", CARDINAL_NUMBER, "action_condition", CHARACTER_DATA,
+          "action_statement", CHARACTER_DATA, "action_orientation", CHARACTER_DATA, "action_timing", CHARACTER_DATA,
+          "action_reference_old_table", SQL_IDENTIFIER, "action_reference_new_table", SQL_IDENTIFIER,
+          "action_reference_old_row", SQL_IDENTIFIER, "action_reference_new_row", SQL_IDENTIFIER, "created", CHARACTER_DATA),
+          catalog -> List.of()),
       new View("check_constraints", cols("constraint_catalog", SQL_IDENTIFIER, "constraint_schema", SQL_IDENTIFIER,
           "constraint_name", SQL_IDENTIFIER, "check_clause", CHARACTER_DATA), InformationSchema::checkConstraintsRows));
 

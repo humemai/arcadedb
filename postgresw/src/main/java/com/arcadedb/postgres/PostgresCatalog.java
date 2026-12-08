@@ -304,7 +304,7 @@ public class PostgresCatalog {
    * the user called one of these names is theirs, as it is for every relation this catalog does not model.
    */
   private static final Set<String> JOINED_RELATIONS = Set.of("pg_index", "pg_indexes", "pg_constraint", "pg_inherits", "pg_policy",
-      "pg_statistic_ext", "pg_publication", "pg_publication_rel", "pg_publication_namespace", "pg_range", "pg_enum",
+      "pg_policies", "pg_statistic_ext", "pg_publication", "pg_publication_rel", "pg_publication_namespace", "pg_range", "pg_enum",
       "information_schema.table_constraints", "information_schema.key_column_usage", "pg_proc", "pg_trigger", "pg_auth_members",
       "pg_depend", "pg_rewrite", "pg_sequence", "pg_shdescription", "pg_default_acl", "pg_foreign_table", "pg_tablespace",
       "pg_settings", "pg_event_trigger", "pg_foreign_data_wrapper", "pg_foreign_server", "pg_user_mappings", "pg_subscription",
@@ -321,7 +321,12 @@ public class PostgresCatalog {
   private static final Map<String, List<String>> LANGUAGE_RELATIONS = Map.of("pg_opclass",
       List.of("oid", "opcmethod", "opcname", "opcnamespace", "opcowner", "opcfamily", "opcintype", "opcdefault", "opckeytype"),
       "pg_extension",
-      List.of("oid", "extname", "extowner", "extnamespace", "extrelocatable", "extversion", "extconfig", "extcondition"));
+      List.of("oid", "extname", "extowner", "extnamespace", "extrelocatable", "extversion", "extconfig", "extcondition"),
+      // what DBeaver lists under a database: the languages (the three PostgreSQL has without an extension, not plpgsql, as for
+      // pg_extension) and the extensions that can be installed (vector alone), fork issue #141
+      "pg_language", List.of("oid", "lanname", "lanowner", "lanispl", "lanpltrusted", "lanplcallfoid", "laninline", "lanvalidator",
+          "lanacl"),
+      "pg_available_extensions", List.of("name", "default_version", "installed_version", "comment"));
 
   /** The rows of pg_opclass, generated on PostgreSQL 18.7: see {@link #operatorClassRows}. */
   private static final String OPERATOR_CLASSES_RESOURCE = "postgresql-operator-classes.txt";
@@ -355,7 +360,37 @@ public class PostgresCatalog {
 
   /** The rows of each relation of {@link #LANGUAGE_RELATIONS}. */
   private static final Map<String, List<Map<String, Object>>> LANGUAGE_ROWS = Map.of("pg_opclass", OPERATOR_CLASS_ROWS,
-      "pg_extension", EXTENSION_ROWS);
+      "pg_extension", EXTENSION_ROWS, "pg_language", languageRows(), "pg_available_extensions", availableExtensionRows());
+
+  /** {@code pg_language} of PostgreSQL 18 without {@code plpgsql}: {@code internal}, {@code c} and {@code sql}, with their oids. */
+  private static List<Map<String, Object>> languageRows() {
+    final List<Map<String, Object>> rows = new ArrayList<>(3);
+    for (final Object[] language : new Object[][] { { 12, "internal", false, false }, { 13, "c", false, false },
+        { 14, "sql", false, true } }) {
+      final Map<String, Object> row = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+      row.put("oid", language[0]);
+      row.put("lanname", language[1]);
+      row.put("lanowner", OWNER_OID);
+      row.put("lanispl", language[2]);
+      row.put("lanpltrusted", language[3]);
+      row.put("lanplcallfoid", 0);
+      row.put("laninline", 0);
+      row.put("lanvalidator", (Integer) language[0] == 12 ? 0 : (Integer) language[0] == 13 ? 2247 : 2248);
+      row.put("lanacl", null);
+      rows.add(Collections.unmodifiableMap(row));
+    }
+    return Collections.unmodifiableList(rows);
+  }
+
+  /** {@code pg_available_extensions}: {@code vector}, installed, as its row of {@code pg_extension} says. */
+  private static List<Map<String, Object>> availableExtensionRows() {
+    final Map<String, Object> row = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+    row.put("name", "vector");
+    row.put("default_version", VECTOR_EXTENSION_VERSION);
+    row.put("installed_version", VECTOR_EXTENSION_VERSION);
+    row.put("comment", "vector data type and ivfflat and hnsw access methods");
+    return List.of(Collections.unmodifiableMap(row));
+  }
 
   /** Reads {@link #OPERATOR_CLASSES_RESOURCE}: a line of nine cells for each class, in the column order of pg_opclass. */
   private static List<Map<String, Object>> operatorClassRows() {
@@ -401,6 +436,7 @@ public class PostgresCatalog {
    */
   private static final Map<String, String> NEVER_HAVE_ROWS = Map.ofEntries(//
       Map.entry("pg_policy", "row-level security policies (CREATE POLICY): ArcadeDB has none, and a stock PostgreSQL holds none"),
+      Map.entry("pg_policies", "the view of pg_policy: no policy, and a stock PostgreSQL holds none"),
       Map.entry("pg_statistic_ext", "extended planner statistics (CREATE STATISTICS): ArcadeDB has none, nor a stock PostgreSQL"),
       Map.entry("pg_publication", "logical-replication publications: ArcadeDB replicates through its own HA protocol, with no "
           + "publication object, and a stock PostgreSQL holds none"),
@@ -671,6 +707,7 @@ public class PostgresCatalog {
     // ArcadeDB has no row-level security policy, extended statistics object or publication: these have no rows, which is the
     // answer to "which does this table have". psql's \d asks all three of every table it describes.
     relation("pg_policy", null, "oid", "polname", "polrelid", "polcmd", "polpermissive", "polroles", "polqual", "polwithcheck");
+    relation("pg_policies", null, "schemaname", "tablename", "policyname", "permissive", "roles", "cmd", "qual", "with_check");
     relation("pg_statistic_ext", null, "oid", "stxrelid", "stxname", "stxnamespace", "stxowner", "stxkeys", "stxstattarget",
         "stxkind", "stxexprs");
     relation("pg_publication", null, "oid", "pubname", "pubowner", "puballtables", "pubinsert", "pubupdate", "pubdelete",
@@ -767,6 +804,11 @@ public class PostgresCatalog {
     for (final String column : List.of("oid", "opcmethod", "opcnamespace", "opcowner", "opcfamily", "opcintype", "opckeytype"))
       operatorClassTypes.put(column, PostgresType.INTEGER);
     operatorClassTypes.put("opcdefault", PostgresType.BOOLEAN);
+    final Map<String, PostgresType> languageTypes = COLUMN_TYPES.computeIfAbsent("pg_language", r -> new HashMap<>());
+    for (final String column : List.of("oid", "lanowner", "lanplcallfoid", "laninline", "lanvalidator"))
+      languageTypes.put(column, PostgresType.INTEGER);
+    languageTypes.put("lanispl", PostgresType.BOOLEAN);
+    languageTypes.put("lanpltrusted", PostgresType.BOOLEAN);
     columnTypes("pg_collation", PostgresType.INTEGER, "oid", "collnamespace", "collowner");
     columnTypes("pg_index", PostgresType.INTEGER, "indexrelid", "indrelid", "indnatts", "indnkeyatts");
     columnTypes("pg_index", PostgresType.BOOLEAN, "indisunique", "indnullsnotdistinct", "indisprimary", "indisexclusion",
@@ -1657,7 +1699,24 @@ public class PostgresCatalog {
     }
     if (!joined)
       joined = readsOneRelationTwice(from);
+    if (!joined)
+      joined = typesLeftJoinedToClasses(from);
     return joined && (modelled || nested);
+  }
+
+  /**
+   * Whether the statement lists the types and reads the class of each from a {@code LEFT JOIN} to {@code pg_class}: {@code FROM
+   * pg_type t LEFT OUTER JOIN pg_class c ON c.oid = t.typrelid}, which DBeaver writes for every type it reads (fork issue #141). The
+   * one-row-per-entity path answers it with a row per class, because a class outranks a type there, so a type that has no class
+   * (all but the row types of tables) is lost; the join path keeps every type and gives it the class it names, or none.
+   */
+  private static boolean typesLeftJoinedToClasses(final List<FromEntry> from) {
+    if (from.isEmpty() || from.get(0).derived != null || !"pg_type".equals(from.get(0).relation))
+      return false;
+    for (final FromEntry entry : from)
+      if (entry.derived == null && "pg_class".equals(entry.relation) && entry.join == Join.LEFT)
+        return true;
+    return false;
   }
 
   /**
@@ -2967,7 +3026,9 @@ public class PostgresCatalog {
             "rolreplication", Boolean.FALSE, "rolconnlimit", -1, "rolbypassrls", Boolean.FALSE)//
         .with("pg_user", "usename", context.userName(), "usesysid", OWNER_OID, "usecreatedb", Boolean.FALSE,//
             "usesuper", Boolean.FALSE, "userepl", Boolean.FALSE, "usebypassrls", Boolean.FALSE)//
-        .with("pg_database", "oid", FIRST_USER_OID, "datname", schema, "datdba", OWNER_OID,//
+        // the database is named by the database, and not by its schema, which is public for a statement of the postgresql
+        // language: DBeaver finds its own row by datname (fork issue #141)
+        .with("pg_database", "oid", FIRST_USER_OID, "datname", context.database().getName(), "datdba", OWNER_OID,//
             // 6 is UTF8 in PostgreSQL's pg_encoding table, which is the only encoding this protocol speaks.
             "encoding", 6, "datcollate", "C", "datctype", "C", "datistemplate", Boolean.FALSE, "datallowconn",
             Boolean.TRUE, "datconnlimit", -1, "dattablespace", 0, "datlocprovider", "c")//
@@ -5029,6 +5090,14 @@ public class PostgresCatalog {
         // Comments, defaults and ACLs have no ArcadeDB equivalent, and NULL is what PostgreSQL answers for an
         // object that has none.
         case "obj_description", "col_description", "shobj_description" -> null;
+        // Nothing is partitioned here, so no relation has a partition key. The size of a relation and the scan count of an index are
+        // statistics that this server does not keep per relation: NULL, which says "not known", and not a made-up number (a client
+        // that reads a size reads NULL as none: DBeaver asks for both of every table and index, fork issue #141).
+        case "pg_get_partkeydef" -> arguments.size() != 1 || arguments.get(0) == PostgresCatalogExpression.UNKNOWN ?
+            PostgresCatalogExpression.UNKNOWN : null;
+        case "pg_relation_size", "pg_total_relation_size", "pg_table_size", "pg_indexes_size", "pg_stat_get_numscans" ->
+            arguments.isEmpty() || arguments.size() > 2 || arguments.get(0) == PostgresCatalogExpression.UNKNOWN ?
+                PostgresCatalogExpression.UNKNOWN : null;
         // The query of a materialized view (issue #10691), which psql's \d+ prints under the view's columns
         case "pg_get_viewdef" -> definition(viewDefinition(arguments));
         // The _RETURN rule of a materialized view, the one rule pg_rewrite lists (issue #10976)
