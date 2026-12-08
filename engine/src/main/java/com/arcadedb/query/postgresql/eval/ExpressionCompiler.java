@@ -347,6 +347,12 @@ public final class ExpressionCompiler {
         out.add(sort.expression());
       if (e.filter() != null)
         out.add(e.filter());
+      // the window of OVER may hold aggregates of the query: rank() OVER (ORDER BY count(*))
+      if (e.over() != null) {
+        out.addAll(e.over().partitionBy());
+        for (final SortItem sort : e.over().orderBy())
+          out.add(sort.expression());
+      }
     }
     case Expression.ArrayConstructor e -> out.addAll(e.elements());
     case Expression.SpecialFunction e -> out.addAll(e.args());
