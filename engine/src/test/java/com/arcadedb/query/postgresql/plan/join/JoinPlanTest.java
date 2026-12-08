@@ -521,12 +521,13 @@ class JoinPlanTest extends TestHelper {
   }
 
   @Test
-  void aCrossJoinTakesNeitherOnNorUsingAndNaturalStaysRefused() {
+  void aCrossJoinTakesNeitherOnNorUsing() {
     assertThatThrownBy(() -> rows("SELECT 1 FROM person p CROSS JOIN company c ON p.pid = c.cid"))
         .isInstanceOf(com.arcadedb.query.postgresql.PostgreSQLSyntaxException.class);
     assertThatThrownBy(() -> rows("SELECT 1 FROM person p CROSS JOIN company c USING (pid)"))
         .isInstanceOf(com.arcadedb.query.postgresql.PostgreSQLSyntaxException.class);
-    assertThat(state("SELECT 1 FROM person NATURAL JOIN company")).isEqualTo("0A000");
+    // NATURAL joins over the columns that both tables have (fork issue #498): person and company share name
+    assertThat(rows("SELECT count(*) FROM person NATURAL JOIN company")).hasSize(1);
     assertThat(state("SELECT name FROM person CROSS JOIN company")).as("two columns of that name").isEqualTo("42702");
   }
 }
