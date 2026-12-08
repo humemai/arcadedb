@@ -5043,12 +5043,32 @@ public class PostgresCatalog {
         }
         // No server here is ever replaying a WAL for a client to wait on: a replica takes and forwards writes
         case "pg_is_in_recovery" -> arguments.isEmpty() ? Boolean.FALSE : PostgresCatalogExpression.UNKNOWN;
-        // set_config(name, value, is_local) answers the value it set; ArcadeDB has no such session settings to change, so the
-        // value is acknowledged as PostgreSQL would and nothing else happens, which is what the empty answer used to mean
-        case "set_config" -> arguments.size() != 3 || arguments.get(1) == PostgresCatalogExpression.UNKNOWN ?
-            PostgresCatalogExpression.UNKNOWN : arguments.get(1) == null ? null : PostgresCatalogExpression.asString(arguments.get(1));
+        // set_config(name, value, is_local) is a SET of the session (or, with is_local, of the open transaction) that answers the
+        // value it set, so current_setting and SHOW read it back (fork issue #547)
+        case "set_config" -> setConfig(arguments, context);
         default -> PostgresCatalogExpression.UNKNOWN;
       };
+    }
+
+    /**
+     * {@code set_config(name, value, is_local)}: applies the setting as {@code SET} or {@code SET LOCAL} does and answers the value
+     * it now has. A NULL value or flag answers NULL and changes nothing; a name or value the setting refuses is declined, so that
+     * the statement is refused and never answered as if it had worked.
+     */
+    private static Object setConfig(final List<Object> arguments, final Context context) {
+      if (arguments.size() != 3 || arguments.contains(PostgresCatalogExpression.UNKNOWN) || arguments.get(0) == null)
+        return PostgresCatalogExpression.UNKNOWN;
+      if (arguments.get(1) == null || arguments.get(2) == null)
+        return null;
+      final String name = PostgresCatalogExpression.asString(arguments.get(0));
+      try {
+        context.settings().set(name, PostgresCatalogExpression.asString(arguments.get(1)),
+            PostgresCatalogExpression.truth(arguments.get(2)));
+      } catch (final PostgresSessionSettings.SettingException e) {
+        return PostgresCatalogExpression.UNKNOWN;
+      }
+      final String value = context.settings().showOrNull(name);
+      return value != null ? value : PostgresCatalogExpression.asString(arguments.get(1));
     }
 
     /**
