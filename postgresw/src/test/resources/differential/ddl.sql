@@ -26,7 +26,7 @@ CREATE INDEX notes_author_idx ON notes (author_id)
 CREATE UNIQUE INDEX notes_body_key ON notes (body)
 --@ ddl-13 SAME
 INSERT INTO notes (id, body) VALUES (3, 'first')
---@ ddl-14 KNOWN-DIFFERENT issue:#502 the column type is varchar
+--@ ddl-14 SAME
 SELECT indexname FROM pg_indexes WHERE tablename = 'notes' ORDER BY indexname
 --@ ddl-15 SAME
 DROP INDEX notes_author_idx

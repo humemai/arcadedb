@@ -8,13 +8,13 @@ SHOW transaction_isolation
 COMMIT
 --@ txn-isolation-04 SAME
 BEGIN ISOLATION LEVEL READ COMMITTED
---@ txn-isolation-05 KNOWN-DIFFERENT issue:#502 the column type is varchar
+--@ txn-isolation-05 SAME
 SHOW transaction_isolation
 --@ txn-isolation-06 SAME
 COMMIT
 --@ txn-isolation-07 SAME
 BEGIN ISOLATION LEVEL REPEATABLE READ
---@ txn-isolation-08 KNOWN-DIFFERENT issue:#502 the column type is varchar
+--@ txn-isolation-08 SAME
 SHOW transaction_isolation
 --@ txn-isolation-09 SAME
 COMMIT
