@@ -48,3 +48,13 @@ SELECT stddev(price), variance(price) FROM products
 SELECT sum(qty * unit_price) AS revenue, sum(qty) AS units FROM order_items
 --@ aggregates-24 SAME
 SELECT count(*) AS n FROM (SELECT customer_id FROM orders GROUP BY customer_id) t
+--@ aggregates-25 SAME
+SELECT random() >= 0 AND random() < 1 AS in_range, r IS NOT NULL AS has_value FROM (SELECT random() AS r) t
+--@ aggregates-26 SAME
+SELECT count(*) AS n, count(DISTINCT random()) AS distinct_values FROM customers
+--@ aggregates-27 SAME
+SELECT count(*) AS n FROM (SELECT id FROM customers ORDER BY random() LIMIT 3) s
+--@ aggregates-28 SAME
+SELECT count(*) AS n FROM customers WHERE random() < 2 AND random() >= 0
+--@ aggregates-29 SAME
+SELECT id, random() * 0 AS jitter FROM customers WHERE id <= 2 ORDER BY id

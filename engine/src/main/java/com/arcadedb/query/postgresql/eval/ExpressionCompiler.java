@@ -2898,6 +2898,11 @@ public final class ExpressionCompiler {
       }
       return new Evaluable.Node(PgType.UUID, row -> java.util.UUID.randomUUID().toString());
     }
+    case "random":
+      // a double precision with 0 <= x < 1, a new one for each call and so for each row: a node with no input is never folded
+      if (args.length != 0)
+        throw PostgreSQLEvaluationException.noFunction(name, types(args));
+      return new Evaluable.Node(PgType.FLOAT8, row -> java.util.concurrent.ThreadLocalRandom.current().nextDouble());
     case "lower": {
       final Evaluable[] a = arguments(name, args, text);
       return strictCall(text, a, v -> Text.lower((String) v[0]));
