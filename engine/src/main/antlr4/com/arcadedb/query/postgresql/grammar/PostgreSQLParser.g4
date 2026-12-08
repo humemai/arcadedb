@@ -741,7 +741,7 @@ unsupportedQueryForm
 
 simpleSelect
   : SELECT selectQuantifier? targetList? intoClause? fromClause? whereClause? groupClause? havingClause?
-    (unsupportedWindowClause skipRest)?
+    windowClause?
   ;
 
 selectQuantifier
@@ -759,8 +759,13 @@ unsupportedIntoKind
   : TEMP | TEMPORARY | UNLOGGED
   ;
 
-unsupportedWindowClause
-  : WINDOW
+// WINDOW name AS (spec), ...: a window may start from an earlier one (fork issue #483)
+windowClause
+  : WINDOW defs+=windowDefinition (COMMA defs+=windowDefinition)*
+  ;
+
+windowDefinition
+  : name=colId AS windowSpec
   ;
 
 unsupportedLockingClause
@@ -1099,20 +1104,32 @@ filterClause
   : FILTER LPAREN WHERE aExpr RPAREN
   ;
 
-// OVER (PARTITION BY ... ORDER BY ... [ROWS UNBOUNDED PRECEDING | ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]): any other frame
-// or a window name is read by unsupportedFunctionSuffix
+// OVER (window_specification) or OVER name, with a frame of ROWS, RANGE or GROUPS and its EXCLUDE (fork issue #483)
 overClause
-  : OVER LPAREN (PARTITION BY partition+=aExpr (COMMA partition+=aExpr)*)? sortClause? rowsFrame? RPAREN
+  : OVER windowSpec
+  | OVER named=colId
   ;
 
-rowsFrame
-  : ROWS UNBOUNDED PRECEDING
-  | ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+windowSpec
+  : LPAREN (PARTITION BY partition+=aExpr (COMMA partition+=aExpr)*)? sortClause? frameClause? RPAREN
+  | LPAREN existing=colId (PARTITION BY partition+=aExpr (COMMA partition+=aExpr)*)? sortClause? frameClause? RPAREN
+  ;
+
+frameClause
+  : frameKind=(ROWS | RANGE | GROUPS) (startBound=frameBound | BETWEEN startBound=frameBound AND endBound=frameBound)
+    (EXCLUDE (CURRENT ROW | GROUP | TIES | NO OTHERS))?
+  ;
+
+frameBound
+  : UNBOUNDED PRECEDING
+  | UNBOUNDED FOLLOWING
+  | CURRENT ROW
+  | aExpr PRECEDING
+  | aExpr FOLLOWING
   ;
 
 unsupportedFunctionSuffix
   : WITHIN GROUP parenGroup
-  | OVER (parenGroup | colId)
   ;
 
 // a subquery, EXISTS, an array, a row, GROUPING, and the keyword functions the subset does not have

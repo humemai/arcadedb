@@ -59,6 +59,7 @@ import com.arcadedb.query.postgresql.ast.UpdateStatement;
 import com.arcadedb.query.postgresql.ast.WithStatement;
 import com.arcadedb.query.postgresql.ast.WriteStatement;
 import com.arcadedb.query.postgresql.ast.WriteValue;
+import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.postgresql.grammar.PostgreSQLParser;
 import com.arcadedb.query.postgresql.grammar.PostgreSQLParser.*;
 import org.antlr.v4.runtime.ParserRuleContext;
@@ -70,8 +71,10 @@ import org.antlr.v4.runtime.tree.TerminalNode;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -809,10 +812,19 @@ final class AstBuilder {
     if (context == null)
       throw new IllegalStateException("EXPLAIN without a SELECT should have been refused");
 
+    // the ORDER BY of a SELECT may name a window of its WINDOW clause, which the select list below builds again for itself
     final List<SortItem> orderBy = new ArrayList<>();
-    if (context.sortClause() != null)
-      for (final SortByContext item : context.sortClause().items)
-        orderBy.add(sortItem((SortKeyContext) item));
+    final Map<String, Expression.Window> outerWindows = windows;
+    if (context.queryExpr() instanceof PrimaryQueryContext primary && primary.queryPrimary() instanceof SimpleQueryContext simple
+        && simple.simpleSelect().windowClause() != null)
+      windows = windowMap(simple.simpleSelect().windowClause());
+    try {
+      if (context.sortClause() != null)
+        for (final SortByContext item : context.sortClause().items)
+          orderBy.add(sortItem((SortKeyContext) item));
+    } finally {
+      windows = outerWindows;
+    }
 
     Expression limit = null;
     Expression offset = null;
@@ -955,6 +967,87 @@ final class AstBuilder {
       throw Diagnostics.syntaxError("multiple OFFSET clauses not allowed", start);
   }
 
+  /** The windows of the {@code WINDOW} clause of the query being built, by lower case name. */
+  private Map<String, Expression.Window> windows = new HashMap<>();
+
+  /**
+   * {@code window_specification}: a window that starts from a named one takes its {@code PARTITION BY}, its {@code ORDER BY}
+   * when it has none of its own, and its frame when it has none, as {@code transformWindowDefinitions} of PostgreSQL does.
+   */
+  private Map<String, Expression.Window> windowMap(final WindowClauseContext clause) {
+    final Map<String, Expression.Window> out = new HashMap<>();
+    if (clause == null)
+      return out;
+    final Map<String, Expression.Window> outer = windows;
+    windows = out;
+    try {
+      for (final WindowDefinitionContext definition : clause.defs) {
+        final String name = definition.name.getText().toLowerCase(Locale.ROOT);
+        if (out.containsKey(name))
+          throw new PostgreSQLEvaluationException("42P20", "window \"" + name + "\" is already defined");
+        out.put(name, windowSpec(definition.windowSpec()));
+      }
+    } finally {
+      windows = outer;
+    }
+    return out;
+  }
+
+  private Expression.Window windowSpec(final WindowSpecContext context) {
+    final SourcePosition at = position(context.getStart());
+    List<Expression> partition = new ArrayList<>();
+    for (final AExprContext item : context.partition)
+      partition.add(expression(item));
+    List<SortItem> order = new ArrayList<>();
+    if (context.sortClause() != null)
+      for (final SortByContext item : context.sortClause().items)
+        order.add(sortItem((SortKeyContext) item));
+    Expression.Frame frame = context.frameClause() == null ? null : frame(context.frameClause());
+    if (context.existing != null) {
+      final String name = context.existing.getText().toLowerCase(Locale.ROOT);
+      final Expression.Window base = windows.get(name);
+      if (base == null)
+        throw new PostgreSQLEvaluationException("42704", "window \"" + name + "\" does not exist");
+      if (!partition.isEmpty())
+        throw new PostgreSQLEvaluationException("42P20", "cannot override PARTITION BY clause of window \"" + name + "\"");
+      if (!order.isEmpty() && !base.orderBy().isEmpty())
+        throw new PostgreSQLEvaluationException("42P20", "cannot override ORDER BY clause of window \"" + name + "\"");
+      if (base.frame() != null)
+        throw new PostgreSQLEvaluationException("42P20", "cannot copy window \"" + name + "\" because it has a frame clause");
+      partition = base.partitionBy();
+      if (order.isEmpty())
+        order = base.orderBy();
+    }
+    return new Expression.Window(at, partition, order, frame);
+  }
+
+  private Expression.Frame frame(final FrameClauseContext context) {
+    final Expression.Mode mode = switch (context.frameKind.getType()) {
+      case PostgreSQLParser.ROWS -> Expression.Mode.ROWS;
+      case PostgreSQLParser.RANGE -> Expression.Mode.RANGE;
+      default -> Expression.Mode.GROUPS;
+    };
+    final Expression.Bound start = bound(context.startBound);
+    final Expression.Bound end = context.endBound == null ? new Expression.Bound(Expression.BoundKind.CURRENT_ROW, null)
+        : bound(context.endBound);
+    Expression.Exclusion exclusion = Expression.Exclusion.NO_OTHERS;
+    if (context.EXCLUDE() != null)
+      exclusion = has(context, PostgreSQLParser.CURRENT) ? Expression.Exclusion.CURRENT_ROW
+          : has(context, PostgreSQLParser.GROUP) ? Expression.Exclusion.GROUP
+          : has(context, PostgreSQLParser.TIES) ? Expression.Exclusion.TIES : Expression.Exclusion.NO_OTHERS;
+    return new Expression.Frame(mode, start, end, exclusion);
+  }
+
+  private Expression.Bound bound(final FrameBoundContext context) {
+    if (context.UNBOUNDED() != null)
+      return new Expression.Bound(context.PRECEDING() != null ? Expression.BoundKind.UNBOUNDED_PRECEDING
+          : Expression.BoundKind.UNBOUNDED_FOLLOWING, null);
+    if (context.aExpr() == null)
+      return new Expression.Bound(Expression.BoundKind.CURRENT_ROW, null);
+    return new Expression.Bound(context.PRECEDING() != null ? Expression.BoundKind.PRECEDING : Expression.BoundKind.FOLLOWING,
+        expression(context.aExpr()));
+  }
+
   /** One {@code SELECT} without its {@code ORDER BY}, {@code OFFSET} and {@code LIMIT}: {@code simple_select} of {@code gram.y}. */
   private SelectStatement simpleSelect(final SimpleSelectContext context) {
     final Token start = context.getStart();
@@ -977,10 +1070,17 @@ final class AstBuilder {
     // SELECT DISTINCT ON (...) is not SELECT DISTINCT: it compares only its keys
     final boolean distinct = quantified && distinctOn.isEmpty();
 
+    // the windows of the WINDOW clause, which the select list and ORDER BY of this query may name (a query inside has its own)
+    final Map<String, Expression.Window> outerWindows = windows;
+    windows = windowMap(context.windowClause());
     final List<SelectItem> items = new ArrayList<>();
-    if (context.targetList() != null)
-      for (final TargetElContext item : context.targetList().items)
-        items.add(selectItem(item));
+    try {
+      if (context.targetList() != null)
+        for (final TargetElContext item : context.targetList().items)
+          items.add(selectItem(item));
+    } finally {
+      windows = outerWindows;
+    }
 
     final List<TableReference> from = new ArrayList<>();
     if (context.fromClause() != null)
@@ -1480,16 +1580,17 @@ final class AstBuilder {
     if (context instanceof WindowCallExprContext e) {
       final Expression.FunctionCall call = (Expression.FunctionCall) functionCall(e.funcApplication(), e.filterClause());
       final OverClauseContext over = e.overClause();
-      final List<Expression> partition = new ArrayList<>();
-      for (final AExprContext item : over.partition)
-        partition.add(expression(item));
-      final List<SortItem> order = new ArrayList<>();
-      if (over.sortClause() != null)
-        for (final SortByContext item : over.sortClause().items)
-          order.add(sortItem((SortKeyContext) item));
-      return new Expression.FunctionCall(call.position(), call.name(), call.args(), call.distinct(), call.star(),
-          new Expression.Window(position(over.getStart()), partition, order, over.rowsFrame() != null), call.orderBy(),
-          call.filter());
+      final Expression.Window window;
+      if (over.windowSpec() != null)
+        window = windowSpec(over.windowSpec());
+      else {
+        final String name = over.named.getText().toLowerCase(Locale.ROOT);
+        window = windows.get(name);
+        if (window == null)
+          throw new PostgreSQLEvaluationException("42704", "window \"" + name + "\" does not exist");
+      }
+      return new Expression.FunctionCall(call.position(), call.name(), call.args(), call.distinct(), call.star(), window,
+          call.orderBy(), call.filter());
     }
     if (context instanceof WithinGroupCallExprContext e) {
       // f(args) WITHIN GROUP (ORDER BY keys): the aggregate of the name "f within group", which has the keys as its ORDER BY

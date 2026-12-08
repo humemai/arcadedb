@@ -460,24 +460,65 @@ public sealed interface Expression extends Node {
   }
 
   /**
-   * {@code OVER (PARTITION BY ... ORDER BY ...)} of a window function call: {@code window_specification} of {@code gram.y} without
-   * a window name and a frame clause, which are refused with SQLSTATE 0A000.
+   * {@code OVER (PARTITION BY ... ORDER BY ... frame)} of a window function call, with a name of {@code WINDOW} already resolved
+   * into the window it stands for (fork issue #483).
    *
    * @param partitionBy the {@code PARTITION BY} expressions, empty when there are none
    * @param orderBy     the {@code ORDER BY} items of the window, empty when there are none
-   * @param rowsFrame   true for {@code ROWS UNBOUNDED PRECEDING} or {@code ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW}: the
-   *                    frame ends at the current row and not at its last peer
+   * @param frame       the frame clause, {@code null} for the default: {@code RANGE UNBOUNDED PRECEDING}, which ends at the last
+   *                    peer of the row, and is the whole partition without an {@code ORDER BY}
    */
-  record Window(SourcePosition position, List<Expression> partitionBy, List<SortItem> orderBy, boolean rowsFrame) implements Node {
-    /** A window with the default frame: to the last peer of the row, the whole partition without an {@code ORDER BY}. */
+  record Window(SourcePosition position, List<Expression> partitionBy, List<SortItem> orderBy, Frame frame) implements Node {
+    /** A window with the default frame. */
     public Window(final SourcePosition position, final List<Expression> partitionBy, final List<SortItem> orderBy) {
-      this(position, partitionBy, orderBy, false);
+      this(position, partitionBy, orderBy, (Frame) null);
+    }
+
+    /** {@code ROWS UNBOUNDED PRECEDING}, or the default frame: the frame of the first form of the prototype. */
+    public Window(final SourcePosition position, final List<Expression> partitionBy, final List<SortItem> orderBy,
+        final boolean rowsFrame) {
+      this(position, partitionBy, orderBy, rowsFrame ? Frame.ROWS_TO_CURRENT : null);
     }
 
     public Window {
       Objects.requireNonNull(position, "position");
       partitionBy = List.copyOf(partitionBy);
       orderBy = List.copyOf(orderBy);
+    }
+  }
+
+  /**
+   * The frame clause of a window: {@code mode start [AND end] [EXCLUDE ...]}. The end of {@code mode start} is {@code CURRENT ROW}.
+   */
+  record Frame(Mode mode, Bound start, Bound end, Exclusion exclusion) {
+    /** {@code ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW}. */
+    public static final Frame ROWS_TO_CURRENT = new Frame(Mode.ROWS, new Bound(BoundKind.UNBOUNDED_PRECEDING, null),
+        new Bound(BoundKind.CURRENT_ROW, null), Exclusion.NO_OTHERS);
+
+    public Frame {
+      Objects.requireNonNull(mode, "mode");
+      Objects.requireNonNull(start, "start");
+      Objects.requireNonNull(end, "end");
+      Objects.requireNonNull(exclusion, "exclusion");
+    }
+  }
+
+  enum Mode {
+    ROWS, RANGE, GROUPS
+  }
+
+  enum BoundKind {
+    UNBOUNDED_PRECEDING, PRECEDING, CURRENT_ROW, FOLLOWING, UNBOUNDED_FOLLOWING
+  }
+
+  enum Exclusion {
+    NO_OTHERS, CURRENT_ROW, GROUP, TIES
+  }
+
+  /** One end of a frame: {@code offset} is the expression of {@code n PRECEDING} and {@code n FOLLOWING}, else {@code null}. */
+  record Bound(BoundKind kind, Expression offset) {
+    public Bound {
+      Objects.requireNonNull(kind, "kind");
     }
   }
 
