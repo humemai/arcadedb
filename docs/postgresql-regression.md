@@ -47,302 +47,175 @@ A check of the harness: in the same CI run, with a second PostgreSQL server as t
 
 ## Wrong statements, by cause
 
-742 statements are wrong, in 10 groups of one cause each. Each group has the issue that tracks it, with an example. A statement is named by its file and the line of the file where it starts, and is quoted on one line, cut after 120 characters. The two codes are the SQLSTATE of PostgreSQL and the one of `postgresql`; `00000` is success.
+742 statements are wrong, in 27 groups of one cause each. Each group has the issue that tracks it, with an example. A statement is named by its file and the line of the file where it starts, and is quoted on one line, cut after 120 characters. The two codes are the SQLSTATE of PostgreSQL and the one of `postgresql`; `00000` is success.
 
 | cause | issue | wrong statements |
 | --- | --- | ---: |
-| unclassified | [#-](https://github.com/humemai/arcadedb/issues/-) | 651 |
+| The `jsonpath` type is not a type of the language: values answer as text and bad input is not refused | [#564](https://github.com/humemai/arcadedb/issues/564) | 119 |
+| A `json` or `jsonb` value reads back as another text than PostgreSQL's | [#567](https://github.com/humemai/arcadedb/issues/567) | 118 |
+| A `timestamptz` value answers as ISO text with `T` and `Z` where PostgreSQL answers its session format with the session's zone | [#558](https://github.com/humemai/arcadedb/issues/558) | 76 |
+| A table of the language's own (`_postgresql_views`, `_postgresql_types`) is listed beside the user's tables | [#553](https://github.com/humemai/arcadedb/issues/553) | 72 |
 | A statement that PostgreSQL refuses for a missing privilege succeeds (kept as a [listed difference](postgresql-differences.md#kept-differences)) | [#176](https://github.com/humemai/arcadedb/issues/176) | 61 |
+| The operators `@?` and `@@` name their column `jsonb_path_exists_opr` where PostgreSQL names it `?column?` | [#565](https://github.com/humemai/arcadedb/issues/565) | 42 |
+| Another answer than PostgreSQL's for a single statement (one-off differences, to split) | [#550](https://github.com/humemai/arcadedb/issues/550) | 41 |
+| Another SQLSTATE than PostgreSQL's where both refuse (one-off differences, to split) | [#557](https://github.com/humemai/arcadedb/issues/557) | 30 |
+| A DROP or ALTER that other objects depend on succeeds where PostgreSQL refuses it | [#555](https://github.com/humemai/arcadedb/issues/555) | 28 |
+| jsonb_path_query and its relatives answer other rows or errors than PostgreSQL | [#566](https://github.com/humemai/arcadedb/issues/566) | 27 |
+| A statement that PostgreSQL refuses succeeds (one-off differences, to split) | [#559](https://github.com/humemai/arcadedb/issues/559) | 22 |
+| FETCH and CLOSE of a cursor that the statements declared answer that the cursor does not exist | [#556](https://github.com/humemai/arcadedb/issues/556) | 19 |
+| `regtype`, `regclass`, and `name` values answer as `text` | [#560](https://github.com/humemai/arcadedb/issues/560) | 15 |
+| A sequence made by `serial` answers other values than PostgreSQL after DDL on its table | [#561](https://github.com/humemai/arcadedb/issues/561) | 11 |
 | A call of a function that a test file creates answers 42883 where PostgreSQL raises another error | [#260](https://github.com/humemai/arcadedb/issues/260) | 10 |
+| `to_char` of a number answers other text than PostgreSQL | [#562](https://github.com/humemai/arcadedb/issues/562) | 10 |
+| Combinations of VACUUM options that PostgreSQL refuses succeed | [#551](https://github.com/humemai/arcadedb/issues/551) | 8 |
+| An array of arrays answers as a nested list where PostgreSQL answers `{{...}}` text | [#568](https://github.com/humemai/arcadedb/issues/568) | 7 |
 | ON CONFLICT on a table named excluded answers 42702 | [#207](https://github.com/humemai/arcadedb/issues/207) | 6 |
 | An outer aggregate over a nested WITH succeeds where PostgreSQL refuses it | [#194](https://github.com/humemai/arcadedb/issues/194) | 5 |
-| Numeric `^` with a huge exponent crashes | [#-](https://github.com/humemai/arcadedb/issues/-) | 3 |
+| Numeric `^` with a huge exponent crashes | [#563](https://github.com/humemai/arcadedb/issues/563) | 3 |
 | After a refused SET of a setting that changes answers, a statement answers as without it | [#261](https://github.com/humemai/arcadedb/issues/261) | 3 |
+| A set-returning function beside other select items or with DISTINCT ON answers other rows | [#554](https://github.com/humemai/arcadedb/issues/554) | 3 |
+| Typed tables (`CREATE TABLE ... OF type`) are not refused as PostgreSQL refuses their ALTER | [#552](https://github.com/humemai/arcadedb/issues/552) | 3 |
 | A constant division by zero in a branch that never runs succeeds | [#196](https://github.com/humemai/arcadedb/issues/196) | 1 |
 | CREATE TABLE accepts two constraints of one name | [#195](https://github.com/humemai/arcadedb/issues/195) | 1 |
 | A reference to a whole row answers 42703 instead of 0A000 | [#205](https://github.com/humemai/arcadedb/issues/205) | 1 |
 | all | | 742 |
 
 <details>
-<summary>#-: 651 statements</summary>
+<summary>#564: 119 statements</summary>
 
-unclassified
+The `jsonpath` type is not a type of the language: values answer as text and bad input is not refused
 
 | file and line | codes | statement |
 | --- | --- | --- |
-| [test_setup:236](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/test_setup.sql#L236) | 00000 / 00000 | `create type stoplight as enum ('red', 'yellow', 'green');` |
-| [text:32](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/text.sql#L32) | 00000 / 00000 | `select concat(1,2,3,'hello',true, false, to_date('20100309','YYYYMMDD'));` |
-| [text:34](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/text.sql#L34) | 00000 / 00000 | `select concat_ws('#',1,2,3,'hello',true, false, to_date('20100309','YYYYMMDD'));` |
-| [int8:124](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/int8.sql#L124) | 00000 / 00000 | `SELECT to_char(q2, E'99999 "text" 9999 "9999" 999 "\\"text between quote marks\\"" 9999') FROM INT8_TBL;` |
-| [numeric:939](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/numeric.sql#L939) | 00000 / 00000 | `SELECT width_bucket(0, -1e100::float8, 1, 10);` |
-| [numeric:941](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/numeric.sql#L941) | 00000 / 00000 | `SELECT width_bucket(1, 1e100::float8, 0, 10);` |
-| [numeric:944](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/numeric.sql#L944) | 00000 / 00000 | `SELECT oper, low, high, cnt, width_bucket(oper, low, high, cnt) FROM (SELECT 1.797e+308::float8 AS big, 5e-324::float8 A ...` |
-| [numeric:987](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/numeric.sql#L987) | 00000 / 00000 | `SELECT to_char(val, 'FM9999999999999999.099999999999999') FROM num_data;` |
-| [numeric:988](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/numeric.sql#L988) | 00000 / 00000 | `SELECT to_char(val, 'FM9999999999990999.990999999999999') FROM num_data;` |
-| [numeric:989](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/numeric.sql#L989) | 00000 / 00000 | `SELECT to_char(val, 'FM0999999999999999.999909999999999') FROM num_data;` |
-| [numeric:990](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/numeric.sql#L990) | 00000 / 00000 | `SELECT to_char(val, 'FM9999999990999999.099999999999999') FROM num_data;` |
-| [numeric:995](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/numeric.sql#L995) | 00000 / 00000 | `SELECT to_char(val, E'99999 "text" 9999 "9999" 999 "\\"text between quote marks\\"" 9999') FROM num_data;` |
-| [numeric:1033](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/numeric.sql#L1033) | 00000 / 00000 | `SELECT to_char('100'::numeric, 'FM999.');` |
-| [numeric:1035](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/numeric.sql#L1035) | 00000 / 00000 | `SELECT to_char('12345678901'::float8, 'FM9999999999D9999900000000000000000');` |
-| [numeric:1054](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/numeric.sql#L1054) | 00000 / 00000 | `SELECT to_char('100'::numeric, 'f\"oo999');` |
-| [numeric:1055](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/numeric.sql#L1055) | 00000 / 00000 | `SELECT to_char('100'::numeric, 'f\\"oo999');` |
-| [numeric:1242](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/numeric.sql#L1242) | 00000 / 00000 | `select trim_scale((0.1 - 2e-16383) * (0.1 - 3e-16383));` |
-| [enum:5](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/enum.sql#L5) | 00000 / 00000 | `CREATE TYPE rainbow AS ENUM ('red', 'orange', 'yellow', 'green', 'blue', 'purple');` |
-| [enum:30](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/enum.sql#L30) | 00000 / 00000 | `CREATE TYPE planets AS ENUM ( 'venus', 'earth', 'mars' );` |
-| [enum:60](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/enum.sql#L60) | 42602 / 42704 | `ALTER TYPE planets ADD VALUE 'plutoplutoplutoplutoplutoplutoplutoplutoplutoplutoplutoplutoplutopluto';` |
-| [enum:63](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/enum.sql#L63) | 22023 / 42704 | `ALTER TYPE planets ADD VALUE 'pluto' AFTER 'zeus';` |
-| [enum:68](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/enum.sql#L68) | 42710 / 42704 | `ALTER TYPE planets ADD VALUE 'mercury';` |
-| [enum:85](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/enum.sql#L85) | 00000 / 00000 | `create type insenum as enum ('L1', 'L2');` |
-| [enum:264](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/enum.sql#L264) | 00000 / 00000 | `CREATE TYPE bogus AS ENUM('good', 'bad', 'ugly');` |
-| [enum:275](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/enum.sql#L275) | 22023 / 42704 | `ALTER TYPE rainbow RENAME VALUE 'red' TO 'crimson';` |
-| [enum:277](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/enum.sql#L277) | 42710 / 42704 | `ALTER TYPE rainbow RENAME VALUE 'blue' TO 'green';` |
-| [enum:282](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/enum.sql#L282) | 00000 / 00000 | `CREATE TYPE bogus AS ENUM('good');` |
-| [enum:321](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/enum.sql#L321) | 00000 / 00000 | `CREATE TYPE bogus AS ENUM('good','bad','ugly');` |
-| [enum:328](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/enum.sql#L328) | 00000 / 00000 | `CREATE TYPE bogus AS ENUM('good');` |
-| [regproc:110](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/regproc.sql#L110) | 00000 / 00000 | `SELECT to_regclass('ng_catalog.pg_class');` |
-| [date:316](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/date.sql#L316) | 00000 / 00000 | `SELECT DATE_TRUNC('MILLENNIUM', DATE '1970-03-20');` |
-| [date:318](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/date.sql#L318) | 00000 / 00000 | `SELECT DATE_TRUNC('CENTURY', DATE '1970-03-20');` |
-| [date:319](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/date.sql#L319) | 00000 / 00000 | `SELECT DATE_TRUNC('CENTURY', DATE '2004-08-10');` |
-| [date:320](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/date.sql#L320) | 00000 / 00000 | `SELECT DATE_TRUNC('CENTURY', DATE '0002-02-04');` |
-| [date:322](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/date.sql#L322) | 00000 / 00000 | `SELECT DATE_TRUNC('DECADE', DATE '1993-12-25');` |
-| [date:323](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/date.sql#L323) | 00000 / 00000 | `SELECT DATE_TRUNC('DECADE', DATE '0004-12-25');` |
-| [timestamp:283](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamp.sql#L283) | 22008 / 22023 | `SELECT date_bin('0 days'::interval, timestamp '1970-01-01 01:00:00' , timestamp '1970-01-01 00:00:00');` |
-| [timestamp:286](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamp.sql#L286) | 22008 / 22023 | `SELECT date_bin('-2 days'::interval, timestamp '1970-01-01 01:00:00' , timestamp '1970-01-01 00:00:00');` |
-| [timestamp:290](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamp.sql#L290) | 22008 / 22023 | `select date_bin('200000000 days'::interval, '2024-02-01'::timestamp, '2024-01-01'::timestamp);` |
-| [timestamptz:124](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L124) | 00000 / 00000 | `SELECT '1912-01-01 00:00'::timestamptz;` |
-| [timestamptz:219](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L219) | 00000 / 00000 | `SELECT date_trunc( 'week', timestamp with time zone '2004-02-29 15:44:17.71393' ) AS week_trunc;` |
-| [timestamptz:249](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L249) | 00000 / 00000 | `SELECT interval, ts, origin, date_bin(interval::interval, ts, origin) FROM ( VALUES ('15 days'), ('2 hours'), ('1 hour 3 ...` |
-| [timestamptz:268](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L268) | 00000 / 00000 | `SELECT date_bin('5 min'::interval, timestamptz '2020-02-01 01:01:01+00', timestamptz '2020-02-01 00:02:30+00');` |
-| [timestamptz:271](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L271) | 00000 / 00000 | `SELECT date_bin('30 minutes'::interval, timestamptz '2024-02-01 15:00:00', timestamptz '2024-02-01 17:00:00');` |
-| [timestamptz:278](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L278) | 22008 / 22023 | `SELECT date_bin('0 days'::interval, timestamp with time zone '1970-01-01 01:00:00+00' , timestamp with time zone '1970-0 ...` |
-| [timestamptz:281](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L281) | 22008 / 22023 | `SELECT date_bin('-2 days'::interval, timestamp with time zone '1970-01-01 01:00:00+00' , timestamp with time zone '1970- ...` |
-| [timestamptz:285](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L285) | 22008 / 22023 | `select date_bin('200000000 days'::interval, '2024-02-01'::timestamptz, '2024-01-01'::timestamptz);` |
-| [timestamptz:391](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L391) | 00000 / 00000 | `SELECT to_char(now(), 'OF') as "OF", to_char(now(), 'TZH:TZM') as "TZH:TZM";` |
-| [timestamptz:393](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L393) | 00000 / 00000 | `SELECT to_char(now(), 'OF') as "OF", to_char(now(), 'TZH:TZM') as "TZH:TZM";` |
-| [timestamptz:395](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L395) | 00000 / 00000 | `SELECT to_char(now(), 'OF') as "OF", to_char(now(), 'TZH:TZM') as "TZH:TZM";` |
-| [timestamptz:397](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L397) | 00000 / 00000 | `SELECT to_char(now(), 'OF') as "OF", to_char(now(), 'TZH:TZM') as "TZH:TZM";` |
-| [timestamptz:399](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L399) | 00000 / 00000 | `SELECT to_char(now(), 'OF') as "OF", to_char(now(), 'TZH:TZM') as "TZH:TZM";` |
-| [timestamptz:401](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L401) | 00000 / 00000 | `SELECT to_char(now(), 'OF') as "OF", to_char(now(), 'TZH:TZM') as "TZH:TZM";` |
-| [timestamptz:403](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L403) | 00000 / 00000 | `SELECT to_char(now(), 'OF') as "OF", to_char(now(), 'TZH:TZM') as "TZH:TZM";` |
-| [timestamptz:405](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L405) | 00000 / 00000 | `SELECT to_char(now(), 'OF') as "OF", to_char(now(), 'TZH:TZM') as "TZH:TZM";` |
-| [timestamptz:412](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L412) | 00000 / 00000 | `SELECT to_char(now(), 'of') as "of", to_char(now(), 'tzh:tzm') as "tzh:tzm";` |
-| [timestamptz:414](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L414) | 00000 / 00000 | `SELECT to_char(now(), 'of') as "of", to_char(now(), 'tzh:tzm') as "tzh:tzm";` |
-| [timestamptz:416](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L416) | 00000 / 00000 | `SELECT to_char(now(), 'of') as "of", to_char(now(), 'tzh:tzm') as "tzh:tzm";` |
-| [timestamptz:418](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L418) | 00000 / 00000 | `SELECT to_char(now(), 'of') as "of", to_char(now(), 'tzh:tzm') as "tzh:tzm";` |
-| [timestamptz:420](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L420) | 00000 / 00000 | `SELECT to_char(now(), 'of') as "of", to_char(now(), 'tzh:tzm') as "tzh:tzm";` |
-| [timestamptz:422](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L422) | 00000 / 00000 | `SELECT to_char(now(), 'of') as "of", to_char(now(), 'tzh:tzm') as "tzh:tzm";` |
-| [timestamptz:424](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L424) | 00000 / 00000 | `SELECT to_char(now(), 'of') as "of", to_char(now(), 'tzh:tzm') as "tzh:tzm";` |
-| [timestamptz:426](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L426) | 00000 / 00000 | `SELECT to_char(now(), 'of') as "of", to_char(now(), 'tzh:tzm') as "tzh:tzm";` |
-| [timestamptz:448](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L448) | 00000 / 00000 | `SELECT make_timestamptz(1973, 07, 15, 08, 15, 55.33);` |
-| [timestamptz:475](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L475) | 00000 / 00000 | `SELECT make_timestamptz(2008, 12, 10, 10, 10, 10, 'EST');` |
-| [timestamptz:485](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L485) | 00000 / 00000 | `select * from generate_series('2020-01-01 00:00'::timestamptz, '2020-01-02 03:00'::timestamptz, '1 hour'::interval);` |
-| [timestamptz:559](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L559) | 00000 / 00000 | `SELECT '2011-03-27 00:00:00'::timestamp AT TIME ZONE 'Europe/Moscow';` |
-| [timestamptz:560](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L560) | 00000 / 00000 | `SELECT '2011-03-27 01:00:00'::timestamp AT TIME ZONE 'Europe/Moscow';` |
-| [timestamptz:561](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L561) | 00000 / 00000 | `SELECT '2011-03-27 01:59:59'::timestamp AT TIME ZONE 'Europe/Moscow';` |
-| [timestamptz:562](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L562) | 00000 / 00000 | `SELECT '2011-03-27 02:00:00'::timestamp AT TIME ZONE 'Europe/Moscow';` |
-| [timestamptz:563](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L563) | 00000 / 00000 | `SELECT '2011-03-27 02:00:01'::timestamp AT TIME ZONE 'Europe/Moscow';` |
-| [timestamptz:564](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L564) | 00000 / 00000 | `SELECT '2011-03-27 02:59:59'::timestamp AT TIME ZONE 'Europe/Moscow';` |
-| [timestamptz:565](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L565) | 00000 / 00000 | `SELECT '2011-03-27 03:00:00'::timestamp AT TIME ZONE 'Europe/Moscow';` |
-| [timestamptz:566](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L566) | 00000 / 00000 | `SELECT '2011-03-27 03:00:01'::timestamp AT TIME ZONE 'Europe/Moscow';` |
-| [timestamptz:567](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L567) | 00000 / 00000 | `SELECT '2011-03-27 04:00:00'::timestamp AT TIME ZONE 'Europe/Moscow';` |
-| [timestamptz:579](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L579) | 00000 / 00000 | `SELECT '2014-10-26 00:00:00'::timestamp AT TIME ZONE 'Europe/Moscow';` |
-| [timestamptz:580](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L580) | 00000 / 00000 | `SELECT '2014-10-26 00:59:59'::timestamp AT TIME ZONE 'Europe/Moscow';` |
-| [timestamptz:581](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L581) | 00000 / 00000 | `SELECT '2014-10-26 01:00:00'::timestamp AT TIME ZONE 'Europe/Moscow';` |
-| [timestamptz:582](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L582) | 00000 / 00000 | `SELECT '2014-10-26 01:00:01'::timestamp AT TIME ZONE 'Europe/Moscow';` |
-| [timestamptz:583](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L583) | 00000 / 00000 | `SELECT '2014-10-26 02:00:00'::timestamp AT TIME ZONE 'Europe/Moscow';` |
-| [timestamptz:594](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L594) | 00000 / 00000 | `SELECT to_timestamp( 0);` |
-| [timestamptz:595](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L595) | 00000 / 00000 | `SELECT to_timestamp( 946684800);` |
-| [timestamptz:596](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L596) | 00000 / 00000 | `SELECT to_timestamp(1262349296.7890123);` |
-| [timestamptz:608](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L608) | 00000 / 00000 | `SELECT '2011-03-26 21:00:00 UTC'::timestamptz;` |
-| [timestamptz:609](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L609) | 00000 / 00000 | `SELECT '2011-03-26 22:00:00 UTC'::timestamptz;` |
-| [timestamptz:610](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L610) | 00000 / 00000 | `SELECT '2011-03-26 22:59:59 UTC'::timestamptz;` |
-| [timestamptz:611](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L611) | 00000 / 00000 | `SELECT '2011-03-26 23:00:00 UTC'::timestamptz;` |
-| [timestamptz:612](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L612) | 00000 / 00000 | `SELECT '2011-03-26 23:00:01 UTC'::timestamptz;` |
-| [timestamptz:613](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L613) | 00000 / 00000 | `SELECT '2011-03-26 23:59:59 UTC'::timestamptz;` |
-| [timestamptz:614](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L614) | 00000 / 00000 | `SELECT '2011-03-27 00:00:00 UTC'::timestamptz;` |
-| [timestamptz:616](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L616) | 00000 / 00000 | `SELECT '2014-10-25 21:00:00 UTC'::timestamptz;` |
-| [timestamptz:617](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L617) | 00000 / 00000 | `SELECT '2014-10-25 21:59:59 UTC'::timestamptz;` |
-| [timestamptz:618](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L618) | 00000 / 00000 | `SELECT '2014-10-25 22:00:00 UTC'::timestamptz;` |
-| [timestamptz:619](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L619) | 00000 / 00000 | `SELECT '2014-10-25 22:00:01 UTC'::timestamptz;` |
-| [timestamptz:620](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L620) | 00000 / 00000 | `SELECT '2014-10-25 23:00:00 UTC'::timestamptz;` |
-| [timestamptz:702](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L702) | 00000 / 00000 | `select make_timestamptz(1999, 12, 31, 24, 0, 0);` |
-| [horology:19](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L19) | 00000 / 00000 | `SELECT timestamp with time zone '2001-12-27 04:05:06.789-08';` |
-| [horology:459](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L459) | 00000 / 00000 | `SELECT to_timestamp('0097/Feb/16 --> 08:14:30', 'YYYY/Mon/DD --> HH:MI:SS');` |
-| [horology:463](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L463) | 00000 / 00000 | `SELECT to_timestamp('2011$03!18 23_38_15', 'YYYY-MM-DD HH24:MI:SS');` |
-| [horology:467](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L467) | 00000 / 00000 | `SELECT to_timestamp('1985 FMMonth 12', 'YYYY "FMMonth" DD');` |
-| [horology:469](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L469) | 00000 / 00000 | `SELECT to_timestamp('1985 \ 12', 'YYYY \\ DD');` |
-| [horology:479](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L479) | 00000 / 00000 | `SELECT to_timestamp('05121445482000', 'MMDDHH24MISSYYYY');` |
-| [horology:485](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L485) | 00000 / 00000 | `SELECT to_timestamp('97/Feb/16', 'YY:Mon:DD');` |
-| [horology:491](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L491) | 00000 / 00000 | `SELECT to_timestamp('19971116', 'YYYYMMDD');` |
-| [horology:503](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L503) | 00000 / 00000 | `SELECT to_timestamp('95-1116', 'YY-MMDD');` |
-| [horology:521](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L521) | 00000 / 00000 | `SELECT to_timestamp('20050302', 'YYYYMMDD');` |
-| [horology:523](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L523) | 00000 / 00000 | `SELECT to_timestamp('2005 03 02', 'YYYYMMDD');` |
-| [horology:525](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L525) | 00000 / 00000 | `SELECT to_timestamp(' 2005 03 02', 'YYYYMMDD');` |
-| [horology:527](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L527) | 00000 / 00000 | `SELECT to_timestamp(' 20050302', 'YYYYMMDD');` |
-| [horology:529](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L529) | 00000 / 00000 | `SELECT to_timestamp('2011-12-18 11:38 AM', 'YYYY-MM-DD HH12:MI PM');` |
-| [horology:530](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L530) | 00000 / 00000 | `SELECT to_timestamp('2011-12-18 11:38 PM', 'YYYY-MM-DD HH12:MI PM');` |
-| [horology:532](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L532) | 00000 / 00000 | `SELECT to_timestamp('2011-12-18 11:38 A.M.', 'YYYY-MM-DD HH12:MI P.M.');` |
-| [horology:533](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L533) | 00000 / 00000 | `SELECT to_timestamp('2011-12-18 11:38 P.M.', 'YYYY-MM-DD HH12:MI P.M.');` |
-| [horology:556](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L556) | 00000 / 00000 | `SELECT to_timestamp('2018-11-02 12:34:56.025', 'YYYY-MM-DD HH24:MI:SS.MS');` |
-| [horology:577](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L577) | 00000 / 00000 | `SELECT to_date('-44-02-01','YYYY-MM-DD');` |
-| [horology:580](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L580) | 00000 / 00000 | `SELECT to_timestamp('-44-02-01 11:12:13','YYYY-MM-DD HH24:MI:SS');` |
-| [horology:587](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L587) | 00000 / 00000 | `SELECT to_timestamp('2011-12-18 23:38:15', 'YYYY-MM-DD HH24:MI:SS');` |
-| [horology:588](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L588) | 00000 / 00000 | `SELECT to_timestamp('2011-12-18 23:38:15', 'YYYY-MM-DD HH24:MI:SS');` |
-| [horology:589](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L589) | 00000 / 00000 | `SELECT to_timestamp('2011-12-18 23:38:15', 'YYYY-MM-DD HH24:MI:SS');` |
-| [horology:591](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L591) | 00000 / 00000 | `SELECT to_timestamp('2011-12-18 23:38:15', 'YYYY-MM-DD HH24:MI:SS');` |
-| [horology:592](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L592) | 00000 / 00000 | `SELECT to_timestamp('2011-12-18 23:38:15', 'YYYY-MM-DD HH24:MI:SS');` |
-| [horology:593](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L593) | 00000 / 00000 | `SELECT to_timestamp('2011-12-18 23:38:15', 'YYYY-MM-DD HH24:MI:SS');` |
-| [horology:595](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L595) | 00000 / 00000 | `SELECT to_timestamp('2000+ JUN', 'YYYY/MON');` |
-| [horology:597](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L597) | 00000 / 00000 | `SELECT to_timestamp(' 2000 +JUN', 'YYYY//MON');` |
-| [horology:637](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L637) | 22007 / 00000 | `SELECT to_timestamp('1997-11-Jan-16', 'YYYY-MM-Mon-DD');` |
-| [horology:649](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L649) | 00000 / 00000 | `SELECT to_timestamp('2016-06-13 15:50:55', 'YYYY-MM-DD HH24:MI:SS');` |
-| [horology:650](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L650) | 22007 / 22008 | `SELECT to_timestamp('2016-06-13 15:50:55', 'YYYY-MM-DD HH:MI:SS');` |
-| [horology:653](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L653) | 00000 / 00000 | `SELECT to_timestamp('2016-02-29 15:50:55', 'YYYY-MM-DD HH24:MI:SS');` |
-| [horology:655](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L655) | 00000 / 00000 | `SELECT to_timestamp('2015-02-11 86000', 'YYYY-MM-DD SSSS');` |
-| [horology:656](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L656) | 22008 / 00000 | `SELECT to_timestamp('2015-02-11 86400', 'YYYY-MM-DD SSSS');` |
-| [horology:660](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L660) | 22008 / 22007 | `SELECT to_timestamp('0.-2147483648', 'SS.MS');` |
-| [horology:672](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L672) | 00000 / 00000 | `SELECT to_date('0000-02-01','YYYY-MM-DD');` |
-| [horology:691](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L691) | 00000 / 00000 | `SELECT '2012-12-12 12:00'::timestamptz;` |
-| [horology:694](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L694) | 00000 / 00000 | `SELECT to_char('2012-12-12 12:00'::timestamptz, 'YYYY-MM-DD HH:MI:SS TZ');` |
-| [horology:700](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L700) | 00000 / 00000 | `SELECT to_char('2012-12-12 12:00'::timestamptz, 'YYYY-MM-DD HH:MI:SS TZ');` |
-| [expressions:38](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/expressions.sql#L38) | 00000 / 00000 | `SELECT current_schema;` |
-| [expressions:40](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/expressions.sql#L40) | 00000 / 00000 | `SELECT current_schema;` |
-| [expressions:42](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/expressions.sql#L42) | 00000 / 00000 | `SELECT current_schema;` |
-| [copyselect:18](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/copyselect.sql#L18) | 00000 / 00000 | `create view v_test1 as select 'v_'\|\|t from test1;` |
-| [insert_conflict:7](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/insert_conflict.sql#L7) | 00000 / 00000 | `create view insertconflictview as select * from insertconflicttest;` |
-| [create_operator:160](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/create_operator.sql#L160) | 00000 / 00000 | `CREATE TYPE type_op3 AS ENUM ('new', 'open', 'closed');` |
-| [create_operator:178](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/create_operator.sql#L178) | 00000 / 00000 | `CREATE TYPE type_op4 AS ENUM ('new', 'open', 'closed');` |
-| [create_operator:196](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/create_operator.sql#L196) | 00000 / 00000 | `CREATE TYPE type_op5 AS ENUM ('new', 'open', 'closed');` |
-| [create_operator:214](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/create_operator.sql#L214) | 00000 / 00000 | `CREATE TYPE type_op6 AS ENUM ('new', 'open', 'closed');` |
-| [create_table:46](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/create_table.sql#L46) | 42P07 / 42601 | `CREATE TABLE as_select1 AS EXECUTE select1;` |
-| [create_index:614](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/create_index.sql#L614) | 2BP01 / 42704 | `DROP INDEX cwi_replaced_pkey;` |
-| [create_view:58](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/create_view.sql#L58) | 00000 / 00000 | `CREATE VIEW key_dependent_view AS SELECT * FROM view_base_table GROUP BY key;` |
-| [create_view:61](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/create_view.sql#L61) | 2BP01 / 00000 | `ALTER TABLE view_base_table DROP CONSTRAINT view_base_table_pkey;` |
-| [create_view:132](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/create_view.sql#L132) | 00000 / 00000 | `CREATE VIEW v1_temp AS SELECT * FROM temp_table;` |
-| [create_view:138](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/create_view.sql#L138) | 42P16 / 3F000 | `CREATE VIEW temp_view_test.v3_temp AS SELECT * FROM temp_table;` |
-| [create_view:303](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/create_view.sql#L303) | 00000 / 00000 | `CREATE VIEW tt1 AS SELECT * FROM ( VALUES ('abc'::varchar(3), '0123456789', 42, 'abcd'::varchar(4)), ('0123456789', 'abc ...` |
-| [create_view:688](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/create_view.sql#L688) | 00000 / 00000 | `create view tt18v as select * from int8_tbl xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxy union all s ...` |
-| [create_view:701](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/create_view.sql#L701) | 00000 / 00000 | `create view tt19v as select 'foo'::text = any(array['abc','def','foo']::text[]) c1, 'foo'::text = any((select array['abc ...` |
-| [create_view:789](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/create_view.sql#L789) | 00000 / 00000 | `create view tt23v (col_a, col_b) as select q1 as other_name1, q2 as other_name2 from int8_tbl union select 42, 43;` |
-| [constraints:634](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/constraints.sql#L634) | 00000 / 00000 | `ALTER TABLE notnull_tbl1 ALTER a DROP NOT NULL;` |
-| [constraints:667](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/constraints.sql#L667) | XX000 / 00000 | `create table notnull_tbl_fail (a serial constraint foo not null constraint bar not null);` |
-| [constraints:774](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/constraints.sql#L774) | 55000 / 00000 | `alter table cnn_pk add primary key (a);` |
-| [triggers:284](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/triggers.sql#L284) | 2BP01 / 00000 | `ALTER TABLE main_table DROP COLUMN b;` |
-| [triggers:522](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/triggers.sql#L522) | 00000 / 00000 | `CREATE VIEW main_view AS SELECT a, b FROM main_table;` |
-| [triggers:1213](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/triggers.sql#L1213) | 00000 / 00000 | `create view my_view as select * from my_table;` |
-| [typed_table:18](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/typed_table.sql#L18) | 42809 / 00000 | `ALTER TABLE persons ADD COLUMN comment text;` |
-| [typed_table:19](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/typed_table.sql#L19) | 42809 / 00000 | `ALTER TABLE persons DROP COLUMN name;` |
-| [typed_table:20](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/typed_table.sql#L20) | 42809 / 00000 | `ALTER TABLE persons RENAME COLUMN id TO num;` |
-| [typed_table:51](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/typed_table.sql#L51) | 00000 / 00000 | `CREATE TYPE tt_enum_type AS ENUM ('a');` |
-| [vacuum:55](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/vacuum.sql#L55) | 0A000 / 00000 | `ANALYZE vaccluster;` |
-| [vacuum:102](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/vacuum.sql#L102) | 0A000 / 00000 | `VACUUM FULL vaccluster;` |
-| [vacuum:371](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/vacuum.sql#L371) | 0A000 / 00000 | `VACUUM (PROCESS_TOAST FALSE, FULL) vac_option_tab;` |
-| [vacuum:400](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/vacuum.sql#L400) | 22023 / 00000 | `VACUUM (BUFFER_USAGE_LIMIT 16777220) vac_option_tab;` |
-| [vacuum:402](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/vacuum.sql#L402) | 22023 / 00000 | `VACUUM (BUFFER_USAGE_LIMIT 120) vac_option_tab;` |
-| [vacuum:404](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/vacuum.sql#L404) | 22023 / 00000 | `VACUUM (BUFFER_USAGE_LIMIT 10000000000) vac_option_tab;` |
-| [vacuum:406](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/vacuum.sql#L406) | 0A000 / 00000 | `VACUUM (BUFFER_USAGE_LIMIT '512 kB', FULL) vac_option_tab;` |
-| [vacuum:413](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/vacuum.sql#L413) | 0A000 / 00000 | `VACUUM (ONLY_DATABASE_STATS) vactst;` |
-| [drop_if_exists:19](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/drop_if_exists.sql#L19) | 00000 / 00000 | `CREATE VIEW test_view_exists AS select * from test_exists;` |
-| [create_am:331](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/create_am.sql#L331) | 00000 / 00000 | `CREATE VIEW tableam_view_heapx AS SELECT * FROM tableam_tbl_heapx;` |
-| [hash_func:202](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/hash_func.sql#L202) | 00000 / 00000 | `CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');` |
-| [select_into:116](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/select_into.sql#L116) | 0A000 / 42601 | `CREATE VIEW foo AS SELECT 1 INTO int4_tbl;` |
-| [subselect:106](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/subselect.sql#L106) | 00000 / 00000 | `CREATE VIEW view_unnamed_ss AS SELECT * FROM (SELECT * FROM (SELECT abs(f1) AS a1 FROM int4_tbl)), (SELECT * FROM int8_t ...` |
-| [subselect:142](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/subselect.sql#L142) | 00000 / 00000 | `SELECT *, pg_typeof(f1) FROM (SELECT 'foo' AS f1 FROM generate_series(1,3)) ss ORDER BY 1;` |
-| [subselect:242](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/subselect.sql#L242) | 00000 / 00000 | `CREATE VIEW orders_view AS SELECT *, (SELECT CASE WHEN ord.approver_ref=1 THEN '---' ELSE 'Approved' END) AS "Approved", ...` |
-| [case:255](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/case.sql#L255) | 00000 / 00000 | `CREATE TYPE casetestenum AS ENUM ('e', 'f', 'g');` |
-| [join:2691](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/join.sql#L2691) | 00000 / 00000 | `select d.* from d left join (select distinct on (id) id, generate_series(1, 2) as g from b order by id) s on d.a = s.id ...` |
-| [join:4065](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/join.sql#L4065) | 42P09 / 42712 | `select * from int8_tbl x cross join (int4_tbl x cross join lateral (select x.f1) ss);` |
-| [join:4078](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/join.sql#L4078) | 42P10 / 00000 | `update xx1 set x2 = f1 from lateral (select * from int4_tbl where f1 = x1) ss;` |
-| [join:4085](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/join.sql#L4085) | 42P10 / 00000 | `delete from xx1 using lateral (select * from int4_tbl where f1 = x1) ss;` |
-| [transactions:287](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/transactions.sql#L287) | 22012 / 34000 | `FETCH 10 FROM c;` |
-| [transactions:290](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/transactions.sql#L290) | 55000 / 34000 | `FETCH 10 FROM c;` |
-| [transactions:293](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/transactions.sql#L293) | 55000 / 34000 | `FETCH 10 FROM c;` |
-| [transactions:432](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/transactions.sql#L432) | 22012 / 34000 | `FETCH ctt;` |
-| [transactions:435](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/transactions.sql#L435) | 55000 / 34000 | `FETCH ctt;` |
-| [random:262](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/random.sql#L262) | 00000 / 00000 | `SELECT random() FROM generate_series(1, 10);` |
-| [portals:189](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/portals.sql#L189) | 55000 / 34000 | `FETCH BACKWARD 1 FROM foo24;` |
-| [portals:201](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/portals.sql#L201) | 55000 / 34000 | `FETCH ABSOLUTE 1 FROM foo24;` |
-| [portals:246](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/portals.sql#L246) | 55000 / 34000 | `FETCH ABSOLUTE 4 FROM foo25ns;` |
-| [portals:418](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/portals.sql#L418) | 55000 / 34000 | `FETCH RELATIVE 0 FROM c1;` |
-| [arrays:132](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/arrays.sql#L132) | 54000 / 42804 | `SELECT ('{}'::int[])[1][2][3][4][5][6][7];` |
-| [arrays:273](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/arrays.sql#L273) | 00000 / 00000 | `SELECT ARRAY[ARRAY['hello'],ARRAY['world']];` |
-| [arrays:376](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/arrays.sql#L376) | 00000 / 00000 | `SELECT pg_typeof(ARRAY[1,2,3]::text[]::int[]::float8[]) AS "double precision[]";` |
-| [arrays:571](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/arrays.sql#L571) | 00000 / 00000 | `create type _comptype as enum('fooey');` |
-| [arrays:679](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/arrays.sql#L679) | 00000 / 00000 | `select array_agg(ar) from (values ('{1,2}'::int[]), ('{3,4}'::int[])) v(ar);` |
-| [arrays:686](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/arrays.sql#L686) | 00000 / 00000 | `select array_agg(array[i+1.2, i+1.3, i+1.4]) from generate_series(1,3) g(i);` |
-| [arrays:687](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/arrays.sql#L687) | 00000 / 00000 | `select array_agg(array['Hello', i::text]) from generate_series(9,11) g(i);` |
-| [arrays:688](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/arrays.sql#L688) | 00000 / 00000 | `select array_agg(array[i, nullif(i, 3), i+1]) from generate_series(1,4) g(i);` |
-| [arrays:707](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/arrays.sql#L707) | 0A000 / 42804 | `select array_remove('{{1,2,2},{1,4,3}}', 2);` |
-| [arrays:717](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/arrays.sql#L717) | 00000 / 00000 | `select array(select array[i,i/2] from generate_series(1,5) i);` |
-| [arrays:718](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/arrays.sql#L718) | 00000 / 00000 | `select array(select array['Hello', i::text] from generate_series(9,11) i);` |
-| [privileges:436](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/privileges.sql#L436) | 00000 / 00000 | `CREATE VIEW atestv1 AS SELECT * FROM atest1;` |
-| [privileges:438](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/privileges.sql#L438) | 00000 / 00000 | `CREATE VIEW atestv2 AS SELECT * FROM atest2;` |
-| [privileges:439](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/privileges.sql#L439) | 00000 / 00000 | `CREATE VIEW atestv3 AS SELECT * FROM atest3;` |
-| [privileges:441](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/privileges.sql#L441) | 00000 / 00000 | `CREATE VIEW atestv0 AS SELECT 0 as x WHERE false;` |
-| [privileges:923](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/privileges.sql#L923) | 00000 / 00000 | `CREATE TYPE priv_testenum1 AS ENUM ('a');` |
-| [security_label:18](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/security_label.sql#L18) | 00000 / 00000 | `CREATE VIEW seclabel_view1 AS SELECT * FROM seclabel_tbl2;` |
-| [matview:11](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/matview.sql#L11) | 00000 / 00000 | `CREATE VIEW mvtest_tv AS SELECT type, sum(amt) AS totamt FROM mvtest_t GROUP BY type;` |
-| [matview:105](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/matview.sql#L105) | 2BP01 / 00000 | `DROP TABLE mvtest_t;` |
-| [matview:115](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/matview.sql#L115) | 00000 / 00000 | `CREATE VIEW mvtest_vt1 AS SELECT 1 moo;` |
-| [replica_identity:103](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/replica_identity.sql#L103) | 42P16 / 00000 | `ALTER TABLE test_replica_identity3 ALTER COLUMN id DROP NOT NULL;` |
-| [replica_identity:136](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/replica_identity.sql#L136) | 42P16 / 00000 | `ALTER TABLE test_replica_identity5 ALTER b DROP NOT NULL;` |
-| [identity:24](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/identity.sql#L24) | 42601 / 00000 | `ALTER TABLE itest4 ALTER COLUMN a DROP NOT NULL;` |
-| [identity:167](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/identity.sql#L167) | 00000 / 00000 | `CREATE VIEW itestv10 AS SELECT * FROM itest10;` |
-| [identity:168](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/identity.sql#L168) | 00000 / 00000 | `CREATE VIEW itestv11 AS SELECT * FROM itest11;` |
-| [identity:216](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/identity.sql#L216) | 22023 / 00000 | `ALTER TABLE itest3 ALTER COLUMN a TYPE text;` |
-| [identity:253](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/identity.sql#L253) | 00000 / 00000 | `SELECT table_name, column_name, is_identity, identity_generation FROM information_schema.columns WHERE table_name = 'ite ...` |
-| [create_table_like:245](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/create_table_like.sql#L245) | 00000 / 00000 | `CREATE VIEW ctlv1 AS SELECT * FROM ctlt4;` |
-| [merge:341](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/merge.sql#L341) | 23505 / 42804 | `MERGE INTO target t USING source AS s ON t.tid = s.sid WHEN NOT MATCHED THEN INSERT VALUES (4, NULL);` |
-| [merge:432](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/merge.sql#L432) | 42P01 / 00000 | `MERGE INTO target t USING source AS s ON t.tid = s.sid WHEN NOT MATCHED THEN INSERT (tid, balance) VALUES (t.tid, s.delt ...` |
-| [merge:440](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/merge.sql#L440) | 42P01 / 00000 | `MERGE INTO target t USING source AS s ON (SELECT true) WHEN NOT MATCHED THEN INSERT (tid, balance) VALUES (t.tid, s.delt ...` |
-| [merge:462](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/merge.sql#L462) | 42601 / 00000 | `MERGE INTO target t USING source AS s ON t.tid = s.sid WHEN MATCHED THEN /* Terminal WHEN clause for MATCHED */ DELETE W ...` |
-| [merge:860](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/merge.sql#L860) | 00000 / 00000 | `CREATE VIEW v AS SELECT * FROM sq_source WHERE sid < 2;` |
-| [merge:1800](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/merge.sql#L1800) | 00000 / 00000 | `CREATE VIEW bug18634v AS SELECT * FROM bug18634t WHERE EXISTS (SELECT 1 FROM bug18634t);` |
-| [tsrf:120](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/tsrf.sql#L120) | 0A000 / 00000 | `VALUES(1, generate_series(1,2));` |
-| [tsrf:138](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/tsrf.sql#L138) | 00000 / 00000 | `SELECT DISTINCT ON (a) a, b, generate_series(1,3) g FROM (VALUES (3, 2), (3,1), (1,1), (1,4), (5,3), (5,1)) AS t(a, b) O ...` |
-| [tsrf:153](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/tsrf.sql#L153) | 00000 / 00000 | `SELECT DISTINCT ON (g) a, b, generate_series(1,3) g FROM (VALUES (3, 2), (3,1), (1,1), (1,4), (5,3), (5,1)) AS t(a, b);` |
-| [tid:57](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/tid.sql#L57) | 00000 / 00000 | `CREATE VIEW tid_view_no_ctid AS SELECT a FROM tid_tab;` |
-| [collate.icu.utf8:428](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/collate.icu.utf8.sql#L428) | 00000 / 00000 | `SELECT current_database() AS datname` |
-| [rules:14](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rules.sql#L14) | 00000 / 00000 | `create view rtest_v1 as select * from rtest_t1;` |
-| [rules:423](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rules.sql#L423) | 00000 / 00000 | `create view rtest_vview1 as select a, b from rtest_view1 X where 0 < (select count(*) from rtest_view2 Y where Y.a = X.a ...` |
-| [rules:425](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rules.sql#L425) | 00000 / 00000 | `create view rtest_vview2 as select a, b from rtest_view1 where v;` |
-| [rules:428](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rules.sql#L428) | 00000 / 00000 | `create view rtest_vview4 as select X.a, X.b, count(Y.a) as refcount from rtest_view1 X, rtest_view2 Y where X.a = Y.a gr ...` |
-| [rules:744](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rules.sql#L744) | 00000 / 00000 | `create view vview as select pparent.pid, txt, descrip from pparent left join cchild using (pid);` |
-| [rules:882](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rules.sql#L882) | 00000 / 00000 | `create view rules_fooview as select 'rules_foo'::text;` |
-| [rules:1053](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rules.sql#L1053) | 00000 / 00000 | `CREATE VIEW rule_v1 AS SELECT * FROM rule_t1;` |
-| [rules:1070](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rules.sql#L1070) | 00000 / 00000 | `CREATE VIEW rule_v1 AS SELECT * FROM rule_t1;` |
-| [rules:1098](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rules.sql#L1098) | 00000 / 00000 | `create view rule_v1 as values(1,2);` |
-| [rules:1103](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rules.sql#L1103) | 00000 / 00000 | `create view rule_v1(x) as values(1,2);` |
-| [rules:1106](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rules.sql#L1106) | 00000 / 00000 | `create view rule_v1(x) as select * from (values(1,2)) v;` |
-| [rules:1109](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rules.sql#L1109) | 00000 / 00000 | `create view rule_v1(x) as select * from (values(1,2)) v(q,w);` |
-| [stats_ext:226](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/stats_ext.sql#L226) | 00000 / 00000 | `INSERT INTO ab1 SELECT x / 10, x / 3, '2020-10-01'::timestamp + x * interval '1 day', '2020-10-01'::timestamptz + x * in ...` |
-| [publication:41](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/publication.sql#L41) | 00000 / 00000 | `CREATE VIEW testpub_view AS SELECT 1;` |
-| [publication:237](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/publication.sql#L237) | 00000 / 00000 | `CREATE TYPE rf_bug_status AS ENUM ('new', 'open', 'closed');` |
-| [publication:492](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/publication.sql#L492) | 2BP01 / 00000 | `ALTER TABLE testpub_tbl5 DROP COLUMN c;` |
-| [foreign_key:191](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/foreign_key.sql#L191) | 2BP01 / 00000 | `DROP TABLE PKTABLE;` |
-| [foreign_key:250](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/foreign_key.sql#L250) | 00000 / 00000 | `CREATE TYPE fk_acl_enum AS ENUM ('one');` |
-| [dependency:86](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/dependency.sql#L86) | 00000 / 00000 | `CREATE TYPE deptest_enum AS ENUM ('red');` |
-| [guc:151](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/guc.sql#L151) | 00000 / 00000 | `SELECT '2006-08-13 12:34:56'::timestamptz;` |
-| [functional_deps:157](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/functional_deps.sql#L157) | 2BP01 / 00000 | `ALTER TABLE articles DROP CONSTRAINT articles_pkey RESTRICT;` |
-| [functional_deps:169](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/functional_deps.sql#L169) | 2BP01 / 42704 | `ALTER TABLE articles DROP CONSTRAINT articles_pkey RESTRICT;` |
-| [functional_deps:170](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/functional_deps.sql#L170) | 2BP01 / 00000 | `ALTER TABLE articles_in_category DROP CONSTRAINT articles_in_category_pkey RESTRICT;` |
-| [functional_deps:186](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/functional_deps.sql#L186) | 2BP01 / 42704 | `ALTER TABLE articles DROP CONSTRAINT articles_pkey RESTRICT;` |
-| [functional_deps:194](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/functional_deps.sql#L194) | 2BP01 / 42704 | `ALTER TABLE articles DROP CONSTRAINT articles_pkey RESTRICT;` |
-| [alter_column_type:10](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/alter_column_type.sql#L10) | 0A000 / 00000 | `alter table at_tab1 alter column b type bigint;` |
-| [alter_column_type:16](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/alter_column_type.sql#L16) | 0A000 / 00000 | `alter table attbl alter column a type bigint;` |
-| [alter_column_type:21](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/alter_column_type.sql#L21) | 0A000 / 00000 | `alter table attbl alter column a type bigint;` |
-| [alter_column_type:26](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/alter_column_type.sql#L26) | 0A000 / 00000 | `alter table attbl alter column a type bigint;` |
-| [alter_column_type:55](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/alter_column_type.sql#L55) | 0A000 / 00000 | `alter table attbl alter column a type text;` |
-| [alter_column_type:76](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/alter_column_type.sql#L76) | 0A000 / 00000 | `alter table attbl alter column a type text;` |
-| [alter_column_type:83](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/alter_column_type.sql#L83) | 0A000 / 00000 | `alter table attbl alter column a type text;` |
-| [alter_column_type:92](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/alter_column_type.sql#L92) | XX000 / 00000 | `alter table attbl alter column a type bigint;` |
-| [alter_column_type:120](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/alter_column_type.sql#L120) | 0A000 / 00000 | `alter table attbl alter column a type bigint;` |
-| [alter_column_type:142](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/alter_column_type.sql#L142) | 0A000 / 00000 | `alter table attbl alter column a type text;` |
-| [alter_column_type:219](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/alter_column_type.sql#L219) | 0A000 / 00000 | `alter table at_tab1 alter column b type bigint;` |
-| [alter_column_type:225](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/alter_column_type.sql#L225) | 0A000 / 00000 | `alter table at_tab1 alter column b type text;` |
-| [alter_column_type:278](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/alter_column_type.sql#L278) | 0A000 / 00000 | `alter table attbl alter column a type text;` |
-| [alter_column_type:296](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/alter_column_type.sql#L296) | 0A000 / 00000 | `alter table at_gt alter column x type bigint;` |
-| [alter_column_type:311](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/alter_column_type.sql#L311) | 0A000 / 00000 | `alter table at_tab1 alter column b type text;` |
+| [jsonpath:3](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L3) | 22P02 / 42601 | `select ''::jsonpath;` |
+| [jsonpath:4](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L4) | 00000 / 00000 | `select '$'::jsonpath;` |
+| [jsonpath:5](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L5) | 00000 / 00000 | `select 'strict $'::jsonpath;` |
+| [jsonpath:6](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L6) | 00000 / 00000 | `select 'lax $'::jsonpath;` |
+| [jsonpath:7](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L7) | 00000 / 00000 | `select '$.a'::jsonpath;` |
+| [jsonpath:8](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L8) | 00000 / 00000 | `select '$.a.v'::jsonpath;` |
+| [jsonpath:9](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L9) | 00000 / 00000 | `select '$.a.*'::jsonpath;` |
+| [jsonpath:10](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L10) | 00000 / 00000 | `select '$.*[*]'::jsonpath;` |
+| [jsonpath:11](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L11) | 00000 / 00000 | `select '$.a[*]'::jsonpath;` |
+| [jsonpath:12](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L12) | 00000 / 00000 | `select '$.a[*][*]'::jsonpath;` |
+| [jsonpath:13](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L13) | 00000 / 00000 | `select '$[*]'::jsonpath;` |
+| [jsonpath:14](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L14) | 00000 / 00000 | `select '$[0]'::jsonpath;` |
+| [jsonpath:15](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L15) | 00000 / 00000 | `select '$[*][0]'::jsonpath;` |
+| [jsonpath:16](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L16) | 00000 / 00000 | `select '$[*].a'::jsonpath;` |
+| [jsonpath:17](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L17) | 00000 / 00000 | `select '$[*][0].a.b'::jsonpath;` |
+| [jsonpath:32](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L32) | 00000 / 00000 | `select '"\b\f\r\n\t\v\"\''\\"'::jsonpath;` |
+| [jsonpath:35](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L35) | 00000 / 00000 | `select '"\z"'::jsonpath;` |
+| [jsonpath:37](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L37) | 00000 / 00000 | `select '$.g ? ($.a == 1)'::jsonpath;` |
+| [jsonpath:38](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L38) | 00000 / 00000 | `select '$.g ? (@ == 1)'::jsonpath;` |
+| [jsonpath:39](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L39) | 00000 / 00000 | `select '$.g ? (@.a == 1)'::jsonpath;` |
+| [jsonpath:40](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L40) | 00000 / 00000 | `select '$.g ? (@.a == 1 \|\| @.a == 4)'::jsonpath;` |
+| [jsonpath:41](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L41) | 00000 / 00000 | `select '$.g ? (@.a == 1 && @.a == 4)'::jsonpath;` |
+| [jsonpath:42](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L42) | 00000 / 00000 | `select '$.g ? (@.a == 1 \|\| @.a == 4 && @.b == 7)'::jsonpath;` |
+| [jsonpath:43](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L43) | 00000 / 00000 | `select '$.g ? (@.a == 1 \|\| !(@.a == 4) && @.b == 7)'::jsonpath;` |
+| [jsonpath:44](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L44) | 00000 / 00000 | `select '$.g ? (@.a == 1 \|\| !(@.x >= 123 \|\| @.a == 4) && @.b == 7)'::jsonpath;` |
+| [jsonpath:45](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L45) | 00000 / 00000 | `select '$.g ? (@.x >= @[*]?(@.a > "abc"))'::jsonpath;` |
+| [jsonpath:47](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L47) | 00000 / 00000 | `select '$.g ? (exists (@.x))'::jsonpath;` |
+| [jsonpath:48](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L48) | 00000 / 00000 | `select '$.g ? (exists (@.x ? (@ == 14)))'::jsonpath;` |
+| [jsonpath:49](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L49) | 00000 / 00000 | `select '$.g ? ((@.x >= 123 \|\| @.a == 4) && exists (@.x ? (@ == 14)))'::jsonpath;` |
+| [jsonpath:52](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L52) | 00000 / 00000 | `select '$a'::jsonpath;` |
+| [jsonpath:53](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L53) | 00000 / 00000 | `select '$a.b'::jsonpath;` |
+| [jsonpath:54](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L54) | 00000 / 00000 | `select '$a[*]'::jsonpath;` |
+| [jsonpath:55](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L55) | 00000 / 00000 | `select '$.g ? (@.zip == $zip)'::jsonpath;` |
+| [jsonpath:60](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L60) | 00000 / 00000 | `select '"last"'::jsonpath;` |
+| [jsonpath:61](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L61) | 00000 / 00000 | `select '$.last'::jsonpath;` |
+| [jsonpath:63](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L63) | 00000 / 00000 | `select '$[last]'::jsonpath;` |
+| [jsonpath:90](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L90) | 00000 / 00000 | `select '$ ? (@ starts with "abc")'::jsonpath;` |
+| [jsonpath:91](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L91) | 00000 / 00000 | `select '$ ? (@ starts with $var)'::jsonpath;` |
+| [jsonpath:105](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L105) | 00000 / 00000 | `select '$ < 1'::jsonpath;` |
+| [jsonpath:106](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L106) | 00000 / 00000 | `select '($ < 1) \|\| $.a.b <= $x'::jsonpath;` |
+| [jsonpath:115](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L115) | 00000 / 00000 | `select '($)'::jsonpath;` |
+| [jsonpath:116](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L116) | 00000 / 00000 | `select '(($))'::jsonpath;` |
+| [jsonpath:119](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L119) | 00000 / 00000 | `select '$ ? (@.a < 1)'::jsonpath;` |
+| [jsonpath:120](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L120) | 00000 / 00000 | `select '$ ? (@.a < -1)'::jsonpath;` |
+| [jsonpath:122](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L122) | 00000 / 00000 | `select '$ ? (@.a < .1)'::jsonpath;` |
+| [jsonpath:123](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L123) | 00000 / 00000 | `select '$ ? (@.a < -.1)'::jsonpath;` |
+| [jsonpath:125](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L125) | 00000 / 00000 | `select '$ ? (@.a < 0.1)'::jsonpath;` |
+| [jsonpath:126](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L126) | 00000 / 00000 | `select '$ ? (@.a < -0.1)'::jsonpath;` |
+| [jsonpath:128](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L128) | 00000 / 00000 | `select '$ ? (@.a < 10.1)'::jsonpath;` |
+| [jsonpath:129](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L129) | 00000 / 00000 | `select '$ ? (@.a < -10.1)'::jsonpath;` |
+| [jsonpath:131](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L131) | 00000 / 00000 | `select '$ ? (@.a < 1e1)'::jsonpath;` |
+| [jsonpath:132](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L132) | 00000 / 00000 | `select '$ ? (@.a < -1e1)'::jsonpath;` |
+| [jsonpath:134](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L134) | 00000 / 00000 | `select '$ ? (@.a < .1e1)'::jsonpath;` |
+| [jsonpath:135](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L135) | 00000 / 00000 | `select '$ ? (@.a < -.1e1)'::jsonpath;` |
+| [jsonpath:137](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L137) | 00000 / 00000 | `select '$ ? (@.a < 0.1e1)'::jsonpath;` |
+| [jsonpath:138](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L138) | 00000 / 00000 | `select '$ ? (@.a < -0.1e1)'::jsonpath;` |
+| [jsonpath:140](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L140) | 00000 / 00000 | `select '$ ? (@.a < 10.1e1)'::jsonpath;` |
+| [jsonpath:141](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L141) | 00000 / 00000 | `select '$ ? (@.a < -10.1e1)'::jsonpath;` |
+| [jsonpath:143](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L143) | 00000 / 00000 | `select '$ ? (@.a < 1e-1)'::jsonpath;` |
+| [jsonpath:144](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L144) | 00000 / 00000 | `select '$ ? (@.a < -1e-1)'::jsonpath;` |
+| [jsonpath:146](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L146) | 00000 / 00000 | `select '$ ? (@.a < .1e-1)'::jsonpath;` |
+| [jsonpath:147](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L147) | 00000 / 00000 | `select '$ ? (@.a < -.1e-1)'::jsonpath;` |
+| [jsonpath:149](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L149) | 00000 / 00000 | `select '$ ? (@.a < 0.1e-1)'::jsonpath;` |
+| [jsonpath:150](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L150) | 00000 / 00000 | `select '$ ? (@.a < -0.1e-1)'::jsonpath;` |
+| [jsonpath:152](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L152) | 00000 / 00000 | `select '$ ? (@.a < 10.1e-1)'::jsonpath;` |
+| [jsonpath:153](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L153) | 00000 / 00000 | `select '$ ? (@.a < -10.1e-1)'::jsonpath;` |
+| [jsonpath:155](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L155) | 00000 / 00000 | `select '$ ? (@.a < 1e+1)'::jsonpath;` |
+| [jsonpath:156](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L156) | 00000 / 00000 | `select '$ ? (@.a < -1e+1)'::jsonpath;` |
+| [jsonpath:158](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L158) | 00000 / 00000 | `select '$ ? (@.a < .1e+1)'::jsonpath;` |
+| [jsonpath:159](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L159) | 00000 / 00000 | `select '$ ? (@.a < -.1e+1)'::jsonpath;` |
+| [jsonpath:161](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L161) | 00000 / 00000 | `select '$ ? (@.a < 0.1e+1)'::jsonpath;` |
+| [jsonpath:162](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L162) | 00000 / 00000 | `select '$ ? (@.a < -0.1e+1)'::jsonpath;` |
+| [jsonpath:164](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L164) | 00000 / 00000 | `select '$ ? (@.a < 10.1e+1)'::jsonpath;` |
+| [jsonpath:165](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L165) | 00000 / 00000 | `select '$ ? (@.a < -10.1e+1)'::jsonpath;` |
+| [jsonpath:170](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L170) | 00000 / 00000 | `select '0'::jsonpath;` |
+| [jsonpath:171](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L171) | 42601 / 00000 | `select '00'::jsonpath;` |
+| [jsonpath:172](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L172) | 42601 / 00000 | `select '0755'::jsonpath;` |
+| [jsonpath:173](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L173) | 00000 / 00000 | `select '0.0'::jsonpath;` |
+| [jsonpath:174](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L174) | 00000 / 00000 | `select '0.000'::jsonpath;` |
+| [jsonpath:175](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L175) | 00000 / 00000 | `select '0.000e1'::jsonpath;` |
+| [jsonpath:176](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L176) | 00000 / 00000 | `select '0.000e2'::jsonpath;` |
+| [jsonpath:177](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L177) | 00000 / 00000 | `select '0.000e3'::jsonpath;` |
+| [jsonpath:178](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L178) | 00000 / 00000 | `select '0.0010'::jsonpath;` |
+| [jsonpath:179](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L179) | 00000 / 00000 | `select '0.0010e-1'::jsonpath;` |
+| [jsonpath:180](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L180) | 00000 / 00000 | `select '0.0010e+1'::jsonpath;` |
+| [jsonpath:181](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L181) | 00000 / 00000 | `select '0.0010e+2'::jsonpath;` |
+| [jsonpath:182](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L182) | 00000 / 00000 | `select '.001'::jsonpath;` |
+| [jsonpath:183](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L183) | 00000 / 00000 | `select '.001e1'::jsonpath;` |
+| [jsonpath:184](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L184) | 00000 / 00000 | `select '1.'::jsonpath;` |
+| [jsonpath:185](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L185) | 00000 / 00000 | `select '1.e1'::jsonpath;` |
+| [jsonpath:193](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L193) | 00000 / 00000 | `select '1e3'::jsonpath;` |
+| [jsonpath:194](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L194) | 00000 / 00000 | `select '1.e3'::jsonpath;` |
+| [jsonpath:197](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L197) | 00000 / 00000 | `select '1.2e3'::jsonpath;` |
+| [jsonpath_encoding:22](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath_encoding.sql#L22) | 00000 / 00000 | `SELECT '"\uaBcD"'::jsonpath;` |
+| [jsonpath_encoding:25](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath_encoding.sql#L25) | 00000 / 00000 | `select '"\ud83d\ude04\ud83d\udc36"'::jsonpath as correct_in_utf8;` |
+| [jsonpath_encoding:26](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath_encoding.sql#L26) | 22P02 / 00000 | `select '"\ud83d\ud83d"'::jsonpath;` |
+| [jsonpath_encoding:27](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath_encoding.sql#L27) | 22P02 / 00000 | `select '"\ude04\ud83d"'::jsonpath;` |
+| [jsonpath_encoding:28](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath_encoding.sql#L28) | 22P02 / 00000 | `select '"\ud83dX"'::jsonpath;` |
+| [jsonpath_encoding:29](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath_encoding.sql#L29) | 22P02 / 00000 | `select '"\ude04X"'::jsonpath;` |
+| [jsonpath_encoding:32](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath_encoding.sql#L32) | 00000 / 00000 | `select '"the Copyright \u00a9 sign"'::jsonpath as correct_in_utf8;` |
+| [jsonpath_encoding:33](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath_encoding.sql#L33) | 00000 / 00000 | `select '"dollar \u0024 character"'::jsonpath as correct_everywhere;` |
+| [jsonpath_encoding:34](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath_encoding.sql#L34) | 00000 / 00000 | `select '"dollar \\u0024 character"'::jsonpath as not_an_escape;` |
+| [jsonpath_encoding:36](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath_encoding.sql#L36) | 00000 / 00000 | `select '"null \\u0000 escape"'::jsonpath as not_an_escape;` |
+| [jsonpath_encoding:45](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath_encoding.sql#L45) | 00000 / 00000 | `SELECT '$."\uaBcD"'::jsonpath;` |
+| [jsonpath_encoding:48](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath_encoding.sql#L48) | 00000 / 00000 | `select '$."\ud83d\ude04\ud83d\udc36"'::jsonpath as correct_in_utf8;` |
+| [jsonpath_encoding:49](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath_encoding.sql#L49) | 22P02 / 00000 | `select '$."\ud83d\ud83d"'::jsonpath;` |
+| [jsonpath_encoding:50](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath_encoding.sql#L50) | 22P02 / 00000 | `select '$."\ude04\ud83d"'::jsonpath;` |
+| [jsonpath_encoding:51](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath_encoding.sql#L51) | 22P02 / 00000 | `select '$."\ud83dX"'::jsonpath;` |
+| [jsonpath_encoding:52](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath_encoding.sql#L52) | 22P02 / 00000 | `select '$."\ude04X"'::jsonpath;` |
+| [jsonpath_encoding:55](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath_encoding.sql#L55) | 00000 / 00000 | `select '$."the Copyright \u00a9 sign"'::jsonpath as correct_in_utf8;` |
+| [jsonpath_encoding:56](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath_encoding.sql#L56) | 00000 / 00000 | `select '$."dollar \u0024 character"'::jsonpath as correct_everywhere;` |
+| [jsonpath_encoding:57](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath_encoding.sql#L57) | 00000 / 00000 | `select '$."dollar \\u0024 character"'::jsonpath as not_an_escape;` |
+| [jsonpath_encoding:59](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath_encoding.sql#L59) | 00000 / 00000 | `select '$."null \\u0000 escape"'::jsonpath as not_an_escape;` |
+| [jsonb_jsonpath:25](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L25) | 22033 / 00000 | `select jsonb_path_query('[1]', 'lax $[10000000000000000]');` |
+| [jsonb_jsonpath:62](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L62) | 22033 / 42601 | `select jsonb_path_query('[]', 'strict $["a"]');` |
+| [jsonb_jsonpath:96](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L96) | 22033 / 42601 | `select jsonb_path_query('[1,2,3]', '$[last ? (@.type() == "string")]');` |
+| [jsonb_jsonpath:222](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L222) | 22012 / 42601 | `select jsonb_path_query('0', '-(3 + 1 % $)');` |
+| [jsonb_jsonpath:225](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L225) | 2203B / 42601 | `select jsonb_path_query('"a"', '-$');` |
+| [jsonb_jsonpath:226](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L226) | 2203B / 42601 | `select jsonb_path_query('[1,"2",3]', '+$');` |
+
+</details>
+
+<details>
+<summary>#567: 118 statements</summary>
+
+A `json` or `jsonb` value reads back as another text than PostgreSQL's
+
+| file and line | codes | statement |
+| --- | --- | --- |
 | [json:2](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/json.sql#L2) | 00000 / 00000 | `SELECT '""'::json;` |
 | [json:4](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/json.sql#L4) | 00000 / 00000 | `SELECT '"abc"'::json;` |
 | [json:8](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/json.sql#L8) | 00000 / 00000 | `SELECT '"\n\"\\"'::json;` |
@@ -461,266 +334,174 @@ unclassified
 | [json_encoding:36](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/json_encoding.sql#L36) | 00000 / 00000 | `select json '{ "a": "dollar \\u0024 character" }' as not_an_escape;` |
 | [json_encoding:38](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/json_encoding.sql#L38) | 00000 / 00000 | `select json '{ "a": "null \\u0000 escape" }' as not_an_escape;` |
 | [json_encoding:52](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/json_encoding.sql#L52) | 00000 / 00000 | `SELECT '"\u0045"'::jsonb;` |
-| [jsonpath:3](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L3) | 22P02 / 42601 | `select ''::jsonpath;` |
-| [jsonpath:4](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L4) | 00000 / 00000 | `select '$'::jsonpath;` |
-| [jsonpath:5](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L5) | 00000 / 00000 | `select 'strict $'::jsonpath;` |
-| [jsonpath:6](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L6) | 00000 / 00000 | `select 'lax $'::jsonpath;` |
-| [jsonpath:7](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L7) | 00000 / 00000 | `select '$.a'::jsonpath;` |
-| [jsonpath:8](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L8) | 00000 / 00000 | `select '$.a.v'::jsonpath;` |
-| [jsonpath:9](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L9) | 00000 / 00000 | `select '$.a.*'::jsonpath;` |
-| [jsonpath:10](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L10) | 00000 / 00000 | `select '$.*[*]'::jsonpath;` |
-| [jsonpath:11](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L11) | 00000 / 00000 | `select '$.a[*]'::jsonpath;` |
-| [jsonpath:12](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L12) | 00000 / 00000 | `select '$.a[*][*]'::jsonpath;` |
-| [jsonpath:13](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L13) | 00000 / 00000 | `select '$[*]'::jsonpath;` |
-| [jsonpath:14](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L14) | 00000 / 00000 | `select '$[0]'::jsonpath;` |
-| [jsonpath:15](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L15) | 00000 / 00000 | `select '$[*][0]'::jsonpath;` |
-| [jsonpath:16](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L16) | 00000 / 00000 | `select '$[*].a'::jsonpath;` |
-| [jsonpath:17](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L17) | 00000 / 00000 | `select '$[*][0].a.b'::jsonpath;` |
-| [jsonpath:32](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L32) | 00000 / 00000 | `select '"\b\f\r\n\t\v\"\''\\"'::jsonpath;` |
-| [jsonpath:35](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L35) | 00000 / 00000 | `select '"\z"'::jsonpath;` |
-| [jsonpath:37](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L37) | 00000 / 00000 | `select '$.g ? ($.a == 1)'::jsonpath;` |
-| [jsonpath:38](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L38) | 00000 / 00000 | `select '$.g ? (@ == 1)'::jsonpath;` |
-| [jsonpath:39](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L39) | 00000 / 00000 | `select '$.g ? (@.a == 1)'::jsonpath;` |
-| [jsonpath:40](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L40) | 00000 / 00000 | `select '$.g ? (@.a == 1 \|\| @.a == 4)'::jsonpath;` |
-| [jsonpath:41](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L41) | 00000 / 00000 | `select '$.g ? (@.a == 1 && @.a == 4)'::jsonpath;` |
-| [jsonpath:42](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L42) | 00000 / 00000 | `select '$.g ? (@.a == 1 \|\| @.a == 4 && @.b == 7)'::jsonpath;` |
-| [jsonpath:43](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L43) | 00000 / 00000 | `select '$.g ? (@.a == 1 \|\| !(@.a == 4) && @.b == 7)'::jsonpath;` |
-| [jsonpath:44](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L44) | 00000 / 00000 | `select '$.g ? (@.a == 1 \|\| !(@.x >= 123 \|\| @.a == 4) && @.b == 7)'::jsonpath;` |
-| [jsonpath:45](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L45) | 00000 / 00000 | `select '$.g ? (@.x >= @[*]?(@.a > "abc"))'::jsonpath;` |
-| [jsonpath:47](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L47) | 00000 / 00000 | `select '$.g ? (exists (@.x))'::jsonpath;` |
-| [jsonpath:48](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L48) | 00000 / 00000 | `select '$.g ? (exists (@.x ? (@ == 14)))'::jsonpath;` |
-| [jsonpath:49](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L49) | 00000 / 00000 | `select '$.g ? ((@.x >= 123 \|\| @.a == 4) && exists (@.x ? (@ == 14)))'::jsonpath;` |
-| [jsonpath:52](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L52) | 00000 / 00000 | `select '$a'::jsonpath;` |
-| [jsonpath:53](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L53) | 00000 / 00000 | `select '$a.b'::jsonpath;` |
-| [jsonpath:54](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L54) | 00000 / 00000 | `select '$a[*]'::jsonpath;` |
-| [jsonpath:55](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L55) | 00000 / 00000 | `select '$.g ? (@.zip == $zip)'::jsonpath;` |
-| [jsonpath:60](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L60) | 00000 / 00000 | `select '"last"'::jsonpath;` |
-| [jsonpath:61](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L61) | 00000 / 00000 | `select '$.last'::jsonpath;` |
-| [jsonpath:63](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L63) | 00000 / 00000 | `select '$[last]'::jsonpath;` |
-| [jsonpath:90](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L90) | 00000 / 00000 | `select '$ ? (@ starts with "abc")'::jsonpath;` |
-| [jsonpath:91](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L91) | 00000 / 00000 | `select '$ ? (@ starts with $var)'::jsonpath;` |
-| [jsonpath:105](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L105) | 00000 / 00000 | `select '$ < 1'::jsonpath;` |
-| [jsonpath:106](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L106) | 00000 / 00000 | `select '($ < 1) \|\| $.a.b <= $x'::jsonpath;` |
-| [jsonpath:115](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L115) | 00000 / 00000 | `select '($)'::jsonpath;` |
-| [jsonpath:116](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L116) | 00000 / 00000 | `select '(($))'::jsonpath;` |
-| [jsonpath:119](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L119) | 00000 / 00000 | `select '$ ? (@.a < 1)'::jsonpath;` |
-| [jsonpath:120](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L120) | 00000 / 00000 | `select '$ ? (@.a < -1)'::jsonpath;` |
-| [jsonpath:122](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L122) | 00000 / 00000 | `select '$ ? (@.a < .1)'::jsonpath;` |
-| [jsonpath:123](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L123) | 00000 / 00000 | `select '$ ? (@.a < -.1)'::jsonpath;` |
-| [jsonpath:125](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L125) | 00000 / 00000 | `select '$ ? (@.a < 0.1)'::jsonpath;` |
-| [jsonpath:126](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L126) | 00000 / 00000 | `select '$ ? (@.a < -0.1)'::jsonpath;` |
-| [jsonpath:128](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L128) | 00000 / 00000 | `select '$ ? (@.a < 10.1)'::jsonpath;` |
-| [jsonpath:129](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L129) | 00000 / 00000 | `select '$ ? (@.a < -10.1)'::jsonpath;` |
-| [jsonpath:131](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L131) | 00000 / 00000 | `select '$ ? (@.a < 1e1)'::jsonpath;` |
-| [jsonpath:132](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L132) | 00000 / 00000 | `select '$ ? (@.a < -1e1)'::jsonpath;` |
-| [jsonpath:134](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L134) | 00000 / 00000 | `select '$ ? (@.a < .1e1)'::jsonpath;` |
-| [jsonpath:135](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L135) | 00000 / 00000 | `select '$ ? (@.a < -.1e1)'::jsonpath;` |
-| [jsonpath:137](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L137) | 00000 / 00000 | `select '$ ? (@.a < 0.1e1)'::jsonpath;` |
-| [jsonpath:138](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L138) | 00000 / 00000 | `select '$ ? (@.a < -0.1e1)'::jsonpath;` |
-| [jsonpath:140](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L140) | 00000 / 00000 | `select '$ ? (@.a < 10.1e1)'::jsonpath;` |
-| [jsonpath:141](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L141) | 00000 / 00000 | `select '$ ? (@.a < -10.1e1)'::jsonpath;` |
-| [jsonpath:143](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L143) | 00000 / 00000 | `select '$ ? (@.a < 1e-1)'::jsonpath;` |
-| [jsonpath:144](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L144) | 00000 / 00000 | `select '$ ? (@.a < -1e-1)'::jsonpath;` |
-| [jsonpath:146](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L146) | 00000 / 00000 | `select '$ ? (@.a < .1e-1)'::jsonpath;` |
-| [jsonpath:147](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L147) | 00000 / 00000 | `select '$ ? (@.a < -.1e-1)'::jsonpath;` |
-| [jsonpath:149](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L149) | 00000 / 00000 | `select '$ ? (@.a < 0.1e-1)'::jsonpath;` |
-| [jsonpath:150](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L150) | 00000 / 00000 | `select '$ ? (@.a < -0.1e-1)'::jsonpath;` |
-| [jsonpath:152](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L152) | 00000 / 00000 | `select '$ ? (@.a < 10.1e-1)'::jsonpath;` |
-| [jsonpath:153](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L153) | 00000 / 00000 | `select '$ ? (@.a < -10.1e-1)'::jsonpath;` |
-| [jsonpath:155](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L155) | 00000 / 00000 | `select '$ ? (@.a < 1e+1)'::jsonpath;` |
-| [jsonpath:156](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L156) | 00000 / 00000 | `select '$ ? (@.a < -1e+1)'::jsonpath;` |
-| [jsonpath:158](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L158) | 00000 / 00000 | `select '$ ? (@.a < .1e+1)'::jsonpath;` |
-| [jsonpath:159](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L159) | 00000 / 00000 | `select '$ ? (@.a < -.1e+1)'::jsonpath;` |
-| [jsonpath:161](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L161) | 00000 / 00000 | `select '$ ? (@.a < 0.1e+1)'::jsonpath;` |
-| [jsonpath:162](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L162) | 00000 / 00000 | `select '$ ? (@.a < -0.1e+1)'::jsonpath;` |
-| [jsonpath:164](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L164) | 00000 / 00000 | `select '$ ? (@.a < 10.1e+1)'::jsonpath;` |
-| [jsonpath:165](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L165) | 00000 / 00000 | `select '$ ? (@.a < -10.1e+1)'::jsonpath;` |
-| [jsonpath:170](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L170) | 00000 / 00000 | `select '0'::jsonpath;` |
-| [jsonpath:171](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L171) | 42601 / 00000 | `select '00'::jsonpath;` |
-| [jsonpath:172](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L172) | 42601 / 00000 | `select '0755'::jsonpath;` |
-| [jsonpath:173](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L173) | 00000 / 00000 | `select '0.0'::jsonpath;` |
-| [jsonpath:174](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L174) | 00000 / 00000 | `select '0.000'::jsonpath;` |
-| [jsonpath:175](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L175) | 00000 / 00000 | `select '0.000e1'::jsonpath;` |
-| [jsonpath:176](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L176) | 00000 / 00000 | `select '0.000e2'::jsonpath;` |
-| [jsonpath:177](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L177) | 00000 / 00000 | `select '0.000e3'::jsonpath;` |
-| [jsonpath:178](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L178) | 00000 / 00000 | `select '0.0010'::jsonpath;` |
-| [jsonpath:179](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L179) | 00000 / 00000 | `select '0.0010e-1'::jsonpath;` |
-| [jsonpath:180](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L180) | 00000 / 00000 | `select '0.0010e+1'::jsonpath;` |
-| [jsonpath:181](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L181) | 00000 / 00000 | `select '0.0010e+2'::jsonpath;` |
-| [jsonpath:182](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L182) | 00000 / 00000 | `select '.001'::jsonpath;` |
-| [jsonpath:183](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L183) | 00000 / 00000 | `select '.001e1'::jsonpath;` |
-| [jsonpath:184](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L184) | 00000 / 00000 | `select '1.'::jsonpath;` |
-| [jsonpath:185](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L185) | 00000 / 00000 | `select '1.e1'::jsonpath;` |
-| [jsonpath:193](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L193) | 00000 / 00000 | `select '1e3'::jsonpath;` |
-| [jsonpath:194](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L194) | 00000 / 00000 | `select '1.e3'::jsonpath;` |
-| [jsonpath:197](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath.sql#L197) | 00000 / 00000 | `select '1.2e3'::jsonpath;` |
-| [jsonpath_encoding:21](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath_encoding.sql#L21) | 22P05 / 00000 | `SELECT '"\u0000"'::jsonpath;` |
-| [jsonpath_encoding:22](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath_encoding.sql#L22) | 00000 / 00000 | `SELECT '"\uaBcD"'::jsonpath;` |
-| [jsonpath_encoding:25](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath_encoding.sql#L25) | 00000 / 00000 | `select '"\ud83d\ude04\ud83d\udc36"'::jsonpath as correct_in_utf8;` |
-| [jsonpath_encoding:26](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath_encoding.sql#L26) | 22P02 / 00000 | `select '"\ud83d\ud83d"'::jsonpath;` |
-| [jsonpath_encoding:27](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath_encoding.sql#L27) | 22P02 / 00000 | `select '"\ude04\ud83d"'::jsonpath;` |
-| [jsonpath_encoding:28](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath_encoding.sql#L28) | 22P02 / 00000 | `select '"\ud83dX"'::jsonpath;` |
-| [jsonpath_encoding:29](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath_encoding.sql#L29) | 22P02 / 00000 | `select '"\ude04X"'::jsonpath;` |
-| [jsonpath_encoding:32](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath_encoding.sql#L32) | 00000 / 00000 | `select '"the Copyright \u00a9 sign"'::jsonpath as correct_in_utf8;` |
-| [jsonpath_encoding:33](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath_encoding.sql#L33) | 00000 / 00000 | `select '"dollar \u0024 character"'::jsonpath as correct_everywhere;` |
-| [jsonpath_encoding:34](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath_encoding.sql#L34) | 00000 / 00000 | `select '"dollar \\u0024 character"'::jsonpath as not_an_escape;` |
-| [jsonpath_encoding:35](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath_encoding.sql#L35) | 22P05 / 00000 | `select '"null \u0000 escape"'::jsonpath as not_unescaped;` |
-| [jsonpath_encoding:36](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath_encoding.sql#L36) | 00000 / 00000 | `select '"null \\u0000 escape"'::jsonpath as not_an_escape;` |
-| [jsonpath_encoding:44](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath_encoding.sql#L44) | 22P05 / 00000 | `SELECT '$."\u0000"'::jsonpath;` |
-| [jsonpath_encoding:45](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath_encoding.sql#L45) | 00000 / 00000 | `SELECT '$."\uaBcD"'::jsonpath;` |
-| [jsonpath_encoding:48](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath_encoding.sql#L48) | 00000 / 00000 | `select '$."\ud83d\ude04\ud83d\udc36"'::jsonpath as correct_in_utf8;` |
-| [jsonpath_encoding:49](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath_encoding.sql#L49) | 22P02 / 00000 | `select '$."\ud83d\ud83d"'::jsonpath;` |
-| [jsonpath_encoding:50](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath_encoding.sql#L50) | 22P02 / 00000 | `select '$."\ude04\ud83d"'::jsonpath;` |
-| [jsonpath_encoding:51](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath_encoding.sql#L51) | 22P02 / 00000 | `select '$."\ud83dX"'::jsonpath;` |
-| [jsonpath_encoding:52](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath_encoding.sql#L52) | 22P02 / 00000 | `select '$."\ude04X"'::jsonpath;` |
-| [jsonpath_encoding:55](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath_encoding.sql#L55) | 00000 / 00000 | `select '$."the Copyright \u00a9 sign"'::jsonpath as correct_in_utf8;` |
-| [jsonpath_encoding:56](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath_encoding.sql#L56) | 00000 / 00000 | `select '$."dollar \u0024 character"'::jsonpath as correct_everywhere;` |
-| [jsonpath_encoding:57](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath_encoding.sql#L57) | 00000 / 00000 | `select '$."dollar \\u0024 character"'::jsonpath as not_an_escape;` |
-| [jsonpath_encoding:58](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath_encoding.sql#L58) | 22P05 / 00000 | `select '$."null \u0000 escape"'::jsonpath as not_unescaped;` |
-| [jsonpath_encoding:59](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath_encoding.sql#L59) | 00000 / 00000 | `select '$."null \\u0000 escape"'::jsonpath as not_an_escape;` |
-| [jsonb_jsonpath:1](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L1) | 00000 / 00000 | `select jsonb '{"a": 12}' @? '$';` |
-| [jsonb_jsonpath:2](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L2) | 00000 / 00000 | `select jsonb '{"a": 12}' @? '1';` |
-| [jsonb_jsonpath:3](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L3) | 00000 / 00000 | `select jsonb '{"a": 12}' @? '$.a.b';` |
-| [jsonb_jsonpath:4](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L4) | 00000 / 00000 | `select jsonb '{"a": 12}' @? '$.b';` |
-| [jsonb_jsonpath:7](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L7) | 00000 / 00000 | `select jsonb '{"a": {"a": 12}}' @? '$.a.a';` |
-| [jsonb_jsonpath:8](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L8) | 00000 / 00000 | `select jsonb '{"a": {"a": 12}}' @? '$.*.a';` |
-| [jsonb_jsonpath:9](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L9) | 00000 / 00000 | `select jsonb '{"b": {"a": 12}}' @? '$.*.a';` |
-| [jsonb_jsonpath:10](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L10) | 00000 / 00000 | `select jsonb '{"b": {"a": 12}}' @? '$.*.b';` |
-| [jsonb_jsonpath:11](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L11) | 00000 / 00000 | `select jsonb '{"b": {"a": 12}}' @? 'strict $.*.b';` |
-| [jsonb_jsonpath:12](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L12) | 00000 / 00000 | `select jsonb '{}' @? '$.*';` |
-| [jsonb_jsonpath:13](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L13) | 00000 / 00000 | `select jsonb '{"a": 1}' @? '$.*';` |
-| [jsonb_jsonpath:17](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L17) | 00000 / 00000 | `select jsonb '[]' @? '$[*]';` |
-| [jsonb_jsonpath:18](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L18) | 00000 / 00000 | `select jsonb '[1]' @? '$[*]';` |
-| [jsonb_jsonpath:19](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L19) | 00000 / 00000 | `select jsonb '[1]' @? '$[1]';` |
-| [jsonb_jsonpath:20](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L20) | 00000 / 00000 | `select jsonb '[1]' @? 'strict $[1]';` |
-| [jsonb_jsonpath:23](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L23) | 00000 / 00000 | `select jsonb '[1]' @? 'lax $[10000000000000000]';` |
-| [jsonb_jsonpath:24](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L24) | 00000 / 00000 | `select jsonb '[1]' @? 'strict $[10000000000000000]';` |
-| [jsonb_jsonpath:25](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L25) | 22033 / 00000 | `select jsonb_path_query('[1]', 'lax $[10000000000000000]');` |
-| [jsonb_jsonpath:27](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L27) | 00000 / 00000 | `select jsonb '[1]' @? '$[0]';` |
-| [jsonb_jsonpath:33](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L33) | 00000 / 00000 | `select jsonb '{"a": [1,2,3], "b": [3,4,5]}' @? '$ ? (@.a[*] > @.b[*])';` |
-| [jsonb_jsonpath:34](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L34) | 00000 / 00000 | `select jsonb '{"a": [1,2,3], "b": [3,4,5]}' @? '$ ? (@.a[*] >= @.b[*])';` |
-| [jsonb_jsonpath:35](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L35) | 00000 / 00000 | `select jsonb '{"a": [1,2,3], "b": [3,4,"5"]}' @? '$ ? (@.a[*] >= @.b[*])';` |
-| [jsonb_jsonpath:36](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L36) | 00000 / 00000 | `select jsonb '{"a": [1,2,3], "b": [3,4,"5"]}' @? 'strict $ ? (@.a[*] >= @.b[*])';` |
-| [jsonb_jsonpath:37](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L37) | 00000 / 00000 | `select jsonb '{"a": [1,2,3], "b": [3,4,null]}' @? '$ ? (@.a[*] >= @.b[*])';` |
-| [jsonb_jsonpath:62](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L62) | 22033 / 42601 | `select jsonb_path_query('[]', 'strict $["a"]');` |
-| [jsonb_jsonpath:68](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L68) | 00000 / 00000 | `select jsonb_path_query('{"a": 12, "b": {"a": 13}}', '$.a');` |
-| [jsonb_jsonpath:70](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L70) | 00000 / 00000 | `select jsonb_path_query('{"a": 12, "b": {"a": 13}}', '$.*');` |
-| [jsonb_jsonpath:71](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L71) | 00000 / 00000 | `select jsonb_path_query('{"a": 12, "b": {"a": 13}}', 'lax $.*.a');` |
-| [jsonb_jsonpath:72](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L72) | 00000 / 00000 | `select jsonb_path_query('[12, {"a": 13}, {"b": 14}]', 'lax $[*].a');` |
-| [jsonb_jsonpath:73](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L73) | 00000 / 00000 | `select jsonb_path_query('[12, {"a": 13}, {"b": 14}]', 'lax $[*].*');` |
-| [jsonb_jsonpath:75](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L75) | 00000 / 00000 | `select jsonb_path_query('[12, {"a": 13}, {"b": 14}]', 'lax $[1].a');` |
-| [jsonb_jsonpath:77](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L77) | 00000 / 00000 | `select jsonb_path_query('[12, {"a": 13}, {"b": 14}]', 'lax $[0,1].a');` |
-| [jsonb_jsonpath:81](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L81) | 00000 / 00000 | `select jsonb_path_query('1', 'lax $[0]');` |
-| [jsonb_jsonpath:82](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L82) | 00000 / 00000 | `select jsonb_path_query('1', 'lax $[*]');` |
-| [jsonb_jsonpath:83](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L83) | 00000 / 00000 | `select jsonb_path_query('[1]', 'lax $[0]');` |
-| [jsonb_jsonpath:84](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L84) | 00000 / 00000 | `select jsonb_path_query('[1]', 'lax $[*]');` |
-| [jsonb_jsonpath:85](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L85) | 00000 / 00000 | `select jsonb_path_query('[1,2,3]', 'lax $[*]');` |
-| [jsonb_jsonpath:92](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L92) | 00000 / 00000 | `select jsonb_path_query('[1]', '$[last]');` |
-| [jsonb_jsonpath:93](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L93) | 00000 / 00000 | `select jsonb_path_query('[1,2,3]', '$[last]');` |
-| [jsonb_jsonpath:94](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L94) | 00000 / 00000 | `select jsonb_path_query('[1,2,3]', '$[last - 1]');` |
-| [jsonb_jsonpath:96](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L96) | 22033 / 42601 | `select jsonb_path_query('[1,2,3]', '$[last ? (@.type() == "string")]');` |
-| [jsonb_jsonpath:105](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L105) | 00000 / 00000 | `select * from jsonb_path_query('{"a": 10}', '$.a ? (@ < $value)', '{"value" : 13}');` |
-| [jsonb_jsonpath:106](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L106) | 00000 / 00000 | `select * from jsonb_path_query('[10,11,12,13,14,15]', '$[*] ? (@ < $value)', '{"value" : 13}');` |
-| [jsonb_jsonpath:107](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L107) | 00000 / 00000 | `select * from jsonb_path_query('[10,11,12,13,14,15]', '$[0,1] ? (@ < $x.value)', '{"x": {"value" : 13}}');` |
-| [jsonb_jsonpath:109](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L109) | 00000 / 00000 | `select * from jsonb_path_query('[1,"1",2,"2",null]', '$[*] ? (@ == "1")');` |
-| [jsonb_jsonpath:110](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L110) | 00000 / 00000 | `select * from jsonb_path_query('[1,"1",2,"2",null]', '$[*] ? (@ == $value)', '{"value" : "1"}');` |
-| [jsonb_jsonpath:111](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L111) | 00000 / 00000 | `select * from jsonb_path_query('[1,"1",2,"2",null]', '$[*] ? (@ == $value)', '{"value" : null}');` |
-| [jsonb_jsonpath:112](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L112) | 00000 / 00000 | `select * from jsonb_path_query('[1, "2", null]', '$[*] ? (@ != null)');` |
-| [jsonb_jsonpath:113](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L113) | 00000 / 00000 | `select * from jsonb_path_query('[1, "2", null]', '$[*] ? (@ == null)');` |
-| [jsonb_jsonpath:192](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L192) | 00000 / 00000 | `select jsonb '{"a": 1, "b":1}' @? '$ ? (@.a == @.b)';` |
-| [jsonb_jsonpath:193](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L193) | 00000 / 00000 | `select jsonb '{"c": {"a": 1, "b":1}}' @? '$ ? (@.a == @.b)';` |
-| [jsonb_jsonpath:194](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L194) | 00000 / 00000 | `select jsonb '{"c": {"a": 1, "b":1}}' @? '$.c ? (@.a == @.b)';` |
-| [jsonb_jsonpath:195](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L195) | 00000 / 00000 | `select jsonb '{"c": {"a": 1, "b":1}}' @? '$.c ? ($.c.a == @.b)';` |
-| [jsonb_jsonpath:196](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L196) | 00000 / 00000 | `select jsonb '{"c": {"a": 1, "b":1}}' @? '$.* ? (@.a == @.b)';` |
-| [jsonb_jsonpath:215](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L215) | 00000 / 00000 | `select jsonb '1' @? '$ ? ($ > 0)';` |
-| [jsonb_jsonpath:222](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L222) | 22012 / 42601 | `select jsonb_path_query('0', '-(3 + 1 % $)');` |
-| [jsonb_jsonpath:225](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L225) | 2203B / 42601 | `select jsonb_path_query('"a"', '-$');` |
-| [jsonb_jsonpath:226](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L226) | 2203B / 42601 | `select jsonb_path_query('[1,"2",3]', '+$');` |
-| [jsonb_jsonpath:250](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L250) | 00000 / 00000 | `select jsonb '{"a": [1,2,3], "b": [3,4,5]}' @? '$.*';` |
-| [jsonb_jsonpath:251](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L251) | 00000 / 00000 | `select jsonb '[1,2,3]' @? '$.*';` |
-| [jsonb_jsonpath:252](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L252) | 00000 / 00000 | `select jsonb '[1,2,3,{"b": [3,4,5]}]' @? 'lax $.*';` |
-| [jsonb_jsonpath:253](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L253) | 00000 / 00000 | `select jsonb '[1,2,3,{"b": [3,4,5]}]' @? 'strict $.*';` |
-| [jsonb_jsonpath:256](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L256) | 00000 / 00000 | `select jsonb_path_query('2', '$ > 1');` |
-| [jsonb_jsonpath:257](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L257) | 00000 / 00000 | `select jsonb_path_query('2', '$ <= 1');` |
-| [jsonb_jsonpath:258](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L258) | 00000 / 00000 | `select jsonb_path_query('2', '$ == "2"');` |
-| [jsonb_jsonpath:259](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L259) | 00000 / 00000 | `select jsonb '2' @? '$ == "2"';` |
-| [jsonb_jsonpath:261](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L261) | 00000 / 00000 | `select jsonb '2' @@ '$ > 1';` |
-| [jsonb_jsonpath:262](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L262) | 00000 / 00000 | `select jsonb '2' @@ '$ <= 1';` |
-| [jsonb_jsonpath:263](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L263) | 00000 / 00000 | `select jsonb '2' @@ '$ == "2"';` |
-| [jsonb_jsonpath:264](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L264) | 00000 / 00000 | `select jsonb '2' @@ '1';` |
-| [jsonb_jsonpath:265](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L265) | 00000 / 00000 | `select jsonb '{}' @@ '$';` |
-| [jsonb_jsonpath:266](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L266) | 00000 / 00000 | `select jsonb '[]' @@ '$';` |
-| [jsonb_jsonpath:267](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L267) | 00000 / 00000 | `select jsonb '[1,2,3]' @@ '$[*]';` |
-| [jsonb_jsonpath:268](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L268) | 00000 / 00000 | `select jsonb '[]' @@ '$[*]';` |
-| [jsonb_jsonpath:341](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L341) | 00000 / 00000 | `select jsonb_path_query('["", "a", "abc", "abcabc"]', '$[*] ? (@ starts with "abc")');` |
+
+</details>
+
+<details>
+<summary>#558: 76 statements</summary>
+
+A `timestamptz` value answers as ISO text with `T` and `Z` where PostgreSQL answers its session format with the session's zone
+
+| file and line | codes | statement |
+| --- | --- | --- |
+| [date:316](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/date.sql#L316) | 00000 / 00000 | `SELECT DATE_TRUNC('MILLENNIUM', DATE '1970-03-20');` |
+| [date:318](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/date.sql#L318) | 00000 / 00000 | `SELECT DATE_TRUNC('CENTURY', DATE '1970-03-20');` |
+| [date:319](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/date.sql#L319) | 00000 / 00000 | `SELECT DATE_TRUNC('CENTURY', DATE '2004-08-10');` |
+| [date:320](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/date.sql#L320) | 00000 / 00000 | `SELECT DATE_TRUNC('CENTURY', DATE '0002-02-04');` |
+| [date:322](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/date.sql#L322) | 00000 / 00000 | `SELECT DATE_TRUNC('DECADE', DATE '1993-12-25');` |
+| [date:323](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/date.sql#L323) | 00000 / 00000 | `SELECT DATE_TRUNC('DECADE', DATE '0004-12-25');` |
+| [timestamptz:124](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L124) | 00000 / 00000 | `SELECT '1912-01-01 00:00'::timestamptz;` |
+| [timestamptz:219](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L219) | 00000 / 00000 | `SELECT date_trunc( 'week', timestamp with time zone '2004-02-29 15:44:17.71393' ) AS week_trunc;` |
+| [timestamptz:249](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L249) | 00000 / 00000 | `SELECT interval, ts, origin, date_bin(interval::interval, ts, origin) FROM ( VALUES ('15 days'), ('2 hours'), ('1 hour 3 ...` |
+| [timestamptz:268](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L268) | 00000 / 00000 | `SELECT date_bin('5 min'::interval, timestamptz '2020-02-01 01:01:01+00', timestamptz '2020-02-01 00:02:30+00');` |
+| [timestamptz:271](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L271) | 00000 / 00000 | `SELECT date_bin('30 minutes'::interval, timestamptz '2024-02-01 15:00:00', timestamptz '2024-02-01 17:00:00');` |
+| [timestamptz:448](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L448) | 00000 / 00000 | `SELECT make_timestamptz(1973, 07, 15, 08, 15, 55.33);` |
+| [timestamptz:475](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L475) | 00000 / 00000 | `SELECT make_timestamptz(2008, 12, 10, 10, 10, 10, 'EST');` |
+| [timestamptz:485](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L485) | 00000 / 00000 | `select * from generate_series('2020-01-01 00:00'::timestamptz, '2020-01-02 03:00'::timestamptz, '1 hour'::interval);` |
+| [timestamptz:559](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L559) | 00000 / 00000 | `SELECT '2011-03-27 00:00:00'::timestamp AT TIME ZONE 'Europe/Moscow';` |
+| [timestamptz:560](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L560) | 00000 / 00000 | `SELECT '2011-03-27 01:00:00'::timestamp AT TIME ZONE 'Europe/Moscow';` |
+| [timestamptz:561](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L561) | 00000 / 00000 | `SELECT '2011-03-27 01:59:59'::timestamp AT TIME ZONE 'Europe/Moscow';` |
+| [timestamptz:562](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L562) | 00000 / 00000 | `SELECT '2011-03-27 02:00:00'::timestamp AT TIME ZONE 'Europe/Moscow';` |
+| [timestamptz:563](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L563) | 00000 / 00000 | `SELECT '2011-03-27 02:00:01'::timestamp AT TIME ZONE 'Europe/Moscow';` |
+| [timestamptz:564](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L564) | 00000 / 00000 | `SELECT '2011-03-27 02:59:59'::timestamp AT TIME ZONE 'Europe/Moscow';` |
+| [timestamptz:565](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L565) | 00000 / 00000 | `SELECT '2011-03-27 03:00:00'::timestamp AT TIME ZONE 'Europe/Moscow';` |
+| [timestamptz:566](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L566) | 00000 / 00000 | `SELECT '2011-03-27 03:00:01'::timestamp AT TIME ZONE 'Europe/Moscow';` |
+| [timestamptz:567](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L567) | 00000 / 00000 | `SELECT '2011-03-27 04:00:00'::timestamp AT TIME ZONE 'Europe/Moscow';` |
+| [timestamptz:579](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L579) | 00000 / 00000 | `SELECT '2014-10-26 00:00:00'::timestamp AT TIME ZONE 'Europe/Moscow';` |
+| [timestamptz:580](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L580) | 00000 / 00000 | `SELECT '2014-10-26 00:59:59'::timestamp AT TIME ZONE 'Europe/Moscow';` |
+| [timestamptz:581](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L581) | 00000 / 00000 | `SELECT '2014-10-26 01:00:00'::timestamp AT TIME ZONE 'Europe/Moscow';` |
+| [timestamptz:582](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L582) | 00000 / 00000 | `SELECT '2014-10-26 01:00:01'::timestamp AT TIME ZONE 'Europe/Moscow';` |
+| [timestamptz:583](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L583) | 00000 / 00000 | `SELECT '2014-10-26 02:00:00'::timestamp AT TIME ZONE 'Europe/Moscow';` |
+| [timestamptz:594](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L594) | 00000 / 00000 | `SELECT to_timestamp( 0);` |
+| [timestamptz:595](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L595) | 00000 / 00000 | `SELECT to_timestamp( 946684800);` |
+| [timestamptz:596](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L596) | 00000 / 00000 | `SELECT to_timestamp(1262349296.7890123);` |
+| [timestamptz:608](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L608) | 00000 / 00000 | `SELECT '2011-03-26 21:00:00 UTC'::timestamptz;` |
+| [timestamptz:609](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L609) | 00000 / 00000 | `SELECT '2011-03-26 22:00:00 UTC'::timestamptz;` |
+| [timestamptz:610](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L610) | 00000 / 00000 | `SELECT '2011-03-26 22:59:59 UTC'::timestamptz;` |
+| [timestamptz:611](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L611) | 00000 / 00000 | `SELECT '2011-03-26 23:00:00 UTC'::timestamptz;` |
+| [timestamptz:612](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L612) | 00000 / 00000 | `SELECT '2011-03-26 23:00:01 UTC'::timestamptz;` |
+| [timestamptz:613](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L613) | 00000 / 00000 | `SELECT '2011-03-26 23:59:59 UTC'::timestamptz;` |
+| [timestamptz:614](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L614) | 00000 / 00000 | `SELECT '2011-03-27 00:00:00 UTC'::timestamptz;` |
+| [timestamptz:616](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L616) | 00000 / 00000 | `SELECT '2014-10-25 21:00:00 UTC'::timestamptz;` |
+| [timestamptz:617](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L617) | 00000 / 00000 | `SELECT '2014-10-25 21:59:59 UTC'::timestamptz;` |
+| [timestamptz:618](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L618) | 00000 / 00000 | `SELECT '2014-10-25 22:00:00 UTC'::timestamptz;` |
+| [timestamptz:619](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L619) | 00000 / 00000 | `SELECT '2014-10-25 22:00:01 UTC'::timestamptz;` |
+| [timestamptz:620](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L620) | 00000 / 00000 | `SELECT '2014-10-25 23:00:00 UTC'::timestamptz;` |
+| [timestamptz:702](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L702) | 00000 / 00000 | `select make_timestamptz(1999, 12, 31, 24, 0, 0);` |
+| [horology:19](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L19) | 00000 / 00000 | `SELECT timestamp with time zone '2001-12-27 04:05:06.789-08';` |
+| [horology:459](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L459) | 00000 / 00000 | `SELECT to_timestamp('0097/Feb/16 --> 08:14:30', 'YYYY/Mon/DD --> HH:MI:SS');` |
+| [horology:463](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L463) | 00000 / 00000 | `SELECT to_timestamp('2011$03!18 23_38_15', 'YYYY-MM-DD HH24:MI:SS');` |
+| [horology:467](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L467) | 00000 / 00000 | `SELECT to_timestamp('1985 FMMonth 12', 'YYYY "FMMonth" DD');` |
+| [horology:469](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L469) | 00000 / 00000 | `SELECT to_timestamp('1985 \ 12', 'YYYY \\ DD');` |
+| [horology:479](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L479) | 00000 / 00000 | `SELECT to_timestamp('05121445482000', 'MMDDHH24MISSYYYY');` |
+| [horology:485](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L485) | 00000 / 00000 | `SELECT to_timestamp('97/Feb/16', 'YY:Mon:DD');` |
+| [horology:491](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L491) | 00000 / 00000 | `SELECT to_timestamp('19971116', 'YYYYMMDD');` |
+| [horology:503](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L503) | 00000 / 00000 | `SELECT to_timestamp('95-1116', 'YY-MMDD');` |
+| [horology:521](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L521) | 00000 / 00000 | `SELECT to_timestamp('20050302', 'YYYYMMDD');` |
+| [horology:523](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L523) | 00000 / 00000 | `SELECT to_timestamp('2005 03 02', 'YYYYMMDD');` |
+| [horology:525](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L525) | 00000 / 00000 | `SELECT to_timestamp(' 2005 03 02', 'YYYYMMDD');` |
+| [horology:527](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L527) | 00000 / 00000 | `SELECT to_timestamp(' 20050302', 'YYYYMMDD');` |
+| [horology:529](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L529) | 00000 / 00000 | `SELECT to_timestamp('2011-12-18 11:38 AM', 'YYYY-MM-DD HH12:MI PM');` |
+| [horology:530](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L530) | 00000 / 00000 | `SELECT to_timestamp('2011-12-18 11:38 PM', 'YYYY-MM-DD HH12:MI PM');` |
+| [horology:532](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L532) | 00000 / 00000 | `SELECT to_timestamp('2011-12-18 11:38 A.M.', 'YYYY-MM-DD HH12:MI P.M.');` |
+| [horology:533](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L533) | 00000 / 00000 | `SELECT to_timestamp('2011-12-18 11:38 P.M.', 'YYYY-MM-DD HH12:MI P.M.');` |
+| [horology:556](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L556) | 00000 / 00000 | `SELECT to_timestamp('2018-11-02 12:34:56.025', 'YYYY-MM-DD HH24:MI:SS.MS');` |
+| [horology:580](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L580) | 00000 / 00000 | `SELECT to_timestamp('-44-02-01 11:12:13','YYYY-MM-DD HH24:MI:SS');` |
+| [horology:587](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L587) | 00000 / 00000 | `SELECT to_timestamp('2011-12-18 23:38:15', 'YYYY-MM-DD HH24:MI:SS');` |
+| [horology:588](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L588) | 00000 / 00000 | `SELECT to_timestamp('2011-12-18 23:38:15', 'YYYY-MM-DD HH24:MI:SS');` |
+| [horology:589](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L589) | 00000 / 00000 | `SELECT to_timestamp('2011-12-18 23:38:15', 'YYYY-MM-DD HH24:MI:SS');` |
+| [horology:591](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L591) | 00000 / 00000 | `SELECT to_timestamp('2011-12-18 23:38:15', 'YYYY-MM-DD HH24:MI:SS');` |
+| [horology:592](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L592) | 00000 / 00000 | `SELECT to_timestamp('2011-12-18 23:38:15', 'YYYY-MM-DD HH24:MI:SS');` |
+| [horology:593](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L593) | 00000 / 00000 | `SELECT to_timestamp('2011-12-18 23:38:15', 'YYYY-MM-DD HH24:MI:SS');` |
+| [horology:595](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L595) | 00000 / 00000 | `SELECT to_timestamp('2000+ JUN', 'YYYY/MON');` |
+| [horology:597](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L597) | 00000 / 00000 | `SELECT to_timestamp(' 2000 +JUN', 'YYYY//MON');` |
+| [horology:649](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L649) | 00000 / 00000 | `SELECT to_timestamp('2016-06-13 15:50:55', 'YYYY-MM-DD HH24:MI:SS');` |
+| [horology:653](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L653) | 00000 / 00000 | `SELECT to_timestamp('2016-02-29 15:50:55', 'YYYY-MM-DD HH24:MI:SS');` |
+| [horology:655](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L655) | 00000 / 00000 | `SELECT to_timestamp('2015-02-11 86000', 'YYYY-MM-DD SSSS');` |
+| [horology:691](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L691) | 00000 / 00000 | `SELECT '2012-12-12 12:00'::timestamptz;` |
+| [guc:151](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/guc.sql#L151) | 00000 / 00000 | `SELECT '2006-08-13 12:34:56'::timestamptz;` |
+
+</details>
+
+<details>
+<summary>#553: 72 statements</summary>
+
+A table of the language's own (`_postgresql_views`, `_postgresql_types`) is listed beside the user's tables
+
+| file and line | codes | statement |
+| --- | --- | --- |
+| [test_setup:236](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/test_setup.sql#L236) | 00000 / 00000 | `create type stoplight as enum ('red', 'yellow', 'green');` |
+| [enum:5](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/enum.sql#L5) | 00000 / 00000 | `CREATE TYPE rainbow AS ENUM ('red', 'orange', 'yellow', 'green', 'blue', 'purple');` |
+| [enum:30](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/enum.sql#L30) | 00000 / 00000 | `CREATE TYPE planets AS ENUM ( 'venus', 'earth', 'mars' );` |
+| [enum:85](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/enum.sql#L85) | 00000 / 00000 | `create type insenum as enum ('L1', 'L2');` |
+| [enum:264](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/enum.sql#L264) | 00000 / 00000 | `CREATE TYPE bogus AS ENUM('good', 'bad', 'ugly');` |
+| [enum:282](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/enum.sql#L282) | 00000 / 00000 | `CREATE TYPE bogus AS ENUM('good');` |
+| [enum:321](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/enum.sql#L321) | 00000 / 00000 | `CREATE TYPE bogus AS ENUM('good','bad','ugly');` |
+| [enum:328](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/enum.sql#L328) | 00000 / 00000 | `CREATE TYPE bogus AS ENUM('good');` |
+| [copyselect:18](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/copyselect.sql#L18) | 00000 / 00000 | `create view v_test1 as select 'v_'\|\|t from test1;` |
+| [insert_conflict:7](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/insert_conflict.sql#L7) | 00000 / 00000 | `create view insertconflictview as select * from insertconflicttest;` |
+| [create_operator:160](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/create_operator.sql#L160) | 00000 / 00000 | `CREATE TYPE type_op3 AS ENUM ('new', 'open', 'closed');` |
+| [create_operator:178](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/create_operator.sql#L178) | 00000 / 00000 | `CREATE TYPE type_op4 AS ENUM ('new', 'open', 'closed');` |
+| [create_operator:196](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/create_operator.sql#L196) | 00000 / 00000 | `CREATE TYPE type_op5 AS ENUM ('new', 'open', 'closed');` |
+| [create_operator:214](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/create_operator.sql#L214) | 00000 / 00000 | `CREATE TYPE type_op6 AS ENUM ('new', 'open', 'closed');` |
+| [create_view:58](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/create_view.sql#L58) | 00000 / 00000 | `CREATE VIEW key_dependent_view AS SELECT * FROM view_base_table GROUP BY key;` |
+| [create_view:132](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/create_view.sql#L132) | 00000 / 00000 | `CREATE VIEW v1_temp AS SELECT * FROM temp_table;` |
+| [create_view:303](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/create_view.sql#L303) | 00000 / 00000 | `CREATE VIEW tt1 AS SELECT * FROM ( VALUES ('abc'::varchar(3), '0123456789', 42, 'abcd'::varchar(4)), ('0123456789', 'abc ...` |
+| [create_view:688](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/create_view.sql#L688) | 00000 / 00000 | `create view tt18v as select * from int8_tbl xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxy union all s ...` |
+| [create_view:701](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/create_view.sql#L701) | 00000 / 00000 | `create view tt19v as select 'foo'::text = any(array['abc','def','foo']::text[]) c1, 'foo'::text = any((select array['abc ...` |
+| [create_view:789](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/create_view.sql#L789) | 00000 / 00000 | `create view tt23v (col_a, col_b) as select q1 as other_name1, q2 as other_name2 from int8_tbl union select 42, 43;` |
+| [triggers:522](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/triggers.sql#L522) | 00000 / 00000 | `CREATE VIEW main_view AS SELECT a, b FROM main_table;` |
+| [triggers:1213](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/triggers.sql#L1213) | 00000 / 00000 | `create view my_view as select * from my_table;` |
+| [typed_table:51](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/typed_table.sql#L51) | 00000 / 00000 | `CREATE TYPE tt_enum_type AS ENUM ('a');` |
+| [drop_if_exists:19](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/drop_if_exists.sql#L19) | 00000 / 00000 | `CREATE VIEW test_view_exists AS select * from test_exists;` |
+| [create_am:331](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/create_am.sql#L331) | 00000 / 00000 | `CREATE VIEW tableam_view_heapx AS SELECT * FROM tableam_tbl_heapx;` |
+| [hash_func:202](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/hash_func.sql#L202) | 00000 / 00000 | `CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');` |
+| [subselect:106](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/subselect.sql#L106) | 00000 / 00000 | `CREATE VIEW view_unnamed_ss AS SELECT * FROM (SELECT * FROM (SELECT abs(f1) AS a1 FROM int4_tbl)), (SELECT * FROM int8_t ...` |
+| [subselect:242](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/subselect.sql#L242) | 00000 / 00000 | `CREATE VIEW orders_view AS SELECT *, (SELECT CASE WHEN ord.approver_ref=1 THEN '---' ELSE 'Approved' END) AS "Approved", ...` |
+| [case:255](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/case.sql#L255) | 00000 / 00000 | `CREATE TYPE casetestenum AS ENUM ('e', 'f', 'g');` |
+| [arrays:571](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/arrays.sql#L571) | 00000 / 00000 | `create type _comptype as enum('fooey');` |
+| [privileges:436](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/privileges.sql#L436) | 00000 / 00000 | `CREATE VIEW atestv1 AS SELECT * FROM atest1;` |
+| [privileges:438](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/privileges.sql#L438) | 00000 / 00000 | `CREATE VIEW atestv2 AS SELECT * FROM atest2;` |
+| [privileges:439](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/privileges.sql#L439) | 00000 / 00000 | `CREATE VIEW atestv3 AS SELECT * FROM atest3;` |
+| [privileges:441](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/privileges.sql#L441) | 00000 / 00000 | `CREATE VIEW atestv0 AS SELECT 0 as x WHERE false;` |
+| [privileges:923](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/privileges.sql#L923) | 00000 / 00000 | `CREATE TYPE priv_testenum1 AS ENUM ('a');` |
+| [security_label:18](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/security_label.sql#L18) | 00000 / 00000 | `CREATE VIEW seclabel_view1 AS SELECT * FROM seclabel_tbl2;` |
+| [matview:11](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/matview.sql#L11) | 00000 / 00000 | `CREATE VIEW mvtest_tv AS SELECT type, sum(amt) AS totamt FROM mvtest_t GROUP BY type;` |
+| [matview:115](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/matview.sql#L115) | 00000 / 00000 | `CREATE VIEW mvtest_vt1 AS SELECT 1 moo;` |
+| [identity:167](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/identity.sql#L167) | 00000 / 00000 | `CREATE VIEW itestv10 AS SELECT * FROM itest10;` |
+| [identity:168](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/identity.sql#L168) | 00000 / 00000 | `CREATE VIEW itestv11 AS SELECT * FROM itest11;` |
+| [create_table_like:245](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/create_table_like.sql#L245) | 00000 / 00000 | `CREATE VIEW ctlv1 AS SELECT * FROM ctlt4;` |
+| [merge:860](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/merge.sql#L860) | 00000 / 00000 | `CREATE VIEW v AS SELECT * FROM sq_source WHERE sid < 2;` |
+| [merge:1800](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/merge.sql#L1800) | 00000 / 00000 | `CREATE VIEW bug18634v AS SELECT * FROM bug18634t WHERE EXISTS (SELECT 1 FROM bug18634t);` |
+| [tid:57](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/tid.sql#L57) | 00000 / 00000 | `CREATE VIEW tid_view_no_ctid AS SELECT a FROM tid_tab;` |
+| [rules:14](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rules.sql#L14) | 00000 / 00000 | `create view rtest_v1 as select * from rtest_t1;` |
+| [rules:423](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rules.sql#L423) | 00000 / 00000 | `create view rtest_vview1 as select a, b from rtest_view1 X where 0 < (select count(*) from rtest_view2 Y where Y.a = X.a ...` |
+| [rules:425](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rules.sql#L425) | 00000 / 00000 | `create view rtest_vview2 as select a, b from rtest_view1 where v;` |
+| [rules:428](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rules.sql#L428) | 00000 / 00000 | `create view rtest_vview4 as select X.a, X.b, count(Y.a) as refcount from rtest_view1 X, rtest_view2 Y where X.a = Y.a gr ...` |
+| [rules:744](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rules.sql#L744) | 00000 / 00000 | `create view vview as select pparent.pid, txt, descrip from pparent left join cchild using (pid);` |
+| [rules:882](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rules.sql#L882) | 00000 / 00000 | `create view rules_fooview as select 'rules_foo'::text;` |
+| [rules:1053](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rules.sql#L1053) | 00000 / 00000 | `CREATE VIEW rule_v1 AS SELECT * FROM rule_t1;` |
+| [rules:1070](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rules.sql#L1070) | 00000 / 00000 | `CREATE VIEW rule_v1 AS SELECT * FROM rule_t1;` |
+| [rules:1098](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rules.sql#L1098) | 00000 / 00000 | `create view rule_v1 as values(1,2);` |
+| [rules:1103](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rules.sql#L1103) | 00000 / 00000 | `create view rule_v1(x) as values(1,2);` |
+| [rules:1106](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rules.sql#L1106) | 00000 / 00000 | `create view rule_v1(x) as select * from (values(1,2)) v;` |
+| [rules:1109](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rules.sql#L1109) | 00000 / 00000 | `create view rule_v1(x) as select * from (values(1,2)) v(q,w);` |
+| [publication:41](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/publication.sql#L41) | 00000 / 00000 | `CREATE VIEW testpub_view AS SELECT 1;` |
+| [publication:237](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/publication.sql#L237) | 00000 / 00000 | `CREATE TYPE rf_bug_status AS ENUM ('new', 'open', 'closed');` |
+| [foreign_key:250](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/foreign_key.sql#L250) | 00000 / 00000 | `CREATE TYPE fk_acl_enum AS ENUM ('one');` |
+| [dependency:86](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/dependency.sql#L86) | 00000 / 00000 | `CREATE TYPE deptest_enum AS ENUM ('red');` |
 | [sqljson:160](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/sqljson.sql#L160) | 00000 / 00000 | `CREATE TYPE mood AS ENUM ('happy', 'sad', 'neutral');` |
 | [sqljson_queryfuncs:79](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/sqljson_queryfuncs.sql#L79) | 00000 / 00000 | `CREATE TYPE rainbow AS ENUM ('red', 'orange', 'yellow', 'green', 'blue', 'purple');` |
-| [sqljson_queryfuncs:378](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/sqljson_queryfuncs.sql#L378) | 00000 / 00000 | `SELECT check_clause FROM information_schema.check_constraints WHERE constraint_name LIKE 'test_jsonb_constraint%' ORDER ...` |
 | [copy2:519](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/copy2.sql#L519) | 00000 / 00000 | `CREATE VIEW instead_of_insert_tbl_view AS SELECT ''::text AS str;` |
 | [copy2:545](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/copy2.sql#L545) | 00000 / 00000 | `CREATE VIEW instead_of_insert_tbl_view_2 as select ''::text as str;` |
-| [temp:389](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/temp.sql#L389) | 55006 / 00000 | `TRUNCATE test_temp;` |
-| [rangefuncs:686](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rangefuncs.sql#L686) | 2BP01 / 00000 | `alter table users drop column moredrop;` |
-| [rangefuncs:707](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rangefuncs.sql#L707) | 0A000 / 00000 | `alter table users alter column seq type numeric;` |
-| [alter_table:175](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/alter_table.sql#L175) | 0A000 / 00000 | `ALTER TABLE attmp ADD COLUMN b int4 DEFAULT 100;` |
-| [alter_table:192](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/alter_table.sql#L192) | 0A000 / 00000 | `ALTER TABLE attmp ADD COLUMN c int DEFAULT 0;` |
 | [alter_table:300](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/alter_table.sql#L300) | 00000 / 00000 | `CREATE VIEW attview AS SELECT 't' AS a;` |
-| [alter_table:537](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/alter_table.sql#L537) | 2BP01 / 42704 | `DROP INDEX onek_unique1_constraint;` |
-| [alter_table:539](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/alter_table.sql#L539) | 2BP01 / 42704 | `DROP INDEX onek_unique1_constraint_foo;` |
 | [alter_table:1140](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/alter_table.sql#L1140) | 00000 / 00000 | `create view myview as select * from atacc1;` |
 | [alter_table:1236](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/alter_table.sql#L1236) | 00000 / 00000 | `create view def_view_test as select * from def_test;` |
 | [alter_table:1319](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/alter_table.sql#L1319) | 00000 / 00000 | `create view myview as select * from atacc1;` |
-| [alter_table:1644](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/alter_table.sql#L1644) | 42804 / 00000 | `alter table anothertab alter column atcol1 type boolean using case when atcol1 % 2 = 0 then true else false end;` |
-| [alter_table:1647](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/alter_table.sql#L1647) | 42883 / 00000 | `alter table anothertab alter column atcol1 type boolean using case when atcol1 % 2 = 0 then true else false end;` |
-| [alter_table:1714](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/alter_table.sql#L1714) | 0A000 / 00000 | `alter table at_tab1 alter column b type varchar;` |
-| [alter_table:1718](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/alter_table.sql#L1718) | 0A000 / 00000 | `alter table at_tab1 alter column b type varchar;` |
 | [alter_table:1906](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/alter_table.sql#L1906) | 00000 / 00000 | `create view at_view_1 as select * from at_base_table bt;` |
 | [alter_table:2008](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/alter_table.sql#L2008) | 00000 / 00000 | `create type lockmodes as enum ( 'SIReadLock' ,'AccessShareLock' ,'RowShareLock' ,'RowExclusiveLock' ,'ShareUpdateExclusi ...` |
-| [sequence:105](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/sequence.sql#L105) | 00000 / 00000 | `SELECT nextval('serialTest2_f2_seq');` |
-| [sequence:106](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/sequence.sql#L106) | 00000 / 00000 | `SELECT nextval('serialTest2_f3_seq');` |
-| [sequence:107](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/sequence.sql#L107) | 00000 / 00000 | `SELECT nextval('serialTest2_f4_seq');` |
-| [sequence:108](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/sequence.sql#L108) | 00000 / 00000 | `SELECT nextval('serialTest2_f5_seq');` |
-| [sequence:109](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/sequence.sql#L109) | 00000 / 00000 | `SELECT nextval('serialTest2_f6_seq');` |
-| [sequence:205](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/sequence.sql#L205) | 2200H / 42P01 | `SELECT nextval('sequence_test2');` |
-| [sequence:221](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/sequence.sql#L221) | 2200H / 42P01 | `SELECT nextval('sequence_test2');` |
-| [sequence:227](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/sequence.sql#L227) | 22003 / 42P01 | `SELECT setval('sequence_test2', -100);` |
-| [sequence:228](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/sequence.sql#L228) | 22003 / 42P01 | `SELECT setval('sequence_test2', 100);` |
-| [sequence:304](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/sequence.sql#L304) | 42501 / 42P01 | `SELECT nextval('seq3');` |
-| [sequence:385](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/sequence.sql#L385) | 42501 / 42P01 | `SELECT setval('seq3', 5);` |
-| [polymorphism:703](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/polymorphism.sql#L703) | 00000 / 00000 | `select pg_typeof(null);` |
-| [polymorphism:704](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/polymorphism.sql#L704) | 00000 / 00000 | `select pg_typeof(0);` |
-| [polymorphism:705](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/polymorphism.sql#L705) | 00000 / 00000 | `select pg_typeof(0.0);` |
-| [polymorphism:706](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/polymorphism.sql#L706) | 00000 / 00000 | `select pg_typeof(1+1 = 2);` |
-| [polymorphism:707](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/polymorphism.sql#L707) | 00000 / 00000 | `select pg_typeof('x');` |
-| [polymorphism:708](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/polymorphism.sql#L708) | 00000 / 00000 | `select pg_typeof('' \|\| '');` |
-| [polymorphism:709](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/polymorphism.sql#L709) | 00000 / 00000 | `select pg_typeof(pg_typeof(0));` |
-| [polymorphism:710](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/polymorphism.sql#L710) | 00000 / 00000 | `select pg_typeof(array[1.2,55.5]);` |
-| [rowtypes:59](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rowtypes.sql#L59) | 0A000 / 00000 | `alter table fullname add column suffix text default '';` |
-| [rowtypes:431](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rowtypes.sql#L431) | 00000 / 00000 | `select row_to_json(i) from int8_tbl i;` |
-| [rowtypes:436](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rowtypes.sql#L436) | 00000 / 00000 | `select row_to_json(ss) from (select q1, q2 from int8_tbl) as ss;` |
-| [rowtypes:438](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rowtypes.sql#L438) | 00000 / 00000 | `select row_to_json(ss) from (select q1, q2 from int8_tbl offset 0) as ss;` |
-| [rowtypes:440](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rowtypes.sql#L440) | 00000 / 00000 | `select row_to_json(ss) from (select q1 as a, q2 as b from int8_tbl) as ss;` |
-| [rowtypes:442](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rowtypes.sql#L442) | 00000 / 00000 | `select row_to_json(ss) from (select q1 as a, q2 as b from int8_tbl offset 0) as ss;` |
-| [rowtypes:444](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rowtypes.sql#L444) | 00000 / 00000 | `select row_to_json(ss) from (select q1 as a, q2 as b from int8_tbl) as ss(x,y);` |
-| [rowtypes:446](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rowtypes.sql#L446) | 00000 / 00000 | `select row_to_json(ss) from (select q1 as a, q2 as b from int8_tbl offset 0) as ss(x,y);` |
-| [with:79](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/with.sql#L79) | 00000 / 00000 | `WITH q AS (SELECT 'foo' AS x) SELECT x, pg_typeof(x) FROM q;` |
-| [rowtypes_alter:30](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rowtypes_alter.sql#L30) | 22P07 / 34000 | `FETCH ALL FROM rta_cur;` |
-| [rowtypes_alter:40](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rowtypes_alter.sql#L40) | 22P07 / 34000 | `FETCH ALL FROM rta_cur;` |
-| [rowtypes_alter:74](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rowtypes_alter.sql#L74) | 22P07 / 34000 | `FETCH NEXT FROM rta_cur;` |
-| [rowtypes_alter:84](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rowtypes_alter.sql#L84) | 22P07 / 34000 | `FETCH NEXT FROM rta_cur;` |
-| [rowtypes_alter:96](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rowtypes_alter.sql#L96) | 22P07 / 34000 | `FETCH NEXT FROM rta_cur_const;` |
-| [rowtypes_alter:97](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rowtypes_alter.sql#L97) | 22P07 / 34000 | `FETCH NEXT FROM rta_cur_row;` |
-| [rowtypes_alter:108](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rowtypes_alter.sql#L108) | 22P07 / 34000 | `FETCH NEXT FROM rta_cur;` |
-| [rowtypes_alter:120](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rowtypes_alter.sql#L120) | 22P07 / 34000 | `FETCH NEXT FROM rta_cur;` |
 | [partition_prune:1120](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/partition_prune.sql#L1120) | 00000 / 00000 | `create type pp_colors as enum ('green', 'blue', 'black');` |
-| [indexing:94](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/indexing.sql#L94) | 2BP01 / 42704 | `drop index idxpart1_a_idx;` |
-| [indexing:110](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/indexing.sql#L110) | 2BP01 / 42704 | `drop index idxpart1_temp_a_idx;` |
-| [indexing:672](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/indexing.sql#L672) | 2BP01 / 42704 | `drop index idxpart0_pkey;` |
-| [indexing:673](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/indexing.sql#L673) | 2BP01 / 42704 | `drop index idxpart1_pkey;` |
 | [partition_info:111](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/partition_info.sql#L111) | 00000 / 00000 | `CREATE VIEW ptif_test_view AS SELECT 1;` |
-| [stats:397](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/stats.sql#L397) | 00000 / 00000 | `SELECT current_database() as datname` |
-| [attribute_version:224](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/attribute_version.sql#L224) | 22P07 / 34000 | `FETCH FIRST FROM c2_ver0;` |
-| [attribute_version:281](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/attribute_version.sql#L281) | 22P07 / 34000 | `FETCH FIRST FROM c_ignore;` |
-| [event_trigger:417](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/event_trigger.sql#L417) | P0001 / 00000 | `alter table rewriteme alter column foo type numeric;` |
 
 </details>
 
@@ -796,6 +577,331 @@ A statement that PostgreSQL refuses for a missing privilege succeeds (kept as a 
 </details>
 
 <details>
+<summary>#565: 42 statements</summary>
+
+The operators `@?` and `@@` name their column `jsonb_path_exists_opr` where PostgreSQL names it `?column?`
+
+| file and line | codes | statement |
+| --- | --- | --- |
+| [jsonb_jsonpath:1](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L1) | 00000 / 00000 | `select jsonb '{"a": 12}' @? '$';` |
+| [jsonb_jsonpath:2](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L2) | 00000 / 00000 | `select jsonb '{"a": 12}' @? '1';` |
+| [jsonb_jsonpath:3](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L3) | 00000 / 00000 | `select jsonb '{"a": 12}' @? '$.a.b';` |
+| [jsonb_jsonpath:4](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L4) | 00000 / 00000 | `select jsonb '{"a": 12}' @? '$.b';` |
+| [jsonb_jsonpath:7](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L7) | 00000 / 00000 | `select jsonb '{"a": {"a": 12}}' @? '$.a.a';` |
+| [jsonb_jsonpath:8](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L8) | 00000 / 00000 | `select jsonb '{"a": {"a": 12}}' @? '$.*.a';` |
+| [jsonb_jsonpath:9](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L9) | 00000 / 00000 | `select jsonb '{"b": {"a": 12}}' @? '$.*.a';` |
+| [jsonb_jsonpath:10](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L10) | 00000 / 00000 | `select jsonb '{"b": {"a": 12}}' @? '$.*.b';` |
+| [jsonb_jsonpath:11](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L11) | 00000 / 00000 | `select jsonb '{"b": {"a": 12}}' @? 'strict $.*.b';` |
+| [jsonb_jsonpath:12](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L12) | 00000 / 00000 | `select jsonb '{}' @? '$.*';` |
+| [jsonb_jsonpath:13](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L13) | 00000 / 00000 | `select jsonb '{"a": 1}' @? '$.*';` |
+| [jsonb_jsonpath:17](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L17) | 00000 / 00000 | `select jsonb '[]' @? '$[*]';` |
+| [jsonb_jsonpath:18](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L18) | 00000 / 00000 | `select jsonb '[1]' @? '$[*]';` |
+| [jsonb_jsonpath:19](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L19) | 00000 / 00000 | `select jsonb '[1]' @? '$[1]';` |
+| [jsonb_jsonpath:20](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L20) | 00000 / 00000 | `select jsonb '[1]' @? 'strict $[1]';` |
+| [jsonb_jsonpath:23](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L23) | 00000 / 00000 | `select jsonb '[1]' @? 'lax $[10000000000000000]';` |
+| [jsonb_jsonpath:24](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L24) | 00000 / 00000 | `select jsonb '[1]' @? 'strict $[10000000000000000]';` |
+| [jsonb_jsonpath:27](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L27) | 00000 / 00000 | `select jsonb '[1]' @? '$[0]';` |
+| [jsonb_jsonpath:33](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L33) | 00000 / 00000 | `select jsonb '{"a": [1,2,3], "b": [3,4,5]}' @? '$ ? (@.a[*] > @.b[*])';` |
+| [jsonb_jsonpath:34](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L34) | 00000 / 00000 | `select jsonb '{"a": [1,2,3], "b": [3,4,5]}' @? '$ ? (@.a[*] >= @.b[*])';` |
+| [jsonb_jsonpath:35](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L35) | 00000 / 00000 | `select jsonb '{"a": [1,2,3], "b": [3,4,"5"]}' @? '$ ? (@.a[*] >= @.b[*])';` |
+| [jsonb_jsonpath:36](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L36) | 00000 / 00000 | `select jsonb '{"a": [1,2,3], "b": [3,4,"5"]}' @? 'strict $ ? (@.a[*] >= @.b[*])';` |
+| [jsonb_jsonpath:37](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L37) | 00000 / 00000 | `select jsonb '{"a": [1,2,3], "b": [3,4,null]}' @? '$ ? (@.a[*] >= @.b[*])';` |
+| [jsonb_jsonpath:192](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L192) | 00000 / 00000 | `select jsonb '{"a": 1, "b":1}' @? '$ ? (@.a == @.b)';` |
+| [jsonb_jsonpath:193](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L193) | 00000 / 00000 | `select jsonb '{"c": {"a": 1, "b":1}}' @? '$ ? (@.a == @.b)';` |
+| [jsonb_jsonpath:194](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L194) | 00000 / 00000 | `select jsonb '{"c": {"a": 1, "b":1}}' @? '$.c ? (@.a == @.b)';` |
+| [jsonb_jsonpath:195](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L195) | 00000 / 00000 | `select jsonb '{"c": {"a": 1, "b":1}}' @? '$.c ? ($.c.a == @.b)';` |
+| [jsonb_jsonpath:196](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L196) | 00000 / 00000 | `select jsonb '{"c": {"a": 1, "b":1}}' @? '$.* ? (@.a == @.b)';` |
+| [jsonb_jsonpath:215](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L215) | 00000 / 00000 | `select jsonb '1' @? '$ ? ($ > 0)';` |
+| [jsonb_jsonpath:250](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L250) | 00000 / 00000 | `select jsonb '{"a": [1,2,3], "b": [3,4,5]}' @? '$.*';` |
+| [jsonb_jsonpath:251](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L251) | 00000 / 00000 | `select jsonb '[1,2,3]' @? '$.*';` |
+| [jsonb_jsonpath:252](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L252) | 00000 / 00000 | `select jsonb '[1,2,3,{"b": [3,4,5]}]' @? 'lax $.*';` |
+| [jsonb_jsonpath:253](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L253) | 00000 / 00000 | `select jsonb '[1,2,3,{"b": [3,4,5]}]' @? 'strict $.*';` |
+| [jsonb_jsonpath:259](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L259) | 00000 / 00000 | `select jsonb '2' @? '$ == "2"';` |
+| [jsonb_jsonpath:261](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L261) | 00000 / 00000 | `select jsonb '2' @@ '$ > 1';` |
+| [jsonb_jsonpath:262](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L262) | 00000 / 00000 | `select jsonb '2' @@ '$ <= 1';` |
+| [jsonb_jsonpath:263](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L263) | 00000 / 00000 | `select jsonb '2' @@ '$ == "2"';` |
+| [jsonb_jsonpath:264](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L264) | 00000 / 00000 | `select jsonb '2' @@ '1';` |
+| [jsonb_jsonpath:265](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L265) | 00000 / 00000 | `select jsonb '{}' @@ '$';` |
+| [jsonb_jsonpath:266](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L266) | 00000 / 00000 | `select jsonb '[]' @@ '$';` |
+| [jsonb_jsonpath:267](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L267) | 00000 / 00000 | `select jsonb '[1,2,3]' @@ '$[*]';` |
+| [jsonb_jsonpath:268](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L268) | 00000 / 00000 | `select jsonb '[]' @@ '$[*]';` |
+
+</details>
+
+<details>
+<summary>#550: 41 statements</summary>
+
+Another answer than PostgreSQL's for a single statement (one-off differences, to split)
+
+| file and line | codes | statement |
+| --- | --- | --- |
+| [text:32](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/text.sql#L32) | 00000 / 00000 | `select concat(1,2,3,'hello',true, false, to_date('20100309','YYYYMMDD'));` |
+| [text:34](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/text.sql#L34) | 00000 / 00000 | `select concat_ws('#',1,2,3,'hello',true, false, to_date('20100309','YYYYMMDD'));` |
+| [numeric:939](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/numeric.sql#L939) | 00000 / 00000 | `SELECT width_bucket(0, -1e100::float8, 1, 10);` |
+| [numeric:941](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/numeric.sql#L941) | 00000 / 00000 | `SELECT width_bucket(1, 1e100::float8, 0, 10);` |
+| [numeric:944](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/numeric.sql#L944) | 00000 / 00000 | `SELECT oper, low, high, cnt, width_bucket(oper, low, high, cnt) FROM (SELECT 1.797e+308::float8 AS big, 5e-324::float8 A ...` |
+| [numeric:1242](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/numeric.sql#L1242) | 00000 / 00000 | `select trim_scale((0.1 - 2e-16383) * (0.1 - 3e-16383));` |
+| [timestamptz:391](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L391) | 00000 / 00000 | `SELECT to_char(now(), 'OF') as "OF", to_char(now(), 'TZH:TZM') as "TZH:TZM";` |
+| [timestamptz:393](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L393) | 00000 / 00000 | `SELECT to_char(now(), 'OF') as "OF", to_char(now(), 'TZH:TZM') as "TZH:TZM";` |
+| [timestamptz:395](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L395) | 00000 / 00000 | `SELECT to_char(now(), 'OF') as "OF", to_char(now(), 'TZH:TZM') as "TZH:TZM";` |
+| [timestamptz:397](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L397) | 00000 / 00000 | `SELECT to_char(now(), 'OF') as "OF", to_char(now(), 'TZH:TZM') as "TZH:TZM";` |
+| [timestamptz:399](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L399) | 00000 / 00000 | `SELECT to_char(now(), 'OF') as "OF", to_char(now(), 'TZH:TZM') as "TZH:TZM";` |
+| [timestamptz:401](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L401) | 00000 / 00000 | `SELECT to_char(now(), 'OF') as "OF", to_char(now(), 'TZH:TZM') as "TZH:TZM";` |
+| [timestamptz:403](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L403) | 00000 / 00000 | `SELECT to_char(now(), 'OF') as "OF", to_char(now(), 'TZH:TZM') as "TZH:TZM";` |
+| [timestamptz:405](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L405) | 00000 / 00000 | `SELECT to_char(now(), 'OF') as "OF", to_char(now(), 'TZH:TZM') as "TZH:TZM";` |
+| [timestamptz:412](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L412) | 00000 / 00000 | `SELECT to_char(now(), 'of') as "of", to_char(now(), 'tzh:tzm') as "tzh:tzm";` |
+| [timestamptz:414](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L414) | 00000 / 00000 | `SELECT to_char(now(), 'of') as "of", to_char(now(), 'tzh:tzm') as "tzh:tzm";` |
+| [timestamptz:416](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L416) | 00000 / 00000 | `SELECT to_char(now(), 'of') as "of", to_char(now(), 'tzh:tzm') as "tzh:tzm";` |
+| [timestamptz:418](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L418) | 00000 / 00000 | `SELECT to_char(now(), 'of') as "of", to_char(now(), 'tzh:tzm') as "tzh:tzm";` |
+| [timestamptz:420](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L420) | 00000 / 00000 | `SELECT to_char(now(), 'of') as "of", to_char(now(), 'tzh:tzm') as "tzh:tzm";` |
+| [timestamptz:422](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L422) | 00000 / 00000 | `SELECT to_char(now(), 'of') as "of", to_char(now(), 'tzh:tzm') as "tzh:tzm";` |
+| [timestamptz:424](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L424) | 00000 / 00000 | `SELECT to_char(now(), 'of') as "of", to_char(now(), 'tzh:tzm') as "tzh:tzm";` |
+| [timestamptz:426](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L426) | 00000 / 00000 | `SELECT to_char(now(), 'of') as "of", to_char(now(), 'tzh:tzm') as "tzh:tzm";` |
+| [horology:577](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L577) | 00000 / 00000 | `SELECT to_date('-44-02-01','YYYY-MM-DD');` |
+| [horology:672](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L672) | 00000 / 00000 | `SELECT to_date('0000-02-01','YYYY-MM-DD');` |
+| [horology:694](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L694) | 00000 / 00000 | `SELECT to_char('2012-12-12 12:00'::timestamptz, 'YYYY-MM-DD HH:MI:SS TZ');` |
+| [horology:700](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L700) | 00000 / 00000 | `SELECT to_char('2012-12-12 12:00'::timestamptz, 'YYYY-MM-DD HH:MI:SS TZ');` |
+| [constraints:634](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/constraints.sql#L634) | 00000 / 00000 | `ALTER TABLE notnull_tbl1 ALTER a DROP NOT NULL;` |
+| [subselect:142](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/subselect.sql#L142) | 00000 / 00000 | `SELECT *, pg_typeof(f1) FROM (SELECT 'foo' AS f1 FROM generate_series(1,3)) ss ORDER BY 1;` |
+| [random:262](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/random.sql#L262) | 00000 / 00000 | `SELECT random() FROM generate_series(1, 10);` |
+| [identity:253](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/identity.sql#L253) | 00000 / 00000 | `SELECT table_name, column_name, is_identity, identity_generation FROM information_schema.columns WHERE table_name = 'ite ...` |
+| [tsrf:153](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/tsrf.sql#L153) | 00000 / 00000 | `SELECT DISTINCT ON (g) a, b, generate_series(1,3) g FROM (VALUES (3, 2), (3,1), (1,1), (1,4), (5,3), (5,1)) AS t(a, b);` |
+| [stats_ext:226](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/stats_ext.sql#L226) | 00000 / 00000 | `INSERT INTO ab1 SELECT x / 10, x / 3, '2020-10-01'::timestamp + x * interval '1 day', '2020-10-01'::timestamptz + x * in ...` |
+| [sqljson_queryfuncs:378](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/sqljson_queryfuncs.sql#L378) | 00000 / 00000 | `SELECT check_clause FROM information_schema.check_constraints WHERE constraint_name LIKE 'test_jsonb_constraint%' ORDER ...` |
+| [rowtypes:431](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rowtypes.sql#L431) | 00000 / 00000 | `select row_to_json(i) from int8_tbl i;` |
+| [rowtypes:436](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rowtypes.sql#L436) | 00000 / 00000 | `select row_to_json(ss) from (select q1, q2 from int8_tbl) as ss;` |
+| [rowtypes:438](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rowtypes.sql#L438) | 00000 / 00000 | `select row_to_json(ss) from (select q1, q2 from int8_tbl offset 0) as ss;` |
+| [rowtypes:440](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rowtypes.sql#L440) | 00000 / 00000 | `select row_to_json(ss) from (select q1 as a, q2 as b from int8_tbl) as ss;` |
+| [rowtypes:442](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rowtypes.sql#L442) | 00000 / 00000 | `select row_to_json(ss) from (select q1 as a, q2 as b from int8_tbl offset 0) as ss;` |
+| [rowtypes:444](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rowtypes.sql#L444) | 00000 / 00000 | `select row_to_json(ss) from (select q1 as a, q2 as b from int8_tbl) as ss(x,y);` |
+| [rowtypes:446](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rowtypes.sql#L446) | 00000 / 00000 | `select row_to_json(ss) from (select q1 as a, q2 as b from int8_tbl offset 0) as ss(x,y);` |
+| [with:79](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/with.sql#L79) | 00000 / 00000 | `WITH q AS (SELECT 'foo' AS x) SELECT x, pg_typeof(x) FROM q;` |
+
+</details>
+
+<details>
+<summary>#557: 30 statements</summary>
+
+Another SQLSTATE than PostgreSQL's where both refuse (one-off differences, to split)
+
+| file and line | codes | statement |
+| --- | --- | --- |
+| [enum:60](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/enum.sql#L60) | 42602 / 42704 | `ALTER TYPE planets ADD VALUE 'plutoplutoplutoplutoplutoplutoplutoplutoplutoplutoplutoplutoplutopluto';` |
+| [enum:63](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/enum.sql#L63) | 22023 / 42704 | `ALTER TYPE planets ADD VALUE 'pluto' AFTER 'zeus';` |
+| [enum:68](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/enum.sql#L68) | 42710 / 42704 | `ALTER TYPE planets ADD VALUE 'mercury';` |
+| [enum:275](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/enum.sql#L275) | 22023 / 42704 | `ALTER TYPE rainbow RENAME VALUE 'red' TO 'crimson';` |
+| [enum:277](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/enum.sql#L277) | 42710 / 42704 | `ALTER TYPE rainbow RENAME VALUE 'blue' TO 'green';` |
+| [timestamp:283](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamp.sql#L283) | 22008 / 22023 | `SELECT date_bin('0 days'::interval, timestamp '1970-01-01 01:00:00' , timestamp '1970-01-01 00:00:00');` |
+| [timestamp:286](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamp.sql#L286) | 22008 / 22023 | `SELECT date_bin('-2 days'::interval, timestamp '1970-01-01 01:00:00' , timestamp '1970-01-01 00:00:00');` |
+| [timestamp:290](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamp.sql#L290) | 22008 / 22023 | `select date_bin('200000000 days'::interval, '2024-02-01'::timestamp, '2024-01-01'::timestamp);` |
+| [timestamptz:278](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L278) | 22008 / 22023 | `SELECT date_bin('0 days'::interval, timestamp with time zone '1970-01-01 01:00:00+00' , timestamp with time zone '1970-0 ...` |
+| [timestamptz:281](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L281) | 22008 / 22023 | `SELECT date_bin('-2 days'::interval, timestamp with time zone '1970-01-01 01:00:00+00' , timestamp with time zone '1970- ...` |
+| [timestamptz:285](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L285) | 22008 / 22023 | `select date_bin('200000000 days'::interval, '2024-02-01'::timestamptz, '2024-01-01'::timestamptz);` |
+| [horology:650](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L650) | 22007 / 22008 | `SELECT to_timestamp('2016-06-13 15:50:55', 'YYYY-MM-DD HH:MI:SS');` |
+| [horology:660](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L660) | 22008 / 22007 | `SELECT to_timestamp('0.-2147483648', 'SS.MS');` |
+| [create_table:46](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/create_table.sql#L46) | 42P07 / 42601 | `CREATE TABLE as_select1 AS EXECUTE select1;` |
+| [create_index:614](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/create_index.sql#L614) | 2BP01 / 42704 | `DROP INDEX cwi_replaced_pkey;` |
+| [create_view:138](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/create_view.sql#L138) | 42P16 / 3F000 | `CREATE VIEW temp_view_test.v3_temp AS SELECT * FROM temp_table;` |
+| [select_into:116](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/select_into.sql#L116) | 0A000 / 42601 | `CREATE VIEW foo AS SELECT 1 INTO int4_tbl;` |
+| [join:4065](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/join.sql#L4065) | 42P09 / 42712 | `select * from int8_tbl x cross join (int4_tbl x cross join lateral (select x.f1) ss);` |
+| [arrays:132](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/arrays.sql#L132) | 54000 / 42804 | `SELECT ('{}'::int[])[1][2][3][4][5][6][7];` |
+| [arrays:707](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/arrays.sql#L707) | 0A000 / 42804 | `select array_remove('{{1,2,2},{1,4,3}}', 2);` |
+| [merge:341](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/merge.sql#L341) | 23505 / 42804 | `MERGE INTO target t USING source AS s ON t.tid = s.sid WHEN NOT MATCHED THEN INSERT VALUES (4, NULL);` |
+| [functional_deps:169](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/functional_deps.sql#L169) | 2BP01 / 42704 | `ALTER TABLE articles DROP CONSTRAINT articles_pkey RESTRICT;` |
+| [functional_deps:186](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/functional_deps.sql#L186) | 2BP01 / 42704 | `ALTER TABLE articles DROP CONSTRAINT articles_pkey RESTRICT;` |
+| [functional_deps:194](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/functional_deps.sql#L194) | 2BP01 / 42704 | `ALTER TABLE articles DROP CONSTRAINT articles_pkey RESTRICT;` |
+| [alter_table:537](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/alter_table.sql#L537) | 2BP01 / 42704 | `DROP INDEX onek_unique1_constraint;` |
+| [alter_table:539](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/alter_table.sql#L539) | 2BP01 / 42704 | `DROP INDEX onek_unique1_constraint_foo;` |
+| [indexing:94](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/indexing.sql#L94) | 2BP01 / 42704 | `drop index idxpart1_a_idx;` |
+| [indexing:110](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/indexing.sql#L110) | 2BP01 / 42704 | `drop index idxpart1_temp_a_idx;` |
+| [indexing:672](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/indexing.sql#L672) | 2BP01 / 42704 | `drop index idxpart0_pkey;` |
+| [indexing:673](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/indexing.sql#L673) | 2BP01 / 42704 | `drop index idxpart1_pkey;` |
+
+</details>
+
+<details>
+<summary>#555: 28 statements</summary>
+
+A DROP or ALTER that other objects depend on succeeds where PostgreSQL refuses it
+
+| file and line | codes | statement |
+| --- | --- | --- |
+| [create_view:61](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/create_view.sql#L61) | 2BP01 / 00000 | `ALTER TABLE view_base_table DROP CONSTRAINT view_base_table_pkey;` |
+| [triggers:284](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/triggers.sql#L284) | 2BP01 / 00000 | `ALTER TABLE main_table DROP COLUMN b;` |
+| [matview:105](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/matview.sql#L105) | 2BP01 / 00000 | `DROP TABLE mvtest_t;` |
+| [publication:492](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/publication.sql#L492) | 2BP01 / 00000 | `ALTER TABLE testpub_tbl5 DROP COLUMN c;` |
+| [foreign_key:191](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/foreign_key.sql#L191) | 2BP01 / 00000 | `DROP TABLE PKTABLE;` |
+| [functional_deps:157](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/functional_deps.sql#L157) | 2BP01 / 00000 | `ALTER TABLE articles DROP CONSTRAINT articles_pkey RESTRICT;` |
+| [functional_deps:170](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/functional_deps.sql#L170) | 2BP01 / 00000 | `ALTER TABLE articles_in_category DROP CONSTRAINT articles_in_category_pkey RESTRICT;` |
+| [alter_column_type:10](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/alter_column_type.sql#L10) | 0A000 / 00000 | `alter table at_tab1 alter column b type bigint;` |
+| [alter_column_type:16](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/alter_column_type.sql#L16) | 0A000 / 00000 | `alter table attbl alter column a type bigint;` |
+| [alter_column_type:21](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/alter_column_type.sql#L21) | 0A000 / 00000 | `alter table attbl alter column a type bigint;` |
+| [alter_column_type:26](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/alter_column_type.sql#L26) | 0A000 / 00000 | `alter table attbl alter column a type bigint;` |
+| [alter_column_type:55](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/alter_column_type.sql#L55) | 0A000 / 00000 | `alter table attbl alter column a type text;` |
+| [alter_column_type:76](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/alter_column_type.sql#L76) | 0A000 / 00000 | `alter table attbl alter column a type text;` |
+| [alter_column_type:83](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/alter_column_type.sql#L83) | 0A000 / 00000 | `alter table attbl alter column a type text;` |
+| [alter_column_type:120](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/alter_column_type.sql#L120) | 0A000 / 00000 | `alter table attbl alter column a type bigint;` |
+| [alter_column_type:142](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/alter_column_type.sql#L142) | 0A000 / 00000 | `alter table attbl alter column a type text;` |
+| [alter_column_type:219](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/alter_column_type.sql#L219) | 0A000 / 00000 | `alter table at_tab1 alter column b type bigint;` |
+| [alter_column_type:225](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/alter_column_type.sql#L225) | 0A000 / 00000 | `alter table at_tab1 alter column b type text;` |
+| [alter_column_type:278](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/alter_column_type.sql#L278) | 0A000 / 00000 | `alter table attbl alter column a type text;` |
+| [alter_column_type:296](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/alter_column_type.sql#L296) | 0A000 / 00000 | `alter table at_gt alter column x type bigint;` |
+| [alter_column_type:311](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/alter_column_type.sql#L311) | 0A000 / 00000 | `alter table at_tab1 alter column b type text;` |
+| [rangefuncs:686](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rangefuncs.sql#L686) | 2BP01 / 00000 | `alter table users drop column moredrop;` |
+| [rangefuncs:707](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rangefuncs.sql#L707) | 0A000 / 00000 | `alter table users alter column seq type numeric;` |
+| [alter_table:175](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/alter_table.sql#L175) | 0A000 / 00000 | `ALTER TABLE attmp ADD COLUMN b int4 DEFAULT 100;` |
+| [alter_table:192](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/alter_table.sql#L192) | 0A000 / 00000 | `ALTER TABLE attmp ADD COLUMN c int DEFAULT 0;` |
+| [alter_table:1714](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/alter_table.sql#L1714) | 0A000 / 00000 | `alter table at_tab1 alter column b type varchar;` |
+| [alter_table:1718](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/alter_table.sql#L1718) | 0A000 / 00000 | `alter table at_tab1 alter column b type varchar;` |
+| [rowtypes:59](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rowtypes.sql#L59) | 0A000 / 00000 | `alter table fullname add column suffix text default '';` |
+
+</details>
+
+<details>
+<summary>#566: 27 statements</summary>
+
+jsonb_path_query and its relatives answer other rows or errors than PostgreSQL
+
+| file and line | codes | statement |
+| --- | --- | --- |
+| [jsonb_jsonpath:68](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L68) | 00000 / 00000 | `select jsonb_path_query('{"a": 12, "b": {"a": 13}}', '$.a');` |
+| [jsonb_jsonpath:70](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L70) | 00000 / 00000 | `select jsonb_path_query('{"a": 12, "b": {"a": 13}}', '$.*');` |
+| [jsonb_jsonpath:71](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L71) | 00000 / 00000 | `select jsonb_path_query('{"a": 12, "b": {"a": 13}}', 'lax $.*.a');` |
+| [jsonb_jsonpath:72](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L72) | 00000 / 00000 | `select jsonb_path_query('[12, {"a": 13}, {"b": 14}]', 'lax $[*].a');` |
+| [jsonb_jsonpath:73](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L73) | 00000 / 00000 | `select jsonb_path_query('[12, {"a": 13}, {"b": 14}]', 'lax $[*].*');` |
+| [jsonb_jsonpath:75](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L75) | 00000 / 00000 | `select jsonb_path_query('[12, {"a": 13}, {"b": 14}]', 'lax $[1].a');` |
+| [jsonb_jsonpath:77](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L77) | 00000 / 00000 | `select jsonb_path_query('[12, {"a": 13}, {"b": 14}]', 'lax $[0,1].a');` |
+| [jsonb_jsonpath:81](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L81) | 00000 / 00000 | `select jsonb_path_query('1', 'lax $[0]');` |
+| [jsonb_jsonpath:82](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L82) | 00000 / 00000 | `select jsonb_path_query('1', 'lax $[*]');` |
+| [jsonb_jsonpath:83](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L83) | 00000 / 00000 | `select jsonb_path_query('[1]', 'lax $[0]');` |
+| [jsonb_jsonpath:84](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L84) | 00000 / 00000 | `select jsonb_path_query('[1]', 'lax $[*]');` |
+| [jsonb_jsonpath:85](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L85) | 00000 / 00000 | `select jsonb_path_query('[1,2,3]', 'lax $[*]');` |
+| [jsonb_jsonpath:92](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L92) | 00000 / 00000 | `select jsonb_path_query('[1]', '$[last]');` |
+| [jsonb_jsonpath:93](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L93) | 00000 / 00000 | `select jsonb_path_query('[1,2,3]', '$[last]');` |
+| [jsonb_jsonpath:94](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L94) | 00000 / 00000 | `select jsonb_path_query('[1,2,3]', '$[last - 1]');` |
+| [jsonb_jsonpath:105](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L105) | 00000 / 00000 | `select * from jsonb_path_query('{"a": 10}', '$.a ? (@ < $value)', '{"value" : 13}');` |
+| [jsonb_jsonpath:106](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L106) | 00000 / 00000 | `select * from jsonb_path_query('[10,11,12,13,14,15]', '$[*] ? (@ < $value)', '{"value" : 13}');` |
+| [jsonb_jsonpath:107](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L107) | 00000 / 00000 | `select * from jsonb_path_query('[10,11,12,13,14,15]', '$[0,1] ? (@ < $x.value)', '{"x": {"value" : 13}}');` |
+| [jsonb_jsonpath:109](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L109) | 00000 / 00000 | `select * from jsonb_path_query('[1,"1",2,"2",null]', '$[*] ? (@ == "1")');` |
+| [jsonb_jsonpath:110](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L110) | 00000 / 00000 | `select * from jsonb_path_query('[1,"1",2,"2",null]', '$[*] ? (@ == $value)', '{"value" : "1"}');` |
+| [jsonb_jsonpath:111](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L111) | 00000 / 00000 | `select * from jsonb_path_query('[1,"1",2,"2",null]', '$[*] ? (@ == $value)', '{"value" : null}');` |
+| [jsonb_jsonpath:112](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L112) | 00000 / 00000 | `select * from jsonb_path_query('[1, "2", null]', '$[*] ? (@ != null)');` |
+| [jsonb_jsonpath:113](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L113) | 00000 / 00000 | `select * from jsonb_path_query('[1, "2", null]', '$[*] ? (@ == null)');` |
+| [jsonb_jsonpath:256](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L256) | 00000 / 00000 | `select jsonb_path_query('2', '$ > 1');` |
+| [jsonb_jsonpath:257](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L257) | 00000 / 00000 | `select jsonb_path_query('2', '$ <= 1');` |
+| [jsonb_jsonpath:258](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L258) | 00000 / 00000 | `select jsonb_path_query('2', '$ == "2"');` |
+| [jsonb_jsonpath:341](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb_jsonpath.sql#L341) | 00000 / 00000 | `select jsonb_path_query('["", "a", "abc", "abcabc"]', '$[*] ? (@ starts with "abc")');` |
+
+</details>
+
+<details>
+<summary>#559: 22 statements</summary>
+
+A statement that PostgreSQL refuses succeeds (one-off differences, to split)
+
+| file and line | codes | statement |
+| --- | --- | --- |
+| [horology:637](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L637) | 22007 / 00000 | `SELECT to_timestamp('1997-11-Jan-16', 'YYYY-MM-Mon-DD');` |
+| [horology:656](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L656) | 22008 / 00000 | `SELECT to_timestamp('2015-02-11 86400', 'YYYY-MM-DD SSSS');` |
+| [constraints:667](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/constraints.sql#L667) | XX000 / 00000 | `create table notnull_tbl_fail (a serial constraint foo not null constraint bar not null);` |
+| [constraints:774](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/constraints.sql#L774) | 55000 / 00000 | `alter table cnn_pk add primary key (a);` |
+| [join:4078](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/join.sql#L4078) | 42P10 / 00000 | `update xx1 set x2 = f1 from lateral (select * from int4_tbl where f1 = x1) ss;` |
+| [join:4085](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/join.sql#L4085) | 42P10 / 00000 | `delete from xx1 using lateral (select * from int4_tbl where f1 = x1) ss;` |
+| [replica_identity:103](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/replica_identity.sql#L103) | 42P16 / 00000 | `ALTER TABLE test_replica_identity3 ALTER COLUMN id DROP NOT NULL;` |
+| [replica_identity:136](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/replica_identity.sql#L136) | 42P16 / 00000 | `ALTER TABLE test_replica_identity5 ALTER b DROP NOT NULL;` |
+| [identity:24](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/identity.sql#L24) | 42601 / 00000 | `ALTER TABLE itest4 ALTER COLUMN a DROP NOT NULL;` |
+| [identity:216](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/identity.sql#L216) | 22023 / 00000 | `ALTER TABLE itest3 ALTER COLUMN a TYPE text;` |
+| [merge:432](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/merge.sql#L432) | 42P01 / 00000 | `MERGE INTO target t USING source AS s ON t.tid = s.sid WHEN NOT MATCHED THEN INSERT (tid, balance) VALUES (t.tid, s.delt ...` |
+| [merge:440](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/merge.sql#L440) | 42P01 / 00000 | `MERGE INTO target t USING source AS s ON (SELECT true) WHEN NOT MATCHED THEN INSERT (tid, balance) VALUES (t.tid, s.delt ...` |
+| [merge:462](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/merge.sql#L462) | 42601 / 00000 | `MERGE INTO target t USING source AS s ON t.tid = s.sid WHEN MATCHED THEN /* Terminal WHEN clause for MATCHED */ DELETE W ...` |
+| [alter_column_type:92](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/alter_column_type.sql#L92) | XX000 / 00000 | `alter table attbl alter column a type bigint;` |
+| [jsonpath_encoding:21](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath_encoding.sql#L21) | 22P05 / 00000 | `SELECT '"\u0000"'::jsonpath;` |
+| [jsonpath_encoding:35](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath_encoding.sql#L35) | 22P05 / 00000 | `select '"null \u0000 escape"'::jsonpath as not_unescaped;` |
+| [jsonpath_encoding:44](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath_encoding.sql#L44) | 22P05 / 00000 | `SELECT '$."\u0000"'::jsonpath;` |
+| [jsonpath_encoding:58](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonpath_encoding.sql#L58) | 22P05 / 00000 | `select '$."null \u0000 escape"'::jsonpath as not_unescaped;` |
+| [temp:389](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/temp.sql#L389) | 55006 / 00000 | `TRUNCATE test_temp;` |
+| [alter_table:1644](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/alter_table.sql#L1644) | 42804 / 00000 | `alter table anothertab alter column atcol1 type boolean using case when atcol1 % 2 = 0 then true else false end;` |
+| [alter_table:1647](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/alter_table.sql#L1647) | 42883 / 00000 | `alter table anothertab alter column atcol1 type boolean using case when atcol1 % 2 = 0 then true else false end;` |
+| [event_trigger:417](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/event_trigger.sql#L417) | P0001 / 00000 | `alter table rewriteme alter column foo type numeric;` |
+
+</details>
+
+<details>
+<summary>#556: 19 statements</summary>
+
+FETCH and CLOSE of a cursor that the statements declared answer that the cursor does not exist
+
+| file and line | codes | statement |
+| --- | --- | --- |
+| [transactions:287](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/transactions.sql#L287) | 22012 / 34000 | `FETCH 10 FROM c;` |
+| [transactions:290](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/transactions.sql#L290) | 55000 / 34000 | `FETCH 10 FROM c;` |
+| [transactions:293](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/transactions.sql#L293) | 55000 / 34000 | `FETCH 10 FROM c;` |
+| [transactions:432](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/transactions.sql#L432) | 22012 / 34000 | `FETCH ctt;` |
+| [transactions:435](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/transactions.sql#L435) | 55000 / 34000 | `FETCH ctt;` |
+| [portals:189](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/portals.sql#L189) | 55000 / 34000 | `FETCH BACKWARD 1 FROM foo24;` |
+| [portals:201](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/portals.sql#L201) | 55000 / 34000 | `FETCH ABSOLUTE 1 FROM foo24;` |
+| [portals:246](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/portals.sql#L246) | 55000 / 34000 | `FETCH ABSOLUTE 4 FROM foo25ns;` |
+| [portals:418](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/portals.sql#L418) | 55000 / 34000 | `FETCH RELATIVE 0 FROM c1;` |
+| [rowtypes_alter:30](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rowtypes_alter.sql#L30) | 22P07 / 34000 | `FETCH ALL FROM rta_cur;` |
+| [rowtypes_alter:40](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rowtypes_alter.sql#L40) | 22P07 / 34000 | `FETCH ALL FROM rta_cur;` |
+| [rowtypes_alter:74](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rowtypes_alter.sql#L74) | 22P07 / 34000 | `FETCH NEXT FROM rta_cur;` |
+| [rowtypes_alter:84](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rowtypes_alter.sql#L84) | 22P07 / 34000 | `FETCH NEXT FROM rta_cur;` |
+| [rowtypes_alter:96](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rowtypes_alter.sql#L96) | 22P07 / 34000 | `FETCH NEXT FROM rta_cur_const;` |
+| [rowtypes_alter:97](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rowtypes_alter.sql#L97) | 22P07 / 34000 | `FETCH NEXT FROM rta_cur_row;` |
+| [rowtypes_alter:108](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rowtypes_alter.sql#L108) | 22P07 / 34000 | `FETCH NEXT FROM rta_cur;` |
+| [rowtypes_alter:120](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/rowtypes_alter.sql#L120) | 22P07 / 34000 | `FETCH NEXT FROM rta_cur;` |
+| [attribute_version:224](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/attribute_version.sql#L224) | 22P07 / 34000 | `FETCH FIRST FROM c2_ver0;` |
+| [attribute_version:281](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/attribute_version.sql#L281) | 22P07 / 34000 | `FETCH FIRST FROM c_ignore;` |
+
+</details>
+
+<details>
+<summary>#560: 15 statements</summary>
+
+`regtype`, `regclass`, and `name` values answer as `text`
+
+| file and line | codes | statement |
+| --- | --- | --- |
+| [regproc:110](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/regproc.sql#L110) | 00000 / 00000 | `SELECT to_regclass('ng_catalog.pg_class');` |
+| [expressions:38](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/expressions.sql#L38) | 00000 / 00000 | `SELECT current_schema;` |
+| [expressions:40](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/expressions.sql#L40) | 00000 / 00000 | `SELECT current_schema;` |
+| [expressions:42](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/expressions.sql#L42) | 00000 / 00000 | `SELECT current_schema;` |
+| [arrays:376](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/arrays.sql#L376) | 00000 / 00000 | `SELECT pg_typeof(ARRAY[1,2,3]::text[]::int[]::float8[]) AS "double precision[]";` |
+| [collate.icu.utf8:428](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/collate.icu.utf8.sql#L428) | 00000 / 00000 | `SELECT current_database() AS datname` |
+| [polymorphism:703](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/polymorphism.sql#L703) | 00000 / 00000 | `select pg_typeof(null);` |
+| [polymorphism:704](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/polymorphism.sql#L704) | 00000 / 00000 | `select pg_typeof(0);` |
+| [polymorphism:705](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/polymorphism.sql#L705) | 00000 / 00000 | `select pg_typeof(0.0);` |
+| [polymorphism:706](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/polymorphism.sql#L706) | 00000 / 00000 | `select pg_typeof(1+1 = 2);` |
+| [polymorphism:707](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/polymorphism.sql#L707) | 00000 / 00000 | `select pg_typeof('x');` |
+| [polymorphism:708](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/polymorphism.sql#L708) | 00000 / 00000 | `select pg_typeof('' \|\| '');` |
+| [polymorphism:709](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/polymorphism.sql#L709) | 00000 / 00000 | `select pg_typeof(pg_typeof(0));` |
+| [polymorphism:710](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/polymorphism.sql#L710) | 00000 / 00000 | `select pg_typeof(array[1.2,55.5]);` |
+| [stats:397](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/stats.sql#L397) | 00000 / 00000 | `SELECT current_database() as datname` |
+
+</details>
+
+<details>
+<summary>#561: 11 statements</summary>
+
+A sequence made by `serial` answers other values than PostgreSQL after DDL on its table
+
+| file and line | codes | statement |
+| --- | --- | --- |
+| [sequence:105](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/sequence.sql#L105) | 00000 / 00000 | `SELECT nextval('serialTest2_f2_seq');` |
+| [sequence:106](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/sequence.sql#L106) | 00000 / 00000 | `SELECT nextval('serialTest2_f3_seq');` |
+| [sequence:107](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/sequence.sql#L107) | 00000 / 00000 | `SELECT nextval('serialTest2_f4_seq');` |
+| [sequence:108](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/sequence.sql#L108) | 00000 / 00000 | `SELECT nextval('serialTest2_f5_seq');` |
+| [sequence:109](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/sequence.sql#L109) | 00000 / 00000 | `SELECT nextval('serialTest2_f6_seq');` |
+| [sequence:205](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/sequence.sql#L205) | 2200H / 42P01 | `SELECT nextval('sequence_test2');` |
+| [sequence:221](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/sequence.sql#L221) | 2200H / 42P01 | `SELECT nextval('sequence_test2');` |
+| [sequence:227](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/sequence.sql#L227) | 22003 / 42P01 | `SELECT setval('sequence_test2', -100);` |
+| [sequence:228](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/sequence.sql#L228) | 22003 / 42P01 | `SELECT setval('sequence_test2', 100);` |
+| [sequence:304](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/sequence.sql#L304) | 42501 / 42P01 | `SELECT nextval('seq3');` |
+| [sequence:385](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/sequence.sql#L385) | 42501 / 42P01 | `SELECT setval('seq3', 5);` |
+
+</details>
+
+<details>
 <summary>#260: 10 statements</summary>
 
 A call of a function that a test file creates answers 42883 where PostgreSQL raises another error
@@ -812,6 +918,61 @@ A call of a function that a test file creates answers 42883 where PostgreSQL rai
 | [hash_part:42](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/hash_part.sql#L42) | 22023 / 42883 | `SELECT satisfies_hash_partition('mchash'::regclass, 4, 0, NULL::int, NULL::text, NULL::json);` |
 | [hash_part:45](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/hash_part.sql#L45) | 22023 / 42883 | `SELECT satisfies_hash_partition('mchash'::regclass, 3, 1, NULL::int);` |
 | [hash_part:48](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/hash_part.sql#L48) | 22023 / 42883 | `SELECT satisfies_hash_partition('mchash'::regclass, 2, 1, NULL::int, NULL::int);` |
+
+</details>
+
+<details>
+<summary>#562: 10 statements</summary>
+
+`to_char` of a number answers other text than PostgreSQL
+
+| file and line | codes | statement |
+| --- | --- | --- |
+| [int8:124](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/int8.sql#L124) | 00000 / 00000 | `SELECT to_char(q2, E'99999 "text" 9999 "9999" 999 "\\"text between quote marks\\"" 9999') FROM INT8_TBL;` |
+| [numeric:987](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/numeric.sql#L987) | 00000 / 00000 | `SELECT to_char(val, 'FM9999999999999999.099999999999999') FROM num_data;` |
+| [numeric:988](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/numeric.sql#L988) | 00000 / 00000 | `SELECT to_char(val, 'FM9999999999990999.990999999999999') FROM num_data;` |
+| [numeric:989](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/numeric.sql#L989) | 00000 / 00000 | `SELECT to_char(val, 'FM0999999999999999.999909999999999') FROM num_data;` |
+| [numeric:990](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/numeric.sql#L990) | 00000 / 00000 | `SELECT to_char(val, 'FM9999999990999999.099999999999999') FROM num_data;` |
+| [numeric:995](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/numeric.sql#L995) | 00000 / 00000 | `SELECT to_char(val, E'99999 "text" 9999 "9999" 999 "\\"text between quote marks\\"" 9999') FROM num_data;` |
+| [numeric:1033](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/numeric.sql#L1033) | 00000 / 00000 | `SELECT to_char('100'::numeric, 'FM999.');` |
+| [numeric:1035](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/numeric.sql#L1035) | 00000 / 00000 | `SELECT to_char('12345678901'::float8, 'FM9999999999D9999900000000000000000');` |
+| [numeric:1054](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/numeric.sql#L1054) | 00000 / 00000 | `SELECT to_char('100'::numeric, 'f\"oo999');` |
+| [numeric:1055](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/numeric.sql#L1055) | 00000 / 00000 | `SELECT to_char('100'::numeric, 'f\\"oo999');` |
+
+</details>
+
+<details>
+<summary>#551: 8 statements</summary>
+
+Combinations of VACUUM options that PostgreSQL refuses succeed
+
+| file and line | codes | statement |
+| --- | --- | --- |
+| [vacuum:55](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/vacuum.sql#L55) | 0A000 / 00000 | `ANALYZE vaccluster;` |
+| [vacuum:102](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/vacuum.sql#L102) | 0A000 / 00000 | `VACUUM FULL vaccluster;` |
+| [vacuum:371](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/vacuum.sql#L371) | 0A000 / 00000 | `VACUUM (PROCESS_TOAST FALSE, FULL) vac_option_tab;` |
+| [vacuum:400](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/vacuum.sql#L400) | 22023 / 00000 | `VACUUM (BUFFER_USAGE_LIMIT 16777220) vac_option_tab;` |
+| [vacuum:402](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/vacuum.sql#L402) | 22023 / 00000 | `VACUUM (BUFFER_USAGE_LIMIT 120) vac_option_tab;` |
+| [vacuum:404](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/vacuum.sql#L404) | 22023 / 00000 | `VACUUM (BUFFER_USAGE_LIMIT 10000000000) vac_option_tab;` |
+| [vacuum:406](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/vacuum.sql#L406) | 0A000 / 00000 | `VACUUM (BUFFER_USAGE_LIMIT '512 kB', FULL) vac_option_tab;` |
+| [vacuum:413](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/vacuum.sql#L413) | 0A000 / 00000 | `VACUUM (ONLY_DATABASE_STATS) vactst;` |
+
+</details>
+
+<details>
+<summary>#568: 7 statements</summary>
+
+An array of arrays answers as a nested list where PostgreSQL answers `{{...}}` text
+
+| file and line | codes | statement |
+| --- | --- | --- |
+| [arrays:273](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/arrays.sql#L273) | 00000 / 00000 | `SELECT ARRAY[ARRAY['hello'],ARRAY['world']];` |
+| [arrays:679](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/arrays.sql#L679) | 00000 / 00000 | `select array_agg(ar) from (values ('{1,2}'::int[]), ('{3,4}'::int[])) v(ar);` |
+| [arrays:686](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/arrays.sql#L686) | 00000 / 00000 | `select array_agg(array[i+1.2, i+1.3, i+1.4]) from generate_series(1,3) g(i);` |
+| [arrays:687](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/arrays.sql#L687) | 00000 / 00000 | `select array_agg(array['Hello', i::text]) from generate_series(9,11) g(i);` |
+| [arrays:688](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/arrays.sql#L688) | 00000 / 00000 | `select array_agg(array[i, nullif(i, 3), i+1]) from generate_series(1,4) g(i);` |
+| [arrays:717](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/arrays.sql#L717) | 00000 / 00000 | `select array(select array[i,i/2] from generate_series(1,5) i);` |
+| [arrays:718](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/arrays.sql#L718) | 00000 / 00000 | `select array(select array['Hello', i::text] from generate_series(9,11) i);` |
 
 </details>
 
@@ -847,7 +1008,7 @@ An outer aggregate over a nested WITH succeeds where PostgreSQL refuses it
 </details>
 
 <details>
-<summary>#-: 3 statements</summary>
+<summary>#563: 3 statements</summary>
 
 Numeric `^` with a huge exponent crashes
 
@@ -869,6 +1030,32 @@ After a refused SET of a setting that changes answers, a statement answers as wi
 | [transactions:106](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/transactions.sql#L106) | 25006 / 00000 | `DROP TABLE writetest;` |
 | [transactions:107](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/transactions.sql#L107) | 25006 / 00000 | `INSERT INTO writetest VALUES (1);` |
 | [transactions:114](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/transactions.sql#L114) | 25006 / 00000 | `CREATE TABLE test AS SELECT * FROM writetest;` |
+
+</details>
+
+<details>
+<summary>#554: 3 statements</summary>
+
+A set-returning function beside other select items or with DISTINCT ON answers other rows
+
+| file and line | codes | statement |
+| --- | --- | --- |
+| [join:2691](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/join.sql#L2691) | 00000 / 00000 | `select d.* from d left join (select distinct on (id) id, generate_series(1, 2) as g from b order by id) s on d.a = s.id ...` |
+| [tsrf:120](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/tsrf.sql#L120) | 0A000 / 00000 | `VALUES(1, generate_series(1,2));` |
+| [tsrf:138](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/tsrf.sql#L138) | 00000 / 00000 | `SELECT DISTINCT ON (a) a, b, generate_series(1,3) g FROM (VALUES (3, 2), (3,1), (1,1), (1,4), (5,3), (5,1)) AS t(a, b) O ...` |
+
+</details>
+
+<details>
+<summary>#552: 3 statements</summary>
+
+Typed tables (`CREATE TABLE ... OF type`) are not refused as PostgreSQL refuses their ALTER
+
+| file and line | codes | statement |
+| --- | --- | --- |
+| [typed_table:18](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/typed_table.sql#L18) | 42809 / 00000 | `ALTER TABLE persons ADD COLUMN comment text;` |
+| [typed_table:19](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/typed_table.sql#L19) | 42809 / 00000 | `ALTER TABLE persons DROP COLUMN name;` |
+| [typed_table:20](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/typed_table.sql#L20) | 42809 / 00000 | `ALTER TABLE persons RENAME COLUMN id TO num;` |
 
 </details>
 
