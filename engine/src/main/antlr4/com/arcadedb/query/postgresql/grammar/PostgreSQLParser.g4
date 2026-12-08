@@ -1067,6 +1067,7 @@ cExpr
   | EXTRACT LPAREN extractArg FROM aExpr RPAREN                                # extractExpr
   | POSITION LPAREN l=bExpr IN r=bExpr RPAREN                                  # positionExpr
   | SUBSTRING LPAREN substrList RPAREN                                         # substringFromExpr
+  | OVERLAY LPAREN s=aExpr PLACING r=aExpr FROM n=aExpr (FOR m=aExpr)? RPAREN    # overlayExpr
   | SUBSTRING LPAREN funcArgList? RPAREN                                       # substringCallExpr
   | TRIM LPAREN kind=(BOTH | LEADING | TRAILING)? trimList RPAREN              # trimExpr
   | EXISTS LPAREN selectStmt RPAREN                                            # existsExpr
