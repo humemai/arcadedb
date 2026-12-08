@@ -122,6 +122,7 @@ public final class PostgreSQLHints {
     rule("An index over a column of type", NO_WAY + ": index a column of another type");
     rule("A unique index over columns that have an index", NO_WAY + ": leave UNIQUE out, or index other columns");
     rule("A unique hnsw index", "Leave UNIQUE out");
+    rule("A time series type is read only", "Write samples with the sql language (INSERT INTO name SET ...) or the line protocol; the postgresql language reads them");
     rule("A WHERE clause of an hnsw index", "Leave the WHERE clause out and filter in the query that searches the index");
     rule("A parameter of a gin index", "Leave the WITH clause out");
     rule("A gin index over a column of type", "Index a jsonb column with gin, or store the values as jsonb");

@@ -544,6 +544,16 @@ What these two bring is built in (the `vector` type, its distance operators and 
 | `pg_extension` | lists the installed extensions | not changed by the statement |
 | What `vector` brings | pgvector 0.8.7: the types `vector`, `halfvec`, `sparsevec`, and `bit` vectors, the operators `<->`, `<#>`, `<=>`, `<+>`, `<~>`, and `<%>`, functions such as `l2_distance` and `vector_dims`, and `hnsw` and `ivfflat` indexes | the type `vector` and `vector(n)`, the operators `<->`, `<#>`, and `<=>`, and `hnsw` indexes with `vector_l2_ops`, `vector_cosine_ops`, and `vector_ip_ops` (see `CREATE INDEX`). `halfvec`, `sparsevec`, `bit` vectors, `<+>`, `<~>`, `<%>`, pgvector's functions (`l2_distance` is `42883`), and `ivfflat` are not there, although `pg_extension` names version `0.8.7`, the number tools read to choose what they use (fork issue [#247](https://github.com/humemai/arcadedb/issues/247), decided) |
 
+## Time series types
+
+Fork issue [#36](https://github.com/humemai/arcadedb/issues/36), `TimeSeriesTableTest`. A time series type is a table of the language: the catalog lists it with its `TIMESTAMP` column (`timestamp without time zone`), its `TAGS` and its `FIELDS`, and `SELECT` reads its samples, with `WHERE`, `GROUP BY`, `date_trunc`, and joins as for any table. It has no `rid`, because a sample is no record.
+
+| | PostgreSQL | here |
+| --- | --- | --- |
+| Timestamp precision | microseconds | microseconds: a type that stores finer digits (nanoseconds) shows them truncated (decided on issue #36) |
+| `SELECT` | any plan | the whole series is read from the engine and the `WHERE` clause filters it. A bound on the timestamp, a tag, or a field is not pushed into the engine yet, and `GROUP BY` does not use its bucket aggregation, so a large series is read in full |
+| `INSERT`, `UPDATE`, `DELETE` | write | refused (`0A000`) with a hint: write samples with the `sql` language (`INSERT INTO name SET ...`) or the line protocol |
+
 ## Errors
 
 Read the hint. It is sent in the protocol's hint field, which `psql` and drivers show on its own line, and over other protocols it ends the message after `. Hint: `. Every `0A000` has one: what to write instead, or a text that starts with "There is no way to write this in the postgresql language yet". A hint that names a statement of another language ends with it, from `{sql}` or `{opencypher}` on, so that the statement can be sent as it is.

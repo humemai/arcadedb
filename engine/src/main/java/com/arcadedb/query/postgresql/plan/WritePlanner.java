@@ -219,6 +219,10 @@ public final class WritePlanner {
       }) + ". Hint: A view is read only: write to the table that the view reads");
     final Table table = name.size() == 1 ? catalog.table(identifier(name.get(0)))
         : catalog.table(identifier(name.get(0)), identifier(name.get(1)));
+    // the samples of a time series type are written by the engine's own paths (fork issue #36)
+    if (table.documentType() instanceof com.arcadedb.schema.TimeSeriesType)
+      throw PostgreSQLEvaluationException.unsupported("A time series type is read only in the postgresql language: " + verb
+          + " of \"" + table.name() + "\" is not supported");
     // an UPDATE and a DELETE read the rows they change (fork issue #361)
     if (!"INSERT".equals(verb))
       SecurityHelper.requireReadOfTable((DatabaseInternal) database, table.documentType(), !reference.only(),

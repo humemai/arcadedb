@@ -135,7 +135,8 @@ public final class RelationalCatalog {
     for (final DocumentType type : schema.getTypes())
       // the counters of the serial and identity columns are no table of the view (fork issue #221)
       // nor are the tables that a DROP TABLE set aside until its message ends (fork issue #339)
-      if (!(type instanceof TimeSeriesType) && !Sequences.TYPE_NAME.equals(type.getName())
+      // a time series type is a table: its samples are no records and have no record id (fork issue #36)
+      if (!Sequences.TYPE_NAME.equals(type.getName())
           && !Views.TYPE_NAME.equals(type.getName()) && !EnumTypes.TYPE_NAME.equals(type.getName())
           && !TablesSetAside.isSetAside(type.getName()))
         types.add(type);
@@ -457,7 +458,7 @@ public final class RelationalCatalog {
     final Map<String, Property> properties = declaredProperties(type);
     final TableDefinition definition = TableDefinition.of(type);
     // the record id is rid, see the class comment; a declared property wins the name it has
-    final String identity = properties.containsKey(Column.RID) ? null : Column.RID;
+    final String identity = properties.containsKey(Column.RID) || type instanceof TimeSeriesType ? null : Column.RID;
     final List<Column> columns = new ArrayList<>();
     final Set<String> reserved = new HashSet<>();
     if (identity != null && storage != Table.EdgeStorage.LIGHTWEIGHT) {
@@ -487,6 +488,9 @@ public final class RelationalCatalog {
 
       final boolean link = property.getType() == Type.LINK;
       ColumnType columnType = ColumnType.of(property.getType(), property.getOfType());
+      // the timestamp of a time series type is stored as milliseconds in a LONG property and shown as a timestamp (fork issue #36)
+      if (type instanceof TimeSeriesType series && property.getName().equals(series.getTimestampColumn()))
+        columnType = ColumnType.TIMESTAMP;
       if (columnType == ColumnType.VARCHAR && definition != null && definition.textColumns().contains(property.getName()))
         columnType = ColumnType.TEXT;
       if (columnType == ColumnType.VARCHAR && definition != null && definition.uuidColumns().contains(property.getName()))
