@@ -73,8 +73,6 @@ public final class PostgreSQLHints {
     rule("ORDER BY clause: only result column names", "Order by a result column name, or select the expression as a column");
     rule("ORDER BY a value of type jsonb", "Order by a value taken from it, as in ORDER BY (value->>'a')::numeric");
     rule("ORDER BY a value of type", NO_WAY + ": sort the rows in your program");
-    rule("which EXISTS can express", "Write it with NOT EXISTS: for a < ALL (SELECT b FROM t) write NOT EXISTS"
-        + " (SELECT 1 FROM t WHERE b <= a), when b holds no NULL");
     rule("has no type for the value of parameter", "Send the value as text");
     rule("GROUP BY the position of a * item", "Name the columns after GROUP BY");
     rule("A window function in a query with GROUP BY", "Aggregate in a WITH query and apply the window function to its rows");

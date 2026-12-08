@@ -10,9 +10,9 @@ SELECT name FROM customers c WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.cu
 SELECT name, (SELECT count(*) FROM orders o WHERE o.customer_id = c.id) AS n FROM customers c ORDER BY id
 --@ subqueries-05 SAME
 SELECT id, name FROM products WHERE price > (SELECT avg(price) FROM products) ORDER BY id
---@ subqueries-06 REFUSED-EXPECTED issue:#490 ANY and ALL of a subquery are refused
+--@ subqueries-06 SAME
 SELECT id FROM orders WHERE total >= ALL (SELECT total FROM orders WHERE total IS NOT NULL)
---@ subqueries-07 REFUSED-EXPECTED issue:#490 ANY and ALL of a subquery are refused
+--@ subqueries-07 SAME
 SELECT id FROM orders WHERE total > ANY (SELECT total FROM orders WHERE customer_id = 4) ORDER BY id
 --@ subqueries-08 SAME
 SELECT id FROM customers WHERE id NOT IN (SELECT customer_id FROM orders) ORDER BY id
@@ -42,3 +42,13 @@ SELECT id FROM orders WHERE (customer_id, status) IN (SELECT id, 'paid' FROM cus
 SELECT (SELECT max(price) FROM products) - (SELECT min(price) FROM products) AS spread
 --@ subqueries-21 SAME
 SELECT id FROM customers WHERE id = (SELECT customer_id FROM orders)
+--@ subqueries-22 SAME
+SELECT id FROM orders WHERE total < ALL (SELECT total FROM orders) ORDER BY id
+--@ subqueries-23 SAME
+SELECT id FROM orders WHERE total < ANY (SELECT total FROM orders) ORDER BY id
+--@ subqueries-24 SAME
+SELECT id FROM products WHERE price <> ALL (SELECT price FROM products WHERE category = 'toy') AND price <= ANY (SELECT price FROM products WHERE category = 'book') ORDER BY id
+--@ subqueries-25 SAME
+SELECT id, total > ALL (SELECT total FROM orders WHERE customer_id = 99) AS v FROM orders ORDER BY id
+--@ subqueries-26 SAME
+SELECT c.id FROM customers c WHERE c.balance >= ALL (SELECT o.total FROM orders o WHERE o.customer_id = c.id) ORDER BY c.id

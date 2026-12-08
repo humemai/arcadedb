@@ -140,7 +140,7 @@ class PostgreSQLArrayAnyTest extends PostgreSQLSideBySideTestBase {
         sameError(postgres, arcade, "SELECT id FROM f WHERE id = ANY(ARRAY['a'])", "42883");
         sameError(postgres, arcade, "SELECT id FROM f WHERE id = ANY('{a}')", "22P02");
         sameError(postgres, arcade, "SELECT id FROM f WHERE id = ANY(1, 2)", "42601");
-        refused(arcade, "SELECT id FROM f WHERE id < ANY(SELECT id FROM f)", "EXISTS");
+        same(postgres, arcade, "SELECT id FROM f WHERE id < ANY(SELECT id FROM f) ORDER BY id");
 
         both(postgres, arcade, "UPDATE f SET big = 11 WHERE id = ANY(ARRAY[1, 3])");
         both(postgres, arcade, "DELETE FROM f WHERE id = ANY('{4}') AND name = 'nobody'");

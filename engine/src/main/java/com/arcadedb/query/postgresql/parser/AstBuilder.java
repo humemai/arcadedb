@@ -1141,12 +1141,11 @@ final class AstBuilder {
       return new Expression.Quantified(position(e.op), comparison(e.op), expression(e.l), expression(e.r),
           e.quantifier.getType() == PostgreSQLParser.ALL);
     if (context instanceof QuantifiedSubqueryExprContext e) {
-      // x = ANY (query) is x IN (query), and x <> ALL (query) is x NOT IN (query)
+      // x = ANY (query) is x IN (query), and x <> ALL (query) is x NOT IN (query); the other comparisons are quantified
       final boolean all = e.quantifier.getType() == PostgreSQLParser.ALL;
       final BinaryOperator operator = comparison(e.op);
       if (operator != (all ? BinaryOperator.NOT_EQUAL : BinaryOperator.EQUAL))
-        throw Diagnostics.notSupported("A comparison " + operator.symbol() + (all ? " ALL" : " ANY")
-            + " of a subquery, which EXISTS can express,", e.op);
+        return new Expression.InSubquery(position(e.getStart()), expression(e.l), query(e.selectStmt()), false, operator, all);
       return new Expression.InSubquery(position(e.getStart()), expression(e.l), query(e.selectStmt()), all);
     }
     if (context instanceof ComparisonExprContext e) {

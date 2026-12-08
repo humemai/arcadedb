@@ -601,8 +601,8 @@ subqueries-02	SAME	-
 subqueries-03	SAME	-
 subqueries-04	SAME	-
 subqueries-05	SAME	-
-subqueries-06	DIFFERENT	refused:0A000
-subqueries-07	DIFFERENT	refused:0A000
+subqueries-06	SAME	-
+subqueries-07	SAME	-
 subqueries-08	SAME	-
 subqueries-09	SAME	-
 subqueries-10	SAME	-
@@ -617,6 +617,11 @@ subqueries-18	SAME	-
 subqueries-19	DIFFERENT	refused:0A000
 subqueries-20	SAME	-
 subqueries-21	SAME	-
+subqueries-22	SAME	-
+subqueries-23	SAME	-
+subqueries-24	SAME	-
+subqueries-25	SAME	-
+subqueries-26	SAME	-
 text-01	SAME	-
 text-02	SAME	-
 text-03	SAME	-
