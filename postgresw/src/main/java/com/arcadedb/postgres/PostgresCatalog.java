@@ -5067,8 +5067,8 @@ public class PostgresCatalog {
       } catch (final PostgresSessionSettings.SettingException e) {
         return PostgresCatalogExpression.UNKNOWN;
       }
-      final String value = context.settings().showOrNull(name);
-      return value != null ? value : PostgresCatalogExpression.asString(arguments.get(1));
+      // the value as it was given: SHOW spells some settings in the language's own way (search_path is the name of the database)
+      return PostgresCatalogExpression.asString(arguments.get(1));
     }
 
     /**
