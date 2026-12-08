@@ -24,6 +24,7 @@ import com.arcadedb.query.postgresql.PostgreSQLSyntaxException;
 import com.arcadedb.query.postgresql.ast.AlterTableStatement;
 import com.arcadedb.query.postgresql.ast.CreateExtensionStatement;
 import com.arcadedb.query.postgresql.ast.CreateIndexStatement;
+import com.arcadedb.query.postgresql.ast.CreateTableAsStatement;
 import com.arcadedb.query.postgresql.ast.CreateTableStatement;
 import com.arcadedb.query.postgresql.ast.DeleteStatement;
 import com.arcadedb.query.postgresql.ast.AlterTypeStatement;
@@ -82,10 +83,16 @@ import java.util.Set;
  * keyword functions into calls of {@code pg_catalog} functions, and normalises the type names.
  */
 final class AstBuilder {
+  /** The name after {@code INTO} of the query that was read, {@code null} when it has none. */
+  private List<Name> into;
+
   Statement build(final RootContext root) {
     final StmtContext stmt = root.stmt();
-    if (stmt instanceof SelectCommandContext command)
-      return query(command.selectStmt());
+    if (stmt instanceof SelectCommandContext command) {
+      final Statement query = query(command.selectStmt());
+      // SELECT ... INTO name ... is CREATE TABLE name AS SELECT ... (fork issue #486)
+      return into == null ? query : new CreateTableAsStatement(into.get(0).position(), into, false, List.of(), query, true);
+    }
     if (stmt instanceof InsertCommandContext command)
       return insert(command.insertStmt());
     if (stmt instanceof UpdateCommandContext command)
@@ -386,7 +393,16 @@ final class AstBuilder {
 
   // ------------------------------------------------------------------------------------------------ CREATE TABLE
 
-  private CreateTableStatement createTable(final CreateTableStmtContext context) {
+  private Statement createTable(final CreateTableStmtContext context) {
+    if (context.createTableBody() instanceof CreateTableAsContext as) {
+      final List<Name> columns = new ArrayList<>();
+      for (final ColIdContext column : as.names)
+        columns.add(name(column));
+      // WITH NO DATA: the second NO of the rule is the one after WITH
+      final boolean noData = as.NO() != null;
+      return new CreateTableAsStatement(position(context.getStart()), qualifiedName(context.table, context.table.getStart()),
+          context.EXISTS() != null, columns, query(as.body), !noData);
+    }
     final CreateTableElementsContext body = (CreateTableElementsContext) context.createTableBody();
     final List<CreateTableStatement.Column> columns = new ArrayList<>();
     final List<CreateTableStatement.Constraint> constraints = new ArrayList<>();
@@ -942,6 +958,11 @@ final class AstBuilder {
   /** One {@code SELECT} without its {@code ORDER BY}, {@code OFFSET} and {@code LIMIT}: {@code simple_select} of {@code gram.y}. */
   private SelectStatement simpleSelect(final SimpleSelectContext context) {
     final Token start = context.getStart();
+    if (context.intoClause() != null) {
+      if (!atTopOfStatement(context))
+        throw Diagnostics.syntaxError("SELECT ... INTO is only allowed at the top of a statement", context.intoClause().getStart());
+      into = qualifiedName(context.intoClause().into, context.intoClause().into.getStart());
+    }
     final SelectQuantifierContext quantifier = context.selectQuantifier();
     final boolean quantified = quantifier != null && has(quantifier, PostgreSQLParser.DISTINCT);
 
@@ -976,6 +997,18 @@ final class AstBuilder {
     final Expression having = context.havingClause() == null ? null : expression(context.havingClause().aExpr());
 
     return new SelectStatement(position(start), distinct, distinctOn, items, from, where, groupBy, having, List.of(), null, null);
+  }
+
+  /** Whether the {@code SELECT} is the first of the query of the statement itself: no subquery, no CTE, no write around it. */
+  private static boolean atTopOfStatement(final SimpleSelectContext context) {
+    ParseTree node = context.getParent();
+    while (node != null && !(node instanceof SelectCommandContext)) {
+      if (!(node instanceof SimpleQueryContext || node instanceof PrimaryQueryContext || node instanceof UnionQueryContext
+          || node instanceof IntersectQueryContext || node instanceof SelectStmtContext))
+        return false;
+      node = node.getParent();
+    }
+    return node != null;
   }
 
   /** Whether a {@code SELECT} is the query of an {@code EXISTS} itself, whatever its {@code WITH}, order and limit. */

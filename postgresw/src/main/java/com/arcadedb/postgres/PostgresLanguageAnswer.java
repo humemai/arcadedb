@@ -391,7 +391,8 @@ final class PostgresLanguageAnswer {
     if (words.startsWith("EXPLAIN"))
       return "EXPLAIN";
     if (words.startsWith("CREATE TABLE"))
-      return "CREATE TABLE";
+      // CREATE TABLE ... AS query answers as a SELECT does, with the rows it wrote (fork issue #486); a CREATE TABLE writes none
+      return count > 0 ? "SELECT " + count : "CREATE TABLE";
     if (words.startsWith("CREATE INDEX") || words.startsWith("CREATE UNIQUE INDEX"))
       return "CREATE INDEX";
     if (words.startsWith("CREATE EXTENSION"))

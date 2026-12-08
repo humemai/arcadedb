@@ -66,6 +66,9 @@ public final class AstPrinter {
       case TransactionStatement transaction -> transaction.kind().name();
       case CreateTableStatement create -> print(create);
       case CreateIndexStatement create -> print(create);
+      case CreateTableAsStatement create -> "CREATE TABLE " + (create.ifNotExists() ? "IF NOT EXISTS " : "") + dotted(create.table())
+          + (create.columns().isEmpty() ? "" : create.columns().stream().map(AstPrinter::print).collect(Collectors.joining(", ", " (", ")")))
+          + " AS " + print(create.query()) + (create.withData() ? "" : " WITH NO DATA");
       case CreateViewStatement create -> "CREATE " + (create.orReplace() ? "OR REPLACE " : "") + "VIEW " + dotted(create.name())
           + (create.columns().isEmpty() ? "" : create.columns().stream().map(AstPrinter::print).collect(Collectors.joining(", ", " (", ")")))
           + " AS " + print(create.query());

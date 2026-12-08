@@ -232,19 +232,20 @@ unsupportedTableKind
 createTableBody
   : LPAREN (items+=tableElement (COMMA items+=tableElement)*)? RPAREN (unsupportedTableOption skipRest)?  # createTableElements
   | unsupportedTableForm skipRest                                                                       # createTableOtherForm
+  // CREATE TABLE AS (CreateAsStmt of gram.y), fork issue #486: the columns take their names, then their types, from the query
+  | (LPAREN names+=colId (COMMA names+=colId)* RPAREN)? AS body=selectStmt (WITH NO? DATA)?               # createTableAs
   ;
 
-// OF a type, PARTITION OF a table, and CREATE TABLE ... AS with its options
+// OF a type, PARTITION OF a table, and the options of CREATE TABLE ... AS
 unsupportedTableForm
   : OF
   | PARTITION OF
-  | AS
   | USING
   | WITH
   | WITHOUT
   | ON
   | TABLESPACE
-  | LPAREN colId (COMMA colId)* RPAREN (AS | ON | USING | WITH | WITHOUT | TABLESPACE)
+  | LPAREN colId (COMMA colId)* RPAREN (ON | USING | WITH | WITHOUT | TABLESPACE)
   ;
 
 unsupportedTableOption
@@ -744,7 +745,7 @@ unsupportedQueryForm
   ;
 
 simpleSelect
-  : SELECT selectQuantifier? targetList? (unsupportedInto skipRest)? fromClause? whereClause? groupClause? havingClause?
+  : SELECT selectQuantifier? targetList? intoClause? fromClause? whereClause? groupClause? havingClause?
     (unsupportedWindowClause skipRest)?
   ;
 
@@ -754,8 +755,13 @@ selectQuantifier
   | DISTINCT (ON LPAREN distinctOn+=aExpr (COMMA distinctOn+=aExpr)* RPAREN)?
   ;
 
-unsupportedInto
-  : INTO
+// SELECT ... INTO name (fork issue #486): the same as CREATE TABLE name AS SELECT ..., at the top of a statement only
+intoClause
+  : INTO (unsupportedIntoKind skipRest)? TABLE? into=qualifiedName
+  ;
+
+unsupportedIntoKind
+  : TEMP | TEMPORARY | UNLOGGED
   ;
 
 unsupportedWindowClause

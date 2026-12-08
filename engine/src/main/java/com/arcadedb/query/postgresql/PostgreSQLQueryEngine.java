@@ -37,6 +37,7 @@ import com.arcadedb.query.postgresql.ast.CreateExtensionStatement;
 import com.arcadedb.query.postgresql.ast.CreateIndexStatement;
 import com.arcadedb.query.postgresql.ast.AlterTypeStatement;
 import com.arcadedb.query.postgresql.ast.CreateTypeStatement;
+import com.arcadedb.query.postgresql.ast.CreateTableAsStatement;
 import com.arcadedb.query.postgresql.ast.CreateViewStatement;
 import com.arcadedb.query.postgresql.ast.CreateTableStatement;
 import com.arcadedb.query.postgresql.ast.DeleteStatement;
@@ -76,6 +77,7 @@ import com.arcadedb.query.postgresql.plan.CreateIndexPlan;
 import com.arcadedb.query.postgresql.plan.CreateViewPlan;
 import com.arcadedb.query.postgresql.plan.EnumTypePlan;
 import com.arcadedb.query.postgresql.plan.AlterTablePlan;
+import com.arcadedb.query.postgresql.plan.CreateTableAsPlan;
 import com.arcadedb.query.postgresql.plan.CreateTablePlan;
 import com.arcadedb.query.postgresql.plan.DropPlan;
 import com.arcadedb.query.postgresql.plan.MaintenancePlan;
@@ -250,6 +252,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       case CreateTableStatement ignored -> SCHEMA_CHANGE;
       case CreateIndexStatement ignored -> SCHEMA_CHANGE;
       case CreateViewStatement ignored -> SCHEMA_CHANGE;
+      case CreateTableAsStatement ignored -> SCHEMA_CHANGE;
       case CreateTypeStatement ignored -> SCHEMA_CHANGE;
       case AlterTypeStatement ignored -> SCHEMA_CHANGE;
       case AlterTableStatement ignored -> SCHEMA_CHANGE;
@@ -419,7 +422,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
           || statement instanceof WithStatement with && with.modifiesData()
           || statement instanceof CreateTableStatement || statement instanceof CreateIndexStatement
           || statement instanceof CreateViewStatement || statement instanceof CreateTypeStatement
-          || statement instanceof AlterTypeStatement
+          || statement instanceof AlterTypeStatement || statement instanceof CreateTableAsStatement
           || statement instanceof AlterTableStatement || statement instanceof DropStatement
           || statement instanceof TruncateStatement))
         throw new PostgreSQLEvaluationException("25006", "cannot execute " + statementName(statement)
@@ -432,6 +435,14 @@ public class PostgreSQLQueryEngine implements QueryEngine {
             + extension.name().value() + ": built in, nothing to do"))).rowless().withAffectedRows(0);
       if (statement instanceof CreateTableStatement create) {
         final CreateTablePlan plan = new CreateTablePlan(database, catalog(), create);
+        final PostgreSQLResultSet made = plan.execute();
+        if (plan.created() != null && database.isTransactionActive())
+          dropIfRolledBack(plan.created());
+        return made;
+      }
+      if (statement instanceof CreateTableAsStatement create) {
+        final CreateTableAsPlan plan = new CreateTableAsPlan(database, catalog(), parameters.at(TransactionClock.now(database)),
+            create);
         final PostgreSQLResultSet made = plan.execute();
         if (plan.created() != null && database.isTransactionActive())
           dropIfRolledBack(plan.created());
@@ -905,6 +916,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       case CreateTableStatement ignored -> "CREATE TABLE";
       case CreateIndexStatement ignored -> "CREATE INDEX";
       case CreateViewStatement ignored -> "CREATE VIEW";
+      case CreateTableAsStatement ignored -> "CREATE TABLE AS";
       case CreateTypeStatement ignored -> "CREATE TYPE";
       case AlterTypeStatement ignored -> "ALTER TYPE";
       case AlterTableStatement ignored -> "ALTER TABLE";
@@ -1045,7 +1057,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
 
   private List<PostgreSQLResultSet.Column> columnsOf(final Statement statement, final Parameters parameters) {
     if (statement instanceof TransactionStatement || statement instanceof CreateTableStatement
-        || statement instanceof CreateIndexStatement || statement instanceof CreateExtensionStatement
+        || statement instanceof CreateTableAsStatement || statement instanceof CreateIndexStatement || statement instanceof CreateExtensionStatement
         || statement instanceof CreateViewStatement || statement instanceof CreateTypeStatement
         || statement instanceof AlterTypeStatement || statement instanceof AlterTableStatement || statement instanceof DropStatement
         || statement instanceof TruncateStatement || statement instanceof MaintenanceStatement
