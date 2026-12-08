@@ -32,3 +32,7 @@ INSERT INTO customers AS c (id, email, name, country, created_at) VALUES (3, 'cy
 INSERT INTO customers (id, email, name, country, created_at) VALUES (1, 'ada2@example.com', 'Ada', 'UK', '2024-01-01 00:00:00')
 --@ upsert-16 SAME
 INSERT INTO customers (id, email, name, country, created_at) VALUES (40, 'ada@example.com', 'Ada', 'UK', '2024-01-01 00:00:00')
+--@ upsert-17 SAME
+INSERT INTO customers (id, email, name, country, created_at) VALUES (1, 'ada@example.com', 'Ada X', 'UK', '2024-01-01 00:00:00') ON CONFLICT (id) DO UPDATE SET (name, country) = (EXCLUDED.name, 'ZZ') RETURNING id, name, country
+--@ upsert-18 SAME
+INSERT INTO customers (id, email, name, country, created_at) VALUES (31, 'bo@example.com', 'Bo Again', 'DE', '2024-01-01 00:00:00') ON CONFLICT (email) DO UPDATE SET (name, country) = ROW(EXCLUDED.name || '!', EXCLUDED.country) RETURNING id, name, country

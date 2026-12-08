@@ -625,11 +625,7 @@ final class AstBuilder {
     final List<UpdateStatement.Assignment> assignments = new ArrayList<>();
     Expression where = null;
     if (context.action instanceof ConflictUpdateContext update) {
-      for (final SetClauseContext item : update.items) {
-        if (!(item instanceof SetSingleContext single))
-          throw Diagnostics.notSupported("A multiple-column assignment", item.getStart());
-        assignments.add(new UpdateStatement.Assignment(position(single.getStart()), name(single.column), writeValue(single.value)));
-      }
+      assignments.addAll(assignments(update.items));
       if (update.condition != null)
         where = expression(update.condition);
       if (target.isEmpty() && constraint == null)
@@ -638,13 +634,36 @@ final class AstBuilder {
     return new InsertStatement.OnConflict(position(context.getStart()), target, constraint, assignments, where);
   }
 
+  /**
+   * The assignments of a SET list: {@code a = v} is one, and {@code (a, b) = (x, y)} or {@code (a, b) = ROW(x, y)} is one for each
+   * column, in order (fork issue #487). Every value is read from the row as it was, as with separate assignments. A list of values
+   * of another length is {@code 42601}, as in PostgreSQL; a single column needs {@code ROW}. The subquery form is refused.
+   */
+  private List<UpdateStatement.Assignment> assignments(final List<SetClauseContext> items) {
+    final List<UpdateStatement.Assignment> out = new ArrayList<>();
+    for (final SetClauseContext item : items) {
+      if (item instanceof SetSingleContext single)
+        out.add(new UpdateStatement.Assignment(position(single.getStart()), name(single.column), writeValue(single.value)));
+      else if (item instanceof SetRowContext row) {
+        if (row.values.size() == 1 && row.ROW() == null)
+          throw new PostgreSQLFeatureNotSupportedException(
+              "source for a multiple-column UPDATE item must be a sub-SELECT or ROW() expression (" + position(row.getStart()) + ")",
+              "Write one value for each column, as in SET (a, b) = (1, 2), or ROW(1) for a single column");
+        if (row.columns.size() != row.values.size())
+          throw Diagnostics.syntaxError(row.columns.size() > row.values.size()
+              ? "source for a multiple-column UPDATE item has too few columns"
+              : "source for a multiple-column UPDATE item has too many columns", row.getStart());
+        for (int i = 0; i < row.columns.size(); i++)
+          out.add(new UpdateStatement.Assignment(position(row.getStart()), name(row.columns.get(i)), writeValue(row.values.get(i))));
+      } else
+        throw Diagnostics.notSupported("A multiple-column assignment", item.getStart());
+    }
+    return out;
+  }
+
   private UpdateStatement update(final UpdateStmtContext context) {
     final List<UpdateStatement.Assignment> assignments = new ArrayList<>();
-    for (final SetClauseContext item : context.items) {
-      if (!(item instanceof SetSingleContext single))
-        throw new IllegalStateException("A multiple-column assignment should have been refused");
-      assignments.add(new UpdateStatement.Assignment(position(single.getStart()), name(single.column), writeValue(single.value)));
-    }
+    assignments.addAll(assignments(context.items));
     final List<TableReference> from = new ArrayList<>();
     for (final TableRefContext table : context.fromItems)
       from.add(tableReference(table));
@@ -687,11 +706,7 @@ final class AstBuilder {
       final MergeStatement.Action built;
       if (action instanceof MergeUpdateContext update) {
         final List<UpdateStatement.Assignment> assignments = new ArrayList<>();
-        for (final SetClauseContext item : update.items) {
-          if (!(item instanceof SetSingleContext single))
-            throw Diagnostics.notSupported("A multiple-column assignment", item.getStart());
-          assignments.add(new UpdateStatement.Assignment(position(single.getStart()), name(single.column), writeValue(single.value)));
-        }
+        assignments.addAll(assignments(update.items));
         built = new MergeStatement.Update(assignments);
       } else if (action instanceof MergeDeleteContext) {
         built = new MergeStatement.Delete();
