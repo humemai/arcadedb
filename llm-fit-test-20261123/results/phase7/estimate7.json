@@ -1,0 +1,50 @@
+{
+ "samples": 3,
+ "calls_per_cell": 324,
+ "mean_input_tokens": {
+  "pg": 2083,
+  "sql": 888,
+  "sql_doc": 2029,
+  "cypher": 866
+ },
+ "output_tokens_per_call": {
+  "A": 450,
+  "B": 1200
+ },
+ "cells": {
+  "claude-haiku-5-5|pg": {
+   "A": 0.1404,
+   "B": 0.2619
+  },
+  "claude-haiku-5-5|sql": {
+   "A": 0.1017,
+   "B": 0.2232
+  },
+  "claude-haiku-5-5|sql_doc": {
+   "A": 0.1386,
+   "B": 0.2601
+  },
+  "claude-haiku-5-5|cypher": {
+   "A": 0.101,
+   "B": 0.2225
+  },
+  "claude-sonnet-5-5|pg": {
+   "A": 2.8078,
+   "B": 5.2378
+  },
+  "claude-sonnet-5-5|sql": {
+   "A": 2.0334,
+   "B": 4.4634
+  },
+  "claude-sonnet-5-5|sql_doc": {
+   "A": 2.7728,
+   "B": 5.2028
+  },
+  "claude-sonnet-5-5|cypher": {
+   "A": 2.0192,
+   "B": 4.4492
+  }
+ },
+ "sum_A": 10.115,
+ "sum_B": 20.321
+}

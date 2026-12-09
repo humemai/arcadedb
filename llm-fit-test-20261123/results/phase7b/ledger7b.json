@@ -1,0 +1,25 @@
+{
+ "phase": "7b",
+ "cap_usd": 3.0,
+ "spent_usd": 0.684135,
+ "cell_caps": {
+  "claude-haiku-5-5|pg": 0.2619,
+  "claude-sonnet-5-5|pg": 5.2378
+ },
+ "entries": [
+  {
+   "cell": "claude-haiku-5-5|pg",
+   "runs": 324,
+   "in": 14580,
+   "out": 92015,
+   "usd": 0.054753
+  },
+  {
+   "cell": "claude-sonnet-5-5|pg",
+   "runs": 324,
+   "in": 14580,
+   "out": 45432,
+   "usd": 0.629382
+  }
+ ]
+}
