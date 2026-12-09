@@ -131,4 +131,20 @@ class TimeAndTextFunctionTest extends TestHelper {
     assertThat(sqlState("SELECT chr(55296)")).isEqualTo("54000");
     assertThat(sqlState("SELECT chr(1114112)")).isEqualTo("54000");
   }
+
+  /** Fork issue #557: SQLSTATEs of PostgreSQL 18.7 for a stride that is no stride, and for an hour on the 12-hour clock. */
+  @Test
+  void dateBinStrideAndTwelveHourClockSqlStates() {
+    for (final String type : new String[] { "timestamp", "timestamptz" }) {
+      assertThat(sqlState("SELECT date_bin('0 days'::interval, '2024-02-01'::" + type + ", '2024-01-01'::" + type + ")"))
+          .as(type + " zero stride").isEqualTo("22008");
+      assertThat(sqlState("SELECT date_bin('-2 days'::interval, '2024-02-01'::" + type + ", '2024-01-01'::" + type + ")"))
+          .as(type + " negative stride").isEqualTo("22008");
+      assertThat(sqlState("SELECT date_bin('200000000 days'::interval, '2024-02-01'::" + type + ", '2024-01-01'::" + type + ")"))
+          .as(type + " stride that overflows").isEqualTo("22008");
+      assertThat(sqlState("SELECT date_bin('1 month'::interval, '2024-02-01'::" + type + ", '2024-01-01'::" + type + ")"))
+          .as(type + " month stride").isEqualTo("0A000");
+    }
+    assertThat(sqlState("SELECT to_timestamp('2016-06-13 15:50:55', 'YYYY-MM-DD HH:MI:SS')")).isEqualTo("22007");
+  }
 }
