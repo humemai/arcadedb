@@ -548,8 +548,11 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         // (fork issue #339)
         final boolean message = active && !state.open && Boolean.TRUE.equals(transaction.getAttachment(MESSAGE));
         final boolean followed = active && Boolean.TRUE.equals(transaction.getAttachment(FOLLOWED));
-        final boolean aside = active && !state.open && (transaction.isImplicit() || message)
-            && drop.kind() == DropStatement.Kind.TABLE && (message || followed || transaction.hasChanges());
+        // a table dropped in a transaction block that the caller opened is set aside the same way: COMMIT drops it, ROLLBACK
+        // gives it back with its rows, as in PostgreSQL (fork issue: DROP TABLE in a block)
+        final boolean block = active && (state.open || !transaction.isImplicit());
+        final boolean aside = active && drop.kind() == DropStatement.Kind.TABLE && (block
+            || (transaction.isImplicit() || message) && (message || followed || transaction.hasChanges()));
         // the schema is not transactional, and a rollback could not bring dropped rows back (fork issue #230); a transaction
         // that a server opened around one request is not a block, unless it has changes of its own
         if (active && !aside && (state.open || !transaction.isImplicit() || transaction.hasChanges()))

@@ -2310,15 +2310,8 @@ public class SelectPlanner {
         // PostgreSQL 18 has no max or min of a uuid
         if (!Comparison.isComparable(argumentType) || argumentType == PgType.UUID)
           throw PostgreSQLEvaluationException.noFunction(name, argumentType);
-        // the largest record id is not the newest row, which is what max of a key means (fork issue #240)
-        final String ids = inputCompiler.recordIdColumn(call.args().get(0));
-        if (ids != null)
-          throw new PostgreSQLFeatureNotSupportedException(
-              name + " of " + ids + ", which holds record ids, is not supported by the postgresql language: record ids have no"
-                  + " creation order",
-              "For the newest or the oldest row, order by a column that grows with each row, such as an id bigserial PRIMARY KEY"
-                  + " or a creation time. To pick one row of each group, number the rows with row_number() OVER (PARTITION BY"
-                  + " ... ORDER BY ...)");
+        // a record id is a text, so its largest and smallest are those of a text, in the code point order of every text of this
+        // language (a record id is not the newest row, which max of a key means to many agents: that is the id they declared)
         result = argumentType.isString() ? PgType.TEXT : argumentType;
         break;
       }

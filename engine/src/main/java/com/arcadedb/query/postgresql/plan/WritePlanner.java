@@ -512,7 +512,7 @@ public final class WritePlanner {
         if (shape.columns().stream().anyMatch(field -> "excluded".equals(field.relation())))
           scope = scope.ambiguous("excluded");
         final ExpressionCompiler compiler = new ExpressionCompiler(scope, parameters);
-        set = setList(clause.assignments(), table, compiler);
+        set = setList(clause.assignments(), table, compiler, false);
         where = clause.where() == null ? null : compiler.compileCondition(clause.where(), "WHERE");
       }
       text = "ON CONFLICT" + (target.isEmpty() ? "" : " (" + String.join(", ", target.stream().map(Column::name).toList()) + ")")
@@ -632,7 +632,8 @@ public final class WritePlanner {
   private record SetList(List<Column> columns, List<Evaluable> values, List<PgType> types) {
   }
 
-  private SetList setList(final List<UpdateStatement.Assignment> assignments, final Table table, final ExpressionCompiler compiler) {
+  private SetList setList(final List<UpdateStatement.Assignment> assignments, final Table table, final ExpressionCompiler compiler,
+      final boolean movesEnds) {
     final List<Column> columns = new ArrayList<>();
     final List<Evaluable> values = new ArrayList<>();
     final List<PgType> types = new ArrayList<>();
@@ -640,10 +641,11 @@ public final class WritePlanner {
       final Column column = table.column(identifier(assignment.column()));
       if (columns.contains(column))
         throw new PostgreSQLEvaluationException("42601", "multiple assignments to the same column \"" + column.name() + "\"");
-      if (column.kind() == Column.Kind.SOURCE || column.kind() == Column.Kind.TARGET)
+      final boolean end = column.kind() == Column.Kind.SOURCE || column.kind() == Column.Kind.TARGET;
+      if (end && !movesEnds)
         throw new PostgreSQLFeatureNotSupportedException("UPDATE of the column " + column.name() + " of the edge table " + table.name()
-            + " is not supported: delete the edge and insert it again (" + assignment.position() + ")");
-      if ((column.isSynthetic() || column.isGeneratedAlways()) && !assignment.value().isDefault())
+            + " is not supported in ON CONFLICT DO UPDATE: use a plain UPDATE (" + assignment.position() + ")");
+      if (!end && (column.isSynthetic() || column.isGeneratedAlways()) && !assignment.value().isDefault())
         throw new PostgreSQLEvaluationException("428C9", "column \"" + column.name() + "\" can only be updated to DEFAULT. Detail: Column \""
             + column.name() + "\" is an identity column defined as GENERATED ALWAYS.");
       Evaluable value = null;
@@ -1003,7 +1005,7 @@ public final class WritePlanner {
     if (whereClause != null)
       source = selectPlanner.chooseAccessPath(source, whereClause, compiler);
 
-    final SetList assigned = setList(update.assignments(), table, compiler);
+    final SetList assigned = setList(update.assignments(), table, compiler, true);
     final List<Column> columns = assigned.columns();
     final List<Evaluable> values = assigned.values();
     final List<PgType> types = assigned.types();
@@ -1045,8 +1047,26 @@ public final class WritePlanner {
         linkKeys.beforeUpdate(db, changes);
       }
 
+      // the vertices that an edge moves to are found before the first edge is written, so a row that is not there is reported
+      // before anything changes
+      final boolean movesEnds = columns.stream()
+          .anyMatch(column -> column.kind() == Column.Kind.SOURCE || column.kind() == Column.Kind.TARGET);
+      final List<Vertex[]> moved = new ArrayList<>(matches.size());
+      if (movesEnds)
+        for (final Match match : matches)
+          moved.add(endsAfter(db, table, (Edge) match.record(), columns, match.values()));
+
       final List<Object[]> returned = new ArrayList<>();
-      for (final Match match : matches) {
+      for (int i = 0; i < matches.size(); i++) {
+        final Match match = matches.get(i);
+        if (movesEnds && moved.get(i) != null) {
+          final Edge edge = replaceEdge(db, table, (Edge) match.record(), moved.get(i), columns, match.values());
+          if (changes != null)
+            changes.inserted(edge);
+          if (returning.present())
+            returned.add(project(returning, found.rowOf(edge)));
+          continue;
+        }
         final MutableDocument record = match.record().modify();
         final Set<String> changed = applySet(db, table, record, columns, match.values());
         requireValues(table, record);
@@ -1058,6 +1078,60 @@ public final class WritePlanner {
       }
       return answer(db, returning, returned, matches.size(), steps);
     });
+  }
+
+  /**
+   * The two vertices that an edge joins after an {@code UPDATE} sets one of its ends, found as an {@code INSERT} finds the ends of
+   * a new edge. {@code null} when both are the ones it joins now: the row is then changed where it is and keeps its record id.
+   * An end that is set to {@code NULL} or to {@code DEFAULT} (an end has no default) is {@code 23502}.
+   */
+  private Vertex[] endsAfter(final Database db, final Table table, final Edge edge, final List<Column> columns, final Object[] values) {
+    final Vertex[] ends = { edge.getOutVertex(), edge.getInVertex() };
+    for (int i = 0; i < columns.size(); i++) {
+      final Column.Kind kind = columns.get(i).kind();
+      if (kind != Column.Kind.SOURCE && kind != Column.Kind.TARGET)
+        continue;
+      if (values[i] == DEFAULT || values[i] == null)
+        throw notNull(table, columns.get(i).name());
+      ends[kind == Column.Kind.SOURCE ? 0 : 1] = endpoint(db, table, kind, values[i]);
+    }
+    final boolean same = ends[0].getIdentity().equals(edge.getOut()) && ends[1].getIdentity().equals(edge.getIn());
+    return same ? null : ends;
+  }
+
+  /**
+   * An edge cannot change the vertices it joins, so an {@code UPDATE} of an end deletes the edge and makes another between the new
+   * ends in the same transaction, with the properties of the old one and the other values of the {@code SET} list applied. The new
+   * edge has another record id.
+   */
+  private Edge replaceEdge(final Database db, final Table table, final Edge old, final Vertex[] ends, final List<Column> columns,
+      final Object[] values) {
+    final Map<String, Object> properties = new LinkedHashMap<>();
+    for (final String name : old.getPropertyNames())
+      properties.put(name, old.get(name));
+    for (int i = 0; i < columns.size(); i++) {
+      final Column column = columns.get(i);
+      if (column.kind() != Column.Kind.PROPERTY)
+        continue;
+      Object value = values[i];
+      if (value == DEFAULT)
+        value = defaultOf(table, column);
+      else if (value != null)
+        value = toEngine(db, table, column, value);
+      if (value == null)
+        properties.remove(column.property());
+      else
+        properties.put(column.property(), value);
+    }
+    requireValues(table, properties::get);
+    final NewEdge proposal = new NewEdge(null, null, properties);
+    old.delete();
+    checkEdgeKeys(db, table, ends[0], ends[1], proposal);
+    try {
+      return createEdge(db, table, ends[0], ends[1], proposal);
+    } catch (final DuplicatedKeyException e) {
+      throw WriteErrors.translate(e, db);
+    }
   }
 
   // ------------------------------------------------------------------------------------------------ DELETE

@@ -82,7 +82,7 @@ public final class PostgreSQLHints {
     rule("FULL JOIN", "Join on an equality of two columns of one type");
     // writes
     rule("ON CONFLICT on the lightweight edge table", "Select the row first, then UPDATE it or INSERT a new one");
-    rule("of the edge table", "Delete the row and insert it again with the new ends");
+    rule("of the edge table", "Use a plain UPDATE of the ends, which moves the edge, or delete the row and insert it again");
     rule("UPDATE ... FROM on the edge table", "Delete the rows and insert them again");
     rule("RETURNING with UPDATE ... FROM", "Leave RETURNING out and SELECT the rows after the UPDATE");
     rule("UPDATE ... FROM needs the record id column", "Run one UPDATE for each row, with the values as parameters");
