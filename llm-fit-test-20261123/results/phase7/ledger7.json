@@ -1,0 +1,108 @@
+{
+ "phase": 7,
+ "cap_usd": 21.0,
+ "spent_usd": 2.530596,
+ "cell_caps": {
+  "claude-haiku-5-5|pg": 0.2619,
+  "claude-haiku-5-5|sql": 0.2232,
+  "claude-haiku-5-5|sql_doc": 0.2601,
+  "claude-haiku-5-5|cypher": 0.2225,
+  "claude-sonnet-5-5|pg": 5.2378,
+  "claude-sonnet-5-5|sql": 4.4634,
+  "claude-sonnet-5-5|sql_doc": 5.2028,
+  "claude-sonnet-5-5|cypher": 4.4492
+ },
+ "entries": [
+  {
+   "cell": "smoke|claude-haiku-5-5|pg",
+   "runs": 4,
+   "in": 8332,
+   "out": 1693,
+   "usd": 0.001679
+  },
+  {
+   "cell": "smoke|claude-haiku-5-5|sql",
+   "runs": 4,
+   "in": 3552,
+   "out": 2341,
+   "usd": 0.001526
+  },
+  {
+   "cell": "smoke|claude-haiku-5-5|sql_doc",
+   "runs": 4,
+   "in": 8116,
+   "out": 1842,
+   "usd": 0.001732
+  },
+  {
+   "cell": "smoke|claude-haiku-5-5|cypher",
+   "runs": 4,
+   "in": 3464,
+   "out": 975,
+   "usd": 0.000834
+  },
+  {
+   "cell": "cachecheck|claude-sonnet-5-5|pg",
+   "runs": 2,
+   "in": 36,
+   "out": 51,
+   "usd": 0.006074
+  },
+  {
+   "cell": "claude-haiku-5-5|pg",
+   "runs": 324,
+   "in": 14580,
+   "out": 95093,
+   "usd": 0.056292
+  },
+  {
+   "cell": "claude-haiku-5-5|sql",
+   "runs": 324,
+   "in": 14580,
+   "out": 126889,
+   "usd": 0.067888
+  },
+  {
+   "cell": "claude-haiku-5-5|sql_doc",
+   "runs": 324,
+   "in": 14580,
+   "out": 116820,
+   "usd": 0.066961
+  },
+  {
+   "cell": "claude-haiku-5-5|cypher",
+   "runs": 324,
+   "in": 14580,
+   "out": 76523,
+   "usd": 0.042543
+  },
+  {
+   "cell": "claude-sonnet-5-5|pg",
+   "runs": 324,
+   "in": 14580,
+   "out": 45658,
+   "usd": 0.631642
+  },
+  {
+   "cell": "claude-sonnet-5-5|sql",
+   "runs": 324,
+   "in": 14580,
+   "out": 49803,
+   "usd": 0.58741
+  },
+  {
+   "cell": "claude-sonnet-5-5|sql_doc",
+   "runs": 324,
+   "in": 14580,
+   "out": 46082,
+   "usd": 0.631946
+  },
+  {
+   "cell": "claude-sonnet-5-5|cypher",
+   "runs": 324,
+   "in": 14580,
+   "out": 34646,
+   "usd": 0.434069
+  }
+ ]
+}

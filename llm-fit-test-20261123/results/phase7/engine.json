@@ -1,0 +1,30 @@
+{
+ "jars": "~/build-scratch/pg-llm-arm/art-p6-b16ee4ce0a/jars",
+ "stamp": {
+  "arcadedb_version": "26.12.1-SNAPSHOT (build b16ee4ce0a51/1796821422646/UNKNOWN_BRANCH)",
+  "engine_jar": "~/build-scratch/pg-llm-arm/art-p6-b16ee4ce0a/jars/arcadedb-engine-26.12.1-SNAPSHOT.jar",
+  "engine_jar_sha256": "1c71ac17406e53a73ab163ff651afc9bd92e1e65a7071e58a7d8003fb455e4e9"
+ },
+ "counts": {
+  "Person": 30,
+  "Topic": 12,
+  "Memory": 308,
+  "Fact": 121,
+  "MENTIONS": 356,
+  "ABOUT": 344,
+  "DESCRIBES": 121,
+  "SUPERSEDES": 50
+ },
+ "catalog_source": {
+  "pg": "engine",
+  "identity_reported_by_engine": true,
+  "extended_columns_known": true
+ },
+ "seed": 20261209,
+ "catalog_sha256": {
+  "pg_engine_reported": "f76d3afc039487942dc0aefca41006134c2d8a703cc922c8aed4915ea99657b7",
+  "pg": "f76d3afc039487942dc0aefca41006134c2d8a703cc922c8aed4915ea99657b7",
+  "sql": "6a93c7889d97fa44d5461786d5045d46a974ab281062c22b6eba981ea0e72595",
+  "cypher": "0ab3417dd756e4de57347474617af67c9d7a41021f1557e42828cc7f1c28769d"
+ }
+}

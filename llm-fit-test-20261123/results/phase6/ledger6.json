@@ -1,0 +1,81 @@
+{
+ "phase": 6,
+ "cap_usd": 20.0,
+ "spent_usd": 2.225328,
+ "cell_caps": {
+  "claude-haiku-5-5|pg": 0.236,
+  "claude-haiku-5-5|sql_script": 0.215,
+  "claude-haiku-5-5|cypher": 0.214,
+  "claude-sonnet-5-5|pg": 4.435,
+  "claude-sonnet-5-5|sql_script": 4.094,
+  "claude-sonnet-5-5|cypher": 4.079,
+  "claude-opus-5-5|pg": 8.871,
+  "claude-opus-5-5|sql_script": 8.189,
+  "claude-opus-5-5|cypher": 8.158
+ },
+ "entries": [
+  {
+   "cell": "claude-haiku-5-5|pg|void-duplicate-driver",
+   "runs": 95,
+   "in": 1006,
+   "read": 1142033,
+   "write": 153119,
+   "out": 116031,
+   "usd": 0.088683
+  },
+  {
+   "cell": "claude-haiku-5-5|sql_script",
+   "runs": 86,
+   "in": 1228,
+   "read": 1046771,
+   "write": 183486,
+   "out": 116605,
+   "usd": 0.091825
+  },
+  {
+   "cell": "claude-haiku-5-5|cypher",
+   "runs": 86,
+   "in": 916,
+   "read": 578720,
+   "write": 108120,
+   "out": 76988,
+   "usd": 0.057891
+  },
+  {
+   "cell": "claude-haiku-5-5|pg",
+   "runs": 84,
+   "in": 908,
+   "read": 1031153,
+   "write": 116340,
+   "out": 96928,
+   "usd": 0.073409
+  },
+  {
+   "cell": "claude-sonnet-5-5|pg",
+   "runs": 84,
+   "in": 868,
+   "read": 935287,
+   "write": 64694,
+   "out": 47909,
+   "usd": 0.736083
+  },
+  {
+   "cell": "claude-sonnet-5-5|sql_script",
+   "runs": 84,
+   "in": 944,
+   "read": 579818,
+   "write": 55309,
+   "out": 43941,
+   "usd": 0.637553
+  },
+  {
+   "cell": "claude-sonnet-5-5|cypher",
+   "runs": 84,
+   "in": 802,
+   "read": 443580,
+   "write": 43207,
+   "out": 38590,
+   "usd": 0.539884
+  }
+ ]
+}

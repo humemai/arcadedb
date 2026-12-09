@@ -1,0 +1,29 @@
+{
+ "phase": "6-doc",
+ "cap_usd": 3.0,
+ "spent_usd": 0.778173,
+ "cell_caps": {
+  "claude-haiku-5-5|sql_doc": 0.223,
+  "claude-sonnet-5-5|sql_doc": 4.174
+ },
+ "entries": [
+  {
+   "cell": "claude-haiku-5-5|sql_doc",
+   "runs": 86,
+   "in": 1092,
+   "read": 1333978,
+   "write": 154248,
+   "out": 93809,
+   "usd": 0.079632
+  },
+  {
+   "cell": "claude-sonnet-5-5|sql_doc",
+   "runs": 84,
+   "in": 920,
+   "read": 978025,
+   "write": 63376,
+   "out": 44046,
+   "usd": 0.698541
+  }
+ ]
+}
