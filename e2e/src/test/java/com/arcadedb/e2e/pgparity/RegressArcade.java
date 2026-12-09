@@ -550,6 +550,8 @@ final class RegressArcade implements RegressSubject {
     if (table == null || blocked.containsKey(key))
       return;
     try {
+      // the harness writes rows that a blocked insert gave the reference, and the insert advanced its counters (fork issue #561)
+      setCounters(reference, table);
       if (RegressJudge.rows(reference.rows(table), engineRows(table)) == null)
         return;
       final List<Object[]> values = values(reference, table);
@@ -568,6 +570,23 @@ final class RegressArcade implements RegressSubject {
       touched.clear();
     } catch (final RuntimeException e) {
       block(table, key, e);
+    }
+  }
+
+  /**
+   * Sets each counter of a serial or identity column of the language to where the sequence of the reference stands: the last
+   * value it gave, or the one it starts at while it has given none.
+   */
+  private void setCounters(final RegressDatabase reference, final RegressDatabase.Table table) {
+    final DocumentType type = database().getSchema().getType(table.name());
+    for (final String[] counter : reference.counters(table)) {
+      final Property property = type.getPropertyIfExists(counter[0]);
+      final String key = property == null ? null : Sequences.keyOf(property.getDefaultValueDefinition());
+      if (key != null) {
+        final boolean called = counter[2] != null;
+        Sequences.setValue(database(), key, table.name() + "_" + counter[0] + "_seq",
+            Long.parseLong(called ? counter[2] : counter[1]), called);
+      }
     }
   }
 

@@ -498,6 +498,21 @@ final class RegressDatabase implements AutoCloseable {
     return probe(true, () -> select(sql.toString()));
   }
 
+  /**
+   * The sequences that the serial and identity columns of the table own (fork issue #561), as column, {@code start_value} and
+   * {@code last_value}; the last is {@code null} while the sequence has given no value.
+   */
+  List<String[]> counters(final Table table) {
+    return probe(true, () -> select("SELECT a.attname::text, s.start_value::text, s.last_value::text FROM pg_class c "
+        + "JOIN pg_namespace n ON n.oid = c.relnamespace JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 "
+        + "JOIN pg_depend d ON d.refclassid = 'pg_class'::regclass AND d.refobjid = c.oid AND d.refobjsubid = a.attnum "
+        + "AND d.classid = 'pg_class'::regclass AND d.deptype IN ('a', 'i') "
+        + "JOIN pg_class q ON q.oid = d.objid AND q.relkind = 'S' JOIN pg_namespace m ON m.oid = q.relnamespace "
+        + "JOIN pg_sequences s ON s.schemaname = m.nspname AND s.sequencename = q.relname "
+        + "WHERE n.nspname = '" + table.schema().replace("'", "''") + "' AND c.relname = '" + table.name().replace("'", "''")
+        + "' ORDER BY a.attnum"));
+  }
+
   /** The rows of the table in the normal form of the comparison. */
   List<List<Object>> rows(final Table table) {
     return normalize(textRows(table), table.columns().stream().map(Column::type).toList(), "ISO");

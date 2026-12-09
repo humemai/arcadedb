@@ -44,7 +44,7 @@ class PgRegressSelfIT {
   private static final String FILE       = "self_test";
   private static final int    STATEMENTS = 27;
   private static final String RULES      = "self_test_rules";
-  private static final int    RULE_STATEMENTS = 48;
+  private static final int    RULE_STATEMENTS = 51;
 
   private static RegressServer first;
   private static RegressServer second;
@@ -232,6 +232,10 @@ class PgRegressSelfIT {
     assertBlocked(line(result, "under_refused_set"), "datestyle");
     assertJudged(line(result, "RESET datestyle"));
     assertJudged(line(result, "after_reset"));
+    // a blocked insert into a serial table: the rows come from PostgreSQL, and so does the next value (fork issue #561)
+    assertBlocked(line(result, "INSERT INTO counted"), "the table has a default");
+    assertThat(line(result, "next_counted").verdict()).as(RegressReport.line(line(result, "next_counted")))
+        .isEqualTo(RegressJudge.Verdict.PASSED);
   }
 
   private static RegressRun.Line startingWith(final RegressRun.FileResult result, final String word) {
