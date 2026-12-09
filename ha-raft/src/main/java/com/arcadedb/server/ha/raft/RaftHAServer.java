@@ -396,8 +396,9 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
   // isCrashLoopEscalated() (issue #7622), same reasoning as raftServer above.
   private volatile HealthMonitor             healthMonitor;
   // Periodic Raft snapshot/log-purge trigger (issue #5345). Runs on every node, leader and follower
-  // alike, because each Ratis server purges its own log against its own snapshot index.
-  private          RaftLogCompactionScheduler logCompactionScheduler;
+  // alike, because each Ratis server purges its own log against its own snapshot index. Volatile: the apply thread reads it
+  // to ask for an early checkpoint (issue #12587)
+  private volatile RaftLogCompactionScheduler logCompactionScheduler;
   // Client identity and call-id sequence for the local snapshot-management requests the compaction
   // scheduler issues. A stable ClientId keeps the requests distinguishable in Ratis's logs.
   private final    ClientId                  snapshotClientId      = ClientId.randomId();
@@ -1980,7 +1981,21 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
     sm.setRuntimeJoinDetector(runtimeJoinDetector);
     sm.setLocalDropVerbs(localDropVerbs);
     sm.shareRestoreHolds(databasesHeldForRestore);
+    // The entry-count checkpoints are taken on the compaction scheduler's thread, early pass first, ahead of the Ratis
+    // auto-trigger that would take them on the apply thread (issue #12587)
+    sm.setEarlyCheckpointWake(configuration.getValueAsLong(GlobalConfiguration.HA_SNAPSHOT_THRESHOLD), this::requestEarlyCheckpoint);
     return sm;
+  }
+
+  /**
+   * Hands an early checkpoint the apply path asked for to the compaction scheduler (issue #12587).
+   *
+   * @return false while the scheduler is not running (the startup replay, a shutdown), so the apply path asks again with
+   * the next entry
+   */
+  private boolean requestEarlyCheckpoint(final long creationGap) {
+    final RaftLogCompactionScheduler scheduler = logCompactionScheduler;
+    return scheduler != null && scheduler.requestEarlyCheckpoint(creationGap);
   }
 
   /**
@@ -4162,7 +4177,10 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
 
   /** As {@link #ensureLinearizableRead()}, scoped to the database the read targets (issue #6760). */
   public void ensureLinearizableRead(final String databaseName) {
-    final long readIndex = appliedWaits.fetchReadIndex(true);
+    // Bounded by the quorum timeout, like the wait below (so the read gives up after at most twice that): the shared Raft
+    // client retries up to 60 times when no leader answers, which kept the request for over a minute (issue #11739 bounded
+    // the other ReadIndex caller the same way)
+    final long readIndex = appliedWaits.fetchReadIndex(true, quorumTimeout);
     if (!isLeader())
       throw new ReplicationException("Lost leadership after ReadIndex confirmation");
     // LINEARIZABLE: a timeout MUST throw (HTTP 503) - never silently degrade to a stale read. A removal from the
@@ -4184,7 +4202,7 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
 
   /** As {@link #ensureLinearizableFollowerRead()}, scoped to the database the read targets (issue #6760). */
   public void ensureLinearizableFollowerRead(final String databaseName) {
-    final long readIndex = appliedWaits.fetchReadIndex(false);
+    final long readIndex = appliedWaits.fetchReadIndex(false, quorumTimeout);
     // LINEARIZABLE: a timeout MUST throw (HTTP 503) - never silently degrade to a stale read. A removal from the
     // configuration during the wait refuses the read at once (issue #9606)
     waitForAppliedIndexForRead(databaseName, readIndex, Database.READ_CONSISTENCY.LINEARIZABLE);
