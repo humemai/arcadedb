@@ -340,12 +340,8 @@ public final class JsonPath {
           case 'r' -> out.append('\r');
           case 't' -> out.append('\t');
           case 'v' -> out.append('\u000B');
-          case 'u' -> {
-            if (at + 4 > text.length())
-              throw syntax();
-            out.append((char) Integer.parseInt(text.substring(at, at + 4), 16));
-            at += 4;
-          }
+          case 'u' -> at = unicodeEscape(out, at - 2);
+          case 'x' -> at = hexEscape(out, at - 2);
           default -> out.append(c);
           }
         } else
@@ -355,6 +351,79 @@ public final class JsonPath {
         throw new PostgreSQLEvaluationException("42601", "unterminated quoted string at end of jsonpath input");
       at++;
       return out.toString();
+    }
+
+    private static boolean hex(final String text, final int index) {
+      return index < text.length() && Character.digit(text.charAt(index), 16) >= 0 && text.charAt(index) < 128;
+    }
+
+    /** A hex escape: exactly two hexadecimal digits, as PostgreSQL scans it. Returns the position after the escape. */
+    private int hexEscape(final StringBuilder out, final int start) {
+      int end = start + 2;
+      while (end < start + 4 && hex(text, end))
+        end++;
+      if (end - start < 4)
+        throw new PostgreSQLEvaluationException("42601", "invalid hexadecimal character sequence at or near \""
+            + text.substring(start, end) + "\" of jsonpath input");
+      appendCodePoint(out, Integer.parseInt(text.substring(start + 2, end), 16));
+      return end;
+    }
+
+    /** A Unicode escape: four digits, or one to six digits in braces; a high surrogate must be followed by a low one. */
+    private int unicodeEscape(final StringBuilder out, final int start) {
+      final int[] end = new int[1];
+      int code = unicodeValue(start, end);
+      if (Character.isLowSurrogate((char) code) && code <= 0xFFFF && code >= 0xDC00)
+        throw surrogate();
+      if (code >= 0xD800 && code <= 0xDBFF) {
+        if (!text.startsWith("\\u", end[0]))
+          throw surrogate();
+        final int low = unicodeValue(end[0], end);
+        if (low < 0xDC00 || low > 0xDFFF)
+          throw surrogate();
+        code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+      }
+      appendCodePoint(out, code);
+      return end[0];
+    }
+
+    private int unicodeValue(final int start, final int[] end) {
+      int i = start + 2;
+      final int digits;
+      if (i < text.length() && text.charAt(i) == '{') {
+        i++;
+        int n = 0;
+        while (n < 6 && hex(text, i + n))
+          n++;
+        i += n;
+        if (n == 0 || i >= text.length() || text.charAt(i) != '}')
+          throw new PostgreSQLEvaluationException("42601", "invalid Unicode escape sequence at or near \""
+              + text.substring(start, i) + "\" of jsonpath input");
+        end[0] = i + 1;
+        final long value = Long.parseLong(text.substring(i - n, i), 16);
+        if (value > 0x10FFFF)
+          throw new PostgreSQLEvaluationException("42601", "invalid Unicode code point");
+        return (int) value;
+      }
+      int n = 0;
+      while (n < 4 && hex(text, i + n))
+        n++;
+      if (n < 4)
+        throw new PostgreSQLEvaluationException("42601", "invalid Unicode escape sequence at or near \""
+            + text.substring(start, i + n) + "\" of jsonpath input");
+      end[0] = i + 4;
+      return Integer.parseInt(text.substring(i, i + 4), 16);
+    }
+
+    private static void appendCodePoint(final StringBuilder out, final int code) {
+      if (code == 0)
+        throw new PostgreSQLEvaluationException("22P05", "unsupported Unicode escape sequence: \\u0000 cannot be converted to text.");
+      out.appendCodePoint(code);
+    }
+
+    private static PostgreSQLEvaluationException surrogate() {
+      return new PostgreSQLEvaluationException("22P02",
+          "invalid input syntax for type jsonpath: Unicode low surrogate must follow a high surrogate.");
     }
 
     private String key() {

@@ -172,4 +172,27 @@ class JsonPathTest extends TestHelper {
     for (final String path : List.of("lax $.topics.size()", "$.score.type()", "$.topics[0 to 1]", "$.page + 1"))
       assertThat(refusal("SELECT jsonb_path_query_first(metadata, '" + path + "') AS v" + id2)).as(path).startsWith("0A000 ");
   }
+
+  /** Fork issue #563: a bad escape in a quoted jsonpath string crashed with NumberFormatException; answers are PostgreSQL 18.7's. */
+  @Test
+  void escapesInQuotedStrings() {
+    // the 7 statements of regression files jsonpath and jsonpath_encoding
+    assertThat(rows("select jsonb_path_query('null', '\"\\x50\\u0067\\u{53}\\u{051}\\u{00004C}\"') AS v")).containsExactly("\"PgSQL\"");
+    assertThat(rows("select jsonb_path_query('null', '\"\\u0041\\x42\\u{43}\\ud83d\\ude00\\u{1F600}\"') AS v")).containsExactly("\"ABC\uD83D\uDE00\uD83D\uDE00\"");
+    assertThat(refusal("SELECT '\"\\u000g\"'::jsonpath")).isEqualTo("42601 invalid Unicode escape sequence at or near \"\\u000\" of jsonpath input");
+    assertThat(refusal("SELECT '$.\"\\u000g\"'::jsonpath")).isEqualTo("42601 invalid Unicode escape sequence at or near \"\\u000\" of jsonpath input");
+    assertThat(refusal("SELECT '\"\\u00\"'::jsonpath")).startsWith("42601 invalid Unicode escape sequence at or near \"\\u00\" ");
+    assertThat(refusal("SELECT '\"\\u{}\"'::jsonpath")).startsWith("42601 invalid Unicode escape sequence at or near \"\\u{\" ");
+    assertThat(refusal("SELECT '\"\\u{1F600\"'::jsonpath")).startsWith("42601 invalid Unicode escape sequence at or near \"\\u{1F600\" ");
+    assertThat(refusal("SELECT '\"\\u{0000000000}\"'::jsonpath")).startsWith("42601 invalid Unicode escape sequence at or near \"\\u{000000\" ");
+    assertThat(refusal("SELECT '\"\\u+123\"'::jsonpath")).startsWith("42601 invalid Unicode escape sequence at or near \"\\u\" ");
+    assertThat(refusal("SELECT '\"\\x5\"'::jsonpath")).startsWith("42601 invalid hexadecimal character sequence at or near \"\\x5\" ");
+    assertThat(refusal("SELECT '\"\\x\"'::jsonpath")).startsWith("42601 invalid hexadecimal character sequence at or near \"\\x\" ");
+    assertThat(refusal("SELECT '\"\\u{110000}\"'::jsonpath")).isEqualTo("42601 invalid Unicode code point");
+    assertThat(refusal("SELECT '\"\\ud83d\"'::jsonpath")).startsWith("22P02 ");
+    assertThat(refusal("SELECT '\"\\ude00\"'::jsonpath")).startsWith("22P02 ");
+    assertThat(refusal("SELECT '\"\\ud83d\\u0041\"'::jsonpath")).startsWith("22P02 ");
+    assertThat(refusal("SELECT '\"\\u0000\"'::jsonpath")).startsWith("22P05 ");
+    assertThat(refusal("SELECT '\"\\x00\"'::jsonpath")).startsWith("22P05 ");
+  }
 }
