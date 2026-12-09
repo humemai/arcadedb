@@ -1,6 +1,7 @@
 """make_prereg.py   Writes PREREG.md of the pg15 kit from the files of the kit (pins, sums, hashes are computed here, never typed).
 uv run --no-project --python 3.12 python make_prereg.py"""
 import hashlib
+import os
 import re
 from pathlib import Path
 
@@ -30,7 +31,7 @@ def read(name):
     return p.read_text().strip() if p.exists() else f"(missing: {name})"
 
 
-laptop_jar = "/home/tk/engine-builds-laptop/pg15/b16ee4ce0a51c6b7fc1a2b948f846af284b55556/arcadedb-engine-26.12.1-SNAPSHOT.jar"
+laptop_jar = "$HOME/engine-builds-laptop/pg15/b16ee4ce0a51c6b7fc1a2b948f846af284b55556/arcadedb-engine-26.12.1-SNAPSHOT.jar"
 rows = "\n".join(f"| `{f}` | `{sha(ST / f / 'SHA256SUMS')[:12]}` | `{sha(ST / f / 'SHA256SUMS')}` | {cfg(f, 'PG13_PG_IMAGE').split('@')[0]}@{cfg(f, 'PG13_PG_IMAGE').split('@')[-1][:19]} |" for f in FOLD)
 pg13_quote = section(R / "registered/pg13-head8-amendment-7182998734.md", "> For each pair", "</details>")
 pg14_read = section(R / "registered/pg14-prereg-7131964030.md", "## Answers before any timing", "## What runs and what it costs")
@@ -44,7 +45,7 @@ Written 2026-12-09, before any timed run, for fork humemai/arcadedb issue #13 (c
 | --- | --- |
 | engine | fork `humemai/arcadedb`, branch `feat/postgresql-prototype`, commit `b16ee4ce0a51c6b7fc1a2b948f846af284b55556` (source tree `{cfg('pg15-pairs', 'PG13_ENGINE_SOURCE_TREE')}`), the same commit for all five studies |
 | jar on the mini | `~/engine-builds/pg15/b16ee4ce0a51c6b7fc1a2b948f846af284b55556/arcadedb-engine-26.12.1-SNAPSHOT.jar`, sha256 `{cfg('pg15-pairs', 'PG13_ENGINE_JAR_SHA256')}` (written by `make_pins.py` after the build on the mini; until then `<PIN-ME>` and every `run_ab.sh` refuses) |
-| jar of the laptop rehearsal (never a result) | `{laptop_jar}`, sha256 `{sha(laptop_jar) if Path(laptop_jar).exists() else '?'}`, built in the same image and with the same command as the mini build (`build/build_engine_laptop.sh`) |
+| jar of the laptop rehearsal (never a result) | `{laptop_jar}`, sha256 `{sha(os.path.expandvars(laptop_jar)) if Path(os.path.expandvars(laptop_jar)).exists() else '?'}`, built in the same image and with the same command as the mini build (`build/build_engine_laptop.sh`) |
 | build recipe | JDK 21 image `eclipse-temurin@sha256:92a2a4d7a928d057e7bd999c418d66c26a34eb9a0442f3ab67721c3f88110b2d`, `./mvnw -T 4 -pl engine -am -DskipTests clean package`, `-Dmaven.buildNumber.revisionOnScmFailure=b16ee4ce0a51`, `git archive` tree only; inputs in `build/` (`SHA256SUMS`, `SOURCES.txt`, `build_engine.sh`, `src-head9.tgz`) |
 | PostgreSQL reference | PostgreSQL 18.7, `postgres@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328` for parts 1 to 3 and the distribution part; `pgvector/pgvector@sha256:63e9cea029fb69c2afb405eadc3e39e40d0619028d7745d203c04fd3352d3f2d` (PostgreSQL 18.7 with the vector extension) for part 4, whose fixed shapes need it |
 | wheel and Python | `arcadedb-jvm=={cfg('pg15-pairs', 'PG13_WHEEL_VERSION')}` (its JRE and every jar except the engine), Python {cfg('pg15-pairs', 'PG13_PYTHON')}, as in pg13 and pg14 |

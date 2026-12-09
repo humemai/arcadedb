@@ -8,7 +8,7 @@ Written 2026-12-09, before any timed run, for fork humemai/arcadedb issue #13 (c
 | --- | --- |
 | engine | fork `humemai/arcadedb`, branch `feat/postgresql-prototype`, commit `b16ee4ce0a51c6b7fc1a2b948f846af284b55556` (source tree `<PIN-ME>`), the same commit for all five studies |
 | jar on the mini | `~/engine-builds/pg15/b16ee4ce0a51c6b7fc1a2b948f846af284b55556/arcadedb-engine-26.12.1-SNAPSHOT.jar`, sha256 `<PIN-ME>` (written by `make_pins.py` after the build on the mini; until then `<PIN-ME>` and every `run_ab.sh` refuses) |
-| jar of the laptop rehearsal (never a result) | `/home/tk/engine-builds-laptop/pg15/b16ee4ce0a51c6b7fc1a2b948f846af284b55556/arcadedb-engine-26.12.1-SNAPSHOT.jar`, sha256 `3ee822af41eed98b4964bafb969fcb56b71330fbc375600411bbe5844410609d`, built in the same image and with the same command as the mini build (`build/build_engine_laptop.sh`) |
+| jar of the laptop rehearsal (never a result) | `$HOME/engine-builds-laptop/pg15/b16ee4ce0a51c6b7fc1a2b948f846af284b55556/arcadedb-engine-26.12.1-SNAPSHOT.jar`, sha256 `3ee822af41eed98b4964bafb969fcb56b71330fbc375600411bbe5844410609d`, built in the same image and with the same command as the mini build (`build/build_engine_laptop.sh`) |
 | build recipe | JDK 21 image `eclipse-temurin@sha256:92a2a4d7a928d057e7bd999c418d66c26a34eb9a0442f3ab67721c3f88110b2d`, `./mvnw -T 4 -pl engine -am -DskipTests clean package`, `-Dmaven.buildNumber.revisionOnScmFailure=b16ee4ce0a51`, `git archive` tree only; inputs in `build/` (`SHA256SUMS`, `SOURCES.txt`, `build_engine.sh`, `src-head9.tgz`) |
 | PostgreSQL reference | PostgreSQL 18.7, `postgres@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328` for parts 1 to 3 and the distribution part; `pgvector/pgvector@sha256:63e9cea029fb69c2afb405eadc3e39e40d0619028d7745d203c04fd3352d3f2d` (PostgreSQL 18.7 with the vector extension) for part 4, whose fixed shapes need it |
 | wheel and Python | `arcadedb-jvm==26.11.1.post4` (its JRE and every jar except the engine), Python 3.12, as in pg13 and pg14 |
@@ -20,11 +20,11 @@ Folders (each one is a study; its `SHA256SUMS` pins every file):
 
 | study folder | SHA256SUMS sha256 (12) | SHA256SUMS sha256 | PostgreSQL image |
 | --- | --- | --- | --- |
-| `pg15-tpch22` | `26ae0c27ba28` | `26ae0c27ba28bb10b96281b2d8ca414374a014d4f2d2c7160ed0ec35d071728f` | postgres@sha256:64c8b0d31e4a |
-| `pg15-pairs` | `e7503c59ddf3` | `e7503c59ddf3b2b086a21a7d29f865966d507d4e9568ee6be941edb9e0c87c91` | postgres@sha256:64c8b0d31e4a |
+| `pg15-tpch22` | `2ac17f221483` | `2ac17f221483520be655439758aaed5ae3c2b062b4974eca663337a19bda6ea9` | postgres@sha256:64c8b0d31e4a |
+| `pg15-pairs` | `86a81f7a78c8` | `86a81f7a78c8e7da69a2450c672552b046fbc39df87aecfffeeda1a6c011a087` | postgres@sha256:64c8b0d31e4a |
 | `pg15-core` | `5d1d10d7e8b1` | `5d1d10d7e8b1e5bb76868dfb4f3ef36a3962a93588ce7147aa69732eee1206a6` | postgres@sha256:64c8b0d31e4a |
-| `pg15-dist` | `799071bb93ba` | `799071bb93ba67f33d7ad642663ec34c48568f84f31557eb5678e9b063d712cb` | postgres@sha256:64c8b0d31e4a |
-| `pg15-agent` | `39cc004d66ff` | `39cc004d66ff304d3a4f9273c7c27caedaf32a150c26b322e153f175fbc22c5d` | pgvector/pgvector@sha256:63e9cea029fb |
+| `pg15-dist` | `7c1bffe47fdd` | `7c1bffe47fdd9e925c8857f849d979ff9e951cb0e9434caeaa03aa0a7072ff8f` | postgres@sha256:64c8b0d31e4a |
+| `pg15-agent` | `2a831a656870` | `2a831a656870f0a2b07640540bca16dd5415f73b6ca4361ca851761666695d78` | pgvector/pgvector@sha256:63e9cea029fb |
 
 ## The five studies
 

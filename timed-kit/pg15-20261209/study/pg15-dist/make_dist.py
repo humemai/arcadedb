@@ -8,13 +8,14 @@ read15d.py, check_dist.py and this file. run_ab.sh is the pg14 one with the labe
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import shutil
 import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-SRC = Path("/home/tk/build-scratch/pg14-20261128-head6")
+SRC = Path(os.path.expanduser("~/build-scratch/pg14-20261128-head6"))
 VERBATIM = ("pg13lib.py", "pg14lib.py", "backend_arcade.py", "backend_arcade14.py", "backend_pg.py", "backend_pg14.py", "pg_ref_server.sh", "study14.py")
 COMMIT = "b16ee4ce0a51c6b7fc1a2b948f846af284b55556"
 TREE = "{TREE}"

@@ -4,9 +4,9 @@
 set -euo pipefail
 KIT="$(cd "$(dirname "$0")" && pwd)"
 export PG22_LOCAL=1 PG13_HEAP=2g HUMEM_HOST_CPUS=2,3
-export PG13_OUT_ROOT="${PG13_OUT_ROOT:-/home/tk/build-scratch/pg15-tpch22-smoke}"
-export PG13_TPCH_DIR="${PG13_TPCH_DIR:-/home/tk/build-scratch/pg15-tpch-data}"
-export PG22_LOCAL_JAR="${PG22_LOCAL_JAR:-/home/tk/engine-builds-laptop/pg15/b16ee4ce0a51c6b7fc1a2b948f846af284b55556/arcadedb-engine-26.12.1-SNAPSHOT.jar}"
+export PG13_OUT_ROOT="${PG13_OUT_ROOT:-$HOME/build-scratch/pg15-tpch22-smoke}"
+export PG13_TPCH_DIR="${PG13_TPCH_DIR:-$HOME/build-scratch/pg15-tpch-data}"
+export PG22_LOCAL_JAR="${PG22_LOCAL_JAR:-$HOME/engine-builds-laptop/pg15/b16ee4ce0a51c6b7fc1a2b948f846af284b55556/arcadedb-engine-26.12.1-SNAPSHOT.jar}"
 export PG13_TPCH_SF="${PG13_TPCH_SF:-0.01}"
 mkdir -p "$PG13_OUT_ROOT"
 rc=0

@@ -4,8 +4,8 @@
 set -euo pipefail
 KIT="$(cd "$(dirname "$0")" && pwd)"
 export PG22_LOCAL=1 PG13_HEAP=4g HUMEM_HOST_CPUS=2,3 PG22_QUERY_TIMEOUT=600
-export PG13_OUT_ROOT=/home/tk/build-scratch/pg15-tpch22-sf1 PG13_TPCH_DIR=/home/tk/build-scratch/pg15-tpch-data PG13_TPCH_SF=1
-export PG22_LOCAL_JAR=/home/tk/engine-builds-laptop/pg15/b16ee4ce0a51c6b7fc1a2b948f846af284b55556/arcadedb-engine-26.12.1-SNAPSHOT.jar
+export PG13_OUT_ROOT=$HOME/build-scratch/pg15-tpch22-sf1 PG13_TPCH_DIR=$HOME/build-scratch/pg15-tpch-data PG13_TPCH_SF=1
+export PG22_LOCAL_JAR=$HOME/engine-builds-laptop/pg15/b16ee4ce0a51c6b7fc1a2b948f846af284b55556/arcadedb-engine-26.12.1-SNAPSHOT.jar
 mkdir -p "$PG13_OUT_ROOT"
 LABELS=("$@"); [ "${#LABELS[@]}" -gt 0 ] || LABELS=(pg15t-ref pg15t-parity)
 for L in "${LABELS[@]}"; do

@@ -5,6 +5,7 @@ every fixed shape and selected statement is non-empty and single, and SHA256SUMS
 from __future__ import annotations
 
 import hashlib
+import os
 import subprocess
 import sys
 import tempfile
@@ -57,7 +58,7 @@ for line in (HERE / "VENDORED.sha256").read_text().splitlines():
     h, n = line.split()
     ok(sha(HERE / n) == h, f"vendored {n} unchanged")
 for n in ("pg13lib.py", "backend_arcade.py", "backend_pg.py", "pg_ref_server.sh"):
-    p = Path("/home/tk/build-scratch/pg13-20261129-head8") / n
+    p = Path(os.path.expanduser("~/build-scratch/pg13-20261129-head8")) / n
     if p.exists():
         ok(sha(HERE / n) == sha(p), f"{n} is byte for byte that of pg13-20261129-head8")
 tmp = tempfile.mkdtemp()

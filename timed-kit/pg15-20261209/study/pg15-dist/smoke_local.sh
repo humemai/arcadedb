@@ -15,7 +15,7 @@ export PG14_LOCAL=1
 export PG14_LOCAL_JAR="${PG14_LOCAL_JAR:-$HOME/engine-builds-laptop/pg15/b16ee4ce0a51c6b7fc1a2b948f846af284b55556/arcadedb-engine-26.12.1-SNAPSHOT.jar}"
 export PG14_LOCAL_PG_CPUS="$PGC"
 export PG15D_TINY=1
-export PG13_OUT_ROOT="${PG13_OUT_ROOT:-/home/tk/build-scratch/pg15d-smoke}"
+export PG13_OUT_ROOT="${PG13_OUT_ROOT:-$HOME/build-scratch/pg15d-smoke}"
 export OUT="$LABEL"
 mkdir -p "$PG13_OUT_ROOT"
 cd "$KIT"

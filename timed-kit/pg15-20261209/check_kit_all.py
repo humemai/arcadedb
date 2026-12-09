@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import subprocess
 import sys
@@ -19,8 +20,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 ST = ROOT / "study"
 FOLDERS = ("pg15-tpch22", "pg15-pairs", "pg15-core", "pg15-dist", "pg15-agent")
-HEAD8 = Path("/home/tk/build-scratch/pg13-20261129-head8")
-HEAD6 = Path("/home/tk/build-scratch/pg14-20261128-head6")
+HEAD8 = Path(os.path.expanduser("~/build-scratch/pg13-20261129-head8"))
+HEAD6 = Path(os.path.expanduser("~/build-scratch/pg14-20261128-head6"))
 COMMIT = "b16ee4ce0a51c6b7fc1a2b948f846af284b55556"
 CHANGED_PAIRS = {"config.env", "SHA256SUMS", "pg13lib.py", "backend_pg.py", "run_ab.sh", "smoke_local.sh"}
 bad = 0
