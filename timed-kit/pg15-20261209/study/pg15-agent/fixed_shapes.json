@@ -1,0 +1,15 @@
+{"label": "FIXED SHAPES: hand-written by the kit author on 2026-12-09, NOT agent statements. Data: the tables of docs/postgresql-examples.md at the pinned commit (fixed_data/). Each statement is run UNCHANGED on PostgreSQL 18 first; a statement that is refused or differs is reported in the parity table and is not timed or rewritten.",
+ "shapes": [
+  {"id": "f01", "kind": "read", "shape": "window, ROWS frame", "text": "SELECT name, sum(created) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS last_two FROM person ORDER BY name"},
+  {"id": "f02", "kind": "read", "shape": "window, partition and rank", "text": "SELECT id, city, rank() OVER (PARTITION BY city ORDER BY age DESC, id) AS r FROM person ORDER BY id"},
+  {"id": "f03", "kind": "read", "shape": "CTE with running window", "text": "WITH t AS (SELECT city, count(*) AS n FROM person GROUP BY city) SELECT city, n, sum(n) OVER (ORDER BY city) AS running FROM t ORDER BY city"},
+  {"id": "f04", "kind": "read", "shape": "string_agg grouped", "text": "SELECT city, string_agg(name, '+') AS names FROM person GROUP BY city ORDER BY city"},
+  {"id": "f05", "kind": "read", "shape": "array_agg grouped", "text": "SELECT city, array_agg(id) AS ids FROM person GROUP BY city ORDER BY city"},
+  {"id": "f06", "kind": "read", "shape": "jsonb operator, text extract", "text": "SELECT id FROM memory WHERE meta->>'source' = 'chat' ORDER BY id"},
+  {"id": "f07", "kind": "read", "shape": "jsonb operator, containment", "text": "SELECT id FROM memory WHERE meta @> '{\"source\": \"mail\"}' ORDER BY id"},
+  {"id": "f08", "kind": "read", "shape": "vector nearest neighbours, filtered, joined to a table", "text": "SELECT m.id, p.name FROM memory m JOIN person p ON p.id = m.id WHERE p.city = 'Delft' ORDER BY m.embedding <-> '[1,0,0]' LIMIT 2"},
+  {"id": "f09", "kind": "read", "shape": "vector nearest neighbours", "text": "SELECT id, name FROM memory ORDER BY embedding <-> '[1,0,0]' LIMIT 2"},
+  {"id": "f10", "kind": "read", "shape": "correlated subquery", "text": "SELECT p.name FROM person p WHERE EXISTS (SELECT 1 FROM knows k WHERE k.source_id = p.rid) ORDER BY p.name"},
+  {"id": "f11", "kind": "write", "shape": "ON CONFLICT upsert that updates", "text": "INSERT INTO memory (id, name, age) VALUES (1, 'Ada', 37), (4, 'Di', 41) ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, age = EXCLUDED.age", "check": "SELECT id, name, age FROM memory ORDER BY id"},
+  {"id": "f12", "kind": "write", "shape": "ON CONFLICT DO NOTHING", "text": "INSERT INTO memory (id, name, age) VALUES (1, 'Zed', 99), (5, 'Eve', 20) ON CONFLICT (id) DO NOTHING", "check": "SELECT id, name, age FROM memory ORDER BY id"}
+ ]}

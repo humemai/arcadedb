@@ -34,3 +34,7 @@ The laptop runs that set the bands in the memory and the CPU and disk amendments
 ## Left out
 
 The kit READMEs and run sheets (copy, queue, and verify steps for my benchmark host), the generators that wrote these texts, the cost estimate in host hours, and the session handoff notes.
+
+## pg15: TPC-H 22, pairs, core tasks, distributions, memory, agent statements (registered, not run)
+
+Written 2026-12-09 before any timed run, for the same prototype on its head. The text is [`pg15/PREREG.md`](pg15/PREREG.md), the claims are in [`pg15/CLAIMS.md`](pg15/CLAIMS.md), the steps in [`pg15/RUN-ORDER.md`](pg15/RUN-ORDER.md), and the per-study parts in [`pg15/prereg-parts/`](pg15/prereg-parts/). The kit is in [`../timed-kit/pg15-20261209/`](../timed-kit/pg15-20261209/). The engine jar and source tree pins are still `<PIN-ME>` until the build on the mini.

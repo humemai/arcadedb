@@ -1,0 +1,10 @@
+INSERT INTO person (id, name, age, city, created) VALUES (1, 'Ada', 36, 'Delft', 100), (2, 'Bo', 41, 'Delft', 200), (3, 'Cy', 29, 'Leiden', 300), (4, 'Di', 36, 'Leiden', 400), (5, 'Ed', NULL, 'Utrecht', 500);
+CREATE EDGE knows FROM (SELECT FROM person WHERE id = 1) TO (SELECT FROM person WHERE id = 2) SET since = 2019;
+CREATE EDGE knows FROM (SELECT FROM person WHERE id = 1) TO (SELECT FROM person WHERE id = 2) SET since = 2022;
+CREATE EDGE knows FROM (SELECT FROM person WHERE id = 1) TO (SELECT FROM person WHERE id = 3) SET since = 2020;
+CREATE EDGE knows FROM (SELECT FROM person WHERE id = 2) TO (SELECT FROM person WHERE id = 3) SET since = 2021;
+CREATE EDGE knows FROM (SELECT FROM person WHERE id = 3) TO (SELECT FROM person WHERE id = 4) SET since = 2023;
+CREATE EDGE knows FROM (SELECT FROM person WHERE id = 4) TO (SELECT FROM person WHERE id = 1) SET since = 2024;
+CREATE EDGE follows FROM (SELECT FROM person WHERE id = 1) TO (SELECT FROM person WHERE id = 2) SET since = 2019;
+CREATE EDGE follows FROM (SELECT FROM person WHERE id = 1) TO (SELECT FROM person WHERE id = 3) SET since = 2020;
+INSERT INTO memory (id, name, age, city, created, tags, meta, embedding) VALUES (1, 'Ada', 36, 'Delft', 100, ['graph', 'sql'], {"source": "chat", "score": 3}, [1.0, 0.0, 0.0]), (2, 'Bo', 29, 'Delft', 200, ['sql'], {"source": "mail", "score": 5}, [0.0, 1.0, 0.0]), (3, 'Cy', 52, 'Leiden', 300, [], {"source": "chat", "score": 1}, [0.9, 0.1, 0.0]);

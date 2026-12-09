@@ -1,0 +1,27 @@
+PARITY (not timed): the 22 TPC-H queries unchanged on the `postgresql` language against PostgreSQL 18
+query class      engine s  detail
+q01   equal          6.81  4 rows
+q02   equal        153.15  100 rows
+q03   equal          3.75  10 rows
+q04   refused        2.08  ArcadeDBError: Query failed: com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException: out of memory:  | at 1024 MiB join cap: equal 5 rows
+q05   equal          3.99  5 rows
+q06   equal          2.76  1 rows
+q07   refused        0.56  ArcadeDBError: Query failed: com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException: out of memory:  | at 1024 MiB join cap: equal 4 rows
+q08   refused        2.17  ArcadeDBError: Query failed: com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException: out of memory:  | at 1024 MiB join cap: refused ArcadeDBError: Query failed: com.arcadedb.query.postgresql.e
+q09   refused        0.61  ArcadeDBError: Query failed: com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException: out of memory:  | at 1024 MiB join cap: refused ArcadeDBError: Query failed: com.arcadedb.query.postgresql.e
+q10   equal          3.86  20 rows
+q11   equal          1.31  1048 rows
+q12   refused        0.70  ArcadeDBError: Query failed: com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException: out of memory:  | at 1024 MiB join cap: equal 2 rows
+q13   refused        1.36  ArcadeDBError: Query failed: com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException: out of memory:  | at 1024 MiB join cap: equal 42 rows
+q14   equal          3.88  1 rows
+q15   equal          2.31  1 rows
+q16   equal          3.45  18314 rows
+q17   no-reference   365.41  QueryCanceled: canceling statement due to statement timeout
+q18   refused        2.32  ArcadeDBError: Query failed: com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException: out of memory:  | at 1024 MiB join cap: equal 57 rows
+q19   equal          4.79  1 rows
+q20   timeout      600.00  no answer in 600 s
+q21   -         
+q22   equal          1.54  7 rows
+counts {'equal': 12, 'differ': 0, 'refused': 7, 'timeout': 1, 'not-run': 0, 'no-reference': 1}
+
+gates 8 of 8 ok

@@ -1,0 +1,23 @@
+duckdb 2.0.1 tpch extension: texts of tpch_queries() unchanged (strip only), except q01 q06 q14 q19 which are the files of pg13 head8 queries/ (fork corpus tpch.tsv at 132525868a)
+c3c4809b5ddfdabaaf5ca616a9de1eddb800ba11bc9b87d2bbf82e0011d8f67f  q01.sql  fork-corpus
+a2219893f952dd2a2586ab297d909ec2d440faabb5e692f24880158aa6877344  q02.sql  duckdb-2.0.1-tpch_queries()
+1f120d790d4914652cbf3fbc0fa28ed6573e4adee61ae7164a8c3d99b7c6b7fe  q03.sql  duckdb-2.0.1-tpch_queries()
+2a2be89752fc917bc71e1a59168ead9d00d40c40ea0bbe646206e414b372f888  q04.sql  duckdb-2.0.1-tpch_queries()
+495def7debb02ab1def31da07fbc88b4796813b754832ce15d54a35dcb104577  q05.sql  duckdb-2.0.1-tpch_queries()
+76c66232337bdaa2665b5fb45c98d381b347692eb591c466d45a71767020beb4  q06.sql  fork-corpus
+5e8077121a42ca8ebf5ff54e5842a614e839da945b0331e3b63d9ccad2361201  q07.sql  duckdb-2.0.1-tpch_queries()
+948338f54b97a2c49aea15f8c4d609ecf244d00ad7754edcea60b4748504a1ce  q08.sql  duckdb-2.0.1-tpch_queries()
+af90ccbe30ece396209e6627c10c0086ed54208100357922ee404de8bb867e56  q09.sql  duckdb-2.0.1-tpch_queries()
+0b48b00cffa3776b32e67e9041191dea25095e2a952ee5251990b9c8585031ed  q10.sql  duckdb-2.0.1-tpch_queries()
+f313c766fac507c1204fb6f2bacd35719a61a11c0f69601302555150dddeda78  q11.sql  duckdb-2.0.1-tpch_queries()
+3814c9f4b7a476ee894c477d43cedb299603b1ed0f5315790d52839c8da355bf  q12.sql  duckdb-2.0.1-tpch_queries()
+4a4a0b2c5646b2cad8f220a8f4b73ccb9f0acd45542353d63c18a69227bc20a3  q13.sql  duckdb-2.0.1-tpch_queries()
+16b3f1c3c228940e553f3c6a1ad80807ad5ab90eab4f49e34e844c6ae8d66845  q14.sql  fork-corpus
+1cb57383eeff60261a1b4b2a141c71d8672729d743a7dfa74d9a4bcaf69c44d4  q15.sql  duckdb-2.0.1-tpch_queries()
+45085e7672cb1500e625e048156fc55369e7a9bc91fd3647c3f7735a870c3ef8  q16.sql  duckdb-2.0.1-tpch_queries()
+dfc7f00ac8a500c2ac2735b05b41b462bbe4af9ce7cd6c37e42d1bb9df4a02e1  q17.sql  duckdb-2.0.1-tpch_queries()
+8c5076061727d974f96708f0da930fc58843eac297a80c7ad658d64d152a19bb  q18.sql  duckdb-2.0.1-tpch_queries()
+6b7fba1576d32ab92988b9c06662f2b9f0fd071976f6185a67de2b60d60ba84e  q19.sql  fork-corpus
+fa96ad5cb897bf31ec9b96a6b2a0d1f7132e71e2f481321e6db16628bc3e5fd5  q20.sql  duckdb-2.0.1-tpch_queries()
+b29463f30a64e45a795047ee6e557e6c3c1f01fc612acc997873594048e74b59  q21.sql  duckdb-2.0.1-tpch_queries()
+d8ed6332e75f9193391000ba071e17adcf735a2d99c5a4da0f7c13d695ccbd42  q22.sql  duckdb-2.0.1-tpch_queries()
