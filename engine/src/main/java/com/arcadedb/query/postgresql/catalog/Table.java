@@ -233,6 +233,18 @@ public final class Table {
         sourceTable, targetTable, walkFromTables, ends, referencedByKey);
   }
 
+  /** This table as a planner sees it without one column: the test of whether a view still plans (fork issue #555). */
+  Table withoutColumn(final String column) {
+    return new Table(name, kind, documentType, columns.stream().filter(each -> !each.name().equals(column)).toList(), primaryKey,
+        uniqueKeys, foreignKeys, superTables, subTables, edgeStorage, sourceTable, targetTable, walkFromTables, ends, referencedByKey);
+  }
+
+  /** This table without its primary key, which a grouping query may rely on to read the other columns (fork issue #555). */
+  Table withoutPrimaryKey() {
+    return new Table(name, kind, documentType, columns, null, uniqueKeys, foreignKeys, superTables, subTables, edgeStorage,
+        sourceTable, targetTable, walkFromTables, ends, referencedByKey);
+  }
+
   /** What the ends of an edge table declare about keys; no key and nothing broken for every other table. */
   public Ends ends() {
     return ends;
