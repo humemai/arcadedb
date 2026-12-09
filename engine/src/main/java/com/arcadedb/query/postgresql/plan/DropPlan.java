@@ -218,9 +218,9 @@ public final class DropPlan {
   private PostgreSQLResultSet setAside(final Map<String, DocumentType> dropped, final List<Dependency> keys) {
     for (final DocumentType type : dropped.values())
       if (type instanceof EdgeType || !keys.isEmpty() || !declaredKeys(type).isEmpty() || !cascadedViews.isEmpty())
-        throw refused("DROP TABLE of a link table or of a table with a foreign key, followed by other statements of the same"
-                + " message, batch, or pipeline",
-            "A failure of a later statement would not bring back what it drops: send the DROP on its own, in autocommit");
+        throw refused("DROP TABLE of a link table or of a table with a foreign key, in a transaction block or followed by other statements of"
+                + " the same message, batch, or pipeline",
+            "A rollback or a failure of a later statement would not bring back what it drops: send the DROP on its own, in autocommit");
     try {
       // the name is read before the rename, which changes it
       for (final Map.Entry<String, DocumentType> each : dropped.entrySet())
@@ -561,7 +561,7 @@ public final class DropPlan {
   private void requireNothingFollows() {
     if (followed)
       throw refused("DROP " + statement.kind() + " followed by other statements of the same batch or pipeline",
-          "A failure of a later statement would not bring back what it drops: send the DROP on its own, in autocommit");
+          "A rollback or a failure of a later statement would not bring back what it drops: send the DROP on its own, in autocommit");
   }
 
   private static List<ForeignKey> declaredKeys(final DocumentType type) {
