@@ -32,6 +32,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Supplier;
+import java.util.stream.Stream;
 
 /**
  * Runs one regression file and gives each of its statements one verdict (fork issue #119). The file runs twice on PostgreSQL,
@@ -73,6 +74,8 @@ final class RegressRun {
     final Set<String> refusedDefinitions = new HashSet<>();
     /** The settings that change answers, which the server took and the side under test refused (fork issue #261). */
     final Set<String> refusedSettings = new LinkedHashSet<>();
+    /** The tables that a statement the server ran and the side under test refused with {@code 0A000} names, with that statement (fork issue #572). */
+    final Map<String, String> refusedSetups = new LinkedHashMap<>();
 
     FileResult(final String file) {
       this.file = file;
@@ -336,6 +339,11 @@ final class RegressRun {
     // not after a write: the query would run on other contents the second time
     if (entry == null && changed.isEmpty() && numbersTiedRows(database, sql, tokens, expected))
       entry = outOfScope.entry(RegressOutOfScope.TIED_ROWS);
+    // the object that PostgreSQL's refusal rests on was never made here, because the language refused its set-up (fork issue #572)
+    if (entry == null && blocked == null && expected.failed() && DEPENDENT_OBJECTS.equals(expected.sqlState()))
+      blocked = refusedSetupDepended(Stream.concat(uses.stream(), writes.stream()).toList(), result.refusedSetups);
+    if (!expected.failed() && word.equals("drop"))
+      result.refusedSetups.keySet().removeAll(uses);
     if (entry == null && blocked == null)
       blocked = misplaced(database, subject, tokens, before, changed);
     if (entry == null && blocked == null && RegressSql.queriesInformationSchema(tokens)) {
@@ -357,6 +365,8 @@ final class RegressRun {
       final RegressSubject.Answer actual = subject.execute(send, sameData);
       if (!expected.failed() && actual.failed())
         noteRefusal(tokens, result);
+      if (!expected.failed() && RegressJudge.FEATURE_NOT_SUPPORTED.equals(actual.sqlState()))
+        noteRefusedSetup(tokens, uses, writes, result);
       final boolean transaction = TRANSACTION.contains(word);
       // a statement that turns out to write a table which cannot be held is not judged either
       String late = null;
@@ -400,6 +410,7 @@ final class RegressRun {
       "^set (?:session |local )?(extra_float_digits|datestyle|intervalstyle|standard_conforming_strings|bytea_output"
           + "|escape_string_warning|lc_numeric|lc_time|lc_monetary|default_transaction_read_only|transaction_read_only)\\b");
   private static final java.util.regex.Pattern RESETS = java.util.regex.Pattern.compile("^reset (?:session )?(\\S+)");
+  private static final String                   DEPENDENT_OBJECTS = "2BP01";
   private static final String                   READ_ONLY_TRANSACTION = "transaction read only";
 
   /**
@@ -417,6 +428,29 @@ final class RegressRun {
       result.refusedSettings.add(sets.group(1));
     else if (normalized.matches("^(?:begin|start transaction|set transaction)(?: transaction)?(?: .*)? read only\\b.*"))
       result.refusedSettings.add(READ_ONLY_TRANSACTION);
+  }
+
+  /** Remembers the tables that a {@code CREATE} or {@code ALTER} names and the language refused with {@code 0A000} (fork issue #572). */
+  private static void noteRefusedSetup(final List<RegressSql.Token> tokens, final Set<String> uses, final Set<String> writes,
+      final FileResult result) {
+    final String word = RegressSql.firstWord(tokens);
+    if (!word.equals("create") && !word.equals("alter"))
+      return;
+    final String normalized = RegressSql.normalized(tokens);
+    final String statement = normalized.length() > 60 ? normalized.substring(0, 60) + "..." : normalized;
+    for (final String key : Stream.concat(uses.stream(), writes.stream()).toList())
+      result.refusedSetups.putIfAbsent(key, statement);
+  }
+
+  /**
+   * @return why a statement that PostgreSQL refuses because other objects depend on its table is not judged, when the statement
+   *         that makes the dependent object was refused here, else {@code null}
+   */
+  private static String refusedSetupDepended(final List<String> tables, final Map<String, String> refused) {
+    for (final String table : tables)
+      if (refused.containsKey(table))
+        return "depends on " + table + ": the language refused the set-up " + refused.get(table);
+    return null;
   }
 
   /** @return why a statement that calls or names something a refused statement would have made is not judged, else {@code null} */

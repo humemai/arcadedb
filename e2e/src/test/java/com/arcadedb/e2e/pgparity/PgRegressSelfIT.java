@@ -44,7 +44,7 @@ class PgRegressSelfIT {
   private static final String FILE       = "self_test";
   private static final int    STATEMENTS = 27;
   private static final String RULES      = "self_test_rules";
-  private static final int    RULE_STATEMENTS = 51;
+  private static final int    RULE_STATEMENTS = 57;
 
   private static RegressServer first;
   private static RegressServer second;
@@ -236,6 +236,10 @@ class PgRegressSelfIT {
     assertBlocked(line(result, "INSERT INTO counted"), "the table has a default");
     assertThat(line(result, "next_counted").verdict()).as(RegressReport.line(line(result, "next_counted")))
         .isEqualTo(RegressJudge.Verdict.PASSED);
+    // a DROP that PostgreSQL refuses because of an object whose set-up the language refused is blocked, and the row names the
+    // set-up; one whose set-up succeeded (a foreign key) is not blocked for that reason (fork issue #572)
+    assertBlocked(line(result, "DROP TABLE sourced"), "create materialized view stored");
+    assertThat(line(result, "DROP TABLE owner_ok").reason()).doesNotContain("the language refused the set-up");
   }
 
   private static RegressRun.Line startingWith(final RegressRun.FileResult result, final String word) {
