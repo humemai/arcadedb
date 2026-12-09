@@ -181,9 +181,14 @@ final class DateTimeFunctions {
   static LocalDateTime dateBin(final PgInterval stride, final LocalDateTime source, final LocalDateTime origin) {
     if (stride.months() != 0)
       throw PostgreSQLEvaluationException.unsupported("timestamps cannot be binned into intervals containing months or years. Hint: Use a stride in days or less");
-    final long step = stride.days() * 86_400_000_000L + stride.micros();
+    final long step;
+    try {
+      step = Math.addExact(Math.multiplyExact((long) stride.days(), 86_400_000_000L), stride.micros());
+    } catch (final ArithmeticException e) {
+      throw new PostgreSQLEvaluationException("22008", "interval out of range");
+    }
     if (step <= 0)
-      throw new PostgreSQLEvaluationException("22023", "stride must be greater than zero");
+      throw new PostgreSQLEvaluationException("22008", "stride must be greater than zero");
     final long delta = ChronoUnit.MICROS.between(origin, source);
     return origin.plus(Math.floorDiv(delta, step) * step, ChronoUnit.MICROS);
   }
@@ -303,7 +308,7 @@ final class DateTimeFunctions {
           hour = (int) value;
           twelve = true;
           if (hour < 1 || hour > 12)
-            throw new PostgreSQLEvaluationException("22008", "hour \"" + hour + "\" is invalid for the 12-hour clock. Hint: Use the 24-hour clock, or give an hour between 1 and 12.");
+            throw new PostgreSQLEvaluationException("22007", "hour \"" + hour + "\" is invalid for the 12-hour clock. Hint: Use the 24-hour clock, or give an hour between 1 and 12.");
         }
         case "HH24" -> hour = (int) value;
         case "MI" -> minute = (int) value;
