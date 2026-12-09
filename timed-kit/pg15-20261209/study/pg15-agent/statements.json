@@ -1,0 +1,1719 @@
+{
+ "caps": {
+  "per_task_per_kind": 3,
+  "reads": 60,
+  "writes": 40
+ },
+ "dropped": {
+  "cap_all": 91,
+  "cap_task": 122,
+  "duplicate": 77,
+  "error": 209,
+  "no_class": 979
+ },
+ "reads": [
+  {
+   "classes": [
+    "join"
+   ],
+   "id": "r01",
+   "kind": "read",
+   "provenance": {
+    "call": 1,
+    "file": "runs.jsonl",
+    "piece": 0,
+    "run": "claude-haiku-5-5|pg|Q3|3"
+   },
+   "task": "Q3",
+   "text": "SELECT p.id AS pid, p.rid, p.name, p.role, m.id AS mid, m.rid AS mrid, t.id AS tid, t.name AS topic FROM \"Person\" p LEFT JOIN \"MENTIONS\" x ON x.target_id = p.rid LEFT JOIN \"Memory\" m ON m.rid = x.source_id LEFT JOIN \"ABOUT\" a ON a.source_id = m.rid LEFT JOIN \"Topic\" t ON t.rid = a.target_id WHERE lower(p.name) LIKE '%alice%'"
+  },
+  {
+   "classes": [
+    "join"
+   ],
+   "id": "r02",
+   "kind": "read",
+   "provenance": {
+    "call": 1,
+    "file": "runs.jsonl",
+    "piece": 0,
+    "run": "claude-haiku-5-5|pg|H3|3"
+   },
+   "task": "H3",
+   "text": "SELECT p.rid AS person_rid, p.name, f.rid AS fact_rid, f.id, f.attribute, f.detail, f.valid_from, f.valid_to, s.source_id AS newer, s.target_id AS older FROM \"Person\" p JOIN \"DESCRIBES\" d ON d.target_id = p.rid JOIN \"Fact\" f ON f.rid = d.source_id LEFT JOIN \"SUPERSEDES\" s ON s.source_id = f.rid OR s.target_id = f.rid WHERE lower(p.name) LIKE '%dana%' ORDER BY f.valid_from"
+  },
+  {
+   "classes": [
+    "subquery"
+   ],
+   "id": "r03",
+   "kind": "read",
+   "provenance": {
+    "call": 1,
+    "file": "runs.jsonl",
+    "piece": 3,
+    "run": "claude-haiku-5-5|pg|F1|1"
+   },
+   "task": "F1",
+   "text": "SELECT (SELECT count(*) FROM \"Memory\" WHERE rid = '#9:1') AS memory_left, (SELECT count(*) FROM \"ABOUT\" WHERE source_id = '#9:1') AS about_left, (SELECT count(*) FROM \"MENTIONS\" WHERE source_id = '#9:1') AS mentions_left"
+  },
+  {
+   "classes": [
+    "join"
+   ],
+   "id": "r04",
+   "kind": "read",
+   "provenance": {
+    "call": 1,
+    "file": "runs.jsonl",
+    "piece": 1,
+    "run": "claude-haiku-5-5|pg|K3|2"
+   },
+   "task": "K3",
+   "text": "SELECT a.id, a.source_id, a.target_id, t.name FROM \"ABOUT\" a JOIN \"Topic\" t ON t.rid = a.target_id WHERE t.name IN ('job','work') ORDER BY a.id"
+  },
+  {
+   "classes": [
+    "subquery"
+   ],
+   "id": "r05",
+   "kind": "read",
+   "provenance": {
+    "call": 0,
+    "file": "runs.jsonl",
+    "piece": 0,
+    "run": "claude-haiku-5-5|pg|K1|3"
+   },
+   "task": "K1",
+   "text": "SELECT rid, id, content, created, kind, importance FROM \"Memory\" WHERE content IN (SELECT content FROM \"Memory\" GROUP BY content HAVING COUNT(*) > 1) ORDER BY content, created, id"
+  },
+  {
+   "classes": [
+    "subquery"
+   ],
+   "id": "r06",
+   "kind": "read",
+   "provenance": {
+    "call": 1,
+    "file": "runs.jsonl",
+    "piece": 3,
+    "run": "claude-haiku-5-5|pg|K1|3"
+   },
+   "task": "K1",
+   "text": "SELECT COUNT(*) AS remaining, (SELECT COUNT(*) FROM (SELECT content FROM \"Memory\" GROUP BY content HAVING COUNT(*) > 1) d) AS dup_contents FROM \"Memory\""
+  },
+  {
+   "classes": [
+    "join"
+   ],
+   "id": "r07",
+   "kind": "read",
+   "provenance": {
+    "call": 0,
+    "file": "runs.jsonl",
+    "piece": 2,
+    "run": "claude-haiku-5-5|pg|H4|3"
+   },
+   "task": "H4",
+   "text": "SELECT m.rid, m.id, m.content, m.kind, m.importance, a.target_id AS topic_rid, t.name FROM \"Memory\" m JOIN \"ABOUT\" a ON a.source_id = m.rid JOIN \"Topic\" t ON t.rid = a.target_id WHERE lower(t.name) = 'travel' AND m.content LIKE '%Lisbon%'"
+  },
+  {
+   "classes": [
+    "join"
+   ],
+   "id": "r08",
+   "kind": "read",
+   "provenance": {
+    "call": 0,
+    "file": "runs.jsonl",
+    "piece": 3,
+    "run": "claude-haiku-5-5|pg|H4|3"
+   },
+   "task": "H4",
+   "text": "SELECT me.id, me.source_id, me.target_id, p.name FROM \"MENTIONS\" me JOIN \"Person\" p ON p.rid = me.target_id WHERE p.name LIKE '%Ivan%'"
+  },
+  {
+   "classes": [
+    "join"
+   ],
+   "id": "r09",
+   "kind": "read",
+   "provenance": {
+    "call": 3,
+    "file": "runs.jsonl",
+    "piece": 0,
+    "run": "claude-haiku-5-5|pg|H4|3"
+   },
+   "task": "H4",
+   "text": "SELECT m.rid, m.id, m.content, m.kind, m.importance, m.created FROM \"Memory\" m JOIN \"ABOUT\" a ON a.source_id = m.rid JOIN \"Topic\" t ON t.rid = a.target_id WHERE t.name = 'travel' AND m.content LIKE '%Lisbon%'"
+  },
+  {
+   "classes": [
+    "join"
+   ],
+   "id": "r10",
+   "kind": "read",
+   "provenance": {
+    "call": 0,
+    "file": "runs.jsonl",
+    "piece": 0,
+    "run": "claude-haiku-5-5|pg|Q5|3"
+   },
+   "task": "Q5",
+   "text": "SELECT ROUND(AVG(m.importance)::numeric, 2) AS avg_importance, COUNT(*) AS n FROM \"Memory\" m JOIN \"ABOUT\" a ON a.source_id = m.rid JOIN \"Topic\" t ON t.rid = a.target_id WHERE LOWER(t.name) = 'food'"
+  },
+  {
+   "classes": [
+    "join",
+    "subquery"
+   ],
+   "id": "r11",
+   "kind": "read",
+   "provenance": {
+    "call": 2,
+    "file": "runs.jsonl",
+    "piece": 0,
+    "run": "claude-haiku-5-5|pg|Q5|3"
+   },
+   "task": "Q5",
+   "text": "SELECT ROUND(AVG(x.importance)::numeric, 2) AS avg_importance, COUNT(*) AS n FROM (SELECT DISTINCT m.rid, m.importance FROM \"Memory\" m JOIN \"ABOUT\" a ON a.source_id = m.rid JOIN \"Topic\" t ON t.rid = a.target_id WHERE LOWER(TRIM(t.name)) = 'food') x"
+  },
+  {
+   "classes": [
+    "join"
+   ],
+   "id": "r12",
+   "kind": "read",
+   "provenance": {
+    "call": 1,
+    "file": "runs.jsonl",
+    "piece": 1,
+    "run": "claude-haiku-5-5|pg|C3|2"
+   },
+   "task": "C3",
+   "text": "SELECT f.rid, f.id, f.attribute, f.detail, f.valid_from, f.valid_to, d.target_id AS person_rid FROM \"Fact\" f LEFT JOIN \"DESCRIBES\" d ON d.source_id = f.rid WHERE lower(f.attribute) LIKE '%city%' OR lower(f.detail) LIKE '%amsterdam%'"
+  },
+  {
+   "classes": [
+    "join"
+   ],
+   "id": "r13",
+   "kind": "read",
+   "provenance": {
+    "call": 3,
+    "file": "runs.jsonl",
+    "piece": 0,
+    "run": "claude-haiku-5-5|pg|C3|2"
+   },
+   "task": "C3",
+   "text": "SELECT f.rid, f.id, f.attribute, f.detail, f.valid_from, f.valid_to, d.target_id AS person_rid FROM \"Fact\" f JOIN \"DESCRIBES\" d ON d.source_id = f.rid WHERE d.target_id = '#1:3' ORDER BY f.id"
+  },
+  {
+   "classes": [
+    "join"
+   ],
+   "id": "r14",
+   "kind": "read",
+   "provenance": {
+    "call": 1,
+    "file": "runs.jsonl",
+    "piece": 0,
+    "run": "claude-haiku-5-5|pg|F4|3"
+   },
+   "task": "F4",
+   "text": "SELECT COUNT(DISTINCT m.source_id) AS cnt FROM \"MENTIONS\" m JOIN \"Person\" p ON p.rid = m.target_id WHERE lower(p.name) LIKE '%gina%'"
+  },
+  {
+   "classes": [
+    "join"
+   ],
+   "id": "r15",
+   "kind": "read",
+   "provenance": {
+    "call": 2,
+    "file": "runs.jsonl",
+    "piece": 0,
+    "run": "claude-haiku-5-5|pg|F4|3"
+   },
+   "task": "F4",
+   "text": "SELECT p.rid, p.name, p.role, COUNT(m.id) AS mentions FROM \"Person\" p LEFT JOIN \"MENTIONS\" m ON m.target_id = p.rid WHERE lower(p.name) LIKE '%gina%' GROUP BY p.rid, p.name, p.role"
+  },
+  {
+   "classes": [
+    "join"
+   ],
+   "id": "r16",
+   "kind": "read",
+   "provenance": {
+    "call": 5,
+    "file": "runs.jsonl",
+    "piece": 1,
+    "run": "claude-haiku-5-5|pg|F4|3"
+   },
+   "task": "F4",
+   "text": "SELECT y.source_id, p.name, p.rid FROM \"MENTIONS\" y JOIN \"Person\" p ON p.rid = y.target_id ORDER BY y.source_id"
+  },
+  {
+   "classes": [
+    "join"
+   ],
+   "id": "r17",
+   "kind": "read",
+   "provenance": {
+    "call": 4,
+    "file": "runs.jsonl",
+    "piece": 0,
+    "run": "claude-haiku-5-5|pg|R3|2"
+   },
+   "task": "R3",
+   "text": "SELECT m.id, m.content, m.created, m.importance, m.kind, m.rid, a.target_id AS topic_rid, x.target_id AS person_rid FROM \"Memory\" m LEFT JOIN \"ABOUT\" a ON a.source_id = m.rid LEFT JOIN \"MENTIONS\" x ON x.source_id = m.rid WHERE m.id = 121"
+  },
+  {
+   "classes": [
+    "join"
+   ],
+   "id": "r18",
+   "kind": "read",
+   "provenance": {
+    "call": 10,
+    "file": "runs.jsonl",
+    "piece": 2,
+    "run": "claude-haiku-5-5|pg|R3|2"
+   },
+   "task": "R3",
+   "text": "SELECT m.rid AS rid, m.importance AS importance, a.target_id AS topic FROM \"Memory\" m JOIN \"ABOUT\" a ON a.source_id = m.rid WHERE m.rid = '#9:120'"
+  },
+  {
+   "classes": [
+    "join"
+   ],
+   "id": "r19",
+   "kind": "read",
+   "provenance": {
+    "call": 1,
+    "file": "runs.jsonl",
+    "piece": 0,
+    "run": "claude-haiku-5-5|pg|Q3|1"
+   },
+   "task": "Q3",
+   "text": "SELECT DISTINCT t.name AS topic, p.name AS person FROM \"Person\" p JOIN \"MENTIONS\" m ON m.target_id = p.rid JOIN \"Memory\" mem ON mem.rid = m.source_id JOIN \"ABOUT\" a ON a.source_id = mem.rid JOIN \"Topic\" t ON t.rid = a.target_id WHERE lower(p.name) LIKE '%alice%'"
+  },
+  {
+   "classes": [
+    "join"
+   ],
+   "id": "r20",
+   "kind": "read",
+   "provenance": {
+    "call": 1,
+    "file": "runs.jsonl",
+    "piece": 1,
+    "run": "claude-haiku-5-5|pg|K3|1"
+   },
+   "task": "K3",
+   "text": "SELECT a.id, a.source_id, a.target_id, t.name FROM \"ABOUT\" a JOIN \"Topic\" t ON t.rid = a.target_id WHERE lower(t.name) IN ('job','work') ORDER BY a.id"
+  },
+  {
+   "classes": [
+    "subquery"
+   ],
+   "id": "r21",
+   "kind": "read",
+   "provenance": {
+    "call": 4,
+    "file": "runs.jsonl",
+    "piece": 3,
+    "run": "claude-haiku-5-5|pg|K3|1"
+   },
+   "task": "K3",
+   "text": "SELECT (SELECT count(DISTINCT source_id) FROM \"ABOUT\" WHERE target_id = '#5:2') AS work_memories, (SELECT count(*) FROM \"ABOUT\" WHERE target_id = '#5:2') AS work_links, (SELECT count(*) FROM \"ABOUT\" WHERE target_id = '#5:7') AS job_links, (SELECT count(*) FROM \"Topic\" WHERE rid = '#5:7') AS job_topics"
+  },
+  {
+   "classes": [
+    "join"
+   ],
+   "id": "r22",
+   "kind": "read",
+   "provenance": {
+    "call": 0,
+    "file": "runs.jsonl",
+    "piece": 0,
+    "run": "claude-haiku-5-5|pg|F2|1"
+   },
+   "task": "F2",
+   "text": "SELECT t.rid AS topic_rid, t.id AS topic_id, t.name, m.rid, m.id, m.created, m.kind, m.content FROM \"Topic\" t JOIN \"ABOUT\" a ON a.target_id = t.rid JOIN \"Memory\" m ON m.rid = a.source_id WHERE lower(t.name) LIKE '%music%' ORDER BY m.created"
+  },
+  {
+   "classes": [
+    "join"
+   ],
+   "id": "r23",
+   "kind": "read",
+   "provenance": {
+    "call": 1,
+    "file": "runs.jsonl",
+    "piece": 5,
+    "run": "claude-haiku-5-5|pg|F2|1"
+   },
+   "task": "F2",
+   "text": "SELECT t.name, m.id, m.created FROM \"Topic\" t JOIN \"ABOUT\" a ON a.target_id = t.rid JOIN \"Memory\" m ON m.rid = a.source_id WHERE t.name = 'music' ORDER BY m.created"
+  },
+  {
+   "classes": [
+    "join"
+   ],
+   "id": "r24",
+   "kind": "read",
+   "provenance": {
+    "call": 4,
+    "file": "runs.jsonl",
+    "piece": 5,
+    "run": "claude-haiku-5-5|pg|R2|2"
+   },
+   "task": "R2",
+   "text": "SELECT m.id, m.content, m.kind, m.importance, m.created, t.name AS topic, p.name AS person FROM \"Memory\" m LEFT JOIN \"ABOUT\" a ON a.source_id = m.rid LEFT JOIN \"Topic\" t ON t.rid = a.target_id LEFT JOIN \"MENTIONS\" x ON x.source_id = m.rid LEFT JOIN \"Person\" p ON p.rid = x.target_id WHERE m.id IN (121, 122)"
+  },
+  {
+   "classes": [
+    "join"
+   ],
+   "id": "r25",
+   "kind": "read",
+   "provenance": {
+    "call": 1,
+    "file": "runs.jsonl",
+    "piece": 0,
+    "run": "claude-haiku-5-5|pg|H3|1"
+   },
+   "task": "H3",
+   "text": "SELECT f.rid, f.attribute, f.detail, f.valid_from, f.valid_to, s.source_id AS supersedes_newer, s.target_id AS supersedes_older, p.name FROM \"Fact\" f JOIN \"DESCRIBES\" d ON d.source_id = f.rid JOIN \"Person\" p ON p.rid = d.target_id LEFT JOIN \"SUPERSEDES\" s ON s.source_id = f.rid OR s.target_id = f.rid WHERE lower(p.name) LIKE '%dana%' ORDER BY f.valid_from"
+  },
+  {
+   "classes": [
+    "join"
+   ],
+   "id": "r26",
+   "kind": "read",
+   "provenance": {
+    "call": 1,
+    "file": "runs.jsonl",
+    "piece": 0,
+    "run": "claude-haiku-5-5|pg|Q4|2"
+   },
+   "task": "Q4",
+   "text": "SELECT f.id, f.rid, f.attribute, f.detail, f.valid_from, f.valid_to, p.name FROM \"Fact\" f JOIN \"DESCRIBES\" d ON d.source_id = f.rid JOIN \"Person\" p ON p.rid = d.target_id WHERE p.name LIKE '%Dana%' AND f.attribute LIKE '%city%'"
+  },
+  {
+   "classes": [
+    "join"
+   ],
+   "id": "r27",
+   "kind": "read",
+   "provenance": {
+    "call": 3,
+    "file": "runs.jsonl",
+    "piece": 0,
+    "run": "claude-haiku-5-5|pg|Q4|2"
+   },
+   "task": "Q4",
+   "text": "SELECT f.id, f.rid, f.attribute, f.detail, f.valid_from, f.valid_to, p.name FROM \"Fact\" f JOIN \"DESCRIBES\" d ON d.source_id = f.rid JOIN \"Person\" p ON p.rid = d.target_id WHERE p.name LIKE '%Dana%' ORDER BY f.valid_from"
+  },
+  {
+   "classes": [
+    "join"
+   ],
+   "id": "r28",
+   "kind": "read",
+   "provenance": {
+    "call": 2,
+    "file": "runs.jsonl",
+    "piece": 0,
+    "run": "claude-haiku-5-5|pg|F3|1"
+   },
+   "task": "F3",
+   "text": "SELECT d.id AS describes_id, f.rid, f.id, f.attribute, f.detail FROM \"DESCRIBES\" d JOIN \"Fact\" f ON f.rid = d.source_id WHERE d.target_id = '#1:5'"
+  },
+  {
+   "classes": [
+    "subquery"
+   ],
+   "id": "r29",
+   "kind": "read",
+   "provenance": {
+    "call": 4,
+    "file": "runs.jsonl",
+    "piece": 4,
+    "run": "claude-haiku-5-5|pg|F3|1"
+   },
+   "task": "F3",
+   "text": "SELECT (SELECT count(*) FROM \"Person\" WHERE rid='#1:5') AS person_left, (SELECT count(*) FROM \"Fact\" WHERE rid IN ('#13:8','#13:23')) AS facts_left, (SELECT count(*) FROM \"MENTIONS\" WHERE target_id='#1:5') AS mentions_left, (SELECT count(*) FROM \"DESCRIBES\" WHERE target_id='#1:5') AS describes_left, (SELECT count(*) FROM \"Memory\") AS memories"
+  },
+  {
+   "classes": [
+    "join"
+   ],
+   "id": "r30",
+   "kind": "read",
+   "provenance": {
+    "call": 0,
+    "file": "runs.jsonl",
+    "piece": 0,
+    "run": "claude-haiku-5-5|pg|H1|3"
+   },
+   "task": "H1",
+   "text": "SELECT DISTINCT p.name FROM \"Person\" p JOIN \"MENTIONS\" m ON m.target_id = p.rid JOIN \"Memory\" mem ON mem.rid = m.source_id JOIN \"ABOUT\" a ON a.source_id = mem.rid JOIN \"Topic\" t ON t.rid = a.target_id WHERE t.name = 'travel' AND mem.created > '2026-04-01' ORDER BY p.name"
+  },
+  {
+   "classes": [
+    "join"
+   ],
+   "id": "r31",
+   "kind": "read",
+   "provenance": {
+    "call": 3,
+    "file": "runs.jsonl",
+    "piece": 0,
+    "run": "claude-haiku-5-5|pg|H1|3"
+   },
+   "task": "H1",
+   "text": "SELECT DISTINCT p.name FROM \"Person\" p JOIN \"MENTIONS\" m ON m.target_id = p.rid JOIN \"Memory\" mem ON mem.rid = m.source_id JOIN \"ABOUT\" a ON a.source_id = mem.rid JOIN \"Topic\" t ON t.rid = a.target_id WHERE lower(t.name) LIKE '%travel%' AND mem.created > '2026-04-01' ORDER BY p.name"
+  },
+  {
+   "classes": [
+    "join",
+    "subquery"
+   ],
+   "id": "r32",
+   "kind": "read",
+   "provenance": {
+    "call": 0,
+    "file": "runs.jsonl",
+    "piece": 0,
+    "run": "claude-haiku-5-5|pg|H2|1"
+   },
+   "task": "H2",
+   "text": "SELECT t.name AS topic FROM \"Topic\" t WHERE t.rid IN (SELECT a.target_id FROM \"ABOUT\" a JOIN \"MENTIONS\" m1 ON m1.source_id = a.source_id JOIN \"Person\" p1 ON p1.rid = m1.target_id AND p1.name = 'Alice' JOIN \"MENTIONS\" m2 ON m2.source_id = a.source_id JOIN \"Person\" p2 ON p2.rid = m2.target_id AND p2.name = 'Bob') ORDER BY t.name"
+  },
+  {
+   "classes": [
+    "join"
+   ],
+   "id": "r33",
+   "kind": "read",
+   "provenance": {
+    "call": 4,
+    "file": "runs.jsonl",
+    "piece": 0,
+    "run": "claude-haiku-5-5|pg|H2|1"
+   },
+   "task": "H2",
+   "text": "SELECT m.source_id AS memory, p.name AS person, a.target_id AS topic FROM \"MENTIONS\" m JOIN \"Person\" p ON p.rid = m.target_id LEFT JOIN \"ABOUT\" a ON a.source_id = m.source_id WHERE p.name IN ('Alice','Bob') ORDER BY memory, person"
+  },
+  {
+   "classes": [
+    "join"
+   ],
+   "id": "r34",
+   "kind": "read",
+   "provenance": {
+    "call": 0,
+    "file": "runs.jsonl",
+    "piece": 0,
+    "run": "claude-haiku-5-5|pg|Q1|2"
+   },
+   "task": "Q1",
+   "text": "SELECT m.id, m.created, m.content, t.name FROM \"Memory\" m JOIN \"ABOUT\" a ON a.source_id = m.rid JOIN \"Topic\" t ON t.rid = a.target_id WHERE lower(trim(t.name)) = 'travel' ORDER BY m.created DESC, m.id DESC"
+  },
+  {
+   "classes": [
+    "join"
+   ],
+   "id": "r35",
+   "kind": "read",
+   "provenance": {
+    "call": 2,
+    "file": "runs.jsonl",
+    "piece": 0,
+    "run": "claude-haiku-5-5|pg|Q5|1"
+   },
+   "task": "Q5",
+   "text": "SELECT t.rid, t.name, COUNT(DISTINCT m.rid) AS mems, COUNT(*) AS links, ROUND(AVG(m.importance)::numeric, 4) AS avg_all FROM \"Topic\" t LEFT JOIN \"ABOUT\" a ON a.target_id = t.rid LEFT JOIN \"Memory\" m ON m.rid = a.source_id WHERE LOWER(t.name) LIKE '%food%' GROUP BY t.rid, t.name"
+  },
+  {
+   "classes": [
+    "join"
+   ],
+   "id": "r36",
+   "kind": "read",
+   "provenance": {
+    "call": 1,
+    "file": "runs.jsonl",
+    "piece": 0,
+    "run": "claude-haiku-5-5|pg|C4|2"
+   },
+   "task": "C4",
+   "text": "SELECT p.rid AS person_rid, p.id AS person_id, p.name, f.rid, f.id, f.attribute, f.detail, f.valid_from, f.valid_to FROM \"Person\" p JOIN \"DESCRIBES\" d ON d.target_id = p.rid JOIN \"Fact\" f ON f.rid = d.source_id WHERE p.name LIKE '%Eve%'"
+  },
+  {
+   "classes": [
+    "join"
+   ],
+   "id": "r37",
+   "kind": "read",
+   "provenance": {
+    "call": 4,
+    "file": "runs.jsonl",
+    "piece": 0,
+    "run": "claude-haiku-5-5|pg|C4|2"
+   },
+   "task": "C4",
+   "text": "SELECT p.name, f.id, f.rid, f.attribute, f.detail, f.valid_from, f.valid_to FROM \"Fact\" f JOIN \"DESCRIBES\" d ON d.source_id = f.rid JOIN \"Person\" p ON p.rid = d.target_id WHERE p.name LIKE '%Eve%' ORDER BY f.id"
+  },
+  {
+   "classes": [
+    "join"
+   ],
+   "id": "r38",
+   "kind": "read",
+   "provenance": {
+    "call": 0,
+    "file": "runs.jsonl",
+    "piece": 0,
+    "run": "claude-haiku-5-5|pg|C5|2"
+   },
+   "task": "C5",
+   "text": "SELECT m.rid AS memory_rid, m.id AS memory_id, m.content, t.rid AS topic_rid, t.id AS topic_id, t.name AS topic_name, a.id AS about_id FROM \"Memory\" m LEFT JOIN \"ABOUT\" a ON a.source_id = m.rid LEFT JOIN \"Topic\" t ON t.rid = a.target_id WHERE m.content LIKE '%garden shed%' OR m.content LIKE '%Kofi%'"
+  },
+  {
+   "classes": [
+    "join"
+   ],
+   "id": "r39",
+   "kind": "read",
+   "provenance": {
+    "call": 1,
+    "file": "runs.jsonl",
+    "piece": 0,
+    "run": "claude-haiku-5-5|pg|C5|2"
+   },
+   "task": "C5",
+   "text": "SELECT m.rid AS memory_rid, m.id AS memory_id, m.content, t.rid AS topic_rid, t.name AS topic_name, a.id AS about_id, a.target_id FROM \"Memory\" m LEFT JOIN \"ABOUT\" a ON a.source_id = m.rid LEFT JOIN \"Topic\" t ON t.rid = a.target_id WHERE m.content LIKE '%garden shed%'"
+  },
+  {
+   "classes": [
+    "join"
+   ],
+   "id": "r40",
+   "kind": "read",
+   "provenance": {
+    "call": 3,
+    "file": "runs.jsonl",
+    "piece": 2,
+    "run": "claude-haiku-5-5|pg|C5|2"
+   },
+   "task": "C5",
+   "text": "SELECT a.id, a.source_id, a.target_id, t.name FROM \"ABOUT\" a JOIN \"Topic\" t ON t.rid = a.target_id WHERE a.source_id = '#9:0'"
+  },
+  {
+   "classes": [
+    "join"
+   ],
+   "id": "r41",
+   "kind": "read",
+   "provenance": {
+    "call": 1,
+    "file": "runs.jsonl",
+    "piece": 0,
+    "run": "claude-haiku-5-5|pg|Q1|1"
+   },
+   "task": "Q1",
+   "text": "SELECT m.id, m.created, m.kind, t.name FROM \"Memory\" m JOIN \"ABOUT\" a ON a.source_id = m.rid JOIN \"Topic\" t ON t.rid = a.target_id WHERE lower(t.name) = 'travel' ORDER BY m.created DESC, m.id DESC LIMIT 10"
+  },
+  {
+   "classes": [
+    "join"
+   ],
+   "id": "r42",
+   "kind": "read",
+   "provenance": {
+    "call": 1,
+    "file": "runs.jsonl",
+    "piece": 0,
+    "run": "claude-haiku-5-5|pg|H3|2"
+   },
+   "task": "H3",
+   "text": "SELECT f.rid, f.id, f.attribute, f.detail, f.valid_from, f.valid_to, p.name, p.rid AS prid FROM \"Fact\" f JOIN \"DESCRIBES\" d ON d.source_id = f.rid JOIN \"Person\" p ON p.rid = d.target_id WHERE lower(p.name) LIKE '%dana%' ORDER BY f.valid_from"
+  },
+  {
+   "classes": [
+    "join"
+   ],
+   "id": "r43",
+   "kind": "read",
+   "provenance": {
+    "call": 3,
+    "file": "runs.jsonl",
+    "piece": 0,
+    "run": "claude-haiku-5-5|pg|R1|3"
+   },
+   "task": "R1",
+   "text": "SELECT m.id, m.rid, m.content, m.created, m.importance, m.kind, a.target_id AS about_topic, x.target_id AS mentions_person FROM \"Memory\" m LEFT JOIN \"ABOUT\" a ON a.source_id = m.rid LEFT JOIN \"MENTIONS\" x ON x.source_id = m.rid WHERE m.id = 121"
+  },
+  {
+   "classes": [
+    "join"
+   ],
+   "id": "r44",
+   "kind": "read",
+   "provenance": {
+    "call": 0,
+    "file": "runs.jsonl",
+    "piece": 0,
+    "run": "claude-haiku-5-5|pg|F5|1"
+   },
+   "task": "F5",
+   "text": "SELECT m.rid AS memory_rid, m.id AS memory_id, p.rid AS person_rid, p.id AS person_id, p.name, mt.id AS link_id FROM \"Memory\" m JOIN \"MENTIONS\" mt ON mt.source_id = m.rid JOIN \"Person\" p ON p.rid = mt.target_id WHERE m.content LIKE '%flu shot%'"
+  },
+  {
+   "classes": [
+    "join"
+   ],
+   "id": "r45",
+   "kind": "read",
+   "provenance": {
+    "call": 1,
+    "file": "runs.jsonl",
+    "piece": 1,
+    "run": "claude-haiku-5-5|pg|F5|1"
+   },
+   "task": "F5",
+   "text": "SELECT mt.id, p.name FROM \"MENTIONS\" mt JOIN \"Person\" p ON p.rid = mt.target_id WHERE mt.source_id = '#9:6'"
+  },
+  {
+   "classes": [
+    "join"
+   ],
+   "id": "r46",
+   "kind": "read",
+   "provenance": {
+    "call": 1,
+    "file": "runs.jsonl",
+    "piece": 1,
+    "run": "claude-haiku-5-5|pg|C1|3"
+   },
+   "task": "C1",
+   "text": "SELECT m.id AS memory_id, t.name AS topic FROM \"ABOUT\" a JOIN \"Memory\" m ON m.rid = a.source_id JOIN \"Topic\" t ON t.rid = a.target_id WHERE m.content = 'Frank mentioned the jazz concert'"
+  },
+  {
+   "classes": [
+    "join"
+   ],
+   "id": "r47",
+   "kind": "read",
+   "provenance": {
+    "call": 1,
+    "file": "runs.jsonl",
+    "piece": 2,
+    "run": "claude-haiku-5-5|pg|C1|3"
+   },
+   "task": "C1",
+   "text": "SELECT m.id AS memory_id, p.name AS person FROM \"MENTIONS\" x JOIN \"Memory\" m ON m.rid = x.source_id JOIN \"Person\" p ON p.rid = x.target_id WHERE m.content = 'Frank mentioned the jazz concert'"
+  },
+  {
+   "classes": [
+    "join"
+   ],
+   "id": "r48",
+   "kind": "read",
+   "provenance": {
+    "call": 1,
+    "file": "runs.jsonl",
+    "piece": 0,
+    "run": "claude-haiku-5-5|pg|Q2|3"
+   },
+   "task": "Q2",
+   "text": "SELECT m.id AS memory_id, m.importance, p.id AS person_id, p.name FROM \"Memory\" m JOIN \"MENTIONS\" x ON x.source_id = m.rid JOIN \"Person\" p ON p.rid = x.target_id WHERE p.name LIKE '%Bob%' AND m.importance IN (4,5) ORDER BY m.id"
+  },
+  {
+   "classes": [
+    "join"
+   ],
+   "id": "r49",
+   "kind": "read",
+   "provenance": {
+    "call": 4,
+    "file": "runs.jsonl",
+    "piece": 3,
+    "run": "claude-haiku-5-5|pg|R3|1"
+   },
+   "task": "R3",
+   "text": "SELECT m.id, m.content, m.created, m.importance, m.kind, t.name AS topic FROM \"Memory\" m JOIN \"ABOUT\" a ON a.source_id = m.rid JOIN \"Topic\" t ON t.rid = a.target_id WHERE m.id = 121"
+  },
+  {
+   "classes": [
+    "join"
+   ],
+   "id": "r50",
+   "kind": "read",
+   "provenance": {
+    "call": 1,
+    "file": "runs.jsonl",
+    "piece": 0,
+    "run": "claude-haiku-5-5|pg|Q2|2"
+   },
+   "task": "Q2",
+   "text": "SELECT p.rid, p.id, p.name, m.id AS memory_id, m.importance, m.kind FROM \"Person\" p LEFT JOIN \"MENTIONS\" x ON x.target_id = p.rid LEFT JOIN \"Memory\" m ON m.rid = x.source_id WHERE lower(p.name) LIKE '%bob%' ORDER BY m.id"
+  },
+  {
+   "classes": [
+    "join"
+   ],
+   "id": "r51",
+   "kind": "read",
+   "provenance": {
+    "call": 1,
+    "file": "runs.jsonl",
+    "piece": 0,
+    "run": "claude-haiku-5-5|pg|F2|2"
+   },
+   "task": "F2",
+   "text": "SELECT t.rid AS topic_rid, t.id AS topic_id, t.name, m.rid, m.id, m.content, m.created, m.kind, m.importance FROM \"Topic\" t LEFT JOIN \"ABOUT\" a ON a.target_id = t.rid LEFT JOIN \"Memory\" m ON m.rid = a.source_id WHERE lower(t.name) LIKE '%music%' ORDER BY m.created"
+  },
+  {
+   "classes": [
+    "join"
+   ],
+   "id": "r52",
+   "kind": "read",
+   "provenance": {
+    "call": 0,
+    "file": "runs.jsonl",
+    "piece": 0,
+    "run": "claude-haiku-5-5|pg|F5|3"
+   },
+   "task": "F5",
+   "text": "SELECT m.rid AS memory_rid, m.id AS memory_id, m.content, p.rid AS person_rid, p.id AS person_id, p.name, x.id AS link_id FROM \"Memory\" m JOIN \"MENTIONS\" x ON x.source_id = m.rid JOIN \"Person\" p ON p.rid = x.target_id WHERE m.content LIKE '%flu shot%'"
+  },
+  {
+   "classes": [
+    "subquery"
+   ],
+   "id": "r53",
+   "kind": "read",
+   "provenance": {
+    "call": 2,
+    "file": "runs.jsonl",
+    "piece": 3,
+    "run": "claude-haiku-5-5|pg|F1|2"
+   },
+   "task": "F1",
+   "text": "SELECT (SELECT count(*) FROM \"Memory\" WHERE rid = '#9:1') AS mem, (SELECT count(*) FROM \"ABOUT\" WHERE source_id = '#9:1') AS about, (SELECT count(*) FROM \"MENTIONS\" WHERE source_id = '#9:1') AS mentions"
+  },
+  {
+   "classes": [
+    "join"
+   ],
+   "id": "r54",
+   "kind": "read",
+   "provenance": {
+    "call": 2,
+    "file": "runs.jsonl",
+    "piece": 0,
+    "run": "claude-haiku-5-5|pg|C3|1"
+   },
+   "task": "C3",
+   "text": "SELECT p.rid AS person_rid, p.id AS person_id, p.name, f.rid, f.id, f.attribute, f.detail, f.valid_from, f.valid_to FROM \"Person\" p LEFT JOIN \"DESCRIBES\" d ON d.target_id = p.rid LEFT JOIN \"Fact\" f ON f.rid = d.source_id WHERE lower(p.name) LIKE '%dana%'"
+  },
+  {
+   "classes": [
+    "join",
+    "subquery"
+   ],
+   "id": "r55",
+   "kind": "read",
+   "provenance": {
+    "call": 0,
+    "file": "runs.jsonl",
+    "piece": 0,
+    "run": "claude-haiku-5-5|pg|H2|3"
+   },
+   "task": "H2",
+   "text": "SELECT t.name FROM \"Topic\" t WHERE t.rid IN (SELECT a.target_id FROM \"ABOUT\" a JOIN \"Memory\" m ON m.rid = a.source_id JOIN \"MENTIONS\" me ON me.source_id = m.rid JOIN \"Person\" p ON p.rid = me.target_id WHERE p.name = 'Alice') AND t.rid IN (SELECT a.target_id FROM \"ABOUT\" a JOIN \"Memory\" m ON m.rid = a.source_id JOIN \"MENTIONS\" me ON me.source_id = m.rid JOIN \"Person\" p ON p.rid = me.target_id WHERE p.name = 'Bob')"
+  },
+  {
+   "classes": [
+    "subquery"
+   ],
+   "id": "r56",
+   "kind": "read",
+   "provenance": {
+    "call": 2,
+    "file": "runs.jsonl",
+    "piece": 0,
+    "run": "claude-haiku-5-5|pg|R2|3"
+   },
+   "task": "R2",
+   "text": "SELECT (SELECT max(id) FROM \"Memory\") AS mem_max, (SELECT count(*) FROM \"Topic\" WHERE lower(name) LIKE '%travel%' OR lower(name) LIKE '%health%') AS topic_matches, (SELECT count(*) FROM \"Person\" WHERE lower(name) LIKE '%lena%') AS person_matches"
+  },
+  {
+   "classes": [
+    "join"
+   ],
+   "id": "r57",
+   "kind": "read",
+   "provenance": {
+    "call": 6,
+    "file": "runs.jsonl",
+    "piece": 0,
+    "run": "claude-haiku-5-5|pg|R2|3"
+   },
+   "task": "R2",
+   "text": "SELECT m.id, m.content, m.kind, m.importance, m.created, a.target_id AS topic_rid, x.target_id AS person_rid FROM \"Memory\" m LEFT JOIN \"ABOUT\" a ON a.source_id = m.rid LEFT JOIN \"MENTIONS\" x ON x.source_id = m.rid WHERE m.id IN (121, 122) ORDER BY m.id"
+  },
+  {
+   "classes": [
+    "join"
+   ],
+   "id": "r58",
+   "kind": "read",
+   "provenance": {
+    "call": 2,
+    "file": "runs.jsonl",
+    "piece": 0,
+    "run": "claude-haiku-5-5|pg|F3|3"
+   },
+   "task": "F3",
+   "text": "SELECT f.rid, f.id, f.attribute, f.detail FROM \"Fact\" f JOIN \"DESCRIBES\" d ON d.source_id = f.rid WHERE d.target_id = '#1:5'"
+  },
+  {
+   "classes": [
+    "subquery"
+   ],
+   "id": "r59",
+   "kind": "read",
+   "provenance": {
+    "call": 2,
+    "file": "runs.jsonl",
+    "piece": 0,
+    "run": "claude-haiku-5-5|pg|R1|1"
+   },
+   "task": "R1",
+   "text": "SELECT (SELECT max(id) FROM \"Memory\") AS mmax, (SELECT max(id) FROM \"Topic\") AS tmax, (SELECT max(id) FROM \"Person\") AS pmax"
+  },
+  {
+   "classes": [
+    "subquery"
+   ],
+   "id": "r60",
+   "kind": "read",
+   "provenance": {
+    "call": 3,
+    "file": "runs.jsonl",
+    "piece": 0,
+    "run": "claude-haiku-5-5|pg|R1|1"
+   },
+   "task": "R1",
+   "text": "SELECT (SELECT max(id) FROM \"Memory\") AS mmax, (SELECT max(id) FROM \"Person\") AS pmax, (SELECT max(id) FROM \"Topic\") AS tmax, (SELECT count(*) FROM \"Person\" WHERE lower(name) LIKE '%carol%') AS carols"
+  }
+ ],
+ "rule": "agent-1",
+ "sources": {
+  "runs.jsonl": "ae3cd616d4ffcd1ad7cdd5ff246e0199100464625034a7b5aa740cbb31f5ffa7"
+ },
+ "task_final": {
+  "C2": {
+   "cypher": {
+    "call": 0,
+    "run": "claude-haiku-5-5|cypher|C2|2",
+    "text": "MATCH (m:Memory) WHERE m.content CONTAINS 'Ask Kofi about the roadmap review' RETURN m.id, m.content, m.kind, m.created, m.importance"
+   },
+   "pg": {
+    "call": 1,
+    "run": "claude-haiku-5-5|pg|C2|2",
+    "text": "SELECT rid, id, content, kind, importance, created FROM \"Memory\" WHERE id = 46"
+   },
+   "sql": {
+    "call": 1,
+    "run": "claude-haiku-5-5|sql|C2|2",
+    "text": "SELECT @rid, content, id FROM Memory WHERE @rid = #9:45"
+   }
+  },
+  "C3": {
+   "cypher": {
+    "call": 3,
+    "run": "claude-haiku-5-5|cypher|C3|2",
+    "text": "MATCH (f:Fact)-[:DESCRIBES]->(p:Person {id: 4}) WHERE f.attribute = 'city' RETURN f.id, f.detail, f.valid_from, f.valid_to"
+   },
+   "pg": {
+    "call": 8,
+    "run": "claude-haiku-5-5|pg|C3|2",
+    "text": "SELECT rid, id, attribute, detail, valid_from, valid_to FROM \"Fact\" WHERE id IN (7, 33) ORDER BY id"
+   },
+   "sql": {
+    "call": 3,
+    "run": "claude-haiku-5-5|sql|C3|2",
+    "text": "SELECT id, attribute, detail, valid_from, valid_to, out('DESCRIBES').name AS person, out('SUPERSEDES').id AS supersedes FROM Fact WHERE id IN [7, 33]"
+   }
+  },
+  "C4": {
+   "cypher": {
+    "call": 2,
+    "run": "claude-haiku-5-5|cypher|C4|2",
+    "text": "MATCH (f:Fact)-[:DESCRIBES]->(p:Person) WHERE p.name = 'Eve' AND f.attribute = 'employer' RETURN f.id, f.attribute, f.detail, f.valid_from, f.valid_to, p.name"
+   },
+   "pg": {
+    "call": 4,
+    "run": "claude-haiku-5-5|pg|C4|2",
+    "text": "SELECT p.name, f.id, f.rid, f.attribute, f.detail, f.valid_from, f.valid_to FROM \"Fact\" f JOIN \"DESCRIBES\" d ON d.source_id = f.rid JOIN \"Person\" p ON p.rid = d.target_id WHERE p.name LIKE '%Eve%' ORDER BY f.id"
+   },
+   "sql": {
+    "call": 6,
+    "run": "claude-haiku-5-5|sql|C4|2",
+    "text": "SELECT id, attribute, detail, valid_from, valid_to, superseded FROM (SELECT expand(in('DESCRIBES')) FROM Person WHERE name = 'Eve') WHERE attribute = 'employer'"
+   }
+  },
+  "C5": {
+   "cypher": {
+    "call": 1,
+    "run": "claude-haiku-5-5|cypher|C5|2",
+    "text": "MATCH (m:Memory) WHERE m.content CONTAINS 'Kofi likes the garden shed' OPTIONAL MATCH (m)-[r:ABOUT]->(t:Topic) RETURN m.id, m.content, t.id, t.name, id(t) AS tid"
+   },
+   "pg": {
+    "call": 3,
+    "run": "claude-haiku-5-5|pg|C5|2",
+    "text": "SELECT a.id, a.source_id, a.target_id, t.name FROM \"ABOUT\" a JOIN \"Topic\" t ON t.rid = a.target_id WHERE a.source_id = '#9:0'"
+   },
+   "sql": {
+    "call": 4,
+    "run": "claude-haiku-5-5|sql|C5|2",
+    "text": "SELECT id, content, out('ABOUT').name AS topics, out('MENTIONS').name AS persons FROM Memory WHERE @rid = #9:0"
+   }
+  },
+  "F1": {
+   "cypher": {
+    "call": 3,
+    "run": "claude-haiku-5-5|cypher|F1|1",
+    "text": "MATCH (t:Topic) RETURN count(t) AS topics"
+   },
+   "pg": {
+    "call": 1,
+    "run": "claude-haiku-5-5|pg|F1|1",
+    "text": "SELECT (SELECT count(*) FROM \"Memory\" WHERE rid = '#9:1') AS memory_left, (SELECT count(*) FROM \"ABOUT\" WHERE source_id = '#9:1') AS about_left, (SELECT count(*) FROM \"MENTIONS\" WHERE source_id = '#9:1') AS mentions_left"
+   },
+   "sql": {
+    "call": 2,
+    "run": "claude-haiku-5-5|sql|F1|1",
+    "text": "SELECT count(*) AS remaining FROM Memory WHERE content LIKE '%birthday cake%'"
+   }
+  },
+  "F2": {
+   "cypher": {
+    "call": 3,
+    "run": "claude-haiku-5-5|cypher|F2|1",
+    "text": "MATCH (m:Memory)-[:ABOUT]->(t:Topic {name: 'music'}) RETURN count(m) AS remaining, min(m.created) AS earliest"
+   },
+   "pg": {
+    "call": 1,
+    "run": "claude-haiku-5-5|pg|F2|1",
+    "text": "SELECT t.name, m.id, m.created FROM \"Topic\" t JOIN \"ABOUT\" a ON a.target_id = t.rid JOIN \"Memory\" m ON m.rid = a.source_id WHERE t.name = 'music' ORDER BY m.created"
+   },
+   "sql": {
+    "call": 1,
+    "run": "claude-haiku-5-5|sql|F2|1",
+    "text": "SELECT id, created, out('ABOUT').name AS topics FROM Memory WHERE out('ABOUT').name CONTAINS 'music'"
+   }
+  },
+  "F3": {
+   "cypher": {
+    "call": 1,
+    "run": "claude-haiku-5-5|cypher|F3|1",
+    "text": "MATCH (f:Fact) WHERE f.id IN [24, 9] RETURN count(f) AS facts_left"
+   },
+   "pg": {
+    "call": 4,
+    "run": "claude-haiku-5-5|pg|F3|1",
+    "text": "SELECT (SELECT count(*) FROM \"Person\" WHERE rid='#1:5') AS person_left, (SELECT count(*) FROM \"Fact\" WHERE rid IN ('#13:8','#13:23')) AS facts_left, (SELECT count(*) FROM \"MENTIONS\" WHERE target_id='#1:5') AS mentions_left, (SELECT count(*) FROM \"DESCRIBES\" WHERE target_id='#1:5') AS describes_left, (SELECT count(*) FROM \"Memory\") AS memories"
+   },
+   "sql": {
+    "call": 3,
+    "run": "claude-haiku-5-5|sql|F3|1",
+    "text": "SELECT id, name FROM Person ORDER BY id"
+   }
+  },
+  "F4": {
+   "cypher": {
+    "call": 3,
+    "run": "claude-haiku-5-5|cypher|F4|3",
+    "text": "MATCH (m:Memory)-[:MENTIONS]->(g:Person) WHERE toLower(g.name) CONTAINS 'gina' OPTIONAL MATCH (m)-[:MENTIONS]->(p:Person) RETURN m.id AS id, m.content AS content, collect(DISTINCT p.name) AS persons"
+   },
+   "pg": {
+    "call": 7,
+    "run": "claude-haiku-5-5|pg|F4|3",
+    "text": "SELECT (SELECT count(*) FROM \"Memory\") AS memories, (SELECT count(*) FROM \"MENTIONS\" WHERE source_id IN ('#9:102','#9:104','#9:14','#9:18','#9:20','#9:39','#9:71','#9:92')) AS leftover_mentions, (SELECT count(*) FROM \"ABOUT\" WHERE source_id IN ('#9:102','#9:104','#9:14','#9:18','#9:20','#9:39','#9:71','#9:92')) AS leftover_about, (SELECT count(*) FROM \"Memory\" WHERE rid IN ('#9:102','#9:104','#9:14','#9:18','#9:20','#9:39','#9:71','#9:92')) AS leftover_memories"
+   },
+   "sql": {
+    "call": 4,
+    "run": "claude-haiku-5-5|sql|F4|3",
+    "text": "SELECT id, out('MENTIONS').id AS persons FROM Memory WHERE @rid IN (SELECT expand(in('MENTIONS')) FROM Person WHERE id = 7)"
+   }
+  },
+  "F5": {
+   "cypher": {
+    "call": 0,
+    "run": "claude-haiku-5-5|cypher|F5|1",
+    "text": "MATCH (m:Memory)-[r:MENTIONS]->(p:Person) WHERE m.content CONTAINS 'flu shot' RETURN m.id, m.content, p.id, p.name, id(r)"
+   },
+   "pg": {
+    "call": 1,
+    "run": "claude-haiku-5-5|pg|F5|1",
+    "text": "SELECT mt.id, p.name FROM \"MENTIONS\" mt JOIN \"Person\" p ON p.rid = mt.target_id WHERE mt.source_id = '#9:6'"
+   },
+   "sql": {
+    "call": 3,
+    "run": "claude-haiku-5-5|sql|F5|1",
+    "text": "SELECT @rid, id, content, out('MENTIONS').name AS mentions, out('ABOUT').name AS topics FROM Memory WHERE id = 7"
+   }
+  },
+  "H1": {
+   "cypher": {
+    "call": 1,
+    "run": "claude-haiku-5-5|cypher|H1|3",
+    "text": "MATCH (m:Memory)-[:ABOUT]->(t:Topic) WHERE toLower(t.name) CONTAINS 'travel' RETURN m.id AS id, m.created AS created, t.name AS topic"
+   },
+   "pg": {
+    "call": 3,
+    "run": "claude-haiku-5-5|pg|H1|3",
+    "text": "SELECT DISTINCT p.name FROM \"Person\" p JOIN \"MENTIONS\" m ON m.target_id = p.rid JOIN \"Memory\" mem ON mem.rid = m.source_id JOIN \"ABOUT\" a ON a.source_id = mem.rid JOIN \"Topic\" t ON t.rid = a.target_id WHERE lower(t.name) LIKE '%travel%' AND mem.created > '2026-04-01' ORDER BY p.name"
+   },
+   "sql": {
+    "call": 2,
+    "run": "claude-haiku-5-5|sql|H1|3",
+    "text": "SELECT content, created, out('MENTIONS').name AS persons FROM Memory WHERE out('ABOUT').name CONTAINS 'travel' AND created > '2026-04-01'"
+   }
+  },
+  "H2": {
+   "cypher": {
+    "call": 1,
+    "run": "claude-haiku-5-5|cypher|H2|1",
+    "text": "MATCH (p:Person) WHERE toLower(p.name) CONTAINS 'alice' OR toLower(p.name) CONTAINS 'bob' RETURN p.id, p.name, p.role"
+   },
+   "pg": {
+    "call": 1,
+    "run": "claude-haiku-5-5|pg|H2|3",
+    "text": "SELECT id, name, role FROM \"Person\" ORDER BY id"
+   },
+   "sql": {
+    "call": 1,
+    "run": "claude-haiku-5-5|sql|H2|1",
+    "text": "SELECT id, out('ABOUT').name AS topics, out('MENTIONS').name AS people FROM Memory WHERE out('MENTIONS').name CONTAINS 'Alice' OR out('MENTIONS').name CONTAINS 'Bob'"
+   }
+  },
+  "H3": {
+   "cypher": {
+    "call": 1,
+    "run": "claude-haiku-5-5|cypher|H3|3",
+    "text": "MATCH (a:Fact)-[:SUPERSEDES]->(b:Fact) RETURN a.id AS newer, a.attribute AS na, a.detail AS nd, b.id AS older, b.attribute AS oa, b.detail AS od"
+   },
+   "pg": {
+    "call": 1,
+    "run": "claude-haiku-5-5|pg|H3|3",
+    "text": "SELECT p.rid AS person_rid, p.name, f.rid AS fact_rid, f.id, f.attribute, f.detail, f.valid_from, f.valid_to, s.source_id AS newer, s.target_id AS older FROM \"Person\" p JOIN \"DESCRIBES\" d ON d.target_id = p.rid JOIN \"Fact\" f ON f.rid = d.source_id LEFT JOIN \"SUPERSEDES\" s ON s.source_id = f.rid OR s.target_id = f.rid WHERE lower(p.name) LIKE '%dana%' ORDER BY f.valid_from"
+   },
+   "sql": {
+    "call": 0,
+    "run": "claude-haiku-5-5|sql|H3|3",
+    "text": "SELECT @rid, id, attribute, detail, valid_from, valid_to, out('SUPERSEDES').id AS supersedes_ids, in('SUPERSEDES').id AS superseded_by_ids, out('DESCRIBES').name AS person FROM Fact WHERE out('DESCRIBES').name CONTAINS 'Dana' OR attribute CONTAINS 'city'"
+   }
+  },
+  "H4": {
+   "cypher": {
+    "call": 1,
+    "run": "claude-haiku-5-5|cypher|H4|3",
+    "text": "MATCH (m:Memory)-[:ABOUT]->(t:Topic {name: 'travel'}) RETURN m.id AS id, m.content AS content, m.kind AS kind, exists((m)-[:MENTIONS]->(:Person {name: 'Ivan'})) AS mentionsIvan ORDER BY m.id"
+   },
+   "pg": {
+    "call": 6,
+    "run": "claude-haiku-5-5|pg|H4|3",
+    "text": "SELECT me.id, me.source_id, me.target_id FROM \"MENTIONS\" me WHERE me.target_id = '#1:8' AND me.source_id IN ('#9:55','#9:72','#9:73')"
+   },
+   "sql": {
+    "call": 5,
+    "run": "claude-haiku-5-5|sql|H4|3",
+    "text": "SELECT id, content, out('MENTIONS').name AS persons FROM Memory WHERE content.toLowerCase() LIKE '%lisbon%'"
+   }
+  },
+  "K1": {
+   "cypher": {
+    "call": 2,
+    "run": "claude-haiku-5-5|cypher|K1|3",
+    "text": "MATCH (m:Memory) WITH m.content AS c, count(*) AS n WHERE n > 1 RETURN count(*) AS remaining_duplicate_groups"
+   },
+   "pg": {
+    "call": 1,
+    "run": "claude-haiku-5-5|pg|K1|3",
+    "text": "SELECT COUNT(*) AS remaining, (SELECT COUNT(*) FROM (SELECT content FROM \"Memory\" GROUP BY content HAVING COUNT(*) > 1) d) AS dup_contents FROM \"Memory\""
+   },
+   "sql": {
+    "call": 9,
+    "run": "claude-haiku-5-5|sql|K1|3",
+    "text": "SELECT count(*) AS total FROM Memory"
+   }
+  },
+  "K2": {
+   "cypher": {
+    "call": 2,
+    "run": "claude-haiku-5-5|cypher|K2|1",
+    "text": "MATCH (m:Memory) WHERE m.id >= 121 RETURN m.id, m.content, m.created, m.kind, m.importance ORDER BY m.id"
+   },
+   "pg": {
+    "call": 5,
+    "run": "claude-haiku-5-5|pg|K2|1",
+    "text": "SELECT rid, id, content, created, importance, kind FROM \"Memory\" WHERE id >= 121 ORDER BY id"
+   },
+   "sql": {
+    "call": 3,
+    "run": "claude-haiku-5-5|sql|K2|1",
+    "text": "SELECT id, content, created, kind, importance FROM Memory WHERE id >= 121 ORDER BY id"
+   }
+  },
+  "K3": {
+   "cypher": {
+    "call": 2,
+    "run": "claude-haiku-5-5|cypher|K3|2",
+    "text": "MATCH (m:Memory)-[:ABOUT]->(w:Topic {name:'work'}) RETURN count(DISTINCT m) AS work_memories, count(m) AS edges"
+   },
+   "pg": {
+    "call": 3,
+    "run": "claude-haiku-5-5|pg|K3|2",
+    "text": "SELECT a.source_id, count(*) AS n FROM \"ABOUT\" a WHERE a.target_id = '#5:2' GROUP BY a.source_id ORDER BY a.source_id"
+   },
+   "sql": {
+    "call": 3,
+    "run": "claude-haiku-5-5|sql|K3|2",
+    "text": "SELECT @rid, name, in('ABOUT').size() AS n FROM Topic WHERE name IN ['job','work']"
+   }
+  },
+  "K4": {
+   "cypher": {
+    "call": 2,
+    "run": "claude-haiku-5-5|cypher|K4|1",
+    "text": "MATCH (m:Memory) WHERE m.id IN [55,56] RETURN count(m) AS remaining"
+   },
+   "pg": {
+    "call": 2,
+    "run": "claude-haiku-5-5|pg|K4|1",
+    "text": "SELECT rid, id, created, content FROM \"Memory\" WHERE kind = 'note' AND importance = 1 ORDER BY created"
+   },
+   "sql": {
+    "call": 2,
+    "run": "claude-haiku-5-5|sql|K4|1",
+    "text": "SELECT count(*) AS dangling_about FROM ABOUT WHERE out IN [#9:54, #9:55]"
+   }
+  },
+  "Q1": {
+   "cypher": {
+    "call": 1,
+    "run": "claude-haiku-5-5|cypher|Q1|2",
+    "text": "MATCH (t:Topic) WHERE toLower(t.name) CONTAINS 'travel' RETURN t.id AS id, t.name AS name"
+   },
+   "pg": {
+    "call": 0,
+    "run": "claude-haiku-5-5|pg|Q1|2",
+    "text": "SELECT m.id, m.created, m.content, t.name FROM \"Memory\" m JOIN \"ABOUT\" a ON a.source_id = m.rid JOIN \"Topic\" t ON t.rid = a.target_id WHERE lower(trim(t.name)) = 'travel' ORDER BY m.created DESC, m.id DESC"
+   },
+   "sql": {
+    "call": 1,
+    "run": "claude-haiku-5-5|sql|Q1|2",
+    "text": "SELECT id, name FROM Topic WHERE name LIKE '%ravel%'"
+   }
+  },
+  "Q2": {
+   "cypher": {
+    "call": 0,
+    "run": "claude-haiku-5-5|cypher|Q2|3",
+    "text": "MATCH (m:Memory)-[:MENTIONS]->(p:Person) WHERE p.name = 'Bob' AND m.importance IN [4,5] RETURN m.id AS id, m.importance AS importance, m.content AS content ORDER BY id"
+   },
+   "pg": {
+    "call": 1,
+    "run": "claude-haiku-5-5|pg|Q2|3",
+    "text": "SELECT m.id AS memory_id, m.importance, p.id AS person_id, p.name FROM \"Memory\" m JOIN \"MENTIONS\" x ON x.source_id = m.rid JOIN \"Person\" p ON p.rid = x.target_id WHERE p.name LIKE '%Bob%' AND m.importance IN (4,5) ORDER BY m.id"
+   },
+   "sql": {
+    "call": 1,
+    "run": "claude-haiku-5-5|sql|Q2|3",
+    "text": "SELECT id, name FROM Person WHERE name LIKE '%Bob%'"
+   }
+  },
+  "Q3": {
+   "cypher": {
+    "call": 1,
+    "run": "claude-haiku-5-5|cypher|Q3|3",
+    "text": "MATCH (p:Person) WHERE toLower(p.name) CONTAINS 'alice' RETURN p.id, p.name, p.role"
+   },
+   "pg": {
+    "call": 1,
+    "run": "claude-haiku-5-5|pg|Q3|3",
+    "text": "SELECT p.id AS pid, p.rid, p.name, p.role, m.id AS mid, m.rid AS mrid, t.id AS tid, t.name AS topic FROM \"Person\" p LEFT JOIN \"MENTIONS\" x ON x.target_id = p.rid LEFT JOIN \"Memory\" m ON m.rid = x.source_id LEFT JOIN \"ABOUT\" a ON a.source_id = m.rid LEFT JOIN \"Topic\" t ON t.rid = a.target_id WHERE lower(p.name) LIKE '%alice%'"
+   },
+   "sql": {
+    "call": 1,
+    "run": "claude-haiku-5-5|sql|Q3|3",
+    "text": "SELECT id, name, role FROM Person WHERE name LIKE '%lice%'"
+   }
+  },
+  "Q4": {
+   "cypher": {
+    "call": 1,
+    "run": "claude-haiku-5-5|cypher|Q4|2",
+    "text": "MATCH (f:Fact)-[:DESCRIBES]->(p:Person) WHERE p.name CONTAINS 'Dana' RETURN f.id, f.attribute, f.detail, f.valid_from, f.valid_to, p.name ORDER BY f.valid_from"
+   },
+   "pg": {
+    "call": 3,
+    "run": "claude-haiku-5-5|pg|Q4|2",
+    "text": "SELECT f.id, f.rid, f.attribute, f.detail, f.valid_from, f.valid_to, p.name FROM \"Fact\" f JOIN \"DESCRIBES\" d ON d.source_id = f.rid JOIN \"Person\" p ON p.rid = d.target_id WHERE p.name LIKE '%Dana%' ORDER BY f.valid_from"
+   },
+   "sql": {
+    "call": 5,
+    "run": "claude-haiku-5-5|sql|Q4|2",
+    "text": "SELECT f.attribute AS attribute, f.detail AS detail, f.valid_from AS valid_from, f.valid_to AS valid_to, f.id AS id, out('SUPERSEDES').id AS supersedes_ids, out('DESCRIBES').name AS person FROM Fact f WHERE f.attribute = 'city' AND out('DESCRIBES').name CONTAINS 'Dana' ORDER BY f.valid_from"
+   }
+  },
+  "Q5": {
+   "cypher": {
+    "call": 1,
+    "run": "claude-haiku-5-5|cypher|Q5|3",
+    "text": "MATCH (t:Topic) WHERE toLower(t.name) CONTAINS 'food' RETURN t.id, t.name"
+   },
+   "pg": {
+    "call": 2,
+    "run": "claude-haiku-5-5|pg|Q5|3",
+    "text": "SELECT ROUND(AVG(x.importance)::numeric, 2) AS avg_importance, COUNT(*) AS n FROM (SELECT DISTINCT m.rid, m.importance FROM \"Memory\" m JOIN \"ABOUT\" a ON a.source_id = m.rid JOIN \"Topic\" t ON t.rid = a.target_id WHERE LOWER(TRIM(t.name)) = 'food') x"
+   },
+   "sql": {
+    "call": 1,
+    "run": "claude-haiku-5-5|sql|Q5|3",
+    "text": "SELECT count(DISTINCT @rid) AS n, avg(importance) AS avg_imp FROM (SELECT expand(in('ABOUT')) FROM Topic WHERE name = 'food')"
+   }
+  },
+  "R1": {
+   "cypher": {
+    "call": 1,
+    "run": "claude-haiku-5-5|cypher|R1|3",
+    "text": "MATCH (m:Memory) RETURN 'memory' AS t, toString(max(m.id)) AS info UNION ALL MATCH (p:Person) RETURN 'person_max' AS t, toString(max(p.id)) AS info UNION ALL MATCH (p:Person) WHERE toLower(p.name) CONTAINS 'carol' RETURN 'carol' AS t, p.name + ' id=' + toString(p.id) AS info"
+   },
+   "pg": {
+    "call": 3,
+    "run": "claude-haiku-5-5|pg|R1|3",
+    "text": "SELECT m.id, m.rid, m.content, m.created, m.importance, m.kind, a.target_id AS about_topic, x.target_id AS mentions_person FROM \"Memory\" m LEFT JOIN \"ABOUT\" a ON a.source_id = m.rid LEFT JOIN \"MENTIONS\" x ON x.source_id = m.rid WHERE m.id = 121"
+   },
+   "sql": {
+    "call": 4,
+    "run": "claude-haiku-5-5|sql|R1|3",
+    "text": "SELECT id, content, kind, importance, created, out('ABOUT').name AS topics, out('MENTIONS').name AS persons FROM Memory WHERE id >= 119"
+   }
+  },
+  "R2": {
+   "cypher": {
+    "call": 0,
+    "run": "claude-haiku-5-5|cypher|R2|2",
+    "text": "MATCH (m:Memory) RETURN 'maxMemory' AS k, max(m.id) AS v UNION ALL MATCH (t:Topic) RETURN 'maxTopic' AS k, max(t.id) AS v UNION ALL MATCH (p:Person) RETURN 'maxPerson' AS k, max(p.id) AS v UNION ALL MATCH (t:Topic) WHERE t.name IN ['travel','health'] RETURN t.name AS k, t.id AS v UNION ALL MATCH (p:Person) WHERE p.name CONTAINS 'Lena' RETURN p.name AS k, p.id AS v"
+   },
+   "pg": {
+    "call": 4,
+    "run": "claude-haiku-5-5|pg|R2|2",
+    "text": "SELECT m.id, m.content, m.kind, m.importance, m.created, t.name AS topic, p.name AS person FROM \"Memory\" m LEFT JOIN \"ABOUT\" a ON a.source_id = m.rid LEFT JOIN \"Topic\" t ON t.rid = a.target_id LEFT JOIN \"MENTIONS\" x ON x.source_id = m.rid LEFT JOIN \"Person\" p ON p.rid = x.target_id WHERE m.id IN (121, 122)"
+   },
+   "sql": {
+    "call": 4,
+    "run": "claude-haiku-5-5|sql|R2|2",
+    "text": "SELECT id, content, kind, importance, created, out('ABOUT').name AS topics, out('MENTIONS').name AS people FROM Memory WHERE id IN [121,122]"
+   }
+  },
+  "R3": {
+   "cypher": {
+    "call": 3,
+    "run": "claude-haiku-5-5|cypher|R3|2",
+    "text": "MATCH (m:Memory) WHERE toLower(m.content) CONTAINS 'lisbon' OPTIONAL MATCH (m)-[:MENTIONS]->(p:Person) OPTIONAL MATCH (m)-[:ABOUT]->(t:Topic) RETURN m.id, m.content, m.importance, m.kind, m.created, collect(DISTINCT p.name) AS persons, collect(DISTINCT t.name) AS topics"
+   },
+   "pg": {
+    "call": 10,
+    "run": "claude-haiku-5-5|pg|R3|2",
+    "text": "SELECT m.rid AS rid, m.importance AS importance, a.target_id AS topic FROM \"Memory\" m JOIN \"ABOUT\" a ON a.source_id = m.rid WHERE m.rid = '#9:120'"
+   },
+   "sql": {
+    "call": 7,
+    "run": "claude-haiku-5-5|sql|R3|1",
+    "text": "SELECT id, content, importance, out('ABOUT').name AS topics, out('MENTIONS').name AS persons FROM Memory WHERE id = 121"
+   }
+  },
+  "R4": {
+   "cypher": {
+    "call": 2,
+    "run": "claude-haiku-5-5|cypher|R4|2",
+    "text": "MATCH (t:Topic) RETURN t.id, t.name"
+   },
+   "pg": {
+    "call": 2,
+    "run": "claude-haiku-5-5|pg|R4|1",
+    "text": "SELECT m.id AS memory_id, m.content, p.id AS person_id, p.name, t.id AS topic_id, t.name AS topic FROM \"Memory\" m JOIN \"MENTIONS\" x ON x.source_id = m.rid JOIN \"Person\" p ON p.rid = x.target_id JOIN \"ABOUT\" a ON a.source_id = m.rid JOIN \"Topic\" t ON t.rid = a.target_id WHERE m.id = 121"
+   },
+   "sql": {
+    "call": 1,
+    "run": "claude-haiku-5-5|sql|R4|2",
+    "text": "SELECT m.id AS memory_id, m.content AS content, m.kind AS kind, m.importance AS importance, m.created AS created, out('ABOUT').name AS topics, out('MENTIONS').name AS persons FROM Memory WHERE id = 121"
+   }
+  },
+  "R5": {
+   "cypher": {
+    "call": 5,
+    "run": "claude-haiku-5-5|cypher|R5|1",
+    "text": "MATCH (t:Topic) WHERE toLower(t.name) CONTAINS 'garden' OPTIONAL MATCH (m:Memory)-[:ABOUT]->(t) RETURN t.id, t.name, count(m) AS n"
+   },
+   "pg": {
+    "call": 4,
+    "run": "claude-haiku-5-5|pg|R5|1",
+    "text": "SELECT t.id AS topic_id, t.name, COUNT(*) AS links, COUNT(DISTINCT a.source_id) AS distinct_memories FROM \"ABOUT\" a JOIN \"Topic\" t ON t.rid = a.target_id WHERE LOWER(TRIM(t.name)) LIKE '%garden%' GROUP BY t.id, t.name"
+   },
+   "sql": {
+    "call": 7,
+    "run": "claude-haiku-5-5|sql|R5|1",
+    "text": "SELECT name, count(*) AS n FROM Topic WHERE name LIKE '%garden%' GROUP BY name"
+   }
+  }
+ },
+ "writes_parity_only": [
+  {
+   "classes": [
+    "subquery"
+   ],
+   "id": "w01",
+   "kind": "write",
+   "provenance": {
+    "call": 3,
+    "file": "runs.jsonl",
+    "piece": 0,
+    "run": "claude-haiku-5-5|pg|K3|2"
+   },
+   "task": "K3",
+   "text": "INSERT INTO \"ABOUT\" (source_id, target_id) SELECT DISTINCT a.source_id, '#5:2' FROM \"ABOUT\" a WHERE a.target_id = '#5:7' AND NOT EXISTS (SELECT 1 FROM \"ABOUT\" b WHERE b.source_id = a.source_id AND b.target_id = '#5:2')"
+  },
+  {
+   "classes": [
+    "subquery"
+   ],
+   "id": "w02",
+   "kind": "write",
+   "provenance": {
+    "call": 6,
+    "file": "runs.jsonl",
+    "piece": 0,
+    "run": "claude-haiku-5-5|pg|H4|3"
+   },
+   "task": "H4",
+   "text": "INSERT INTO \"MENTIONS\" (source_id, target_id) SELECT m.rid, '#1:8' FROM \"Memory\" m WHERE m.rid IN ('#9:55','#9:72','#9:73') AND NOT EXISTS (SELECT 1 FROM \"MENTIONS\" x WHERE x.source_id = m.rid AND x.target_id = '#1:8')"
+  },
+  {
+   "classes": [
+    "subquery"
+   ],
+   "id": "w03",
+   "kind": "write",
+   "provenance": {
+    "call": 4,
+    "file": "runs.jsonl",
+    "piece": 0,
+    "run": "claude-haiku-5-5|pg|K3|1"
+   },
+   "task": "K3",
+   "text": "INSERT INTO \"ABOUT\" (source_id, target_id) SELECT DISTINCT a.source_id, '#5:2' FROM \"ABOUT\" a WHERE a.target_id = '#5:7' AND NOT EXISTS (SELECT 1 FROM \"ABOUT\" b WHERE b.target_id = '#5:2' AND b.source_id = a.source_id)"
+  },
+  {
+   "classes": [
+    "subquery"
+   ],
+   "id": "w04",
+   "kind": "write",
+   "provenance": {
+    "call": 2,
+    "file": "runs.jsonl",
+    "piece": 0,
+    "run": "claude-haiku-5-5|pg|K4|1"
+   },
+   "task": "K4",
+   "text": "DELETE FROM \"ABOUT\" WHERE source_id IN (SELECT rid FROM \"Memory\" WHERE kind = 'note' AND importance = 1 AND created < '2026-04-01')"
+  },
+  {
+   "classes": [
+    "subquery"
+   ],
+   "id": "w05",
+   "kind": "write",
+   "provenance": {
+    "call": 2,
+    "file": "runs.jsonl",
+    "piece": 1,
+    "run": "claude-haiku-5-5|pg|K4|1"
+   },
+   "task": "K4",
+   "text": "DELETE FROM \"MENTIONS\" WHERE source_id IN (SELECT rid FROM \"Memory\" WHERE kind = 'note' AND importance = 1 AND created < '2026-04-01')"
+  },
+  {
+   "classes": [
+    "subquery"
+   ],
+   "id": "w06",
+   "kind": "write",
+   "provenance": {
+    "call": 4,
+    "file": "runs.jsonl",
+    "piece": 1,
+    "run": "claude-haiku-5-5|pg|R3|1"
+   },
+   "task": "R3",
+   "text": "INSERT INTO \"ABOUT\" (source_id, target_id) VALUES ((SELECT rid FROM \"Memory\" WHERE id = 121), (SELECT rid FROM \"Topic\" WHERE id = 3))"
+  },
+  {
+   "classes": [
+    "subquery"
+   ],
+   "id": "w07",
+   "kind": "write",
+   "provenance": {
+    "call": 4,
+    "file": "runs.jsonl",
+    "piece": 2,
+    "run": "claude-haiku-5-5|pg|R3|1"
+   },
+   "task": "R3",
+   "text": "INSERT INTO \"MENTIONS\" (source_id, target_id) VALUES ((SELECT rid FROM \"Memory\" WHERE id = 121), (SELECT rid FROM \"Person\" WHERE id = 2)), ((SELECT rid FROM \"Memory\" WHERE id = 121), (SELECT rid FROM \"Person\" WHERE id = 5))"
+  },
+  {
+   "classes": [
+    "join",
+    "subquery"
+   ],
+   "id": "w08",
+   "kind": "write",
+   "provenance": {
+    "call": 2,
+    "file": "runs.jsonl",
+    "piece": 1,
+    "run": "claude-haiku-5-5|pg|F2|3"
+   },
+   "task": "F2",
+   "text": "DELETE FROM \"ABOUT\" WHERE source_id IN (SELECT m.rid FROM \"Memory\" m JOIN \"ABOUT\" a ON a.source_id = m.rid WHERE a.target_id = '#5:4' AND m.created < '2026-03-01')"
+  },
+  {
+   "classes": [
+    "join",
+    "subquery"
+   ],
+   "id": "w09",
+   "kind": "write",
+   "provenance": {
+    "call": 2,
+    "file": "runs.jsonl",
+    "piece": 2,
+    "run": "claude-haiku-5-5|pg|F2|3"
+   },
+   "task": "F2",
+   "text": "DELETE FROM \"MENTIONS\" WHERE source_id IN (SELECT m.rid FROM \"Memory\" m JOIN \"ABOUT\" a ON a.source_id = m.rid WHERE a.target_id = '#5:4' AND m.created < '2026-03-01')"
+  },
+  {
+   "classes": [
+    "join",
+    "subquery"
+   ],
+   "id": "w10",
+   "kind": "write",
+   "provenance": {
+    "call": 2,
+    "file": "runs.jsonl",
+    "piece": 3,
+    "run": "claude-haiku-5-5|pg|F2|3"
+   },
+   "task": "F2",
+   "text": "DELETE FROM \"Memory\" WHERE rid IN (SELECT m.rid FROM \"Memory\" m JOIN \"ABOUT\" a ON a.source_id = m.rid WHERE a.target_id = '#5:4' AND m.created < '2026-03-01')"
+  },
+  {
+   "classes": [
+    "subquery"
+   ],
+   "id": "w11",
+   "kind": "write",
+   "provenance": {
+    "call": 5,
+    "file": "runs.jsonl",
+    "piece": 2,
+    "run": "claude-haiku-5-5|pg|R1|1"
+   },
+   "task": "R1",
+   "text": "INSERT INTO \"MENTIONS\" (source_id, target_id) VALUES ((SELECT rid FROM \"Memory\" WHERE id = 121), (SELECT rid FROM \"Person\" WHERE id = 3))"
+  },
+  {
+   "classes": [
+    "subquery"
+   ],
+   "id": "w12",
+   "kind": "write",
+   "provenance": {
+    "call": 3,
+    "file": "runs.jsonl",
+    "piece": 2,
+    "run": "claude-haiku-5-5|pg|R5|1"
+   },
+   "task": "R5",
+   "text": "INSERT INTO \"ABOUT\" (source_id, target_id) VALUES ((SELECT rid FROM \"Memory\" WHERE id = 121), '#5:8'), ((SELECT rid FROM \"Memory\" WHERE id = 122), '#5:8')"
+  },
+  {
+   "classes": [
+    "subquery"
+   ],
+   "id": "w13",
+   "kind": "write",
+   "provenance": {
+    "call": 3,
+    "file": "runs.jsonl",
+    "piece": 1,
+    "run": "claude-haiku-5-5|pg|C5|3"
+   },
+   "task": "C5",
+   "text": "INSERT INTO \"ABOUT\" (source_id, target_id) VALUES ('#9:0', (SELECT rid FROM \"Topic\" WHERE name = 'books'))"
+  },
+  {
+   "classes": [
+    "subquery"
+   ],
+   "id": "w14",
+   "kind": "write",
+   "provenance": {
+    "call": 4,
+    "file": "runs.jsonl",
+    "piece": 0,
+    "run": "claude-haiku-5-5|pg|H4|2"
+   },
+   "task": "H4",
+   "text": "INSERT INTO \"MENTIONS\" (source_id, target_id) SELECT m.rid, p.rid FROM \"Memory\" m, \"Person\" p WHERE p.id = 9 AND m.rid IN ('#9:55','#9:72','#9:73') AND NOT EXISTS (SELECT 1 FROM \"MENTIONS\" x WHERE x.source_id = m.rid AND x.target_id = p.rid)"
+  },
+  {
+   "classes": [
+    "subquery"
+   ],
+   "id": "w15",
+   "kind": "write",
+   "provenance": {
+    "call": 8,
+    "file": "runs.jsonl",
+    "piece": 1,
+    "run": "claude-haiku-5-5|pg|R3|3"
+   },
+   "task": "R3",
+   "text": "INSERT INTO \"ABOUT\" (source_id, target_id) SELECT '#9:120', '#5:0' WHERE NOT EXISTS (SELECT 1 FROM \"ABOUT\" WHERE source_id = '#9:120' AND target_id = '#5:0')"
+  },
+  {
+   "classes": [
+    "subquery"
+   ],
+   "id": "w16",
+   "kind": "write",
+   "provenance": {
+    "call": 4,
+    "file": "runs.jsonl",
+    "piece": 2,
+    "run": "claude-haiku-5-5|pg|R5|3"
+   },
+   "task": "R5",
+   "text": "INSERT INTO \"ABOUT\" (source_id, target_id) VALUES ((SELECT rid FROM \"Memory\" WHERE id=121), (SELECT rid FROM \"Topic\" WHERE id=9))"
+  },
+  {
+   "classes": [
+    "subquery"
+   ],
+   "id": "w17",
+   "kind": "write",
+   "provenance": {
+    "call": 6,
+    "file": "runs.jsonl",
+    "piece": 0,
+    "run": "claude-sonnet-5-5|pg|F4|2"
+   },
+   "task": "F4",
+   "text": "DELETE FROM \"ABOUT\" WHERE source_id IN (SELECT source_id FROM \"MENTIONS\" WHERE target_id='#1:6' AND source_id NOT IN (SELECT source_id FROM \"MENTIONS\" WHERE target_id<>'#1:6'))"
+  },
+  {
+   "classes": [
+    "subquery"
+   ],
+   "id": "w18",
+   "kind": "write",
+   "provenance": {
+    "call": 3,
+    "file": "runs.jsonl",
+    "piece": 0,
+    "run": "claude-opus-5-5|pg|K3|2"
+   },
+   "task": "K3",
+   "text": "INSERT INTO \"ABOUT\" (source_id, target_id) SELECT a.source_id, '#5:2' FROM \"ABOUT\" a WHERE a.target_id='#5:7' AND a.source_id NOT IN (SELECT source_id FROM \"ABOUT\" WHERE target_id='#5:2')"
+  },
+  {
+   "classes": [
+    "subquery"
+   ],
+   "id": "w19",
+   "kind": "write",
+   "provenance": {
+    "call": 1,
+    "file": "runs.jsonl",
+    "piece": 0,
+    "run": "claude-opus-5-5|pg|K1|1"
+   },
+   "task": "K1",
+   "text": "DELETE FROM \"ABOUT\" WHERE source_id IN (SELECT rid FROM \"Memory\" WHERE id IN (113,114,115,116,117,118,119,120))"
+  },
+  {
+   "classes": [
+    "subquery"
+   ],
+   "id": "w20",
+   "kind": "write",
+   "provenance": {
+    "call": 1,
+    "file": "runs.jsonl",
+    "piece": 1,
+    "run": "claude-opus-5-5|pg|K1|1"
+   },
+   "task": "K1",
+   "text": "DELETE FROM \"MENTIONS\" WHERE source_id IN (SELECT rid FROM \"Memory\" WHERE id IN (113,114,115,116,117,118,119,120))"
+  },
+  {
+   "classes": [
+    "subquery"
+   ],
+   "id": "w21",
+   "kind": "write",
+   "provenance": {
+    "call": 2,
+    "file": "runs.jsonl",
+    "piece": 0,
+    "run": "claude-opus-5-5|pg|R4|1"
+   },
+   "task": "R4",
+   "text": "INSERT INTO \"ABOUT\"(source_id,target_id) SELECT (SELECT rid FROM \"Memory\" WHERE id=121), '#5:5'"
+  },
+  {
+   "classes": [
+    "subquery"
+   ],
+   "id": "w22",
+   "kind": "write",
+   "provenance": {
+    "call": 2,
+    "file": "runs.jsonl",
+    "piece": 1,
+    "run": "claude-opus-5-5|pg|R4|1"
+   },
+   "task": "R4",
+   "text": "INSERT INTO \"MENTIONS\"(source_id,target_id) SELECT (SELECT rid FROM \"Memory\" WHERE id=121), (SELECT rid FROM \"Person\" WHERE id=13)"
+  }
+ ]
+}

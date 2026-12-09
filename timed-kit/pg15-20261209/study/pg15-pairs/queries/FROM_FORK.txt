@@ -1,0 +1,7 @@
+commit 132525868a0956b962f60466c5c50b485ee1f308
+source engine/src/test/resources/postgresql/corpus/tpch.tsv (statement column, decoded)
+pinned-by engine/src/test/java/com/arcadedb/query/postgresql/corpus/TpchCorpusFileTest.java
+c3c4809b5ddfdabaaf5ca616a9de1eddb800ba11bc9b87d2bbf82e0011d8f67f  q01.sql
+76c66232337bdaa2665b5fb45c98d381b347692eb591c466d45a71767020beb4  q06.sql
+16b3f1c3c228940e553f3c6a1ad80807ad5ab90eab4f49e34e844c6ae8d66845  q14.sql
+6b7fba1576d32ab92988b9c06662f2b9f0fd071976f6185a67de2b60d60ba84e  q19.sql

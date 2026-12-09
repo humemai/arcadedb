@@ -1,0 +1,4 @@
+INSERT INTO person (id, name, age, city, created) VALUES (1, 'Ada', 36, 'Delft', 100), (2, 'Bo', 41, 'Delft', 200), (3, 'Cy', 29, 'Leiden', 300), (4, 'Di', 36, 'Leiden', 400), (5, 'Ed', NULL, 'Utrecht', 500);
+INSERT INTO knows (source_id, target_id, since) SELECT p.rid, q.rid, e.since FROM (VALUES (1, 2, 2019), (1, 2, 2022), (1, 3, 2020), (2, 3, 2021), (3, 4, 2023), (4, 1, 2024)) AS e(a, b, since) JOIN person p ON p.id = e.a JOIN person q ON q.id = e.b;
+INSERT INTO follows (source_id, target_id, since) VALUES (1, 2, 2019), (1, 3, 2020);
+INSERT INTO memory (id, name, age, city, created, tags, meta, embedding) VALUES (1, 'Ada', 36, 'Delft', 100, '{graph,sql}', '{"source": "chat", "score": 3}', '[1,0,0]'), (2, 'Bo', 29, 'Delft', 200, '{sql}', '{"source": "mail", "score": 5}', '[0,1,0]'), (3, 'Cy', 52, 'Leiden', 300, '{}', '{"source": "chat", "score": 1}', '[0.9,0.1,0]');

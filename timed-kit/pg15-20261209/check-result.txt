@@ -1,0 +1,102 @@
+ok    sums: pg15-tpch22: 33 files listed, every sum right, nothing unlisted
+ok    sums: pg15-pairs: 22 files listed, every sum right, nothing unlisted
+ok    sums: pg15-core: 12 files listed, every sum right, nothing unlisted
+ok    sums: pg15-dist: 15 files listed, every sum right, nothing unlisted
+ok    sums: pg15-agent: 22 files listed, every sum right, nothing unlisted
+ok    engine: the engine block of config.env is the same in the five folders
+ok    engine: every folder pins the commit b16ee4ce0a51
+ok    pairs: pg15-pairs differs from head8 only in ['SHA256SUMS', 'backend_pg.py', 'config.env', 'pg13lib.py', 'run_ab.sh', 'smoke_local.sh'] (allowed ['SHA256SUMS', 'backend_pg.py', 'config.env', 'pg13lib.py', 'run_ab.sh', 'smoke_local.sh'])
+ok    pairs: pair 3 differs by count(k.rid) for count(k.id)
+ok    core: pg15-core differs from head6 only in ['SHA256SUMS', 'config.env']
+ok    tpch22: pg13lib.py is byte for byte that of head8
+ok    tpch22: backend_arcade.py is byte for byte that of head8
+ok    tpch22: backend_pg.py is byte for byte that of head8
+ok    tpch22: pg_ref_server.sh is byte for byte that of head8
+ok    tpch22: q01.sql is the head8 file
+ok    tpch22: q06.sql is the head8 file
+ok    tpch22: q14.sql is the head8 file
+ok    tpch22: q19.sql is the head8 file
+ok    tpch22: q01.sql is in SOURCES.txt with its sha256
+ok    tpch22: q02.sql is in SOURCES.txt with its sha256
+ok    tpch22: q03.sql is in SOURCES.txt with its sha256
+ok    tpch22: q04.sql is in SOURCES.txt with its sha256
+ok    tpch22: q05.sql is in SOURCES.txt with its sha256
+ok    tpch22: q06.sql is in SOURCES.txt with its sha256
+ok    tpch22: q07.sql is in SOURCES.txt with its sha256
+ok    tpch22: q08.sql is in SOURCES.txt with its sha256
+ok    tpch22: q09.sql is in SOURCES.txt with its sha256
+ok    tpch22: q10.sql is in SOURCES.txt with its sha256
+ok    tpch22: q11.sql is in SOURCES.txt with its sha256
+ok    tpch22: q12.sql is in SOURCES.txt with its sha256
+ok    tpch22: q13.sql is in SOURCES.txt with its sha256
+ok    tpch22: q14.sql is in SOURCES.txt with its sha256
+ok    tpch22: q15.sql is in SOURCES.txt with its sha256
+ok    tpch22: q16.sql is in SOURCES.txt with its sha256
+ok    tpch22: q17.sql is in SOURCES.txt with its sha256
+ok    tpch22: q18.sql is in SOURCES.txt with its sha256
+ok    tpch22: q19.sql is in SOURCES.txt with its sha256
+ok    tpch22: q20.sql is in SOURCES.txt with its sha256
+ok    tpch22: q21.sql is in SOURCES.txt with its sha256
+ok    tpch22: q22.sql is in SOURCES.txt with its sha256
+ok    compile: pg15-tpch22/backend_arcade.py
+ok    compile: pg15-tpch22/backend_pg.py
+ok    compile: pg15-tpch22/pg13lib.py
+ok    bash -n: pg15-tpch22/pg_ref_server.sh
+ok    compile: pg15-tpch22/read22.py
+ok    bash -n: pg15-tpch22/run_ab.sh
+ok    bash -n: pg15-tpch22/sf1_parity_local.sh
+ok    bash -n: pg15-tpch22/smoke_local.sh
+ok    compile: pg15-tpch22/study22.py
+ok    compile: pg15-pairs/backend_arcade.py
+ok    compile: pg15-pairs/backend_pg.py
+ok    compile: pg15-pairs/backend_stub.py
+ok    compile: pg15-pairs/check_kit.py
+ok    compile: pg15-pairs/pg13lib.py
+ok    bash -n: pg15-pairs/pg_ref_server.sh
+ok    compile: pg15-pairs/plan_fixtures.py
+ok    compile: pg15-pairs/read_cross.py
+ok    compile: pg15-pairs/read_results.py
+ok    bash -n: pg15-pairs/run_ab.sh
+ok    bash -n: pg15-pairs/smoke_local.sh
+ok    compile: pg15-pairs/study.py
+ok    compile: pg15-core/backend_arcade.py
+ok    compile: pg15-core/backend_arcade14.py
+ok    compile: pg15-core/backend_pg.py
+ok    compile: pg15-core/backend_pg14.py
+ok    compile: pg15-core/check_kit14.py
+ok    compile: pg15-core/pg13lib.py
+ok    compile: pg15-core/pg14lib.py
+ok    bash -n: pg15-core/pg_ref_server.sh
+ok    compile: pg15-core/read_results14.py
+ok    bash -n: pg15-core/run_ab.sh
+ok    compile: pg15-core/study14.py
+ok    compile: pg15-dist/backend_arcade.py
+ok    compile: pg15-dist/backend_arcade14.py
+ok    compile: pg15-dist/backend_pg.py
+ok    compile: pg15-dist/backend_pg14.py
+ok    compile: pg15-dist/check_dist.py
+ok    compile: pg15-dist/make_dist.py
+ok    compile: pg15-dist/pg13lib.py
+ok    compile: pg15-dist/pg14lib.py
+ok    bash -n: pg15-dist/pg_ref_server.sh
+ok    compile: pg15-dist/read15d.py
+ok    bash -n: pg15-dist/run_ab.sh
+ok    bash -n: pg15-dist/smoke_local.sh
+ok    compile: pg15-dist/study14.py
+ok    compile: pg15-dist/study15d.py
+ok    compile: pg15-agent/backend_arcade.py
+ok    compile: pg15-agent/backend_pg.py
+ok    compile: pg15-agent/check_agent.py
+ok    compile: pg15-agent/extract_fixed_data.py
+ok    compile: pg15-agent/pg13lib.py
+ok    bash -n: pg15-agent/pg_ref_server.sh
+ok    compile: pg15-agent/phase5_engine.py
+ok    compile: pg15-agent/phase5_store.py
+ok    compile: pg15-agent/read_agent.py
+ok    bash -n: pg15-agent/run_ab.sh
+ok    compile: pg15-agent/select_statements.py
+ok    bash -n: pg15-agent/smoke_local.sh
+ok    compile: pg15-agent/study_agent.py
+ok    folders: pg15-dist/check_dist.py rc 0, 0 FAIL lines
+ok    folders: pg15-agent/check_agent.py rc 0, 0 FAIL lines
+ALL OK
