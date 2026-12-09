@@ -432,6 +432,9 @@ public final class AlterTablePlan {
       final String property = column.property();
       if (!seen.add(property))
         throw new PostgreSQLEvaluationException("0A000", "cannot alter type of column \"" + column.name() + "\" twice");
+      if (!ViewDependencies.readingColumn(database, now, table.name(), column.name()).isEmpty())
+        throw new PostgreSQLEvaluationException("0A000", "cannot alter type of a column used by a view or rule. Hint: Drop the view"
+            + " first, change the type, and make the view again");
       if (CreateTablePlan.serialType(change.type()) != null)
         throw new PostgreSQLEvaluationException("42704",
             "type \"" + change.type().name().get(change.type().name().size() - 1) + "\" does not exist");
@@ -904,6 +907,11 @@ public final class AlterTablePlan {
   private record Referring(String declaring, ForeignKey key) {
   }
 
+  /** {@code view v depends on column c of table t; view w depends on ...} */
+  private static String viewsDepend(final List<String> views, final String on) {
+    return views.stream().map(view -> "view " + view + " depends on " + on).collect(java.util.stream.Collectors.joining("; "));
+  }
+
   /** The column that a drop or a rename names, which has to be a column that the type itself declares. */
   private Column ownColumn(final Table table, final Name name, final String missing) {
     final Column column = table.findColumn(CreateTablePlan.identifier(name));
@@ -945,6 +953,15 @@ public final class AlterTablePlan {
           + " because other objects depend on it: " + String.join("; ", found) + ". Hint: "
           + (links.isEmpty() ? "Use DROP ... CASCADE to drop the dependent objects too."
           : "Drop the link table first: DROP TABLE " + shownList(links)));
+    }
+    final List<String> reading = ViewDependencies.readingColumn(database, RelationalCatalog.of(database), table.name(), column.name());
+    if (!reading.isEmpty()) {
+      if (drop.cascade())
+        throw refused("DROP COLUMN CASCADE of a column that a view reads,", statement.position(),
+            "Drop the view first: DROP VIEW " + String.join(", ", reading));
+      throw new PostgreSQLEvaluationException("2BP01", "cannot drop column " + column.name() + " of table " + table.name()
+          + " because other objects depend on it: " + viewsDepend(reading, "column " + column.name() + " of table " + table.name())
+          + ". Hint: Drop the view first: DROP VIEW " + String.join(", ", reading));
     }
     referring.forEach(each -> removeKey(each.declaring(), each.key().name()));
     for (final ForeignKey key : foreignKeys(type))
@@ -1402,6 +1419,17 @@ public final class AlterTablePlan {
     final String typeName = type.getName();
     final TableDefinition definition = TableDefinition.of(type);
     final boolean primary = key.equals(definition.primaryKey());
+    if (primary) {
+      final List<String> grouping = ViewDependencies.relyingOnPrimaryKey(database, RelationalCatalog.of(database), table.name());
+      if (!grouping.isEmpty()) {
+        if (drop.cascade())
+          throw refused("DROP CONSTRAINT CASCADE of a primary key that a view groups by,", statement.position(),
+              "Drop the view first: DROP VIEW " + String.join(", ", grouping));
+        throw new PostgreSQLEvaluationException("2BP01", "cannot drop constraint " + key.name() + " on table " + table.name()
+            + " because other objects depend on it: " + viewsDepend(grouping, "constraint " + key.name() + " on table " + table.name())
+            + ". Hint: Drop the view first: DROP VIEW " + String.join(", ", grouping));
+      }
+    }
     final List<Table.Key> unique = definition.uniqueKeys().stream().filter(each -> !each.name().equals(key.name())).toList();
     final List<Table.Key> others = new ArrayList<>(unique);
     if (!primary && definition.primaryKey() != null)

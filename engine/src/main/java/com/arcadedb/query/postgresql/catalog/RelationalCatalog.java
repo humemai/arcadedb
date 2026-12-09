@@ -334,6 +334,17 @@ public final class RelationalCatalog {
     return new RelationalCatalog(databaseName, this.database, visible, views, enums);
   }
 
+  /**
+   * This catalog as it would be without one column of a table, or without its primary key when {@code column} is {@code null}: what
+   * a planner sees to find out whether a view reads that column or relies on that key (fork issue #555).
+   */
+  public RelationalCatalog hiding(final String table, final String column) {
+    final List<Table> changed = new ArrayList<>(tables.size());
+    for (final Table each : tables)
+      changed.add(!each.name().equals(table) ? each : column == null ? each.withoutPrimaryKey() : each.withoutColumn(column));
+    return new RelationalCatalog(databaseName, database, changed, views, enums);
+  }
+
   /** The enum type of this name, {@code null} when there is none. */
   public EnumTypes enumType(final String name) {
     return enums.get(name);
