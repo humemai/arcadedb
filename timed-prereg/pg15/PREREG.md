@@ -6,8 +6,8 @@ Written 2026-12-09, before any timed run, for fork humemai/arcadedb issue #13 (c
 
 | item | value |
 | --- | --- |
-| engine | fork `humemai/arcadedb`, branch `feat/postgresql-prototype`, commit `b16ee4ce0a51c6b7fc1a2b948f846af284b55556` (source tree `<PIN-ME>`), the same commit for all five studies |
-| jar on the mini | `~/engine-builds/pg15/b16ee4ce0a51c6b7fc1a2b948f846af284b55556/arcadedb-engine-26.12.1-SNAPSHOT.jar`, sha256 `<PIN-ME>` (written by `make_pins.py` after the build on the mini; until then `<PIN-ME>` and every `run_ab.sh` refuses) |
+| engine | fork `humemai/arcadedb`, branch `feat/postgresql-prototype`, commit `b16ee4ce0a51c6b7fc1a2b948f846af284b55556` (source tree `f1b87fae614f89d7e72344ce9019a1864337deb0`), the same commit for all five studies |
+| jar on the mini | `~/engine-builds/pg15/b16ee4ce0a51c6b7fc1a2b948f846af284b55556/arcadedb-engine-26.12.1-SNAPSHOT.jar`, sha256 `c683b744d4ff746cb7d26a99318e2ee131519b20193156ffbac1154f814010ef` (written by `make_pins.py` after the build on the mini; until then `<PIN-ME>` and every `run_ab.sh` refuses) |
 | jar of the laptop rehearsal (never a result) | `$HOME/engine-builds-laptop/pg15/b16ee4ce0a51c6b7fc1a2b948f846af284b55556/arcadedb-engine-26.12.1-SNAPSHOT.jar`, sha256 `3ee822af41eed98b4964bafb969fcb56b71330fbc375600411bbe5844410609d`, built in the same image and with the same command as the mini build (`build/build_engine_laptop.sh`) |
 | build recipe | JDK 21 image `eclipse-temurin@sha256:92a2a4d7a928d057e7bd999c418d66c26a34eb9a0442f3ab67721c3f88110b2d`, `./mvnw -T 4 -pl engine -am -DskipTests clean package`, `-Dmaven.buildNumber.revisionOnScmFailure=b16ee4ce0a51`, `git archive` tree only; inputs in `build/` (`SHA256SUMS`, `SOURCES.txt`, `build_engine.sh`, `src-head9.tgz`) |
 | PostgreSQL reference | PostgreSQL 18.7, `postgres@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328` for parts 1 to 3 and the distribution part; `pgvector/pgvector@sha256:63e9cea029fb69c2afb405eadc3e39e40d0619028d7745d203c04fd3352d3f2d` (PostgreSQL 18.7 with the vector extension) for part 4, whose fixed shapes need it |
@@ -20,11 +20,11 @@ Folders (each one is a study; its `SHA256SUMS` pins every file):
 
 | study folder | SHA256SUMS sha256 (12) | SHA256SUMS sha256 | PostgreSQL image |
 | --- | --- | --- | --- |
-| `pg15-tpch22` | `2ac17f221483` | `2ac17f221483520be655439758aaed5ae3c2b062b4974eca663337a19bda6ea9` | postgres@sha256:64c8b0d31e4a |
-| `pg15-pairs` | `86a81f7a78c8` | `86a81f7a78c8e7da69a2450c672552b046fbc39df87aecfffeeda1a6c011a087` | postgres@sha256:64c8b0d31e4a |
-| `pg15-core` | `5d1d10d7e8b1` | `5d1d10d7e8b1e5bb76868dfb4f3ef36a3962a93588ce7147aa69732eee1206a6` | postgres@sha256:64c8b0d31e4a |
-| `pg15-dist` | `7c1bffe47fdd` | `7c1bffe47fdd9e925c8857f849d979ff9e951cb0e9434caeaa03aa0a7072ff8f` | postgres@sha256:64c8b0d31e4a |
-| `pg15-agent` | `2a831a656870` | `2a831a656870f0a2b07640540bca16dd5415f73b6ca4361ca851761666695d78` | pgvector/pgvector@sha256:63e9cea029fb |
+| `pg15-tpch22` | `10172a83ec7d` | `10172a83ec7d86f6f8b5ec50ca59c202dd0a5476269ee3538dd7cb4eac506220` | postgres@sha256:64c8b0d31e4a |
+| `pg15-pairs` | `e32f339aa931` | `e32f339aa9310d15903421296bb500f55363c24156cc87053b9fdcadde60236c` | postgres@sha256:64c8b0d31e4a |
+| `pg15-core` | `faa68054de24` | `faa68054de24a9c370faef39f70756c5d8fc5fc1d456eabb306142f6c7484db7` | postgres@sha256:64c8b0d31e4a |
+| `pg15-dist` | `d9ca62dad1cd` | `d9ca62dad1cd158a733368ad8ea5f26378895c88aa4e236d1232b5a99a84bbb5` | postgres@sha256:64c8b0d31e4a |
+| `pg15-agent` | `f674f1ba759e` | `f674f1ba759e41910f89443795a32276e903911c9f5f5b5bc7ab2bb91902bfe0` | pgvector/pgvector@sha256:63e9cea029fb |
 
 ## The five studies
 
@@ -213,6 +213,7 @@ ok    sums: pg15-dist: 15 files listed, every sum right, nothing unlisted
 ok    sums: pg15-agent: 22 files listed, every sum right, nothing unlisted
 ok    engine: the engine block of config.env is the same in the five folders
 ok    engine: every folder pins the commit b16ee4ce0a51
+ok    engine: no <PIN-ME> is left in any config.env value (comments are not read, as in run_ab.sh)
 ok    pairs: pg15-pairs differs from head8 only in ['SHA256SUMS', 'backend_pg.py', 'config.env', 'pg13lib.py', 'run_ab.sh', 'smoke_local.sh'] (allowed ['SHA256SUMS', 'backend_pg.py', 'config.env', 'pg13lib.py', 'run_ab.sh', 'smoke_local.sh'])
 ok    pairs: pair 3 differs by count(k.rid) for count(k.id)
 ok    core: pg15-core differs from head6 only in ['SHA256SUMS', 'config.env']
