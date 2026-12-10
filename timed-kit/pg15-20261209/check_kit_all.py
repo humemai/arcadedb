@@ -62,7 +62,7 @@ def main():
        "engine: the engine block of config.env is the same in the five folders")
     ok(all(f"PG13_ENGINE_COMMIT='{COMMIT}'" in b for b in blocks.values()), "engine: every folder pins the commit " + COMMIT[:12])
     if PINS:
-        ok(all("<PIN-ME>" not in (ST / f / "config.env").read_text() for f in FOLDERS), "engine: no <PIN-ME> is left in any config.env")
+        ok(all("<PIN-ME>" not in line for f in FOLDERS for line in (ST / f / "config.env").read_text().splitlines() if not line.lstrip().startswith("#")), "engine: no <PIN-ME> is left in any config.env value (comments are not read, as in run_ab.sh)")
     pairs = files(ST / "pg15-pairs")
     base = files(HEAD8)
     diff = {k for k in set(pairs) | set(base) if k not in base or k not in pairs or sha(pairs[k]) != sha(base[k])}

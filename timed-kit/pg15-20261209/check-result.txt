@@ -5,6 +5,7 @@ ok    sums: pg15-dist: 15 files listed, every sum right, nothing unlisted
 ok    sums: pg15-agent: 22 files listed, every sum right, nothing unlisted
 ok    engine: the engine block of config.env is the same in the five folders
 ok    engine: every folder pins the commit b16ee4ce0a51
+ok    engine: no <PIN-ME> is left in any config.env value (comments are not read, as in run_ab.sh)
 ok    pairs: pg15-pairs differs from head8 only in ['SHA256SUMS', 'backend_pg.py', 'config.env', 'pg13lib.py', 'run_ab.sh', 'smoke_local.sh'] (allowed ['SHA256SUMS', 'backend_pg.py', 'config.env', 'pg13lib.py', 'run_ab.sh', 'smoke_local.sh'])
 ok    pairs: pair 3 differs by count(k.rid) for count(k.id)
 ok    core: pg15-core differs from head6 only in ['SHA256SUMS', 'config.env']
