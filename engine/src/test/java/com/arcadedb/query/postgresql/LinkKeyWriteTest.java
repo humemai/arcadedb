@@ -165,7 +165,24 @@ class LinkKeyWriteTest extends TestHelper {
     write("UPDATE person SET id = 40 WHERE id = 4");
     assertThat(rows("SELECT id, name FROM person ORDER BY id"))
         .containsExactly(row(1L, "Ada L"), row(2L, "Bo"), row(3L, "Cy"), row(40L, "Di"));
-    assertThat(refusedWrite("UPDATE knows SET source_id = 2 WHERE source_id = 1")).startsWith("0A000");
+  }
+
+  /** Gap of the phase 6 agent tasks: {@code UPDATE} of an end of a link table moves the link, as PostgreSQL changes the row. */
+  @Test
+  void anUpdateMovesTheEndsOfALinkAndKeepsItsOtherColumns() {
+    assertThat(write("UPDATE knows SET source_id = 2 WHERE source_id = 1 RETURNING source_id, target_id, since"))
+        .containsExactlyInAnyOrder(row(2L, 2L, 2020), row(2L, 3L, 2021));
+    assertThat(rows("SELECT source_id, target_id, since FROM knows ORDER BY source_id, target_id, since"))
+        .containsExactly(row(2L, 2L, 2020), row(2L, 3L, 2021), row(2L, 3L, 2022));
+    // an end and another column in one statement, and an end set to the value it has
+    write("UPDATE knows SET target_id = 4, since = since + 1 WHERE since = 2022");
+    write("UPDATE knows SET target_id = 2 WHERE since = 2020");
+    assertThat(rows("SELECT source_id, target_id, since FROM knows ORDER BY since"))
+        .containsExactly(row(2L, 2L, 2020), row(2L, 3L, 2021), row(2L, 4L, 2023));
+    assertThat(refusedWrite("UPDATE knows SET target_id = 99 WHERE since = 2020")).startsWith("23503");
+    assertThat(refusedWrite("UPDATE knows SET target_id = NULL WHERE since = 2020")).startsWith("23502");
+    assertThat(refusedWrite("UPDATE knows SET source_id = DEFAULT WHERE since = 2020")).startsWith("23502");
+    assertThat(rows("SELECT count(*) FROM knows")).containsExactly(row(3L));
   }
 
   @Test

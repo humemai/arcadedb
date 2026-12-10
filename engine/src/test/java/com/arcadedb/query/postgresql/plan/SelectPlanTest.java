@@ -420,13 +420,15 @@ class SelectPlanTest extends TestHelper {
     assertThat(state("SELECT pid FROM person WHERE rid = $1", "junk")).isEqualTo("22P02");
     // a value read from a row is compared as it is
     assertThat(column("SELECT pid FROM person WHERE rid = name")).isEmpty();
-    // the largest record id is not the newest row, so max and min of one are refused
-    for (final String statement : List.of("SELECT max(rid) FROM person", "SELECT min(p.rid) FROM person p",
-        "SELECT max(rid::text) FROM person", "SELECT max(rid) OVER () FROM person",
-        "SELECT max(r) FROM (SELECT rid AS r FROM person) q", "WITH q AS (SELECT rid FROM person) SELECT min(rid) FROM q",
-        "SELECT pid, max(rid) FROM person GROUP BY pid",
-        "SELECT max(r) FROM (SELECT rid AS r FROM person UNION ALL SELECT rid FROM company) q"))
-      assertThat(state(statement)).as(statement).isEqualTo("0A000");
+    // a record id is a text: max and min of one are those of a text, in code point order, as for any other text column
+    final List<String> texts = ids.stream().map(Object::toString).sorted().toList();
+    assertThat(column("SELECT max(rid) FROM person")).containsExactly(texts.get(texts.size() - 1));
+    assertThat(column("SELECT min(p.rid) FROM person p")).containsExactly(texts.get(0));
+    assertThat(column("SELECT max(rid::text) FROM person")).containsExactly(texts.get(texts.size() - 1));
+    assertThat(column("SELECT max(r) FROM (SELECT rid AS r FROM person) q")).containsExactly(texts.get(texts.size() - 1));
+    assertThat(column("WITH q AS (SELECT rid FROM person) SELECT min(rid) FROM q")).containsExactly(texts.get(0));
+    assertThat(column("SELECT max(rid) OVER () FROM person")).hasSize(ids.size()).containsOnly(texts.get(texts.size() - 1));
+    assertThat(column("SELECT max(rid) FROM person GROUP BY pid")).hasSize(ids.size());
     assertThat(column("SELECT count(rid) FROM person")).containsExactly((long) ids.size());
     assertThat(column("SELECT max(name) FROM person")).hasSize(1);
     final String company = (String) column("SELECT rid FROM company ORDER BY cid").get(0);

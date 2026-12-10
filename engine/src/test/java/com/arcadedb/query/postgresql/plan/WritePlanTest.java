@@ -516,14 +516,34 @@ class WritePlanTest extends TestHelper {
   }
 
   @Test
-  void updateChangesTheEdgePropertiesAndNeverTheEnds() {
+  void updateChangesTheEdgePropertiesAndMovesTheEnds() {
     assertThat(command("UPDATE works_at SET since = since + 1 WHERE since < 2021")).isEqualTo(2);
     assertThat(value("SELECT count(*) FROM works_at WHERE since = 2020")).isEqualTo(1L);
     assertThat(value("SELECT count(*) FROM works_at WHERE since = 2021")).isEqualTo(2L);
-    assertState(() -> command("UPDATE works_at SET source_id = target_id"), "0A000");
-    assertState(() -> command("UPDATE works_at SET target_id = source_id"), "0A000");
+    // an end that is set to a vertex of another table than the declared one is a foreign key violation, as in PostgreSQL
+    assertState(() -> command("UPDATE works_at SET source_id = target_id"), "23503");
+    assertState(() -> command("UPDATE works_at SET target_id = source_id"), "23503");
+    assertState(() -> command("UPDATE works_at SET target_id = NULL"), "23502");
     assertState(() -> command("UPDATE works_at SET rid = '#9:9'"), "428C9");
-    assertThatThrownBy(() -> command("UPDATE works_at SET source_id = target_id")).hasMessageContaining("delete the edge and insert it again");
+    final String birch = (String) value("SELECT rid FROM company WHERE cid = 20");
+    final long edges = (Long) value("SELECT count(*) FROM works_at");
+    final String edge = (String) value("SELECT rid FROM works_at WHERE since = 2020");
+    final String source = (String) value("SELECT source_id FROM works_at WHERE rid = $1", edge);
+    // the edge goes to another vertex with its properties; it is another record
+    assertThat(command("UPDATE works_at SET target_id = $1 WHERE rid = $2", birch, edge)).isEqualTo(1);
+    assertThat(value("SELECT count(*) FROM works_at")).isEqualTo(edges);
+    assertThat(value("SELECT count(*) FROM works_at WHERE rid = $1", edge)).isEqualTo(0L);
+    assertThat(value("SELECT count(*) FROM works_at WHERE source_id = $1 AND target_id = $2 AND since = 2020", source, birch))
+        .isEqualTo(1L);
+    // an end set to the value it has changes nothing, and the edge keeps its record id
+    final String kept = (String) value("SELECT rid FROM works_at WHERE source_id = $1 AND target_id = $2", source, birch);
+    assertThat(command("UPDATE works_at SET target_id = $1, since = 2030 WHERE rid = $2", birch, kept)).isEqualTo(1);
+    assertThat(value("SELECT count(*) FROM works_at WHERE rid = $1 AND since = 2030", kept)).isEqualTo(1L);
+    // RETURNING reads the new edge
+    try (final ResultSet resultSet = database.command("postgresql", "UPDATE works_at SET target_id = $1 WHERE rid = $2 RETURNING target_id",
+        (String) value("SELECT rid FROM company WHERE cid = 10"), kept)) {
+      assertThat(resultSet.next().<String>getProperty("target_id")).isEqualTo(value("SELECT rid FROM company WHERE cid = 10"));
+    }
   }
 
   @Test

@@ -78,7 +78,7 @@ class PostgreSQLRecordIdTest extends PostgreSQLSessionAgainstPostgresTestBase {
       "UPDATE person SET name = 'z' WHERE rid = '1'",
       "DELETE FROM person WHERE rid = '12'");
 
-  /** {@code max} and {@code min} of record ids. */
+  /** {@code max} and {@code min} of record ids, which run as those of a text. */
   private static final List<String> AGGREGATES = List.of(
       "SELECT max(rid) FROM person",
       "SELECT max(rid), min(rid) FROM person",
@@ -111,13 +111,17 @@ class PostgreSQLRecordIdTest extends PostgreSQLSessionAgainstPostgresTestBase {
             if (!"error 22P02".equals(actual) || !message.contains("type record id") || !message.contains("'#12:3'"))
               failures.add(statement + ": " + actual + " " + message);
           }
+          // a record id is a text: max and min answer as for a text column (fork issue #577), in the order that ORDER BY uses
           for (final String statement : AGGREGATES) {
             assertThat(answer(pg, statement)).as(statement).doesNotStartWith("error");
             final String actual = answer(own, statement);
-            final String message = errorMessage(own, statement);
-            if (!"error 0A000".equals(actual) || !message.contains("no creation order") || !message.contains("row_number()"))
-              failures.add(statement + ": " + actual + " " + message);
+            if (actual.startsWith("error"))
+              failures.add(statement + ": " + actual + " " + errorMessage(own, statement));
           }
+          assertThat(answer(own, "SELECT max(rid) FROM person"))
+              .isEqualTo(answer(own, "SELECT rid FROM person ORDER BY rid DESC LIMIT 1"));
+          assertThat(answer(own, "SELECT min(rid) FROM person"))
+              .isEqualTo(answer(own, "SELECT rid FROM person ORDER BY rid LIMIT 1"));
           assertThat(failures).as(String.join("\n", failures)).isEmpty();
           // none of the writes that failed changed a row
           final String check = "SELECT id, name FROM person ORDER BY id";

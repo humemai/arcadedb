@@ -108,8 +108,39 @@ class PostgreSQLDropTest extends PostgreSQLSideBySideTestBase {
         // a link table cannot stay without its ends: PostgreSQL would keep its rows, the language says what to write
         refused(arcade, "DROP TABLE person CASCADE", "DROP TABLE knows, person");
 
+        // a transaction block: a rollback gives the table back with its rows, a commit drops it (phase 6 agent tasks)
+        postgres.setAutoCommit(false);
         arcade.setAutoCommit(false);
-        refused(arcade, "DROP TABLE other", "autocommit");
+        both(postgres, arcade, "DROP TABLE other");
+        postgres.rollback();
+        arcade.rollback();
+        sameValues(postgres, arcade, "SELECT count(*) FROM other");
+        postgres.rollback();
+        arcade.rollback();
+        both(postgres, arcade, "CREATE TABLE scratch (a int)");
+        both(postgres, arcade, "INSERT INTO scratch VALUES (1)");
+        both(postgres, arcade, "DROP TABLE scratch");
+        both(postgres, arcade, "CREATE TABLE scratch (b text)");
+        both(postgres, arcade, "INSERT INTO scratch VALUES ('x')");
+        both(postgres, arcade, "CREATE TABLE gone (a int)");
+        both(postgres, arcade, "DROP TABLE gone");
+        postgres.commit();
+        arcade.commit();
+        sameValues(postgres, arcade, "SELECT * FROM scratch");
+        sameError(postgres, arcade, "SELECT * FROM gone", "42P01");
+        postgres.rollback();
+        arcade.rollback();
+        both(postgres, arcade, "DROP TABLE scratch");
+        both(postgres, arcade, "DROP TABLE other");
+        postgres.commit();
+        arcade.commit();
+        postgres.setAutoCommit(true);
+        arcade.setAutoCommit(true);
+        sameError(postgres, arcade, "SELECT * FROM other", "42P01");
+        sameError(postgres, arcade, "SELECT * FROM scratch", "42P01");
+        // a table that a foreign key involves is still refused in a block: the keys do not follow a rename
+        arcade.setAutoCommit(false);
+        refused(arcade, "DROP TABLE tree", "autocommit");
         arcade.rollback();
         arcade.setAutoCommit(true);
 
