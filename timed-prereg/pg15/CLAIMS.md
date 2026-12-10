@@ -1,5 +1,7 @@
 # Proposed queue_add claims (not queued; the owner reviews PREREG.md first)
 
+Amended 2026-12-10 before claim 2 (`AMENDMENT-side-by-side.md`): claims 2 to 7 on `compare1` (chain A), claims 8 to 17 on `compare3` (chain B), the two chains at the same time, each one claim at a time in this order; not exclusive, and no other mini lane runs a claim meanwhile. The text below is as registered.
+
 All: host `mini`, lane `compare1`, `issue` `humemai/arcadedb#13`, `memory_gb` 12 (the compare lane's cap, as head8). The study folder is copied to `~/humem-drill/repros/<study>/` after the build and the pins (steps in `RUN-ORDER.md`). One claim at a time; read the previous result before the next claim; nothing else on any mini lane while a timed job runs. A job id is never reused. `est_hours` are estimates from head8 (pairs 0.1 h), head7 (core 0.5 h timed), and the SF1 loads; the TPC-H ones depend on the parity table and are an upper guess.
 
 | # | study | out | cell_class | est_hours | note |
