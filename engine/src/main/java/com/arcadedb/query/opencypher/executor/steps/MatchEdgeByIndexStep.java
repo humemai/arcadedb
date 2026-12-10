@@ -28,10 +28,12 @@ import com.arcadedb.function.sql.DefaultSQLFunctionFactory;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.ConsistentKeyLookup;
+import com.arcadedb.index.FloatingKeyBound;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.RangeIndex;
+import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.opencypher.ast.Direction;
 import com.arcadedb.query.opencypher.InlineProperties;
 import com.arcadedb.query.opencypher.ast.Expression;
@@ -185,14 +187,17 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
       private int                           typeIndex = -1;
       private EdgeIndexSeedPlanner.TypeSeek seek;
       private Index          index;
+      private Type[]         keyTypes;
       private boolean        wholeKey;
+      /** A DOUBLE or FLOAT value is sought in a DECIMAL column: the keys around it are read, see {@link #openKeyCursor}. */
+      private boolean        widened;
       private List<Object[]> seekKeys  = Collections.emptyList();
       private int            seekIndex = 0;
       /** The edges of the type, read in place of the seek when its keys would outnumber them (issue #13966). */
       private Iterator<? extends Identifiable> scan;
       /** What the current seek reads from: the cursor of its current key, or the scan of its type. */
       private Iterator<? extends Identifiable> source;
-      /** RIDs already emitted, kept only when more than one seek key could yield the same edge. */
+      /** RIDs already emitted, kept only when more than one key read could yield the same edge. */
       private Set<RID>       seen;
 
       @Override
@@ -223,8 +228,8 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
             throw new CommandExecutionException(
                 "Index '" + seek.indexName() + "' on type '" + seek.edgeType() + "' is no longer available: re-plan the query");
 
-          seekKeys = resolveSeekKeys(seek.keyValues(),
-              ridTextKeyTypes(seek, index instanceof IndexInternal internal ? internal.getKeyTypes() : null), seek.edgeType());
+          keyTypes = index instanceof IndexInternal internal ? internal.getKeyTypes() : null;
+          seekKeys = resolveSeekKeys(seek.keyValues(), ridTextKeyTypes(seek, keyTypes), seek.edgeType());
           seekIndex = 0;
           if (seekKeys == null) {
             // More keys than the type holds edges: read the type, which the checks below and the WHERE above decide on as they decide
@@ -239,8 +244,14 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
           }
           scan = null;
           wholeKey = !seekKeys.isEmpty() && seekKeys.getFirst().length == index.getPropertyNames().size();
+          widened = false;
+          for (final Object[] key : seekKeys)
+            if (FloatingKeyBound.hasLossyDecimal(keyTypes, key)) {
+              widened = true;
+              break;
+            }
           // An edge has one type, so the seeks of two types never return the same one: the set spans one type's keys
-          seen = seekKeys.size() > 1 ? new HashSet<>() : null;
+          seen = seekKeys.size() > 1 || widened ? new HashSet<>() : null;
           if (!seekKeys.isEmpty())
             return true;
         }
@@ -259,21 +270,42 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
           return true;
         }
 
-        if (wholeKey && seekIndex == 0) {
+        // Read through the guarded readers: an index a concurrent CREATE, REBUILD or DROP INDEX is changing answers short with no
+        // error otherwise (issue #14062). EdgeIndexSeedPlanner seeks the indexes of the edge type, each a TypeIndex; a name
+        // resolved meanwhile to another kind of index has no sub-index change counter to guard a read with, so it is read
+        // unguarded rather than refused
+        final TypeIndex guardable = index instanceof TypeIndex type ? type : null;
+        if (wholeKey && !widened && seekIndex == 0) {
           // every key of the seek is read with its records against ONE committed state (#9397)
-          cursor = ConsistentKeyLookup.lookupCursor(context.getDatabase(), index, seekKeys);
+          cursor = guardable != null ?
+              ConsistentKeyLookup.lookupCursorForQuery(context.getDatabase(), guardable, seekKeys) :
+              ConsistentKeyLookup.lookupCursor(context.getDatabase(), index, seekKeys);
           if (cursor != null) {
             seekIndex = seekKeys.size();
             source = cursor;
             return true;
           }
         }
-        final Object[] key = seekKeys.get(seekIndex++);
-        // A key covering every index column identifies at most one entry per RID; a shorter one matches a
-        // contiguous range of the ordered index, which only the range cursor can walk.
-        cursor = wholeKey ? index.get(key) : ((RangeIndex) index).range(true, key, true, key, true);
+        cursor = openKeyCursor(guardable, seekKeys.get(seekIndex++));
         source = cursor;
         return true;
+      }
+
+      /**
+       * A key covering every index column identifies at most one entry per RID; a shorter one matches a contiguous range of the
+       * ordered index, which only the range cursor can walk. A DOUBLE or FLOAT value of a DECIMAL column is equal to every decimal
+       * that narrows to it, each held under a key of its own, so the keys from the decimal below to the one above are read, and the
+       * inline map and the WHERE filter keep the equal ones (issue #14700). The index of a relationship seek is always an ordered one.
+       */
+      private IndexCursor openKeyCursor(final TypeIndex guardable, final Object[] key) {
+        final boolean widenKey = widened && FloatingKeyBound.hasLossyDecimal(keyTypes, key);
+        if (wholeKey && !widenKey)
+          return guardable != null ? guardable.getForQuery(key) : index.get(key);
+        final Object[] from = widenKey ? FloatingKeyBound.widenedDecimals(keyTypes, key, false) : key;
+        final Object[] to = widenKey ? FloatingKeyBound.widenedDecimals(keyTypes, key, true) : key;
+        return guardable != null ?
+            guardable.rangeForQuery(true, from, true, to, true) :
+            ((RangeIndex) index).range(true, from, true, to, true);
       }
 
       private void fetchMore(final int n) {
