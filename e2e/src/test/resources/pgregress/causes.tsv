@@ -1,0 +1,42 @@
+# The cause of each wrong statement of a regression run (fork issue #121): the first rule that matches wins.
+# A column with - matches anything; the SQLSTATE and file columns match the whole value, the others a part of it.
+cause	issue	postgresql_sqlstate_re	tested_sqlstate_re	file_re	reason_re	statement_re	title
+numeric_power_crash	563	-	-	-	^crashed	-	Numeric `^` with a huge exponent crashes
+numeric_power_digits	-	00000	00000	numeric	-	\^	Numeric `^` answers other digits than PostgreSQL
+privileges	176	42501	00000	-	-	-	A statement that PostgreSQL refuses for a missing privilege succeeds (kept as a [listed difference](postgresql-differences.md#kept-differences))
+publication	177	42P10|55000	00000	publication	-	-	An UPDATE or DELETE that a publication forbids succeeds
+refused_set	261	00000	00000	aggregates	^rows differ	sum	After a refused SET of a setting that changes answers, a statement answers as without it
+refused_set	261	25006	00000	-	-	-	After a refused SET of a setting that changes answers, a statement answers as without it
+refused_set	261	0A000	42601	strings	-	U&	After a refused SET of a setting that changes answers, a statement answers as without it
+refused_set	261	22008	22007	date	-	date '99 Jan 08'	After a refused SET of a setting that changes answers, a statement answers as without it
+jsonb_equal	189	00000	00000	jsonb	-	distinct|group by	DISTINCT and GROUP BY keep two jsonb values that PostgreSQL treats as equal
+localtimestamp	190	00000	00000	-	-	localtimestamp|current_timestamp|current_date	LOCALTIMESTAMP is read from the clock for each call
+shadowed_function	191	00000	00000	polymorphism	-	concat\s*\(	After a refused CREATE FUNCTION the built-in function of the same name answers
+two_digit_year	193	22008|00000	00000	date	-	date '\d\d[-/ ]	A date with a two-digit year is read as a year of the first century
+outer_aggregate_cte	194	0A000	00000	with	-	-	An outer aggregate over a nested WITH succeeds where PostgreSQL refuses it
+constraint_name	195	42710	00000	-	-	-	CREATE TABLE accepts two constraints of one name
+constant_division	196	22012	00000	-	-	case	A constant division by zero in a branch that never runs succeeds
+missing_function	260	-	42883	-	-	-	A call of a function that a test file creates answers 42883 where PostgreSQL raises another error
+cast_code	203	-	42846	-	-	-	A cast that the language lacks answers 42846
+bind_parameter_code	204	08P01	42P02	-	-	-	Too few parameters in a Bind answer 42P02 instead of 08P01
+whole_row_code	205	-	42703	-	-	-	A reference to a whole row answers 42703 instead of 0A000
+extract_unit_code	206	0A000	22023	-	-	extract|date_part	EXTRACT of a time zone from a date answers 22023 instead of 0A000
+excluded_ambiguous	207	-	42702	-	-	-	ON CONFLICT on a table named excluded answers 42702
+internal_tables_visible	553	-	-	-	it has a table _postgresql_	-	A table of the language's own (`_postgresql_views`, `_postgresql_types`) is listed beside the user's tables
+jsonpath_type	564	-	-	-	\[jsonpath\]|jsonpath input|jsonpath|radix	-	The `jsonpath` type is not a type of the language: values answer as text and bad input is not refused
+jsonpath_operator_name	565	-	-	jsonb_jsonpath	^column names differ	-	The operators `@?` and `@@` name their column `jsonb_path_exists_opr` where PostgreSQL names it `?column?`
+jsonpath_query_result	566	-	-	jsonb_jsonpath	-	-	jsonb_path_query and its relatives answer other rows or errors than PostgreSQL
+json_value_text	567	-	-	json|jsonb|json_encoding	^rows differ	-	A `json` or `jsonb` value reads back as another text than PostgreSQL's
+timestamp_text_form	558	-	-	-	^rows differ.*got \[.*\d{4}-\d\d-\d\dT\d\d:\d\d	-	A `timestamptz` value answers as ISO text with `T` and `Z` where PostgreSQL answers its session format with the session's zone
+cursor_missing	556	-	-	-	cursor .* does not exist	-	FETCH and CLOSE of a cursor that the statements declared answer that the cursor does not exist
+dependency_check	555	2BP01|0A000	-	-	cannot (alter|drop)[^;]* because|cannot drop [^;]*because|cannot alter type of a column	-	A DROP or ALTER that other objects depend on succeeds where PostgreSQL refuses it
+catalog_type_names	560	-	-	-	column types differ: PostgreSQL \[(regtype|regclass|regproc|name|oid)	-	`regtype`, `regclass`, and `name` values answer as `text`
+vacuum_options	551	-	-	vacuum	-	-	Combinations of VACUUM options that PostgreSQL refuses succeed
+typed_table	552	-	-	typed_table	-	-	Typed tables (`CREATE TABLE ... OF type`) are not refused as PostgreSQL refuses their ALTER
+set_returning_in_select	554	-	-	tsrf|join	set-returning|row counts differ	-	A set-returning function beside other select items or with DISTINCT ON answers other rows
+sequence_values	561	-	-	sequence	-	-	A sequence made by `serial` answers other values than PostgreSQL after DDL on its table
+nested_array_values	568	-	-	arrays	got \[\[\[	-	An array of arrays answers as a nested list where PostgreSQL answers `{{...}}` text
+to_char_format	562	-	-	numeric|int8|float8|text|numerology	^rows differ	to_char	`to_char` of a number answers other text than PostgreSQL
+other_error_code	557	-	-	-	^another SQLSTATE	-	Another SQLSTATE than PostgreSQL's where both refuse (one-off differences, to split)
+other_accepted	559	-	-	-	^succeeds where	-	A statement that PostgreSQL refuses succeeds (one-off differences, to split)
+other_rows	550	-	-	-	^(rows differ|row counts differ|column names differ|column types differ|the rows|table .* differs)	-	Another answer than PostgreSQL's for a single statement (one-off differences, to split)

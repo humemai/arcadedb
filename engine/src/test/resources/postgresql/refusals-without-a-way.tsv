@@ -1,0 +1,43 @@
+# Refusals of the planner and the evaluator whose hint falls back to "no way yet" (fork issue #264), by file and the fixed
+# words of the message. The list can only shrink: RefusalHintCensusTest fails on a refusal that is not here and falls back,
+# and on one that is here and has a way now. Written with REFUSALS_WRITE=1 in the environment.
+#
+# Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+# SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+# SPDX-License-Identifier: Apache-2.0
+SessionIdentity.java	current_database() has no value outside a statement of a database
+SessionIdentity.java	has no value here: the statement runs without a user, which a connection over the PostgreS
+SessionSettings.java	current_setting has no value here: the statement runs outside a connection over the Postgr
+eval/ExpressionCompiler.java	A cast of to is not supported by the postgresql language
+eval/ExpressionCompiler.java	A regclass cast to_regclass in this place is not supported
+eval/ExpressionCompiler.java	A regclass of a value is not supported: the language has no OIDs, write the name of the re
+eval/ExpressionCompiler.java	A whole row of " " whose columns are all NULL is not supported by the postgresql language,
+eval/ExpressionCompiler.java	ANY and ALL over an array of are not supported: one dimension of booleans, numbers, text, 
+eval/ExpressionCompiler.java	ARRAY(SELECT ...) of a value of type is not supported: an array holds booleans, numbers, t
+eval/ExpressionCompiler.java	An element of a bound array has the unsupported class
+eval/ExpressionCompiler.java	The element type of this array is not known to the language: cast it, as in x::text[]
+eval/ExpressionCompiler.java	is not supported by the postgresql language yet
+eval/ExpressionCompiler.java	of type is not supported
+eval/ForwardedParameters.java	The value of parameter $ nests more than levels: send it as text
+eval/Functions.java	An infinite timestamp is not supported
+eval/Json.java	A json value of a value of class is not supported
+eval/Json.java	A json value of a value of type is not supported
+eval/Jsonb.java	A jsonb value of a value of class is not supported
+eval/Jsonb.java	A jsonb value of a value of type is not supported
+eval/RegClass.java	A regclass of a name with a database is not supported
+eval/RegClass.java	A regclass of a relation of PostgreSQL's catalog is not supported: read pg_class
+eval/TableFunction.java	A step of generate_series with both positive and negative parts is not supported by the po
+eval/TableFunction.java	DISTINCT, *, ORDER BY and FILTER belong to an aggregate, and is none: this call is not sup
+eval/TableFunction.java	The element type of this array is not known to the language: cast it, as in x::text[]
+eval/Text.java	The regular expression flag is not supported by the postgresql language, which takes the f
+eval/Text.java	The regular expression form is not supported by the postgresql language, because Java read
+eval/ToChar.java	The pattern of to_char has no value for in the postgresql language: it knows the abbreviat
+eval/ToChar.java	The pattern of to_char of a number is not supported by the postgresql language. Write the 
+plan/CheckClause.java	The expression of the CHECK is not written as PostgreSQL writes it
+plan/SelectListUnnest.java	SELECT * beside unnest in a select list is not supported by the postgresql language: name 
+plan/SelectListUnnest.java	unnest in the select list of a query with GROUP BY, HAVING, an aggregate or a window funct
+plan/SelectPlanner.java	A correlated EXISTS with DISTINCT ON is not supported
+plan/SelectPlanner.java	string_agg over bytea is not supported
+plan/WindowStage.java	FILTER is not implemented for non-aggregate window functions
+plan/WindowStage.java	The default of has to be of the type of its first argument ( )
+plan/WindowStage.java	aggregate ORDER BY is not implemented for window functions

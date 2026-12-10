@@ -288,10 +288,12 @@ class PostgresCatalogTest {
 
   @Test
   void aProjectionThisCatalogCannotComputeIsDeclinedRatherThanAnsweredWithHoles() {
-    // A row for every table with a made-up size in it would be worse than no answer, because the client
-    // believes what a system catalog tells it.
-    assertThat(resolveRaw("SELECT relname, pg_total_relation_size(c.oid) FROM pg_class c")).isSameAs(
-        PostgresCatalog.DECLINED);
+    // A row for every table with a made-up size in it would be worse than no answer, because the client believes what a system
+    // catalog tells it: a size is NULL (not known), never a number (fork issue #141), and a function this catalog does not
+    // evaluate is still declined.
+    final PostgresCatalog.Answer sizes = resolve("SELECT relname, pg_total_relation_size(c.oid) AS size FROM pg_class c");
+    assertThat(sizes.rows).isNotEmpty().allSatisfy(row -> assertThat(row.get("size")).isNull());
+    assertThat(resolveRaw("SELECT relname, pg_table_is_unknowable(c.oid) FROM pg_class c")).isSameAs(PostgresCatalog.DECLINED);
   }
 
   @Test
@@ -511,7 +513,7 @@ class PostgresCatalogTest {
   void theColumnsOfAnAnswerAreTypedFromItsValues() {
     final PostgresCatalog.Answer answer = resolve("SELECT relname, oid, relhasindex FROM pg_class");
 
-    assertThat(answer.columns.get("relname")).isEqualTo(PostgresType.VARCHAR);
+    assertThat(answer.columns.get("relname")).isEqualTo(PostgresType.NAME);
     assertThat(answer.columns.get("oid")).isEqualTo(PostgresType.INTEGER);
     assertThat(answer.columns.get("relhasindex")).isEqualTo(PostgresType.BOOLEAN);
   }
@@ -590,9 +592,15 @@ class PostgresCatalogTest {
     // excluding rows this catalog never produced. pg_type is a fixed set of built-in types where a filter
     // selects a real subset, so keeping every row answers "all 23 types" to "the one named hstore", and
     // psycopg fails outright with "found 23 different types named hstore" rather than concluding it is
-    // absent. An unanswerable filter over pg_type has to decline.
-    assertThat(resolveRaw("SELECT typname, oid FROM pg_type t WHERE t.typname = pg_catalog.quote_ident('hstore')"))
+    // absent. An unanswerable filter over pg_type has to decline (initcap is a function this catalog does not evaluate).
+    assertThat(resolveRaw("SELECT typname, oid FROM pg_type t WHERE t.typname = pg_catalog.initcap('hstore')"))
         .isSameAs(PostgresCatalog.DECLINED);
+
+    // quote_ident, the example here until the catalog evaluated it (fork issue #247), now reads the filter as PostgreSQL does:
+    // no type named hstore, one named int4.
+    assertThat(resolve("SELECT typname, oid FROM pg_type t WHERE t.typname = pg_catalog.quote_ident('hstore')").rows).isEmpty();
+    assertThat(names(resolve("SELECT typname, oid FROM pg_type t WHERE t.typname = pg_catalog.quote_ident('int4')").rows,
+        "typname")).containsExactly("int4");
   }
 
   @Test
@@ -638,7 +646,7 @@ class PostgresCatalogTest {
     // reads the same closed set of types, so a sub-select must not become the way back to "an unreadable
     // predicate keeps every row" - which is the hole that answered psycopg with all 23 types.
     assertThat(resolveRaw("SELECT * FROM (SELECT oid, typname FROM pg_type) t "
-        + "WHERE t.typname = pg_catalog.quote_ident('hstore')")).isSameAs(PostgresCatalog.DECLINED);
+        + "WHERE t.typname = pg_catalog.initcap('hstore')")).isSameAs(PostgresCatalog.DECLINED);
 
     // A readable outer filter over the same sub-select still answers, so the strictness has not become a
     // blanket refusal of derived tables over pg_type.

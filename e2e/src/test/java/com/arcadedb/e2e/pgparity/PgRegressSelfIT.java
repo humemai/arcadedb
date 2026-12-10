@@ -1,0 +1,292 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.e2e.pgparity;
+
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.Set;
+import java.util.function.BiFunction;
+import java.util.function.Supplier;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * The self-tests of the regression harness (fork issue #119) on a script of its own, {@code pgregress/self_test.sql}: PostgreSQL
+ * against PostgreSQL gives only passed and out of scope, a planted wrong row and a planted extra row in a table are reported as
+ * wrong, a planted refusal as refused, and the same script runs to its end with ArcadeDB on the side under test. A second script,
+ * {@code pgregress/self_test_rules.sql}, holds a case for each rule that blocks a statement or puts it out of scope (fork issue
+ * #121): with ArcadeDB the case is not judged, a statement beside it is, and with PostgreSQL nothing is blocked.
+ */
+class PgRegressSelfIT {
+  private static final String FILE       = "self_test";
+  private static final int    STATEMENTS = 27;
+  private static final String RULES      = "self_test_rules";
+  private static final int    RULE_STATEMENTS = 57;
+
+  private static RegressServer first;
+  private static RegressServer second;
+  private static RegressServer third;
+  private static Path          regress;
+
+  @BeforeAll
+  static void start() throws Exception {
+    regress = Files.createTempDirectory("pgregress-self");
+    Files.createDirectories(regress.resolve("sql"));
+    for (final String file : List.of(FILE, RULES))
+      Files.writeString(regress.resolve("sql").resolve(file + ".sql"),
+          RegressOutOfScope.resource("/pgregress/" + file + ".sql"), StandardCharsets.UTF_8);
+    first = RegressServer.start(null, 0);
+    second = RegressServer.start(null, 1_000);
+    third = RegressServer.start(null, 2_000);
+  }
+
+  @AfterAll
+  static void stop() throws IOException {
+    for (final RegressServer server : new RegressServer[] { first, second, third })
+      if (server != null)
+        server.close();
+    for (final String file : List.of(FILE, RULES))
+      Files.deleteIfExists(regress.resolve("sql").resolve(file + ".sql"));
+    Files.deleteIfExists(regress.resolve("sql"));
+    Files.deleteIfExists(regress);
+  }
+
+  private static RegressRun.FileResult run(final Supplier<RegressSubject> subjects) throws IOException {
+    final RegressRun.FileResult result = run(FILE, STATEMENTS, subjects);
+    assertThat(result.skipped).isEqualTo(1);
+    return result;
+  }
+
+  private static RegressRun.FileResult run(final String file, final int statements, final Supplier<RegressSubject> subjects)
+      throws IOException {
+    final RegressRun.FileResult result = new RegressRun(regress, first, second, subjects).run(file);
+    RegressReport.write(Path.of("target", "pgregress", "self-test"), result);
+    result.lines.forEach(line -> System.out.println("pgregress: " + RegressReport.line(line)));
+    assertThat(result.failure).isNull();
+    result.check();
+    assertThat(result.statements).isEqualTo(statements);
+    return result;
+  }
+
+  private static RegressRun.Line line(final RegressRun.FileResult result, final String part) {
+    return result.lines.stream().filter(line -> line.statement().contains(part)).findFirst().orElseThrow();
+  }
+
+  private static void onlyPassedOrOutOfScope(final List<RegressRun.Line> lines) {
+    assertThat(lines).allSatisfy(line -> assertThat(line.verdict()).as(RegressReport.line(line))
+        .isIn(RegressJudge.Verdict.PASSED, RegressJudge.Verdict.OUT_OF_SCOPE));
+  }
+
+  @Test
+  void postgresAgainstPostgresGivesOnlyPassedAndOutOfScope() throws Exception {
+    final RegressRun.FileResult result = run(() -> new RegressPostgresSubject(third));
+
+    onlyPassedOrOutOfScope(result.lines);
+    assertThat(line(result, "SELECT now()").entry()).isEqualTo("two-runs");
+    assertThat(line(result, "SELECT random()").entry()).isEqualTo("two-runs");
+    assertThat(line(result, "EXPLAIN").entry()).isEqualTo("explain");
+    assertThat(line(result, "ctid").entry()).isEqualTo("system-column");
+    assertThat(line(result, "pg_class").entry()).isEqualTo("catalog-relation");
+    assertThat(line(result, "TABLESPACE").entry()).isEqualTo("tablespace");
+    assertThat(line(result, "SELECT 1/0").serverState()).isEqualTo("22012");
+    assertThat(line(result, "SELECT 1/0").verdict()).isEqualTo(RegressJudge.Verdict.PASSED);
+    assertThat(line(result, "sum(age)").verdict()).isEqualTo(RegressJudge.Verdict.PASSED);
+  }
+
+  @Test
+  void aPlantedWrongRowIsReportedAsWrong() throws Exception {
+    final RegressRun.FileResult result = run(() -> new Planted(new RegressPostgresSubject(third), "planted_row",
+        (real, send) -> {
+          final RegressSubject.Answer answer = real.execute(send, () -> "");
+          return new RegressSubject.Answer(answer.columns(), answer.types(), List.of(List.of("eve")), answer.affected(), null,
+              null, false);
+        }));
+
+    final RegressRun.Line planted = line(result, "planted_row");
+    assertThat(planted.verdict()).isEqualTo(RegressJudge.Verdict.WRONG);
+    assertThat(planted.reason()).contains("eve");
+    onlyPassedOrOutOfScope(result.lines.stream().filter(each -> each != planted).toList());
+  }
+
+  @Test
+  void aPlantedRefusalIsReportedAsRefused() throws Exception {
+    final RegressRun.FileResult result = run(() -> new Planted(new RegressPostgresSubject(third), "planted_refusal",
+        (real, send) -> RegressSubject.Answer.error(RegressJudge.FEATURE_NOT_SUPPORTED, "planted refusal")));
+
+    final RegressRun.Line planted = line(result, "planted_refusal");
+    assertThat(planted.verdict()).isEqualTo(RegressJudge.Verdict.REFUSED);
+    assertThat(planted.subjectState()).isEqualTo(RegressJudge.FEATURE_NOT_SUPPORTED);
+    onlyPassedOrOutOfScope(result.lines.stream().filter(each -> each != planted).toList());
+  }
+
+  @Test
+  void aPlantedRowInATableIsReportedAsWrong() throws Exception {
+    final RegressRun.FileResult result = run(() -> new Planted(new RegressPostgresSubject(third), "planted_write",
+        (real, send) -> {
+          real.execute(send, () -> "");
+          return real.execute(send, () -> "");
+        }));
+
+    final RegressRun.Line planted = line(result, "planted_write");
+    assertThat(planted.verdict()).isEqualTo(RegressJudge.Verdict.WRONG);
+    assertThat(planted.reason()).contains("log");
+  }
+
+  @Test
+  void theScriptRunsToItsEndOnArcadeDB() throws Exception {
+    final RegressRun.FileResult result = run(() -> new RegressArcade(30));
+
+    assertThat(line(result, "SELECT now()").verdict()).isEqualTo(RegressJudge.Verdict.OUT_OF_SCOPE);
+    assertThat(line(result, "BEGIN").verdict()).isEqualTo(RegressJudge.Verdict.PASSED);
+  }
+
+  /** As PostgreSQL answers {@code \bind}: the number of values is checked before the statement runs (fork issue #204). */
+  @Test
+  void aBindWithAnotherNumberOfValuesIsRefusedAsTheWireRefusesIt() {
+    try (final RegressArcade arcade = new RegressArcade(30)) {
+      assertThat(arcade.execute(send("SELECT $1, $2", List.of("a")), () -> "").sqlState()).isEqualTo("08P01");
+      assertThat(arcade.execute(send("SELECT $1", List.of()), () -> "").sqlState()).isEqualTo("08P01");
+      assertThat(arcade.execute(send("SELECT $1", List.of("a", "b")), () -> "").sqlState()).isEqualTo("08P01");
+      // without \bind there is no Bind: the parameter is one that the statement does not have
+      assertThat(arcade.execute(send("SELECT $1", null), () -> "").sqlState()).isEqualTo("42P02");
+      // an error of the statement itself comes first
+      assertThat(arcade.execute(send("SELECT nosuch WHERE $1 = 1", List.of()), () -> "").sqlState()).isEqualTo("42703");
+      assertThat(arcade.execute(send("SELECT $1", List.of("a")), () -> "").sqlState()).isNull();
+    }
+  }
+
+  private static RegressPsql.Send send(final String sql, final List<String> parameters) {
+    return new RegressPsql.Send("1.1", 1, sql, parameters, null, false);
+  }
+
+  @Test
+  void theRulesBlockNothingWithPostgresOnBothSides() throws Exception {
+    final RegressRun.FileResult result = run(RULES, RULE_STATEMENTS, () -> new RegressPostgresSubject(third));
+
+    onlyPassedOrOutOfScope(result.lines);
+    assertThat(line(result, "tied_number").entry()).isEqualTo(RegressOutOfScope.TIED_ROWS);
+    assertThat(line(result, "own_number").verdict()).isEqualTo(RegressJudge.Verdict.PASSED);
+  }
+
+  @Test
+  void whatTheSidesCannotAgreeOnIsNotJudgedOnArcadeDB() throws Exception {
+    final RegressRun.FileResult result = run(RULES, RULE_STATEMENTS, () -> new RegressArcade(30));
+
+    // a write into a table with a rule, which the plan does not name, and into a table of the language with a default
+    assertBlocked(line(result, "INSERT INTO ruled"), "a rule");
+    assertBlocked(line(result, "INSERT INTO preset"), "the table has a default");
+    // judged although the harness then writes the rows of PostgreSQL into it, a NULL where the table has a default included
+    assertJudged(line(result, "SELECT b FROM preset"));
+    // writes that depend on what a copy does not carry, and the COMMIT after one
+    assertBlocked(line(result, "INSERT INTO emptied"), "ON COMMIT DELETE ROWS");
+    assertBlocked(line(result, "INSERT INTO one_null"), "NULLS NOT DISTINCT");
+    assertBlocked(line(result, "INSERT INTO child"), "uses child");
+    assertBlocked(startingWith(result, "COMMIT"), "a transaction that holds a blocked write");
+    assertJudged(startingWith(result, "END"));
+    // a table that the search path puts outside of public, and relations that the other side cannot hold
+    assertBlocked(line(result, "CREATE TABLE placed"), "the search path");
+    assertBlocked(line(result, "missing_column"), "elsewhere.placed");
+    assertBlocked(line(result, "SELECT b FROM seen"), "a view");
+    // an identity column, which the language has: the type that holds its counter is no difference between the sides
+    assertThat(line(result, "CREATE TABLE numbered").verdict()).as(RegressReport.line(line(result, "CREATE TABLE numbered")))
+        .isEqualTo(RegressJudge.Verdict.PASSED);
+    assertThat(line(result, "is_identity").verdict()).isEqualTo(RegressJudge.Verdict.PASSED);
+    // queries of information_schema about what differs, by the string they write or by what PostgreSQL answers
+    assertBlocked(line(result, "table_name = 'seen'"), "seen");
+    assertBlocked(line(result, "LIKE 'see%'"), "seen");
+    assertBlocked(line(result, "table_schema = 'elsewhere'"), "elsewhere");
+    assertJudged(line(result, "table_name = 'ordinary'"));
+    // rows that tie in the order of a window
+    assertThat(line(result, "tied_number").entry()).isEqualTo(RegressOutOfScope.TIED_ROWS);
+    assertJudged(line(result, "own_number"));
+    // a write into a table that a publication lists, which PostgreSQL refuses here; what comes before and a read are judged
+    assertJudged(line(result, "INSERT INTO published"));
+    assertBlocked(line(result, "UPDATE published"), "a publication");
+    assertJudged(line(result, "SELECT a FROM published"));
+    // a function that a refused CREATE FUNCTION would have made (fork issue #260), and a setting that was refused (fork issue #261)
+    assertJudged(line(result, "CREATE FUNCTION declared_fn"));
+    assertBlocked(line(result, "calls_declared"), "declared_fn");
+    assertBlocked(line(result, "under_refused_set"), "datestyle");
+    assertJudged(line(result, "RESET datestyle"));
+    assertJudged(line(result, "after_reset"));
+    // a blocked insert into a serial table: the rows come from PostgreSQL, and so does the next value (fork issue #561)
+    assertBlocked(line(result, "INSERT INTO counted"), "the table has a default");
+    assertThat(line(result, "next_counted").verdict()).as(RegressReport.line(line(result, "next_counted")))
+        .isEqualTo(RegressJudge.Verdict.PASSED);
+    // a DROP that PostgreSQL refuses because of an object whose set-up the language refused is blocked, and the row names the
+    // set-up; one whose set-up succeeded (a foreign key) is not blocked for that reason (fork issue #572)
+    assertBlocked(line(result, "DROP TABLE sourced"), "create materialized view stored");
+    assertThat(line(result, "DROP TABLE owner_ok").reason()).doesNotContain("the language refused the set-up");
+  }
+
+  private static RegressRun.Line startingWith(final RegressRun.FileResult result, final String word) {
+    return result.lines.stream().filter(line -> line.statement().strip().startsWith(word)).findFirst().orElseThrow();
+  }
+
+  private static void assertBlocked(final RegressRun.Line line, final String reason) {
+    assertThat(line.verdict()).as(RegressReport.line(line)).isEqualTo(RegressJudge.Verdict.BLOCKED);
+    assertThat(line.reason()).contains(reason);
+  }
+
+  private static void assertJudged(final RegressRun.Line line) {
+    assertThat(line.verdict()).as(RegressReport.line(line))
+        .isNotIn(RegressJudge.Verdict.BLOCKED, RegressJudge.Verdict.OUT_OF_SCOPE);
+  }
+
+  /** A side under test that answers one statement, the one that holds {@code marker}, otherwise than the side it wraps. */
+  private record Planted(RegressSubject real, String marker,
+      BiFunction<RegressSubject, RegressPsql.Send, RegressSubject.Answer> instead) implements RegressSubject {
+    @Override
+    public void setup(final RegressPsql.Send send, final Supplier<String> copyData) {
+      real.setup(send, copyData);
+    }
+
+    @Override
+    public Answer execute(final RegressPsql.Send send, final Supplier<String> copyData) {
+      return send.sql().contains(marker) ? instead.apply(real, send) : real.execute(send, copyData);
+    }
+
+    @Override
+    public Set<String> touched() {
+      return real.touched();
+    }
+
+    @Override
+    public Shape shape(final RegressDatabase.Table table) {
+      return real.shape(table);
+    }
+
+    @Override
+    public List<List<Object>> rows(final RegressDatabase.Table table) {
+      return real.rows(table);
+    }
+
+    @Override
+    public void close() {
+      real.close();
+    }
+  }
+}

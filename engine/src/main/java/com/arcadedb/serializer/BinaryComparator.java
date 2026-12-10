@@ -26,6 +26,7 @@ import com.arcadedb.query.opencypher.temporal.CypherDateTime;
 import com.arcadedb.query.opencypher.temporal.CypherDuration;
 import com.arcadedb.query.opencypher.temporal.CypherLocalDateTime;
 import com.arcadedb.schema.Type;
+import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.CollectionUtils;
 import com.arcadedb.utility.DateUtils;
 import com.arcadedb.utility.FileUtils;
@@ -931,6 +932,9 @@ public class BinaryComparator {
       return 1;
     else if (a == null)
       return -1;
+    else if (a == JSONObject.NULL || b == JSONObject.NULL)
+      // the JSON null orders below every other value, as in PostgreSQL's jsonb order, and equals itself
+      return a == b ? 0 : a == JSONObject.NULL ? -1 : 1;
     else if (a instanceof String string && b instanceof String string1)
       return compareStrings(string, string1);
     else if (a instanceof byte[] bytes && b instanceof byte[] bytes1)

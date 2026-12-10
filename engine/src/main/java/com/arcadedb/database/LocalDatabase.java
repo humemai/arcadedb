@@ -1740,6 +1740,9 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     if (record instanceof MutableDocument doc)
       doc.validate();
 
+    // fork issue #228: a foreign key that cannot be checked refuses the writes of its types
+    schema.getForeignKeys().checkWritable(record);
+
     // INVOKE EVENT CALLBACKS
     final boolean beforeListened = events.hasBeforeCreateListeners()
         || record instanceof Document typed && ((LocalDocumentType) typed.getType()).hasBeforeCreateListeners();
@@ -2118,6 +2121,8 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
     // only the refresh of a materialized view or a continuous aggregate writes its backing type (issue #11020)
     schema.checkBackingTypeWrite(record.getIdentity().getBucketId(), "update a record of");
+    // fork issue #228: a foreign key that cannot be checked refuses the writes of its types
+    schema.getForeignKeys().checkWritable(record);
 
     // THE UPDATE GRANT IS CHECKED BEFORE THE RECORD IS EVALUATED, the order a delete follows (issue #9305). LocalBucket.updateRecord
     // checks UPDATE_RECORD too, but an update queued in a transaction reaches it at the commit, after the constraints and the
@@ -2590,6 +2595,8 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
     // only the refresh of a materialized view or a continuous aggregate writes its backing type (issue #11020)
     schema.checkBackingTypeWrite(record.getIdentity().getBucketId(), "delete from");
+    // fork issue #228: a foreign key that cannot be checked refuses the writes of its types
+    schema.getForeignKeys().checkWritable(record);
 
     // REFUSE UP FRONT (issue #9305). LocalBucket.deleteRecord checks DELETE_RECORD too, but it is the LAST thing a delete
     // does: by then the index entries, the EXTERNAL values and the edges are already gone, and a caller that owns its
@@ -5456,6 +5463,11 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         // its pending delta with the crashed process (issue #11550), and a view refreshed as a whole the after-commit refresh not made
         // yet (issue #12220). Handed to the scheduler thread, never run here
         schema.recoverIncrementalMaterializedViewsAfterOpen(recoveryPending);
+
+        // fork issue #339: a server that stopped inside a message of the postgresql language left the tables that a DROP TABLE of the
+        // message set aside; nothing is thrown
+        if (mode == ComponentFile.MODE.READ_WRITE)
+          com.arcadedb.query.postgresql.catalog.TablesSetAside.dropLeftovers(this);
 
         openedOn = lastUsedOn = lastUpdatedOn = System.currentTimeMillis();
 

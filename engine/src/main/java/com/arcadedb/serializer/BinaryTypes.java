@@ -26,6 +26,7 @@ import com.arcadedb.log.LogManager;
 import com.arcadedb.query.opencypher.temporal.CypherDuration;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.schema.Property;
+import com.arcadedb.schema.Type;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.DateUtils;
 import org.locationtech.spatial4j.shape.Shape;
@@ -79,6 +80,9 @@ public class BinaryTypes {
   public final static byte TYPE_ARRAY_OF_FLOATS   = 26; // @SINCE 23.6.1
   public final static byte TYPE_ARRAY_OF_DOUBLES  = 27; // @SINCE 23.6.1
   public final static byte TYPE_COMPRESSED_GEOMETRY = 28; // @SINCE 26.2.1 - Binary geometry storage (Point, Circle, Rectangle, etc.)
+  // The JSON null of a JSON property, with no payload. Every other value of such a property has the binary type of its class.
+  // 64 rather than the next free number: this type exists in the fork only, and the next numbers are the ones upstream takes.
+  public final static byte TYPE_JSON_NULL           = 64;
   public final static byte TYPE_EXTERNAL                 = 29; // @SINCE 26.5.1 - Property value stored uncompressed in a paired external bucket. Followed by [bucketIdVarint][positionVarint].
   public final static byte TYPE_EXTERNAL_COMPRESSED_FAST = 30; // @SINCE 26.5.1 - Same as TYPE_EXTERNAL but the value bytes in the external blob are LZ4-fast-compressed; the type byte is the dispatcher (no per-blob algo marker needed).
   public final static byte TYPE_OFFSET_TIME              = 32; // @SINCE 26.10.2 - OffsetTime: nanoOfDay, offsetSeconds (Cypher time())
@@ -353,6 +357,8 @@ public class BinaryTypes {
       // FROM Type.convert) AND READ BACK AS A String: THEY USED TO FALL TO THE UNKNOWN BRANCH BELOW, SO THE PROPERTY WAS LEFT OUT OF
       // THE RECORD AND A LIST OR MAP ELEMENT BECAME null (ISSUES #12021, #12624)
       type = TYPE_STRING;
+    else if (value == JSONObject.NULL && propertyType != null && propertyType.getType() == Type.JSON)
+      type = TYPE_JSON_NULL;
     else
       type = -1; // UNKNOWN TYPE
 
@@ -416,6 +422,7 @@ public class BinaryTypes {
       case BinaryTypes.TYPE_ARRAY_OF_DOUBLES, BinaryTypes.TYPE_ARRAY_OF_DOUBLES_FIXED -> double[].class;
       case BinaryTypes.TYPE_COMPRESSED_GEOMETRY -> Shape.class;
       case BinaryTypes.TYPE_BINARY -> byte[].class;
+      case BinaryTypes.TYPE_JSON_NULL -> JSONObject.NULL.getClass();
       // UNKNOWN
       default -> null;
     };

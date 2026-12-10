@@ -1,0 +1,15 @@
+key	value
+side under test	arcadedb
+PostgreSQL	PostgreSQL 18.7 (Debian 18.7-1.pgdg13+5) on x86_64-pc-linux-gnu, compiled by gcc (Debian 14.2.0-19) 14.2.0, 64-bit
+regression files	REL_18_7, commit f5c41f6681c910b3f69951bf6fb97c6d74605d25
+engine	7313fd6acee74784cb3d3f56d82b800cc59a489b
+CI run	https://github.com/humemai/arcadedb/actions/runs/48109756421
+date	2026-12-08T17:47:19.033631052Z
+both sides, files	237
+both sides, statements	51598
+both sides, passed	46995
+both sides, refused_0a000	0
+both sides, refused_other	0
+both sides, wrong	0
+both sides, blocked	0
+both sides, out_of_scope	4603

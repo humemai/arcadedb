@@ -1,0 +1,1304 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.query.postgresql.plan.join;
+
+import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.database.Database;
+import com.arcadedb.graph.Vertex;
+import com.arcadedb.query.postgresql.PostgreSQLReferenceException;
+import com.arcadedb.query.postgresql.ast.AstPrinter;
+import com.arcadedb.query.postgresql.ast.Expression;
+import com.arcadedb.query.postgresql.ast.Name;
+import com.arcadedb.query.postgresql.ast.TableReference;
+import com.arcadedb.query.postgresql.catalog.Column;
+import com.arcadedb.query.postgresql.catalog.EdgeEndpoints;
+import com.arcadedb.query.postgresql.catalog.EndKey;
+import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
+import com.arcadedb.query.postgresql.catalog.Table;
+import com.arcadedb.query.postgresql.eval.Evaluable;
+import com.arcadedb.query.postgresql.eval.ExpressionCompiler;
+import com.arcadedb.query.postgresql.eval.Numbers;
+import com.arcadedb.query.postgresql.eval.Parameters;
+import com.arcadedb.query.postgresql.eval.SubqueryPlanner;
+import com.arcadedb.query.postgresql.eval.PgType;
+import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
+import com.arcadedb.query.postgresql.plan.RelationScope;
+import com.arcadedb.query.postgresql.plan.RelationSource;
+import com.arcadedb.query.postgresql.plan.SetTypes;
+import com.arcadedb.query.postgresql.plan.TableSource;
+import com.arcadedb.query.postgresql.plan.join.Pushdown.Conjunct;
+import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.EdgeType;
+import com.arcadedb.schema.Schema;
+import com.arcadedb.security.SecurityHelper;
+
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.StringJoiner;
+import java.util.function.Supplier;
+
+/**
+ * Plans the {@code FROM} clause of a statement that joins: {@code a [INNER] JOIN b ON ...}, {@code a LEFT [OUTER] JOIN b ON ...},
+ * chains of them, and a comma list ({@code FROM a, b, c}, a chain of {@code INNER} joins whose conditions are the terms of the
+ * {@code WHERE} clause). Joins are planned left deep, in the order the statement writes them: this step does not reorder.
+ *
+ * <p><b>Steps.</b> (1) The {@code FROM} items become a tree: a leaf per table (a {@link TableSource}) and a node per join, with
+ * its {@code ON} terms. A relation name used twice is {@code 42712}; an {@code ON} term sees only the relations of its own join
+ * ({@code 42P01} for another one), and has to be boolean. (2) The terms of the {@code WHERE} clause are placed by {@link Pushdown}:
+ * single table terms go below the joins, the terms that mention both sides of an {@code INNER} join become its match condition,
+ * and what PostgreSQL's rules keep above a {@code LEFT} join stays above (it is handed back as {@link Result#remaining()}). A
+ * table that receives a term reads through the best access path of the single-table plan, so {@code WHERE o.oid = 102} on the
+ * joined table is still an index lookup. (3) Each join picks its strategy.
+ *
+ * <p><b>Strategy.</b> The match condition is split into equalities between an expression over the left input and one over the
+ * right input (the join keys, typed by the rule of the {@code =} operator, so {@code 42883} for {@code text = int4}) and the
+ * residual (everything else, evaluated on the combined row). Then:
+ * <ul>
+ * <li>No key: {@code NESTED LOOP}, the right input in memory under the cap.</li>
+ * <li>{@code INDEX NESTED LOOP}: the right input is a plain table scan (no access path of its own), a key of the condition is a
+ * column of it that has an index of its own on exactly that property (or is {@code id}), the types of the key fit the lookup (two
+ * integers or two strings), and the left input is not larger than the right table, by the row counts of the schema API. The right
+ * table is read for each left row through the {@code FETCH FROM INDEX} or {@code READ RECORD BY ID} path of the single-table plan.
+ * A table with subtypes that is read with its subtypes ({@code FROM t} without {@code ONLY}) has no index lookup in the
+ * single-table plan either, because the index of a type covers its own buckets only, so such a join takes the hash join.</li>
+ * <li>{@code HASH JOIN} otherwise. The build side is the right input of a {@code LEFT} join (the left side is kept in full and
+ * has to be probed), and for an {@code INNER} join the input with the smaller estimated row count. The build side is kept in
+ * memory under the cap of {@link BuildMemory}; over it the join stops with SQLSTATE {@code 53200}.</li>
+ * </ul>
+ * The row estimates use the type counts of the schema API and nothing else: a pushed condition divides the estimate by four and
+ * an index lookup by ten, constants and not statistics.
+ *
+ * <p><b>Traversal (fork issue #8, bound start fork issue #52).</b> One hop through an edge table reads as
+ * {@code v1 JOIN e ON e.source_id = v1.id JOIN v2 ON e.target_id = v2.id}, or the same with the two ends the other way round
+ * ({@code e.target_id = v1.id} first), {@code INNER} or {@code LEFT}. Planned as two value joins it throws away what the vertex
+ * holds, its edges. When the setting {@code arcadedb.postgresql.traversalRule} is on (the default) and the start is bound (see
+ * below) the join planner plans each of the two joins as the step it is: the join of an edge table to a vertex id on the left is
+ * a {@link JoinSource.Strategy#TRAVERSE} (for each left vertex, read it by its id and walk its stored edges of that type), and
+ * the join of an edge endpoint on the left to the id of a vertex table on the right is a read of that vertex by its record id
+ * for each edge row, whatever the sizes of the two inputs. The rule applies only where it gives the rows of the equality join:
+ * the edge table has declared endpoint tables
+ * ({@code EdgeEndpoints}) that the vertex table on the walked side matches (it is the declared table, a subtype of it, or a
+ * supertype of it), an incoming walk needs the edge type and its subtypes to store the incoming side (a unidirectional type does
+ * not), and an edge table that can hold lightweight edges is walked only from its declared source table, as its scan is. Anything
+ * else keeps the hash join or the index nested loop of S5. The plan line names the step and the equivalent pattern.
+ *
+ * <p><b>The start has to be bound (fork issue #52).</b> A walk reads each start vertex by its record id and then its edges, so it
+ * costs for each start vertex what the hash join costs once for all of them, and a join from every vertex of a table is slower
+ * as a walk (the timed run of fork issue #13 measured 256 ms against 106 ms for one hop from all vertices). So the rule applies
+ * only where the start is a small set that the statement names. The <i>start</i> of a join is its left input. It is <i>bound</i>
+ * when:
+ * <ul>
+ * <li>the left input is a table that a term of the {@code WHERE} clause (or of an {@code ON} clause that the planner moves below
+ * the join, see {@link Pushdown}) restricts to the rows of a key: {@code key = constant} or {@code key IN (constant, ...)}, where
+ * the key is a column that is a primary key or a unique key of the table alone (the {@code id} of a table, a property with a
+ * unique index on it alone), and a constant is a literal, a parameter or an expression of them. {@code NOT IN}, {@code OR},
+ * ranges, an equality on a column that is not a key (an index that allows duplicates may return half of the table) and a term
+ * that reads another table do not bind. The start is then at most as many vertices as there are constants;</li>
+ * <li>or the left input is a join that is itself a walk from a bound start (a traversal, or the read of the far end of its
+ * edges), possibly with terms applied on top: the second hop of a chain starts from the vertices the first hop reached, and a
+ * chain of hops from one vertex stays a chain of walks.</li>
+ * </ul>
+ * Anything else is not bound, and the join is planned exactly as with the setting off: a table of all vertices, a start that is
+ * only bound by a term on the far end ({@code WHERE c.cid = 10} on the table of the second join; the planner does not reorder),
+ * a start that is bound by a join with another table ({@code orders o JOIN person p ON o.buyer = p.id JOIN works_at w ON
+ * w.source_id = p.id WHERE o.oid = 102}: the left input is a join of two tables, not a walk), a start with a term on a column
+ * that is not a key. The plan line of a join that the rule would have changed says why it did not, {@code [hash join: no bound
+ * start]}, and the line of a walk says {@code [traversal: start bound by p.pid = 1]}. With the setting off the plan lines are
+ * those of the plain joins, with no reason added.
+ *
+ * <p><b>Seams.</b> {@link #support} is the decision "an index, a link or an edge pattern supports this join, or nothing does",
+ * with its reason; it is shown in the plan line of the join and is the place fork issue #9 raises its warning. The nodes of the
+ * tree know the table behind every column ({@link Located}).
+ */
+public final class JoinPlanner {
+
+  /** What the single-table planner offers to the join planner: the source of one table, and its access path for some terms. */
+  public interface Tables {
+    /** The source of one table of the {@code FROM} clause, read by a scan. */
+    RelationSource table(TableReference.Table reference);
+
+    /** Plans the subqueries of the expressions of the join conditions and of the terms placed below the joins. */
+    SubqueryPlanner subqueries();
+
+    /** The scope of the query around this one when it is a correlated subquery: names that the join does not have are read there. */
+    default ExpressionCompiler.Scope outer() {
+      return null;
+    }
+
+    /** The source of a subquery in the {@code FROM} clause: its rows, computed once. */
+    RelationSource derived(TableReference.Subquery reference);
+
+    /**
+     * The source of a {@code LATERAL} subquery that reads columns of the tables before it, which is {@link LateralRows} too;
+     * {@code null} when it reads none, and {@link #derived} serves it.
+     */
+    RelationSource lateral(TableReference.Subquery reference, ExpressionCompiler before);
+
+    /** The source of a function in the {@code FROM} clause, which is {@link LateralRows} too. */
+    RelationSource function(TableReference.Function reference, ExpressionCompiler before);
+
+    /** The table read through the best access path that the terms (single table conditions) offer, as the single-table plan. */
+    TableSource narrow(TableSource table, List<Expression> terms, ExpressionCompiler compiler);
+  }
+
+  /**
+   * The planned {@code FROM} clause.
+   *
+   * @param source    the rows of the joined tables, with the terms that could be placed below the joins already applied
+   * @param remaining the {@code WHERE} terms that PostgreSQL's rules keep above the joins: the caller applies them to the rows of
+   *                  {@code source}
+   */
+  public record Result(RelationSource source, List<Expression> remaining) {
+  }
+
+  private record Built(RelationSource source, List<Conjunct> remaining) {
+  }
+
+  /** The table and the column behind one column of the rows of a node. */
+  record Located(TableSource table, Column column) {
+  }
+
+  /** The two sides of one join key before they are cast to the common type, for the support decision and the index lookup. */
+  private record Candidate(JoinSource.Key key, Evaluable rawLeft, Evaluable rawRight) {
+  }
+
+  private abstract static class Node {
+    private List<RelationSource.Output> outputs;
+    // the scope of the columns of this node, built at the first expression compiled against it
+    private RelationScope               scope;
+
+    abstract List<RelationSource.Field> fields();
+
+    /** The columns that an unqualified name reads: every field in order for a table, the merged columns first after a USING. */
+    /** The columns an unqualified name reads, worked out once: every scope of this node reads the same list. */
+    final List<RelationSource.Output> outputs() {
+      if (outputs == null)
+        outputs = List.copyOf(computeOutputs());
+      return outputs;
+    }
+
+    List<RelationSource.Output> computeOutputs() {
+      final List<RelationSource.Field> fields = fields();
+      final List<RelationSource.Output> out = new ArrayList<>(fields.size());
+      for (int i = 0; i < fields.size(); i++) {
+        final RelationSource.Field field = fields.get(i);
+        out.add(new RelationSource.Output(field.name(), i, field.type(), field.typeName()));
+      }
+      return out;
+    }
+
+    abstract Set<String> relations();
+
+    /** The names of the tables behind the relations, for the warning. */
+    abstract Set<String> tables();
+
+    abstract Located locate(int slot);
+  }
+
+  private static final class Leaf extends Node {
+    /** The rows of the leaf: a table, or a view of {@code information_schema}, which has no {@link #table}. */
+    private final RelationSource source;
+    /** The table behind the leaf, {@code null} for a view. */
+    private final TableSource    table;
+    private final String         relation;
+    /** The rows of the leaf for a row of the tables before it, {@code null} for a leaf that reads none of them. */
+    private final LateralRows    lateral;
+
+    Leaf(final RelationSource source, final String relation) {
+      this(source, relation, null);
+    }
+
+    Leaf(final RelationSource source, final String relation, final LateralRows lateral) {
+      this.source = source;
+      this.table = source instanceof TableSource tableSource ? tableSource : null;
+      this.relation = relation;
+      this.lateral = lateral;
+    }
+
+    @Override
+    List<RelationSource.Field> fields() {
+      return source.columns();
+    }
+
+    @Override
+    Set<String> relations() {
+      return Set.of(relation);
+    }
+
+    @Override
+    Set<String> tables() {
+      // a view of information_schema has no table behind it
+      return table == null ? Set.of() : Set.of(table.table().name());
+    }
+
+    @Override
+    Located locate(final int slot) {
+      // a view has no keys, links or edges: the join of a view is never supported by one
+      return table == null ? null : new Located(table, table.table().columns().get(slot));
+    }
+  }
+
+  /** One column of a {@code USING} list: where it is among the outputs of each input, and the type of the merged column. */
+  private record Using(String name, int leftOutput, int rightOutput, PgType type, String typeName) {
+  }
+
+  private static final class JoinNode extends Node {
+    private final TableReference.JoinType            type;
+    private final Node                               left;
+    private final Node                               right;
+    private final List<Conjunct>                     on;
+    private final List<RelationSource.Field>         fields;
+    private final Set<String>                        relations;
+    /** The columns of {@code USING}: the position in the outputs of the left and of the right input, and the merged column. */
+    private final List<Using>                        using;
+
+    JoinNode(final TableReference.JoinType type, final Node left, final Node right, final List<Conjunct> on) {
+      this(type, left, right, on, List.of());
+    }
+
+    JoinNode(final TableReference.JoinType type, final Node left, final Node right, final List<Conjunct> on, final List<Using> using) {
+      this.type = type;
+      this.left = left;
+      this.right = right;
+      this.on = on;
+      this.using = using;
+      final List<RelationSource.Field> all = new ArrayList<>(left.fields());
+      all.addAll(right.fields());
+      // the merged column of a FULL join with USING is coalesce(left, right): a value that neither input holds, so the join
+      // appends it to its rows, after the columns of the two inputs, in a field that no relation name reaches
+      if (type == TableReference.JoinType.FULL)
+        for (final Using column : using)
+          all.add(new RelationSource.Field("", column.name(), column.type(), column.typeName()));
+      this.fields = List.copyOf(all);
+      final Set<String> names = new LinkedHashSet<>(left.relations());
+      names.addAll(right.relations());
+      this.relations = names;
+    }
+
+    @Override
+    List<RelationSource.Field> fields() {
+      return fields;
+    }
+
+    @Override
+    Set<String> relations() {
+      return relations;
+    }
+
+    @Override
+    Set<String> tables() {
+      final Set<String> names = new LinkedHashSet<>(left.tables());
+      names.addAll(right.tables());
+      return names;
+    }
+
+    /**
+     * Without {@code USING} the columns of the left input then those of the right input. With it the merged columns first, in the
+     * order of the list, then the columns of the left and the right input that are not in the list. A merged column reads the left
+     * value, which is the value of both when the join keeps the row, and is the one that a {@code LEFT} join keeps without a
+     * partner.
+     */
+    @Override
+    List<RelationSource.Output> computeOutputs() {
+      final List<RelationSource.Output> leftOutputs = left.outputs();
+      final List<RelationSource.Output> rightOutputs = right.outputs();
+      final int leftColumns = left.fields().size();
+      final Set<Integer> usedLeft = new java.util.HashSet<>();
+      final Set<Integer> usedRight = new java.util.HashSet<>();
+      final List<RelationSource.Output> out = new ArrayList<>();
+      int appended = leftColumns + right.fields().size();
+      for (final Using column : using) {
+        usedLeft.add(column.leftOutput);
+        usedRight.add(column.rightOutput);
+        // the left value for INNER and LEFT, the right value for RIGHT (the preserved side), coalesce(left, right) for FULL
+        final int slot = type == TableReference.JoinType.FULL ? appended++
+            : type == TableReference.JoinType.RIGHT ? rightOutputs.get(column.rightOutput).index() + leftColumns
+            : leftOutputs.get(column.leftOutput).index();
+        out.add(new RelationSource.Output(column.name, slot, column.type, column.typeName));
+      }
+      for (int i = 0; i < leftOutputs.size(); i++)
+        if (!usedLeft.contains(i))
+          out.add(leftOutputs.get(i));
+      for (int i = 0; i < rightOutputs.size(); i++)
+        if (!usedRight.contains(i)) {
+          final RelationSource.Output o = rightOutputs.get(i);
+          out.add(new RelationSource.Output(o.name(), o.index() + leftColumns, o.type(), o.typeName()));
+        }
+      return out;
+    }
+
+    @Override
+    Located locate(final int slot) {
+      final int leftColumns = left.fields().size();
+      if (slot >= leftColumns + right.fields().size())
+        return null; // the merged column of a FULL join with USING has no table behind it
+      return slot < leftColumns ? left.locate(slot) : right.locate(slot - leftColumns);
+    }
+  }
+
+  private final Database          database;
+  private final RelationalCatalog catalog;
+  private final Parameters        parameters;
+  private final Tables            tables;
+  private final long              capBytes;
+  private final boolean           traversalRule;
+  /** The sources whose rows come from a bound start (fork issue #52), with the term that binds it. */
+  private final Map<RelationSource, Expression> boundStarts = new IdentityHashMap<>();
+
+  /**
+   * @param capBytes the memory cap of every join, see {@link BuildMemory}
+   */
+  public JoinPlanner(final Database database, final RelationalCatalog catalog, final Parameters parameters, final Tables tables,
+      final long capBytes) {
+    this.database = database;
+    this.catalog = catalog;
+    this.parameters = parameters;
+    this.tables = tables;
+    this.capBytes = capBytes;
+    this.traversalRule = database.getConfiguration().getValueAsBoolean(GlobalConfiguration.POSTGRESQL_TRAVERSAL_RULE);
+  }
+
+  /**
+   * Plans the {@code FROM} items and places the terms of the {@code WHERE} clause.
+   *
+   * @param from  the {@code FROM} items: one join, or several items that are a comma list
+   * @param where the {@code WHERE} clause, {@code null} for none
+   */
+  public Result plan(final List<TableReference> from, final Expression where) {
+    TableReference root = from.get(0);
+    for (int i = 1; i < from.size(); i++)
+      root = new TableReference.Join(from.get(i).position(), root, TableReference.JoinType.INNER, from.get(i),
+          new Expression.BooleanLiteral(from.get(i).position(), true));
+    final Node tree = analyze(root, null);
+    final List<Conjunct> incoming = where == null ? List.of() : Pushdown.terms(where, scope(tree), parameters);
+    final Built built = build(tree, incoming);
+    final List<Expression> remaining = new ArrayList<>();
+    for (final Conjunct term : built.remaining())
+      remaining.add(term.expression());
+    return new Result(built.source(), remaining);
+  }
+
+  /** The conjunction of conditions as one, for a filter: it is {@code true} when every condition is. */
+  public static Evaluable allOf(final List<Evaluable> conditions) {
+    if (conditions.size() == 1)
+      return conditions.get(0);
+    final Evaluable[] all = conditions.toArray(new Evaluable[0]);
+    return new Evaluable.Node(PgType.BOOL, row -> {
+      for (final Evaluable condition : all)
+        if (!Boolean.TRUE.equals(condition.eval(row)))
+          return Boolean.FALSE;
+      return Boolean.TRUE;
+    }, all);
+  }
+
+  // ---- the tree ----
+
+  /**
+   * The scope of a node, one for each node: a statement compiles many expressions against the same node, and what the scope records
+   * (the columns it was asked for) is read only from the scope of the {@code SELECT}, never from a scope of the join planner.
+   */
+  private RelationScope scope(final Node node) {
+    if (node.scope == null)
+      node.scope = new RelationScope(node.fields(), catalog, tables.subqueries(), node.outputs(), tables.outer());
+    return node.scope;
+  }
+
+  private ExpressionCompiler compiler(final Node node) {
+    return new ExpressionCompiler(scope(node), parameters);
+  }
+
+  /**
+   * @param before the tables that an item that reads its left neighbours can read: the left input of its join, {@code null} for
+   *               an item with none
+   */
+  private Node analyze(final TableReference reference, final Node before) {
+    if (reference instanceof TableReference.Subquery subquery) {
+      if (subquery.lateral() && before != null) {
+        final RelationSource source = tables.lateral(subquery, compiler(before));
+        if (source != null)
+          return new Leaf(source, source.columns().get(0).relation(), (LateralRows) source);
+      }
+      final RelationSource source = tables.derived(subquery);
+      return new Leaf(source, source.columns().get(0).relation());
+    }
+    if (reference instanceof TableReference.Function function) {
+      // a function reads the tables before it with or without LATERAL; one that names no column is a table of its own
+      final boolean reads = before != null && function.call().args().stream().anyMatch(ExpressionCompiler::readsColumns);
+      final RelationSource source = tables.function(function, reads ? compiler(before)
+          : new ExpressionCompiler(new RelationScope(List.of(), catalog, tables.subqueries(), null, tables.outer()), parameters));
+      return new Leaf(source, source.columns().get(0).relation(), reads ? (LateralRows) source : null);
+    }
+    if (reference instanceof TableReference.Table table) {
+      final RelationSource source = tables.table(table);
+      final String name = source instanceof TableSource tableSource ? tableSource.table().name() : source.columns().get(0).relation();
+      return new Leaf(source, table.alias() != null ? table.alias().value() : name);
+    }
+    final TableReference.Join written = (TableReference.Join) reference;
+    final Node left = analyze(written.left(), null);
+    final Node right = analyze(written.right(), left);
+    final TableReference.Join join = written.natural() ? naturalAsUsing(written, left, right) : written;
+    for (final String name : right.relations())
+      if (left.relations().contains(name))
+        throw PostgreSQLReferenceException.duplicateAlias(name);
+    if (right instanceof Leaf leaf && leaf.lateral != null
+        && (join.type() == TableReference.JoinType.RIGHT || join.type() == TableReference.JoinType.FULL))
+      throw new PostgreSQLEvaluationException("42P10", "invalid reference to FROM-clause entry for table \""
+          + left.relations().iterator().next() + "\". Hint: The combining JOIN type must be INNER or LEFT for a LATERAL"
+          + " reference.");
+    final JoinNode partial = new JoinNode(join.type(), left, right, List.of());
+    final RelationScope scope = scope(partial);
+    final List<Using> using = new ArrayList<>();
+    final Expression condition = join.using().isEmpty() ? join.condition() : usingCondition(join, left, right, using);
+    new ExpressionCompiler(scope, parameters).compileCondition(condition, join.using().isEmpty() ? "JOIN/ON" : "JOIN/USING");
+    final List<Conjunct> on = new ArrayList<>();
+    for (final Conjunct term : Pushdown.terms(condition, scope, parameters))
+      if (!(term.expression() instanceof Expression.BooleanLiteral literal && literal.value()))
+        on.add(term);
+    return new JoinNode(join.type(), left, right, on, using);
+  }
+
+  private static boolean listed(final Node node, final RelationSource.Output output) {
+    final RelationSource.Field field = node.fields().get(output.index());
+    return field.listed() && !field.hidden();
+  }
+
+  /**
+   * {@code a NATURAL JOIN b} is {@code a JOIN b USING (c, ...)} over every column name that both sides have, in the order of the
+   * left side, and a join on {@code true} when they have none (fork issue #498).
+   */
+  private static TableReference.Join naturalAsUsing(final TableReference.Join join, final Node left, final Node right) {
+    final java.util.Set<String> onRight = new java.util.HashSet<>();
+    // only the columns that `SELECT *` lists: the record id of a table is no column that PostgreSQL has
+    for (final RelationSource.Output output : right.outputs())
+      if (listed(right, output))
+        onRight.add(output.name());
+    final List<Name> common = new ArrayList<>();
+    final java.util.Set<String> seen = new java.util.HashSet<>();
+    for (final RelationSource.Output output : left.outputs())
+      if (listed(left, output) && onRight.contains(output.name()) && seen.add(output.name()))
+        common.add(new Name(join.position(), output.name(), true));
+    return common.isEmpty() ? new TableReference.Join(join.position(), join.left(), join.type(), join.right(), join.condition())
+        : new TableReference.Join(join.position(), join.left(), join.type(), join.right(), null, common);
+  }
+
+  /**
+   * {@code JOIN ... USING (a, b)}: the columns must be in both inputs (SQLSTATE {@code 42703}), once in each ({@code 42702}), and
+   * their types must have a common type ({@code 42804}). The condition is the equality of each pair, written with the relation of
+   * each column so that it reads the same whatever else is in scope; the merged column of each pair goes to {@code using}.
+   */
+  private Expression usingCondition(final TableReference.Join join, final Node left, final Node right, final List<Using> using) {
+    Expression condition = null;
+    for (final Name name : join.using()) {
+      final int leftOutput = usingOutput(name, left, "left");
+      final int rightOutput = usingOutput(name, right, "right");
+      final RelationSource.Output leftColumn = left.outputs().get(leftOutput);
+      final RelationSource.Output rightColumn = right.outputs().get(rightOutput);
+      final PgType type = SetTypes.resolve(leftColumn.type(), rightColumn.type(), "JOIN/USING");
+      final String typeName = leftColumn.type() == type ? leftColumn.typeName()
+          : rightColumn.type() == type ? rightColumn.typeName() : type.typeName();
+      using.add(new Using(name.value(), leftOutput, rightOutput, type, typeName));
+      final Expression equal = new Expression.BinaryOp(name.position(), Expression.BinaryOperator.EQUAL,
+          columnOf(left, leftColumn, name), columnOf(right, rightColumn, name));
+      condition = condition == null ? equal
+          : new Expression.BinaryOp(name.position(), Expression.BinaryOperator.AND, condition, equal);
+    }
+    return condition;
+  }
+
+  private static Expression.ColumnRef columnOf(final Node node, final RelationSource.Output output, final Name name) {
+    final RelationSource.Field field = node.fields().get(output.index());
+    return new Expression.ColumnRef(name.position(), List.of(new Name(name.position(), field.relation(), true)),
+        new Name(name.position(), field.name(), true));
+  }
+
+  /** The position of the column among the outputs of one side of a {@code USING} join. */
+  private static int usingOutput(final Name name, final Node side, final String which) {
+    for (int pass = 0; pass < 2; pass++) {
+      final List<Integer> matches = new ArrayList<>();
+      final List<RelationSource.Output> outputs = side.outputs();
+      for (int i = 0; i < outputs.size(); i++)
+        if (pass == 0 ? outputs.get(i).name().equals(name.value())
+            : !name.quoted() && outputs.get(i).name().equalsIgnoreCase(name.value()))
+          matches.add(i);
+      if (matches.size() == 1)
+        return matches.get(0);
+      if (matches.size() > 1)
+        throw new PostgreSQLEvaluationException("42702",
+            "common column name \"" + name.value() + "\" appears more than once in " + which + " table");
+      if (name.quoted())
+        break;
+    }
+    throw new PostgreSQLEvaluationException("42703",
+        "column \"" + name.value() + "\" specified in USING clause does not exist in " + which + " table");
+  }
+
+  private Built build(final Node node, final List<Conjunct> incoming) {
+    if (node instanceof Leaf leaf)
+      return new Built(leafSource(leaf, incoming), List.of());
+    final JoinNode join = (JoinNode) node;
+    final Pushdown.Placement placement = Pushdown.place(join.type, join.left.relations(), join.right.relations(), incoming,
+        join.on);
+    final RelationSource left = withRemaining(join.left, build(join.left, placement.toLeft()));
+    if (join.right instanceof Leaf leaf && leaf.lateral != null)
+      // the terms of the right input are tested on the rows of each left row (fork issue #243)
+      return new Built(new LateralSource(left, leaf.source, leaf.lateral, conditionOf(leaf, placement.toRight(), "WHERE"),
+          conditionOf(join, placement.matching(), "JOIN/ON"), join.type == TableReference.JoinType.LEFT, join.fields(),
+          join.outputs()), placement.above());
+    final RelationSource right = withRemaining(join.right, build(join.right, placement.toRight()));
+    return new Built(joinSource(join, left, right, placement.matching()), placement.above());
+  }
+
+  /** The terms compiled over the rows of a node, as one condition, {@code null} for no term. */
+  private Evaluable conditionOf(final Node node, final List<Conjunct> terms, final String clause) {
+    if (terms.isEmpty())
+      return null;
+    final ExpressionCompiler compiler = compiler(node);
+    final List<Evaluable> conditions = new ArrayList<>(terms.size());
+    for (final Conjunct term : terms)
+      conditions.add(compiler.compileCondition(term.expression(), clause));
+    return allOf(conditions);
+  }
+
+  /** The rows of a child, with the terms its own subtree could not take applied to its output. */
+  private RelationSource withRemaining(final Node node, final Built built) {
+    return built.remaining().isEmpty() ? built.source() : filtered(node, built.source(), built.remaining());
+  }
+
+  private RelationSource leafSource(final Leaf leaf, final List<Conjunct> pushed) {
+    if (pushed.isEmpty())
+      return leaf.source;
+    if (leaf.table == null)
+      return filtered(leaf, leaf.source, pushed);
+    final List<Expression> terms = new ArrayList<>();
+    for (final Conjunct term : pushed)
+      terms.add(term.expression());
+    final RelationSource source = filtered(leaf, tables.narrow(leaf.table, terms, compiler(leaf)), pushed);
+    if (traversalRule) {
+      final Expression key = boundKey(leaf, terms);
+      if (key != null)
+        boundStarts.put(source, key);
+    }
+    return source;
+  }
+
+  // ---- the bound start (fork issue #52) ----
+
+  /**
+   * The term that binds the rows of a table to the rows of a key, or {@code null} when no term of {@code terms} does:
+   * {@code key = constant} (either side) or {@code key IN (constant, ...)}, where the key is a column that is alone a primary key
+   * or a unique key of the table, and a constant is a literal, a parameter or an expression of them (the same constants the
+   * single-table plan takes for an index lookup).
+   */
+  private Expression boundKey(final Leaf leaf, final List<Expression> terms) {
+    final ExpressionCompiler compiler = compiler(leaf);
+    for (final Expression term : terms) {
+      boolean bound = false;
+      if (term instanceof Expression.BinaryOp op && op.operator() == Expression.BinaryOperator.EQUAL)
+        bound = (isKey(leaf, op.left(), compiler) && isConstant(op.right(), compiler))
+            || (isKey(leaf, op.right(), compiler) && isConstant(op.left(), compiler));
+      else if (term instanceof Expression.InList in && !in.negated() && isKey(leaf, in.operand(), compiler)) {
+        bound = true;
+        for (final Expression value : in.values())
+          bound &= isConstant(value, compiler);
+      }
+      if (bound)
+        return term;
+    }
+    return null;
+  }
+
+  /** The text of the term that binds a start, for the plan line: without its outer parentheses, and cut at 80 characters. */
+  private static String startText(final Expression term) {
+    final String text = AstPrinter.print(term);
+    final String bare = text.startsWith("(") && text.endsWith(")") ? text.substring(1, text.length() - 1) : text;
+    return bare.length() > 80 ? bare.substring(0, 77) + "..." : bare;
+  }
+
+  /** Whether the expression is a column of the table that is a primary key or a unique key of the table alone. */
+  private static boolean isKey(final Leaf leaf, final Expression expression, final ExpressionCompiler compiler) {
+    if (!(expression instanceof Expression.ColumnRef) || !(compiler.compile(expression) instanceof Evaluable.Slot slot))
+      return false;
+    final Table table = leaf.table.table();
+    return table.keyOn(List.of(table.columns().get(slot.index()).name())) != null;
+  }
+
+  /**
+   * Whether the expression is a constant of the statement: made of literals, parameters, operators and casts only (a subquery or a
+   * function call is never taken for one, so the check plans nothing twice) and constant once compiled.
+   */
+  private static boolean isConstant(final Expression expression, final ExpressionCompiler compiler) {
+    return fixed(expression) && compiler.compile(expression).isConstant();
+  }
+
+  private static boolean fixed(final Expression expression) {
+    return switch (expression) {
+      case Expression.IntegerLiteral e -> true;
+      case Expression.DecimalLiteral e -> true;
+      case Expression.StringLiteral e -> true;
+      case Expression.ParameterRef e -> true;
+      case Expression.UnaryOp e -> fixed(e.operand());
+      case Expression.BinaryOp e -> fixed(e.left()) && fixed(e.right());
+      case Expression.Cast e -> fixed(e.operand());
+      default -> false;
+    };
+  }
+
+  /**
+   * The term that binds the start of a join whose left input is {@code left}, {@code null} when the start is not
+   * bound: the left input is a table restricted to the rows of a key, or a walk that began there, under any filters.
+   */
+  private Expression boundStart(final RelationSource left) {
+    RelationSource current = left;
+    while (true) {
+      final Expression key = boundStarts.get(current);
+      if (key != null)
+        return key;
+      if (current instanceof FilteredSource filteredSource)
+        current = filteredSource.inner();
+      else
+        return null;
+    }
+  }
+
+  private RelationSource filtered(final Node node, final RelationSource source, final List<Conjunct> terms) {
+    final ExpressionCompiler compiler = compiler(node);
+    final List<Evaluable> conditions = new ArrayList<>();
+    final List<Expression> expressions = new ArrayList<>();
+    final Set<String> relations = new LinkedHashSet<>();
+    for (final Conjunct term : terms) {
+      conditions.add(compiler.compileCondition(term.expression(), "WHERE"));
+      expressions.add(term.expression());
+      relations.addAll(term.relations());
+    }
+    return new FilteredSource(source, allOf(conditions), relations.isEmpty() ? node.relations() : relations, expressions,
+        Math.max(1L, estimate(source) / 4));
+  }
+
+  // ---- one join ----
+
+  private RelationSource joinSource(final JoinNode join, final RelationSource left, final RelationSource right,
+      final List<Conjunct> matching) {
+    final RelationScope nodeScope = scope(join);
+    final ExpressionCompiler leftCompiler = compiler(join.left);
+    final ExpressionCompiler rightCompiler = compiler(join.right);
+    final ExpressionCompiler nodeCompiler = new ExpressionCompiler(nodeScope, parameters);
+
+    final List<Candidate> candidates = new ArrayList<>();
+    final List<Evaluable> residuals = new ArrayList<>();
+    for (final Conjunct term : matching) {
+      final Candidate candidate = asKey(term, join, nodeScope, leftCompiler, rightCompiler, nodeCompiler);
+      if (candidate != null)
+        candidates.add(candidate);
+      else
+        residuals.add(nodeCompiler.compileCondition(term.expression(), "JOIN/ON"));
+    }
+    final List<JoinSource.Key> keys = new ArrayList<>();
+    for (final Candidate candidate : candidates)
+      keys.add(candidate.key());
+    final Evaluable residual = residuals.isEmpty() ? null : allOf(residuals);
+    // PostgreSQL refuses a FULL join whose condition has no equality to hash or merge on; a condition that is only true has none to
+    // refuse, and the join is the nested loop with flags
+    if (join.type == TableReference.JoinType.FULL && keys.isEmpty() && !matching.isEmpty())
+      throw new com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException(
+          "FULL JOIN is only supported with merge-joinable or hash-joinable join conditions");
+
+    final long leftRows = estimate(left);
+    final long rightRows = estimate(right);
+    final JoinSupport support = support(join, candidates);
+    final boolean inner = join.type == TableReference.JoinType.INNER;
+    // an index nested loop and a walk read the right input for each left row: only a join that keeps no unmatched right row
+    final boolean probesRight = join.type == TableReference.JoinType.INNER || join.type == TableReference.JoinType.LEFT;
+
+    // fork issue #52: the rule applies only where the start of the join is a small set that the statement names
+    final Expression start = traversalRule ? boundStart(left) : null;
+    JoinSource.Strategy strategy = strategyOf(keys);
+    JoinSource.IndexProbe probe = null;
+    JoinSource.Traversal traversal = null;
+    boolean buildLeft = false;
+    // the shape of a walk is there (the first hop, or the read of the far end of an edge) and only the start decides
+    boolean walkShape = false;
+    if (strategy == JoinSource.Strategy.HASH && traversalRule && probesRight) {
+      traversal = traversal(join, right, candidates);
+      if (traversal != null) {
+        walkShape = true;
+        if (start != null)
+          strategy = JoinSource.Strategy.TRAVERSE;
+        else
+          traversal = null;
+      }
+    }
+    if (strategy == JoinSource.Strategy.HASH) {
+      probe = probesRight ? indexProbe(join, left, right, candidates, leftRows, start != null) : null;
+      if (probe != null)
+        strategy = JoinSource.Strategy.INDEX_NESTED_LOOP;
+      else
+        // RIGHT builds the left input and probes with the preserved right one, the mirror of LEFT; FULL builds the smaller side
+        buildLeft = join.type == TableReference.JoinType.RIGHT
+            || ((inner || join.type == TableReference.JoinType.FULL) && leftRows < rightRows);
+      walkShape |= traversalRule && probesRight && readsFarEnd(join, right, candidates);
+    }
+    final Located followed = strategy == JoinSource.Strategy.INDEX_NESTED_LOOP ? edgeEnd(join, candidates.get(probe.key())) : null;
+    // an end that refers to a key is followed only when the join reads the record the walk kept: a join on its value is a join
+    final boolean farEnd = followed != null && start != null
+        && (probe.recordSlot() >= 0 || followed.column().endKey() == null);
+
+    // the plan text is built when it is read (EXPLAIN, the plan of a result set, a warning), never to run the statement; what the
+    // suppliers below keep is names, parsed terms and catalog objects
+    final Supplier<String> condition = () -> conditionText(matching);
+    final TableReference.JoinType type = join.type;
+    final Supplier<List<String>> rightRead = right.planLines();
+    final Supplier<String> header;
+    final Supplier<List<String>> rightLines;
+    switch (strategy) {
+    case TRAVERSE: {
+      final boolean out = traversal.direction() == Vertex.DIRECTION.OUT;
+      final Aliased edges = Aliased.of(traversal.edges());
+      final Aliased from = Aliased.of(traversal.from());
+      header = () -> "TRAVERSE " + type + " ON " + condition.get() + " (" + (out ? "out " : "in ") + edges.table() + " AS "
+          + edges.relation() + " FROM " + from.relation() + ") = " + firstHopPattern(out, from, edges);
+      rightLines = withFirstLine(rightRead,
+          () -> "WALK " + (out ? "out" : "in") + " EDGES " + edges.table() + " AS " + edges.relation() + " of each left row");
+      break;
+    }
+    case INDEX_NESTED_LOOP: {
+      final Set<String> probed = join.right.relations();
+      final Column column = probe.column();
+      if (farEnd) {
+        final Supplier<String> pattern = secondHopPattern(left, edgeEnd(join, candidates.get(probe.key())), probe.table());
+        header = () -> "TRAVERSE TO " + String.join(", ", probed) + " " + type + " ON " + condition.get() + " (read "
+            + String.join(", ", probed) + " by " + column.name() + " from the edge) = " + pattern.get();
+      } else
+        header = () -> "INDEX NESTED LOOP " + type + " ON " + condition.get() + " (probe " + String.join(", ", probed) + " by "
+            + column.name() + ")";
+      final Supplier<String> lookup = probe.recordSlot() >= 0 ? probe.table().recordLine() : probe.table().lookupLine(column);
+      rightLines = withFirstLine(rightRead, () -> lookup.get() + " for each left row");
+      break;
+    }
+    case HASH: {
+      final Set<String> built = (buildLeft ? join.left : join.right).relations();
+      header = () -> "HASH JOIN " + type + " ON " + condition.get() + " (build " + String.join(", ", built) + ")";
+      rightLines = rightRead;
+      break;
+    }
+    default:
+      header = () -> "NESTED LOOP " + type + " ON " + condition.get();
+      rightLines = rightRead;
+      break;
+    }
+
+    final long estimated;
+    if (keys.isEmpty())
+      estimated = leftRows > Long.MAX_VALUE / Math.max(1L, rightRows) ? Long.MAX_VALUE : leftRows * Math.max(1L, rightRows);
+    else
+      estimated = inner ? Math.max(leftRows, rightRows) : join.type == TableReference.JoinType.RIGHT ? rightRows
+          : join.type == TableReference.JoinType.FULL ? Math.max(leftRows, rightRows) : leftRows;
+    final Supplier<String> reason;
+    if (strategy == JoinSource.Strategy.TRAVERSE || farEnd)
+      reason = () -> " [traversal: start bound by " + startText(start) + "]";
+    else if (walkShape) {
+      final String chosen = strategy == JoinSource.Strategy.HASH ? "hash join" : "index nested loop";
+      reason = () -> " [" + chosen + ": no bound start]";
+    } else
+      reason = () -> "";
+    // the merged column of FULL ... USING (a, b): coalesce(left, right) in the common type of each pair, read from the join keys
+    List<JoinSource.Merge> merges = List.of();
+    if (join.type == TableReference.JoinType.FULL && !join.using.isEmpty()) {
+      if (keys.size() != join.using.size())
+        throw new com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException(
+            "FULL JOIN with USING on columns of these types is not supported by the postgresql language");
+      final List<JoinSource.Merge> list = new ArrayList<>();
+      for (final JoinSource.Key key : keys)
+        list.add(new JoinSource.Merge(key.left(), key.right()));
+      merges = list;
+    }
+    final List<RelationSource.Field> hidden = join.fields().subList(join.left.fields().size() + join.right.fields().size(),
+        join.fields().size());
+    final JoinSource source = new JoinSource(strategy, join.type, left, right, keys, residual, buildLeft, probe, traversal, capBytes,
+        () -> header.get() + " [" + describe(support) + "]" + reason.get(), rightLines, support,
+        warns(join, support) ? warningOf(join, condition.get()) : null, estimated, hidden, merges).withOutputs(join.outputs());
+    if (strategy == JoinSource.Strategy.TRAVERSE || farEnd)
+      boundStarts.put(source, start);
+    return source;
+  }
+
+  /** The strategy a join without any key cannot avoid, and the one an equality join starts from. */
+  private static JoinSource.Strategy strategyOf(final List<JoinSource.Key> keys) {
+    return keys.isEmpty() ? JoinSource.Strategy.NESTED_LOOP : JoinSource.Strategy.HASH;
+  }
+
+  private static String names(final Node node) {
+    return String.join(", ", node.relations());
+  }
+
+  private static String describe(final JoinSupport support) {
+    return support.supported() ? "supported by " + support : "not supported: " + support.reason();
+  }
+
+  /** The match condition of a join as SQL text. */
+  private static String conditionText(final List<Conjunct> terms) {
+    if (terms.isEmpty())
+      return "true";
+    final StringJoiner text = new StringJoiner(" AND ");
+    for (final Conjunct term : terms)
+      text.add(AstPrinter.print(term.expression()));
+    return text.toString();
+  }
+
+  /** The lines of the right input with another first line: what the join does with it in place of reading it once. */
+  private static Supplier<List<String>> withFirstLine(final Supplier<List<String>> lines, final Supplier<String> first) {
+    return () -> {
+      final List<String> changed = new ArrayList<>(lines.get());
+      changed.set(0, first.get());
+      return changed;
+    };
+  }
+
+  /** A table of the statement by its two names, for a plan line. */
+  private record Aliased(String relation, String table) {
+    static Aliased of(final TableSource source) {
+      return new Aliased(source.relation(), source.table().name());
+    }
+  }
+
+  /**
+   * One term of the match condition as a join key, or {@code null} when it is not one: an equality between an expression that
+   * mentions only the left input and one that mentions only the right input (in either order), whose types the {@code =} operator
+   * accepts and have a common type the hash key can be built in.
+   */
+  private Candidate asKey(final Conjunct term, final JoinNode join, final RelationScope nodeScope,
+      final ExpressionCompiler leftCompiler, final ExpressionCompiler rightCompiler, final ExpressionCompiler nodeCompiler) {
+    if (!(term.expression() instanceof Expression.BinaryOp op) || op.operator() != Expression.BinaryOperator.EQUAL)
+      return null;
+    final Set<String> a = Pushdown.relations(op.left(), nodeScope, parameters);
+    final Set<String> b = Pushdown.relations(op.right(), nodeScope, parameters);
+    if (a.isEmpty() || b.isEmpty())
+      return null;
+    final Expression leftExpression;
+    final Expression rightExpression;
+    if (join.left.relations().containsAll(a) && join.right.relations().containsAll(b)) {
+      leftExpression = op.left();
+      rightExpression = op.right();
+    } else if (join.right.relations().containsAll(a) && join.left.relations().containsAll(b)) {
+      leftExpression = op.right();
+      rightExpression = op.left();
+    } else
+      return null;
+    final Evaluable x = leftCompiler.compile(leftExpression);
+    final Evaluable y = rightCompiler.compile(rightExpression);
+    nodeCompiler.comparison(Expression.BinaryOperator.EQUAL, leftExpression, x, rightExpression, y);
+    final PgType common = commonType(x.type(), y.type());
+    if (common == null)
+      return null;
+    final Evaluable castLeft = leftCompiler.coerce(x, common);
+    final Evaluable castRight = rightCompiler.coerce(y, common);
+    if (castLeft == null || castRight == null)
+      return null;
+    return new Candidate(new JoinSource.Key(castLeft, castRight, common), x, y);
+  }
+
+  /** The type the two sides of an equality are compared in, {@code null} for a pair this step does not hash. */
+  private static PgType commonType(final PgType a, final PgType b) {
+    if (a == PgType.UNKNOWN || b == PgType.UNKNOWN)
+      return null;
+    if (a.isNumber() && b.isNumber())
+      return Numbers.common(a, b);
+    if (a.isString() && b.isString())
+      return PgType.TEXT;
+    if (a.isDateTime() && b.isDateTime())
+      return a == b ? a : PgType.commonDateTime(a, b);
+    if (a == PgType.BOOL && b == PgType.BOOL)
+      return PgType.BOOL;
+    if (a == PgType.UUID && b == PgType.UUID)
+      return PgType.UUID;
+    if (a == PgType.JSONB && b == PgType.JSONB)
+      return PgType.JSONB;
+    return null;
+  }
+
+  // ---- the index probe ----
+
+  /**
+   * The lookup an index nested loop uses, or {@code null} when the join cannot use one: the right input is a table scan (with or
+   * without a pushed condition, which is then checked on every row the lookup returns), a key is a column of it that the
+   * single-table plan can look up (a property with an index of its own, or {@code id}), the types of the key are two integers or
+   * two strings, and the left input is not larger than the right table.
+   */
+  private JoinSource.IndexProbe indexProbe(final JoinNode join, final RelationSource left, final RelationSource right,
+      final List<Candidate> candidates, final long leftRows, final boolean startBound) {
+    RelationSource base = right;
+    Evaluable filter = null;
+    if (right instanceof FilteredSource filteredRight) {
+      base = filteredRight.inner();
+      filter = filteredRight.condition();
+    }
+    if (!(base instanceof TableSource table) || table.access() != TableSource.Access.SCAN)
+      return null;
+    final boolean smaller = leftRows <= Math.max(1L, tableRows(table));
+    for (int i = 0; i < candidates.size(); i++) {
+      final Candidate candidate = candidates.get(i);
+      if (!(candidate.rawRight() instanceof Evaluable.Slot slot))
+        continue;
+      final Column column = table.table().columns().get(slot.index());
+      final Located end = edgeEnd(join, candidate);
+      // an end that refers to a key (fork issue #213): the walk that produced the edge rows kept the record at that end
+      if (traversalRule && startBound && end != null && refersTo(end.column(), column, table.table())
+          && walkOf(left, end.table().relation()) != null) {
+        final int endSlot = ((Evaluable.Slot) candidate.rawLeft()).index();
+        final int recordSlot = endSlot - end.table().table().columns().indexOf(end.column()) + end.table().endRecordSlot(end.column());
+        return new JoinSource.IndexProbe(table, column, i, filter, recordSlot);
+      }
+      // the end vertex of an edge row is read by its record id whatever the sizes (the traversal rule): the edge says where it is.
+      // Only where the start is bound (fork issue #52): the edge rows of a table of all vertices are joined by the sizes
+      final boolean followsAnEdge = traversalRule && startBound && table.table().kind() == Table.Kind.VERTEX
+          && column.kind() == Column.Kind.IDENTITY && end != null;
+      if (!smaller && !followsAnEdge)
+        continue;
+      final PgType columnType = slot.type();
+      final PgType keyType = candidate.rawLeft().type();
+      final boolean fits = (columnType.isInteger() && keyType.isInteger()) || (columnType.isString() && keyType.isString());
+      if (!fits)
+        continue;
+      if ((column.kind() == Column.Kind.IDENTITY && columnType.isString()) || table.hasIndexOn(column))
+        return new JoinSource.IndexProbe(table, column, i, filter, -1);
+    }
+    return null;
+  }
+
+  /**
+   * Whether the join has the shape of the read of the far end of an edge: the right input is a plain scan of a vertex table, and a
+   * key joins its {@code id} to an endpoint of an edge table on the left. The rule reads the vertex by its record id for each edge
+   * row when the start is bound; the plan line of a join that has the shape and not the start says so.
+   */
+  private boolean readsFarEnd(final JoinNode join, final RelationSource right, final List<Candidate> candidates) {
+    final RelationSource base = right instanceof FilteredSource filteredRight ? filteredRight.inner() : right;
+    if (!(base instanceof TableSource table) || table.access() != TableSource.Access.SCAN || table.table().kind() != Table.Kind.VERTEX)
+      return false;
+    for (final Candidate candidate : candidates) {
+      if (!(candidate.rawRight() instanceof Evaluable.Slot slot))
+        continue;
+      final Column column = table.table().columns().get(slot.index());
+      final Located end = edgeEnd(join, candidate);
+      if (end != null && (end.column().endKey() == null ? column.kind() == Column.Kind.IDENTITY
+          : refersTo(end.column(), column, table.table())))
+        return true;
+    }
+    return false;
+  }
+
+  /**
+   * Whether a column of a vertex table is the key that an end of an edge table refers to (fork issue #213): the key itself, in the
+   * declared table or a subtype of it. The key is unique there, so its value names the record at the end. In a supertype another
+   * record can have the same value, and the join stays a join on the value.
+   */
+  private boolean refersTo(final Column end, final Column column, final Table table) {
+    final EndKey key = end.endKey();
+    return key != null && table.kind() == Table.Kind.VERTEX && column.kind() == Column.Kind.PROPERTY
+        && key.property().equals(column.property()) && instanceOf(table.name(), key.table());
+  }
+
+  // ---- traversal (fork issue #8) ----
+
+  /**
+   * The walk that gives the rows of this join, or {@code null} when the rule does not apply: the right input is an edge table
+   * (with or without a pushed condition, which then filters the edges of each vertex) with declared endpoint tables, one key
+   * of the condition joins its {@code source_id} or {@code target_id} to the {@code id} of a vertex table on the left, and the
+   * walk gives the same rows as the equality join (see the class comment).
+   */
+  private JoinSource.Traversal traversal(final JoinNode join, final RelationSource right, final List<Candidate> candidates) {
+    RelationSource base = right;
+    Evaluable filter = null;
+    if (right instanceof FilteredSource filteredRight) {
+      base = filteredRight.inner();
+      filter = filteredRight.condition();
+    }
+    if (!(base instanceof TableSource edges))
+      return null;
+    final Table edgeTable = edges.table();
+    if (edgeTable.kind() != Table.Kind.EDGE || edgeTable.sourceTable() == null || edgeTable.targetTable() == null)
+      return null;
+    for (int i = 0; i < candidates.size(); i++) {
+      final Candidate candidate = candidates.get(i);
+      if (!(candidate.rawRight() instanceof Evaluable.Slot endpoint) || !(candidate.rawLeft() instanceof Evaluable.Slot start))
+        continue;
+      final Column end = edgeTable.columns().get(endpoint.index());
+      if (!isEndpoint(end))
+        continue;
+      final Located vertex = join.left.locate(start.index());
+      if (vertex == null)
+        continue; // a view of information_schema has no vertex behind its columns
+      final Table vertexTable = vertex.table().table();
+      if (vertexTable.kind() != Table.Kind.VERTEX)
+        continue;
+      final boolean outgoing = end.kind() == Column.Kind.SOURCE;
+      final String declared = outgoing ? edgeTable.sourceTable() : edgeTable.targetTable();
+      // where the left row has the record id of the start vertex, for an end that refers to a key
+      int startSlot = -1;
+      if (end.endKey() == null) {
+        if (vertex.column().kind() != Column.Kind.IDENTITY || !related(vertexTable.name(), declared))
+          continue;
+      } else {
+        if (!refersTo(end, vertex.column(), vertexTable))
+          continue;
+        startSlot = start.index() - vertexTable.columns().indexOf(vertex.column()) + vertex.table().ownRecordSlot();
+      }
+      String guard = null;
+      if (edgeTable.edgeStorage() != Table.EdgeStorage.REGULAR) {
+        // a scan of an edge table that can hold lightweight edges walks the declared source table, so a walk may not see more
+        if (outgoing && !instanceOf(vertexTable.name(), declared))
+          continue;
+        if (!outgoing)
+          guard = edgeTable.sourceTable();
+      }
+      if (!outgoing && !storesIncomingSide(edges.edgeTypeNames()))
+        continue;
+      return new JoinSource.Traversal(database, edges, outgoing ? Vertex.DIRECTION.OUT : Vertex.DIRECTION.IN, i, filter, guard,
+          vertex.table(), startSlot);
+    }
+    return null;
+  }
+
+  private boolean instanceOf(final String type, final String superType) {
+    return database.getSchema().getType(type).instanceOf(superType);
+  }
+
+  /** Whether one of the two types is the other or a subtype of it: the vertices of the one are vertices of the other too. */
+  private boolean related(final String a, final String b) {
+    return a.equals(b) || instanceOf(a, b) || instanceOf(b, a);
+  }
+
+  /**
+   * Whether every one of these edge types keeps the incoming side on the vertex: a unidirectional type writes the outgoing
+   * pointer only, so an incoming walk of it would answer nothing (the vertex API keeps that contract).
+   */
+  private boolean storesIncomingSide(final String[] edgeTypes) {
+    final Schema schema = database.getSchema();
+    for (final String name : edgeTypes) {
+      final DocumentType type = schema.getType(name);
+      if (!(type instanceof EdgeType edgeType) || !edgeType.isBidirectional())
+        return false;
+    }
+    return true;
+  }
+
+  /** The edge endpoint column that a key of the left input reads, {@code null} when the key is not one. */
+  private static Located edgeEnd(final JoinNode join, final Candidate candidate) {
+    if (!(candidate.rawLeft() instanceof Evaluable.Slot slot))
+      return null;
+    final Located located = join.left.locate(slot.index());
+    return located != null && located.table().table().kind() == Table.Kind.EDGE && isEndpoint(located.column()) ? located : null;
+  }
+
+  /** The pattern of the walk, as openCypher would write it: {@code MATCH (p:person)-[w:works_at]->()}. */
+  private static String firstHopPattern(final boolean out, final Aliased from, final Aliased edges) {
+    final String vertex = "(" + from.relation() + ":" + from.table() + ")";
+    final String edge = "[" + edges.relation() + ":" + edges.table() + "]";
+    return "MATCH " + (out ? vertex + "-" + edge + "->()" : vertex + "<-" + edge + "-()");
+  }
+
+  /**
+   * The pattern of the read of the far end of an edge: joined to the walk that produced the edge rows it is the whole hop,
+   * {@code MATCH (p:person)-[w:works_at]->(c:company)}; otherwise it is the edge and its far end.
+   */
+  private static Supplier<String> secondHopPattern(final RelationSource left, final Located edgeEnd, final TableSource far) {
+    final Aliased vertex = Aliased.of(far);
+    final Aliased edges = Aliased.of(edgeEnd.table());
+    final boolean toFar = edgeEnd.column().kind() == Column.Kind.TARGET;
+    final JoinSource.Traversal walk = walkOf(left, edges.relation());
+    final Aliased start = walk != null && (walk.direction() == Vertex.DIRECTION.OUT) == toFar ? Aliased.of(walk.from()) : null;
+    return () -> {
+      final String read = "(" + vertex.relation() + ":" + vertex.table() + ")";
+      final String edge = "[" + edges.relation() + ":" + edges.table() + "]";
+      final String near = start == null ? "()" : "(" + start.relation() + ":" + start.table() + ")";
+      return "MATCH " + (toFar ? near + "-" + edge + "->" + read : read + "-" + edge + "->" + near);
+    };
+  }
+
+  /** The traversal below this source that produced the rows of the edge relation, {@code null} when there is none. */
+  private static JoinSource.Traversal walkOf(final RelationSource source, final String edgeRelation) {
+    RelationSource current = source;
+    while (true) {
+      if (current instanceof FilteredSource filtered)
+        current = filtered.inner();
+      else if (current instanceof JoinSource join) {
+        final JoinSource.Traversal walk = join.traversal();
+        if (walk != null && walk.edges().relation().equals(edgeRelation))
+          return walk;
+        current = join.left();
+      } else
+        return null;
+    }
+  }
+
+  // ---- support (fork issue #9) ----
+
+  /**
+   * Whether an index, a link or an edge pattern supports the join, and why. Question 22 of the prototype decisions: the edge
+   * pattern is an equality between {@code source_id} or {@code target_id} of an edge table and an {@code id}; a link is an
+   * equality between a {@code LINK} property and an {@code id}; an index is an equality where one side is {@code id} or a
+   * property with an index usable on that key. The first of these in that order that any key of the join matches is the answer;
+   * when none matches the answer is {@link JoinSupport.Kind#NOTHING} and the reason says what was missing.
+   */
+  JoinSupport support(final JoinNode join, final List<Candidate> candidates) {
+    if (candidates.isEmpty())
+      return new JoinSupport(JoinSupport.Kind.NOTHING, "the condition has no equality between a column of " + names(join.left)
+          + " and a column of " + names(join.right) + ", so every pair of rows is compared");
+    JoinSupport best = null;
+    for (final Candidate candidate : candidates) {
+      if (!(candidate.rawLeft() instanceof Evaluable.Slot left) || !(candidate.rawRight() instanceof Evaluable.Slot right))
+        continue;
+      final Located leftColumn = join.left.locate(left.index());
+      final Located rightColumn = join.right.locate(right.index());
+      if (leftColumn == null || rightColumn == null)
+        continue;
+      final JoinSupport found = classify(leftColumn, rightColumn);
+      if (found != null && (best == null || found.kind().ordinal() < best.kind().ordinal()))
+        best = found;
+    }
+    if (best != null)
+      return best;
+    return new JoinSupport(JoinSupport.Kind.NOTHING,
+        "no index, link or edge pattern on the equality of " + names(join.left) + " and " + names(join.right));
+  }
+
+  private JoinSupport classify(final Located left, final Located right) {
+    final Table leftTable = left.table().table();
+    final Table rightTable = right.table().table();
+    final Column leftColumn = left.column();
+    final Column rightColumn = right.column();
+    final String pair = leftTable.name() + "." + leftColumn.name() + " = " + rightTable.name() + "." + rightColumn.name();
+    if ((isEndpoint(leftColumn) && leftColumn.endKey() == null && leftTable.kind() == Table.Kind.EDGE
+        && rightColumn.kind() == Column.Kind.IDENTITY)
+        || (isEndpoint(rightColumn) && rightColumn.endKey() == null && rightTable.kind() == Table.Kind.EDGE
+        && leftColumn.kind() == Column.Kind.IDENTITY))
+      return new JoinSupport(JoinSupport.Kind.EDGE, pair + " joins an edge endpoint to an id");
+    if ((leftTable.kind() == Table.Kind.EDGE && refersTo(leftColumn, rightColumn, rightTable))
+        || (rightTable.kind() == Table.Kind.EDGE && refersTo(rightColumn, leftColumn, leftTable)))
+      return new JoinSupport(JoinSupport.Kind.EDGE, pair + " joins an edge endpoint to the key it refers to");
+    if ((leftColumn.isLink() && rightColumn.kind() == Column.Kind.IDENTITY)
+        || (rightColumn.isLink() && leftColumn.kind() == Column.Kind.IDENTITY))
+      return new JoinSupport(JoinSupport.Kind.LINK, pair + " follows a link to its record");
+    if (leftColumn.kind() == Column.Kind.IDENTITY || rightColumn.kind() == Column.Kind.IDENTITY)
+      return new JoinSupport(JoinSupport.Kind.INDEX, pair + " reads a record by its id");
+    if (left.table().hasIndexOn(leftColumn))
+      return new JoinSupport(JoinSupport.Kind.INDEX, pair + ", the index on " + leftTable.name() + "." + leftColumn.name());
+    if (right.table().hasIndexOn(rightColumn))
+      return new JoinSupport(JoinSupport.Kind.INDEX, pair + ", the index on " + rightTable.name() + "." + rightColumn.name());
+    return null;
+  }
+
+  private static boolean isEndpoint(final Column column) {
+    return column.kind() == Column.Kind.SOURCE || column.kind() == Column.Kind.TARGET;
+  }
+
+  // ---- the warning (fork issue #9) ----
+
+  /**
+   * Whether the join gets the warning: nothing supports it, and both sides read tables. A view of {@code information_schema} is
+   * not a part of the model that a relationship could be missing from, so a join with one never warns.
+   */
+  private static boolean warns(final JoinNode join, final JoinSupport support) {
+    return !support.supported() && !join.left.tables().isEmpty() && !join.right.tables().isEmpty();
+  }
+
+  /**
+   * The sentence for a join that nothing supports: the two sides, the condition, and what may be missing. The plan lists it and
+   * the engine writes it to the log once per statement. When edge types with declared endpoints connect the two sides the
+   * sentence names them, otherwise it says that none does and that a relationship may be missing.
+   */
+  private String warningOf(final JoinNode join, final String condition) {
+    final Set<String> leftTables = join.left.tables();
+    final Set<String> rightTables = join.right.tables();
+    final String left = String.join(", ", leftTables);
+    final String right = String.join(", ", rightTables);
+    final StringBuilder text = new StringBuilder("The join of ").append(left).append(" and ").append(right).append(" on ")
+        .append(condition).append(" has no edge, LINK or index behind it, so every pair of rows is compared.");
+    final List<String> edges = connectingEdgeTypes(leftTables, rightTables);
+    if (edges.isEmpty())
+      text.append(" No edge type connects ").append(left).append(" and ").append(right)
+          .append(", so a relationship may be missing from the model.");
+    else
+      text.append(edges.size() == 1 ? " The edge type " : " The edge types ").append(String.join(", ", edges))
+          .append(edges.size() == 1 ? " connects them: join through it" : " connect them: join through one of them")
+          .append(", or add an index on the join key.");
+    return text.toString();
+  }
+
+  /** The edge types with declared endpoint tables that connect a table of one side to a table of the other, as {@code name (a to b)}. */
+  private List<String> connectingEdgeTypes(final Set<String> leftTables, final Set<String> rightTables) {
+    // the sentence reaches the client: only what the user may read is named
+    final Collection<? extends DocumentType> types = SecurityHelper.readableTypes(database);
+    final Set<String> readable = new HashSet<>();
+    for (final DocumentType type : types)
+      readable.add(type.getName());
+    final List<String> found = new ArrayList<>();
+    for (final DocumentType type : types) {
+      if (!(type instanceof EdgeType edgeType))
+        continue;
+      final String source = EdgeEndpoints.sourceTable(edgeType);
+      final String target = EdgeEndpoints.targetTable(edgeType);
+      if (source == null || target == null || !readable.contains(source) || !readable.contains(target))
+        continue;
+      if (connects(leftTables, rightTables, source, target) || connects(rightTables, leftTables, source, target))
+        found.add(edgeType.getName() + " (" + source + " to " + target + ")");
+    }
+    Collections.sort(found);
+    return found;
+  }
+
+  /** Whether a table of {@code from} is related to the source table of an edge type and one of {@code to} to its target table. */
+  private boolean connects(final Set<String> from, final Set<String> to, final String source, final String target) {
+    boolean fromSide = false;
+    for (final String name : from)
+      fromSide |= related(name, source);
+    boolean toSide = false;
+    for (final String name : to)
+      toSide |= related(name, target);
+    return fromSide && toSide;
+  }
+
+  // ---- estimates ----
+
+  private long tableRows(final TableSource table) {
+    return database.countType(table.table().name(), !table.only());
+  }
+
+  /** The estimated number of rows of a source: type counts of the schema API, and constant guesses for a condition and a lookup. */
+  private long estimate(final RelationSource source) {
+    if (source instanceof FilteredSource filteredSource)
+      return filteredSource.estimatedRows();
+    if (source instanceof JoinSource joinSource)
+      return joinSource.estimatedRows();
+    if (source instanceof TableSource table) {
+      final long count = Math.max(1L, tableRows(table));
+      return switch (table.access()) {
+        case ID -> 1L;
+        case INDEX -> Math.max(1L, count / 10);
+        default -> count;
+      };
+    }
+    return 1000L;
+  }
+}

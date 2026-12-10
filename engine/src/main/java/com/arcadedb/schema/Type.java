@@ -128,6 +128,15 @@ public enum Type {
       new Class<?>[] { ZonedDateTime.class, OffsetDateTime.class }),
 
   DURATION("Duration", 27, BinaryTypes.TYPE_DURATION, CypherDuration.class, new Class<?>[] { CypherDuration.class }),
+
+  /**
+   * Any JSON value: an object (a {@code Map}), an array (a {@code List}), a string, a finite number, a boolean, or the JSON
+   * {@code null}, which is {@link com.arcadedb.serializer.json.JSONObject#NULL} and so is never the same as a missing value
+   * (a {@code NOT NULL} property accepts it). A value is written with the binary type of its own class, so only the JSON
+   * {@code null} has a binary type of its own, which is the one this constant names. Not the type of any Java class, and
+   * not indexable (see {@link JsonValues}).
+   */
+  JSON("Json", 28, BinaryTypes.TYPE_JSON_NULL, Object.class, new Class<?>[] { Object.class }),
   ;
 
   /**
@@ -152,7 +161,7 @@ public enum Type {
   private static final BigInteger LONG_MIN_INTEGER = BigInteger.valueOf(Long.MIN_VALUE);
   // Don't change the order, the type discover get broken if you change the order.
   private static final Type[]              TYPES               = new Type[] { LIST, MAP, LINK, STRING, DATETIME };
-  private static final Type[]              TYPES_BY_ID         = new Type[28];
+  private static final Type[]              TYPES_BY_ID         = new Type[29];
   // Values previously stored in javaTypes
   private static final Map<Class<?>, Type> TYPES_BY_USERTYPE   = new HashMap<Class<?>, Type>();
   private static final Map<String, Type>   TYPES_BY_NAME       = new HashMap<String, Type>();
@@ -923,6 +932,10 @@ public enum Type {
 
     if (targetClass == null)
       return value;
+
+    // a JSON property keeps the class of a value: only the containers of other code become maps and lists
+    if (property != null && property.getType() == JSON)
+      return JsonValues.normalize(value);
 
     // A WRITE TO A DECLARED PROPERTY THAT DID NOT COME THROUGH A RECORD (MutableDocument.set UNWRAPS FIRST): A QUERY RESULT IS
     // CONVERTED AS THE RECORD OR THE MAP IT STANDS FOR, NEVER REFUSED FOR BEING A WRAPPER (issue #10737)

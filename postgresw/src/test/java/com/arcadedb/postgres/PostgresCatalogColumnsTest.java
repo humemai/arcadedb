@@ -557,7 +557,7 @@ class PostgresCatalogColumnsTest {
             if (value.getValue() == null)
               continue;
             assertThat(typeOf(value.getValue())).as("%s.%s = %s", relation, value.getKey(), value.getValue())
-                .isEqualTo(PostgresCatalog.declaredType(relation, value.getKey()));
+                .isEqualTo(sampledAs(PostgresCatalog.declaredType(relation, value.getKey())));
             ++typedValues;
           }
       }
@@ -580,7 +580,7 @@ class PostgresCatalogColumnsTest {
       final PostgresCatalog.Answer typed = PostgresCatalog.resolve(
           "SELECT oid, relnatts, relhasindex, relkind FROM pg_class WHERE relname = 'NoSuchRelation'", database, USER);
       assertThat(typed.columns).containsExactly(Map.entry("oid", PostgresType.INTEGER), Map.entry("relnatts", PostgresType.INTEGER),
-          Map.entry("relhasindex", PostgresType.BOOLEAN), Map.entry("relkind", PostgresType.VARCHAR));
+          Map.entry("relhasindex", PostgresType.BOOLEAN), Map.entry("relkind", PostgresType.CHAR));
     }
 
     // Regression: #10869
@@ -632,6 +632,18 @@ class PostgresCatalogColumnsTest {
       assertThat(some.rows).as(matching).isNotEmpty();
       assertThat(none.rows).as(empty).isEmpty();
       assertThat(none.columns).as(empty).containsExactlyEntriesOf(some.columns);
+    }
+
+    /**
+     * The type a value of a declared type is sampled as: a name, a text and a "char" are strings, and the keys of a constraint are
+     * numbers whichever width the array announces (fork issue #502).
+     */
+    private static PostgresType sampledAs(final PostgresType declared) {
+      return switch (declared) {
+        case NAME, TEXT, CHAR -> PostgresType.VARCHAR;
+        case ARRAY_SMALLINT -> PostgresType.ARRAY_INT;
+        default -> declared;
+      };
     }
 
     /** The type a catalog value is announced as when it is sampled: what the declarations must agree with. */
@@ -870,6 +882,27 @@ class PostgresCatalogColumnsTest {
       // a row type has no element type
       assertThat(PostgresTypeCatalog.resolve("SELECT e.typdelim, e.typname FROM pg_type t, pg_type e WHERE t.oid = " + rowType
           + " AND t.typelem = e.oid", () -> PostgresCatalog.rowTypes(database))).isEmpty();
+    }
+
+    /**
+     * The row type of a view, which {@code pg_class.reltype} of the view names, is listed by a read of {@code pg_type} (fork issue
+     * #491); the holder of the definitions is no relation and has none.
+     */
+    @Test
+    void aViewHasARowTypeThatPgTypeListsAndTheHolderOfViewsHasNone() {
+      com.arcadedb.query.postgresql.catalog.Views.put(database, new com.arcadedb.query.postgresql.catalog.Views("PersonNames",
+          "SELECT name FROM Person", List.of("name"), List.of("text"), List.of("Person")));
+
+      final List<Map<String, Object>> recognised = PostgresTypeCatalog.resolve("SELECT oid, typname, typtype FROM pg_type",
+          () -> PostgresCatalog.rowTypes(database));
+      assertThat(recognised).filteredOn(row -> "c".equals(row.get("typtype"))).extracting(row -> row.get("typname"))
+          .containsExactly("Employee", "Person", "PersonNames", "PersonView");
+
+      final PostgresCatalog.Answer reltype = PostgresCatalog.resolveForStatement(
+          "SELECT reltype FROM pg_class WHERE relname = 'PersonNames'", database, USER, null, true);
+      assertThat(reltype.rows).hasSize(1);
+      assertThat(PostgresTypeCatalog.resolve("SELECT typname FROM pg_type WHERE oid = " + number(reltype.rows.getFirst(), "reltype"),
+          () -> PostgresCatalog.rowTypes(database))).extracting(row -> row.get("typname")).containsExactly("PersonNames");
     }
 
     // Regression: #10873
