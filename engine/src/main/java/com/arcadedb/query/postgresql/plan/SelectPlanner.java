@@ -2493,6 +2493,9 @@ public class SelectPlanner {
     if (expression instanceof Expression.FunctionCall call) {
       // the column of percentile_cont(0.5) WITHIN GROUP (...) is named percentile_cont
       final String function = call.name().get(call.name().size() - 1).value();
+      // @? and @@ are calls of jsonb_path_exists_opr and jsonb_path_match_opr here, and an operator column is ?column?
+      if (function.equals("jsonb_path_exists_opr") || function.equals("jsonb_path_match_opr"))
+        return "?column?";
       return function.endsWith(" within group") ? function.substring(0, function.length() - " within group".length()) : function;
     }
     if (expression instanceof Expression.SpecialFunction special)

@@ -79,6 +79,20 @@ class JsonPathTest extends TestHelper {
     }
   }
 
+  /** Fork issue #565: an operator column is named {@code ?column?}, as PostgreSQL names it, not after the function behind it. */
+  @Test
+  void pathOperatorColumnIsUnnamed() {
+    try (final ResultSet rows = database.query("postgresql", "select jsonb '{\"a\": 12}' @? '$'")) {
+      assertThat(rows.next().getPropertyNames()).containsExactly("?column?");
+    }
+    try (final ResultSet rows = database.query("postgresql", "select jsonb '{\"a\": 12}' @@ '$.a == 12'")) {
+      assertThat(rows.next().getPropertyNames()).containsExactly("?column?");
+    }
+    try (final ResultSet rows = database.query("postgresql", "select jsonb '{\"a\": 12}' @? '$' AS found")) {
+      assertThat(rows.next().getPropertyNames()).containsExactly("found");
+    }
+  }
+
   @Test
   void theStatementsOfTheIssue() {
     assertThat(rows("SELECT jsonb_path_query(metadata, '$.topics[*]') AS topic FROM memories WHERE id = 2"))
