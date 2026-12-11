@@ -2493,6 +2493,9 @@ public class SelectPlanner {
     if (expression instanceof Expression.FunctionCall call) {
       // the column of percentile_cont(0.5) WITHIN GROUP (...) is named percentile_cont
       final String function = call.name().get(call.name().size() - 1).value();
+      // an operator the parser builds as a call of a *_opr function (@? and @@) keeps PostgreSQL's operator column name
+      if (function.endsWith("_opr"))
+        return "?column?";
       return function.endsWith(" within group") ? function.substring(0, function.length() - " within group".length()) : function;
     }
     if (expression instanceof Expression.SpecialFunction special)
