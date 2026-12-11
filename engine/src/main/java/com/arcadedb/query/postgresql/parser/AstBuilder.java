@@ -62,7 +62,9 @@ import com.arcadedb.query.postgresql.ast.UpdateStatement;
 import com.arcadedb.query.postgresql.ast.WithStatement;
 import com.arcadedb.query.postgresql.ast.WriteStatement;
 import com.arcadedb.query.postgresql.ast.WriteValue;
+import com.arcadedb.query.postgresql.eval.ExpressionCompiler;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
+import com.arcadedb.query.postgresql.eval.TableFunction;
 import com.arcadedb.query.postgresql.grammar.PostgreSQLParser;
 import com.arcadedb.query.postgresql.grammar.PostgreSQLParser.*;
 import org.antlr.v4.runtime.ParserRuleContext;
@@ -1002,6 +1004,10 @@ final class AstBuilder {
         final WriteValue value = writeValue(item);
         if (value.isDefault())
           throw Diagnostics.syntaxError("DEFAULT is not allowed in this context", item.getStart());
+        // PostgreSQL refuses a function that returns rows in a VALUES list (0A000); the select list this stands for would read it
+        if (returnsRows(value.expression()))
+          throw Diagnostics.notSupported("A function that returns a set of rows in VALUES, as PostgreSQL's 0A000 \"set-returning"
+              + " functions are not allowed in VALUES\" (write it in FROM)", item.getStart());
         final SourcePosition position = position(item.getStart());
         items.add(new SelectItem.Projection(position, value.expression(),
             width < 0 ? new Name(position, "column" + (items.size() + 1), true) : null));
@@ -1014,6 +1020,13 @@ final class AstBuilder {
               null);
     }
     return result;
+  }
+
+  /** Whether a function that returns a set of rows is called anywhere in the expression. */
+  private static boolean returnsRows(final Expression expression) {
+    if (expression instanceof Expression.FunctionCall call && TableFunction.isSetReturning(call))
+      return true;
+    return ExpressionCompiler.children(expression).stream().anyMatch(AstBuilder::returnsRows);
   }
 
   /** The order, the offset and the limit of a select clause, which must not have its own. */
