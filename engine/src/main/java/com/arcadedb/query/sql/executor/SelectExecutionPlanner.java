@@ -187,6 +187,8 @@ public class SelectExecutionPlanner {
    * search are computed from it), and so must not be reused for another set of parameters.
    */
   private              boolean           planDependsOnInputParameters;
+  // the types answered from their sub types alone because they had no record of their own when planned (issue #14905)
+  private              List<String>      typesWithoutOwnRecords;
   /**
    * Set when {@link #rewriteRangeMinMaxAsOrderedFetch} turned {@code SELECT min(a) FROM T WHERE a > ?} into an ordered
    * fetch of {@code a} limited to one row: the column the fetch publishes, and the one the statement asked for.
@@ -607,10 +609,14 @@ public class SelectExecutionPlanner {
   }
 
   private void cachePlan(final SelectExecutionPlan plan, final CommandContext context, final boolean useCache, final long planningEpoch) {
-    if (useCache && !context.isProfiling() && statement.executionPlanCanBeCached() && !planDependsOnInputParameters && plan.canBeCached())
+    if (useCache && !context.isProfiling() && statement.executionPlanCanBeCached() && !planDependsOnInputParameters && plan.canBeCached()) {
+      // a copy of the plan answers a later execution only while those types still have no record of their own
+      if (typesWithoutOwnRecords != null)
+        plan.setTypesWithoutOwnRecords(typesWithoutOwnRecords.toArray(new String[0]));
       // The planningEpoch re-check happens atomically inside put(), under the same lock as invalidate(), so a DDL
       // racing this call can never be missed the way two separately-locked calls could (#6671).
       context.getDatabase().getExecutionPlanCache().put(statement.getOriginalStatement(), plan, planningEpoch);
+    }
   }
 
   /**
@@ -960,9 +966,11 @@ public class SelectExecutionPlanner {
         || info.projection.getItems().size() != 1) {
       return false;
     }
-    // THE PROJECTION MUST BE THE AGGREGATE ITSELF: count(*) + 1 SPLITS INTO count(*) PLUS A "+ 1" PROJECTED AFTER IT (ISSUE #8976)
+    // THE PROJECTION MUST BE THE AGGREGATE ITSELF: count(*) + 1 SPLITS INTO count(*) PLUS A "+ 1" PROJECTED AFTER IT (ISSUE #8976),
+    // AND A CASE, A FUNCTION CALL OR A LIST OVER count(*) INTO count(*) PLUS THAT EXPRESSION READING ITS ALIAS (ISSUE #14846)
     final MathExpression projectionMath = info.projection.getItems().getFirst().getExpression().getMathExpression();
-    if (!(projectionMath instanceof BaseExpression projectionBase) || projectionBase.getModifier() != null)
+    if (!(projectionMath instanceof BaseExpression projectionBase) || projectionBase.getModifier() != null ||//
+        !(projectionBase.isBaseIdentifier() || projectionBase.expression != null && projectionBase.expression.isBaseIdentifier()))
       return false;
     final ProjectionItem item = info.aggregateProjection.getItems().getFirst();
     return "count(*)".equalsIgnoreCase(item.getExpression().toString());
@@ -1832,6 +1840,10 @@ public class SelectExecutionPlanner {
 
     //split for aggregate projections
     final AggregateProjectionSplit result = new AggregateProjectionSplit();
+    // CARRIED $ COLUMNS (#14875) BY THEIR ORIGINAL ALIAS, SO A GROUP BY NAMING THAT ALIAS STILL GROUPS ON THE PROJECTED COLUMN, AND BY
+    // THE TEXT OF THEIR EXPRESSION, SO A GROUP BY ON THE SAME $ VARIABLE GROUPS ON THE CARRIED COLUMN INSTEAD OF EVALUATING IT TWICE
+    Map<String, Identifier> carriedAliases = null;
+    Map<String, Identifier> carriedKeys = null;
     for (final ProjectionItem item : info.projection.getItems()) {
       result.reset();
       if (isAggregate(item, context)) {
@@ -1844,10 +1856,31 @@ public class SelectExecutionPlanner {
         aggregate.getItems().addAll(result.getAggregate());
         preAggregate.getItems().addAll(result.getPreAggregate());
       } else {
+        final Identifier alias = item.getProjectionAlias();
+        if (info.groupBy != null && alias.getStringValue().startsWith("$")) {
+          // A $ COLUMN READ BACK BY NAME AFTER THE AGGREGATION RESOLVES TO THE CONTEXT VARIABLE BEFORE THE ROW: A LET KEY ANSWERED THE
+          // LAST RECORD'S VALUE FOR EVERY GROUP. CARRY IT UNDER A GENERATED ALIAS AND NAME IT BACK ONLY IN THE FINAL PROJECTION (#14875)
+          isSplitted = true;
+          final Identifier carried = new Identifier(GeneratedAlias.PREFIX + "LET_KEY$$$_" + preAggregate.getItems().size());
+          final ProjectionItem preItem = item.copy();
+          preItem.setAlias(carried);
+          preAggregate.getItems().add(preItem);
+          aggregate.getItems().add(projectionFromAlias(carried));
+          postAggregate.getItems().add(new ProjectionItem(new Expression(carried), alias, null));
+          if (carriedAliases == null)
+            carriedAliases = new HashMap<>();
+          carriedAliases.putIfAbsent(alias.getStringValue(), carried);
+          if (item.nestedProjection == null && item.getExpression() != null && item.getExpression().isBaseIdentifier()) {
+            if (carriedKeys == null)
+              carriedKeys = new HashMap<>();
+            carriedKeys.putIfAbsent(item.getExpression().toString(), carried);
+          }
+          continue;
+        }
         preAggregate.getItems().add(item);
         //also push the alias forward in the chain
         final ProjectionItem aggItem = new ProjectionItem();
-        aggItem.setExpression(new Expression(item.getProjectionAlias()));
+        aggItem.setExpression(new Expression(alias));
         aggregate.getItems().add(aggItem);
         postAggregate.getItems().add(aggItem);
       }
@@ -1866,7 +1899,7 @@ public class SelectExecutionPlanner {
       }
       info.projection = postAggregate;
 
-      addGroupByExpressionsToProjections(info, context);
+      addGroupByExpressionsToProjections(info, context, carriedAliases, carriedKeys);
     } else
       handleGroupByNoSplit(info, context);
   }
@@ -1905,7 +1938,8 @@ public class SelectExecutionPlanner {
    * if GROUP BY is performed on an expression that is not explicitly in the pre-aggregate projections, then that expression has to
    * be put in the pre-aggregate (only here, in subsequent steps it's removed)
    */
-  private static void addGroupByExpressionsToProjections(final QueryPlanningInfo info, final CommandContext context) {
+  private static void addGroupByExpressionsToProjections(final QueryPlanningInfo info, final CommandContext context,
+      final Map<String, Identifier> carriedAliases, final Map<String, Identifier> carriedKeys) {
     if (info.groupBy == null || info.groupBy.getItems() == null || info.groupBy.getItems().size() == 0) {
       return;
     }
@@ -1916,7 +1950,16 @@ public class SelectExecutionPlanner {
         throw new CommandExecutionException("Cannot group by an aggregate function");
       }
       boolean found = false;
-      if (info.preAggregateProjection != null) {
+      // A PROJECTION ALIAS WINS OVER THE EXPRESSION OF A CARRIED COLUMN, AS IT DID BEFORE THE $ COLUMNS WERE CARRIED (#14875): FIRST
+      // THE ORIGINAL ALIAS OF A CARRIED COLUMN, THEN THE ALIASES STILL IN THE PRE-AGGREGATE PROJECTION, ONLY THEN THE CARRIED EXPRESSION
+      if (carriedAliases != null && exp.isBaseIdentifier()) {
+        final Identifier carried = carriedAliases.get(exp.getDefaultAlias().getStringValue());
+        if (carried != null) {
+          found = true;
+          newGroupBy.getItems().add(new Expression(carried));
+        }
+      }
+      if (!found && info.preAggregateProjection != null) {
         for (final String alias : info.preAggregateProjection.getAllAliases()) {
           //if it's a simple identifier and it's the same as one of the projections in the query,
           //then the projection itself is used for GROUP BY without recalculating; in all the other cases, it is evaluated separately
@@ -1925,6 +1968,13 @@ public class SelectExecutionPlanner {
             newGroupBy.getItems().add(exp);
             break;
           }
+        }
+      }
+      if (!found && carriedKeys != null && exp.isBaseIdentifier()) {
+        final Identifier carried = carriedKeys.get(exp.toString());
+        if (carried != null) {
+          found = true;
+          newGroupBy.getItems().add(new Expression(carried));
         }
       }
       if (!found) {
@@ -1982,9 +2032,12 @@ public class SelectExecutionPlanner {
     for (final Map.Entry<Identifier, Statement> entry : collector.getSubQueries().entrySet()) {
       final Identifier alias = entry.getKey();
       final Statement query = entry.getValue();
-      if (query.refersToParent() || readsAPerRecordLet(query, info))
+      if (query.refersToParent())
         addRecordLevelLet(info, alias, query, -1);
-      else
+      else if (readsAPerRecordLet(query, info)) {
+        SubQueryCollector.computedPerRecord(alias);
+        addRecordLevelLet(info, alias, query, -1);
+      } else
         addGlobalLet(info, alias, query, -1);
     }
   }
@@ -5870,8 +5923,12 @@ public class SelectExecutionPlanner {
    * Quoted runs - string literals and backtick-quoted identifiers - are skipped whole, so nothing inside one is
    * read as a reference. Erring here is one-directional by construction: a real {@code $name} always survives the
    * scan, so the answer can only ever be too generous, and too generous costs an optimisation rather than a row.
+   * <p>
+   * Package-private because {@link AbstractTraverseStep} asks it whether a TRAVERSE's WHILE reads a variable, which is what
+   * decides whether the walk depends on the depth a record is reached at (issue #15109). The same one-directional error holds
+   * there: too generous costs a re-walk, never a row.
    */
-  private static List<String> variableNamesIn(final String rendered) {
+  static List<String> variableNamesIn(final String rendered) {
     List<String> names = null;
 
     for (int i = 0; i < rendered.length(); ++i) {
@@ -5987,7 +6044,7 @@ public class SelectExecutionPlanner {
       // A BY ITEM/KEY/VALUE property holds one entry per element and none for an empty collection: walked in order, the index
       // repeats the records with several elements and misses those with none, whichever of its properties is sorted on, and
       // the null sub-plan below only adds the records whose properties are all null (issue #12518)
-      if (hasExpandedProperty(indexFields))
+      if (IndexSearchDescriptor.hasExpandedProperty(indexFields))
         continue;
       if (indexFields.size() < info.orderBy.getItems().size()) {
         continue;
@@ -6331,12 +6388,16 @@ public class SelectExecutionPlanner {
 
     final Collection<DocumentType> subTypes = typez.getSubTypes();
 
+    // the middle types a sub type recorded are not read from their sub types alone when a sibling gives the index up
+    final int recordedBefore = typesWithoutOwnRecords == null ? 0 : typesWithoutOwnRecords.size();
     final List<InternalExecutionPlan> subTypePlans = new ArrayList<>();
     for (final DocumentType subType : subTypes) {
-      final List<ExecutionStepInternal> subSteps = handleTypeAsTargetWithIndexRecursive(subType.getName(), filterBuckets, info,
-          context);
-      if (subSteps == null || subSteps.isEmpty())
+      final List<ExecutionStepInternal> subSteps = subTypeIndexSteps(subType, subTypes.size(), filterBuckets, info, context);
+      if (subSteps == null || subSteps.isEmpty()) {
+        if (typesWithoutOwnRecords != null)
+          typesWithoutOwnRecords.subList(recordedBefore, typesWithoutOwnRecords.size()).clear();
         return false;
+      }
 
       final SelectExecutionPlan subPlan = new SelectExecutionPlan(context,
           fetchLimit() != null ? fetchLimit().getValue(context) : 0);
@@ -6345,9 +6406,22 @@ public class SelectExecutionPlanner {
     }
     if (!subTypePlans.isEmpty()) {
       plan.chain(new ParallelExecStep(subTypePlans, context));
+      noOwnRecords(typez);
       return true;
     }
     return false;
+  }
+
+  /**
+   * Records that the plan reads {@code type} from its sub types alone, which holds only while the type has no record of its own:
+   * the plan is still cached, and a copy taken from the cache is checked for it (issue #14905).
+   */
+  private void noOwnRecords(final DocumentType type) {
+    if (typesWithoutOwnRecords == null)
+      typesWithoutOwnRecords = new ArrayList<>(2);
+    final String name = type.getName();
+    if (!typesWithoutOwnRecords.contains(name))
+      typesWithoutOwnRecords.add(name);
   }
 
   /**
@@ -6388,8 +6462,7 @@ public class SelectExecutionPlanner {
 
       final List<InternalExecutionPlan> subTypePlans = new ArrayList<>();
       for (final DocumentType subType : subTypes) {
-        final List<ExecutionStepInternal> subSteps = handleTypeAsTargetWithIndexRecursive(subType.getName(), filterBuckets, info,
-            context);
+        final List<ExecutionStepInternal> subSteps = subTypeIndexSteps(subType, subTypes.size(), filterBuckets, info, context);
         if (subSteps == null || subSteps.isEmpty()) {
           return null;
         }
@@ -6400,9 +6473,25 @@ public class SelectExecutionPlanner {
       }
       if (!subTypePlans.isEmpty()) {
         result.add(new ParallelExecStep(subTypePlans, context));
+        noOwnRecords(typez);
       }
     }
     return result.isEmpty() ? null : result;
+  }
+
+  /**
+   * The index plan of one of {@code siblings} sub types. The rows of several sub types are concatenated one sub type after the
+   * other, so none of their index searches may claim the ORDER BY: each is in order, their concatenation is not (issue #14910).
+   */
+  private List<ExecutionStepInternal> subTypeIndexSteps(final DocumentType subType, final int siblings,
+      final Set<String> filterBuckets, final QueryPlanningInfo info, final CommandContext context) {
+    final boolean concatenated = info.subTypesConcatenated;
+    info.subTypesConcatenated = concatenated || siblings > 1;
+    try {
+      return handleTypeAsTargetWithIndexRecursive(subType.getName(), filterBuckets, info, context);
+    } finally {
+      info.subTypesConcatenated = concatenated;
+    }
   }
 
   /**
@@ -6514,7 +6603,7 @@ public class SelectExecutionPlanner {
           continue;
         // A BY ITEM/KEY/VALUE property holds one entry per element and none for an empty collection: walked, the index repeats
         // records and misses others. The whole-index walk could pick it, so its presence keeps the current plan there too
-        if (hasExpandedProperty(properties)) {
+        if (IndexSearchDescriptor.hasExpandedProperty(properties)) {
           expandedLeadingIndex = true;
           continue;
         }
@@ -6614,7 +6703,7 @@ public class SelectExecutionPlanner {
     final List<Object[]> keys = new ArrayList<>();
     try {
       final List<String> properties = index.getPropertyNames();
-      if (hasExpandedProperty(properties))
+      if (IndexSearchDescriptor.hasExpandedProperty(properties))
         return -1;
 
       // p IS NOT NULL reads the whole index (issue #12285)
@@ -6705,7 +6794,7 @@ public class SelectExecutionPlanner {
   private static long countRangeEntries(final IndexSearchDescriptor search, final TypeIndex index, final long cap,
       final CommandContext context) {
     final List<String> properties = index.getPropertyNames();
-    if (properties.size() != 1 || hasExpandedProperty(properties))
+    if (properties.size() != 1 || IndexSearchDescriptor.hasExpandedProperty(properties))
       return -1;
 
     final List<BooleanExpression> conditions = new ArrayList<>(2);
@@ -6788,14 +6877,6 @@ public class SelectExecutionPlanner {
     return value == null || MultiValue.isMultiValue(value) ? NO_BOUND : value;
   }
 
-  /** Whether an index property is a BY ITEM, BY KEY or BY VALUE expansion of a collection, which holds one entry per element. */
-  private static boolean hasExpandedProperty(final List<String> indexProperties) {
-    for (final String property : indexProperties)
-      if (!Index.basePropertyName(property).equals(property))
-        return true;
-    return false;
-  }
-
   private static long countUpTo(final IndexCursor cursor, final long max) {
     try (cursor) {
       long entries = 0;
@@ -6827,17 +6908,14 @@ public class SelectExecutionPlanner {
       } else {
         filterClusterIds = clazz.getBucketIds(true);
       }
-      final boolean indexOrderApplied =
-          orderAsc != null && info.orderBy != null && fullySorted(info, (AndBlock) desc.keyCondition, desc.getIndex());
+      final boolean indexOrderApplied = orderAsc != null && info.orderBy != null && !info.subTypesConcatenated
+          && fullySorted(info, (AndBlock) desc.keyCondition, desc.getIndex());
       result.add(new GetValueFromIndexEntryStep(context, filterClusterIds,
           indexOrderApplied ? null : scanFallbackFor(desc, clazz, filterClusters, info, context),
           readsEveryEntry(info, indexOrderApplied) ? planIndexIntersection(desc, clazz, info, context) : null));
       if (desc.requiresDistinctStep()) {
         result.add(new DistinctExecutionStep(context));
       }
-
-      if (indexOrderApplied)
-        info.orderApplied = true;
 
       if (needsFilterStep(desc.getRemainingCondition(), context)) {
         if (refersToPerRecordLet(info, desc.getRemainingCondition())) {
@@ -6855,6 +6933,9 @@ public class SelectExecutionPlanner {
         } else
           result.add(new FilterStep(createWhereFrom(desc.getRemainingCondition()), context));
       }
+      // Claimed only once the plan is kept: the return above gives it up for a scan, which has to sort (issue #14910)
+      if (indexOrderApplied)
+        info.orderApplied = true;
     } else {
       // Defensive, and not reachable through a SELECT today: handleTypeAsTargetWithIndexedFunction() runs first at
       // both call sites and claims every multi-block WHERE whose branches all have an index or call an indexed function (an OR with a
@@ -7143,9 +7224,8 @@ public class SelectExecutionPlanner {
     if (holdsFoldedKeys(index))
       return null;
     final List<String> indexProperties = index.getPropertyNames();
-    for (final String property : indexProperties)
-      if (!Index.basePropertyName(property).equals(property))
-        return null;
+    if (IndexSearchDescriptor.hasExpandedProperty(indexProperties))
+      return null;
 
     final AndBlock keyFilter = new AndBlock();
     boolean allEquality = true;
@@ -7350,7 +7430,7 @@ public class SelectExecutionPlanner {
         || index.getNullStrategy() == LSMTreeIndexAbstract.NULL_STRATEGY.INDEX)
       return null;
     final List<String> properties = index.getPropertyNames();
-    if (properties.size() != 1 || hasExpandedProperty(properties))
+    if (properties.size() != 1 || IndexSearchDescriptor.hasExpandedProperty(properties))
       return null;
     final String propertyName = properties.getFirst();
 
