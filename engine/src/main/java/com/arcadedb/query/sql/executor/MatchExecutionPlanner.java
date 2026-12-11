@@ -983,9 +983,12 @@ public class MatchExecutionPlanner {
    * #10216). A {@code while:} is evaluated on the vertices the walk expands from, which a backward walk takes from the other
    * end of each path, unless it reads nothing but {@code $depth}, counted the same from either end. And a {@code where:} of
    * the target that reads {@code $depth} would be applied to the target as the root of the walk, where no traversal has given
-   * {@code $depth} a value.
+   * {@code $depth} a value. A nested path {@code .( ... )} and a field hop have no backward walk at all: their traversers
+   * start from the source, which a walk from the target has not bound, so they answered nothing (issue #14862).
    */
   private boolean walksOnlyForward(final PatternEdge edge) {
+    if (edge.item instanceof MultiMatchPathItem || edge.item instanceof FieldMatchPathItem)
+      return true;
     final MatchFilter filter = edge.item.getFilter();
     if (filter == null)
       return false;
@@ -1644,7 +1647,7 @@ public class MatchExecutionPlanner {
         } else {
           final String lower = getLowerSubclass(context.getDatabase(), typez, previousClass);
           if (lower == null) {
-            throw new CommandExecutionException(
+            throw new CommandSQLParsingException(
                 "classes defined for alias " + alias + " (" + typez + ", " + previousClass + ") are not in the same hierarchy");
           }
           aliasUserTypes.put(alias, lower);
@@ -1657,7 +1660,7 @@ public class MatchExecutionPlanner {
         if (previousCluster == null) {
           aliasClusters.put(alias, bucketName);
         } else if (!previousCluster.equalsIgnoreCase(bucketName)) {
-          throw new CommandExecutionException(
+          throw new CommandSQLParsingException(
               "Invalid expression for alias " + alias + " cannot be of both buckets " + previousCluster + " and " + bucketName);
         }
       }
@@ -1668,7 +1671,7 @@ public class MatchExecutionPlanner {
         if (previousRid == null) {
           aliasRids.put(alias, rid);
         } else if (!previousRid.equals(rid)) {
-          throw new CommandExecutionException(
+          throw new CommandSQLParsingException(
               "Invalid expression for alias " + alias + " cannot be of both RIDs " + previousRid + " and " + rid);
         }
       }
@@ -1679,9 +1682,11 @@ public class MatchExecutionPlanner {
     final Schema schema = db.getSchema();
     final DocumentType class1 = schema.getType(className1);
     final DocumentType class2 = schema.getType(className2);
-    if (class1.equals(class2)) {
+    // both type: constraints hold only on the narrower type (issue #14946)
+    if (class1.isSubTypeOf(class2.getName()))
       return class1.getName();
-    }
+    if (class2.isSubTypeOf(class1.getName()))
+      return class2.getName();
     return null;
   }
 
