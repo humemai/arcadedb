@@ -108,4 +108,15 @@ class SelectListSetFunctionTest extends TestHelper {
     assertThatThrownBy(() -> rows("SELECT generate_series(1, 3), generate_series(1, 2)")).hasMessageContaining("write one of them in FROM");
     assertThatThrownBy(() -> rows("SELECT generate_series(1, 3), unnest(ARRAY[1, 2])")).hasMessageContaining("in FROM");
   }
+
+  /** Fork issue #554: PostgreSQL refuses a function that returns rows in a VALUES list (0A000), the list is not a select list. */
+  @Test
+  void aValuesListRefusesAFunctionThatReturnsRows() {
+    assertThatThrownBy(() -> rows("VALUES(1, generate_series(1,2))")).hasMessageContaining("VALUES")
+        .hasMessageContaining("set-returning");
+    assertThatThrownBy(() -> rows("VALUES (1 + generate_series(1,2))")).hasMessageContaining("set-returning");
+    assertThatThrownBy(() -> rows("VALUES (1), (unnest(ARRAY[1, 2]))")).hasMessageContaining("set-returning");
+    assertThat(rows("VALUES (1, 2), (3, 4)")).containsExactly(row("1", "2"), row("3", "4"));
+    assertThat(rows("SELECT * FROM (VALUES (1), (2)) AS v(x), generate_series(1, 2) AS g ORDER BY x, g")).hasSize(4);
+  }
 }
