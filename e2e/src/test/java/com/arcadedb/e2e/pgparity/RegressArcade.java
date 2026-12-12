@@ -261,6 +261,11 @@ final class RegressArcade implements RegressSubject {
           for (final List<Object> row : rows)
             if (row.get(i) instanceof String text)
               row.set(i, RegressValues.fromServer(types.get(i), text, null));
+      for (int i = 0; i < types.size(); i++)
+        if (types.get(i).equals("timestamptz"))
+          for (final List<Object> row : rows)
+            if (row.get(i) instanceof String text)
+              row.set(i, RegressValues.instantOfEngine(text));
       return new Answer(names, types, rows, answer.affectedRows(), null, null, false);
     } catch (final Throwable t) {
       return failure(t);

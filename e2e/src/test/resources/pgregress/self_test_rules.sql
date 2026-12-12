@@ -68,3 +68,5 @@ SELECT '3'::jsonb AS number_json;
 SELECT 'null'::jsonb AS null_json;
 SELECT '[1, 2]'::json AS array_json;
 SELECT 'true'::jsonb AS true_json;
+SELECT timestamptz '1912-01-01 00:00' AS lmt_tz;
+SELECT timestamptz '1997-11-16 00:00:00.5+05:30' AS offset_tz;
