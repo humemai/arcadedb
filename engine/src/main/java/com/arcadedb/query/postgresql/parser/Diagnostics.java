@@ -182,6 +182,10 @@ final class Diagnostics {
         && ("DEFERRABLE".equals(first) || "INITIALLY".equals(first)))
       return "Leave " + first + " and what belongs to it out: a constraint is checked when each statement writes, so insert the"
           + " referenced row first";
+    // fork issue #552: there are no typed tables
+    if ("unsupportedTableForm".equals(ruleName) && "OF".equals(first))
+      return "There are no typed tables: declare the columns, as in CREATE TABLE name (column type, ...), or copy them from a query"
+          + " with CREATE TABLE name AS SELECT ...";
     return switch (ruleName) {
       case "unsupportedColumnConstraint" -> "GENERATED".equals(first) ?
           "Leave GENERATED ALWAYS AS (...) out and compute the value in the queries that read it. For generated keys write"
