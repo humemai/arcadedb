@@ -61,6 +61,8 @@ public enum PgType {
   UNKNOWN("unknown"), BOOL("bool"), INT2("int2"), INT4("int4"), INT8("int8"), NUMERIC("numeric"), FLOAT4("float4"),
   FLOAT8("float8"), TEXT("text"), VARCHAR("varchar"), DATE("date"), TIMESTAMP("timestamp"), JSONB("jsonb"), BYTEA("bytea"),
   ARRAY("array"), VECTOR("vector"), INTERVAL("interval"), TIMESTAMPTZ("timestamptz"), UUID("uuid"), JSON("json"),
+  /** A path of the SQL/JSON path language (fork issue #564): its text, read once to refuse a text that is no path. */
+  JSONPATH("jsonpath"),
   /** The value of a function that answers nothing, as {@code pg_advisory_lock} (fork issue #422): written as the empty text. */
   VOID("void"),
   /** A value of an enum type (fork issue #492), an {@link EnumValue}: the name of the type is the type name of the expression. */
@@ -122,7 +124,7 @@ public enum PgType {
 
   /** A type with no order and no cast from a value of another type but text: the operators it has are its own. */
   public boolean isOpaque() {
-    return this == JSONB || this == BYTEA || this == ARRAY || this == JSON;
+    return this == JSONB || this == BYTEA || this == ARRAY || this == JSON || this == JSONPATH;
   }
 
   /** The type of a column of the relational view. */
@@ -144,6 +146,7 @@ public enum PgType {
       case BYTEA -> BYTEA;
       case JSONB -> JSONB;
       case JSON -> JSON;
+      case JSONPATH -> JSONPATH;
       case VECTOR -> VECTOR;
       case ENUM -> ENUM;
       default -> ARRAY;
@@ -213,6 +216,7 @@ public enum PgType {
     return switch (last) {
       case "bool", "boolean" -> BOOL;
       case "uuid" -> UUID;
+      case "jsonpath" -> JSONPATH;
       case "int2", "smallint" -> INT2;
       case "int4", "int", "integer" -> INT4;
       case "int8", "bigint" -> INT8;

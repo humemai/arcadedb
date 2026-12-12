@@ -62,6 +62,8 @@ public enum ColumnType {
   JSONB("jsonb"),
   /** A {@code STRING} property that the {@link TableDefinition} declares as {@code json}: the text as written (fork issue #388). */
   JSON("json"),
+  /** A {@code STRING} property that the {@link TableDefinition} declares as {@code jsonpath}: the text of a path (fork issue #564). */
+  JSONPATH("jsonpath"),
   BOOL_ARRAY("bool[]", BOOL),
   INT4_ARRAY("int4[]", INT4),
   INT8_ARRAY("int8[]", INT8),
