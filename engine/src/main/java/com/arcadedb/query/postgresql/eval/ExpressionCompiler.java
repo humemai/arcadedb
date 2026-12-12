@@ -2991,7 +2991,7 @@ public final class ExpressionCompiler {
       throw PostgreSQLEvaluationException.unsupported("A regclass of a " + operand.type().displayName()
           + " value is not supported: the language has no OIDs, write the name of the relation as text");
     final Evaluable[] a = arguments(name, new Evaluable[] { operand }, PgType.TEXT);
-    return strictCall(PgType.TEXT, a, v -> RegClass.lookup(catalog, (String) v[0], required));
+    return strictCall(PgType.TEXT, "regclass", a, v -> RegClass.lookup(catalog, (String) v[0], required));
   }
 
   /**
@@ -3073,7 +3073,7 @@ public final class ExpressionCompiler {
       // the one schema that the language has its tables in, as its catalog says (fork issue #377)
       if (args.length != 0)
         throw PostgreSQLEvaluationException.noFunction(name, types(args));
-      return new Evaluable.Node(PgType.TEXT, row -> RelationalCatalog.SCHEMA);
+      return new Evaluable.Node(PgType.TEXT, "name", row -> RelationalCatalog.SCHEMA);
     case "current_setting": {
       // the value SHOW answers on the connection, NULL for no such setting with missing_ok, else 42704 (fork issue #247)
       if (args.length == 1)
@@ -3097,9 +3097,10 @@ public final class ExpressionCompiler {
       if (args.length != 0)
         throw PostgreSQLEvaluationException.noFunction(name, types(args));
       return switch (name) {
-        case "current_database", "current_catalog" -> new Evaluable.Node(PgType.TEXT, row -> SessionIdentity.database());
+        // the identifiers are of the type name, as in PostgreSQL (fork issue #560)
+        case "current_database", "current_catalog" -> new Evaluable.Node(PgType.TEXT, "name", row -> SessionIdentity.database());
         case "version" -> new Evaluable.Node(PgType.TEXT, row -> SessionIdentity.version());
-        default -> new Evaluable.Node(PgType.TEXT, row -> SessionIdentity.user(name));
+        default -> new Evaluable.Node(PgType.TEXT, "name", row -> SessionIdentity.user(name));
       };
     }
     case "inet_server_addr":
@@ -3421,9 +3422,12 @@ public final class ExpressionCompiler {
           throw PostgreSQLEvaluationException.unsupported("pg_typeof of an array whose element type is not known is not supported"
               + " by the postgresql language. Hint: Cast the array to a type with its element type, as in pg_typeof(x::int[])");
         typeName = elementType.displayName() + "[]";
-      } else
+      } else if (Set.of("name", "regtype", "regclass").contains(args[0].typeName()))
+        typeName = args[0].typeName();
+      else
         typeName = given.displayName();
-      return new Evaluable.Constant(text, typeName);
+      // the answer is of the type regtype, written as the name of the type (fork issue #560)
+      return new Evaluable.Constant(text, typeName, null, "regtype");
     }
     case "to_date": {
       final Evaluable[] a = arguments(name, args, text, text);

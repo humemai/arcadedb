@@ -689,7 +689,7 @@ public class PostgresTypeCatalog {
       return "A";
     return switch (type) {
       case BOOLEAN -> "B";
-      case SMALLINT, INTEGER, LONG, REAL, DOUBLE, NUMERIC, OID -> "N";
+      case SMALLINT, INTEGER, LONG, REAL, DOUBLE, NUMERIC, OID, REGCLASS, REGTYPE -> "N";
       case DATE, TIME, TIMETZ, TIMESTAMP, TIMESTAMPTZ -> "D";
       case INTERVAL -> "T";
       case VARCHAR, TEXT, BPCHAR, NAME -> "S";

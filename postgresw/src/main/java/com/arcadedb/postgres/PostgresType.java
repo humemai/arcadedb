@@ -151,6 +151,9 @@ public enum PostgresType {
   // name is a fixed-length string, int2vector a vector with a text format of its own, so neither is read or written as one.
   NAME(19, "name", 18, 1003, String.class, 64, value -> value, false),
   OID(26, "oid", 0, 1028, Long.class, 4, value -> Long.parseLong(value)),
+  // regclass and regtype (fork issue #560): the language answers them as the name that PostgreSQL prints, with no OIDs behind it
+  REGCLASS(2205, "regclass", 0, 0, String.class, 4, value -> value, false),
+  REGTYPE(2206, "regtype", 0, 0, String.class, 4, value -> value, false),
   INT2VECTOR(22, "int2vector", 21, 1006, String.class, -1, value -> value, false),
   // The array types of the scalars above that had none (issue #12449), each named by its scalar's typarray. As the ones of #10592,
   // this protocol never announces them for a column: it reads them as parameters and lists them in pg_type.
@@ -2229,7 +2232,7 @@ public enum PostgresType {
            ARRAY_TIMETZ, ARRAY_INTERVAL, ARRAY_JSONB, ARRAY_NAME, ARRAY_OID, ARRAY_INT2VECTOR, ARRAY_UUID ->
           deserializeBinaryArray(buffer);
       // namesend writes the bytes of the name, as text does
-      case NAME -> new String(valueAsBytes, DatabaseFactory.getDefaultCharset());
+      case NAME, REGCLASS, REGTYPE -> new String(valueAsBytes, DatabaseFactory.getDefaultCharset());
       // void_recv reads nothing (fork issue #422)
       case VOID -> "";
       // uuid_send writes the sixteen bytes
