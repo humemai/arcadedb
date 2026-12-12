@@ -163,7 +163,7 @@ In PostgreSQL every part of a statement with `INSERT`, `UPDATE`, or `DELETE` ins
 | `WITH u AS (UPDATE t SET v = 5 WHERE id = 1 RETURNING id) SELECT t.v FROM t JOIN u ON t.id = u.id`: a part after a write reads the table it changes | the old `v` | `0A000`; read the changed rows through `RETURNING`, or run the read as a statement of its own in the same transaction |
 | `WITH a AS (UPDATE t SET v = 7 WHERE id = 1 RETURNING id), b AS (DELETE FROM t WHERE id = 1 RETURNING id) SELECT count(*) FROM a`: two writes change one row | one of the two changes, and the manual says which is not predictable | `21000`, and nothing is changed |
 | `WITH a AS (SELECT 5 AS id) INSERT INTO t SELECT id, 0 FROM a`: a write after `WITH` | runs | `0A000`; put the write in the `WITH` and select its `RETURNING`: `WITH a AS (SELECT 5 AS id), b AS (INSERT INTO t SELECT id, 0 FROM a RETURNING id) SELECT count(*) FROM b` |
-| `MERGE` inside `WITH` | runs | `0A000`, as `MERGE` everywhere; write `INSERT ... ON CONFLICT DO UPDATE` |
+| `MERGE` inside `WITH` | runs | `0A000`; `MERGE` runs as a statement of its own, and inside `WITH` write `INSERT ... ON CONFLICT DO UPDATE` |
 
 A later write skips the rows that an earlier write of the same statement inserted, as PostgreSQL does.
 
