@@ -310,6 +310,9 @@ class PostgreSQLDifferentialTest extends PostgresWireProtocolTestBase {
       String block = null;
       final List<String> body = new ArrayList<>();
       for (final String line : (resource("/differential/" + file.strip()) + "\n--# group @end@").split("\n")) {
+        // a merge conflict left in a statement file would join the statement before it and fail on both servers alike, so it would read SAME
+        if (line.startsWith("<<<<<<< ") || line.equals("=======") || line.startsWith(">>>>>>> "))
+          throw new IllegalStateException("A merge conflict marker in " + file.strip() + ": " + line);
         if (line.startsWith("--! ")) {
           // a flag or a parameter of the item: the statement goes on after it
           final String[] words = line.substring(4).strip().split("\\s+", 3);
