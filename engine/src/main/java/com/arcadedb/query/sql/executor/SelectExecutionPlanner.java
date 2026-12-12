@@ -489,6 +489,15 @@ public class SelectExecutionPlanner {
   }
 
   /**
+   * The LIMIT a fetch sub-plan may stop at, as a number: 0 (no limit) when there is none, or when its value is known only at run
+   * time (see {@link Limit#getPlanningValue(CommandContext)}, issue #14675).
+   */
+  private int fetchLimitValue(final CommandContext context) {
+    final Limit limit = fetchLimit();
+    return limit != null ? limit.getPlanningValue(context) : 0;
+  }
+
+  /**
    * Plans the read side of an UPDATE or DELETE: {@code SELECT FROM <target> WHERE <where>}. The synthetic SELECT is its own
    * original statement, so the plan lands in the execution plan cache under its text and the next execution of the same
    * UPDATE/DELETE (or of the identical SELECT) takes a copy instead of planning again (issue #9207). Honors the cache
@@ -528,18 +537,8 @@ public class SelectExecutionPlanner {
 
     init(context);
 
-    // Try to get the limit value for the execution plan
-    // If it depends on runtime context (e.g., LET variables), use 0 for now
-    int limitValue = 0;
-    try {
-      if (statement.getLimit() != null)
-        limitValue = statement.getLimit().getValue(context);
-    } catch (final Exception e) {
-      // Limit value depends on runtime context, use 0 for now
-      limitValue = 0;
-    }
-
-    final SelectExecutionPlan selectExecutionPlan = new SelectExecutionPlan(context, limitValue);
+    final Limit limit = statement.getLimit();
+    final SelectExecutionPlan selectExecutionPlan = new SelectExecutionPlan(context, limit != null ? limit.getPlanningValue(context) : 0);
 
     // A statement whose own text proves that it cannot return a row is answered without touching the storage. This is
     // read off the clauses as the statement wrote them, before optimizeQuery() rearranges them into index searches.
@@ -561,18 +560,7 @@ public class SelectExecutionPlanner {
 
     info.buckets = calculateTargetBuckets(info, context);
 
-    // Try to get the limit value for the fetch execution plan
-    // If it depends on runtime context (e.g., LET variables), use 0 for now
-    int fetchLimitValue = 0;
-    try {
-      if (fetchLimit() != null)
-        fetchLimitValue = fetchLimit().getValue(context);
-    } catch (final Exception e) {
-      // Limit value depends on runtime context, use 0 for now
-      fetchLimitValue = 0;
-    }
-
-    info.fetchExecutionPlan = new SelectExecutionPlan(context, fetchLimitValue);
+    info.fetchExecutionPlan = new SelectExecutionPlan(context, fetchLimitValue(context));
 
     handleFetchFromTarget(selectExecutionPlan, info, context);
 
@@ -2128,14 +2116,14 @@ public class SelectExecutionPlanner {
         // Handle single Result object (e.g., from $parent.$current)
         if (variableValue instanceof Result resultVal) {
           if (resultVal.isElement()) {
-            rids.add(resultVal.toElement().getIdentity());
+            rids.add(savedIdentity(resultVal.toElement()));
           } else if (resultVal.getIdentity().isPresent()) {
             rids.add(resultVal.getIdentity().get());
           }
         }
         // Handle single Identifiable object
         else if (variableValue instanceof Identifiable identifiable) {
-          rids.add(identifiable.getIdentity());
+          rids.add(savedIdentity(identifiable));
         }
         // Handle single RID object
         else if (variableValue instanceof RID rid) {
@@ -2145,9 +2133,9 @@ public class SelectExecutionPlanner {
         else if (variableValue instanceof Collection<?> records) {
           for (Object o : records) {
             if (o instanceof Identifiable identifiable)
-              rids.add(identifiable.getIdentity());
+              rids.add(savedIdentity(identifiable));
             else if (o instanceof Result result1 && result1.isElement())
-              rids.add(result1.toElement().getIdentity());
+              rids.add(savedIdentity(result1.toElement()));
             else if (o instanceof RID rid)
               rids.add(rid);
           }
@@ -2177,7 +2165,7 @@ public class SelectExecutionPlanner {
           }
           // Handle variable containing an Identifiable
           else if (variableValue instanceof Identifiable identifiable) {
-            info.fetchExecutionPlan.chain(new FetchFromRidsStep(List.of(identifiable.getIdentity()), context));
+            info.fetchExecutionPlan.chain(new FetchFromRidsStep(List.of(savedIdentity(identifiable)), context));
             return;
           }
           // A projection row has no record to load: the step reads it as it is (issue #14674)
@@ -2192,7 +2180,7 @@ public class SelectExecutionPlanner {
               if (item instanceof RID rid)
                 rids.add(rid);
               else if (item instanceof Identifiable identifiable)
-                rids.add(identifiable.getIdentity());
+                rids.add(savedIdentity(identifiable));
               else if (item instanceof Result resultItem && resultItem.getIdentity().isPresent())
                 rids.add(resultItem.getIdentity().get());
               else if (item instanceof String strItem && strItem.startsWith("#"))
@@ -2204,8 +2192,14 @@ public class SelectExecutionPlanner {
             }
           }
           // Handle variable containing a type name string (no '#' prefix)
-          else if (variableValue instanceof String typeName) {
+          if (variableValue instanceof String typeName)
             target.setIdentifier(new Identifier(typeName));
+          else {
+            // Any other value (a single record row, as a FOREACH variable or `LET r = $t[0]` holds inside a block planned
+            // when it runs, a Map, a collection without records) is resolved as a variable unset at plan time is, never
+            // looked up as a type named "$..." (issue #14954)
+            info.fetchExecutionPlan.chain(new FetchFromVariableStep(identifierValue, null, true, context));
+            return;
           }
         } else {
           // Variable not available at plan creation time (e.g., script LET variable).
@@ -2252,7 +2246,7 @@ public class SelectExecutionPlanner {
       final List<InternalExecutionPlan> plans = new ArrayList<>();
       for (final InputParameter param : target.getInputParams()) {
         final SelectExecutionPlan subPlan = new SelectExecutionPlan(context,
-            fetchLimit() != null ? fetchLimit().getValue(context) : 0);
+            fetchLimitValue(context));
         handleInputParamAsTarget(subPlan, info.buckets, info, param, context);
         plans.add(subPlan);
       }
@@ -2399,6 +2393,26 @@ public class SelectExecutionPlanner {
   }
 
   /**
+   * The RID of a record used as a target. A record that was never saved has none: it is the caller's mistake (a document built with
+   * {@code newDocument()} and passed as a parameter or held in a variable, or {@code $record} of a BEFORE CREATE trigger, which runs
+   * before the record is stored), a client error instead of a {@code NullPointerException} or a target silently skipped.
+   */
+  public static RID savedIdentity(final Identifiable record) {
+    return savedIdentity(record.getIdentity());
+  }
+
+  /**
+   * The RID of a target record, refused with the same client error as {@link #savedIdentity(Identifiable)} when the record was never
+   * saved and so has none ({@code null}).
+   */
+  public static RID savedIdentity(final RID rid) {
+    if (rid == null)
+      throw new InvalidArgumentException("Invalid target: a record that is not saved yet (or is embedded in another record) has no RID and"
+          + " cannot be the target of a statement. Save it first (for example, $record of a BEFORE CREATE trigger is not saved yet)");
+    return rid;
+  }
+
+  /**
    * The refusal of a parameter bound as a target to a value no target can be: the caller's mistake, a client error (issue #12795,
    * where it answered 500).
    */
@@ -2431,7 +2445,7 @@ public class SelectExecutionPlanner {
       item.setIdentifier(new Identifier(string));
       handleTypeAsTarget(result, filterClusters, from, info, context);
     } else if (paramValue instanceof Identifiable identifiable) {
-      final RID orid = identifiable.getIdentity();
+      final RID orid = savedIdentity(identifiable);
 
       final Rid rid = new Rid();
       final PInteger bucket = new PInteger();
@@ -2452,7 +2466,7 @@ public class SelectExecutionPlanner {
       //try list of RIDs
       final List<Rid> rids = new ArrayList<>();
       for (final Object x : iterable) {
-        final RID orid = SelectExecutionPlanner.collectionTargetElement(x, paramValue, context).getIdentity();
+        final RID orid = savedIdentity(SelectExecutionPlanner.collectionTargetElement(x, paramValue, context));
         final Rid rid = new Rid();
         final PInteger bucket = new PInteger();
         bucket.setValue(orid.getBucketId());
@@ -5201,7 +5215,7 @@ public class SelectExecutionPlanner {
               bestIndex.additionalRangeCondition, true, context);
 
           SelectExecutionPlan subPlan = new SelectExecutionPlan(context,
-              fetchLimit() != null ? fetchLimit().getValue(context) : 0);
+              fetchLimitValue(context));
           subPlan.chain(step);
           List<Integer> filterClusterIds = null;
           if (filterClusters != null)
@@ -5229,7 +5243,7 @@ public class SelectExecutionPlanner {
         } else {
           FetchFromTypeExecutionStep step = new FetchFromTypeExecutionStep(typez.getName(), filterClusters, context, true);
           SelectExecutionPlan subPlan = new SelectExecutionPlan(context,
-              fetchLimit() != null ? fetchLimit().getValue(context) : 0);
+              fetchLimitValue(context));
           subPlan.chain(step);
           if (!block.getSubBlocks().isEmpty()) {
             if (refersToLet(block.getSubBlocks(), info.perRecordLetClause)) {
@@ -5327,7 +5341,7 @@ public class SelectExecutionPlanner {
           }
         } else {
           SelectExecutionPlan subPlan = new SelectExecutionPlan(context,
-              fetchLimit() != null ? fetchLimit().getValue(context) : 0);
+              fetchLimitValue(context));
           subPlan.chain(step);
           if (!block.getSubBlocks().isEmpty()) {
             // Same guard as every sibling branch: a residual that reads a per-record LET variable has to be filtered
@@ -6400,7 +6414,7 @@ public class SelectExecutionPlanner {
       }
 
       final SelectExecutionPlan subPlan = new SelectExecutionPlan(context,
-          fetchLimit() != null ? fetchLimit().getValue(context) : 0);
+          fetchLimitValue(context));
       subSteps.forEach(x -> subPlan.chain(x));
       subTypePlans.add(subPlan);
     }
@@ -6467,7 +6481,7 @@ public class SelectExecutionPlanner {
           return null;
         }
         final SelectExecutionPlan subPlan = new SelectExecutionPlan(context,
-            fetchLimit() != null ? fetchLimit().getValue(context) : 0);
+            fetchLimitValue(context));
         subSteps.forEach(subPlan::chain);
         subTypePlans.add(subPlan);
       }
@@ -7155,7 +7169,7 @@ public class SelectExecutionPlanner {
     final List<InternalExecutionPlan> subPlans = new ArrayList<>();
     for (final IndexSearchDescriptor desc : indexSearchDescriptors) {
       final SelectExecutionPlan subPlan = new SelectExecutionPlan(context,
-          fetchLimit() != null ? fetchLimit().getValue(context) : 0);
+          fetchLimitValue(context));
       subPlan.chain(new FetchFromIndexStep(desc.index, desc.keyCondition, desc.additionalRangeCondition, context));
       List<Integer> filterClusterIds = null;
       if (filterClusters != null)
@@ -8610,6 +8624,10 @@ public class SelectExecutionPlanner {
     if (!(subQuery instanceof TraverseStatement traverse))
       return subQuery;
     if (info.whereClause == null || info.whereClause.getBaseExpression() == null)
+      return subQuery;
+    // The TRAVERSE plan chains its SKIP and LIMIT after the traverse step, so a filter pushed into that step would make them count matching rows only
+    // (issue #14762): the outer WHERE must filter what the LIMIT left, not the other way round.
+    if (traverse.getLimit() != null || traverse.getSkip() != null)
       return subQuery;
     // Conservative: skip if WHERE references parent scope, LET variables, or $current/$parent - any variable at all.
     if (info.whereClause.refersToParent())
