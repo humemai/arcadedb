@@ -70,3 +70,5 @@ SELECT '[1, 2]'::json AS array_json;
 SELECT 'true'::jsonb AS true_json;
 SELECT timestamptz '1912-01-01 00:00' AS lmt_tz;
 SELECT timestamptz '1997-11-16 00:00:00.5+05:30' AS offset_tz;
+select jsonb_path_query('{"a": 12, "b": {"a": 13}}', '$.a') AS pq_number;
+select jsonb_path_query_array('{"a": [1, 2]}', '$.a[*]') AS pq_array;
