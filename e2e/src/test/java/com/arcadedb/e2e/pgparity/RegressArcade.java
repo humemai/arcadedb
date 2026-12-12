@@ -92,6 +92,7 @@ final class RegressArcade implements RegressSubject {
   /** For a table that a write is not judged against, the reason. */
   private final Map<String, String> writeLimits   = new HashMap<>();
   /** Tables whose copy lacks something that the reference table has. */
+  private static final long       ENGINE_STACK_BYTES = 4L * 1024 * 1024;
   private final Set<String>         lacking       = new HashSet<>();
   /** The definition of the reference table that this database holds. */
   private final Map<String, String> mirrored      = new HashMap<>();
@@ -113,7 +114,9 @@ final class RegressArcade implements RegressSubject {
 
   private void open() {
     engine = Executors.newSingleThreadExecutor(task -> {
-      final Thread thread = new Thread(task, "pgregress-engine");
+      // An explicit stack: with too little of it a statement of nesting depth 10000 (jsonb:57) overflowed the stack and was
+      // reported as a crash, while the engine itself refuses at depth 1000 with SQLSTATE 54001 (humemai/arcadedb#603).
+      final Thread thread = new Thread(null, task, "pgregress-engine", ENGINE_STACK_BYTES);
       thread.setDaemon(true);
       return thread;
     });

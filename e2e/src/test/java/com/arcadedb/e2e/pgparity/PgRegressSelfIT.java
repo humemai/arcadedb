@@ -178,6 +178,14 @@ class PgRegressSelfIT {
     }
   }
 
+  /** The engine thread has stack enough to refuse a nesting depth of 10000 with 54001 instead of overflowing (fork issue #603). */
+  @Test
+  void aDeeplyNestedJsonbIsRefusedAsTooComplexNotAsACrash() {
+    try (final RegressArcade arcade = new RegressArcade(30)) {
+      assertThat(arcade.execute(send("SELECT repeat('{\"a\":', 10000)::jsonb", null), () -> "").sqlState()).isEqualTo("54001");
+    }
+  }
+
   private static RegressPsql.Send send(final String sql, final List<String> parameters) {
     return new RegressPsql.Send("1.1", 1, sql, parameters, null, false);
   }
