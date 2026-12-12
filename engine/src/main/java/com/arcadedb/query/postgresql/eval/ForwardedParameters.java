@@ -108,6 +108,7 @@ public final class ForwardedParameters {
     return switch (value) {
       case Jsonb.Scalar scalar -> tagged("jsonb", Jsonb.write(scalar));
       case UnknownText unknown -> tagged("unknown", unknown.text());
+      case VarcharText varchar -> tagged("varchar", varchar.text());
       case JsonbText jsonb -> tagged("jsonbText", jsonb.text());
       // a parameter declared json, whose text a json column keeps as written (fork issue #388)
       case Json.Value json -> tagged("json", json.text());
@@ -175,6 +176,7 @@ public final class ForwardedParameters {
       case "null" -> null;
       case "jsonb" -> ValueInput.parseJson(value.getString(1));
       case "unknown" -> new UnknownText(value.getString(1));
+      case "varchar" -> new VarcharText(value.getString(1));
       case "jsonbText" -> new JsonbText(value.getString(1));
       case "json" -> new Json.Value(value.getString(1));
       case "interval" -> {

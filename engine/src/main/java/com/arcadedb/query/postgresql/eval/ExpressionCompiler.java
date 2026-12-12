@@ -453,6 +453,8 @@ public final class ExpressionCompiler {
     // a value of a parameter whose type the client did not declare is typed by the expression it is in, as a string literal is
     if (value instanceof UnknownText unknown)
       return new Evaluable.Constant(PgType.UNKNOWN, unknown.text());
+    if (value instanceof VarcharText varchar)
+      return new Evaluable.Constant(PgType.VARCHAR, varchar.text());
     final PgType type = PgType.ofJavaValue(value);
     if (type == null)
       throw PostgreSQLEvaluationException.unsupported("The postgresql language has no type for the value of parameter $"

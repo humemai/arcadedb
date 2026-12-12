@@ -68,6 +68,7 @@ import com.arcadedb.query.postgresql.eval.PgInterval;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.TransactionClock;
 import com.arcadedb.query.postgresql.eval.UnknownText;
+import com.arcadedb.query.postgresql.eval.VarcharText;
 import com.arcadedb.query.postgresql.plan.PostgreSQLResultSet;
 import com.arcadedb.query.sql.SQLQueryEngine;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
@@ -2122,6 +2123,8 @@ public class PostgresNetworkExecutor extends Thread {
       for (int i = 0; i < parameters.length && portal.parameterTypes != null && i < portal.parameterTypes.size(); i++)
         if (portal.parameterTypes.get(i) == 0L && parameters[i] instanceof String text)
           parameters[i] = new UnknownText(text);
+        else if (parameters[i] instanceof String text && portal.parameterTypes.get(i) == PostgresType.VARCHAR.code)
+          parameters[i] = new VarcharText(text);
         else if (parameters[i] instanceof String text && PostgresLanguageAnswer.isInstant(portal.parameterTypes.get(i)))
           parameters[i] = PostgresLanguageAnswer.instants(portal.parameterTypes.get(i), text);
         else if (parameters[i] instanceof String text && portal.parameterTypes.get(i) == PostgresType.INTERVAL.code)
@@ -2212,6 +2215,7 @@ public class PostgresNetworkExecutor extends Thread {
     // and an array that getParams typed by its class reaches the catalog as the list it is
     for (int i = 0; i < parameters.length; i++)
       catalogParameters[i] = parameters[i] instanceof UnknownText unknown ? unknown.text()
+          : parameters[i] instanceof VarcharText varchar ? varchar.text()
           : parameters[i] instanceof Object[] array ? Arrays.asList(array) : parameters[i];
 
     // The relational names are seen per statement, by the language it runs in (fork issue #10): a statement of the postgresql
