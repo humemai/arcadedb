@@ -44,7 +44,7 @@ class PgRegressSelfIT {
   private static final String FILE       = "self_test";
   private static final int    STATEMENTS = 27;
   private static final String RULES      = "self_test_rules";
-  private static final int    RULE_STATEMENTS = 68;
+  private static final int    RULE_STATEMENTS = 70;
 
   private static RegressServer first;
   private static RegressServer second;
@@ -221,6 +221,9 @@ class PgRegressSelfIT {
         .isEqualTo(RegressJudge.Verdict.PASSED);
     // a json or jsonb value of a scalar or an array is compared as the value its text holds, on both sides (fork issue #567)
     for (final String part : List.of("empty_json", "text_json", "number_json", "null_json", "array_json", "true_json"))
+      assertThat(line(result, part).verdict()).as(part).isEqualTo(RegressJudge.Verdict.PASSED);
+    // the result of jsonb_path_query is a jsonb value, read as the value its text holds (fork issue #566)
+    for (final String part : List.of("pq_number", "pq_array"))
       assertThat(line(result, part).verdict()).as(part).isEqualTo(RegressJudge.Verdict.PASSED);
     // a timestamptz is compared as the instant it names, not as the text of the zone of one side (fork issue #558)
     for (final String part : List.of("lmt_tz", "offset_tz"))
