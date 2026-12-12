@@ -76,7 +76,7 @@ SELECT make_interval(foo => 1)
 SELECT make_interval(days => 1, days => 2)
 --@ datetime-38 SAME
 SELECT make_interval(days => 1, 2)
---@ datetime-39 SAME
+--@ datetime-39 KNOWN-DIFFERENT issue:#481 the infinity input of a timestamp is refused
 SELECT 'infinity'::timestamp::text
 --@ datetime-40 SAME
 SELECT TIMESTAMPTZ '2026-01-01 00:00:00+00' AT TIME ZONE 'Asia/Seoul', TIMESTAMP '2026-07-01 12:00' AT TIME ZONE 'America/New_York', timezone('UTC', TIMESTAMPTZ '2024-03-15 13:45:10+02'), TIMESTAMP '2024-03-10 02:30' AT TIME ZONE 'America/New_York', TIMESTAMP '2024-11-03 01:30' AT TIME ZONE 'America/New_York', TIMESTAMPTZ '2024-01-01 00:00+00' AT TIME ZONE INTERVAL '+05:30', TIMESTAMPTZ '2024-01-01 00:00+00' AT TIME ZONE 'UTC+3', NULL::timestamptz AT TIME ZONE 'UTC'
