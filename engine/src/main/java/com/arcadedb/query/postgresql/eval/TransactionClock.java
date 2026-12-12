@@ -42,12 +42,19 @@ public final class TransactionClock {
   }
 
   private static final ThreadLocal<Reading> KEPT = new ThreadLocal<>();
+  private static final ThreadLocal<Instant> STATEMENT = new ThreadLocal<>();
 
   private TransactionClock() {
   }
 
   /** The time of the transaction of this thread on {@code database}, to the microsecond. */
   public static Instant now(final DatabaseInternal database) {
+    final Instant time = reading(database);
+    STATEMENT.set(time);
+    return time;
+  }
+
+  private static Instant reading(final DatabaseInternal database) {
     if (!database.isTransactionActive())
       return read();
     final long transaction = database.getTransaction().getBeginSequence();
@@ -57,6 +64,16 @@ public final class TransactionClock {
       KEPT.set(reading);
     }
     return reading.instant();
+  }
+
+  /**
+   * The time {@link #now} gave the last statement of this thread: what the input words {@code 'now'}, {@code 'today'},
+   * {@code 'tomorrow'} and {@code 'yesterday'} read, so that they agree with {@code now()} of the same statement. The clock when
+   * the thread has run no statement.
+   */
+  static Instant statementTime() {
+    final Instant time = STATEMENT.get();
+    return time != null ? time : read();
   }
 
   /**
