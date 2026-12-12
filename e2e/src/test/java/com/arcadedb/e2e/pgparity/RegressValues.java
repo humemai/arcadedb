@@ -212,8 +212,42 @@ final class RegressValues {
     return elements;
   }
 
+  /** The parts of an array of more than one dimension, {@code {{1,2},{3,4}}} gives {@code {1,2}} and {@code {3,4}}. */
+  private static List<String> dimensions(final String text) {
+    final List<String> parts = new ArrayList<>();
+    int depth = 0;
+    int start = 1;
+    boolean quoted = false;
+    for (int i = 1; i < text.length() - 1; i++) {
+      final char c = text.charAt(i);
+      if (quoted) {
+        if (c == '\\')
+          i++;
+        else if (c == '"')
+          quoted = false;
+      } else if (c == '"')
+        quoted = true;
+      else if (c == '{')
+        depth++;
+      else if (c == '}')
+        depth--;
+      else if (c == ',' && depth == 0) {
+        parts.add(text.substring(start, i));
+        start = i + 1;
+      }
+    }
+    parts.add(text.substring(start, text.length() - 1));
+    return parts;
+  }
+
   private static List<Object> array(final String elementType, final String text, final String dateStyle) {
     final List<Object> values = new ArrayList<>();
+    // an array of arrays is a list of lists, as the language answers it (fork issue #568)
+    if (text.length() > 2 && text.charAt(1) == '{') {
+      for (final String part : dimensions(text))
+        values.add(array(elementType, part, dateStyle));
+      return values;
+    }
     for (final String element : elements(text))
       values.add(fromServer(elementType, element, dateStyle));
     return values;

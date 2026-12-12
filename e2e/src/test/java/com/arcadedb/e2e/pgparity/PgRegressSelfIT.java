@@ -44,7 +44,7 @@ class PgRegressSelfIT {
   private static final String FILE       = "self_test";
   private static final int    STATEMENTS = 27;
   private static final String RULES      = "self_test_rules";
-  private static final int    RULE_STATEMENTS = 59;
+  private static final int    RULE_STATEMENTS = 60;
 
   private static RegressServer first;
   private static RegressServer second;
@@ -218,6 +218,9 @@ class PgRegressSelfIT {
     assertThat(line(result, "CREATE TYPE mood_kind").verdict()).as(RegressReport.line(line(result, "CREATE TYPE mood_kind")))
         .isEqualTo(RegressJudge.Verdict.PASSED);
     assertThat(line(result, "CREATE VIEW mood_view").verdict()).as(RegressReport.line(line(result, "CREATE VIEW mood_view")))
+        .isEqualTo(RegressJudge.Verdict.PASSED);
+    // an array of arrays is read as the list of lists the language answers (fork issue #568)
+    assertThat(line(result, "ARRAY[ARRAY[").verdict()).as(RegressReport.line(line(result, "ARRAY[ARRAY[")))
         .isEqualTo(RegressJudge.Verdict.PASSED);
     // queries of information_schema about what differs, by the string they write or by what PostgreSQL answers
     assertBlocked(line(result, "table_name = 'seen'"), "seen");
