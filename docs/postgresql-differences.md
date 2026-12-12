@@ -300,7 +300,7 @@ Fork issue [#386](https://github.com/humemai/arcadedb/issues/386), `TruncateVacu
 | Permission | the `TRUNCATE` privilege, which `DELETE` does not give | the permission to delete the records of the type, which `DELETE` asks for too |
 | `RESTART IDENTITY` and a rollback | the counters go back with the transaction | the counters are set back at once, and go back when the transaction does not commit, before the next statement of the language runs |
 | The notice of `CASCADE` | `NOTICE: truncate cascades to table "t"` | no notice |
-| `VACUUM` and `ANALYZE` | give space back and gather the statistics of the planner; neither changes an answer | check the tables and columns they name and change nothing: the engine gives back the space of deleted records itself, and the planner chooses by indexes, not by statistics. `VACUUM` in a transaction block is `25001`, as in PostgreSQL |
+| `VACUUM` and `ANALYZE` | give space back and gather the statistics of the planner; neither changes an answer | check the tables and columns they name and change nothing: the engine gives back the space of deleted records itself, and the planner chooses by indexes, not by statistics. `VACUUM` in a transaction block is `25001`, as in PostgreSQL. Options that exclude each other (`FULL` with `PROCESS_TOAST false`, `PARALLEL`, or `BUFFER_USAGE_LIMIT`; `ONLY_DATABASE_STATS` with a table) are `0A000`, and a `BUFFER_USAGE_LIMIT` outside 0 and 128 kB to 16 GB is `22023`, as in PostgreSQL |
 | `VERBOSE` | `INFO` messages | no message |
 
 ### Check constraints
