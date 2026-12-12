@@ -148,7 +148,7 @@ A `vector` column is announced as pgvector's type `vector`, as PostgreSQL with p
 
 | case | PostgreSQL 18 | `postgresql` |
 | --- | --- | --- |
-| The rows of a cursor | read as the cursor moves, from the snapshot of the `DECLARE` | all read at `DECLARE` and held in memory, so a cursor over a large result costs its size in memory, and an error of the query shows at `DECLARE` and not at the first `FETCH`. The rows are those of the `DECLARE` too |
+| The rows of a cursor | read as the cursor moves, from the snapshot of the `DECLARE` | all read at `DECLARE` and held in memory, so a cursor over a large result costs its size in memory, and an error of the query (a division by zero in a later row, a failed cast) shows at `DECLARE` and not at the first `FETCH`. The cursor is then not declared, so a later `FETCH` or `CLOSE` of it is `34000` (cursor does not exist) where PostgreSQL answers the error of the query (such as `22012`) at the `FETCH`. The rows are those of the `DECLARE` too (fork issue [#556](https://github.com/humemai/arcadedb/issues/556)) |
 | `DECLARE` outside a transaction block | `25P01` | the same. `WITH HOLD` is the exception, and keeps the rows after the commit until `CLOSE` or `DISCARD ALL` |
 | A cursor with no `SCROLL` option | scrolls back only when its plan can, else `55000` `cursor can only scan forward` | always scrolls, as its rows are held. `NO SCROLL` refuses a backward move with that error and hint, as PostgreSQL does |
 | `DECLARE ... BINARY` | rows in the binary format | `0A000`: ask for the binary format in `Bind` instead |
