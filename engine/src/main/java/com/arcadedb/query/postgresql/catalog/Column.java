@@ -54,6 +54,8 @@ public final class Column {
 
   /** The custom value of the property of an enum column: the name of its type (fork issue #492). */
   public static final String ENUM_KEY   = "postgresql_enum";
+  /** The custom value of a {@code STRING} property that holds a {@code jsonpath} (fork issue #564). */
+  public static final String JSONPATH_KEY = "postgresql_jsonpath";
 
   public static final String ID         = "id";
   public static final String RID        = "rid";

@@ -246,7 +246,7 @@ Fork issue [#390](https://github.com/humemai/arcadedb/issues/390), `JsonPathTest
 | topic | PostgreSQL 18 | `postgresql` |
 | --- | --- | --- |
 | Item methods (`.size()`, `.type()`, `.double()`, `.datetime()`, and the others), arithmetic, `**`, ranges (`[0 to 2]`), `like_regex`, `is unknown` | run | `0A000`, with what to write instead |
-| The type `jsonpath` | a type of its own | a cast to `jsonpath` checks the path and keeps it as `text`, and a `text` path is taken where PostgreSQL wants `jsonpath` |
+| The type `jsonpath` | a type of its own | a type of its own (OID 4072, fork issue [#564](https://github.com/humemai/arcadedb/issues/564)): a cast, a column, and a parameter declared `jsonpath` check the path with the errors of PostgreSQL (`42601`). A path is shown as written, where PostgreSQL shows its normal form (`$.a` as `$."a"`). A `text` path is still taken where PostgreSQL wants `jsonpath`, so an agent that writes a string works |
 | The `_tz` functions | run | `0A000` |
 | `jsonb_path_query`, `generate_series`, `jsonb_array_elements` and the other functions that return rows, beside another function that returns rows in a select list | run in step, the shorter padded with `NULL` | `0A000`: write one of them in `FROM` |
 

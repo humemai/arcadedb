@@ -113,6 +113,8 @@ public final class Casts {
       return (String) value;
     case UUID:
       return value.toString();
+    case JSONPATH:
+      return (String) value;
     case VOID:
       return "";
     case ENUM:
@@ -221,6 +223,10 @@ public final class Casts {
       return text;
     case UUID:
       return parseUuid(text);
+    case JSONPATH:
+      // read once to refuse a text that is no path, with the error of PostgreSQL (fork issue #564)
+      JsonPath.parse(text);
+      return text;
     case DATE:
       return parseDate(text);
     case TIMESTAMP:
@@ -712,6 +718,9 @@ public final class Casts {
     case TEXT:
     case VARCHAR:
     case UNKNOWN:
+      return raw.toString();
+    case JSONPATH:
+      JsonPath.parse(raw.toString());
       return raw.toString();
     case UUID:
       // what another language wrote into the property was checked against its pattern

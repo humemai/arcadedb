@@ -152,6 +152,8 @@ public enum PostgresType {
   NAME(19, "name", 18, 1003, String.class, 64, value -> value, false),
   OID(26, "oid", 0, 1028, Long.class, 4, value -> Long.parseLong(value)),
   // regclass and regtype (fork issue #560): the language answers them as the name that PostgreSQL prints, with no OIDs behind it
+  // jsonpath (fork issue #564): the text of the path; the binary form is a version byte 1 and the text
+  JSONPATH(4072, "jsonpath", 0, 0, String.class, -1, value -> value, false),
   REGCLASS(2205, "regclass", 0, 0, String.class, 4, value -> value, false),
   REGTYPE(2206, "regtype", 0, 0, String.class, 4, value -> value, false),
   INT2VECTOR(22, "int2vector", 21, 1006, String.class, -1, value -> value, false),
@@ -2233,6 +2235,7 @@ public enum PostgresType {
           deserializeBinaryArray(buffer);
       // namesend writes the bytes of the name, as text does
       case NAME, REGCLASS, REGTYPE -> new String(valueAsBytes, DatabaseFactory.getDefaultCharset());
+      case JSONPATH -> new String(valueAsBytes, 1, valueAsBytes.length - 1, DatabaseFactory.getDefaultCharset());
       // void_recv reads nothing (fork issue #422)
       case VOID -> "";
       // uuid_send writes the sixteen bytes

@@ -1201,7 +1201,7 @@ public final class ExpressionCompiler {
     final PgType[] wanted = { PgType.JSONB, PgType.TEXT, PgType.JSONB, PgType.BOOL };
     final Evaluable[] a = new Evaluable[args.length];
     for (int i = 0; i < a.length; i++)
-      a[i] = require(args[i], wanted[i], name, args);
+      a[i] = i == 1 && args[i].type() == PgType.JSONPATH ? args[i] : require(args[i], wanted[i], name, args);
     final JsonPath constant = a[1] instanceof Evaluable.Constant fixed && fixed.value() instanceof String text ? JsonPath.parse(text)
         : null;
     final PgType type = function.endsWith("_array") || function.endsWith("_first") ? PgType.JSONB : PgType.BOOL;
@@ -1216,14 +1216,6 @@ public final class ExpressionCompiler {
         default -> path.queryFirst(v[0], vars, silent);
       };
     });
-  }
-
-  /** A cast to {@code jsonpath} keeps the text, read once to refuse a text that is no path (fork issue #390). */
-  private static Evaluable jsonpath(final Evaluable operand) {
-    final Evaluable text = require(operand, PgType.TEXT, "jsonpath", operand);
-    if (text instanceof Evaluable.Constant constant && constant.value() instanceof String path)
-      JsonPath.parse(path);
-    return text;
   }
 
   /** The functions of {@code jsonb} that the language has. */
@@ -2597,8 +2589,6 @@ public final class ExpressionCompiler {
       return intervalCast(e);
     if (name.arrayDimensions() > 0)
       return arrayCast(e, target);
-    if (target == null && name.arrayDimensions() == 0 && "jsonpath".equals(name.name().get(name.name().size() - 1)))
-      return jsonpath(compile(e.operand()));
     if (target == null || name.intervalFields() != null)
       throw PostgreSQLEvaluationException.unsupported(
           "The type " + String.join(".", name.name()) + " is not supported by the postgresql language");

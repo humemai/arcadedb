@@ -337,7 +337,7 @@ public final class TableFunction {
     final Evaluable[] a = new Evaluable[args.length];
     for (int i = 0; i < a.length; i++) {
       a[i] = args[i].type() == PgType.UNKNOWN ? compiler.coerce(args[i], wanted[i]) : args[i];
-      if (a[i].type() != wanted[i] && !(i == 1 && a[i].type().isString()))
+      if (a[i].type() != wanted[i] && !(i == 1 && (a[i].type().isString() || a[i].type() == PgType.JSONPATH)))
         throw PostgreSQLEvaluationException.noFunction(name, types(args));
     }
     final JsonPath constant = a[1] instanceof Evaluable.Constant fixed && fixed.value() instanceof String text ? JsonPath.parse(text)
