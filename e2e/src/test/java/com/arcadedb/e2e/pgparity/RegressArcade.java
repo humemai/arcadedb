@@ -28,10 +28,13 @@ import com.arcadedb.event.AfterRecordUpdateListener;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.query.postgresql.PostgreSQLErrors;
 import com.arcadedb.query.postgresql.PostgreSQLQueryEngine;
+import com.arcadedb.query.postgresql.catalog.EnumTypes;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.catalog.Sequences;
 import com.arcadedb.query.postgresql.catalog.Table;
 import com.arcadedb.query.postgresql.catalog.TableDefinition;
+import com.arcadedb.query.postgresql.catalog.TablesSetAside;
+import com.arcadedb.query.postgresql.catalog.Views;
 import com.arcadedb.query.postgresql.corpus.Values;
 import com.arcadedb.query.postgresql.plan.PostgreSQLResultSet;
 import com.arcadedb.query.sql.executor.Result;
@@ -133,11 +136,14 @@ final class RegressArcade implements RegressSubject {
   }
 
   /**
-   * Whether the language shows the type as a table: every type but the one that holds the counters of the serial and identity
-   * columns, which PostgreSQL keeps in sequences and which is therefore no difference between the sides.
+   * Whether the language shows the type as a table: every type but the hidden ones that hold what PostgreSQL keeps elsewhere, the
+   * counters of the serial and identity columns (sequences), the definitions of views, the definitions of enum types, and the
+   * tables a {@code DROP TABLE} set aside. None of them is a table of the language (the catalog skips them), so none is a
+   * difference between the sides (fork issue #553).
    */
   private static boolean isTable(final String typeName) {
-    return !Sequences.TYPE_NAME.equals(typeName);
+    return !Sequences.TYPE_NAME.equals(typeName) && !Views.TYPE_NAME.equals(typeName) && !EnumTypes.TYPE_NAME.equals(typeName)
+        && !TablesSetAside.isSetAside(typeName);
   }
 
   /** Runs work of the harness on the engine thread. */
@@ -248,6 +254,18 @@ final class RegressArcade implements RegressSubject {
         final String type = column.typeName();
         types.add(type.endsWith("[]") ? "_" + type.substring(0, type.length() - 2) : type);
       }
+      // PostgreSQL's side is read as the value its text holds (RegressValues), so a json or jsonb value of the language is too: the
+      // wire answers the text of the value on both sides (fork issue #567)
+      for (int i = 0; i < types.size(); i++)
+        if (types.get(i).equals("json") || types.get(i).equals("jsonb"))
+          for (final List<Object> row : rows)
+            if (row.get(i) instanceof String text)
+              row.set(i, RegressValues.fromServer(types.get(i), text, null));
+      for (int i = 0; i < types.size(); i++)
+        if (types.get(i).equals("timestamptz"))
+          for (final List<Object> row : rows)
+            if (row.get(i) instanceof String text)
+              row.set(i, RegressValues.instantOfEngine(text));
       return new Answer(names, types, rows, answer.affectedRows(), null, null, false);
     } catch (final Throwable t) {
       return failure(t);

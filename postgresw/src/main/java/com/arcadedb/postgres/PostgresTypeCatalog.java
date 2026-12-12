@@ -608,7 +608,7 @@ public class PostgresTypeCatalog {
     if (type.isArrayType())
       return "array_" + suffix;
     return switch (type) {
-      case DATE, TIME, TIMETZ, TIMESTAMP, TIMESTAMPTZ, INTERVAL, JSON, JSONB, NUMERIC, UUID, VOID, BIT, VECTOR -> type.typeName + "_" + suffix;
+      case DATE, TIME, TIMETZ, TIMESTAMP, TIMESTAMPTZ, INTERVAL, JSON, JSONB, JSONPATH, NUMERIC, UUID, VOID, BIT, VECTOR -> type.typeName + "_" + suffix;
       default -> type.typeName + suffix;
     };
   }
@@ -689,7 +689,7 @@ public class PostgresTypeCatalog {
       return "A";
     return switch (type) {
       case BOOLEAN -> "B";
-      case SMALLINT, INTEGER, LONG, REAL, DOUBLE, NUMERIC, OID -> "N";
+      case SMALLINT, INTEGER, LONG, REAL, DOUBLE, NUMERIC, OID, REGCLASS, REGTYPE -> "N";
       case DATE, TIME, TIMETZ, TIMESTAMP, TIMESTAMPTZ -> "D";
       case INTERVAL -> "T";
       case VARCHAR, TEXT, BPCHAR, NAME -> "S";

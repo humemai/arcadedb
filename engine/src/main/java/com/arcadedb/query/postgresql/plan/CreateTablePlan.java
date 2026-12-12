@@ -885,6 +885,7 @@ public final class CreateTablePlan {
       case "text" -> new Mapped(ColumnType.TEXT, Type.STRING, null, 0);
       case "varchar" -> new Mapped(ColumnType.VARCHAR, Type.STRING, null, 0);
       case "uuid" -> new Mapped(ColumnType.UUID, Type.STRING, null, 0);
+      case "jsonpath" -> new Mapped(ColumnType.JSONPATH, Type.STRING, null, 0);
       // the text as written, which a write checks as JSON; the definition of the table says that the column is one
       case "json" -> new Mapped(ColumnType.JSON, Type.STRING, null, 0);
       case "bytea" -> new Mapped(ColumnType.BYTEA, Type.BINARY, null, 0);
@@ -1330,6 +1331,8 @@ public final class CreateTablePlan {
     }
     if (mapped.type() == ColumnType.UUID)
       property.setRegexp(UUID_PATTERN);
+    if (mapped.type() == ColumnType.JSONPATH)
+      property.setCustomValue(Column.JSONPATH_KEY, Boolean.TRUE);
     if (mapped.enumType() != null) {
       // the labels of the type, which the engine checks for every language, and the type, which the catalogs show (fork issue #492)
       property.setRegexp(mapped.enumType().pattern());

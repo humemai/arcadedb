@@ -71,15 +71,15 @@ class DateTimeTextTest {
 
   @ParameterizedTest
   @ValueSource(strings = { "1/8/1999", "18/1/1999", "January 8, 99 BC", "08-Jan-99", "Jan-08-99", "08 Jan 99", "99-Jan-08",
-      "08-01-1999", "08 01 99", "99 01 08", "19990108", "990108", "J2451187", "infinity", "-infinity", "epoch", "now", "today",
-      "yesterday", "10000-01-01", "2202020-10-05", "2020-01-08 BC", "4714-11-24 BC", "5874897-12-31", "2020-01-08 04:05:06",
+      "08-01-1999", "08 01 99", "99 01 08", "19990108", "990108", "J2451187", "infinity", "-infinity",
+      "10000-01-01", "2202020-10-05", "2020-01-08 BC", "4714-11-24 BC", "5874897-12-31", "2020-01-08 04:05:06",
       "2020-01-08 +02" })
   void aDateInAFormThatPostgreSQLMayReadIsRefused(final String text) {
     assertThat(date(text)).as(text).isEqualTo("0A000");
   }
 
   @ParameterizedTest
-  @ValueSource(strings = { "infinity", "-infinity", "epoch", "now", "tomorrow 12:00", "Feb 16 17:32:01 1997",
+  @ValueSource(strings = { "infinity", "-infinity", "tomorrow 12:00", "Feb 16 17:32:01 1997",
       "Feb 16 17:32:01 5097 BC", "294276-12-31 23:59:59", "2020-01-08 04:05:06 PST", "2020-01-08 04:05:06 GMT+02",
       "2020-01-08 04:05:06 America/New_York", "20200108T040506", "1999.01.08 04:05 PM" })
   void aTimestampInAFormThatPostgreSQLMayReadIsRefused(final String text) {

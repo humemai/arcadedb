@@ -220,6 +220,27 @@ class TruncateVacuumAnalyzeTest extends TestHelper {
   }
 
   @Test
+  void optionsThatExcludeEachOtherAreRefusedAsPostgreSQLRefusesThem() {
+    assertThat(refusal("VACUUM (PROCESS_TOAST FALSE, FULL) memories")).startsWith("0A000 PROCESS_TOAST required with VACUUM FULL");
+    assertThat(refusal("VACUUM (FULL, PARALLEL 2) memories")).startsWith("0A000 VACUUM FULL cannot be performed in parallel");
+    assertThat(refusal("VACUUM (BUFFER_USAGE_LIMIT '512 kB', FULL) memories"))
+        .startsWith("0A000 BUFFER_USAGE_LIMIT cannot be specified for VACUUM FULL");
+    assertThat(refusal("VACUUM (ONLY_DATABASE_STATS) memories"))
+        .startsWith("0A000 ONLY_DATABASE_STATS cannot be specified with a list of tables");
+    assertThat(refusal("VACUUM (ONLY_DATABASE_STATS)")).isEqualTo("no error");
+  }
+
+  @Test
+  void bufferUsageLimitIsZeroOrBetween128KbAnd16Gb() {
+    for (final String value : List.of("16777220", "120", "10000000000", "'1 TB'", "'abc'"))
+      assertThat(refusal("VACUUM (BUFFER_USAGE_LIMIT " + value + ") memories")).as(value)
+          .startsWith("22023 BUFFER_USAGE_LIMIT option must be 0 or between 128 kB and 16777216 kB");
+    assertThat(refusal("ANALYZE (BUFFER_USAGE_LIMIT 120) memories")).startsWith("22023 BUFFER_USAGE_LIMIT option must be");
+    for (final String value : List.of("0", "128", "16777216", "'512 kB'", "'1GB'"))
+      assertThat(refusal("VACUUM (BUFFER_USAGE_LIMIT " + value + ") memories")).as(value).isEqualTo("no error");
+  }
+
+  @Test
   void vacuumCannotRunInATransactionBlockAndAnalyzeCan() {
     run("BEGIN");
     assertThat(refusal("ANALYZE memories")).isEqualTo("no error");

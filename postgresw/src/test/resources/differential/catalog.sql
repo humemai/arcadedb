@@ -30,7 +30,7 @@ SELECT a.attname, format_type(a.atttypid, a.atttypmod) AS type, a.attnotnull FRO
 SELECT indexname, indexdef FROM pg_catalog.pg_indexes WHERE schemaname = 'public' AND tablename = 'customers' ORDER BY indexname
 --@ catalog-15 SAME
 SELECT tablename FROM pg_catalog.pg_tables WHERE schemaname = 'public' ORDER BY tablename
---@ catalog-16 KNOWN-DIFFERENT diff:Session functions current_database() is text where PostgreSQL has name
+--@ catalog-16 SAME
 SELECT current_database(), current_schema(), version() LIKE 'PostgreSQL 18%'
 --@ catalog-17 SAME
 SELECT current_setting('server_version_num')::int >= 180000, current_setting('standard_conforming_strings'), current_setting('search_path')
@@ -42,7 +42,7 @@ SHOW transaction_isolation
 SELECT to_regclass('public.orders') IS NOT NULL, to_regclass('public.nope') IS NULL, 'public.orders'::regclass::text
 --@ catalog-21 SAME
 SELECT pg_get_constraintdef(oid) FROM pg_catalog.pg_constraint WHERE conrelid = 'public.orders'::regclass AND contype = 'f'
---@ catalog-22 KNOWN-DIFFERENT issue:#500 regtype is answered as text, the values are the same
+--@ catalog-22 SAME
 SELECT pg_typeof(1), pg_typeof(1.5), pg_typeof('a'), pg_typeof(now()), pg_typeof(true), pg_typeof(1::bigint)
 --@ catalog-23 SAME
 SELECT table_name FROM information_schema.views WHERE table_schema = 'public'

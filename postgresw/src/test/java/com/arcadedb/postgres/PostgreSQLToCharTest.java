@@ -68,6 +68,13 @@ class PostgreSQLToCharTest extends PostgreSQLSideBySideTestBase {
           + " to_char(12, '9990999.9') AS g, to_char(12, 'FM9990999.9') AS h, to_char(485, '9 9 9') AS k, to_char(148.5, 'FM999.990') AS l",
       "SELECT to_char(0, '999') AS a, to_char(0, '9.99') AS b, to_char(0.5, '9.99') AS c, to_char(12345, '999') AS e, to_char(-485, '999S') AS g,"
           + " to_char(485, '\"Total: \"999') AS h, to_char(3.5::real, '9.9') AS k, to_char(1234.5678, '9999.9') AS l",
+      // FM drops the zeros after the last digit that is not zero, but not before a 0 of the pattern (fork issue #562)
+      "SELECT to_char(-24926804.04504742::numeric, 'FM9999999999999999.099999999999999') AS a,"
+          + " to_char(-24926804.04504742::numeric, 'FM9999999999990999.990999999999999') AS b,"
+          + " to_char(-24926804.04504742::numeric, 'FM0999999999999999.999909999999999') AS c,"
+          + " to_char(-24926804.04504742::numeric, 'FM9999999990999999.099999999999999') AS e,"
+          + " to_char(1.5::numeric, 'FM9999.099999') AS g, to_char(100::numeric, 'FM9999.099999') AS h,"
+          + " to_char(0.000025::numeric, 'FM9.99999999') AS k",
       "SELECT to_char(NULL::timestamp, 'YYYY') AS a, to_char(now(), NULL) AS b, to_char(1, NULL) AS c");
 
   @Test

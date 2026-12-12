@@ -24,8 +24,11 @@ import com.arcadedb.schema.Type;
 
 import java.io.ByteArrayOutputStream;
 import java.math.BigDecimal;
+import java.time.DateTimeException;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeFormatterBuilder;
 import java.time.format.DateTimeParseException;
@@ -34,6 +37,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * The values of the regression harness (fork issue #119): the text a server writes, turned into the normal form that
@@ -111,6 +116,7 @@ final class RegressValues {
         case "float8" -> Double.parseDouble(text);
         case "date" -> LocalDate.parse(text, dateFormat(dateStyle, false)).toString();
         case "timestamp" -> LocalDateTime.parse(text, dateFormat(dateStyle, true)).toString();
+        case "timestamptz" -> instantOfServer(text);
         case "json", "jsonb" -> Json.parse(text);
         case "bytea" -> Values.normalize(bytes(text));
         default -> type.startsWith("_") ? array(type.substring(1), text, dateStyle) : text;
@@ -212,8 +218,66 @@ final class RegressValues {
     return elements;
   }
 
+  private static final Pattern SERVER_INSTANT = Pattern
+      .compile("(\\d{4}-\\d\\d-\\d\\d) (\\d\\d:\\d\\d:\\d\\d(?:\\.\\d+)?)([+-]\\d\\d(?::\\d\\d(?::\\d\\d)?)?)");
+
+  /**
+   * A {@code timestamptz} of the server, written in the zone of its session, as the instant it names, which is what the engine API
+   * holds (it reads and writes UTC); text that is not in that form stays the text (fork issue #558).
+   */
+  private static Object instantOfServer(final String text) {
+    final Matcher matcher = SERVER_INSTANT.matcher(text);
+    if (!matcher.matches())
+      return text;
+    return LocalDateTime.parse(matcher.group(1) + "T" + matcher.group(2))
+        .atOffset(ZoneOffset.of(matcher.group(3))).toInstant().toString();
+  }
+
+  /** A {@code timestamptz} of the engine, as the text of its instant; text that is no instant stays the text. */
+  static Object instantOfEngine(final String text) {
+    try {
+      return Instant.from(DateTimeFormatter.ISO_ZONED_DATE_TIME.parse(text)).toString();
+    } catch (final DateTimeException e) {
+      return text;
+    }
+  }
+
+  /** The parts of an array of more than one dimension, {@code {{1,2},{3,4}}} gives {@code {1,2}} and {@code {3,4}}. */
+  private static List<String> dimensions(final String text) {
+    final List<String> parts = new ArrayList<>();
+    int depth = 0;
+    int start = 1;
+    boolean quoted = false;
+    for (int i = 1; i < text.length() - 1; i++) {
+      final char c = text.charAt(i);
+      if (quoted) {
+        if (c == '\\')
+          i++;
+        else if (c == '"')
+          quoted = false;
+      } else if (c == '"')
+        quoted = true;
+      else if (c == '{')
+        depth++;
+      else if (c == '}')
+        depth--;
+      else if (c == ',' && depth == 0) {
+        parts.add(text.substring(start, i));
+        start = i + 1;
+      }
+    }
+    parts.add(text.substring(start, text.length() - 1));
+    return parts;
+  }
+
   private static List<Object> array(final String elementType, final String text, final String dateStyle) {
     final List<Object> values = new ArrayList<>();
+    // an array of arrays is a list of lists, as the language answers it (fork issue #568)
+    if (text.length() > 2 && text.charAt(1) == '{') {
+      for (final String part : dimensions(text))
+        values.add(array(elementType, part, dateStyle));
+      return values;
+    }
     for (final String element : elements(text))
       values.add(fromServer(elementType, element, dateStyle));
     return values;

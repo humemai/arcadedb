@@ -44,7 +44,7 @@ class PgRegressSelfIT {
   private static final String FILE       = "self_test";
   private static final int    STATEMENTS = 27;
   private static final String RULES      = "self_test_rules";
-  private static final int    RULE_STATEMENTS = 57;
+  private static final int    RULE_STATEMENTS = 70;
 
   private static RegressServer first;
   private static RegressServer second;
@@ -214,6 +214,23 @@ class PgRegressSelfIT {
     assertThat(line(result, "CREATE TABLE numbered").verdict()).as(RegressReport.line(line(result, "CREATE TABLE numbered")))
         .isEqualTo(RegressJudge.Verdict.PASSED);
     assertThat(line(result, "is_identity").verdict()).isEqualTo(RegressJudge.Verdict.PASSED);
+    // the hidden types that hold the enum types and the views are no table of the language (fork issue #553)
+    assertThat(line(result, "CREATE TYPE mood_kind").verdict()).as(RegressReport.line(line(result, "CREATE TYPE mood_kind")))
+        .isEqualTo(RegressJudge.Verdict.PASSED);
+    assertThat(line(result, "CREATE VIEW mood_view").verdict()).as(RegressReport.line(line(result, "CREATE VIEW mood_view")))
+        .isEqualTo(RegressJudge.Verdict.PASSED);
+    // a json or jsonb value of a scalar or an array is compared as the value its text holds, on both sides (fork issue #567)
+    for (final String part : List.of("empty_json", "text_json", "number_json", "null_json", "array_json", "true_json"))
+      assertThat(line(result, part).verdict()).as(part).isEqualTo(RegressJudge.Verdict.PASSED);
+    // the result of jsonb_path_query is a jsonb value, read as the value its text holds (fork issue #566)
+    for (final String part : List.of("pq_number", "pq_array"))
+      assertThat(line(result, part).verdict()).as(part).isEqualTo(RegressJudge.Verdict.PASSED);
+    // a timestamptz is compared as the instant it names, not as the text of the zone of one side (fork issue #558)
+    for (final String part : List.of("lmt_tz", "offset_tz"))
+      assertThat(line(result, part).verdict()).as(part).isEqualTo(RegressJudge.Verdict.PASSED);
+    // an array of arrays is read as the list of lists the language answers (fork issue #568)
+    assertThat(line(result, "ARRAY[ARRAY[").verdict()).as(RegressReport.line(line(result, "ARRAY[ARRAY[")))
+        .isEqualTo(RegressJudge.Verdict.PASSED);
     // queries of information_schema about what differs, by the string they write or by what PostgreSQL answers
     assertBlocked(line(result, "table_name = 'seen'"), "seen");
     assertBlocked(line(result, "LIKE 'see%'"), "seen");

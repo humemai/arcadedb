@@ -81,6 +81,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Builds the syntax tree from the parse tree. It runs only on a parse tree that has no construct outside the subset (the
@@ -241,23 +243,86 @@ final class AstBuilder {
       "only_database_stats", "buffer_usage_limit");
   private static final Set<String> ANALYZE_OPTIONS = Set.of("verbose", "skip_locked", "buffer_usage_limit");
 
-  /** The checks of {@code ExecVacuum} that need no table: a name it does not know, and columns without {@code ANALYZE}. */
+  /**
+   * The checks of {@code ExecVacuum} of {@code vacuum.c} that need no table: a name it does not know, a value of
+   * {@code BUFFER_USAGE_LIMIT} out of range ({@code 22023}), options that exclude each other, and columns without {@code ANALYZE}
+   * (all {@code 0A000}).
+   */
   private MaintenanceStatement vacuumStatement(final VacuumStmtContext context) {
     boolean analyze = context.analyze != null;
-    for (final UtilityOptionContext option : context.options)
-      if ("analyze".equals(utilityOption(option, VACUUM_OPTIONS, "VACUUM")) && !isOff(option))
-        analyze = true;
+    boolean full = context.FULL() != null;
+    boolean processToast = true;
+    boolean onlyDatabaseStats = false;
+    boolean parallel = false;
+    boolean bufferUsageLimit = false;
+    for (final UtilityOptionContext option : context.options) {
+      switch (utilityOption(option, VACUUM_OPTIONS, "VACUUM")) {
+        case "analyze" -> analyze |= !isOff(option);
+        case "full" -> full |= !isOff(option);
+        case "process_toast" -> processToast = !isOff(option);
+        case "only_database_stats" -> onlyDatabaseStats |= !isOff(option);
+        case "parallel" -> parallel |= optionValue(option) != null && !"0".equals(optionValue(option));
+        case "buffer_usage_limit" -> {
+          checkBufferUsageLimit(option);
+          bufferUsageLimit = true;
+        }
+        default -> {
+        }
+      }
+    }
     final List<MaintenanceStatement.Target> targets = maintenanceTargets(context.targets);
     if (!analyze && targets.stream().anyMatch(target -> !target.columns().isEmpty()))
       throw new PostgreSQLFeatureNotSupportedException("ANALYZE option must be specified when a column list is provided");
+    if (full && !processToast)
+      throw new PostgreSQLFeatureNotSupportedException("PROCESS_TOAST required with VACUUM FULL");
+    if (full && parallel)
+      throw new PostgreSQLFeatureNotSupportedException("VACUUM FULL cannot be performed in parallel");
+    if (full && bufferUsageLimit)
+      throw new PostgreSQLFeatureNotSupportedException("BUFFER_USAGE_LIMIT cannot be specified for VACUUM FULL");
+    if (onlyDatabaseStats && !targets.isEmpty())
+      throw new PostgreSQLFeatureNotSupportedException("ONLY_DATABASE_STATS cannot be specified with a list of tables");
     return new MaintenanceStatement(position(context.getStart()), MaintenanceStatement.Kind.VACUUM, targets);
   }
 
   private MaintenanceStatement analyzeStatement(final AnalyzeStmtContext context) {
     for (final UtilityOptionContext option : context.options)
-      utilityOption(option, ANALYZE_OPTIONS, "ANALYZE");
+      if ("buffer_usage_limit".equals(utilityOption(option, ANALYZE_OPTIONS, "ANALYZE")))
+        checkBufferUsageLimit(option);
     return new MaintenanceStatement(position(context.getStart()), MaintenanceStatement.Kind.ANALYZE,
         maintenanceTargets(context.targets));
+  }
+
+  /** The value written after the name of the option, without quotes, or {@code null} when there is none. */
+  private static String optionValue(final UtilityOptionContext option) {
+    String value = option.getText().substring(option.name.getText().length()).trim();
+    if (value.length() >= 2 && value.startsWith("'") && value.endsWith("'"))
+      value = value.substring(1, value.length() - 1).trim();
+    return value.isEmpty() ? null : value;
+  }
+
+  private static final Pattern SIZE = Pattern.compile("([+-]?\\d+)\\s*(B|kB|MB|GB|TB)?");
+
+  /** {@code BUFFER_USAGE_LIMIT} is 0, or a size between 128 kB and 16 GB; a number without a unit is in kB. */
+  private void checkBufferUsageLimit(final UtilityOptionContext option) {
+    final String value = optionValue(option);
+    final String message = "BUFFER_USAGE_LIMIT option must be 0 or between 128 kB and 16777216 kB";
+    if (value == null)
+      throw new PostgreSQLEvaluationException("22023", "BUFFER_USAGE_LIMIT requires a numeric value");
+    final Matcher matcher = SIZE.matcher(value);
+    if (!matcher.matches())
+      throw new PostgreSQLEvaluationException("22023", message);
+    final BigInteger number = new BigInteger(matcher.group(1).replace("+", ""));
+    final String unit = matcher.group(2) == null ? "kB" : matcher.group(2);
+    final BigInteger kilobytes = switch (unit) {
+      case "B" -> number.divide(BigInteger.valueOf(1024));
+      case "kB" -> number;
+      case "MB" -> number.multiply(BigInteger.valueOf(1024));
+      case "GB" -> number.multiply(BigInteger.valueOf(1024L * 1024));
+      default -> number.multiply(BigInteger.valueOf(1024L * 1024 * 1024));
+    };
+    if (kilobytes.signum() != 0 && (kilobytes.compareTo(BigInteger.valueOf(128)) < 0
+        || kilobytes.compareTo(BigInteger.valueOf(16777216)) > 0))
+      throw new PostgreSQLEvaluationException("22023", message);
   }
 
   /** The name of the option, as PostgreSQL folds it; {@code 42601} for one the statement does not know. */

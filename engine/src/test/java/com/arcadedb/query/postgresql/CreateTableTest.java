@@ -331,6 +331,17 @@ class CreateTableTest extends TestHelper {
     assertThat(database.getSchema().existsType("t")).isFalse();
   }
 
+  /** Fork issue #552: a typed table is refused, and the hint says there are none and what to write. */
+  @Test
+  void aTypedTableIsRefusedWithAHint() {
+    assertThatThrownBy(() -> run("CREATE TABLE persons OF person_type")).isInstanceOfSatisfying(
+        PostgreSQLFeatureNotSupportedException.class, e -> {
+          assertThat(e.getSqlState()).isEqualTo("0A000");
+          assertThat(e.getHint()).contains("There are no typed tables").contains("CREATE TABLE name (column type");
+        });
+    assertThat(database.getSchema().existsType("persons")).isFalse();
+  }
+
   /** Fork issue #229: it runs in a transaction block, and a rollback drops what it made and nobody wrote. */
   @Test
   void aRollbackDropsTheEmptyTablesOfItsBlock() {
