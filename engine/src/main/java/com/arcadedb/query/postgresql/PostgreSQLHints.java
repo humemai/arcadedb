@@ -38,6 +38,10 @@ public final class PostgreSQLHints {
   private record Rule(String part, String hint) {
   }
 
+  /** The way out of {@code LOCALTIME} and {@code CURRENT_TIME}, which return a {@code time}, a type that the language does not have yet. */
+  private static final String TIME_OF_DAY = "There is no time type yet: write to_char(localtimestamp, 'HH24:MI:SS') for the time of day as text,"
+      + " or localtimestamp for the whole timestamp";
+
   private static final List<Rule> RULES = new ArrayList<>();
 
   private static void rule(final String part, final String hint) {
@@ -141,6 +145,8 @@ public final class PostgreSQLHints {
     rule("The type interval", "Name one field, as in interval '1 day'");
     rule("This form of a", "Write the value in ISO 8601 form, such as 2026-11-27 or 2026-11-27 12:00:00");
     // operators, functions and types
+    rule("LOCALTIME is not supported", TIME_OF_DAY);
+    rule("CURRENT_TIME is not supported", TIME_OF_DAY);
     rule("not supported for type jsonb", "Compare a value taken from it, as in (value->>'a')::numeric > 5");
     for (final String match : new String[] { "~", "~*", "!~", "!~*" })
       rule("The operator " + match + " is not supported", "Match with LIKE or ILIKE");
