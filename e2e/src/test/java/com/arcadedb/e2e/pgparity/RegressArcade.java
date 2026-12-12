@@ -254,6 +254,13 @@ final class RegressArcade implements RegressSubject {
         final String type = column.typeName();
         types.add(type.endsWith("[]") ? "_" + type.substring(0, type.length() - 2) : type);
       }
+      // PostgreSQL's side is read as the value its text holds (RegressValues), so a json or jsonb value of the language is too: the
+      // wire answers the text of the value on both sides (fork issue #567)
+      for (int i = 0; i < types.size(); i++)
+        if (types.get(i).equals("json") || types.get(i).equals("jsonb"))
+          for (final List<Object> row : rows)
+            if (row.get(i) instanceof String text)
+              row.set(i, RegressValues.fromServer(types.get(i), text, null));
       return new Answer(names, types, rows, answer.affectedRows(), null, null, false);
     } catch (final Throwable t) {
       return failure(t);
