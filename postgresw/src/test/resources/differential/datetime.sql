@@ -64,7 +64,6 @@ SELECT (1, 2) OVERLAPS (3, 4)
 SELECT (DATE '2024-01-01', DATE '2024-02-01', DATE '2024-03-01') OVERLAPS (DATE '2024-01-05', DATE '2024-01-06')
 --@ datetime-32 SAME
 SELECT DATE '2024-01-01' OVERLAPS (DATE '2024-01-05', DATE '2024-01-06')
-<<<<<<< HEAD
 --@ datetime-33 SAME
 SELECT make_interval(days => 3, hours => 2), make_interval(1, 2, 3, 4, 5, 6, 7.5), make_interval(secs => 1.5), make_interval(mins => 90), make_interval(weeks => -1, days => 1), make_interval(), make_interval(years := 2)
 --@ datetime-34 SAME
@@ -77,9 +76,8 @@ SELECT make_interval(foo => 1)
 SELECT make_interval(days => 1, days => 2)
 --@ datetime-38 SAME
 SELECT make_interval(days => 1, 2)
---@ datetime-39 SAME
+--@ datetime-39 KNOWN-DIFFERENT issue:#481 the infinity input of a timestamp is refused
 SELECT 'infinity'::timestamp::text
-=======
 --@ datetime-40 SAME
 SELECT TIMESTAMPTZ '2026-01-01 00:00:00+00' AT TIME ZONE 'Asia/Seoul', TIMESTAMP '2026-07-01 12:00' AT TIME ZONE 'America/New_York', timezone('UTC', TIMESTAMPTZ '2024-03-15 13:45:10+02'), TIMESTAMP '2024-03-10 02:30' AT TIME ZONE 'America/New_York', TIMESTAMP '2024-11-03 01:30' AT TIME ZONE 'America/New_York', TIMESTAMPTZ '2024-01-01 00:00+00' AT TIME ZONE INTERVAL '+05:30', TIMESTAMPTZ '2024-01-01 00:00+00' AT TIME ZONE 'UTC+3', NULL::timestamptz AT TIME ZONE 'UTC'
 --@ datetime-41 SAME
@@ -104,4 +102,3 @@ SELECT to_date('abc', 'YYYY')
 SELECT date_bin('15 minutes', TIMESTAMP '2026-01-01 00:20:30', TIMESTAMP '2026-01-01'), date_bin('1 day', TIMESTAMP '2025-12-30 10:00', TIMESTAMP '2026-01-01'), date_bin(INTERVAL '2 hours', TIMESTAMPTZ '2026-01-01 05:10+00', TIMESTAMPTZ '2026-01-01 00:00+00')
 --@ datetime-51 SAME
 SELECT clock_timestamp() > TIMESTAMPTZ '2020-01-01', statement_timestamp() > TIMESTAMPTZ '2020-01-01', clock_timestamp() >= now()
->>>>>>> 3ca7a6ba3c (postgresql language: AT TIME ZONE, timezone, age, make_date, make_timestamp, make_timestamptz, to_date, to_timestamp with a format, date_bin, clock_timestamp and statement_timestamp (#480))

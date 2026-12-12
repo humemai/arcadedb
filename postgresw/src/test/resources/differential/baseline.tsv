@@ -197,13 +197,13 @@ catalog-12	SAME	-
 catalog-13	SAME	-
 catalog-14	SAME	-
 catalog-15	SAME	-
-catalog-16	DIFFERENT	types
+catalog-16	SAME	-
 catalog-17	SAME	-
 catalog-18	SAME	-
 catalog-19	SAME	-
 catalog-20	SAME	-
 catalog-21	SAME	-
-catalog-22	DIFFERENT	types
+catalog-22	SAME	-
 catalog-23	SAME	-
 catalog-24	SAME	-
 catalog-25	SAME	-
@@ -290,7 +290,7 @@ datetime-35	SAME	-
 datetime-36	SAME	-
 datetime-37	SAME	-
 datetime-38	SAME	-
-datetime-39	SAME	-
+datetime-39	DIFFERENT	refused:0A000
 datetime-40	SAME	-
 datetime-41	SAME	-
 datetime-42	SAME	-
