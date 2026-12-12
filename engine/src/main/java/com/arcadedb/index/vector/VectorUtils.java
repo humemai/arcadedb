@@ -561,7 +561,20 @@ public final class VectorUtils {
    * @return the magnitude
    */
   public static float magnitude(final float[] vector) {
-    return (float) Math.sqrt(sumOfSquares(vector));
+    return (float) magnitudeAsDouble(vector);
+  }
+
+  /**
+   * Calculates the magnitude (L2 norm) of a float vector without narrowing it to a float (issue #13608): the magnitude of a float
+   * vector can be beyond Float.MAX_VALUE, and is otherwise more precise than its float rounding. The double sum of float squares
+   * can neither overflow nor underflow, so no scaling is needed.
+   *
+   * @param vector the vector
+   *
+   * @return the magnitude
+   */
+  public static double magnitudeAsDouble(final float[] vector) {
+    return Math.sqrt(sumOfSquares(vector));
   }
 
   /**
@@ -595,7 +608,7 @@ public final class VectorUtils {
     // The magnitude stays in double, and each component is divided by it (issue #12853): narrowed to a float, a magnitude beyond
     // Float.MAX_VALUE turned every component into 0, and one below ~2.9e-39 has a float reciprocal of Infinity. The double sum of
     // float squares can neither overflow nor underflow, so no scaling is needed here.
-    final double mag = Math.sqrt(sumOfSquares(vector));
+    final double mag = magnitudeAsDouble(vector);
     if (mag == 0.0)
       return vector;
 
@@ -786,9 +799,14 @@ public final class VectorUtils {
       final VectorFloat<?> jv2 = vp.getVectorTypeSupport().createFloatVector(v2);
       final float squaredDistance = squareL2Distance(jv1, jv2);
       // JVector squares and sums in float, so a difference beyond ~1.8e19 overflows the SQUARE although the distance
-      // itself is an ordinary float: only a non-finite answer can be that, and only it pays for the scalar pass (#12023)
-      if (Float.isFinite(squaredDistance))
-        return (float) Math.sqrt(Math.max(0.0f, squaredDistance));
+      // itself is an ordinary float (#12023), and one below ~1e-19 underflows it into the subnormal range (below ~4e-23 to zero)
+      // although the distance is an ordinary float too (#14512). A subnormal square is rounded to a multiple of Float.MIN_VALUE,
+      // so the n squares of the sum carry up to n * MIN_VALUE / 2 of absolute error, and that error stays below float precision
+      // only when the sum is at least n * MIN_NORMAL: a fixed MIN_NORMAL floor would accept a long vector whose every square is
+      // subnormal but whose sum is not. Only an answer outside that range pays for the scalar pass, and two identical vectors,
+      // whose true distance is 0, pay for it as well
+      if (squaredDistance >= Float.MIN_NORMAL * v1.length && squaredDistance <= Float.MAX_VALUE)
+        return (float) Math.sqrt(squaredDistance);
     } catch (final Exception | AssertionError e) {
       // Fallback to scalar implementation. JVector asserts its answer is finite, so under -ea an overflow is an AssertionError
     }

@@ -27,6 +27,7 @@ import com.arcadedb.database.ProtocolContext;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.engine.timeseries.TimeSeriesWalkCoarsenedException;
 import com.arcadedb.exception.*;
+import com.arcadedb.index.IndexBuildRefusedException;
 import com.arcadedb.index.fulltext.FullTextQueryParseException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.network.binary.ServerIsNotTheLeaderException;
@@ -1521,6 +1522,13 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     if (implicitOnly != null)
       return new ErrorClassification(409, "Cannot execute command in an explicit transaction", implicitOnly, null, ErrorLogKind.USER);
 
+    // 400: the transaction took an explicit lock (LOCK TYPE / LOCK BUCKET) and then modified a resource the lock did not name, as
+    // the other refusals of an explicit lock answer since issue #11893 (issue #14955). Before the TransactionException arm, which
+    // it extends and which answers 500
+    final ExplicitLockViolationException lockViolation = firstOf(e, cause, ExplicitLockViolationException.class);
+    if (lockViolation != null)
+      return new ErrorClassification(400, "Cannot commit transaction", lockViolation, null, ErrorLogKind.USER);
+
     // 409 Conflict (RFC 9110 15.5.10): a unique-constraint violation is a client data conflict, not a transient
     // server-availability problem. 503 told clients/load balancers the request was retry-worthy, amplifying the
     // bad write. See issue #4350. Searched down the whole chain when the classifier finds one there (issue #11973): a unique
@@ -1780,6 +1788,17 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     final BackupRefusedException backupRefused = firstOf(e, cause, BackupRefusedException.class);
     if (backupRefused != null) {
       return new ErrorClassification(400, backupRefused.getMessage(), backupRefused, null, ErrorLogKind.USER);
+    }
+
+    // An index build refused for the definition the caller wrote (a FULL_TEXT analyzer class that does not exist, which only the
+    // index factory can find out) or for a key a NULL_STRATEGY ERROR index refuses: the same refusal INSERT answers 400. A definition
+    // the statement alone gets wrong never reaches the build and is the IllegalArgumentException below. IndexException has NO arm of
+    // its own, a build that failed is a server fault, so the build says which it was with this subtype. Ahead of the
+    // IllegalArgumentException arm only for the reading order: the refusal sits one link below the build's wrapper, which is not
+    // one of the generic wrappers the unwrapping above knows
+    final IndexBuildRefusedException buildRefused = firstOf(e, cause, IndexBuildRefusedException.class);
+    if (buildRefused != null) {
+      return new ErrorClassification(400, "Cannot execute command", buildRefused, null, ErrorLogKind.USER);
     }
 
     // Bad client input (malformed parameter, unparseable marker, ...).
