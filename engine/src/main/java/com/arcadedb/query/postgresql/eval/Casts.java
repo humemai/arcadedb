@@ -396,6 +396,9 @@ public final class Casts {
   }
 
   private static LocalDate parseDate(final String text) {
+    final LocalDateTime special = relative(text);
+    if (special != null)
+      return special.toLocalDate();
     final Matcher matcher = DATE.matcher(text.strip());
     if (!matcher.matches())
       throw DateTimeText.unread(text, PgType.DATE);
@@ -425,6 +428,9 @@ public final class Casts {
 
   /** A {@code timestamp}: PostgreSQL reads a time zone after it, and ignores it. */
   private static LocalDateTime parseTimestamp(final String text) {
+    final LocalDateTime special = relative(text);
+    if (special != null)
+      return special;
     final Matcher matcher = timestampText(text, PgType.TIMESTAMP);
     // an offset that PostgreSQL does not read is an error here too
     offsetSeconds(matcher, text);
@@ -436,12 +442,51 @@ public final class Casts {
    * {@link SessionTimeZone#instant}).
    */
   private static OffsetDateTime parseInstant(final String text) {
+    if (relative(text) != null)
+      return relativeInstant(text);
     final Matcher matcher = timestampText(text, PgType.TIMESTAMPTZ);
     final int offset = offsetSeconds(matcher, text);
     final LocalDateTime written = localTime(matcher, text);
     final boolean zoned = matcher.group(8) != null || matcher.group(9) != null;
     final OffsetDateTime instant = zoned ? instant(written.minusSeconds(offset)) : SessionTimeZone.instant(written);
     return inRange(instant, text);
+  }
+
+  /**
+   * The input words {@code now}, {@code today}, {@code tomorrow}, {@code yesterday} and {@code epoch} of a {@code date}, a
+   * {@code timestamp} or a {@code timestamptz} as a time of the session, {@code null} for any other text. {@code now} is the time
+   * of the transaction, as {@code now()} (see {@link TransactionClock}), the three days are midnight of the session's day, and
+   * {@code epoch} is 1970-01-01 00:00:00.
+   */
+  private static LocalDateTime relative(final String text) {
+    final String word = text.strip().toLowerCase(java.util.Locale.ROOT);
+    switch (word) {
+    case "epoch":
+      return LocalDateTime.of(1970, 1, 1, 0, 0);
+    case "now":
+      return LocalDateTime.ofInstant(TransactionClock.statementTime(), SessionTimeZone.ofClock());
+    case "today":
+      return LocalDateTime.ofInstant(TransactionClock.statementTime(), SessionTimeZone.ofClock()).toLocalDate().atStartOfDay();
+    case "tomorrow":
+      return LocalDateTime.ofInstant(TransactionClock.statementTime(), SessionTimeZone.ofClock()).toLocalDate().plusDays(1)
+          .atStartOfDay();
+    case "yesterday":
+      return LocalDateTime.ofInstant(TransactionClock.statementTime(), SessionTimeZone.ofClock()).toLocalDate().minusDays(1)
+          .atStartOfDay();
+    default:
+      return null;
+    }
+  }
+
+  /** {@link #relative} for a {@code timestamptz}: {@code now} and {@code epoch} are instants, the days midnights of the session. */
+  private static OffsetDateTime relativeInstant(final String text) {
+    final String word = text.strip().toLowerCase(java.util.Locale.ROOT);
+    if (word.equals("now"))
+      return instant(LocalDateTime.ofInstant(TransactionClock.statementTime(), ZoneOffset.UTC));
+    if (word.equals("epoch"))
+      return instant(relative(word));
+    return instantOfLocal(LocalDateTime.ofInstant(TransactionClock.statementTime(), SessionTimeZone.ofInstants()).toLocalDate()
+        .plusDays(word.equals("tomorrow") ? 1 : word.equals("yesterday") ? -1 : 0).atStartOfDay());
   }
 
   /** The instant of a time in UTC, the one class a {@code timestamptz} has. */
