@@ -44,7 +44,7 @@ class PgRegressSelfIT {
   private static final String FILE       = "self_test";
   private static final int    STATEMENTS = 27;
   private static final String RULES      = "self_test_rules";
-  private static final int    RULE_STATEMENTS = 57;
+  private static final int    RULE_STATEMENTS = 59;
 
   private static RegressServer first;
   private static RegressServer second;
@@ -214,6 +214,11 @@ class PgRegressSelfIT {
     assertThat(line(result, "CREATE TABLE numbered").verdict()).as(RegressReport.line(line(result, "CREATE TABLE numbered")))
         .isEqualTo(RegressJudge.Verdict.PASSED);
     assertThat(line(result, "is_identity").verdict()).isEqualTo(RegressJudge.Verdict.PASSED);
+    // the hidden types that hold the enum types and the views are no table of the language (fork issue #553)
+    assertThat(line(result, "CREATE TYPE mood_kind").verdict()).as(RegressReport.line(line(result, "CREATE TYPE mood_kind")))
+        .isEqualTo(RegressJudge.Verdict.PASSED);
+    assertThat(line(result, "CREATE VIEW mood_view").verdict()).as(RegressReport.line(line(result, "CREATE VIEW mood_view")))
+        .isEqualTo(RegressJudge.Verdict.PASSED);
     // queries of information_schema about what differs, by the string they write or by what PostgreSQL answers
     assertBlocked(line(result, "table_name = 'seen'"), "seen");
     assertBlocked(line(result, "LIKE 'see%'"), "seen");

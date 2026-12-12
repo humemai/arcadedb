@@ -59,3 +59,5 @@ DROP TABLE sourced;
 CREATE TABLE owner_ok (id int PRIMARY KEY);
 CREATE TABLE owned_ok (o int REFERENCES owner_ok);
 DROP TABLE owner_ok;
+CREATE TYPE mood_kind AS ENUM ('a', 'b');
+CREATE VIEW mood_view AS SELECT 1 AS one;
