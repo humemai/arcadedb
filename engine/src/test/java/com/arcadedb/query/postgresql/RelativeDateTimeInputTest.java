@@ -19,11 +19,13 @@
 package com.arcadedb.query.postgresql;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * The input words {@code now}, {@code today}, {@code tomorrow}, {@code yesterday} and {@code epoch} of {@code date},
@@ -74,5 +76,27 @@ class RelativeDateTimeInputTest extends TestHelper {
   void nowKeepsTheTypeOfTheCast() {
     assertThat(text("SELECT pg_typeof(timestamp 'now') AS v")).isEqualTo("timestamp without time zone");
     assertThat(text("SELECT pg_typeof('today'::date) AS v")).isEqualTo("date");
+  }
+
+  /** PostgreSQL 18 reads the words for the three date and time types only: every other type says it cannot read the text. */
+  @Test
+  void aWordOnAnotherTypeIsAnInputError() {
+    SessionTimeZone.set("Europe/Amsterdam");
+    for (final String word : new String[] { "now", "today", "tomorrow", "yesterday", "epoch" })
+      for (final String type : new String[] { "int", "bigint", "numeric", "bool", "uuid" })
+        assertThatThrownBy(() -> database.query("postgresql", "SELECT '" + word + "'::" + type + " AS v").next())
+            .as(word + " as " + type).isInstanceOf(PostgreSQLEvaluationException.class).hasMessageContaining("invalid input syntax for type")
+            .hasMessageContaining("\"" + word + "\"");
+    // text keeps the word as it is
+    assertThat(text("SELECT 'epoch'::text AS v")).isEqualTo("epoch");
+  }
+
+  @Test
+  void everyWordIsReadInEveryOfTheThreeTypes() {
+    for (final String word : new String[] { "now", "today", "tomorrow", "yesterday", "epoch" })
+      for (final String type : new String[] { "date", "timestamp", "timestamptz" })
+        assertThat(text("SELECT pg_typeof('" + word + "'::" + type + ") AS v")).as(word + " as " + type).isNotEmpty();
+    assertThat(text("SELECT 'tomorrow'::timestamp::text = (current_date + 1)::timestamp::text AS v")).isEqualTo("true");
+    assertThat(text("SELECT 'yesterday'::timestamp::text = (current_date - 1)::timestamp::text AS v")).isEqualTo("true");
   }
 }
