@@ -90,13 +90,19 @@ final class PostgresServer implements AutoCloseable {
     // The engine orders and compares text by code point (the byte order of UTF-8), which is the C collation of PostgreSQL, so the
     // server the engine is compared with runs with C too. The C locale makes initdb pick SQL_ASCII unless the encoding is given.
     variables.put("POSTGRES_INITDB_ARGS", "--locale=C --encoding=UTF8");
-    return new GenericContainer<>(image)
+    final GenericContainer<?> container = new GenericContainer<>(image)
         .withExposedPorts(5432)
         .withEnv(variables)
         .withCommand(command)
         .withStartupTimeout(Duration.ofSeconds(120))
         // the image logs this twice: once for the temporary server of the init scripts, once for the real one
         .waitingFor(Wait.forLogMessage(".*database system is ready to accept connections.*\\s", 2));
+    // Run as a job of a benchmark host's queue (HUMEMOPS_JOB set), a container is that job's own only with its label; an unlabelled
+    // one counts as load from outside every job, which voids a timed run beside it
+    final String job = System.getenv("HUMEMOPS_JOB");
+    if (job != null && !job.isBlank())
+      container.withLabel("humemops.job", job);
+    return container;
   }
 
   /** {@link #start()} with another image of the same family, one that carries an extension. */
