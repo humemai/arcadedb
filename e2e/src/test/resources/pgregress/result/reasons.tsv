@@ -7,7 +7,7 @@ blocked	1169	runs while extra_float_digits differs: the language refused the sta
 blocked	1149	runs while datestyle differs: the language refused the statement that sets it
 blocked	659	a column of type name cannot be held
 blocked	605	a column of type int4range cannot be held
-blocked	490	the copy differs from the table in information_schema
+blocked	492	the copy differs from the table in information_schema
 blocked	484	runs while bytea_output differs: the language refused the statement that sets it
 blocked	452	a column of type character(n) cannot be held
 blocked	400	for a write: the copy does not carry a default, identity or generated column
@@ -16,7 +16,7 @@ blocked	320	the search path puts it outside of public, and only tables of public
 blocked	271	runs while standard_conforming_strings differs: the language refused the statement that sets it
 blocked	234	a column of type point cannot be held
 blocked	224	a column of type box cannot be held
-blocked	217	for a write: a table of the language has a default, identity or generated column
+blocked	218	for a write: a table of the language has a default, identity or generated column
 blocked	183	a column of type tsvector cannot be held
 blocked	171	for a write: the copy does not carry a unique index
 blocked	151	for a write: the copy does not carry a trigger
@@ -51,7 +51,6 @@ blocked	39	a column of type path cannot be held
 blocked	37	a column of type bit(n) cannot be held
 blocked	36	a column of type line cannot be held
 blocked	36	a column of type time without time zone cannot be held
-blocked	35	a column of type public.rainbow cannot be held
 blocked	34	a column of type lseg cannot be held
 blocked	32	for a write: the copy does not carry a deferrable key
 blocked	31	a column of type name[] cannot be held
@@ -67,6 +66,7 @@ blocked	23	runs while transaction read only differs: the language refused the st
 blocked	22	a column of type public.dcomptypea cannot be held
 blocked	21	ForeignKeyException: cannot drop table country_table because other objects depend on it: constraint city_table_country_id_fkey on table city_table depends on...
 blocked	21	a column of type public.insert_test_domain cannot be held
+blocked	21	a column of type public.rainbow cannot be held
 blocked	21	a query of information_schema about an object that differs between the sides
 blocked	21	for a write: a table of the language has a foreign key
 blocked	20	a column of type public.insert_test_type cannot be held
@@ -89,6 +89,7 @@ blocked	13	a column of type public.myint cannot be held
 blocked	13	for a write: the copy does not carry ON COMMIT DELETE ROWS
 blocked	12	ForeignKeyException: cannot drop table trunc_c because other objects depend on it: constraint trunc_d_a_fkey on table trunc_d depends on table trunc_c
 blocked	12	a column of type public.t_rec cannot be held
+blocked	11	a value of type rainbow cannot be held
 blocked	10	ForeignKeyException: cannot drop table customer because other objects depend on it: constraint credit_card_cid_fkey on table credit_card depends on table cus...
 blocked	10	a column of type fullname cannot be held
 blocked	10	a column of type public.compositetable_type cannot be held
@@ -148,6 +149,7 @@ blocked	4	a column of type public.rta_key cannot be held
 blocked	4	a column of type public.textandtext[] cannot be held
 blocked	4	a column of type public.vc4[] cannot be held
 blocked	4	a value of type timestamptz cannot be held
+blocked	4	depends on articles: the language refused the set-up create temp view fdv1 as select id , keywords , title , body...
 blocked	4	its rows cannot be read
 blocked	3	ForeignKeyException: cannot drop table pktable2 because other objects depend on it: constraint fktable2_x_y_fkey on table fktable2 depends on table pktable2
 blocked	3	ValidationException: The property '...' is mandatory, but not found on record: @test_replica_identity6[]
@@ -192,19 +194,25 @@ blocked	1	a column of type public.ft1 cannot be held
 blocked	1	a column of type public.multitextrange1[] cannot be held
 blocked	1	a column of type public.mycomptype cannot be held
 blocked	1	a column of type public.priv_testtype1[] cannot be held
-blocked	1	a column of type public.rf_bug_status cannot be held
 blocked	1	a column of type public.test_type1 cannot be held
 blocked	1	a column of type public.test_typex cannot be held
 blocked	1	a value of type uuid cannot be held
+blocked	1	depends on articles_in_category: the language refused the set-up create temp view fdv2 as select a . id , a . keywords , a . ...
+blocked	1	depends on mvtest_t: the language refused the set-up create materialized view mvtest_tm as select type , sum ( am...
+blocked	1	depends on pktable: the language refused the set-up create table fktable ( ftest1 int default - n , ftest2 int d...
+blocked	1	depends on users: the language refused the set-up create or replace function get_first_user ( ) returns users ...
 blocked	1	for a write: the copy does not carry a row security
 blocked	1	rows differ in n: PostgreSQL has [n, NULL], got ['...', NULL] instead
 missing_function	12	pg_get_indexdef
+missing_function	6	enum_range
 missing_function	6	obj_description
 missing_function	5	satisfies_hash_partition
 missing_function	5	textrange
 missing_function	3	arrayrange
 missing_function	3	col_description
+missing_function	3	enum_last
 missing_function	3	pg_stat_reset_single_table_counters
+missing_function	2	enum_first
 missing_function	2	tt14f
 missing_function	1	fipshash
 missing_function	1	functest_s_14
@@ -227,30 +235,30 @@ refused_0a000	196	This action of ALTER TABLE (SET, RESET, OWNER, VALIDATE, ENABL
 refused_0a000	183	DROP ROLE is not supported by the postgresql language
 refused_0a000	167	CREATE ROLE is not supported by the postgresql language
 refused_0a000	164	CREATE DOMAIN is not supported by the postgresql language
-refused_0a000	144	COPY is not supported by the postgresql language
+refused_0a000	145	COPY is not supported by the postgresql language
 refused_0a000	120	The function pg_input_is_valid(unknown, unknown) is not supported by the postgresql language
+refused_0a000	119	COLLATE is not supported by the postgresql language
 refused_0a000	114	SAVEPOINT is not supported by the postgresql language
 refused_0a000	113	CREATE AGGREGATE is not supported by the postgresql language
 refused_0a000	113	CREATE SCHEMA is not supported by the postgresql language
 refused_0a000	106	This column option (CHECK, a generated column, COLLATE, storage, a deferrable or unenforced constraint and the like) is not supported by the postgresql language
+refused_0a000	106	This form of a timestamp with time zone is not supported: "...". Write year-month-day, such as n-n-n, with a time as n:n:n, and a time zone as Z or an offset...
 refused_0a000	104	This form of FROM (ROWS FROM, XMLTABLE, JSON_TABLE and the like) is not supported by the postgresql language
-refused_0a000	104	This form of a timestamp with time zone is not supported: "...". Write year-month-day, such as n-n-n, with a time as n:n:n, and a time zone as Z or an offset...
 refused_0a000	103	REINDEX is not supported by the postgresql language
 refused_0a000	100	The function pg_input_error_info(unknown, unknown) is not supported by the postgresql language
 refused_0a000	99	ALTER OPERATOR is not supported by the postgresql language
 refused_0a000	98	JSON_QUERY is not supported by the postgresql language
 refused_0a000	97	ROLLBACK TO is not supported by the postgresql language
-refused_0a000	96	COLLATE is not supported by the postgresql language
+refused_0a000	95	The function numrange(integer, integer) is not supported by the postgresql language
 refused_0a000	93	JSON_VALUE is not supported by the postgresql language
-refused_0a000	90	NaN and Infinity are not supported as numeric
+refused_0a000	91	NaN and Infinity are not supported as numeric
 refused_0a000	89	The function to_tsquery(unknown, unknown) is not supported by the postgresql language
-refused_0a000	89	WITH RECURSIVE is not supported by the postgresql language
 refused_0a000	88	ALTER INDEX is not supported by the postgresql language
 refused_0a000	87	REVOKE is not supported by the postgresql language
 refused_0a000	85	CREATE USER is not supported by the postgresql language
 refused_0a000	83	CREATE STATISTICS is not supported by the postgresql language
 refused_0a000	83	DO is not supported by the postgresql language
-refused_0a000	80	ROW is not supported by the postgresql language
+refused_0a000	83	ROW is not supported by the postgresql language
 refused_0a000	79	DROP USER is not supported by the postgresql language
 refused_0a000	78	A named argument is not supported by the postgresql language
 refused_0a000	77	The pattern "..." of to_date and to_timestamp is not supported by the postgresql language
@@ -260,26 +268,22 @@ refused_0a000	73	The function ts_lexize(unknown, unknown) is not supported by th
 refused_0a000	70	JSON_OBJECT is not supported by the postgresql language
 refused_0a000	69	CREATE OPERATOR is not supported by the postgresql language
 refused_0a000	69	DROP OPERATOR is not supported by the postgresql language
-refused_0a000	69	The function numrange(integer, integer) is not supported by the postgresql language
 refused_0a000	68	The function pg_get_viewdef(unknown, boolean) is not supported by the postgresql language
 refused_0a000	67	An index on an expression is not supported by the postgresql language
 refused_0a000	63	The function websearch_to_tsquery(unknown, unknown) is not supported by the postgresql language
-refused_0a000	60	ROLLUP, CUBE, GROUPING SETS and the empty grouping set is not supported by the postgresql language
 refused_0a000	60	VARIADIC is not supported by the postgresql language
-refused_0a000	59	CREATE SEQUENCE is not supported by the postgresql language
 refused_0a000	59	The accessor ** in a jsonpath is not supported by the postgresql language
 refused_0a000	56	This table constraint (CHECK, EXCLUDE, NOT NULL, NULLS NOT DISTINCT or USING INDEX) is not supported by the postgresql language
 refused_0a000	53	ALTER FOREIGN is not supported by the postgresql language
 refused_0a000	53	The type money is not supported by the postgresql language
-refused_0a000	53	This form of a date is not supported: "...". Write year-month-day, such as n-n-n, with a time as n:n:n
 refused_0a000	52	CREATE COLLATION is not supported by the postgresql language
 refused_0a000	51	ALTER TEXT is not supported by the postgresql language
 refused_0a000	50	The type textmultirange is not supported by the postgresql language
 refused_0a000	47	ALTER ROLE is not supported by the postgresql language
+refused_0a000	47	This form of a date is not supported: "...". Write year-month-day, such as n-n-n, with a time as n:n:n
 refused_0a000	46	A column definition list of a function in FROM is not supported by the postgresql language
 refused_0a000	46	The type nummultirange is not supported by the postgresql language
 refused_0a000	45	DEALLOCATE is not supported by the postgresql language
-refused_0a000	45	OVER is not supported by the postgresql language
 refused_0a000	44	CREATE FOREIGN is not supported by the postgresql language
 refused_0a000	44	CREATE TEXT is not supported by the postgresql language
 refused_0a000	44	CREATE TYPE RTA_TYPE AS is not supported by the postgresql language
@@ -287,7 +291,6 @@ refused_0a000	42	A field selection or a subscript is not supported by the postgr
 refused_0a000	41	PREPARE is not supported by the postgresql language
 refused_0a000	40	BIT is not supported by the postgresql language
 refused_0a000	40	The jsonpath method .decimal() in a jsonpath is not supported by the postgresql language
-refused_0a000	40	This form of a timestamp is not supported: "...". Write year-month-day, such as n-n-n, with a time as n:n:n, and a time zone as Z or an offset such as +n:n
 refused_0a000	38	A column alias list is not supported by the postgresql language
 refused_0a000	38	DROP STATISTICS is not supported by the postgresql language
 refused_0a000	36	LIKE in CREATE TABLE is not supported by the postgresql language
@@ -296,19 +299,19 @@ refused_0a000	34	DROP SCHEMA is not supported by the postgresql language
 refused_0a000	34	The function pg_get_object_address(unknown, unknown, unknown) is not supported by the postgresql language
 refused_0a000	33	CREATE SERVER is not supported by the postgresql language
 refused_0a000	33	JSON_ARRAY is not supported by the postgresql language
+refused_0a000	33	This form of a timestamp is not supported: "...". Write year-month-day, such as n-n-n, with a time as n:n:n, and a time zone as Z or an offset such as +n:n
 refused_0a000	32	ALTER DEFAULT is not supported by the postgresql language
 refused_0a000	32	An array of more than one dimension is not supported
 refused_0a000	32	XMLSERIALIZE is not supported by the postgresql language
 refused_0a000	31	CREATE PROCEDURE is not supported by the postgresql language
 refused_0a000	31	The type textrange is not supported by the postgresql language
-refused_0a000	30	A Unicode escape string is not supported by the postgresql language
 refused_0a000	30	SHOW is not supported by the postgresql language
 refused_0a000	29	A column of type char(n), which pads its values with spaces, is not supported by the postgresql language
 refused_0a000	29	ALTER SERVER is not supported by the postgresql language
 refused_0a000	29	CREATE MATERIALIZED is not supported by the postgresql language
 refused_0a000	29	JSON_EXISTS is not supported by the postgresql language
 refused_0a000	29	The function has_table_privilege(unknown, unknown, unknown) is not supported by the postgresql language
-refused_0a000	28	The operator << is not supported by the postgresql language
+refused_0a000	27	SEARCH and CYCLE in WITH is not supported by the postgresql language
 refused_0a000	27	a reference to a whole row, "...", is not supported by the postgresql language
 refused_0a000	26	DROP FOREIGN is not supported by the postgresql language
 refused_0a000	26	The function has_function_privilege(unknown, unknown, unknown) is not supported by the postgresql language
@@ -317,19 +320,21 @@ refused_0a000	25	The jsonpath method .bigint() in a jsonpath is not supported by
 refused_0a000	24	A select list with no item is not supported by the postgresql language
 refused_0a000	24	An array literal with explicit bounds is not supported
 refused_0a000	24	An option of a table constraint (INCLUDE, WITH, DEFERRABLE and the like) is not supported by the postgresql language
+refused_0a000	24	The function numrange(numeric, numeric) is not supported by the postgresql language
 refused_0a000	24	The type timetz is not supported by the postgresql language
 refused_0a000	24	arithmetic in a jsonpath is not supported by the postgresql language
-refused_0a000	23	CREATE RULE is not supported by the postgresql language
 refused_0a000	23	The jsonpath method .datetime() in a jsonpath is not supported by the postgresql language
 refused_0a000	23	The operator &< is not supported by the postgresql language
 refused_0a000	23	XMLPARSE is not supported by the postgresql language
 refused_0a000	22	A column of type box is not supported by the postgresql language
 refused_0a000	22	An alias on a parenthesised join is not supported by the postgresql language
-refused_0a000	22	The function numrange(numeric, numeric) is not supported by the postgresql language
+refused_0a000	22	CREATE RULE is not supported by the postgresql language
 refused_0a000	22	The function pg_stat_force_next_flush() is not supported by the postgresql language
 refused_0a000	22	The jsonpath method .integer() in a jsonpath is not supported by the postgresql language
 refused_0a000	22	The operator &> is not supported by the postgresql language
+refused_0a000	21	A WITH clause on INSERT, UPDATE, DELETE or MERGE is not supported by the postgresql language
 refused_0a000	21	The function has_largeobject_privilege(integer, unknown) is not supported by the postgresql language
+refused_0a000	21	The function nummultirange() is not supported by the postgresql language
 refused_0a000	21	The jsonpath method .number() in a jsonpath is not supported by the postgresql language
 refused_0a000	21	The type macaddr8 is not supported by the postgresql language
 refused_0a000	21	The type time is not supported by the postgresql language
@@ -339,18 +344,14 @@ refused_0a000	20	TABLESAMPLE is not supported by the postgresql language
 refused_0a000	20	The operator -|- is not supported by the postgresql language
 refused_0a000	20	like_regex in a jsonpath is not supported by the postgresql language
 refused_0a000	19	AND CHAIN is not supported by the postgresql language
-refused_0a000	19	DROP TABLE inside a transaction block is not supported by the postgresql language, because a rollback would not bring back what it drops
 refused_0a000	19	JSON_OBJECTAGG is not supported by the postgresql language
 refused_0a000	19	NORMALIZE is not supported by the postgresql language
 refused_0a000	19	The index method brin is not supported by the postgresql language
-refused_0a000	19	The operator >> is not supported by the postgresql language
 refused_0a000	19	The operator json #> anyarray is not supported by the postgresql language
 refused_0a000	19	The operator json #>> anyarray is not supported by the postgresql language
 refused_0a000	19	The type pg_lsn is not supported by the postgresql language
-refused_0a000	18	A WITH clause on INSERT, UPDATE, DELETE or MERGE is not supported by the postgresql language
 refused_0a000	18	A column of type name is not supported by the postgresql language
 refused_0a000	18	DROP SERVER is not supported by the postgresql language
-refused_0a000	18	GROUPING is not supported by the postgresql language
 refused_0a000	18	TABLE is not supported by the postgresql language
 refused_0a000	18	The function to_tsvector(unknown, unknown) is not supported by the postgresql language
 refused_0a000	17	ALTER STATISTICS is not supported by the postgresql language
@@ -370,7 +371,6 @@ refused_0a000	16	The function xpath(unknown, unknown) is not supported by the po
 refused_0a000	16	The jsonpath method .date() in a jsonpath is not supported by the postgresql language
 refused_0a000	15	DROP TEXT is not supported by the postgresql language
 refused_0a000	15	JSON is not supported by the postgresql language
-refused_0a000	15	OVER W is not supported by the postgresql language
 refused_0a000	15	The function xml_is_well_formed(unknown) is not supported by the postgresql language
 refused_0a000	15	The type inet is not supported by the postgresql language
 refused_0a000	15	The type regproc is not supported by the postgresql language
@@ -383,6 +383,7 @@ refused_0a000	14	The function tsquery(unknown) is not supported by the postgresq
 refused_0a000	14	The jsonpath method .double() in a jsonpath is not supported by the postgresql language
 refused_0a000	14	The jsonpath method .string() in a jsonpath is not supported by the postgresql language
 refused_0a000	14	current_setting has no value here: the statement runs outside a connection over the PostgreSQL protocol, which holds the settings
+refused_0a000	14	unnest in the select list of a query with GROUP BY, HAVING, an aggregate or a window function is not supported by the postgresql language, unless the query g...
 refused_0a000	13	DROP AGGREGATE is not supported by the postgresql language
 refused_0a000	13	DROP COLLATION is not supported by the postgresql language
 refused_0a000	13	IS JSON is not supported by the postgresql language
@@ -390,7 +391,6 @@ refused_0a000	13	JSON_ARRAYAGG is not supported by the postgresql language
 refused_0a000	13	JSON_SCALAR is not supported by the postgresql language
 refused_0a000	13	The function generate_series(integer, integer) is not supported by the postgresql language here: it returns a set of rows, so write it in FROM, as in SELECT ...
 refused_0a000	13	The function jsonb_insert(unknown, unknown, unknown) is not supported by the postgresql language
-refused_0a000	13	The function nummultirange() is not supported by the postgresql language
 refused_0a000	13	The function pg_partition_tree(unknown) is not supported by the postgresql language
 refused_0a000	13	XMLPI is not supported by the postgresql language
 refused_0a000	12	A row constructor is not supported by the postgresql language
@@ -401,13 +401,13 @@ refused_0a000	12	WHERE CURRENT OF is not supported by the postgresql language
 refused_0a000	11	ALTER EVENT is not supported by the postgresql language
 refused_0a000	11	JSON_SERIALIZE is not supported by the postgresql language
 refused_0a000	11	MATCH in a foreign key is not supported by the postgresql language
+refused_0a000	11	RANGE with an offset over a column of type date is not supported
 refused_0a000	11	REASSIGN is not supported by the postgresql language
 refused_0a000	11	The function has_table_privilege(unknown, unknown) is not supported by the postgresql language
 refused_0a000	11	The function lo_create(integer) is not supported by the postgresql language
 refused_0a000	11	The function pg_get_viewdef(unknown) is not supported by the postgresql language
 refused_0a000	11	The function pg_relation_size(unknown) is not supported by the postgresql language
 refused_0a000	11	The type int2vector is not supported by the postgresql language
-refused_0a000	11	The type rainbow is not supported by the postgresql language
 refused_0a000	11	The type xid is not supported by the postgresql language
 refused_0a000	11	The type xid8 is not supported by the postgresql language
 refused_0a000	11	The type xml is not supported by the postgresql language
@@ -446,7 +446,6 @@ refused_0a000	9	The type char is not supported by the postgresql language
 refused_0a000	9	The type fullname is not supported by the postgresql language
 refused_0a000	9	The type tid is not supported by the postgresql language
 refused_0a000	9	XMLCONCAT is not supported by the postgresql language
-refused_0a000	8	A prefix operator is not supported by the postgresql language
 refused_0a000	8	ALTER GROUP is not supported by the postgresql language
 refused_0a000	8	CREATE CONVERSION is not supported by the postgresql language
 refused_0a000	8	CREATE INDEX inside a transaction block is not supported by the postgresql language on a table that the block did not create, because a rollback would not ta...
@@ -454,21 +453,24 @@ refused_0a000	8	DROP TRIGGER is not supported by the postgresql language
 refused_0a000	8	SECURITY is not supported by the postgresql language
 refused_0a000	8	The function json_strip_nulls(unknown) is not supported by the postgresql language
 refused_0a000	8	The function json_strip_nulls(unknown, boolean) is not supported by the postgresql language
-refused_0a000	8	The function lastval() is not supported by the postgresql language
 refused_0a000	8	The function pg_stat_get_snapshot_timestamp() is not supported by the postgresql language
 refused_0a000	8	The function pg_stat_reset_shared(unknown) is not supported by the postgresql language
 refused_0a000	8	The function to_regrole(unknown) is not supported by the postgresql language
 refused_0a000	8	The type oid is not supported by the postgresql language
 refused_0a000	8	The type regrole is not supported by the postgresql language
 refused_0a000	8	This value cannot be written to the column "..." of type jsonb yet: it holds a MAP: only a JSON object can be stored in it, not an array or a scalar. A colum...
+refused_0a000	7	A construct of PostgreSQL is not supported by the postgresql language
 refused_0a000	7	A parenthesised query is not supported by the postgresql language
+refused_0a000	7	A row on the left of IN (SELECT ...) is not supported by the postgresql language
 refused_0a000	7	ALTER COLLATION is not supported by the postgresql language
+refused_0a000	7	An infinite interval is not supported
 refused_0a000	7	CHECKPOINT is not supported by the postgresql language
 refused_0a000	7	DROP GROUP is not supported by the postgresql language
 refused_0a000	7	The function jsonb_contained(unknown, unknown) is not supported by the postgresql language
 refused_0a000	7	The function jsonb_contains(unknown, unknown) is not supported by the postgresql language
 refused_0a000	7	The function jsonb_object(unknown) is not supported by the postgresql language
 refused_0a000	7	The function jsonb_object(unknown, unknown) is not supported by the postgresql language
+refused_0a000	7	The function numrange(numeric, numeric, unknown) is not supported by the postgresql language
 refused_0a000	7	The function pg_restore_relation_stats(unknown, unknown, unknown, unknown, unknown, real) is not supported by the postgresql language
 refused_0a000	7	The function regrole(unknown) is not supported by the postgresql language
 refused_0a000	7	The function to_regtype(unknown) is not supported by the postgresql language
@@ -479,10 +481,8 @@ refused_0a000	7	This option of an index column (COLLATE, NULLS FIRST or LAST, a 
 refused_0a000	6	A join alias (USING ... AS name) is not supported by the postgresql language
 refused_0a000	6	ALTER TYPE is not supported by the postgresql language
 refused_0a000	6	An empty statement is not supported by the postgresql language
-refused_0a000	6	An infinite interval is not supported
 refused_0a000	6	CREATE TYPE ATCOMP AS is not supported by the postgresql language
 refused_0a000	6	DROP CONVERSION is not supported by the postgresql language
-refused_0a000	6	NATURAL JOIN is not supported by the postgresql language
 refused_0a000	6	The function brin_summarize_range(unknown, bigint) is not supported by the postgresql language
 refused_0a000	6	The function daterange(date, date, unknown) is not supported by the postgresql language
 refused_0a000	6	The function has_table_privilege(text, unknown, unknown) is not supported by the postgresql language
@@ -495,9 +495,7 @@ refused_0a000	6	The function ts_debug(unknown, unknown) is not supported by the 
 refused_0a000	6	The function xmlcomment(unknown) is not supported by the postgresql language
 refused_0a000	6	The operator json -> integer is not supported by the postgresql language
 refused_0a000	6	The operator json -> unknown is not supported by the postgresql language
-refused_0a000	6	The type bogus is not supported by the postgresql language
 refused_0a000	6	The type rainbow[] is not supported by the postgresql language
-refused_0a000	6	unnest in the select list of a query with GROUP BY, HAVING, an aggregate or a window function is not supported by the postgresql language, unless the query g...
 refused_0a000	5	A parameter of a tree index is not supported by the postgresql language
 refused_0a000	5	A range of subscripts in a jsonpath is not supported by the postgresql language
 refused_0a000	5	ALTER SCHEMA is not supported by the postgresql language
@@ -508,13 +506,10 @@ refused_0a000	5	CREATE POLICY is not supported by the postgresql language
 refused_0a000	5	CREATE TYPE COMPTYPE AS is not supported by the postgresql language
 refused_0a000	5	CREATE TYPE RTA_RANGE AS RANGE is not supported by the postgresql language
 refused_0a000	5	DROP DATABASE is not supported by the postgresql language
-refused_0a000	5	DROP SEQUENCE is not supported by the postgresql language
 refused_0a000	5	MERGE_ACTION is not supported by the postgresql language
-refused_0a000	5	The function currval(unknown) is not supported by the postgresql language
 refused_0a000	5	The function has_column_privilege(unknown, smallint, unknown) is not supported by the postgresql language
 refused_0a000	5	The function int4range(integer, integer, unknown) is not supported by the postgresql language
 refused_0a000	5	The function jsonb_delete(jsonb, unknown) is not supported by the postgresql language
-refused_0a000	5	The function numrange(numeric, numeric, unknown) is not supported by the postgresql language
 refused_0a000	5	The function pg_column_size(jsonb) is not supported by the postgresql language
 refused_0a000	5	The function pg_lsn(numeric) is not supported by the postgresql language
 refused_0a000	5	The function phraseto_tsquery(unknown, unknown) is not supported by the postgresql language
@@ -531,6 +526,7 @@ refused_0a000	5	The operator json ->> integer is not supported by the postgresql
 refused_0a000	5	The pattern RN of to_char of a number is not supported by the postgresql language. Write the number with n, n, D, G, S, or MI, and other text in double quotes
 refused_0a000	5	The pattern rn of to_char of a number is not supported by the postgresql language. Write the number with n, n, D, G, S, or MI, and other text in double quotes
 refused_0a000	5	The type int4multirange is not supported by the postgresql language
+refused_0a000	5	The type numrange is not supported by the postgresql language
 refused_0a000	5	generate_series beside another function that returns rows in a select list is not supported by the postgresql language: write one of them in FROM, as in SELE...
 refused_0a000	4	A column of type at_tab1 is not supported by the postgresql language
 refused_0a000	4	A column of type xml is not supported by the postgresql language
@@ -540,7 +536,6 @@ refused_0a000	4	CREATE TYPE BOGUS_TYPE is not supported by the postgresql langua
 refused_0a000	4	CREATE TYPE TEXTRANGE1 AS RANGE is not supported by the postgresql language
 refused_0a000	4	DROP DOMAIN is not supported by the postgresql language
 refused_0a000	4	IMPORT is not supported by the postgresql language
-refused_0a000	4	NATURAL FULL JOIN is not supported by the postgresql language
 refused_0a000	4	The function array_fill(integer, anyarray) is not supported by the postgresql language
 refused_0a000	4	The function array_reverse(anyarray) is not supported by the postgresql language
 refused_0a000	4	The function array_sample(anyarray, integer) is not supported by the postgresql language
@@ -580,7 +575,6 @@ refused_0a000	4	The function uuidv7(interval) is not supported by the postgresql
 refused_0a000	4	The function websearch_to_tsquery(unknown) is not supported by the postgresql language
 refused_0a000	4	The function width_bucket(integer, anyarray) is not supported by the postgresql language
 refused_0a000	4	The jsonpath method .ceiling() in a jsonpath is not supported by the postgresql language
-refused_0a000	4	The operator & is not supported by the postgresql language
 refused_0a000	4	The operator ~<~ is not supported by the postgresql language
 refused_0a000	4	The type name is not supported by the postgresql language
 refused_0a000	4	The type refcursor is not supported by the postgresql language
@@ -610,7 +604,6 @@ refused_0a000	3	The function array_fill(integer, anyarray, anyarray) is not supp
 refused_0a000	3	The function array_positions(anyarray, unknown) is not supported by the postgresql language
 refused_0a000	3	The function array_replace(anyarray, unknown, unknown) is not supported by the postgresql language
 refused_0a000	3	The function current_schemas(boolean) is not supported by the postgresql language
-refused_0a000	3	The function currval(text) is not supported by the postgresql language
 refused_0a000	3	The function date_trunc(unknown, timestamp with time zone, unknown) is not supported by the postgresql language
 refused_0a000	3	The function float8(bigint) is not supported by the postgresql language
 refused_0a000	3	The function gin_clean_pending_list(unknown) is not supported by the postgresql language
@@ -649,10 +642,9 @@ refused_0a000	3	The operator ~>~ is not supported by the postgresql language
 refused_0a000	3	The pattern E of to_char of a number is not supported by the postgresql language. Write the number with n, n, D, G, S, or MI, and other text in double quotes
 refused_0a000	3	The type bogon is not supported by the postgresql language
 refused_0a000	3	The type bpchar is not supported by the postgresql language
-refused_0a000	3	The type numrange is not supported by the postgresql language
 refused_0a000	3	The type point is not supported by the postgresql language
-refused_0a000	3	The type priv_testenum1 is not supported by the postgresql language
 refused_0a000	3	The type rta_tab is not supported by the postgresql language
+refused_0a000	3	This option of a sequence (OWNED BY, OWNER TO, SET, LOGGED or UNLOGGED) is not supported by the postgresql language
 refused_0a000	3	XMLEXISTS is not supported by the postgresql language
 refused_0a000	3	current_user has no value here: the statement runs without a user, which a connection over the PostgreSQL protocol has
 refused_0a000	2	A DEFAULT of now() on a column of type text is not supported by the postgresql language: give the column the type timestamptz
@@ -661,14 +653,13 @@ refused_0a000	2	A column of type compositetable_type_1 is not supported by the p
 refused_0a000	2	A column of type interval is not supported by the postgresql language
 refused_0a000	2	A column of type oid is not supported by the postgresql language
 refused_0a000	2	A column of type polygon is not supported by the postgresql language
-refused_0a000	2	A column of type rainbow is not supported by the postgresql language
 refused_0a000	2	A column of type tsvector is not supported by the postgresql language
 refused_0a000	2	A foreign key between columns of the types integer and numeric is not supported by the postgresql language
+refused_0a000	2	A json value of a value of type enum is not supported
 refused_0a000	2	A set operation or a WITH in the source of an INSERT is not supported by the postgresql language
 refused_0a000	2	A view option (WITH (security_barrier ...) and the like) is not supported by the postgresql language
 refused_0a000	2	ALTER COLUMN TYPE of a serial column to a type that is no integer is not supported by the postgresql language
 refused_0a000	2	ALTER MATERIALIZED is not supported by the postgresql language
-refused_0a000	2	ALTER SEQUENCE is not supported by the postgresql language
 refused_0a000	2	ALTER TABLE ALL IN TABLESPACE is not supported by the postgresql language
 refused_0a000	2	ANY, SOME or ALL with an operator that is not a comparison is not supported by the postgresql language
 refused_0a000	2	An identity option other than the defaults is not supported by the postgresql language
@@ -713,10 +704,12 @@ refused_0a000	2	DROP INDEX inside a transaction block is not supported by the po
 refused_0a000	2	DROP MATERIALIZED is not supported by the postgresql language
 refused_0a000	2	GROUP BY ALL and GROUP BY DISTINCT is not supported by the postgresql language
 refused_0a000	2	IS FALSE is not supported by the postgresql language
+refused_0a000	2	IS NFC is not supported by the postgresql language
+refused_0a000	2	IS NORMALIZED is not supported by the postgresql language
 refused_0a000	2	IS NOT FALSE is not supported by the postgresql language
 refused_0a000	2	IS NOT TRUE is not supported by the postgresql language
 refused_0a000	2	LISTEN is not supported by the postgresql language
-refused_0a000	2	NATURAL INNER JOIN is not supported by the postgresql language
+refused_0a000	2	MERGE in WITH is not supported by the postgresql language
 refused_0a000	2	The TimeZone "..." is a POSIX rule with daylight saving time, which the postgresql language does not support
 refused_0a000	2	The function array_fill(integer, anyarray, unknown) is not supported by the postgresql language
 refused_0a000	2	The function array_fill(text, anyarray) is not supported by the postgresql language
@@ -768,6 +761,7 @@ refused_0a000	2	The function schema_to_xml(unknown, boolean, boolean, unknown) i
 refused_0a000	2	The function schema_to_xmlschema(unknown, boolean, boolean, unknown) is not supported by the postgresql language
 refused_0a000	2	The function txid_current() is not supported by the postgresql language
 refused_0a000	2	The function txid_visible_in_snapshot(unknown, unknown) is not supported by the postgresql language
+refused_0a000	2	The function unicode_assigned(unknown) is not supported by the postgresql language
 refused_0a000	2	The function unnest(anyarray) is not supported by the postgresql language here: it returns a set of rows, so write it in FROM, as in SELECT t.id, x FROM t, u...
 refused_0a000	2	The function uuid_extract_version(unknown) is not supported by the postgresql language
 refused_0a000	2	The function xml_is_well_formed_content(unknown) is not supported by the postgresql language
@@ -784,7 +778,6 @@ refused_0a000	2	The pattern th of to_char of a number is not supported by the po
 refused_0a000	2	The referential action SET DEFAULT is not supported by the postgresql language
 refused_0a000	2	The type aclitem is not supported by the postgresql language
 refused_0a000	2	The type interval[] is not supported by the postgresql language: only a single field (year, month, day, hour, minute, second) is read
-refused_0a000	2	The type planets is not supported by the postgresql language
 refused_0a000	2	The type tstzrange is not supported by the postgresql language
 refused_0a000	2	The type xid[] is not supported by the postgresql language
 refused_0a000	2	This value cannot be written to the column "..." of type int4[] yet: a primitive array holds no null element
@@ -802,7 +795,6 @@ refused_0a000	1	A column of type cidr is not supported by the postgresql languag
 refused_0a000	1	A column of type compositetable_type[] is not supported by the postgresql language
 refused_0a000	1	A column of type compositetable_type_2 is not supported by the postgresql language
 refused_0a000	1	A column of type daterange is not supported by the postgresql language
-refused_0a000	1	A column of type fk_acl_enum is not supported by the postgresql language
 refused_0a000	1	A column of type float8multirange is not supported by the postgresql language
 refused_0a000	1	A column of type float8range is not supported by the postgresql language
 refused_0a000	1	A column of type ft1 is not supported by the postgresql language
@@ -819,7 +811,6 @@ refused_0a000	1	A column of type no_such_type is not supported by the postgresql
 refused_0a000	1	A column of type pg_lsn is not supported by the postgresql language
 refused_0a000	1	A column of type recur1 is not supported by the postgresql language
 refused_0a000	1	A column of type recur1[] is not supported by the postgresql language
-refused_0a000	1	A column of type rf_bug_status is not supported by the postgresql language
 refused_0a000	1	A column of type rta_ref is not supported by the postgresql language
 refused_0a000	1	A column of type textrange is not supported by the postgresql language
 refused_0a000	1	A column of type tsquery is not supported by the postgresql language
@@ -827,6 +818,8 @@ refused_0a000	1	A column of type unknown is not supported by the postgresql lang
 refused_0a000	1	A column of type widget is not supported by the postgresql language
 refused_0a000	1	A column of type x is not supported by the postgresql language
 refused_0a000	1	A column of type xid8 is not supported by the postgresql language
+refused_0a000	1	A jsonb value of a value of type enum is not supported
+refused_0a000	1	A key over a column of type enum is not supported by the postgresql language
 refused_0a000	1	A timestamp before the year n or after the year n is not supported
 refused_0a000	1	A type modifier on a column of type time is not supported by the postgresql language
 refused_0a000	1	A type modifier on a column of type timestamp is not supported by the postgresql language
@@ -946,18 +939,14 @@ refused_0a000	1	CURRENT_TIME is not supported by the postgresql language yet
 refused_0a000	1	DROP INSTANCE is not supported by the postgresql language
 refused_0a000	1	DROP PROCEDURE is not supported by the postgresql language
 refused_0a000	1	DROP REWRITE is not supported by the postgresql language
+refused_0a000	1	DROP TABLE of a link table or of a table with a foreign key, in a transaction block or followed by other statements of the same message, batch, or pipeline i...
 refused_0a000	1	DROP TUPLE is not supported by the postgresql language
 refused_0a000	1	FETCH FIRST ... WITH TIES is not supported by the postgresql language
 refused_0a000	1	FULL JOIN is only supported with merge-joinable or hash-joinable join conditions
-refused_0a000	1	IS NFC is not supported by the postgresql language
-refused_0a000	1	IS NORMALIZED is not supported by the postgresql language
 refused_0a000	1	IS NOT JSON is not supported by the postgresql language
 refused_0a000	1	LOCALTIME is not supported by the postgresql language yet
-refused_0a000	1	MERGE in WITH is not supported by the postgresql language
-refused_0a000	1	NATURAL LEFT JOIN is not supported by the postgresql language
 refused_0a000	1	NOTIFY is not supported by the postgresql language
 refused_0a000	1	ORDER BY a value of type anyarray is not supported
-refused_0a000	1	OVER W1 is not supported by the postgresql language
 refused_0a000	1	Only the encoding UTF8 is supported by the postgresql language
 refused_0a000	1	SUBSTRING with SIMILAR is not supported by the postgresql language
 refused_0a000	1	The function array_fill(integer, unknown) is not supported by the postgresql language
@@ -971,6 +960,7 @@ refused_0a000	1	The function array_to_json(anyarray) is not supported by the pos
 refused_0a000	1	The function array_to_json(anyarray, boolean) is not supported by the postgresql language
 refused_0a000	1	The function asind(numeric) is not supported by the postgresql language
 refused_0a000	1	The function atand(double precision) is not supported by the postgresql language
+refused_0a000	1	The function bool_and(boolean) is not supported by the postgresql language
 refused_0a000	1	The function booleq(boolean, boolean) is not supported by the postgresql language
 refused_0a000	1	The function boolne(boolean, boolean) is not supported by the postgresql language
 refused_0a000	1	The function date(timestamp with time zone) is not supported by the postgresql language
@@ -1095,7 +1085,6 @@ refused_0a000	1	The function width_bucket(numeric, anyarray) is not supported by
 refused_0a000	1	The function width_bucket(text, anyarray) is not supported by the postgresql language
 refused_0a000	1	The function width_bucket(timestamp with time zone, anyarray) is not supported by the postgresql language
 refused_0a000	1	The function xid8cmp(unknown, unknown) is not supported by the postgresql language
-refused_0a000	1	The operator # is not supported by the postgresql language
 refused_0a000	1	The operator <% is not supported by the postgresql language
 refused_0a000	1	The operator <<< is not supported by the postgresql language
 refused_0a000	1	The operator > is not supported for type jsonb
@@ -1108,7 +1097,6 @@ refused_0a000	1	The type at_tab1 is not supported by the postgresql language
 refused_0a000	1	The type attbl is not supported by the postgresql language
 refused_0a000	1	The type attmp is not supported by the postgresql language
 refused_0a000	1	The type base is not supported by the postgresql language
-refused_0a000	1	The type casetestenum is not supported by the postgresql language
 refused_0a000	1	The type float8multirange is not supported by the postgresql language
 refused_0a000	1	The type float8range is not supported by the postgresql language
 refused_0a000	1	The type int2vector[] is not supported by the postgresql language
@@ -1120,37 +1108,58 @@ refused_0a000	1	The type regprocedure is not supported by the postgresql languag
 refused_0a000	1	The type tsquery is not supported by the postgresql language
 refused_0a000	1	The type unknown is not supported by the postgresql language
 refused_0a000	1	The type varbitmultirange is not supported by the postgresql language
-refused_0a000	1	The window function ntile is not supported
+refused_0a000	1	The window function array_agg is not supported
 refused_0a000	1	WITH CHECK OPTION is not supported by the postgresql language
+refused_0a000	1	WITHIN GROUP is not supported by the postgresql language
 refused_0a000	1	jsonb_object_agg(DISTINCT ...) is not supported
 refused_0a000	1	numeric ^ numeric with an exponent above n is supported only when the base is n, -n or n, or the result is too large or too small for numeric
 refused_0a000	1	unit "..." not supported for type date
 refused_other	246	cursor "..." does not exist
-refused_other	105	relation "..." does not exist
 refused_other	81	syntax error at or near "..." of jsonpath input
-refused_other	54	type "..." does not exist
-refused_other	52	schema "..." does not exist
-refused_other	48	function does not exist
+refused_other	59	function does not exist
+refused_other	57	relation "..." does not exist
+refused_other	56	schema "..." does not exist
 refused_other	40	index "..." does not exist
 refused_other	33	time zone "..." not recognized
+refused_other	11	missing FROM-clause entry for table "..."
 refused_other	11	syntax error at or near "..."
-refused_other	10	missing FROM-clause entry for table "..."
 refused_other	6	invalid input syntax for type timestamp with time zone: "..."
+refused_other	6	relation "..." already exists
+refused_other	5	column reference "..." is ambiguous, it matches "...", "..."
 refused_other	5	invalid value "..." for "...". Detail: Value must be a month name.
+refused_other	5	out of memory: a common table expression holds more than n bytes of rows in memory (estimated)
 refused_other	3	argument of LIMIT or OFFSET must not contain variables
-refused_other	3	column reference "..." is ambiguous, it matches "...", "..."
+refused_other	3	arguments to GROUPING must be grouping expressions of the associated query level
 refused_other	3	operator does not exist
-refused_other	2	constraint "..." of relation "..." does not exist
+refused_other	3	type "..." does not exist
+refused_other	2	cannot drop table atacc1 because other objects depend on it: view myview depends on table atacc1
+refused_other	2	column "..." must appear in the GROUP BY clause or be used in an aggregate function
 refused_other	2	date/time field value out of range: "..."
 refused_other	2	division by zero
 refused_other	2	more than one row returned by a subquery used as an expression
 refused_other	2	unsupported Unicode escape sequence: \u0000 cannot be converted to text
+refused_other	1	cannot drop column a of table atacc1 because other objects depend on it: view myview depends on column a of table atacc1
+refused_other	1	cannot drop column c of table atacc1 because other objects depend on it: view myview depends on column c of table atacc1
+refused_other	1	cannot drop column d of table atacc1 because other objects depend on it: view myview depends on column d of table atacc1
+refused_other	1	cannot drop desired object(s) because other objects depend on it: view ctlv1 depends on table ctlt4
+refused_other	1	cannot drop table at_base_table because other objects depend on it: view at_view_1 depends on table at_base_table
+refused_other	1	cannot drop table atest1 because other objects depend on it: view atestv1 depends on table atest1
+refused_other	1	cannot drop table atest2 because other objects depend on it: view atestv2 depends on table atest2
+refused_other	1	cannot drop table atest3 because other objects depend on it: view atestv3 depends on table atest3
+refused_other	1	cannot drop table cchild because other objects depend on it: view vview depends on table cchild
+refused_other	1	cannot drop table insertconflicttest because other objects depend on it: view insertconflictview depends on table insertconflicttest
+refused_other	1	cannot drop table my_table because other objects depend on it: view my_view depends on table my_table
+refused_other	1	cannot drop table pparent because other objects depend on it: view vview depends on table pparent
+refused_other	1	cannot drop table rule_t1 because other objects depend on it: view rule_v1 depends on table rule_t1
+refused_other	1	cannot drop table seclabel_tbl2 because other objects depend on it: view seclabel_view1 depends on table seclabel_tbl2
 refused_other	1	column "..." does not exist
 refused_other	1	column "..." is of type integer but expression is of type text
-refused_other	1	column "..." of relation "..." does not exist
 refused_other	1	column reference "..." is ambiguous, it matches "...", "...", "..."
 refused_other	1	constraint "..." for table "..." does not exist
+refused_other	1	constraint "..." of relation "..." does not exist
+refused_other	1	foreign key constraint "..." cannot be implemented: the key columns are of incompatible types: enum and integer
 refused_other	1	invalid input syntax for type integer: "..."
+refused_other	1	invalid input value for enum bogus: "..."
 refused_other	1	invalid reference to FROM-clause entry for table "..."
 refused_other	1	invalid value "..." for "...". Detail: Value must be an integer.
 refused_other	1	path element at position n is not an integer: "..."

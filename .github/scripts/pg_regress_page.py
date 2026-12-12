@@ -192,7 +192,14 @@ def both_sides(run):
 
 def collect(root):
     run = root / "arcadedb"
-    reference = both_sides(root / "postgresql")
+    if (root / "postgresql").exists():
+        reference = both_sides(root / "postgresql")
+    else:
+        # a run without the second side (a host job): carry the counts of the last run that had it, with that run named
+        old = {row["key"]: row["value"] for row in read_table(RESULT / "run.tsv")}
+        reference = {key[len("both sides, "):]: value for key, value in old.items() if key.startswith("both sides, ")}
+        reference.setdefault("engine", old["engine"])
+        reference.setdefault("CI run", old["CI run"])
     summary = (run / "summary.md").read_text(encoding="utf-8")
     about = {}
     for line in summary.split("\n"):
@@ -399,7 +406,8 @@ def render():
            f"| PostgreSQL | {about['PostgreSQL'].split(' on ')[0]}, `C` collation |\n",
            f"| regression files | tag `{tag}`, commit `{commit[:10]}`, {number(len(files))} files |\n",
            f"| engine | [`{engine[:10]}`]({FORK}/commit/{engine}) |\n",
-           f"| CI run | [{run.rsplit('/', 1)[-1]}]({run}) |\n",
+           (f"| CI run | [{run.rsplit('/', 1)[-1]}]({run}) |\n" if run.startswith("http")
+            else "| CI run | none, a host job of the mini |\n"),
            f"| date | {about['date'][:10]} (UTC) |\n\n",
            "## Counts\n\n",
            "| verdict | statements | share of all statements |\n| --- | ---: | ---: |\n"]
@@ -418,7 +426,11 @@ def render():
                "harness had copied from PostgreSQL into ArcadeDB through the engine's own API. "
                f"{number(total['psql_commands'])} `psql` commands never reach a server and are not statements, and "
                f"{number(total['not_sent'])} statements that `psql` does not send are not counted either.\n\n")
-    out.append("A check of the harness: in the same CI run, with a second PostgreSQL server as the side under test, all "
+    again = about.get("both sides, CI run", run)
+    where = ("in the same CI run" if again == run else
+             f"not repeated in this run; in the CI run [{again.rsplit('/', 1)[-1]}]({again}) of engine "
+             f"[`{about['both sides, engine'][:10]}`]({FORK}/commit/{about['both sides, engine']})")
+    out.append(f"A check of the harness: {where}, with a second PostgreSQL server as the side under test, all "
                f"{number(int(about['both sides, files']))} files gave only passed "
                f"({number(int(about['both sides, passed']))} statements) and out of scope "
                f"({number(int(about['both sides, out_of_scope']))}).\n\n")
