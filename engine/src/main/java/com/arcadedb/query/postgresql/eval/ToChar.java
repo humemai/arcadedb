@@ -566,13 +566,13 @@ final class ToChar {
     // with FM, the digits after the last one that is not zero, and not before a 0 of the pattern, are left out
     int lastRelevant = -1;
     if (fill && point) {
-      final int from = Math.min(Math.max(zeroEnd - blanks, 0), text.length());
-      final int dotAt = text.indexOf('.', from);
+      final int dotAt = text.indexOf('.');
       if (dotAt >= 0) {
-        lastRelevant = dotAt;
+        // the last 0 of the pattern keeps the digits up to its place, in the text that counts the point as a place
+        lastRelevant = zeroEnd > pre ? Math.max(dotAt, Math.min(zeroEnd - blanks, text.length() - 1)) : dotAt;
         for (int k = dotAt + 1; k < text.length(); k++)
           if (text.charAt(k) != '0')
-            lastRelevant = k;
+            lastRelevant = Math.max(lastRelevant, k);
       }
     }
     // S, MI, and SG write the sign; with PL alone the minus sign takes the place in front of the digits, as without a sign
