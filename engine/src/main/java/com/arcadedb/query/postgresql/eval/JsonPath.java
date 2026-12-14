@@ -132,6 +132,9 @@ public final class JsonPath {
     }
 
     private JsonPath path() {
+      // an empty text is no input at all, as PostgreSQL's jsonpath_in reads it (fork issue #564)
+      if (text.isEmpty())
+        throw new PostgreSQLEvaluationException("22P02", "invalid input syntax for type jsonpath: \"\"");
       boolean strict = false;
       if (word("strict"))
         strict = true;
@@ -329,8 +332,13 @@ public final class JsonPath {
       final int start = at;
       if (peek('-'))
         at++;
+      final int digits = at;
       while (at < text.length() && (Character.isDigit(text.charAt(at)) || text.charAt(at) == '.'))
         at++;
+      // a number has no leading zero: 00 and 0755 are a number with junk after it (fork issue #564)
+      if (at - digits > 1 && text.charAt(digits) == '0' && Character.isDigit(text.charAt(digits + 1)))
+        throw new PostgreSQLEvaluationException("42601", "trailing junk after numeric literal at or near \"" + text.substring(start, at)
+            + "\" of jsonpath input");
       if (at < text.length() && (text.charAt(at) == 'e' || text.charAt(at) == 'E')) {
         at++;
         if (at < text.length() && (text.charAt(at) == '+' || text.charAt(at) == '-'))
