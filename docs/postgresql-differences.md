@@ -586,6 +586,7 @@ A statement that joins a view of `information_schema` with a relation of the cat
 | | PostgreSQL 18 | `postgresql` |
 | --- | --- | --- |
 | The value | an OID that prints as the name | the name as PostgreSQL prints it, and the type of the result column is `text`: the language has no OIDs, so `::oid` of it and a `regclass` of a number are `0A000` |
+| `'x'::name`, `'int4'::regtype` | `name` cut to 63 bytes; `regtype` an OID that prints as the type name | `name` is cut to 63 bytes at a character boundary, and `regtype` is the name that `format_type` writes (`integer`, `character varying`); both are the text value with the type name `name` or `regtype` (OIDs 19 and 2206 on the wire), an unknown type name is `42704`, and a value of another type is `42846` (`name`) or `0A000` (`regtype`). A column declared `name`, `regtype` or `regclass` is still refused (fork issue [#560](https://github.com/humemai/arcadedb/issues/560)) |
 | A relation of PostgreSQL's catalog (`pg_class`, `information_schema.tables`) | found | `0A000` in a statement of the language. A query that reads the catalog (`FROM pg_class`) finds it |
 | `obj_description('users'::regclass)` | the comment | `0A000`: `COMMENT ON` is refused, so there is no comment to read |
 
