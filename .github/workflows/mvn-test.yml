@@ -60,7 +60,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Ensure SHA pinned actions
-        uses: zgosalvez/github-actions-ensure-sha-pinned-actions@76ed8a4c86957c2d27d44bab47f172193149d926 # v5.0.11
+        uses: zgosalvez/github-actions-ensure-sha-pinned-actions@b1c29001515a670b71d489c8165e7ce1c27fd27a # v5.0.12
       # The step above checks that every reference IS a SHA, not which release that SHA is. The
       # comment beside it is the only readable statement of that, and it drifted unnoticed (#10602):
       # three CodeQL steps ran v4.39.x commented `# v3.29.5`. This resolves each SHA's upstream tags.
@@ -386,7 +386,7 @@ jobs:
       # nothing about the tests. The step below is what decides the job, so losing the annotations
       # no longer costs a false red - and cannot buy a false green either.
       - name: Unit Tests Reporter
-        uses: dorny/test-reporter@d1b5dff021aa968b288b02285a8bf47471c5928a # v3.2.0
+        uses: dorny/test-reporter@cfe4f467e06cc05e761e95598cef167f4cdde525 # v3.3.1
         continue-on-error: true
         if: success() || failure()
         with:
@@ -523,7 +523,7 @@ jobs:
       # a failure here could be overwritten by the other lane's green summary, and a reader had no way to
       # tell which lane a given report described.
       - name: Slow Unit Tests Reporter
-        uses: dorny/test-reporter@d1b5dff021aa968b288b02285a8bf47471c5928a # v3.2.0
+        uses: dorny/test-reporter@cfe4f467e06cc05e761e95598cef167f4cdde525 # v3.3.1
         continue-on-error: true
         if: success() || failure()
         with:
@@ -632,7 +632,7 @@ jobs:
 
       # See the unit-tests job: the reporter is allowed to fail, the check below is the verdict.
       - name: Vector Unit Tests Reporter
-        uses: dorny/test-reporter@d1b5dff021aa968b288b02285a8bf47471c5928a # v3.2.0
+        uses: dorny/test-reporter@cfe4f467e06cc05e761e95598cef167f4cdde525 # v3.3.1
         continue-on-error: true
         if: success() || failure()
         with:
@@ -741,7 +741,7 @@ jobs:
 
       # See the unit-tests job: the reporter is allowed to fail, the check below is the verdict.
       - name: openCypher TCK Reporter
-        uses: dorny/test-reporter@d1b5dff021aa968b288b02285a8bf47471c5928a # v3.2.0
+        uses: dorny/test-reporter@cfe4f467e06cc05e761e95598cef167f4cdde525 # v3.3.1
         continue-on-error: true
         if: success() || failure()
         with:
@@ -891,7 +891,7 @@ jobs:
 
       # See the unit-tests job: the reporter is allowed to fail, the check below is the verdict.
       - name: IT Tests Reporter
-        uses: dorny/test-reporter@d1b5dff021aa968b288b02285a8bf47471c5928a # v3.2.0
+        uses: dorny/test-reporter@cfe4f467e06cc05e761e95598cef167f4cdde525 # v3.3.1
         continue-on-error: true
         if: success() || failure()
         with:
@@ -1045,7 +1045,7 @@ jobs:
       # failing test and no check-test-results.py is needed. The reporter only publishes annotations,
       # so letting it fail removes the false red without ever hiding a real failure.
       - name: E2E Tests Reporter
-        uses: dorny/test-reporter@d1b5dff021aa968b288b02285a8bf47471c5928a # v3.2.0
+        uses: dorny/test-reporter@cfe4f467e06cc05e761e95598cef167f4cdde525 # v3.3.1
         if: success() || failure()
         continue-on-error: true
         with:
@@ -1110,7 +1110,7 @@ jobs:
 
       # See the java-e2e-tests job: the test step is the verdict, the reporter is decorative.
       - name: JS E2E Tests Reporter
-        uses: dorny/test-reporter@d1b5dff021aa968b288b02285a8bf47471c5928a # v3.2.0
+        uses: dorny/test-reporter@cfe4f467e06cc05e761e95598cef167f4cdde525 # v3.3.1
         if: success() || failure()
         continue-on-error: true
         with:
@@ -1264,7 +1264,7 @@ jobs:
 
       # See the java-e2e-tests job: the test step is the verdict, the reporter is decorative.
       - name: Studio E2E Tests Reporter
-        uses: dorny/test-reporter@d1b5dff021aa968b288b02285a8bf47471c5928a # v3.2.0
+        uses: dorny/test-reporter@cfe4f467e06cc05e761e95598cef167f4cdde525 # v3.3.1
         if: success() || failure()
         continue-on-error: true
         with:
@@ -1327,7 +1327,7 @@ jobs:
 
       # See the java-e2e-tests job: the test step is the verdict, the reporter is decorative.
       - name: Python E2E Tests Reporter
-        uses: dorny/test-reporter@d1b5dff021aa968b288b02285a8bf47471c5928a # v3.2.0
+        uses: dorny/test-reporter@cfe4f467e06cc05e761e95598cef167f4cdde525 # v3.3.1
         if: success() || failure()
         continue-on-error: true
         with:
@@ -1384,7 +1384,7 @@ jobs:
 
       # See the java-e2e-tests job: the test step is the verdict, the reporter is decorative.
       - name: C# E2E Tests Reporter
-        uses: dorny/test-reporter@d1b5dff021aa968b288b02285a8bf47471c5928a # v3.2.0
+        uses: dorny/test-reporter@cfe4f467e06cc05e761e95598cef167f4cdde525 # v3.3.1
         if: success() || failure()
         continue-on-error: true
         with:
@@ -1452,7 +1452,7 @@ jobs:
 
       # See the java-e2e-tests job: the test step is the verdict, the reporter is decorative.
       - name: Go E2E Tests Reporter
-        uses: dorny/test-reporter@d1b5dff021aa968b288b02285a8bf47471c5928a # v3.2.0
+        uses: dorny/test-reporter@cfe4f467e06cc05e761e95598cef167f4cdde525 # v3.3.1
         if: success() || failure()
         continue-on-error: true
         with:
