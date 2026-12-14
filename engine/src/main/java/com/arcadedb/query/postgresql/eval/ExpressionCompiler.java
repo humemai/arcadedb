@@ -2623,9 +2623,10 @@ public final class ExpressionCompiler {
         || (from.isNumber() && target.isNumber()) || (from == PgType.BOOL && target == PgType.INT4)
         || (from == PgType.INT4 && target == PgType.BOOL) || (from.isDateTime() && target.isDateTime());
     // the casts between these types that PostgreSQL 18 has and the language lacks (fork issue #203)
-    if (from.isInteger() && target == PgType.BYTEA || from == PgType.BYTEA && target.isInteger())
-      throw PostgreSQLEvaluationException.unsupported("A cast of " + from.displayName() + " to " + target.displayName()
-          + " is not supported by the postgresql language");
+    if (from.isInteger() && target == PgType.BYTEA)
+      throw PostgreSQLEvaluationException.unsupported("A cast of an integer to bytea is not supported by the postgresql language");
+    if (from == PgType.BYTEA && target.isInteger())
+      throw PostgreSQLEvaluationException.unsupported("A cast of bytea to an integer is not supported by the postgresql language");
     // text, and a string literal, is read by the input function of any type; another type has no cast to jsonb or bytea
     if (!possible || (target.isOpaque() && from != target && from != PgType.UNKNOWN && !from.isString() && !betweenJson))
       throw new PostgreSQLEvaluationException("42846", "cannot cast type " + from.displayName() + " to " + target.displayName());
@@ -4147,6 +4148,12 @@ public final class ExpressionCompiler {
       final PgType type = commonType(all, call.kind().name());
       if (type == PgType.JSON)
         throw new PostgreSQLEvaluationException("42883", "could not identify a comparison function for type json");
+      if (type == PgType.JSONB)
+        throw PostgreSQLEvaluationException.unsupported("GREATEST and LEAST of jsonb are not supported");
+      if (type == PgType.VECTOR)
+        throw PostgreSQLEvaluationException.unsupported("GREATEST and LEAST of vector are not supported");
+      if (type == PgType.BYTEA)
+        throw PostgreSQLEvaluationException.unsupported("GREATEST and LEAST of bytea are not supported");
       if (!Comparison.isComparable(type))
         throw PostgreSQLEvaluationException.unsupported(call.kind().name() + " of type " + type.displayName() + " is not supported");
       final Evaluable[] coerced = coerceAll(all, type, call.kind().name()).toArray(new Evaluable[0]);
@@ -4174,8 +4181,12 @@ public final class ExpressionCompiler {
       final LocalDateTime now = Casts.roundTimestamp(localTime(), precision(call));
       return new Evaluable.Node(PgType.TIMESTAMP, row -> now);
     }
+    case LOCALTIME:
+      throw PostgreSQLEvaluationException.unsupported("LOCALTIME is not supported by the postgresql language yet");
+    case CURRENT_TIME:
+      throw PostgreSQLEvaluationException.unsupported("CURRENT_TIME is not supported by the postgresql language yet");
     default:
-      throw PostgreSQLEvaluationException.unsupported(call.kind().name() + " is not supported by the postgresql language yet");
+      throw new IllegalStateException("No evaluation of " + call.kind());
     }
   }
 

@@ -145,6 +145,44 @@ public final class PostgreSQLHints {
     rule("The type interval", "Name one field, as in interval '1 day'");
     rule("This form of a", "Write the value in ISO 8601 form, such as 2026-11-27 or 2026-11-27 12:00:00");
     // operators, functions and types
+    // the session functions outside a connection, and the refusals of the evaluator (fork issue #264)
+    rule("has no value here: the statement runs without a user",
+        "Run the statement over a connection of the PostgreSQL protocol (psql or a driver), which has a user");
+    rule("current_setting has no value here",
+        "Run the statement over a connection of the PostgreSQL protocol (psql or a driver), which holds the settings");
+    rule("A cast of an integer to bytea", "Write the bytes in hex and decode them: decode(lpad(to_hex(x), 8, '0'), 'hex') for an integer,"
+        + " with 4 digits for a smallint and 16 for a bigint");
+    rule("A regclass of a name with a database", "Leave the database out: write 'schema.table' or 'table'");
+    rule("A regclass of a relation of PostgreSQL's catalog", "Read the relation from pg_class, as in SELECT relname FROM pg_class");
+    rule("the language has no OIDs", "Write the name of the relation as text, as in 'person'::regclass");
+    rule("A whole row of", "Name the columns instead, as in jsonb_build_object('a', t.a, 'b', t.b)");
+    rule("ANY and ALL over an array of", "Use an array of booleans, numbers, text, uuids, dates or timestamps");
+    rule("ARRAY(SELECT ...) of a value of type",
+        "Cast the value to text, as in ARRAY(SELECT j::text FROM js), or aggregate it with jsonb_agg(j)");
+    rule("An element of a bound array",
+        "Bind the elements as booleans, numbers, text, dates or timestamps, or send the array as text, such as '{1,2}'");
+    rule("The element type of this array is not known", "Cast the array, as in x::text[]");
+    rule("GREATEST and LEAST of jsonb", "Take a value out of it, as in GREATEST((j->>'a')::numeric, 5)");
+    rule("GREATEST and LEAST of vector", "Compare distances, as in GREATEST(e <-> '[1,2,3]', e <-> '[3,2,1]')");
+    rule("GREATEST and LEAST of bytea", "Compare the hex text, which orders as the bytes do: GREATEST(encode(a, 'hex'), encode(b, 'hex'))");
+    rule("nests more than", "Send the value as text");
+    rule("A json value of a value of type", "Cast the value to text, as in json_build_object('id', id, 'e', e::text)");
+    rule("A jsonb value of a value of type", "Cast the value to text, as in jsonb_build_object('id', id, 'e', e::text)");
+    rule("A step of generate_series with both", "Write a step of one sign, as in interval '1 day'");
+    rule("belong to an aggregate, and", "Leave DISTINCT, *, ORDER BY and FILTER out of the call, and order the rows with ORDER BY after FROM");
+    rule("The regular expression flag", "Use the flags g, i and c only, and write the pattern without the flag: no white space or comments"
+        + " for x, [^\\n] in place of a dot for n, and a backslash before each special character for q");
+    rule("The regular expression form", "Write the pattern without it, as ~* in place of (?i) and [[:alpha:]] in place of \\p{L},"
+        + " or match with LIKE or ILIKE");
+    rule("of to_char has no value for", "Write OF for the offset from UTC");
+    rule("of to_char of a number is not supported", "Write the number with 9, 0, D, G, S or MI, and other text in double quotes,"
+        + " as in to_char(12, '99')");
+    rule("SELECT * beside unnest", "Name the table, as in SELECT ar.*, unnest(tags) FROM ar");
+    rule("unnest in the select list of a query with",
+        "Write unnest in FROM, as in SELECT tag, count(*) FROM ar, unnest(ar.tags) AS tag GROUP BY tag");
+    rule("A correlated EXISTS with DISTINCT ON", "Leave DISTINCT ON out: it does not change whether the EXISTS finds a row");
+    rule("string_agg over bytea", "Aggregate the hex text, as in string_agg(encode(b, 'hex'), ',')");
+    rule("The default of", "Write the default in the type of the first argument, as in lag(a, 1, 0::integer) for an integer column");
     rule("LOCALTIME is not supported", TIME_OF_DAY);
     rule("CURRENT_TIME is not supported", TIME_OF_DAY);
     rule("not supported for type jsonb", "Compare a value taken from it, as in (value->>'a')::numeric > 5");
