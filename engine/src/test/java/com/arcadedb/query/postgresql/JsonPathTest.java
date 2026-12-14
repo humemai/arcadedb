@@ -230,4 +230,14 @@ class JsonPathTest extends TestHelper {
       assertThat(answer).as(path).startsWith("0A000 ").contains("is not supported by the postgresql language").contains("Hint: ");
     }
   }
+
+  /** The texts that PostgreSQL 18.7 refuses at input and that the language read before (fork issue #564). */
+  @Test
+  void anEmptyPathAndANumberWithALeadingZeroAreRefusedAtInput() {
+    assertThat(refusal("SELECT ''::jsonpath")).isEqualTo("22P02 invalid input syntax for type jsonpath: \"\"");
+    assertThat(refusal("SELECT '00'::jsonpath")).startsWith("42601 trailing junk after numeric literal at or near ");
+    assertThat(refusal("SELECT '0755'::jsonpath")).startsWith("42601 trailing junk after numeric literal at or near ");
+    assertThat(rows("SELECT jsonb_path_query('0.5', '$ ? (@ == 0.5)')")).containsExactly("0.5");
+    assertThat(rows("SELECT jsonb_path_exists('[0, 10]', '$[*] ? (@ == 10)')")).containsExactly("true");
+  }
 }
