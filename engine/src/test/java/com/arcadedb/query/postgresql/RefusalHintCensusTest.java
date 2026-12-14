@@ -27,6 +27,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.stream.Stream;
 
@@ -69,20 +71,18 @@ class RefusalHintCensusTest {
           && PostgreSQLHints.NO_WAY.equals(PostgreSQLHints.of(site.words())))
         fallingBack.add(site.key());
 
-    final TreeSet<String> listed = new TreeSet<>();
-    try (final var in = RefusalHintCensusTest.class.getResourceAsStream(LIST)) {
-      assertThat(in).as(LIST).isNotNull();
-      for (final String line : new String(in.readAllBytes(), StandardCharsets.UTF_8).split("\n"))
-        if (!line.isBlank() && !line.startsWith("#"))
-          listed.add(line);
-    }
+    // a line is the file, the fixed words and the reason that there is no way, separated by tabs
+    final Map<String, String> reasons = listedWithReasons();
+    final TreeSet<String> listed = new TreeSet<>(reasons.keySet());
     if (System.getenv("REFUSALS_WRITE") != null) {
       final List<String> lines = new ArrayList<>(List.of("# Refusals of the planner and the evaluator whose hint falls back to \"no way yet\" (fork issue #264), by file and the fixed",
-          "# words of the message. The list can only shrink: RefusalHintCensusTest fails on a refusal that is not here and falls back,",
-          "# and on one that is here and has a way now. Written with REFUSALS_WRITE=1 in the environment.", "#",
+          "# words of the message, and the reason that there is no way (third column, kept by a rewrite). The list can only shrink:",
+          "# RefusalHintCensusTest fails on a refusal that is not here and falls back, and on one that is here and has a way now;",
+          "# RefusalStatementsTest runs a statement for each line. Written with REFUSALS_WRITE=1 in the environment.", "#",
           "# Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)",
           "# SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)", "# SPDX-License-Identifier: Apache-2.0"));
-      lines.addAll(fallingBack);
+      for (final String key : fallingBack)
+        lines.add(key + "\t" + reasons.getOrDefault(key, ""));
       Files.writeString(Path.of("src/test/resources" + LIST), String.join("\n", lines) + "\n");
       return;
     }
@@ -92,6 +92,22 @@ class RefusalHintCensusTest {
     gone.removeAll(fallingBack);
     assertThat(added).as("refusals that name no way out and are not on the list: give them a rule in PostgreSQLHints or a hint").isEmpty();
     assertThat(gone).as("listed refusals that have a way now (or are gone): take them off the list").isEmpty();
+    assertThat(reasons.entrySet().stream().filter(entry -> entry.getValue().isBlank()).map(Map.Entry::getKey))
+        .as("listed refusals with no reason in the third column: say in one line why there is no way").isEmpty();
+  }
+
+  /** The list {@code refusals-without-a-way.tsv}: the file and fixed words of each refusal, and the reason that it has no way out. */
+  static Map<String, String> listedWithReasons() throws IOException {
+    final Map<String, String> listed = new TreeMap<>();
+    try (final var in = RefusalHintCensusTest.class.getResourceAsStream(LIST)) {
+      assertThat(in).as(LIST).isNotNull();
+      for (final String line : new String(in.readAllBytes(), StandardCharsets.UTF_8).split("\n"))
+        if (!line.isBlank() && !line.startsWith("#")) {
+          final String[] columns = line.split("\t", 3);
+          listed.put(columns[0] + "\t" + columns[1], columns.length > 2 ? columns[2] : "");
+        }
+    }
+    return listed;
   }
 
   private static List<Site> sites() throws IOException {
