@@ -3018,7 +3018,7 @@ public final class ExpressionCompiler {
   private Evaluable regtypeCast(final Evaluable operand) {
     if (operand.type() != PgType.UNKNOWN && !operand.type().isString())
       throw PostgreSQLEvaluationException.unsupported("A regtype of a " + operand.type().displayName()
-          + " value is not supported: the language has no OIDs, write the name of the type as text");
+          + " value is not supported: the language has no OIDs. Hint: Write the name of the type as text, as in 'integer'::regtype");
     final Evaluable[] a = arguments("regtype", new Evaluable[] { operand }, PgType.TEXT);
     return strictCall(PgType.TEXT, "regtype", a, v -> regtypeName((String) v[0]));
   }
