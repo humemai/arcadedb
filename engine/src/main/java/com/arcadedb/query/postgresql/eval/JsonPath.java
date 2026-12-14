@@ -217,7 +217,10 @@ public final class JsonPath {
       } else if (peek('@')) {
         at++;
         first = new Current();
-      } else if (peek('"'))
+      } else if (at + 1 < text.length() && (text.charAt(at) == '-' || text.charAt(at) == '+')
+          && !Character.isDigit(text.charAt(at + 1)) && text.charAt(at + 1) != '.')
+        throw unsupported("A unary operator", "compute with the SQL operators on the value that the path reads");
+      else if (peek('"'))
         return new Literal(string());
       else if (at < text.length() && (Character.isDigit(text.charAt(at)) || text.charAt(at) == '-' || text.charAt(at) == '.'))
         return new Literal(number());
@@ -262,7 +265,16 @@ public final class JsonPath {
           final List<long[]> indexes = new ArrayList<>();
           do {
             space();
+            if (peek('"')) {
+              // PostgreSQL reads the subscript as an expression and refuses a string when the path runs (fork issue #566)
+              string();
+              indexes.add(new long[] { 2, 0 });
+              continue;
+            }
             final long[] index = word("last") ? new long[] { 1, symbol("-") ? integer() : 0 } : new long[] { 0, integer() };
+            space();
+            if (peek('?') || peek('+') || peek('*') || peek('/') || peek('%'))
+              throw unsupported("An expression as a subscript", "write the subscript as a number or as last - n");
             if (word("to"))
               throw unsupported("A range of subscripts", "write the subscripts one by one, as in $[0, 1, 2]");
             indexes.add(index);
@@ -278,6 +290,9 @@ public final class JsonPath {
         } else
           break;
       }
+      space();
+      if (at < text.length() && "+-*/%".indexOf(text.charAt(at)) >= 0)
+        throw unsupported("Arithmetic", "compute with the SQL operators on the value that the path reads");
       return steps.isEmpty() ? first : new Path(first, steps);
     }
 
@@ -302,7 +317,12 @@ public final class JsonPath {
         at++;
       if (start == at)
         throw syntax();
-      return Long.parseLong(text.substring(start, at));
+      try {
+        return Long.parseLong(text.substring(start, at));
+      } catch (final NumberFormatException tooLarge) {
+        // a subscript is checked against the range of an integer when the path runs (fork issue #566)
+        return Long.MAX_VALUE;
+      }
     }
 
     private BigDecimal number() {
@@ -641,6 +661,10 @@ public final class JsonPath {
         else
           throw new Failure("22039", "jsonpath array accessor can only be applied to an array");
         for (final long[] index : elements.indexes()) {
+          if (index[0] == 2)
+            throw new Failure("22033", "jsonpath array subscript is not a single numeric value");
+          if (index[1] > Integer.MAX_VALUE)
+            throw new Failure("22033", "jsonpath array subscript is out of integer range");
           final long position = index[0] == 1 ? array.size() - 1 - index[1] : index[1];
           if (position >= 0 && position < array.size())
             out.add(array.get((int) position));
