@@ -224,9 +224,8 @@ public final class Casts {
     case UUID:
       return parseUuid(text);
     case JSONPATH:
-      // read once to refuse a text that is no path, with the error of PostgreSQL (fork issue #564)
-      JsonPath.parse(text);
-      return text;
+      // read once to refuse a text that is no path, with the error of PostgreSQL (fork issue #564), and print it as PostgreSQL does (#612)
+      return JsonPath.parse(text).canonical();
     case DATE:
       return parseDate(text);
     case TIMESTAMP:
@@ -765,8 +764,7 @@ public final class Casts {
     case UNKNOWN:
       return raw.toString();
     case JSONPATH:
-      JsonPath.parse(raw.toString());
-      return raw.toString();
+      return JsonPath.parse(raw.toString()).canonical();
     case UUID:
       // what another language wrote into the property was checked against its pattern
       return raw instanceof java.util.UUID ? raw.toString() : parseUuid(raw.toString());

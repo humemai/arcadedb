@@ -88,7 +88,7 @@ public final class JsonPath {
   }
 
   /** @param indexes for each subscript the offset, from the end when {@code fromLast} */
-  private record Elements(List<long[]> indexes) implements Step {
+  private record Elements(List<long[]> indexes, List<String> strings) implements Step {
   }
 
   private record Filter(Node predicate) implements Step {
@@ -266,24 +266,31 @@ public final class JsonPath {
             continue;
           }
           final List<long[]> indexes = new ArrayList<>();
+          final List<String> strings = new ArrayList<>();
           do {
             space();
             if (peek('"')) {
               // PostgreSQL reads the subscript as an expression and refuses a string when the path runs (fork issue #566)
-              string();
+              strings.add(string());
               indexes.add(new long[] { 2, 0 });
               continue;
             }
-            final long[] index = word("last") ? new long[] { 1, symbol("-") ? integer() : 0 } : new long[] { 0, integer() };
+            final long[] index;
+            if (word("last")) {
+              final boolean minus = symbol("-");
+              index = new long[] { 1, minus ? integer() : 0, minus ? 1 : 0 };
+            } else
+              index = new long[] { 0, integer() };
             space();
             if (peek('?') || peek('+') || peek('*') || peek('/') || peek('%'))
               throw unsupported("An expression as a subscript", "write the subscript as a number or as last - n");
             if (word("to"))
               throw unsupported("A range of subscripts", "write the subscripts one by one, as in $[0, 1, 2]");
             indexes.add(index);
+            strings.add(null);
           } while (symbol(","));
           expect(']');
-          steps.add(new Elements(indexes));
+          steps.add(new Elements(indexes, strings));
         } else if (peek('?')) {
           at++;
           expect('(');
@@ -514,6 +521,140 @@ public final class JsonPath {
       return PostgreSQLEvaluationException.unsupported(what + " in a jsonpath is not supported by the postgresql language"
           + (hint == null ? "" : ". Hint: " + hint));
     }
+  }
+
+  // ------------------------------------------------------------------------------------------------ printing
+
+  /**
+   * The text that PostgreSQL 18 prints for this path ({@code printJsonPathItem} of {@code jsonpath.c}): {@code strict} as a prefix
+   * and nothing for {@code lax}, every key and variable name quoted, no space before {@code ?}, one space around an operator, a
+   * numeric as {@code numeric_out} writes it, and a bracket around an operator that has an operator of the same or a higher
+   * priority as an operand and around the whole path when it is an operator.
+   */
+  public String canonical() {
+    final StringBuilder out = new StringBuilder();
+    if (strict)
+      out.append("strict ");
+    print(out, root, true);
+    return out.toString();
+  }
+
+  private static int priority(final Node node) {
+    return switch (node) {
+      case Or ignored -> 0;
+      case And ignored -> 1;
+      case Compare ignored -> 2;
+      case StartsWith ignored -> 2;
+      default -> 6;
+    };
+  }
+
+  private static void print(final StringBuilder out, final Node node, final boolean brackets) {
+    switch (node) {
+    case Root ignored -> out.append('$');
+    case Current ignored -> out.append('@');
+    case Variable variable -> {
+      out.append('$');
+      quote(out, variable.name());
+    }
+    case Literal literal -> {
+      final Object value = literal.value();
+      if (value instanceof String text)
+        quote(out, text);
+      else if (value instanceof BigDecimal number)
+        out.append(number.toPlainString());
+      else
+        out.append(value == JSONObject.NULL ? "null" : value.toString());
+    }
+    case Path path -> {
+      print(out, path.start(), false);
+      for (final Step step : path.steps())
+        print(out, step);
+    }
+    case Compare compare -> binary(out, node, compare.left(), " " + (compare.operator().equals("<>") ? "!=" : compare.operator()) + " ",
+        compare.right(), brackets);
+    case StartsWith startsWith -> binary(out, node, startsWith.left(), " starts with ", startsWith.prefix(), brackets);
+    case And and -> binary(out, node, and.left(), " && ", and.right(), brackets);
+    case Or or -> binary(out, node, or.left(), " || ", or.right(), brackets);
+    case Not not -> {
+      out.append("!(");
+      print(out, not.operand(), false);
+      out.append(')');
+    }
+    case Exists exists -> {
+      out.append("exists (");
+      print(out, exists.path(), false);
+      out.append(')');
+    }
+    }
+  }
+
+  private static void binary(final StringBuilder out, final Node node, final Node left, final String operator, final Node right,
+      final boolean brackets) {
+    if (brackets)
+      out.append('(');
+    print(out, left, priority(left) <= priority(node));
+    out.append(operator);
+    print(out, right, priority(right) <= priority(node));
+    if (brackets)
+      out.append(')');
+  }
+
+  private static void print(final StringBuilder out, final Step step) {
+    switch (step) {
+    case Member member -> {
+      out.append('.');
+      quote(out, member.key());
+    }
+    case AnyMember ignored -> out.append(".*");
+    case AnyElement ignored -> out.append("[*]");
+    case Elements elements -> {
+      out.append('[');
+      for (int i = 0; i < elements.indexes().size(); i++) {
+        final long[] index = elements.indexes().get(i);
+        if (i > 0)
+          out.append(',');
+        if (index[0] == 2)
+          quote(out, elements.strings().get(i));
+        else if (index[0] == 1) {
+          out.append("last");
+          if (index[2] == 1)
+            out.append(" - ").append(index[1]);
+        } else
+          out.append(index[1]);
+      }
+      out.append(']');
+    }
+    case Filter filter -> {
+      out.append("?(");
+      print(out, filter.predicate(), false);
+      out.append(')');
+    }
+    }
+  }
+
+  /** {@code escape_json}: the text in double quotes, with the escapes of JSON. */
+  private static void quote(final StringBuilder out, final String text) {
+    out.append('"');
+    for (int i = 0; i < text.length(); i++) {
+      final char c = text.charAt(i);
+      switch (c) {
+      case '"' -> out.append("\\\"");
+      case '\\' -> out.append("\\\\");
+      case '\b' -> out.append("\\b");
+      case '\f' -> out.append("\\f");
+      case '\n' -> out.append("\\n");
+      case '\r' -> out.append("\\r");
+      case '\t' -> out.append("\\t");
+      default -> {
+        if (c < 0x20)
+          out.append(String.format("\\u%04x", (int) c));
+        else
+          out.append(c);
+      }
+      }
+    }
+    out.append('"');
   }
 
   // ------------------------------------------------------------------------------------------------ evaluation
