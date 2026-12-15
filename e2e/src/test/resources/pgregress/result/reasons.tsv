@@ -211,9 +211,12 @@ missing_function	5	textrange
 missing_function	3	arrayrange
 missing_function	3	col_description
 missing_function	3	enum_last
+missing_function	3	format_type
 missing_function	3	pg_stat_reset_single_table_counters
 missing_function	2	enum_first
+missing_function	2	pg_basetype
 missing_function	2	tt14f
+missing_function	1	array_in
 missing_function	1	fipshash
 missing_function	1	functest_s_14
 missing_function	1	pg_get_acl
@@ -322,7 +325,6 @@ refused_0a000	24	An array literal with explicit bounds is not supported
 refused_0a000	24	An option of a table constraint (INCLUDE, WITH, DEFERRABLE and the like) is not supported by the postgresql language
 refused_0a000	24	The function numrange(numeric, numeric) is not supported by the postgresql language
 refused_0a000	24	The type timetz is not supported by the postgresql language
-refused_0a000	24	arithmetic in a jsonpath is not supported by the postgresql language
 refused_0a000	23	The jsonpath method .datetime() in a jsonpath is not supported by the postgresql language
 refused_0a000	23	The operator &< is not supported by the postgresql language
 refused_0a000	23	XMLPARSE is not supported by the postgresql language
@@ -365,10 +367,12 @@ refused_0a000	17	The function jsonb_to_tsvector(unknown, jsonb, unknown) is not 
 refused_0a000	17	XMLELEMENT is not supported by the postgresql language
 refused_0a000	16	A table with no column is not supported by the postgresql language
 refused_0a000	16	ARRAY is not supported by the postgresql language
+refused_0a000	16	Arithmetic in a jsonpath is not supported by the postgresql language
 refused_0a000	16	CLUSTER is not supported by the postgresql language
 refused_0a000	16	The function pg_size_bytes(unknown) is not supported by the postgresql language
 refused_0a000	16	The function xpath(unknown, unknown) is not supported by the postgresql language
 refused_0a000	16	The jsonpath method .date() in a jsonpath is not supported by the postgresql language
+refused_0a000	15	A unary operator in a jsonpath is not supported by the postgresql language
 refused_0a000	15	DROP TEXT is not supported by the postgresql language
 refused_0a000	15	JSON is not supported by the postgresql language
 refused_0a000	15	The function xml_is_well_formed(unknown) is not supported by the postgresql language
@@ -459,6 +463,7 @@ refused_0a000	8	The function to_regrole(unknown) is not supported by the postgre
 refused_0a000	8	The type oid is not supported by the postgresql language
 refused_0a000	8	The type regrole is not supported by the postgresql language
 refused_0a000	8	This value cannot be written to the column "..." of type jsonb yet: it holds a MAP: only a JSON object can be stored in it, not an array or a scalar. A colum...
+refused_0a000	8	arithmetic in a jsonpath is not supported by the postgresql language
 refused_0a000	7	A construct of PostgreSQL is not supported by the postgresql language
 refused_0a000	7	A parenthesised query is not supported by the postgresql language
 refused_0a000	7	A row on the left of IN (SELECT ...) is not supported by the postgresql language
@@ -475,7 +480,6 @@ refused_0a000	7	The function pg_restore_relation_stats(unknown, unknown, unknown
 refused_0a000	7	The function regrole(unknown) is not supported by the postgresql language
 refused_0a000	7	The function to_regtype(unknown) is not supported by the postgresql language
 refused_0a000	7	The function ts_rewrite(unknown, text) is not supported by the postgresql language
-refused_0a000	7	The type regtype is not supported by the postgresql language
 refused_0a000	7	This clause of CREATE INDEX (INCLUDE, NULLS NOT DISTINCT or TABLESPACE) is not supported by the postgresql language
 refused_0a000	7	This option of an index column (COLLATE, NULLS FIRST or LAST, a qualified operator class or its parameters) is not supported by the postgresql language
 refused_0a000	6	A join alias (USING ... AS name) is not supported by the postgresql language
@@ -576,7 +580,6 @@ refused_0a000	4	The function websearch_to_tsquery(unknown) is not supported by t
 refused_0a000	4	The function width_bucket(integer, anyarray) is not supported by the postgresql language
 refused_0a000	4	The jsonpath method .ceiling() in a jsonpath is not supported by the postgresql language
 refused_0a000	4	The operator ~<~ is not supported by the postgresql language
-refused_0a000	4	The type name is not supported by the postgresql language
 refused_0a000	4	The type refcursor is not supported by the postgresql language
 refused_0a000	4	The type varbit is not supported by the postgresql language
 refused_0a000	3	A column list after SET NULL is not supported by the postgresql language
@@ -591,6 +594,7 @@ refused_0a000	3	A regclass of a relation of PostgreSQL's catalog is not supporte
 refused_0a000	3	A unique index with a WHERE clause is not supported by the postgresql language, because the engine would hold the key unique over every row
 refused_0a000	3	ALTER AGGREGATE is not supported by the postgresql language
 refused_0a000	3	ALTER FUNCTION is not supported by the postgresql language
+refused_0a000	3	An expression as a subscript in a jsonpath is not supported by the postgresql language
 refused_0a000	3	An index parameter that is not a whole number is not supported by the postgresql language
 refused_0a000	3	An index that names a column twice is not supported by the postgresql language
 refused_0a000	3	BIT VARYING is not supported by the postgresql language
@@ -1115,8 +1119,8 @@ refused_0a000	1	jsonb_object_agg(DISTINCT ...) is not supported
 refused_0a000	1	numeric ^ numeric with an exponent above n is supported only when the base is n, -n or n, or the result is too large or too small for numeric
 refused_0a000	1	unit "..." not supported for type date
 refused_other	246	cursor "..." does not exist
-refused_other	81	syntax error at or near "..." of jsonpath input
-refused_other	59	function does not exist
+refused_other	67	syntax error at or near "..." of jsonpath input
+refused_other	65	function does not exist
 refused_other	57	relation "..." does not exist
 refused_other	56	schema "..." does not exist
 refused_other	40	index "..." does not exist
