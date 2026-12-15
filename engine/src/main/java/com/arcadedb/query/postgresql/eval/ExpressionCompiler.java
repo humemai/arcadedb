@@ -2583,6 +2583,10 @@ public final class ExpressionCompiler {
     final TypeName name = e.type();
     if (isRegclass(name))
       return regclass("regclass", compile(e.operand()), true);
+    if (isCatalogType(name, "name"))
+      return nameCast(compile(e.operand()));
+    if (isCatalogType(name, "regtype"))
+      return regtypeCast(compile(e.operand()));
     final EnumTypes enumType = enumTypeOf(name);
     if (enumType != null)
       return enumCast(e, enumType);
@@ -2619,9 +2623,10 @@ public final class ExpressionCompiler {
         || (from.isNumber() && target.isNumber()) || (from == PgType.BOOL && target == PgType.INT4)
         || (from == PgType.INT4 && target == PgType.BOOL) || (from.isDateTime() && target.isDateTime());
     // the casts between these types that PostgreSQL 18 has and the language lacks (fork issue #203)
-    if (from.isInteger() && target == PgType.BYTEA || from == PgType.BYTEA && target.isInteger())
-      throw PostgreSQLEvaluationException.unsupported("A cast of " + from.displayName() + " to " + target.displayName()
-          + " is not supported by the postgresql language");
+    if (from.isInteger() && target == PgType.BYTEA)
+      throw PostgreSQLEvaluationException.unsupported("A cast of an integer to bytea is not supported by the postgresql language");
+    if (from == PgType.BYTEA && target.isInteger())
+      throw PostgreSQLEvaluationException.unsupported("A cast of bytea to an integer is not supported by the postgresql language");
     // text, and a string literal, is read by the input function of any type; another type has no cast to jsonb or bytea
     if (!possible || (target.isOpaque() && from != target && from != PgType.UNKNOWN && !from.isString() && !betweenJson))
       throw new PostgreSQLEvaluationException("42846", "cannot cast type " + from.displayName() + " to " + target.displayName());
@@ -2966,9 +2971,80 @@ public final class ExpressionCompiler {
 
   /** Whether a type name is {@code regclass}, bare or in {@code pg_catalog}, and no array of it. */
   private static boolean isRegclass(final TypeName name) {
+    return isCatalogType(name, "regclass");
+  }
+
+  /** Whether a type name is this type of {@code pg_catalog}, written bare or with the schema, and no array of it. */
+  private static boolean isCatalogType(final TypeName name, final String type) {
     final List<String> parts = name.name();
-    return name.arrayDimensions() == 0 && "regclass".equalsIgnoreCase(parts.get(parts.size() - 1))
+    return name.arrayDimensions() == 0 && type.equalsIgnoreCase(parts.get(parts.size() - 1))
         && (parts.size() == 1 || parts.size() == 2 && "pg_catalog".equals(parts.get(0)));
+  }
+
+  /** The longest {@code name} in bytes: PostgreSQL's NAMEDATALEN of 64 less the terminator. */
+  private static final int NAME_BYTES = 63;
+
+  /**
+   * {@code x::name} (fork issue #560): the text, cut to 63 bytes at a character boundary as PostgreSQL's {@code namein} does. Only
+   * text has a cast to {@code name}; any other type is {@code 42846}.
+   */
+  private Evaluable nameCast(final Evaluable operand) {
+    if (operand.type() != PgType.UNKNOWN && !operand.type().isString())
+      throw new PostgreSQLEvaluationException("42846", "cannot cast type " + operand.type().displayName() + " to name");
+    final Evaluable[] a = arguments("name", new Evaluable[] { operand }, PgType.TEXT);
+    return strictCall(PgType.TEXT, "name", a, v -> cutToNameLength((String) v[0]));
+  }
+
+  private static String cutToNameLength(final String text) {
+    if (text.getBytes(java.nio.charset.StandardCharsets.UTF_8).length <= NAME_BYTES)
+      return text;
+    int bytes = 0;
+    int end = 0;
+    while (end < text.length()) {
+      final int point = text.codePointAt(end);
+      final int width = new String(Character.toChars(point)).getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+      if (bytes + width > NAME_BYTES)
+        break;
+      bytes += width;
+      end += Character.charCount(point);
+    }
+    return text.substring(0, end);
+  }
+
+  /**
+   * {@code x::regtype} (fork issue #560): the name of a type of the language as PostgreSQL's {@code format_type} writes it
+   * ({@code 'int4'::regtype} is {@code integer}). The language has no OIDs, so the value is that name; a name that is no type is
+   * {@code 42704}, as in PostgreSQL.
+   */
+  private Evaluable regtypeCast(final Evaluable operand) {
+    if (operand.type() != PgType.UNKNOWN && !operand.type().isString())
+      throw PostgreSQLEvaluationException.unsupported("A regtype of a " + operand.type().displayName()
+          + " value is not supported: the language has no OIDs. Hint: Write the name of the type as text, as in 'integer'::regtype");
+    final Evaluable[] a = arguments("regtype", new Evaluable[] { operand }, PgType.TEXT);
+    return strictCall(PgType.TEXT, "regtype", a, v -> regtypeName((String) v[0]));
+  }
+
+  private static String regtypeName(final String written) {
+    String text = written.trim().toLowerCase(Locale.ROOT);
+    if (text.startsWith("pg_catalog."))
+      text = text.substring("pg_catalog.".length());
+    final boolean array = text.endsWith("[]");
+    if (array)
+      text = text.substring(0, text.length() - 2).trim();
+    final String shown;
+    switch (text) {
+    case "name", "regtype", "regclass", "double precision", "character varying", "timestamp without time zone",
+        "timestamp with time zone":
+      shown = text;
+      break;
+    default: {
+      final PgType type = text.isEmpty() || text.contains(".") || text.contains(" ") ? null : PgType.byName(List.of(text));
+      if (type == null || type == PgType.ARRAY)
+        throw new PostgreSQLEvaluationException("42704", "type \"" + written + "\" does not exist");
+      shown = type.displayName();
+    }
+    }
+    return array ? shown + "[]" : shown;
   }
 
   /**
@@ -4072,6 +4148,12 @@ public final class ExpressionCompiler {
       final PgType type = commonType(all, call.kind().name());
       if (type == PgType.JSON)
         throw new PostgreSQLEvaluationException("42883", "could not identify a comparison function for type json");
+      if (type == PgType.JSONB)
+        throw PostgreSQLEvaluationException.unsupported("GREATEST and LEAST of jsonb are not supported");
+      if (type == PgType.VECTOR)
+        throw PostgreSQLEvaluationException.unsupported("GREATEST and LEAST of vector are not supported");
+      if (type == PgType.BYTEA)
+        throw PostgreSQLEvaluationException.unsupported("GREATEST and LEAST of bytea are not supported");
       if (!Comparison.isComparable(type))
         throw PostgreSQLEvaluationException.unsupported(call.kind().name() + " of type " + type.displayName() + " is not supported");
       final Evaluable[] coerced = coerceAll(all, type, call.kind().name()).toArray(new Evaluable[0]);
@@ -4099,8 +4181,12 @@ public final class ExpressionCompiler {
       final LocalDateTime now = Casts.roundTimestamp(localTime(), precision(call));
       return new Evaluable.Node(PgType.TIMESTAMP, row -> now);
     }
+    case LOCALTIME:
+      throw PostgreSQLEvaluationException.unsupported("LOCALTIME is not supported by the postgresql language yet");
+    case CURRENT_TIME:
+      throw PostgreSQLEvaluationException.unsupported("CURRENT_TIME is not supported by the postgresql language yet");
     default:
-      throw PostgreSQLEvaluationException.unsupported(call.kind().name() + " is not supported by the postgresql language yet");
+      throw new IllegalStateException("No evaluation of " + call.kind());
     }
   }
 

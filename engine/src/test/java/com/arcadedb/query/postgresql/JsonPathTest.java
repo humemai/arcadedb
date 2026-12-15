@@ -209,4 +209,35 @@ class JsonPathTest extends TestHelper {
     assertThat(refusal("SELECT '\"\\u0000\"'::jsonpath")).startsWith("22P05 ");
     assertThat(refusal("SELECT '\"\\x00\"'::jsonpath")).startsWith("22P05 ");
   }
+
+  /** The subscripts that PostgreSQL 18.7 refuses when the path runs, and the parts of its expressions that stay refused (fork issue #566). */
+  @Test
+  void aSubscriptThatIsNoIntegerFailsWhenThePathRuns() {
+    assertThat(refusal("SELECT jsonb_path_query('[1]', 'lax $[10000000000000000]')"))
+        .isEqualTo("22033 jsonpath array subscript is out of integer range");
+    assertThat(refusal("SELECT jsonb_path_query('[1]', 'lax $[99999999999999999999999]')"))
+        .isEqualTo("22033 jsonpath array subscript is out of integer range");
+    assertThat(rows("SELECT jsonb '[1]' @? 'lax $[10000000000000000]'")).containsExactly("null");
+    assertThat(refusal("SELECT jsonb_path_query('[]', 'strict $[\"a\"]')"))
+        .isEqualTo("22033 jsonpath array subscript is not a single numeric value");
+    assertThat(rows("SELECT jsonb_path_query('[5,6]', 'lax $[1]')")).containsExactly("6");
+  }
+
+  @Test
+  void arithmeticAndExpressionSubscriptsAreRefusedWithAHint() {
+    for (final String path : new String[] { "-$", "+$", "-(3 + 1 % $)", "$.a + 1", "$[last ? (@.type() == \"string\")]" }) {
+      final String answer = refusal("SELECT jsonb_path_query('[1,2,3]', '" + path + "')");
+      assertThat(answer).as(path).startsWith("0A000 ").contains("is not supported by the postgresql language").contains("Hint: ");
+    }
+  }
+
+  /** The texts that PostgreSQL 18.7 refuses at input and that the language read before (fork issue #564). */
+  @Test
+  void anEmptyPathAndANumberWithALeadingZeroAreRefusedAtInput() {
+    assertThat(refusal("SELECT ''::jsonpath")).isEqualTo("22P02 invalid input syntax for type jsonpath: \"\"");
+    assertThat(refusal("SELECT '00'::jsonpath")).startsWith("42601 trailing junk after numeric literal at or near ");
+    assertThat(refusal("SELECT '0755'::jsonpath")).startsWith("42601 trailing junk after numeric literal at or near ");
+    assertThat(rows("SELECT jsonb_path_query('0.5', '$ ? (@ == 0.5)')")).containsExactly("0.5");
+    assertThat(rows("SELECT jsonb_path_exists('[0, 10]', '$[*] ? (@ == 10)')")).containsExactly("true");
+  }
 }

@@ -35,7 +35,13 @@ class PostgreSQLNameTypeTest extends PostgreSQLSideBySideTestBase {
   private static final List<String> QUERIES = List.of(
       "SELECT current_schema AS s, pg_typeof(0) AS t, pg_typeof(pg_typeof(0)) AS tt, pg_typeof('x'::text) AS tx",
       "SELECT to_regclass('f') AS r, to_regclass('missing') AS m, 'f'::regclass AS c, pg_typeof(to_regclass('f')) AS rt",
-      "SELECT pg_typeof(current_database()) AS d, pg_typeof(current_user) AS u, pg_typeof(current_schema) AS s");
+      "SELECT pg_typeof(current_database()) AS d, pg_typeof(current_user) AS u, pg_typeof(current_schema) AS s",
+      // the casts to name and regtype (fork issue #560)
+      "SELECT 'abc'::name AS n, pg_typeof('abc'::name) AS t, pg_typeof(current_user::name) AS u, 'abc'::name = 'abc' AS e",
+      "SELECT length(repeat('a', 100)::name::text) AS ascii, length(repeat('\u00e9', 40)::name::text) AS accents",
+      "SELECT 'int4'::regtype AS a, 'integer'::regtype AS b, 'varchar'::regtype AS c, 'timestamptz'::regtype AS d, "
+          + "'float8'::regtype AS e, 'pg_catalog.text'::regtype AS f, pg_typeof('int4'::regtype) AS t",
+      "SELECT 'text[]'::regtype AS a, 'name'::regtype AS b, 'REGCLASS'::regtype AS c, NULL::regtype AS d");
 
   @Test
   void nameAndRegTypesAnswerAsOnPostgreSql() throws Exception {

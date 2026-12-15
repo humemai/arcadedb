@@ -247,6 +247,7 @@ Fork issue [#390](https://github.com/humemai/arcadedb/issues/390), `JsonPathTest
 | --- | --- | --- |
 | Item methods (`.size()`, `.type()`, `.double()`, `.datetime()`, and the others), arithmetic, `**`, ranges (`[0 to 2]`), `like_regex`, `is unknown` | run | `0A000`, with what to write instead |
 | The type `jsonpath` | a type of its own | a type of its own (OID 4072, fork issue [#564](https://github.com/humemai/arcadedb/issues/564)): a cast, a column, and a parameter declared `jsonpath` check the path with the errors of PostgreSQL (`42601`). A path is shown as written, where PostgreSQL shows its normal form (`$.a` as `$."a"`). A `text` path is still taken where PostgreSQL wants `jsonpath`, so an agent that writes a string works |
+| Arithmetic and expressions in a path (`-$`, `$.a + 1`, `$[last ? (...)]`) | evaluated | `0A000` with a hint to compute in SQL; a string subscript and a subscript beyond the range of an integer fail when the path runs with `22033`, as in PostgreSQL (`JsonPathTest`, fork issue [#566](https://github.com/humemai/arcadedb/issues/566)) |
 | The `_tz` functions | run | `0A000` |
 | `jsonb_path_query`, `generate_series`, `jsonb_array_elements` and the other functions that return rows, beside another function that returns rows in a select list | run in step, the shorter padded with `NULL` | `0A000`: write one of them in `FROM` |
 
@@ -586,6 +587,7 @@ A statement that joins a view of `information_schema` with a relation of the cat
 | | PostgreSQL 18 | `postgresql` |
 | --- | --- | --- |
 | The value | an OID that prints as the name | the name as PostgreSQL prints it, and the type of the result column is `text`: the language has no OIDs, so `::oid` of it and a `regclass` of a number are `0A000` |
+| `'x'::name`, `'int4'::regtype` | `name` cut to 63 bytes; `regtype` an OID that prints as the type name | `name` is cut to 63 bytes at a character boundary, and `regtype` is the name that `format_type` writes (`integer`, `character varying`); both are the text value with the type name `name` or `regtype` (OIDs 19 and 2206 on the wire), an unknown type name is `42704`, and a value of another type is `42846` (`name`) or `0A000` (`regtype`). A column declared `name`, `regtype` or `regclass` is still refused (fork issue [#560](https://github.com/humemai/arcadedb/issues/560)) |
 | A relation of PostgreSQL's catalog (`pg_class`, `information_schema.tables`) | found | `0A000` in a statement of the language. A query that reads the catalog (`FROM pg_class`) finds it |
 | `obj_description('users'::regclass)` | the comment | `0A000`: `COMMENT ON` is refused, so there is no comment to read |
 
