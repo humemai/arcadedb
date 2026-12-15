@@ -43,6 +43,8 @@ import java.util.Set;
  * SQLSTATE {@code 42P19} and PostgreSQL's text.
  */
 final class RecursiveWithCheck {
+  private static final String HINT = "Put it on the query that reads the name: WITH RECURSIVE t AS (...) SELECT * FROM t ORDER BY ... LIMIT ...";
+
   private enum Context {
     OK, NON_RECURSIVE_TERM, SUBLINK, OUTER_JOIN, INTERSECT, EXCEPT
   }
@@ -87,11 +89,14 @@ final class RecursiveWithCheck {
     withs.context = Context.SUBLINK;
     withs.walk(wrapped);
     if (!set.orderBy().isEmpty())
-      throw new PostgreSQLFeatureNotSupportedException("ORDER BY in a recursive query is not implemented");
+      throw new PostgreSQLFeatureNotSupportedException("ORDER BY in a recursive query is not implemented",
+          HINT);
     if (set.offset() != null)
-      throw new PostgreSQLFeatureNotSupportedException("OFFSET in a recursive query is not implemented");
+      throw new PostgreSQLFeatureNotSupportedException("OFFSET in a recursive query is not implemented",
+          HINT);
     if (set.limit() != null)
-      throw new PostgreSQLFeatureNotSupportedException("LIMIT in a recursive query is not implemented");
+      throw new PostgreSQLFeatureNotSupportedException("LIMIT in a recursive query is not implemented",
+          HINT);
 
     final RecursiveWithCheck left = new RecursiveWithCheck(name, false);
     left.context = Context.NON_RECURSIVE_TERM;
