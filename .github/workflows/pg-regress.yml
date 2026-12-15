@@ -23,7 +23,9 @@
 #
 # A pull request that changes the harness, and every push to the prototype branch, runs its self-tests and the eight files of the syntax corpus,
 # with PostgreSQL on both sides and with ArcadeDB. The job fails when the harness fails, never because of a verdict of ArcadeDB. Start it by hand for
-# any other set of files ("all" for every file). Drop this file when anything goes upstream.
+# any other set of files ("all" for every file). "all" runs as parallel jobs, one per shard of files (fork issue #121): every file runs on
+# its own fresh databases, so a shard's verdicts do not depend on the others, and the job `merge` writes the folder that a one-job run writes.
+# Drop this file when anything goes upstream.
 name: PostgreSQL prototype - regression files
 
 on:
@@ -43,6 +45,10 @@ on:
         description: "Regression files, separated by commas, or all. Empty: the eight files of the syntax corpus"
         type: string
         default: ""
+      shards:
+        description: "Parallel jobs for files=all (ignored for any other set of files)"
+        type: string
+        default: "16"
 
 permissions:
   contents: read
@@ -86,17 +92,37 @@ jobs:
             echo "run=false" >> "$GITHUB_OUTPUT"
           fi
 
-  regress:
-    name: PostgreSQL regression files
+  # Splits the files into shards, one job each. Only a run of every file has more than one.
+  plan:
+    name: Plan the shards
     needs: gate
     if: ${{ needs.gate.outputs.run == 'true' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
+      order: ${{ steps.plan.outputs.order }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: plan
+        env:
+          FILES: ${{ inputs.files }}
+          SHARDS: ${{ inputs.shards || '16' }}
+        run: .github/scripts/pg_regress_plan.sh "$FILES" "$SHARDS"
+
+  regress:
+    name: PostgreSQL regression files, shard ${{ matrix.shard.index }}
+    needs: plan
+    runs-on: ubuntu-latest
     timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
     permissions:
       contents: read
-      issues: write
     env:
-      PGREGRESS_FILES: ${{ inputs.files }}
+      PGREGRESS_FILES: ${{ matrix.shard.files }}
       PGREGRESS_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -108,12 +134,60 @@ jobs:
         id: build
         run: ./mvnw install -DskipTests --batch-mode --errors --show-version -pl e2e -am
 
+      # the self-tests run in the first shard only
       - name: Self-tests, and the files with PostgreSQL on both sides
-        run: .github/scripts/pg_regress.sh --skip-build --self-test --subject postgresql "$PGREGRESS_FILES"
+        run: |
+          if [ "${{ matrix.shard.index }}" = 0 ]; then self=--self-test; else self=; fi
+          .github/scripts/pg_regress.sh --skip-build $self --subject postgresql "$PGREGRESS_FILES"
 
       - name: The files on ArcadeDB
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: .github/scripts/pg_regress.sh --skip-build --subject arcadedb "$PGREGRESS_FILES"
+
+      - name: Upload the verdicts of the shard
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pgregress-shard-${{ matrix.shard.index }}
+          path: e2e/target/pgregress/
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload the test reports of a red shard
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pgregress-test-reports-${{ matrix.shard.index }}
+          path: e2e/target/failsafe-reports/*
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Where the Maven files came from
+        if: always()
+        run: bash .github/scripts/pg_maven_report.sh
+
+  # Puts the shards together: the artifact `pgregress-results` is the folder of a one-job run, the input of pg_regress_page.py.
+  merge:
+    name: Merge the shards
+    needs: [plan, regress]
+    if: ${{ always() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: pgregress-shard-*
+          path: shards
+
+      - name: Merge
+        env:
+          ORDER: ${{ needs.plan.outputs.order }}
+        run: python3 .github/scripts/pg_regress_merge.py e2e/target/pgregress "$ORDER" shards/pgregress-shard-*
 
       - name: Counts of the run
         if: always()
@@ -136,19 +210,6 @@ jobs:
           path: e2e/target/pgregress/
           if-no-files-found: warn
           retention-days: 30
-
-      - name: Upload the test reports of a red run
-        if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: pgregress-test-reports
-          path: e2e/target/failsafe-reports/*
-          if-no-files-found: ignore
-          retention-days: 7
-
-      - name: Where the Maven files came from
-        if: always()
-        run: bash .github/scripts/pg_maven_report.sh
 
       - name: Open or update the issue of this workflow
         if: ${{ failure() && github.event_name != 'pull_request' }}
