@@ -44,7 +44,7 @@ class PgRegressSelfIT {
   private static final String FILE       = "self_test";
   private static final int    STATEMENTS = 27;
   private static final String RULES      = "self_test_rules";
-  private static final int    RULE_STATEMENTS = 79;
+  private static final int    RULE_STATEMENTS = 88;
 
   private static RegressServer first;
   private static RegressServer second;
@@ -263,6 +263,11 @@ class PgRegressSelfIT {
         .isEqualTo(RegressJudge.Verdict.PASSED);
     assertThat(line(result, "after_timezone").verdict()).as(RegressReport.line(line(result, "after_timezone")))
         .isEqualTo(RegressJudge.Verdict.PASSED);
+    // SET LOCAL TIME ZONE lasts to the end of the transaction, and outside a transaction block it has no effect (fork issue #567)
+    for (final String label : List.of("under_set_local_first", "under_set_local_second", "after_set_local_commit",
+        "set_local_outside_block"))
+      assertThat(line(result, label).verdict()).as(RegressReport.line(line(result, label)))
+          .isEqualTo(RegressJudge.Verdict.PASSED);
     assertBlocked(line(result, "under_session_read_only"), "default_transaction_read_only");
     assertJudged(line(result, "after_session_read_write"));
     assertBlocked(line(result, "writes_ruled"), "the language refused the rule");
