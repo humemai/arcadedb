@@ -28,6 +28,7 @@ import com.arcadedb.event.AfterRecordUpdateListener;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.query.postgresql.PostgreSQLErrors;
 import com.arcadedb.query.postgresql.PostgreSQLQueryEngine;
+import com.arcadedb.query.postgresql.SessionTimeZone;
 import com.arcadedb.query.postgresql.catalog.EnumTypes;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.catalog.Sequences;
@@ -129,6 +130,9 @@ final class RegressArcade implements RegressSubject {
     });
   }
 
+  /** The {@code TimeZone} of the session of the server, {@code null} while the file has not set one. */
+  private volatile String timeZone;
+
   private Database database() {
     return side.database();
   }
@@ -219,7 +223,21 @@ final class RegressArcade implements RegressSubject {
     open();
   }
 
+  @Override
+  public void timeZone(final String value) {
+    timeZone = value;
+  }
+
   private Answer run(final RegressPsql.Send send) {
+    // as the Postgres wire does before each statement: the time zone of the session is a setting of the thread (fork issue #614)
+    try {
+      if (timeZone == null)
+        SessionTimeZone.clear();
+      else
+        SessionTimeZone.set(timeZone);
+    } catch (final Throwable t) {
+      return failure(t);
+    }
     final Object[] parameters = send.parameters() == null ? new Object[0] : send.parameters().toArray();
     // The values of \bind travel in a Bind, and one with another number of values than the statement has parameters is refused
     // before anything runs. The wire does that (fork issue #204), and the harness calls the engine without it

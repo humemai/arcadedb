@@ -328,6 +328,8 @@ final class RegressRun {
     });
     final Supplier<String> sameData = () -> data[0] == null ? "" : data[0];
     final Set<String> changed = database.changesAfter(sql);
+    if (mayChangeTimeZone(word, tokens))
+      followTimeZone(database, subject);
     final RegressSubject.Answer expected = executed.answer();
     if (expected.failed())
       result.serverErrors++;
@@ -417,8 +419,8 @@ final class RegressRun {
   private static final java.util.regex.Pattern SETS_AN_ANSWER = java.util.regex.Pattern.compile(
       "^set (?:session |local )?(extra_float_digits|datestyle|intervalstyle|standard_conforming_strings|bytea_output"
           + "|escape_string_warning|lc_numeric|lc_time|lc_monetary|default_transaction_read_only|transaction_read_only"
-          + "|time zone|timezone)\\b");
-  private static final java.util.regex.Pattern RESETS = java.util.regex.Pattern.compile("^reset (?:session )?(time zone|\\S+)");
+          + ")\\b");
+  private static final java.util.regex.Pattern RESETS = java.util.regex.Pattern.compile("^reset (?:session )?(\\S+)");
   private static final java.util.regex.Pattern SESSION_READ_ONLY = java.util.regex.Pattern
       .compile("^set session characteristics as transaction(?: .*)? read only\\b.*");
   private static final java.util.regex.Pattern SESSION_READ_WRITE = java.util.regex.Pattern
@@ -441,16 +443,35 @@ final class RegressRun {
       result.refusedDefinitions.add(defines.group(1));
     final java.util.regex.Matcher sets = SETS_AN_ANSWER.matcher(normalized);
     if (sets.find())
-      result.refusedSettings.add(settingName(sets.group(1)));
+      result.refusedSettings.add(sets.group(1));
     else if (SESSION_READ_ONLY.matcher(normalized).matches())
       result.refusedSettings.add(DEFAULT_READ_ONLY);
     else if (normalized.matches("^(?:begin|start transaction|set transaction)(?: transaction)?(?: .*)? read only\\b.*"))
       result.refusedSettings.add(READ_ONLY_TRANSACTION);
   }
 
-  /** @return the one name of a setting that has two spellings: {@code TIME ZONE} is {@code timezone} (fork issue #614) */
-  private static String settingName(final String name) {
-    return name.equals("time zone") ? "timezone" : name;
+  /**
+   * Whether a statement can change the {@code TimeZone} of the server's session: a {@code SET}, {@code RESET}, or {@code DISCARD},
+   * the end of a transaction (which takes back a {@code SET LOCAL} or a rolled back {@code SET}), or a text that names the
+   * setting, as {@code set_config('timezone', ...)} does (fork issue #614).
+   */
+  private static boolean mayChangeTimeZone(final String word, final List<RegressSql.Token> tokens) {
+    if (Set.of("set", "reset", "discard", "commit", "end", "rollback", "abort").contains(word))
+      return true;
+    final String normalized = RegressSql.normalized(tokens);
+    return normalized.contains("timezone") || normalized.contains("time zone");
+  }
+
+  /**
+   * Gives the side under test the time zone of the server's session, as the Postgres wire gives it to the language before each
+   * statement ({@code SessionTimeZone.set}), read from the server so that {@code SET TimeZone}, {@code SET TIME ZONE},
+   * {@code RESET}, and {@code SET LOCAL} need no reading here (fork issue #614). {@code SHOW TimeZone} spells a value in a form
+   * that {@code TimeZoneSetting} reads.
+   */
+  private static void followTimeZone(final RegressDatabase database, final RegressSubject subject) {
+    final RegressSubject.Answer shown = database.peek("SHOW TimeZone");
+    if (shown != null && shown.rows() != null && !shown.rows().isEmpty())
+      subject.timeZone(String.valueOf(shown.rows().get(0).get(0)));
   }
 
   /**
@@ -544,7 +565,7 @@ final class RegressRun {
       return null;
     }
     final java.util.regex.Matcher resets = RESETS.matcher(normalized);
-    if (resets.find() && refused.remove(settingName(resets.group(1))))
+    if (resets.find() && refused.remove(resets.group(1)))
       return null;
     // READ WRITE as the default of the session ends a read only one (fork issue #618)
     if (SESSION_READ_WRITE.matcher(normalized).matches()) {

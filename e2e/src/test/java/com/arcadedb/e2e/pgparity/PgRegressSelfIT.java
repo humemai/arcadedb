@@ -257,10 +257,12 @@ class PgRegressSelfIT {
     assertBlocked(line(result, "under_refused_set"), "datestyle");
     assertJudged(line(result, "RESET datestyle"));
     assertJudged(line(result, "after_reset"));
-    // a time zone that was refused (fork issue #614), a read only default of the session (fork issue #618), and a write to a table
+    // a time zone that the language refuses but the harness gives it as the wire does (fork issue #614), a read only default of the session (fork issue #618), and a write to a table
     // whose rule the language refused, which the plan of a WITH does not show as a write (fork issue #619)
-    assertBlocked(line(result, "under_timezone"), "timezone");
-    assertJudged(line(result, "after_timezone"));
+    assertThat(line(result, "under_timezone").verdict()).as(RegressReport.line(line(result, "under_timezone")))
+        .isEqualTo(RegressJudge.Verdict.PASSED);
+    assertThat(line(result, "after_timezone").verdict()).as(RegressReport.line(line(result, "after_timezone")))
+        .isEqualTo(RegressJudge.Verdict.PASSED);
     assertBlocked(line(result, "under_session_read_only"), "default_transaction_read_only");
     assertJudged(line(result, "after_session_read_write"));
     assertBlocked(line(result, "writes_ruled"), "the language refused the rule");
