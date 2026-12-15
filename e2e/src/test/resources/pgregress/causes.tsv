@@ -37,6 +37,9 @@ set_returning_in_select	554	-	-	tsrf|join	set-returning|row counts differ	-	A se
 sequence_values	561	-	-	sequence	-	-	A sequence made by `serial` answers other values than PostgreSQL after DDL on its table
 nested_array_values	568	-	-	arrays	got \[\[\[	-	An array of arrays answers as a nested list where PostgreSQL answers `{{...}}` text
 to_char_format	562	-	-	numeric|int8|float8|text|numerology	^rows differ	to_char	`to_char` of a number answers other text than PostgreSQL
+jsonpath_text	612	-	-	jsonpath|jsonpath_encoding	-	::jsonpath	A `jsonpath` value reads back as the text that was written, not as PostgreSQL's canonical text
+recursive_shape	613	-	-	with	-	(?i)recursive	A `WITH RECURSIVE` query that PostgreSQL refuses with `42P19` answers `42P01` or succeeds
+set_timezone_refused	614	-	-	timestamptz	-	now\(\)	A refused `SET TimeZone` is not a refused setting for the harness, so later statements count as wrong
 other_error_code	557	-	-	-	^another SQLSTATE	-	Another SQLSTATE than PostgreSQL's where both refuse (one-off differences, to split)
 other_accepted	559	-	-	-	^succeeds where	-	A statement that PostgreSQL refuses succeeds (one-off differences, to split)
 other_rows	550	-	-	-	^(rows differ|row counts differ|column names differ|column types differ|the rows|table .* differs)	-	Another answer than PostgreSQL's for a single statement (one-off differences, to split)

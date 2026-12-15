@@ -2,7 +2,7 @@ file	failure	statements	passed	refused_0a000	refused_other	wrong	blocked	out_of_
 test_setup		71	19	15	0	0	32	5	0	11	0
 boolean		98	84	14	0	0	0	0	0	1	0
 char		32	0	13	0	0	19	0	0	0	0
-name		40	0	21	0	0	19	0	0	0	0
+name		40	2	19	0	0	19	0	0	0	0
 varchar		22	0	3	0	0	19	0	0	0	0
 text		74	58	14	0	2	0	0	1	0	0
 int2		76	67	9	0	0	0	0	36	0	0
@@ -67,7 +67,7 @@ create_misc		88	0	1	0	0	86	1	0	0	0
 create_operator		115	44	60	1	0	8	2	0	0	0
 create_procedure		107	12	40	0	0	55	0	10	8	0
 create_table		335	36	82	4	1	196	16	11	23	0
-create_type		95	2	39	0	0	22	32	0	3	0
+create_type		95	2	36	3	0	22	32	0	3	0
 create_schema		27	0	24	0	0	3	0	0	3	0
 create_index		696	139	153	19	1	279	105	93	26	0
 create_index_spgist		202	32	30	0	0	60	80	48	0	0
@@ -96,7 +96,7 @@ select_distinct		101	35	41	0	0	10	15	8	0	0
 select_distinct_on		23	10	2	0	0	4	7	1	0	0
 select_implicit		44	4	1	0	0	39	0	4	0	0
 select_having		23	0	1	0	0	22	0	0	0	0
-subselect		361	127	54	7	0	70	103	75	2	0
+subselect		361	129	52	7	0	70	103	75	2	0
 union		198	68	65	0	0	21	44	38	0	0
 case		64	46	7	1	1	6	3	0	0	0
 join		1022	364	192	12	4	115	335	226	0	0
@@ -186,11 +186,11 @@ indirect_toast		28	3	7	0	0	16	2	6	3	0
 equivclass		96	3	27	0	0	29	37	0	0	0
 alter_column_type		215	50	52	3	15	91	4	13	0	0
 json		470	87	249	0	2	130	2	12	0	0
-jsonb		1098	638	259	6	6	184	5	215	6	0
+jsonb		1098	639	259	6	5	184	5	215	6	0
 json_encoding		44	34	8	2	0	0	0	0	4	0
-jsonpath		224	42	48	52	82	0	0	0	0	0
+jsonpath		224	45	50	50	79	0	0	0	0	0
 jsonpath_encoding		32	22	2	0	8	0	0	0	4	0
-jsonb_jsonpath		836	118	397	26	7	288	0	0	0	0
+jsonb_jsonpath		836	121	413	14	0	288	0	0	0	0
 sqljson		233	10	178	0	0	18	27	0	10	0
 sqljson_queryfuncs		356	10	278	0	1	66	1	2	1	0
 sqljson_jsontable		133	5	92	0	0	29	7	4	12	0
@@ -199,14 +199,14 @@ limit		80	32	4	10	0	26	8	7	5	0
 plpgsql		941	35	242	2	0	656	6	15	0	0
 copy2		284	92	94	0	0	98	0	113	62	0
 temp		207	101	41	5	2	53	5	37	4	0
-domain		482	10	99	2	0	365	6	1	4	0
+domain		482	10	97	4	0	365	6	1	4	0
 rangefuncs		428	47	77	36	1	243	24	21	0	0
 prepare		33	0	18	0	0	7	8	0	0	0
 conversion		65	16	14	0	0	32	3	0	3	0
 truncate		193	44	10	0	1	138	0	13	0	0
 alter_table		1778	527	280	24	8	869	70	272	85	0
 sequence		261	112	29	5	32	81	2	4	4	0
-polymorphism		423	17	147	0	0	255	4	8	3	0
+polymorphism		423	16	145	1	2	255	4	8	3	0
 rowtypes		294	36	108	0	1	129	20	44	0	0
 returning		149	24	14	1	0	86	24	23	1	0
 largeobject		127	13	2	0	0	103	9	0	27	0
@@ -223,7 +223,7 @@ partition_info		73	3	45	0	0	17	8	1	0	0
 tuplesort		108	21	16	28	0	27	16	3	1	0
 explain		60	4	18	0	0	38	0	1	0	0
 memoize		87	11	30	0	0	39	7	0	0	0
-stats		475	118	154	3	0	49	151	32	66	1
+stats		475	119	154	3	0	49	150	32	66	1
 predicate		42	15	1	0	0	4	22	0	0	0
 numa		2	0	1	0	0	0	1	0	3	1
 attribute_version		107	11	26	11	2	49	8	1	4	0
