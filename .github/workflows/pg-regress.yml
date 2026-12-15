@@ -187,7 +187,10 @@ jobs:
       - name: Merge
         env:
           ORDER: ${{ needs.plan.outputs.order }}
-        run: python3 .github/scripts/pg_regress_merge.py e2e/target/pgregress "$ORDER" shards/pgregress-shard-*
+        run: |
+          # download-artifact puts one artifact straight into the path and several into a folder each (a run of one shard)
+          if [ -d shards/arcadedb ]; then dirs=(shards); else dirs=(shards/pgregress-shard-*); fi
+          python3 .github/scripts/pg_regress_merge.py e2e/target/pgregress "$ORDER" "${dirs[@]}"
 
       - name: Counts of the run
         if: always()

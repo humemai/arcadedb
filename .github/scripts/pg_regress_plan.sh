@@ -15,6 +15,8 @@
 # limitations under the License.
 #
 # SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+# SPDX-License-Identifier: Apache-2.0
+#
 
 # Fork only (humemai/arcadedb, fork issue #121): splits the files of a regression run into shards that run as parallel CI jobs.
 #

@@ -15,6 +15,8 @@
 # limitations under the License.
 #
 # SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+# SPDX-License-Identifier: Apache-2.0
+#
 
 """Merges the shards of one run of the regression harness into the folder that a one-job run writes.
 
