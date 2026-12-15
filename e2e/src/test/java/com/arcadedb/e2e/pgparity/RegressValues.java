@@ -28,6 +28,7 @@ import java.time.DateTimeException;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeFormatterBuilder;
@@ -219,7 +220,7 @@ final class RegressValues {
   }
 
   private static final Pattern SERVER_INSTANT = Pattern
-      .compile("(\\d{4}-\\d\\d-\\d\\d) (\\d\\d:\\d\\d:\\d\\d(?:\\.\\d+)?)([+-]\\d\\d(?::\\d\\d(?::\\d\\d)?)?)");
+      .compile("(\\d{4,})-(\\d\\d-\\d\\d) (\\d\\d:\\d\\d:\\d\\d(?:\\.\\d+)?)([+-]\\d\\d(?::\\d\\d(?::\\d\\d)?)?)( BC)?");
 
   /**
    * A {@code timestamptz} of the server, written in the zone of its session, as the instant it names, which is what the engine API
@@ -229,8 +230,13 @@ final class RegressValues {
     final Matcher matcher = SERVER_INSTANT.matcher(text);
     if (!matcher.matches())
       return text;
-    return LocalDateTime.parse(matcher.group(1) + "T" + matcher.group(2))
-        .atOffset(ZoneOffset.of(matcher.group(3))).toInstant().toString();
+    // the server writes a year before 1 as its number of years before Christ and BC after the offset: 1 BC is the year 0 of the
+    // calendar that the engine API holds
+    final int year = Integer.parseInt(matcher.group(1));
+    final String day = matcher.group(2);
+    return LocalDateTime.of(LocalDate.of(matcher.group(5) == null ? year : 1 - year, Integer.parseInt(day.substring(0, 2)),
+        Integer.parseInt(day.substring(3))), LocalTime.parse(matcher.group(3))).atOffset(ZoneOffset.of(matcher.group(4)))
+        .toInstant().toString();
   }
 
   /** A {@code timestamptz} of the engine, as the text of its instant; text that is no instant stays the text. */
