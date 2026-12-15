@@ -112,6 +112,15 @@ public final class Jsonb {
     return json == JSONObject.NULL ? Scalar.NULL : new Scalar(json);
   }
 
+  /**
+   * The text of a {@code timestamptz} with its offset as PostgreSQL writes it into JSON: always hours and minutes ({@code -08:00},
+   * {@code +10:30}), where the text of the type has only the hours when the minutes are zero ({@code -08}).
+   */
+  private static String withMinutes(final String text) {
+    final int sign = Math.max(text.lastIndexOf('+'), text.lastIndexOf('-'));
+    return text.indexOf(':', sign) < 0 ? text + ":00" : text;
+  }
+
   /** {@code -> text}: the member of an object with the name, SQL {@code NULL} when there is none. */
   static Object field(final Object document, final String name) {
     return view(document) instanceof Map<?, ?> map && map.containsKey(name) ? wrap(map.get(name)) : null;
@@ -124,6 +133,18 @@ public final class Jsonb {
   /** The element of an array that a subscript names, SQL NULL for any other value: a scalar is no array to a subscript. */
   static Object subscriptElement(final Object document, final long index) {
     return view(document) instanceof List<?> ? element(document, index) : null;
+  }
+
+  /**
+   * The member of an object that a text subscript names, and for an array the element at the integer that the text spells (a
+   * text that is no integer gives SQL NULL), as {@code jsonb_get_element} reads it. A scalar is no array to a subscript.
+   */
+  static Object subscriptName(final Object document, final String name) {
+    if (view(document) instanceof List<?>) {
+      final Integer index = index(name);
+      return index == null ? null : element(document, index);
+    }
+    return field(document, name);
   }
 
   static Object element(final Object document, final long index) {
@@ -619,7 +640,7 @@ public final class Jsonb {
     case TIMESTAMP:
       return Casts.toText(value, type).replace(' ', 'T');
     case TIMESTAMPTZ:
-      return Casts.toText(value, type).replace(' ', 'T') + ":00";
+      return withMinutes(Casts.toText(value, type).replace(' ', 'T'));
     case BYTEA:
       return "\\x" + HexFormat.of().formatHex(ValueInput.toBytes(value));
     case ARRAY: {
