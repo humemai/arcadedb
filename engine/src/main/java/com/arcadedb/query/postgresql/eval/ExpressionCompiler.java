@@ -983,6 +983,12 @@ public final class ExpressionCompiler {
       if (base.type() == PgType.JSONB && (index.type() == PgType.INT2 || index.type() == PgType.INT4))
         return strictCall(PgType.JSONB, new Evaluable[] { base, index },
             v -> Jsonb.subscriptElement(v[0], ((Number) v[1]).longValue()));
+      // a text subscript names a member of an object, and for an array the element at the integer it spells (fork issue #567)
+      if (base.type() == PgType.JSONB && (index.type().isString() || index.type() == PgType.UNKNOWN)) {
+        final Evaluable name = implicit(index, PgType.TEXT);
+        if (name != null)
+          return strictCall(PgType.JSONB, new Evaluable[] { base, name }, v -> Jsonb.subscriptName(v[0], (String) v[1]));
+      }
       return jsonbAccess(Expression.BinaryOperator.JSON_FIELD, base, index);
     }
     if (base.type() == PgType.ARRAY) {
@@ -2876,8 +2882,8 @@ public final class ExpressionCompiler {
           for (int i = 0; i < values.length; i++) {
             final Object value = values[i].eval(row);
             allNull &= value == null;
-            out.put(columns.get(i).value(),
-                value == null ? JSONObject.NULL : Jsonb.of(value, values[i].type(), values[i].typeName()));
+            // a member that is the JSON null is the Java null, as everywhere else in a jsonb value (fork issue #567)
+            out.put(columns.get(i).value(), value == null ? null : Jsonb.of(value, values[i].type(), values[i].typeName()));
           }
           if (allNull)
             throw PostgreSQLEvaluationException.unsupported("A whole row of \"" + relation + "\" whose columns are all NULL is not"
