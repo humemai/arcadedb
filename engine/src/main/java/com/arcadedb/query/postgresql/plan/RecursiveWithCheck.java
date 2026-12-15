@@ -1,0 +1,277 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.query.postgresql.plan;
+
+import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
+import com.arcadedb.query.postgresql.ast.Expression;
+import com.arcadedb.query.postgresql.ast.SelectStatement;
+import com.arcadedb.query.postgresql.ast.SetOperationStatement;
+import com.arcadedb.query.postgresql.ast.Statement;
+import com.arcadedb.query.postgresql.ast.TableReference;
+import com.arcadedb.query.postgresql.ast.WithStatement;
+import com.arcadedb.query.postgresql.ast.WriteStatement;
+import com.arcadedb.query.postgresql.eval.ExpressionCompiler;
+import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
+
+import java.lang.reflect.RecordComponent;
+import java.util.ArrayDeque;
+import java.util.Deque;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+
+/**
+ * The well-formedness rules of a {@code WITH RECURSIVE} item, as PostgreSQL 18 checks them in {@code checkWellFormedRecursion} of
+ * {@code parse_cte.c} (fork issue #613): an item that reads its own name has the form {@code non_recursive_term UNION [ALL]
+ * recursive_term}, reads the name once and only in a place where the rows of the last round can stand for it. Each refusal has
+ * SQLSTATE {@code 42P19} and PostgreSQL's text.
+ */
+final class RecursiveWithCheck {
+  private static final String HINT = "Put it on the query that reads the name: WITH RECURSIVE t AS (...) SELECT * FROM t ORDER BY ... LIMIT ...";
+
+  private enum Context {
+    OK, NON_RECURSIVE_TERM, SUBLINK, OUTER_JOIN, INTERSECT, EXCEPT
+  }
+
+  private final String             name;
+  private final boolean            detect;
+  private final Deque<Set<String>> inner = new ArrayDeque<>();
+  private       Context            context = Context.OK;
+  private       int                references;
+
+  private RecursiveWithCheck(final String name, final boolean detect) {
+    this.name = name;
+    this.detect = detect;
+  }
+
+  /**
+   * Checks one item of a {@code WITH RECURSIVE}.
+   *
+   * @return {@code true} when the item reads its own name (it is a recursive query and passed the checks), {@code false} when it
+   * does not (it is an ordinary query)
+   */
+  static boolean check(final WithStatement.Cte definition) {
+    final String name = definition.name().value();
+    final RecursiveWithCheck finder = new RecursiveWithCheck(name, true);
+    finder.walk(definition.query());
+    if (finder.references == 0)
+      return false;
+
+    Statement core = definition.query();
+    List<WithStatement.Cte> wrapped = List.of();
+    if (core instanceof WithStatement with) {
+      wrapped = with.ctes();
+      core = with.body();
+    }
+    if (core instanceof WriteStatement)
+      throw invalid("recursive query \"" + name + "\" must not contain data-modifying statements");
+    if (!(core instanceof SetOperationStatement set) || set.kind() != SetOperationStatement.Kind.UNION)
+      throw invalid("recursive query \"" + name + "\" does not have the form non-recursive-term UNION [ALL] recursive-term");
+
+    // PostgreSQL insists that a WITH on top of the UNION does not read the name, and says so before it looks at the terms
+    final RecursiveWithCheck withs = new RecursiveWithCheck(name, false);
+    withs.context = Context.SUBLINK;
+    withs.walk(wrapped);
+    if (!set.orderBy().isEmpty())
+      throw new PostgreSQLFeatureNotSupportedException("ORDER BY in a recursive query is not implemented",
+          HINT);
+    if (set.offset() != null)
+      throw new PostgreSQLFeatureNotSupportedException("OFFSET in a recursive query is not implemented",
+          HINT);
+    if (set.limit() != null)
+      throw new PostgreSQLFeatureNotSupportedException("LIMIT in a recursive query is not implemented",
+          HINT);
+
+    final RecursiveWithCheck left = new RecursiveWithCheck(name, false);
+    left.context = Context.NON_RECURSIVE_TERM;
+    left.walk(set.left());
+    final RecursiveWithCheck right = new RecursiveWithCheck(name, false);
+    right.walk(set.right());
+    noAggregates(set.right());
+    return true;
+  }
+
+  /** An aggregate in the select list or the {@code HAVING} of the recursive term, which runs once for each round. */
+  private static void noAggregates(final Statement term) {
+    if (term instanceof SetOperationStatement set) {
+      noAggregates(set.left());
+      noAggregates(set.right());
+    } else if (term instanceof WithStatement with) {
+      noAggregates(with.body());
+    } else if (term instanceof SelectStatement select) {
+      final RecursiveWithCheck aggregates = new RecursiveWithCheck("", true);
+      aggregates.findAggregates = true;
+      aggregates.walk(select.items());
+      aggregates.walk(select.having());
+      if (aggregates.aggregate)
+        throw invalid("aggregate functions are not allowed in a recursive query's recursive term");
+    }
+  }
+
+  private       boolean            findAggregates;
+  private       boolean            aggregate;
+
+  private static PostgreSQLEvaluationException invalid(final String message) {
+    return new PostgreSQLEvaluationException("42P19", message);
+  }
+
+  private void reference(final TableReference.Table table) {
+    if (table.name().size() != 1 || !table.name().get(0).value().equals(name))
+      return;
+    for (final Set<String> names : inner)
+      if (names.contains(name))
+        return;
+    if (detect) {
+      references++;
+      return;
+    }
+    if (context != Context.OK)
+      throw invalid("recursive reference to query \"" + name + "\" must not appear within " + switch (context) {
+        case NON_RECURSIVE_TERM -> "its non-recursive term";
+        case SUBLINK -> "a subquery";
+        case OUTER_JOIN -> "an outer join";
+        case INTERSECT -> "INTERSECT";
+        default -> "EXCEPT";
+      });
+    if (++references > 1)
+      throw invalid("recursive reference to query \"" + name + "\" must not appear more than once");
+  }
+
+  /** Walks a node as PostgreSQL's walker does, the nodes that change what a reference means first, the rest through their parts. */
+  private void walk(final Object node) {
+    if (node == null)
+      return;
+    if (node instanceof List<?> list) {
+      for (final Object element : list)
+        walk(element);
+    } else if (node instanceof TableReference.Table table) {
+      reference(table);
+    } else if (node instanceof Expression.FunctionCall call && findAggregates && ExpressionCompiler.isAggregate(call)
+        && call.over() == null) {
+      aggregate = true;
+    } else if (findAggregates && (node instanceof Statement)) {
+      // an aggregate of a subquery belongs to the subquery
+    } else if (node instanceof WithStatement with) {
+      walkWith(with);
+    } else if (node instanceof SetOperationStatement set && !detect && context == Context.OK) {
+      walkSetOperation(set);
+    } else if (node instanceof TableReference.Join join && !detect) {
+      walkJoin(join);
+    } else if (node instanceof Expression.Exists exists && !detect) {
+      sublink(exists.query(), null);
+    } else if (node instanceof Expression.ScalarSubquery scalar && !detect) {
+      sublink(scalar.query(), null);
+    } else if (node instanceof Expression.InSubquery in && !detect) {
+      sublink(in.query(), in.operand());
+    } else if (node instanceof Record record) {
+      for (final RecordComponent component : record.getClass().getRecordComponents())
+        try {
+          walk(component.getAccessor().invoke(record));
+        } catch (final ReflectiveOperationException e) {
+          throw new IllegalStateException("cannot read " + component.getName() + " of " + record.getClass().getName(), e);
+        }
+    }
+  }
+
+  /** A subquery of an expression is independent of the place it stands in: a reference in it is never allowed. */
+  private void sublink(final Statement query, final Expression operand) {
+    final Context saved = context;
+    context = Context.SUBLINK;
+    walk(query);
+    context = saved;
+    walk(operand);
+  }
+
+  private void walkWith(final WithStatement with) {
+    final Set<String> names = new HashSet<>();
+    if (with.recursive()) {
+      // every name is visible to every item and to the body
+      for (final WithStatement.Cte cte : with.ctes())
+        names.add(cte.name().value());
+      inner.push(names);
+      for (final WithStatement.Cte cte : with.ctes())
+        walk(cte.query());
+    } else {
+      // a name is visible to the items after it and to the body
+      inner.push(names);
+      for (final WithStatement.Cte cte : with.ctes()) {
+        walk(cte.query());
+        names.add(cte.name().value());
+      }
+    }
+    walk(with.body());
+    inner.pop();
+  }
+
+  private void walkSetOperation(final SetOperationStatement set) {
+    final Context saved = context;
+    switch (set.kind()) {
+    case UNION -> {
+      walk(set.left());
+      walk(set.right());
+    }
+    case INTERSECT -> {
+      if (set.all())
+        context = Context.INTERSECT;
+      walk(set.left());
+      walk(set.right());
+    }
+    case EXCEPT -> {
+      if (set.all())
+        context = Context.EXCEPT;
+      walk(set.left());
+      context = Context.EXCEPT;
+      walk(set.right());
+    }
+    }
+    context = saved;
+    walk(set.orderBy());
+    walk(set.limit());
+    walk(set.offset());
+  }
+
+  private void walkJoin(final TableReference.Join join) {
+    final Context saved = context;
+    final Context outer = saved == Context.OK ? Context.OUTER_JOIN : saved;
+    switch (join.type()) {
+    case INNER -> {
+      walk(join.left());
+      walk(join.right());
+    }
+    case LEFT -> {
+      walk(join.left());
+      context = outer;
+      walk(join.right());
+    }
+    case FULL -> {
+      context = outer;
+      walk(join.left());
+      walk(join.right());
+    }
+    case RIGHT -> {
+      context = outer;
+      walk(join.left());
+      context = saved;
+      walk(join.right());
+    }
+    }
+    context = saved;
+    walk(join.condition());
+  }
+}

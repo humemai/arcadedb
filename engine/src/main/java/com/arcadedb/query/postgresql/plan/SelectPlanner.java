@@ -1440,7 +1440,9 @@ public class SelectPlanner {
       final String name = definition.name().value();
       if (!defined.add(name))
         throw PostgreSQLReferenceException.duplicateAlias(name);
-      if (with.recursive() && definition.query() instanceof SetOperationStatement set
+      // PostgreSQL's rules for an item that reads its own name (fork issue #613): a refused shape answers 42P19
+      final boolean selfReading = with.recursive() && RecursiveWithCheck.check(definition);
+      if (selfReading && definition.query() instanceof SetOperationStatement set
           && set.kind() == SetOperationStatement.Kind.UNION) {
         final Cte recursive = scoped.recursiveCte(definition, set, scope);
         if (recursive != null) {
@@ -1487,10 +1489,6 @@ public class SelectPlanner {
       reads.ctes.add(name);
     if (!readHere)
       return null;
-    if (!set.orderBy().isEmpty() || set.limit() != null || set.offset() != null)
-      throw new PostgreSQLFeatureNotSupportedException("ORDER BY, LIMIT and OFFSET on a recursive query are not supported by the"
-          + " postgresql language", "Put them on the query that reads the name: WITH RECURSIVE t AS (...) SELECT * FROM t ORDER BY"
-          + " ... LIMIT ...");
     if (recursive.columns().size() != anchor.columns().size())
       throw new PostgreSQLEvaluationException("42601", "each UNION query must have the same number of columns");
     for (int i = 0; i < names.size(); i++)
