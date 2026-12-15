@@ -49,31 +49,33 @@ A check of the harness: in the same CI run, with a second PostgreSQL server as t
 
 388 statements are wrong, in 23 groups of one cause each. Each group has the issue that tracks it, with an example. A statement is named by its file and the line of the file where it starts, and is quoted on one line, cut after 120 characters. The two codes are the SQLSTATE of PostgreSQL and the one of `postgresql`; `00000` is success.
 
+68 of them, in 2 groups, are differences that are kept by decision and listed in [Kept differences](postgresql-differences.md#kept-differences); they count as wrong here and are marked "kept" in the cause.
+
 | cause | issue | wrong statements |
 | --- | --- | ---: |
 | A `jsonpath` value reads back as the text that was written, not as PostgreSQL's canonical text | [#612](https://github.com/humemai/arcadedb/issues/612) | 87 |
 | A statement that PostgreSQL refuses for a missing privilege succeeds (kept as a [listed difference](postgresql-differences.md#kept-differences)) | [#176](https://github.com/humemai/arcadedb/issues/176) | 67 |
 | Another answer than PostgreSQL's for a single statement (one-off differences, to split) | [#550](https://github.com/humemai/arcadedb/issues/550) | 29 |
 | A sequence made by `serial` answers other values than PostgreSQL after DDL on its table | [#561](https://github.com/humemai/arcadedb/issues/561) | 29 |
-| A `WITH RECURSIVE` query that PostgreSQL refuses with `42P19` answers `42P01` or succeeds | [#613](https://github.com/humemai/arcadedb/issues/613) | 23 |
+| A `WITH RECURSIVE` query that PostgreSQL refuses with `42P19` answers `42P01` or succeeds | [#613](https://github.com/humemai/arcadedb/issues/613) | 24 |
 | A DROP or ALTER that other objects depend on succeeds where PostgreSQL refuses it | [#555](https://github.com/humemai/arcadedb/issues/555) | 22 |
 | A statement that PostgreSQL refuses succeeds (one-off differences, to split) | [#559](https://github.com/humemai/arcadedb/issues/559) | 22 |
 | FETCH and CLOSE of a cursor that the statements declared answer that the cursor does not exist | [#556](https://github.com/humemai/arcadedb/issues/556) | 19 |
-| Another SQLSTATE than PostgreSQL's where both refuse (one-off differences, to split) | [#557](https://github.com/humemai/arcadedb/issues/557) | 16 |
+| Another SQLSTATE than PostgreSQL's where both refuse (one-off differences, to split) | [#557](https://github.com/humemai/arcadedb/issues/557) | 18 |
 | A refused `SET TimeZone` is not a refused setting for the harness, so later statements count as wrong | [#614](https://github.com/humemai/arcadedb/issues/614) | 16 |
-| A call of a function that a test file creates answers 42883 where PostgreSQL raises another error | [#260](https://github.com/humemai/arcadedb/issues/260) | 15 |
-| ON CONFLICT on a table named excluded answers 42702 | [#207](https://github.com/humemai/arcadedb/issues/207) | 6 |
+| A call of a PostgreSQL function with a regclass, regtype, enum, or VARIADIC any argument answers 42883 instead of 0A000 | [#616](https://github.com/humemai/arcadedb/issues/616) | 12 |
 | A `json` or `jsonb` value reads back as another text than PostgreSQL's | [#567](https://github.com/humemai/arcadedb/issues/567) | 6 |
+| MERGE ... WHEN NOT MATCHED INSERT VALUES (a) answers 42702 for a column of both target and source | [#621](https://github.com/humemai/arcadedb/issues/621) | 6 |
 | A `timestamptz` value answers as ISO text with `T` and `Z` where PostgreSQL answers its session format with the session's zone | [#558](https://github.com/humemai/arcadedb/issues/558) | 6 |
 | `to_char` of a number answers other text than PostgreSQL | [#562](https://github.com/humemai/arcadedb/issues/562) | 6 |
-| An outer aggregate over a nested WITH succeeds where PostgreSQL refuses it | [#194](https://github.com/humemai/arcadedb/issues/194) | 5 |
-| After a refused SET of a setting that changes answers, a statement answers as without it | [#261](https://github.com/humemai/arcadedb/issues/261) | 3 |
-| Typed tables (`CREATE TABLE ... OF type`) are not refused as PostgreSQL refuses their ALTER | [#552](https://github.com/humemai/arcadedb/issues/552) | 3 |
+| A statement that depends on a refused `CREATE RULE` is judged wrong, not blocked | [#619](https://github.com/humemai/arcadedb/issues/619) | 5 |
+| Typed tables (`CREATE TABLE ... OF type`) are not refused as PostgreSQL refuses their ALTER | [#552](https://github.com/humemai/arcadedb/issues/552) | 4 |
+| A write after a refused `SET SESSION CHARACTERISTICS ... READ ONLY` succeeds, and the harness does not block it | [#618](https://github.com/humemai/arcadedb/issues/618) | 3 |
 | A set-returning function beside other select items or with DISTINCT ON answers other rows | [#554](https://github.com/humemai/arcadedb/issues/554) | 2 |
 | Combinations of VACUUM options that PostgreSQL refuses succeed | [#551](https://github.com/humemai/arcadedb/issues/551) | 2 |
-| A reference to a whole row answers 42703 instead of 0A000 | [#205](https://github.com/humemai/arcadedb/issues/205) | 2 |
-| A constant division by zero in a branch that never runs succeeds | [#196](https://github.com/humemai/arcadedb/issues/196) | 1 |
-| CREATE TABLE accepts two constraints of one name | [#195](https://github.com/humemai/arcadedb/issues/195) | 1 |
+| ALTER TABLE ADD COLUMN accepts a constraint name that the table already has | [#620](https://github.com/humemai/arcadedb/issues/620) | 1 |
+| A constant division by zero in a branch that never runs succeeds (kept as a [listed difference](postgresql-differences.md#kept-differences)) | [#196](https://github.com/humemai/arcadedb/issues/196) | 1 |
+| A call of a range type that a setup file makes is judged wrong, not blocked | [#617](https://github.com/humemai/arcadedb/issues/617) | 1 |
 | all | | 388 |
 
 <details>
@@ -329,7 +331,7 @@ A sequence made by `serial` answers other values than PostgreSQL after DDL on it
 </details>
 
 <details>
-<summary>#613: 23 statements</summary>
+<summary>#613: 24 statements</summary>
 
 A `WITH RECURSIVE` query that PostgreSQL refuses with `42P19` answers `42P01` or succeeds
 
@@ -350,6 +352,7 @@ A `WITH RECURSIVE` query that PostgreSQL refuses with `42P19` answers `42P01` or
 | [with:1001](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/with.sql#L1001) | 42P19 / 42804 | `WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT count(*) FROM x) SELECT * FROM x;` |
 | [with:1004](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/with.sql#L1004) | 42P19 / 42804 | `WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT sum(n) FROM x) SELECT * FROM x;` |
 | [with:1020](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/with.sql#L1020) | 42P19 / 53200 | `WITH RECURSIVE x(id) AS (values (1) UNION ALL SELECT (SELECT * FROM x) FROM x WHERE id < 5 ) SELECT * FROM x;` |
+| [with:1026](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/with.sql#L1026) | 0A000 / 42703 | `WITH RECURSIVE x (id) AS (SELECT 1 UNION ALL SELECT id+1 FROM y WHERE id < 5), y (id) AS (SELECT 1 UNION ALL SELECT id+1 ...` |
 | [with:1032](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/with.sql#L1032) | 42P19 / 00000 | `WITH RECURSIVE foo(i) AS (values (1) UNION ALL (SELECT i+1 FROM foo WHERE i < 10 UNION ALL SELECT i+1 FROM foo WHERE i < ...` |
 | [with:1040](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/with.sql#L1040) | 42P19 / 53200 | `WITH RECURSIVE foo(i) AS (values (1) UNION ALL SELECT * FROM (SELECT i+1 FROM foo WHERE i < 10 UNION ALL SELECT i+1 FROM ...` |
 | [with:1049](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/with.sql#L1049) | 42P19 / 00000 | `WITH RECURSIVE foo(i) AS (values (1) UNION ALL (SELECT i+1 FROM foo WHERE i < 10 EXCEPT SELECT i+1 FROM foo WHERE i < 5) ...` |
@@ -455,7 +458,7 @@ FETCH and CLOSE of a cursor that the statements declared answer that the cursor 
 </details>
 
 <details>
-<summary>#557: 16 statements</summary>
+<summary>#557: 18 statements</summary>
 
 Another SQLSTATE than PostgreSQL's where both refuse (one-off differences, to split)
 
@@ -471,6 +474,8 @@ Another SQLSTATE than PostgreSQL's where both refuse (one-off differences, to sp
 | [arrays:132](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/arrays.sql#L132) | 54000 / 42804 | `SELECT ('{}'::int[])[1][2][3][4][5][6][7];` |
 | [arrays:707](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/arrays.sql#L707) | 0A000 / 42804 | `select array_remove('{{1,2,2},{1,4,3}}', 2);` |
 | [merge:341](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/merge.sql#L341) | 23505 / 42804 | `MERGE INTO target t USING source AS s ON t.tid = s.sid WHEN NOT MATCHED THEN INSERT VALUES (4, NULL);` |
+| [window:914](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/window.sql#L914) | 0A000 / 42883 | `select max(enroll_date) over (order by salary range between '1 year'::interval preceding and '2 years'::interval followi ...` |
+| [jsonb:1340](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb.sql#L1340) | 42804 / 42883 | `select ('[1, "2", null]'::jsonb)[1.0];` |
 | [alter_table:537](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/alter_table.sql#L537) | 2BP01 / 42704 | `DROP INDEX onek_unique1_constraint;` |
 | [alter_table:539](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/alter_table.sql#L539) | 2BP01 / 42704 | `DROP INDEX onek_unique1_constraint_foo;` |
 | [indexing:94](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/indexing.sql#L94) | 2BP01 / 42704 | `drop index idxpart1_a_idx;` |
@@ -507,17 +512,14 @@ A refused `SET TimeZone` is not a refused setting for the harness, so later stat
 </details>
 
 <details>
-<summary>#260: 15 statements</summary>
+<summary>#616: 12 statements</summary>
 
-A call of a function that a test file creates answers 42883 where PostgreSQL raises another error
+A call of a PostgreSQL function with a regclass, regtype, enum, or VARIADIC any argument answers 42883 instead of 0A000
 
 | file and line | codes | statement |
 | --- | --- | --- |
 | [enum:292](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/enum.sql#L292) | 55P04 / 42883 | `SELECT enum_last(null::bogus);` |
 | [enum:294](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/enum.sql#L294) | 55P04 / 42883 | `SELECT enum_range(null::bogus);` |
-| [multirangetypes:817](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/multirangetypes.sql#L817) | 22000 / 42883 | `select arraymultirange(arrayrange(ARRAY[2,1], ARRAY[1,2]));` |
-| [window:914](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/window.sql#L914) | 0A000 / 42883 | `select max(enroll_date) over (order by salary range between '1 year'::interval preceding and '2 years'::interval followi ...` |
-| [jsonb:1340](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb.sql#L1340) | 42804 / 42883 | `select ('[1, "2", null]'::jsonb)[1.0];` |
 | [polymorphism:656](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/polymorphism.sql#L656) | 42804 / 42883 | `select * from array_in('{1,2,3}','int4'::regtype,-1);` |
 | [polymorphism:657](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/polymorphism.sql#L657) | 0A000 / 42883 | `select anyrange_in('[10,20)','int4range'::regtype,-1);` |
 | [hash_part:18](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/hash_part.sql#L18) | 22023 / 42883 | `SELECT satisfies_hash_partition('tenk1'::regclass, 4, 0, NULL);` |
@@ -528,22 +530,6 @@ A call of a function that a test file creates answers 42883 where PostgreSQL rai
 | [hash_part:42](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/hash_part.sql#L42) | 22023 / 42883 | `SELECT satisfies_hash_partition('mchash'::regclass, 4, 0, NULL::int, NULL::text, NULL::json);` |
 | [hash_part:45](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/hash_part.sql#L45) | 22023 / 42883 | `SELECT satisfies_hash_partition('mchash'::regclass, 3, 1, NULL::int);` |
 | [hash_part:48](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/hash_part.sql#L48) | 22023 / 42883 | `SELECT satisfies_hash_partition('mchash'::regclass, 2, 1, NULL::int, NULL::int);` |
-
-</details>
-
-<details>
-<summary>#207: 6 statements</summary>
-
-ON CONFLICT on a table named excluded answers 42702
-
-| file and line | codes | statement |
-| --- | --- | --- |
-| [privileges:624](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/privileges.sql#L624) | 42501 / 42702 | `MERGE INTO mtarget t USING msource s ON t.a = s.a WHEN MATCHED THEN UPDATE SET b = s.b WHEN NOT MATCHED THEN INSERT VALU ...` |
-| [privileges:631](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/privileges.sql#L631) | 42501 / 42702 | `MERGE INTO mtarget t USING msource s ON t.a = s.a WHEN MATCHED THEN UPDATE SET b = 'x' WHEN NOT MATCHED THEN INSERT VALU ...` |
-| [privileges:638](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/privileges.sql#L638) | 42501 / 42702 | `MERGE INTO mtarget t USING msource s ON t.a = s.a WHEN MATCHED AND s.b = 'x' THEN UPDATE SET b = 'x' WHEN NOT MATCHED TH ...` |
-| [privileges:671](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/privileges.sql#L671) | 42501 / 42702 | `MERGE INTO mtarget t USING msource s ON t.a = s.a WHEN MATCHED THEN UPDATE SET b = t.b WHEN NOT MATCHED THEN INSERT VALU ...` |
-| [privileges:678](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/privileges.sql#L678) | 42501 / 42702 | `MERGE INTO mtarget t USING msource s ON t.a = s.a WHEN MATCHED THEN UPDATE SET b = s.b, a = t.a + 1 WHEN NOT MATCHED THE ...` |
-| [privileges:685](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/privileges.sql#L685) | 42501 / 42702 | `MERGE INTO mtarget t USING msource s ON t.a = s.a WHEN MATCHED AND t.b IS NOT NULL THEN UPDATE SET b = s.b WHEN NOT MATC ...` |
 
 </details>
 
@@ -560,6 +546,22 @@ A `json` or `jsonb` value reads back as another text than PostgreSQL's
 | [jsonb:120](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb.sql#L120) | 00000 / 00000 | `select to_jsonb(timestamptz '2014-05-28 12:22:35.614298-04');` |
 | [jsonb:146](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb.sql#L146) | 00000 / 00000 | `SELECT jsonb_agg(q ORDER BY x NULLS FIRST, y) FROM rows q;` |
 | [jsonb:1339](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb.sql#L1339) | 00000 / 00000 | `select ('[1, "2", null]'::jsonb)['1'];` |
+
+</details>
+
+<details>
+<summary>#621: 6 statements</summary>
+
+MERGE ... WHEN NOT MATCHED INSERT VALUES (a) answers 42702 for a column of both target and source
+
+| file and line | codes | statement |
+| --- | --- | --- |
+| [privileges:624](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/privileges.sql#L624) | 42501 / 42702 | `MERGE INTO mtarget t USING msource s ON t.a = s.a WHEN MATCHED THEN UPDATE SET b = s.b WHEN NOT MATCHED THEN INSERT VALU ...` |
+| [privileges:631](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/privileges.sql#L631) | 42501 / 42702 | `MERGE INTO mtarget t USING msource s ON t.a = s.a WHEN MATCHED THEN UPDATE SET b = 'x' WHEN NOT MATCHED THEN INSERT VALU ...` |
+| [privileges:638](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/privileges.sql#L638) | 42501 / 42702 | `MERGE INTO mtarget t USING msource s ON t.a = s.a WHEN MATCHED AND s.b = 'x' THEN UPDATE SET b = 'x' WHEN NOT MATCHED TH ...` |
+| [privileges:671](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/privileges.sql#L671) | 42501 / 42702 | `MERGE INTO mtarget t USING msource s ON t.a = s.a WHEN MATCHED THEN UPDATE SET b = t.b WHEN NOT MATCHED THEN INSERT VALU ...` |
+| [privileges:678](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/privileges.sql#L678) | 42501 / 42702 | `MERGE INTO mtarget t USING msource s ON t.a = s.a WHEN MATCHED THEN UPDATE SET b = s.b, a = t.a + 1 WHEN NOT MATCHED THE ...` |
+| [privileges:685](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/privileges.sql#L685) | 42501 / 42702 | `MERGE INTO mtarget t USING msource s ON t.a = s.a WHEN MATCHED AND t.b IS NOT NULL THEN UPDATE SET b = s.b WHEN NOT MATC ...` |
 
 </details>
 
@@ -596,9 +598,9 @@ A `timestamptz` value answers as ISO text with `T` and `Z` where PostgreSQL answ
 </details>
 
 <details>
-<summary>#194: 5 statements</summary>
+<summary>#619: 5 statements</summary>
 
-An outer aggregate over a nested WITH succeeds where PostgreSQL refuses it
+A statement that depends on a refused `CREATE RULE` is judged wrong, not blocked
 
 | file and line | codes | statement |
 | --- | --- | --- |
@@ -611,20 +613,7 @@ An outer aggregate over a nested WITH succeeds where PostgreSQL refuses it
 </details>
 
 <details>
-<summary>#261: 3 statements</summary>
-
-After a refused SET of a setting that changes answers, a statement answers as without it
-
-| file and line | codes | statement |
-| --- | --- | --- |
-| [transactions:106](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/transactions.sql#L106) | 25006 / 00000 | `DROP TABLE writetest;` |
-| [transactions:107](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/transactions.sql#L107) | 25006 / 00000 | `INSERT INTO writetest VALUES (1);` |
-| [transactions:114](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/transactions.sql#L114) | 25006 / 00000 | `CREATE TABLE test AS SELECT * FROM writetest;` |
-
-</details>
-
-<details>
-<summary>#552: 3 statements</summary>
+<summary>#552: 4 statements</summary>
 
 Typed tables (`CREATE TABLE ... OF type`) are not refused as PostgreSQL refuses their ALTER
 
@@ -633,6 +622,20 @@ Typed tables (`CREATE TABLE ... OF type`) are not refused as PostgreSQL refuses 
 | [typed_table:18](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/typed_table.sql#L18) | 42809 / 00000 | `ALTER TABLE persons ADD COLUMN comment text;` |
 | [typed_table:19](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/typed_table.sql#L19) | 42809 / 00000 | `ALTER TABLE persons DROP COLUMN name;` |
 | [typed_table:20](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/typed_table.sql#L20) | 42809 / 00000 | `ALTER TABLE persons RENAME COLUMN id TO num;` |
+| [typed_table:21](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/typed_table.sql#L21) | 42809 / 42703 | `ALTER TABLE persons ALTER COLUMN name TYPE varchar;` |
+
+</details>
+
+<details>
+<summary>#618: 3 statements</summary>
+
+A write after a refused `SET SESSION CHARACTERISTICS ... READ ONLY` succeeds, and the harness does not block it
+
+| file and line | codes | statement |
+| --- | --- | --- |
+| [transactions:106](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/transactions.sql#L106) | 25006 / 00000 | `DROP TABLE writetest;` |
+| [transactions:107](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/transactions.sql#L107) | 25006 / 00000 | `INSERT INTO writetest VALUES (1);` |
+| [transactions:114](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/transactions.sql#L114) | 25006 / 00000 | `CREATE TABLE test AS SELECT * FROM writetest;` |
 
 </details>
 
@@ -661,21 +664,20 @@ Combinations of VACUUM options that PostgreSQL refuses succeed
 </details>
 
 <details>
-<summary>#205: 2 statements</summary>
+<summary>#620: 1 statements</summary>
 
-A reference to a whole row answers 42703 instead of 0A000
+ALTER TABLE ADD COLUMN accepts a constraint name that the table already has
 
 | file and line | codes | statement |
 | --- | --- | --- |
-| [typed_table:21](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/typed_table.sql#L21) | 42809 / 42703 | `ALTER TABLE persons ALTER COLUMN name TYPE varchar;` |
-| [with:1026](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/with.sql#L1026) | 0A000 / 42703 | `WITH RECURSIVE x (id) AS (SELECT 1 UNION ALL SELECT id+1 FROM y WHERE id < 5), y (id) AS (SELECT 1 UNION ALL SELECT id+1 ...` |
+| [constraints:632](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/constraints.sql#L632) | 42710 / 00000 | `ALTER TABLE notnull_tbl1 ADD COLUMN b INT CONSTRAINT notnull_tbl1_a_not_null NOT NULL;` |
 
 </details>
 
 <details>
 <summary>#196: 1 statements</summary>
 
-A constant division by zero in a branch that never runs succeeds
+A constant division by zero in a branch that never runs succeeds (kept as a [listed difference](postgresql-differences.md#kept-differences))
 
 | file and line | codes | statement |
 | --- | --- | --- |
@@ -684,13 +686,13 @@ A constant division by zero in a branch that never runs succeeds
 </details>
 
 <details>
-<summary>#195: 1 statements</summary>
+<summary>#617: 1 statements</summary>
 
-CREATE TABLE accepts two constraints of one name
+A call of a range type that a setup file makes is judged wrong, not blocked
 
 | file and line | codes | statement |
 | --- | --- | --- |
-| [constraints:632](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/constraints.sql#L632) | 42710 / 00000 | `ALTER TABLE notnull_tbl1 ADD COLUMN b INT CONSTRAINT notnull_tbl1_a_not_null NOT NULL;` |
+| [multirangetypes:817](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/multirangetypes.sql#L817) | 22000 / 42883 | `select arraymultirange(arrayrange(ARRAY[2,1], ARRAY[1,2]));` |
 
 </details>
 

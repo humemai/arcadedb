@@ -447,6 +447,10 @@ def render():
                "tracks it, with an example. A statement is named by its file and the line of the file where it starts, and is "
                f"quoted on one line, cut after {SHOWN} characters. The two codes are the SQLSTATE of PostgreSQL and the one of "
                "`postgresql`; `00000` is success.\n\n")
+    kept = [cause for cause in order if "(kept as a [listed difference]" in causes.get(cause, ("-", cause))[1]]
+    out.append(f"{number(sum(len(grouped[cause]) for cause in kept))} of them, in {len(kept)} groups, are differences that are kept "
+               "by decision and listed in [Kept differences](postgresql-differences.md#kept-differences); they count as wrong "
+               "here and are marked \"kept\" in the cause.\n\n")
     out.append("| cause | issue | wrong statements |\n| --- | --- | ---: |\n")
     for cause in order:
         issue, title = causes.get(cause, ("-", cause))
