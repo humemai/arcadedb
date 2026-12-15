@@ -289,9 +289,9 @@ refused_0a000	83	DO is not supported by the postgresql language
 refused_0a000	83	ROW is not supported by the postgresql language
 refused_0a000	79	DROP USER is not supported by the postgresql language
 refused_0a000	78	A named argument is not supported by the postgresql language
-refused_0a000	77	The pattern "..." of to_date and to_timestamp is not supported by the postgresql language
 refused_0a000	75	A bit string constant is not supported by the postgresql language
 refused_0a000	75	COMMENT is not supported by the postgresql language
+refused_0a000	75	The pattern "..." of to_date and to_timestamp is not supported by the postgresql language
 refused_0a000	73	The function ts_lexize(unknown, unknown) is not supported by the postgresql language
 refused_0a000	70	JSON_OBJECT is not supported by the postgresql language
 refused_0a000	69	CREATE OPERATOR is not supported by the postgresql language

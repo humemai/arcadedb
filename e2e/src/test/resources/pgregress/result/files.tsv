@@ -30,7 +30,7 @@ box		101	2	20	1	0	64	14	2	0	0
 path		23	0	5	0	0	18	0	0	0	0
 polygon		62	1	17	0	0	31	13	1	0	0
 circle		22	0	1	0	0	21	0	0	0	0
-date		271	73	50	0	1	147	0	0	0	0
+date		271	74	50	0	0	147	0	0	0	0
 time		44	2	25	0	0	17	0	0	0	0
 timetz		57	3	30	0	0	24	0	0	0	0
 timestamp		177	36	43	1	1	93	3	13	0	0
@@ -41,7 +41,7 @@ macaddr		35	0	5	0	0	30	0	0	0	0
 macaddr8		71	0	26	0	0	45	0	0	0	0
 multirangetypes		622	0	399	9	1	213	0	0	1	0
 geometry		162	0	1	0	0	159	2	0	0	0
-horology		399	57	124	7	7	200	4	0	0	0
+horology		399	62	122	7	4	200	4	0	0	0
 tstypes		238	0	1	0	0	237	0	0	0	0
 regex		105	0	1	0	0	95	9	0	0	0
 type_sanity		63	0	0	0	0	0	63	0	3	0
@@ -185,8 +185,8 @@ advisory_lock		38	8	14	0	0	0	16	0	1	0
 indirect_toast		28	3	7	0	0	16	2	6	3	0
 equivclass		96	3	27	0	0	29	37	0	0	0
 alter_column_type		215	50	52	3	15	91	4	13	0	0
-json		470	88	249	0	1	130	2	12	0	0
-jsonb		1098	640	259	6	4	184	5	215	6	0
+json		470	89	249	0	0	130	2	12	0	0
+jsonb		1098	643	259	6	1	184	5	215	6	0
 json_encoding		44	34	8	2	0	0	0	0	4	0
 jsonpath		224	124	50	50	0	0	0	0	0	0
 jsonpath_encoding		32	30	2	0	0	0	0	0	4	0
