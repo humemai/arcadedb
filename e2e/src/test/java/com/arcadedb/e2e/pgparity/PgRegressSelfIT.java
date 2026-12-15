@@ -44,7 +44,7 @@ class PgRegressSelfIT {
   private static final String FILE       = "self_test";
   private static final int    STATEMENTS = 27;
   private static final String RULES      = "self_test_rules";
-  private static final int    RULE_STATEMENTS = 70;
+  private static final int    RULE_STATEMENTS = 79;
 
   private static RegressServer first;
   private static RegressServer second;
@@ -257,6 +257,13 @@ class PgRegressSelfIT {
     assertBlocked(line(result, "under_refused_set"), "datestyle");
     assertJudged(line(result, "RESET datestyle"));
     assertJudged(line(result, "after_reset"));
+    // a time zone that was refused (fork issue #614), a read only default of the session (fork issue #618), and a write to a table
+    // whose rule the language refused, which the plan of a WITH does not show as a write (fork issue #619)
+    assertBlocked(line(result, "under_timezone"), "timezone");
+    assertJudged(line(result, "after_timezone"));
+    assertBlocked(line(result, "under_session_read_only"), "default_transaction_read_only");
+    assertJudged(line(result, "after_session_read_write"));
+    assertBlocked(line(result, "writes_ruled"), "the language refused the rule");
     // a blocked insert into a serial table: the rows come from PostgreSQL, and so does the next value (fork issue #561)
     assertBlocked(line(result, "INSERT INTO counted"), "the table has a default");
     assertThat(line(result, "next_counted").verdict()).as(RegressReport.line(line(result, "next_counted")))

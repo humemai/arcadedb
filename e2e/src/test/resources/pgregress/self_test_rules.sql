@@ -1,6 +1,6 @@
 --
 -- The script of the self-test of the rules of the regression harness that block a statement or put it out of scope (fork issue
--- #121, class PgRegressSelfIT). It is no file of PostgreSQL. 57 statements reach the server.
+-- #121, class PgRegressSelfIT). It is no file of PostgreSQL. 79 statements reach the server.
 --
 CREATE TABLE ruled (a int);
 CREATE RULE keep_out AS ON INSERT TO ruled DO INSTEAD NOTHING;
@@ -72,3 +72,12 @@ SELECT timestamptz '1912-01-01 00:00' AS lmt_tz;
 SELECT timestamptz '1997-11-16 00:00:00.5+05:30' AS offset_tz;
 select jsonb_path_query('{"a": 12, "b": {"a": 13}}', '$.a') AS pq_number;
 select jsonb_path_query_array('{"a": [1, 2]}', '$.a[*]') AS pq_array;
+WITH t AS (INSERT INTO ruled VALUES (3)) SELECT 1 AS writes_ruled;
+SET TimeZone = '+02:00';
+SELECT 1 AS under_timezone;
+RESET timezone;
+SELECT 2 AS after_timezone;
+SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY;
+SELECT 1 AS under_session_read_only;
+SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE;
+SELECT 2 AS after_session_read_write;
