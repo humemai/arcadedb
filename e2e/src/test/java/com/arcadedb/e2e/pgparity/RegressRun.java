@@ -76,6 +76,8 @@ final class RegressRun {
     final Set<String> refusedSettings = new LinkedHashSet<>();
     /** The tables that a statement the server ran and the side under test refused with {@code 0A000} names, with that statement (fork issue #572). */
     final Map<String, String> refusedSetups = new LinkedHashMap<>();
+    /** The tables that a {@code CREATE RULE} the server ran and the side under test refused names, with that statement (fork issue #619). */
+    final Map<String, String> refusedRules = new LinkedHashMap<>();
 
     FileResult(final String file) {
       this.file = file;
@@ -315,6 +317,8 @@ final class RegressRun {
       blocked = refusedDefinitionUsed(tokens, result.refusedDefinitions);
     if (entry == null && blocked == null)
       blocked = refusedSettingDiffers(tokens, result.refusedSettings);
+    if (entry == null && blocked == null)
+      blocked = refusedRuleWritten(tokens, Stream.concat(uses.stream(), writes.stream()).toList(), result.refusedRules);
     final boolean onCopy = uses.stream().anyMatch(subject::copied) || writes.stream().anyMatch(subject::copied);
 
     final String[] data = new String[1];
@@ -324,6 +328,8 @@ final class RegressRun {
     });
     final Supplier<String> sameData = () -> data[0] == null ? "" : data[0];
     final Set<String> changed = database.changesAfter(sql);
+    if (mayChangeTimeZone(word, tokens))
+      followTimeZone(database, subject);
     final RegressSubject.Answer expected = executed.answer();
     if (expected.failed())
       result.serverErrors++;
@@ -342,8 +348,10 @@ final class RegressRun {
     // the object that PostgreSQL's refusal rests on was never made here, because the language refused its set-up (fork issue #572)
     if (entry == null && blocked == null && expected.failed() && DEPENDENT_OBJECTS.equals(expected.sqlState()))
       blocked = refusedSetupDepended(Stream.concat(uses.stream(), writes.stream()).toList(), result.refusedSetups);
-    if (!expected.failed() && word.equals("drop"))
+    if (!expected.failed() && word.equals("drop")) {
       result.refusedSetups.keySet().removeAll(uses);
+      result.refusedRules.keySet().removeAll(uses);
+    }
     if (entry == null && blocked == null)
       blocked = misplaced(database, subject, tokens, before, changed);
     if (entry == null && blocked == null && RegressSql.queriesInformationSchema(tokens)) {
@@ -367,6 +375,8 @@ final class RegressRun {
         noteRefusal(tokens, result);
       if (!expected.failed() && RegressJudge.FEATURE_NOT_SUPPORTED.equals(actual.sqlState()))
         noteRefusedSetup(tokens, uses, writes, result);
+      if (!expected.failed() && RegressJudge.FEATURE_NOT_SUPPORTED.equals(actual.sqlState()))
+        noteRefusedRule(tokens, uses, writes, result);
       final boolean transaction = TRANSACTION.contains(word);
       // a statement that turns out to write a table which cannot be held is not judged either
       String late = null;
@@ -408,8 +418,16 @@ final class RegressRun {
       "^create (?:or replace )?(?:function|procedure|aggregate|type|domain) (?:[^ (]+ \\. )?\"?([^ \"(]+)\"?");
   private static final java.util.regex.Pattern SETS_AN_ANSWER = java.util.regex.Pattern.compile(
       "^set (?:session |local )?(extra_float_digits|datestyle|intervalstyle|standard_conforming_strings|bytea_output"
-          + "|escape_string_warning|lc_numeric|lc_time|lc_monetary|default_transaction_read_only|transaction_read_only)\\b");
+          + "|escape_string_warning|lc_numeric|lc_time|lc_monetary|default_transaction_read_only|transaction_read_only"
+          + ")\\b");
   private static final java.util.regex.Pattern RESETS = java.util.regex.Pattern.compile("^reset (?:session )?(\\S+)");
+  private static final java.util.regex.Pattern SESSION_READ_ONLY = java.util.regex.Pattern
+      .compile("^set session characteristics as transaction(?: .*)? read only\\b.*");
+  private static final java.util.regex.Pattern SESSION_READ_WRITE = java.util.regex.Pattern
+      .compile("^set session characteristics as transaction(?: .*)? read write\\b.*");
+  private static final java.util.regex.Pattern DEFINES_RULE = java.util.regex.Pattern
+      .compile("^create (?:or replace )?rule \\S+ as on (?:insert|update|delete) to\\b.*");
+  private static final String                   DEFAULT_READ_ONLY = "default_transaction_read_only";
   private static final String                   DEPENDENT_OBJECTS = "2BP01";
   private static final String                   READ_ONLY_TRANSACTION = "transaction read only";
 
@@ -426,8 +444,78 @@ final class RegressRun {
     final java.util.regex.Matcher sets = SETS_AN_ANSWER.matcher(normalized);
     if (sets.find())
       result.refusedSettings.add(sets.group(1));
+    else if (SESSION_READ_ONLY.matcher(normalized).matches())
+      result.refusedSettings.add(DEFAULT_READ_ONLY);
     else if (normalized.matches("^(?:begin|start transaction|set transaction)(?: transaction)?(?: .*)? read only\\b.*"))
       result.refusedSettings.add(READ_ONLY_TRANSACTION);
+  }
+
+  /**
+   * Whether a statement can change the {@code TimeZone} of the server's session: a {@code SET}, {@code RESET}, or {@code DISCARD},
+   * the end of a transaction (which takes back a {@code SET LOCAL} or a rolled back {@code SET}), or a text that names the
+   * setting, as {@code set_config('timezone', ...)} does (fork issue #614).
+   */
+  private static boolean mayChangeTimeZone(final String word, final List<RegressSql.Token> tokens) {
+    if (Set.of("set", "reset", "discard", "commit", "end", "rollback", "abort").contains(word))
+      return true;
+    final String normalized = RegressSql.normalized(tokens);
+    return normalized.contains("timezone") || normalized.contains("time zone");
+  }
+
+  /**
+   * Gives the side under test the time zone of the server's session, as the Postgres wire gives it to the language before each
+   * statement ({@code SessionTimeZone.set}), read from the server so that {@code SET TimeZone}, {@code SET TIME ZONE},
+   * {@code RESET}, and {@code SET LOCAL} need no reading here (fork issue #614). {@code SHOW TimeZone} spells a value in a form
+   * that {@code TimeZoneSetting} reads.
+   */
+  private static void followTimeZone(final RegressDatabase database, final RegressSubject subject) {
+    final RegressSubject.Answer shown = database.peek("SHOW TimeZone");
+    if (shown != null && shown.rows() != null && !shown.rows().isEmpty())
+      subject.timeZone(String.valueOf(shown.rows().get(0).get(0)));
+  }
+
+  /**
+   * Remembers the tables of a {@code CREATE RULE} that the server ran and the language refused with {@code 0A000}: a write to
+   * them does what the rule says only on the server (fork issue #619).
+   */
+  private static void noteRefusedRule(final List<RegressSql.Token> tokens, final Set<String> uses, final Set<String> writes,
+      final FileResult result) {
+    final String normalized = RegressSql.normalized(tokens);
+    if (!DEFINES_RULE.matcher(normalized).matches())
+      return;
+    final String statement = normalized.length() > 60 ? normalized.substring(0, 60) + "..." : normalized;
+    for (final String key : Stream.concat(uses.stream(), writes.stream()).toList())
+      result.refusedRules.putIfAbsent(key, statement);
+  }
+
+  /**
+   * @return why a statement that writes a table that has a rule the language refused is not judged, else {@code null}. A
+   *         {@code WITH} statement writes in its parts, so its {@code INSERT INTO}, {@code UPDATE}, {@code DELETE FROM} and
+   *         {@code MERGE INTO} are read from its words (fork issue #619)
+   */
+  private static String refusedRuleWritten(final List<RegressSql.Token> tokens, final List<String> tables,
+      final Map<String, String> refused) {
+    if (refused.isEmpty() || !modifies(tokens))
+      return null;
+    for (final String table : tables)
+      if (refused.containsKey(table))
+        return "writes " + table + ": the language refused the rule " + refused.get(table);
+    return null;
+  }
+
+  private static boolean modifies(final List<RegressSql.Token> tokens) {
+    if (Set.of("insert", "update", "delete", "merge", "truncate", "copy").contains(RegressSql.firstWord(tokens)))
+      return true;
+    for (int i = 0; i + 1 < tokens.size(); i++) {
+      final RegressSql.Token token = tokens.get(i);
+      final RegressSql.Token next = tokens.get(i + 1);
+      final String before = i == 0 ? "" : tokens.get(i - 1).is("for") ? "for" : tokens.get(i - 1).is("do") ? "do"
+          : tokens.get(i - 1).is("key") ? "key" : "";
+      if (token.is("insert") && next.is("into") || token.is("delete") && next.is("from") || token.is("merge") && next.is("into")
+          || token.is("update") && next.name() != null && before.isEmpty())
+        return true;
+    }
+    return false;
   }
 
   /** Remembers the tables that a {@code CREATE} or {@code ALTER} names and the language refused with {@code 0A000} (fork issue #572). */
@@ -478,6 +566,13 @@ final class RegressRun {
     }
     final java.util.regex.Matcher resets = RESETS.matcher(normalized);
     if (resets.find() && refused.remove(resets.group(1)))
+      return null;
+    // READ WRITE as the default of the session ends a read only one (fork issue #618)
+    if (SESSION_READ_WRITE.matcher(normalized).matches()) {
+      refused.remove(DEFAULT_READ_ONLY);
+      return null;
+    }
+    if (SESSION_READ_ONLY.matcher(normalized).matches())
       return null;
     if (Set.of("commit", "end", "rollback", "abort").contains(word)) {
       refused.remove(READ_ONLY_TRANSACTION);
