@@ -1,6 +1,6 @@
 kind	statements	reason
 blocked	4678	inheritance and partitions are not copied
-blocked	3170	the language refused the statement that makes it
+blocked	3167	the language refused the statement that makes it
 blocked	2660	only tables of public and temporary tables are copied
 blocked	1173	the other side cannot hold a view
 blocked	1169	runs while extra_float_digits differs: the language refused the statement that sets it
@@ -10,7 +10,7 @@ blocked	605	a column of type int4range cannot be held
 blocked	492	the copy differs from the table in information_schema
 blocked	484	runs while bytea_output differs: the language refused the statement that sets it
 blocked	452	a column of type character(n) cannot be held
-blocked	400	for a write: the copy does not carry a default, identity or generated column
+blocked	395	for a write: the copy does not carry a default, identity or generated column
 blocked	354	a value of type numeric cannot be held
 blocked	320	the search path puts it outside of public, and only tables of public and temporary tables are held
 blocked	271	runs while standard_conforming_strings differs: the language refused the statement that sets it
@@ -27,20 +27,20 @@ blocked	107	a value of type timestamp cannot be held
 blocked	106	a column of type oid cannot be held
 blocked	101	a value of type _int4 cannot be held
 blocked	90	the other side cannot hold a foreign table
-blocked	87	ends a transaction that holds a blocked write
-blocked	84	for a write: the copy does not carry a rule
+blocked	88	ends a transaction that holds a blocked write
 blocked	83	a column of type int4multirange cannot be held
 blocked	82	a column of type cidr cannot be held
 blocked	81	the other side cannot hold a sequence
 blocked	78	for a write: the copy does not carry a check constraint
 blocked	77	a column of type nummultirange cannot be held
 blocked	76	a column of type uuid cannot be held
+blocked	76	for a write: the copy does not carry a rule
 blocked	71	a column of type circle cannot be held
+blocked	65	runs while default_transaction_read_only differs: the language refused the statement that sets it
 blocked	61	a column of type interval cannot be held
 blocked	60	a column of type polygon cannot be held
 blocked	58	a jsonb value that is not an object cannot be held
 blocked	55	a column of type money cannot be held
-blocked	54	runs while default_transaction_read_only differs: the language refused the statement that sets it
 blocked	51	a column of type numrange cannot be held
 blocked	51	a column of type xml cannot be held
 blocked	46	for a write: a table of the language has a check constraint
@@ -94,6 +94,7 @@ blocked	10	ForeignKeyException: cannot drop table customer because other objects
 blocked	10	a column of type fullname cannot be held
 blocked	10	a column of type public.compositetable_type cannot be held
 blocked	10	a value of type _text cannot be held
+blocked	10	the language refused the rule create rule rtest_sys_upd as on update to rtest_system do al...
 blocked	9	DuplicatedKeyException: Duplicated key [n] found on index '...' already assigned to record #n:n
 blocked	9	ForeignKeyException: cannot drop table truncate_a because other objects depend on it: constraint trunc_b_a_fkey on table trunc_b depends on table truncate_a
 blocked	9	a column of type pg_lsn cannot be held
@@ -126,6 +127,9 @@ blocked	5	a column of type public.compositetable_type_1 cannot be held
 blocked	5	a column of type public.connotnull cannot be held
 blocked	5	a column of type public.orderedpair cannot be held
 blocked	5	a column of type xid8 cannot be held
+blocked	5	the language refused the rule create rule r1 as on update to rules_src do also insert into...
+blocked	5	the language refused the rule create rule rule1 as on insert to rule_merge1 do instead ins...
+blocked	5	the language refused the rule create rule y_rule as on insert to y where a = n do instead ...
 blocked	4	ForeignKeyException: cannot drop table logged1 because other objects depend on it: constraint logged2_f2_fkey on table logged2 depends on table logged1
 blocked	4	ForeignKeyException: cannot drop table pktable2 because other objects depend on it: constraint fktable2_d_e_fkey on table fktable2 depends on table pktable2
 blocked	4	ForeignKeyException: cannot drop table rule_and_refint_t1 because other objects depend on it: constraint rule_and_refint_t3_id3a_id3b_fkey on table rule_and_...
@@ -165,6 +169,7 @@ blocked	3	a column of type public.rowzero_comp cannot be held
 blocked	3	a column of type public.rta_ref cannot be held
 blocked	3	a column of type public.spgist_text cannot be held
 blocked	3	a column of type public.text_w_default cannot be held
+blocked	3	the language refused the rule create rule rtest_order_r3 as on insert to rtest_order1 do i...
 blocked	2	ForeignKeyException: cannot drop table comment_test because other objects depend on it: constraint comment_test_child_fk on table comment_test_child depends ...
 blocked	2	ForeignKeyException: insert or update on table "..." violates foreign key constraint "...": Key (cid)=(n) is not present in table "...".
 blocked	2	a column of type daterange cannot be held
@@ -177,6 +182,9 @@ blocked	2	a column of type public.rta_type[] cannot be held
 blocked	2	a column of type public.things cannot be held
 blocked	2	a column of type recur1 cannot be held
 blocked	2	rows differ in n: PostgreSQL has [n, '...'], got [true, '...'] instead
+blocked	2	the language refused the rule create rule bug6051_ins as on insert to bug6051 do instead i...
+blocked	2	the language refused the rule create rule r1 as on update to rules_base do instead select ...
+blocked	2	the language refused the rule create rule rtest_t4_ins1 as on insert to rtest_t4 where new...
 blocked	1	ForeignKeyException: cannot drop table check_fk_presence_1 because other objects depend on it: constraint check_fk_presence_2_id_fkey on table check_fk_prese...
 blocked	1	ForeignKeyException: cannot drop table convslot_test_parent because other objects depend on it: constraint convslot_test_child_col1_fkey on table convslot_te...
 blocked	1	ForeignKeyException: cannot drop table fk_notpartitioned_pk because other objects depend on it: constraint fk_partitioned_fk_1_a_b_fkey on table fk_partition...
@@ -203,6 +211,23 @@ blocked	1	depends on pktable: the language refused the set-up create table fktab
 blocked	1	depends on users: the language refused the set-up create or replace function get_first_user ( ) returns users ...
 blocked	1	for a write: the copy does not carry a row security
 blocked	1	rows differ in n: PostgreSQL has [n, NULL], got ['...', NULL] instead
+blocked	1	the language refused the rule create or replace rule myrule as on insert to ruletest_tbl d...
+blocked	1	the language refused the rule create rule foo_del_rule as on delete to foo do instead upda...
+blocked	1	the language refused the rule create rule qqq as on delete to copydml_test do also insert ...
+blocked	1	the language refused the rule create rule qqq as on delete to copydml_test do instead ( in...
+blocked	1	the language refused the rule create rule qqq as on delete to copydml_test do instead noth...
+blocked	1	the language refused the rule create rule qqq as on delete to copydml_test where old . t <...
+blocked	1	the language refused the rule create rule qqq as on insert to copydml_test do also delete ...
+blocked	1	the language refused the rule create rule qqq as on insert to copydml_test do instead ( de...
+blocked	1	the language refused the rule create rule qqq as on insert to copydml_test do instead noth...
+blocked	1	the language refused the rule create rule qqq as on insert to copydml_test do instead noti...
+blocked	1	the language refused the rule create rule qqq as on insert to copydml_test where new . t <...
+blocked	1	the language refused the rule create rule qqq as on update to copydml_test do also delete ...
+blocked	1	the language refused the rule create rule qqq as on update to copydml_test do instead ( de...
+blocked	1	the language refused the rule create rule qqq as on update to copydml_test do instead noth...
+blocked	1	the language refused the rule create rule qqq as on update to copydml_test where new . t <...
+blocked	1	the language refused the rule create rule rtest_nothn_r3 as on insert to rtest_nothn2 wher...
+blocked	1	the language refused the rule create rule rtest_t6_ins as on insert to rtest_t6 where new ...
 missing_function	12	pg_get_indexdef
 missing_function	6	enum_range
 missing_function	6	obj_description
@@ -227,11 +252,11 @@ missing_function	1	textmultirange
 missing_function	1	unbounded_syntax_test1a
 missing_function	1	unbounded_syntax_test2a
 refused_0a000	1647	SET is not supported by the postgresql language
-refused_0a000	682	CREATE FUNCTION is not supported by the postgresql language
+refused_0a000	679	CREATE FUNCTION is not supported by the postgresql language
 refused_0a000	623	RESET is not supported by the postgresql language
 refused_0a000	584	A table option (INHERITS, PARTITION BY, USING, WITH, ON COMMIT or TABLESPACE) is not supported by the postgresql language
 refused_0a000	382	A temporary or unlogged table is not supported by the postgresql language
-refused_0a000	227	EXECUTE is not supported by the postgresql language
+refused_0a000	226	EXECUTE is not supported by the postgresql language
 refused_0a000	199	GRANT is not supported by the postgresql language
 refused_0a000	198	CREATE OR REPLACE FUNCTION is not supported by the postgresql language
 refused_0a000	196	This action of ALTER TABLE (SET, RESET, OWNER, VALIDATE, ENABLE and the like) is not supported by the postgresql language
@@ -291,8 +316,8 @@ refused_0a000	44	CREATE FOREIGN is not supported by the postgresql language
 refused_0a000	44	CREATE TEXT is not supported by the postgresql language
 refused_0a000	44	CREATE TYPE RTA_TYPE AS is not supported by the postgresql language
 refused_0a000	42	A field selection or a subscript is not supported by the postgresql language
-refused_0a000	41	PREPARE is not supported by the postgresql language
 refused_0a000	40	BIT is not supported by the postgresql language
+refused_0a000	40	PREPARE is not supported by the postgresql language
 refused_0a000	40	The jsonpath method .decimal() in a jsonpath is not supported by the postgresql language
 refused_0a000	38	A column alias list is not supported by the postgresql language
 refused_0a000	38	DROP STATISTICS is not supported by the postgresql language
@@ -325,12 +350,12 @@ refused_0a000	24	An array literal with explicit bounds is not supported
 refused_0a000	24	An option of a table constraint (INCLUDE, WITH, DEFERRABLE and the like) is not supported by the postgresql language
 refused_0a000	24	The function numrange(numeric, numeric) is not supported by the postgresql language
 refused_0a000	24	The type timetz is not supported by the postgresql language
+refused_0a000	23	DROP FUNCTION is not supported by the postgresql language
 refused_0a000	23	The jsonpath method .datetime() in a jsonpath is not supported by the postgresql language
 refused_0a000	23	The operator &< is not supported by the postgresql language
 refused_0a000	23	XMLPARSE is not supported by the postgresql language
 refused_0a000	22	A column of type box is not supported by the postgresql language
 refused_0a000	22	An alias on a parenthesised join is not supported by the postgresql language
-refused_0a000	22	CREATE RULE is not supported by the postgresql language
 refused_0a000	22	The function pg_stat_force_next_flush() is not supported by the postgresql language
 refused_0a000	22	The jsonpath method .integer() in a jsonpath is not supported by the postgresql language
 refused_0a000	22	The operator &> is not supported by the postgresql language
@@ -340,11 +365,11 @@ refused_0a000	21	The function nummultirange() is not supported by the postgresql
 refused_0a000	21	The jsonpath method .number() in a jsonpath is not supported by the postgresql language
 refused_0a000	21	The type macaddr8 is not supported by the postgresql language
 refused_0a000	21	The type time is not supported by the postgresql language
-refused_0a000	20	A transaction mode (ISOLATION LEVEL, READ ONLY, DEFERRABLE) is not supported by the postgresql language
-refused_0a000	20	DROP FUNCTION is not supported by the postgresql language
+refused_0a000	20	CREATE RULE is not supported by the postgresql language
 refused_0a000	20	TABLESAMPLE is not supported by the postgresql language
 refused_0a000	20	The operator -|- is not supported by the postgresql language
 refused_0a000	20	like_regex in a jsonpath is not supported by the postgresql language
+refused_0a000	19	A transaction mode (ISOLATION LEVEL, READ ONLY, DEFERRABLE) is not supported by the postgresql language
 refused_0a000	19	AND CHAIN is not supported by the postgresql language
 refused_0a000	19	JSON_OBJECTAGG is not supported by the postgresql language
 refused_0a000	19	NORMALIZE is not supported by the postgresql language
@@ -437,7 +462,6 @@ refused_0a000	9	A column of type inet is not supported by the postgresql languag
 refused_0a000	9	A column of type point is not supported by the postgresql language
 refused_0a000	9	A whole-row reference such as t.* is not supported by the postgresql language
 refused_0a000	9	ALTER DATABASE is not supported by the postgresql language
-refused_0a000	9	CREATE OR REPLACE RULE is not supported by the postgresql language
 refused_0a000	9	The function brin_summarize_new_values(unknown) is not supported by the postgresql language
 refused_0a000	9	The function getdatabaseencoding() is not supported by the postgresql language
 refused_0a000	9	The function has_schema_privilege(unknown, unknown, unknown) is not supported by the postgresql language
@@ -506,6 +530,7 @@ refused_0a000	5	ALTER SCHEMA is not supported by the postgresql language
 refused_0a000	5	AT LOCAL is not supported by the postgresql language
 refused_0a000	5	An operator class of a tree index other than text_pattern_ops and varchar_pattern_ops is not supported by the postgresql language
 refused_0a000	5	CREATE OR REPLACE AGGREGATE is not supported by the postgresql language
+refused_0a000	5	CREATE OR REPLACE RULE is not supported by the postgresql language
 refused_0a000	5	CREATE POLICY is not supported by the postgresql language
 refused_0a000	5	CREATE TYPE COMPTYPE AS is not supported by the postgresql language
 refused_0a000	5	CREATE TYPE RTA_RANGE AS RANGE is not supported by the postgresql language
