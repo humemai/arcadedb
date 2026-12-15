@@ -20,14 +20,10 @@ numeric	1242	00000	00000	other_rows	select trim_scale((0.1 - 2e-16383) * (0.1 - 
 enum	289	55P04	22P02	other_error_code	SELECT 'new'::bogus;
 enum	292	55P04	42883	catalog_function_args	SELECT enum_last(null::bogus);
 enum	294	55P04	42883	catalog_function_args	SELECT enum_range(null::bogus);
-date	323	00000	00000	timestamp_text_form	SELECT DATE_TRUNC('DECADE', DATE '0004-12-25');
 timestamp	41	00000	00000	other_rows	SELECT count(*) AS two FROM TIMESTAMP_TBL WHERE d1 = timestamp(2) without time zone 'now';
 multirangetypes	817	22000	42883	setup_created_type	select arraymultirange(arrayrange(ARRAY[2,1], ARRAY[1,2]));
 horology	577	00000	00000	other_rows	SELECT to_date('-44-02-01','YYYY-MM-DD');
-horology	580	00000	00000	timestamp_text_form	SELECT to_timestamp('-44-02-01 11:12:13','YYYY-MM-DD HH24:MI:SS');
 horology	637	22007	00000	other_accepted	SELECT to_timestamp('1997-11-Jan-16', 'YYYY-MM-Mon-DD');
-horology	655	00000	00000	timestamp_text_form	SELECT to_timestamp('2015-02-11 86000', 'YYYY-MM-DD SSSS');
-horology	656	22008	00000	other_accepted	SELECT to_timestamp('2015-02-11 86400', 'YYYY-MM-DD SSSS');
 horology	660	22008	22007	other_error_code	SELECT to_timestamp('0.-2147483648', 'SS.MS');
 horology	672	00000	00000	other_rows	SELECT to_date('0000-02-01','YYYY-MM-DD');
 expressions	40	00000	00000	other_rows	SELECT current_schema;
@@ -175,10 +171,6 @@ alter_column_type	225	0A000	00000	dependency_check	alter table at_tab1 alter col
 alter_column_type	278	0A000	00000	dependency_check	alter table attbl alter column a type text;
 alter_column_type	296	0A000	00000	dependency_check	alter table at_gt alter column x type bigint;
 alter_column_type	311	0A000	00000	dependency_check	alter table at_tab1 alter column b type text;
-json	155	00000	00000	json_value_text	select to_json(timestamptz '2014-05-28 12:22:35.614298-04');
-jsonb	118	00000	00000	json_value_text	select to_jsonb(timestamptz '2014-05-28 12:22:35.614298-04');
-jsonb	146	00000	00000	json_value_text	SELECT jsonb_agg(q ORDER BY x NULLS FIRST, y)\n  FROM rows q;
-jsonb	1339	00000	00000	json_value_text	select ('[1, "2", null]'::jsonb)['1'];
 jsonb	1340	42804	42883	other_error_code	select ('[1, "2", null]'::jsonb)[1.0];
 sqljson_queryfuncs	378	00000	00000	other_rows	SELECT check_clause\nFROM information_schema.check_constraints\nWHERE constraint_name LIKE 'test_jsonb_constraint%'\nORDER BY 1;
 temp	383	55006	00000	other_accepted	DROP TABLE test_temp;

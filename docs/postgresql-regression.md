@@ -17,18 +17,18 @@ Each statement of PostgreSQL's regression files ran on PostgreSQL and on the `po
 | --- | --- |
 | PostgreSQL | PostgreSQL 18.7 (Debian 18.7-1.pgdg13+5), `C` collation |
 | regression files | tag `REL_18_7`, commit `f5c41f6681`, 237 files |
-| engine | [`74d38e0834`](https://github.com/humemai/arcadedb/commit/74d38e083475df067c5dde5346ee24dbecdb7c88) |
-| CI run | [49656639826](https://github.com/humemai/arcadedb/actions/runs/49656639826) |
+| engine | [`9adfe8b0d4`](https://github.com/humemai/arcadedb/commit/9adfe8b0d467eb9c85a631c0d266339877f7a422) |
+| CI run | [49666716403](https://github.com/humemai/arcadedb/actions/runs/49666716403) |
 | date | 2026-12-15 (UTC) |
 
 ## Counts
 
 | verdict | statements | share of all statements |
 | --- | ---: | ---: |
-| passed | 9,670 | 18.7% |
-| refused, `0A000` | 13,701 | 26.6% |
+| passed | 9,680 | 18.8% |
+| refused, `0A000` | 13,699 | 26.5% |
 | refused, other code | 663 | 1.3% |
-| wrong | 250 | 0.5% |
+| wrong | 242 | 0.5% |
 | blocked | 22,713 | 44.0% |
 | out of scope | 4,601 | 8.9% |
 | all | 51,598 | 100% |
@@ -43,11 +43,11 @@ Each statement of PostgreSQL's regression files ran on PostgreSQL and on the `po
 
 24,284 statements were judged, and 4,145 of them on a table that the harness had copied from PostgreSQL into ArcadeDB through the engine's own API. 2,813 `psql` commands never reach a server and are not statements, and 477 statements that `psql` does not send are not counted either.
 
-A check of the harness: in the same CI run, with a second PostgreSQL server as the side under test, all 237 files gave only passed (46,997 statements) and out of scope (4,601).
+A check of the harness: in the same CI run, with a second PostgreSQL server as the side under test, all 237 files gave only passed (46,996 statements) and out of scope (4,602).
 
 ## Wrong statements, by cause
 
-250 statements are wrong, in 19 groups of one cause each. Each group has the issue that tracks it, with an example. A statement is named by its file and the line of the file where it starts, and is quoted on one line, cut after 120 characters. The two codes are the SQLSTATE of PostgreSQL and the one of `postgresql`; `00000` is success.
+242 statements are wrong, in 17 groups of one cause each. Each group has the issue that tracks it, with an example. A statement is named by its file and the line of the file where it starts, and is quoted on one line, cut after 120 characters. The two codes are the SQLSTATE of PostgreSQL and the one of `postgresql`; `00000` is success.
 
 68 of them, in 2 groups, are differences that are kept by decision and listed in [Kept differences](postgresql-differences.md#kept-differences); they count as wrong here and are marked "kept" in the cause.
 
@@ -57,22 +57,20 @@ A check of the harness: in the same CI run, with a second PostgreSQL server as t
 | A sequence made by `serial` answers other values than PostgreSQL after DDL on its table | [#561](https://github.com/humemai/arcadedb/issues/561) | 29 |
 | Another answer than PostgreSQL's for a single statement (one-off differences, to split) | [#550](https://github.com/humemai/arcadedb/issues/550) | 27 |
 | A DROP or ALTER that other objects depend on succeeds where PostgreSQL refuses it | [#555](https://github.com/humemai/arcadedb/issues/555) | 22 |
-| A statement that PostgreSQL refuses succeeds (one-off differences, to split) | [#559](https://github.com/humemai/arcadedb/issues/559) | 22 |
+| A statement that PostgreSQL refuses succeeds (one-off differences, to split) | [#559](https://github.com/humemai/arcadedb/issues/559) | 21 |
 | FETCH and CLOSE of a cursor that the statements declared answer that the cursor does not exist | [#556](https://github.com/humemai/arcadedb/issues/556) | 19 |
 | Another SQLSTATE than PostgreSQL's where both refuse (one-off differences, to split) | [#557](https://github.com/humemai/arcadedb/issues/557) | 18 |
 | A call of a PostgreSQL function with a regclass, regtype, enum, or VARIADIC any argument answers 42883 instead of 0A000 | [#616](https://github.com/humemai/arcadedb/issues/616) | 12 |
 | MERGE ... WHEN NOT MATCHED INSERT VALUES (a) answers 42702 for a column of both target and source | [#621](https://github.com/humemai/arcadedb/issues/621) | 6 |
 | `to_char` of a number answers other text than PostgreSQL | [#562](https://github.com/humemai/arcadedb/issues/562) | 6 |
-| A `json` or `jsonb` value reads back as another text than PostgreSQL's | [#567](https://github.com/humemai/arcadedb/issues/567) | 4 |
 | A `WITH RECURSIVE` query that PostgreSQL refuses with `42P19` answers `42P01` or succeeds | [#613](https://github.com/humemai/arcadedb/issues/613) | 4 |
 | Typed tables (`CREATE TABLE ... OF type`) are not refused as PostgreSQL refuses their ALTER | [#552](https://github.com/humemai/arcadedb/issues/552) | 4 |
-| A `timestamptz` value answers as ISO text with `T` and `Z` where PostgreSQL answers its session format with the session's zone | [#558](https://github.com/humemai/arcadedb/issues/558) | 3 |
 | A set-returning function beside other select items or with DISTINCT ON answers other rows | [#554](https://github.com/humemai/arcadedb/issues/554) | 2 |
 | Combinations of VACUUM options that PostgreSQL refuses succeed | [#551](https://github.com/humemai/arcadedb/issues/551) | 2 |
 | ALTER TABLE ADD COLUMN accepts a constraint name that the table already has | [#620](https://github.com/humemai/arcadedb/issues/620) | 1 |
 | A constant division by zero in a branch that never runs succeeds (kept as a [listed difference](postgresql-differences.md#kept-differences)) | [#196](https://github.com/humemai/arcadedb/issues/196) | 1 |
 | A call of a range type that a setup file makes is judged wrong, not blocked | [#617](https://github.com/humemai/arcadedb/issues/617) | 1 |
-| all | | 250 |
+| all | | 242 |
 
 <details>
 <summary>#176: 67 statements</summary>
@@ -260,14 +258,13 @@ A DROP or ALTER that other objects depend on succeeds where PostgreSQL refuses i
 </details>
 
 <details>
-<summary>#559: 22 statements</summary>
+<summary>#559: 21 statements</summary>
 
 A statement that PostgreSQL refuses succeeds (one-off differences, to split)
 
 | file and line | codes | statement |
 | --- | --- | --- |
 | [horology:637](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L637) | 22007 / 00000 | `SELECT to_timestamp('1997-11-Jan-16', 'YYYY-MM-Mon-DD');` |
-| [horology:656](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L656) | 22008 / 00000 | `SELECT to_timestamp('2015-02-11 86400', 'YYYY-MM-DD SSSS');` |
 | [constraints:667](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/constraints.sql#L667) | XX000 / 00000 | `create table notnull_tbl_fail (a serial constraint foo not null constraint bar not null);` |
 | [constraints:774](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/constraints.sql#L774) | 55000 / 00000 | `alter table cnn_pk add primary key (a);` |
 | [drop_if_exists:23](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/drop_if_exists.sql#L23) | 42P01 / 00000 | `DROP VIEW test_view_exists;` |
@@ -403,20 +400,6 @@ MERGE ... WHEN NOT MATCHED INSERT VALUES (a) answers 42702 for a column of both 
 </details>
 
 <details>
-<summary>#567: 4 statements</summary>
-
-A `json` or `jsonb` value reads back as another text than PostgreSQL's
-
-| file and line | codes | statement |
-| --- | --- | --- |
-| [json:155](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/json.sql#L155) | 00000 / 00000 | `select to_json(timestamptz '2014-05-28 12:22:35.614298-04');` |
-| [jsonb:118](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb.sql#L118) | 00000 / 00000 | `select to_jsonb(timestamptz '2014-05-28 12:22:35.614298-04');` |
-| [jsonb:146](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb.sql#L146) | 00000 / 00000 | `SELECT jsonb_agg(q ORDER BY x NULLS FIRST, y) FROM rows q;` |
-| [jsonb:1339](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/jsonb.sql#L1339) | 00000 / 00000 | `select ('[1, "2", null]'::jsonb)['1'];` |
-
-</details>
-
-<details>
 <summary>#613: 4 statements</summary>
 
 A `WITH RECURSIVE` query that PostgreSQL refuses with `42P19` answers `42P01` or succeeds
@@ -441,19 +424,6 @@ Typed tables (`CREATE TABLE ... OF type`) are not refused as PostgreSQL refuses 
 | [typed_table:19](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/typed_table.sql#L19) | 42809 / 00000 | `ALTER TABLE persons DROP COLUMN name;` |
 | [typed_table:20](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/typed_table.sql#L20) | 42809 / 00000 | `ALTER TABLE persons RENAME COLUMN id TO num;` |
 | [typed_table:21](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/typed_table.sql#L21) | 42809 / 42703 | `ALTER TABLE persons ALTER COLUMN name TYPE varchar;` |
-
-</details>
-
-<details>
-<summary>#558: 3 statements</summary>
-
-A `timestamptz` value answers as ISO text with `T` and `Z` where PostgreSQL answers its session format with the session's zone
-
-| file and line | codes | statement |
-| --- | --- | --- |
-| [date:323](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/date.sql#L323) | 00000 / 00000 | `SELECT DATE_TRUNC('DECADE', DATE '0004-12-25');` |
-| [horology:580](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L580) | 00000 / 00000 | `SELECT to_timestamp('-44-02-01 11:12:13','YYYY-MM-DD HH24:MI:SS');` |
-| [horology:655](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/horology.sql#L655) | 00000 / 00000 | `SELECT to_timestamp('2015-02-11 86000', 'YYYY-MM-DD SSSS');` |
 
 </details>
 
@@ -547,8 +517,8 @@ The messages are the language's own, with names, values, and numbers taken out.
 | `The function pg_input_error_info(unknown, unknown) is not supported by the postgresql language` | 100 |
 | `ALTER OPERATOR is not supported by the postgresql language` | 99 |
 | `JSON_QUERY is not supported by the postgresql language` | 98 |
-| every other one | 7,013 |
-| all | 13,701 |
+| every other one | 7,011 |
+| all | 13,699 |
 
 ### With another code
 
@@ -745,7 +715,7 @@ What differs in four of them, read from the statements on which PostgreSQL fails
 | `path` | 23 | 0 | 5 | 0 | 0 | 18 | 0 |
 | `polygon` | 62 | 1 | 17 | 0 | 0 | 31 | 13 |
 | `circle` | 22 | 0 | 1 | 0 | 0 | 21 | 0 |
-| `date` | 271 | 73 | 50 | 0 | 1 | 147 | 0 |
+| `date` | 271 | 74 | 50 | 0 | 0 | 147 | 0 |
 | `time` | 44 | 2 | 25 | 0 | 0 | 17 | 0 |
 | `timetz` | 57 | 3 | 30 | 0 | 0 | 24 | 0 |
 | `timestamp` | 177 | 36 | 43 | 1 | 1 | 93 | 3 |
@@ -756,7 +726,7 @@ What differs in four of them, read from the statements on which PostgreSQL fails
 | `macaddr8` | 71 | 0 | 26 | 0 | 0 | 45 | 0 |
 | `multirangetypes` | 622 | 0 | 399 | 9 | 1 | 213 | 0 |
 | `geometry` | 162 | 0 | 1 | 0 | 0 | 159 | 2 |
-| `horology` | 399 | 57 | 124 | 7 | 7 | 200 | 4 |
+| `horology` | 399 | 62 | 122 | 7 | 4 | 200 | 4 |
 | `tstypes` | 238 | 0 | 1 | 0 | 0 | 237 | 0 |
 | `regex` | 105 | 0 | 1 | 0 | 0 | 95 | 9 |
 | `type_sanity` | 63 | 0 | 0 | 0 | 0 | 0 | 63 |
@@ -900,8 +870,8 @@ What differs in four of them, read from the statements on which PostgreSQL fails
 | `indirect_toast` | 28 | 3 | 7 | 0 | 0 | 16 | 2 |
 | `equivclass` | 96 | 3 | 27 | 0 | 0 | 29 | 37 |
 | `alter_column_type` | 215 | 50 | 52 | 3 | 15 | 91 | 4 |
-| `json` | 470 | 88 | 249 | 0 | 1 | 130 | 2 |
-| `jsonb` | 1,098 | 640 | 259 | 6 | 4 | 184 | 5 |
+| `json` | 470 | 89 | 249 | 0 | 0 | 130 | 2 |
+| `jsonb` | 1,098 | 643 | 259 | 6 | 1 | 184 | 5 |
 | `json_encoding` | 44 | 34 | 8 | 2 | 0 | 0 | 0 |
 | `jsonpath` | 224 | 124 | 50 | 50 | 0 | 0 | 0 |
 | `jsonpath_encoding` | 32 | 30 | 2 | 0 | 0 | 0 | 0 |
@@ -951,7 +921,7 @@ What differs in four of them, read from the statements on which PostgreSQL fails
 | `tablespace` | 204 | 14 | 64 | 3 | 0 | 81 | 42 |
 | `numeric_big` | 552 | 394 | 4 | 0 | 0 | 154 | 0 |
 | `reindex_catalog` | 20 | 2 | 13 | 0 | 0 | 0 | 5 |
-| all | 51,598 | 9,670 | 13,701 | 663 | 250 | 22,713 | 4,601 |
+| all | 51,598 | 9,680 | 13,699 | 663 | 242 | 22,713 | 4,601 |
 
 ## Write this page again
 
