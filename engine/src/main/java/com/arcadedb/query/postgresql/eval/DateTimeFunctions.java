@@ -200,7 +200,7 @@ final class DateTimeFunctions {
 
   /**
    * Reads {@code text} by {@code format} as {@code to_timestamp} does for the patterns {@code YYYY}, {@code YY}, {@code MM},
-   * {@code DD}, {@code HH}, {@code HH12}, {@code HH24}, {@code MI}, {@code SS}, {@code MS}, {@code US}, {@code AM}, {@code PM},
+   * {@code DD}, {@code HH}, {@code HH12}, {@code HH24}, {@code MI}, {@code SS}, {@code SSSS}, {@code SSSSS}, {@code MS}, {@code US}, {@code AM}, {@code PM},
    * {@code MON}, and {@code MONTH}. Any other pattern is {@code 0A000}.
    */
   static LocalDateTime parse(final String text, final String format) {
@@ -214,6 +214,7 @@ final class DateTimeFunctions {
     boolean twelve = false;
     int pm = -1;
     boolean yearSet = false;
+    long secondsOfDay = -1;
     int in = 0;
     int f = 0;
     final String upper = format.toUpperCase(Locale.ROOT);
@@ -231,7 +232,7 @@ final class DateTimeFunctions {
         }
         if (Character.isLetter(c))
           throw PostgreSQLEvaluationException.unsupported("The pattern \"" + format.substring(f) + "\" of to_date and to_timestamp is not"
-              + " supported by the postgresql language. Hint: Use YYYY, YY, MM, MON, MONTH, DD, HH, HH12, HH24, MI, SS, MS, US, AM or PM");
+              + " supported by the postgresql language. Hint: Use YYYY, YY, MM, MON, MONTH, DD, HH, HH12, HH24, MI, SS, SSSS, MS, US, AM or PM");
         if (Character.isWhitespace(c)) {
           while (in < text.length() && Character.isWhitespace(text.charAt(in)))
             in++;
@@ -279,6 +280,7 @@ final class DateTimeFunctions {
         final int max = switch (pattern) {
           case "YYYY" -> 4;
           case "US" -> 6;
+          case "SSSS", "SSSSS" -> 5;
           case "MS" -> 3;
           default -> 2;
         };
@@ -295,7 +297,8 @@ final class DateTimeFunctions {
         in = end;
         switch (pattern) {
         case "YYYY" -> {
-          year = (int) value;
+          // as in PostgreSQL, a negative year counts the years before Christ, so -44 is 44 BC, the year -43 of the calendar
+          year = (int) (value < 0 ? value + 1 : value);
           yearSet = true;
         }
         case "YY" -> {
@@ -313,12 +316,22 @@ final class DateTimeFunctions {
         case "HH24" -> hour = (int) value;
         case "MI" -> minute = (int) value;
         case "SS" -> second = (int) value;
+        case "SSSS", "SSSSS" -> secondsOfDay = value;
         case "MS" -> micros += value * (long) Math.pow(10, 3 - digits) * 1000L;
         case "US" -> micros += value * (long) Math.pow(10, 6 - digits);
         default -> throw new IllegalStateException(pattern);
         }
       }
       }
+    }
+    // the seconds after midnight set the time first, and then a field of the time that is not 0 sets its own part: PostgreSQL treats
+    // a 0 as a field that the format did not name
+    if (secondsOfDay >= 0) {
+      if (secondsOfDay >= 86_400)
+        throw new PostgreSQLEvaluationException("22008", "date/time field value out of range: \"" + text + "\"");
+      hour = hour != 0 ? hour : (int) (secondsOfDay / 3600);
+      minute = minute != 0 ? minute : (int) (secondsOfDay / 60 % 60);
+      second = second != 0 ? second : (int) (secondsOfDay % 60);
     }
     if (twelve && pm >= 0)
       hour = hour % 12 + (pm == 1 ? 12 : 0);
@@ -342,7 +355,7 @@ final class DateTimeFunctions {
         pattern.length()) : rest) + "\" for \"" + pattern + "\". Detail: Value must be " + (wanted.equals("a number") ? "an integer." : "a " + wanted + "."));
   }
 
-  private static final String[] PATTERNS = { "HH24", "HH12", "YYYY", "MONTH", "A.M.", "P.M.", "MON", "HH", "MI", "SS", "MS", "US",
+  private static final String[] PATTERNS = { "HH24", "HH12", "YYYY", "MONTH", "A.M.", "P.M.", "MON", "HH", "MI", "SSSSS", "SSSS", "SS", "MS", "US",
       "YY", "MM", "DD", "AM", "PM" };
 
   private static String patternAt(final String rest) {
