@@ -4024,13 +4024,21 @@ public final class ExpressionCompiler {
     return asText(expression);
   }
 
+  private static Evaluable boolOutput(final Evaluable expression) {
+    return new Evaluable.Node(PgType.TEXT, row -> {
+      final Object value = expression.eval(row);
+      return value == null ? null : (Boolean) value ? "t" : "f";
+    }, expression);
+  }
+
   private Evaluable concatFunction(final String name, final Evaluable[] args) {
     final boolean withSeparator = name.equals("concat_ws");
     if (args.length < 1)
       throw PostgreSQLEvaluationException.noFunction(name, types(args));
     final Evaluable[] texts = new Evaluable[args.length];
     for (int i = 0; i < texts.length; i++)
-      texts[i] = asText(args[i]);
+      // concat takes the output form of a value, not its cast to text: boolean is t and f
+      texts[i] = args[i].type() == PgType.BOOL ? boolOutput(args[i]) : asText(args[i]);
     return new Evaluable.Node(PgType.TEXT, row -> {
       final StringBuilder out = new StringBuilder();
       String separator = "";

@@ -549,6 +549,25 @@ final class ToChar {
       i++;
     }
 
+    // a float has at most 15 significant digits (6 for a real): the digits of the pattern after those are no places at all, and
+    // with none left the point goes too, as NUM_processor writes it
+    if (point && (type == PgType.FLOAT4 || type == PgType.FLOAT8) && Double.isFinite(((Number) value).doubleValue())) {
+      final int kept = floatPost(((Number) value).doubleValue(), type, post);
+      if (kept < post) {
+        int drop = post - kept;
+        for (int k = tokens.size() - 1; k >= 0 && drop > 0; k--)
+          if (tokens.get(k).kind() == Kind.DIGIT || tokens.get(k).kind() == Kind.ZERO) {
+            tokens.remove(k);
+            drop--;
+          }
+        if (kept == 0) {
+          tokens.removeIf(token -> token.kind() == Kind.POINT);
+          point = false;
+        }
+        post = kept;
+        zeroEnd = Math.min(zeroEnd, pre + post + 1);
+      }
+    }
     // the digits of the value, rounded to the digits after the point of the pattern
     String text = digitsOf(value, type, post);
     final char sign = text.startsWith("-") ? '-' : '+';
@@ -686,18 +705,19 @@ final class ToChar {
     final double number = ((Number) value).doubleValue();
     if (!Double.isFinite(number))
       return Double.isNaN(number) || number > 0 ? "#".repeat(Math.max(1, post)) : "-" + "#".repeat(Math.max(1, post));
-    final int significant = type == PgType.FLOAT4 ? 6 : 15;
-    final int integerDigits = new BigDecimal(Math.abs(number)).setScale(0, RoundingMode.HALF_EVEN).toPlainString().length();
-    int digits = post;
-    if (integerDigits >= significant)
-      digits = 0;
-    else if (integerDigits + digits > significant)
-      digits = significant - integerDigits;
+    final int digits = floatPost(number, type, post);
     String text = new BigDecimal(number).setScale(digits, RoundingMode.HALF_EVEN).toPlainString();
     if (number < 0 && !text.startsWith("-"))
       text = "-" + text;
-    if (digits < post)
-      text = (digits == 0 ? text + "." : text) + "0".repeat(post - digits);
     return text;
+  }
+
+  /** The digits after the point of a float that PostgreSQL writes: those of the pattern while the value keeps 15 (6) digits. */
+  private static int floatPost(final double number, final PgType type, final int post) {
+    final int significant = type == PgType.FLOAT4 ? 6 : 15;
+    final int integerDigits = new BigDecimal(Math.abs(number)).setScale(0, RoundingMode.HALF_EVEN).toPlainString().length();
+    if (integerDigits >= significant)
+      return 0;
+    return integerDigits + post > significant ? significant - integerDigits : post;
   }
 }

@@ -44,6 +44,9 @@ import java.math.RoundingMode;
  * </ul>
  */
 public final class Numbers {
+  /** The most digits after the decimal point that a numeric value has (NUMERIC_DSCALE_MAX). */
+  private static final int MAX_NUMERIC_SCALE = 16383;
+
   /** {@code NUMERIC_MIN_SIG_DIGITS} of {@code numeric.c}. */
   private static final int        MIN_SIGNIFICANT_DIGITS = 16;
   /** {@code NUMERIC_MAX_DISPLAY_SCALE}. */
@@ -212,7 +215,11 @@ public final class Numbers {
         throw PostgreSQLEvaluationException.outOfRange(PgType.INT8);
       }
     case NUMERIC:
-      return ((BigDecimal) a).multiply((BigDecimal) b);
+      {
+        // the scale of a numeric is at most 16383 digits: a longer product is rounded there
+        final BigDecimal product = ((BigDecimal) a).multiply((BigDecimal) b);
+        return product.scale() > MAX_NUMERIC_SCALE ? product.setScale(MAX_NUMERIC_SCALE, RoundingMode.HALF_UP) : product;
+      }
     case FLOAT4: {
       final float result = f(a) * f(b);
       checkFloat(result, f(a), f(b));
