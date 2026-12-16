@@ -81,6 +81,9 @@ public final class Values {
       final LocalDateTime local = Instant.ofEpochMilli(date.getTime()).atZone(ZoneId.systemDefault()).toLocalDateTime();
       return local.toLocalTime().equals(java.time.LocalTime.MIDNIGHT) ? local.toLocalDate().toString() : local.toString();
     }
+    // PostgreSQL writes a date before the year 1 as its years before Christ with BC after it: the year 0 is 1 BC (fork issue #550)
+    if (value instanceof java.time.LocalDate date && date.getYear() < 1)
+      return String.format(java.util.Locale.ROOT, "%04d-%02d-%02d BC", 1 - date.getYear(), date.getMonthValue(), date.getDayOfMonth());
     if (value instanceof java.time.temporal.TemporalAccessor)
       return value.toString();
     if (value instanceof Identifiable identifiable)

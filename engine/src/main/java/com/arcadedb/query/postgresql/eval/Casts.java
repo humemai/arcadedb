@@ -120,7 +120,7 @@ public final class Casts {
     case ENUM:
       return ((EnumValue) value).label();
     case DATE:
-      return value.toString();
+      return formatDate((LocalDate) value);
     case TIMESTAMP:
       return formatTimestamp((LocalDateTime) value);
     case TIMESTAMPTZ:
@@ -169,6 +169,13 @@ public final class Casts {
     if (magnitude < 10)
       out.append('0');
     return out.append(magnitude).toString();
+  }
+
+  /** A date as PostgreSQL writes it: a year before 1 is counted backwards, with {@code BC} after the day (the year 0 is 1 BC). */
+  private static String formatDate(final LocalDate value) {
+    if (value.getYear() >= 1)
+      return value.toString();
+    return String.format(Locale.ROOT, "%04d-%02d-%02d BC", 1 - value.getYear(), value.getMonthValue(), value.getDayOfMonth());
   }
 
   private static String formatTimestamp(final LocalDateTime value) {

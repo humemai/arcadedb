@@ -253,15 +253,23 @@ final class MathFunctions {
         return 0;
       if (operand >= high)
         return plusOne(count);
-      final double factor = (operand - low) / (high - low);
-      return plusOne((int) (factor * count));
+      return plusOne(bucket(operand - low, high - low, operand / 2 - low / 2, high / 2 - low / 2, count));
     }
     if (operand > low)
       return 0;
     if (operand <= high)
       return plusOne(count);
-    final double factor = (low - operand) / (low - high);
-    return plusOne((int) (factor * count));
+    return plusOne(bucket(low - operand, low - high, low / 2 - operand / 2, low / 2 - high / 2, count));
+  }
+
+  /**
+   * The zero based bucket of a float8 operand as {@code width_bucket_float8} counts it: a distance that overflows to infinity is
+   * measured on halved bounds, and a quotient that rounds up to one stays in the last bucket.
+   */
+  private static int bucket(final double offset, final double width, final double halfOffset, final double halfWidth,
+      final int count) {
+    final double result = Double.isInfinite(width) ? count * (halfOffset / halfWidth) : count * (offset / width);
+    return result >= count ? count - 1 : (int) result;
   }
 
   private static int plusOne(final int value) {
