@@ -345,7 +345,7 @@ public final class CheckExpression {
     return call.name().get(call.name().size() - 1).value().toLowerCase(Locale.ROOT);
   }
 
-  private static void walk(final Expression node, final Consumer<Expression> visit) {
+  static void walk(final Expression node, final Consumer<Expression> visit) {
     visit.accept(node);
     for (final Expression child : children(node))
       walk(child, visit);

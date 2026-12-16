@@ -30,7 +30,9 @@ import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
 import java.time.zone.ZoneOffsetTransition;
 import java.time.zone.ZoneRules;
+import java.util.HashMap;
 import java.util.Locale;
+import java.util.Map;
 import java.util.regex.Pattern;
 
 /**
@@ -199,6 +201,18 @@ final class DateTimeFunctions {
       "october", "november", "december" };
 
   /**
+   * PostgreSQL's {@code from_char_set_int}: a field that an earlier pattern set to a value other than 0 and that a later pattern
+   * sets to another value is {@code 22007}, named by the pattern as written ({@code Mon}, not {@code MON}).
+   */
+  private static int conflict(final Map<String, Integer> given, final String field, final int value, final String written) {
+    final Integer before = given.get(field);
+    if (before != null && before != 0 && before != value)
+      throw new PostgreSQLEvaluationException("22007", "conflicting values for \"" + written + "\" field in formatting string. Hint: This value contradicts a previous setting for the same field type.");
+    given.put(field, value);
+    return value;
+  }
+
+  /**
    * Reads {@code text} by {@code format} as {@code to_timestamp} does for the patterns {@code YYYY}, {@code YY}, {@code MM},
    * {@code DD}, {@code HH}, {@code HH12}, {@code HH24}, {@code MI}, {@code SS}, {@code SSSS}, {@code SSSSS}, {@code MS}, {@code US}, {@code AM}, {@code PM},
    * {@code MON}, and {@code MONTH}. Any other pattern is {@code 0A000}.
@@ -218,9 +232,11 @@ final class DateTimeFunctions {
     int in = 0;
     int f = 0;
     final String upper = format.toUpperCase(Locale.ROOT);
+    final Map<String, Integer> given = new HashMap<>();
     while (f < format.length()) {
       final String rest = upper.substring(f);
       final String pattern = patternAt(rest);
+      final String written = pattern == null ? null : format.substring(f, f + pattern.length());
       if (pattern == null) {
         final char c = format.charAt(f);
         if (c == '"') {
@@ -273,7 +289,7 @@ final class DateTimeFunctions {
         }
         if (found < 0)
           throw invalidValue(text.substring(in), pattern, "month name");
-        month = found + 1;
+        month = conflict(given, "mm", found + 1, written);
         in += length;
       }
       default -> {
@@ -298,25 +314,25 @@ final class DateTimeFunctions {
         switch (pattern) {
         case "YYYY" -> {
           // as in PostgreSQL, a negative year counts the years before Christ, so -44 is 44 BC, the year -43 of the calendar
-          year = (int) (value < 0 ? value + 1 : value);
+          year = conflict(given, "year", (int) (value < 0 ? value + 1 : value), written);
           yearSet = true;
         }
         case "YY" -> {
-          year = (int) (value < 70 ? 2000 + value : 1900 + value);
+          year = conflict(given, "year", (int) (value < 70 ? 2000 + value : 1900 + value), written);
           yearSet = true;
         }
-        case "MM" -> month = (int) value;
-        case "DD" -> day = (int) value;
+        case "MM" -> month = conflict(given, "mm", (int) value, written);
+        case "DD" -> day = conflict(given, "dd", (int) value, written);
         case "HH", "HH12" -> {
-          hour = (int) value;
+          hour = conflict(given, "hh", (int) value, written);
           twelve = true;
           if (hour < 1 || hour > 12)
             throw new PostgreSQLEvaluationException("22007", "hour \"" + hour + "\" is invalid for the 12-hour clock. Hint: Use the 24-hour clock, or give an hour between 1 and 12.");
         }
-        case "HH24" -> hour = (int) value;
-        case "MI" -> minute = (int) value;
-        case "SS" -> second = (int) value;
-        case "SSSS", "SSSSS" -> secondsOfDay = value;
+        case "HH24" -> hour = conflict(given, "hh", (int) value, written);
+        case "MI" -> minute = conflict(given, "mi", (int) value, written);
+        case "SS" -> second = conflict(given, "ss", (int) value, written);
+        case "SSSS", "SSSSS" -> secondsOfDay = conflict(given, "ssss", (int) value, written);
         case "MS" -> micros += value * (long) Math.pow(10, 3 - digits) * 1000L;
         case "US" -> micros += value * (long) Math.pow(10, 6 - digits);
         default -> throw new IllegalStateException(pattern);

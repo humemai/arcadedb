@@ -76,6 +76,7 @@ import org.antlr.v4.runtime.tree.TerminalNode;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.ArrayList;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
@@ -565,6 +566,16 @@ final class AstBuilder {
         final List<CreateTableStatement.Constraint> own = new ArrayList<>();
         for (final ColumnOptionContext option : column.constraints)
           own.add(columnConstraint(option));
+        // AdjustNotNullInheritance: the not-null constraints of one column are one constraint, which has one name
+        String notNullName = null;
+        for (final CreateTableStatement.Constraint constraint : own) {
+          if (constraint.kind() != CreateTableStatement.Kind.NOT_NULL || constraint.name() == null)
+            continue;
+          if (notNullName != null && !notNullName.equals(constraint.name().value()))
+            throw new PostgreSQLEvaluationException("XX000", "conflicting not-null constraint names \"" + notNullName + "\" and \""
+                + constraint.name().value() + "\"");
+          notNullName = constraint.name().value();
+        }
         columns.add(new CreateTableStatement.Column(position(column.getStart()), name(column.column), typeName(column.typename()),
             own));
       } else
@@ -855,6 +866,7 @@ final class AstBuilder {
     if (context.returningClause() != null)
       throw Diagnostics.notSupported("RETURNING of MERGE", context.returningClause().getStart());
     final List<MergeStatement.When> whens = new ArrayList<>();
+    final Set<MergeStatement.Match> unconditional = EnumSet.noneOf(MergeStatement.Match.class);
     for (final MergeWhenContext when : context.whens) {
       final MergeStatement.Match match;
       final ParserRuleContext action;
@@ -873,6 +885,11 @@ final class AstBuilder {
         action = byTarget.action;
         condition = byTarget.condition;
       }
+      // transformMergeStmt: a WHEN clause behind an unconditional one of the same kind can never run
+      if (unconditional.contains(match))
+        throw Diagnostics.syntaxError("unreachable WHEN clause specified after unconditional WHEN clause", when.getStart());
+      if (condition == null)
+        unconditional.add(match);
       final MergeStatement.Action built;
       if (action instanceof MergeUpdateContext update) {
         final List<UpdateStatement.Assignment> assignments = new ArrayList<>();
