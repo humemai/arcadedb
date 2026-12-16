@@ -134,7 +134,7 @@ class TextCastsAndFunctionsTest {
 
   @Test
   void concatAndConcatWsSkipNulls() {
-    assertThat(value(call("concat", s("a"), nul(), i(1), bool(true)))).isEqualTo("a1true");
+    assertThat(value(call("concat", s("a"), nul(), i(1), bool(true)))).isEqualTo("a1t");
     assertThat(value(call("concat", nul()))).isEqualTo("");
     assertThat(typeOf(call("concat", s("a")))).isEqualTo(PgType.TEXT);
     assertThat(value(call("concat_ws", s(","), s("a"), nul(), s("b")))).isEqualTo("a,b");

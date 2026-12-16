@@ -364,7 +364,9 @@ final class RegressArcade implements RegressSubject {
       final List<Object> row = new ArrayList<>(columns.size());
       for (final RegressDatabase.Column column : table.columns()) {
         final Object value = document.get(column.name());
-        row.add(Values.normalize(value));
+        // the engine API holds a timestamptz as the local time of UTC; the reference's side is the instant it names
+        row.add(column.type().equals("timestamptz") && value instanceof java.time.LocalDateTime local
+            ? local.toInstant(java.time.ZoneOffset.UTC).toString() : Values.normalize(value));
       }
       // a property that is no column of the reference is a difference too
       for (final String property : document.getPropertyNames())
