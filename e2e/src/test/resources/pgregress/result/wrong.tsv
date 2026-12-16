@@ -5,27 +5,17 @@
 # SPDX-FileCopyrightText: 1994 The Regents of the University of California
 # SPDX-License-Identifier: Apache-2.0 AND PostgreSQL
 file	line	postgresql_sqlstate	tested_sqlstate	cause	statement
-text	32	00000	00000	other_rows	select concat(1,2,3,'hello',true, false, to_date('20100309','YYYYMMDD'));
-text	34	00000	00000	other_rows	select concat_ws('#',1,2,3,'hello',true, false, to_date('20100309','YYYYMMDD'));
 int8	124	00000	00000	to_char_format	SELECT to_char(q2, E'99999 "text" 9999 "9999" 999 "\\\\"text between quote marks\\\\"" 9999') FROM INT8_TBL;
-numeric	939	00000	00000	other_rows	SELECT width_bucket(0, -1e100::float8, 1, 10);
-numeric	941	00000	00000	other_rows	SELECT width_bucket(1, 1e100::float8, 0, 10);
-numeric	944	00000	00000	other_rows	SELECT oper, low, high, cnt, width_bucket(oper, low, high, cnt)\nFROM\n  (SELECT 1.797e+308::float8 AS big, 5e-324::float8 AS tiny) as v,\n  LATERAL (VALUES\n    (10.5::float8, -big, big, 1),\n    (10.5::float8, -big, big, 2),\n    (10.5::float8, -big, big, 3),\n    (big / 4, -big / 2, big / 2, 10),\n    (10.5::float8, big, -big, 1),\n    (10.5::float8, big, -big, 2),\n    (10.5::float8, big, -big, 3),\n    (big / 4, big / 2, -big / 2, 10),\n    (0, 0, tiny, 4),\n    (tiny, 0, tiny, 4),\n    (0, 0, 1, 2147483647),\n    (1, 1, 0, 2147483647)\n  ) as sample(oper, low, high, cnt);
 numeric	995	00000	00000	to_char_format	SELECT to_char(val, E'99999 "text" 9999 "9999" 999 "\\\\"text between quote marks\\\\"" 9999') FROM num_data;
 numeric	1033	00000	00000	to_char_format	SELECT to_char('100'::numeric, 'FM999.');
-numeric	1035	00000	00000	to_char_format	SELECT to_char('12345678901'::float8, 'FM9999999999D9999900000000000000000');
 numeric	1054	00000	00000	to_char_format	SELECT to_char('100'::numeric, 'f\\"oo999');
 numeric	1055	00000	00000	to_char_format	SELECT to_char('100'::numeric, 'f\\\\"oo999');
-numeric	1242	00000	00000	other_rows	select trim_scale((0.1 - 2e-16383) * (0.1 - 3e-16383));
 enum	289	55P04	22P02	other_error_code	SELECT 'new'::bogus;
 enum	292	55P04	42883	catalog_function_args	SELECT enum_last(null::bogus);
 enum	294	55P04	42883	catalog_function_args	SELECT enum_range(null::bogus);
 timestamp	41	00000	00000	other_rows	SELECT count(*) AS two FROM TIMESTAMP_TBL WHERE d1 = timestamp(2) without time zone 'now';
 multirangetypes	817	22000	42883	setup_created_type	select arraymultirange(arrayrange(ARRAY[2,1], ARRAY[1,2]));
-horology	577	00000	00000	other_rows	SELECT to_date('-44-02-01','YYYY-MM-DD');
-horology	637	22007	00000	other_accepted	SELECT to_timestamp('1997-11-Jan-16', 'YYYY-MM-Mon-DD');
 horology	660	22008	22007	other_error_code	SELECT to_timestamp('0.-2147483648', 'SS.MS');
-horology	672	00000	00000	other_rows	SELECT to_date('0000-02-01','YYYY-MM-DD');
 expressions	40	00000	00000	other_rows	SELECT current_schema;
 expressions	42	00000	00000	other_rows	SELECT current_schema;
 create_table	46	42P07	42601	other_error_code	CREATE TABLE as_select1 AS EXECUTE select1;
@@ -35,7 +25,7 @@ constraints	133	00000	00000	other_rows	SELECT 'seven' AS one, nextval('insert_se
 constraints	137	00000	00000	other_rows	SELECT 'eight' AS one, currval('insert_seq');
 constraints	632	42710	00000	add_column_constraint_name	ALTER TABLE notnull_tbl1 ADD COLUMN b INT CONSTRAINT notnull_tbl1_a_not_null NOT NULL;
 constraints	634	00000	00000	other_rows	ALTER TABLE notnull_tbl1 ALTER a DROP NOT NULL;
-constraints	667	XX000	00000	other_accepted	create table notnull_tbl_fail (a serial constraint foo not null constraint bar not null);
+constraints	667	XX000	XX000	numeric_power_crash	create table notnull_tbl_fail (a serial constraint foo not null constraint bar not null);
 constraints	774	55000	00000	other_accepted	alter table cnn_pk add primary key (a);
 triggers	284	2BP01	00000	dependency_check	ALTER TABLE main_table DROP COLUMN b;
 typed_table	18	42809	00000	typed_table	ALTER TABLE persons ADD COLUMN comment text;
@@ -50,8 +40,6 @@ select_into	116	0A000	42601	other_error_code	CREATE VIEW foo AS SELECT 1 INTO in
 case	72	22012	00000	constant_division	SELECT CASE WHEN i > 100 THEN 1/0 ELSE 0 END FROM case_tbl;
 join	2691	00000	00000	set_returning_in_select	select d.* from d left join\n  (select distinct on (id) id, generate_series(1, 2) as g from b order by id) s\n  on d.a = s.id\n  order by 1, 2;
 join	4065	42P09	42712	other_error_code	select * from\n  int8_tbl x cross join (int4_tbl x cross join lateral (select x.f1) ss);
-join	4078	42P10	00000	other_accepted	update xx1 set x2 = f1 from lateral (select * from int4_tbl where f1 = x1) ss;
-join	4085	42P10	00000	other_accepted	delete from xx1 using lateral (select * from int4_tbl where f1 = x1) ss;
 transactions	287	22012	34000	cursor_missing	FETCH 10 FROM c;
 transactions	290	55000	34000	cursor_missing	FETCH 10 FROM c;
 transactions	293	55000	34000	cursor_missing	FETCH 10 FROM c;
@@ -138,15 +126,11 @@ merge	143	42501	00000	privileges	MERGE INTO target\nUSING source2\nON target.tid
 merge	152	42501	00000	privileges	MERGE INTO target2\nUSING source\nON target2.tid = source.sid\nWHEN MATCHED THEN\n\tDELETE;
 merge	158	42501	00000	privileges	MERGE INTO target2\nUSING source\nON target2.tid = source.sid\nWHEN NOT MATCHED THEN\n\tINSERT DEFAULT VALUES;
 merge	341	23505	42804	other_error_code	MERGE INTO target t\nUSING source AS s\nON t.tid = s.sid\nWHEN NOT MATCHED THEN\n  INSERT VALUES (4, NULL);
-merge	432	42P01	00000	other_accepted	MERGE INTO target t\nUSING source AS s\nON t.tid = s.sid\nWHEN NOT MATCHED THEN\n\tINSERT (tid, balance) VALUES (t.tid, s.delta);
-merge	440	42P01	00000	other_accepted	MERGE INTO target t\nUSING source AS s\nON (SELECT true)\nWHEN NOT MATCHED THEN\n\tINSERT (tid, balance) VALUES (t.tid, s.delta);
-merge	462	42601	00000	other_accepted	MERGE INTO target t\nUSING source AS s\nON t.tid = s.sid\nWHEN MATCHED THEN /* Terminal WHEN clause for MATCHED */\n\tDELETE\nWHEN MATCHED THEN\n\tUPDATE SET balance = t.balance - s.delta;
 tsrf	138	00000	00000	set_returning_in_select	SELECT DISTINCT ON (a) a, b, generate_series(1,3) g\nFROM (VALUES (3, 2), (3,1), (1,1), (1,4), (5,3), (5,1)) AS t(a, b)\nORDER BY a, b DESC;
 tsrf	153	00000	00000	other_rows	SELECT DISTINCT ON (g) a, b, generate_series(1,3) g\nFROM (VALUES (3, 2), (3,1), (1,1), (1,4), (5,3), (5,1)) AS t(a, b);
 create_role	119	42501	00000	privileges	DROP INDEX tenant_idx;
 create_role	120	42501	00000	privileges	ALTER TABLE tenant_table ADD COLUMN t text;
 create_role	121	42501	00000	privileges	DROP TABLE tenant_table;
-stats_ext	226	00000	00000	other_rows	INSERT INTO ab1\nSELECT x / 10, x / 3,\n    '2020-10-01'::timestamp + x * interval '1 day',\n    '2020-10-01'::timestamptz + x * interval '1 day'\nFROM generate_series(1, 100) x;
 publication	492	2BP01	00000	dependency_check	ALTER TABLE testpub_tbl5 DROP COLUMN c;
 window	484	00000	00000	other_rows	select x, y,\n       first_value(y) over w,\n       last_value(y) over w\nfrom\n  (select x, x as y from generate_series(1,5) as x\n   union all select null, 42\n   union all select null, 43) ss\nwindow w as\n  (order by x desc nulls first range between 2 preceding and 2 following);
 window	914	0A000	42883	other_error_code	select max(enroll_date) over (order by salary range between '1 year'::interval preceding and '2 years'::interval following\n\texclude ties), salary, enroll_date from empsalary;
@@ -155,7 +139,6 @@ window	991	00000	00000	other_rows	select last_value(salary) over(order by enroll
 window	995	00000	00000	other_rows	select first_value(salary) over(order by enroll_date groups between 1 following and 3 following\n\texclude current row),\n\tlead(salary) over(order by enroll_date groups between 1 following and 3 following exclude ties),\n\tnth_value(salary, 1) over(order by enroll_date groups between 1 following and 3 following\n\texclude ties),\n\tsalary, enroll_date from empsalary;
 window	1002	00000	00000	other_rows	select last_value(salary) over(order by enroll_date groups between 1 following and 3 following\n\texclude group),\n\tlag(salary) over(order by enroll_date groups between 1 following and 3 following exclude group),\n\tsalary, enroll_date from empsalary;
 window	1415	00000	00000	other_rows	SELECT * FROM\n  (SELECT *,\n          count(salary) OVER (PARTITION BY depname || '') c1, -- w1\n          row_number() OVER (PARTITION BY depname) rn, -- w2\n          count(*) OVER (PARTITION BY depname) c2, -- w2\n          count(*) OVER (PARTITION BY '' || depname) c3, -- w3\n          ntile(2) OVER (PARTITION BY depname) nt -- w2\n   FROM empsalary\n) e WHERE rn <= 1 AND c1 <= 3 AND nt < 2;
-window	2038	00000	00000	other_rows	SELECT to_char(SUM(n::float8) OVER (ORDER BY i ROWS BETWEEN CURRENT ROW AND 1 FOLLOWING),'999999999999999999999D9')\n  FROM (VALUES(1,1e20),(2,1)) n(i,n);
 alter_column_type	10	0A000	00000	dependency_check	alter table at_tab1 alter column b type bigint;
 alter_column_type	16	0A000	00000	dependency_check	alter table attbl alter column a type bigint;
 alter_column_type	21	0A000	00000	dependency_check	alter table attbl alter column a type bigint;

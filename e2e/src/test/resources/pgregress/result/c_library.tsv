@@ -19,7 +19,7 @@ misc	61	2	3	0	5	0
 misc_functions	150	6	32	0	47	12
 psql	480	1	0	0	54	31
 foreign_data	539	1	1	0	131	126
-window	400	1	2	8	40	40
+window	400	1	2	7	40	40
 indirect_toast	28	1	1	0	7	0
 equivclass	96	11	2	0	0	0
 sqljson	233	2	0	0	55	55
