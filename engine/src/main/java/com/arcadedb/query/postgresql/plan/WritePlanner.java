@@ -32,6 +32,7 @@ import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.ConsistentKeyLookup;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.TypeIndex;
+import com.arcadedb.query.postgresql.PostgreSQLErrors;
 import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
 import com.arcadedb.query.postgresql.PostgreSQLReferenceException;
 import com.arcadedb.query.postgresql.ast.DeleteStatement;
@@ -68,6 +69,7 @@ import com.arcadedb.security.SecurityHelper;
 
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -929,6 +931,7 @@ public final class WritePlanner {
     from.addAll(update.from());
     final SelectPlan selectPlan = selectPlanner.plan(new SelectStatement(position, false, List.of(), items, from, update.where(),
         List.of(), null, List.of(), null, null));
+    rejectTargetInFrom(update.from(), relation, position);
 
     final PgType[] types = new PgType[columns.size()];
     int next = 1;
@@ -1217,6 +1220,7 @@ public final class WritePlanner {
     from.addAll(delete.using());
     final SelectPlan selectPlan = selectPlanner.plan(new SelectStatement(position, false, List.of(), items, from, delete.where(),
         List.of(), null, List.of(), null, null));
+    rejectTargetInFrom(delete.using(), relation, position);
     final List<String> steps = new ArrayList<>();
     steps.add("DELETE FROM " + table.name() + " USING" + (table.kind() == Table.Kind.VERTEX ? " (the edges of a deleted vertex go with it)" : ""));
     for (final String line : selectPlan.steps())
@@ -1284,6 +1288,46 @@ public final class WritePlanner {
   }
 
   /**
+   * The items of the FROM list of an UPDATE and the USING list of a DELETE cannot read the target, not even a LATERAL one: the
+   * query is planned with the target in front of them, so a read of it plans, and PostgreSQL refuses it with 42P10. An item that
+   * reads the target is one that cannot be planned without it.
+   */
+  private void rejectTargetInFrom(final List<TableReference> items, final String relation,
+      final com.arcadedb.query.postgresql.ast.SourcePosition position) {
+    boolean reads = false;
+    final ArrayDeque<TableReference> pending = new ArrayDeque<>(items);
+    while (!pending.isEmpty()) {
+      final TableReference item = pending.poll();
+      if (item instanceof TableReference.Join join) {
+        pending.add(join.left());
+        pending.add(join.right());
+      } else if (item instanceof TableReference.Function || item instanceof TableReference.Subquery subquery && subquery.lateral())
+        reads = true;
+    }
+    if (!reads)
+      return;
+    try {
+      selectPlanner.plan(new SelectStatement(position, false, List.of(), List.of(new SelectItem.Projection(position,
+          new Expression.IntegerLiteral(position, java.math.BigInteger.ONE), null)), items, null, List.of(), null, List.of(), null,
+          null));
+    } catch (final RuntimeException e) {
+      final String state = PostgreSQLErrors.sqlState(e);
+      if (state.equals("42703") || state.equals("42P01"))
+        throw new PostgreSQLEvaluationException("42P10", "invalid reference to FROM-clause entry for table \"" + relation
+            + "\". Hint: There is an entry for table \"" + relation + "\", but it cannot be referenced from this part of the query.");
+    }
+  }
+
+  private static void rejectTargetReference(final Expression expression, final String relation) {
+    CheckExpression.walk(expression, node -> {
+      if (node instanceof Expression.ColumnRef reference && !reference.qualifier().isEmpty()
+          && reference.qualifier().get(reference.qualifier().size() - 1).value().equals(relation))
+        throw new PostgreSQLEvaluationException("42P01", "invalid reference to FROM-clause entry for table \"" + relation
+            + "\". Detail: There is an entry for table \"" + relation + "\", but it cannot be referenced from this part of the query.");
+    });
+  }
+
+  /**
    * {@code MERGE}: the rows of the source are joined with the table by the {@code ON} condition, and for each row the first
    * {@code WHEN} clause whose match kind and {@code AND} condition fit decides what happens. Every condition and value is an output
    * of the query that reads the rows, so all are read as the statement began, and the changes follow. A row of the table that two
@@ -1324,8 +1368,16 @@ public final class WritePlanner {
         orphans = true;
       else
         joined = true;
-      if (when.match() == MergeStatement.Match.NOT_MATCHED_BY_TARGET)
+      if (when.match() == MergeStatement.Match.NOT_MATCHED_BY_TARGET) {
         unmatched = true;
+        // there is no row of the target in a NOT MATCHED BY TARGET clause: its alias is in the query, but not in this part of it
+        if (when.condition() != null)
+          rejectTargetReference(when.condition(), relation);
+        if (when.action() instanceof MergeStatement.Insert insert)
+          for (final WriteValue value : insert.values())
+            if (!value.isDefault())
+              rejectTargetReference(value.expression(), relation);
+      }
       if (when.condition() != null) {
         branch.condition = items.size();
         items.add(new SelectItem.Projection(position, when.condition(), new Name(position, "__when" + branch.condition, true)));
