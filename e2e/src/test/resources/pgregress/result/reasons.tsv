@@ -152,7 +152,6 @@ blocked	4	a column of type public.posint2 cannot be held
 blocked	4	a column of type public.rta_key cannot be held
 blocked	4	a column of type public.textandtext[] cannot be held
 blocked	4	a column of type public.vc4[] cannot be held
-blocked	4	a value of type timestamptz cannot be held
 blocked	4	depends on articles: the language refused the set-up create temp view fdv1 as select id , keywords , title , body...
 blocked	4	its rows cannot be read
 blocked	3	ForeignKeyException: cannot drop table pktable2 because other objects depend on it: constraint fktable2_x_y_fkey on table fktable2 depends on table pktable2
@@ -181,6 +180,7 @@ blocked	2	a column of type public.rposint cannot be held
 blocked	2	a column of type public.rta_type[] cannot be held
 blocked	2	a column of type public.things cannot be held
 blocked	2	a column of type recur1 cannot be held
+blocked	2	a value of type timestamptz cannot be held
 blocked	2	rows differ in n: PostgreSQL has [n, '...'], got [true, '...'] instead
 blocked	2	the language refused the rule create rule bug6051_ins as on insert to bug6051 do instead i...
 blocked	2	the language refused the rule create rule r1 as on update to rules_base do instead select ...
