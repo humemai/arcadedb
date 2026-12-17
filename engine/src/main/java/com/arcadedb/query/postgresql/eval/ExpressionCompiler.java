@@ -23,6 +23,7 @@ import com.arcadedb.query.postgresql.AdvisoryLocks;
 import com.arcadedb.query.postgresql.PostgreSQLError;
 import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
 import com.arcadedb.query.postgresql.SessionIdentity;
+import com.arcadedb.query.postgresql.SessionRandom;
 import com.arcadedb.query.postgresql.SessionSettings;
 import com.arcadedb.query.postgresql.SessionTimeZone;
 import com.arcadedb.query.postgresql.ast.Expression;
@@ -3237,7 +3238,22 @@ public final class ExpressionCompiler {
       // a double precision with 0 <= x < 1, a new one for each call and so for each row: a node with no input is never folded
       if (args.length != 0)
         throw PostgreSQLEvaluationException.noFunction(name, types(args));
-      return new Evaluable.Node(PgType.FLOAT8, row -> java.util.concurrent.ThreadLocalRandom.current().nextDouble());
+      return new Evaluable.Node(PgType.FLOAT8, row -> SessionRandom.next());
+    case "setseed": {
+      // void, strict, and never folded (no input is declared): it seeds the generator of the session each time it runs
+      final Evaluable[] seed = arguments(name, args, PgType.FLOAT8);
+      return new Evaluable.Node(PgType.VOID, row -> {
+        final Object value = seed[0].eval(row);
+        if (value == null)
+          return null;
+        final double number = (Double) value;
+        if (!(number >= -1.0 && number <= 1.0))
+          throw new PostgreSQLEvaluationException("22023",
+              "setseed parameter " + Casts.toText(number, PgType.FLOAT8) + " is out of allowed range [-1,1]");
+        SessionRandom.setSeed(number);
+        return "";
+      });
+    }
     case "lower": {
       final Evaluable[] a = arguments(name, args, text);
       return strictCall(text, a, v -> Text.lower((String) v[0]));

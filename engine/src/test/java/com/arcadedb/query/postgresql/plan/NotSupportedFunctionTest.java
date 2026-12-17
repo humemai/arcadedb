@@ -57,7 +57,6 @@ class NotSupportedFunctionTest extends TestHelper {
       "SELECT parse_ident(' ')",
       "SELECT jsonb_path_query_tz('[1]', 'strict $[1]')",
       "SELECT pg_size_bytes('1')",
-      "SELECT setseed(0.5)",
       "SELECT pg_catalog.sind(30)",
       // an implicit cast leads to the types of PostgreSQL's function: integer to numeric
       "SELECT cosd(1)",

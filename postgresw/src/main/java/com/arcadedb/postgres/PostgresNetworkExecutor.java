@@ -678,6 +678,7 @@ public class PostgresNetworkExecutor extends Thread {
         advisoryLocks.close();
         AdvisoryLocks.clear();
         com.arcadedb.query.postgresql.SessionSequences.clear();
+        com.arcadedb.query.postgresql.SessionRandom.clear();
       }
 
     } finally {
