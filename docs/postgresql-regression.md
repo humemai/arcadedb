@@ -49,7 +49,7 @@ A check of the harness: in the same CI run, with a second PostgreSQL server as t
 
 225 statements are wrong, in 18 groups of one cause each. Each group has the issue that tracks it, with an example. A statement is named by its file and the line of the file where it starts, and is quoted on one line, cut after 120 characters. The two codes are the SQLSTATE of PostgreSQL and the one of `postgresql`; `00000` is success.
 
-68 of them, in 2 groups, are differences that are kept by decision and listed in [Kept differences](postgresql-differences.md#kept-differences); they count as wrong here and are marked "kept" in the cause.
+70 of them, in 3 groups, are differences that are kept by decision and listed in [Kept differences](postgresql-differences.md#kept-differences); they count as wrong here and are marked "kept" in the cause.
 
 | cause | issue | wrong statements |
 | --- | --- | ---: |
@@ -66,7 +66,7 @@ A check of the harness: in the same CI run, with a second PostgreSQL server as t
 | A `WITH RECURSIVE` query that PostgreSQL refuses with `42P19` answers `42P01` or succeeds | [#613](https://github.com/humemai/arcadedb/issues/613) | 4 |
 | Typed tables (`CREATE TABLE ... OF type`) are not refused as PostgreSQL refuses their ALTER | [#552](https://github.com/humemai/arcadedb/issues/552) | 4 |
 | A set-returning function beside other select items or with DISTINCT ON answers other rows | [#554](https://github.com/humemai/arcadedb/issues/554) | 2 |
-| Combinations of VACUUM options that PostgreSQL refuses succeed | [#551](https://github.com/humemai/arcadedb/issues/551) | 2 |
+| ANALYZE and VACUUM FULL of a table whose index function PostgreSQL runs as a nested ANALYZE succeed (kept as a [listed difference](postgresql-differences.md#kept-differences)) | [#551](https://github.com/humemai/arcadedb/issues/551) | 2 |
 | ALTER TABLE ADD COLUMN accepts a constraint name that the table already has | [#620](https://github.com/humemai/arcadedb/issues/620) | 1 |
 | A constant division by zero in a branch that never runs succeeds (kept as a [listed difference](postgresql-differences.md#kept-differences)) | [#196](https://github.com/humemai/arcadedb/issues/196) | 1 |
 | Numeric `^` with a huge exponent crashes | [#563](https://github.com/humemai/arcadedb/issues/563) | 1 |
@@ -425,7 +425,7 @@ A set-returning function beside other select items or with DISTINCT ON answers o
 <details>
 <summary>#551: 2 statements</summary>
 
-Combinations of VACUUM options that PostgreSQL refuses succeed
+ANALYZE and VACUUM FULL of a table whose index function PostgreSQL runs as a nested ANALYZE succeed (kept as a [listed difference](postgresql-differences.md#kept-differences))
 
 | file and line | codes | statement |
 | --- | --- | --- |
