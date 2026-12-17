@@ -7004,6 +7004,9 @@ public class LocalSchema implements Schema {
       database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SECURITY);
     // A call by the name of a built-in always runs the built-in, so a function defined under it would never be called
     FunctionLibraryFactory.checkNotBuiltInName(libraryName, function.getName());
+    // A body that does not parse is refused here, while the caller can still be told (issue #14692), before the recording session
+    // as CREATE TRIGGER refuses its own (issue #12904): accepted, the function failed every call
+    FunctionLibraryFactory.checkBodyParses(database, libraryName, function);
     recordFileChanges(() -> {
       final FunctionLibraryDefinition existing = functionLibraries.get(libraryName);
       if (existing != null) {
@@ -7703,11 +7706,18 @@ public class LocalSchema implements Schema {
    * entry for a new type or property name, an index built bucket by bucket - where the frame writes the file on its
    * way out anyway.</li>
    * </ul>
+   * <p>
+   * Written with the interrupt flag of the thread CLEARED, and handed back afterwards (#10416, #13431): the thread that ends a commit
+   * cancelled in its 2nd phase, or rolls back work that was cancelled, has it set, and the fsync of the directory the file is
+   * published into goes through a channel that a thread with the flag set closes before it syncs. The publication tolerates that
+   * failure by design, so the schema would be written without its rename made durable, and nothing would say so. Owned here, the one
+   * method every transaction end reaches (the engine's and the replication layer's), so no caller can forget it.
    */
   public void saveConfigurationAtTransactionEnd() {
     if (!isDirty())
       return;
 
+    final boolean interrupted = Thread.interrupted();
     try {
       saveAtTransactionEnd();
     } catch (final RuntimeException e) {
@@ -7716,6 +7726,9 @@ public class LocalSchema implements Schema {
       // THE SCHEMA STAYS DIRTY FOR THE NEXT SAVE OR THE CLOSE
       LogManager.instance().log(this, Level.SEVERE, "Error on saving the schema at the end of a transaction on database '%s'", e,
           database.getName());
+    } finally {
+      if (interrupted)
+        Thread.currentThread().interrupt();
     }
   }
 
@@ -8199,6 +8212,14 @@ public class LocalSchema implements Schema {
   }
 
   /**
+   * Whether a type owns the bucket {@code bucketId} as one of its own, in the graph this thread works on ({@link #getBucketOwner}):
+   * a bucket named by another type's convention (a super-node stripe) is not that type's when one does (PR #15546).
+   */
+  public boolean isBucketOwnedByAType(final int bucketId) {
+    return getBucketOwner(bucketId) != null;
+  }
+
+  /**
    * The type that keeps the bucket {@code bucketId} for its own use, in the published graph: the paired bucket of its EXTERNAL
    * values, an edge-list bucket of one of its vertex buckets, a bucket of its super-node stripe pool. A bucket a type owns is
    * the one the type's own list answers with, so it is found here as well. {@code null} while a load is assembling the graph:
@@ -8331,7 +8352,9 @@ public class LocalSchema implements Schema {
     // COMPUTE INVOLVED BUCKETS FOR SECURITY
     final Map<Integer, LocalDocumentType> newBucketId2InvolvedTypeMap = new ConcurrentHashMap<>();
     for (final LocalDocumentType t : typeMap().values()) {
-      for (final Bucket b : t.getInvolvedBuckets()) {
+      // Under the ownership being computed, never the one it replaces: a bucket a type let go since must not stay out of the
+      // pool of the type named in it here and be found in it by every later walk (PR #15546)
+      for (final Bucket b : t.getInvolvedBuckets(newBucketId2TypeMap::containsKey)) {
         // A type's own bucket answers to that type, whatever another type's naming convention claims (a vertex type's
         // stripe pool is found by name, issue #9780): the grants that cover a user bucket stay the grants of its type
         final LocalDocumentType owner = newBucketId2TypeMap.get(b.getFileId());

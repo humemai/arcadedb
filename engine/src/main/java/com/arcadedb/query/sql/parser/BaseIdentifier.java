@@ -22,6 +22,7 @@ package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Record;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.sql.executor.AggregationContext;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.IndexedFunctionPushdown;
@@ -67,6 +68,16 @@ public class BaseIdentifier extends SimpleNode {
     if (suffix != null)
       return suffix.execute(currentRecord, context);
     return null;
+  }
+
+  /** {@code value}, which this identifier read off {@code row}, or its vertex: see {@link SuffixIdentifier#endpointVertex}. */
+  Object endpointVertex(final Object row, final Object value) {
+    return namesEdgeEndpoint() ? SuffixIdentifier.endpointVertex(row, suffix.getMemberName(), value) : value;
+  }
+
+  /** Whether this identifier can read an endpoint of an edge: see {@link SuffixIdentifier#namesEdgeEndpoint()}. */
+  boolean namesEdgeEndpoint() {
+    return suffix != null && suffix.namesEdgeEndpoint();
   }
 
   public boolean isIndexedFunctionCall(final CommandContext context) {
@@ -263,7 +274,7 @@ public class BaseIdentifier extends SimpleNode {
     if (suffix != null)
       suffix.applyRemove(result, context);
     else
-      throw new CommandExecutionException("cannot apply REMOVE " + this);
+      throw new CommandSemanticException("cannot apply REMOVE " + this);
   }
 
   public boolean isDefinedFor(final Result currentRecord) {
