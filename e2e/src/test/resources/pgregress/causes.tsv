@@ -35,7 +35,7 @@ timestamp_text_form	558	-	-	-	^rows differ.*got \[.*\d{4}-\d\d-\d\dT\d\d:\d\d	-	
 cursor_missing	556	-	-	-	cursor .* does not exist	-	FETCH and CLOSE of a cursor that the statements declared answer that the cursor does not exist
 dependency_check	555	2BP01|0A000	-	-	cannot (alter|drop)[^;]* because|cannot drop [^;]*because|cannot alter type of a column	-	A DROP or ALTER that other objects depend on succeeds where PostgreSQL refuses it
 catalog_type_names	560	-	-	-	column types differ: PostgreSQL \[(regtype|regclass|regproc|name|oid)	-	`regtype`, `regclass`, and `name` values answer as `text`
-vacuum_options	551	-	-	vacuum	-	-	Combinations of VACUUM options that PostgreSQL refuses succeed
+vacuum_options	551	0A000	00000	vacuum	-	-	ANALYZE and VACUUM FULL of a table whose index function PostgreSQL runs as a nested ANALYZE succeed (kept as a [listed difference](postgresql-differences.md#kept-differences))
 typed_table	552	-	-	typed_table	-	-	Typed tables (`CREATE TABLE ... OF type`) are not refused as PostgreSQL refuses their ALTER
 set_returning_in_select	554	-	-	tsrf|join	set-returning|row counts differ	-	A set-returning function beside other select items or with DISTINCT ON answers other rows
 sequence_values	561	-	-	sequence	-	-	A sequence made by `serial` answers other values than PostgreSQL after DDL on its table
