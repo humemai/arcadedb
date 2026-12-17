@@ -292,7 +292,9 @@ public abstract class AbstractProperty implements Property {
     // so a lookup made now would refuse a default that works.
     final boolean schemaLoaded = owner.getSchema().getEmbedded().isSchemaLoaded();
     RuntimeException unresolvedCall = null;
-    if (reason == null && schemaLoaded && !compiled.isLiteral()) {
+    // The default of a PostgreSQL sequence column, postgresql_nextval('key'), is a marker that getDefaultValue() reads and answers from
+    // the counter: no function of that name is registered, and none has to be.
+    if (reason == null && schemaLoaded && !compiled.isLiteral() && Sequences.keyOf(text) == null) {
       try {
         final SQLQueryEngine sql = (SQLQueryEngine) database.getQueryEngine("sql");
         SqlAstInspector.allNodesMatch(compiled, node -> {
