@@ -448,7 +448,7 @@ public final class Casts {
     final long micros = matcher.group(4) == null ? 0 : (long) Math.rint(Double.parseDouble("0." + matcher.group(4)) * 1_000_000);
     final String meridian = matcher.group(5);
     if (meridian != null) {
-      if (hour < 1 || hour > 12)
+      if (hour > 12) // PostgreSQL 18 takes hour 0 with AM or PM (00:30 AM is 00:30, 00:30 PM is 12:30) and refuses only hours above 12
         throw DateTimeText.outOfRange(text);
       hour = hour % 12 + (meridian.equals("pm") ? 12 : 0);
     }
