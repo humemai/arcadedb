@@ -1251,10 +1251,25 @@ public final class AlterTablePlan {
 
   /** The names of the {@code NOT NULL} of a renamed column follow it. */
   private void moveNotNullNames(final String typeName, final String from, final String to) {
-    final JSONObject columns = notNullColumns(database.getSchema().getType(typeName));
+    final DocumentType type = database.getSchema().getType(typeName);
+    final JSONObject columns = notNullColumns(type);
     final List<String> moved = columns.keySet().stream().filter(name -> from.equals(columns.getString(name))).toList();
-    if (moved.isEmpty())
+    if (moved.isEmpty()) {
+      // a NOT NULL that no statement named keeps the name that its column had (<table>_<from>_not_null), whatever the column is called
+      final Property property = type.getPropertyIfExists(to);
+      if (property == null || !property.isNotNull())
+        return;
+      final List<String> names = new ArrayList<>(keptNotNullNames(type));
+      final String base = typeName + "_" + from + "_not_null";
+      String name = base;
+      for (int next = 1; names.contains(name); next++)
+        name = base + next;
+      names.add(name);
+      columns.put(name, to);
+      setCustomValue(typeName, NOT_NULL_NAMES_KEY, new JSONArray(names).toString());
+      setCustomValue(typeName, NOT_NULL_COLUMNS_KEY, columns.toString());
       return;
+    }
     for (final String name : moved)
       columns.put(name, to);
     setCustomValue(typeName, NOT_NULL_COLUMNS_KEY, columns.toString());

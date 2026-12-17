@@ -241,6 +241,10 @@ class PlannerSqlStateTest extends TestHelper {
     // a column added in one statement takes its default name, and the next statement finds it taken
     expect("00000", "ALTER TABLE t2 ADD COLUMN c int NOT NULL, ADD COLUMN d int");
     expect("42710", "ALTER TABLE t2 ADD COLUMN e int CONSTRAINT t2_c_not_null NOT NULL");
+    // a column keeps the name of its NOT NULL when it is renamed: the default name goes with it
+    expect("00000", "CREATE TABLE r (a int)", "ALTER TABLE r ALTER COLUMN a SET NOT NULL", "ALTER TABLE r RENAME COLUMN a TO c",
+        "ALTER TABLE r ADD CONSTRAINT r_c_not_null CHECK (c > 0)");
+    expect("42710", "ALTER TABLE r ADD CONSTRAINT r_a_not_null CHECK (c > 0)");
     // a name that the same statement gives back is free, in either order
     expect("00000", "CREATE TABLE q (a int NOT NULL)", "ALTER TABLE q ALTER COLUMN a DROP NOT NULL,"
         + " ADD COLUMN b int CONSTRAINT q_a_not_null NOT NULL", "CREATE TABLE q2 (a int NOT NULL)",
