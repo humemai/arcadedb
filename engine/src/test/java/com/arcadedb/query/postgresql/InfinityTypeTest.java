@@ -128,7 +128,10 @@ class InfinityTypeTest extends TestHelper {
       {"SELECT count(DISTINCT ts)::text AS v FROM ev", "4"},
       {"SELECT (d)::text || '|' || ts::text || '|' || tz::text AS v FROM ev WHERE id = 1", "infinity|-infinity|infinity"},
       {"SELECT (d)::text || '|' || ts::text || '|' || tz::text AS v FROM ev WHERE id = 3", "-infinity|infinity|-infinity"},
-      {"SELECT to_jsonb(ev)::text AS v FROM ev WHERE id = 1", "{\"d\": \"infinity\", \"id\": 1, \"ts\": \"-infinity\", \"tz\": \"infinity\"}"}
+      {"SELECT to_jsonb(ev)::text AS v FROM ev WHERE id = 1", "{\"d\": \"infinity\", \"id\": 1, \"ts\": \"-infinity\", \"tz\": \"infinity\"}"},
+      {"SELECT column_default AS v FROM information_schema.columns WHERE table_name = 'ev' AND column_name = 'd'", "'infinity'::date"},
+      {"SELECT column_default AS v FROM information_schema.columns WHERE table_name = 'ev' AND column_name = 'ts'", "'-infinity'::timestamp without time zone"},
+      {"SELECT column_default AS v FROM information_schema.columns WHERE table_name = 'ev' AND column_name = 'tz'", "'infinity'::timestamp with time zone"}
   };
 
   private static final String[][] ERRORS = {
@@ -139,7 +142,10 @@ class InfinityTypeTest extends TestHelper {
       {"SELECT 'infinity'::timestamptz - 'infinity'::timestamptz AS v", "22008", "interval out of range"},
       {"SELECT 'inf'::timestamp AS v", "22007", "invalid input syntax for type timestamp"},
       {"SELECT 'infinity 1'::date AS v", "22007", "invalid input syntax for type date"},
-      {"SELECT 'infinity'::date::int AS v", "42846", "cannot cast type date to integer"}
+      {"SELECT 'infinity'::date::int AS v", "42846", "cannot cast type date to integer"},
+      {"SELECT date_bin('1 day', '2020-01-02'::timestamp, 'infinity'::timestamp) AS v", "22008", "origin out of range"},
+      {"SELECT age('infinity'::timestamp, 'infinity'::timestamp) AS v", "22008", "interval out of range"},
+      {"SELECT date_trunc('timezone', 'infinity'::timestamp) AS v", "0A000", "unit \"timezone\" not supported for type timestamp without time zone"}
   };
 
   @AfterEach

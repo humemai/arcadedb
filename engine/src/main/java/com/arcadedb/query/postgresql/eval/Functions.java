@@ -165,8 +165,11 @@ public final class Functions {
     final String type = zoned ? "timestamp with time zone" : "timestamp without time zone";
     final String unit = DateUnits.read(field, type, zoned);
     // an infinity is cut to itself, as a timestamp or a timestamptz
-    if (PgInfinity.isInfinite(value))
+    if (PgInfinity.isInfinite(value)) {
+      if (unit.startsWith("timezone"))
+        throw PostgreSQLEvaluationException.unsupported("unit \"" + field + "\" not supported for type " + type);
       return PgInfinity.of(zoned ? PgType.TIMESTAMPTZ : PgType.TIMESTAMP, PgInfinity.sign(value));
+    }
     final OffsetDateTime shown = !zoned ? null
         : SessionTimeZone.shown(value instanceof LocalDate date ? SessionTimeZone.instant(date.atStartOfDay()) : (OffsetDateTime) value);
     final LocalDateTime local = zoned ? shown.toLocalDateTime() : (LocalDateTime) value;

@@ -3629,6 +3629,8 @@ public final class ExpressionCompiler {
         final Object y = second == null ? null : second.eval(row);
         if (x == null || second != null && y == null)
           return null;
+        if (PgInfinity.sign(x) != 0 && PgInfinity.sign(x) == PgInfinity.sign(y))
+          throw new PostgreSQLEvaluationException("22008", "interval out of range");
         if (PgInfinity.isInfinite(x) || PgInfinity.isInfinite(y))
           throw PostgreSQLEvaluationException.unsupported("The age of an infinite timestamp is an infinite interval, which is not"
               + " supported");
@@ -3646,6 +3648,8 @@ public final class ExpressionCompiler {
       return strictCall(moment, a, v -> {
         if (PgInfinity.isInfinite(v[1]))
           return v[1];
+        if (PgInfinity.isInfinite(v[2]))
+          throw new PostgreSQLEvaluationException("22008", "origin out of range");
         final LocalDateTime binned = DateTimeFunctions.dateBin((PgInterval) v[0], utc(v[1]), utc(v[2]));
         return moment == PgType.TIMESTAMPTZ ? (Object) Casts.instant(binned) : binned;
       });

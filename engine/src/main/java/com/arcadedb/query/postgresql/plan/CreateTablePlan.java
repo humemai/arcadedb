@@ -1178,6 +1178,9 @@ public final class CreateTablePlan {
    * a {@code timestamptz}, which is held in UTC, with {@code +00} as a session in UTC shows it.
    */
   private static String dateTimeText(final Object value, final ColumnType type) {
+    final int infinite = PgInfinity.sign(value);
+    if (infinite != 0)
+      return PgInfinity.text(infinite);
     if (value instanceof LocalDate date)
       return date.toString();
     final LocalDateTime time = (LocalDateTime) value;

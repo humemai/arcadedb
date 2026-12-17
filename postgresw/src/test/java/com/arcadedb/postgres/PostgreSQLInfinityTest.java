@@ -52,11 +52,11 @@ class PostgreSQLInfinityTest extends PostgreSQLSideBySideTestBase {
             "SELECT id FROM ev ORDER BY ts DESC NULLS LAST, id", "SELECT id FROM ev ORDER BY tz, id",
             "SELECT id FROM ev WHERE d = 'infinity' ORDER BY id", "SELECT id FROM ev WHERE ts > '-infinity' ORDER BY id",
             "SELECT id FROM ev WHERE isfinite(tz) ORDER BY id", "SELECT max(d), min(d), max(ts), min(ts), max(tz), min(tz) FROM ev",
-            "SELECT count(*) FROM (SELECT d FROM ev GROUP BY d) g", "SELECT d::text, ts::text, tz::text FROM ev ORDER BY id",
+            "SELECT count(*) FROM (SELECT d FROM ev GROUP BY d) g", "SELECT d::text, ts::text, tz::text FROM ev ORDER BY id", "SELECT array[d, 'infinity'::date] FROM ev WHERE id = 3", "SELECT array[ts, '-infinity'::timestamp] FROM ev WHERE id = 3",
             "SELECT 'infinity'::date, '-infinity'::timestamp, 'infinity'::timestamptz, 'epoch'::timestamptz",
             "SELECT 'infinity'::timestamp + interval '1 day', '-infinity'::date + 3, 'infinity'::timestamptz > now()",
             "SELECT date_part('year', 'infinity'::date)::text, date_part('month', 'infinity'::date) IS NULL",
-            "SELECT to_jsonb(ev)::text FROM ev WHERE id = 3", "SELECT pg_typeof(d)::text, pg_typeof(tz)::text FROM ev WHERE id = 1"))
+            "SELECT to_jsonb(ev)::text FROM ev WHERE id = 3", "SELECT array[d, ts::date]::text FROM ev WHERE id = 3", "SELECT pg_typeof(d)::text, pg_typeof(tz)::text FROM ev WHERE id = 1"))
           sameValues(postgres, arcade, query);
         same(postgres, arcade, "SELECT d, ts, tz FROM ev ORDER BY id");
 
