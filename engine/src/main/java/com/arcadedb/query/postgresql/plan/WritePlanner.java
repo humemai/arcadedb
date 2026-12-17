@@ -78,6 +78,7 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.Set;
 
@@ -1318,6 +1319,46 @@ public final class WritePlanner {
     }
   }
 
+  /** The names of the columns of a source, from planning {@code SELECT * FROM source}. */
+  private Set<String> columnsOf(final TableReference source, final com.arcadedb.query.postgresql.ast.SourcePosition position) {
+    final SelectPlan plan = selectPlanner.plan(new SelectStatement(position, false, List.of(),
+        List.of(new SelectItem.Star(position, List.of())), List.of(source), null, List.of(), null, List.of(), null, null));
+    final Set<String> names = new HashSet<>();
+    for (final PostgreSQLResultSet.Column column : plan.columns())
+      names.add(column.name());
+    return names;
+  }
+
+  /** The clause with the unqualified columns of its condition and its {@code INSERT} values read from the source. */
+  private static MergeStatement.When qualifiedBySource(final MergeStatement.When when, final Name source, final Set<String> columns,
+      final Table table, final String relation) {
+    final Expression condition = when.condition() == null ? null : MergeSourceNames.qualify(when.condition(), source, columns);
+    MergeStatement.Action action = when.action();
+    if (action instanceof MergeStatement.Insert insert && !insert.defaultValues()) {
+      final List<WriteValue> values = new ArrayList<>();
+      for (final WriteValue value : insert.values())
+        values.add(value.isDefault() ? value
+            : new WriteValue(value.position(), MergeSourceNames.qualify(value.expression(), source, columns)));
+      action = new MergeStatement.Insert(insert.columns(), values, insert.defaultValues());
+    }
+    final MergeStatement.When qualified = new MergeStatement.When(when.position(), when.match(), condition, action);
+    // a column that only the target has is no column here: PostgreSQL answers 42703 and does not read the target
+    final Consumer<Expression> onlyTarget = node -> {
+      if (node instanceof Expression.ColumnRef reference && reference.qualifier().isEmpty()
+          && table.findColumn(identifier(reference.column())) != null)
+        throw PostgreSQLReferenceException.undefinedColumn(reference.column().value(),
+            "There is a column named \"" + reference.column().value() + "\" in table \"" + relation
+                + "\", but it cannot be referenced from this part of the query.");
+    };
+    if (condition != null)
+      CheckExpression.walk(condition, onlyTarget);
+    if (action instanceof MergeStatement.Insert insert)
+      for (final WriteValue value : insert.values())
+        if (!value.isDefault())
+          CheckExpression.walk(value.expression(), onlyTarget);
+    return qualified;
+  }
+
   private static void rejectTargetReference(final Expression expression, final String relation) {
     CheckExpression.walk(expression, node -> {
       if (node instanceof Expression.ColumnRef reference && !reference.qualifier().isEmpty()
@@ -1359,7 +1400,16 @@ public final class WritePlanner {
     boolean joined = false;
     boolean orphans = false;
     boolean unmatched = false;
-    for (final MergeStatement.When when : merge.whens()) {
+    final Name sourceName = MergeSourceNames.relationOf(merge.source());
+    Set<String> sourceColumns = null;
+    for (final MergeStatement.When whenWritten : merge.whens()) {
+      MergeStatement.When when = whenWritten;
+      if (when.match() == MergeStatement.Match.NOT_MATCHED_BY_TARGET && sourceName != null) {
+        // no row of the target is there: a bare column name is a column of the source, as in PostgreSQL (fork issue #621)
+        if (sourceColumns == null)
+          sourceColumns = columnsOf(merge.source(), position);
+        when = qualifiedBySource(when, sourceName, sourceColumns, table, relation);
+      }
       final Branch branch = new Branch(when);
       branches.add(branch);
       final boolean orphan = when.match() == MergeStatement.Match.NOT_MATCHED_BY_SOURCE;

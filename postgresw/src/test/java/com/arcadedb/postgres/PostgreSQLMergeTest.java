@@ -64,6 +64,13 @@ class PostgreSQLMergeTest extends PostgreSQLSideBySideTestBase {
       "MERGE INTO inventory t USING (VALUES (20, 1), (20, 2)) AS s(id, qty) ON t.id = s.id WHEN NOT MATCHED THEN INSERT (id, qty) VALUES (s.id, s.qty)",
       // a key that is taken
       "MERGE INTO inventory t USING (VALUES (4, 1)) AS s(id, qty) ON t.qty = s.qty AND t.id <> s.id WHEN NOT MATCHED THEN INSERT (id, qty) VALUES (s.id, s.qty)",
+      // NOT MATCHED has no row of the table: a bare name of both tables is the one of the source (fork issue #621)
+      "MERGE INTO inventory t USING (VALUES (30, 3), (31, 4)) AS s(id, qty) ON t.id = s.id WHEN NOT MATCHED AND qty > 3 THEN INSERT VALUES (id + 1, qty) "
+          + "WHEN NOT MATCHED THEN INSERT (id, qty, note) VALUES (id, qty * 2, 'bare')",
+      "MERGE INTO inventory t USING stock_in ON t.id = stock_in.id WHEN NOT MATCHED THEN INSERT (id, qty) VALUES (id + 100, qty)",
+      "MERGE INTO inventory t USING (VALUES (1, 1)) AS s(id, qty) ON t.id = s.id WHEN MATCHED AND qty > 0 THEN DELETE",
+      "MERGE INTO inventory t USING (VALUES (1, 1)) AS s(id, qty) ON t.id = s.id WHEN NOT MATCHED THEN INSERT (id, qty, note) VALUES (id, qty, note)",
+      "MERGE INTO inventory t USING (VALUES (1, 1)) AS s(id, qty) ON t.id = s.id WHEN NOT MATCHED THEN INSERT (id, qty) VALUES (s.id, t.qty)",
       // errors
       "MERGE INTO inventory t USING (VALUES (1, 1)) AS s(id, qty) ON t.id = s.id",
       "MERGE INTO inventory t USING (VALUES (1, 1)) AS s(id, qty) ON t.nope = s.id WHEN MATCHED THEN DELETE",
