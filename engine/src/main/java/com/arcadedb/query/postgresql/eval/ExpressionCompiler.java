@@ -1119,7 +1119,7 @@ public final class ExpressionCompiler {
   /** An argument of a function that makes JSON of any value; one of no type is {@code text}. */
   private static Evaluable jsonInput(final String function, final Evaluable argument) {
     final Evaluable typed = argument.type() == PgType.UNKNOWN ? implicit(argument, PgType.TEXT) : argument;
-    if (typed.type() == PgType.VECTOR || typed.type() == PgType.INTERVAL)
+    if (typed.type() == PgType.VECTOR)
       throw PostgreSQLEvaluationException.unsupported(
           "The function " + function + " is not supported for a value of type " + typed.type().displayName());
     return typed;

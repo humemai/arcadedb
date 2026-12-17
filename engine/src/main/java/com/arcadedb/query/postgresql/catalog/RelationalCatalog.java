@@ -512,6 +512,8 @@ public final class RelationalCatalog {
         columnType = ColumnType.JSONPATH;
       if (columnType == ColumnType.VARCHAR && property.getCustomValue(Column.TIME_KEY) != null)
         columnType = ColumnType.TIME;
+      if (columnType == ColumnType.VARCHAR && property.getCustomValue(Column.INTERVAL_KEY) != null)
+        columnType = ColumnType.INTERVAL;
       if (columnType == ColumnType.TIMESTAMP && definition != null && definition.timestamptzColumns().contains(property.getName()))
         columnType = ColumnType.TIMESTAMPTZ;
       Column column = new Column(shown, columnType, !property.isNotNull(), Column.Kind.PROPERTY, property.getName(), link);

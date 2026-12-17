@@ -861,6 +861,9 @@ public final class Casts {
     case UUID:
       // what another language wrote into the property was checked against its pattern
       return raw instanceof java.util.UUID ? raw.toString() : parseUuid(raw.toString());
+    case INTERVAL:
+      // a column holds the text that interval_out writes
+      return raw instanceof PgInterval interval ? interval : PgInterval.parse(raw.toString(), null);
     case TIME:
       // a time has the microseconds that a write keeps
       return raw instanceof LocalTime time ? time.truncatedTo(ChronoUnit.MICROS) : parseTime(raw.toString());

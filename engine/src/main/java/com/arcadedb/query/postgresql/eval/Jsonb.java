@@ -636,6 +636,7 @@ public final class Jsonb {
       return text.indexOf('N') >= 0 || text.indexOf('I') >= 0 ? text : new BigDecimal(text);
     }
     case TIME:
+    case INTERVAL:
     case DATE:
       return Casts.toText(value, type);
     case TIMESTAMP:

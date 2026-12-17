@@ -27,6 +27,7 @@ import com.arcadedb.query.postgresql.eval.Evaluable;
 import com.arcadedb.query.postgresql.eval.ExpressionCompiler;
 import com.arcadedb.query.postgresql.eval.Json;
 import com.arcadedb.query.postgresql.eval.JsonbText;
+import com.arcadedb.query.postgresql.eval.PgInterval;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.postgresql.eval.ValueInput;
@@ -150,6 +151,9 @@ final class Assignments {
       return Casts.formatTime(value instanceof java.time.LocalTime time ? time
           : from == PgType.TIMESTAMP || from == PgType.TIMESTAMPTZ ? (java.time.LocalTime) Casts.cast(value, from, PgType.TIME, null)
           : (java.time.LocalTime) Casts.parse(value.toString(), PgType.TIME));
+    case INTERVAL:
+      // the text that the STRING property of an interval column holds (fork issue #481)
+      return (value instanceof PgInterval interval ? interval : (PgInterval) Casts.parse(value.toString(), PgType.INTERVAL)).toText();
     case BYTEA:
       return ValueInput.toBytes(value);
     case ARRAY:
