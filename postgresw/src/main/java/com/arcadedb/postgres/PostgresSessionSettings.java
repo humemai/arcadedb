@@ -921,7 +921,7 @@ final class PostgresSessionSettings {
       case "intervalstyle" -> parseIntervalStyle(value);
       case STANDARD_CONFORMING_STRINGS -> parseBoolean(key, value) ? "on" : "off";
       case LANGUAGE -> value.trim().toLowerCase(Locale.ENGLISH);
-      case STATEMENT_TIMEOUT -> {
+      case STATEMENT_TIMEOUT, LOCK_TIMEOUT -> {
         parseDurationMillis(key, value);
         yield value.trim();
       }

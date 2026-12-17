@@ -253,14 +253,15 @@ final class PostgresAdvisoryLocks {
     if (!wait)
       return false;
 
+    // read the timeouts before the waiter is queued: a value that cannot be read must not leave a waiter behind
+    // lock_timeout counts from the start of the wait, statement_timeout from the start of the statement
+    final long lockTimeout = session.lockTimeout.getAsLong();
+    final long statementTimeout = session.statementTimeout.getAsLong();
     final Waiter waiter = new Waiter(session, key, shared);
     queues.computeIfAbsent(key, k -> new ArrayList<>()).add(waiter);
     session.waiting = waiter;
     final RunningQuery statement = RunningQuery.current();
     final String function = transaction ? "pg_advisory_xact_lock" : "pg_advisory_lock";
-    // lock_timeout counts from the start of the wait, statement_timeout from the start of the statement
-    final long lockTimeout = session.lockTimeout.getAsLong();
-    final long statementTimeout = session.statementTimeout.getAsLong();
     final long ranBefore = statement != null ? statement.getElapsedMillis() : 0;
     try {
       final long start = System.nanoTime();

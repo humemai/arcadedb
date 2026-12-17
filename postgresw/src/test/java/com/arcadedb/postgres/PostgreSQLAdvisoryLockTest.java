@@ -226,6 +226,22 @@ class PostgreSQLAdvisoryLockTest extends PostgresWireProtocolTestBase {
         b("SELECT pg_try_advisory_lock(41)"), a("SELECT pg_try_advisory_lock(41)")));
   }
 
+  /** An invalid {@code lock_timeout} is refused at SET, and leaves no waiter behind (fork issue #648). */
+  @Test
+  void anInvalidLockTimeoutIsRefusedAndLeavesNoWaiter() throws Exception {
+    same("extended", List.of(a("SELECT pg_advisory_lock(43)"), b("SET lock_timeout = 'invalid'"),
+        b("SET lock_timeout = '200ms'"), b("SELECT pg_advisory_lock(43)"),
+        a("SELECT pg_advisory_unlock(43)"), b("SELECT pg_advisory_lock(43)"), a("SELECT pg_try_advisory_lock(43)")));
+  }
+
+  /** {@code DISCARD ALL} releases the session's advisory locks, as {@code pg_advisory_unlock_all()} (fork issue #649). */
+  @Test
+  void discardAllReleasesTheSessionLocks() throws Exception {
+    same("extended", List.of(a("SELECT pg_advisory_lock(44)"), a("SELECT pg_advisory_lock_shared(45)"),
+        waits('B', "SELECT pg_advisory_lock(44)"), a("DISCARD ALL"), await('B'), b("SELECT pg_try_advisory_lock(45)"),
+        a("SELECT pg_try_advisory_lock(44)")));
+  }
+
   /** The functions without a value answer a column of the type {@code void}, as on PostgreSQL (fork issue #422). */
   @Test
   void theVoidFunctionsAnswerAVoidColumn() throws Exception {
