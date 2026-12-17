@@ -81,6 +81,15 @@ public final class Functions {
   public static BigDecimal extract(final String field, final Object value) {
     final boolean isDate = value instanceof LocalDate;
     final boolean zoned = value instanceof OffsetDateTime;
+    if (PgInfinity.isInfinite(value)) {
+      // as PostgreSQL: NULL for a field that has no value for an infinity, and an infinite number, which numeric does not hold here
+      final String unit = DateUnits.read(field,
+          isDate ? "date" : zoned ? "timestamp with time zone" : "timestamp without time zone", zoned);
+      if (infiniteField(unit))
+        throw PostgreSQLEvaluationException.unsupported("extract(" + field + ") of " + PgInfinity.text(PgInfinity.sign(value))
+            + " is an infinite number, which is not supported as numeric");
+      return null;
+    }
     final OffsetDateTime shown = zoned ? SessionTimeZone.shown((OffsetDateTime) value) : null;
     final LocalDateTime timestamp = isDate ? ((LocalDate) value).atStartOfDay()
         : zoned ? shown.toLocalDateTime() : (LocalDateTime) value;
@@ -155,6 +164,12 @@ public final class Functions {
     final boolean zoned = !(value instanceof LocalDateTime);
     final String type = zoned ? "timestamp with time zone" : "timestamp without time zone";
     final String unit = DateUnits.read(field, type, zoned);
+    // an infinity is cut to itself, as a timestamp or a timestamptz
+    if (PgInfinity.isInfinite(value)) {
+      if (unit.startsWith("timezone"))
+        throw PostgreSQLEvaluationException.unsupported("unit \"" + field + "\" not supported for type " + type);
+      return PgInfinity.of(zoned ? PgType.TIMESTAMPTZ : PgType.TIMESTAMP, PgInfinity.sign(value));
+    }
     final OffsetDateTime shown = !zoned ? null
         : SessionTimeZone.shown(value instanceof LocalDate date ? SessionTimeZone.instant(date.atStartOfDay()) : (OffsetDateTime) value);
     final LocalDateTime local = zoned ? shown.toLocalDateTime() : (LocalDateTime) value;
@@ -206,7 +221,14 @@ public final class Functions {
    * PostgreSQL computes it. PostgreSQL reads a {@code date} here as the {@code timestamp} of its midnight, so the time fields of a
    * date are zero and not an error.
    */
-  public static double datePart(final String field, final Object value) {
+  public static Double datePart(final String field, final Object value) {
+    final int infinite = PgInfinity.sign(value);
+    if (infinite != 0) {
+      final boolean zoned = value instanceof OffsetDateTime;
+      final String unit = DateUnits.read(field,
+          value instanceof LocalDate ? "date" : zoned ? "timestamp with time zone" : "timestamp without time zone", zoned);
+      return infiniteField(unit) ? (Double) (infinite * Double.POSITIVE_INFINITY) : null;
+    }
     final BigDecimal exact = extract(field, value instanceof LocalDate date ? date.atStartOfDay() : value);
     return switch (field.toLowerCase(Locale.ROOT)) {
       // whole seconds and the fraction are added as two doubles, which can differ in the last digit from the exact value
@@ -219,6 +241,14 @@ public final class Functions {
         yield micros / 1_000_000L * 1000.0 + micros % 1_000_000L / 1000.0;
       }
       default -> exact.doubleValue();
+    };
+  }
+
+  /** The fields that PostgreSQL answers {@code Infinity} or {@code -Infinity} for an infinite date or timestamp. */
+  private static boolean infiniteField(final String unit) {
+    return switch (unit) {
+      case "epoch", "julian", "year", "isoyear", "decade", "century", "millennium" -> true;
+      default -> false;
     };
   }
 

@@ -21,6 +21,7 @@ package com.arcadedb.postgres;
 import com.arcadedb.database.Database;
 import com.arcadedb.query.postgresql.eval.Casts;
 import com.arcadedb.query.postgresql.eval.Jsonb;
+import com.arcadedb.query.postgresql.eval.PgInfinity;
 import com.arcadedb.query.postgresql.eval.PgInterval;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.ValueInput;
@@ -133,7 +134,8 @@ final class PostgresLanguageAnswer {
       case DOUBLE -> value instanceof Number ? Casts.toText(value, PgType.FLOAT8) : value;
       case TIMESTAMP -> value instanceof LocalDateTime ? Casts.toText(value, PgType.TIMESTAMP) : value;
       // a date before the year 1 as PostgreSQL writes it, 0044-02-01 BC (fork issue #550)
-      case DATE -> value instanceof LocalDate date && date.getYear() < 1 ? Casts.toText(value, PgType.DATE) : value;
+      case DATE -> value instanceof LocalDate date && (date.getYear() < 1 || PgInfinity.isInfinite(date))
+          ? Casts.toText(value, PgType.DATE) : value;
       default -> type.isArrayType() && value instanceof Collection<?> && !(value instanceof PostgresLanguageArray)
           ? PostgresLanguageArray.of(value, null) : value;
     };

@@ -198,6 +198,9 @@ public final class PostgreSQLHints {
     rule("A value of type enum cannot be written as a literal", "Write the constant with its type, as in 'ok'::mood");
     rule("cannot be written as a literal", "Send the value as a parameter");
     rule("NaN and Infinity", "Use double precision for NaN and Infinity");
+    rule("of an infinite timestamp is an infinite interval", "Test isfinite() first, or subtract finite values");
+    rule("is an infinite number, which is not supported as numeric", "Use date_part, which answers double precision, or test"
+        + " isfinite() first");
     rule("numeric ^ numeric", "Cast to double precision, as in x::double precision ^ y");
     rule("A type modifier has to be", "Write the modifier as a number");
     rule("An array of more than one dimension", "Use one dimension, or store the value as jsonb");

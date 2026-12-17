@@ -18,6 +18,9 @@
  */
 package com.arcadedb.query.postgresql;
 
+import com.arcadedb.query.postgresql.eval.PgInfinity;
+import com.arcadedb.query.postgresql.eval.PgType;
+
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneId;
@@ -95,6 +98,9 @@ public final class SessionTimeZone {
    * it. For the second, {@code LocalDateTime.atZone} would take the other one.
    */
   public static OffsetDateTime instant(final LocalDateTime local) {
+    final int infinite = PgInfinity.sign(local);
+    if (infinite != 0)
+      return (OffsetDateTime) PgInfinity.of(PgType.TIMESTAMPTZ, infinite);
     final ZoneRules rules = ofInstants().getRules();
     final ZoneOffsetTransition change = rules.getTransition(local);
     final ZoneOffset offset = change == null ? rules.getOffset(local)
@@ -104,6 +110,9 @@ public final class SessionTimeZone {
 
   /** An instant at the offset that the session's zone has then: its local time, and what a server writes. */
   public static OffsetDateTime shown(final OffsetDateTime instant) {
+    // an infinity has no local time: it is the same in every zone
+    if (PgInfinity.isInfinite(instant))
+      return instant;
     return instant.atZoneSameInstant(ofInstants()).toOffsetDateTime();
   }
 
