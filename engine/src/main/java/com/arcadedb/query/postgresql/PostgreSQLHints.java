@@ -38,9 +38,9 @@ public final class PostgreSQLHints {
   private record Rule(String part, String hint) {
   }
 
-  /** The way out of {@code LOCALTIME} and {@code CURRENT_TIME}, which return a {@code time}, a type that the language does not have yet. */
-  private static final String TIME_OF_DAY = "There is no time type yet: write to_char(localtimestamp, 'HH24:MI:SS') for the time of day as text,"
-      + " or localtimestamp for the whole timestamp";
+  /** The way out of {@code CURRENT_TIME}, which returns a {@code time with time zone}, a type that the language does not have. */
+  private static final String TIME_OF_DAY = "CURRENT_TIME has a time zone, which the language has no type for: write LOCALTIME for the"
+      + " time of day, or CURRENT_TIMESTAMP for the instant";
 
   private static final List<Rule> RULES = new ArrayList<>();
 
@@ -115,7 +115,7 @@ public final class PostgreSQLHints {
     rule("A CHECK that reads an end of a link table", "Check a column of the table, not source_id or target_id");
     rule("A CHECK with the name", "Give the CHECK a name that no key of the table has");
     rule("A column of type", "Declare one of boolean, smallint, integer, bigint, serial, bigserial, real, double precision,"
-        + " numeric, text, bytea, date, timestamp, timestamptz, json, jsonb or vector(n)");
+        + " numeric, text, bytea, date, time, timestamp, timestamptz, json, jsonb or vector(n)");
     rule("DEFAULT", "Write a constant as the DEFAULT, or leave it out and give the value in each INSERT");
     // CREATE INDEX
     rule("The index method", "Leave USING out for an ordinary index, or write USING hnsw for a vector column");
@@ -143,6 +143,9 @@ public final class PostgreSQLHints {
     rule("A fractional number of", "Write whole numbers, with a smaller unit for the fraction");
     rule("form of an interval", "Write the interval as text such as '1 year 2 months 3 days 04:05:06'");
     rule("The type interval", "Name one field, as in interval '1 day'");
+    rule("This form of a time", "Write the time as 10:11:12, with a fraction after the seconds if needed");
+    rule("The time 24:00:00", "Write a time before 24:00:00, or 23:59:59.999999");
+    rule("A time that rounds to 24:00:00", "Write a time before 24:00:00, or a precision that keeps it before");
     rule("This form of a", "Write the value in ISO 8601 form, such as 2026-11-27 or 2026-11-27 12:00:00");
     // operators, functions and types
     // the session functions outside a connection, and the refusals of the evaluator (fork issue #264)
@@ -183,7 +186,6 @@ public final class PostgreSQLHints {
     rule("A correlated EXISTS with DISTINCT ON", "Leave DISTINCT ON out: it does not change whether the EXISTS finds a row");
     rule("string_agg over bytea", "Aggregate the hex text, as in string_agg(encode(b, 'hex'), ',')");
     rule("The default of", "Write the default in the type of the first argument, as in lag(a, 1, 0::integer) for an integer column");
-    rule("LOCALTIME is not supported", TIME_OF_DAY);
     rule("CURRENT_TIME is not supported", TIME_OF_DAY);
     rule("not supported for type jsonb", "Compare a value taken from it, as in (value->>'a')::numeric > 5");
     for (final String match : new String[] { "~", "~*", "!~", "!~*" })

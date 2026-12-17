@@ -54,9 +54,8 @@ class DateTimeTextTest {
   /** A parameter of a type that the language lacks: the error names the type as PostgreSQL does, and no Java class (#223). */
   @Test
   void aParameterOfATypeThatTheLanguageLacksIsRefusedByItsName() {
-    assertThatThrownBy(() -> value(new Expression.ParameterRef(P, 1), LocalTime.of(10, 11)))
-        .isInstanceOfSatisfying(PostgreSQLEvaluationException.class, e -> assertThat(e.getSqlState()).isEqualTo("0A000"))
-        .hasMessageContaining("(time): send it as text").hasMessageNotContaining("java.");
+    // a time is a type of the language since the fork issue #481
+    assertThat(value(new Expression.ParameterRef(P, 1), LocalTime.of(10, 11))).isEqualTo(LocalTime.of(10, 11));
     assertThatThrownBy(() -> value(new Expression.ParameterRef(P, 1), OffsetTime.of(10, 11, 0, 0, ZoneOffset.UTC)))
         .hasMessageContaining("(time with time zone)").hasMessageNotContaining("java.");
   }

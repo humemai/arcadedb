@@ -91,6 +91,9 @@ final class Assignments {
       return;
     if (from.isDateTime() && to.isDateTime())
       return;
+    // the assignment casts of PostgreSQL 18 from timestamp and timestamptz to time
+    if (to == PgType.TIME && (from == PgType.TIMESTAMP || from == PgType.TIMESTAMPTZ))
+      return;
     // PostgreSQL has an assignment cast from json to jsonb and from jsonb to json
     if ((from == PgType.JSON && to == PgType.JSONB) || (from == PgType.JSONB && to == PgType.JSON))
       return;
@@ -142,6 +145,11 @@ final class Assignments {
       return ValueInput.toJson(value);
     case JSON:
       return jsonText(value, from);
+    case TIME:
+      // the text that the STRING property of a time column holds (fork issue #481)
+      return Casts.formatTime(value instanceof java.time.LocalTime time ? time
+          : from == PgType.TIMESTAMP || from == PgType.TIMESTAMPTZ ? (java.time.LocalTime) Casts.cast(value, from, PgType.TIME, null)
+          : (java.time.LocalTime) Casts.parse(value.toString(), PgType.TIME));
     case BYTEA:
       return ValueInput.toBytes(value);
     case ARRAY:

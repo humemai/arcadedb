@@ -100,18 +100,21 @@ public final class CreateTablePlan {
   /** The types a key can be over. */
   private static final Set<ColumnType> KEY_TYPES = Set.of(ColumnType.BOOL, ColumnType.INT2, ColumnType.INT4, ColumnType.INT8,
       ColumnType.NUMERIC, ColumnType.FLOAT4, ColumnType.FLOAT8, ColumnType.TEXT, ColumnType.VARCHAR, ColumnType.DATE,
-      ColumnType.TIMESTAMP, ColumnType.TIMESTAMPTZ, ColumnType.UUID, ColumnType.ENUM);
+      ColumnType.TIMESTAMP, ColumnType.TIMESTAMPTZ, ColumnType.UUID, ColumnType.ENUM, ColumnType.TIME);
 
   /** The types a column with a default can have, and every array type. */
   private static final Set<ColumnType> DEFAULT_TYPES = Set.of(ColumnType.BOOL, ColumnType.INT2, ColumnType.INT4, ColumnType.INT8,
       ColumnType.NUMERIC, ColumnType.FLOAT4, ColumnType.FLOAT8, ColumnType.TEXT, ColumnType.VARCHAR, ColumnType.JSONB,
-      ColumnType.UUID, ColumnType.DATE, ColumnType.TIMESTAMP, ColumnType.TIMESTAMPTZ);
+      ColumnType.UUID, ColumnType.DATE, ColumnType.TIMESTAMP, ColumnType.TIMESTAMPTZ, ColumnType.TIME);
 
   /** The milliseconds of a day, which turn the day of a {@code date} default into what a {@code DATE} property reads. */
   private static final long MS_IN_A_DAY = 86_400_000L;
 
   /** What a {@code STRING} property of a {@code uuid} column holds, which the engine checks for every language. */
   private static final String UUID_PATTERN = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
+
+  /** What a {@code STRING} property of a {@code time} column holds: {@code HH:MM:SS}, and up to six digits of a second without a last 0. */
+  private static final String TIME_PATTERN = "([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\.[0-9]{0,5}[1-9])?";
 
   /** The default of a property that takes a new uuid for each record: a function of the {@code sql} language. */
   private static final String UUID_DEFAULT = "uuid()";
@@ -886,6 +889,8 @@ public final class CreateTablePlan {
       case "varchar" -> new Mapped(ColumnType.VARCHAR, Type.STRING, null, 0);
       case "uuid" -> new Mapped(ColumnType.UUID, Type.STRING, null, 0);
       case "jsonpath" -> new Mapped(ColumnType.JSONPATH, Type.STRING, null, 0);
+      // the text of the time, which a pattern checks for every language (fork issue #481)
+      case "time" -> new Mapped(ColumnType.TIME, Type.STRING, null, 0);
       // the text as written, which a write checks as JSON; the definition of the table says that the column is one
       case "json" -> new Mapped(ColumnType.JSON, Type.STRING, null, 0);
       case "bytea" -> new Mapped(ColumnType.BYTEA, Type.BINARY, null, 0);
@@ -1333,6 +1338,10 @@ public final class CreateTablePlan {
       property.setRegexp(UUID_PATTERN);
     if (mapped.type() == ColumnType.JSONPATH)
       property.setCustomValue(Column.JSONPATH_KEY, Boolean.TRUE);
+    if (mapped.type() == ColumnType.TIME) {
+      property.setRegexp(TIME_PATTERN);
+      property.setCustomValue(Column.TIME_KEY, Boolean.TRUE);
+    }
     if (mapped.enumType() != null) {
       // the labels of the type, which the engine checks for every language, and the type, which the catalogs show (fork issue #492)
       property.setRegexp(mapped.enumType().pattern());

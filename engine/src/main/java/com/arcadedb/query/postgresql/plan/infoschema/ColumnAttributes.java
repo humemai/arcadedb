@@ -74,6 +74,7 @@ record ColumnAttributes(String dataType, String udtName, Integer characterOctetL
       case FLOAT4 -> new ColumnAttributes("real", "float4", null, 24, 2, null, null);
       case FLOAT8 -> new ColumnAttributes("double precision", "float8", null, 53, 2, null, null);
       case NUMERIC -> new ColumnAttributes("numeric", "numeric", null, null, 10, null, null);
+      case TIME -> new ColumnAttributes("time without time zone", "time", null, null, null, null, 6);
       case DATE -> new ColumnAttributes("date", "date", null, null, null, null, 0);
       case TIMESTAMP -> new ColumnAttributes("timestamp without time zone", "timestamp", null, null, null, null, 6);
       case TIMESTAMPTZ -> new ColumnAttributes("timestamp with time zone", "timestamptz", null, null, null, null, 6);
