@@ -105,7 +105,7 @@ public final class CreateTablePlan {
   /** The types a column with a default can have, and every array type. */
   private static final Set<ColumnType> DEFAULT_TYPES = Set.of(ColumnType.BOOL, ColumnType.INT2, ColumnType.INT4, ColumnType.INT8,
       ColumnType.NUMERIC, ColumnType.FLOAT4, ColumnType.FLOAT8, ColumnType.TEXT, ColumnType.VARCHAR, ColumnType.JSONB,
-      ColumnType.UUID, ColumnType.DATE, ColumnType.TIMESTAMP, ColumnType.TIMESTAMPTZ, ColumnType.TIME);
+      ColumnType.UUID, ColumnType.DATE, ColumnType.TIMESTAMP, ColumnType.TIMESTAMPTZ, ColumnType.TIME, ColumnType.INTERVAL);
 
   /** The milliseconds of a day, which turn the day of a {@code date} default into what a {@code DATE} property reads. */
   private static final long MS_IN_A_DAY = 86_400_000L;
@@ -115,6 +115,13 @@ public final class CreateTablePlan {
 
   /** What a {@code STRING} property of a {@code time} column holds: {@code HH:MM:SS}, and up to six digits of a second without a last 0. */
   private static final String TIME_PATTERN = "([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\.[0-9]{0,5}[1-9])?";
+
+  /**
+   * What a {@code STRING} property of an {@code interval} column holds, as {@code interval_out} writes it: years, months and days
+   * with a sign each, and then {@code [-]HH:MM:SS[.ffffff]}. At least one part.
+   */
+  private static final String INTERVAL_PATTERN = "(?=.)([+-]?[0-9]+ (years?|mons?|days?)(?= |$) ?)*"
+      + "([+-]?[0-9]+:[0-5][0-9]:[0-5][0-9](\\.[0-9]{0,5}[1-9])?)?";
 
   /** The default of a property that takes a new uuid for each record: a function of the {@code sql} language. */
   private static final String UUID_DEFAULT = "uuid()";
@@ -841,6 +848,8 @@ public final class CreateTablePlan {
         || type.arrayDimensions() > 1)
       throw unsupportedType(type);
     final boolean array = type.arrayDimensions() == 1;
+    if (type.intervalFields() != null)
+      throw unsupported("A column of type interval with fields (" + type.intervalFields() + ")", type.position());
     if (!type.modifiers().isEmpty()) {
       // fork issue #226: the length of a varchar and the precision and scale of a numeric, which every write keeps
       if (!array && ("varchar".equals(name) || "numeric".equals(name))) {
@@ -891,6 +900,8 @@ public final class CreateTablePlan {
       case "jsonpath" -> new Mapped(ColumnType.JSONPATH, Type.STRING, null, 0);
       // the text of the time, which a pattern checks for every language (fork issue #481)
       case "time" -> new Mapped(ColumnType.TIME, Type.STRING, null, 0);
+      // the text of the interval, which a pattern checks for every language; its order is not the order of its text (fork issue #481)
+      case "interval" -> new Mapped(ColumnType.INTERVAL, Type.STRING, null, 0);
       // the text as written, which a write checks as JSON; the definition of the table says that the column is one
       case "json" -> new Mapped(ColumnType.JSON, Type.STRING, null, 0);
       case "bytea" -> new Mapped(ColumnType.BYTEA, Type.BINARY, null, 0);
@@ -1341,6 +1352,10 @@ public final class CreateTablePlan {
     if (mapped.type() == ColumnType.TIME) {
       property.setRegexp(TIME_PATTERN);
       property.setCustomValue(Column.TIME_KEY, Boolean.TRUE);
+    }
+    if (mapped.type() == ColumnType.INTERVAL) {
+      property.setRegexp(INTERVAL_PATTERN);
+      property.setCustomValue(Column.INTERVAL_KEY, Boolean.TRUE);
     }
     if (mapped.enumType() != null) {
       // the labels of the type, which the engine checks for every language, and the type, which the catalogs show (fork issue #492)

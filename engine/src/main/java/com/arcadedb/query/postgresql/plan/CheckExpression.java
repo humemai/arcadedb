@@ -198,6 +198,8 @@ public final class CheckExpression {
           columnType = ColumnType.JSON;
         else if (columnType == ColumnType.VARCHAR && property.getCustomValue(Column.TIME_KEY) != null)
           columnType = ColumnType.TIME;
+        else if (columnType == ColumnType.VARCHAR && property.getCustomValue(Column.INTERVAL_KEY) != null)
+          columnType = ColumnType.INTERVAL;
         else if (columnType == ColumnType.TIMESTAMP && definition.timestamptzColumns().contains(name))
           columnType = ColumnType.TIMESTAMPTZ;
       }

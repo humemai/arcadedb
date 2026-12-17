@@ -60,6 +60,8 @@ public enum ColumnType {
   UUID("uuid"),
   /** A {@code STRING} property that the {@link TableDefinition} declares as {@code time}: its text, whose order is the order of the times (fork issue #481). */
   TIME("time"),
+  /** A {@code STRING} property that the {@link TableDefinition} declares as {@code interval}: the text PostgreSQL prints, read back as months, days and microseconds, whose order is that of {@code PgInterval.compare} and not of the text (fork issue #481). */
+  INTERVAL("interval"),
   BYTEA("bytea"),
   JSONB("jsonb"),
   /** A {@code STRING} property that the {@link TableDefinition} declares as {@code json}: the text as written (fork issue #388). */

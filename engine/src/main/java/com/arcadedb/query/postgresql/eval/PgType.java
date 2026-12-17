@@ -154,6 +154,7 @@ public enum PgType {
       case VECTOR -> VECTOR;
       case ENUM -> ENUM;
       case TIME -> TIME;
+      case INTERVAL -> INTERVAL;
       default -> ARRAY;
     };
   }

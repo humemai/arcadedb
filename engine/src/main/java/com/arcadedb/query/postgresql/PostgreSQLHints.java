@@ -115,7 +115,7 @@ public final class PostgreSQLHints {
     rule("A CHECK that reads an end of a link table", "Check a column of the table, not source_id or target_id");
     rule("A CHECK with the name", "Give the CHECK a name that no key of the table has");
     rule("A column of type", "Declare one of boolean, smallint, integer, bigint, serial, bigserial, real, double precision,"
-        + " numeric, text, bytea, date, time, timestamp, timestamptz, json, jsonb or vector(n)");
+        + " numeric, text, bytea, date, time, interval, timestamp, timestamptz, json, jsonb or vector(n)");
     rule("DEFAULT", "Write a constant as the DEFAULT, or leave it out and give the value in each INSERT");
     // CREATE INDEX
     rule("The index method", "Leave USING out for an ordinary index, or write USING hnsw for a vector column");
