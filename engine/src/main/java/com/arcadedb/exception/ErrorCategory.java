@@ -21,7 +21,6 @@ package com.arcadedb.exception;
 import com.arcadedb.engine.timeseries.TimeSeriesWalkCoarsenedException;
 import com.arcadedb.index.IndexReplacedException;
 import com.arcadedb.index.fulltext.FullTextQueryParseException;
-import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 
 import java.util.function.Predicate;
 
@@ -211,8 +210,7 @@ public enum ErrorCategory {
       // (a division by zero was a server fault outside the PostgreSQL wire). After the rows above: a duplicate key, a concurrent
       // update and a violated constraint carry the engine's exception as their cause, which decides there. A refusal for
       // resources (SQLSTATE class 53) is not matched and stays SERVER
-      new Rule(PostgreSQLEvaluationException.class, VALIDATION,
-          e -> ((PostgreSQLEvaluationException) e).isStatementError()),
+      new Rule(StatementErrorException.class, VALIDATION, e -> ((StatementErrorException) e).isStatementError()),
       new Rule(IllegalArgumentException.class, VALIDATION),
       new Rule(TimeoutException.class, TIMEOUT) };
 
