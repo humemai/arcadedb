@@ -617,3 +617,8 @@ err-interval-sum-before-range	multiset	-	ok	SELECT timestamp '2000-01-01' - inte
 err-interval-sum-after-range	multiset	-	ok	SELECT date '2000-01-01' + interval '300 millennium'	{"error":"22008"}
 interval-day-before-a-time	multiset	-	ok	SELECT date '2020-01-01' + interval '1 2:03:04'	{"columns":["?column?"],"types":["timestamp"],"rows":[["2020-01-02T02:03:04"]]}
 interval-units-above-the-year	multiset	-	ok	SELECT date '2000-01-01' + interval '1 millennium 2 centuries 3 decades 4 years'	{"columns":["?column?"],"types":["timestamp"],"rows":[["3234-01-01T00:00"]]}
+bytea-union-equal-values	multiset	-	ok	SELECT count(*) FROM (SELECT '\x01'::bytea UNION SELECT '\x01'::bytea) t	{"columns":["count"],"types":["int8"],"rows":[[1]]}
+bytea-intersect-equal-values	multiset	-	ok	SELECT count(*) FROM (SELECT '\x01'::bytea INTERSECT SELECT '\x01'::bytea) t	{"columns":["count"],"types":["int8"],"rows":[[1]]}
+bytea-except-equal-values	multiset	-	ok	SELECT count(*) FROM (SELECT '\x01'::bytea EXCEPT SELECT '\x01'::bytea) t	{"columns":["count"],"types":["int8"],"rows":[[0]]}
+bytea-distinct-equal-values	multiset	-	ok	SELECT count(*) FROM (SELECT DISTINCT b FROM (VALUES ('\x01'::bytea), ('\x01'::bytea)) v(b)) t	{"columns":["count"],"types":["int8"],"rows":[[1]]}
+bytea-group-by-equal-values	multiset	-	ok	SELECT count(*) FROM (SELECT b FROM (VALUES ('\x01'::bytea), ('\x01'::bytea)) v(b) GROUP BY b) t	{"columns":["count"],"types":["int8"],"rows":[[1]]}

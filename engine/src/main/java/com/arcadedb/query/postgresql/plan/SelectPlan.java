@@ -333,6 +333,9 @@ public final class SelectPlan implements QueryPlan {
       return ((Number) value).doubleValue() == 0.0 ? (Object) 0.0 : value;
     if (value instanceof Map<?, ?> || value instanceof List<?> || value instanceof Jsonb.Scalar)
       return Jsonb.key(value);
+    // two equal bytea values are two arrays: the key compares the bytes, not the array references (fork issue #647)
+    if (value instanceof byte[] bytes)
+      return java.nio.ByteBuffer.wrap(bytes);
     return value;
   }
 
