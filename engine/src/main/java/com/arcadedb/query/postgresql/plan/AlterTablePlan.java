@@ -1728,6 +1728,11 @@ public final class AlterTablePlan {
       names.addAll(definition.foreignKeys().values());
     }
     names.addAll(keptNotNullNames(type));
+    // a NOT NULL that no statement named has the name <table>_<column>_not_null, which is in the namespace too (fork issue #620)
+    final Set<Object> named = new HashSet<>(notNullColumns(type).toMap().values());
+    for (final String property : type.getPropertyNames())
+      if (type.getPropertyIfExists(property).isNotNull() && !named.contains(property))
+        names.add(type.getName() + "_" + property + "_not_null");
     final Object checks = type.getCustomValue(CheckConstraint.CUSTOM_KEY);
     if (checks != null)
       CheckConstraint.fromJson(checks.toString()).forEach(check -> names.add(check.name()));
