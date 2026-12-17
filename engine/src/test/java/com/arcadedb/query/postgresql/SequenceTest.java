@@ -173,6 +173,21 @@ class SequenceTest extends TestHelper {
         + " FROM information_schema.sequences")).containsExactly("s|bigint|4|4|100|2|YES");
   }
 
+  /** A volatile CASE operand or {@code jsonb_build_object} key is evaluated once per row, as on PostgreSQL 18 (fork issue #650). */
+  @Test
+  void aVolatileCaseOperandIsEvaluatedOnce() {
+    run("CREATE SEQUENCE sc");
+    assertThat(rows("SELECT CASE nextval('sc') WHEN 0 THEN 'zero' WHEN 1 THEN 'one' ELSE 'other' END AS v")).containsExactly("one");
+    assertThat(longs("SELECT nextval('sc') AS v")).containsExactly(2L);
+  }
+
+  @Test
+  void aVolatileJsonbBuildObjectKeyIsEvaluatedOnce() {
+    run("CREATE SEQUENCE sj");
+    assertThat(rows("SELECT jsonb_build_object(nextval('sj'), 'item')::text AS v")).containsExactly("{\"1\": \"item\"}");
+    assertThat(longs("SELECT nextval('sj') AS v")).containsExactly(2L);
+  }
+
   private void run(final String statement) {
     database.command("postgresql", statement).close();
   }
