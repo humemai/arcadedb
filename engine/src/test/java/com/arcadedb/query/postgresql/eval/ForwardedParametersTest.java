@@ -113,8 +113,8 @@ class ForwardedParametersTest {
 
   @Test
   void aValueThatTheLanguageHasNoTypeForIsRefusedAsWhereItRuns() {
-    for (final Object value : List.of(LocalTime.NOON, OffsetTime.of(LocalTime.NOON, ZoneOffset.UTC),
-        new CypherDuration(0, 1, 2, 0), List.of(LocalTime.NOON), new RID("#1:0")))
+    for (final Object value : List.of(OffsetTime.of(LocalTime.NOON, ZoneOffset.UTC),
+        new CypherDuration(0, 1, 2, 0), List.of(OffsetTime.of(LocalTime.NOON, ZoneOffset.UTC)), new RID("#1:0")))
       assertThatThrownBy(() -> ForwardedParameters.encode(null, new Object[] { "a", value })).as(value.toString())
           .isInstanceOfSatisfying(PostgreSQLEvaluationException.class,
               refused -> assertThat(refused.getMessage()).contains("no type for the value of parameter $2"));

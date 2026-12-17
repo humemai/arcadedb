@@ -35,6 +35,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class TimeTypeTest extends TestHelper {
   private static final String[][] ANSWERS = {
       {"SELECT '12:30'::time::text AS v", "12:30:00"},
+      {"SELECT '12:30:00+02'::time::text AS v", "12:30:00"},
+      {"SELECT '2026-01-01 12:34:56.6'::timestamp::time(0)::text AS v", "12:34:57"},
       {"SELECT '1:2:3'::time::text AS v", "01:02:03"},
       {"SELECT '12:30:45.123456789'::time::text AS v", "12:30:45.123457"},
       {"SELECT '12:30:00.5'::time::text AS v", "12:30:00.5"},
@@ -124,6 +126,9 @@ class TimeTypeTest extends TestHelper {
     assertThat(answer("SELECT pg_typeof(opens)::text AS v FROM shop LIMIT 1")).isEqualTo("time without time zone");
     assertThat(answer("SELECT data_type AS v FROM information_schema.columns WHERE table_name = 'shop' AND column_name = 'opens'"))
         .isEqualTo("time without time zone");
+    // the assignment casts of PostgreSQL 18 from timestamp and timestamptz
+    run("INSERT INTO shop VALUES (4, timestamp '2026-01-01 09:30:15.6', '2026-01-01 09:30:00+02'::timestamptz)");
+    assertThat(answer("SELECT opens::text || ' ' || closes::text AS v FROM shop WHERE id = 4")).isEqualTo("09:30:15.6 08:30:00");
     run("UPDATE shop SET opens = '08:30' WHERE id = 3");
     assertThat(answer("SELECT opens::text AS v FROM shop WHERE id = 3")).isEqualTo("08:30:00");
   }

@@ -421,10 +421,10 @@ public final class Casts {
       throw new PostgreSQLEvaluationException("22003", "value out of range: underflow");
   }
 
-  private static final Pattern TIME_TEXT = Pattern.compile("(\\d{1,2}):(\\d{1,2})(?::(\\d{1,2})(?:\\.(\\d+))?)?\\s*(am|pm)?");
+  private static final Pattern TIME_TEXT = Pattern.compile("(\\d{1,2}):(\\d{1,2})(?::(\\d{1,2})(?:\\.(\\d+))?)?\\s*(am|pm)?\\s*(?:z|[+-]\\d{1,2}(?::\\d{2}(?::\\d{2})?)?)?");
 
   /**
-   * {@code time_in} for {@code H:MM}, {@code H:MM:SS} and {@code H:MM:SS.ffffff}, with {@code AM} or {@code PM}, and the words
+   * {@code time_in} for {@code H:MM}, {@code H:MM:SS} and {@code H:MM:SS.ffffff}, with {@code AM} or {@code PM}, a zone after it that is read and ignored (as for a {@code time} PostgreSQL does), and the words
    * {@code now} and {@code allballs}. A fraction is rounded to the microsecond. {@code 24:00:00}, which PostgreSQL holds and a
    * {@link LocalTime} cannot, is {@code 0A000}.
    */
@@ -686,9 +686,9 @@ public final class Casts {
       break;
     case TIME:
       if (from == PgType.TIMESTAMP)
-        return ((LocalDateTime) value).toLocalTime();
+        return applyModifier(((LocalDateTime) value).toLocalTime(), to, typmod);
       if (from == PgType.TIMESTAMPTZ)
-        return SessionTimeZone.shown((OffsetDateTime) value).toLocalTime();
+        return applyModifier(SessionTimeZone.shown((OffsetDateTime) value).toLocalTime(), to, typmod);
       break;
     case DATE:
       if (from == PgType.TIMESTAMP)

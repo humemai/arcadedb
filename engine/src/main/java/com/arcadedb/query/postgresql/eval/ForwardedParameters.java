@@ -128,6 +128,7 @@ public final class ForwardedParameters {
       // the three fields of an interval as they are (fork issue #383): its text would fold none of them, but is longer to read
       case PgInterval interval -> tagged("interval", interval.months() + " " + interval.days() + " " + interval.micros());
       case LocalDate date -> tagged("localDate", date.toString());
+      case java.time.LocalTime time -> tagged("localTime", time.toString());
       case LocalDateTime dateTime -> tagged("localDateTime", dateTime.toString());
       case OffsetDateTime dateTime -> tagged("offsetDateTime", dateTime.toString());
       case ZonedDateTime dateTime -> tagged("zonedDateTime", dateTime.toString());
@@ -196,6 +197,7 @@ public final class ForwardedParameters {
       case "double" -> Double.valueOf(value.getString(1));
       case "uuid" -> UUID.fromString(value.getString(1));
       case "localDate" -> LocalDate.parse(value.getString(1));
+      case "localTime" -> java.time.LocalTime.parse(value.getString(1));
       case "localDateTime" -> LocalDateTime.parse(value.getString(1));
       case "offsetDateTime" -> OffsetDateTime.parse(value.getString(1));
       case "zonedDateTime" -> ZonedDateTime.parse(value.getString(1));
