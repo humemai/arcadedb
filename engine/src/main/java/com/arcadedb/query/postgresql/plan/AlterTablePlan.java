@@ -1216,7 +1216,12 @@ public final class AlterTablePlan {
       return;
     final String typeName = table.documentType().getName();
     final DocumentType type = database.getSchema().getType(typeName);
-    final Set<String> taken = constraintNames(type);
+    // a column whose NOT NULL the statement drops gives its default name back, whichever action comes first
+    final Set<String> released = new HashSet<>();
+    for (final AlterTableStatement.Action action : statement.actions())
+      if (action instanceof AlterTableStatement.SetNotNull set && !set.notNull())
+        released.add(set.column().value());
+    final Set<String> taken = constraintNames(type, released);
     final List<String> names = new ArrayList<>(keptNotNullNames(type));
     final JSONObject columns = notNullColumns(type);
     given.forEach((name, of) -> {
@@ -1719,6 +1724,11 @@ public final class AlterTablePlan {
   }
 
   private static Set<String> constraintNames(final DocumentType type) {
+    return constraintNames(type, Set.of());
+  }
+
+  /** The names of the constraints of the table, without the default names of the {@code NOT NULL} of {@code released} columns. */
+  private static Set<String> constraintNames(final DocumentType type, final Set<String> released) {
     final Set<String> names = new HashSet<>();
     final TableDefinition definition = TableDefinition.of(type);
     if (definition != null) {
@@ -1731,7 +1741,7 @@ public final class AlterTablePlan {
     // a NOT NULL that no statement named has the name <table>_<column>_not_null, which is in the namespace too (fork issue #620)
     final Set<Object> named = new HashSet<>(notNullColumns(type).toMap().values());
     for (final String property : type.getPropertyNames())
-      if (type.getPropertyIfExists(property).isNotNull() && !named.contains(property))
+      if (type.getPropertyIfExists(property).isNotNull() && !named.contains(property) && !released.contains(property))
         names.add(type.getName() + "_" + property + "_not_null");
     final Object checks = type.getCustomValue(CheckConstraint.CUSTOM_KEY);
     if (checks != null)
