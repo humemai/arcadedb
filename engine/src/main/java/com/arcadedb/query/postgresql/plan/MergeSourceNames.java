@@ -20,13 +20,9 @@ package com.arcadedb.query.postgresql.plan;
 
 import com.arcadedb.query.postgresql.ast.Expression;
 import com.arcadedb.query.postgresql.ast.Name;
-import com.arcadedb.query.postgresql.ast.Node;
-import com.arcadedb.query.postgresql.ast.Statement;
+import com.arcadedb.query.postgresql.ast.SortItem;
 import com.arcadedb.query.postgresql.ast.TableReference;
 
-import java.lang.reflect.Constructor;
-import java.lang.reflect.InvocationTargetException;
-import java.lang.reflect.RecordComponent;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
@@ -53,44 +49,89 @@ final class MergeSourceNames {
 
   /**
    * The expression with each unqualified column reference whose name is one of {@code columns} qualified by {@code relation}. The
-   * references inside a subquery stay as written.
+   * references inside a subquery stay as written. Every case of the sealed {@link Expression} is spelled out, with no reflection,
+   * so that the copy also works in a native image and a new case does not compile until it is handled here.
    */
   static Expression qualify(final Expression expression, final Name relation, final Set<String> columns) {
-    return (Expression) rewrite(expression, relation, columns);
+    return new Qualifier(relation, columns).expression(expression);
   }
 
-  private static Object rewrite(final Object value, final Name relation, final Set<String> columns) {
-    if (value instanceof Expression.ColumnRef reference)
-      return reference.qualifier().isEmpty() && columns.contains(reference.column().value()) ?
-          new Expression.ColumnRef(reference.position(), List.of(new Name(reference.position(), relation.value(), true)),
-              reference.column()) :
-          reference;
-    if (value instanceof Statement)
-      return value;
-    if (value instanceof List<?> list) {
-      final List<Object> rewritten = new ArrayList<>(list.size());
-      for (final Object element : list)
-        rewritten.add(rewrite(element, relation, columns));
-      return List.copyOf(rewritten);
-    }
-    if (value instanceof Node && value instanceof Record record && !(value instanceof Name)) {
-      final RecordComponent[] components = record.getClass().getRecordComponents();
-      final Object[] arguments = new Object[components.length];
-      final Class<?>[] types = new Class<?>[components.length];
-      try {
-        for (int i = 0; i < components.length; i++) {
-          types[i] = components[i].getType();
-          arguments[i] = rewrite(components[i].getAccessor().invoke(record), relation, columns);
+  private record Qualifier(Name relation, Set<String> columns) {
+    Expression expression(final Expression e) {
+      if (e == null)
+        return null;
+      return switch (e) {
+        case Expression.IntegerLiteral literal -> literal;
+        case Expression.DecimalLiteral literal -> literal;
+        case Expression.StringLiteral literal -> literal;
+        case Expression.BooleanLiteral literal -> literal;
+        case Expression.NullLiteral literal -> literal;
+        case Expression.ParameterRef parameter -> parameter;
+        case Expression.ColumnRef reference -> reference.qualifier().isEmpty() && columns.contains(reference.column().value()) ?
+            new Expression.ColumnRef(reference.position(), List.of(new Name(reference.position(), relation.value(), true)),
+                reference.column()) :
+            reference;
+        case Expression.UnaryOp op -> new Expression.UnaryOp(op.position(), op.operator(), expression(op.operand()));
+        case Expression.BinaryOp op ->
+            new Expression.BinaryOp(op.position(), op.operator(), expression(op.left()), expression(op.right()));
+        case Expression.Subscript subscript -> new Expression.Subscript(subscript.position(), expression(subscript.base()),
+            expression(subscript.index()), subscript.slice(), expression(subscript.upper()));
+        case Expression.IsNull isNull ->
+            new Expression.IsNull(isNull.position(), expression(isNull.operand()), isNull.negated());
+        case Expression.InList in ->
+            new Expression.InList(in.position(), expression(in.operand()), expressions(in.values()), in.negated());
+        case Expression.Exists exists -> exists;
+        case Expression.ScalarSubquery subquery -> subquery;
+        case Expression.InSubquery in -> new Expression.InSubquery(in.position(), expression(in.operand()), in.query(),
+            in.negated(), in.comparison(), in.all());
+        case Expression.Quantified quantified -> new Expression.Quantified(quantified.position(), quantified.operator(),
+            expression(quantified.operand()), expression(quantified.array()), quantified.all());
+        case Expression.Between between -> new Expression.Between(between.position(), expression(between.operand()),
+            expression(between.low()), expression(between.high()), between.negated());
+        case Expression.Like like -> new Expression.Like(like.position(), expression(like.operand()),
+            expression(like.pattern()), expression(like.escape()), like.negated(), like.ignoreCase(), like.array(), like.all());
+        case Expression.Case caseExpression -> {
+          final List<Expression.WhenClause> whens = new ArrayList<>(caseExpression.whens().size());
+          for (final Expression.WhenClause when : caseExpression.whens())
+            whens.add(new Expression.WhenClause(when.position(), expression(when.condition()), expression(when.result())));
+          yield new Expression.Case(caseExpression.position(), expression(caseExpression.operand()), whens,
+              expression(caseExpression.otherwise()));
         }
-        final Constructor<?> constructor = record.getClass().getDeclaredConstructor(types);
-        constructor.setAccessible(true);
-        return constructor.newInstance(arguments);
-      } catch (final ReflectiveOperationException e) {
-        if (e instanceof InvocationTargetException failed && failed.getCause() instanceof RuntimeException cause)
-          throw cause;
-        throw new IllegalStateException("The expression " + record + " cannot be read", e);
-      }
+        case Expression.Cast cast -> new Expression.Cast(cast.position(), expression(cast.operand()), cast.type());
+        case Expression.FunctionCall call -> new Expression.FunctionCall(call.position(), call.name(), expressions(call.args()),
+            call.distinct(), call.star(), window(call.over()), sortItems(call.orderBy()), expression(call.filter()));
+        case Expression.ArrayConstructor array ->
+            new Expression.ArrayConstructor(array.position(), expressions(array.elements()));
+        case Expression.SpecialFunction function ->
+            new Expression.SpecialFunction(function.position(), function.kind(), expressions(function.args()));
+      };
     }
-    return value;
+
+    List<Expression> expressions(final List<Expression> list) {
+      final List<Expression> result = new ArrayList<>(list.size());
+      for (final Expression element : list)
+        result.add(expression(element));
+      return result;
+    }
+
+    List<SortItem> sortItems(final List<SortItem> items) {
+      final List<SortItem> result = new ArrayList<>(items.size());
+      for (final SortItem item : items)
+        result.add(new SortItem(item.position(), expression(item.expression()), item.direction(), item.nulls()));
+      return result;
+    }
+
+    Expression.Window window(final Expression.Window window) {
+      if (window == null)
+        return null;
+      final Expression.Frame frame = window.frame();
+      return new Expression.Window(window.position(), expressions(window.partitionBy()), sortItems(window.orderBy()),
+          frame == null ? null :
+              new Expression.Frame(frame.mode(), bound(frame.start()), bound(frame.end()), frame.exclusion()));
+    }
+
+    Expression.Bound bound(final Expression.Bound bound) {
+      return new Expression.Bound(bound.kind(), expression(bound.offset()));
+    }
   }
 }
