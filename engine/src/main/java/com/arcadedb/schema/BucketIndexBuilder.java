@@ -168,6 +168,7 @@ public class BucketIndexBuilder extends IndexBuilder<Index> {
           throw new SchemaException(
               "Cannot create the index on type '" + typeName + "." + actualPropertyName + "' because the property does not exist");
 
+        JsonValues.checkIndexable(typeName, property);
         keyTypes[i++] = isByItem ? TypeIndexBuilder.listItemKeyType(property, indexType) : property.getType();
       }
 

@@ -21,6 +21,9 @@ package com.arcadedb.postgres;
 import com.arcadedb.database.Database;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.server.ErrorConcealment;
+import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
+import com.arcadedb.query.postgresql.TimeZoneSetting;
+import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -36,10 +39,12 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.BiConsumer;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.logging.Level;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
 /**
  * The run-time parameters of ONE Postgres wire connection: what its {@code SET}/{@code RESET} commands and its startup
@@ -101,8 +106,15 @@ import java.util.regex.Pattern;
 final class PostgresSessionSettings {
   static final String DATESTYLE         = "datestyle";
   static final String STATEMENT_TIMEOUT = "statement_timeout";
+  static final String LOCK_TIMEOUT      = "lock_timeout";
   static final String SEARCH_PATH       = "search_path";
   static final String STANDARD_CONFORMING_STRINGS = "standard_conforming_strings";
+  /**
+   * The query language of the statements of this connection that carry no {@code {language}} marker (fork issue #12, decision 24
+   * of #1): a custom setting, set by the startup parameter {@code options} ({@code -c arcadedb.language=postgresql}) or by
+   * {@code SET arcadedb.language = 'postgresql'}, and read back by {@code SHOW}. Unset, or {@code sql}, it is SQL.
+   */
+  static final String LANGUAGE = "arcadedb.language";
 
   /**
    * The parameters PostgreSQL marks {@code GUC_REPORT} and this server answers, spelled as PostgreSQL spells them in
@@ -120,6 +132,7 @@ final class PostgresSessionSettings {
       "max_function_args", "100", "block_size", "8192");
   /** {@code server_version_num}: {@link PostgresNetworkExecutor#PG_SERVER_VERSION} as PostgreSQL 10+ spells it, major * 10000 + minor. */
   private static final String SERVER_VERSION_NUM = serverVersionNum(PostgresNetworkExecutor.PG_SERVER_VERSION);
+  private static final String LANGUAGE_VERSION_NUM = serverVersionNum(PostgresNetworkExecutor.PG_LANGUAGE_VERSION);
 
   private static final String  PARAMETERS_RESOURCE = "postgresql-parameters.txt";
   // PostgreSQL's parameters by lower-cased name: canonical spelling and pg_settings context (issue #8573)
@@ -173,6 +186,8 @@ final class PostgresSessionSettings {
   private record StartupRequest(String key, String value) {
   }
 
+  // True inside a block that BEGIN READ ONLY opened (fork issue #236), which the executor reports
+  boolean transactionReadOnly = false;
   // What the startup packet named: the value SET ... TO DEFAULT and RESET restore, as in PostgreSQL.
   private final Map<String, String> resetValues    = new HashMap<>();
   // What the session-scoped SETs established, including those of the transaction still open.
@@ -184,6 +199,8 @@ final class PostgresSessionSettings {
   // The custom (dotted) parameters this connection has set, which SHOW answers from then on, as PostgreSQL does once
   // a placeholder exists; null until the first one.
   private       Set<String>         placeholders   = null;
+  // What refuses a value of arcadedb.language (a message, or null when it is a language this connection can use), set by the executor
+  private       Function<String, String> languageCheck = value -> null;
   private       boolean             superuser      = false;
   private       String              sessionUser    = "";
   // The one namespace this server resolves names in, which search_path answers (issue #9329)
@@ -191,6 +208,9 @@ final class PostgresSessionSettings {
   // The last statement_timeout text parsed and its value in milliseconds, compared by value
   private       String              timeoutText    = null;
   private       long                timeoutMillis  = 0L;
+  // The same for lock_timeout (fork issue #422)
+  private       String              lockTimeoutText   = null;
+  private       long                lockTimeoutMillis = 0L;
   // The isolation level the open transaction runs at (the default one when none is open), and the default level of
   // every new transaction. Read at SET time, because a database's default level can change while connected.
   private       Supplier<Database.TRANSACTION_ISOLATION_LEVEL> currentIsolation = () -> Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED;
@@ -231,6 +251,12 @@ final class PostgresSessionSettings {
    */
   void set(final String name, final String value, final boolean local) {
     final String key = name.toLowerCase(Locale.ENGLISH);
+    if (LANGUAGE.equals(key) && value != null) {
+      final String refusal = languageCheck.apply(value);
+      if (refusal != null)
+        throw new SettingException("invalid value for parameter \"" + LANGUAGE + "\": \"" + value + "\". " + refusal,
+            SQLSTATE_INVALID_VALUE);
+    }
     if (!isStored(key, value, false))
       return;
     if (isPlaceholder(key) && value != null) {
@@ -238,7 +264,9 @@ final class PostgresSessionSettings {
         placeholders = new HashSet<>();
       placeholders.add(key);
     }
-    final String normalized = normalize(key, value);
+    // the postgresql language works in the zone, so its connections take only a value that names one (fork issue #270)
+    final String normalized = "timezone".equals(key) && value != null && usesPostgreSqlLanguage() ? timeZoneName(value)
+        : normalize(key, value);
     if (local)
       localValues.put(key, normalized);
     else {
@@ -369,6 +397,36 @@ final class PostgresSessionSettings {
   }
 
   /**
+   * Reads the time zone that the startup packet named, once the whole packet is read and so the language of the connection is
+   * known. A connection of the {@code postgresql} language takes it as PostgreSQL does (fork issue #270): {@code SHOW} answers
+   * the zone's name as PostgreSQL spells it, and a value that names no zone fails the connection.
+   *
+   * @throws SettingException {@code 22023} for a value that names no zone, {@code 0A000} for a zone the language does not support
+   */
+  void readStartupTimeZone() {
+    final String value = resetValues.get("timezone");
+    if (value != null && usesPostgreSqlLanguage()) {
+      resetValues.put("timezone", timeZoneName(value));
+      ++version;
+    }
+  }
+
+  private boolean usesPostgreSqlLanguage() {
+    return PostgresQueryLanguages.POSTGRESQL.equals(language());
+  }
+
+  /** The name of the zone that {@code value} names, as PostgreSQL spells it. */
+  private static String timeZoneName(final String value) {
+    try {
+      return TimeZoneSetting.read(value).name();
+    } catch (final PostgreSQLEvaluationException e) {
+      throw new SettingException(e.getMessage(), SQLSTATE_INVALID_VALUE);
+    } catch (final PostgreSQLFeatureNotSupportedException e) {
+      throw new SettingException(e.getMessage(), SQLSTATE_FEATURE_NOT_SUPPORTED);
+    }
+  }
+
+  /**
    * Records the run-time parameters the {@code options} startup parameter names, as PostgreSQL reads it: command-line switches
    * separated by spaces (a backslash keeps the next character, a space included), of which {@code -c name=value},
    * {@code -cname=value} and {@code --name=value} set a parameter, a dash in its name standing for an underscore. This is how
@@ -413,6 +471,22 @@ final class PostgresSessionSettings {
   }
 
   /**
+   * Sets what refuses a value of {@link #LANGUAGE} in a {@code SET}: the message of the refusal, or {@code null} for a language
+   * the connection can use. The startup packet is not asked, the executor checks the language it ends with.
+   */
+  void setLanguageCheck(final Function<String, String> languageCheck) {
+    this.languageCheck = languageCheck;
+  }
+
+  /**
+   * The language of the statements that carry no marker, lower case: {@code null} when the connection chose none, which is SQL.
+   */
+  String language() {
+    final String value = current(LANGUAGE);
+    return value == null || value.isBlank() ? null : value;
+  }
+
+  /**
    * Whether the authenticated user is this server's superuser, which {@code is_superuser} answers.
    */
   void setSuperuser(final boolean superuser) {
@@ -454,6 +528,21 @@ final class PostgresSessionSettings {
   }
 
   /**
+   * The {@code lock_timeout} of this connection in milliseconds, after which a wait for an advisory lock ends with
+   * {@code 55P03}; {@code 0} when there is none, PostgreSQL's default (fork issue #422).
+   */
+  long lockTimeoutMillis() {
+    final String value = current(LOCK_TIMEOUT);
+    if (value == null)
+      return 0L;
+    if (!value.equals(lockTimeoutText)) {
+      lockTimeoutMillis = parseDurationMillis(LOCK_TIMEOUT, value);
+      lockTimeoutText = value;
+    }
+    return lockTimeoutMillis;
+  }
+
+  /**
    * Where the isolation levels a {@code SET TRANSACTION} / {@code SET SESSION CHARACTERISTICS} is checked against come
    * from: the level of the open transaction (the default one when none is open) and the default level.
    */
@@ -463,11 +552,21 @@ final class PostgresSessionSettings {
     this.defaultIsolation = defaultIsolation;
   }
 
+  /** What else ends with every transaction of the connection: its transaction-level advisory locks (fork issue #382). */
+  private Runnable transactionEnd = () -> {
+  };
+
+  /** Runs {@code listener} at the end of every transaction, where {@link #commit()} and {@link #rollback()} are called. */
+  void onTransactionEnd(final Runnable listener) {
+    transactionEnd = listener;
+  }
+
   /**
    * The transaction the settings changes were made in committed: its session-scoped {@code SET}s stay, its
    * {@code SET LOCAL}s end. Called at the end of every transaction, so it returns at once when nothing was set.
    */
   void commit() {
+    transactionEnd.run();
     rollbackValues = null;
     if (!localValues.isEmpty()) {
       localValues.clear();
@@ -480,6 +579,7 @@ final class PostgresSessionSettings {
    * {@code SET LOCAL}s end.
    */
   void rollback() {
+    transactionEnd.run();
     if (rollbackValues != null) {
       sessionValues = rollbackValues;
       rollbackValues = null;
@@ -499,6 +599,17 @@ final class PostgresSessionSettings {
     final String key = name.toLowerCase(Locale.ENGLISH);
     if (!isKnown(key) && (placeholders == null || !placeholders.contains(key)))
       throw unrecognized(name);
+    return answer(key);
+  }
+
+  /**
+   * As {@link #show}, with {@code null} for a name that {@code SHOW} refuses: what {@code current_setting} reads in a statement of
+   * the {@code postgresql} language, which answers such a name with NULL or {@code 42704} itself (fork issue #247).
+   */
+  String showOrNull(final String name) {
+    final String key = name.toLowerCase(Locale.ENGLISH);
+    if (!isKnown(key) && (placeholders == null || !placeholders.contains(key)))
+      return null;
     return answer(key);
   }
 
@@ -544,7 +655,7 @@ final class PostgresSessionSettings {
   private String answer(final String key) {
     return switch (key) {
       // Server facts: nothing a client sets changes them.
-      case "server_version" -> PostgresNetworkExecutor.PG_SERVER_VERSION;
+      case "server_version" -> usesPostgreSqlLanguage() ? PostgresNetworkExecutor.PG_LANGUAGE_VERSION : PostgresNetworkExecutor.PG_SERVER_VERSION;
       case "server_encoding", "client_encoding" -> "UTF8";
       case "integer_datetimes" -> "on";
       case STANDARD_CONFORMING_STRINGS -> standardConformingStrings() ? "on" : "off";
@@ -554,9 +665,11 @@ final class PostgresSessionSettings {
       case "session_authorization" -> sessionUser;
       case "transaction_isolation" -> isolationName(currentIsolation.get());
       case "default_transaction_isolation" -> isolationName(defaultIsolation.get());
-      case "transaction_read_only", "default_transaction_read_only" -> "off";
-      case SEARCH_PATH -> currentSchema;
-      case "server_version_num" -> SERVER_VERSION_NUM;
+      case "transaction_read_only" -> transactionReadOnly ? "on" : "off";
+      case "default_transaction_read_only" -> "off";
+      // sql resolves names in the database whatever the client named (issue #9329); the postgresql language answers as PostgreSQL
+      case SEARCH_PATH -> usesPostgreSqlLanguage() ? postgreSqlSearchPath() : currentSchema;
+      case "server_version_num" -> usesPostgreSqlLanguage() ? LANGUAGE_VERSION_NUM : SERVER_VERSION_NUM;
       default -> {
         final String limit = SERVER_LIMITS.get(key);
         if (limit != null)
@@ -566,6 +679,7 @@ final class PostgresSessionSettings {
           yield value;
         yield switch (key) {
           case "timezone" -> "UTC";
+          case LANGUAGE -> PostgresQueryLanguages.SQL;
           case STATEMENT_TIMEOUT -> "0";
           case "intervalstyle" -> "postgres";
           default -> "";
@@ -605,9 +719,10 @@ final class PostgresSessionSettings {
           throw new SettingException("parameter \"" + key + "\" cannot be changed", SQLSTATE_CANT_CHANGE_RUNTIME);
       // Accepted, as drivers send them routinely, but not stored: show() answers what the server really does.
       case "client_encoding" -> false;
-      // Accepted, as drivers and ORMs send it on connect, but not stored: this server has one namespace per database and
-      // resolves names in it whatever the client names, so SHOW answers that one, as current_schema() does (issue #9329)
-      case SEARCH_PATH -> false;
+      // Accepted, as drivers and ORMs send it on connect: this server has one namespace per database and sql resolves names
+      // in it whatever the client names, so SHOW answers that one, as current_schema() does (issue #9329). The value is kept
+      // for the postgresql language, which refuses its statements when the path leaves its schema out (fork issue #237)
+      case SEARCH_PATH -> true;
       case "role" -> {
         if (value != null && !"none".equalsIgnoreCase(value.trim()))
           throw new SettingException("SET ROLE is not supported by this server: the session keeps the privileges of the user it "
@@ -669,7 +784,7 @@ final class PostgresSessionSettings {
    */
   private boolean isKnown(final String key) {
     return KNOWN_PARAMETERS.containsKey(key) || switch (key) {
-      case "role", "session_authorization", "is_superuser" -> true;
+      case "role", "session_authorization", "is_superuser", LANGUAGE -> true;
       default -> resetValues.containsKey(key);
     };
   }
@@ -805,6 +920,7 @@ final class PostgresSessionSettings {
       case DATESTYLE -> parseDateOrder(value);
       case "intervalstyle" -> parseIntervalStyle(value);
       case STANDARD_CONFORMING_STRINGS -> parseBoolean(key, value) ? "on" : "off";
+      case LANGUAGE -> value.trim().toLowerCase(Locale.ENGLISH);
       case STATEMENT_TIMEOUT -> {
         parseDurationMillis(key, value);
         yield value.trim();
@@ -820,6 +936,87 @@ final class PostgresSessionSettings {
    */
   boolean standardConformingStrings() {
     return !"off".equals(current(STANDARD_CONFORMING_STRINGS));
+  }
+
+  /** The {@code search_path} the session asked for, or null when it asked for none, as it is kept. */
+  String requestedSearchPath() {
+    return current(SEARCH_PATH);
+  }
+
+  /**
+   * True when the session asked for a {@code search_path} that names neither {@code schema} nor the database, as
+   * {@link #searchPathNames} reads the names.
+   */
+  boolean searchPathLeavesOut(final String schema) {
+    final String path = requestedSearchPath();
+    if (path == null)
+      return false;
+    final List<String> names = searchPathNames(path);
+    if (names == null)
+      return true;
+    for (final String name : names)
+      if (name.equals(schema) || name.equalsIgnoreCase(currentSchema))
+        return false;
+    return true;
+  }
+
+  /**
+   * What {@code SHOW search_path} answers a connection of the {@code postgresql} language, as PostgreSQL does: the names that
+   * the session set, each quoted where it has to be, else the default of PostgreSQL.
+   */
+  private String postgreSqlSearchPath() {
+    final String path = requestedSearchPath();
+    final List<String> names = path == null ? null : searchPathNames(path);
+    if (names == null)
+      return path == null ? "\"$user\", public" : path;
+    if (names.isEmpty())
+      return "\"\"";
+    return names.stream().map(PostgresCatalogIndexes::quoteIdentifier).collect(Collectors.joining(", "));
+  }
+
+  /**
+   * The schema names of the value of a {@code search_path} as it was written: a list separated by commas, whose names in single
+   * or double quotes are taken as they are, and whose other names are folded to lower case. {@code null} for a value with a
+   * quote that nothing closes, or with text after a closing quote.
+   */
+  static List<String> searchPathNames(final String value) {
+    final List<String> names = new ArrayList<>();
+    final int length = value.length();
+    int i = 0;
+    while (i < length) {
+      while (i < length && Character.isWhitespace(value.charAt(i)))
+        ++i;
+      if (i == length)
+        break;
+      final char first = value.charAt(i);
+      final StringBuilder name = new StringBuilder();
+      if (first == '\'' || first == '"' || first == '`') {
+        boolean closed = false;
+        for (++i; i < length && !closed; ++i) {
+          final char c = value.charAt(i);
+          if (c != first)
+            name.append(c);
+          else if (i + 1 < length && value.charAt(i + 1) == first)
+            name.append(value.charAt(i++));
+          else
+            closed = true;
+        }
+        while (i < length && Character.isWhitespace(value.charAt(i)))
+          ++i;
+        if (!closed || i < length && value.charAt(i) != ',')
+          return null;
+        names.add(name.toString());
+      } else {
+        while (i < length && value.charAt(i) != ',')
+          name.append(value.charAt(i++));
+        final String bare = name.toString().trim();
+        if (!bare.isEmpty())
+          names.add(bare.toLowerCase(Locale.ENGLISH));
+      }
+      // past the comma
+      ++i;
+    }
+    return names;
   }
 
   private String current(final String key) {

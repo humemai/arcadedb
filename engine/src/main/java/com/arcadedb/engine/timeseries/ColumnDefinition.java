@@ -56,7 +56,7 @@ public final class ColumnDefinition {
    */
   public ColumnDefinition(final String name, final Type dataType, final ColumnRole role) {
     this.name = name;
-    this.dataType = dataType;
+    this.dataType = supported(name, dataType);
     this.role = role;
     this.compressionHint = defaultCodecFor(dataType, role);
     this.explicitCodec = false;
@@ -74,11 +74,18 @@ public final class ColumnDefinition {
    */
   public ColumnDefinition(final String name, final Type dataType, final ColumnRole role, final TimeSeriesCodec compressionHint) {
     this.name = name;
-    this.dataType = dataType;
+    this.dataType = supported(name, dataType);
     this.role = role;
     this.compressionHint = compressionHint != null ? compressionHint : defaultCodecFor(dataType, role);
     this.explicitCodec = compressionHint != null;
     this.kind = TimeSeriesBatch.kindOf(dataType);
+  }
+
+  private static Type supported(final String name, final Type dataType) {
+    if (dataType == Type.JSON)
+      throw new IllegalArgumentException("Column '" + name
+          + "' cannot be JSON: a TIMESERIES column holds values of one type. Declare it STRING and keep the JSON text");
+    return dataType;
   }
 
   public String getName() {

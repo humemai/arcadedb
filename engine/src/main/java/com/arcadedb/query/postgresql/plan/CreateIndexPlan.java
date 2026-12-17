@@ -1,0 +1,446 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.query.postgresql.plan;
+
+import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.exception.AlreadyExistsException;
+import com.arcadedb.exception.DuplicatedKeyException;
+import com.arcadedb.index.TypeIndex;
+import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
+import com.arcadedb.query.postgresql.ast.CreateIndexStatement;
+import com.arcadedb.query.postgresql.ast.Name;
+import com.arcadedb.query.postgresql.ast.SourcePosition;
+import com.arcadedb.query.postgresql.catalog.Column;
+import com.arcadedb.query.postgresql.catalog.ColumnType;
+import com.arcadedb.query.postgresql.catalog.DeclaredIndexes;
+import com.arcadedb.query.postgresql.catalog.TablesSetAside;
+import com.arcadedb.query.postgresql.catalog.Identifier;
+import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
+import com.arcadedb.query.postgresql.catalog.Table;
+import com.arcadedb.query.postgresql.catalog.Views;
+import com.arcadedb.query.postgresql.catalog.TableDefinition;
+import com.arcadedb.query.postgresql.eval.PgType;
+import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
+import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.EdgeType;
+import com.arcadedb.schema.Property;
+import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.TypeLSMVectorIndexBuilder;
+import com.arcadedb.security.SecurityDatabaseUser;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.function.Consumer;
+
+/**
+ * {@code CREATE INDEX} (fork issue #125). The default method and {@code btree} make the tree index of the engine, {@code hnsw} the
+ * {@code LSM_VECTOR} index with the similarity of its operator class, {@code gin} over {@code jsonb} columns a name with no index
+ * of the engine behind it (fork issue #411), and every other method is refused.
+ * <ul>
+ * <li>A vector index takes its dimensions from the column, which has to be declared {@code vector(n)}.</li>
+ * <li>Of the parameters of pgvector, {@code ef_construction} is the beam width of the engine. {@code m} counts the neighbours of a
+ * node on an upper layer, and twice as many on the base layer, while the degree of the engine is one number for every layer: the
+ * engine's own rule for the same graph is {@code 2 * m}.</li>
+ * <li>The engine reaches the edges of a vertex without an index, so an index on an end of an edge, or on a record id, only records
+ * its name. An index over columns that have one records its name too: one index of the engine serves both.</li>
+ * <li>{@code CONCURRENTLY}, {@code ASC} and {@code DESC}, a pattern operator class, and the condition of a partial index build the
+ * same tree index (fork issue #380): the engine keeps one order and indexes every row, which answers the same. The condition is
+ * checked as PostgreSQL checks it, and kept with the name, for the catalog to show it. A unique partial index would hold its key
+ * over the rows the condition leaves out too, so it is refused.</li>
+ * </ul>
+ * The checks follow PostgreSQL's SQLSTATEs; what PostgreSQL accepts and the engine cannot do is {@code 0A000} with its position.
+ */
+public final class CreateIndexPlan {
+  /** The types a column of a tree index can be of. */
+  private static final List<ColumnType> TREE_TYPES = List.of(ColumnType.BOOL, ColumnType.INT2, ColumnType.INT4, ColumnType.INT8,
+      ColumnType.NUMERIC, ColumnType.FLOAT4, ColumnType.FLOAT8, ColumnType.TEXT, ColumnType.VARCHAR, ColumnType.DATE,
+      ColumnType.TIMESTAMP, ColumnType.TIMESTAMPTZ, ColumnType.UUID, ColumnType.ENUM);
+
+  /** The operator classes of {@code gin} over {@code jsonb}; the first is the default one, which PostgreSQL does not write back. */
+  private static final List<String> JSONB_OPERATOR_CLASSES = List.of("jsonb_ops", "jsonb_path_ops");
+
+  /** The operator classes of {@code gin} that PostgreSQL has for other types than {@code jsonb}. */
+  private static final List<String> OTHER_GIN_OPERATOR_CLASSES = List.of("array_ops", "tsvector_ops");
+
+  /** The similarity of the engine behind each operator class of pgvector. */
+  private static final Map<String, String> SIMILARITIES = Map.of("vector_l2_ops", "EUCLIDEAN", "vector_cosine_ops", "COSINE",
+      "vector_ip_ops", "DOT_PRODUCT");
+
+  /** The operator classes of a tree index over text that change only which queries it can serve, not its answers. */
+  private static final List<String> PATTERN_OPERATOR_CLASSES = List.of("text_pattern_ops", "varchar_pattern_ops");
+
+  /** pgvector's own defaults of {@code m} and {@code ef_construction}, which its check of the two uses. */
+  private static final long DEFAULT_M               = 16;
+  private static final long DEFAULT_EF_CONSTRUCTION = 64;
+
+  private final Database             database;
+  private final RelationalCatalog    catalog;
+  private final CreateIndexStatement statement;
+
+  /** What {@link #takeBack} undoes: the table, the name recorded on it, and the properties of the index of the engine built. */
+  private DocumentType changed;
+  private String       recorded;
+  private String[]     built;
+
+  public CreateIndexPlan(final Database database, final RelationalCatalog catalog, final CreateIndexStatement statement) {
+    this.database = database;
+    this.catalog = catalog;
+    this.statement = statement;
+  }
+
+  /** The table the statement changed; {@code null} before {@link #execute}, and when it changed nothing. */
+  public DocumentType changed() {
+    return changed;
+  }
+
+  /**
+   * Takes back what the statement made, when the transaction that ran it does not commit (fork issue #293): the name it recorded,
+   * and the index it built. An index that holds a name which another statement recorded meanwhile stays, and a table that is not
+   * there any more is left alone.
+   */
+  public void takeBack() {
+    final String table = changed.getName();
+    // no other schema change comes between the look and the drop
+    database.executeInWriteLock(() -> {
+      final Schema schema = database.getSchema();
+      if (!schema.existsType(table) || schema.getType(table) != changed)
+        return null;
+      DeclaredIndexes.remove(changed, List.of(recorded));
+      if (built != null && DeclaredIndexes.of(changed).values().stream()
+          .noneMatch(index -> index.engine() && index.columns().equals(List.of(built)))) {
+        final TypeIndex index = changed.getPolymorphicIndexByProperties(built);
+        if (index != null)
+          schema.dropIndex(index.getName());
+      }
+      return null;
+    });
+  }
+
+  /**
+   * Makes the index; the answer has no column and no row.
+   *
+   * @param permitted asked about the table once its name, the name of the index and the columns hold, and before anything is
+   *                  changed: it throws when the schema of that table may not be changed now. A statement that changes nothing
+   *                  ({@code IF NOT EXISTS} of a taken name) does not ask.
+   */
+  public PostgreSQLResultSet execute(final Consumer<DocumentType> permitted) {
+    // asked before anything is looked up, as by AlterTablePlan: the answers below say which tables, columns, and indexes there
+    // are, and IF NOT EXISTS would answer for a name that is taken (fork issue #357)
+    ((DatabaseInternal) database).checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
+    final Table table = table();
+    // a user who may not read the table is not told what is wrong with the index (fork issue #361)
+    return ReadPermission.withoutDescribing(database, table.name(),
+        statement.table().get(statement.table().size() - 1).value(), "", () -> create(table, permitted));
+  }
+
+  private PostgreSQLResultSet create(final Table table, final Consumer<DocumentType> permitted) {
+    final String given = statement.name() == null ? null : statement.name().value();
+    if (given != null && taken(given)) {
+      if (statement.ifNotExists())
+        return answer("CREATE INDEX " + given + ": the relation exists, nothing to do");
+      throw PostgreSQLEvaluationException.duplicateRelation(
+          database.getSchema().existsType(given) ? AlreadyExistsException.Kind.TYPE : AlreadyExistsException.Kind.INDEX, given);
+    }
+
+    final String method = statement.method() == null ? "btree" : statement.method().value();
+    final boolean vector = "hnsw".equals(method);
+    final boolean gin = DeclaredIndexes.Index.GIN.equals(method);
+    if (!vector && !gin && !"btree".equals(method))
+      throw unsupported("The index method " + method, statement.method().position());
+    if (gin && statement.unique())
+      throw new PostgreSQLEvaluationException("0A000", "access method \"gin\" does not support unique indexes");
+
+    final List<Column> columns = new ArrayList<>();
+    final List<String> names = new ArrayList<>();
+    for (final CreateIndexStatement.Element element : statement.elements()) {
+      final Column column = table.findColumn(identifier(element.column()));
+      if (column == null)
+        throw new PostgreSQLEvaluationException("42703", "column \"" + element.column().value() + "\" does not exist");
+      if (names.contains(column.name()))
+        throw unsupported("An index that names a column twice", element.position());
+      columns.add(column);
+      names.add(column.name());
+    }
+    if (vector || gin)
+      for (final CreateIndexStatement.Element element : statement.elements())
+        if (element.order() != CreateIndexStatement.Order.DEFAULT)
+          throw new PostgreSQLEvaluationException("0A000", "access method \"" + method + "\" does not support ASC/DESC options");
+    if (statement.predicate() != null) {
+      if (vector)
+        throw unsupported("A WHERE clause of an hnsw index", statement.predicate().position());
+      CheckExpression.checkIndexCondition(table.name(), statement.predicate(),
+          column -> table.findColumn(new Identifier(column, true)));
+      if (statement.unique())
+        throw new PostgreSQLFeatureNotSupportedException("A unique index with a WHERE clause is not supported by the postgresql"
+            + " language, because the engine would hold the key unique over every row (" + statement.position() + ")",
+            "Leave the WHERE clause out to make the key unique over every row, or check it in the program that writes");
+    }
+
+    permitted.accept(database.getSchema().getType(table.name()));
+
+    final boolean engine = vector ? vectorIndex(table, columns.get(0)) : gin ? ginIndex(columns) : treeIndex(table, columns);
+    final String name = given != null ? given : freeName(table.name(), names);
+    final DocumentType type = database.getSchema().getType(table.name());
+    DeclaredIndexes.add(type, name,
+        new DeclaredIndexes.Index(engine ? columns.stream().map(Column::property).toList() : names, statement.unique(), engine,
+            vector ? null : options(), statement.predicateText(), gin ? DeclaredIndexes.Index.GIN : null));
+    changed = type;
+    recorded = name;
+    return answer("CREATE INDEX " + name + " ON " + table.name());
+  }
+
+  private static PostgreSQLResultSet answer(final String step) {
+    return new PostgreSQLResultSet(List.of(), new PostgreSQLResultSet.Plan(List.of(step))).rowless().withAffectedRows(0);
+  }
+
+  // ------------------------------------------------------------------------------------------------ the table and the names
+
+  private static Identifier identifier(final Name name) {
+    return new Identifier(name.value(), name.quoted());
+  }
+
+  private Table table() {
+    final List<Name> name = statement.table();
+    if (name.size() == 2) {
+      final String schema = name.get(0).value();
+      if ("information_schema".equals(schema) || "pg_catalog".equals(schema))
+        throw unsupported("An index on a table of the schema " + schema, statement.position());
+      catalog.requireSchema(identifier(name.get(0)));
+    }
+    Views.requireNotView(database, name.get(name.size() - 1).value(), "CREATE INDEX");
+    return catalog.table(identifier(name.get(name.size() - 1)));
+  }
+
+  /** Whether a type, a declared constraint or an index made by this statement has the name already. */
+  private boolean taken(final String name) {
+    final Schema schema = database.getSchema();
+    if (schema.existsType(name))
+      return true;
+    for (final DocumentType type : schema.getTypes()) {
+      // a table that a DROP TABLE set aside until its message ends holds no name (fork issue #339)
+      if (TablesSetAside.isSetAside(type.getName()))
+        continue;
+      if (DeclaredIndexes.of(type).containsKey(name))
+        return true;
+      final TableDefinition definition = TableDefinition.of(type);
+      if (definition != null && (definition.primaryKey() != null && definition.primaryKey().name().equals(name)
+          || definition.uniqueKeys().stream().anyMatch(key -> key.name().equals(name))))
+        return true;
+    }
+    return false;
+  }
+
+  /** The name PostgreSQL gives an index that has none: the table, the columns and {@code idx}, with a number when it is taken. */
+  private String freeName(final String table, final List<String> columns) {
+    final String base = table + "_" + String.join("_", columns) + "_idx";
+    String name = base;
+    for (int next = 1; taken(name); next++)
+      name = base + next;
+    return name;
+  }
+
+  /** What follows each column of a tree index, as PostgreSQL writes it back: the operator class, then {@code DESC}. */
+  private List<String> options() {
+    final List<String> options = new ArrayList<>();
+    for (final CreateIndexStatement.Element element : statement.elements()) {
+      final List<String> words = new ArrayList<>(2);
+      // the default operator class of gin over jsonb is not written back, as in PostgreSQL
+      if (element.operatorClass() != null && !JSONB_OPERATOR_CLASSES.get(0).equals(element.operatorClass().value()))
+        words.add(element.operatorClass().value());
+      if (element.order() == CreateIndexStatement.Order.DESC)
+        words.add("DESC");
+      options.add(String.join(" ", words));
+    }
+    return options;
+  }
+
+  // ------------------------------------------------------------------------------------------------ the gin index
+
+  /**
+   * A {@code gin} index over {@code jsonb} columns (fork issue #411): the engine builds nothing, so every query answers the same and
+   * one on the column scans. Over a column of another type PostgreSQL's errors; over an array, which PostgreSQL indexes with
+   * {@code array_ops}, {@code 0A000}.
+   *
+   * @return false: no index of the engine stands behind the name
+   */
+  private boolean ginIndex(final List<Column> columns) {
+    if (!statement.parameters().isEmpty())
+      throw unsupported("A parameter of a gin index", statement.parameters().get(0).position());
+    for (int i = 0; i < columns.size(); i++) {
+      final CreateIndexStatement.Element element = statement.elements().get(i);
+      final ColumnType type = columns.get(i).type();
+      final Name operatorClass = element.operatorClass();
+      if (operatorClass != null && !JSONB_OPERATOR_CLASSES.contains(operatorClass.value())
+          && !OTHER_GIN_OPERATOR_CLASSES.contains(operatorClass.value()))
+        throw new PostgreSQLEvaluationException("42704",
+            "operator class \"" + operatorClass.value() + "\" does not exist for access method \"gin\"");
+      if (type == ColumnType.JSONB && (operatorClass == null || JSONB_OPERATOR_CLASSES.contains(operatorClass.value())))
+        continue;
+      if (operatorClass != null)
+        throw new PostgreSQLEvaluationException("42804",
+            "operator class \"" + operatorClass.value() + "\" does not accept data type " + PgType.of(type).displayName());
+      if (type.isArray())
+        throw unsupported("A gin index over a column of type " + type, element.position());
+      throw new PostgreSQLEvaluationException("42704",
+          "data type " + PgType.of(type).displayName() + " has no default operator class for access method \"gin\"");
+    }
+    return false;
+  }
+
+  // ------------------------------------------------------------------------------------------------ the tree index
+
+  /** @return whether an index of the engine stands behind the statement */
+  private boolean treeIndex(final Table table, final List<Column> columns) {
+    if (!statement.parameters().isEmpty())
+      throw unsupported("A parameter of a tree index", statement.parameters().get(0).position());
+    for (int i = 0; i < columns.size(); i++) {
+      final Name operatorClass = statement.elements().get(i).operatorClass();
+      if (operatorClass == null)
+        continue;
+      if (!PATTERN_OPERATOR_CLASSES.contains(operatorClass.value()))
+        throw unsupported("An operator class of a tree index other than text_pattern_ops and varchar_pattern_ops",
+            operatorClass.position());
+      final ColumnType type = columns.get(i).type();
+      if (type != ColumnType.TEXT && type != ColumnType.VARCHAR)
+        throw new PostgreSQLEvaluationException("42804", "operator class \"" + operatorClass.value()
+            + "\" does not accept data type " + PgType.of(type).displayName());
+    }
+
+    final DocumentType type = database.getSchema().getType(table.name());
+    if (columns.stream().anyMatch(Column::isSynthetic)) {
+      // a record id is unique by itself, and the two ends of a unique edge type are unique together
+      final boolean uniqueAlready = columns.size() == 1 && columns.get(0).kind() == Column.Kind.IDENTITY
+          || columns.size() == 2 && columns.get(0).kind() == Column.Kind.SOURCE && columns.get(1).kind() == Column.Kind.TARGET
+          && type instanceof EdgeType edge && edge.isUnique();
+      if (statement.unique() && !uniqueAlready)
+        throw unsupported("A unique index over an end of an edge or a record id that is not unique already", statement.position());
+      return false;
+    }
+
+    for (int i = 0; i < columns.size(); i++)
+      // json has no operator class of btree in PostgreSQL either (fork issue #388)
+      if (columns.get(i).type() == ColumnType.JSON)
+        throw new PostgreSQLEvaluationException("42704", "data type json has no default operator class for access method \"btree\"");
+    for (int i = 0; i < columns.size(); i++)
+      if (!TREE_TYPES.contains(columns.get(i).type()))
+        throw unsupported("An index over a column of type " + columns.get(i).type(), statement.elements().get(i).position());
+    final String[] properties = columns.stream().map(Column::property).toArray(String[]::new);
+
+    final TypeIndex existing = type.getPolymorphicIndexByProperties(properties);
+    if (existing != null) {
+      if (statement.unique() && !existing.isUnique())
+        throw unsupported("A unique index over columns that have an index that is not unique", statement.position());
+      return true;
+    }
+    try {
+      type.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, statement.unique(), properties);
+    } catch (final RuntimeException e) {
+      // an index that could not be built over the rows is not left behind
+      final TypeIndex left = type.getPolymorphicIndexByProperties(properties);
+      if (left != null)
+        database.getSchema().dropIndex(left.getName());
+      for (Throwable cause = e; cause != null; cause = cause.getCause())
+        if (cause instanceof DuplicatedKeyException)
+          throw new PostgreSQLEvaluationException("23505",
+              "could not create unique index: the table " + table.name() + " holds a key more than once", e);
+      throw e;
+    }
+    built = properties;
+    return true;
+  }
+
+  // ------------------------------------------------------------------------------------------------ the vector index
+
+  private boolean vectorIndex(final Table table, final Column column) {
+    final CreateIndexStatement.Element element = statement.elements().get(0);
+    if (statement.unique())
+      throw unsupported("A unique hnsw index", statement.position());
+    if (statement.elements().size() != 1)
+      throw unsupported("An hnsw index over several columns", statement.position());
+    if (column.type() != ColumnType.VECTOR)
+      throw unsupported("An hnsw index over a column that is not a vector", element.position());
+    if (element.operatorClass() == null)
+      throw new PostgreSQLEvaluationException("42704", "data type vector has no default operator class for access method"
+          + " \"hnsw\". Hint: write vector_l2_ops, vector_cosine_ops or vector_ip_ops after the column");
+    final String similarity = SIMILARITIES.get(element.operatorClass().value());
+    if (similarity == null)
+      throw unsupported("The operator class " + element.operatorClass().value(), element.operatorClass().position());
+
+    final Map<String, Long> parameters = parameters();
+    final DocumentType type = database.getSchema().getType(table.name());
+    final Property property = type.getPolymorphicPropertyIfExists(column.property());
+    if (property == null || property.getMin() == null || !property.getMin().equals(property.getMax()))
+      throw unsupported("An hnsw index over a column without a number of dimensions (declare it vector(n) in CREATE TABLE)",
+          element.position());
+    final int dimensions = Integer.parseInt(property.getMin());
+
+    if (type.getPolymorphicIndexByProperties(column.property()) != null)
+      // the engine keeps one index over a property, and nothing here could say that it is the one this statement asks for
+      throw unsupported("A second index over the column " + column.name(), element.position());
+
+    database.transaction(() -> {
+      final TypeLSMVectorIndexBuilder builder = database.getSchema()
+          .buildTypeIndex(table.name(), new String[] { column.property() }).withLSMVectorType().withDimensions(dimensions)
+          .withSimilarity(similarity);
+      if (parameters.containsKey("m"))
+        builder.withMaxConnections((int) (2 * parameters.get("m")));
+      if (parameters.containsKey("ef_construction"))
+        builder.withBeamWidth(parameters.get("ef_construction").intValue());
+      builder.create();
+    });
+    built = new String[] { column.property() };
+    return true;
+  }
+
+  /** The parameters of an hnsw index that mean something to the engine, with pgvector's ranges. */
+  private Map<String, Long> parameters() {
+    final Map<String, Long> parameters = new LinkedHashMap<>();
+    for (final CreateIndexStatement.Parameter parameter : statement.parameters()) {
+      final String name = parameter.name().value();
+      final long least;
+      final long most;
+      switch (name) {
+      case "m" -> {
+        least = 2;
+        most = 100;
+      }
+      case "ef_construction" -> {
+        least = 4;
+        most = 1000;
+      }
+      default -> throw unsupported("The index parameter " + name, parameter.position());
+      }
+      if (parameters.put(name, parameter.value()) != null)
+        throw new PostgreSQLEvaluationException("22023", "parameter \"" + name + "\" specified more than once");
+      if (parameter.value() < least || parameter.value() > most)
+        throw new PostgreSQLEvaluationException("22023",
+            "value " + parameter.value() + " out of bounds for option \"" + name + "\"");
+    }
+    if (parameters.getOrDefault("ef_construction", DEFAULT_EF_CONSTRUCTION) < 2 * parameters.getOrDefault("m", DEFAULT_M))
+      throw new PostgreSQLEvaluationException("22023", "ef_construction must be greater than or equal to 2 * m");
+    return parameters;
+  }
+
+  private static PostgreSQLFeatureNotSupportedException unsupported(final String what, final SourcePosition position) {
+    return new PostgreSQLFeatureNotSupportedException(what + " is not supported by the postgresql language (" + position + ")");
+  }
+}
