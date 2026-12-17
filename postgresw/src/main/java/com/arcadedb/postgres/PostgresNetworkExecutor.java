@@ -5072,6 +5072,9 @@ public class PostgresNetworkExecutor extends Thread {
       dropPortals();
       // the cursors of the postgresql language too (fork issue #392)
       com.arcadedb.query.postgresql.PostgreSQLQueryEngine.discardCursors(database);
+      // pg_advisory_unlock_all(), as PostgreSQL's DISCARD ALL runs it (fork issue #649)
+      if (advisoryLocks != null)
+        advisoryLocks.unlockAll();
     }
     // The portals bound from a deallocated statement stay executable, as after a Close('S'): see closeCommand() (issue #11034)
     case DEALLOCATE_ALL -> preparedStatements.clear();
