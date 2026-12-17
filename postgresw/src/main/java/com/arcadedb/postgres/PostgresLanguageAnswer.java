@@ -367,7 +367,7 @@ final class PostgresLanguageAnswer {
    */
   static long parameterOid(final PgType type, final String typeName) {
     return switch (type) {
-      case BOOL, INT2, INT4, INT8, NUMERIC, FLOAT4, FLOAT8, TEXT, VARCHAR, DATE, TIMESTAMP, TIMESTAMPTZ, JSONB, JSON, BYTEA,
+      case BOOL, INT2, INT4, INT8, NUMERIC, FLOAT4, FLOAT8, TEXT, VARCHAR, DATE, TIME, TIMESTAMP, TIMESTAMPTZ, JSONB, JSON, BYTEA,
           UUID, INTERVAL ->
           PostgresType.byName(type.typeName()).code;
       case VECTOR -> wireType(type.typeName()).code;

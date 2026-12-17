@@ -635,6 +635,7 @@ public final class Jsonb {
       // NaN and Infinity are no JSON numbers: PostgreSQL writes them as strings
       return text.indexOf('N') >= 0 || text.indexOf('I') >= 0 ? text : new BigDecimal(text);
     }
+    case TIME:
     case DATE:
       return Casts.toText(value, type);
     case TIMESTAMP:

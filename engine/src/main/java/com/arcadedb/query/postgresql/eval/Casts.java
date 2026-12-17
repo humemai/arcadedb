@@ -28,6 +28,7 @@ import java.time.DateTimeException;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
@@ -61,7 +62,7 @@ public final class Casts {
   private static final Pattern DATE      = Pattern.compile("(\\d{1,4})-(\\d{1,2})-(\\d{1,2})");
   /** Year-month-day, a time, and after a time an optional zone: a name of UTC (group 8), or a sign and digits (groups 9, 10). */
   private static final Pattern TIMESTAMP = Pattern.compile(
-      "(\\d{1,4})-(\\d{1,2})-(\\d{1,2})(?:[ T](\\d{1,2}):(\\d{2})(?::(\\d{2})(?:\\.(\\d+))?)?"
+      "(\\d{1,4})-(\\d{1,2})-(\\d{1,2})(?:[ T](\\d{1,2}):(\\d{1,2})(?::(\\d{1,2})(?:\\.(\\d+))?)?"
           + "(?:\\s*(?:((?i:zulu|z|utc|uct|ut|gmt))|([+-])(\\d{1,2}:\\d{2}(?::\\d{2})?|\\d{1,4})))?)?");
   /** The most hours of an offset that PostgreSQL reads. */
   private static final int     MAX_OFFSET_HOURS = 15;
@@ -119,6 +120,8 @@ public final class Casts {
       return "";
     case ENUM:
       return ((EnumValue) value).label();
+    case TIME:
+      return formatTime((LocalTime) value);
     case DATE:
       return formatDate((LocalDate) value);
     case TIMESTAMP:
@@ -178,6 +181,21 @@ public final class Casts {
     return String.format(Locale.ROOT, "%04d-%02d-%02d BC", 1 - value.getYear(), value.getMonthValue(), value.getDayOfMonth());
   }
 
+  /** A {@code time} as PostgreSQL writes it: the seconds, and the microseconds without the zeros at their end. */
+  public static String formatTime(final LocalTime value) {
+    final StringBuilder out = new StringBuilder(
+        String.format(Locale.ROOT, "%02d:%02d:%02d", value.getHour(), value.getMinute(), value.getSecond()));
+    final int micros = value.getNano() / 1000;
+    if (micros != 0) {
+      final String fraction = String.format(Locale.ROOT, "%06d", micros);
+      int end = fraction.length();
+      while (fraction.charAt(end - 1) == '0')
+        --end;
+      out.append('.').append(fraction, 0, end);
+    }
+    return out.toString();
+  }
+
   private static String formatTimestamp(final LocalDateTime value) {
     final StringBuilder out = new StringBuilder();
     out.append(value.toLocalDate()).append(' ');
@@ -233,6 +251,8 @@ public final class Casts {
     case JSONPATH:
       // read once to refuse a text that is no path, with the error of PostgreSQL (fork issue #564), and print it as PostgreSQL does (#612)
       return JsonPath.parse(text).canonical();
+    case TIME:
+      return parseTime(text);
     case DATE:
       return parseDate(text);
     case TIMESTAMP:
@@ -399,6 +419,59 @@ public final class Casts {
       throw new PostgreSQLEvaluationException("22003", "value out of range: overflow");
     else if (converted == 0.0 && value.doubleValue() != 0.0)
       throw new PostgreSQLEvaluationException("22003", "value out of range: underflow");
+  }
+
+  private static final Pattern TIME_TEXT = Pattern.compile("(\\d{1,2}):(\\d{1,2})(?::(\\d{1,2})(?:\\.(\\d+))?)?\\s*(am|pm)?");
+
+  /**
+   * {@code time_in} for {@code H:MM}, {@code H:MM:SS} and {@code H:MM:SS.ffffff}, with {@code AM} or {@code PM}, and the words
+   * {@code now} and {@code allballs}. A fraction is rounded to the microsecond. {@code 24:00:00}, which PostgreSQL holds and a
+   * {@link LocalTime} cannot, is {@code 0A000}.
+   */
+  private static LocalTime parseTime(final String text) {
+    final String s = text.strip().toLowerCase(java.util.Locale.ROOT);
+    if (s.equals("now"))
+      return LocalDateTime.ofInstant(TransactionClock.statementTime(), SessionTimeZone.ofClock()).toLocalTime()
+          .truncatedTo(ChronoUnit.MICROS);
+    if (s.equals("allballs"))
+      return LocalTime.MIDNIGHT;
+    final Matcher matcher = TIME_TEXT.matcher(s);
+    if (!matcher.matches()) {
+      if (!s.isEmpty() && s.chars().anyMatch(Character::isDigit) && s.chars().allMatch(c -> c < 128))
+        throw PostgreSQLEvaluationException.unsupported("This form of a time is not supported: \"" + text
+            + "\". Write hour:minute, with seconds as 10:11:12 and a fraction after them");
+      throw new PostgreSQLEvaluationException("22007", "invalid input syntax for type time: \"" + text + "\"");
+    }
+    int hour = Integer.parseInt(matcher.group(1));
+    final int minute = Integer.parseInt(matcher.group(2));
+    final int second = matcher.group(3) == null ? 0 : Integer.parseInt(matcher.group(3));
+    final long micros = matcher.group(4) == null ? 0 : (long) Math.rint(Double.parseDouble("0." + matcher.group(4)) * 1_000_000);
+    final String meridian = matcher.group(5);
+    if (meridian != null) {
+      if (hour < 1 || hour > 12)
+        throw DateTimeText.outOfRange(text);
+      hour = hour % 12 + (meridian.equals("pm") ? 12 : 0);
+    }
+    if (hour > 24 || minute > 59 || second > 60 || hour == 24 && (minute > 0 || second > 0 || micros > 0))
+      throw DateTimeText.outOfRange(text);
+    final long total = ((hour * 60L + minute) * 60 + second) * 1_000_000 + micros;
+    if (total >= 86_400_000_000L)
+      throw PostgreSQLEvaluationException.unsupported("The time 24:00:00 is not supported by the postgresql language: \"" + text
+          + "\". Write a time before 24:00:00, or 23:59:59.999999");
+    return LocalTime.ofNanoOfDay(total * 1000);
+  }
+
+  /** A time with {@code precision} digits of a second, half away from zero; 24:00:00, which that can give, is {@code 0A000}. */
+  static LocalTime roundTime(final LocalTime value, final int precision) {
+    if (precision >= MAX_TIMESTAMP_PRECISION)
+      return value;
+    long unit = 1;
+    for (int digit = precision; digit < MAX_TIMESTAMP_PRECISION; digit++)
+      unit *= 10;
+    final long rounded = (value.toNanoOfDay() / 1000 + unit / 2) / unit * unit;
+    if (rounded >= 86_400_000_000L)
+      throw PostgreSQLEvaluationException.unsupported("A time that rounds to 24:00:00 is not supported by the postgresql language");
+    return LocalTime.ofNanoOfDay(rounded * 1000);
   }
 
   private static LocalDate parseDate(final String text) {
@@ -611,6 +684,12 @@ public final class Casts {
         return wide;
       }
       break;
+    case TIME:
+      if (from == PgType.TIMESTAMP)
+        return ((LocalDateTime) value).toLocalTime();
+      if (from == PgType.TIMESTAMPTZ)
+        return SessionTimeZone.shown((OffsetDateTime) value).toLocalTime();
+      break;
     case DATE:
       if (from == PgType.TIMESTAMP)
         return ((LocalDateTime) value).toLocalDate();
@@ -669,6 +748,8 @@ public final class Casts {
       // a negative scale rounds left of the point, and the result has no digits after it
       return rounded.scale() < 0 ? rounded.setScale(0) : rounded;
     }
+    if (type == PgType.TIME && typmod.length >= 1)
+      return roundTime((LocalTime) value, typmod[0]);
     if (type == PgType.TIMESTAMP && typmod.length >= 1)
       return roundTimestamp((LocalDateTime) value, typmod[0]);
     if (type == PgType.TIMESTAMPTZ && typmod.length >= 1)
@@ -775,6 +856,8 @@ public final class Casts {
     case UUID:
       // what another language wrote into the property was checked against its pattern
       return raw instanceof java.util.UUID ? raw.toString() : parseUuid(raw.toString());
+    case TIME:
+      return raw instanceof LocalTime time ? time : parseTime(raw.toString());
     case DATE:
       return toDate(raw);
     case TIMESTAMP:

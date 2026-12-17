@@ -142,6 +142,9 @@ final class Assignments {
       return ValueInput.toJson(value);
     case JSON:
       return jsonText(value, from);
+    case TIME:
+      // the text that the STRING property of a time column holds (fork issue #481)
+      return Casts.formatTime(value instanceof java.time.LocalTime time ? time : (java.time.LocalTime) Casts.parse(value.toString(), PgType.TIME));
     case BYTEA:
       return ValueInput.toBytes(value);
     case ARRAY:

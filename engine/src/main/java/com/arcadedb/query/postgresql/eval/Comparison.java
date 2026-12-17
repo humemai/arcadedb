@@ -47,6 +47,7 @@ public final class Comparison {
   /** Whether the type has the comparison operators and an order; the opaque types and the unknown type do not. */
   public static boolean isComparable(final PgType type) {
     return type.isNumber() || type.isString() || type.isDateTime() || type == PgType.BOOL || type == PgType.UUID
+        || type == PgType.TIME
         || type == PgType.INTERVAL || type == PgType.ENUM;
   }
 
@@ -58,6 +59,8 @@ public final class Comparison {
     switch (type) {
     case BOOL:
       return Boolean.compare((Boolean) a, (Boolean) b);
+    case TIME:
+      return ((java.time.LocalTime) a).compareTo((java.time.LocalTime) b);
     case UUID:
       // hexadecimal digits in lower case, at fixed places: the order of the text is the order of the bytes
       return ((String) a).compareTo((String) b);

@@ -2201,7 +2201,7 @@ public final class ExpressionCompiler {
       return value -> ((Number) value).longValue();
     if (left.isString() && right.isString())
       return value -> value;
-    if (left == right && (left.isDateTime() || left == PgType.BOOL || left == PgType.UUID))
+    if (left == right && (left.isDateTime() || left == PgType.BOOL || left == PgType.UUID || left == PgType.TIME))
       return value -> value;
     return null;
   }
@@ -2655,7 +2655,8 @@ public final class ExpressionCompiler {
         || (target.isString() && (!from.isOpaque() || from == PgType.JSONB || from == PgType.JSON)) || from.isString() || betweenJson
         || (from == PgType.JSONB && (target.isNumber() || target == PgType.BOOL))
         || (from.isNumber() && target.isNumber()) || (from == PgType.BOOL && target == PgType.INT4)
-        || (from == PgType.INT4 && target == PgType.BOOL) || (from.isDateTime() && target.isDateTime());
+        || (from == PgType.INT4 && target == PgType.BOOL) || (from.isDateTime() && target.isDateTime())
+        || (target == PgType.TIME && (from == PgType.TIMESTAMP || from == PgType.TIMESTAMPTZ));
     // the casts between these types that PostgreSQL 18 has and the language lacks (fork issue #203)
     if (from.isInteger() && target == PgType.BYTEA)
       throw PostgreSQLEvaluationException.unsupported("A cast of an integer to bytea is not supported by the postgresql language");
@@ -2720,7 +2721,7 @@ public final class ExpressionCompiler {
     if (name.modifiers().isEmpty())
       return null;
     if (target != PgType.NUMERIC && target != PgType.VARCHAR && target != PgType.TIMESTAMP && target != PgType.TIMESTAMPTZ
-        && target != PgType.VECTOR)
+        && target != PgType.TIME && target != PgType.VECTOR)
       throw new PostgreSQLEvaluationException("42601",
           "type modifier is not allowed for type \"" + String.join(".", name.name()) + "\"");
     final int[] values = new int[name.modifiers().size()];
@@ -2741,6 +2742,11 @@ public final class ExpressionCompiler {
         throw invalidModifier("length for type varchar must be at least 1");
       if (first > MAX_VARCHAR_LENGTH)
         throw invalidModifier("length for type varchar cannot exceed " + MAX_VARCHAR_LENGTH);
+    }
+    case TIME -> {
+      if (first < 0)
+        throw invalidModifier("TIME(" + first + ") precision must not be negative");
+      values[0] = Math.min(first, Casts.MAX_TIMESTAMP_PRECISION);
     }
     case TIMESTAMP, TIMESTAMPTZ -> {
       if (first < 0)
@@ -4223,8 +4229,10 @@ public final class ExpressionCompiler {
       final LocalDateTime now = Casts.roundTimestamp(localTime(), precision(call));
       return new Evaluable.Node(PgType.TIMESTAMP, row -> now);
     }
-    case LOCALTIME:
-      throw PostgreSQLEvaluationException.unsupported("LOCALTIME is not supported by the postgresql language yet");
+    case LOCALTIME: {
+      final java.time.LocalTime now = Casts.roundTime(localTime().toLocalTime().truncatedTo(ChronoUnit.MICROS), precision(call));
+      return new Evaluable.Node(PgType.TIME, row -> now);
+    }
     case CURRENT_TIME:
       throw PostgreSQLEvaluationException.unsupported("CURRENT_TIME is not supported by the postgresql language yet");
     default:

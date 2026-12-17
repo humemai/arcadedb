@@ -56,6 +56,8 @@ public final class Column {
   public static final String ENUM_KEY   = "postgresql_enum";
   /** The custom value of a {@code STRING} property that holds a {@code jsonpath} (fork issue #564). */
   public static final String JSONPATH_KEY = "postgresql_jsonpath";
+  /** The custom value of a {@code STRING} property that holds a {@code time} (fork issue #481). */
+  public static final String TIME_KEY = "postgresql_time";
 
   public static final String ID         = "id";
   public static final String RID        = "rid";

@@ -58,6 +58,8 @@ public enum ColumnType {
   TEXT("text"),
   /** A {@code STRING} property that the {@link TableDefinition} declares as {@code uuid}: the 36 characters, in lower case. */
   UUID("uuid"),
+  /** A {@code STRING} property that the {@link TableDefinition} declares as {@code time}: its text, whose order is the order of the times (fork issue #481). */
+  TIME("time"),
   BYTEA("bytea"),
   JSONB("jsonb"),
   /** A {@code STRING} property that the {@link TableDefinition} declares as {@code json}: the text as written (fork issue #388). */

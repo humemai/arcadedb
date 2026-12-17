@@ -163,10 +163,8 @@ class RefusalStatementsTest extends TestHelper {
     return Stream.of(//
         Arguments.of("CREATE INDEX ON v USING hnsw (e vector_l2_ops) WHERE id > 1", "A WHERE clause of an hnsw index",
             "Leave the WHERE clause out", "CREATE INDEX ON v USING hnsw (e vector_l2_ops)"), //
-        Arguments.of("SELECT localtime", "LOCALTIME is not supported", "to_char(localtimestamp, 'HH24:MI:SS')",
-            "SELECT to_char(localtimestamp, 'HH24:MI:SS')"), //
-        Arguments.of("SELECT current_time(3)", "CURRENT_TIME is not supported", "or localtimestamp for the whole timestamp",
-            "SELECT localtimestamp"), //
+        Arguments.of("SELECT current_time(3)", "CURRENT_TIME is not supported", "write LOCALTIME for the time of day",
+            "SELECT localtime"), //
         Arguments.of("CREATE INDEX ON ar USING gin (tags)", "A gin index over a column of type", "Index a jsonb column",
             "CREATE INDEX ON js USING gin (j)"), //
         Arguments.of("CREATE INDEX ON js USING gin (j) WITH (fastupdate = 0)", "A parameter of a gin index",

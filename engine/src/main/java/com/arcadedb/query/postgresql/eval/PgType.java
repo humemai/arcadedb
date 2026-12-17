@@ -45,6 +45,7 @@ import java.util.Locale;
  * <tr><td>{@code text}, {@code varchar}</td><td>{@link String}</td></tr>
  * <tr><td>{@code uuid}</td><td>{@link String}: the 36 characters in lower case, whose order is the order of the bytes</td></tr>
  * <tr><td>{@code date}</td><td>{@link LocalDate}</td></tr>
+ * <tr><td>{@code time}</td><td>{@link java.time.LocalTime}, to the microsecond; {@code 24:00:00} is not held</td></tr>
  * <tr><td>{@code timestamp}</td><td>{@link LocalDateTime}</td></tr>
  * <tr><td>{@code timestamptz}</td><td>{@link OffsetDateTime} at the offset zero: an instant. In the rows of an answer it is at
  * the offset of the session's time zone (see {@code SessionTimeZone}), the offset zero without a session</td></tr>
@@ -66,7 +67,9 @@ public enum PgType {
   /** The value of a function that answers nothing, as {@code pg_advisory_lock} (fork issue #422): written as the empty text. */
   VOID("void"),
   /** A value of an enum type (fork issue #492), an {@link EnumValue}: the name of the type is the type name of the expression. */
-  ENUM("enum");
+  ENUM("enum"),
+  /** {@code time without time zone} (fork issue #481): a {@link java.time.LocalTime}, kept as text in a column. */
+  TIME("time");
 
   private final String typeName;
 
@@ -88,6 +91,7 @@ public enum PgType {
       case FLOAT4 -> "real";
       case FLOAT8 -> "double precision";
       case BOOL -> "boolean";
+      case TIME -> "time without time zone";
       case TIMESTAMP -> "timestamp without time zone";
       case TIMESTAMPTZ -> "timestamp with time zone";
       case VARCHAR -> "character varying";
@@ -149,6 +153,7 @@ public enum PgType {
       case JSONPATH -> JSONPATH;
       case VECTOR -> VECTOR;
       case ENUM -> ENUM;
+      case TIME -> TIME;
       default -> ARRAY;
     };
   }
@@ -196,6 +201,8 @@ public enum PgType {
       return ARRAY;
     if (value instanceof java.sql.Date || value instanceof LocalDate)
       return DATE;
+    if (value instanceof java.time.LocalTime)
+      return TIME;
     if (value instanceof LocalDateTime || value instanceof java.util.Date)
       return TIMESTAMP;
     if (value instanceof ZonedDateTime || value instanceof OffsetDateTime || value instanceof Instant)
@@ -226,6 +233,7 @@ public enum PgType {
       case "text" -> TEXT;
       case "varchar" -> VARCHAR;
       case "date" -> DATE;
+      case "time" -> TIME;
       case "timestamp" -> TIMESTAMP;
       case "timestamptz" -> TIMESTAMPTZ;
       case "vector" -> VECTOR;
