@@ -636,7 +636,8 @@ final class PostgresSessionSettings {
     for (final String reported : REPORTED_PARAMETERS)
       names.add(reported.toLowerCase(Locale.ENGLISH));
     names.addAll(List.of("role", "session_authorization", "transaction_isolation", "default_transaction_isolation",
-        "transaction_read_only", "default_transaction_read_only", "server_version_num", SEARCH_PATH, STATEMENT_TIMEOUT));
+        "transaction_read_only", "default_transaction_read_only", "server_version_num", SEARCH_PATH, STATEMENT_TIMEOUT,
+        LOCK_TIMEOUT));
     names.addAll(SERVER_LIMITS.keySet());
     names.addAll(resetValues.keySet());
     names.addAll(sessionValues.keySet());
@@ -680,7 +681,7 @@ final class PostgresSessionSettings {
         yield switch (key) {
           case "timezone" -> "UTC";
           case LANGUAGE -> PostgresQueryLanguages.SQL;
-          case STATEMENT_TIMEOUT -> "0";
+          case STATEMENT_TIMEOUT, LOCK_TIMEOUT -> "0";
           case "intervalstyle" -> "postgres";
           default -> "";
         };
@@ -890,6 +891,21 @@ final class PostgresSessionSettings {
     return millis >= Long.MAX_VALUE ? Long.MAX_VALUE : Math.max(1L, (long) millis);
   }
 
+  /** A duration in milliseconds as PostgreSQL shows it: {@code 0}, or the largest of d, h, min, s and ms that divides it. */
+  static String durationText(final long millis) {
+    if (millis == 0)
+      return "0";
+    if (millis % 86_400_000L == 0)
+      return millis / 86_400_000L + "d";
+    if (millis % 3_600_000L == 0)
+      return millis / 3_600_000L + "h";
+    if (millis % 60_000L == 0)
+      return millis / 60_000L + "min";
+    if (millis % 1000L == 0)
+      return millis / 1000L + "s";
+    return millis + "ms";
+  }
+
   /**
    * An isolation level spelled as PostgreSQL reports it, e.g. {@code read committed}.
    */
@@ -921,10 +937,8 @@ final class PostgresSessionSettings {
       case "intervalstyle" -> parseIntervalStyle(value);
       case STANDARD_CONFORMING_STRINGS -> parseBoolean(key, value) ? "on" : "off";
       case LANGUAGE -> value.trim().toLowerCase(Locale.ENGLISH);
-      case STATEMENT_TIMEOUT, LOCK_TIMEOUT -> {
-        parseDurationMillis(key, value);
-        yield value.trim();
-      }
+      // shown as PostgreSQL shows a millisecond setting: in the largest unit that holds it exactly (1500 is 1500ms, 60s is 1min)
+      case STATEMENT_TIMEOUT, LOCK_TIMEOUT -> durationText(parseDurationMillis(key, value));
       default -> value;
     };
   }
