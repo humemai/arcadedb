@@ -19,7 +19,7 @@
 package com.arcadedb.query.postgresql.eval;
 
 import com.arcadedb.exception.AlreadyExistsException;
-import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.StatementErrorException;
 import com.arcadedb.query.postgresql.PostgreSQLError;
 import com.arcadedb.query.postgresql.PostgreSQLHints;
 
@@ -55,7 +55,7 @@ import com.arcadedb.query.postgresql.PostgreSQLHints;
  * subset</td></tr>
  * </table>
  */
-public class PostgreSQLEvaluationException extends CommandExecutionException implements PostgreSQLError {
+public class PostgreSQLEvaluationException extends StatementErrorException implements PostgreSQLError {
   private final String sqlState;
   private       String hint;
 
@@ -106,6 +106,7 @@ public class PostgreSQLEvaluationException extends CommandExecutionException imp
    * (insufficient resources: a step over its memory cap) and {@code XX} (internal error), which keep the verdict of a server
    * fault, as a query of another language that alone needs more heap than there is does.
    */
+  @Override
   public boolean isStatementError() {
     return !sqlState.startsWith("53") && !sqlState.startsWith("XX");
   }
