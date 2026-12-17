@@ -27,6 +27,7 @@ import com.arcadedb.database.Record;
 import com.arcadedb.query.opencypher.temporal.CypherDuration;
 import com.arcadedb.query.opencypher.temporal.CypherTemporalValue;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
+import com.arcadedb.query.postgresql.eval.PgInfinity;
 import com.arcadedb.query.postgresql.eval.PgInterval;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.schema.Type;
@@ -266,6 +267,9 @@ public enum PostgresType {
    */
   private static ZonedDateTime parseTimestampTzText(final String value) {
     final String text = value.trim();
+    final int infinite = PgInfinity.word(text);
+    if (infinite != 0)
+      return ((OffsetDateTime) PgInfinity.of(com.arcadedb.query.postgresql.eval.PgType.TIMESTAMPTZ, infinite)).toZonedDateTime();
     final String iso = text.length() > 10 && text.charAt(10) == ' ' ? text.substring(0, 10) + 'T' + text.substring(11) : text;
     try {
       final var parsed = TIMESTAMPTZ_FORMATTER.parseBest(withOffsetColons(iso.replace(" ", "")), OffsetDateTime::from,
@@ -591,6 +595,10 @@ public enum PostgresType {
   private static LocalDate parseDateText(final String value) {
     if (value == null)
       throw new PostgresProtocolException("Cannot parse null DATE text value");
+    // infinity and -infinity, which a client writes as the words (fork issue #481)
+    final int infinite = PgInfinity.word(value);
+    if (infinite != 0)
+      return (LocalDate) PgInfinity.of(com.arcadedb.query.postgresql.eval.PgType.DATE, infinite);
     try {
       return LocalDate.parse(value);
     } catch (final DateTimeParseException e) {
@@ -601,6 +609,9 @@ public enum PostgresType {
   private static LocalDateTime parseTimestampText(final String value) {
     if (value == null)
       throw new PostgresProtocolException("Cannot parse null TIMESTAMP text value");
+    final int infinite = PgInfinity.word(value);
+    if (infinite != 0)
+      return (LocalDateTime) PgInfinity.of(com.arcadedb.query.postgresql.eval.PgType.TIMESTAMP, infinite);
     final String iso = value.replace(' ', 'T');
     try {
       return LocalDateTime.parse(iso);
@@ -1264,7 +1275,7 @@ public enum PostgresType {
       serializedValue = LocalDateTime.ofInstant(date.toInstant(), ZoneOffset.UTC).format(POSTGRES_DATETIME_FORMATTER);
     } else if (value instanceof LocalDateTime ldt) {
       // TIMESTAMP (OID 1114) expects "yyyy-MM-dd HH:mm:ss.SSSSSS" in text format
-      serializedValue = ldt.format(POSTGRES_DATETIME_FORMATTER);
+      serializedValue = PgInfinity.isInfinite(ldt) ? PgInfinity.text(PgInfinity.sign(ldt)) : ldt.format(POSTGRES_DATETIME_FORMATTER);
     } else if (value instanceof JSONObject json) {
       serializedValue = json.toString();
     } else if (isJsonDocument(value)) {
@@ -1318,13 +1329,20 @@ public enum PostgresType {
    * The text PostgreSQL writes for a value of a time, timetz, timestamptz or interval type (issue #12449), or null when {@code type}
    * is none of them or the value is not one it can be read as, so that every other value keeps the text it had.
    */
+  /** {@code infinity} or {@code -infinity} for an instant that is one, else {@code null}. */
+  private static String infinityText(final Object value) {
+    final int infinite = PgInfinity.sign(value instanceof ZonedDateTime zoned ? zoned.toOffsetDateTime() : value);
+    return infinite == 0 ? null : PgInfinity.text(infinite);
+  }
+
   private static String temporalText(final PostgresType type, final Object value) {
     if (value == null || type == null)
       return null;
     return switch (type) {
       case TIME -> value instanceof LocalTime time ? time.format(POSTGRES_TIME_OUTPUT) : null;
       case TIMETZ -> value instanceof OffsetTime time ? time.format(POSTGRES_TIMETZ_OUTPUT) : null;
-      case TIMESTAMPTZ -> value instanceof ZonedDateTime zoned ? zoned.format(POSTGRES_TIMESTAMPTZ_OUTPUT)
+      case TIMESTAMPTZ -> infinityText(value) != null ? infinityText(value)
+          : value instanceof ZonedDateTime zoned ? zoned.format(POSTGRES_TIMESTAMPTZ_OUTPUT)
           : value instanceof OffsetDateTime offset ? offset.format(POSTGRES_TIMESTAMPTZ_OUTPUT) : null;
       case INTERVAL -> value instanceof CypherDuration duration ? intervalText(duration)
           : value instanceof PgInterval interval ? interval.toText() : null;
@@ -1443,13 +1461,21 @@ public enum PostgresType {
     }
     case DATE -> {
       typeBuffer.putInt(4);
-      typeBuffer.putInt((int) (toLocalDateValue(value).toEpochDay() - POSTGRES_EPOCH_DAYS));
+      final LocalDate date = toLocalDateValue(value);
+      final int infinite = PgInfinity.sign(date);
+      typeBuffer.putInt(infinite > 0 ? Integer.MAX_VALUE : infinite < 0 ? Integer.MIN_VALUE
+          : (int) (date.toEpochDay() - POSTGRES_EPOCH_DAYS));
     }
     case TIMESTAMP -> {
       typeBuffer.putInt(8);
       final LocalDateTime ldt = toLocalDateTimeValue(value);
-      final long secsFromPgEpoch = ldt.toEpochSecond(ZoneOffset.UTC) - POSTGRES_EPOCH_SECONDS;
-      typeBuffer.putLong(secsFromPgEpoch * 1_000_000L + ldt.getNano() / 1000L);
+      final int infinite = PgInfinity.sign(ldt);
+      if (infinite != 0)
+        typeBuffer.putLong(infinite > 0 ? Long.MAX_VALUE : Long.MIN_VALUE);
+      else {
+        final long secsFromPgEpoch = ldt.toEpochSecond(ZoneOffset.UTC) - POSTGRES_EPOCH_SECONDS;
+        typeBuffer.putLong(secsFromPgEpoch * 1_000_000L + ldt.getNano() / 1000L);
+      }
     }
     // the binary formats of the types whose array types #12449 adds, which a binary array of them is made of: the reverse of
     // deserializeBinary
@@ -1467,7 +1493,9 @@ public enum PostgresType {
     case TIMESTAMPTZ -> {
       final OffsetDateTime instant = toOffsetDateTimeValue(value);
       typeBuffer.putInt(8);
-      typeBuffer.putLong((instant.toEpochSecond() - POSTGRES_EPOCH_SECONDS) * 1_000_000L + instant.getNano() / 1_000L);
+      final int infinite = PgInfinity.sign(instant);
+      typeBuffer.putLong(infinite > 0 ? Long.MAX_VALUE : infinite < 0 ? Long.MIN_VALUE
+          : (instant.toEpochSecond() - POSTGRES_EPOCH_SECONDS) * 1_000_000L + instant.getNano() / 1_000L);
     }
     case INTERVAL -> {
       if (value instanceof PgInterval interval) {
@@ -2194,7 +2222,9 @@ public enum PostgresType {
       case DATE -> {
         // PostgreSQL binary DATE: int32 days since 2000-01-01
         final int days = buffer.getInt();
-        yield LocalDate.ofEpochDay(POSTGRES_EPOCH_DAYS + days);
+        // the two infinities of the wire are the extreme days
+        yield days == Integer.MAX_VALUE ? PgInfinity.DATE_POSITIVE : days == Integer.MIN_VALUE ? PgInfinity.DATE_NEGATIVE
+            : LocalDate.ofEpochDay(POSTGRES_EPOCH_DAYS + days);
       }
       // PostgreSQL binary TIMESTAMP: int64 microseconds since 2000-01-01T00:00:00Z
       case TIMESTAMP -> fromPostgresEpochMicros(buffer.getLong());
@@ -2269,6 +2299,11 @@ public enum PostgresType {
 
   /** A PostgreSQL binary timestamp, microseconds since 2000-01-01T00:00:00 UTC, as the UTC wall time it names. */
   private static LocalDateTime fromPostgresEpochMicros(final long microseconds) {
+    // the two infinities of the wire are the extreme counts
+    if (microseconds == Long.MAX_VALUE)
+      return PgInfinity.TIMESTAMP_POSITIVE;
+    if (microseconds == Long.MIN_VALUE)
+      return PgInfinity.TIMESTAMP_NEGATIVE;
     return LocalDateTime.ofEpochSecond(POSTGRES_EPOCH_SECONDS + Math.floorDiv(microseconds, 1_000_000L),
         (int) Math.floorMod(microseconds, 1_000_000L) * 1000, ZoneOffset.UTC);
   }

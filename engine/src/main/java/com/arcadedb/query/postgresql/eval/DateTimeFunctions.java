@@ -109,6 +109,11 @@ final class DateTimeFunctions {
 
   /** {@code timestamp AT TIME ZONE zone} (a timestamptz) and {@code timestamptz AT TIME ZONE zone} (a timestamp). */
   static Object atTimeZone(final Object value, final ZoneId zone) {
+    // an infinity is the same in every zone, and the other type
+    if (value instanceof LocalDateTime local && PgInfinity.isInfinite(local))
+      return PgInfinity.of(PgType.TIMESTAMPTZ, PgInfinity.sign(local));
+    if (value instanceof OffsetDateTime instant && PgInfinity.isInfinite(instant))
+      return PgInfinity.of(PgType.TIMESTAMP, PgInfinity.sign(instant));
     if (value instanceof LocalDateTime local)
       return instant(local, zone);
     return ((OffsetDateTime) value).atZoneSameInstant(zone).toLocalDateTime();

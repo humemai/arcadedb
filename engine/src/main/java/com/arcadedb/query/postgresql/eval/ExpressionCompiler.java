@@ -1851,8 +1851,11 @@ public final class ExpressionCompiler {
       return new Evaluable.Node(PgType.INT4, row -> {
         final Object first = x.eval(row);
         final Object second = y.eval(row);
-        return first == null || second == null ? null
-            : (Object) (int) ChronoUnit.DAYS.between((LocalDate) second, (LocalDate) first);
+        if (first == null || second == null)
+          return null;
+        if (PgInfinity.isInfinite(first) || PgInfinity.isInfinite(second))
+          throw new PostgreSQLEvaluationException("22008", "cannot subtract infinite dates");
+        return (Object) (int) ChronoUnit.DAYS.between((LocalDate) second, (LocalDate) first);
       }, x, y);
     if (a == PgType.INTERVAL || b == PgType.INTERVAL)
       return intervalArithmetic(operator, x, y);
@@ -1913,7 +1916,9 @@ public final class ExpressionCompiler {
       if (when instanceof OffsetDateTime instant)
         // months and days are counted on the calendar of the session, and the time is added to the instant
         return PgInterval.add(instant, (PgInterval) by, subtract);
-      final LocalDateTime start = when instanceof LocalDate date ? date.atStartOfDay() : (LocalDateTime) when;
+      final LocalDateTime start = when instanceof LocalDate date
+          ? PgInfinity.isInfinite(date) ? (LocalDateTime) PgInfinity.of(PgType.TIMESTAMP, PgInfinity.sign(date)) : date.atStartOfDay()
+          : (LocalDateTime) when;
       return PgInterval.add(start, (PgInterval) by, subtract);
     }, moment, span);
     return result.isConstant() ? new Evaluable.Constant(type, result.eval(new Object[0])) : result;
@@ -1938,8 +1943,16 @@ public final class ExpressionCompiler {
    */
   private Evaluable timestampDifference(final Evaluable left, final Evaluable right) {
     final PgType common = PgType.commonDateTime(left.type(), right.type());
-    return intervalNode(implicit(left, common), implicit(right, common),
-        (p, q) -> PgInterval.between(timestampMicros(p), timestampMicros(q)));
+    return intervalNode(implicit(left, common), implicit(right, common), (p, q) -> {
+      final int first = PgInfinity.sign(p);
+      final int second = PgInfinity.sign(q);
+      if (first != 0 && first == second)
+        throw new PostgreSQLEvaluationException("22008", "interval out of range");
+      if (first != 0 || second != 0)
+        throw PostgreSQLEvaluationException.unsupported("The difference of an infinite timestamp is an infinite interval, which is"
+            + " not supported");
+      return PgInterval.between(timestampMicros(p), timestampMicros(q));
+    });
   }
 
   /** The time of a timestamp, and for a timestamptz the local time of the session. */
@@ -1960,6 +1973,9 @@ public final class ExpressionCompiler {
   }
 
   private static LocalDate shift(final LocalDate date, final long days) {
+    // an infinity stays one
+    if (PgInfinity.isInfinite(date))
+      return date;
     try {
       return date.plusDays(days);
     } catch (final DateTimeException e) {
@@ -3523,13 +3539,13 @@ public final class ExpressionCompiler {
           (Integer) v[4], (Integer) v[5], (Double) v[6]));
     }
     case "isfinite": {
-      // no value of the language is infinite: a date, a timestamp, a timestamptz or an interval is finite when it is not NULL
+      // a date, a timestamp or a timestamptz is finite unless it is infinity or -infinity; an interval is never infinite
       if (args.length == 1 && args[0].type() == PgType.UNKNOWN)
         throw new PostgreSQLEvaluationException("42725", "function isfinite(unknown) is not unique. Hint: Could not choose a best"
             + " candidate function. You might need to add explicit type casts.");
       if (args.length != 1 || !args[0].type().isDateTime() && args[0].type() != PgType.INTERVAL)
         throw PostgreSQLEvaluationException.noFunction(name, types(args));
-      return strictCall(PgType.BOOL, args, v -> Boolean.TRUE);
+      return strictCall(PgType.BOOL, args, v -> !PgInfinity.isInfinite(v[0]));
     }
     case "pg_typeof": {
       // the name of the type of the argument, known when the statement is compiled; the value is not read
@@ -3613,6 +3629,9 @@ public final class ExpressionCompiler {
         final Object y = second == null ? null : second.eval(row);
         if (x == null || second != null && y == null)
           return null;
+        if (PgInfinity.isInfinite(x) || PgInfinity.isInfinite(y))
+          throw PostgreSQLEvaluationException.unsupported("The age of an infinite timestamp is an infinite interval, which is not"
+              + " supported");
         if (second == null)
           return DateTimeFunctions.age(zoned ? today.atStartOfDay() : today.atStartOfDay(), localOf(x));
         return DateTimeFunctions.age(localOf(x), localOf(y));
@@ -3625,6 +3644,8 @@ public final class ExpressionCompiler {
       final Evaluable[] a = { require(args[0], PgType.INTERVAL, name, args), require(args[1], moment, name, args),
           require(args[2], moment, name, args) };
       return strictCall(moment, a, v -> {
+        if (PgInfinity.isInfinite(v[1]))
+          return v[1];
         final LocalDateTime binned = DateTimeFunctions.dateBin((PgInterval) v[0], utc(v[1]), utc(v[2]));
         return moment == PgType.TIMESTAMPTZ ? (Object) Casts.instant(binned) : binned;
       });
@@ -4169,8 +4190,9 @@ public final class ExpressionCompiler {
     if (given.isNumber())
       return strictCall(PgType.TEXT, new Evaluable[] { args[0], format }, v -> ToChar.number(v[0], given, (String) v[1]));
     // an empty format is a null for a date, a time, and an interval, as in PostgreSQL; for a number it is an empty text
+    // an infinity has no text in a format: NULL, as in PostgreSQL
     return strictCall(PgType.TEXT, new Evaluable[] { args[0], format }, v -> ((String) v[1]).isEmpty() ? null
-        : given == PgType.INTERVAL ? ToChar.interval((PgInterval) v[0], (String) v[1]) : ToChar.dateTime(v[0], (String) v[1]));
+        : given != PgType.INTERVAL && PgInfinity.isInfinite(v[0]) ? null : given == PgType.INTERVAL ? ToChar.interval((PgInterval) v[0], (String) v[1]) : ToChar.dateTime(v[0], (String) v[1]));
   }
 
   // ---- COALESCE and the other keyword functions ----

@@ -45,6 +45,7 @@ import com.arcadedb.query.postgresql.catalog.TableDefinition;
 import com.arcadedb.query.postgresql.eval.Evaluable;
 import com.arcadedb.query.postgresql.eval.ExpressionCompiler;
 import com.arcadedb.query.postgresql.eval.Parameters;
+import com.arcadedb.query.postgresql.eval.PgInfinity;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.schema.CheckConstraint;
@@ -1019,7 +1020,7 @@ public final class CreateTablePlan {
       final LocalDate day = value instanceof LocalDate date ? date : value instanceof LocalDateTime time ? time.toLocalDate() : null;
       if (day == null)
         throw unsupported("This value as a DEFAULT", literal.position());
-      if (day.getYear() < 1 || day.getYear() > 9999)
+      if (!PgInfinity.isInfinite(value) && (day.getYear() < 1 || day.getYear() > 9999))
         throw unsupported("A DEFAULT outside the years 1 to 9999", literal.position());
     }
     final Object stored = fitted(spec, value, literal.position());

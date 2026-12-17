@@ -176,6 +176,9 @@ public final class Casts {
 
   /** A date as PostgreSQL writes it: a year before 1 is counted backwards, with {@code BC} after the day (the year 0 is 1 BC). */
   private static String formatDate(final LocalDate value) {
+    final int infinite = PgInfinity.sign(value);
+    if (infinite != 0)
+      return PgInfinity.text(infinite);
     if (value.getYear() >= 1)
       return value.toString();
     return String.format(Locale.ROOT, "%04d-%02d-%02d BC", 1 - value.getYear(), value.getMonthValue(), value.getDayOfMonth());
@@ -197,6 +200,9 @@ public final class Casts {
   }
 
   private static String formatTimestamp(final LocalDateTime value) {
+    final int infinite = PgInfinity.sign(value);
+    if (infinite != 0)
+      return PgInfinity.text(infinite);
     final StringBuilder out = new StringBuilder();
     out.append(value.toLocalDate()).append(' ');
     out.append(String.format(Locale.ROOT, "%02d:%02d:%02d", value.getHour(), value.getMinute(), value.getSecond()));
@@ -216,6 +222,9 @@ public final class Casts {
    * before the year 1.
    */
   private static String formatInstant(final OffsetDateTime value) {
+    final int infinite = PgInfinity.sign(value);
+    if (infinite != 0)
+      return PgInfinity.text(infinite);
     final OffsetDateTime shown = SessionTimeZone.shown(value);
     final LocalDateTime local = shown.toLocalDateTime();
     final boolean bc = local.getYear() < 1;
@@ -480,6 +489,9 @@ public final class Casts {
   }
 
   private static LocalDate parseDate(final String text) {
+    final int infinite = PgInfinity.word(text);
+    if (infinite != 0)
+      return (LocalDate) PgInfinity.of(PgType.DATE, infinite);
     final LocalDateTime special = relative(text);
     if (special != null)
       return special.toLocalDate();
@@ -512,6 +524,9 @@ public final class Casts {
 
   /** A {@code timestamp}: PostgreSQL reads a time zone after it, and ignores it. */
   private static LocalDateTime parseTimestamp(final String text) {
+    final int infinite = PgInfinity.word(text);
+    if (infinite != 0)
+      return (LocalDateTime) PgInfinity.of(PgType.TIMESTAMP, infinite);
     final LocalDateTime special = relative(text);
     if (special != null)
       return special;
@@ -526,6 +541,9 @@ public final class Casts {
    * {@link SessionTimeZone#instant}).
    */
   private static OffsetDateTime parseInstant(final String text) {
+    final int infinite = PgInfinity.word(text);
+    if (infinite != 0)
+      return (OffsetDateTime) PgInfinity.of(PgType.TIMESTAMPTZ, infinite);
     if (relative(text) != null)
       return relativeInstant(text);
     final Matcher matcher = timestampText(text, PgType.TIMESTAMPTZ);
@@ -658,6 +676,11 @@ public final class Casts {
     if (from == PgType.JSON && to == PgType.JSONB)
       return ValueInput.parseJson(((Json.Value) value).text());
 
+    if ((to == PgType.DATE || to == PgType.TIMESTAMP || to == PgType.TIMESTAMPTZ) && from.isDateTime() && PgInfinity.isInfinite(value))
+      return PgInfinity.of(to, PgInfinity.sign(value));
+    if (to == PgType.TIME && from.isDateTime() && PgInfinity.isInfinite(value))
+      // as timestamp_time and timestamptz_time of PostgreSQL: no time of day
+      return null;
     switch (to) {
     case BOOL:
       if (from == PgType.INT4)
@@ -741,7 +764,7 @@ public final class Casts {
   }
 
   private static Object applyModifier(final Object value, final PgType type, final int[] typmod) {
-    if (typmod == null || value == null)
+    if (typmod == null || value == null || PgInfinity.isInfinite(value))
       return value;
     if (type == PgType.NUMERIC && typmod.length >= 1) {
       final int precision = typmod[0];

@@ -642,6 +642,9 @@ public final class Jsonb {
     case TIMESTAMP:
       return Casts.toText(value, type).replace(' ', 'T');
     case TIMESTAMPTZ:
+      // an infinity has no offset to complete
+      if (PgInfinity.isInfinite(value))
+        return Casts.toText(value, type);
       return withMinutes(Casts.toText(value, type).replace(' ', 'T'));
     case BYTEA:
       return "\\x" + HexFormat.of().formatHex(ValueInput.toBytes(value));

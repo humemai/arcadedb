@@ -408,6 +408,9 @@ public record PgInterval(int months, int days, long micros) {
    * then the time.
    */
   public static LocalDateTime add(final LocalDateTime start, final PgInterval interval, final boolean subtract) {
+    // infinity plus or minus any interval is infinity
+    if (PgInfinity.isInfinite(start))
+      return start;
     final LocalDateTime result;
     try {
       final long sign = subtract ? -1L : 1L;
@@ -433,6 +436,8 @@ public record PgInterval(int months, int days, long micros) {
    * @param start an instant at the offset zero
    */
   static OffsetDateTime add(final OffsetDateTime start, final PgInterval interval, final boolean subtract) {
+    if (PgInfinity.isInfinite(start))
+      return start;
     OffsetDateTime result = start;
     // an instant is moved through its local time only for a field that is not zero: a local time that occurs twice has one instant
     if (interval.months() != 0)
