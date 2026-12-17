@@ -36,6 +36,7 @@ class TimeTypeTest extends TestHelper {
   private static final String[][] ANSWERS = {
       {"SELECT '12:30'::time::text AS v", "12:30:00"},
       {"SELECT '12:30:00+02'::time::text AS v", "12:30:00"},
+      {"SELECT '12:30:00-15:59'::time::text AS v", "12:30:00"},
       {"SELECT '2026-01-01 12:34:56.6'::timestamp::time(0)::text AS v", "12:34:57"},
       {"SELECT '1:2:3'::time::text AS v", "01:02:03"},
       {"SELECT '12:30:45.123456789'::time::text AS v", "12:30:45.123457"},
@@ -61,6 +62,8 @@ class TimeTypeTest extends TestHelper {
   };
 
   private static final String[][] ERRORS = {
+      {"SELECT '12:30:00+16'::time AS v", "22009", "time zone displacement out of range: \"12:30:00+16\""},
+      {"SELECT '12:30+15:60'::time AS v", "22009", "time zone displacement out of range: \"12:30+15:60\""},
       {"SELECT '25:00'::time AS v", "22008", "date/time field value out of range: \"25:00\""},
       {"SELECT '12:60'::time AS v", "22008", "date/time field value out of range: \"12:60\""},
       {"SELECT 'abc'::time AS v", "22007", "invalid input syntax for type time: \"abc\""},

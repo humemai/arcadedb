@@ -421,7 +421,7 @@ public final class Casts {
       throw new PostgreSQLEvaluationException("22003", "value out of range: underflow");
   }
 
-  private static final Pattern TIME_TEXT = Pattern.compile("(\\d{1,2}):(\\d{1,2})(?::(\\d{1,2})(?:\\.(\\d+))?)?\\s*(am|pm)?\\s*(?:z|[+-]\\d{1,2}(?::\\d{2}(?::\\d{2})?)?)?");
+  private static final Pattern TIME_TEXT = Pattern.compile("(\\d{1,2}):(\\d{1,2})(?::(\\d{1,2})(?:\\.(\\d+))?)?(?:\\s*(am|pm))?\\s*(?:z|[+-](\\d{1,2})(?::(\\d{2})(?::(\\d{2}))?)?)?");
 
   /**
    * {@code time_in} for {@code H:MM}, {@code H:MM:SS} and {@code H:MM:SS.ffffff}, with {@code AM} or {@code PM}, a zone after it that is read and ignored (as for a {@code time} PostgreSQL does), and the words
@@ -452,6 +452,11 @@ public final class Casts {
         throw DateTimeText.outOfRange(text);
       hour = hour % 12 + (meridian.equals("pm") ? 12 : 0);
     }
+    // the zone is ignored, but PostgreSQL checks it: at most 15:59:59 from UTC
+    if (matcher.group(6) != null && (Integer.parseInt(matcher.group(6)) > 15
+        || matcher.group(7) != null && Integer.parseInt(matcher.group(7)) > 59
+        || matcher.group(8) != null && Integer.parseInt(matcher.group(8)) > 59))
+      throw new PostgreSQLEvaluationException("22009", "time zone displacement out of range: \"" + text + "\"");
     if (hour > 24 || minute > 59 || second > 60 || hour == 24 && (minute > 0 || second > 0 || micros > 0))
       throw DateTimeText.outOfRange(text);
     final long total = ((hour * 60L + minute) * 60 + second) * 1_000_000 + micros;
@@ -857,7 +862,8 @@ public final class Casts {
       // what another language wrote into the property was checked against its pattern
       return raw instanceof java.util.UUID ? raw.toString() : parseUuid(raw.toString());
     case TIME:
-      return raw instanceof LocalTime time ? time : parseTime(raw.toString());
+      // a time has the microseconds that a write keeps
+      return raw instanceof LocalTime time ? time.truncatedTo(ChronoUnit.MICROS) : parseTime(raw.toString());
     case DATE:
       return toDate(raw);
     case TIMESTAMP:
