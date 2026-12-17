@@ -224,4 +224,32 @@ class PlannerSqlStateTest extends TestHelper {
     expect("00000", "ALTER TABLE e ALTER COLUMN aa DROP NOT NULL", "ALTER TABLE e ADD CONSTRAINT nn CHECK (b > 0)",
         "ALTER TABLE e DROP COLUMN c", "ALTER TABLE e ADD CONSTRAINT y CHECK (b > 0)");
   }
+
+  // A NOT NULL that names no constraint still has one, "<table>_<column>_not_null", and the name is in the table's namespace
+  // (constraints:632, fork issues #620 and #632). The codes are those of a postgres:18 container.
+  @Test
+  void aDefaultNameOfANotNullIsTaken() {
+    expect("00000", "CREATE TABLE notnull_tbl1 (a INTEGER NOT NULL NOT NULL)");
+    expect("42710", "ALTER TABLE notnull_tbl1 ADD COLUMN b INT CONSTRAINT notnull_tbl1_a_not_null NOT NULL",
+        "ALTER TABLE notnull_tbl1 ADD COLUMN b INT CONSTRAINT notnull_tbl1_a_not_null CHECK (b > 0)");
+    // the column was not added: PostgreSQL answers 42703 to the next statement
+    expect("42703", "SELECT b FROM notnull_tbl1");
+
+    expect("00000", "CREATE TABLE t2 (a int NOT NULL)");
+    expect("42710", "ALTER TABLE t2 ADD COLUMN c int CONSTRAINT t2_a_not_null NOT NULL",
+        "ALTER TABLE t2 ADD COLUMN c int CONSTRAINT t2_a_not_null UNIQUE", "ALTER TABLE t2 ADD CONSTRAINT t2_a_not_null CHECK (a > 0)");
+    // a column added in one statement takes its default name, and the next statement finds it taken
+    expect("00000", "ALTER TABLE t2 ADD COLUMN c int NOT NULL, ADD COLUMN d int");
+    expect("42710", "ALTER TABLE t2 ADD COLUMN e int CONSTRAINT t2_c_not_null NOT NULL");
+    // a column keeps the name of its NOT NULL when it is renamed: the default name goes with it
+    expect("00000", "CREATE TABLE r (a int)", "ALTER TABLE r ALTER COLUMN a SET NOT NULL", "ALTER TABLE r RENAME COLUMN a TO c",
+        "ALTER TABLE r ADD CONSTRAINT r_c_not_null CHECK (c > 0)");
+    expect("42710", "ALTER TABLE r ADD CONSTRAINT r_a_not_null CHECK (c > 0)");
+    // a name that the same statement gives back is free, in either order
+    expect("00000", "CREATE TABLE q (a int NOT NULL)", "ALTER TABLE q ALTER COLUMN a DROP NOT NULL,"
+        + " ADD COLUMN b int CONSTRAINT q_a_not_null NOT NULL", "CREATE TABLE q2 (a int NOT NULL)",
+        "ALTER TABLE q2 ADD COLUMN b int CONSTRAINT q2_a_not_null NOT NULL, ALTER COLUMN a DROP NOT NULL");
+    // the name of the column's own default is free when the column is new
+    expect("00000", "ALTER TABLE t2 ADD COLUMN f int CONSTRAINT t2_f_not_null NOT NULL");
+  }
 }
