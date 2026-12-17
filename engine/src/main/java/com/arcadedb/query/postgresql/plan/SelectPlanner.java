@@ -73,6 +73,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -464,10 +465,12 @@ public class SelectPlanner {
     // grouping: the select list, HAVING and ORDER BY are then typed over the group rows
     SelectPlan.GroupStage group = null;
     GroupingScope groupingScope = null;
+    GroupBy groupBy = null;
     ExpressionCompiler outputCompiler = compiler;
     if (grouping) {
-      final GroupBy groupBy = groupBy(select, compiler);
-      final List<Expression> groupAsts = groupBy.keys();
+      final GroupBy built = groupBy(select, compiler);
+      groupBy = built;
+      final List<Expression> groupAsts = built.keys();
       final List<Evaluable> groupEvaluables = new ArrayList<>();
       for (final Expression expression : groupAsts) {
         final Evaluable key = compiler.compile(expression);
@@ -479,8 +482,8 @@ public class SelectPlanner {
       final ExpressionCompiler local = new ExpressionCompiler(
           new RelationScope(fields, catalog, subqueryPlanner(), source.outputs()), parameters);
       groupingScope = new GroupingScope(groupAsts, groupEvaluables, compiler, local,
-          () -> groupBy.sets() != null ? new BitSet() : determinedByPrimaryKey(select.from(), fields, groupEvaluables),
-          subqueryPlanner(), groupBy.sets());
+          () -> built.sets() != null ? new BitSet() : determinedByPrimaryKey(select.from(), fields, groupEvaluables),
+          subqueryPlanner(), built.sets());
       outputCompiler = new ExpressionCompiler(groupingScope, parameters);
     }
 
@@ -503,7 +506,11 @@ public class SelectPlanner {
           asts.add(reference);
         }
       } else if (item instanceof SelectItem.Projection projection) {
+        if (groupingScope != null)
+          groupingScope.preferred = keyNamed(groupBy, projection.alias() != null ? projection.alias().value() : outputName(projection.expression()));
         final Evaluable compiled = listCompiler.compile(projection.expression());
+        if (groupingScope != null)
+          groupingScope.preferred = -1;
         final Evaluable output = keepUnknown ? compiled : listCompiler.resolveOutput(compiled);
         outputs.add(output);
         names.add(projection.alias() != null ? projection.alias().value() : outputName(projection.expression()));
@@ -1718,6 +1725,29 @@ public class SelectPlanner {
 
   /** The keys of a {@code GROUP BY}, and for {@code ROLLUP}, {@code CUBE} and {@code GROUPING SETS} the keys of each set. */
   private record GroupBy(List<Expression> keys, int[][] sets) {
+    /** The output name that the {@code GROUP BY} gave the key, or {@code null}. */
+    String originOf(final int key) {
+      return keys instanceof KeyList list ? list.origins.get(key) : null;
+    }
+  }
+
+  /**
+   * The keys of the grouping sets of a query, each with the output name that the {@code GROUP BY} gave it, or {@code null} for a key
+   * that was written out. Two names of output columns that hold the same expression are two keys, as in PostgreSQL, where a
+   * {@code GROUP BY} item that names an output column is that column: {@code GROUP BY a1, ROLLUP (a2)} of {@code g AS a1, g AS a2}
+   * has {@code a2} null in the rows of the rollup that leave it out, and {@code a1} not.
+   */
+  private static final class KeyList extends ArrayList<Expression> {
+    private static final long serialVersionUID = 1L;
+    private final List<String> origins = new ArrayList<>();
+  }
+
+  /** The key that the {@code GROUP BY} gave the output name, else -1. */
+  private static int keyNamed(final GroupBy groupBy, final String name) {
+    for (int key = 0; key < groupBy.keys().size(); key++)
+      if (name.equals(groupBy.originOf(key)))
+        return key;
+    return -1;
   }
 
   /** The most grouping sets one query has (PostgreSQL: {@code MAX_GROUPING_SETS}). */
@@ -1739,7 +1769,7 @@ public class SelectPlanner {
   private static GroupBy groupBy(final SelectStatement select, final ExpressionCompiler input) {
     if (select.groupBy().stream().noneMatch(SelectPlanner::isGroupingMarker))
       return new GroupBy(groupExpressions(select, input), null);
-    final List<Expression> keys = new ArrayList<>();
+    final KeyList keys = new KeyList();
     List<List<Integer>> product = List.of(List.of());
     for (final Expression item : select.groupBy()) {
       final List<List<Integer>> sets = setsOf(item, select, input, keys);
@@ -1763,7 +1793,7 @@ public class SelectPlanner {
   }
 
   private static List<List<Integer>> setsOf(final Expression item, final SelectStatement select, final ExpressionCompiler input,
-      final List<Expression> keys) {
+      final KeyList keys) {
     if (item instanceof Expression.FunctionCall call && call.name().size() == 1) {
       final String name = call.name().get(0).value();
       switch (name) {
@@ -1806,7 +1836,7 @@ public class SelectPlanner {
 
   /** The keys of each element of a {@code ROLLUP} or {@code CUBE}: a composite {@code (a, b)} is one element of two keys. */
   private static List<List<Integer>> elementsOf(final List<Expression> args, final SelectStatement select,
-      final ExpressionCompiler input, final List<Expression> keys) {
+      final ExpressionCompiler input, final KeyList keys) {
     final List<List<Integer>> out = new ArrayList<>();
     for (final Expression arg : args) {
       if (arg instanceof Expression.FunctionCall call && call.name().size() == 1 && "$row".equals(call.name().get(0).value()))
@@ -1826,13 +1856,16 @@ public class SelectPlanner {
     return out;
   }
 
-  private static int keyIndex(final SelectStatement select, final ExpressionCompiler input, final List<Expression> keys,
+  private static int keyIndex(final SelectStatement select, final ExpressionCompiler input, final KeyList keys,
       final Expression expression) {
     final Expression key = groupKey(select, input, expression);
-    final int known = keys.indexOf(key);
-    if (known >= 0)
-      return known;
+    final String origin = expression instanceof Expression.ColumnRef reference && reference.qualifier().isEmpty()
+        && !input.showsHere(reference.column()) && !key.equals(reference) ? reference.column().value() : null;
+    for (int known = 0; known < keys.size(); known++)
+      if (keys.get(known).equals(key) && Objects.equals(keys.origins.get(known), origin))
+        return known;
     keys.add(key);
+    keys.origins.add(origin);
     return keys.size() - 1;
   }
 
@@ -1912,6 +1945,8 @@ public class SelectPlanner {
     private       BitSet                          determinable;
     /** The keys of each grouping set, or {@code null} for a plain {@code GROUP BY}. */
     private final int[][]                         sets;
+    /** The key that an output column named by the {@code GROUP BY} reads, while that column is compiled; else -1. */
+    private       int                             preferred = -1;
 
     GroupingScope(final List<Expression> groupAsts, final List<Evaluable> groupEvaluables, final ExpressionCompiler inputCompiler,
         final ExpressionCompiler localCompiler, final Supplier<BitSet> determinedColumns, final SubqueryPlanner subqueries,
@@ -1999,6 +2034,10 @@ public class SelectPlanner {
     public Evaluable intercept(final Expression expression, final ExpressionCompiler compiler) {
       if (expression instanceof Expression.FunctionCall window && window.over() != null)
         throw new PostgreSQLEvaluationException("42P20", "window functions are not allowed in HAVING");
+      if (preferred >= 0 && groupAsts.get(preferred).equals(expression)) {
+        final Evaluable key = groupEvaluables.get(preferred);
+        return new Evaluable.Slot(key.type(), key.typeName(), preferred);
+      }
       for (int i = 0; i < groupAsts.size(); i++)
         if (groupAsts.get(i).equals(expression)) {
           final Evaluable key = groupEvaluables.get(i);

@@ -5127,7 +5127,7 @@ public class PostgresNetworkExecutor extends Thread {
       case CURRENT_SCHEMA -> {
         if (!PostgresQueryLanguages.POSTGRESQL.equals(language))
           yield database.getName();
-        yield sessionSettings.searchPathLeavesOut(RelationalCatalog.SCHEMA) ? null : RelationalCatalog.SCHEMA;
+        yield sessionSettings.currentSchema(RelationalCatalog.SCHEMA);
       }
       case CURRENT_DATABASE, CURRENT_CATALOG -> database.getName();
       case CURRENT_USER, SESSION_USER, CURRENT_ROLE, USER -> userName;

@@ -76,6 +76,13 @@ class PostgreSQLCurrentSchemaTest extends PostgreSQLSideBySideTestBase {
           sameValues(postgres, arcade, "SELECT current_schema()");
           both(postgres, arcade, "RESET search_path");
           sameValues(postgres, arcade, "SELECT current_schema()");
+          // the regression file expressions: a path with no schema that exists, and one with only the catalog
+          both(postgres, arcade, "SET search_path = 'notme'");
+          sameValues(postgres, arcade, "SELECT current_schema");
+          both(postgres, arcade, "SET search_path = 'pg_catalog'");
+          sameValues(postgres, arcade, "SELECT current_schema");
+          both(postgres, arcade, "RESET search_path");
+          sameValues(postgres, arcade, "SELECT current_schema");
         }
       assertThat(failures).as(String.join("\n", failures)).isEmpty();
     }

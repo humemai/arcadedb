@@ -28,6 +28,7 @@ import com.arcadedb.event.AfterRecordUpdateListener;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.query.postgresql.PostgreSQLErrors;
 import com.arcadedb.query.postgresql.PostgreSQLQueryEngine;
+import com.arcadedb.query.postgresql.SessionSettings;
 import com.arcadedb.query.postgresql.SessionTimeZone;
 import com.arcadedb.query.postgresql.catalog.EnumTypes;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
@@ -132,6 +133,7 @@ final class RegressArcade implements RegressSubject {
 
   /** The {@code TimeZone} of the session of the server, {@code null} while the file has not set one. */
   private volatile String timeZone;
+  private volatile String searchPath;
 
   private Database database() {
     return side.database();
@@ -228,6 +230,11 @@ final class RegressArcade implements RegressSubject {
     timeZone = value;
   }
 
+  @Override
+  public void searchPath(final String value) {
+    searchPath = value;
+  }
+
   private Answer run(final RegressPsql.Send send) {
     // as the Postgres wire does before each statement: the time zone of the session is a setting of the thread (fork issue #614)
     try {
@@ -238,6 +245,12 @@ final class RegressArcade implements RegressSubject {
     } catch (final Throwable t) {
       return failure(t);
     }
+    // The wire also hands the search_path over, which current_schema reads. Only a statement that names it gets the session, because a
+    // session answers every other setting as unknown, where this harness has none
+    if (searchPath != null && send.sql().toLowerCase(java.util.Locale.ROOT).contains("current_schema"))
+      SessionSettings.set(name -> "search_path".equals(name) ? searchPath : null);
+    else
+      SessionSettings.clear();
     final Object[] parameters = send.parameters() == null ? new Object[0] : send.parameters().toArray();
     // The values of \bind travel in a Bind, and one with another number of values than the statement has parameters is refused
     // before anything runs. The wire does that (fork issue #204), and the harness calls the engine without it

@@ -126,6 +126,10 @@ interface RegressSubject extends AutoCloseable {
   default void timeZone(final String value) {
   }
 
+  /** The {@code search_path} of the session of the server, as {@code SHOW search_path} spells it, for the statements from now on. */
+  default void searchPath(final String value) {
+  }
+
   /** Runs one statement of the file on this side. */
   Answer execute(RegressPsql.Send send, Supplier<String> copyData);
 

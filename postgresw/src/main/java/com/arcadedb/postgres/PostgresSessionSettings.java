@@ -25,6 +25,8 @@ import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
 import com.arcadedb.query.postgresql.TimeZoneSetting;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 
+import com.arcadedb.query.postgresql.SessionSettings;
+
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
@@ -972,6 +974,18 @@ final class PostgresSessionSettings {
       if (name.equals(schema) || name.equalsIgnoreCase(currentSchema))
         return false;
     return true;
+  }
+
+  /**
+   * {@code current_schema} of the connection: the first schema of its {@code search_path} that exists, {@code null} when none
+   * does, and {@code schema} when the session asked for no path (see {@link SessionSettings#currentSchema}).
+   */
+  String currentSchema(final String schema) {
+    final String path = requestedSearchPath();
+    if (path == null)
+      return schema;
+    final List<String> names = searchPathNames(path);
+    return names == null ? null : SessionSettings.currentSchema(names, schema, currentSchema);
   }
 
   /**
