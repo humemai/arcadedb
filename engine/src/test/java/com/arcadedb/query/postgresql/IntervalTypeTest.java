@@ -86,6 +86,10 @@ class IntervalTypeTest extends TestHelper {
     database.command("postgresql", statement).close();
   }
 
+  private void sql(final String statement) {
+    database.transaction(() -> database.command("sql", statement).close());
+  }
+
   private void spans() {
     run("CREATE TABLE s (id int PRIMARY KEY, ttl interval NOT NULL, k interval DEFAULT '1 day')");
     run("INSERT INTO s VALUES (1, '25 hours', '1 mon'), (2, '1 day 1 hour', '30 days'), (3, '-1 days +02:00:00', NULL),"
@@ -190,13 +194,24 @@ class IntervalTypeTest extends TestHelper {
   }
 
   @Test
+  void anotherLanguageCannotWriteAnIntervalThatDoesNotReadBack() {
+    run("CREATE TABLE wide (id int PRIMARY KEY, every interval)");
+    for (final String text : new String[] { "999999999999999999999999 years", "1 day ", "", "1 week", "x 1 day" })
+      assertThatThrownBy(() -> sql("INSERT INTO wide SET id = 1, every = '" + text + "'")).as(text)
+          .hasMessageContaining("does not match");
+    sql("INSERT INTO wide SET id = 2, every = '99999999 years 11 mons -999999999 days -999999999:59:59.999999'");
+    assertThat(answer("SELECT every::text AS v FROM wide WHERE id = 2"))
+        .isEqualTo("99999999 years 11 mons -999999999 days -999999999:59:59.999999");
+  }
+
+  @Test
   void aColumnRefusesWhatIsNoIntervalForEveryLanguage() {
     run("CREATE TABLE slot (id int PRIMARY KEY, every interval)");
     assertThatThrownBy(() -> run("INSERT INTO slot VALUES (1, 'bad')")).isInstanceOf(PostgreSQLEvaluationException.class)
         .hasMessageContaining("invalid input syntax for type interval: \"bad\"");
     assertThatThrownBy(() -> run("INSERT INTO slot VALUES (1, 5)")).isInstanceOf(PostgreSQLEvaluationException.class)
         .hasMessageContaining("column \"every\" is of type interval but expression is of type integer");
-    assertThatThrownBy(() -> database.command("sql", "INSERT INTO slot SET id = 2, every = 'bad'")).isNotNull();
+    assertThatThrownBy(() -> sql("INSERT INTO slot SET id = 2, every = 'bad'")).hasMessageContaining("does not match");
   }
 
   @Test

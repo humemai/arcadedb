@@ -118,10 +118,11 @@ public final class CreateTablePlan {
 
   /**
    * What a {@code STRING} property of an {@code interval} column holds, as {@code interval_out} writes it: years, months and days
-   * with a sign each, and then {@code [-]HH:MM:SS[.ffffff]}. At least one part.
+   * with a sign each, and then {@code [-]HH:MM:SS[.ffffff]}. At least one part, and no more digits than a value that reads back
+   * (the fields of a {@code PgInterval} are an {@code int}, an {@code int}, and a {@code long} of microseconds).
    */
-  private static final String INTERVAL_PATTERN = "(?=.)([+-]?[0-9]+ (years?|mons?|days?)(?= |$) ?)*"
-      + "([+-]?[0-9]+:[0-5][0-9]:[0-5][0-9](\\.[0-9]{0,5}[1-9])?)?";
+  private static final String INTERVAL_PATTERN = "(?=.)([+-]?[0-9]{1,8} years?(?: (?=[^ ])|$))?([+-]?[0-9]{1,2} mons?(?: (?=[^ ])|$))?"
+      + "([+-]?[0-9]{1,9} days?(?: (?=[^ ])|$))?([+-]?[0-9]{1,9}:[0-5][0-9]:[0-5][0-9](\\.[0-9]{0,5}[1-9])?)?";
 
   /** The default of a property that takes a new uuid for each record: a function of the {@code sql} language. */
   private static final String UUID_DEFAULT = "uuid()";
