@@ -937,7 +937,10 @@ public final class AlterTablePlan {
     final String property = column.property();
     final DocumentType type = table.documentType();
     final TableDefinition definition = TableDefinition.of(type);
-    if (!(type instanceof EdgeType) && type.getPropertyNames().size() <= 1)
+    // a statement that adds a column too (DROP COLUMN a, ADD COLUMN b) leaves the table one, as in PostgreSQL: the columns are
+    // dropped first, and the new one is there before the statement ends
+    if (!(type instanceof EdgeType) && type.getPropertyNames().size() <= 1
+        && statement.actions().stream().noneMatch(AlterTableStatement.AddColumn.class::isInstance))
       throw refused("DROP COLUMN of the only column of a table", statement.position(), "Write DROP TABLE " + table.name());
 
     final List<Referring> referring = referring(typeName, property);
