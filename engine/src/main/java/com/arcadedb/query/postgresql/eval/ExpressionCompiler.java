@@ -1136,16 +1136,19 @@ public final class ExpressionCompiler {
         throw new PostgreSQLEvaluationException("22023", "key value must be scalar, not array, composite, or json");
     }
     return new Evaluable.Node(PgType.JSONB, row -> {
+      // each argument is evaluated once: a key that is volatile (nextval) must not be read again for its name (fork issue #650)
       final List<Object> items = new ArrayList<>(values.length);
-      for (final Evaluable value : values) {
-        final Object found = value.eval(row);
-        items.add(found == null ? null : Jsonb.of(found, value.type(), value.typeName()));
+      final Object[] raw = new Object[values.length];
+      for (int i = 0; i < values.length; i++) {
+        final Object found = values[i].eval(row);
+        raw[i] = found;
+        items.add(found == null ? null : Jsonb.of(found, values[i].type(), values[i].typeName()));
       }
       if (!object)
         return items;
       final Map<String, Object> out = new LinkedHashMap<>();
       for (int i = 0; i < values.length; i += 2) {
-        final Object key = values[i].eval(row);
+        final Object key = raw[i];
         if (key == null)
           throw new PostgreSQLEvaluationException("22023", "argument " + (i + 1) + ": key must not be null");
         final PgType type = values[i].type();
@@ -2549,7 +2552,20 @@ public final class ExpressionCompiler {
   // ---- CASE ----
 
   private Evaluable caseExpression(final Expression.Case e) {
-    final Evaluable operand = e.operand() == null ? null : compile(e.operand());
+    final Evaluable compiled = e.operand() == null ? null : compile(e.operand());
+    // the operand is evaluated once per row, not once per WHEN: nextval() or random() there must not run again (fork issue #650)
+    final ThreadLocal<Object[]> operandValue = new ThreadLocal<>();
+    final Evaluable operand = compiled == null || compiled.isConstant() ? compiled
+        : new Evaluable.Node(compiled.type(), compiled.typeName(), row -> {
+          final Object[] held = operandValue.get();
+          if (held == null)
+            return compiled.eval(row);
+          if (held[0] == null) {
+            held[1] = compiled.eval(row);
+            held[0] = Boolean.TRUE;
+          }
+          return held[1];
+        }, compiled);
     final List<Evaluable> conditions = new ArrayList<>();
     final List<Evaluable> results = new ArrayList<>();
     for (final Expression.WhenClause when : e.whens()) {
@@ -2568,10 +2584,22 @@ public final class ExpressionCompiler {
     final List<Evaluable> inputs = new ArrayList<>(conditions);
     inputs.addAll(coerced);
     return new Evaluable.Node(type, branchTypeName(type, coerced), row -> {
-      for (int i = 0; i < whens.length; i++)
-        if (Boolean.TRUE.equals(whens[i].eval(row)))
-          return thens[i].eval(row);
-      return thens[thens.length - 1].eval(row);
+      final Object[] previous = operandValue.get();
+      if (operand != compiled)
+        operandValue.set(new Object[2]);
+      try {
+        for (int i = 0; i < whens.length; i++)
+          if (Boolean.TRUE.equals(whens[i].eval(row)))
+            return thens[i].eval(row);
+        return thens[thens.length - 1].eval(row);
+      } finally {
+        if (operand != compiled) {
+          if (previous == null)
+            operandValue.remove();
+          else
+            operandValue.set(previous);
+        }
+      }
     }, inputs.toArray(new Evaluable[0]));
   }
 
