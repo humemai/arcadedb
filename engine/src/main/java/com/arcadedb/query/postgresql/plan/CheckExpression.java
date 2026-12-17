@@ -66,7 +66,7 @@ public final class CheckExpression {
 
   /** Functions whose answer depends on when or where they run. */
   private static final Set<String> VOLATILE = Set.of("now", "transaction_timestamp", "statement_timestamp", "clock_timestamp",
-      "random", "gen_random_uuid", "uuidv4", "uuidv7", "nextval", "currval", "lastval", "timeofday");
+      "random", "setseed", "gen_random_uuid", "uuidv4", "uuidv7", "nextval", "currval", "lastval", "timeofday");
 
   /** The functions whose answer depends on their arguments alone, which is all a check may call. */
   private static final Set<String> IMMUTABLE = Set.of("lower", "upper", "initcap", "reverse", "length", "char_length",

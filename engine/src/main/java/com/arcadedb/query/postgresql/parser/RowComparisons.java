@@ -43,7 +43,7 @@ import java.util.Set;
  */
 final class RowComparisons {
   /** The functions of PostgreSQL that answer differently on each call, whether the language has them or not. */
-  private static final Set<String> VOLATILE = Set.of("random", "gen_random_uuid", "uuid_generate_v4", "nextval", "setval",
+  private static final Set<String> VOLATILE = Set.of("random", "setseed", "gen_random_uuid", "uuid_generate_v4", "nextval", "setval",
       "clock_timestamp", "timeofday");
 
   private RowComparisons() {
