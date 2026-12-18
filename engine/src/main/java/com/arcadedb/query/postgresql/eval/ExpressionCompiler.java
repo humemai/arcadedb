@@ -3198,7 +3198,7 @@ public final class ExpressionCompiler {
       // the one schema that the language has its tables in, as its catalog says (fork issue #377)
       if (args.length != 0)
         throw PostgreSQLEvaluationException.noFunction(name, types(args));
-      return new Evaluable.Node(PgType.TEXT, "name", row -> RelationalCatalog.SCHEMA);
+      return new Evaluable.Node(PgType.TEXT, "name", row -> SessionSettings.currentSchema(RelationalCatalog.SCHEMA));
     case "current_setting": {
       // the value SHOW answers on the connection, NULL for no such setting with missing_ok, else 42704 (fork issue #247)
       if (args.length == 1)

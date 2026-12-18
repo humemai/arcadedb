@@ -28,6 +28,8 @@ import com.arcadedb.event.AfterRecordUpdateListener;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.query.postgresql.PostgreSQLErrors;
 import com.arcadedb.query.postgresql.PostgreSQLQueryEngine;
+import com.arcadedb.query.postgresql.SearchPath;
+import com.arcadedb.query.postgresql.SessionSettings;
 import com.arcadedb.query.postgresql.SessionTimeZone;
 import com.arcadedb.query.postgresql.catalog.EnumTypes;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
@@ -132,6 +134,11 @@ final class RegressArcade implements RegressSubject {
 
   /** The {@code TimeZone} of the session of the server, {@code null} while the file has not set one. */
   private volatile String timeZone;
+  private volatile String searchPath;
+  private static final String NO_LOCAL = new String("default");
+  private volatile String localSearchPath;
+  private volatile String searchPathAtBegin;
+  private volatile boolean inSearchPathBlock;
 
   private Database database() {
     return side.database();
@@ -228,6 +235,53 @@ final class RegressArcade implements RegressSubject {
     timeZone = value;
   }
 
+  /**
+   * The {@code search_path} of this side, kept from the statements that it runs itself, by the rule of the wire
+   * ({@link SearchPath}): a {@code SET} or {@code RESET} of it, a {@code SET LOCAL} until the block ends, the value of the block
+   * given back by a {@code ROLLBACK}, and {@code DISCARD ALL} or {@code RESET ALL}. Nothing is read from the reference.
+   */
+  private void followSearchPath(final String sql) {
+    final String text = sql.strip().replaceAll(";+$", "").strip().toLowerCase(java.util.Locale.ROOT);
+    final SearchPath.Assignment set = SearchPath.parse(sql);
+    if (set != null) {
+      if (set.local()) {
+        if (inSearchPathBlock)
+          localSearchPath = set.value() == null ? NO_LOCAL : set.value();
+      } else {
+        searchPath = set.value();
+        localSearchPath = null;
+      }
+    } else if (SearchPath.resets(sql) || text.equals("discard all") || text.equals("reset all")) {
+      searchPath = null;
+      localSearchPath = null;
+    } else if (text.startsWith("begin") || text.startsWith("start transaction")) {
+      if (!inSearchPathBlock) {
+        inSearchPathBlock = true;
+        searchPathAtBegin = searchPath;
+      }
+    } else if (text.equals("commit") || text.equals("end") || text.startsWith("commit ") || text.startsWith("end ")) {
+      inSearchPathBlock = false;
+      localSearchPath = null;
+    } else if (text.equals("rollback") || text.equals("abort") || text.startsWith("rollback ") && !text.contains(" to ")
+        || text.startsWith("abort ")) {
+      // outside a block a ROLLBACK changes nothing
+      if (inSearchPathBlock)
+        searchPath = searchPathAtBegin;
+      inSearchPathBlock = false;
+      localSearchPath = null;
+      searchPathAtBegin = null;
+    }
+  }
+
+  /** The text that {@code SHOW search_path} would answer here, which {@code current_schema} reads. */
+  private String searchPathShown() {
+    final String value = localSearchPath != null ? (localSearchPath == NO_LOCAL ? null : localSearchPath) : searchPath;
+    if (value == null)
+      return "\"$user\", public";
+    final List<String> names = SearchPath.names(value);
+    return names == null ? value : String.join(", ", names.stream().map(n -> '"' + n.replace("\"", "\"\"") + '"').toList());
+  }
+
   private Answer run(final RegressPsql.Send send) {
     // as the Postgres wire does before each statement: the time zone of the session is a setting of the thread (fork issue #614)
     try {
@@ -238,6 +292,14 @@ final class RegressArcade implements RegressSubject {
     } catch (final Throwable t) {
       return failure(t);
     }
+    followSearchPath(send.sql());
+    // current_schema reads the search_path of the session. Only a statement that names it gets a session, because a session answers
+    // every other setting as unknown (42704), where the language without a session refuses current_setting and set_config (0A000)
+    if (send.sql().toLowerCase(java.util.Locale.ROOT).contains("current_schema")) {
+      final String shown = searchPathShown();
+      SessionSettings.set(name -> "search_path".equals(name) ? shown : null);
+    } else
+      SessionSettings.clear();
     final Object[] parameters = send.parameters() == null ? new Object[0] : send.parameters().toArray();
     // The values of \bind travel in a Bind, and one with another number of values than the statement has parameters is refused
     // before anything runs. The wire does that (fork issue #204), and the harness calls the engine without it

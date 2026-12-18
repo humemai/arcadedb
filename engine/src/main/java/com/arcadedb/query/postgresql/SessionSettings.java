@@ -20,6 +20,8 @@ package com.arcadedb.query.postgresql;
 
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.function.Function;
 
 /**
@@ -60,6 +62,56 @@ public final class SessionSettings {
   public static void clear() {
     SESSION.remove();
     SETTER.remove();
+  }
+
+  /** The schemas that exist besides the one of the tables, which {@code current_schema} may answer. */
+  private static final List<String> CATALOG_SCHEMAS = List.of("pg_catalog", "information_schema");
+
+  /**
+   * {@code current_schema} for the names of a {@code search_path}, as PostgreSQL answers it: the first name that is a schema which
+   * exists, {@code NULL} when none is. The schema of the tables ({@code schema}, and the database name {@code alias} that stands
+   * for it) and the two schemas of the catalog exist; {@code "$user"} and every other name do not.
+   *
+   * @return the schema, or {@code null}
+   */
+  public static String currentSchema(final List<String> names, final String schema, final String alias) {
+    for (final String name : names) {
+      if (name.equals(schema) || alias != null && !alias.isEmpty() && name.equalsIgnoreCase(alias))
+        return schema;
+      if (CATALOG_SCHEMAS.contains(name))
+        return name;
+    }
+    return null;
+  }
+
+  /**
+   * {@code current_schema} of the session that runs the statement, from the {@code search_path} that {@code SHOW} answers it, and
+   * {@code schema} outside a session.
+   */
+  public static String currentSchema(final String schema) {
+    final Function<String, String> settings = SESSION.get();
+    final String path = settings == null ? null : settings.apply("search_path");
+    if (path == null)
+      return schema;
+    final List<String> names = new ArrayList<>();
+    final StringBuilder name = new StringBuilder();
+    boolean quoted = false;
+    for (int i = 0; i <= path.length(); i++) {
+      final char c = i < path.length() ? path.charAt(i) : ',';
+      if (c == '"') {
+        if (quoted && i + 1 < path.length() && path.charAt(i + 1) == '"')
+          name.append(path.charAt(++i));
+        else
+          quoted = !quoted;
+      } else if (c == ',' && !quoted) {
+        final String each = name.toString().strip();
+        if (!each.isEmpty())
+          names.add(each);
+        name.setLength(0);
+      } else
+        name.append(c);
+    }
+    return currentSchema(names, schema, null);
   }
 
   /**

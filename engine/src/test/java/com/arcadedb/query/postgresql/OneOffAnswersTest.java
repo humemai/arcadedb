@@ -97,4 +97,45 @@ class OneOffAnswersTest extends TestHelper {
     assertThat(one("SELECT to_char('12345678901'::float8, 'FM9999999999D9999900000000000000000')")).isEqualTo("##########.####");
     assertThat(one("SELECT to_char(4.2e9::float4, 'MI9999999999.99')")).isEqualTo(" 4200000000");
   }
+
+  // groupingsets.out: two output names of the same expression, one in GROUP BY and one in ROLLUP, are two keys
+  @Test
+  void aRollupKeyThatIsAnotherNameOfTheGroupedExpressionIsNulledAlone() {
+    assertThat(one("SELECT string_agg(alias1 || ':' || coalesce(alias2::text, 'N'), ',' ORDER BY alias1, alias2) FROM ("
+        + "select g as alias1, g as alias2 from generate_series(1,3) g group by alias1, rollup(alias2)) s"))
+        .isEqualTo("1:1,1:N,2:2,2:N,3:3,3:N");
+  }
+
+  // expressions.out: current_schema is the first schema of the search_path that exists, in a query as well
+  @Test
+  void currentSchemaFollowsTheSearchPath() {
+    try {
+      assertThat(schemaWith("notme")).isNull();
+      assertThat(schemaWith("pg_catalog")).isEqualTo("pg_catalog");
+      assertThat(schemaWith("notme, information_schema, public")).isEqualTo("information_schema");
+      assertThat(schemaWith("\"$user\", public")).isEqualTo("public");
+      assertThat(one("SELECT upper(current_schema)")).isEqualTo("PUBLIC");
+    } finally {
+      SessionSettings.clear();
+    }
+  }
+
+  private Object schemaWith(final String path) {
+    SessionSettings.set(name -> "search_path".equals(name) ? path : null);
+    return one("SELECT current_schema");
+  }
+
+  // timestamp.out: inside a transaction block the input word 'now' is the time of the transaction, as now() is
+  @Test
+  void theWordNowIsTheTimeOfTheTransaction() throws InterruptedException {
+    database.command("postgresql", "CREATE TABLE timestamp_tbl (d1 timestamp without time zone)");
+    database.begin();
+    database.command("postgresql", "INSERT INTO timestamp_tbl VALUES ('now')");
+    Thread.sleep(100);
+    database.command("postgresql", "INSERT INTO timestamp_tbl VALUES ('now')");
+    Thread.sleep(100);
+    assertThat(((Number) one("SELECT count(*) FROM timestamp_tbl WHERE d1 = timestamp without time zone 'now'")).intValue())
+        .isEqualTo(2);
+    database.commit();
+  }
 }
