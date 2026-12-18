@@ -330,8 +330,6 @@ final class RegressRun {
     final Set<String> changed = database.changesAfter(sql);
     if (mayChangeTimeZone(word, tokens))
       followTimeZone(database, subject);
-    if (Set.of("set", "reset", "discard", "commit", "end", "rollback", "abort").contains(word))
-      followSearchPath(database, subject);
     final RegressSubject.Answer expected = executed.answer();
     if (expected.failed())
       result.serverErrors++;
@@ -470,12 +468,6 @@ final class RegressRun {
    * {@code RESET}, and {@code SET LOCAL} need no reading here (fork issue #614). {@code SHOW TimeZone} spells a value in a form
    * that {@code TimeZoneSetting} reads.
    */
-  private static void followSearchPath(final RegressDatabase database, final RegressSubject subject) {
-    final RegressSubject.Answer shown = database.peek("SHOW search_path");
-    if (shown != null && shown.rows() != null && !shown.rows().isEmpty())
-      subject.searchPath(String.valueOf(shown.rows().get(0).get(0)));
-  }
-
   private static void followTimeZone(final RegressDatabase database, final RegressSubject subject) {
     final RegressSubject.Answer shown = database.peek("SHOW TimeZone");
     if (shown != null && shown.rows() != null && !shown.rows().isEmpty())

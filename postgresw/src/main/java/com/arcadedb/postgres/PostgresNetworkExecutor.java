@@ -56,6 +56,7 @@ import com.arcadedb.network.binary.ChannelBinaryServer;
 import com.arcadedb.network.binary.ServerIsNotTheLeaderException;
 import com.arcadedb.query.QueryEngine;
 import com.arcadedb.query.RunningQuery;
+import com.arcadedb.query.postgresql.SearchPath;
 import com.arcadedb.query.postgresql.AdvisoryLocks;
 import com.arcadedb.query.postgresql.PostgreSQLErrors;
 import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
@@ -265,8 +266,6 @@ public class PostgresNetworkExecutor extends Thread {
    */
   private static final Pattern                                        SET_KEYWORD_FORM   = Pattern.compile(
       "(?is)^(?:(SESSION|LOCAL)\\s+)?(SESSION\\s+AUTHORIZATION|ROLE|NAMES|SCHEMA|SESSION\\s+CHARACTERISTICS\\s+AS\\s+TRANSACTION|TRANSACTION|CONSTRAINTS)\\s+(?!=|TO\\s)(.+)$");
-  private static final Pattern                                        SET_SEARCH_PATH      = Pattern.compile(
-      "(?is)^SET\\s+(?:(SESSION|LOCAL)\\s+)?(?:search_path(?:\\s*=|\\s+TO(?=[\\s'\"]))|SCHEMA(?=\\s*'))\\s*(.*?)\\s*;?\\s*$");
   private static final Pattern                                        TRANSACTION_MODE_SEPARATOR = Pattern.compile("[\\s,]+");
 
   private final ArcadeDBServer              server;
@@ -4874,16 +4873,9 @@ public class PostgresNetworkExecutor extends Thread {
    */
   static PostgresSessionSettings.Assignment resolveSetCommand(final String language, final String query) {
     if (PostgresQueryLanguages.POSTGRESQL.equals(language)) {
-      final Matcher path = SET_SEARCH_PATH.matcher(query.trim());
-      if (path.matches()) {
-        final String value = path.group(2);
-        final boolean local = "LOCAL".equalsIgnoreCase(path.group(1));
-        if ("DEFAULT".equalsIgnoreCase(value))
-          return new PostgresSessionSettings.Assignment(PostgresSessionSettings.SEARCH_PATH, null, local);
-        // a value that cannot be read is left to the parser of every language, which reports it
-        if (!value.isEmpty() && PostgresSessionSettings.searchPathNames(value) != null)
-          return new PostgresSessionSettings.Assignment(PostgresSessionSettings.SEARCH_PATH, value, local);
-      }
+      final SearchPath.Assignment path = SearchPath.parse(query);
+      if (path != null)
+        return new PostgresSessionSettings.Assignment(PostgresSessionSettings.SEARCH_PATH, path.value(), path.local());
     }
     return resolveSetCommand(query);
   }

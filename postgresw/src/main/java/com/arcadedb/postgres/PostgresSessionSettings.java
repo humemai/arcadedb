@@ -25,6 +25,7 @@ import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
 import com.arcadedb.query.postgresql.TimeZoneSetting;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 
+import com.arcadedb.query.postgresql.SearchPath;
 import com.arcadedb.query.postgresql.SessionSettings;
 
 import java.io.BufferedReader;
@@ -1002,49 +1003,9 @@ final class PostgresSessionSettings {
     return names.stream().map(PostgresCatalogIndexes::quoteIdentifier).collect(Collectors.joining(", "));
   }
 
-  /**
-   * The schema names of the value of a {@code search_path} as it was written: a list separated by commas, whose names in single
-   * or double quotes are taken as they are, and whose other names are folded to lower case. {@code null} for a value with a
-   * quote that nothing closes, or with text after a closing quote.
-   */
+  /** The schema names of a {@code search_path} as it was written, see {@link SearchPath#names}. */
   static List<String> searchPathNames(final String value) {
-    final List<String> names = new ArrayList<>();
-    final int length = value.length();
-    int i = 0;
-    while (i < length) {
-      while (i < length && Character.isWhitespace(value.charAt(i)))
-        ++i;
-      if (i == length)
-        break;
-      final char first = value.charAt(i);
-      final StringBuilder name = new StringBuilder();
-      if (first == '\'' || first == '"' || first == '`') {
-        boolean closed = false;
-        for (++i; i < length && !closed; ++i) {
-          final char c = value.charAt(i);
-          if (c != first)
-            name.append(c);
-          else if (i + 1 < length && value.charAt(i + 1) == first)
-            name.append(value.charAt(i++));
-          else
-            closed = true;
-        }
-        while (i < length && Character.isWhitespace(value.charAt(i)))
-          ++i;
-        if (!closed || i < length && value.charAt(i) != ',')
-          return null;
-        names.add(name.toString());
-      } else {
-        while (i < length && value.charAt(i) != ',')
-          name.append(value.charAt(i++));
-        final String bare = name.toString().trim();
-        if (!bare.isEmpty())
-          names.add(bare.toLowerCase(Locale.ENGLISH));
-      }
-      // past the comma
-      ++i;
-    }
-    return names;
+    return SearchPath.names(value);
   }
 
   private String current(final String key) {
