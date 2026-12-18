@@ -247,8 +247,10 @@ final class RegressArcade implements RegressSubject {
       if (set.local()) {
         if (inSearchPathBlock)
           localSearchPath = set.value() == null ? NO_LOCAL : set.value();
-      } else
+      } else {
         searchPath = set.value();
+        localSearchPath = null;
+      }
     } else if (SearchPath.resets(sql) || text.equals("discard all") || text.equals("reset all")) {
       searchPath = null;
       localSearchPath = null;
@@ -262,9 +264,12 @@ final class RegressArcade implements RegressSubject {
       localSearchPath = null;
     } else if (text.equals("rollback") || text.equals("abort") || text.startsWith("rollback ") && !text.contains(" to ")
         || text.startsWith("abort ")) {
+      // outside a block a ROLLBACK changes nothing
+      if (inSearchPathBlock)
+        searchPath = searchPathAtBegin;
       inSearchPathBlock = false;
       localSearchPath = null;
-      searchPath = searchPathAtBegin;
+      searchPathAtBegin = null;
     }
   }
 
