@@ -688,6 +688,6 @@ These should match PostgreSQL and do not yet.
 | case | difference |
 | --- | --- |
 | `ILIKE` on non-ASCII letters | folds them, while PostgreSQL with the `C` collation does not |
-| `DISTINCT ON` with a set-returning function that neither it nor `ORDER BY` names | PostgreSQL picks the rows first and expands the function after, so `SELECT DISTINCT ON (a) a, b, generate_series(1,3) g FROM t ORDER BY a, b DESC` gives three rows for each `a`; here the function is expanded first and one row for each `a` is kept (`regression files: tsrf`) |
+| `DISTINCT ON` with a set-returning function that neither it nor `ORDER BY` names | PostgreSQL picks the rows first and expands the function after, so `SELECT DISTINCT ON (a) a, b, generate_series(1,3) g FROM t ORDER BY a, b DESC` gives three rows for each `a`; here the function is expanded first and one row for each `a` is kept (fork issue [#554](https://github.com/humemai/arcadedb/issues/554)) |
 
 More detail: [supported syntax](postgresql-supported-syntax.md), the [decisions](postgresql-decisions.md), and the design issues [#1](https://github.com/humemai/arcadedb/issues/1), [#240](https://github.com/humemai/arcadedb/issues/240), [#29](https://github.com/humemai/arcadedb/issues/29), and [#10](https://github.com/humemai/arcadedb/issues/10).
