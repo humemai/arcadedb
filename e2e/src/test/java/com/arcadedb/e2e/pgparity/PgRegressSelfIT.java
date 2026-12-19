@@ -44,7 +44,7 @@ class PgRegressSelfIT {
   private static final String FILE       = "self_test";
   private static final int    STATEMENTS = 27;
   private static final String RULES      = "self_test_rules";
-  private static final int    RULE_STATEMENTS = 108;
+  private static final int    RULE_STATEMENTS = 109;
   private static final String SETUP = "self_test_setup";
 
   private static RegressServer first;
@@ -292,8 +292,12 @@ class PgRegressSelfIT {
     assertThat(line(result, "DROP TABLE owner_ok").reason()).doesNotContain("the language refused the set-up");
 
     // a type and a function that a setup file makes and the language refuses are not called on only one side (fork issue #617)
+    // where PostgreSQL's answer is an error and the language's is that the function does not exist; a call that PostgreSQL answers
+    // and the language refuses stays a refusal
     assertBlocked(line(result, "calls_setup_range"), "setup_range");
     assertBlocked(line(result, "calls_setup_fn"), "setup_fn");
+    assertThat(line(result, "refused_setup_fn").verdict()).as(RegressReport.line(line(result, "refused_setup_fn")))
+        .isEqualTo(RegressJudge.Verdict.REFUSED);
     // a view that a blocked DROP left on the language (fork issue #637): the statement that PostgreSQL answers otherwise is
     // blocked, with the earlier statement as the cause
     assertBlocked(line(result, "DROP VIEW IF EXISTS dropped_view"), "a view");

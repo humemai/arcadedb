@@ -79,6 +79,12 @@ final class RegressRun {
     /** The tables that a statement the server ran and the side under test refused with {@code 0A000} names, with that statement (fork issue #572). */
     final Map<String, String> refusedSetups = new LinkedHashMap<>();
     /**
+     * The functions, procedures, aggregates, types and domains that a setup file made on PostgreSQL and that the language refused
+     * (fork issue #617). Unlike {@link #refusedDefinitions}, a statement that calls one is blocked only when it would be answered
+     * wrong: a call that PostgreSQL answers and the language refuses stays a refusal.
+     */
+    final Set<String> refusedSetupDefinitions = new HashSet<>();
+    /**
      * What differs between the sides because a statement that PostgreSQL ran was not carried out by the language (blocked, out of
      * scope, or refused): the relations that are no tables and that it made, dropped or changed, by name. A later statement that
      * PostgreSQL answers otherwise than the language, because of what the earlier one left, is blocked with that statement as the
@@ -263,8 +269,11 @@ final class RegressRun {
       // the file. The statements run in the order of the setup, after the tables.
       if (!subject.carriesOutSetup())
         for (final RegressPsql.Send send : defined)
-          if (subject.execute(send, () -> "").failed())
-            noteRefusal(RegressSql.tokens(send.sql()), result);
+          if (subject.execute(send, () -> "").failed()) {
+            final java.util.regex.Matcher defines = DEFINES.matcher(RegressSql.normalized(RegressSql.tokens(send.sql())));
+            if (defines.find())
+              result.refusedSetupDefinitions.add(defines.group(1));
+          }
 
       final RegressPsql psql = psql(file);
       drive(psql, database, new Handler() {
@@ -590,7 +599,7 @@ final class RegressRun {
 
   /**
    * @return why a wrong answer rests on what an earlier statement left differing between the sides, else {@code null}: the
-   *         statement names a relation that a statement the language did not carry out changed (fork issue #637), or it is a
+   *         statement names a function or type that a setup file made and the language refused (fork issue #617), a relation that a statement the language did not carry out changed (fork issue #637), or it is a
    *         DDL statement or a query of {@code information_schema} about a table whose set-up the language refused (fork issue
    *         #637)
    */
@@ -599,6 +608,8 @@ final class RegressRun {
     final Set<String> words = new LinkedHashSet<>();
     final List<String> strings = new ArrayList<>();
     for (final RegressSql.Token token : tokens) {
+      if (token.name() != null && result.refusedSetupDefinitions.contains(token.name()))
+        return "uses " + token.name() + ": the language refused the statement of a setup file that makes it";
       if (token.name() != null)
         words.add(token.name());
       else if (token.type() == RegressSql.Type.STRING && token.text().startsWith("'") && token.text().length() > 1)
