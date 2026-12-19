@@ -44,7 +44,7 @@ class PgRegressSelfIT {
   private static final String FILE       = "self_test";
   private static final int    STATEMENTS = 27;
   private static final String RULES      = "self_test_rules";
-  private static final int    RULE_STATEMENTS = 101;
+  private static final int    RULE_STATEMENTS = 108;
   private static final String SETUP = "self_test_setup";
 
   private static RegressServer first;
@@ -294,6 +294,12 @@ class PgRegressSelfIT {
     // a type and a function that a setup file makes and the language refuses are not called on only one side (fork issue #617)
     assertBlocked(line(result, "calls_setup_range"), "setup_range");
     assertBlocked(line(result, "calls_setup_fn"), "setup_fn");
+    // a view that a blocked DROP left on the language (fork issue #637): the statement that PostgreSQL answers otherwise is
+    // blocked, with the earlier statement as the cause
+    assertBlocked(line(result, "DROP VIEW IF EXISTS dropped_view"), "a view");
+    assertBlocked(startingWith(result, "DROP VIEW dropped_view"), "dropped_view");
+    // a table that a refused ALTER changed beyond what the copy carries
+    assertBlocked(line(result, "ALTER COLUMN id DROP NOT NULL"), "replica identity");
   }
 
   private static RegressRun.Line startingWith(final RegressRun.FileResult result, final String word) {

@@ -29,7 +29,9 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.function.Supplier;
 import java.util.stream.Stream;
@@ -76,6 +78,13 @@ final class RegressRun {
     final Set<String> refusedSettings = new LinkedHashSet<>();
     /** The tables that a statement the server ran and the side under test refused with {@code 0A000} names, with that statement (fork issue #572). */
     final Map<String, String> refusedSetups = new LinkedHashMap<>();
+    /**
+     * What differs between the sides because a statement that PostgreSQL ran was not carried out by the language (blocked, out of
+     * scope, or refused): the relations that are no tables and that it made, dropped or changed, by name. A later statement that
+     * PostgreSQL answers otherwise than the language, because of what the earlier one left, is blocked with that statement as the
+     * cause (fork issue #637).
+     */
+    final Map<String, String> lost = new LinkedHashMap<>();
     /** The tables that a {@code CREATE RULE} the server ran and the side under test refused names, with that statement (fork issue #619). */
     final Map<String, String> refusedRules = new LinkedHashMap<>();
 
@@ -414,10 +423,18 @@ final class RegressRun {
           }
         }
         final RegressJudge.Judgement judgement = RegressJudge.judge(expected, actual, difference, keys);
+        // a wrong answer that rests on what an earlier statement left differing between the sides is not judged (fork issue #637)
+        final String lostReason = judgement.verdict() == RegressJudge.Verdict.WRONG && !actual.crashed()
+            ? dependsOnWhatIsLost(word, tokens, uses, writes, result) : null;
         final String state = actual.sqlState() != null ? actual.sqlState() : actual.crashed() ? "-" : "00000";
-        result.lines.add(new Line(file, send.line(), judgement.verdict(), serverState, state, judgement.reason(), "", onCopy, sql));
+        if (lostReason != null)
+          result.lines.add(new Line(file, send.line(), RegressJudge.Verdict.BLOCKED, serverState, "-", lostReason, "", false, sql));
+        else
+          result.lines.add(
+              new Line(file, send.line(), judgement.verdict(), serverState, state, judgement.reason(), "", onCopy, sql));
       }
     }
+    noteNotCarriedOut(send, word, expected, result, others, database.others());
     subject.sync(database, changed);
     if (result.lines.get(result.lines.size() - 1).verdict() == RegressJudge.Verdict.BLOCKED
         && (!writes.isEmpty() || !changed.isEmpty()))
@@ -530,6 +547,95 @@ final class RegressRun {
         return true;
     }
     return false;
+  }
+
+  private static final Set<String> DDL = Set.of("alter", "drop", "create", "comment", "reindex", "cluster", "refresh", "vacuum",
+      "analyze");
+
+  /**
+   * Remembers the relations that a statement changed on PostgreSQL and the language did not carry out: it was blocked, out of
+   * scope, or refused (fork issue #637). A statement that both carried out and dropped a relation takes it off again.
+   */
+  private static void noteNotCarriedOut(final RegressPsql.Send send, final String word, final RegressSubject.Answer expected,
+      final FileResult result, final Map<String, RegressDatabase.OtherRelation> before,
+      final Map<String, RegressDatabase.OtherRelation> after) {
+    if (expected.failed())
+      return;
+    final Set<String> keys = new LinkedHashSet<>(before.keySet());
+    keys.addAll(after.keySet());
+    final List<RegressDatabase.OtherRelation> changed = new ArrayList<>();
+    for (final String key : keys)
+      if (!Objects.equals(before.get(key), after.get(key)))
+        changed.add(after.get(key) != null ? after.get(key) : before.get(key));
+    final RegressJudge.Verdict verdict = result.lines.get(result.lines.size() - 1).verdict();
+    final boolean carried = verdict != RegressJudge.Verdict.BLOCKED && verdict != RegressJudge.Verdict.OUT_OF_SCOPE
+        && verdict != RegressJudge.Verdict.REFUSED;
+    if (carried) {
+      if (word.equals("drop"))
+        for (final RegressDatabase.OtherRelation relation : changed)
+          if (!after.containsKey(relation.key())) {
+            result.lost.remove(relation.key());
+            result.lost.remove(relation.name());
+          }
+      return;
+    }
+    final String statement = RegressSql.normalized(RegressSql.tokens(send.sql()));
+    final String cause = "the statement of line " + send.line() + ", which the language did not carry out ("
+        + verdict.text + "), changed it: " + (statement.length() > 60 ? statement.substring(0, 60) + "..." : statement);
+    for (final RegressDatabase.OtherRelation relation : changed) {
+      result.lost.putIfAbsent(relation.key(), cause);
+      result.lost.putIfAbsent(relation.name(), cause);
+    }
+  }
+
+  /**
+   * @return why a wrong answer rests on what an earlier statement left differing between the sides, else {@code null}: the
+   *         statement names a relation that a statement the language did not carry out changed (fork issue #637), or it is a
+   *         DDL statement or a query of {@code information_schema} about a table whose set-up the language refused (fork issue
+   *         #637)
+   */
+  private static String dependsOnWhatIsLost(final String word, final List<RegressSql.Token> tokens, final Set<String> uses,
+      final Set<String> writes, final FileResult result) {
+    final Set<String> words = new LinkedHashSet<>();
+    final List<String> strings = new ArrayList<>();
+    for (final RegressSql.Token token : tokens) {
+      if (token.name() != null)
+        words.add(token.name());
+      else if (token.type() == RegressSql.Type.STRING && token.text().startsWith("'") && token.text().length() > 1)
+        strings.add(token.text().substring(1, token.text().length() - 1).toLowerCase(Locale.ROOT));
+    }
+    for (final String key : Stream.concat(uses.stream(), writes.stream()).toList()) {
+      words.add(key);
+      words.add(key.substring(key.lastIndexOf('.') + 1));
+    }
+    for (final Map.Entry<String, String> entry : result.lost.entrySet())
+      if (named(entry.getKey(), words, strings))
+        return "uses " + entry.getKey() + ": " + entry.getValue();
+    if (DDL.contains(word) || RegressSql.queriesInformationSchema(tokens))
+      for (final Map.Entry<String, String> entry : result.refusedSetups.entrySet())
+        if (named(entry.getKey(), words, strings))
+          return "depends on " + entry.getKey() + ": the language refused the set-up " + entry.getValue();
+    return null;
+  }
+
+  /** Whether a name is written in the statement, as a word or as a string, or matched by a string that is a {@code LIKE} pattern. */
+  private static boolean named(final String name, final Set<String> words, final List<String> strings) {
+    if (words.contains(name))
+      return true;
+    for (final String text : strings) {
+      if (text.equals(name))
+        return true;
+      if ((text.contains("%") || text.contains("_")) && name.matches(likeRegex(text)))
+        return true;
+    }
+    return false;
+  }
+
+  private static String likeRegex(final String pattern) {
+    final StringBuilder regex = new StringBuilder();
+    for (final char c : pattern.toCharArray())
+      regex.append(c == '%' ? ".*" : c == '_' ? "." : java.util.regex.Pattern.quote(String.valueOf(c)));
+    return regex.toString();
   }
 
   /** Remembers the tables that a {@code CREATE} or {@code ALTER} names and the language refused with {@code 0A000} (fork issue #572). */

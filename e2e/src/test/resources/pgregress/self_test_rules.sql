@@ -104,3 +104,10 @@ DROP TABLE preset;
 -- what the language did not carry out, and what the copy of a table lacks (fork issues #617, #630, #637)
 SELECT setup_range(1, 2) AS calls_setup_range;
 SELECT setup_fn(1) AS calls_setup_fn;
+CREATE VIEW dropped_view AS SELECT 1 AS a;
+DROP VIEW IF EXISTS dropped_view;
+DROP VIEW dropped_view;
+CREATE TABLE replicated (id int NOT NULL);
+CREATE UNIQUE INDEX replicated_id_key ON replicated (id);
+ALTER TABLE replicated REPLICA IDENTITY USING INDEX replicated_id_key;
+ALTER TABLE replicated ALTER COLUMN id DROP NOT NULL;
