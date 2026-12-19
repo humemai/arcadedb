@@ -86,6 +86,8 @@ class PostgresTypeResolutionPathTest {
     SAMPLE_VALUES.put(Type.LOCAL_TIME, LocalTime.now());
     SAMPLE_VALUES.put(Type.ZONED_DATETIME, ZonedDateTime.now());
     SAMPLE_VALUES.put(Type.DURATION, CypherDuration.parse("P1D"));
+    // the one value of a JSON property that no other type holds (fork issue #288)
+    SAMPLE_VALUES.put(Type.JSON, JSONObject.NULL);
   }
 
   @Test
@@ -115,6 +117,9 @@ class PostgresTypeResolutionPathTest {
     // "LIST OF <type>" is typed from the declaration when the list is empty and from its element otherwise, so the two
     // must agree for every element type the schema can declare, or the OID depends on the rows a query matched (#10927).
     for (final Type elementType : Type.values()) {
+      // LIST OF JSON cannot be declared (fork issue #288)
+      if (elementType == Type.JSON)
+        continue;
       final PostgresType fromSchema = PostgresType.getTypeFromArcade(Type.LIST, elementType.name());
       final PostgresType fromValue = PostgresType.getTypeForValue(List.of(SAMPLE_VALUES.get(elementType)));
 

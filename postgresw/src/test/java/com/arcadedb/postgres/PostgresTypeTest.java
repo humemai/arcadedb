@@ -934,9 +934,9 @@ class PostgresTypeTest {
 
   @Test
   void deserializeBinaryNumericRejectsOversizedScale() {
-    // dscale is checked against the same bound the encode side rejects at (issue #6447 review), even though
-    // being an unsigned 16-bit field already caps it - a declared scale this codec could never have produced
-    // is still a malformed payload, not a value setScale should be asked to pad a BigInteger out to.
+    // dscale is bounded (issue #6447 review), even though being an unsigned 16-bit field already caps it - a
+    // declared scale this far out is a malformed payload, not a value setScale should be asked to pad a
+    // BigInteger out to.
     final ByteBuffer buf = ByteBuffer.allocate(8).order(ByteOrder.BIG_ENDIAN);
     buf.putShort((short) 0);              // ndigits
     buf.putShort((short) 0);              // weight
@@ -948,23 +948,17 @@ class PostgresTypeTest {
   }
 
   @Test
-  void deserializeBinaryNumericRejectsOversizedWeight() {
-    // ndigits, dscale and sign are each individually bounded (issue #6447 review), but weight wasn't: a
-    // payload with an extreme weight - within its own short range - combined with a small ndigits and the
-    // max-allowed dscale derives a `scale` far apart from dscale, and setScale would materialize a BigInteger
-    // to bridge that gap. Smaller blast radius than the encode-side DoS this PR already fixed (weight is
-    // capped by its wire width), but the same class of bug the decode side is supposed to defend against.
-    // A digit follows the header only so the buffer-remaining check (ndigits * 2 <= remaining) doesn't reject
-    // this payload first; the weight check itself throws before that digit is ever read.
+  void deserializeBinaryNumericReadsTheLargestWeight() {
+    // the largest weight of the format is a value that PostgreSQL's numeric holds, 10^131068 here (fork issue #174)
     final ByteBuffer buf = ByteBuffer.allocate(10).order(ByteOrder.BIG_ENDIAN);
     buf.putShort((short) 1);          // ndigits
-    buf.putShort(Short.MAX_VALUE);    // weight: absurd
+    buf.putShort(Short.MAX_VALUE);    // weight
     buf.putShort((short) 0x0000);     // sign: positive
     buf.putShort((short) 0);          // dscale
     buf.putShort((short) 1);          // digit
-    assertThatThrownBy(() -> PostgresType.deserialize(PostgresType.NUMERIC.code, 1, buf.array()))
-        .isInstanceOf(PostgresProtocolException.class)
-        .hasMessageContaining("weight exceeds");
+    final BigDecimal decoded = (BigDecimal) PostgresType.deserialize(PostgresType.NUMERIC.code, 1, buf.array());
+    assertThat(decoded.scale()).isZero();
+    assertThat(decoded).isEqualByComparingTo(BigDecimal.ONE.scaleByPowerOfTen(131_068));
   }
 
   @Test
@@ -989,7 +983,8 @@ class PostgresTypeTest {
     // Unlike deserialize, which only has to reject bytes an attacker sent, serializeAsBinary also has to reject
     // a BigDecimal ArcadeDB itself produced: an unbounded DECIMAL property scale would otherwise wrap silently
     // through the header fields' (short) casts and write a self-inconsistent NUMERIC payload.
-    final BigDecimal absurdScale = new BigDecimal(BigInteger.ONE, 16001);
+    // one more decimal than PostgreSQL's numeric holds
+    final BigDecimal absurdScale = new BigDecimal(BigInteger.ONE, 16384);
     final Binary buffer = new Binary();
     assertThatThrownBy(() -> PostgresType.NUMERIC.serializeAsBinary(PostgresType.NUMERIC, buffer, absurdScale))
         .isInstanceOf(PostgresProtocolException.class)

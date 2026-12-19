@@ -28,6 +28,7 @@ import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Type;
+import com.arcadedb.serializer.json.JSONObject;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
@@ -1110,6 +1111,8 @@ class CypherDistinctAndGroupingTest {
       samples.put(Type.ARRAY_OF_LONGS, List.of(new long[] { 1, 2 }));
       samples.put(Type.ARRAY_OF_FLOATS, List.of(new float[] { 1, 2 }));
       samples.put(Type.ARRAY_OF_DOUBLES, List.of(new double[] { 1, 2 }));
+      // the one value of a JSON property that no other type holds (fork issue #288)
+      samples.put(Type.JSON, List.of(JSONObject.NULL));
       return samples;
     }
 

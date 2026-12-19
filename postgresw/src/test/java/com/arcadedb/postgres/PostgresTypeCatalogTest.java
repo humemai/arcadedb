@@ -473,6 +473,9 @@ class PostgresTypeCatalogTest {
       "23|int4|4|t|N|f|i|p|int4in|int4out|int4recv|int4send",
       "25|text|-1|f|S|t|i|x|textin|textout|textrecv|textsend",
       "26|oid|4|t|N|t|i|p|oidin|oidout|oidrecv|oidsend",
+      "2205|regclass|4|t|N|f|i|p|regclassin|regclassout|regclassrecv|regclasssend",
+      "2206|regtype|4|t|N|f|i|p|regtypein|regtypeout|regtyperecv|regtypesend",
+      "4072|jsonpath|-1|f|U|f|i|x|jsonpath_in|jsonpath_out|jsonpath_recv|jsonpath_send",
       "114|json|-1|f|U|f|i|x|json_in|json_out|json_recv|json_send",
       "199|_json|-1|f|A|f|i|x|array_in|array_out|array_recv|array_send",
       "700|float4|4|t|N|f|i|p|float4in|float4out|float4recv|float4send",
@@ -508,7 +511,15 @@ class PostgresTypeCatalogTest {
       "1270|_timetz|-1|f|A|f|d|x|array_in|array_out|array_recv|array_send",
       "1700|numeric|-1|f|N|f|i|m|numeric_in|numeric_out|numeric_recv|numeric_send",
       "3802|jsonb|-1|f|U|f|i|x|jsonb_in|jsonb_out|jsonb_recv|jsonb_send",
-      "3807|_jsonb|-1|f|A|f|i|x|array_in|array_out|array_recv|array_send");
+      "3807|_jsonb|-1|f|A|f|i|x|array_in|array_out|array_recv|array_send",
+      "2950|uuid|16|f|U|f|c|p|uuid_in|uuid_out|uuid_recv|uuid_send",
+      "2951|_uuid|-1|f|A|f|i|x|array_in|array_out|array_recv|array_send",
+      // the bit string, which pgvector-python looks up by name, and pgvector's own type (fork issue #463), whose OID is the fixed
+      // one that this protocol gives it
+      "1560|bit|-1|f|V|f|i|x|bit_in|bit_out|bit_recv|bit_send",
+      "1561|_bit|-1|f|A|f|i|x|array_in|array_out|array_recv|array_send",
+      "1100001|vector|-1|f|U|f|i|x|vector_in|vector_out|vector_recv|vector_send",
+      "2278|void|4|t|P|f|i|p|void_in|void_out|void_recv|void_send");
 
   // Regression: #12313
   @Test
@@ -1031,7 +1042,8 @@ class PostgresTypeCatalogTest {
       assertThat(all).hasSize(PostgresTypeCatalog.types().size() + 1);
       assertThat(all).extracting(row -> row.get(3)).doesNotHaveDuplicates();
       for (final PostgresType type : PostgresTypeCatalog.types())
-        assertThat(all).as(type.typeName).contains(List.of(type.isArrayType(), "b", type.typeName, type.code));
+        // void is the one pseudo-type (fork issue #422), every other one a base type
+        assertThat(all).as(type.typeName).contains(List.of(type.isArrayType(), type == PostgresType.VOID ? "p" : "b", type.typeName, type.code));
     }
 
     // Regression: #13730

@@ -25,6 +25,7 @@ import com.arcadedb.query.sql.executor.QueryOperatorEquals;
 import com.arcadedb.schema.SourceText;
 import com.arcadedb.schema.Type;
 import com.arcadedb.serializer.BinaryComparator;
+import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.DateUtils;
 
 import java.time.temporal.Temporal;
@@ -159,7 +160,8 @@ public final class OperandComparison {
    */
   public static int compare(final Database database, Object left, Object right, final ConstantOperandConversion rightConversion,
       final boolean againstConstant) {
-    if (left == null || right == null)
+    // the JSON null of a JSON property is neither below nor above any value
+    if (left == null || right == null || left == JSONObject.NULL || right == JSONObject.NULL)
       return INCOMPARABLE;
 
     if (!left.getClass().equals(right.getClass())) {

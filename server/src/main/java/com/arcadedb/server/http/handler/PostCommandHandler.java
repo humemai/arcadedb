@@ -27,6 +27,9 @@ import com.arcadedb.log.LogManager;
 import com.arcadedb.query.ResultRowCapScope;
 import com.arcadedb.query.facet.FacetResults;
 import com.arcadedb.query.opencypher.query.OpenCypherQueryEngine;
+import com.arcadedb.query.postgresql.PostgreSQLJsonResultSet;
+import com.arcadedb.query.postgresql.PostgreSQLQueryEngine;
+import com.arcadedb.query.postgresql.eval.ForwardedParameters;
 import com.arcadedb.query.sql.antlr.SQLAntlrParser;
 import com.arcadedb.query.sql.executor.ExecutionPlan;
 import com.arcadedb.query.sql.executor.IteratorResultSet;
@@ -350,6 +353,12 @@ public class PostCommandHandler extends AbstractQueryHandler {
     // and downgraded to HTTP 500.
     paramMap = AbstractQueryHandler.decodeTypedJsonMarkers(paramMap);
 
+    // The parameters of a postgresql write that a replica forwards, each of the class it had there (fork issue #341). After
+    // the markers, which are not read inside them: a jsonb value of the shape of a marker stays the value it is
+    if (PostgreSQLQueryEngine.ENGINE_NAME.equalsIgnoreCase(language)
+        && requestMap.get(ForwardedParameters.REQUEST_FIELD) instanceof String forwarded)
+      paramMap = ForwardedParameters.decode(forwarded);
+
     // The cap handed to the engine for a command that states no LIMIT of its own: the caller's own 'limit' when present, the configured
     // default otherwise. A command that already carries a LIMIT is left untouched and its own value decides the response size,
     // resolved from the execution plan after execution.
@@ -394,7 +403,8 @@ public class PostCommandHandler extends AbstractQueryHandler {
       // One row above the cap: the extra row is never serialized, it only makes truncation detectable. Handed over as a bound on the
       // rows the caller reads, which changes nothing about the plan (issue #12016)
       try (final ResultRowCapScope ignored = ResultRowCapScope.open(rowCapped ? truncationProbeLimit(responseCap) : 0)) {
-        qResult = executeCommand(database, language, command, paramMap);
+        // A postgresql answer is written with the word for an infinity, as PostgreSQL writes it in JSON (fork issue #671)
+        qResult = PostgreSQLJsonResultSet.forJson(language, executeCommand(database, language, command, paramMap));
       }
 
       // The leader answered this request's own body: that answer, not what this node would render again from the rows

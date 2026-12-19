@@ -31,6 +31,7 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
 import com.arcadedb.schema.VertexType;
+import com.arcadedb.serializer.json.JSONObject;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -1987,6 +1988,8 @@ class CypherIndexSeekTest {
         case LOCAL_TIME -> () -> LocalTime.of(10, 11, 12);
         case ZONED_DATETIME -> () -> ZonedDateTime.of(2020, 1, 2, 3, 4, 5, 0, ZoneOffset.UTC);
         case DURATION -> () -> CypherDuration.parse("PT1H");
+        // the one value of a JSON property that no other type holds (fork issue #288)
+        case JSON -> () -> JSONObject.NULL;
       };
     }
 
