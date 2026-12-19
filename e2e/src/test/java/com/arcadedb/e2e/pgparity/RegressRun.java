@@ -248,8 +248,16 @@ final class RegressRun {
             if (function != null)
               serverFunctions.add(function);
             final RegressDatabase.Executed executed = handler.statement(send, copyData);
-            if (!executed.answer().failed() && DEFINES.matcher(RegressSql.normalized(RegressSql.tokens(send.sql()))).find())
+            final String normalized = RegressSql.normalized(RegressSql.tokens(send.sql()));
+            if (!executed.answer().failed() && DEFINES.matcher(normalized).find())
               defined.add(send);
+            // a definition that a later DROP of the setup removed is not asked of the language
+            final java.util.regex.Matcher drops = DROPS.matcher(normalized);
+            if (!executed.answer().failed() && drops.find())
+              defined.removeIf(each -> {
+                final java.util.regex.Matcher made = DEFINES.matcher(RegressSql.normalized(RegressSql.tokens(each.sql())));
+                return made.find() && made.group(1).equals(drops.group(1));
+              });
             return executed;
           }
 
@@ -469,6 +477,8 @@ final class RegressRun {
 
   private static final java.util.regex.Pattern DEFINES = java.util.regex.Pattern.compile(
       "^create (?:or replace )?(?:function|procedure|aggregate|type|domain) (?:[^ (]+ \\. )?\"?([^ \"(]+)\"?");
+  private static final java.util.regex.Pattern DROPS = java.util.regex.Pattern.compile(
+      "^drop (?:function|procedure|aggregate|type|domain) (?:if exists )?(?:[^ (]+ \\. )?\"?([^ \",(;]+)\"?");
   private static final java.util.regex.Pattern SETS_AN_ANSWER = java.util.regex.Pattern.compile(
       "^set (?:session |local )?(extra_float_digits|datestyle|intervalstyle|standard_conforming_strings|bytea_output"
           + "|escape_string_warning|lc_numeric|lc_time|lc_monetary|default_transaction_read_only|transaction_read_only"
