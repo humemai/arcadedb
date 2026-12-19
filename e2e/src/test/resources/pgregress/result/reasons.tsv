@@ -23,8 +23,8 @@ blocked	125	the other side cannot hold a materialized view
 blocked	124	for a write: the copy does not carry a unique index
 blocked	112	a column of type timestamp(n) with time zone cannot be held
 blocked	109	for a write: the copy does not carry a trigger
-blocked	107	a value of type timestamp cannot be held
 blocked	106	a column of type oid cannot be held
+blocked	104	a value of type timestamp cannot be held
 blocked	101	a value of type _int4 cannot be held
 blocked	90	the other side cannot hold a foreign table
 blocked	88	ends a transaction that holds a blocked write
@@ -444,13 +444,13 @@ refused_0a000	13	JSON_SCALAR is not supported by the postgresql language
 refused_0a000	13	The function generate_series(integer, integer) is not supported by the postgresql language here: it returns a set of rows, so write it in FROM, as in SELECT ...
 refused_0a000	13	The function jsonb_insert(unknown, unknown, unknown) is not supported by the postgresql language
 refused_0a000	13	The function pg_partition_tree(unknown) is not supported by the postgresql language
+refused_0a000	13	This form of a timestamp is not supported: "...". Write year-month-day, such as n-n-n, with a time as n:n:n, and a time zone as Z or an offset such as +n:n
 refused_0a000	13	XMLPI is not supported by the postgresql language
 refused_0a000	12	A row constructor is not supported by the postgresql language
 refused_0a000	12	ALTER CONVERSION is not supported by the postgresql language
 refused_0a000	12	DROP INDEX CONCURRENTLY is not supported by the postgresql language
 refused_0a000	12	The index method hash is not supported by the postgresql language
 refused_0a000	12	The pattern V of to_char of a number is not supported by the postgresql language. Write the number with n, n, D, G, S, or MI, and other text in double quotes
-refused_0a000	12	This form of a timestamp is not supported: "...". Write year-month-day, such as n-n-n, with a time as n:n:n, and a time zone as Z or an offset such as +n:n
 refused_0a000	12	WHERE CURRENT OF is not supported by the postgresql language
 refused_0a000	11	ALTER EVENT is not supported by the postgresql language
 refused_0a000	11	JSON_SERIALIZE is not supported by the postgresql language
