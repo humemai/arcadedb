@@ -125,6 +125,7 @@ class SequenceTest extends TestHelper {
     assertState("CREATE SEQUENCE x AS nosuchtype", "42704");
     assertThat(message("CREATE SEQUENCE x AS nosuchtype")).contains("type \"nosuchtype\" does not exist");
     assertState("CREATE SEQUENCE x AS text", "22023");
+    assertState("CREATE SEQUENCE x AS float", "22023");
   }
 
   @Test
@@ -134,6 +135,10 @@ class SequenceTest extends TestHelper {
     assertState("ALTER SEQUENCE IF EXISTS tab CYCLE", "42809");
     assertThat(message("ALTER SEQUENCE tab CYCLE")).contains("\"tab\" is not a sequence");
     assertState("DROP SEQUENCE tab", "42809");
+    // nothing is dropped when a later name is a table
+    run("CREATE SEQUENCE kept");
+    assertState("DROP SEQUENCE kept, tab", "42809");
+    assertThat(longs("SELECT nextval('kept') AS v")).containsExactly(1L);
   }
 
   @Test

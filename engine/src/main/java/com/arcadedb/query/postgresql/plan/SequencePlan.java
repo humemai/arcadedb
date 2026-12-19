@@ -162,6 +162,12 @@ public final class SequencePlan {
 
   public PostgreSQLResultSet drop(final DropStatement statement) {
     ((DatabaseInternal) database).checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
+    // a table among the names is refused before any sequence is dropped, as one statement does all or nothing
+    for (final List<Name> written : statement.names()) {
+      final String name = nameOf(written, statement.position().toString());
+      if (Sequences.named(database, name) == null)
+        notASequence(written.get(written.size() - 1), name);
+    }
     final List<String> dropped = new ArrayList<>();
     for (final List<Name> written : statement.names()) {
       final String name = nameOf(written, statement.position().toString());

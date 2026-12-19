@@ -486,7 +486,8 @@ final class AstBuilder {
         final String typed = as.seqType.getText().toLowerCase(java.util.Locale.ROOT);
         // a type that does not exist is 42704, one that does but is no integer type 22023, as PostgreSQL has it (fork issue #643)
         if (typed.matches("[a-z_][a-z0-9_$]*") && com.arcadedb.query.postgresql.eval.PgType.byName(java.util.List.of(typed)) == null
-            && !typed.matches("int2|int4|int8|serial|bigserial|smallserial"))
+            && !typed.matches("int2|int4|int8|serial|bigserial|smallserial|float|float4|float8|real|double|dec|decimal|numeric|"
+                + "char|character|varchar|bit|varbit|time|timestamp|timestamptz|timetz|interval|bool|boolean"))
           throw new PostgreSQLEvaluationException("42704", "type \"" + as.seqType.getText() + "\" does not exist");
         type = switch (typed) {
           case "smallint", "int2" -> "smallint";
