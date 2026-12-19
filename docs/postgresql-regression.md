@@ -17,19 +17,19 @@ Each statement of PostgreSQL's regression files ran on PostgreSQL and on the `po
 | --- | --- |
 | PostgreSQL | PostgreSQL 18.7 (Debian 18.7-1.pgdg13+5), `C` collation |
 | regression files | tag `REL_18_7`, commit `f5c41f6681`, 237 files |
-| engine | [`7951c94d46`](https://github.com/humemai/arcadedb/commit/7951c94d461b4f96ddb40993a9e725fa5c3f15a8) |
-| CI run | [50493074091](https://github.com/humemai/arcadedb/actions/runs/50493074091) |
+| engine | [`d62b702c8a`](https://github.com/humemai/arcadedb/commit/d62b702c8ab58681a931edb6edb4022c2056dd92) |
+| CI run | [50496241240](https://github.com/humemai/arcadedb/actions/runs/50496241240) |
 | date | 2026-12-19 (UTC) |
 
 ## Counts
 
 | verdict | statements | share of all statements |
 | --- | ---: | ---: |
-| passed | 9,967 | 19.3% |
-| refused, `0A000` | 13,750 | 26.6% |
+| passed | 9,976 | 19.3% |
+| refused, `0A000` | 13,751 | 26.7% |
 | refused, other code | 705 | 1.4% |
-| wrong | 164 | 0.3% |
-| blocked | 22,411 | 43.4% |
+| wrong | 157 | 0.3% |
+| blocked | 22,408 | 43.4% |
 | out of scope | 4,601 | 8.9% |
 | all | 51,598 | 100% |
 
@@ -41,13 +41,13 @@ Each statement of PostgreSQL's regression files ran on PostgreSQL and on the `po
 | blocked | not judged: the two sides cannot be made to agree on what the statement uses or depends on |
 | out of scope | one of the entries of a closed list |
 
-24,586 statements were judged, and 4,327 of them on a table that the harness had copied from PostgreSQL into ArcadeDB through the engine's own API. 2,813 `psql` commands never reach a server and are not statements, and 477 statements that `psql` does not send are not counted either.
+24,589 statements were judged, and 4,330 of them on a table that the harness had copied from PostgreSQL into ArcadeDB through the engine's own API. 2,813 `psql` commands never reach a server and are not statements, and 477 statements that `psql` does not send are not counted either.
 
-A check of the harness: in the same CI run, with a second PostgreSQL server as the side under test, all 237 files gave only passed (46,997 statements) and out of scope (4,601).
+A check of the harness: in the same CI run, with a second PostgreSQL server as the side under test, all 237 files gave only passed (46,996 statements) and out of scope (4,602).
 
 ## Wrong statements, by cause
 
-164 statements are wrong, in 15 groups of one cause each. Each group has the issue that tracks it, with an example. A statement is named by its file and the line of the file where it starts, and is quoted on one line, cut after 120 characters. The two codes are the SQLSTATE of PostgreSQL and the one of `postgresql`; `00000` is success.
+157 statements are wrong, in 14 groups of one cause each. Each group has the issue that tracks it, with an example. A statement is named by its file and the line of the file where it starts, and is quoted on one line, cut after 120 characters. The two codes are the SQLSTATE of PostgreSQL and the one of `postgresql`; `00000` is success.
 
 72 of them, in 3 groups, are differences that are kept by decision and listed in [Kept differences](postgresql-differences.md#kept-differences); they count as wrong here and are marked "kept" in the cause.
 
@@ -58,17 +58,16 @@ A check of the harness: in the same CI run, with a second PostgreSQL server as t
 | Another SQLSTATE than PostgreSQL's where both refuse (one-off differences, to split) | [#557](https://github.com/humemai/arcadedb/issues/557) | 15 |
 | A call of a PostgreSQL function with a regclass, regtype, enum, or VARIADIC any argument answers 42883 instead of 0A000 | [#616](https://github.com/humemai/arcadedb/issues/616) | 12 |
 | A DROP or ALTER that other objects depend on succeeds where PostgreSQL refuses it | [#555](https://github.com/humemai/arcadedb/issues/555) | 12 |
-| Another answer than PostgreSQL's for a single statement (one-off differences, to split) | [#550](https://github.com/humemai/arcadedb/issues/550) | 9 |
-| A statement that PostgreSQL refuses succeeds (one-off differences, to split) | [#559](https://github.com/humemai/arcadedb/issues/559) | 5 |
+| Another answer than PostgreSQL's for a single statement (one-off differences, to split) | [#550](https://github.com/humemai/arcadedb/issues/550) | 7 |
 | A sequence made by `serial` answers other values than PostgreSQL after DDL on its table | [#561](https://github.com/humemai/arcadedb/issues/561) | 5 |
 | `to_char` of a number answers other text than PostgreSQL | [#562](https://github.com/humemai/arcadedb/issues/562) | 5 |
 | Typed tables (`CREATE TABLE ... OF type`) are not refused as PostgreSQL refuses their ALTER | [#552](https://github.com/humemai/arcadedb/issues/552) | 4 |
+| A statement that PostgreSQL refuses succeeds (one-off differences, to split) | [#559](https://github.com/humemai/arcadedb/issues/559) | 2 |
 | A `WITH RECURSIVE` query that PostgreSQL refuses with `42P19` answers `42P01` or succeeds | [#613](https://github.com/humemai/arcadedb/issues/613) | 2 |
 | A set-returning function beside other select items or with DISTINCT ON answers other rows | [#554](https://github.com/humemai/arcadedb/issues/554) | 2 |
-| A `timestamptz` value answers as ISO text with `T` and `Z` where PostgreSQL answers its session format with the session's zone | [#558](https://github.com/humemai/arcadedb/issues/558) | 2 |
 | A constant division by zero in a branch that never runs succeeds (kept as a [listed difference](postgresql-differences.md#kept-differences)) | [#196](https://github.com/humemai/arcadedb/issues/196) | 1 |
 | An internal error that only PostgreSQL's code raises (`unexpected object depending on column`) has no behaviour here to match (kept as a [listed difference](postgresql-differences.md#kept-differences)) | [#638](https://github.com/humemai/arcadedb/issues/638) | 1 |
-| all | | 164 |
+| all | | 157 |
 
 <details>
 <summary>#176: 70 statements</summary>
@@ -249,14 +248,12 @@ A DROP or ALTER that other objects depend on succeeds where PostgreSQL refuses i
 </details>
 
 <details>
-<summary>#550: 9 statements</summary>
+<summary>#550: 7 statements</summary>
 
 Another answer than PostgreSQL's for a single statement (one-off differences, to split)
 
 | file and line | codes | statement |
 | --- | --- | --- |
-| [date:328](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/date.sql#L328) | 00000 / 00000 | `select 'infinity'::date, '-infinity'::date;` |
-| [timestamp:48](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamp.sql#L48) | 00000 / 00000 | `INSERT INTO TIMESTAMP_TBL VALUES ('-infinity');` |
 | [tsrf:153](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/tsrf.sql#L153) | 00000 / 00000 | `SELECT DISTINCT ON (g) a, b, generate_series(1,3) g FROM (VALUES (3, 2), (3,1), (1,1), (1,4), (5,3), (5,1)) AS t(a, b);` |
 | [window:484](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/window.sql#L484) | 00000 / 00000 | `select x, y, first_value(y) over w, last_value(y) over w from (select x, x as y from generate_series(1,5) as x union all ...` |
 | [window:986](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/window.sql#L986) | 00000 / 00000 | `select first_value(salary) over(order by enroll_date groups between 1 preceding and 1 following), lead(salary) over(orde ...` |
@@ -264,21 +261,6 @@ Another answer than PostgreSQL's for a single statement (one-off differences, to
 | [window:995](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/window.sql#L995) | 00000 / 00000 | `select first_value(salary) over(order by enroll_date groups between 1 following and 3 following exclude current row), le ...` |
 | [window:1002](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/window.sql#L1002) | 00000 / 00000 | `select last_value(salary) over(order by enroll_date groups between 1 following and 3 following exclude group), lag(salar ...` |
 | [window:1415](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/window.sql#L1415) | 00000 / 00000 | `SELECT * FROM (SELECT *, count(salary) OVER (PARTITION BY depname \|\| '') c1, -- w1 row_number() OVER (PARTITION BY depna ...` |
-
-</details>
-
-<details>
-<summary>#559: 5 statements</summary>
-
-A statement that PostgreSQL refuses succeeds (one-off differences, to split)
-
-| file and line | codes | statement |
-| --- | --- | --- |
-| [date:363](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/date.sql#L363) | 22023 / 00000 | `SELECT EXTRACT(MICROSEC FROM DATE 'infinity');` |
-| [timestamp:181](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamp.sql#L181) | 22023 / 00000 | `SELECT date_trunc( 'ago', timestamp 'infinity' ) AS invalid_trunc;` |
-| [timestamptz:223](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L223) | 22023 / 00000 | `SELECT date_trunc( 'ago', timestamp with time zone 'infinity' ) AS invalid_trunc;` |
-| [constraints:774](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/constraints.sql#L774) | 55000 / 00000 | `alter table cnn_pk add primary key (a);` |
-| [truncate:235](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/truncate.sql#L235) | 42P01 / 00000 | `SELECT nextval('truncate_a_id1');` |
 
 </details>
 
@@ -327,6 +309,18 @@ Typed tables (`CREATE TABLE ... OF type`) are not refused as PostgreSQL refuses 
 </details>
 
 <details>
+<summary>#559: 2 statements</summary>
+
+A statement that PostgreSQL refuses succeeds (one-off differences, to split)
+
+| file and line | codes | statement |
+| --- | --- | --- |
+| [constraints:774](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/constraints.sql#L774) | 55000 / 00000 | `alter table cnn_pk add primary key (a);` |
+| [truncate:235](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/truncate.sql#L235) | 42P01 / 00000 | `SELECT nextval('truncate_a_id1');` |
+
+</details>
+
+<details>
 <summary>#613: 2 statements</summary>
 
 A `WITH RECURSIVE` query that PostgreSQL refuses with `42P19` answers `42P01` or succeeds
@@ -347,18 +341,6 @@ A set-returning function beside other select items or with DISTINCT ON answers o
 | --- | --- | --- |
 | [join:2691](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/join.sql#L2691) | 00000 / 00000 | `select d.* from d left join (select distinct on (id) id, generate_series(1, 2) as g from b order by id) s on d.a = s.id ...` |
 | [tsrf:138](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/tsrf.sql#L138) | 00000 / 00000 | `SELECT DISTINCT ON (a) a, b, generate_series(1,3) g FROM (VALUES (3, 2), (3,1), (1,1), (1,4), (5,3), (5,1)) AS t(a, b) O ...` |
-
-</details>
-
-<details>
-<summary>#558: 2 statements</summary>
-
-A `timestamptz` value answers as ISO text with `T` and `Z` where PostgreSQL answers its session format with the session's zone
-
-| file and line | codes | statement |
-| --- | --- | --- |
-| [timestamp:178](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamp.sql#L178) | 00000 / 00000 | `SELECT date_trunc( 'week', timestamp 'infinity' ) AS inf_trunc;` |
-| [timestamptz:220](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/timestamptz.sql#L220) | 00000 / 00000 | `SELECT date_trunc( 'week', timestamp with time zone 'infinity' ) AS inf_trunc;` |
 
 </details>
 
@@ -417,8 +399,8 @@ The messages are the language's own, with names, values, and numbers taken out.
 | `ALTER OPERATOR is not supported by the postgresql language` | 99 |
 | `JSON_QUERY is not supported by the postgresql language` | 98 |
 | `REVOKE is not supported by the postgresql language` | 97 |
-| every other one | 7,070 |
-| all | 13,750 |
+| every other one | 7,071 |
+| all | 13,751 |
 
 ### With another code
 
@@ -502,8 +484,8 @@ A statement with several reasons is counted under the first one. 659 statements 
 | `for a write: a table of the language has a default, identity or generated column` | 190 |
 | `a column of type tsvector cannot be held` | 183 |
 | `for a write: the copy does not carry a foreign key that refers to it` | 130 |
-| every other one | 3,526 |
-| all | 22,411 |
+| every other one | 3,523 |
+| all | 22,408 |
 
 ## Out of scope
 
@@ -615,11 +597,11 @@ What differs in four of them, read from the statements on which PostgreSQL fails
 | `path` | 23 | 0 | 5 | 0 | 0 | 18 | 0 |
 | `polygon` | 62 | 1 | 17 | 0 | 0 | 31 | 13 |
 | `circle` | 22 | 0 | 1 | 0 | 0 | 21 | 0 |
-| `date` | 271 | 87 | 35 | 0 | 2 | 147 | 0 |
+| `date` | 271 | 89 | 35 | 0 | 0 | 147 | 0 |
 | `time` | 44 | 6 | 21 | 0 | 0 | 17 | 0 |
 | `timetz` | 57 | 3 | 30 | 0 | 0 | 24 | 0 |
-| `timestamp` | 177 | 42 | 34 | 1 | 3 | 94 | 3 |
-| `timestamptz` | 404 | 103 | 134 | 39 | 2 | 122 | 4 |
+| `timestamp` | 177 | 47 | 35 | 1 | 0 | 91 | 3 |
+| `timestamptz` | 404 | 105 | 134 | 39 | 0 | 122 | 4 |
 | `interval` | 446 | 0 | 17 | 0 | 0 | 428 | 1 |
 | `inet` | 116 | 1 | 28 | 3 | 0 | 78 | 6 |
 | `macaddr` | 35 | 0 | 5 | 0 | 0 | 30 | 0 |
@@ -821,7 +803,7 @@ What differs in four of them, read from the statements on which PostgreSQL fails
 | `tablespace` | 204 | 14 | 65 | 3 | 0 | 80 | 42 |
 | `numeric_big` | 552 | 394 | 4 | 0 | 0 | 154 | 0 |
 | `reindex_catalog` | 20 | 2 | 13 | 0 | 0 | 0 | 5 |
-| all | 51,598 | 9,967 | 13,750 | 705 | 164 | 22,411 | 4,601 |
+| all | 51,598 | 9,976 | 13,751 | 705 | 157 | 22,408 | 4,601 |
 
 ## Write this page again
 

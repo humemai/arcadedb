@@ -13,13 +13,6 @@ numeric	1055	00000	00000	to_char_format	SELECT to_char('100'::numeric, 'f\\\\"oo
 enum	289	55P04	22P02	other_error_code	SELECT 'new'::bogus;
 enum	292	55P04	42883	catalog_function_args	SELECT enum_last(null::bogus);
 enum	294	55P04	42883	catalog_function_args	SELECT enum_range(null::bogus);
-date	328	00000	00000	other_rows	select 'infinity'::date, '-infinity'::date;
-date	363	22023	00000	other_accepted	SELECT EXTRACT(MICROSEC  FROM DATE 'infinity');
-timestamp	48	00000	00000	other_rows	INSERT INTO TIMESTAMP_TBL VALUES ('-infinity');
-timestamp	178	00000	00000	timestamp_text_form	SELECT date_trunc( 'week', timestamp 'infinity' ) AS inf_trunc;
-timestamp	181	22023	00000	other_accepted	SELECT date_trunc( 'ago', timestamp 'infinity' ) AS invalid_trunc;
-timestamptz	220	00000	00000	timestamp_text_form	SELECT date_trunc( 'week', timestamp with time zone 'infinity' ) AS inf_trunc;
-timestamptz	223	22023	00000	other_accepted	SELECT date_trunc( 'ago', timestamp with time zone 'infinity' ) AS invalid_trunc;
 horology	660	22008	22007	other_error_code	SELECT to_timestamp('0.-2147483648', 'SS.MS');
 create_table	46	42P07	42601	other_error_code	CREATE TABLE as_select1 AS EXECUTE select1;
 create_view	138	42P16	3F000	other_error_code	CREATE VIEW temp_view_test.v3_temp AS SELECT * FROM temp_table;
