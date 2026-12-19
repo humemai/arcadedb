@@ -515,11 +515,12 @@ final class RegressDatabase implements AutoCloseable {
 
   /**
    * The last value of each sequence of {@code public} that has given one, as name and value (fork issue #643): a blocked write can
-   * advance a sequence that a default of the table reads.
+   * advance a sequence that a default of the table reads. A sequence with a cache is left out: its {@code last_value} is the end of
+   * what a session reserved, not what it was given.
    */
   List<String[]> sequenceValues() {
     return probe(true, () -> select("SELECT sequencename::text, last_value::text FROM pg_sequences "
-        + "WHERE schemaname = 'public' AND last_value IS NOT NULL ORDER BY 1"));
+        + "WHERE schemaname = 'public' AND last_value IS NOT NULL AND cache_size = 1 ORDER BY 1"));
   }
 
   /** The rows of the table in the normal form of the comparison. */

@@ -81,15 +81,23 @@ class SequenceTest extends TestHelper {
     assertThat(longs("SELECT currval('a') AS v")).containsExactly(2L);
     assertThat(longs("SELECT currval('b') AS v")).containsExactly(100L);
     assertThat(longs("SELECT lastval() AS v")).containsExactly(2L);
-    // setval with the value called is what currval and lastval answer, as after nextval (PostgreSQL 18)
+    // setval with the value called is what currval of its sequence answers (PostgreSQL 18), and lastval only for the sequence
+    // that nextval used last
     run("SELECT setval('b', 500)");
     assertThat(longs("SELECT currval('b') AS v")).containsExactly(500L);
-    assertThat(longs("SELECT lastval() AS v")).containsExactly(500L);
+    assertThat(longs("SELECT lastval() AS v")).containsExactly(2L);
+    run("SELECT setval('a', 50)");
+    assertThat(longs("SELECT lastval() AS v")).containsExactly(50L);
     assertThat(longs("SELECT nextval('b') AS v")).containsExactly(501L);
+    assertThat(longs("SELECT lastval() AS v")).containsExactly(501L);
     // with false it changes neither
     run("SELECT setval('a', 900, false)");
-    assertThat(longs("SELECT currval('a') AS v")).containsExactly(2L);
+    assertThat(longs("SELECT currval('a') AS v")).containsExactly(50L);
     assertThat(longs("SELECT lastval() AS v")).containsExactly(501L);
+    // a session that only called setval has no lastval
+    SessionSequences.clear();
+    run("SELECT setval('a', 7)");
+    assertState("SELECT lastval()", "55000");
     assertState("SELECT currval('nosuch')", "42P01");
   }
 

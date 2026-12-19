@@ -682,7 +682,9 @@ final class RegressArcade implements RegressSubject {
    * value it gave, or the one it starts at while it has given none.
    */
   private void setCounters(final RegressDatabase reference, final RegressDatabase.Table table) {
-    // a sequence of its own that a default of the table reads stands where the blocked insert left it on the reference
+    // a sequence of its own that a default of the table reads stands where the blocked insert left it on the reference. The
+    // session values follow only for a sequence whose counter moved, and in the order of the names: an approximation of the
+    // session of the reference, which holds no call order (a cycle that returns to its value is not seen)
     for (final String[] value : reference.sequenceValues()) {
       final Sequences.Named named = Sequences.named(database(), value[0]);
       final long last = Long.parseLong(value[1]);

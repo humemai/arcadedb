@@ -68,9 +68,10 @@ final class SequenceFunctions {
   static Long set(final RelationalCatalog catalog, final String written, final long value, final boolean called) {
     final RegClass.Sequence sequence = RegClass.sequence(catalog, written);
     final long set = Sequences.setValue(catalog.database(), sequence.key(), sequence.name(), value, called);
-    // a value that is called is what currval and lastval answer from now on, as after nextval (fork issue #643)
+    // a value that is called is what currval of the sequence answers from now on (fork issue #643); lastval follows only when this
+    // is the sequence that nextval used last
     if (called)
-      SessionSequences.given(sequence.key(), set);
+      SessionSequences.set(sequence.key(), set);
     return set;
   }
 
