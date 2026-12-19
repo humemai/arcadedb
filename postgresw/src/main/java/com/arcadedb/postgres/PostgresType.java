@@ -2155,8 +2155,9 @@ public enum PostgresType {
       // Only what a decoder raises on the bytes it was given: its own refusal, a buffer or a text that ends early, a literal
       // that is not one, a binary time or zone offset out of range (java.time refuses those with a DateTimeException the engine
       // does not classify). What the engine classifies keeps its own code (a number out of range, a date that is not one), and
-      // any other failure (a NullPointerException, a ClassCastException) is a fault of the decoder itself, which stays XX000
-      if (ErrorCategory.of(e) != ErrorCategory.SERVER)
+      // any other failure (a NullPointerException, a ClassCastException) is a fault of the decoder itself, which stays XX000.
+      // A refusal that names its own SQLSTATE keeps it: numeric's NaN is 0A000, a digit count past the value is 08P01
+      if (ErrorCategory.of(e) != ErrorCategory.SERVER || e instanceof PostgresProtocolException refusal && refusal.sqlState != null)
         throw e;
       throw malformed(formatCode, e);
     }
