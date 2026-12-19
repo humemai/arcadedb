@@ -1405,10 +1405,15 @@ public class SelectPlanner {
     final StatementChanges changes = new StatementChanges();
     final List<DataModifyingWith.Part> parts = new ArrayList<>();
     final Set<String> defined = new HashSet<>();
+    if (with.recursive())
+      RecursiveWithCheck.noMutualRecursion(with);
     for (final WithStatement.Cte definition : with.ctes()) {
       final String name = definition.name().value();
       if (!defined.add(name))
         throw PostgreSQLReferenceException.duplicateAlias(name);
+      // the rules for an item that reads its own name apply to an item that writes too (fork issue #613)
+      if (with.recursive())
+        RecursiveWithCheck.check(definition);
       recorded.clear();
       final QueryPlan plan;
       DataModifyingWith.Write write = null;
@@ -1443,6 +1448,8 @@ public class SelectPlanner {
     final Map<String, Cte> scope = new HashMap<>(ctes);
     final SelectPlanner scoped = new SelectPlanner(database, catalog, parameters, joinMemoryCap, scope, outerScope, reads);
     final Set<String> defined = new HashSet<>();
+    if (with.recursive())
+      RecursiveWithCheck.noMutualRecursion(with);
     for (final WithStatement.Cte definition : with.ctes()) {
       final String name = definition.name().value();
       if (!defined.add(name))
