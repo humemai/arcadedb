@@ -81,7 +81,7 @@ constraints		568	161	131	2	1	261	12	61	39	0
 triggers		1073	133	155	4	0	748	33	81	19	0
 select		87	27	19	0	0	30	11	24	0	0
 inherit		884	100	136	2	0	495	151	34	50	0
-typed_table		31	6	8	0	4	13	0	7	5	0
+typed_table		31	4	7	0	0	20	0	0	5	0
 vacuum		328	132	52	0	0	119	25	38	2	0
 drop_if_exists		161	20	115	5	0	15	6	6	0	0
 updatable_views		1185	0	1	0	0	1139	45	0	4	0
@@ -96,10 +96,10 @@ select_distinct		101	35	41	0	0	10	15	8	0	0
 select_distinct_on		23	10	2	0	0	4	7	1	0	0
 select_implicit		44	4	1	0	0	39	0	4	0	0
 select_having		23	0	1	0	0	22	0	0	0	0
-subselect		361	129	52	7	0	70	103	75	2	0
+subselect		361	131	52	5	0	70	103	75	2	0
 union		198	68	65	0	0	21	44	38	0	0
 case		64	46	7	1	1	6	3	0	0	0
-join		1022	367	193	14	2	111	335	228	0	0
+join		1022	368	193	14	1	111	335	228	0	0
 aggregates		559	8	3	0	0	483	65	0	2	0
 transactions		490	239	135	8	5	99	4	92	0	0
 random		48	4	30	0	0	14	0	0	0	0
@@ -115,7 +115,7 @@ brin		77	18	38	0	0	18	3	8	0	0
 gin		59	29	22	0	0	1	7	32	0	0
 gist		84	2	19	4	0	46	13	0	0	0
 spgist		41	2	11	0	0	27	1	1	0	0
-privileges		1402	198	836	17	62	227	62	118	39	0
+privileges		1402	196	836	17	62	229	62	117	39	0
 init_privs		4	0	0	0	0	0	4	0	0	0
 security_label		28	4	20	1	0	3	0	0	0	0
 collate		146	1	43	0	0	97	5	0	3	0
@@ -142,7 +142,7 @@ dbsize		25	0	25	0	0	0	0	0	0	0
 merge		572	330	68	2	6	149	17	203	0	0
 misc_functions		150	5	84	0	0	15	46	2	6	0
 sysviews		29	4	2	0	0	0	23	0	0	0
-tsrf		74	31	32	2	2	0	7	6	0	0
+tsrf		74	32	32	2	1	0	7	6	0	0
 tid		41	16	15	0	0	6	4	0	0	0
 tidscan		49	9	5	7	0	0	28	2	0	0
 tidrangescan		55	8	2	12	0	0	33	2	0	0
@@ -203,14 +203,14 @@ domain		482	11	97	4	0	364	6	1	4	0
 rangefuncs		428	47	77	36	0	244	24	20	0	0
 prepare		33	0	18	0	0	7	8	0	0	0
 conversion		65	16	14	0	0	32	3	0	3	0
-truncate		193	46	12	0	1	134	0	17	0	0
-alter_table		1778	550	281	27	3	847	70	291	85	0
+truncate		193	46	12	0	0	135	0	17	0	0
+alter_table		1778	549	280	27	3	849	70	289	85	0
 sequence		261	161	39	12	5	42	2	6	4	0
 polymorphism		423	16	145	1	2	255	4	8	3	0
 rowtypes		294	36	108	0	1	129	20	44	0	0
 returning		149	24	14	1	0	86	24	22	1	0
 largeobject		127	13	2	0	0	103	9	0	27	0
-with		307	124	95	10	2	60	16	135	1	0
+with		307	127	95	9	0	60	16	135	1	0
 xml		272	3	206	0	0	55	8	0	10	0
 rowtypes_alter		495	93	195	7	8	186	6	14	2	0
 partition_join		640	0	60	1	0	441	138	0	0	0
@@ -223,7 +223,7 @@ partition_info		73	3	45	0	0	17	8	1	0	0
 tuplesort		108	21	16	28	0	27	16	3	1	0
 explain		60	4	18	0	0	38	0	1	0	0
 memoize		87	11	30	0	0	39	7	0	0	0
-stats		475	120	154	3	0	48	150	33	66	1
+stats		475	120	153	3	0	48	151	33	66	1
 predicate		42	15	1	0	0	4	22	0	0	0
 numa		2	0	1	0	0	0	1	0	3	1
 attribute_version		107	11	26	11	2	49	8	1	4	0

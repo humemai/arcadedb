@@ -17,13 +17,8 @@ horology	660	22008	22007	other_error_code	SELECT to_timestamp('0.-2147483648', '
 create_table	46	42P07	42601	other_error_code	CREATE TABLE as_select1 AS EXECUTE select1;
 create_view	138	42P16	3F000	other_error_code	CREATE VIEW temp_view_test.v3_temp AS SELECT * FROM temp_table;
 constraints	774	55000	00000	other_accepted	alter table cnn_pk add primary key (a);
-typed_table	18	42809	00000	typed_table	ALTER TABLE persons ADD COLUMN comment text;
-typed_table	19	42809	00000	typed_table	ALTER TABLE persons DROP COLUMN name;
-typed_table	20	42809	00000	typed_table	ALTER TABLE persons RENAME COLUMN id TO num;
-typed_table	21	42809	42703	typed_table	ALTER TABLE persons ALTER COLUMN name TYPE varchar;
 select_into	116	0A000	42601	other_error_code	CREATE VIEW foo AS SELECT 1 INTO int4_tbl;
 case	72	22012	00000	constant_division	SELECT CASE WHEN i > 100 THEN 1/0 ELSE 0 END FROM case_tbl;
-join	2691	00000	00000	set_returning_in_select	select d.* from d left join\n  (select distinct on (id) id, generate_series(1, 2) as g from b order by id) s\n  on d.a = s.id\n  order by 1, 2;
 join	4065	42P09	42712	other_error_code	select * from\n  int8_tbl x cross join (int4_tbl x cross join lateral (select x.f1) ss);
 transactions	287	22012	34000	cursor_missing	FETCH 10 FROM c;
 transactions	290	55000	34000	cursor_missing	FETCH 10 FROM c;
@@ -104,7 +99,6 @@ merge	143	42501	00000	privileges	MERGE INTO target\nUSING source2\nON target.tid
 merge	152	42501	00000	privileges	MERGE INTO target2\nUSING source\nON target2.tid = source.sid\nWHEN MATCHED THEN\n\tDELETE;
 merge	158	42501	00000	privileges	MERGE INTO target2\nUSING source\nON target2.tid = source.sid\nWHEN NOT MATCHED THEN\n\tINSERT DEFAULT VALUES;
 merge	341	23505	42804	other_error_code	MERGE INTO target t\nUSING source AS s\nON t.tid = s.sid\nWHEN NOT MATCHED THEN\n  INSERT VALUES (4, NULL);
-tsrf	138	00000	00000	set_returning_in_select	SELECT DISTINCT ON (a) a, b, generate_series(1,3) g\nFROM (VALUES (3, 2), (3,1), (1,1), (1,4), (5,3), (5,1)) AS t(a, b)\nORDER BY a, b DESC;
 tsrf	153	00000	00000	other_rows	SELECT DISTINCT ON (g) a, b, generate_series(1,3) g\nFROM (VALUES (3, 2), (3,1), (1,1), (1,4), (5,3), (5,1)) AS t(a, b);
 create_role	119	42501	00000	privileges	DROP INDEX tenant_idx;
 create_role	120	42501	00000	privileges	ALTER TABLE tenant_table ADD COLUMN t text;
@@ -126,7 +120,6 @@ alter_column_type	219	0A000	00000	dependency_check	alter table at_tab1 alter col
 alter_column_type	225	0A000	00000	dependency_check	alter table at_tab1 alter column b type text;
 alter_column_type	311	0A000	00000	dependency_check	alter table at_tab1 alter column b type text;
 jsonb	1340	42804	42883	other_error_code	select ('[1, "2", null]'::jsonb)[1.0];
-truncate	235	42P01	00000	other_accepted	SELECT nextval('truncate_a_id1');
 alter_table	175	0A000	00000	dependency_check	ALTER TABLE attmp ADD COLUMN b int4 DEFAULT 100;
 alter_table	1714	0A000	00000	dependency_check	alter table at_tab1 alter column b type varchar;
 alter_table	1718	0A000	00000	dependency_check	alter table at_tab1 alter column b type varchar;
@@ -138,8 +131,6 @@ sequence	395	42501	22023	sequence_values	ALTER SEQUENCE sequence_test2 START WIT
 polymorphism	656	42804	42883	catalog_function_args	select * from array_in('{1,2,3}','int4'::regtype,-1);
 polymorphism	657	0A000	42883	catalog_function_args	select anyrange_in('[10,20)','int4range'::regtype,-1);
 rowtypes	59	0A000	00000	dependency_check	alter table fullname add column suffix text default '';
-with	1073	42804	00000	recursive_shape	WITH RECURSIVE foo(i) AS\n   (SELECT i::numeric(3,0) FROM (VALUES(1),(2)) t(i)\n   UNION ALL\n   SELECT (i+1)::numeric(10,0) FROM foo WHERE i < 10)\nSELECT * FROM foo;
-with	1218	00000	00000	recursive_shape	WITH RECURSIVE\n  tab(id_key,link) AS (VALUES (1,17), (2,17), (3,17), (4,17), (6,17), (5,17)),\n  iter (id_key, row_type, link) AS (\n      SELECT 0, 'base', 17\n    UNION (\n      WITH remaining(id_key, row_type, link, min) AS (\n        SELECT tab.id_key, 'true'::text, iter.link, MIN(tab.id_key) OVER ()\n        FROM tab INNER JOIN iter USING (link)\n        WHERE tab.id_key > iter.id_key\n      ),\n      first_remaining AS (\n        SELECT id_key, row_type, link\n        FROM remaining\n        WHERE id_key=min\n      ),\n      effect AS (\n        SELECT tab.id_key, 'new'::text, tab.link\n        FROM first_remaining e INNER JOIN tab ON e.id_key=tab.id_key\n        WHERE e.row_type = 'false'\n      )\n      SELECT * FROM first_remaining\n      UNION ALL SELECT * FROM effect\n    )\n  )\nSELECT * FROM iter;
 rowtypes_alter	30	22P07	34000	cursor_missing	FETCH ALL FROM rta_cur;
 rowtypes_alter	40	22P07	34000	cursor_missing	FETCH ALL FROM rta_cur;
 rowtypes_alter	74	22P07	34000	cursor_missing	FETCH NEXT FROM rta_cur;
