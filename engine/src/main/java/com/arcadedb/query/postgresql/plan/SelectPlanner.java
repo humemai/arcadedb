@@ -1589,14 +1589,17 @@ public class SelectPlanner {
 
   /** A subquery in {@code FROM}: its answer is read once, and its columns carry the alias as their relation. */
   private RelationSource planDerived(final TableReference.Subquery reference) {
+    final int roundReads = reads.roundReads;
     final QueryPlan plan = planQuery(reference.query(), false);
     final String relation = derivedName(reference);
     final List<String> names = columnNames(plan, reference.columns(), "table \"" + relation + "\"");
     final List<RelationSource.Field> fields = new ArrayList<>();
     for (int i = 0; i < names.size(); i++)
       fields.add(passedOn(relation, names.get(i), plan.outputTypes().get(i), plan.columns().get(i).typeName(), plan, i));
-    return new MaterializedSource(new MaterializedSource.Materialization(plan, joinMemoryCap, "a derived table"), fields,
-        "SCAN SUBQUERY " + relation);
+    final MaterializedSource.Materialization kept = new MaterializedSource.Materialization(plan, joinMemoryCap, "a derived table");
+    // inside the recursive term of a recursive query, a derived table that reads the rows of the round is read again each round
+    markIfReadingARound(kept, roundReads);
+    return new MaterializedSource(kept, fields, "SCAN SUBQUERY " + relation);
   }
 
   /**

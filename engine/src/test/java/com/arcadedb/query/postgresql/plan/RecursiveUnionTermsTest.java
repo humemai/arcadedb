@@ -139,4 +139,15 @@ class RecursiveUnionTermsTest extends TestHelper {
            SELECT (i+1)::numeric(10,0) FROM foo WHERE i < 3)
         SELECT * FROM foo ORDER BY i""")).containsExactly("1", "2", "2", "3", "3");
   }
+
+  @Test
+  void aDerivedTableInTheRecursiveTermReadsEachRound() {
+    for (final String step : List.of("SELECT n+1 FROM (SELECT n FROM t) AS d WHERE n < 3", """
+        WITH a AS (SELECT n + 1 AS n FROM (SELECT n FROM t) AS d WHERE n < 3)
+        SELECT n FROM a""")) {
+      for (final String union : List.of("UNION", "UNION ALL"))
+        assertThat(rows("WITH RECURSIVE t(n) AS (SELECT 1 " + union + " (" + step + ")) SELECT n FROM t ORDER BY n")).as(union + step)
+            .containsExactly("1", "2", "3");
+    }
+  }
 }
