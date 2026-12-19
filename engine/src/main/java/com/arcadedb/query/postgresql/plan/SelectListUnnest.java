@@ -66,6 +66,9 @@ final class SelectListUnnest {
   static SelectStatement rewrite(final SelectStatement select) {
     if (select.items().stream().noneMatch(SelectListUnnest::isUnnest))
       return select;
+    final SelectStatement distinctFirst = distinctOnFirst(select);
+    if (distinctFirst != null)
+      return distinctFirst;
     final List<Expression> computed = Stream.concat(Stream.concat(select.items().stream()
         .filter(SelectItem.Projection.class::isInstance).map(item -> ((SelectItem.Projection) item).expression()),
         select.orderBy().stream().map(SortItem::expression)), select.distinctOn().stream()).toList();
@@ -119,6 +122,83 @@ final class SelectListUnnest {
         false));
     return new SelectStatement(select.position(), select.distinct(), select.distinctOn(), items, from, select.where(),
         select.groupBy(), select.having(), select.orderBy(), select.limit(), select.offset());
+  }
+
+  /**
+   * {@code DISTINCT ON} with an {@code ORDER BY} that names no call: PostgreSQL drops the rows before it expands the calls, so each
+   * kept row gives all its values of the call (fork issue #554). The statement becomes the query without the calls, which keeps
+   * the rows, and an outer query that expands the call over the arguments that the inner one hands up. {@code null} when this does
+   * not hold: a call that a key names, a {@code DISTINCT ON} without {@code ORDER BY} (PostgreSQL sorts by the calls as well, so
+   * the first row of a group has the first value of the call), grouping, a star, or two items with the same output name.
+   */
+  private static SelectStatement distinctOnFirst(final SelectStatement select) {
+    if (select.distinctOn().isEmpty() || select.orderBy().isEmpty() || !select.groupBy().isEmpty() || select.having() != null)
+      return null;
+    final List<SelectItem> items = new ArrayList<>();
+    final List<SelectItem> arguments = new ArrayList<>();
+    final List<SelectItem> outer = new ArrayList<>();
+    final java.util.Set<String> names = new java.util.HashSet<>();
+    final SourcePosition position = select.position();
+    final Name source = new Name(position, "distinct on (select list)", true);
+    for (int i = 0; i < select.items().size(); i++) {
+      final SelectItem item = select.items().get(i);
+      if (!(item instanceof SelectItem.Projection projection))
+        return null;
+      if (!isUnnest(item)) {
+        final String name = projection.alias() != null ? projection.alias().value() : SelectPlanner.outputName(projection.expression());
+        if (name == null || !names.add(name) || containsCall(projection.expression()))
+          return null;
+        items.add(item);
+        outer.add(new SelectItem.Projection(projection.position(),
+            new Expression.ColumnRef(position, List.of(source), new Name(position, name, true)), new Name(position, name, true)));
+        continue;
+      }
+      final Expression.FunctionCall call = (Expression.FunctionCall) projection.expression();
+      final int place = i + 1;
+      for (final Expression key : select.distinctOn())
+        if (names(key, outputName(projection, call), place))
+          return null;
+      for (final SortItem key : select.orderBy())
+        if (names(key.expression(), outputName(projection, call), place))
+          return null;
+      items.add(new SelectItem.Projection(projection.position(), new Expression.IntegerLiteral(position, java.math.BigInteger.ZERO),
+          new Name(position, "distinct on (select list) slot " + place, true)));
+      final List<Expression> references = new ArrayList<>();
+      for (final Expression argument : isWholeCall(call) ? call.args() : List.of(call.args().get(0))) {
+        final Name hidden = new Name(position, "distinct on (select list) argument " + (arguments.size() + 1), true);
+        arguments.add(new SelectItem.Projection(projection.position(), argument, hidden));
+        references.add(new Expression.ColumnRef(position, List.of(source), hidden));
+      }
+      outer.add(new SelectItem.Projection(projection.position(),
+          new Expression.FunctionCall(call.position(), call.name(), references, false, false), projection.alias()));
+    }
+    // the hidden columns come last, so that the places of the select list that ORDER BY and DISTINCT ON write stay what they are
+    items.addAll(arguments);
+    final SelectStatement query = new SelectStatement(position, false, select.distinctOn(), items, select.from(), select.where(),
+        select.groupBy(), null, select.orderBy(), null, null);
+    final SelectStatement expanded = new SelectStatement(position, false, List.of(), outer,
+        List.of(new TableReference.Subquery(position, query, source, List.of())), null, List.of(), null, List.of(), select.limit(),
+        select.offset());
+    return rewrite(expanded);
+  }
+
+  /** The name that the output column of a call has: its alias, or the name of the function. */
+  private static Name outputName(final SelectItem.Projection projection, final Expression.FunctionCall call) {
+    return projection.alias() != null ? projection.alias()
+        : new Name(call.position(), isWholeCall(call) ? functionName(call) : "unnest", false);
+  }
+
+  /** Whether the key of {@code ORDER BY} or {@code DISTINCT ON} is the select item at the place, by alias or number, or has a call. */
+  private static boolean names(final Expression key, final Name alias, final int place) {
+    return key instanceof Expression.IntegerLiteral ordinal && ordinal.value().intValue() == place
+        || alias != null && key instanceof Expression.ColumnRef ref && ref.qualifier().isEmpty() && sameName(ref.column(), alias)
+        || containsCall(key);
+  }
+
+  private static boolean containsCall(final Expression expression) {
+    if (expression instanceof Expression.FunctionCall call && (isWholeCall(call) || "unnest".equals(functionName(call))))
+      return true;
+    return ExpressionCompiler.children(expression).stream().anyMatch(SelectListUnnest::containsCall);
   }
 
   /** Whether the item is a plain call of {@code unnest} with one argument, the only form a select list has. */
