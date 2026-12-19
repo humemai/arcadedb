@@ -19,6 +19,7 @@
 package com.arcadedb.query.postgresql.corpus;
 
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.query.postgresql.eval.PgInfinity;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
@@ -58,6 +59,9 @@ public final class Values {
   public static Object normalize(final Object value) {
     if (value == null)
       return null;
+    // an infinity is the extreme value of the engine API, and the word that PostgreSQL writes for it (fork issue #670)
+    if (PgInfinity.isInfinite(value))
+      return PgInfinity.text(PgInfinity.sign(value));
     if (value instanceof Boolean)
       return value;
     if (value instanceof BigDecimal)

@@ -98,6 +98,16 @@ class InfinityTypeTest extends TestHelper {
       {"SELECT (extract(dow FROM '-infinity'::date) IS NULL)::text AS v", "true"},
       {"SELECT date_trunc('day', 'infinity'::timestamp)::text AS v", "infinity"},
       {"SELECT date_trunc('year', '-infinity'::timestamptz)::text AS v", "-infinity"},
+      {"SELECT date_trunc('week', timestamp 'infinity')::text AS v", "infinity"},
+      {"SELECT date_trunc('week', timestamptz '-infinity')::text AS v", "-infinity"},
+      {"SELECT date_trunc('week', date 'infinity')::text AS v", "infinity"},
+      {"SELECT date_trunc('microseconds', timestamp 'infinity')::text AS v", "infinity"},
+      {"SELECT (extract(timezone_hour FROM timestamp 'infinity') IS NULL)::text AS v", "true"},
+      {"SELECT ((timestamp '-infinity', timestamp '2020-01-01') OVERLAPS (timestamp '2019-01-01', timestamp '2021-01-01'))::text AS v", "true"},
+      {"SELECT ((timestamp '2020-01-01', timestamp 'infinity') OVERLAPS (timestamp '2019-01-01', timestamp '2021-01-01'))::text AS v", "true"},
+      {"SELECT ((timestamptz '-infinity', timestamptz 'infinity') OVERLAPS (timestamptz '2019-01-01', timestamptz '2021-01-01'))::text AS v", "true"},
+      {"SELECT ((date '-infinity', date 'infinity') OVERLAPS (date '2019-01-01', date '2021-01-01'))::text AS v", "true"},
+      {"SELECT ((timestamp '2020-01-01', interval '1 day') OVERLAPS (timestamp 'infinity', timestamp 'infinity'))::text AS v", "false"},
       {"SELECT date_trunc('month', '-infinity'::date)::text AS v", "-infinity"},
       {"SELECT ('infinity'::timestamptz AT TIME ZONE 'Asia/Tokyo')::text AS v", "infinity"},
       {"SELECT ('-infinity'::timestamp AT TIME ZONE 'Asia/Tokyo')::text AS v", "-infinity"},
@@ -145,7 +155,18 @@ class InfinityTypeTest extends TestHelper {
       {"SELECT 'infinity'::date::int AS v", "42846", "cannot cast type date to integer"},
       {"SELECT date_bin('1 day', '2020-01-02'::timestamp, 'infinity'::timestamp) AS v", "22008", "origin out of range"},
       {"SELECT age('infinity'::timestamp, 'infinity'::timestamp) AS v", "22008", "interval out of range"},
-      {"SELECT date_trunc('timezone', 'infinity'::timestamp) AS v", "0A000", "unit \"timezone\" not supported for type timestamp without time zone"}
+      {"SELECT date_trunc('timezone', 'infinity'::timestamp) AS v", "0A000", "unit \"timezone\" not supported for type timestamp without time zone"},
+      // a name that is no field is refused for an infinity as for every value (fork issue #670)
+      {"SELECT extract(microsec FROM date 'infinity') AS v", "22023", "unit \"microsec\" not recognized for type date"},
+      {"SELECT extract(ago FROM timestamptz '-infinity') AS v", "22023", "unit \"ago\" not recognized for type timestamp with time zone"},
+      {"SELECT date_part('xyz', date 'infinity') AS v", "22023", "unit \"xyz\" not recognized for type timestamp without time zone"},
+      {"SELECT date_part('ago', timestamp 'infinity') AS v", "22023", "unit \"ago\" not recognized for type timestamp without time zone"},
+      {"SELECT date_trunc('ago', timestamp 'infinity') AS v", "22023", "unit \"ago\" not recognized for type timestamp without time zone"},
+      {"SELECT date_trunc('ago', timestamptz 'infinity') AS v", "22023", "unit \"ago\" not recognized for type timestamp with time zone"},
+      {"SELECT date_trunc('microsec', timestamp '-infinity') AS v", "22023", "unit \"microsec\" not recognized for type timestamp without time zone"},
+      {"SELECT date_trunc('ago', date 'infinity') AS v", "22023", "unit \"ago\" not recognized for type timestamp with time zone"},
+      {"SELECT extract(hour FROM date 'infinity') AS v", "0A000", "unit \"hour\" not supported for type date"},
+      {"SELECT extract(timezone FROM date '-infinity') AS v", "0A000", "unit \"timezone\" not supported for type date"}
   };
 
   @AfterEach
