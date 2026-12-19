@@ -668,11 +668,13 @@ final class RegressRun {
     if (normalized.startsWith("alter sequence") && normalized.contains(" owned by "))
       for (int i = 0; i + 1 < tokens.size(); i++)
         if (tokens.get(i).is("sequence")) {
-          for (int j = i + 1; j < tokens.size(); j++)
-            if (tokens.get(j).name() != null && !tokens.get(j).is("if") && !tokens.get(j).is("exists")) {
-              result.lost.put(tokens.get(j).name(), cause);
-              break;
-            }
+          // the last name before OWNED: a schema qualifier comes before the name of the sequence
+          String name = null;
+          for (int j = i + 1; j < tokens.size() && !tokens.get(j).is("owned"); j++)
+            if (tokens.get(j).name() != null && !tokens.get(j).is("if") && !tokens.get(j).is("exists"))
+              name = tokens.get(j).name();
+          if (name != null)
+            result.lost.put(name, cause);
           break;
         }
     // an event trigger that PostgreSQL has and the language has not: DDL statements may answer otherwise
