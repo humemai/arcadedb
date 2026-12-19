@@ -463,7 +463,7 @@ final class RegressRun {
               new Line(file, send.line(), judgement.verdict(), serverState, state, judgement.reason(), "", onCopy, sql));
       }
     }
-    noteNotCarriedOut(send, tokens, word, expected, result, others, database.others(), database);
+    noteNotCarriedOut(send, tokens, word, expected, result, others, database.others(), database, subject);
     // the transaction block has ended: its cursors are closed
     if (database.transactionState() == 'I') {
       result.lost.remove(OPEN_CURSOR);
@@ -595,6 +595,17 @@ final class RegressRun {
     return answer == null || answer.failed() || answer.rows().isEmpty() ? 0 : Integer.parseInt(String.valueOf(answer.rows().get(0).get(0)));
   }
 
+  /** Takes the event triggers off the list that PostgreSQL does not hold any more: a ROLLBACK took back their CREATE. */
+  private static void forgetRolledBackEventTriggers(final RegressDatabase database, final FileResult result) {
+    final RegressSubject.Answer held = database.peek("SELECT evtname::text FROM pg_event_trigger");
+    if (held == null || held.failed())
+      return;
+    final Set<String> names = new HashSet<>();
+    for (final List<Object> row : held.rows())
+      names.add(String.valueOf(row.get(0)));
+    result.lost.keySet().removeIf(name -> name.startsWith(EVENT_TRIGGER) && !names.contains(name.substring(EVENT_TRIGGER.length())));
+  }
+
   private static final java.util.regex.Pattern TYPE_MODIFIER_WRITTEN = java.util.regex.Pattern
       .compile("\\b(?:timestamp|timestamptz|time|timetz|interval) \\( ?\\d+ ?\\)");
   private static final Set<String> DDL = Set.of("alter", "drop", "create", "comment", "reindex", "cluster", "refresh", "vacuum",
@@ -606,11 +617,14 @@ final class RegressRun {
    */
   private static void noteNotCarriedOut(final RegressPsql.Send send, final List<RegressSql.Token> tokens, final String word,
       final RegressSubject.Answer expected, final FileResult result, final Map<String, RegressDatabase.OtherRelation> before,
-      final Map<String, RegressDatabase.OtherRelation> after, final RegressDatabase database) {
+      final Map<String, RegressDatabase.OtherRelation> after, final RegressDatabase database, final RegressSubject subject) {
     if (expected.failed())
       return;
     final String normalized = RegressSql.normalized(tokens);
     // a trigger that PostgreSQL dropped is no longer there
+    // a trigger that PostgreSQL rolled back is no longer there either: what the server holds now decides (fork issue #673)
+    if ((word.equals("rollback") || word.equals("abort")) && result.lost.keySet().stream().anyMatch(name -> name.startsWith(EVENT_TRIGGER)))
+      forgetRolledBackEventTriggers(database, result);
     if (normalized.startsWith("drop event trigger")) {
       for (int i = 0; i < tokens.size(); i++)
         if (tokens.get(i).is("trigger"))
@@ -632,7 +646,8 @@ final class RegressRun {
     if (carried) {
       if (word.equals("drop"))
         for (final RegressDatabase.OtherRelation relation : changed)
-          if (!after.containsKey(relation.key())) {
+          // a sequence that the side under test still holds stays noted: its owner column went with the table on PostgreSQL only
+          if (!after.containsKey(relation.key()) && !subject.holds(relation)) {
             result.lost.remove(relation.key());
             result.lost.remove(relation.name());
           }
@@ -648,6 +663,18 @@ final class RegressRun {
       into.put(relation.key(), cause);
       into.put(relation.name(), cause);
     }
+    // a sequence that the language was told to give to a column of a table: it refused, and PostgreSQL drops the sequence with
+    // the table, the language does not (fork issue #673)
+    if (normalized.startsWith("alter sequence") && normalized.contains(" owned by "))
+      for (int i = 0; i + 1 < tokens.size(); i++)
+        if (tokens.get(i).is("sequence")) {
+          for (int j = i + 1; j < tokens.size(); j++)
+            if (tokens.get(j).name() != null && !tokens.get(j).is("if") && !tokens.get(j).is("exists")) {
+              result.lost.put(tokens.get(j).name(), cause);
+              break;
+            }
+          break;
+        }
     // an event trigger that PostgreSQL has and the language has not: DDL statements may answer otherwise
     if (normalized.startsWith("create event trigger"))
       for (int i = 0; i + 1 < tokens.size(); i++)

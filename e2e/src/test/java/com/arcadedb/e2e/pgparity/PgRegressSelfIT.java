@@ -44,7 +44,7 @@ class PgRegressSelfIT {
   private static final String FILE       = "self_test";
   private static final int    STATEMENTS = 27;
   private static final String RULES      = "self_test_rules";
-  private static final int    RULE_STATEMENTS = 134;
+  private static final int    RULE_STATEMENTS = 147;
   private static final String SETUP = "self_test_setup";
 
   private static RegressServer first;
@@ -317,6 +317,20 @@ class PgRegressSelfIT {
     assertBlocked(line(result, "DROP TABLE pinned"), "open cursor");
     // a temporary table that the language refused hides a table of the same name on PostgreSQL only: the DROP takes the other one
     assertBlocked(startingWith(result, "DROP TABLE shadowed"), "shadowed");
+    // a sequence that the language was refused to give to a column stays after the DROP TABLE that took it on PostgreSQL (fork issue #673)
+    assertBlocked(line(result, "owned_gone"), "owned_seq");
+    // a table of the language whose default PostgreSQL changed, and the language did not: the copy has the new one (fork issue #673)
+    assertBlocked(line(result, "kept_default_text"), "kept_default");
+  }
+
+  /** An event trigger that PostgreSQL rolled back is not held against a later wrong answer (fork issue #673). */
+  @Test
+  void anEventTriggerThatWasRolledBackHidesNothing() throws Exception {
+    final RegressRun.FileResult result = run(RULES, RULE_STATEMENTS, () -> new Planted(new RegressArcade(30),
+        "after_evt_rollback", (real, send) -> new RegressSubject.Answer(null, null, List.of(), 0, null, null, false)));
+
+    assertThat(line(result, "after_evt_rollback").verdict()).as(RegressReport.line(line(result, "after_evt_rollback")))
+        .isEqualTo(RegressJudge.Verdict.WRONG);
   }
 
   /** A wrong answer of a statement that names the type modifier of a column that the copy of its table lacks is not judged. */
@@ -420,6 +434,11 @@ class PgRegressSelfIT {
     @Override
     public Set<String> rebuiltByHarness() {
       return real.rebuiltByHarness();
+    }
+
+    @Override
+    public boolean holds(final RegressDatabase.OtherRelation relation) {
+      return real.holds(relation);
     }
 
     @Override

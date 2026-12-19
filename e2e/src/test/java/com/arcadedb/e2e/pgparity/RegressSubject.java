@@ -105,6 +105,15 @@ interface RegressSubject extends AutoCloseable {
       return new Shape(columns, keys);
     }
 
+    /** The default of each column that has one, as {@code information_schema.columns.column_default} shows it, by column. */
+    static Map<String, String> defaults(final Function<String, List<String[]>> query, final String schema, final String table) {
+      final Map<String, String> defaults = new LinkedHashMap<>();
+      for (final String[] row : query.apply("SELECT column_name, column_default FROM information_schema.columns WHERE table_schema = "
+          + literal(schema) + " AND table_name = " + literal(table) + " AND column_default IS NOT NULL ORDER BY ordinal_position"))
+        defaults.put(row[0], row[1]);
+      return defaults;
+    }
+
     private static String literal(final String value) {
       return "'" + value.replace("'", "''") + "'";
     }
@@ -143,6 +152,11 @@ interface RegressSubject extends AutoCloseable {
 
   /** @return the shape of the table on this side, {@code null} when it has no such table */
   Shape shape(RegressDatabase.Table table);
+
+  /** @return whether this side still holds the relation, which the reference dropped (a sequence its owner column took along) */
+  default boolean holds(final RegressDatabase.OtherRelation relation) {
+    return false;
+  }
 
   /** @return the rows of the table on this side in the normal form of the comparison, {@code null} when it has no such table */
   List<List<Object>> rows(RegressDatabase.Table table);

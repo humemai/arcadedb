@@ -344,10 +344,11 @@ final class RegressDatabase implements AutoCloseable {
     for (final String[] row : select("SELECT c.oid::text, n.nspname::text, c.relname::text, (c.relpersistence = 't')::text, "
         + "(c.relkind = 'p' OR c.relispartition OR EXISTS (SELECT 1 FROM pg_inherits i WHERE i.inhrelid = c.oid "
         + "OR i.inhparent = c.oid))::text, a.attname::text, t.typname::text, format_type(a.atttypid, a.atttypmod), "
-        + "a.attnotnull::text, (a.atthasdef OR a.attidentity <> '' OR a.attgenerated <> '')::text FROM pg_class c "
+        + "a.attnotnull::text, (a.atthasdef OR a.attidentity <> '' OR a.attgenerated <> '')::text, pg_get_expr(d.adbin, d.adrelid) FROM pg_class c "
         + "JOIN pg_namespace n ON n.oid = c.relnamespace "
         + "LEFT JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped "
-        + "LEFT JOIN pg_type t ON t.oid = a.atttypid WHERE " + USER_TABLES + " ORDER BY n.nspname, c.relname, a.attnum"))
+        + "LEFT JOIN pg_type t ON t.oid = a.atttypid LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum "
+        + "WHERE " + USER_TABLES + " ORDER BY n.nspname, c.relname, a.attnum"))
       columns.computeIfAbsent(row[0], oid -> new ArrayList<>()).add(row);
 
     final Map<String, List<String[]>> rules = new HashMap<>();
@@ -371,8 +372,7 @@ final class RegressDatabase implements AutoCloseable {
       rules.computeIfAbsent(row[0], oid -> new ArrayList<>()).add(row);
 
     final List<String[]> besideTables = select("SELECT n.nspname::text, c.relname::text, (c.relpersistence = 't')::text, "
-        + "c.relkind::text, CASE WHEN c.relkind = 'S' THEN coalesce((SELECT s.last_value::text FROM pg_sequences s "
-        + "WHERE s.schemaname = n.nspname AND s.sequencename = c.relname), '-') ELSE '' END "
+        + "c.relkind::text, CASE WHEN c.relkind = 'S' THEN coalesce(pg_sequence_last_value(c.oid)::text, '-') ELSE '' END "
         + "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
         + "WHERE c.relkind IN ('v', 'm', 'f', 'S', 't') AND n.nspname NOT IN ('pg_catalog', 'information_schema') "
         + "AND n.nspname !~ '^pg_toast_temp' AND (n.nspname !~ '^pg_temp' OR n.oid = pg_my_temp_schema()) ORDER BY 1, 2");
@@ -412,7 +412,7 @@ final class RegressDatabase implements AutoCloseable {
         if (row[5] == null)
           continue;
         of.add(new Column(row[5], row[6], row[7], "true".equals(row[8])));
-        signature.append('|').append(row[5]).append(' ').append(row[7]).append(' ').append(row[8]).append(' ').append(row[9]);
+        signature.append('|').append(row[5]).append(' ').append(row[7]).append(' ').append(row[8]).append(' ').append(row[9]).append(' ').append(row[10]);
         if ("true".equals(row[9]))
           writeLimits.add("a default, identity or generated column " + row[5]);
       }
@@ -510,12 +510,11 @@ final class RegressDatabase implements AutoCloseable {
    * {@code last_value}; the last is {@code null} while the sequence has given no value.
    */
   List<String[]> counters(final Table table) {
-    return probe(true, () -> select("SELECT a.attname::text, s.start_value::text, s.last_value::text FROM pg_class c "
+    return probe(true, () -> select("SELECT a.attname::text, s.seqstart::text, pg_sequence_last_value(q.oid)::text FROM pg_class c "
         + "JOIN pg_namespace n ON n.oid = c.relnamespace JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 "
         + "JOIN pg_depend d ON d.refclassid = 'pg_class'::regclass AND d.refobjid = c.oid AND d.refobjsubid = a.attnum "
         + "AND d.classid = 'pg_class'::regclass AND d.deptype IN ('a', 'i') "
-        + "JOIN pg_class q ON q.oid = d.objid AND q.relkind = 'S' JOIN pg_namespace m ON m.oid = q.relnamespace "
-        + "JOIN pg_sequences s ON s.schemaname = m.nspname AND s.sequencename = q.relname "
+        + "JOIN pg_class q ON q.oid = d.objid AND q.relkind = 'S' JOIN pg_sequence s ON s.seqrelid = q.oid "
         + "WHERE n.nspname = '" + table.schema().replace("'", "''") + "' AND c.relname = '" + table.name().replace("'", "''")
         + "' ORDER BY a.attnum"));
   }
@@ -526,8 +525,14 @@ final class RegressDatabase implements AutoCloseable {
    * what a session reserved, not what it was given.
    */
   List<String[]> sequenceValues() {
-    return probe(true, () -> select("SELECT sequencename::text, last_value::text FROM pg_sequences "
-        + "WHERE schemaname = 'public' AND last_value IS NOT NULL AND cache_size = 1 ORDER BY 1"));
+    return probe(true, () -> select("SELECT name, value FROM (SELECT q.relname::text AS name, pg_sequence_last_value(q.oid)::text AS value "
+        + "FROM pg_class q JOIN pg_namespace n ON n.oid = q.relnamespace JOIN pg_sequence s ON s.seqrelid = q.oid "
+        + "WHERE n.nspname = 'public' AND q.relkind = 'S' AND s.seqcache = 1 OFFSET 0) given WHERE value IS NOT NULL ORDER BY 1"));
+  }
+
+  /** The default of each column that has one, as {@code information_schema.columns.column_default} shows it, by column. */
+  Map<String, String> defaults(final Table table) {
+    return probe(true, () -> RegressSubject.Shape.defaults(this::select, table.schema(), table.name()));
   }
 
   /** The rows of the table in the normal form of the comparison. */
