@@ -80,8 +80,13 @@ final class RegressDatabase implements AutoCloseable {
       String fingerprint) implements Named {
   }
 
-  /** A relation that is no table. @param kind what it is, with its article: {@code a view} */
-  record OtherRelation(String key, String schema, String name, String kind) implements Named {
+  /**
+   * A relation that is no table.
+   *
+   * @param kind  what it is, with its article: {@code a view}
+   * @param state for a sequence the value it last gave, else empty: it changes when a statement draws from it
+   */
+  record OtherRelation(String key, String schema, String name, String kind, String state) implements Named {
   }
 
   /** The server refused a query of the harness. */
@@ -366,7 +371,9 @@ final class RegressDatabase implements AutoCloseable {
       rules.computeIfAbsent(row[0], oid -> new ArrayList<>()).add(row);
 
     final List<String[]> besideTables = select("SELECT n.nspname::text, c.relname::text, (c.relpersistence = 't')::text, "
-        + "c.relkind::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+        + "c.relkind::text, CASE WHEN c.relkind = 'S' THEN coalesce((SELECT s.last_value::text FROM pg_sequences s "
+        + "WHERE s.schemaname = n.nspname AND s.sequencename = c.relname), '-') ELSE '' END "
+        + "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
         + "WHERE c.relkind IN ('v', 'm', 'f', 'S', 't') AND n.nspname NOT IN ('pg_catalog', 'information_schema') "
         + "AND n.nspname !~ '^pg_toast_temp' AND (n.nspname !~ '^pg_temp' OR n.oid = pg_my_temp_schema()) ORDER BY 1, 2");
     final Set<String> temporary = new LinkedHashSet<>();
@@ -385,7 +392,7 @@ final class RegressDatabase implements AutoCloseable {
         case "f" -> "a foreign table";
         case "S" -> "a sequence";
         default -> "a TOAST table";
-      }));
+      }, row[4]));
     }
     others = relations;
     schemas = new LinkedHashSet<>(select("SELECT nspname::text FROM pg_namespace WHERE nspname !~ '^pg_' "

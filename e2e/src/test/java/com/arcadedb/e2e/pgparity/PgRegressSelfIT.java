@@ -44,7 +44,8 @@ class PgRegressSelfIT {
   private static final String FILE       = "self_test";
   private static final int    STATEMENTS = 27;
   private static final String RULES      = "self_test_rules";
-  private static final int    RULE_STATEMENTS = 99;
+  private static final int    RULE_STATEMENTS = 134;
+  private static final String SETUP = "self_test_setup";
 
   private static RegressServer first;
   private static RegressServer second;
@@ -55,7 +56,7 @@ class PgRegressSelfIT {
   static void start() throws Exception {
     regress = Files.createTempDirectory("pgregress-self");
     Files.createDirectories(regress.resolve("sql"));
-    for (final String file : List.of(FILE, RULES))
+    for (final String file : List.of(FILE, RULES, SETUP))
       Files.writeString(regress.resolve("sql").resolve(file + ".sql"),
           RegressOutOfScope.resource("/pgregress/" + file + ".sql"), StandardCharsets.UTF_8);
     first = RegressServer.start(null, 0);
@@ -68,7 +69,7 @@ class PgRegressSelfIT {
     for (final RegressServer server : new RegressServer[] { first, second, third })
       if (server != null)
         server.close();
-    for (final String file : List.of(FILE, RULES))
+    for (final String file : List.of(FILE, RULES, SETUP))
       Files.deleteIfExists(regress.resolve("sql").resolve(file + ".sql"));
     Files.deleteIfExists(regress.resolve("sql"));
     Files.deleteIfExists(regress);
@@ -289,6 +290,54 @@ class PgRegressSelfIT {
     // set-up; one whose set-up succeeded (a foreign key) is not blocked for that reason (fork issue #572)
     assertBlocked(line(result, "DROP TABLE sourced"), "create materialized view stored");
     assertThat(line(result, "DROP TABLE owner_ok").reason()).doesNotContain("the language refused the set-up");
+
+    // a type and a function that a setup file makes and the language refuses are not called on only one side (fork issue #617)
+    // where PostgreSQL's answer is an error and the language's is that the function does not exist; a call that PostgreSQL answers
+    // and the language refuses stays a refusal
+    assertBlocked(line(result, "calls_setup_range"), "setup_range");
+    assertBlocked(line(result, "calls_setup_fn"), "setup_fn");
+    assertThat(line(result, "refused_setup_fn").verdict()).as(RegressReport.line(line(result, "refused_setup_fn")))
+        .isEqualTo(RegressJudge.Verdict.REFUSED);
+    // a view that a blocked DROP left on the language, and a sequence that a blocked write advanced on PostgreSQL only
+    // (fork issues #630 and #637): the statement that PostgreSQL answers otherwise is blocked, with the earlier statement as the cause
+    assertBlocked(line(result, "DROP VIEW IF EXISTS dropped_view"), "a view");
+    assertBlocked(startingWith(result, "DROP VIEW dropped_view"), "dropped_view");
+    // a sequence that a blocked write advanced: since #667 the harness syncs the sequences, so the answer is the same on both sides
+    assertJudged(line(result, "next_shared"));
+    // a table that a refused ALTER changed beyond what the copy carries
+    assertBlocked(line(result, "ALTER COLUMN id DROP NOT NULL"), "replica identity");
+    // the copy of a table lacks the type modifier, and the statement names it (timestamp(2)): judged here, where the language
+    // answers as PostgreSQL does, and blocked in the next test, where its answer is wrong
+    assertJudged(line(result, "stamped_hit"));
+    // the copy lacks the check constraint: its name in information_schema, and an ALTER that PostgreSQL refuses because of it
+    assertBlocked(line(result, "check_clause"), "checked_named");
+    assertBlocked(line(result, "ALTER COLUMN a TYPE text"), "checked_named");
+    // an event trigger that only PostgreSQL has, and a cursor that a blocked call opened on PostgreSQL only
+    assertBlocked(line(result, "ALTER COLUMN b TYPE numeric"), "event trigger evt_rewrite");
+    assertBlocked(line(result, "DROP TABLE pinned"), "open cursor");
+    // a temporary table that the language refused hides a table of the same name on PostgreSQL only: the DROP takes the other one
+    assertBlocked(startingWith(result, "DROP TABLE shadowed"), "shadowed");
+  }
+
+  /** A wrong answer of a statement that names the type modifier of a column that the copy of its table lacks is not judged. */
+  @Test
+  void aWrongAnswerThatNamesATypeModifierOfACopyIsBlocked() throws Exception {
+    final RegressRun.FileResult result = run(RULES, RULE_STATEMENTS, () -> new Planted(new RegressArcade(30), "stamped_hit",
+        (real, send) -> new RegressSubject.Answer(List.of("stamped_hit"), List.of("int8"), List.of(List.of(0L)), -1, null, null,
+            false)));
+
+    assertBlocked(line(result, "stamped_hit"), "type modifier");
+  }
+
+  /** A wrong answer of a plain read on a table whose copy lacks a check constraint is still wrong: nothing hides it. */
+  @Test
+  void aPlantedWrongReadOnATableWithALackingCopyIsStillWrong() throws Exception {
+    final RegressRun.FileResult result = run(RULES, RULE_STATEMENTS, () -> new Planted(new RegressArcade(30), "planted_read",
+        (real, send) -> new RegressSubject.Answer(List.of("planted_read"), List.of("int4"), List.of(List.of(99)), -1, null, null,
+            false)));
+
+    assertThat(line(result, "planted_read").verdict()).as(RegressReport.line(line(result, "planted_read")))
+        .isEqualTo(RegressJudge.Verdict.WRONG);
   }
 
   private static RegressRun.Line startingWith(final RegressRun.FileResult result, final String word) {
@@ -336,6 +385,66 @@ class PgRegressSelfIT {
     @Override
     public void close() {
       real.close();
+    }
+
+    @Override
+    public void sync(final RegressDatabase reference, final Set<String> changed) {
+      real.sync(reference, changed);
+    }
+
+    @Override
+    public String blocked(final String table, final boolean write) {
+      return real.blocked(table, write);
+    }
+
+    @Override
+    public String blocked(final RegressDatabase.OtherRelation relation) {
+      return real.blocked(relation);
+    }
+
+    @Override
+    public String misplaced(final RegressDatabase.Table table) {
+      return real.misplaced(table);
+    }
+
+    @Override
+    public Set<String> differing(final RegressDatabase reference) {
+      return real.differing(reference);
+    }
+
+    @Override
+    public boolean copied(final String table) {
+      return real.copied(table);
+    }
+
+    @Override
+    public Set<String> rebuiltByHarness() {
+      return real.rebuiltByHarness();
+    }
+
+    @Override
+    public void connect(final String user) {
+      real.connect(user);
+    }
+
+    @Override
+    public void load(final String sql, final String data) {
+      real.load(sql, data);
+    }
+
+    @Override
+    public void timeZone(final String value) {
+      real.timeZone(value);
+    }
+
+    @Override
+    public boolean carriesOutSetup() {
+      return real.carriesOutSetup();
+    }
+
+    @Override
+    public void forget(final Set<String> tables) {
+      real.forget(tables);
     }
   }
 }

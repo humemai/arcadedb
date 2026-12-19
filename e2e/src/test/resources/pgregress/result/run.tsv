@@ -2,9 +2,9 @@ key	value
 side under test	arcadedb
 PostgreSQL	PostgreSQL 18.7 (Debian 18.7-1.pgdg13+5) on x86_64-pc-linux-gnu, compiled by gcc (Debian 14.2.0-19) 14.2.0, 64-bit
 regression files	REL_18_7, commit f5c41f6681c910b3f69951bf6fb97c6d74605d25
-engine	d92b1573ae7d400c4eaa79a8b6beb2fc953f1bbe
-CI run	https://github.com/humemai/arcadedb/actions/runs/49691491806
-date	2026-12-16T01:23:07.686482760Z
+engine	7951c94d461b4f96ddb40993a9e725fa5c3f15a8
+CI run	https://github.com/humemai/arcadedb/actions/runs/50493074091
+date	2026-12-19T13:32:42.234269961Z
 both sides, files	237
 both sides, statements	51598
 both sides, passed	46997

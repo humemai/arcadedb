@@ -29,7 +29,9 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.function.Supplier;
 import java.util.stream.Stream;
@@ -76,6 +78,23 @@ final class RegressRun {
     final Set<String> refusedSettings = new LinkedHashSet<>();
     /** The tables that a statement the server ran and the side under test refused with {@code 0A000} names, with that statement (fork issue #572). */
     final Map<String, String> refusedSetups = new LinkedHashMap<>();
+    /**
+     * The functions, procedures, aggregates, types and domains that a setup file made on PostgreSQL and that the language refused
+     * (fork issue #617). Unlike {@link #refusedDefinitions}, a statement that calls one is blocked only when it would be answered
+     * wrong: a call that PostgreSQL answers and the language refuses stays a refusal.
+     */
+    final Set<String> refusedSetupDefinitions = new HashSet<>();
+    /**
+     * What differs between the sides because a statement that PostgreSQL ran was not carried out by the language (blocked, out of
+     * scope, or refused): the relations that are no tables and that it made, dropped or changed, by name. A later statement that
+     * PostgreSQL answers otherwise than the language, because of what the earlier one left, is blocked with that statement as the
+     * cause (fork issue #637).
+     */
+    final Map<String, String> lost = new LinkedHashMap<>();
+    /** The sequences that a statement the language did not carry out advanced on PostgreSQL: an answer that differs in a value only. */
+    final Map<String, String> lostValues = new LinkedHashMap<>();
+    /** The cursors that PostgreSQL holds open in the block of the file. */
+    int openCursors;
     /** The tables that a {@code CREATE RULE} the server ran and the side under test refused names, with that statement (fork issue #619). */
     final Map<String, String> refusedRules = new LinkedHashMap<>();
 
@@ -220,6 +239,8 @@ final class RegressRun {
     final Set<String> catalogRelations = second.catalogRelations();
     final Set<String> serverFunctions = new HashSet<>();
     try (final RegressDatabase database = second.freshDatabase(); final RegressSubject subject = subjects.get()) {
+      // the definitions of the setup files that the server took: the side under test is asked for them once its tables are there
+      final List<RegressPsql.Send> defined = new ArrayList<>();
       for (final String before : setup(file)) {
         final Handler handler = plain(database, subject);
         drive(psql(before), database, new Handler() {
@@ -228,7 +249,18 @@ final class RegressRun {
             final String function = RegressOutOfScope.serverFunction(send.sql());
             if (function != null)
               serverFunctions.add(function);
-            return handler.statement(send, copyData);
+            final RegressDatabase.Executed executed = handler.statement(send, copyData);
+            final String normalized = RegressSql.normalized(RegressSql.tokens(send.sql()));
+            if (!executed.answer().failed() && DEFINES.matcher(normalized).find())
+              defined.add(send);
+            // a definition that a later DROP of the setup removed is not asked of the language
+            final java.util.regex.Matcher drops = DROPS.matcher(normalized);
+            if (!executed.answer().failed() && drops.find())
+              defined.removeIf(each -> {
+                final java.util.regex.Matcher made = DEFINES.matcher(RegressSql.normalized(RegressSql.tokens(each.sql())));
+                return made.find() && made.group(1).equals(drops.group(1));
+              });
+            return executed;
           }
 
           @Override
@@ -244,6 +276,16 @@ final class RegressRun {
       }
       database.changes();
       subject.sync(database, new LinkedHashSet<>(database.tables().keySet()));
+      // A function, procedure, aggregate, type or domain that a setup file makes and the language refuses is not there: a statement
+      // that calls it is blocked, as for one that the file itself makes (fork issue #617). What the language takes is there, as in
+      // the file. The statements run in the order of the setup, after the tables.
+      if (!subject.carriesOutSetup())
+        for (final RegressPsql.Send send : defined)
+          if (subject.execute(send, () -> "").failed()) {
+            final java.util.regex.Matcher defines = DEFINES.matcher(RegressSql.normalized(RegressSql.tokens(send.sql())));
+            if (defines.find())
+              result.refusedSetupDefinitions.add(defines.group(1));
+          }
 
       final RegressPsql psql = psql(file);
       drive(psql, database, new Handler() {
@@ -278,6 +320,8 @@ final class RegressRun {
       final FileResult result) {
     final String sql = send.sql();
     final List<RegressSql.Token> tokens = RegressSql.tokens(sql);
+    // a successful DROP takes the table off refusedSetups below, before the judgement: the judgement looks at what was there
+    final Map<String, String> setupsBefore = new LinkedHashMap<>(result.refusedSetups);
     final Map<String, RegressDatabase.Table> before = database.tables();
     final Map<String, RegressDatabase.OtherRelation> others = database.others();
     RegressOutOfScope.Entry entry = outOfScope.match(sql, catalogRelations, serverFunctions);
@@ -402,9 +446,28 @@ final class RegressRun {
           }
         }
         final RegressJudge.Judgement judgement = RegressJudge.judge(expected, actual, difference, keys);
+        // a wrong answer that rests on what an earlier statement left differing between the sides is not judged (fork issue #637)
+        final String lostReason = judgement.verdict() == RegressJudge.Verdict.WRONG && !actual.crashed()
+            ? dependsOnWhatIsLost(word, tokens, uses, writes, expected.failed(), serverState, actual.sqlState(), setupsBefore, database, subject, result)
+            : null;
         final String state = actual.sqlState() != null ? actual.sqlState() : actual.crashed() ? "-" : "00000";
-        result.lines.add(new Line(file, send.line(), judgement.verdict(), serverState, state, judgement.reason(), "", onCopy, sql));
+        if (lostReason != null) {
+          result.lines.add(new Line(file, send.line(), RegressJudge.Verdict.BLOCKED, serverState, "-", lostReason, "", false, sql));
+          // what the language did to its tables is not compared, so it must not stay: the next sync makes them as PostgreSQL has them
+          final Set<String> left = new LinkedHashSet<>(subject.touched());
+          left.addAll(uses);
+          left.addAll(writes);
+          subject.forget(left);
+        } else
+          result.lines.add(
+              new Line(file, send.line(), judgement.verdict(), serverState, state, judgement.reason(), "", onCopy, sql));
       }
+    }
+    noteNotCarriedOut(send, tokens, word, expected, result, others, database.others(), database);
+    // the transaction block has ended: its cursors are closed
+    if (database.transactionState() == 'I') {
+      result.lost.remove(OPEN_CURSOR);
+      result.openCursors = 0;
     }
     subject.sync(database, changed);
     if (result.lines.get(result.lines.size() - 1).verdict() == RegressJudge.Verdict.BLOCKED
@@ -418,6 +481,8 @@ final class RegressRun {
 
   private static final java.util.regex.Pattern DEFINES = java.util.regex.Pattern.compile(
       "^create (?:or replace )?(?:function|procedure|aggregate|type|domain) (?:[^ (]+ \\. )?\"?([^ \"(]+)\"?");
+  private static final java.util.regex.Pattern DROPS = java.util.regex.Pattern.compile(
+      "^drop (?:function|procedure|aggregate|type|domain) (?:if exists )?(?:[^ (]+ \\. )?\"?([^ \",(;]+)\"?");
   private static final java.util.regex.Pattern SETS_AN_ANSWER = java.util.regex.Pattern.compile(
       "^set (?:session |local )?(extra_float_digits|datestyle|intervalstyle|standard_conforming_strings|bytea_output"
           + "|escape_string_warning|lc_numeric|lc_time|lc_monetary|default_transaction_read_only|transaction_read_only"
@@ -518,6 +583,177 @@ final class RegressRun {
         return true;
     }
     return false;
+  }
+
+  /** The types of which the engine API keeps no precision: the copy of a column of one of them holds values as written. */
+  private static final Set<String> TYPE_MODIFIER = Set.of("timestamp", "timestamptz", "time", "timetz", "interval");
+  private static final String EVENT_TRIGGER = "event trigger ";
+  private static final String OPEN_CURSOR   = "open cursor";
+
+  private static int openCursors(final RegressDatabase database) {
+    final RegressSubject.Answer answer = database.peek("SELECT count(*) FROM pg_cursors");
+    return answer == null || answer.failed() || answer.rows().isEmpty() ? 0 : Integer.parseInt(String.valueOf(answer.rows().get(0).get(0)));
+  }
+
+  private static final java.util.regex.Pattern TYPE_MODIFIER_WRITTEN = java.util.regex.Pattern
+      .compile("\\b(?:timestamp|timestamptz|time|timetz|interval) \\( ?\\d+ ?\\)");
+  private static final Set<String> DDL = Set.of("alter", "drop", "create", "comment", "reindex", "cluster", "refresh", "vacuum",
+      "analyze");
+
+  /**
+   * Remembers the relations that a statement changed on PostgreSQL and the language did not carry out: it was blocked, out of
+   * scope, or refused (fork issue #637). A statement that both carried out and dropped a relation takes it off again.
+   */
+  private static void noteNotCarriedOut(final RegressPsql.Send send, final List<RegressSql.Token> tokens, final String word,
+      final RegressSubject.Answer expected, final FileResult result, final Map<String, RegressDatabase.OtherRelation> before,
+      final Map<String, RegressDatabase.OtherRelation> after, final RegressDatabase database) {
+    if (expected.failed())
+      return;
+    final String normalized = RegressSql.normalized(tokens);
+    // a trigger that PostgreSQL dropped is no longer there
+    if (normalized.startsWith("drop event trigger")) {
+      for (int i = 0; i < tokens.size(); i++)
+        if (tokens.get(i).is("trigger"))
+          for (int j = i + 1; j < tokens.size(); j++)
+            if (tokens.get(j).name() != null && !tokens.get(j).is("if") && !tokens.get(j).is("exists")) {
+              result.lost.remove(EVENT_TRIGGER + tokens.get(j).name());
+              break;
+            }
+    }
+    final Set<String> keys = new LinkedHashSet<>(before.keySet());
+    keys.addAll(after.keySet());
+    final List<RegressDatabase.OtherRelation> changed = new ArrayList<>();
+    for (final String key : keys)
+      if (!Objects.equals(before.get(key), after.get(key)))
+        changed.add(after.get(key) != null ? after.get(key) : before.get(key));
+    final RegressJudge.Verdict verdict = result.lines.get(result.lines.size() - 1).verdict();
+    final boolean carried = verdict != RegressJudge.Verdict.BLOCKED && verdict != RegressJudge.Verdict.OUT_OF_SCOPE
+        && verdict != RegressJudge.Verdict.REFUSED;
+    if (carried) {
+      if (word.equals("drop"))
+        for (final RegressDatabase.OtherRelation relation : changed)
+          if (!after.containsKey(relation.key())) {
+            result.lost.remove(relation.key());
+            result.lost.remove(relation.name());
+          }
+      return;
+    }
+    final String statement = RegressSql.normalized(RegressSql.tokens(send.sql()));
+    final String cause = "the statement of line " + send.line() + ", which the language did not carry out ("
+        + verdict.text + "), changed it: " + (statement.length() > 60 ? statement.substring(0, 60) + "..." : statement);
+    for (final RegressDatabase.OtherRelation relation : changed) {
+      final boolean advanced = before.containsKey(relation.key()) && after.containsKey(relation.key())
+          && relation.kind().equals("a sequence");
+      final Map<String, String> into = advanced ? result.lostValues : result.lost;
+      into.put(relation.key(), cause);
+      into.put(relation.name(), cause);
+    }
+    // an event trigger that PostgreSQL has and the language has not: DDL statements may answer otherwise
+    if (normalized.startsWith("create event trigger"))
+      for (int i = 0; i + 1 < tokens.size(); i++)
+        if (tokens.get(i).is("trigger") && tokens.get(i + 1).name() != null) {
+          result.lost.put(EVENT_TRIGGER + tokens.get(i + 1).name(), cause);
+          break;
+        }
+    // a cursor that the statement opened on PostgreSQL only, which pins its tables until the block ends
+    if (database.transactionState() == 'T' && Set.of("select", "declare", "do", "call").contains(word)) {
+      final int open = openCursors(database);
+      if (open > result.openCursors)
+        result.lost.put(OPEN_CURSOR, cause);
+      result.openCursors = open;
+    }
+    // the constraints that a CREATE TABLE or ALTER TABLE the language did not carry out names: the copy of the table lacks them
+    if (word.equals("create") || word.equals("alter"))
+      for (int i = 0; i + 1 < tokens.size(); i++)
+        if (tokens.get(i).is("constraint") && tokens.get(i + 1).name() != null)
+          result.lost.putIfAbsent(tokens.get(i + 1).name(), cause);
+  }
+
+  /**
+   * @return why a wrong answer rests on what an earlier statement left differing between the sides, else {@code null}: the
+   *         statement names a function or type that a setup file made and the language refused (fork issue #617), a relation that a statement the language did not carry out changed (fork issue #637), or it is a
+   *         DDL statement or a query of {@code information_schema} about a table whose set-up the language refused (fork issue
+   *         #637)
+   */
+  private static String dependsOnWhatIsLost(final String word, final List<RegressSql.Token> tokens, final Set<String> uses,
+      final Set<String> writes, final boolean serverFailed, final String serverState, final String subjectState,
+      final Map<String, String> setupsBefore, final RegressDatabase database, final RegressSubject subject,
+      final FileResult result) {
+    final Set<String> words = new LinkedHashSet<>();
+    final List<String> strings = new ArrayList<>();
+    for (final RegressSql.Token token : tokens) {
+      // PostgreSQL raises an error and the language answers that the function or type does not exist (42883, 42704)
+      if (token.name() != null && serverFailed && ("42883".equals(subjectState) || "42704".equals(subjectState))
+          && result.refusedSetupDefinitions.contains(token.name()))
+        return "uses " + token.name() + ": the language refused the statement of a setup file that makes it";
+      if (token.name() != null)
+        words.add(token.name());
+      else if (token.type() == RegressSql.Type.STRING && token.text().startsWith("'") && token.text().length() > 1)
+        strings.add(token.text().substring(1, token.text().length() - 1).toLowerCase(Locale.ROOT));
+    }
+    for (final String key : Stream.concat(uses.stream(), writes.stream()).toList()) {
+      words.add(key);
+      words.add(key.substring(key.lastIndexOf('.') + 1));
+    }
+    for (final Map.Entry<String, String> entry : result.lost.entrySet())
+      if (named(entry.getKey(), words, strings))
+        return "uses " + entry.getKey() + ": " + entry.getValue();
+    // a sequence that was advanced on one side only gives another value where PostgreSQL answers; not another error
+    if (!serverFailed)
+      for (final Map.Entry<String, String> entry : result.lostValues.entrySet())
+        if (named(entry.getKey(), words, strings))
+          return "uses " + entry.getKey() + ": " + entry.getValue();
+    final boolean property = DDL.contains(word) || RegressSql.queriesInformationSchema(tokens);
+    if (property)
+      for (final Map.Entry<String, String> entry : setupsBefore.entrySet())
+        if (named(entry.getKey(), words, strings))
+          return "depends on " + entry.getKey() + ": the language refused the set-up " + entry.getValue();
+    // PostgreSQL refuses to change a table that a cursor of its block pins, and the language did not open the cursor
+    if ("55006".equals(serverState) && result.lost.containsKey(OPEN_CURSOR))
+      return "uses " + OPEN_CURSOR + ": " + result.lost.get(OPEN_CURSOR);
+    // an event trigger of PostgreSQL's may answer a DDL statement, and the language has none
+    if (DDL.contains(word))
+      for (final Map.Entry<String, String> entry : result.lost.entrySet())
+        if (entry.getKey().startsWith(EVENT_TRIGGER))
+          return "uses " + entry.getKey() + ": " + entry.getValue();
+    // a table that the harness copied: the copy lacks what PostgreSQL's table has and the engine API cannot give it (fork issue
+    // #630). A type modifier changes the values that a statement writes as that type, so a statement that names the modifier
+    // (timestamp(2)) can differ; a default, an identity column, or a constraint decides what a DDL statement or a query of
+    // information_schema answers
+    final boolean writesATypeModifier = TYPE_MODIFIER_WRITTEN.matcher(RegressSql.normalized(tokens)).find();
+    for (final Map.Entry<String, RegressDatabase.Table> entry : database.tables().entrySet()) {
+      final RegressDatabase.Table table = entry.getValue();
+      if (!named(entry.getKey(), words, strings) || !subject.copied(entry.getKey()))
+        continue;
+      final List<String> modified = table.columns().stream()
+          .filter(column -> TYPE_MODIFIER.contains(column.type()) && column.formatted().matches(".*\\(\\d+\\).*"))
+          .map(column -> column.name() + " (" + column.formatted() + ")").toList();
+      if (!modified.isEmpty() && writesATypeModifier)
+        return "uses " + entry.getKey() + ": the copy does not carry the type modifier of " + String.join(", ", modified);
+      if (property && !table.writeLimits().isEmpty())
+        return "uses " + entry.getKey() + ": the copy does not carry " + String.join(", ", new LinkedHashSet<>(table.writeLimits()));
+    }
+    return null;
+  }
+
+  /** Whether a name is written in the statement, as a word or as a string, or matched by a string that is a {@code LIKE} pattern. */
+  private static boolean named(final String name, final Set<String> words, final List<String> strings) {
+    if (words.contains(name))
+      return true;
+    for (final String text : strings) {
+      if (text.equals(name))
+        return true;
+      if ((text.contains("%") || text.contains("_")) && name.matches(likeRegex(text)))
+        return true;
+    }
+    return false;
+  }
+
+  private static String likeRegex(final String pattern) {
+    final StringBuilder regex = new StringBuilder();
+    for (final char c : pattern.toCharArray())
+      regex.append(c == '%' ? ".*" : c == '_' ? "." : java.util.regex.Pattern.quote(String.valueOf(c)));
+    return regex.toString();
   }
 
   /** Remembers the tables that a {@code CREATE} or {@code ALTER} names and the language refused with {@code 0A000} (fork issue #572). */

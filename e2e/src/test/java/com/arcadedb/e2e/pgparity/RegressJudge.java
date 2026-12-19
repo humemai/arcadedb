@@ -34,6 +34,7 @@ import java.util.TreeMap;
  */
 final class RegressJudge {
   static final String FEATURE_NOT_SUPPORTED = "0A000";
+  private static final String INTERNAL_ERROR = "XX000";
 
   enum Verdict {
     PASSED("passed"), REFUSED("refused"), WRONG("wrong"), BLOCKED("blocked"), OUT_OF_SCOPE("out of scope");
@@ -64,8 +65,12 @@ final class RegressJudge {
    */
   static Judgement judge(final RegressSubject.Answer expected, final RegressSubject.Answer actual, final String tableDifference,
       final List<List<Object>> keys) {
-    if (actual.crashed())
+    if (actual.crashed()) {
+      // PostgreSQL itself answers XX000 on purpose or by quirk: the same internal error is the same answer, not a crash (fork issue #638)
+      if (answersTheSameInternalError(expected, actual))
+        return new Judgement(Verdict.PASSED, tableDifference == null ? "" : "same SQLSTATE, but " + tableDifference);
       return new Judgement(Verdict.WRONG, "crashed: " + actual.message());
+    }
     if (expected.failed()) {
       if (!actual.failed())
         return new Judgement(Verdict.WRONG, "succeeds where PostgreSQL raises " + expected.sqlState() + ": " + expected.message());
@@ -81,6 +86,15 @@ final class RegressJudge {
     if (difference == null)
       difference = tableDifference;
     return difference == null ? new Judgement(Verdict.PASSED, "") : new Judgement(Verdict.WRONG, difference);
+  }
+
+  /**
+   * @return whether PostgreSQL answers {@code XX000} and the side under test ends in {@code XX000} with the same message. The
+   *         message of a crash starts with the class of the exception, so the message of PostgreSQL has to be its end
+   */
+  private static boolean answersTheSameInternalError(final RegressSubject.Answer expected, final RegressSubject.Answer actual) {
+    return INTERNAL_ERROR.equals(expected.sqlState()) && INTERNAL_ERROR.equals(actual.sqlState()) && expected.message() != null
+        && !expected.message().isBlank() && actual.message() != null && actual.message().endsWith(expected.message());
   }
 
   /** @return how two successful answers differ, {@code null} when they are the same result */

@@ -114,6 +114,15 @@ interface RegressSubject extends AutoCloseable {
   default void setup(final RegressPsql.Send send, final Supplier<String> copyData) {
   }
 
+  /**
+   * @return whether {@link #setup} carries the statements out, so that this side holds what the setup files define. The language
+   *         under test does not: it is given copies of the tables, and what it refuses to define stays undefined there (fork
+   *         issue #617)
+   */
+  default boolean carriesOutSetup() {
+    return false;
+  }
+
   /** Data that {@code psql} loads itself ({@code \copy}). */
   default void load(final String sql, final String data) {
   }
@@ -144,6 +153,13 @@ interface RegressSubject extends AutoCloseable {
    * @param changed the tables that the reference changed since the last call
    */
   default void sync(final RegressDatabase reference, final Set<String> changed) {
+  }
+
+  /**
+   * The statement that changed these tables on this side is not judged, so its changes are not compared: the next {@link #sync}
+   * makes them as the reference has them, definition included.
+   */
+  default void forget(final Set<String> tables) {
   }
 
   /** @return why a statement that reads (or writes) the table cannot be judged, {@code null} when it can */

@@ -12,6 +12,7 @@ refused_set	261	22008	22007	date	-	date '99 Jan 08'	After a refused SET of a set
 jsonb_equal	189	00000	00000	jsonb	-	distinct|group by	DISTINCT and GROUP BY keep two jsonb values that PostgreSQL treats as equal
 localtimestamp	190	00000	00000	-	-	localtimestamp|current_timestamp|current_date	LOCALTIMESTAMP is read from the clock for each call
 shadowed_function	191	00000	00000	polymorphism	-	concat\s*\(	After a refused CREATE FUNCTION the built-in function of the same name answers (kept as a [listed difference](postgresql-differences.md#kept-differences))
+internal_error_quirk	638	XX000	00000	alter_column_type	-	alter table attbl	An internal error that only PostgreSQL's code raises (`unexpected object depending on column`) has no behaviour here to match (kept as a [listed difference](postgresql-differences.md#kept-differences))
 two_digit_year	193	22008|00000	00000	date	-	date '\d\d[-/ ]	A date with a two-digit year is read as a year of the first century
 outer_aggregate_cte	194	0A000	00000	with	-	count\s*\(	An outer aggregate over a nested WITH succeeds where PostgreSQL refuses it
 refused_rule	619	0A000	00000	with	-	-	A statement that depends on a refused `CREATE RULE` is judged wrong, not blocked
@@ -19,7 +20,6 @@ constraint_name	195	42710	00000	-	-	create table	CREATE TABLE accepts two constr
 add_column_constraint_name	620	42710	00000	-	-	alter table	ALTER TABLE ADD COLUMN accepts a constraint name that the table already has
 constant_division	196	22012	00000	-	-	case	A constant division by zero in a branch that never runs succeeds (kept as a [listed difference](postgresql-differences.md#kept-differences))
 catalog_function_args	616	-	42883	hash_part|enum|polymorphism	-	satisfies_hash_partition|enum_last|enum_range|array_in|anyrange_in	A call of a PostgreSQL function with a regclass, regtype, enum, or VARIADIC any argument answers 42883 instead of 0A000
-setup_created_type	617	-	42883	multirangetypes	-	arrayrange	A call of a range type that a setup file makes is judged wrong, not blocked
 cast_code	203	-	42846	-	-	-	A cast that the language lacks answers 42846
 bind_parameter_code	204	08P01	42P02	-	-	-	Too few parameters in a Bind answer 42P02 instead of 08P01
 whole_row_code	205	-	42703	privileges|rowtypes|json|jsonb	-	-	A reference to a whole row answers 42703 instead of 0A000

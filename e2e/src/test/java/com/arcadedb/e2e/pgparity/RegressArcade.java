@@ -747,6 +747,15 @@ final class RegressArcade implements RegressSubject {
   }
 
   @Override
+  public void forget(final Set<String> tables) {
+    call(() -> {
+      mirrored.keySet().removeAll(tables);
+      pending.addAll(tables);
+      return null;
+    });
+  }
+
+  @Override
   public String blocked(final String table, final boolean write) {
     final String reason = blocked.get(table);
     if (reason != null)
