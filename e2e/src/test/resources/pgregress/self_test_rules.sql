@@ -101,3 +101,6 @@ INSERT INTO uses_seq DEFAULT VALUES;
 INSERT INTO uses_seq DEFAULT VALUES;
 SELECT nextval('shared_seq') AS shared_next;
 DROP TABLE preset;
+-- what the language did not carry out, and what the copy of a table lacks (fork issues #617, #630, #637)
+SELECT setup_range(1, 2) AS calls_setup_range;
+SELECT setup_fn(1) AS calls_setup_fn;

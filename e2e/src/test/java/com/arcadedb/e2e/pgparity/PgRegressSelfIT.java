@@ -44,7 +44,8 @@ class PgRegressSelfIT {
   private static final String FILE       = "self_test";
   private static final int    STATEMENTS = 27;
   private static final String RULES      = "self_test_rules";
-  private static final int    RULE_STATEMENTS = 99;
+  private static final int    RULE_STATEMENTS = 101;
+  private static final String SETUP = "self_test_setup";
 
   private static RegressServer first;
   private static RegressServer second;
@@ -55,7 +56,7 @@ class PgRegressSelfIT {
   static void start() throws Exception {
     regress = Files.createTempDirectory("pgregress-self");
     Files.createDirectories(regress.resolve("sql"));
-    for (final String file : List.of(FILE, RULES))
+    for (final String file : List.of(FILE, RULES, SETUP))
       Files.writeString(regress.resolve("sql").resolve(file + ".sql"),
           RegressOutOfScope.resource("/pgregress/" + file + ".sql"), StandardCharsets.UTF_8);
     first = RegressServer.start(null, 0);
@@ -68,7 +69,7 @@ class PgRegressSelfIT {
     for (final RegressServer server : new RegressServer[] { first, second, third })
       if (server != null)
         server.close();
-    for (final String file : List.of(FILE, RULES))
+    for (final String file : List.of(FILE, RULES, SETUP))
       Files.deleteIfExists(regress.resolve("sql").resolve(file + ".sql"));
     Files.deleteIfExists(regress.resolve("sql"));
     Files.deleteIfExists(regress);
@@ -289,6 +290,10 @@ class PgRegressSelfIT {
     // set-up; one whose set-up succeeded (a foreign key) is not blocked for that reason (fork issue #572)
     assertBlocked(line(result, "DROP TABLE sourced"), "create materialized view stored");
     assertThat(line(result, "DROP TABLE owner_ok").reason()).doesNotContain("the language refused the set-up");
+
+    // a type and a function that a setup file makes and the language refuses are not called on only one side (fork issue #617)
+    assertBlocked(line(result, "calls_setup_range"), "setup_range");
+    assertBlocked(line(result, "calls_setup_fn"), "setup_fn");
   }
 
   private static RegressRun.Line startingWith(final RegressRun.FileResult result, final String word) {

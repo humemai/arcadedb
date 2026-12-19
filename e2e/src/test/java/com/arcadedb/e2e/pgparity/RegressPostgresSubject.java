@@ -41,6 +41,11 @@ final class RegressPostgresSubject implements RegressSubject {
   }
 
   @Override
+  public boolean carriesOutSetup() {
+    return true;
+  }
+
+  @Override
   public void load(final String sql, final String data) {
     database.execute(sql, null, () -> data);
   }

@@ -220,6 +220,8 @@ final class RegressRun {
     final Set<String> catalogRelations = second.catalogRelations();
     final Set<String> serverFunctions = new HashSet<>();
     try (final RegressDatabase database = second.freshDatabase(); final RegressSubject subject = subjects.get()) {
+      // the definitions of the setup files that the server took: the side under test is asked for them once its tables are there
+      final List<RegressPsql.Send> defined = new ArrayList<>();
       for (final String before : setup(file)) {
         final Handler handler = plain(database, subject);
         drive(psql(before), database, new Handler() {
@@ -228,7 +230,10 @@ final class RegressRun {
             final String function = RegressOutOfScope.serverFunction(send.sql());
             if (function != null)
               serverFunctions.add(function);
-            return handler.statement(send, copyData);
+            final RegressDatabase.Executed executed = handler.statement(send, copyData);
+            if (!executed.answer().failed() && DEFINES.matcher(RegressSql.normalized(RegressSql.tokens(send.sql()))).find())
+              defined.add(send);
+            return executed;
           }
 
           @Override
@@ -244,6 +249,13 @@ final class RegressRun {
       }
       database.changes();
       subject.sync(database, new LinkedHashSet<>(database.tables().keySet()));
+      // A function, procedure, aggregate, type or domain that a setup file makes and the language refuses is not there: a statement
+      // that calls it is blocked, as for one that the file itself makes (fork issue #617). What the language takes is there, as in
+      // the file. The statements run in the order of the setup, after the tables.
+      if (!subject.carriesOutSetup())
+        for (final RegressPsql.Send send : defined)
+          if (subject.execute(send, () -> "").failed())
+            noteRefusal(RegressSql.tokens(send.sql()), result);
 
       final RegressPsql psql = psql(file);
       drive(psql, database, new Handler() {
