@@ -163,4 +163,19 @@ class RecursiveUnionTermsTest extends TestHelper {
               AND EXISTS (SELECT 1 FROM a z WHERE z.n=a.n)))
         SELECT n FROM t ORDER BY n""")).containsExactly("1", "2", "3");
   }
+
+  @Test
+  void anInSubqueryOfANestedWithReadsEachRound() {
+    assertThat(rows("WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT s.c FROM (WITH a AS (SELECT n FROM t) SELECT (SELECT max(a.n) + 1 FROM a) AS c FROM (VALUES (0)) k(x) WHERE k.x IN (SELECT a.n - a.n FROM a)) s WHERE s.c < 5) SELECT n FROM t ORDER BY n;")).containsExactly("1", "2", "3", "4");
+  }
+
+  @Test
+  void anExistsWithAConstantOuterKeyReadsEachRound() {
+    assertThat(rows("WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT a.n + 1 FROM (WITH a AS (SELECT n FROM t) SELECT a.n FROM a, (VALUES (0)) k(x) WHERE EXISTS (SELECT 1 FROM a z WHERE z.n >= k.x)) a WHERE a.n < 4) SELECT n FROM t ORDER BY n;")).containsExactly("1", "2", "3", "4");
+  }
+
+  @Test
+  void aCorrelatedScalarSubqueryWithAConstantOuterKeyReadsEachRound() {
+    assertThat(rows("WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL (WITH a AS (SELECT n FROM t) SELECT (SELECT max(z.n) + 1 FROM a z WHERE z.n >= k.x) FROM (VALUES (0)) k(x) WHERE (SELECT max(z.n) FROM a z WHERE z.n >= k.x) < 4)) SELECT n FROM t ORDER BY n;")).containsExactly("1", "2", "3", "4");
+  }
 }

@@ -125,6 +125,9 @@ public class SelectPlanner {
     List<MaterializedSource.Materialization>       dependents = new ArrayList<>();
     /** How many times a name of {@link #rounds} was read: a common table expression that raised it reads a round. */
     int                                            roundReads;
+    /** The working rows of the recursive query being planned, and how many reads of it or of {@link #dependents} were counted. */
+    MaterializedSource.Materialization             working;
+    int                                            ownReads;
 
     void clear() {
       ctes.clear();
@@ -284,8 +287,11 @@ public class SelectPlanner {
           throw new PostgreSQLFeatureNotSupportedException("WITH query \"" + cte.name().value() + "\" does not have a RETURNING clause",
               "Add RETURNING to the write, as in RETURNING id, to read the rows it changed");
         reads.ctes.add(cte.name().value());
-        if (reads.rounds.contains(cte.rows()))
+        if (reads.rounds.contains(cte.rows())) {
           reads.roundReads++;
+          if (cte.rows() == reads.working || reads.dependents.contains(cte.rows()))
+            reads.ownReads++;
+        }
         return cteSource(cte, reference.alias() != null ? reference.alias().value() : cte.name().value());
       }
     }
@@ -750,6 +756,7 @@ public class SelectPlanner {
    */
   private SubqueryPlanner.CorrelatedRows planCorrelated(final Statement query, final ExpressionCompiler outer) {
     final OuterBindings discovery = OuterBindings.discovering(outer);
+    final int roundReads = reads.roundReads;
     final QueryPlan probe = inside(discovery).planQuery(query, false);
     if (discovery.isEmpty())
       return null;
@@ -765,6 +772,12 @@ public class SelectPlanner {
         return size() > MAX_REMEMBERED_ANSWERS;
       }
     };
+    // inside the recursive term of a recursive query, an answer kept from an earlier round is not the answer of this one: the
+    // recursive term drops them with the rows that it resets (the holder runs nothing itself)
+    final MaterializedSource.Materialization holder = new MaterializedSource.Materialization(probe, joinMemoryCap,
+        "a correlated subquery");
+    holder.onReset(answers::clear);
+    markIfReadingARound(holder, roundReads);
     return new SubqueryPlanner.CorrelatedRows() {
       @Override
       public List<PgType> types() {
@@ -1528,13 +1541,21 @@ public class SelectPlanner {
     final QueryPlan recursive;
     final List<MaterializedSource.Materialization> outerDependents = reads.dependents;
     final List<MaterializedSource.Materialization> dependents = new ArrayList<>();
+    final MaterializedSource.Materialization outerWorking = reads.working;
+    final int ownStart = reads.ownReads;
     reads.dependents = dependents;
+    reads.working = working;
     reads.rounds.add(working);
     try {
       recursive = planQuery(set.right(), false);
     } finally {
       scope.remove(name);
       reads.dependents = outerDependents;
+      reads.working = outerWorking;
+      // the reads of its own rows say nothing of an enclosing recursive query: only a read of an outer round counts for that one
+      final int own = reads.ownReads - ownStart;
+      reads.ownReads = ownStart;
+      reads.roundReads -= own;
       reads.rounds.remove(working);
       reads.rounds.removeAll(dependents);
     }
