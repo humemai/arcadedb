@@ -17,20 +17,20 @@ Each statement of PostgreSQL's regression files ran on PostgreSQL and on the `po
 | --- | --- |
 | PostgreSQL | PostgreSQL 18.7 (Debian 18.7-1.pgdg13+5), `C` collation |
 | regression files | tag `REL_18_7`, commit `f5c41f6681`, 237 files |
-| engine | [`d62b702c8a`](https://github.com/humemai/arcadedb/commit/d62b702c8ab58681a931edb6edb4022c2056dd92) |
-| CI run | [50496241240](https://github.com/humemai/arcadedb/actions/runs/50496241240) |
+| engine | [`42c98b0924`](https://github.com/humemai/arcadedb/commit/42c98b0924cdded4a0e221e019c1e8d964d6baef) |
+| CI run | [50508210093](https://github.com/humemai/arcadedb/actions/runs/50508210093) |
 | date | 2026-12-19 (UTC) |
 
 ## Counts
 
 | verdict | statements | share of all statements |
 | --- | ---: | ---: |
-| passed | 9,976 | 19.3% |
-| refused, `0A000` | 13,751 | 26.7% |
-| refused, other code | 705 | 1.4% |
-| wrong | 157 | 0.3% |
-| blocked | 22,408 | 43.4% |
-| out of scope | 4,601 | 8.9% |
+| passed | 9,978 | 19.3% |
+| refused, `0A000` | 13,748 | 26.6% |
+| refused, other code | 702 | 1.4% |
+| wrong | 148 | 0.3% |
+| blocked | 22,420 | 43.5% |
+| out of scope | 4,602 | 8.9% |
 | all | 51,598 | 100% |
 
 | verdict | rule, in short |
@@ -41,13 +41,13 @@ Each statement of PostgreSQL's regression files ran on PostgreSQL and on the `po
 | blocked | not judged: the two sides cannot be made to agree on what the statement uses or depends on |
 | out of scope | one of the entries of a closed list |
 
-24,589 statements were judged, and 4,330 of them on a table that the harness had copied from PostgreSQL into ArcadeDB through the engine's own API. 2,813 `psql` commands never reach a server and are not statements, and 477 statements that `psql` does not send are not counted either.
+24,576 statements were judged, and 4,320 of them on a table that the harness had copied from PostgreSQL into ArcadeDB through the engine's own API. 2,813 `psql` commands never reach a server and are not statements, and 477 statements that `psql` does not send are not counted either.
 
-A check of the harness: in the same CI run, with a second PostgreSQL server as the side under test, all 237 files gave only passed (46,996 statements) and out of scope (4,602).
+A check of the harness: in the same CI run, with a second PostgreSQL server as the side under test, all 237 files gave only passed (46,997 statements) and out of scope (4,601).
 
 ## Wrong statements, by cause
 
-157 statements are wrong, in 14 groups of one cause each. Each group has the issue that tracks it, with an example. A statement is named by its file and the line of the file where it starts, and is quoted on one line, cut after 120 characters. The two codes are the SQLSTATE of PostgreSQL and the one of `postgresql`; `00000` is success.
+148 statements are wrong, in 11 groups of one cause each. Each group has the issue that tracks it, with an example. A statement is named by its file and the line of the file where it starts, and is quoted on one line, cut after 120 characters. The two codes are the SQLSTATE of PostgreSQL and the one of `postgresql`; `00000` is success.
 
 91 of them, in 4 groups, are differences that are kept by decision and listed in [Kept differences](postgresql-differences.md#kept-differences); they count as wrong here and are marked "kept" in the cause.
 
@@ -61,13 +61,10 @@ A check of the harness: in the same CI run, with a second PostgreSQL server as t
 | Another answer than PostgreSQL's for a single statement (one-off differences, to split) | [#550](https://github.com/humemai/arcadedb/issues/550) | 7 |
 | A sequence made by `serial` answers other values than PostgreSQL after DDL on its table | [#561](https://github.com/humemai/arcadedb/issues/561) | 5 |
 | `to_char` of a number answers other text than PostgreSQL | [#562](https://github.com/humemai/arcadedb/issues/562) | 5 |
-| Typed tables (`CREATE TABLE ... OF type`) are not refused as PostgreSQL refuses their ALTER | [#552](https://github.com/humemai/arcadedb/issues/552) | 4 |
-| A statement that PostgreSQL refuses succeeds (one-off differences, to split) | [#559](https://github.com/humemai/arcadedb/issues/559) | 2 |
-| A `WITH RECURSIVE` query that PostgreSQL refuses with `42P19` answers `42P01` or succeeds | [#613](https://github.com/humemai/arcadedb/issues/613) | 2 |
-| A set-returning function beside other select items or with DISTINCT ON answers other rows | [#554](https://github.com/humemai/arcadedb/issues/554) | 2 |
 | A constant division by zero in a branch that never runs succeeds (kept as a [listed difference](postgresql-differences.md#kept-differences)) | [#196](https://github.com/humemai/arcadedb/issues/196) | 1 |
 | An internal error that only PostgreSQL's code raises (`unexpected object depending on column`) has no behaviour here to match (kept as a [listed difference](postgresql-differences.md#kept-differences)) | [#638](https://github.com/humemai/arcadedb/issues/638) | 1 |
-| all | | 157 |
+| A statement that PostgreSQL refuses succeeds (one-off differences, to split) | [#559](https://github.com/humemai/arcadedb/issues/559) | 1 |
+| all | | 148 |
 
 <details>
 <summary>#176: 70 statements</summary>
@@ -295,56 +292,6 @@ A sequence made by `serial` answers other values than PostgreSQL after DDL on it
 </details>
 
 <details>
-<summary>#552: 4 statements</summary>
-
-Typed tables (`CREATE TABLE ... OF type`) are not refused as PostgreSQL refuses their ALTER
-
-| file and line | codes | statement |
-| --- | --- | --- |
-| [typed_table:18](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/typed_table.sql#L18) | 42809 / 00000 | `ALTER TABLE persons ADD COLUMN comment text;` |
-| [typed_table:19](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/typed_table.sql#L19) | 42809 / 00000 | `ALTER TABLE persons DROP COLUMN name;` |
-| [typed_table:20](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/typed_table.sql#L20) | 42809 / 00000 | `ALTER TABLE persons RENAME COLUMN id TO num;` |
-| [typed_table:21](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/typed_table.sql#L21) | 42809 / 42703 | `ALTER TABLE persons ALTER COLUMN name TYPE varchar;` |
-
-</details>
-
-<details>
-<summary>#559: 2 statements</summary>
-
-A statement that PostgreSQL refuses succeeds (one-off differences, to split)
-
-| file and line | codes | statement |
-| --- | --- | --- |
-| [constraints:774](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/constraints.sql#L774) | 55000 / 00000 | `alter table cnn_pk add primary key (a);` |
-| [truncate:235](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/truncate.sql#L235) | 42P01 / 00000 | `SELECT nextval('truncate_a_id1');` |
-
-</details>
-
-<details>
-<summary>#613: 2 statements</summary>
-
-A `WITH RECURSIVE` query that PostgreSQL refuses with `42P19` answers `42P01` or succeeds
-
-| file and line | codes | statement |
-| --- | --- | --- |
-| [with:1073](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/with.sql#L1073) | 42804 / 00000 | `WITH RECURSIVE foo(i) AS (SELECT i::numeric(3,0) FROM (VALUES(1),(2)) t(i) UNION ALL SELECT (i+1)::numeric(10,0) FROM fo ...` |
-| [with:1218](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/with.sql#L1218) | 00000 / 00000 | `WITH RECURSIVE tab(id_key,link) AS (VALUES (1,17), (2,17), (3,17), (4,17), (6,17), (5,17)), iter (id_key, row_type, link ...` |
-
-</details>
-
-<details>
-<summary>#554: 2 statements</summary>
-
-A set-returning function beside other select items or with DISTINCT ON answers other rows
-
-| file and line | codes | statement |
-| --- | --- | --- |
-| [join:2691](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/join.sql#L2691) | 00000 / 00000 | `select d.* from d left join (select distinct on (id) id, generate_series(1, 2) as g from b order by id) s on d.a = s.id ...` |
-| [tsrf:138](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/tsrf.sql#L138) | 00000 / 00000 | `SELECT DISTINCT ON (a) a, b, generate_series(1,3) g FROM (VALUES (3, 2), (3,1), (1,1), (1,4), (5,3), (5,1)) AS t(a, b) O ...` |
-
-</details>
-
-<details>
 <summary>#196: 1 statements</summary>
 
 A constant division by zero in a branch that never runs succeeds (kept as a [listed difference](postgresql-differences.md#kept-differences))
@@ -366,6 +313,17 @@ An internal error that only PostgreSQL's code raises (`unexpected object dependi
 
 </details>
 
+<details>
+<summary>#559: 1 statements</summary>
+
+A statement that PostgreSQL refuses succeeds (one-off differences, to split)
+
+| file and line | codes | statement |
+| --- | --- | --- |
+| [constraints:774](https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql/constraints.sql#L774) | 55000 / 00000 | `alter table cnn_pk add primary key (a);` |
+
+</details>
+
 ## Why statements are refused
 
 The messages are the language's own, with names, values, and numbers taken out.
@@ -377,12 +335,12 @@ The messages are the language's own, with names, values, and numbers taken out.
 | `SET is not supported by the postgresql language` | 1,647 |
 | `CREATE FUNCTION is not supported by the postgresql language` | 679 |
 | `RESET is not supported by the postgresql language` | 623 |
-| `A table option (INHERITS, PARTITION BY, USING, WITH, ON COMMIT or TABLESPACE) is not supported by the postgresql language` | 584 |
+| `A table option (INHERITS, PARTITION BY, USING, WITH, ON COMMIT or TABLESPACE) is not supported by the postgresql language` | 583 |
 | `A temporary or unlogged table is not supported by the postgresql language` | 382 |
 | `EXECUTE is not supported by the postgresql language` | 226 |
 | `GRANT is not supported by the postgresql language` | 200 |
 | `CREATE OR REPLACE FUNCTION is not supported by the postgresql language` | 198 |
-| `This action of ALTER TABLE (SET, RESET, OWNER, VALIDATE, ENABLE and the like) is not supported by the postgresql language` | 196 |
+| `This action of ALTER TABLE (SET, RESET, OWNER, VALIDATE, ENABLE and the like) is not supported by the postgresql language` | 195 |
 | `DROP ROLE is not supported by the postgresql language` | 183 |
 | `CREATE ROLE is not supported by the postgresql language` | 167 |
 | `CREATE DOMAIN is not supported by the postgresql language` | 164 |
@@ -399,8 +357,8 @@ The messages are the language's own, with names, values, and numbers taken out.
 | `ALTER OPERATOR is not supported by the postgresql language` | 99 |
 | `JSON_QUERY is not supported by the postgresql language` | 98 |
 | `REVOKE is not supported by the postgresql language` | 97 |
-| every other one | 7,071 |
-| all | 13,751 |
+| every other one | 7,070 |
+| all | 13,748 |
 
 ### With another code
 
@@ -418,7 +376,6 @@ The messages are the language's own, with names, values, and numbers taken out.
 | `invalid input syntax for type timestamp with time zone: "..."` | 6 |
 | `relation "..." already exists` | 6 |
 | `invalid value "..." for "...". Detail: Value must be a month name.` | 5 |
-| `out of memory: a common table expression holds more than n bytes of rows in memory (estimated)` | 5 |
 | `cannot drop table atacc1 because other objects depend on it: view myview depends on table atacc1` | 4 |
 | `cannot drop table my_table because other objects depend on it: view my_view depends on table my_table` | 4 |
 | `argument of LIMIT or OFFSET must not contain variables` | 3 |
@@ -426,8 +383,9 @@ The messages are the language's own, with names, values, and numbers taken out.
 | `operator does not exist` | 3 |
 | `type "..." does not exist` | 3 |
 | `column "..." must appear in the GROUP BY clause or be used in an aggregate function` | 2 |
+| `column reference "..." is ambiguous, it matches "...", "..."` | 2 |
 | every other one | 40 |
-| all | 705 |
+| all | 702 |
 
 The functions that are missing most often, among the statements refused with another code:
 
@@ -464,28 +422,28 @@ A statement with several reasons is counted under the first one. 659 statements 
 
 | reason | statements |
 | --- | ---: |
-| `inheritance and partitions are not copied` | 4,677 |
-| `the language refused the statement that makes it` | 3,166 |
+| `inheritance, partitions and typed tables (CREATE TABLE ... OF, which the language refuses) are not copied` | 4,690 |
+| `the language refused the statement that makes it` | 3,165 |
 | `only tables of public and temporary tables are copied` | 2,612 |
 | `the other side cannot hold a view` | 1,173 |
 | `runs while extra_float_digits differs: the language refused the statement that sets it` | 1,169 |
 | `runs while datestyle differs: the language refused the statement that sets it` | 1,149 |
 | `a column of type name cannot be held` | 659 |
 | `a column of type int4range cannot be held` | 605 |
-| `the copy differs from the table in information_schema` | 489 |
+| `the copy differs from the table in information_schema` | 487 |
 | `runs while bytea_output differs: the language refused the statement that sets it` | 484 |
 | `a column of type character(n) cannot be held` | 452 |
 | `a value of type numeric cannot be held` | 354 |
-| `for a write: the copy does not carry a default, identity or generated column` | 344 |
+| `for a write: the copy does not carry a default, identity or generated column` | 346 |
 | `the search path puts it outside of public, and only tables of public and temporary tables are held` | 320 |
 | `runs while standard_conforming_strings differs: the language refused the statement that sets it` | 271 |
 | `a column of type point cannot be held` | 234 |
 | `a column of type box cannot be held` | 224 |
-| `for a write: a table of the language has a default, identity or generated column` | 190 |
+| `for a write: a table of the language has a default, identity or generated column` | 189 |
 | `a column of type tsvector cannot be held` | 183 |
 | `for a write: the copy does not carry a foreign key that refers to it` | 130 |
-| every other one | 3,523 |
-| all | 22,408 |
+| every other one | 3,524 |
+| all | 22,420 |
 
 ## Out of scope
 
@@ -493,10 +451,10 @@ The [list](../e2e/src/test/resources/pgregress/out-of-scope.tsv) is closed, and 
 
 | reason | statements |
 | --- | ---: |
-| PostgreSQL does not fix the answer | 173 |
+| PostgreSQL does not fix the answer | 174 |
 | PostgreSQL internals | 3,750 |
 | server administration | 678 |
-| all | 4,601 |
+| all | 4,602 |
 
 | entry of the list | reason | statements |
 | --- | --- | ---: |
@@ -504,7 +462,7 @@ The [list](../e2e/src/test/resources/pgregress/out-of-scope.tsv) is closed, and 
 | `catalog-relation` | PostgreSQL internals | 1,194 |
 | `publication` | server administration | 434 |
 | `system-column` | PostgreSQL internals | 253 |
-| `two-runs` | PostgreSQL does not fix the answer | 160 |
+| `two-runs` | PostgreSQL does not fix the answer | 161 |
 | `c-function-call` | server administration | 113 |
 | `catalog-qualified` | PostgreSQL internals | 101 |
 | `c-function` | server administration | 83 |
@@ -516,7 +474,7 @@ The [list](../e2e/src/test/resources/pgregress/out-of-scope.tsv) is closed, and 
 | `extension` | server administration | 2 |
 | `load` | server administration | 2 |
 | `replication-function` | server administration | 1 |
-| all | | 4,601 |
+| all | | 4,602 |
 
 ## What the missing C library changes
 
@@ -648,7 +606,7 @@ What differs in four of them, read from the statements on which PostgreSQL fails
 | `triggers` | 1,073 | 133 | 155 | 4 | 0 | 748 | 33 |
 | `select` | 87 | 27 | 19 | 0 | 0 | 30 | 11 |
 | `inherit` | 884 | 100 | 136 | 2 | 0 | 495 | 151 |
-| `typed_table` | 31 | 6 | 8 | 0 | 4 | 13 | 0 |
+| `typed_table` | 31 | 4 | 7 | 0 | 0 | 20 | 0 |
 | `vacuum` | 328 | 132 | 52 | 0 | 0 | 119 | 25 |
 | `drop_if_exists` | 161 | 20 | 115 | 5 | 0 | 15 | 6 |
 | `updatable_views` | 1,185 | 0 | 1 | 0 | 0 | 1,139 | 45 |
@@ -663,10 +621,10 @@ What differs in four of them, read from the statements on which PostgreSQL fails
 | `select_distinct_on` | 23 | 10 | 2 | 0 | 0 | 4 | 7 |
 | `select_implicit` | 44 | 4 | 1 | 0 | 0 | 39 | 0 |
 | `select_having` | 23 | 0 | 1 | 0 | 0 | 22 | 0 |
-| `subselect` | 361 | 129 | 52 | 7 | 0 | 70 | 103 |
+| `subselect` | 361 | 131 | 52 | 5 | 0 | 70 | 103 |
 | `union` | 198 | 68 | 65 | 0 | 0 | 21 | 44 |
 | `case` | 64 | 46 | 7 | 1 | 1 | 6 | 3 |
-| `join` | 1,022 | 367 | 193 | 14 | 2 | 111 | 335 |
+| `join` | 1,022 | 368 | 193 | 14 | 1 | 111 | 335 |
 | `aggregates` | 559 | 8 | 3 | 0 | 0 | 483 | 65 |
 | `transactions` | 490 | 239 | 135 | 8 | 5 | 99 | 4 |
 | `random` | 48 | 4 | 30 | 0 | 0 | 14 | 0 |
@@ -682,7 +640,7 @@ What differs in four of them, read from the statements on which PostgreSQL fails
 | `gin` | 59 | 29 | 22 | 0 | 0 | 1 | 7 |
 | `gist` | 84 | 2 | 19 | 4 | 0 | 46 | 13 |
 | `spgist` | 41 | 2 | 11 | 0 | 0 | 27 | 1 |
-| `privileges` | 1,402 | 198 | 836 | 17 | 62 | 227 | 62 |
+| `privileges` | 1,402 | 196 | 836 | 17 | 62 | 229 | 62 |
 | `init_privs` | 4 | 0 | 0 | 0 | 0 | 0 | 4 |
 | `security_label` | 28 | 4 | 20 | 1 | 0 | 3 | 0 |
 | `collate` | 146 | 1 | 43 | 0 | 0 | 97 | 5 |
@@ -709,7 +667,7 @@ What differs in four of them, read from the statements on which PostgreSQL fails
 | `merge` | 572 | 330 | 68 | 2 | 6 | 149 | 17 |
 | `misc_functions` | 150 | 5 | 84 | 0 | 0 | 15 | 46 |
 | `sysviews` | 29 | 4 | 2 | 0 | 0 | 0 | 23 |
-| `tsrf` | 74 | 31 | 32 | 2 | 2 | 0 | 7 |
+| `tsrf` | 74 | 32 | 32 | 2 | 1 | 0 | 7 |
 | `tid` | 41 | 16 | 15 | 0 | 0 | 6 | 4 |
 | `tidscan` | 49 | 9 | 5 | 7 | 0 | 0 | 28 |
 | `tidrangescan` | 55 | 8 | 2 | 12 | 0 | 0 | 33 |
@@ -770,14 +728,14 @@ What differs in four of them, read from the statements on which PostgreSQL fails
 | `rangefuncs` | 428 | 47 | 77 | 36 | 0 | 244 | 24 |
 | `prepare` | 33 | 0 | 18 | 0 | 0 | 7 | 8 |
 | `conversion` | 65 | 16 | 14 | 0 | 0 | 32 | 3 |
-| `truncate` | 193 | 46 | 12 | 0 | 1 | 134 | 0 |
-| `alter_table` | 1,778 | 550 | 281 | 27 | 3 | 847 | 70 |
+| `truncate` | 193 | 46 | 12 | 0 | 0 | 135 | 0 |
+| `alter_table` | 1,778 | 549 | 280 | 27 | 3 | 849 | 70 |
 | `sequence` | 261 | 161 | 39 | 12 | 5 | 42 | 2 |
 | `polymorphism` | 423 | 16 | 145 | 1 | 2 | 255 | 4 |
 | `rowtypes` | 294 | 36 | 108 | 0 | 1 | 129 | 20 |
 | `returning` | 149 | 24 | 14 | 1 | 0 | 86 | 24 |
 | `largeobject` | 127 | 13 | 2 | 0 | 0 | 103 | 9 |
-| `with` | 307 | 124 | 95 | 10 | 2 | 60 | 16 |
+| `with` | 307 | 127 | 95 | 9 | 0 | 60 | 16 |
 | `xml` | 272 | 3 | 206 | 0 | 0 | 55 | 8 |
 | `rowtypes_alter` | 495 | 93 | 195 | 7 | 8 | 186 | 6 |
 | `partition_join` | 640 | 0 | 60 | 1 | 0 | 441 | 138 |
@@ -790,7 +748,7 @@ What differs in four of them, read from the statements on which PostgreSQL fails
 | `tuplesort` | 108 | 21 | 16 | 28 | 0 | 27 | 16 |
 | `explain` | 60 | 4 | 18 | 0 | 0 | 38 | 0 |
 | `memoize` | 87 | 11 | 30 | 0 | 0 | 39 | 7 |
-| `stats` | 475 | 120 | 154 | 3 | 0 | 48 | 150 |
+| `stats` | 475 | 120 | 153 | 3 | 0 | 48 | 151 |
 | `predicate` | 42 | 15 | 1 | 0 | 0 | 4 | 22 |
 | `numa` | 2 | 0 | 1 | 0 | 0 | 0 | 1 |
 | `attribute_version` | 107 | 11 | 26 | 11 | 2 | 49 | 8 |
@@ -803,7 +761,7 @@ What differs in four of them, read from the statements on which PostgreSQL fails
 | `tablespace` | 204 | 14 | 65 | 3 | 0 | 80 | 42 |
 | `numeric_big` | 552 | 394 | 4 | 0 | 0 | 154 | 0 |
 | `reindex_catalog` | 20 | 2 | 13 | 0 | 0 | 0 | 5 |
-| all | 51,598 | 9,976 | 13,751 | 705 | 157 | 22,408 | 4,601 |
+| all | 51,598 | 9,978 | 13,748 | 702 | 148 | 22,420 | 4,602 |
 
 ## Write this page again
 

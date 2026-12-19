@@ -1,22 +1,22 @@
 kind	statements	reason
-blocked	4677	inheritance and partitions are not copied
-blocked	3166	the language refused the statement that makes it
+blocked	4690	inheritance, partitions and typed tables (CREATE TABLE ... OF, which the language refuses) are not copied
+blocked	3165	the language refused the statement that makes it
 blocked	2612	only tables of public and temporary tables are copied
 blocked	1173	the other side cannot hold a view
 blocked	1169	runs while extra_float_digits differs: the language refused the statement that sets it
 blocked	1149	runs while datestyle differs: the language refused the statement that sets it
 blocked	659	a column of type name cannot be held
 blocked	605	a column of type int4range cannot be held
-blocked	489	the copy differs from the table in information_schema
+blocked	487	the copy differs from the table in information_schema
 blocked	484	runs while bytea_output differs: the language refused the statement that sets it
 blocked	452	a column of type character(n) cannot be held
 blocked	354	a value of type numeric cannot be held
-blocked	344	for a write: the copy does not carry a default, identity or generated column
+blocked	346	for a write: the copy does not carry a default, identity or generated column
 blocked	320	the search path puts it outside of public, and only tables of public and temporary tables are held
 blocked	271	runs while standard_conforming_strings differs: the language refused the statement that sets it
 blocked	234	a column of type point cannot be held
 blocked	224	a column of type box cannot be held
-blocked	190	for a write: a table of the language has a default, identity or generated column
+blocked	189	for a write: a table of the language has a default, identity or generated column
 blocked	183	a column of type tsvector cannot be held
 blocked	130	for a write: the copy does not carry a foreign key that refers to it
 blocked	125	the other side cannot hold a materialized view
@@ -250,6 +250,7 @@ blocked	1	the statement of line n, which the language did not carry out (blocked
 blocked	1	the statement of line n, which the language did not carry out (blocked), changed it: create event trigger regress_event_trigger on ddl_command_st...
 blocked	1	the statement of line n, which the language did not carry out (blocked), changed it: drop view if exists test_view_exists ;
 blocked	1	the statement of line n, which the language did not carry out (blocked), changed it: insert into insert_tbl ( y ) values ( '...' ) ;
+blocked	1	the statement of line n, which the language did not carry out (refused), changed it: alter sequence truncate_a_id1 owned by truncate_a . id1 ;
 blocked	1	the statement of line n, which the language did not carry out (refused), changed it: create table test_jsonb_constraints ( js text , i int , x js...
 missing_function	12	pg_get_indexdef
 missing_function	6	enum_range
@@ -277,12 +278,12 @@ missing_function	1	unbounded_syntax_test2a
 refused_0a000	1647	SET is not supported by the postgresql language
 refused_0a000	679	CREATE FUNCTION is not supported by the postgresql language
 refused_0a000	623	RESET is not supported by the postgresql language
-refused_0a000	584	A table option (INHERITS, PARTITION BY, USING, WITH, ON COMMIT or TABLESPACE) is not supported by the postgresql language
+refused_0a000	583	A table option (INHERITS, PARTITION BY, USING, WITH, ON COMMIT or TABLESPACE) is not supported by the postgresql language
 refused_0a000	382	A temporary or unlogged table is not supported by the postgresql language
 refused_0a000	226	EXECUTE is not supported by the postgresql language
 refused_0a000	200	GRANT is not supported by the postgresql language
 refused_0a000	198	CREATE OR REPLACE FUNCTION is not supported by the postgresql language
-refused_0a000	196	This action of ALTER TABLE (SET, RESET, OWNER, VALIDATE, ENABLE and the like) is not supported by the postgresql language
+refused_0a000	195	This action of ALTER TABLE (SET, RESET, OWNER, VALIDATE, ENABLE and the like) is not supported by the postgresql language
 refused_0a000	183	DROP ROLE is not supported by the postgresql language
 refused_0a000	167	CREATE ROLE is not supported by the postgresql language
 refused_0a000	164	CREATE DOMAIN is not supported by the postgresql language
@@ -803,7 +804,6 @@ refused_0a000	2	The function pg_read_file(unknown, integer, integer) is not supp
 refused_0a000	2	The function pg_restore_relation_stats(unknown, unknown, unknown, unknown, unknown, integer, unknown, integer) is not supported by the postgresql language
 refused_0a000	2	The function pg_settings_get_flags(unknown) is not supported by the postgresql language
 refused_0a000	2	The function pg_size_pretty(numeric) is not supported by the postgresql language
-refused_0a000	2	The function pg_stat_get_backend_io(integer) is not supported by the postgresql language
 refused_0a000	2	The function pg_stat_reset() is not supported by the postgresql language
 refused_0a000	2	The function pg_visible_in_snapshot(unknown, unknown) is not supported by the postgresql language
 refused_0a000	2	The function plainto_tsquery(unknown) is not supported by the postgresql language
@@ -1106,6 +1106,7 @@ refused_0a000	1	The function pg_show_all_settings() is not supported by the post
 refused_0a000	1	The function pg_stat_clear_snapshot() is not supported by the postgresql language
 refused_0a000	1	The function pg_stat_file(unknown) is not supported by the postgresql language
 refused_0a000	1	The function pg_stat_get_backend_idset() is not supported by the postgresql language
+refused_0a000	1	The function pg_stat_get_backend_io(integer) is not supported by the postgresql language
 refused_0a000	1	The function pg_stat_get_backend_io(unknown) is not supported by the postgresql language
 refused_0a000	1	The function pg_stat_get_replication_slot(unknown) is not supported by the postgresql language
 refused_0a000	1	The function pg_stat_get_subscription_stats(unknown) is not supported by the postgresql language
@@ -1184,7 +1185,6 @@ refused_other	11	syntax error at or near "..."
 refused_other	6	invalid input syntax for type timestamp with time zone: "..."
 refused_other	6	relation "..." already exists
 refused_other	5	invalid value "..." for "...". Detail: Value must be a month name.
-refused_other	5	out of memory: a common table expression holds more than n bytes of rows in memory (estimated)
 refused_other	4	cannot drop table atacc1 because other objects depend on it: view myview depends on table atacc1
 refused_other	4	cannot drop table my_table because other objects depend on it: view my_view depends on table my_table
 refused_other	3	argument of LIMIT or OFFSET must not contain variables
@@ -1197,6 +1197,7 @@ refused_other	2	date/time field value out of range: "..."
 refused_other	2	division by zero
 refused_other	2	lastval is not yet defined in this session
 refused_other	2	more than one row returned by a subquery used as an expression
+refused_other	2	out of memory: a common table expression holds more than n bytes of rows in memory (estimated)
 refused_other	2	unsupported Unicode escape sequence: \u0000 cannot be converted to text
 refused_other	1	The property '...' does not match the regular expression '...'. Field value is: -n years, record: @brin_interval_test[a=-n years]
 refused_other	1	cannot drop column a of table atacc1 because other objects depend on it: view myview depends on column a of table atacc1
