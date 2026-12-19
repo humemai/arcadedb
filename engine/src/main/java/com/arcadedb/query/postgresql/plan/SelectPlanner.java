@@ -64,6 +64,7 @@ import com.arcadedb.security.SecurityHelper;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.BitSet;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.Deque;
 import java.util.HashMap;
@@ -115,6 +116,19 @@ public class SelectPlanner {
     final List<String> tables = new ArrayList<>();
     /** The views that were read (fork issue #491), a view once for each time it is read. */
     final List<String> views  = new ArrayList<>();
+    /**
+     * The kept rows that change from one round of a recursive query to the next (fork issue #613): the rows of the round that its
+     * recursive term reads, and each common table expression inside that term that reads them, directly or through another one.
+     */
+    final Set<MaterializedSource.Materialization>  rounds     = Collections.newSetFromMap(new IdentityHashMap<>());
+    /** The kept rows of {@link #rounds} that the recursive term being planned made, which a round must read again. */
+    List<MaterializedSource.Materialization>       dependents = new ArrayList<>();
+    /** How many times a name of {@link #rounds} was read: a common table expression that raised it reads a round. */
+    int                                            roundReads;
+    /** For the working rows of each recursive query being planned and its dependents: the count of reads that its own terms made. */
+    final Map<MaterializedSource.Materialization, int[]> owners = new IdentityHashMap<>();
+    /** The count of the recursive query being planned, {@code null} outside one. */
+    int[]                                                scope;
 
     void clear() {
       ctes.clear();
@@ -274,6 +288,12 @@ public class SelectPlanner {
           throw new PostgreSQLFeatureNotSupportedException("WITH query \"" + cte.name().value() + "\" does not have a RETURNING clause",
               "Add RETURNING to the write, as in RETURNING id, to read the rows it changed");
         reads.ctes.add(cte.name().value());
+        if (reads.rounds.contains(cte.rows())) {
+          reads.roundReads++;
+          final int[] owner = reads.owners.get(cte.rows());
+          if (owner != null)
+            owner[0]++;
+        }
         return cteSource(cte, reference.alias() != null ? reference.alias().value() : cte.name().value());
       }
     }
@@ -738,6 +758,7 @@ public class SelectPlanner {
    */
   private SubqueryPlanner.CorrelatedRows planCorrelated(final Statement query, final ExpressionCompiler outer) {
     final OuterBindings discovery = OuterBindings.discovering(outer);
+    final int roundReads = reads.roundReads;
     final QueryPlan probe = inside(discovery).planQuery(query, false);
     if (discovery.isEmpty())
       return null;
@@ -753,6 +774,12 @@ public class SelectPlanner {
         return size() > MAX_REMEMBERED_ANSWERS;
       }
     };
+    // inside the recursive term of a recursive query, an answer kept from an earlier round is not the answer of this one: the
+    // recursive term drops them with the rows that it resets (the holder runs nothing itself)
+    final MaterializedSource.Materialization holder = new MaterializedSource.Materialization(probe, joinMemoryCap,
+        "a correlated subquery");
+    holder.onReset(answers::clear);
+    markIfReadingARound(holder, roundReads);
     return new SubqueryPlanner.CorrelatedRows() {
       @Override
       public List<PgType> types() {
@@ -946,8 +973,10 @@ public class SelectPlanner {
   private static final int MAX_REMEMBERED_ANSWERS = 10_000;
 
   private Subquery planSubquery(final Statement query) {
+    final int roundReads = reads.roundReads;
     final QueryPlan plan = planQuery(query, false);
     final MaterializedSource.Materialization kept = new MaterializedSource.Materialization(plan, joinMemoryCap, "a subquery");
+    markIfReadingARound(kept, roundReads);
     final List<PgType> types = plan.outputTypes();
     final List<String> typeNames = new ArrayList<>();
     for (final PostgreSQLResultSet.Column column : plan.columns())
@@ -966,6 +995,11 @@ public class SelectPlanner {
       @Override
       public List<Object[]> rows() {
         return kept.rows();
+      }
+
+      @Override
+      public void onReset(final Runnable reset) {
+        kept.onReset(reset);
       }
     };
   }
@@ -1120,9 +1154,11 @@ public class SelectPlanner {
     Expression rest = null;
     for (final Expression term : local)
       rest = rest == null ? term : new Expression.BinaryOp(select.position(), Expression.BinaryOperator.AND, rest, term);
+    final int roundReads = reads.roundReads;
     final QueryPlan plan = planQuery(new SelectStatement(select.position(), false, List.of(), items, select.from(), rest, List.of(),
         null, List.of(), null, null), false);
     final MaterializedSource.Materialization kept = new MaterializedSource.Materialization(plan, joinMemoryCap, "an EXISTS subquery");
+    markIfReadingARound(kept, roundReads);
 
     final int count = outerKeys.size();
     final Evaluable[] outerEvaluables = new Evaluable[count];
@@ -1234,6 +1270,11 @@ public class SelectPlanner {
       this.rows = rows;
       this.toCommon = toCommon;
       this.leaves = leaves;
+      rows.onReset(this::forget);
+    }
+
+    private synchronized void forget() {
+      buckets = null;
     }
 
     synchronized Map<List<Object>, List<Object[]>> load() {
@@ -1464,15 +1505,28 @@ public class SelectPlanner {
           continue;
         }
       }
+      final int roundReads = reads.roundReads;
       final QueryPlan plan = scoped.planQuery(definition.query(), false);
       final List<String> names = columnNames(plan, definition.columns(), "WITH query \"" + name + "\"");
       final List<String> typeNames = new ArrayList<>();
       for (final PostgreSQLResultSet.Column column : plan.columns())
         typeNames.add(column.typeName());
-      scope.put(name, new Cte(definition.name(), plan, new MaterializedSource.Materialization(plan, joinMemoryCap,
-          "a common table expression"), names, plan.outputTypes(), typeNames));
+      final MaterializedSource.Materialization kept = new MaterializedSource.Materialization(plan, joinMemoryCap,
+          "a common table expression");
+      markIfReadingARound(kept, roundReads);
+      scope.put(name, new Cte(definition.name(), plan, kept, names, plan.outputTypes(), typeNames));
     }
     return scoped;
+  }
+
+  /** A common table expression that read a round of a recursive query since {@code roundReads} must read it again each round. */
+  private void markIfReadingARound(final MaterializedSource.Materialization kept, final int roundReads) {
+    if (reads.roundReads > roundReads) {
+      reads.rounds.add(kept);
+      reads.dependents.add(kept);
+      if (reads.scope != null)
+        reads.owners.put(kept, reads.scope);
+    }
   }
 
   /**
@@ -1482,6 +1536,7 @@ public class SelectPlanner {
    */
   private Cte recursiveCte(final WithStatement.Cte definition, final SetOperationStatement set, final Map<String, Cte> scope) {
     final String name = definition.name().value();
+    final int roundReads = reads.roundReads;
     final QueryPlan anchor = planQuery(set.left(), false);
     final List<String> names = columnNames(anchor, definition.columns(), "WITH query \"" + name + "\"");
     final List<String> typeNames = new ArrayList<>();
@@ -1493,10 +1548,27 @@ public class SelectPlanner {
     scope.put(name, new Cte(definition.name(), anchor, working, names, anchor.outputTypes(), typeNames));
     final boolean read = reads.ctes.remove(name);
     final QueryPlan recursive;
+    final List<MaterializedSource.Materialization> outerDependents = reads.dependents;
+    final List<MaterializedSource.Materialization> dependents = new ArrayList<>();
+    final int[] outerScope = reads.scope;
+    final int[] own = new int[1];
+    reads.dependents = dependents;
+    reads.scope = own;
+    reads.owners.put(working, own);
+    reads.rounds.add(working);
     try {
       recursive = planQuery(set.right(), false);
     } finally {
       scope.remove(name);
+      reads.dependents = outerDependents;
+      reads.scope = outerScope;
+      // the reads of its own rows, wherever they were made, say nothing of an enclosing recursive query: only a read of an outer
+      // round counts for that one
+      reads.roundReads -= own[0];
+      reads.owners.remove(working);
+      reads.owners.keySet().removeAll(dependents);
+      reads.rounds.remove(working);
+      reads.rounds.removeAll(dependents);
     }
     final boolean readHere = reads.ctes.remove(name);
     if (read)
@@ -1511,9 +1583,15 @@ public class SelectPlanner {
             + anchor.outputTypes().get(i).displayName() + " in non-recursive term but type "
             + recursive.outputTypes().get(i).displayName() + " overall. Hint: Cast the output of the non-recursive term to the"
             + " correct type.");
-    final RecursiveCtePlan plan = new RecursiveCtePlan(name, set.all(), anchor, recursive, working, joinMemoryCap);
-    return new Cte(definition.name(), plan, new MaterializedSource.Materialization(plan, joinMemoryCap,
-        "a common table expression"), names, anchor.outputTypes(), typeNames);
+    final String modifiers = RecursiveWithCheck.modifierMismatch(name, set.left(), set.right());
+    if (modifiers != null)
+      throw new PostgreSQLEvaluationException("42804", modifiers);
+    final RecursiveCtePlan plan = new RecursiveCtePlan(name, set.all(), anchor, recursive, working, dependents, joinMemoryCap);
+    final MaterializedSource.Materialization kept = new MaterializedSource.Materialization(plan, joinMemoryCap,
+        "a common table expression");
+    // inside the recursive term of another recursive query, the rows of this one change with the round of that one
+    markIfReadingARound(kept, roundReads);
+    return new Cte(definition.name(), plan, kept, names, anchor.outputTypes(), typeNames);
   }
 
   /** The names a reader sees: the ones of the select list, the first ones replaced by a list of names when there is one. */
@@ -1552,14 +1630,17 @@ public class SelectPlanner {
 
   /** A subquery in {@code FROM}: its answer is read once, and its columns carry the alias as their relation. */
   private RelationSource planDerived(final TableReference.Subquery reference) {
+    final int roundReads = reads.roundReads;
     final QueryPlan plan = planQuery(reference.query(), false);
     final String relation = derivedName(reference);
     final List<String> names = columnNames(plan, reference.columns(), "table \"" + relation + "\"");
     final List<RelationSource.Field> fields = new ArrayList<>();
     for (int i = 0; i < names.size(); i++)
       fields.add(passedOn(relation, names.get(i), plan.outputTypes().get(i), plan.columns().get(i).typeName(), plan, i));
-    return new MaterializedSource(new MaterializedSource.Materialization(plan, joinMemoryCap, "a derived table"), fields,
-        "SCAN SUBQUERY " + relation);
+    final MaterializedSource.Materialization kept = new MaterializedSource.Materialization(plan, joinMemoryCap, "a derived table");
+    // inside the recursive term of a recursive query, a derived table that reads the rows of the round is read again each round
+    markIfReadingARound(kept, roundReads);
+    return new MaterializedSource(kept, fields, "SCAN SUBQUERY " + relation);
   }
 
   /**

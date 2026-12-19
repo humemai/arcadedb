@@ -33,7 +33,8 @@ import java.util.Set;
  * #498), run as PostgreSQL runs it: the non-recursive term gives the first rows, the recursive term reads the rows of the last round
  * through the name, and each round gives the rows of the next, until a round gives none. Without {@code ALL} a row that an earlier
  * round gave is dropped, so a cycle ends. The rows are kept in memory and charged to a {@link BuildMemory}, so a recursion that
- * never ends stops with SQLSTATE {@code 53200}. The result has the names, the types and the order of rounds of the terms.
+ * never ends stops with SQLSTATE {@code 53200}. A {@code WITH} inside the recursive term that reads the name is run again in each
+ * round, as PostgreSQL runs it (fork issue #613). The result has the names, the types and the order of rounds of the terms.
  */
 final class RecursiveCtePlan implements QueryPlan {
   private final String                         name;
@@ -41,16 +42,19 @@ final class RecursiveCtePlan implements QueryPlan {
   private final QueryPlan                      anchor;
   private final QueryPlan                      recursive;
   private final MaterializedSource.Materialization working;
+  private final List<MaterializedSource.Materialization> dependents;
   private final long                           capBytes;
   private final List<String>                   steps;
 
   RecursiveCtePlan(final String name, final boolean all, final QueryPlan anchor, final QueryPlan recursive,
-      final MaterializedSource.Materialization working, final long capBytes) {
+      final MaterializedSource.Materialization working, final List<MaterializedSource.Materialization> dependents,
+      final long capBytes) {
     this.name = name;
     this.all = all;
     this.anchor = anchor;
     this.recursive = recursive;
     this.working = working;
+    this.dependents = List.copyOf(dependents);
     this.capBytes = capBytes;
     final List<String> lines = new ArrayList<>();
     lines.add("RECURSIVE " + name + " UNION" + (all ? " ALL" : ""));
@@ -127,6 +131,9 @@ final class RecursiveCtePlan implements QueryPlan {
       }
     while (!round.isEmpty()) {
       working.set(round);
+      // a common table expression inside the recursive term that reads the rows of the round is run again for this one
+      for (final MaterializedSource.Materialization dependent : dependents)
+        dependent.reset();
       final List<Object[]> next = new ArrayList<>();
       for (final Object[] row : recursive.rows(used))
         if (seen == null || seen.add(SelectPlan.distinctKey(row, row.length))) {

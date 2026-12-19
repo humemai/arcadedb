@@ -41,6 +41,7 @@ final class MaterializedSource implements RelationSource {
     private final long      capBytes;
     private final String    holder;
     private List<Object[]>  rows;
+    private final List<Runnable> resets = new ArrayList<>();
 
     Materialization(final QueryPlan plan, final long capBytes, final String holder) {
       this.plan = plan;
@@ -55,6 +56,18 @@ final class MaterializedSource implements RelationSource {
     /** Replaces the rows: the rows of the last round, which the recursive term of a recursive query reads through its name. */
     synchronized void set(final List<Object[]> kept) {
       this.rows = kept;
+    }
+
+    /** Runs {@code reset} when the rows are dropped by {@link #reset()}: a cache that was built from them goes with them. */
+    synchronized void onReset(final Runnable reset) {
+      resets.add(reset);
+    }
+
+    /** Drops the rows, which the next read runs the query for again, and what was built from them. */
+    synchronized void reset() {
+      rows = null;
+      for (final Runnable reset : resets)
+        reset.run();
     }
 
     synchronized List<Object[]> rows() {

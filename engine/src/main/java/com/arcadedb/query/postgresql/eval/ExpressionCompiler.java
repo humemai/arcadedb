@@ -2238,6 +2238,13 @@ public final class ExpressionCompiler {
     InSet(final Subquery subquery, final Function<Object, Object> key) {
       this.subquery = subquery;
       this.key = key;
+      subquery.onReset(this::forget);
+    }
+
+    private synchronized void forget() {
+      keys = null;
+      hasNull = false;
+      empty = false;
     }
 
     synchronized void load() {

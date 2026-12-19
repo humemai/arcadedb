@@ -34,4 +34,11 @@ public interface Subquery {
 
   /** The rows of the answer, computed once. The rows are held in memory under the cap of the planner (SQLSTATE {@code 53200}). */
   List<Object[]> rows();
+
+  /**
+   * Runs {@code reset} whenever the kept rows are dropped to be computed again (a round of a recursive query), so that what a reader
+   * built from them goes too. The default keeps no rows that are dropped, so it has nothing to tell.
+   */
+  default void onReset(final Runnable reset) {
+  }
 }
