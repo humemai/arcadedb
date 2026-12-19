@@ -178,4 +178,12 @@ class RecursiveUnionTermsTest extends TestHelper {
   void aCorrelatedScalarSubqueryWithAConstantOuterKeyReadsEachRound() {
     assertThat(rows("WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL (WITH a AS (SELECT n FROM t) SELECT (SELECT max(z.n) + 1 FROM a z WHERE z.n >= k.x) FROM (VALUES (0)) k(x) WHERE (SELECT max(z.n) FROM a z WHERE z.n >= k.x) < 4)) SELECT n FROM t ORDER BY n;")).containsExactly("1", "2", "3", "4");
   }
+
+  @Test
+  void aMembershipTestOfASubqueryReadsEachRound() {
+    // one outer value and a subquery over the rounds: a set kept from round 1 ({1}) would accept the value in every round
+    assertThat(rows("WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT s.c FROM (WITH a AS (SELECT n FROM t) SELECT (SELECT max(a.n) + 1"
+        + " FROM a) AS c FROM (VALUES (1)) k(x) WHERE k.x IN (SELECT a.n FROM a)) s WHERE s.c < 5) SELECT n FROM t ORDER BY n"))
+        .containsExactly("1", "2");
+  }
 }

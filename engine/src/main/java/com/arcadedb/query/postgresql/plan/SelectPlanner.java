@@ -125,9 +125,10 @@ public class SelectPlanner {
     List<MaterializedSource.Materialization>       dependents = new ArrayList<>();
     /** How many times a name of {@link #rounds} was read: a common table expression that raised it reads a round. */
     int                                            roundReads;
-    /** The working rows of the recursive query being planned, and how many reads of it or of {@link #dependents} were counted. */
-    MaterializedSource.Materialization             working;
-    int                                            ownReads;
+    /** For the working rows of each recursive query being planned and its dependents: the count of reads that its own terms made. */
+    final Map<MaterializedSource.Materialization, int[]> owners = new IdentityHashMap<>();
+    /** The count of the recursive query being planned, {@code null} outside one. */
+    int[]                                                scope;
 
     void clear() {
       ctes.clear();
@@ -289,8 +290,9 @@ public class SelectPlanner {
         reads.ctes.add(cte.name().value());
         if (reads.rounds.contains(cte.rows())) {
           reads.roundReads++;
-          if (cte.rows() == reads.working || reads.dependents.contains(cte.rows()))
-            reads.ownReads++;
+          final int[] owner = reads.owners.get(cte.rows());
+          if (owner != null)
+            owner[0]++;
         }
         return cteSource(cte, reference.alias() != null ? reference.alias().value() : cte.name().value());
       }
@@ -994,6 +996,11 @@ public class SelectPlanner {
       public List<Object[]> rows() {
         return kept.rows();
       }
+
+      @Override
+      public void onReset(final Runnable reset) {
+        kept.onReset(reset);
+      }
     };
   }
 
@@ -1517,6 +1524,8 @@ public class SelectPlanner {
     if (reads.roundReads > roundReads) {
       reads.rounds.add(kept);
       reads.dependents.add(kept);
+      if (reads.scope != null)
+        reads.owners.put(kept, reads.scope);
     }
   }
 
@@ -1541,21 +1550,23 @@ public class SelectPlanner {
     final QueryPlan recursive;
     final List<MaterializedSource.Materialization> outerDependents = reads.dependents;
     final List<MaterializedSource.Materialization> dependents = new ArrayList<>();
-    final MaterializedSource.Materialization outerWorking = reads.working;
-    final int ownStart = reads.ownReads;
+    final int[] outerScope = reads.scope;
+    final int[] own = new int[1];
     reads.dependents = dependents;
-    reads.working = working;
+    reads.scope = own;
+    reads.owners.put(working, own);
     reads.rounds.add(working);
     try {
       recursive = planQuery(set.right(), false);
     } finally {
       scope.remove(name);
       reads.dependents = outerDependents;
-      reads.working = outerWorking;
-      // the reads of its own rows say nothing of an enclosing recursive query: only a read of an outer round counts for that one
-      final int own = reads.ownReads - ownStart;
-      reads.ownReads = ownStart;
-      reads.roundReads -= own;
+      reads.scope = outerScope;
+      // the reads of its own rows, wherever they were made, say nothing of an enclosing recursive query: only a read of an outer
+      // round counts for that one
+      reads.roundReads -= own[0];
+      reads.owners.remove(working);
+      reads.owners.keySet().removeAll(dependents);
       reads.rounds.remove(working);
       reads.rounds.removeAll(dependents);
     }
