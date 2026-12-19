@@ -49,12 +49,12 @@ A check of the harness: in the same CI run, with a second PostgreSQL server as t
 
 157 statements are wrong, in 14 groups of one cause each. Each group has the issue that tracks it, with an example. A statement is named by its file and the line of the file where it starts, and is quoted on one line, cut after 120 characters. The two codes are the SQLSTATE of PostgreSQL and the one of `postgresql`; `00000` is success.
 
-72 of them, in 3 groups, are differences that are kept by decision and listed in [Kept differences](postgresql-differences.md#kept-differences); they count as wrong here and are marked "kept" in the cause.
+91 of them, in 4 groups, are differences that are kept by decision and listed in [Kept differences](postgresql-differences.md#kept-differences); they count as wrong here and are marked "kept" in the cause.
 
 | cause | issue | wrong statements |
 | --- | --- | ---: |
 | A statement that PostgreSQL refuses for a missing privilege succeeds (kept as a [listed difference](postgresql-differences.md#kept-differences)) | [#176](https://github.com/humemai/arcadedb/issues/176) | 70 |
-| FETCH and CLOSE of a cursor that the statements declared answer that the cursor does not exist | [#556](https://github.com/humemai/arcadedb/issues/556) | 19 |
+| FETCH and CLOSE of a cursor that the statements declared answer that the cursor does not exist (kept as a [listed difference](postgresql-differences.md#kept-differences)) | [#556](https://github.com/humemai/arcadedb/issues/556) | 19 |
 | Another SQLSTATE than PostgreSQL's where both refuse (one-off differences, to split) | [#557](https://github.com/humemai/arcadedb/issues/557) | 15 |
 | A call of a PostgreSQL function with a regclass, regtype, enum, or VARIADIC any argument answers 42883 instead of 0A000 | [#616](https://github.com/humemai/arcadedb/issues/616) | 12 |
 | A DROP or ALTER that other objects depend on succeeds where PostgreSQL refuses it | [#555](https://github.com/humemai/arcadedb/issues/555) | 12 |
@@ -152,7 +152,7 @@ A statement that PostgreSQL refuses for a missing privilege succeeds (kept as a 
 <details>
 <summary>#556: 19 statements</summary>
 
-FETCH and CLOSE of a cursor that the statements declared answer that the cursor does not exist
+FETCH and CLOSE of a cursor that the statements declared answer that the cursor does not exist (kept as a [listed difference](postgresql-differences.md#kept-differences))
 
 | file and line | codes | statement |
 | --- | --- | --- |
