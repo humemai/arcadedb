@@ -433,5 +433,15 @@ class PgRegressSelfIT {
     public void timeZone(final String value) {
       real.timeZone(value);
     }
+
+    @Override
+    public boolean carriesOutSetup() {
+      return real.carriesOutSetup();
+    }
+
+    @Override
+    public void forget(final Set<String> tables) {
+      real.forget(tables);
+    }
   }
 }

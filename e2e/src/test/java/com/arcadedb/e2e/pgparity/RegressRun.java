@@ -436,7 +436,8 @@ final class RegressRun {
         final RegressJudge.Judgement judgement = RegressJudge.judge(expected, actual, difference, keys);
         // a wrong answer that rests on what an earlier statement left differing between the sides is not judged (fork issue #637)
         final String lostReason = judgement.verdict() == RegressJudge.Verdict.WRONG && !actual.crashed()
-            ? dependsOnWhatIsLost(word, tokens, uses, writes, serverState, database, subject, result) : null;
+            ? dependsOnWhatIsLost(word, tokens, uses, writes, expected.failed(), serverState, actual.sqlState(), database, subject, result)
+            : null;
         final String state = actual.sqlState() != null ? actual.sqlState() : actual.crashed() ? "-" : "00000";
         if (lostReason != null) {
           result.lines.add(new Line(file, send.line(), RegressJudge.Verdict.BLOCKED, serverState, "-", lostReason, "", false, sql));
@@ -658,12 +659,14 @@ final class RegressRun {
    *         #637)
    */
   private static String dependsOnWhatIsLost(final String word, final List<RegressSql.Token> tokens, final Set<String> uses,
-      final Set<String> writes, final String serverState, final RegressDatabase database, final RegressSubject subject,
-      final FileResult result) {
+      final Set<String> writes, final boolean serverFailed, final String serverState, final String subjectState,
+      final RegressDatabase database, final RegressSubject subject, final FileResult result) {
     final Set<String> words = new LinkedHashSet<>();
     final List<String> strings = new ArrayList<>();
     for (final RegressSql.Token token : tokens) {
-      if (token.name() != null && result.refusedSetupDefinitions.contains(token.name()))
+      // PostgreSQL raises an error and the language answers that the function or type does not exist (42883, 42704)
+      if (token.name() != null && serverFailed && ("42883".equals(subjectState) || "42704".equals(subjectState))
+          && result.refusedSetupDefinitions.contains(token.name()))
         return "uses " + token.name() + ": the language refused the statement of a setup file that makes it";
       if (token.name() != null)
         words.add(token.name());
