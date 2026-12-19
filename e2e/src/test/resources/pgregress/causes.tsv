@@ -32,11 +32,11 @@ jsonpath_operator_name	565	-	-	jsonb_jsonpath	^column names differ	-	The operato
 jsonpath_query_result	566	-	-	jsonb_jsonpath	-	-	jsonb_path_query and its relatives answer other rows or errors than PostgreSQL
 json_value_text	567	-	-	json|jsonb|json_encoding	^rows differ	-	A `json` or `jsonb` value reads back as another text than PostgreSQL's
 timestamp_text_form	558	-	-	-	^rows differ.*got \[.*\d{4}-\d\d-\d\dT\d\d:\d\d	-	A `timestamptz` value answers as ISO text with `T` and `Z` where PostgreSQL answers its session format with the session's zone
-cursor_missing	556	-	-	-	cursor .* does not exist	-	FETCH and CLOSE of a cursor that the statements declared answer that the cursor does not exist
+cursor_missing	556	-	-	-	cursor .* does not exist	-	FETCH and CLOSE of a cursor that the statements declared answer that the cursor does not exist (kept as a [listed difference](postgresql-differences.md#kept-differences))
 dependency_check	555	2BP01|0A000	-	-	cannot (alter|drop)[^;]* because|cannot drop [^;]*because|cannot alter type of a column	-	A DROP or ALTER that other objects depend on succeeds where PostgreSQL refuses it
 catalog_type_names	560	-	-	-	column types differ: PostgreSQL \[(regtype|regclass|regproc|name|oid)	-	`regtype`, `regclass`, and `name` values answer as `text`
 vacuum_options	551	0A000	00000	vacuum	-	-	ANALYZE and VACUUM FULL of a table whose index function PostgreSQL runs as a nested ANALYZE succeed (kept as a [listed difference](postgresql-differences.md#kept-differences))
-typed_table	552	-	-	typed_table	-	-	Typed tables (`CREATE TABLE ... OF type`) are not refused as PostgreSQL refuses their ALTER
+typed_table	552	-	-	typed_table	-	-	Typed tables (`CREATE TABLE ... OF type`) are not refused as PostgreSQL refuses their ALTER (kept as a [listed difference](postgresql-differences.md#kept-differences))
 set_returning_in_select	554	-	-	tsrf|join	set-returning|row counts differ	-	A set-returning function beside other select items or with DISTINCT ON answers other rows
 sequence_values	561	-	-	sequence	-	-	A sequence made by `serial` answers other values than PostgreSQL after DDL on its table
 nested_array_values	568	-	-	arrays	got \[\[\[	-	An array of arrays answers as a nested list where PostgreSQL answers `{{...}}` text
