@@ -182,12 +182,13 @@ final class SelectListUnnest {
     return rewrite(expanded);
   }
 
-  /** Whether the key of {@code ORDER BY} or {@code DISTINCT ON} is the select item at the place, by alias or number, or has a call. */
+  /** The name that the output column of a call has: its alias, or the name of the function. */
   private static Name outputName(final SelectItem.Projection projection, final Expression.FunctionCall call) {
     return projection.alias() != null ? projection.alias()
         : new Name(call.position(), isWholeCall(call) ? functionName(call) : "unnest", false);
   }
 
+  /** Whether the key of {@code ORDER BY} or {@code DISTINCT ON} is the select item at the place, by alias or number, or has a call. */
   private static boolean names(final Expression key, final Name alias, final int place) {
     return key instanceof Expression.IntegerLiteral ordinal && ordinal.value().intValue() == place
         || alias != null && key instanceof Expression.ColumnRef ref && ref.qualifier().isEmpty() && sameName(ref.column(), alias)
