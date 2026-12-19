@@ -12,6 +12,7 @@ refused_set	261	22008	22007	date	-	date '99 Jan 08'	After a refused SET of a set
 jsonb_equal	189	00000	00000	jsonb	-	distinct|group by	DISTINCT and GROUP BY keep two jsonb values that PostgreSQL treats as equal
 localtimestamp	190	00000	00000	-	-	localtimestamp|current_timestamp|current_date	LOCALTIMESTAMP is read from the clock for each call
 shadowed_function	191	00000	00000	polymorphism	-	concat\s*\(	After a refused CREATE FUNCTION the built-in function of the same name answers (kept as a [listed difference](postgresql-differences.md#kept-differences))
+internal_error_quirk	638	XX000	00000	alter_column_type	-	alter table attbl	An internal error that only PostgreSQL's code raises (`unexpected object depending on column`) has no behaviour here to match (kept as a [listed difference](postgresql-differences.md#kept-differences))
 two_digit_year	193	22008|00000	00000	date	-	date '\d\d[-/ ]	A date with a two-digit year is read as a year of the first century
 outer_aggregate_cte	194	0A000	00000	with	-	count\s*\(	An outer aggregate over a nested WITH succeeds where PostgreSQL refuses it
 refused_rule	619	0A000	00000	with	-	-	A statement that depends on a refused `CREATE RULE` is judged wrong, not blocked

@@ -99,7 +99,7 @@ Each file starts on a fresh database on both sides. The files listed in [`setup.
 ### Comparing
 
 - Both SQLSTATEs equal is passed. If ArcadeDB then holds other table contents, the reason says so.
-- A crash is an exception without a SQLSTATE of the language, or `XX000`. A statement has 30 seconds on ArcadeDB.
+- A crash is an exception without a SQLSTATE of the language, or `XX000`. A statement has 30 seconds on ArcadeDB. When PostgreSQL itself answers `XX000` and ArcadeDB ends in `XX000` with the same message, the answer is the same and the statement passes (fork issue #638); any other `XX000` is a crash.
 - With `ORDER BY`, a sort key that is no column of the answer is read from PostgreSQL by adding it to the select list. Where that is not possible (set operations, `DISTINCT`), the order must be the same.
 - Rows are compared as written. A `LIMIT` that cuts through rows which tie, or that has no `ORDER BY`, is not given any freedom: other rows than PostgreSQL's are wrong.
 - Floating point values are equal within a relative difference of 1e-9.

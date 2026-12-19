@@ -220,6 +220,23 @@ class RegressScriptTest {
     assertThat(RegressJudge.judge(rows, rows, "table t differs", null).verdict()).isEqualTo(RegressJudge.Verdict.WRONG);
   }
 
+  /** An XX000 that PostgreSQL itself answers is no crash of the other side when the message is the same (fork issue #638). */
+  @Test
+  void anInternalErrorThatPostgresqlAnswersItselfIsNotACrash() {
+    final RegressSubject.Answer internal = RegressSubject.Answer.error("XX000", "conflicting not-null constraint names \"foo\" and \"bar\"");
+    final RegressSubject.Answer same = RegressSubject.Answer.crash("XX000",
+        "PostgreSQLEvaluationException: conflicting not-null constraint names \"foo\" and \"bar\"");
+    final RegressSubject.Answer other = RegressSubject.Answer.crash("XX000", "NullPointerException: null");
+    assertThat(verdict(internal, same)).isEqualTo(RegressJudge.Verdict.PASSED);
+    assertThat(verdict(internal, other)).isEqualTo(RegressJudge.Verdict.WRONG);
+    // a crash with no SQLSTATE, a time limit, and another SQLSTATE of PostgreSQL stay wrong
+    assertThat(verdict(internal, RegressSubject.Answer.crash(null, same.message()))).isEqualTo(RegressJudge.Verdict.WRONG);
+    assertThat(verdict(RegressSubject.Answer.error("22012", same.message()), same)).isEqualTo(RegressJudge.Verdict.WRONG);
+    assertThat(verdict(answer("x"), same)).isEqualTo(RegressJudge.Verdict.WRONG);
+    // the other side answers without an error where PostgreSQL raises XX000: wrong as for any other code
+    assertThat(verdict(internal, answer("x"))).isEqualTo(RegressJudge.Verdict.WRONG);
+  }
+
   @Test
   void rowsThatTieOnTheSortKeysMayComeInAnyOrder() {
     final List<String> labels = List.of("name", "age");
