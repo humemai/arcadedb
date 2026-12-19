@@ -122,6 +122,11 @@ final class RegressServer implements AutoCloseable {
     return new RegressDatabase(container.getHost(), container.getMappedPort(5432));
   }
 
+  /** A second connection to the database {@code regression}, as another session of the server. */
+  RegressWire anotherSession() throws IOException {
+    return new RegressWire(container.getHost(), container.getMappedPort(5432), "postgres", RegressDatabase.NAME);
+  }
+
   /** A statement that fails here leaves something behind, which the next file then finds on both sides alike. */
   private void clean() {
     for (final String database : column(CUSTOM_DATABASES))

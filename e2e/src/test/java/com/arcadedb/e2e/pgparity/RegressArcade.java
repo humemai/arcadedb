@@ -504,9 +504,10 @@ final class RegressArcade implements RegressSubject {
   private void rebuild(final RegressDatabase reference, final String key, final boolean duringBlock) {
     final RegressDatabase.Table table = reference.tables().get(key);
     final Schema schema = database().getSchema();
-    // a table that the language made itself stays when it equals the reference
+    // a table that the language made itself stays when it equals the reference, the defaults of its columns included: they are
+    // no part of the shape, and a refused ALTER COLUMN SET DEFAULT leaves the old one here (fork issue #673)
     if (table != null && !blocked.containsKey(key) && !mirrored.containsKey(key) && schema.existsType(key)
-        && difference(reference, table) == null) {
+        && difference(reference, table) == null && sameDefaults(reference, table)) {
       mirrored.put(key, table.signature());
       // what decides a write counts for every table, not only for a copy (fork issue #182)
       if (!table.writeLimits().isEmpty())
@@ -563,7 +564,7 @@ final class RegressArcade implements RegressSubject {
     if (!table.key().equals(table.name()))
       throw new RegressValues.Unsupported("only tables of public and temporary tables are copied");
     if (table.nested())
-      throw new RegressValues.Unsupported("inheritance and partitions are not copied");
+      throw new RegressValues.Unsupported("inheritance, partitions and typed tables (CREATE TABLE ... OF, which the language refuses) are not copied");
     if (table.rowCount() < 0)
       throw new RegressValues.Unsupported("its rows cannot be read");
     if (table.rowCount() > MAX_ROWS)
@@ -637,6 +638,20 @@ final class RegressArcade implements RegressSubject {
         if (row[i] != null || defaults.contains(table.columns().get(i).name()))
           vertex.set(table.columns().get(i).name(), row[i]);
       vertex.save();
+    }
+  }
+
+  /** Whether the columns of the table of this database have the defaults that the reference's have, in the text of information_schema. */
+  private boolean sameDefaults(final RegressDatabase reference, final RegressDatabase.Table table) {
+    try {
+      // the default of a serial column is the call of its sequence, which the two sides do not write alike
+      final Map<String, String> expected = reference.defaults(table);
+      final Map<String, String> actual = RegressSubject.Shape.defaults(this::query, RelationalCatalog.SCHEMA, table.key());
+      expected.values().removeIf(text -> text.startsWith("nextval("));
+      actual.values().removeIf(text -> text.startsWith("nextval("));
+      return expected.equals(actual);
+    } catch (final RuntimeException e) {
+      return false;
     }
   }
 
@@ -770,6 +785,12 @@ final class RegressArcade implements RegressSubject {
         && Sequences.named(database(), relation.name()) != null)
       return null;
     return "the other side cannot hold " + relation.kind();
+  }
+
+  @Override
+  public boolean holds(final RegressDatabase.OtherRelation relation) {
+    return call(() -> "a sequence".equals(relation.kind()) && "public".equals(relation.schema())
+        && Sequences.named(database(), relation.name()) != null);
   }
 
   @Override
