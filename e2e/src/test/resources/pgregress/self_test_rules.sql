@@ -134,3 +134,6 @@ BEGIN;
 SELECT pin_it() AS pins;
 DROP TABLE pinned;
 COMMIT;
+CREATE TABLE shadowed (a int);
+CREATE TEMP TABLE shadowed (b int);
+DROP TABLE shadowed;

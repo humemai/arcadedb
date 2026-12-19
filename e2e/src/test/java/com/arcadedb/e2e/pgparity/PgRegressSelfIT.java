@@ -44,7 +44,7 @@ class PgRegressSelfIT {
   private static final String FILE       = "self_test";
   private static final int    STATEMENTS = 27;
   private static final String RULES      = "self_test_rules";
-  private static final int    RULE_STATEMENTS = 131;
+  private static final int    RULE_STATEMENTS = 134;
   private static final String SETUP = "self_test_setup";
 
   private static RegressServer first;
@@ -315,6 +315,8 @@ class PgRegressSelfIT {
     // an event trigger that only PostgreSQL has, and a cursor that a blocked call opened on PostgreSQL only
     assertBlocked(line(result, "ALTER COLUMN b TYPE numeric"), "event trigger evt_rewrite");
     assertBlocked(line(result, "DROP TABLE pinned"), "open cursor");
+    // a temporary table that the language refused hides a table of the same name on PostgreSQL only: the DROP takes the other one
+    assertBlocked(startingWith(result, "DROP TABLE shadowed"), "shadowed");
   }
 
   /** A wrong answer of a statement that names the type modifier of a column that the copy of its table lacks is not judged. */

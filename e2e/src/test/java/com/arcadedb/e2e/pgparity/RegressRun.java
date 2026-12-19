@@ -91,6 +91,8 @@ final class RegressRun {
      * cause (fork issue #637).
      */
     final Map<String, String> lost = new LinkedHashMap<>();
+    /** The sequences that a statement the language did not carry out advanced on PostgreSQL: an answer that differs in a value only. */
+    final Map<String, String> lostValues = new LinkedHashMap<>();
     /** The cursors that PostgreSQL holds open in the block of the file. */
     int openCursors;
     /** The tables that a {@code CREATE RULE} the server ran and the side under test refused names, with that statement (fork issue #619). */
@@ -318,6 +320,8 @@ final class RegressRun {
       final FileResult result) {
     final String sql = send.sql();
     final List<RegressSql.Token> tokens = RegressSql.tokens(sql);
+    // a successful DROP takes the table off refusedSetups below, before the judgement: the judgement looks at what was there
+    final Map<String, String> setupsBefore = new LinkedHashMap<>(result.refusedSetups);
     final Map<String, RegressDatabase.Table> before = database.tables();
     final Map<String, RegressDatabase.OtherRelation> others = database.others();
     RegressOutOfScope.Entry entry = outOfScope.match(sql, catalogRelations, serverFunctions);
@@ -444,7 +448,7 @@ final class RegressRun {
         final RegressJudge.Judgement judgement = RegressJudge.judge(expected, actual, difference, keys);
         // a wrong answer that rests on what an earlier statement left differing between the sides is not judged (fork issue #637)
         final String lostReason = judgement.verdict() == RegressJudge.Verdict.WRONG && !actual.crashed()
-            ? dependsOnWhatIsLost(word, tokens, uses, writes, expected.failed(), serverState, actual.sqlState(), database, subject, result)
+            ? dependsOnWhatIsLost(word, tokens, uses, writes, expected.failed(), serverState, actual.sqlState(), setupsBefore, database, subject, result)
             : null;
         final String state = actual.sqlState() != null ? actual.sqlState() : actual.crashed() ? "-" : "00000";
         if (lostReason != null) {
@@ -638,8 +642,11 @@ final class RegressRun {
     final String cause = "the statement of line " + send.line() + ", which the language did not carry out ("
         + verdict.text + "), changed it: " + (statement.length() > 60 ? statement.substring(0, 60) + "..." : statement);
     for (final RegressDatabase.OtherRelation relation : changed) {
-      result.lost.put(relation.key(), cause);
-      result.lost.put(relation.name(), cause);
+      final boolean advanced = before.containsKey(relation.key()) && after.containsKey(relation.key())
+          && relation.kind().equals("a sequence");
+      final Map<String, String> into = advanced ? result.lostValues : result.lost;
+      into.put(relation.key(), cause);
+      into.put(relation.name(), cause);
     }
     // an event trigger that PostgreSQL has and the language has not: DDL statements may answer otherwise
     if (normalized.startsWith("create event trigger"))
@@ -670,7 +677,8 @@ final class RegressRun {
    */
   private static String dependsOnWhatIsLost(final String word, final List<RegressSql.Token> tokens, final Set<String> uses,
       final Set<String> writes, final boolean serverFailed, final String serverState, final String subjectState,
-      final RegressDatabase database, final RegressSubject subject, final FileResult result) {
+      final Map<String, String> setupsBefore, final RegressDatabase database, final RegressSubject subject,
+      final FileResult result) {
     final Set<String> words = new LinkedHashSet<>();
     final List<String> strings = new ArrayList<>();
     for (final RegressSql.Token token : tokens) {
@@ -690,9 +698,14 @@ final class RegressRun {
     for (final Map.Entry<String, String> entry : result.lost.entrySet())
       if (named(entry.getKey(), words, strings))
         return "uses " + entry.getKey() + ": " + entry.getValue();
+    // a sequence that was advanced on one side only gives another value where PostgreSQL answers; not another error
+    if (!serverFailed)
+      for (final Map.Entry<String, String> entry : result.lostValues.entrySet())
+        if (named(entry.getKey(), words, strings))
+          return "uses " + entry.getKey() + ": " + entry.getValue();
     final boolean property = DDL.contains(word) || RegressSql.queriesInformationSchema(tokens);
     if (property)
-      for (final Map.Entry<String, String> entry : result.refusedSetups.entrySet())
+      for (final Map.Entry<String, String> entry : setupsBefore.entrySet())
         if (named(entry.getKey(), words, strings))
           return "depends on " + entry.getKey() + ": the language refused the set-up " + entry.getValue();
     // PostgreSQL refuses to change a table that a cursor of its block pins, and the language did not open the cursor
