@@ -24,13 +24,14 @@ import java.util.Map;
 /**
  * What {@code currval} and {@code lastval} answer (fork issue #477): the value that {@code nextval} gave last in this session, for
  * each sequence, and the value it gave last of all. A session is the thread that runs the statements of one connection, as for
- * {@link AdvisoryLocks}; a database that is used without a connection has one session for each thread. {@code setval} does not
- * change it, as in PostgreSQL.
+ * {@link AdvisoryLocks}; a database that is used without a connection has one session for each thread. {@code setval} with the
+ * value called (the default) sets it as {@code nextval} would, and with {@code false} does not, as in PostgreSQL.
  */
 public final class SessionSequences {
   private static final class Values {
     private final Map<String, Long> bySequence = new HashMap<>();
     private       Long              last;
+    private       String            lastKey;
   }
 
   private static final ThreadLocal<Values> SESSION = ThreadLocal.withInitial(Values::new);
@@ -43,6 +44,7 @@ public final class SessionSequences {
     final Values values = SESSION.get();
     values.bySequence.put(key, value);
     values.last = value;
+    values.lastKey = key;
   }
 
   /** The value of {@code nextval} last given for the sequence in this session, {@code null} when there is none. */
@@ -53,6 +55,11 @@ public final class SessionSequences {
   /** The value of {@code nextval} last given for any sequence in this session, {@code null} when there is none. */
   public static Long last() {
     return SESSION.get().last;
+  }
+
+  /** The key of the sequence that {@code nextval} (or {@code setval} with its value called) used last, {@code null} when none. */
+  public static String lastKey() {
+    return SESSION.get().lastKey;
   }
 
   /** Forgets the values: the session ended. */

@@ -46,6 +46,7 @@ import com.arcadedb.query.postgresql.ast.DeleteStatement;
 import com.arcadedb.query.postgresql.ast.DropStatement;
 import com.arcadedb.query.postgresql.ast.MaintenanceStatement;
 import com.arcadedb.query.postgresql.ast.CloseStatement;
+import com.arcadedb.query.postgresql.ast.DiscardSequencesStatement;
 import com.arcadedb.query.postgresql.ast.DeclareStatement;
 import com.arcadedb.query.postgresql.ast.FetchStatement;
 import com.arcadedb.query.postgresql.ast.TruncateStatement;
@@ -593,6 +594,11 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         return fetch(fetch, state);
       if (statement instanceof CloseStatement close)
         return close(close, state);
+      if (statement instanceof DiscardSequencesStatement) {
+        SessionSequences.clear();
+        return new PostgreSQLResultSet(List.of(), new PostgreSQLResultSet.Plan(List.of("DISCARD SEQUENCES"))).rowless()
+            .withAffectedRows(0);
+      }
       if (statement instanceof ExplainWriteStatement explain)
         return explain(new WritePlanner(database, catalog(), timed).plan(explain.statement()).steps());
       if (statement instanceof WriteStatement write)
@@ -1086,7 +1092,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         || statement instanceof AlterTypeStatement || statement instanceof AlterTableStatement || statement instanceof DropStatement
         || statement instanceof CreateSequenceStatement || statement instanceof AlterSequenceStatement
         || statement instanceof TruncateStatement || statement instanceof MaintenanceStatement
-        || statement instanceof DeclareStatement || statement instanceof CloseStatement)
+        || statement instanceof DeclareStatement || statement instanceof CloseStatement
+        || statement instanceof DiscardSequencesStatement)
       return List.of();
     // as PostgreSQL describes it: the columns of a cursor that exists, nothing for one that does not (yet)
     if (statement instanceof FetchStatement fetch) {

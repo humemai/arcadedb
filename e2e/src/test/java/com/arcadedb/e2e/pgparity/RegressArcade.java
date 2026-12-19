@@ -29,6 +29,7 @@ import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.query.postgresql.PostgreSQLErrors;
 import com.arcadedb.query.postgresql.PostgreSQLQueryEngine;
 import com.arcadedb.query.postgresql.SearchPath;
+import com.arcadedb.query.postgresql.SessionSequences;
 import com.arcadedb.query.postgresql.SessionSettings;
 import com.arcadedb.query.postgresql.SessionTimeZone;
 import com.arcadedb.query.postgresql.catalog.EnumTypes;
@@ -681,6 +682,17 @@ final class RegressArcade implements RegressSubject {
    * value it gave, or the one it starts at while it has given none.
    */
   private void setCounters(final RegressDatabase reference, final RegressDatabase.Table table) {
+    // a sequence of its own that a default of the table reads stands where the blocked insert left it on the reference
+    for (final String[] value : reference.sequenceValues()) {
+      final Sequences.Named named = Sequences.named(database(), value[0]);
+      final long last = Long.parseLong(value[1]);
+      if (named != null && (!named.called() || named.last() != last))
+      {
+        Sequences.setValue(database(), named.key(), named.name(), last, true);
+        // the blocked insert called nextval in the session of the reference, and currval and lastval answer what it gave
+        SessionSequences.given(named.key(), last);
+      }
+    }
     final DocumentType type = database().getSchema().getType(table.name());
     for (final String[] counter : reference.counters(table)) {
       final Property property = type.getPropertyIfExists(counter[0]);
@@ -741,6 +753,10 @@ final class RegressArcade implements RegressSubject {
 
   @Override
   public String blocked(final RegressDatabase.OtherRelation relation) {
+    // a sequence that CREATE SEQUENCE made on this side too is held (fork issue #643); one it refused is not
+    if ("a sequence".equals(relation.kind()) && "public".equals(relation.schema())
+        && Sequences.named(database(), relation.name()) != null)
+      return null;
     return "the other side cannot hold " + relation.kind();
   }
 

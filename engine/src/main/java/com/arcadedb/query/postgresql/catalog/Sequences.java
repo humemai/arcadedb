@@ -331,6 +331,11 @@ public final class Sequences {
     return UUID.randomUUID().toString().replace("-", "");
   }
 
+  /** Whether a counter of this key exists. */
+  public static boolean exists(final Database database, final String key) {
+    return key != null && database.getSchema().existsType(TYPE_NAME) && database.lookupByKey(TYPE_NAME, KEY, key).hasNext();
+  }
+
   /** The value {@code lastval}-state needs: the last value of the record, read now. */
   public static Named reread(final Database database, final String key) {
     return Named.of(counter(database, key));

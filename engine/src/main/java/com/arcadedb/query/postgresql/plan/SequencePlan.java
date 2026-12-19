@@ -98,6 +98,7 @@ public final class SequencePlan {
     final String name = nameOf(statement.name(), statement.position().toString());
     final Sequences.Named before = Sequences.named(database, name);
     if (before == null) {
+      notASequence(statement.name().get(statement.name().size() - 1), name);
       if (statement.ifExists())
         return answer("ALTER SEQUENCE " + name + ": no such sequence, nothing to do");
       throw missing(name, statement.name().get(statement.name().size() - 1));
@@ -169,6 +170,7 @@ public final class SequencePlan {
         if (isSerialSequence(name))
           throw new PostgreSQLEvaluationException("2BP01", "cannot drop sequence " + name
               + " because other objects depend on it. Hint: it belongs to a serial or identity column: drop the column or the table");
+        notASequence(written.get(written.size() - 1), name);
         if (statement.ifExists())
           continue;
         throw missing(name, written.get(written.size() - 1));
@@ -178,6 +180,18 @@ public final class SequencePlan {
       dropped.add(name);
     }
     return answer(dropped.isEmpty() ? "DROP SEQUENCE: no such sequence, nothing to do" : "DROP SEQUENCE " + String.join(", ", dropped));
+  }
+
+  /** A table or a view of this name is no sequence: {@code 42809}, also with {@code IF EXISTS} (fork issue #643). */
+  private void notASequence(final Name written, final String name) {
+    final boolean relation;
+    try {
+      relation = catalog.findTable(CreateTablePlan.identifier(written)) != null || Views.find(database, written.value()) != null;
+    } catch (final PostgreSQLAmbiguousIdentifierException severalMatch) {
+      return;
+    }
+    if (relation)
+      throw new PostgreSQLEvaluationException("42809", "\"" + name + "\" is not a sequence");
   }
 
   private boolean isSerialSequence(final String name) {
