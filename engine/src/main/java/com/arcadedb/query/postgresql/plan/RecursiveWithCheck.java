@@ -72,6 +72,9 @@ final class RecursiveWithCheck {
       for (int j = 0; j < count; j++)
         if (i != j) {
           final RecursiveWithCheck finder = new RecursiveWithCheck(items.get(j).name().value(), true);
+          // the target of a write is a table of the catalog, never an item of the WITH
+          if (items.get(i).query() instanceof WriteStatement write)
+            finder.skip = write.table();
           finder.walk(items.get(i).query());
           reads[i][j] = finder.references > 0;
         }
@@ -150,6 +153,7 @@ final class RecursiveWithCheck {
     }
   }
 
+  private       Object             skip;
   private       boolean            findAggregates;
   private       boolean            aggregate;
 
@@ -181,7 +185,7 @@ final class RecursiveWithCheck {
 
   /** Walks a node as PostgreSQL's walker does, the nodes that change what a reference means first, the rest through their parts. */
   private void walk(final Object node) {
-    if (node == null)
+    if (node == null || node == skip)
       return;
     if (node instanceof List<?> list) {
       for (final Object element : list)
