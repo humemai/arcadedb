@@ -302,7 +302,8 @@ class PgRegressSelfIT {
     // (fork issues #630 and #637): the statement that PostgreSQL answers otherwise is blocked, with the earlier statement as the cause
     assertBlocked(line(result, "DROP VIEW IF EXISTS dropped_view"), "a view");
     assertBlocked(startingWith(result, "DROP VIEW dropped_view"), "dropped_view");
-    assertBlocked(line(result, "next_shared"), "drawn_seq");
+    // a sequence that a blocked write advanced: since #667 the harness syncs the sequences, so the answer is the same on both sides
+    assertJudged(line(result, "next_shared"));
     // a table that a refused ALTER changed beyond what the copy carries
     assertBlocked(line(result, "ALTER COLUMN id DROP NOT NULL"), "replica identity");
     // the copy of a table lacks the type modifier, and the statement names it (timestamp(2)): judged here, where the language
