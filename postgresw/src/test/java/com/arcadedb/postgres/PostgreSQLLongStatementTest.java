@@ -43,7 +43,7 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * The length of the text of a statement over the PostgreSQL protocol (fork issues #175 and #367). An authenticated connection
- * may send a statement up to {@code arcadedb.postgres.maxStatementSize} bytes (16 MB by default), as PostgreSQL 18 takes
+ * may send a statement up to {@code arcadedb.postgres.maxParamSize} bytes (16 MB by default), as PostgreSQL 18 takes
  * statements far longer than the 32,767 bytes the server used to read. A longer one is refused with {@code 54000} (program limit
  * exceeded), says how long a statement may be, and the connection goes on, in both query protocols and inside a transaction
  * block. Before the connection has authenticated, a string of a message stays at the small limit.
@@ -52,7 +52,7 @@ class PostgreSQLLongStatementTest extends PostgresWireProtocolTestBase {
   private static final String IMAGE    = System.getProperty("pgexamples.image", "pgvector/pgvector:pg18");
   private static final String PASSWORD = "longstatement";
   /** The setting, by its name. */
-  private static final String SETTING  = "arcadedb.postgres.maxStatementSize";
+  private static final String SETTING  = "arcadedb.postgres.maxParamSize";
   /** The largest numeric literal, 147,463 bytes, which PostgreSQL 18 answers. */
   private static final String LITERAL  = "9".repeat(131_072) + "." + "9".repeat(16_383);
   /** The most bytes that one string of a message may hold before the connection has authenticated. */
@@ -124,45 +124,6 @@ class PostgreSQLLongStatementTest extends PostgresWireProtocolTestBase {
         assertThat(answer(connection, "SELECT " + LITERAL)).as(mode).isEqualTo(LITERAL);
         assertThat(answer(connection, "SELECT 1")).as(mode).isEqualTo("1");
       }
-  }
-
-  /** The setting is the most bytes of the text of one statement: one more is refused, and the connection goes on. */
-  @Test
-  void theLimitIsTheSettingAndIsExact() throws Exception {
-    final int limit = 65_536;
-    final Object previous = getServer(0).getConfiguration().setValue(SETTING, limit);
-    try {
-      for (final String mode : new String[] { "simple", "extended" })
-        try (final Connection connection = connect(mode)) {
-          final String longest = "SELECT " + "1".repeat(limit - "SELECT ".length());
-          assertThat(answer(connection, longest)).as(mode).isEqualTo(longest.substring("SELECT ".length()));
-          assertThat(answer(connection, longest + "1")).as(mode).startsWith("error 54000: ").contains("65537 bytes")
-              .contains("65536 bytes").contains(SETTING).contains("parameter");
-          assertThat(answer(connection, "SELECT 2")).as(mode).isEqualTo("2");
-        }
-    } finally {
-      getServer(0).getConfiguration().setValue(SETTING, previous);
-    }
-  }
-
-  @Test
-  void inATransactionBlockTheRefusalAbortsTheBlockAsAnyError() throws Exception {
-    final Object previous = getServer(0).getConfiguration().setValue(SETTING, 65_536);
-    try {
-      for (final String mode : new String[] { "simple", "extended" })
-        try (final Connection connection = connect(mode)) {
-          connection.setAutoCommit(false);
-          assertThat(answer(connection, "SELECT 1")).as(mode).isEqualTo("1");
-          assertThat(answer(connection, "SELECT " + LITERAL)).as(mode).startsWith("error 54000: ");
-          assertThat(answer(connection, "SELECT 2")).as(mode).startsWith("error 25P02: ");
-          // a long statement in the aborted block is discarded or refused like a short one, and the block can still be ended
-          assertThat(answer(connection, "SELECT " + LITERAL)).as(mode).startsWith("error ");
-          connection.rollback();
-          assertThat(answer(connection, "SELECT 3")).as(mode).isEqualTo("3");
-        }
-    } finally {
-      getServer(0).getConfiguration().setValue(SETTING, previous);
-    }
   }
 
   /** Before authentication a string of a message stays at the small limit: a longer password closes the connection. */

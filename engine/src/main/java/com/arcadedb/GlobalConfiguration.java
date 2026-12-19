@@ -2461,17 +2461,19 @@ public enum GlobalConfiguration {
       Budget in milliseconds a single blocking write of a STREAMED HTTP response may make no progress for: \
       the newline-delimited answer of the bulk-load /api/v1/batch endpoint, the newline-delimited query \
       encoding of /query and /command (Accept: application/x-ndjson), the Server-Sent Events of the AI chat and \
-      of the long-running server commands, and a follower's relay of any of them. Their size grows with the \
-      size of a load, a result set or a conversation, so a client that stops reading fills the socket buffers \
-      and the server blocks inside a response write - on /batch, while not reading the upload either (issue \
-      #7381); everywhere else, holding a worker thread for as long as the client keeps the connection open \
-      (issue #7806). This bounds that block instead of leaving it indefinite - the connection is closed, the \
-      failure is logged with a diagnosis and the worker thread is released. It is the write-side counterpart \
-      of 'arcadedb.server.httpStreamingReadTimeout' and is shorter than it on purpose: that budget covers a \
-      pause nobody is at fault for (the server committing), while a write that has made no progress at all \
-      for this long means the peer stopped consuming. The timer is armed around each hand-off of at most \
-      64 KB to the socket and disarmed as soon as it returns, so a long server-side pause BETWEEN two writes \
-      never trips it, and a large response sent to a slow but reading client restarts it with every chunk. \
+      of the long-running server commands, a follower's relay of any of them, and the download of a backup \
+      archive. Their size grows with the size of a load, a result set, a conversation or a database, so a \
+      client that stops reading fills the socket buffers and the server blocks inside a response write - on \
+      /batch, while not reading the upload either (issue #7381); everywhere else, holding a worker thread for \
+      as long as the client keeps the connection open (issue #7806). This bounds that block instead of leaving \
+      it indefinite - the response is ended, the failure is logged with a diagnosis and the worker thread is \
+      released. It is the write-side counterpart of 'arcadedb.server.httpStreamingReadTimeout' and is shorter \
+      than it on purpose: that budget covers a pause nobody is at fault for (the server committing), while a \
+      write that has made no progress at all for this long means the peer stopped consuming. The timer is armed \
+      around each hand-off of at most 64 KB to the socket and disarmed as soon as it returns, so a long \
+      server-side pause BETWEEN two writes never trips it, and a large response sent to a slow but reading \
+      client restarts it with every chunk. It applies on HTTP/2 too, where only the stream of the response is \
+      ended and progress also depends on the client granting window, so a client that reads very slowly can be cut. \
       Set to 0, or to any negative value, to leave streamed writes unbounded (WARNING: restores the indefinite \
       block). Default is 1 minute""",
       Integer.class, 60_000), // 1 MINUTE DEFAULT
@@ -3655,15 +3657,8 @@ public enum GlobalConfiguration {
       behaviour where a double-quoted token is a string literal. Default is true""", Boolean.class, true),
 
   POSTGRES_MAX_PARAM_SIZE("arcadedb.postgres.maxParamSize", SCOPE.SERVER,
-      "Maximum size in bytes accepted for a single bind-message parameter value on the Postgres wire protocol. Values declaring a larger size are rejected before allocation. Default is 16MB",
+      "Maximum size in bytes accepted on the Postgres wire protocol for a single bind-message parameter value and for the text of a single statement (Parse and simple Query messages). A parameter declaring a larger size is rejected before allocation, a statement text is read as its bytes arrive and refused once it passes the limit. A statement text of up to 32767 bytes is accepted whatever the value, as it was before the setting covered statements. Default is 16MB",
       Integer.class, 16 * 1024 * 1024),
-
-  POSTGRES_MAX_STATEMENT_SIZE("arcadedb.postgres.maxStatementSize", SCOPE.SERVER, """
-      Maximum size in bytes of the text of one statement (one Parse or simple Query message) that an authenticated \
-      connection may send over the Postgres wire protocol. A longer statement is read to its end and refused with \
-      SQLSTATE 54000, and the connection goes on. The server reads a statement into a buffer of 32 KiB and grows it only \
-      for a longer one, up to this size. Before a connection has authenticated, a string of a message stays at 32,767 \
-      bytes whatever this says. Default is 16MB""", Integer.class, 16 * 1024 * 1024),
 
   POSTGRES_QUERY_MAX_ROWS("arcadedb.postgres.queryMaxRows", SCOPE.SERVER, """
       Maximum number of rows the result of one statement is allowed to occupy server-side before the first row is \
