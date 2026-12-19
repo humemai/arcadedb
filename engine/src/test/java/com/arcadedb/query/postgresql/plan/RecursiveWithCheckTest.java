@@ -169,6 +169,27 @@ class RecursiveWithCheckTest extends TestHelper {
   }
 
   @Test
+  void aWriteThatReadsItsOwnNameIsRefused() {
+    invalid("WITH RECURSIVE t AS (INSERT INTO y SELECT * FROM t) VALUES(FALSE)",
+        "recursive query \"t\" must not contain data-modifying statements");
+  }
+
+  @Test
+  void itemsThatReadEachOtherAreNotImplemented() {
+    notImplemented("WITH RECURSIVE x (id) AS (SELECT 1 UNION ALL SELECT id+1 FROM y WHERE id < 5),"
+        + " y (id) AS (SELECT 1 UNION ALL SELECT id+1 FROM x WHERE id < 5) SELECT * FROM x",
+        "mutual recursion between WITH items is not implemented");
+    notImplemented("WITH RECURSIVE a AS (SELECT 1 AS n UNION ALL SELECT n FROM c), b AS (SELECT n FROM a),"
+        + " c AS (SELECT n FROM b) SELECT * FROM a", "mutual recursion between WITH items is not implemented");
+    // the target of a write is a table, not the item of that name
+    assertThat(rows("WITH RECURSIVE x AS (INSERT INTO y VALUES (11) RETURNING a), y AS (SELECT a FROM x)"
+        + " SELECT * FROM y")).containsExactly("11");
+    // an item that reads only itself, and an item that reads another one without being read by it, are no mutual recursion
+    assertThat(rows("WITH RECURSIVE a(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM a WHERE n < 2), b AS (SELECT n FROM a)"
+        + " SELECT * FROM b ORDER BY 1")).containsExactly("1", "2");
+  }
+
+  @Test
   void theAcceptedShapesStillRun() {
     assertThat(rows("WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM x WHERE n < 3) SELECT * FROM x"))
         .containsExactly("1", "2", "3");

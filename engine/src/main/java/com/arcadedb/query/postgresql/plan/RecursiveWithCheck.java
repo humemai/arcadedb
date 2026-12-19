@@ -61,6 +61,35 @@ final class RecursiveWithCheck {
   }
 
   /**
+   * Refuses items of a {@code WITH RECURSIVE} that read each other in a cycle, as PostgreSQL does in {@code makeDependencyGraph} of
+   * {@code parse_cte.c} (fork issue #613): {@code 0A000}. An item that reads only itself is no mutual recursion.
+   */
+  static void noMutualRecursion(final WithStatement with) {
+    final List<WithStatement.Cte> items = with.ctes();
+    final int count = items.size();
+    final boolean[][] reads = new boolean[count][count];
+    for (int i = 0; i < count; i++)
+      for (int j = 0; j < count; j++)
+        if (i != j) {
+          final RecursiveWithCheck finder = new RecursiveWithCheck(items.get(j).name().value(), true);
+          // the target of a write is a table of the catalog, never an item of the WITH
+          if (items.get(i).query() instanceof WriteStatement write)
+            finder.skip = write.table();
+          finder.walk(items.get(i).query());
+          reads[i][j] = finder.references > 0;
+        }
+    for (int k = 0; k < count; k++)
+      for (int i = 0; i < count; i++)
+        for (int j = 0; j < count; j++)
+          reads[i][j] |= reads[i][k] && reads[k][j];
+    for (int i = 0; i < count; i++)
+      for (int j = i + 1; j < count; j++)
+        if (reads[i][j] && reads[j][i])
+          throw new PostgreSQLFeatureNotSupportedException("mutual recursion between WITH items is not implemented",
+              "Write one recursive item that does both, or let an item read the other only in a query after it");
+  }
+
+  /**
    * Checks one item of a {@code WITH RECURSIVE}.
    *
    * @return {@code true} when the item reads its own name (it is a recursive query and passed the checks), {@code false} when it
@@ -124,6 +153,7 @@ final class RecursiveWithCheck {
     }
   }
 
+  private       Object             skip;
   private       boolean            findAggregates;
   private       boolean            aggregate;
 
@@ -155,7 +185,7 @@ final class RecursiveWithCheck {
 
   /** Walks a node as PostgreSQL's walker does, the nodes that change what a reference means first, the rest through their parts. */
   private void walk(final Object node) {
-    if (node == null)
+    if (node == null || node == skip)
       return;
     if (node instanceof List<?> list) {
       for (final Object element : list)
