@@ -1968,6 +1968,10 @@ public final class ExpressionCompiler {
   }
 
   private static long timestampMicros(final Object value) {
+    // an infinity is the extreme count, which has no microseconds of its own to count (fork issue #670)
+    final int infinite = PgInfinity.sign(value);
+    if (infinite != 0)
+      return infinite > 0 ? Long.MAX_VALUE : Long.MIN_VALUE;
     return PgInterval.micros(value instanceof OffsetDateTime instant
         ? instant.atZoneSameInstant(ZoneOffset.UTC).toLocalDateTime() : (LocalDateTime) value);
   }

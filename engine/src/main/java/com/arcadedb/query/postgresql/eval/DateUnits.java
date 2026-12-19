@@ -60,6 +60,23 @@ final class DateUnits {
   private DateUnits() {
   }
 
+  /** The names that a field can have. */
+  private static final Set<String> NAMES = Set.copyOf(FIELDS.values());
+
+  /**
+   * The field of a name that has to be one even though the value is an infinity, which no field is read from: a name that is none
+   * is {@code 22023} as it is for any other value, and not an answer (fork issue #670).
+   *
+   * @param unit    what {@link #read} gave for {@code written}
+   * @param written the name as the statement gives it
+   * @param type    the name of the type of the value, for the message
+   */
+  static String known(final String unit, final String written, final String type) {
+    if (!NAMES.contains(unit))
+      throw new PostgreSQLEvaluationException("22023", "unit \"" + written + "\" not recognized for type " + type);
+    return unit;
+  }
+
   private static void field(final String field, final String... spellings) {
     for (final String spelling : spellings)
       FIELDS.put(spelling, field);

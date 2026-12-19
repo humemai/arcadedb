@@ -32,6 +32,7 @@ import java.time.temporal.ChronoUnit;
 import java.time.temporal.IsoFields;
 import java.time.temporal.TemporalAdjusters;
 import java.util.Locale;
+import java.util.Set;
 
 /**
  * Numeric and date functions of the subset, on canonical values: {@code round}, {@code trunc}, {@code floor}, {@code ceil} and
@@ -83,8 +84,12 @@ public final class Functions {
     final boolean zoned = value instanceof OffsetDateTime;
     if (PgInfinity.isInfinite(value)) {
       // as PostgreSQL: NULL for a field that has no value for an infinity, and an infinite number, which numeric does not hold here
-      final String unit = DateUnits.read(field,
-          isDate ? "date" : zoned ? "timestamp with time zone" : "timestamp without time zone", zoned);
+      final String type = isDate ? "date" : zoned ? "timestamp with time zone" : "timestamp without time zone";
+      // a field that has no value for an infinity is NULL, whatever the zone of the type: only a name that is no field, or a field
+      // that the type does not have, is refused
+      final String unit = DateUnits.known(DateUnits.read(field, type, !isDate), field, type);
+      if (isDate && TIME_FIELDS.contains(unit))
+        throw PostgreSQLEvaluationException.unsupported("unit \"" + field + "\" not supported for type date");
       if (infiniteField(unit))
         throw PostgreSQLEvaluationException.unsupported("extract(" + field + ") of " + PgInfinity.text(PgInfinity.sign(value))
             + " is an infinite number, which is not supported as numeric");
@@ -164,8 +169,9 @@ public final class Functions {
     final boolean zoned = !(value instanceof LocalDateTime);
     final String type = zoned ? "timestamp with time zone" : "timestamp without time zone";
     final String unit = DateUnits.read(field, type, zoned);
-    // an infinity is cut to itself, as a timestamp or a timestamptz
+    // an infinity is cut to itself, as a timestamp or a timestamptz, by a name that is a field
     if (PgInfinity.isInfinite(value)) {
+      DateUnits.known(unit, field, type);
       if (unit.startsWith("timezone"))
         throw PostgreSQLEvaluationException.unsupported("unit \"" + field + "\" not supported for type " + type);
       return PgInfinity.of(zoned ? PgType.TIMESTAMPTZ : PgType.TIMESTAMP, PgInfinity.sign(value));
@@ -225,8 +231,8 @@ public final class Functions {
     final int infinite = PgInfinity.sign(value);
     if (infinite != 0) {
       final boolean zoned = value instanceof OffsetDateTime;
-      final String unit = DateUnits.read(field,
-          value instanceof LocalDate ? "date" : zoned ? "timestamp with time zone" : "timestamp without time zone", zoned);
+      final String type = zoned ? "timestamp with time zone" : "timestamp without time zone";
+      final String unit = DateUnits.known(DateUnits.read(field, type, true), field, type);
       return infiniteField(unit) ? (Double) (infinite * Double.POSITIVE_INFINITY) : null;
     }
     final BigDecimal exact = extract(field, value instanceof LocalDate date ? date.atStartOfDay() : value);
@@ -243,6 +249,9 @@ public final class Functions {
       default -> exact.doubleValue();
     };
   }
+
+  /** The fields of the time of a day, which a date has none of. */
+  private static final Set<String> TIME_FIELDS = Set.of("hour", "minute", "second", "milliseconds", "microseconds");
 
   /** The fields that PostgreSQL answers {@code Infinity} or {@code -Infinity} for an infinite date or timestamp. */
   private static boolean infiniteField(final String unit) {

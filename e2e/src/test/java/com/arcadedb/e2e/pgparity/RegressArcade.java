@@ -40,6 +40,7 @@ import com.arcadedb.query.postgresql.catalog.TableDefinition;
 import com.arcadedb.query.postgresql.catalog.TablesSetAside;
 import com.arcadedb.query.postgresql.catalog.Views;
 import com.arcadedb.query.postgresql.corpus.Values;
+import com.arcadedb.query.postgresql.eval.PgInfinity;
 import com.arcadedb.query.postgresql.plan.PostgreSQLResultSet;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -428,7 +429,7 @@ final class RegressArcade implements RegressSubject {
       for (final RegressDatabase.Column column : table.columns()) {
         final Object value = document.get(column.name());
         // the engine API holds a timestamptz as the local time of UTC; the reference's side is the instant it names
-        row.add(column.type().equals("timestamptz") && value instanceof java.time.LocalDateTime local
+        row.add(column.type().equals("timestamptz") && value instanceof java.time.LocalDateTime local && !PgInfinity.isInfinite(local)
             ? local.toInstant(java.time.ZoneOffset.UTC).toString() : Values.normalize(value));
       }
       // a property that is no column of the reference is a difference too
