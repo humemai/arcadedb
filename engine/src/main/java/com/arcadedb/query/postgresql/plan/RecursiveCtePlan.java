@@ -133,7 +133,7 @@ final class RecursiveCtePlan implements QueryPlan {
       working.set(round);
       // a common table expression inside the recursive term that reads the rows of the round is run again for this one
       for (final MaterializedSource.Materialization dependent : dependents)
-        dependent.set(null);
+        dependent.reset();
       final List<Object[]> next = new ArrayList<>();
       for (final Object[] row : recursive.rows(used))
         if (seen == null || seen.add(SelectPlan.distinctKey(row, row.length))) {

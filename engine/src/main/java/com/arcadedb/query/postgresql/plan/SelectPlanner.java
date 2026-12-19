@@ -958,8 +958,10 @@ public class SelectPlanner {
   private static final int MAX_REMEMBERED_ANSWERS = 10_000;
 
   private Subquery planSubquery(final Statement query) {
+    final int roundReads = reads.roundReads;
     final QueryPlan plan = planQuery(query, false);
     final MaterializedSource.Materialization kept = new MaterializedSource.Materialization(plan, joinMemoryCap, "a subquery");
+    markIfReadingARound(kept, roundReads);
     final List<PgType> types = plan.outputTypes();
     final List<String> typeNames = new ArrayList<>();
     for (final PostgreSQLResultSet.Column column : plan.columns())
@@ -1132,9 +1134,11 @@ public class SelectPlanner {
     Expression rest = null;
     for (final Expression term : local)
       rest = rest == null ? term : new Expression.BinaryOp(select.position(), Expression.BinaryOperator.AND, rest, term);
+    final int roundReads = reads.roundReads;
     final QueryPlan plan = planQuery(new SelectStatement(select.position(), false, List.of(), items, select.from(), rest, List.of(),
         null, List.of(), null, null), false);
     final MaterializedSource.Materialization kept = new MaterializedSource.Materialization(plan, joinMemoryCap, "an EXISTS subquery");
+    markIfReadingARound(kept, roundReads);
 
     final int count = outerKeys.size();
     final Evaluable[] outerEvaluables = new Evaluable[count];
@@ -1246,6 +1250,11 @@ public class SelectPlanner {
       this.rows = rows;
       this.toCommon = toCommon;
       this.leaves = leaves;
+      rows.onReset(this::forget);
+    }
+
+    private synchronized void forget() {
+      buckets = null;
     }
 
     synchronized Map<List<Object>, List<Object[]>> load() {

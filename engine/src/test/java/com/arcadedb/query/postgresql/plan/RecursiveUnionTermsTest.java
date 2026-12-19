@@ -150,4 +150,17 @@ class RecursiveUnionTermsTest extends TestHelper {
             .containsExactly("1", "2", "3");
     }
   }
+
+  @Test
+  void aSubqueryInTheRecursiveTermReadsEachRound() {
+    assertThat(rows("""
+        WITH RECURSIVE t(n) AS (
+          SELECT 1
+          UNION ALL (
+            WITH a AS (SELECT n FROM t)
+            SELECT n+1 FROM a
+            WHERE n<3
+              AND EXISTS (SELECT 1 FROM a z WHERE z.n=a.n)))
+        SELECT n FROM t ORDER BY n""")).containsExactly("1", "2", "3");
+  }
 }
