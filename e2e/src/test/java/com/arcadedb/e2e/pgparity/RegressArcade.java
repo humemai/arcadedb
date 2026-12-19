@@ -564,7 +564,7 @@ final class RegressArcade implements RegressSubject {
     if (!table.key().equals(table.name()))
       throw new RegressValues.Unsupported("only tables of public and temporary tables are copied");
     if (table.nested())
-      throw new RegressValues.Unsupported("inheritance and partitions are not copied");
+      throw new RegressValues.Unsupported("inheritance, partitions and typed tables (CREATE TABLE ... OF, which the language refuses) are not copied");
     if (table.rowCount() < 0)
       throw new RegressValues.Unsupported("its rows cannot be read");
     if (table.rowCount() > MAX_ROWS)

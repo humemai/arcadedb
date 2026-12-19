@@ -150,3 +150,6 @@ DROP TABLE after_evt_rollback;
 CREATE TABLE kept_default (a int DEFAULT 1, b int);
 ALTER TABLE kept_default ALTER COLUMN a SET DEFAULT 2;
 SELECT column_default AS kept_default_text FROM information_schema.columns WHERE table_name = 'kept_default' AND column_name = 'a';
+CREATE TYPE typed_kind AS (id int, name text);
+CREATE TABLE typed_rows OF typed_kind;
+ALTER TABLE typed_rows ADD COLUMN extra_typed int;

@@ -342,7 +342,7 @@ final class RegressDatabase implements AutoCloseable {
   private Map<String, Table> describe() {
     final Map<String, List<String[]>> columns = new LinkedHashMap<>();
     for (final String[] row : select("SELECT c.oid::text, n.nspname::text, c.relname::text, (c.relpersistence = 't')::text, "
-        + "(c.relkind = 'p' OR c.relispartition OR EXISTS (SELECT 1 FROM pg_inherits i WHERE i.inhrelid = c.oid "
+        + "(c.relkind = 'p' OR c.relispartition OR c.reloftype <> 0 OR EXISTS (SELECT 1 FROM pg_inherits i WHERE i.inhrelid = c.oid "
         + "OR i.inhparent = c.oid))::text, a.attname::text, t.typname::text, format_type(a.atttypid, a.atttypmod), "
         + "a.attnotnull::text, (a.atthasdef OR a.attidentity <> '' OR a.attgenerated <> '')::text, pg_get_expr(d.adbin, d.adrelid) FROM pg_class c "
         + "JOIN pg_namespace n ON n.oid = c.relnamespace "

@@ -44,7 +44,7 @@ class PgRegressSelfIT {
   private static final String FILE       = "self_test";
   private static final int    STATEMENTS = 27;
   private static final String RULES      = "self_test_rules";
-  private static final int    RULE_STATEMENTS = 147;
+  private static final int    RULE_STATEMENTS = 150;
   private static final String SETUP = "self_test_setup";
 
   private static RegressServer first;
@@ -321,6 +321,8 @@ class PgRegressSelfIT {
     assertBlocked(line(result, "owned_gone"), "owned_seq");
     // a table of the language whose default PostgreSQL changed, and the language did not: the copy has the new one (fork issue #673)
     assertBlocked(line(result, "kept_default_text"), "kept_default");
+    // a typed table is not copied: PostgreSQL refuses to change its columns (42809), the copy would allow it
+    assertBlocked(line(result, "extra_typed"), "typed_rows");
   }
 
   /** An event trigger that PostgreSQL rolled back is not held against a later wrong answer (fork issue #673). */
