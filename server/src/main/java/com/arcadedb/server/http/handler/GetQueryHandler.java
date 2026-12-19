@@ -20,6 +20,7 @@ package com.arcadedb.server.http.handler;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.query.postgresql.PostgreSQLJsonResultSet;
 import com.arcadedb.query.sql.executor.ExecutionPlan;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.parser.ExplainResultSet;
@@ -109,7 +110,7 @@ public class GetQueryHandler extends AbstractQueryHandler {
       try {
         final long engineStart = System.nanoTime();
         describeRunningQuery(language, text);
-        qResult = database.query(language, text);
+        qResult = PostgreSQLJsonResultSet.forJson(language, database.query(language, text));
 
         // Same precedence as the POST endpoint: the caller's own 'limit' parameter, then the LIMIT the query
         // carries, then the configured default - the only case that can drop rows the caller never asked to

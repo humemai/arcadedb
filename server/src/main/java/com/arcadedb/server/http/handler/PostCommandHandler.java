@@ -27,6 +27,7 @@ import com.arcadedb.log.LogManager;
 import com.arcadedb.query.ResultRowCapScope;
 import com.arcadedb.query.facet.FacetResults;
 import com.arcadedb.query.opencypher.query.OpenCypherQueryEngine;
+import com.arcadedb.query.postgresql.PostgreSQLJsonResultSet;
 import com.arcadedb.query.postgresql.PostgreSQLQueryEngine;
 import com.arcadedb.query.postgresql.eval.ForwardedParameters;
 import com.arcadedb.query.sql.antlr.SQLAntlrParser;
@@ -400,7 +401,8 @@ public class PostCommandHandler extends AbstractQueryHandler {
       // One row above the cap: the extra row is never serialized, it only makes truncation detectable. Handed over as a bound on the
       // rows the caller reads, which changes nothing about the plan (issue #12016)
       try (final ResultRowCapScope ignored = ResultRowCapScope.open(rowCapped ? truncationProbeLimit(responseCap) : 0)) {
-        qResult = executeCommand(database, language, command, paramMap);
+        // A postgresql answer is written with the word for an infinity, as PostgreSQL writes it in JSON (fork issue #671)
+        qResult = PostgreSQLJsonResultSet.forJson(language, executeCommand(database, language, command, paramMap));
       }
 
       // The leader answered this request's own body: that answer, not what this node would render again from the rows
