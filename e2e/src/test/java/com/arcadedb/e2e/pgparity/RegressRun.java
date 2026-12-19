@@ -91,6 +91,8 @@ final class RegressRun {
      * cause (fork issue #637).
      */
     final Map<String, String> lost = new LinkedHashMap<>();
+    /** The cursors that PostgreSQL holds open in the block of the file. */
+    int openCursors;
     /** The tables that a {@code CREATE RULE} the server ran and the side under test refused names, with that statement (fork issue #619). */
     final Map<String, String> refusedRules = new LinkedHashMap<>();
 
@@ -434,16 +436,26 @@ final class RegressRun {
         final RegressJudge.Judgement judgement = RegressJudge.judge(expected, actual, difference, keys);
         // a wrong answer that rests on what an earlier statement left differing between the sides is not judged (fork issue #637)
         final String lostReason = judgement.verdict() == RegressJudge.Verdict.WRONG && !actual.crashed()
-            ? dependsOnWhatIsLost(word, tokens, uses, writes, result) : null;
+            ? dependsOnWhatIsLost(word, tokens, uses, writes, serverState, database, subject, result) : null;
         final String state = actual.sqlState() != null ? actual.sqlState() : actual.crashed() ? "-" : "00000";
-        if (lostReason != null)
+        if (lostReason != null) {
           result.lines.add(new Line(file, send.line(), RegressJudge.Verdict.BLOCKED, serverState, "-", lostReason, "", false, sql));
-        else
+          // what the language did to its tables is not compared, so it must not stay: the next sync makes them as PostgreSQL has them
+          final Set<String> left = new LinkedHashSet<>(subject.touched());
+          left.addAll(uses);
+          left.addAll(writes);
+          subject.forget(left);
+        } else
           result.lines.add(
               new Line(file, send.line(), judgement.verdict(), serverState, state, judgement.reason(), "", onCopy, sql));
       }
     }
-    noteNotCarriedOut(send, word, expected, result, others, database.others());
+    noteNotCarriedOut(send, tokens, word, expected, result, others, database.others(), database);
+    // the transaction block has ended: its cursors are closed
+    if (database.transactionState() == 'I') {
+      result.lost.remove(OPEN_CURSOR);
+      result.openCursors = 0;
+    }
     subject.sync(database, changed);
     if (result.lines.get(result.lines.size() - 1).verdict() == RegressJudge.Verdict.BLOCKED
         && (!writes.isEmpty() || !changed.isEmpty()))
@@ -558,6 +570,18 @@ final class RegressRun {
     return false;
   }
 
+  /** The types of which the engine API keeps no precision: the copy of a column of one of them holds values as written. */
+  private static final Set<String> TYPE_MODIFIER = Set.of("timestamp", "timestamptz", "time", "timetz", "interval");
+  private static final String EVENT_TRIGGER = "event trigger ";
+  private static final String OPEN_CURSOR   = "open cursor";
+
+  private static int openCursors(final RegressDatabase database) {
+    final RegressSubject.Answer answer = database.peek("SELECT count(*) FROM pg_cursors");
+    return answer == null || answer.failed() || answer.rows().isEmpty() ? 0 : Integer.parseInt(String.valueOf(answer.rows().get(0).get(0)));
+  }
+
+  private static final java.util.regex.Pattern TYPE_MODIFIER_WRITTEN = java.util.regex.Pattern
+      .compile("\\b(?:timestamp|timestamptz|time|timetz|interval) \\( ?\\d+ ?\\)");
   private static final Set<String> DDL = Set.of("alter", "drop", "create", "comment", "reindex", "cluster", "refresh", "vacuum",
       "analyze");
 
@@ -565,11 +589,22 @@ final class RegressRun {
    * Remembers the relations that a statement changed on PostgreSQL and the language did not carry out: it was blocked, out of
    * scope, or refused (fork issue #637). A statement that both carried out and dropped a relation takes it off again.
    */
-  private static void noteNotCarriedOut(final RegressPsql.Send send, final String word, final RegressSubject.Answer expected,
-      final FileResult result, final Map<String, RegressDatabase.OtherRelation> before,
-      final Map<String, RegressDatabase.OtherRelation> after) {
+  private static void noteNotCarriedOut(final RegressPsql.Send send, final List<RegressSql.Token> tokens, final String word,
+      final RegressSubject.Answer expected, final FileResult result, final Map<String, RegressDatabase.OtherRelation> before,
+      final Map<String, RegressDatabase.OtherRelation> after, final RegressDatabase database) {
     if (expected.failed())
       return;
+    final String normalized = RegressSql.normalized(tokens);
+    // a trigger that PostgreSQL dropped is no longer there
+    if (normalized.startsWith("drop event trigger")) {
+      for (int i = 0; i < tokens.size(); i++)
+        if (tokens.get(i).is("trigger"))
+          for (int j = i + 1; j < tokens.size(); j++)
+            if (tokens.get(j).name() != null && !tokens.get(j).is("if") && !tokens.get(j).is("exists")) {
+              result.lost.remove(EVENT_TRIGGER + tokens.get(j).name());
+              break;
+            }
+    }
     final Set<String> keys = new LinkedHashSet<>(before.keySet());
     keys.addAll(after.keySet());
     final List<RegressDatabase.OtherRelation> changed = new ArrayList<>();
@@ -592,9 +627,28 @@ final class RegressRun {
     final String cause = "the statement of line " + send.line() + ", which the language did not carry out ("
         + verdict.text + "), changed it: " + (statement.length() > 60 ? statement.substring(0, 60) + "..." : statement);
     for (final RegressDatabase.OtherRelation relation : changed) {
-      result.lost.putIfAbsent(relation.key(), cause);
-      result.lost.putIfAbsent(relation.name(), cause);
+      result.lost.put(relation.key(), cause);
+      result.lost.put(relation.name(), cause);
     }
+    // an event trigger that PostgreSQL has and the language has not: DDL statements may answer otherwise
+    if (normalized.startsWith("create event trigger"))
+      for (int i = 0; i + 1 < tokens.size(); i++)
+        if (tokens.get(i).is("trigger") && tokens.get(i + 1).name() != null) {
+          result.lost.put(EVENT_TRIGGER + tokens.get(i + 1).name(), cause);
+          break;
+        }
+    // a cursor that the statement opened on PostgreSQL only, which pins its tables until the block ends
+    if (database.transactionState() == 'T' && Set.of("select", "declare", "do", "call").contains(word)) {
+      final int open = openCursors(database);
+      if (open > result.openCursors)
+        result.lost.put(OPEN_CURSOR, cause);
+      result.openCursors = open;
+    }
+    // the constraints that a CREATE TABLE or ALTER TABLE the language did not carry out names: the copy of the table lacks them
+    if (word.equals("create") || word.equals("alter"))
+      for (int i = 0; i + 1 < tokens.size(); i++)
+        if (tokens.get(i).is("constraint") && tokens.get(i + 1).name() != null)
+          result.lost.putIfAbsent(tokens.get(i + 1).name(), cause);
   }
 
   /**
@@ -604,7 +658,8 @@ final class RegressRun {
    *         #637)
    */
   private static String dependsOnWhatIsLost(final String word, final List<RegressSql.Token> tokens, final Set<String> uses,
-      final Set<String> writes, final FileResult result) {
+      final Set<String> writes, final String serverState, final RegressDatabase database, final RegressSubject subject,
+      final FileResult result) {
     final Set<String> words = new LinkedHashSet<>();
     final List<String> strings = new ArrayList<>();
     for (final RegressSql.Token token : tokens) {
@@ -622,10 +677,36 @@ final class RegressRun {
     for (final Map.Entry<String, String> entry : result.lost.entrySet())
       if (named(entry.getKey(), words, strings))
         return "uses " + entry.getKey() + ": " + entry.getValue();
-    if (DDL.contains(word) || RegressSql.queriesInformationSchema(tokens))
+    final boolean property = DDL.contains(word) || RegressSql.queriesInformationSchema(tokens);
+    if (property)
       for (final Map.Entry<String, String> entry : result.refusedSetups.entrySet())
         if (named(entry.getKey(), words, strings))
           return "depends on " + entry.getKey() + ": the language refused the set-up " + entry.getValue();
+    // PostgreSQL refuses to change a table that a cursor of its block pins, and the language did not open the cursor
+    if ("55006".equals(serverState) && result.lost.containsKey(OPEN_CURSOR))
+      return "uses " + OPEN_CURSOR + ": " + result.lost.get(OPEN_CURSOR);
+    // an event trigger of PostgreSQL's may answer a DDL statement, and the language has none
+    if (DDL.contains(word))
+      for (final Map.Entry<String, String> entry : result.lost.entrySet())
+        if (entry.getKey().startsWith(EVENT_TRIGGER))
+          return "uses " + entry.getKey() + ": " + entry.getValue();
+    // a table that the harness copied: the copy lacks what PostgreSQL's table has and the engine API cannot give it (fork issue
+    // #630). A type modifier changes the values that a statement writes as that type, so a statement that names the modifier
+    // (timestamp(2)) can differ; a default, an identity column, or a constraint decides what a DDL statement or a query of
+    // information_schema answers
+    final boolean writesATypeModifier = TYPE_MODIFIER_WRITTEN.matcher(RegressSql.normalized(tokens)).find();
+    for (final Map.Entry<String, RegressDatabase.Table> entry : database.tables().entrySet()) {
+      final RegressDatabase.Table table = entry.getValue();
+      if (!named(entry.getKey(), words, strings) || !subject.copied(entry.getKey()))
+        continue;
+      final List<String> modified = table.columns().stream()
+          .filter(column -> TYPE_MODIFIER.contains(column.type()) && column.formatted().matches(".*\\(\\d+\\).*"))
+          .map(column -> column.name() + " (" + column.formatted() + ")").toList();
+      if (!modified.isEmpty() && writesATypeModifier)
+        return "uses " + entry.getKey() + ": the copy does not carry the type modifier of " + String.join(", ", modified);
+      if (property && !table.writeLimits().isEmpty())
+        return "uses " + entry.getKey() + ": the copy does not carry " + String.join(", ", new LinkedHashSet<>(table.writeLimits()));
+    }
     return null;
   }
 

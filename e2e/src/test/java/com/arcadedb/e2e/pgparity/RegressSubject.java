@@ -155,6 +155,13 @@ interface RegressSubject extends AutoCloseable {
   default void sync(final RegressDatabase reference, final Set<String> changed) {
   }
 
+  /**
+   * The statement that changed these tables on this side is not judged, so its changes are not compared: the next {@link #sync}
+   * makes them as the reference has them, definition included.
+   */
+  default void forget(final Set<String> tables) {
+  }
+
   /** @return why a statement that reads (or writes) the table cannot be judged, {@code null} when it can */
   default String blocked(final String table, final boolean write) {
     return null;
