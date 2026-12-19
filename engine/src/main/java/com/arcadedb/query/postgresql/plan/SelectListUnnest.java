@@ -156,10 +156,10 @@ final class SelectListUnnest {
       final Expression.FunctionCall call = (Expression.FunctionCall) projection.expression();
       final int place = i + 1;
       for (final Expression key : select.distinctOn())
-        if (names(key, projection.alias(), place))
+        if (names(key, outputName(projection, call), place))
           return null;
       for (final SortItem key : select.orderBy())
-        if (names(key.expression(), projection.alias(), place))
+        if (names(key.expression(), outputName(projection, call), place))
           return null;
       items.add(new SelectItem.Projection(projection.position(), new Expression.IntegerLiteral(position, java.math.BigInteger.ZERO),
           new Name(position, "distinct on (select list) slot " + place, true)));
@@ -183,6 +183,11 @@ final class SelectListUnnest {
   }
 
   /** Whether the key of {@code ORDER BY} or {@code DISTINCT ON} is the select item at the place, by alias or number, or has a call. */
+  private static Name outputName(final SelectItem.Projection projection, final Expression.FunctionCall call) {
+    return projection.alias() != null ? projection.alias()
+        : new Name(call.position(), isWholeCall(call) ? functionName(call) : "unnest", false);
+  }
+
   private static boolean names(final Expression key, final Name alias, final int place) {
     return key instanceof Expression.IntegerLiteral ordinal && ordinal.value().intValue() == place
         || alias != null && key instanceof Expression.ColumnRef ref && ref.qualifier().isEmpty() && sameName(ref.column(), alias)

@@ -67,6 +67,12 @@ class DistinctOnSetReturningTest extends TestHelper {
   }
 
   @Test
+  void aKeyThatNamesTheCallByItsDefaultName() {
+    assertThat(rows("SELECT DISTINCT ON (a) a, generate_series(1,3) " + T + " ORDER BY a, generate_series DESC"))
+        .containsExactly("1,3", "3,3", "5,3");
+  }
+
+  @Test
   void limitAndOffsetCountTheExpandedRows() {
     assertThat(rows("SELECT DISTINCT ON (a) a, b, generate_series(1,3) g " + T + " ORDER BY a, b DESC LIMIT 4 OFFSET 2"))
         .containsExactly("1,4,3", "3,2,1", "3,2,2", "3,2,3");
