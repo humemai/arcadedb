@@ -81,11 +81,80 @@ class SequenceTest extends TestHelper {
     assertThat(longs("SELECT currval('a') AS v")).containsExactly(2L);
     assertThat(longs("SELECT currval('b') AS v")).containsExactly(100L);
     assertThat(longs("SELECT lastval() AS v")).containsExactly(2L);
-    // setval does not change what currval answers
+    // setval with the value called is what currval of its sequence answers (PostgreSQL 18), and lastval only for the sequence
+    // that nextval used last
     run("SELECT setval('b', 500)");
-    assertThat(longs("SELECT currval('b') AS v")).containsExactly(100L);
+    assertThat(longs("SELECT currval('b') AS v")).containsExactly(500L);
+    assertThat(longs("SELECT lastval() AS v")).containsExactly(2L);
+    run("SELECT setval('a', 50)");
+    assertThat(longs("SELECT lastval() AS v")).containsExactly(50L);
     assertThat(longs("SELECT nextval('b') AS v")).containsExactly(501L);
+    assertThat(longs("SELECT lastval() AS v")).containsExactly(501L);
+    // with false it changes neither
+    run("SELECT setval('a', 900, false)");
+    assertThat(longs("SELECT currval('a') AS v")).containsExactly(50L);
+    assertThat(longs("SELECT lastval() AS v")).containsExactly(501L);
+    // a session that only called setval has no lastval
+    SessionSequences.clear();
+    run("SELECT setval('a', 7)");
+    assertState("SELECT lastval()", "55000");
     assertState("SELECT currval('nosuch')", "42P01");
+  }
+
+  @Test
+  void discardSequencesForgetsTheValuesOfTheSession() {
+    run("CREATE SEQUENCE s");
+    run("SELECT nextval('s')");
+    run("DISCARD SEQUENCES");
+    assertState("SELECT currval('s')", "55000");
+    assertState("SELECT lastval()", "55000");
+    assertThat(longs("SELECT nextval('s') AS v")).containsExactly(2L);
+  }
+
+  @Test
+  void lastvalIsNotDefinedAfterItsSequenceIsDropped() {
+    run("CREATE SEQUENCE s");
+    run("SELECT nextval('s')");
+    run("DROP SEQUENCE s");
+    assertState("SELECT lastval()", "55000");
+    assertThat(message("SELECT lastval()")).contains("lastval is not yet defined in this session");
+  }
+
+  @Test
+  void aTypeThatDoesNotExistIs42704AndAnotherTypeIs22023() {
+    assertState("CREATE SEQUENCE x AS nosuchtype", "42704");
+    assertThat(message("CREATE SEQUENCE x AS nosuchtype")).contains("type \"nosuchtype\" does not exist");
+    assertState("CREATE SEQUENCE x AS text", "22023");
+    assertState("CREATE SEQUENCE x AS float", "22023");
+  }
+
+  @Test
+  void aTableIsNoSequence() {
+    run("CREATE TABLE tab (id bigint PRIMARY KEY)");
+    assertState("ALTER SEQUENCE tab CYCLE", "42809");
+    assertState("ALTER SEQUENCE IF EXISTS tab CYCLE", "42809");
+    assertThat(message("ALTER SEQUENCE tab CYCLE")).contains("\"tab\" is not a sequence");
+    assertState("DROP SEQUENCE tab", "42809");
+    // nothing is dropped when a later name is a table
+    run("CREATE SEQUENCE kept");
+    assertState("DROP SEQUENCE kept, tab", "42809");
+    assertThat(longs("SELECT nextval('kept') AS v")).containsExactly(1L);
+  }
+
+  @Test
+  void restartAndCycleFollowThePostgreSQLValues() {
+    run("CREATE SEQUENCE c START WITH 32");
+    run("SELECT nextval('c')");
+    run("ALTER SEQUENCE c RESTART");
+    assertThat(longs("SELECT nextval('c') AS v")).containsExactly(32L);
+    run("ALTER SEQUENCE c RESTART WITH 24 INCREMENT BY 4 MAXVALUE 36 MINVALUE 5 CYCLE");
+    for (final long expected : new long[] { 24, 28, 32, 36, 5 })
+      assertThat(longs("SELECT nextval('c') AS v")).containsExactly(expected);
+    run("ALTER SEQUENCE c RESTART WITH 24 NO CYCLE");
+    for (final long expected : new long[] { 24, 28, 32, 36 })
+      assertThat(longs("SELECT nextval('c') AS v")).containsExactly(expected);
+    assertState("SELECT nextval('c')", "2200H");
+    assertState("SELECT setval('c', 100)", "22003");
   }
 
   @Test

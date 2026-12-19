@@ -56,9 +56,10 @@ final class SequenceFunctions {
   }
 
   /** {@code lastval()}: the value {@code nextval} gave last in this session, for any sequence. */
-  static Long lastValue() {
+  static Long lastValue(final RelationalCatalog catalog) {
     final Long value = SessionSequences.last();
-    if (value == null)
+    // as PostgreSQL has it, a sequence that was dropped since is not defined any more
+    if (value == null || !Sequences.exists(catalog.database(), SessionSequences.lastKey()))
       throw new PostgreSQLEvaluationException("55000", "lastval is not yet defined in this session");
     return value;
   }
@@ -66,7 +67,12 @@ final class SequenceFunctions {
   /** {@code setval(sequence, value [, is_called])}: the value. */
   static Long set(final RelationalCatalog catalog, final String written, final long value, final boolean called) {
     final RegClass.Sequence sequence = RegClass.sequence(catalog, written);
-    return Sequences.setValue(catalog.database(), sequence.key(), sequence.name(), value, called);
+    final long set = Sequences.setValue(catalog.database(), sequence.key(), sequence.name(), value, called);
+    // a value that is called is what currval of the sequence answers from now on (fork issue #643); lastval follows only when this
+    // is the sequence that nextval used last
+    if (called)
+      SessionSequences.set(sequence.key(), set);
+    return set;
   }
 
   /** {@code pg_get_serial_sequence(table, column)}: {@code public.users_id_seq}, or NULL for a column with no sequence. */

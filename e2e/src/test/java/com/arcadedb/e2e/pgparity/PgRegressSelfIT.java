@@ -44,7 +44,7 @@ class PgRegressSelfIT {
   private static final String FILE       = "self_test";
   private static final int    STATEMENTS = 27;
   private static final String RULES      = "self_test_rules";
-  private static final int    RULE_STATEMENTS = 88;
+  private static final int    RULE_STATEMENTS = 99;
 
   private static RegressServer first;
   private static RegressServer second;
@@ -218,6 +218,16 @@ class PgRegressSelfIT {
     assertBlocked(line(result, "CREATE TABLE placed"), "the search path");
     assertBlocked(line(result, "missing_column"), "elsewhere.placed");
     assertBlocked(line(result, "SELECT b FROM seen"), "a view");
+    // a sequence that the language made too is judged (fork issue #643); one that it refused is refused, not wrong
+    assertJudged(line(result, "ALTER SEQUENCE held_seq"));
+    assertJudged(line(result, "held_next"));
+    assertThat(line(result, "refused_next").verdict()).as(RegressReport.line(line(result, "refused_next")))
+        .isEqualTo(RegressJudge.Verdict.REFUSED);
+    // a blocked write advanced the sequence that the default of the table reads: the next value is still the same on both sides
+    assertThat(line(result, "shared_next").verdict()).as(RegressReport.line(line(result, "shared_next")))
+        .isEqualTo(RegressJudge.Verdict.PASSED);
+    // a DROP TABLE of a table with a default is not left out for it (fork issue #643)
+    assertJudged(line(result, "DROP TABLE preset"));
     // an identity column, which the language has: the type that holds its counter is no difference between the sides
     assertThat(line(result, "CREATE TABLE numbered").verdict()).as(RegressReport.line(line(result, "CREATE TABLE numbered")))
         .isEqualTo(RegressJudge.Verdict.PASSED);

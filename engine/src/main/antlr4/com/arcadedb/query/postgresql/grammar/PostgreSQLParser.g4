@@ -75,6 +75,7 @@ stmt
   | declareStmt SEMI?      # declareCommand
   | fetchStmt SEMI?        # fetchCommand
   | closeStmt SEMI?        # closeCommand
+  | DISCARD SEQUENCES SEMI?   # discardSequencesCommand
   | unsupportedTransactionStmt skipRest SEMI?   # unsupportedTransactionCommand
   | unsupportedStatement skipRest SEMI?   # unsupportedCommand
   | SEMI?                  # emptyCommand
@@ -116,7 +117,7 @@ unsupportedStatement
   | CREATE TYPE qualifiedName AS ~ENUM
   | CREATE TYPE qualifiedName EOF
   // DROP of anything but a table, an index or a view, which dropStmt reads
-  | DEALLOCATE | DISCARD | DO | DROP ~(TABLE | INDEX | VIEW | TYPE | SEQUENCE) | EXECUTE | GRANT | IMPORT | LISTEN | LOAD
+  | DEALLOCATE | DISCARD ~SEQUENCES | DO | DROP ~(TABLE | INDEX | VIEW | TYPE | SEQUENCE) | EXECUTE | GRANT | IMPORT | LISTEN | LOAD
   | LOCK | NOTIFY | PREPARE | REASSIGN | REFRESH | REINDEX | RELEASE | RESET | REVOKE | SAVEPOINT
   | SECURITY | SET | SHOW | UNLISTEN
   ;

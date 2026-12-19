@@ -3146,7 +3146,7 @@ public final class ExpressionCompiler {
       return switch (name) {
         case "nextval" -> SequenceFunctions.next(catalog, (String) values[0]);
         case "currval" -> SequenceFunctions.current(catalog, (String) values[0]);
-        case "lastval" -> SequenceFunctions.lastValue();
+        case "lastval" -> SequenceFunctions.lastValue(catalog);
         case "pg_get_serial_sequence" -> SequenceFunctions.serialSequence(catalog, (String) values[0], (String) values[1]);
         default -> SequenceFunctions.set(catalog, (String) values[0], ((Number) values[1]).longValue(),
             values.length < 3 || Boolean.TRUE.equals(values[2]));

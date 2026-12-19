@@ -179,6 +179,7 @@ class AstTest {
       case DeclareStatement s -> "declare";
       case FetchStatement s -> "fetch";
       case CloseStatement s -> "close";
+      case DiscardSequencesStatement s -> "discard sequences";
     };
     assertThat(statementKind).isEqualTo("empty");
 

@@ -45,6 +45,7 @@ import com.arcadedb.query.postgresql.ast.InsertStatement;
 import com.arcadedb.query.postgresql.ast.MaintenanceStatement;
 import com.arcadedb.query.postgresql.ast.MergeStatement;
 import com.arcadedb.query.postgresql.ast.CloseStatement;
+import com.arcadedb.query.postgresql.ast.DiscardSequencesStatement;
 import com.arcadedb.query.postgresql.ast.DeclareStatement;
 import com.arcadedb.query.postgresql.ast.FetchStatement;
 import com.arcadedb.query.postgresql.ast.Name;
@@ -154,6 +155,8 @@ final class AstBuilder {
       return fetch(command.fetchStmt());
     if (stmt instanceof CloseCommandContext command)
       return new CloseStatement(position(command.getStart()), command.closeStmt().name == null ? null : name(command.closeStmt().name));
+    if (stmt instanceof DiscardSequencesCommandContext)
+      return new DiscardSequencesStatement(position(stmt.getStart()));
     if (stmt instanceof EmptyCommandContext)
       return new EmptyStatement(position(stmt.getStart()));
     throw new IllegalStateException("A statement the parser did not refuse has no tree: " + stmt.getText());
@@ -480,7 +483,13 @@ final class AstBuilder {
       if (!seen.add(group))
         throw new PostgreSQLEvaluationException("42601", "conflicting or redundant options");
       if (option instanceof SeqAsOptionContext as) {
-        type = switch (as.seqType.getText().toLowerCase(java.util.Locale.ROOT)) {
+        final String typed = as.seqType.getText().toLowerCase(java.util.Locale.ROOT);
+        // a type that does not exist is 42704, one that does but is no integer type 22023, as PostgreSQL has it (fork issue #643)
+        if (typed.matches("[a-z_][a-z0-9_$]*") && com.arcadedb.query.postgresql.eval.PgType.byName(java.util.List.of(typed)) == null
+            && !typed.matches("int2|int4|int8|serial|bigserial|smallserial|float|float4|float8|real|double|dec|decimal|numeric|"
+                + "char|character|varchar|bit|varbit|time|timestamp|timestamptz|timetz|interval|bool|boolean"))
+          throw new PostgreSQLEvaluationException("42704", "type \"" + as.seqType.getText() + "\" does not exist");
+        type = switch (typed) {
           case "smallint", "int2" -> "smallint";
           case "integer", "int", "int4" -> "integer";
           case "bigint", "int8" -> "bigint";

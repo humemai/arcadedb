@@ -302,13 +302,15 @@ final class RegressRun {
       // from the words too: a rule can rewrite a write, so that the plan no longer names its target
       writes.addAll(database.resolve(RegressSql.writeTargets(tokens), mayRead));
     }
+    // what a table does with a write (a default, a rule, a trigger) is no reason to leave a DROP TABLE of it out (fork issue #643)
+    final boolean drops = word.equals("drop");
     String blocked = null;
     for (final String key : uses)
       if (blocked == null && why(subject, before, others, key, false) != null)
         blocked = "uses " + key + ": " + why(subject, before, others, key, false);
     for (final String key : writes)
-      if (blocked == null && why(subject, before, others, key, true) != null)
-        blocked = "writes " + key + ": " + why(subject, before, others, key, true);
+      if (blocked == null && why(subject, before, others, key, !drops) != null)
+        blocked = "writes " + key + ": " + why(subject, before, others, key, !drops);
     // what a blocked write would have changed is checked at the end of its transaction (fork issue #179)
     if (entry == null && blocked == null && result.blockedWrite && (word.equals("commit") || word.equals("end"))
         && database.transactionState() == 'T')
@@ -380,7 +382,7 @@ final class RegressRun {
       final boolean transaction = TRANSACTION.contains(word);
       // a statement that turns out to write a table which cannot be held is not judged either
       String late = null;
-      if (!transaction)
+      if (!transaction && !drops)
         for (final String table : changed)
           if (late == null && before.containsKey(table) && subject.blocked(table, true) != null)
             late = "writes " + table + ": " + subject.blocked(table, true);

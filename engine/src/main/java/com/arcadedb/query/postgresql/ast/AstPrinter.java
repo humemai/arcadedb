@@ -101,6 +101,7 @@ public final class AstPrinter {
             case ABSOLUTE, RELATIVE, FORWARD, BACKWARD -> " " + fetch.count();
             default -> "";
           }) + " FROM " + print(fetch.name());
+      case DiscardSequencesStatement ignored -> "DISCARD SEQUENCES";
       case CloseStatement close -> "CLOSE " + (close.name() == null ? "ALL" : print(close.name()));
     };
   }
