@@ -164,6 +164,13 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
    */
   private static final AttachmentKey<String> FORWARDED_QUERY_ID = AttachmentKey.create(String.class);
   /**
+   * Set when the principal of this request was resolved from the forwarded-user header under a valid cluster token, rather than
+   * from an {@code Authorization} header (issue #15642). Such a caller has no credential another node could check, so a node that
+   * forwards the request on has to name the principal again: {@link LeaderCommandForwarder} reads this. It is set here, after the
+   * token has been validated, and never derived from the headers by the reader, which would trust a name nothing proved.
+   */
+  static final AttachmentKey<Boolean> PRINCIPAL_NAMED_UNDER_CLUSTER_TOKEN = AttachmentKey.create(Boolean.class);
+  /**
    * Key under which the HTTP request's {@link Observation.Context} carries the raw request path (issue #7295), so an
    * attached tracer can decide - before any span exists - to leave a request untraced, e.g. the readiness and health
    * probes. It is a plain context entry, never a key value: key values become span attributes and meter tags, and the
@@ -178,8 +185,10 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
   // handling in DatabaseAbstractHandler).
   public static final AttachmentKey<JSONArray> ARRAY_PAYLOAD = AttachmentKey.create(JSONArray.class);
 
-  private static final String AUTHORIZATION_BASIC  = "Basic";
-  private static final String AUTHORIZATION_BEARER = "Bearer";
+  // The two authentication schemes of an Authorization header. Public with hasAuthorizationScheme, so every reader of the
+  // header (the logout handler, the leader forwarder, the gRPC interceptor, the snapshot endpoint) matches them one way
+  public static final String AUTHORIZATION_BASIC  = "Basic";
+  public static final String AUTHORIZATION_BEARER = "Bearer";
   // The importer's wrapper (the integration module is reached by name, as ServerControlPlane reaches the importer)
   private static final String IMPORTER_WRAPPER_CLASS = "com.arcadedb.integration.importer.ImportException";
   // How many levels of a cause chain classifyError follows: no failure the engine builds is wrapped that deep, and a chain
@@ -910,6 +919,9 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
           user = resolveForwardedUser(exchange, forwardedUserName);
           if (user == null)
             return; // 401 already sent
+          // The Authorization check below is skipped for this request, whatever that header holds: a forward of it must
+          // name this principal too, and not relay a header nobody validated (issue #15642)
+          exchange.putAttachment(PRINCIPAL_NAMED_UNDER_CLUSTER_TOKEN, Boolean.TRUE);
         } else if (authorization == null || authorization.isEmpty()) {
           // Neither a forwarded identity nor credentials of the caller's own: the cluster token proves a
           // hop, it has never been a principal. Refused here rather than falling through, so the answer to
@@ -941,7 +953,7 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
           try {
             final String auth = authorization.getFirst();
 
-            if (auth.startsWith(AUTHORIZATION_BEARER)) {
+            if (hasAuthorizationScheme(auth, AUTHORIZATION_BEARER)) {
               // Bearer token authentication
               final String token = auth.substring(AUTHORIZATION_BEARER.length()).trim();
 
@@ -990,11 +1002,11 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
                 user = sessionUser;
               }
 
-            } else if (auth.startsWith(AUTHORIZATION_BASIC)) {
+            } else if (hasAuthorizationScheme(auth, AUTHORIZATION_BASIC)) {
               // Basic authentication
               final String authPairClear;
               try {
-                final String authPairCypher = auth.substring(AUTHORIZATION_BASIC.length() + 1);
+                final String authPairCypher = auth.substring(AUTHORIZATION_BASIC.length()).trim();
                 authPairClear = new String(Base64.getDecoder().decode(authPairCypher), DatabaseFactory.getDefaultCharset());
               } catch (final IllegalArgumentException | IndexOutOfBoundsException e) {
                 // A header the client mistyped is a CLIENT error, answered exactly as a header that decodes to
@@ -3138,9 +3150,21 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
    */
   static boolean authenticationNeedsWorkerThread(final HttpServerExchange exchange) {
     final String authorization = exchange.getRequestHeaders().getFirst(Headers.AUTHORIZATION);
-    // Matched the same way the authentication below does - startsWith, not equalsIgnoreCase on a split scheme - so
-    // the dispatch decision and the branch it is taken for cannot drift apart.
-    return authorization != null && authorization.startsWith(AUTHORIZATION_BASIC);
+    // Matched the same way the authentication below does, so the dispatch decision and the branch it is taken for cannot
+    // drift apart.
+    return authorization != null && hasAuthorizationScheme(authorization, AUTHORIZATION_BASIC);
+  }
+
+  /**
+   * Whether an {@code Authorization} header value uses {@code scheme}: the scheme is a token the value starts with, followed by
+   * whitespace or by nothing, and it is matched without regard to case ({@code RFC 9110 11.1}: "the authentication scheme is
+   * case-insensitive"). {@code startsWith("Basic")} refused {@code basic <credentials>}, which many clients send, as an
+   * unsupported scheme, and took {@code BasicX} for Basic.
+   */
+  public static boolean hasAuthorizationScheme(final String authorization, final String scheme) {
+    final int length = scheme.length();
+    return authorization != null && authorization.regionMatches(true, 0, scheme, 0, length)
+        && (authorization.length() == length || authorization.charAt(length) == ' ' || authorization.charAt(length) == '\t');
   }
 
   /**
@@ -3163,7 +3187,7 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
    */
   boolean sessionTokenNeedsWorkerThread(final HttpServerExchange exchange) {
     final String authorization = exchange.getRequestHeaders().getFirst(Headers.AUTHORIZATION);
-    if (authorization == null || !authorization.startsWith(AUTHORIZATION_BEARER))
+    if (authorization == null || !hasAuthorizationScheme(authorization, AUTHORIZATION_BEARER))
       return false;
     // Read exactly as the Bearer branch of handleRequest reads it, API tokens first.
     final String token = authorization.substring(AUTHORIZATION_BEARER.length()).trim();
