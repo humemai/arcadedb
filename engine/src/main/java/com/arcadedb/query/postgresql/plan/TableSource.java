@@ -20,6 +20,7 @@ package com.arcadedb.query.postgresql.plan;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.Document;
+import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.exception.RecordNotFoundException;
@@ -422,17 +423,24 @@ public final class TableSource implements RelationSource {
   /**
    * The records of the entries that are rows of this table. A lookup of few entries has its records loaded, from one commit
    * ({@link ConsistentKeyLookup}); of a larger one only the record ids are held, and each record is loaded when its row is asked for,
-   * so a {@code LIMIT} loads no more than it returns.
+   * so a {@code LIMIT} loads no more than it returns. The cursor is read to its end and closed here: an iterator has no close, and the
+   * index counts an open cursor as a reader of its pages.
    */
   private Iterator<Document> documents(final IndexCursor cursor) {
+    final List<Identifiable> found = new ArrayList<>();
+    try (cursor) {
+      while (cursor.hasNext())
+        found.add(cursor.next());
+    }
+    final Iterator<Identifiable> entries = found.iterator();
     return new Iterator<>() {
       private Document next;
 
       @Override
       public boolean hasNext() {
-        while (next == null && cursor.hasNext())
+        while (next == null && entries.hasNext())
           try {
-            if (cursor.next().getRecord() instanceof Document document && belongs(document))
+            if (entries.next().getRecord() instanceof Document document && belongs(document))
               next = document;
           } catch (final RecordNotFoundException e) {
             // deleted by a commit after the entries were read: no row any more
