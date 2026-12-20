@@ -714,8 +714,25 @@ public final class JoinPlanner {
       if (term.relations().size() > 1)
         links.add(term.relations());
     final RelationScope scope = scope(top);
-    return JoinOrder.order(sizes, links, (position, joined) -> inputs.get(position) instanceof Leaf leaf && leaf.table != null
-        && coversKey(leaf.table.table(), keyColumns(top, scope, leaf, joined, terms)));
+    return JoinOrder.order(sizes, links, new JoinOrder.Keys() {
+      @Override
+      public boolean unique(final int input, final Set<String> joined) {
+        return tiesKey(inputs.get(input), joined);
+      }
+
+      @Override
+      public boolean references(final int input, final Set<String> joined) {
+        for (final Node other : inputs)
+          if (joined.containsAll(other.relations()) && tiesKey(other, inputs.get(input).relations()))
+            return true;
+        return false;
+      }
+
+      private boolean tiesKey(final Node node, final Set<String> others) {
+        return node instanceof Leaf leaf && leaf.table != null
+            && coversKey(leaf.table.table(), keyColumns(top, scope, leaf, others, terms));
+      }
+    });
   }
 
   /** The estimated rows of an input before its conditions: the type count of a table, a constant for anything else. */

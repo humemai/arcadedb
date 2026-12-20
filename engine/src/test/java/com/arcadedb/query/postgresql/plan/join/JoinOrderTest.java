@@ -89,4 +89,24 @@ class JoinOrderTest {
     final List<Set<String>> links = List.of(Set.of("a", "b"), Set.of("a", "b", "c"));
     assertThat(names(inputs, JoinOrder.order(inputs, links, NO_KEYS))).containsExactly("a", "b", "c");
   }
+
+  @Test
+  void anInputLinkedThroughAKeyComesBeforeASmallerOneThatOnlySharesAValue() {
+    // Q5 shape: the customers of the nation of a supplier are no key of either, the lines of the supplier are
+    final List<JoinOrder.Input> inputs = List.of(input("customer", 150), input("lineitem", 6000), input("supplier", 10));
+    final List<Set<String>> links = List.of(Set.of("customer", "supplier"), Set.of("lineitem", "supplier"),
+        Set.of("customer", "lineitem"));
+    final int[] order = JoinOrder.order(inputs, links, new JoinOrder.Keys() {
+      @Override
+      public boolean unique(final int input, final Set<String> joined) {
+        return input == 2 && joined.contains("lineitem") || input == 0 && joined.contains("lineitem");
+      }
+
+      @Override
+      public boolean references(final int input, final Set<String> joined) {
+        return input == 1 && (joined.contains("supplier") || joined.contains("customer"));
+      }
+    });
+    assertThat(names(inputs, order)).containsExactly("supplier", "lineitem", "customer");
+  }
 }

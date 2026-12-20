@@ -230,4 +230,23 @@ class JoinReorderTest extends TestHelper {
         + " (SELECT count(*) FROM rb JOIN ra ON ra.a_id <= rb.b_id AND rb.b_id = tag JOIN rc ON rc.c_id = rb.b_id) AS own"
         + " FROM ro ORDER BY ro.tag")).containsExactly(row(2, 2L, 1L), row(5, 2L, 0L));
   }
+
+  /** TPC-H Q5: the customers of the nation of a supplier would be a pair of each of them with each supplier there. */
+  @Test
+  void twoTablesThatOnlyShareAValueAreNotJoinedWhileAKeyLinksAnother() {
+    run("CREATE TABLE buyer (b_key int PRIMARY KEY, b_nation int)");
+    run("CREATE TABLE sale (o_key int PRIMARY KEY, o_buyer int)");
+    run("INSERT INTO buyer VALUES (1, 1), (2, 2), (3, 3), (4, 1), (5, 2), (6, 3)");
+    run("INSERT INTO sale SELECT l_id, l_id % 6 + 1 FROM lineitem");
+    final String sql = "SELECT n.n_name, count(*) AS c FROM buyer b, sale o, lineitem l, supplier s, nation n"
+        + " WHERE b.b_key = o.o_buyer AND l.l_id = o.o_key AND l.l_supp = s.s_key AND b.b_nation = s.s_nation"
+        + " AND s.s_nation = n.n_key GROUP BY n.n_name ORDER BY n.n_name";
+    final String plan = plan(sql);
+    assertThat(plan).doesNotContainPattern("ON \\((\\w+\\.)?[bs]_nation = (\\w+\\.)?[bs]_nation\\) \\(");
+    long expected = 0;
+    for (int i = 0; i < 60; i++)
+      if ((i % 6) % 3 + 1 == (i % 4 + 1) % 3 + 1)
+        expected++;
+    assertThat(total(rows(sql), 1)).isEqualTo(expected).isPositive();
+  }
 }

@@ -27,6 +27,8 @@ import java.util.Set;
  * other things that are no part of the run: an outer join as a whole, a derived table), and the order is chosen greedily:
  * <ol>
  * <li>the start is the input with the fewest estimated rows among those that a condition links to another input (a greedy choice of the start by the sum of the estimates was tried and gave a worse Q8, as the estimates are too crude to compare two orders);</li>
+ * <li>an input linked through a key, its own or one of an input joined before, comes before one linked through no key: two tables
+ * that only share a value (the suppliers and the customers of one nation) pair up many to many, which no estimate here sees;</li>
  * <li>the next input is, among those that a condition links to the inputs joined so far (and that the condition can be tested on,
  * that is, every other relation it mentions is joined too), the one expected to leave the fewest rows after the join. An input
  * whose key is fixed by the join (an equality on its primary key or a unique key, all the columns of it) leaves at most the rows of
@@ -53,6 +55,11 @@ final class JoinOrder {
   interface Keys {
     /** Whether the equalities between the input and the relations {@code joined} fix a primary key or a unique key of it. */
     boolean unique(int input, Set<String> joined);
+
+    /** Whether the equalities between the input and the relations {@code joined} fix a key of one of those relations. */
+    default boolean references(final int input, final Set<String> joined) {
+      return false;
+    }
   }
 
   private JoinOrder() {
@@ -93,11 +100,14 @@ final class JoinOrder {
     for (int step = 1; step < n; step++) {
       int best = -1;
       long bestRows = Long.MAX_VALUE;
-      for (int pass = 0; pass < 2 && best < 0; pass++) {
+      // linked through a key, linked, and then anything that is left
+      for (int pass = 0; pass < 3 && best < 0; pass++) {
         for (int i = 0; i < n; i++) {
-          if (taken[i] || (pass == 0 && !linked(inputs, links, i, joined)))
+          if (taken[i] || (pass < 2 && !linked(inputs, links, i, joined)))
             continue;
-          final long estimate = pass == 0 ? after(inputs.get(i), i, rows, joined, keys) : inputs.get(i).rows();
+          if (pass == 0 && !keys.unique(i, joined) && !keys.references(i, joined))
+            continue;
+          final long estimate = pass < 2 ? after(inputs.get(i), i, rows, joined, keys) : inputs.get(i).rows();
           if (estimate < bestRows) {
             best = i;
             bestRows = estimate;
