@@ -109,4 +109,31 @@ class JoinOrderTest {
     });
     assertThat(names(inputs, order)).containsExactly("supplier", "lineitem", "customer");
   }
+
+  /** The subquery of Q2: region and nation have the fewest rows, but the outer row ties partsupp to four. */
+  @Test
+  void anInputWithFewCountedRowsStartsWhenItsOrderPassesFewerRows() {
+    final JoinOrder.Keys keys = new JoinOrder.Keys() {
+      @Override
+      public boolean unique(final int input, final Set<String> joined) {
+        return input == 1 && joined.contains("partsupp") || input == 2 && joined.contains("supplier")
+            || input == 3 && joined.contains("nation");
+      }
+
+      @Override
+      public boolean references(final int input, final Set<String> joined) {
+        return input == 0 && joined.contains("supplier") || input == 1 && joined.contains("nation")
+            || input == 2 && joined.contains("region");
+      }
+    };
+    final List<Set<String>> links = List.of(Set.of("partsupp", "supplier"), Set.of("supplier", "nation"), Set.of("nation", "region"));
+    final JoinOrder.Input region = new JoinOrder.Input(Set.of("region"), 1, 5);
+    final List<JoinOrder.Input> counted = List.of(new JoinOrder.Input(Set.of("partsupp"), 4, 800000, true), input("supplier", 10000),
+        input("nation", 25), region);
+    assertThat(names(counted, JoinOrder.order(counted, links, keys))).containsExactly("partsupp", "supplier", "nation", "region");
+    // the same number as an estimate does not move the start
+    final List<JoinOrder.Input> estimated = List.of(new JoinOrder.Input(Set.of("partsupp"), 4, 800000), input("supplier", 10000),
+        input("nation", 25), region);
+    assertThat(names(estimated, JoinOrder.order(estimated, links, keys)).get(0)).isEqualTo("region");
+  }
 }

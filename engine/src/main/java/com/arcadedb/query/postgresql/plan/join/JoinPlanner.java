@@ -220,6 +220,9 @@ public final class JoinPlanner {
     abstract Located locate(int slot);
   }
 
+  /** The most entries of an index that the planner counts for an estimate: a lookup that finds more is no small start of a join. */
+  private static final int MAX_COUNTED_ROWS = 256;
+
   private static final class Leaf extends Node {
     /** The rows of the leaf: a table, or a view of {@code information_schema}, which has no {@link #table}. */
     private final RelationSource source;
@@ -705,8 +708,14 @@ public final class JoinPlanner {
         rows = full;
       else if (input instanceof Leaf leaf && leaf.table != null && boundKey(leaf, own) != null)
         rows = 1L;
-      else
+      else {
+        final long found = input instanceof Leaf leaf && leaf.table != null ? lookupRows(leaf, own) : -1L;
+        if (found >= 0) {
+          sizes.add(new JoinOrder.Input(input.relations(), Math.max(1L, found), full, true));
+          continue;
+        }
         rows = Math.max(1L, full / 4);
+      }
       sizes.add(new JoinOrder.Input(input.relations(), rows, full));
     }
     final List<Set<String>> links = new ArrayList<>();
@@ -733,6 +742,28 @@ public final class JoinPlanner {
             && coversKey(leaf.table.table(), keyColumns(top, scope, leaf, others, terms));
       }
     });
+  }
+
+  /**
+   * The rows that a lookup of the table by the constants of its own conditions finds in an index, {@code -1} when no index serves
+   * them or the lookup finds {@link #MAX_COUNTED_ROWS} rows or more (fork issue #683). In a correlated subquery the columns of the
+   * outer row are such constants, so a table that the outer row ties to a few rows starts the join. Only plain equalities are
+   * asked, so that no subquery in a condition is planned for this.
+   */
+  private long lookupRows(final Leaf leaf, final List<Expression> own) {
+    final List<Expression> equalities = new ArrayList<>();
+    for (final Expression term : own)
+      if (term instanceof Expression.BinaryOp op && op.operator() == Expression.BinaryOperator.EQUAL && plain(op.left())
+          && plain(op.right()))
+        equalities.add(term);
+    if (equalities.isEmpty())
+      return -1L;
+    final long rows = tables.narrow(leaf.table, equalities, compiler(leaf)).lookupRows(MAX_COUNTED_ROWS);
+    return rows < MAX_COUNTED_ROWS ? rows : -1L;
+  }
+
+  private static boolean plain(final Expression expression) {
+    return expression instanceof Expression.ColumnRef || fixed(expression);
   }
 
   /** The estimated rows of an input before its conditions: the type count of a table, a constant for anything else. */
@@ -1605,7 +1636,10 @@ public final class JoinPlanner {
       final long count = Math.max(1L, tableRows(table));
       return switch (table.access()) {
         case ID -> 1L;
-        case INDEX -> Math.max(1L, count / 10);
+        case INDEX -> {
+          final long found = table.lookupRows(MAX_COUNTED_ROWS);
+          yield found >= 0 && found < MAX_COUNTED_ROWS ? Math.max(1L, found) : Math.max(1L, count / 10);
+        }
         default -> count;
       };
     }
