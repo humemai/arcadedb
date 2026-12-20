@@ -20,9 +20,9 @@ package com.arcadedb.query.postgresql.plan;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.Document;
-import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
+import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.ConsistentKeyLookup;
@@ -351,7 +351,9 @@ public final class TableSource implements RelationSource {
     final Object[] indexKeys = prefix != null ? prefixKeys(type) : singleKey(type);
     if (indexKeys == null)
       return 0;
-    try (final IndexCursor cursor = prefix != null ? index.prefixForQuery(indexKeys) : index.getForQuery(indexKeys)) {
+    // both reads stop at the cap: the first is streamed, the second takes it as its limit
+    try (final IndexCursor cursor = prefix != null ? index.rangeForQuery(true, indexKeys, true, indexKeys, true)
+        : index.get(indexKeys, cap)) {
       long rows = 0;
       while (rows < cap && cursor.hasNext()) {
         cursor.next();
@@ -413,15 +415,40 @@ public final class TableSource implements RelationSource {
     final Object[] indexKeys = prefixKeys(type);
     if (indexKeys == null)
       return Collections.emptyIterator();
-    final List<Document> found = new ArrayList<>();
     // the entries and their records are read from one commit, as in readByIndex
-    final IndexCursor cursor = ConsistentKeyLookup.prefixForQuery(database, index, indexKeys);
-    while (cursor.hasNext()) {
-      final Record record = cursor.next().getRecord();
-      if (record instanceof Document document && belongs(document))
-        found.add(document);
-    }
-    return found.iterator();
+    return documents(ConsistentKeyLookup.prefixForQuery(database, index, indexKeys));
+  }
+
+  /**
+   * The records of the entries that are rows of this table. A lookup of few entries has its records loaded, from one commit
+   * ({@link ConsistentKeyLookup}); of a larger one only the record ids are held, and each record is loaded when its row is asked for,
+   * so a {@code LIMIT} loads no more than it returns.
+   */
+  private Iterator<Document> documents(final IndexCursor cursor) {
+    return new Iterator<>() {
+      private Document next;
+
+      @Override
+      public boolean hasNext() {
+        while (next == null && cursor.hasNext())
+          try {
+            if (cursor.next().getRecord() instanceof Document document && belongs(document))
+              next = document;
+          } catch (final RecordNotFoundException e) {
+            // deleted by a commit after the entries were read: no row any more
+          }
+        return next != null;
+      }
+
+      @Override
+      public Document next() {
+        if (!hasNext())
+          throw new NoSuchElementException();
+        final Document result = next;
+        next = null;
+        return result;
+      }
+    };
   }
 
   /** The same table read as one record, the one whose id is {@code key}. */
@@ -751,16 +778,8 @@ public final class TableSource implements RelationSource {
     final Object[] indexKeys = singleKey(type);
     if (indexKeys == null)
       return Collections.emptyIterator();
-    final List<Document> found = new ArrayList<>();
     // the entries and their records are read from one commit, as in LinkKeys and in ON CONFLICT (fork issue #371)
-    final IndexCursor cursor = ConsistentKeyLookup.get(database, index, indexKeys);
-    while (cursor.hasNext()) {
-      final Identifiable identifiable = cursor.next();
-      final Record record = identifiable.getRecord();
-      if (record instanceof Document document && belongs(document))
-        found.add(document);
-    }
-    return found.iterator();
+    return documents(ConsistentKeyLookup.get(database, index, indexKeys));
   }
 
   /** The key as the index of a property of this type holds it, or {@link #NO_MATCH} when no value of the type is equal. */

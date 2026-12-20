@@ -319,4 +319,19 @@ class JoinReorderTest extends TestHelper {
     }
     assertThat(rows(sql)).isEqualTo(expected).hasSizeGreaterThan(50);
   }
+
+  /** More rows behind one value than the planner counts (256): the lookup still gives them all, and a join on it stays right. */
+  @Test
+  void aValueWithManyRowsIsReadWholeAndWithALimit() {
+    run("CREATE TABLE many (m_a int, m_b int)");
+    run("CREATE INDEX ON many (m_a, m_b)");
+    run("INSERT INTO many SELECT g % 2, g FROM generate_series(0, 1999) AS g");
+    final String sql = "SELECT count(*), sum(m_b) FROM many WHERE m_a = 1";
+    assertThat(plan(sql)).contains("FETCH FROM INDEX many[m_a] (m_a = key)");
+    assertThat(rows(sql)).containsExactly(row(1000L, 1000000L));
+    assertThat(rows("SELECT m_a FROM many WHERE m_a = 1 LIMIT 1")).containsExactly(row(1));
+    assertThat(rows("SELECT count(*) FROM many, part, nation WHERE m_a = 1 AND p_key = m_b AND n_key = p_key")).containsExactly(row(2L));
+    run("DELETE FROM many WHERE m_a = 1 AND m_b > 10");
+    assertThat(rows("SELECT m_b FROM many WHERE m_a = 1 ORDER BY m_b")).containsExactly(row(1), row(3), row(5), row(7), row(9));
+  }
 }
