@@ -362,7 +362,8 @@ public final class TableSource implements RelationSource {
         return Collections.emptyIterator();
     }
     final List<Document> found = new ArrayList<>();
-    final IndexCursor cursor = index.prefixForQuery(indexKeys);
+    // the entries and their records are read from one commit, as in readByIndex
+    final IndexCursor cursor = ConsistentKeyLookup.prefixForQuery(database, index, indexKeys);
     while (cursor.hasNext()) {
       final Record record = cursor.next().getRecord();
       if (record instanceof Document document && belongs(document))
