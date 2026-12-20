@@ -106,6 +106,26 @@ class KeyReadDuringCommitTest extends TestHelper {
     }
   }
 
+  /** The join reads the pairs of a name through the first column of their key (fork issue #682). */
+  @Test
+  void aJoinByAPrefixOfAKeyDuringTheReplacementOfTheRowReadsTheNewOne() throws Exception {
+    run("CREATE TABLE wanted (name text PRIMARY KEY)");
+    run("CREATE TABLE pairs (name text, kind text, n int, PRIMARY KEY (name, kind))");
+    run("INSERT INTO wanted VALUES ('a')");
+    run("INSERT INTO pairs VALUES ('a', 'k', 10)");
+    for (int i = 0; i < 20; i++)
+      run("INSERT INTO pairs VALUES ('other" + i + "', 'k', 0)");
+    final String join = "SELECT p.n AS n FROM wanted w JOIN pairs p ON p.name = w.name";
+    try (final ResultSet rows = database.query("postgresql", "EXPLAIN " + join)) {
+      final StringBuilder plan = new StringBuilder();
+      while (rows.hasNext())
+        plan.append(rows.next().toJSON());
+      assertThat(plan.toString()).contains("FETCH FROM INDEX pairs[name]");
+    }
+    assertThat(duringTheCommitOf(List.of("DELETE FROM pairs WHERE name = 'a'", "INSERT INTO pairs VALUES ('z', 'k', 0)",
+        "INSERT INTO pairs VALUES ('a', 'k', 20)"), join)).containsExactly(20);
+  }
+
   /** The column {@code n} of the rows that a statement returns, run in a transaction of its own that is not run again. */
   private List<Object> run(final String statement) {
     final List<Object> values = new ArrayList<>();

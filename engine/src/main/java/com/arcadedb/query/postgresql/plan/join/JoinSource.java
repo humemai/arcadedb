@@ -109,8 +109,13 @@ public final class JoinSource implements RelationSource {
    * @param recordSlot the position in a left row of the record at the end of a link that a walk kept, for a join on the key that
    *                   end refers to (fork issue #213): the right row is read from that record, and {@code -1} for a lookup by the
    *                   value
+   * @param columns the columns of an index that the lookup reads by its first properties (fork issue #682), {@code null} for the one {@code column}
+   * @param keys    the positions in the key list of the equalities that supply their values, in the order of {@code columns}
    */
-  record IndexProbe(TableSource table, Column column, int key, Evaluable filter, int recordSlot) {
+  record IndexProbe(TableSource table, Column column, int key, Evaluable filter, int recordSlot, List<Column> columns, int[] keys) {
+    IndexProbe(final TableSource table, final Column column, final int key, final Evaluable filter, final int recordSlot) {
+      this(table, column, key, filter, recordSlot, null, null);
+    }
   }
 
   /**
@@ -491,7 +496,10 @@ public final class JoinSource implements RelationSource {
     final Key lookupKey = keys.get(probe.key());
     final Evaluable value = new Evaluable.Node(lookupKey.type(), row -> holder[0]);
     final int recordSlot = probe.recordSlot();
-    final TableSource lookup = recordSlot >= 0 ? probe.table()
+    final List<Column> prefix = probe.columns();
+    final Object[] values = new Object[prefix == null ? 0 : prefix.size()];
+    final Evaluable all = new Evaluable.Node(lookupKey.type(), row -> values.clone());
+    final TableSource lookup = prefix != null ? probe.table().withIndexPrefixLookup(prefix, all) : recordSlot >= 0 ? probe.table()
         : probe.column().kind() == Column.Kind.IDENTITY ? probe.table().withIdLookup(probe.column(), value)
             : probe.table().withIndexLookup(probe.column(), value);
     final Iterator<Object[]> outer = left.open();
@@ -503,7 +511,13 @@ public final class JoinSource implements RelationSource {
         final Object[] l = outer.next();
         boolean matched = false;
         final Object key = keyOf(l, true);
-        final Object lookupValue = key == null ? null : lookupKey.left().eval(l);
+        Object lookupValue = key == null ? null : lookupKey.left().eval(l);
+        if (lookupValue != null && prefix != null) {
+          for (int i = 0; i < values.length && lookupValue != null; i++) {
+            lookupValue = keys.get(probe.keys()[i]).left().eval(l);
+            values[i] = lookupValue;
+          }
+        }
         if (lookupValue != null) {
           holder[0] = lookupValue;
           final Iterator<Object[]> candidates = recordSlot >= 0 ? lookup.openRecord(l[recordSlot]) : lookup.open();

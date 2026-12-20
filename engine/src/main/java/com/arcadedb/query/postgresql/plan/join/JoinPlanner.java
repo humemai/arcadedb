@@ -21,6 +21,7 @@ package com.arcadedb.query.postgresql.plan.join;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.query.postgresql.PostgreSQLCatalogException;
 import com.arcadedb.query.postgresql.PostgreSQLReferenceException;
 import com.arcadedb.query.postgresql.ast.AstPrinter;
 import com.arcadedb.query.postgresql.ast.Expression;
@@ -53,6 +54,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -63,7 +65,7 @@ import java.util.function.Supplier;
 /**
  * Plans the {@code FROM} clause of a statement that joins: {@code a [INNER] JOIN b ON ...}, {@code a LEFT [OUTER] JOIN b ON ...},
  * chains of them, and a comma list ({@code FROM a, b, c}, a chain of {@code INNER} joins whose conditions are the terms of the
- * {@code WHERE} clause). Joins are planned left deep, in the order the statement writes them: this step does not reorder.
+ * {@code WHERE} clause). Joins are planned left deep. A run of {@code INNER} joins (comma list, {@code INNER JOIN}, {@code CROSS JOIN}) is put in the order of {@link JoinOrder} first; an outer join, {@code LATERAL}, a function in {@code FROM} and a join with {@code USING} or {@code NATURAL} stay where the statement writes them.
  *
  * <p><b>Steps.</b> (1) The {@code FROM} items become a tree: a leaf per table (a {@link TableSource}) and a node per join, with
  * its {@code ON} terms. A relation name used twice is {@code 42712}; an {@code ON} term sees only the relations of its own join
@@ -79,7 +81,7 @@ import java.util.function.Supplier;
  * <ul>
  * <li>No key: {@code NESTED LOOP}, the right input in memory under the cap.</li>
  * <li>{@code INDEX NESTED LOOP}: the right input is a plain table scan (no access path of its own), a key of the condition is a
- * column of it that has an index of its own on exactly that property (or is {@code id}), the types of the key fit the lookup (two
+ * column of it that is the first property of an index (or is {@code id}; the index that covers the most join keys is used, a composite one by all its first properties that are keys), the types of the key fit the lookup (two
  * integers or two strings), and the left input is not larger than the right table, by the row counts of the schema API. The right
  * table is read for each left row through the {@code FETCH FROM INDEX} or {@code READ RECORD BY ID} path of the single-table plan.
  * A table with subtypes that is read with its subtypes ({@code FROM t} without {@code ONLY}) has no index lookup in the
@@ -122,7 +124,7 @@ import java.util.function.Supplier;
  * chain of hops from one vertex stays a chain of walks.</li>
  * </ul>
  * Anything else is not bound, and the join is planned exactly as with the setting off: a table of all vertices, a start that is
- * only bound by a term on the far end ({@code WHERE c.cid = 10} on the table of the second join; the planner does not reorder),
+ * only bound by a term on the far end ({@code WHERE c.cid = 10} on the table of the second join; a run of inner joins with an edge table and a bound table keeps the order as written, so the walk stays),
  * a start that is bound by a join with another table ({@code orders o JOIN person p ON o.buyer = p.id JOIN works_at w ON
  * w.source_id = p.id WHERE o.oid = 102}: the left input is a join of two tables, not a walk), a start with a term on a column
  * that is not a key. The plan line of a join that the rule would have changed says why it did not, {@code [hash join: no bound
@@ -226,12 +228,15 @@ public final class JoinPlanner {
     private final String         relation;
     /** The rows of the leaf for a row of the tables before it, {@code null} for a leaf that reads none of them. */
     private final LateralRows    lateral;
+    /** A function in {@code FROM}: the join order leaves a run that holds one as written. */
+    private final boolean        function;
 
     Leaf(final RelationSource source, final String relation) {
-      this(source, relation, null);
+      this(source, relation, null, false);
     }
 
-    Leaf(final RelationSource source, final String relation, final LateralRows lateral) {
+    Leaf(final RelationSource source, final String relation, final LateralRows lateral, final boolean function) {
+      this.function = function;
       this.source = source;
       this.table = source instanceof TableSource tableSource ? tableSource : null;
       this.relation = relation;
@@ -274,12 +279,20 @@ public final class JoinPlanner {
     private final Set<String>                        relations;
     /** The columns of {@code USING}: the position in the outputs of the left and of the right input, and the merged column. */
     private final List<Using>                        using;
+    /** The outputs in the order the statement wrote the inputs of a reordered run, {@code null} for a join that is as written. */
+    private final List<RelationSource.Output>        written;
 
     JoinNode(final TableReference.JoinType type, final Node left, final Node right, final List<Conjunct> on) {
       this(type, left, right, on, List.of());
     }
 
     JoinNode(final TableReference.JoinType type, final Node left, final Node right, final List<Conjunct> on, final List<Using> using) {
+      this(type, left, right, on, using, null);
+    }
+
+    JoinNode(final TableReference.JoinType type, final Node left, final Node right, final List<Conjunct> on, final List<Using> using,
+        final List<RelationSource.Output> written) {
+      this.written = written;
       this.type = type;
       this.left = left;
       this.right = right;
@@ -323,6 +336,8 @@ public final class JoinPlanner {
      */
     @Override
     List<RelationSource.Output> computeOutputs() {
+      if (written != null)
+        return written;
       final List<RelationSource.Output> leftOutputs = left.outputs();
       final List<RelationSource.Output> rightOutputs = right.outputs();
       final int leftColumns = left.fields().size();
@@ -394,7 +409,7 @@ public final class JoinPlanner {
           new Expression.BooleanLiteral(from.get(i).position(), true));
     final Node tree = analyze(root, null);
     final List<Conjunct> incoming = where == null ? List.of() : Pushdown.terms(where, scope(tree), parameters);
-    final Built built = build(tree, incoming);
+    final Built built = build(reorder(tree, incoming), incoming);
     final List<Expression> remaining = new ArrayList<>();
     for (final Conjunct term : built.remaining())
       remaining.add(term.expression());
@@ -439,7 +454,7 @@ public final class JoinPlanner {
       if (subquery.lateral() && before != null) {
         final RelationSource source = tables.lateral(subquery, compiler(before));
         if (source != null)
-          return new Leaf(source, source.columns().get(0).relation(), (LateralRows) source);
+          return new Leaf(source, source.columns().get(0).relation(), (LateralRows) source, false);
       }
       final RelationSource source = tables.derived(subquery);
       return new Leaf(source, source.columns().get(0).relation());
@@ -449,7 +464,7 @@ public final class JoinPlanner {
       final boolean reads = before != null && function.call().args().stream().anyMatch(ExpressionCompiler::readsColumns);
       final RelationSource source = tables.function(function, reads ? compiler(before)
           : new ExpressionCompiler(new RelationScope(List.of(), catalog, tables.subqueries(), null, tables.outer()), parameters));
-      return new Leaf(source, source.columns().get(0).relation(), reads ? (LateralRows) source : null);
+      return new Leaf(source, source.columns().get(0).relation(), reads ? (LateralRows) source : null, true);
     }
     if (reference instanceof TableReference.Table table) {
       final RelationSource source = tables.table(table);
@@ -553,6 +568,252 @@ public final class JoinPlanner {
     }
     throw new PostgreSQLEvaluationException("42703",
         "column \"" + name.value() + "\" specified in USING clause does not exist in " + which + " table");
+  }
+
+  // ---- the order of a run of INNER joins (fork issue #682) ----
+
+  /** Whether a join is part of a run: an {@code INNER} join without {@code USING} whose right input reads no table before it. */
+  private static boolean isRun(final JoinNode join) {
+    return join.type == TableReference.JoinType.INNER && join.using.isEmpty()
+        && !(join.right instanceof Leaf leaf && leaf.lateral != null);
+  }
+
+  /**
+   * The tree with the inputs of every maximal run of {@code INNER} joins in the order of {@link JoinOrder}. An outer join, a join
+   * with {@code USING} or {@code NATURAL}, and a {@code LATERAL} item stay where they are written, and so does everything that a
+   * lateral item reads (the slots it reads are those of the left input as written).
+   *
+   * @param incoming the {@code WHERE} terms that can reach this node, for the estimates and the links
+   */
+  private Node reorder(final Node node, final List<Conjunct> incoming) {
+    if (!(node instanceof JoinNode join))
+      return node;
+    if (isRun(join))
+      return reorderRun(join, incoming);
+    if (join.right instanceof Leaf leaf && leaf.lateral != null)
+      return join;
+    final TableReference.JoinType type = join.type;
+    final boolean toLeft = type == TableReference.JoinType.INNER || type == TableReference.JoinType.LEFT;
+    final boolean toRight = type == TableReference.JoinType.INNER || type == TableReference.JoinType.RIGHT;
+    final Node left = reorder(join.left, toLeft ? incoming : List.of());
+    final Node right = reorder(join.right, toRight ? incoming : List.of());
+    return left == join.left && right == join.right ? join : new JoinNode(type, left, right, join.on, join.using);
+  }
+
+  private static void flatten(final Node node, final List<Node> inputs, final List<Conjunct> on) {
+    if (node instanceof JoinNode join && isRun(join)) {
+      flatten(join.left, inputs, on);
+      flatten(join.right, inputs, on);
+      on.addAll(join.on);
+    } else
+      inputs.add(node);
+  }
+
+  private Node reorderRun(final JoinNode top, final List<Conjunct> incoming) {
+    final List<Node> inputs = new ArrayList<>();
+    final List<Conjunct> on = new ArrayList<>();
+    flatten(top, inputs, on);
+    final List<Node> changed = new ArrayList<>(inputs.size());
+    boolean same = true;
+    for (final Node input : inputs) {
+      final Node moved = reorder(input, incoming);
+      same &= moved == input;
+      changed.add(moved);
+    }
+    final Set<String> relations = top.relations();
+    final List<Conjunct> terms = new ArrayList<>(on);
+    for (final Conjunct term : incoming)
+      if (term.mentionsAny() && term.within(relations))
+        terms.add(term);
+    int[] order = null;
+    if (inputs.size() >= 3 && movable(inputs, on, terms) && bindAsWritten(on, scope(top)))
+      order = chooseOrder(top, inputs, terms);
+    if (order == null || JoinOrder.identity(order)) {
+      if (same)
+        return top;
+      final Iterator<Node> next = changed.iterator();
+      return replaceInputs(top, next);
+    }
+    return leftDeep(changed, order, on);
+  }
+
+  private static Node replaceInputs(final Node node, final Iterator<Node> inputs) {
+    if (node instanceof JoinNode join && isRun(join)) {
+      final Node left = replaceInputs(join.left, inputs);
+      final Node right = replaceInputs(join.right, inputs);
+      return new JoinNode(join.type, left, right, join.on, join.using);
+    }
+    return inputs.next();
+  }
+
+  /**
+   * Whether the order of the run may change. Not with a function in {@code FROM}, nor a condition that mentions no relation (a
+   * constant or a volatile call would be evaluated at another join), nor where a graph rule could be lost: a run with an edge table
+   * and a table that a key bounds is a walk from a bound start (fork issue #52) as written.
+   */
+  private boolean movable(final List<Node> inputs, final List<Conjunct> on, final List<Conjunct> terms) {
+    for (final Conjunct term : on)
+      if (!term.mentionsAny())
+        return false;
+    boolean edge = false;
+    boolean bound = false;
+    for (final Node input : inputs) {
+      if (input instanceof Leaf leaf) {
+        if (leaf.function)
+          return false;
+        if (leaf.table != null) {
+          edge |= leaf.table.table().kind() == Table.Kind.EDGE;
+          bound |= boundKey(leaf, ownTerms(leaf, terms)) != null;
+        }
+      }
+    }
+    return !(traversalRule && edge && bound);
+  }
+
+  /**
+   * Whether every {@code ON} term names the same columns in the scope of the whole run as in the scope of its own join. A name without
+   * a table that a later table has too is ambiguous there, and one that its join took from the query around it would be the later
+   * table's: such a run is left as written.
+   */
+  private boolean bindAsWritten(final List<Conjunct> on, final RelationScope scope) {
+    for (final Conjunct term : on)
+      try {
+        if (!Pushdown.relations(term.expression(), scope, parameters).equals(term.relations()))
+          return false;
+      } catch (final PostgreSQLCatalogException ambiguous) {
+        return false;
+      }
+    return true;
+  }
+
+  /** The conditions that mention only the relations of the input. */
+  private static List<Expression> ownTerms(final Node input, final List<Conjunct> terms) {
+    final List<Expression> own = new ArrayList<>();
+    for (final Conjunct term : terms)
+      if (term.mentionsAny() && term.within(input.relations()))
+        own.add(term.expression());
+    return own;
+  }
+
+  private int[] chooseOrder(final JoinNode top, final List<Node> inputs, final List<Conjunct> terms) {
+    final List<JoinOrder.Input> sizes = new ArrayList<>(inputs.size());
+    for (final Node input : inputs) {
+      final long full = rowsOf(input);
+      final List<Expression> own = ownTerms(input, terms);
+      final long rows;
+      if (own.isEmpty())
+        rows = full;
+      else if (input instanceof Leaf leaf && leaf.table != null && boundKey(leaf, own) != null)
+        rows = 1L;
+      else
+        rows = Math.max(1L, full / 4);
+      sizes.add(new JoinOrder.Input(input.relations(), rows, full));
+    }
+    final List<Set<String>> links = new ArrayList<>();
+    for (final Conjunct term : terms)
+      if (term.relations().size() > 1)
+        links.add(term.relations());
+    final RelationScope scope = scope(top);
+    return JoinOrder.order(sizes, links, new JoinOrder.Keys() {
+      @Override
+      public boolean unique(final int input, final Set<String> joined) {
+        return tiesKey(inputs.get(input), joined);
+      }
+
+      @Override
+      public boolean references(final int input, final Set<String> joined) {
+        for (final Node other : inputs)
+          if (joined.containsAll(other.relations()) && tiesKey(other, inputs.get(input).relations()))
+            return true;
+        return false;
+      }
+
+      private boolean tiesKey(final Node node, final Set<String> others) {
+        return node instanceof Leaf leaf && leaf.table != null
+            && coversKey(leaf.table.table(), keyColumns(top, scope, leaf, others, terms));
+      }
+    });
+  }
+
+  /** The estimated rows of an input before its conditions: the type count of a table, a constant for anything else. */
+  private long rowsOf(final Node input) {
+    if (input instanceof Leaf leaf)
+      return leaf.table != null ? Math.max(1L, tableRows(leaf.table)) : 1000L;
+    final JoinNode join = (JoinNode) input;
+    return Math.max(rowsOf(join.left), rowsOf(join.right));
+  }
+
+  /** The columns of the table that an equality ties to an expression over the relations {@code joined} alone. */
+  private Set<String> keyColumns(final JoinNode top, final RelationScope scope, final Leaf leaf, final Set<String> joined,
+      final List<Conjunct> terms) {
+    final Set<String> columns = new java.util.HashSet<>();
+    for (final Conjunct term : terms) {
+      if (!(term.expression() instanceof Expression.BinaryOp op) || op.operator() != Expression.BinaryOperator.EQUAL)
+        continue;
+      keyColumn(top, scope, leaf, joined, op.left(), op.right(), columns);
+      keyColumn(top, scope, leaf, joined, op.right(), op.left(), columns);
+    }
+    return columns;
+  }
+
+  private void keyColumn(final JoinNode top, final RelationScope scope, final Leaf leaf, final Set<String> joined,
+      final Expression column, final Expression other, final Set<String> columns) {
+    if (!(column instanceof Expression.ColumnRef reference) || !(scope.column(reference) instanceof Evaluable.Slot slot))
+      return;
+    final Located located = top.locate(slot.index());
+    if (located == null || located.table() != leaf.table)
+      return;
+    final Set<String> tied = Pushdown.relations(other, scope, parameters);
+    if (!tied.isEmpty() && joined.containsAll(tied))
+      columns.add(located.column().name());
+  }
+
+  /** Whether the columns hold all the columns of the primary key, of a unique key, or the record id. */
+  private static boolean coversKey(final Table table, final Set<String> columns) {
+    if (table.primaryKey() != null && columns.containsAll(table.primaryKey().columns()))
+      return true;
+    for (final Table.Key key : table.uniqueKeys())
+      if (columns.containsAll(key.columns()))
+        return true;
+    for (final String name : columns)
+      if (table.keyOn(List.of(name)) != null)
+        return true;
+    return false;
+  }
+
+  /**
+   * The inputs as a left deep chain of {@code INNER} joins in {@code order}. Each condition of the run is the match condition of the
+   * first join that has all the relations it mentions. The columns of {@code SELECT *} stay in the order the inputs were written.
+   */
+  private static Node leftDeep(final List<Node> inputs, final int[] order, final List<Conjunct> on) {
+    final int[] offsets = new int[inputs.size()];
+    int next = 0;
+    for (final int position : order) {
+      offsets[position] = next;
+      next += inputs.get(position).fields().size();
+    }
+    final List<RelationSource.Output> written = new ArrayList<>();
+    for (int position = 0; position < inputs.size(); position++)
+      for (final RelationSource.Output output : inputs.get(position).outputs())
+        written.add(new RelationSource.Output(output.name(), offsets[position] + output.index(), output.type(), output.typeName()));
+    final List<Conjunct> rest = new ArrayList<>(on);
+    final Set<String> joined = new LinkedHashSet<>(inputs.get(order[0]).relations());
+    Node current = inputs.get(order[0]);
+    for (int step = 1; step < order.length; step++) {
+      final Node right = inputs.get(order[step]);
+      joined.addAll(right.relations());
+      final List<Conjunct> matching = new ArrayList<>();
+      for (final Iterator<Conjunct> it = rest.iterator(); it.hasNext(); ) {
+        final Conjunct term = it.next();
+        if (joined.containsAll(term.relations())) {
+          matching.add(term);
+          it.remove();
+        }
+      }
+      current = new JoinNode(TableReference.JoinType.INNER, current, right, matching, List.of(),
+          step == order.length - 1 ? List.copyOf(written) : null);
+    }
+    return current;
   }
 
   private Built build(final Node node, final List<Conjunct> incoming) {
@@ -786,14 +1047,17 @@ public final class JoinPlanner {
     case INDEX_NESTED_LOOP: {
       final Set<String> probed = join.right.relations();
       final Column column = probe.column();
+      final String by = probe.columns() == null ? column.name()
+          : probe.columns().stream().map(Column::name).collect(java.util.stream.Collectors.joining(", "));
       if (farEnd) {
         final Supplier<String> pattern = secondHopPattern(left, edgeEnd(join, candidates.get(probe.key())), probe.table());
         header = () -> "TRAVERSE TO " + String.join(", ", probed) + " " + type + " ON " + condition.get() + " (read "
             + String.join(", ", probed) + " by " + column.name() + " from the edge) = " + pattern.get();
       } else
         header = () -> "INDEX NESTED LOOP " + type + " ON " + condition.get() + " (probe " + String.join(", ", probed) + " by "
-            + column.name() + ")";
-      final Supplier<String> lookup = probe.recordSlot() >= 0 ? probe.table().recordLine() : probe.table().lookupLine(column);
+            + by + ")";
+      final Supplier<String> lookup = probe.recordSlot() >= 0 ? probe.table().recordLine()
+          : probe.columns() != null ? probe.table().lookupLine(probe.columns()) : probe.table().lookupLine(column);
       rightLines = withFirstLine(rightRead, () -> lookup.get() + " for each left row");
       break;
     }
@@ -957,6 +1221,8 @@ public final class JoinPlanner {
     if (!(base instanceof TableSource table) || table.access() != TableSource.Access.SCAN)
       return null;
     final boolean smaller = leftRows <= Math.max(1L, tableRows(table));
+    final Map<String, Integer> keyOf = new java.util.LinkedHashMap<>();
+    final Map<String, Column> columnOf = new java.util.HashMap<>();
     for (int i = 0; i < candidates.size(); i++) {
       final Candidate candidate = candidates.get(i);
       if (!(candidate.rawRight() instanceof Evaluable.Slot slot))
@@ -981,10 +1247,54 @@ public final class JoinPlanner {
       final boolean fits = (columnType.isInteger() && keyType.isInteger()) || (columnType.isString() && keyType.isString());
       if (!fits)
         continue;
-      if ((column.kind() == Column.Kind.IDENTITY && columnType.isString()) || table.hasIndexOn(column))
+      if (column.kind() == Column.Kind.IDENTITY && columnType.isString())
         return new JoinSource.IndexProbe(table, column, i, filter, -1);
+      if (column.kind() == Column.Kind.PROPERTY && column.property() != null && !keyOf.containsKey(column.property())) {
+        keyOf.put(column.property(), i);
+        columnOf.put(column.property(), column);
+      }
     }
-    return null;
+    return widest(table, filter, keyOf, columnOf, leftRows * 8 <= Math.max(1L, tableRows(table)));
+  }
+
+  /**
+   * The lookup through the index that covers the most join keys (fork issue #682): the first properties of an index that are all
+   * keys of the join, so a composite index on two join columns is read by both and one on a key and another column by the key
+   * (a prefix). The terms the index does not cover stay a residual that every row it returns is tested against. On a tie a
+   * unique index wins (its keys fan out less), then the index with fewer properties, then the key that comes first. A prefix of an index reads every entry that starts with the keys, more rows for each probe than a whole key, so it is a choice only when the left input is at most an eighth of the table, a constant like the other estimates; with no index left to choose the join hashes.
+   */
+  private static JoinSource.IndexProbe widest(final TableSource table, final Evaluable filter, final Map<String, Integer> keyOf,
+      final Map<String, Column> columnOf, final boolean prefixes) {
+    List<String> best = null;
+    boolean bestUnique = false;
+    int bestCovered = 0;
+    for (final TableSource.IndexedProperties index : table.indexedProperties()) {
+      final List<String> properties = index.properties();
+      int covered = 0;
+      while (covered < properties.size() && keyOf.containsKey(properties.get(covered)))
+        covered++;
+      if (covered == 0 || (covered < properties.size() && !prefixes))
+        continue;
+      final boolean better = best == null || covered > bestCovered || (covered == bestCovered && (index.unique() != bestUnique
+          ? index.unique() : properties.size() < best.size()
+              || (properties.size() == best.size() && keyOf.get(properties.get(0)) < keyOf.get(best.get(0)))));
+      if (better) {
+        best = properties;
+        bestUnique = index.unique();
+        bestCovered = covered;
+      }
+    }
+    if (best == null)
+      return null;
+    final List<Column> columns = new ArrayList<>(bestCovered);
+    final int[] keys = new int[bestCovered];
+    for (int i = 0; i < bestCovered; i++) {
+      columns.add(columnOf.get(best.get(i)));
+      keys[i] = keyOf.get(best.get(i));
+    }
+    if (bestCovered == 1 && best.size() == 1)
+      return new JoinSource.IndexProbe(table, columns.get(0), keys[0], filter, -1);
+    return new JoinSource.IndexProbe(table, columns.get(0), keys[0], filter, -1, List.copyOf(columns), keys);
   }
 
   /**
