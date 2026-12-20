@@ -1737,6 +1737,8 @@ public class SelectPlanner {
   /** The access path for a list of {@code AND} terms; the join planner calls it with the terms it pushed to one table. */
   private TableSource chooseAccessPath(final TableSource table, final List<Expression> terms, final ExpressionCompiler compiler) {
     TableSource best = table;
+    final Map<String, Column> columnOf = new HashMap<>();
+    final Map<String, Evaluable> valueOf = new HashMap<>();
     for (final Expression conjunct : terms) {
       if (!(conjunct instanceof Expression.BinaryOp op) || op.operator() != Expression.BinaryOperator.EQUAL)
         continue;
@@ -1745,14 +1747,65 @@ public class SelectPlanner {
       TableSource candidate = accessFor(table, left, right);
       if (candidate == null)
         candidate = accessFor(table, right, left);
-      if (candidate == null)
-        continue;
-      if (candidate.access() == TableSource.Access.ID)
+      if (candidate != null && candidate.access() == TableSource.Access.ID)
         return candidate;
-      if (best.access() == TableSource.Access.SCAN)
+      if (candidate != null && best.access() == TableSource.Access.SCAN)
         best = candidate;
+      if (!keepKey(table, left, right, columnOf, valueOf))
+        keepKey(table, right, left, columnOf, valueOf);
     }
-    return best;
+    return widestLookup(table, best, columnOf, valueOf);
+  }
+
+  /** Keeps the value of {@code column = value} under the property of the column, the first one of each, when an index can hold it. */
+  private static boolean keepKey(final TableSource table, final Evaluable columnSide, final Evaluable keySide,
+      final Map<String, Column> columnOf, final Map<String, Evaluable> valueOf) {
+    if (!(columnSide instanceof Evaluable.Slot slot) || !keySide.isConstant() || !fitsKey(slot.type(), keySide))
+      return false;
+    final Column column = table.table().columns().get(slot.index());
+    if (column.kind() != Column.Kind.PROPERTY || column.property() == null)
+      return false;
+    if (columnOf.putIfAbsent(column.property(), column) == null)
+      valueOf.put(column.property(), keySide);
+    return true;
+  }
+
+  /**
+   * The lookup by the index that covers the most of the equalities with its first properties (fork issue #683): {@code a = 1 AND
+   * b = 2} reads an index on {@code (a, b)} by both, and {@code a = 1} reads it by the first when no index on {@code a} alone is
+   * there. {@code best}, the lookup by one column or the scan, stays when no index covers more. On a tie a unique index wins, then
+   * the index with fewer properties.
+   */
+  private static TableSource widestLookup(final TableSource table, final TableSource best, final Map<String, Column> columnOf,
+      final Map<String, Evaluable> valueOf) {
+    if (columnOf.isEmpty())
+      return best;
+    int covered = best.access() == TableSource.Access.INDEX ? 1 : 0;
+    TableSource.IndexedProperties widest = null;
+    for (final TableSource.IndexedProperties index : table.indexedProperties()) {
+      int leading = 0;
+      while (leading < index.properties().size() && columnOf.containsKey(index.properties().get(leading)))
+        leading++;
+      if (leading > covered || (widest != null && leading == covered && (index.unique() != widest.unique() ? index.unique()
+          : index.properties().size() < widest.properties().size()))) {
+        widest = index;
+        covered = leading;
+      }
+    }
+    if (widest == null)
+      return best;
+    final List<Column> columns = new ArrayList<>(covered);
+    final Evaluable[] values = new Evaluable[covered];
+    for (int i = 0; i < covered; i++) {
+      columns.add(columnOf.get(widest.properties().get(i)));
+      values[i] = valueOf.get(widest.properties().get(i));
+    }
+    return table.withIndexPrefixLookup(List.copyOf(columns), new Evaluable.Node(values[0].type(), row -> {
+      final Object[] keys = new Object[values.length];
+      for (int i = 0; i < keys.length; i++)
+        keys[i] = values[i].eval(row);
+      return keys;
+    }, values));
   }
 
   /** The table read through {@code column = key}, or {@code null} when that is not an access path. */
@@ -1761,17 +1814,21 @@ public class SelectPlanner {
       return null;
     final Column column = table.table().columns().get(slot.index());
     final PgType columnType = slot.type();
-    final PgType keyType = keySide.type();
-    final boolean unknownText = keyType == PgType.UNKNOWN && keySide.eval(new Object[0]) instanceof String;
-    final boolean fits = (columnType.isInteger() && keyType.isInteger()) || (columnType.isString() && (keyType.isString() || unknownText))
-        || columnType == PgType.ENUM && (keyType == PgType.ENUM || unknownText);
-    if (!fits)
+    if (!fitsKey(columnType, keySide))
       return null;
     if (column.kind() == Column.Kind.IDENTITY && columnType.isString())
       return table.withIdLookup(column, keySide);
     if (table.hasIndexOn(column))
       return table.withIndexLookup(column, keySide);
     return null;
+  }
+
+  /** Whether a constant can be looked up in an index on a column of this type: the two compare as the index compares its keys. */
+  private static boolean fitsKey(final PgType columnType, final Evaluable keySide) {
+    final PgType keyType = keySide.type();
+    final boolean unknownText = keyType == PgType.UNKNOWN && keySide.eval(new Object[0]) instanceof String;
+    return (columnType.isInteger() && keyType.isInteger()) || (columnType.isString() && (keyType.isString() || unknownText))
+        || columnType == PgType.ENUM && (keyType == PgType.ENUM || unknownText);
   }
 
   // ---- grouping ----

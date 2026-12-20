@@ -27,6 +27,7 @@ import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.ConsistentKeyLookup;
 import com.arcadedb.index.IndexCursor;
+import com.arcadedb.index.IndexException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.postgresql.catalog.Column;
 import com.arcadedb.query.postgresql.catalog.EndKey;
@@ -335,11 +336,36 @@ public final class TableSource implements RelationSource {
     return () -> "FETCH FROM INDEX " + named.name() + "[" + properties + "] (" + terms + ")";
   }
 
-  private Iterator<Document> readByIndexPrefix() {
-    final Object[] values = (Object[]) key.eval(NO_ROW);
-    if (values == null)
-      return Collections.emptyIterator();
+  /**
+   * The rows that the index lookup of this source returns, counted in the index: the keys are constants when the planner chose the
+   * lookup, so the count is the true one and costs a short read (fork issue #683). At most {@code cap}; {@code -1} when this is no
+   * index lookup or its index cannot be read now, and the caller then has its constants only.
+   */
+  public long lookupRows(final int cap) {
+    if (access != Access.INDEX)
+      return -1;
     final DocumentType type = table.documentType();
+    final TypeIndex index = prefix != null ? prefixIndex(type) : type.getIndexByProperties(keyColumn.property());
+    if (index == null)
+      return -1;
+    final Object[] indexKeys = prefix != null ? prefixKeys(type) : singleKey(type);
+    if (indexKeys == null)
+      return 0;
+    try (final IndexCursor cursor = prefix != null ? index.prefixForQuery(indexKeys) : index.getForQuery(indexKeys)) {
+      long rows = 0;
+      while (rows < cap && cursor.hasNext()) {
+        cursor.next();
+        ++rows;
+      }
+      return rows;
+    } catch (final IndexException e) {
+      // the index is being built or dropped: the read of the rows has its own answer to that, and this is an estimate
+      return -1;
+    }
+  }
+
+  /** The narrowest index that starts with the columns of the lookup, {@code null} when there is none any more. */
+  private TypeIndex prefixIndex(final DocumentType type) {
     TypeIndex index = null;
     for (final TypeIndex candidate : type.getAllIndexes(false)) {
       if (candidate.getType() != com.arcadedb.schema.Schema.INDEX_TYPE.LSM_TREE)
@@ -351,16 +377,42 @@ public final class TableSource implements RelationSource {
       if (starts && (index == null || names.size() < index.getPropertyNames().size()))
         index = candidate;
     }
-    if (index == null)
-      return scan();
+    return index;
+  }
+
+  /** The values of the lookup as the index holds them, {@code null} when no record can have one of them. */
+  private Object[] prefixKeys(final DocumentType type) {
+    final Object[] values = (Object[]) key.eval(NO_ROW);
+    if (values == null)
+      return null;
     final Object[] indexKeys = new Object[prefix.size()];
     for (int i = 0; i < indexKeys.length; i++) {
       if (values[i] == null)
-        return Collections.emptyIterator();
+        return null;
       indexKeys[i] = toIndexKey(values[i], type.getProperty(prefix.get(i).property()).getType());
       if (indexKeys[i] == NO_MATCH)
-        return Collections.emptyIterator();
+        return null;
     }
+    return indexKeys;
+  }
+
+  /** {@link #prefixKeys} of a lookup by one column. */
+  private Object[] singleKey(final DocumentType type) {
+    final Object value = key.eval(NO_ROW);
+    if (value == null)
+      return null;
+    final Object indexKey = toIndexKey(value, type.getProperty(keyColumn.property()).getType());
+    return indexKey == NO_MATCH ? null : new Object[] { indexKey };
+  }
+
+  private Iterator<Document> readByIndexPrefix() {
+    final DocumentType type = table.documentType();
+    final TypeIndex index = prefixIndex(type);
+    if (index == null)
+      return scan();
+    final Object[] indexKeys = prefixKeys(type);
+    if (indexKeys == null)
+      return Collections.emptyIterator();
     final List<Document> found = new ArrayList<>();
     // the entries and their records are read from one commit, as in readByIndex
     final IndexCursor cursor = ConsistentKeyLookup.prefixForQuery(database, index, indexKeys);
@@ -401,12 +453,12 @@ public final class TableSource implements RelationSource {
 
   @Override
   public String describe() {
-    return describe(database, table, relation, only, access, keyColumn);
+    return prefix != null ? lookupLine(prefix).get() : describe(database, table, relation, only, access, keyColumn);
   }
 
   @Override
   public Supplier<List<String>> planLines() {
-    final Supplier<String> line = line(access, keyColumn);
+    final Supplier<String> line = prefix != null ? lookupLine(prefix) : line(access, keyColumn);
     return () -> List.of(line.get());
   }
 
@@ -692,19 +744,16 @@ public final class TableSource implements RelationSource {
   private Iterator<Document> readByIndex() {
     if (prefix != null)
       return readByIndexPrefix();
-    final Object value = key.eval(NO_ROW);
-    if (value == null)
-      return Collections.emptyIterator();
     final DocumentType type = table.documentType();
     final TypeIndex index = type.getIndexByProperties(keyColumn.property());
     if (index == null)
       return scan();
-    final Object indexKey = toIndexKey(value, type.getProperty(keyColumn.property()).getType());
-    if (indexKey == NO_MATCH)
+    final Object[] indexKeys = singleKey(type);
+    if (indexKeys == null)
       return Collections.emptyIterator();
     final List<Document> found = new ArrayList<>();
     // the entries and their records are read from one commit, as in LinkKeys and in ON CONFLICT (fork issue #371)
-    final IndexCursor cursor = ConsistentKeyLookup.get(database, index, new Object[] { indexKey });
+    final IndexCursor cursor = ConsistentKeyLookup.get(database, index, indexKeys);
     while (cursor.hasNext()) {
       final Identifiable identifiable = cursor.next();
       final Record record = identifiable.getRecord();

@@ -249,4 +249,74 @@ class JoinReorderTest extends TestHelper {
         expected++;
     assertThat(total(rows(sql), 1)).isEqualTo(expected).isPositive();
   }
+
+  /** The tables of the subquery of Q2 (fork issue #683): 100 parts with four suppliers each, 400 suppliers, 10 nations. */
+  private void q2Tables() {
+    run("CREATE TABLE na (na_key int PRIMARY KEY, na_name text)");
+    run("CREATE TABLE su (su_key int PRIMARY KEY, su_nation int)");
+    run("CREATE TABLE ps2 (pk int, sk int, cost int, PRIMARY KEY (pk, sk))");
+    run("INSERT INTO na SELECT g, 'n' || g FROM generate_series(0, 9) AS g");
+    run("INSERT INTO su SELECT g, g % 10 FROM generate_series(0, 399) AS g");
+    run("INSERT INTO ps2 SELECT p, (p * 7 + s * 11) % 400, (p * 13 + s * 5) % 97 FROM generate_series(0, 99) AS p,"
+        + " generate_series(0, 3) AS s");
+  }
+
+  @Test
+  void aSingleTableIsReadByTheFirstColumnsOfACompositeIndex() {
+    final String one = "SELECT ps_supp, ps_cost FROM partsupp WHERE ps_part = 3 ORDER BY ps_supp";
+    assertThat(plan(one)).contains("FETCH FROM INDEX partsupp[ps_part] (ps_part = key)").doesNotContain("SCAN TYPE");
+    assertThat(rows(one)).containsExactly(row(1, 3), row(2, 6), row(3, 9), row(4, 12));
+    final String both = "SELECT ps_cost FROM partsupp WHERE ps_supp = 2 AND 3 = ps_part";
+    assertThat(plan(both)).contains("FETCH FROM INDEX partsupp[ps_part, ps_supp] (ps_part = key, ps_supp = key)");
+    assertThat(rows(both)).containsExactly(row(6));
+    // the second column alone is no start of the index, and no row has a NULL key or two values at once
+    assertThat(plan("SELECT ps_cost FROM partsupp WHERE ps_supp = 2")).contains("SCAN TYPE");
+    assertThat(rows("SELECT ps_cost FROM partsupp WHERE ps_part = NULL::int AND ps_supp = 2")).isEmpty();
+    assertThat(rows("SELECT ps_cost FROM partsupp WHERE ps_part = 3 AND ps_part = 4")).isEmpty();
+    assertThat(rows("SELECT ps_cost FROM partsupp WHERE ps_part = 3 AND ps_supp = 99999999999")).isEmpty();
+  }
+
+  @Test
+  void updateAndDeleteReadACompositeIndexByItsFirstColumn() {
+    run("UPDATE partsupp SET ps_cost = 100 WHERE ps_part = 3 AND ps_supp > 2");
+    assertThat(rows("SELECT ps_supp, ps_cost FROM partsupp WHERE ps_part = 3 ORDER BY ps_supp")).containsExactly(row(1, 3), row(2, 6),
+        row(3, 100), row(4, 100));
+    run("DELETE FROM partsupp WHERE ps_part = 3");
+    assertThat(rows("SELECT count(*) FROM partsupp")).containsExactly(row(20L));
+    assertThat(rows("SELECT count(*) FROM partsupp WHERE ps_part = 3")).containsExactly(row(0L));
+  }
+
+  @Test
+  void aJoinStartsAtTheTableThatAConstantTiesToAFewRows() {
+    q2Tables();
+    final String sql = "SELECT min(cost) FROM ps2, su, na WHERE pk = 42 AND su_key = sk AND su_nation = na_key AND na_name = 'n4'";
+    final String plan = plan(sql);
+    assertThat(plan).contains("FETCH FROM INDEX ps2[pk] (pk = key)").contains("FETCH FROM INDEX su[su_key]")
+        .doesNotContain("SCAN TYPE ps2").doesNotContain("SCAN TYPE su");
+    // part 42 has the suppliers 294, 305, 316 and 327; the one of nation 4 is 294, its cost 546 % 97
+    assertThat(rows(sql)).containsExactly(row(546 % 97));
+  }
+
+  @Test
+  void aCorrelatedSubqueryOverAJoinGivesTheLowestCostOfEachPart() {
+    q2Tables();
+    final String sql = "SELECT o.pk, o.sk FROM ps2 o, su s1 WHERE s1.su_key = o.sk AND s1.su_nation < 5 AND o.cost ="
+        + " (SELECT min(ps2.cost) FROM ps2, su, na WHERE o.pk = ps2.pk AND su.su_key = ps2.sk AND su.su_nation = na.na_key AND na.na_key < 5)"
+        + " ORDER BY o.pk, o.sk";
+    final List<List<Object>> expected = new ArrayList<>();
+    for (int p = 0; p < 100; p++) {
+      int lowest = Integer.MAX_VALUE;
+      for (int s = 0; s < 4; s++)
+        if ((p * 7 + s * 11) % 400 % 10 < 5)
+          lowest = Math.min(lowest, (p * 13 + s * 5) % 97);
+      final List<Integer> suppliers = new ArrayList<>();
+      for (int s = 0; s < 4; s++)
+        if ((p * 7 + s * 11) % 400 % 10 < 5 && (p * 13 + s * 5) % 97 == lowest)
+          suppliers.add((p * 7 + s * 11) % 400);
+      java.util.Collections.sort(suppliers);
+      for (final int supplier : suppliers)
+        expected.add(row(p, supplier));
+    }
+    assertThat(rows(sql)).isEqualTo(expected).hasSizeGreaterThan(50);
+  }
 }

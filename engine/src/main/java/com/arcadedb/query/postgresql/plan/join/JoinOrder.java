@@ -27,6 +27,9 @@ import java.util.Set;
  * other things that are no part of the run: an outer join as a whole, a derived table), and the order is chosen greedily:
  * <ol>
  * <li>the start is the input with the fewest estimated rows among those that a condition links to another input (a greedy choice of the start by the sum of the estimates was tried and gave a worse Q8, as the estimates are too crude to compare two orders);</li>
+ * <li>an input whose conditions are an index lookup that finds few rows (the number is counted, not estimated) starts instead when
+ * the order that begins with it is expected to pass fewer rows through its joins: the table that a correlated subquery ties to the
+ * outer row, or one that a constant ties to a few rows (fork issue #683);</li>
  * <li>an input linked through a key, its own or one of an input joined before, comes before one linked through no key: two tables
  * that only share a value (the suppliers and the customers of one nation) pair up many to many, which no estimate here sees;</li>
  * <li>the next input is, among those that a condition links to the inputs joined so far (and that the condition can be tested on,
@@ -47,8 +50,16 @@ final class JoinOrder {
    * @param relations the relation names (aliases) the input holds
    * @param rows      the estimated rows after its own conditions
    * @param fullRows  the rows it holds without them, for the share its conditions keep
+   * @param counted   whether {@code rows} was counted in an index and is no estimate
    */
-  record Input(Set<String> relations, long rows, long fullRows) {
+  record Input(Set<String> relations, long rows, long fullRows, boolean counted) {
+    Input(final Set<String> relations, final long rows, final long fullRows) {
+      this(relations, rows, fullRows, false);
+    }
+  }
+
+  /** An order, and the sum of the rows expected after its start and after each join. */
+  private record Candidate(int[] order, long rows) {
   }
 
   /** What the declared keys say about a join. */
@@ -85,11 +96,18 @@ final class JoinOrder {
         order[i] = i;
       return order;
     }
-    return from(start, inputs, links, keys);
+    Candidate best = from(start, inputs, links, keys);
+    for (int i = 0; i < n; i++)
+      if (i != start && inputs.get(i).counted() && linked(inputs, links, i, null)) {
+        final Candidate other = from(i, inputs, links, keys);
+        if (other.rows() < best.rows())
+          best = other;
+      }
+    return best.order();
   }
 
   /** The greedy order that begins with {@code start}. */
-  private static int[] from(final int start, final List<Input> inputs, final List<Set<String>> links, final Keys keys) {
+  private static Candidate from(final int start, final List<Input> inputs, final List<Set<String>> links, final Keys keys) {
     final int n = inputs.size();
     final int[] order = new int[n];
     final boolean[] taken = new boolean[n];
@@ -97,6 +115,7 @@ final class JoinOrder {
     order[0] = start;
     taken[start] = true;
     long rows = inputs.get(start).rows();
+    long sum = rows;
     for (int step = 1; step < n; step++) {
       int best = -1;
       long bestRows = Long.MAX_VALUE;
@@ -118,8 +137,9 @@ final class JoinOrder {
       taken[best] = true;
       joined.addAll(inputs.get(best).relations());
       rows = Math.max(1L, bestRows);
+      sum += rows;
     }
-    return order;
+    return new Candidate(order, sum);
   }
 
   /** The rows after joining the input to {@code rows} rows of the relations {@code joined}. */
