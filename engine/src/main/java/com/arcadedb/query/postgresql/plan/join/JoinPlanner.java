@@ -1226,8 +1226,8 @@ public final class JoinPlanner {
   /**
    * The lookup through the index that covers the most join keys (fork issue #682): the first properties of an index that are all
    * keys of the join, so a composite index on two join columns is read by both and one on a key and another column by the key
-   * (a prefix). The terms the index does not cover stay a residual that every row it returns is tested against. On a tie the
-   * a unique index wins (its keys fan out less), then the index with fewer properties, then the key that comes first. A prefix of an index reads every entry that starts with the keys, more rows for each probe than a whole key, so it is used only when the left input is at most an eighth of the table, a constant like the other estimates; otherwise the join hashes.
+   * (a prefix). The terms the index does not cover stay a residual that every row it returns is tested against. On a tie a
+   * unique index wins (its keys fan out less), then the index with fewer properties, then the key that comes first. A prefix of an index reads every entry that starts with the keys, more rows for each probe than a whole key, so it is a choice only when the left input is at most an eighth of the table, a constant like the other estimates; with no index left to choose the join hashes.
    */
   private static JoinSource.IndexProbe widest(final TableSource table, final Evaluable filter, final Map<String, Integer> keyOf,
       final Map<String, Column> columnOf, final boolean prefixes) {
@@ -1239,7 +1239,7 @@ public final class JoinPlanner {
       int covered = 0;
       while (covered < properties.size() && keyOf.containsKey(properties.get(covered)))
         covered++;
-      if (covered == 0)
+      if (covered == 0 || (covered < properties.size() && !prefixes))
         continue;
       final boolean better = best == null || covered > bestCovered || (covered == bestCovered && (index.unique() != bestUnique
           ? index.unique() : properties.size() < best.size()
@@ -1250,8 +1250,7 @@ public final class JoinPlanner {
         bestCovered = covered;
       }
     }
-    // the best index is a prefix and the left input is too large for one: the join hashes, as it does when no index fits
-    if (best == null || (bestCovered < best.size() && !prefixes))
+    if (best == null)
       return null;
     final List<Column> columns = new ArrayList<>(bestCovered);
     final int[] keys = new int[bestCovered];

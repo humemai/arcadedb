@@ -201,4 +201,15 @@ class JoinReorderTest extends TestHelper {
           expected++;
     assertThat(rows(sql)).containsExactly(row(expected));
   }
+
+  @Test
+  void anIndexThatFitsAsAWholeIsUsedWhenTheWiderOneWouldBeReadByAPrefixOfManyRows() {
+    run("CREATE TABLE wide (w_a int, w_b int, w_c int)");
+    run("CREATE INDEX ON wide (w_a)");
+    run("CREATE INDEX ON wide (w_a, w_b, w_c)");
+    run("INSERT INTO wide SELECT ps_part, ps_supp, ps_cost FROM partsupp");
+    final String sql = "SELECT count(*) FROM partsupp ps JOIN wide w ON w.w_a = ps.ps_part AND w.w_b = ps.ps_supp";
+    assertThat(plan(sql)).contains("INDEX NESTED LOOP").contains("probe w by w_a)");
+    assertThat(rows(sql)).containsExactly(row(24L));
+  }
 }
