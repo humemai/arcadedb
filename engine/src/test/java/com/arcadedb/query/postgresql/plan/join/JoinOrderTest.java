@@ -1,0 +1,92 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.query.postgresql.plan.join;
+
+import org.junit.jupiter.api.Test;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Set;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/** The order of a run of {@code INNER} joins (fork issue #682) on estimates given by hand. */
+class JoinOrderTest {
+
+  private static JoinOrder.Input input(final String name, final long rows) {
+    return new JoinOrder.Input(Set.of(name), rows, rows);
+  }
+
+  private static List<String> names(final List<JoinOrder.Input> inputs, final int[] order) {
+    final List<String> out = new ArrayList<>();
+    for (final int position : order)
+      out.add(inputs.get(position).relations().iterator().next());
+    return out;
+  }
+
+  private static final JoinOrder.Keys NO_KEYS = (input, joined) -> false;
+
+  @Test
+  void noInputIsTakenThatNothingLinksWhileALinkedOneIsLeft() {
+    // Q9 shape: part and supplier have no condition between them, lineitem links both
+    final List<JoinOrder.Input> inputs = List.of(input("part", 200), input("supplier", 100), input("lineitem", 6000));
+    final List<Set<String>> links = List.of(Set.of("part", "lineitem"), Set.of("supplier", "lineitem"));
+    final List<String> order = names(inputs, JoinOrder.order(inputs, links, NO_KEYS));
+    assertThat(order.get(1)).isEqualTo("lineitem");
+    assertThat(order).containsExactlyInAnyOrder("part", "supplier", "lineitem");
+  }
+
+  @Test
+  void theSmallestLinkedInputStarts() {
+    final List<JoinOrder.Input> inputs = List.of(input("a", 500), input("b", 50), input("c", 20), input("lonely", 1));
+    final List<Set<String>> links = List.of(Set.of("a", "b"), Set.of("b", "c"));
+    final int[] order = JoinOrder.order(inputs, links, NO_KEYS);
+    assertThat(names(inputs, order).get(0)).isEqualTo("c");
+    assertThat(names(inputs, order).get(3)).as("the unlinked input comes last").isEqualTo("lonely");
+  }
+
+  @Test
+  void anInputKeyedByTheJoinLeavesNoMoreRowsThanTheLeftSide() {
+    // after f (100 rows): d is joined on its key, g by a column that is no key and holds more rows
+    final List<JoinOrder.Input> inputs = List.of(input("f", 100), input("g", 5000), input("d", 3000));
+    final List<Set<String>> links = List.of(Set.of("f", "g"), Set.of("f", "d"));
+    final int[] order = JoinOrder.order(inputs, links, (input, joined) -> input == 2);
+    assertThat(names(inputs, order)).containsExactly("f", "d", "g");
+  }
+
+  @Test
+  void aTieKeepsTheWrittenOrder() {
+    final List<JoinOrder.Input> inputs = List.of(input("a", 10), input("b", 10), input("c", 10));
+    final List<Set<String>> links = List.of(Set.of("a", "b"), Set.of("b", "c"), Set.of("a", "c"));
+    assertThat(JoinOrder.identity(JoinOrder.order(inputs, links, NO_KEYS))).isTrue();
+  }
+
+  @Test
+  void noLinkAtAllIsTheWrittenOrder() {
+    final List<JoinOrder.Input> inputs = List.of(input("a", 10), input("b", 5), input("c", 1));
+    assertThat(JoinOrder.identity(JoinOrder.order(inputs, List.of(), NO_KEYS))).isTrue();
+  }
+
+  @Test
+  void aConditionOverThreeRelationsLinksOnlyOnceTheOthersAreJoined() {
+    final List<JoinOrder.Input> inputs = List.of(input("a", 10), input("b", 20), input("c", 30));
+    final List<Set<String>> links = List.of(Set.of("a", "b"), Set.of("a", "b", "c"));
+    assertThat(names(inputs, JoinOrder.order(inputs, links, NO_KEYS))).containsExactly("a", "b", "c");
+  }
+}

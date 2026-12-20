@@ -103,6 +103,8 @@ public final class TableSource implements RelationSource {
   private final Access         access;
   private final Column         keyColumn;
   private final Evaluable      key;
+  /** The columns of an index that a lookup reads by their first properties, in index order; {@code key} then gives their values as an array. {@code null} for one column. */
+  private final List<Column>   prefix;
   /** The columns a row holds, {@code null} for all of them; the others stay {@code null} (fork issue #85). */
   private final int[]          readColumns;
   /** The condition the scan applies before it reads the rest of a row, with the columns it needs, or {@code null}. */
@@ -118,11 +120,13 @@ public final class TableSource implements RelationSource {
 
   private TableSource(final Database database, final Table table, final String relation, final boolean only, final Access access,
       final Column keyColumn, final Evaluable key) {
-    this(database, table, relation, only, access, keyColumn, key, null, null, null);
+    this(database, table, relation, only, access, keyColumn, key, null, null, null, null);
   }
 
   private TableSource(final Database database, final Table table, final String relation, final boolean only, final Access access,
-      final Column keyColumn, final Evaluable key, final int[] readColumns, final Evaluable scanFilter, final int[] filterColumns) {
+      final Column keyColumn, final Evaluable key, final int[] readColumns, final Evaluable scanFilter, final int[] filterColumns,
+      final List<Column> prefix) {
+    this.prefix = prefix;
     this.database = database;
     this.table = table;
     this.relation = relation;
@@ -182,7 +186,7 @@ public final class TableSource implements RelationSource {
    * column (fork issue #85). Only a scan is changed; the planner calls it when it knows every position its expressions read.
    */
   public TableSource withReadColumns(final BitSet columns) {
-    return new TableSource(database, table, relation, only, access, keyColumn, key, columns.stream().toArray(), null, null);
+    return new TableSource(database, table, relation, only, access, keyColumn, key, columns.stream().toArray(), null, null, prefix);
   }
 
   /**
@@ -192,7 +196,7 @@ public final class TableSource implements RelationSource {
    */
   public TableSource withScanFilter(final Evaluable condition, final BitSet conditionColumns, final BitSet columns) {
     return new TableSource(database, table, relation, only, access, keyColumn, key, columns.stream().toArray(), condition,
-        conditionColumns.stream().toArray());
+        conditionColumns.stream().toArray(), prefix);
   }
 
   /**
@@ -204,7 +208,7 @@ public final class TableSource implements RelationSource {
     for (int i = 0; i < catalogColumns.size(); i++)
       if (names.contains(catalogColumns.get(i).name().toLowerCase(Locale.ROOT)))
         columns.set(i);
-    return new TableSource(database, table, relation, only, access, keyColumn, key, columns.stream().toArray(), null, null);
+    return new TableSource(database, table, relation, only, access, keyColumn, key, columns.stream().toArray(), null, null, prefix);
   }
 
   /** The column values read from records since this source was built (for the tests). */
@@ -283,12 +287,93 @@ public final class TableSource implements RelationSource {
 
   /** The same table read through the index on the property of {@code column}, for the rows where it equals {@code key}. */
   public TableSource withIndexLookup(final Column column, final Evaluable key) {
-    return new TableSource(database, table, relation, only, Access.INDEX, column, key, readColumns, null, null);
+    return new TableSource(database, table, relation, only, Access.INDEX, column, key, readColumns, null, null, null);
+  }
+
+  /**
+   * The same table read through an index whose first properties are those of {@code columns} (the index may have more), for the
+   * rows where they equal the values {@code key} gives as an array, in the order of the columns (fork issue #682).
+   */
+  public TableSource withIndexPrefixLookup(final List<Column> columns, final Evaluable key) {
+    return new TableSource(database, table, relation, only, Access.INDEX, columns.get(0), key, readColumns, null, null, columns);
+  }
+
+  /** The properties of an index in index order, and whether it is unique. */
+  public record IndexedProperties(List<String> properties, boolean unique) {
+  }
+
+  /**
+   * The property names of each index that a lookup can read the table through, in index order (a table with subtypes, read with
+   * them, has none, as for {@link #hasIndexOn}). A lookup uses the first properties of one of them.
+   */
+  public List<IndexedProperties> indexedProperties() {
+    if (!only && !table.subTables().isEmpty())
+      return List.of();
+    final List<IndexedProperties> out = new ArrayList<>();
+    final DocumentType type = table.documentType();
+    for (final TypeIndex index : type.getAllIndexes(false)) {
+      if (index.getType() != com.arcadedb.schema.Schema.INDEX_TYPE.LSM_TREE)
+        continue;
+      final List<String> names = index.getPropertyNames();
+      boolean known = !names.isEmpty();
+      for (final String name : names) {
+        final Property property = type.getPropertyIfExists(name);
+        known &= property != null && (property.getType() == Type.INTEGER || property.getType() == Type.LONG
+            || property.getType() == Type.SHORT || property.getType() == Type.STRING);
+      }
+      if (known)
+        out.add(new IndexedProperties(List.copyOf(names), index.isUnique()));
+    }
+    return out;
+  }
+
+  /** The plan line of a lookup of this table by several columns, built when it is read. */
+  public Supplier<String> lookupLine(final List<Column> columns) {
+    final Table named = table;
+    final String properties = columns.stream().map(Column::property).collect(Collectors.joining(", "));
+    final String terms = columns.stream().map(column -> column.name() + " = key").collect(Collectors.joining(", "));
+    return () -> "FETCH FROM INDEX " + named.name() + "[" + properties + "] (" + terms + ")";
+  }
+
+  private Iterator<Document> readByIndexPrefix() {
+    final Object[] values = (Object[]) key.eval(NO_ROW);
+    if (values == null)
+      return Collections.emptyIterator();
+    final DocumentType type = table.documentType();
+    TypeIndex index = null;
+    for (final TypeIndex candidate : type.getAllIndexes(false)) {
+      if (candidate.getType() != com.arcadedb.schema.Schema.INDEX_TYPE.LSM_TREE)
+        continue;
+      final List<String> names = candidate.getPropertyNames();
+      boolean starts = names.size() >= prefix.size();
+      for (int i = 0; starts && i < prefix.size(); i++)
+        starts = names.get(i).equals(prefix.get(i).property());
+      if (starts && (index == null || names.size() < index.getPropertyNames().size()))
+        index = candidate;
+    }
+    if (index == null)
+      return scan();
+    final Object[] indexKeys = new Object[prefix.size()];
+    for (int i = 0; i < indexKeys.length; i++) {
+      if (values[i] == null)
+        return Collections.emptyIterator();
+      indexKeys[i] = toIndexKey(values[i], type.getProperty(prefix.get(i).property()).getType());
+      if (indexKeys[i] == NO_MATCH)
+        return Collections.emptyIterator();
+    }
+    final List<Document> found = new ArrayList<>();
+    final IndexCursor cursor = index.prefixForQuery(indexKeys);
+    while (cursor.hasNext()) {
+      final Record record = cursor.next().getRecord();
+      if (record instanceof Document document && belongs(document))
+        found.add(document);
+    }
+    return found.iterator();
   }
 
   /** The same table read as one record, the one whose id is {@code key}. */
   public TableSource withIdLookup(final Column column, final Evaluable key) {
-    return new TableSource(database, table, relation, only, Access.ID, column, key, readColumns, null, null);
+    return new TableSource(database, table, relation, only, Access.ID, column, key, readColumns, null, null, null);
   }
 
   /**
@@ -604,6 +689,8 @@ public final class TableSource implements RelationSource {
   }
 
   private Iterator<Document> readByIndex() {
+    if (prefix != null)
+      return readByIndexPrefix();
     final Object value = key.eval(NO_ROW);
     if (value == null)
       return Collections.emptyIterator();

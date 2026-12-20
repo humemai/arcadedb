@@ -1,0 +1,156 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.query.postgresql.plan.join;
+
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+
+/**
+ * The order in which the inputs of a run of {@code INNER} joins are joined (fork issue #682). The inputs are the tables (and the
+ * other things that are no part of the run: an outer join as a whole, a derived table), and the order is chosen greedily:
+ * <ol>
+ * <li>the start is the input with the fewest estimated rows among those that a condition links to another input (a greedy choice of the start by the sum of the estimates was tried and gave a worse Q8, as the estimates are too crude to compare two orders);</li>
+ * <li>the next input is, among those that a condition links to the inputs joined so far (and that the condition can be tested on,
+ * that is, every other relation it mentions is joined too), the one expected to leave the fewest rows after the join. An input
+ * whose key is fixed by the join (an equality on its primary key or a unique key, all the columns of it) leaves at most the rows of
+ * the left side, scaled by the share of the table that its own conditions keep; any other join leaves as many as the larger of the
+ * two sides, the rule the join planner uses for a join with keys;</li>
+ * <li>only when no input is linked, the one with the fewest rows is taken, and that is a cross join;</li>
+ * <li>a tie goes to the input written first, so a plan is the same for the same statement.</li>
+ * </ol>
+ * There are no statistics: the rows are the type counts of the schema API and one division for the conditions of the input, and
+ * what is unique comes from the declared keys.
+ */
+final class JoinOrder {
+  /**
+   * One input of the run.
+   *
+   * @param relations the relation names (aliases) the input holds
+   * @param rows      the estimated rows after its own conditions
+   * @param fullRows  the rows it holds without them, for the share its conditions keep
+   */
+  record Input(Set<String> relations, long rows, long fullRows) {
+  }
+
+  /** What the declared keys say about a join. */
+  interface Keys {
+    /** Whether the equalities between the input and the relations {@code joined} fix a primary key or a unique key of it. */
+    boolean unique(int input, Set<String> joined);
+  }
+
+  private JoinOrder() {
+  }
+
+  /**
+   * @param inputs the inputs in the order written
+   * @param links  the relations each condition of two or more relations mentions
+   * @return the positions of the inputs in the order to join them, the identity when no condition links two inputs
+   */
+  static int[] order(final List<Input> inputs, final List<Set<String>> links, final Keys keys) {
+    final int n = inputs.size();
+    int start = -1;
+    for (int i = 0; i < n; i++) {
+      if (!linked(inputs, links, i, null))
+        continue;
+      if (start < 0 || inputs.get(i).rows() < inputs.get(start).rows())
+        start = i;
+    }
+    if (start < 0) {
+      final int[] order = new int[n];
+      for (int i = 0; i < n; i++)
+        order[i] = i;
+      return order;
+    }
+    return from(start, inputs, links, keys);
+  }
+
+  /** The greedy order that begins with {@code start}. */
+  private static int[] from(final int start, final List<Input> inputs, final List<Set<String>> links, final Keys keys) {
+    final int n = inputs.size();
+    final int[] order = new int[n];
+    final boolean[] taken = new boolean[n];
+    final Set<String> joined = new HashSet<>(inputs.get(start).relations());
+    order[0] = start;
+    taken[start] = true;
+    long rows = inputs.get(start).rows();
+    for (int step = 1; step < n; step++) {
+      int best = -1;
+      long bestRows = Long.MAX_VALUE;
+      for (int pass = 0; pass < 2 && best < 0; pass++) {
+        for (int i = 0; i < n; i++) {
+          if (taken[i] || (pass == 0 && !linked(inputs, links, i, joined)))
+            continue;
+          final long estimate = pass == 0 ? after(inputs.get(i), i, rows, joined, keys) : inputs.get(i).rows();
+          if (estimate < bestRows) {
+            best = i;
+            bestRows = estimate;
+          }
+        }
+      }
+      order[step] = best;
+      taken[best] = true;
+      joined.addAll(inputs.get(best).relations());
+      rows = Math.max(1L, bestRows);
+    }
+    return order;
+  }
+
+  /** The rows after joining the input to {@code rows} rows of the relations {@code joined}. */
+  private static long after(final Input input, final int position, final long rows, final Set<String> joined, final Keys keys) {
+    if (keys.unique(position, joined)) {
+      final double kept = (double) Math.max(1L, input.rows()) / Math.max(1L, input.fullRows());
+      return Math.max(1L, (long) (rows * Math.min(1.0, kept)));
+    }
+    return Math.max(rows, input.rows());
+  }
+
+  /**
+   * Whether a condition links the input to another input: to one of the relations {@code joined} (every other relation of the
+   * condition joined too), or, with {@code joined} {@code null}, to any other input.
+   */
+  private static boolean linked(final List<Input> inputs, final List<Set<String>> links, final int position, final Set<String> joined) {
+    final Set<String> own = inputs.get(position).relations();
+    for (final Set<String> link : links) {
+      boolean mine = false;
+      boolean other = false;
+      boolean open = false;
+      for (final String relation : link) {
+        if (own.contains(relation))
+          mine = true;
+        else if (joined == null || joined.contains(relation))
+          other = true;
+        else
+          open = true;
+      }
+      if (mine && other && !open)
+        return true;
+    }
+    return false;
+  }
+
+  /** Whether the order is the one written. */
+  static boolean identity(final int[] order) {
+    for (int i = 0; i < order.length; i++)
+      if (order[i] != i)
+        return false;
+    return true;
+  }
+
+}
