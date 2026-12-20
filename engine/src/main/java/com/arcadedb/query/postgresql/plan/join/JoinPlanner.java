@@ -21,6 +21,7 @@ package com.arcadedb.query.postgresql.plan.join;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.query.postgresql.PostgreSQLCatalogException;
 import com.arcadedb.query.postgresql.PostgreSQLReferenceException;
 import com.arcadedb.query.postgresql.ast.AstPrinter;
 import com.arcadedb.query.postgresql.ast.Expression;
@@ -625,7 +626,7 @@ public final class JoinPlanner {
       if (term.mentionsAny() && term.within(relations))
         terms.add(term);
     int[] order = null;
-    if (inputs.size() >= 3 && movable(inputs, on, terms))
+    if (inputs.size() >= 3 && movable(inputs, on, terms) && bindAsWritten(on, scope(top)))
       order = chooseOrder(top, inputs, terms);
     if (order == null || JoinOrder.identity(order)) {
       if (same)
@@ -667,6 +668,22 @@ public final class JoinPlanner {
       }
     }
     return !(traversalRule && edge && bound);
+  }
+
+  /**
+   * Whether every {@code ON} term names the same columns in the scope of the whole run as in the scope of its own join. A name without
+   * a table that a later table has too is ambiguous there, and one that its join took from the query around it would be the later
+   * table's: such a run is left as written.
+   */
+  private boolean bindAsWritten(final List<Conjunct> on, final RelationScope scope) {
+    for (final Conjunct term : on)
+      try {
+        if (!Pushdown.relations(term.expression(), scope, parameters).equals(term.relations()))
+          return false;
+      } catch (final PostgreSQLCatalogException ambiguous) {
+        return false;
+      }
+    return true;
   }
 
   /** The conditions that mention only the relations of the input. */

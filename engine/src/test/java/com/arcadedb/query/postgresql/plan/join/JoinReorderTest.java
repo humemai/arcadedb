@@ -212,4 +212,22 @@ class JoinReorderTest extends TestHelper {
     assertThat(plan(sql)).contains("INDEX NESTED LOOP").contains("probe w by w_a)");
     assertThat(rows(sql)).containsExactly(row(24L));
   }
+
+  /** A name in {@code ON} is a column of the tables of its own join, also when a table joined later has a column of that name. */
+  @Test
+  void aNameInOnKeepsItsColumnWhenALaterTableHasOneOfThatName() {
+    run("CREATE TABLE ra (a_id int)");
+    run("CREATE TABLE rb (b_id int)");
+    run("CREATE TABLE rc (c_id int, b_id int, tag int)");
+    run("INSERT INTO ra VALUES (1)");
+    run("INSERT INTO rb VALUES (1), (2)");
+    run("INSERT INTO rc VALUES (1, 7, 5), (2, 8, 5), (3, 9, 5)");
+    assertThat(rows("SELECT ra.a_id FROM ra JOIN rb ON ra.a_id = b_id JOIN rc ON rc.c_id = ra.a_id")).containsExactly(row(1));
+    // the first ON has no column tag of its own, so it is the one of the query around it, not the one of rc
+    run("CREATE TABLE ro (tag int)");
+    run("INSERT INTO ro VALUES (2), (5)");
+    assertThat(rows("SELECT ro.tag, (SELECT count(*) FROM rc JOIN rb ON rb.b_id = rc.c_id JOIN ra ON ra.a_id <= rb.b_id) AS all_pairs,"
+        + " (SELECT count(*) FROM rb JOIN ra ON ra.a_id <= rb.b_id AND rb.b_id = tag JOIN rc ON rc.c_id = rb.b_id) AS own"
+        + " FROM ro ORDER BY ro.tag")).containsExactly(row(2, 2L, 1L), row(5, 2L, 0L));
+  }
 }
