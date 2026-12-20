@@ -70,6 +70,7 @@ import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -1754,7 +1755,65 @@ public class SelectPlanner {
       if (!keepKey(table, left, right, columnOf, valueOf))
         keepKey(table, right, left, columnOf, valueOf);
     }
-    return widestLookup(table, best, columnOf, valueOf);
+    final TableSource lookup = widestLookup(table, best, columnOf, valueOf);
+    return lookup.access() == TableSource.Access.SCAN ? narrowed(table, terms, compiler) : lookup;
+  }
+
+  /**
+   * The scan that reads the part of the table that the comparisons of one indexed column leave, when that part is small (fork issue
+   * #686): {@code d >= DATE '1995-09-01' AND d < DATE '1995-10-01'}, also written as {@code BETWEEN}. Of several columns the one that
+   * leaves the least is read. The table itself when no column helps.
+   */
+  private static TableSource narrowed(final TableSource table, final List<Expression> terms, final ExpressionCompiler compiler) {
+    final Map<String, IndexRange> rangeOf = new LinkedHashMap<>();
+    for (final Expression term : terms)
+      if (term instanceof Expression.BinaryOp op) {
+        final Expression.BinaryOperator flipped = switch (op.operator()) {
+          case LESS -> Expression.BinaryOperator.GREATER;
+          case LESS_OR_EQUAL -> Expression.BinaryOperator.GREATER_OR_EQUAL;
+          case GREATER -> Expression.BinaryOperator.LESS;
+          case GREATER_OR_EQUAL -> Expression.BinaryOperator.LESS_OR_EQUAL;
+          default -> null;
+        };
+        if (flipped == null)
+          continue;
+        bound(table, op.left(), op.operator(), op.right(), compiler, rangeOf);
+        bound(table, op.right(), flipped, op.left(), compiler, rangeOf);
+      } else if (term instanceof Expression.Between between && !between.negated()) {
+        bound(table, between.operand(), Expression.BinaryOperator.GREATER_OR_EQUAL, between.low(), compiler, rangeOf);
+        bound(table, between.operand(), Expression.BinaryOperator.LESS_OR_EQUAL, between.high(), compiler, rangeOf);
+      }
+    rangeOf.values().removeIf(IndexRange::isAll);
+    if (rangeOf.isEmpty() || table.rows() < IndexRange.MIN_ROWS)
+      return table;
+    IndexRange best = null;
+    double least = IndexRange.MAX_SHARE;
+    for (final IndexRange range : rangeOf.values()) {
+      final double share = table.share(range);
+      if (share <= least) {
+        best = range;
+        least = share;
+      }
+    }
+    return best == null ? table : table.withRange(best);
+  }
+
+  /**
+   * Narrows the range of the column by {@code column operator value}, when the column has one and the value is a constant. The value is
+   * compiled only for such a column: it may be a subquery.
+   */
+  private static void bound(final TableSource table, final Expression columnSide, final Expression.BinaryOperator operator,
+      final Expression valueSide, final ExpressionCompiler compiler, final Map<String, IndexRange> rangeOf) {
+    if (!(columnSide instanceof Expression.ColumnRef) || !(compiler.compile(columnSide) instanceof Evaluable.Slot slot)
+        || slot.index() >= table.table().columns().size())
+      return;
+    final Column column = table.table().columns().get(slot.index());
+    final IndexRange before = rangeOf.containsKey(column.name()) ? rangeOf.get(column.name()) : table.rangeOf(column);
+    if (before == null)
+      return;
+    final Evaluable value = compiler.compile(valueSide);
+    if (value.isConstant())
+      rangeOf.put(column.name(), before.narrow(operator, ExpressionCompiler.untypedAs(value, slot.type())));
   }
 
   /** Keeps the value of {@code column = value} under the property of the column, the first one of each, when an index can hold it. */

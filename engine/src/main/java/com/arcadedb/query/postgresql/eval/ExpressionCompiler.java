@@ -490,6 +490,12 @@ public final class ExpressionCompiler {
     };
   }
 
+  /** An untyped literal as a value of the type of the column it is compared with; any other expression as it is. */
+  public static Evaluable untypedAs(final Evaluable expression, final PgType target) {
+    return expression instanceof Evaluable.Constant constant && constant.type() == PgType.UNKNOWN && constant.value() instanceof String
+        ? implicit(expression, target) : expression;
+  }
+
   /** The expression converted to {@code target} by an implicit cast, or {@code null} when there is none. */
   private static Evaluable implicit(final Evaluable expression, final PgType target) {
     final PgType from = expression.type();
