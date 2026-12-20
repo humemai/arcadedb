@@ -66,7 +66,8 @@ import java.util.stream.Collectors;
  * <li>{@link Access#SCAN}: every record of the type. {@code FROM t} reads the type and its subtypes (a polymorphic read),
  * {@code FROM ONLY t} reads the type alone. An edge table is read as the catalog says ({@link Table#edgeScan()}): the buckets
  * of the type, or, when a lightweight edge is possible and a bucket scan would miss it, a walk over the outgoing edges of the
- * vertices of {@link Table#walkFromTables()}.</li>
+ * vertices of {@link Table#walkFromTables()}. A scan with an {@link IndexRange} reads the records that the index has in the
+ * range, when they are few, in the order of the scan.</li>
  * <li>{@link Access#INDEX}: the records an index returns for one key, for {@code WHERE col = $1} or a literal, on a property
  * with an index of its own on exactly that property. The table must not have subtypes unless it is read {@code ONLY}, because
  * the index of a type covers its own buckets.</li>
@@ -107,6 +108,8 @@ public final class TableSource implements RelationSource {
   private final Evaluable      key;
   /** The columns of an index that a lookup reads by their first properties, in index order; {@code key} then gives their values as an array. {@code null} for one column. */
   private final List<Column>   prefix;
+  /** The part of an indexed column that a scan has to read, {@code null} for the whole table (fork issue #686). */
+  private final IndexRange     range;
   /** The columns a row holds, {@code null} for all of them; the others stay {@code null} (fork issue #85). */
   private final int[]          readColumns;
   /** The condition the scan applies before it reads the rest of a row, with the columns it needs, or {@code null}. */
@@ -122,13 +125,14 @@ public final class TableSource implements RelationSource {
 
   private TableSource(final Database database, final Table table, final String relation, final boolean only, final Access access,
       final Column keyColumn, final Evaluable key) {
-    this(database, table, relation, only, access, keyColumn, key, null, null, null, null);
+    this(database, table, relation, only, access, keyColumn, key, null, null, null, null, null);
   }
 
   private TableSource(final Database database, final Table table, final String relation, final boolean only, final Access access,
       final Column keyColumn, final Evaluable key, final int[] readColumns, final Evaluable scanFilter, final int[] filterColumns,
-      final List<Column> prefix) {
+      final List<Column> prefix, final IndexRange range) {
     this.prefix = prefix;
+    this.range = range;
     this.database = database;
     this.table = table;
     this.relation = relation;
@@ -188,7 +192,7 @@ public final class TableSource implements RelationSource {
    * column (fork issue #85). Only a scan is changed; the planner calls it when it knows every position its expressions read.
    */
   public TableSource withReadColumns(final BitSet columns) {
-    return new TableSource(database, table, relation, only, access, keyColumn, key, columns.stream().toArray(), null, null, prefix);
+    return new TableSource(database, table, relation, only, access, keyColumn, key, columns.stream().toArray(), null, null, prefix, range);
   }
 
   /**
@@ -198,7 +202,7 @@ public final class TableSource implements RelationSource {
    */
   public TableSource withScanFilter(final Evaluable condition, final BitSet conditionColumns, final BitSet columns) {
     return new TableSource(database, table, relation, only, access, keyColumn, key, columns.stream().toArray(), condition,
-        conditionColumns.stream().toArray(), prefix);
+        conditionColumns.stream().toArray(), prefix, range);
   }
 
   /**
@@ -210,7 +214,7 @@ public final class TableSource implements RelationSource {
     for (int i = 0; i < catalogColumns.size(); i++)
       if (names.contains(catalogColumns.get(i).name().toLowerCase(Locale.ROOT)))
         columns.set(i);
-    return new TableSource(database, table, relation, only, access, keyColumn, key, columns.stream().toArray(), null, null, prefix);
+    return new TableSource(database, table, relation, only, access, keyColumn, key, columns.stream().toArray(), null, null, prefix, range);
   }
 
   /** The column values read from records since this source was built (for the tests). */
@@ -289,7 +293,7 @@ public final class TableSource implements RelationSource {
 
   /** The same table read through the index on the property of {@code column}, for the rows where it equals {@code key}. */
   public TableSource withIndexLookup(final Column column, final Evaluable key) {
-    return new TableSource(database, table, relation, only, Access.INDEX, column, key, readColumns, null, null, null);
+    return new TableSource(database, table, relation, only, Access.INDEX, column, key, readColumns, null, null, null, null);
   }
 
   /**
@@ -297,7 +301,77 @@ public final class TableSource implements RelationSource {
    * rows where they equal the values {@code key} gives as an array, in the order of the columns (fork issue #682).
    */
   public TableSource withIndexPrefixLookup(final List<Column> columns, final Evaluable key) {
-    return new TableSource(database, table, relation, only, Access.INDEX, columns.get(0), key, readColumns, null, null, columns);
+    return new TableSource(database, table, relation, only, Access.INDEX, columns.get(0), key, readColumns, null, null, columns, null);
+  }
+
+  /**
+   * The same scan, which reads only the records of the range when the index says they are few, and the whole table otherwise (fork
+   * issue #686). It stays a scan for the planner: a join may still read the table by a key instead.
+   */
+  TableSource withRange(final IndexRange range) {
+    return new TableSource(database, table, relation, only, access, keyColumn, key, readColumns, scanFilter, filterColumns, prefix, range);
+  }
+
+  /** The whole range of a column that a scan can narrow, or {@code null}: the column has an index of its own and a type with ranges. */
+  IndexRange rangeOf(final Column column) {
+    if (access != Access.SCAN || column.kind() != Column.Kind.PROPERTY || column.property() == null
+        || !only && !table.subTables().isEmpty() || table.documentType() instanceof TimeSeriesType)
+      return null;
+    final Property property = table.documentType().getPropertyIfExists(column.property());
+    return property != null && IndexRange.has(property.getType()) && rangeIndex(column) != null
+        ? IndexRange.all(column, property.getType()) : null;
+  }
+
+  private TypeIndex rangeIndex(final Column column) {
+    final TypeIndex index = table.documentType().getIndexByProperties(column.property());
+    return index != null && index.getType() == com.arcadedb.schema.Schema.INDEX_TYPE.LSM_TREE ? index : null;
+  }
+
+  /** The rows of the table, for the choice of a range. */
+  long rows() {
+    return database.countType(table.name(), !only);
+  }
+
+  /** The share of the table that a range of {@link #rangeOf} reads, as its index has it. */
+  double share(final IndexRange of) {
+    final TypeIndex index = rangeIndex(of.column());
+    return index == null ? 1 : of.share(index);
+  }
+
+  /** The records of the range, {@code null} when they are too many or the index cannot be read. */
+  private Iterator<Document> readByRange() {
+    final TypeIndex index = rangeIndex(range.column());
+    final IndexRange.Rids found = index == null ? null : range.records(index, (long) (rows() * IndexRange.MAX_SHARE * 2));
+    if (found == null)
+      return null;
+    return new Iterator<>() {
+      private Document next;
+
+      @Override
+      public boolean hasNext() {
+        while (next == null) {
+          final RID rid = found.next();
+          if (rid == null)
+            return false;
+          try {
+            if (database.lookupByRID(rid, true) instanceof Document document && belongs(document))
+              next = document;
+          } catch (final RecordNotFoundException e) {
+            // deleted by a commit after the entries were read: no row any more
+          }
+        }
+        return true;
+      }
+
+      @Override
+      public Document next() {
+        if (!hasNext())
+          throw new NoSuchElementException();
+        final Document result = next;
+        next = null;
+        return result;
+      }
+    };
   }
 
   /** The properties of an index in index order, and whether it is unique. */
@@ -461,7 +535,7 @@ public final class TableSource implements RelationSource {
 
   /** The same table read as one record, the one whose id is {@code key}. */
   public TableSource withIdLookup(final Column column, final Evaluable key) {
-    return new TableSource(database, table, relation, only, Access.ID, column, key, readColumns, null, null, null);
+    return new TableSource(database, table, relation, only, Access.ID, column, key, readColumns, null, null, null, null);
   }
 
   /**
@@ -488,12 +562,16 @@ public final class TableSource implements RelationSource {
 
   @Override
   public String describe() {
-    return prefix != null ? lookupLine(prefix).get() : describe(database, table, relation, only, access, keyColumn);
+    return prefix != null ? lookupLine(prefix).get() : range != null ? range.line(table.name(), relation) : describe(database, table, relation, only, access, keyColumn);
   }
 
   @Override
   public Supplier<List<String>> planLines() {
-    final Supplier<String> line = prefix != null ? lookupLine(prefix) : line(access, keyColumn);
+    final IndexRange narrowed = range;
+    final String name = table.name();
+    final String as = relation;
+    final Supplier<String> line = prefix != null ? lookupLine(prefix)
+        : narrowed != null ? () -> narrowed.line(name, as) : line(access, keyColumn);
     return () -> List.of(line.get());
   }
 
@@ -654,6 +732,11 @@ public final class TableSource implements RelationSource {
       return samples(timeSeries);
     if (table.kind() == Table.Kind.EDGE && table.edgeScan() == Table.EdgeScan.VERTEX_WALK)
       return walk();
+    if (range != null) {
+      final Iterator<Document> narrowed = readByRange();
+      if (narrowed != null)
+        return narrowed;
+    }
     final Iterator<Record> records = database.iterateType(table.name(), !only);
     return new Iterator<>() {
       @Override
