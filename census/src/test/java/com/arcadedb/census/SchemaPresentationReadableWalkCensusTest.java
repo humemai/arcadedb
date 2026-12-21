@@ -134,7 +134,9 @@ class SchemaPresentationReadableWalkCensusTest {
       Map.entry("graph/olap/GraphAnalyticalView#registerChangeListeners", GAV_INTERNAL),
       Map.entry("graph/olap/GraphAnalyticalView#unlistedVertexBuckets", GAV_INTERNAL),
       // QUERY PLANNING AND EXECUTION
-      Map.entry("query/opencypher/Labels#areTypesDisjoint", PLANNER),
+      Map.entry("query/opencypher/Labels#areTypesDisjoint",
+          "query planning: answers whether a record can be of two types, to choose the relationships a plan tells apart; describes no "
+              + "type to the caller (issue #15731)"),
       Map.entry("query/opencypher/Labels#matchingVertexTypes", PLANNER),
       Map.entry("query/opencypher/ast/PatternPredicateExpression#checkScanOfTheFirstNodeReadable", PATTERN_CHECK),
       Map.entry("query/opencypher/ast/PatternPredicateExpression#checkTypesReadable", PATTERN_CHECK),
