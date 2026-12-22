@@ -343,7 +343,7 @@ class PostgresSessionSettingsTest {
 
   // Regression: #8573
   @ParameterizedTest
-  @ValueSource(strings = { "extra_float_digits", "lock_timeout", "work_mem", "bytea_output",
+  @ValueSource(strings = { "extra_float_digits", "work_mem", "bytea_output",
       "idle_in_transaction_session_timeout", "jit" })
   void everyParameterPostgresqlLetsASessionSetIsAccepted(final String name) {
     final PostgresSessionSettings settings = new PostgresSessionSettings();
@@ -351,6 +351,20 @@ class PostgresSessionSettingsTest {
     assertThat(settings.show(name)).isEqualTo("7");
     settings.set(name, null);
     assertThat(settings.show(name)).isEmpty();
+  }
+
+  /** The answers of PostgreSQL 18 (postgres:18) to SHOW lock_timeout after SET lock_timeout = value (fork issue #655). */
+  @ParameterizedTest
+  @CsvSource({ "'5s',5s", "'60s',1min", "'2h',2h", "'1d',1d", "90000,90s", "'0ms',0", "'1.5s',1500ms", "'1500 ms',1500ms", "'25h',25h",
+      "'7200s',2h", "'3000us',3ms", "7,7ms", "0,0" })
+  void lockTimeoutShowsInTheUnitPostgresqlShowsIt(final String value, final String shown) {
+    final PostgresSessionSettings settings = new PostgresSessionSettings();
+    assertThat(settings.show("lock_timeout")).isEqualTo("0");
+    settings.set("lock_timeout", value.replace("'", ""));
+    assertThat(settings.show("lock_timeout")).isEqualTo(shown);
+    settings.set("lock_timeout", null);
+    assertThat(settings.show("lock_timeout")).isEqualTo("0");
+    assertThat(settings.showAll()).anySatisfy(row -> assertThat(row).containsExactly("lock_timeout", "0"));
   }
 
   // Regression: #8573
