@@ -39,6 +39,7 @@ class NotSupportedFunctionTest extends TestHelper {
     SmallFixture.createSchema(database);
     SmallFixture.load(database);
     database.transaction(() -> database.command("postgresql", "CREATE TYPE mood AS ENUM ('sad', 'ok')"));
+    database.transaction(() -> database.command("postgresql", "CREATE TYPE other AS ENUM ('sad', 'ok')"));
   }
 
   private void assertState(final String sql, final String sqlState) {
@@ -79,6 +80,7 @@ class NotSupportedFunctionTest extends TestHelper {
       "SELECT enum_first(NULL::mood)",
       "SELECT enum_last(NULL::mood)",
       "SELECT enum_range(NULL::mood)",
+      "SELECT enum_range(NULL::mood, 'ok'::mood)",
       // a cast written as a call, to a type that the language lacks
       "SELECT regrole('x')",
       // aggregates and window functions
@@ -124,6 +126,10 @@ class NotSupportedFunctionTest extends TestHelper {
       "SELECT enum_last(1)",
       "SELECT enum_last('a'::text)",
       "SELECT enum_range('person'::regclass)",
+      // two enum types: anyenum is one of them
+      "SELECT enum_range(NULL::mood, NULL::other)",
+      "SELECT 'ok'::mood = 'ok'::other",
+      "SELECT 'ok'::mood < 'ok'::other",
       // operators
       "SELECT 1 || 2",
       "SELECT 1 + true",

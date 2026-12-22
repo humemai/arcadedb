@@ -82,11 +82,13 @@ final class PostgreSQLBuiltins {
    * Whether PostgreSQL has a function, an aggregate or a window function of this name for these argument types.
    *
    * @param catalogTypes the names of the types in {@code pg_type}, where an enum type is {@code enum}
+   * @param oneEnumType  whether the arguments of an enum type are all of the same one, which {@code anyenum} asks for
    */
-  static boolean hasFunction(final String name, final PgType[] arguments, final String[] catalogTypes) {
+  static boolean hasFunction(final String name, final PgType[] arguments, final String[] catalogTypes,
+      final boolean oneEnumType) {
     final PostgreSQLBuiltins catalog = Holder.CATALOG;
     for (final Signature signature : catalog.functions.getOrDefault(name, List.of()))
-      if (catalog.takes(signature, catalogTypes))
+      if (catalog.takes(signature, catalogTypes, oneEnumType))
         return true;
     // a call of one argument that is named after a type is a cast to PostgreSQL: of a literal, or through the text of a value
     final String category = arguments.length == 1 ? catalog.types.get(name) : null;
@@ -103,6 +105,9 @@ final class PostgreSQLBuiltins {
     for (final Operator operator : catalog.operators.getOrDefault(symbol, List.of())) {
       if ((left == null) != (operator.left() == null))
         continue;
+      // the language has every operator of anyenum, so what gets here is of two enum types, and PostgreSQL has none for them
+      if (operator.right().equals("anyenum"))
+        continue;
       if ((left == null || catalog.accepts(operator.left(), left.typeName()))
           && catalog.accepts(operator.right(), right.typeName()))
         return true;
@@ -110,16 +115,21 @@ final class PostgreSQLBuiltins {
     return false;
   }
 
-  private boolean takes(final Signature signature, final String[] arguments) {
+  private boolean takes(final Signature signature, final String[] arguments, final boolean oneEnumType) {
     final String[] parameters = signature.parameters();
     final int declared = parameters.length;
     final boolean variadic = signature.variadic() != null;
     if (variadic ? arguments.length < declared : arguments.length > declared || arguments.length < declared - signature.defaults())
       return false;
-    for (int i = 0; i < arguments.length; i++)
-      if (!accepts(variadic && i >= declared - 1 ? signature.variadic() : parameters[i], arguments[i]))
+    int enums = 0;
+    for (int i = 0; i < arguments.length; i++) {
+      final String parameter = variadic && i >= declared - 1 ? signature.variadic() : parameters[i];
+      if (!accepts(parameter, arguments[i]))
         return false;
-    return true;
+      if (parameter.equals("anyenum") && arguments[i].equals(PgType.ENUM.typeName()))
+        ++enums;
+    }
+    return enums < 2 || oneEnumType;
   }
 
   /** Whether an argument of this type can go to a parameter of the type {@code parameter}, a name of {@code pg_type}. */
