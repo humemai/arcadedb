@@ -78,11 +78,15 @@ final class PostgreSQLBuiltins {
   private PostgreSQLBuiltins() {
   }
 
-  /** Whether PostgreSQL has a function, an aggregate or a window function of this name for these argument types. */
-  static boolean hasFunction(final String name, final PgType[] arguments) {
+  /**
+   * Whether PostgreSQL has a function, an aggregate or a window function of this name for these argument types.
+   *
+   * @param catalogTypes the names of the types in {@code pg_type}, where an enum type is {@code enum}
+   */
+  static boolean hasFunction(final String name, final PgType[] arguments, final String[] catalogTypes) {
     final PostgreSQLBuiltins catalog = Holder.CATALOG;
     for (final Signature signature : catalog.functions.getOrDefault(name, List.of()))
-      if (catalog.takes(signature, arguments))
+      if (catalog.takes(signature, catalogTypes))
         return true;
     // a call of one argument that is named after a type is a cast to PostgreSQL: of a literal, or through the text of a value
     final String category = arguments.length == 1 ? catalog.types.get(name) : null;
@@ -99,13 +103,14 @@ final class PostgreSQLBuiltins {
     for (final Operator operator : catalog.operators.getOrDefault(symbol, List.of())) {
       if ((left == null) != (operator.left() == null))
         continue;
-      if ((left == null || catalog.accepts(operator.left(), left)) && catalog.accepts(operator.right(), right))
+      if ((left == null || catalog.accepts(operator.left(), left.typeName()))
+          && catalog.accepts(operator.right(), right.typeName()))
         return true;
     }
     return false;
   }
 
-  private boolean takes(final Signature signature, final PgType[] arguments) {
+  private boolean takes(final Signature signature, final String[] arguments) {
     final String[] parameters = signature.parameters();
     final int declared = parameters.length;
     final boolean variadic = signature.variadic() != null;
@@ -118,17 +123,18 @@ final class PostgreSQLBuiltins {
   }
 
   /** Whether an argument of this type can go to a parameter of the type {@code parameter}, a name of {@code pg_type}. */
-  private boolean accepts(final String parameter, final PgType argument) {
+  private boolean accepts(final String parameter, final String argument) {
     // a literal takes the type of the parameter; nothing of a statement is "internal"
-    if (argument == PgType.UNKNOWN)
+    if (argument.equals(PgType.UNKNOWN.typeName()))
       return !parameter.equals("internal");
-    final boolean array = argument == PgType.ARRAY;
+    final boolean array = argument.equals(PgType.ARRAY.typeName());
     return switch (parameter) {
       case "any", "anyelement", "anycompatible" -> true;
       case "anynonarray", "anycompatiblenonarray" -> !array;
       case "anyarray", "anycompatiblearray" -> array;
+      case "anyenum" -> argument.equals(PgType.ENUM.typeName());
       default -> array ? parameter.startsWith("_")
-          : parameter.equals(argument.typeName()) || implicitCasts.contains(argument.typeName() + ' ' + parameter);
+          : parameter.equals(argument) || implicitCasts.contains(argument + ' ' + parameter);
     };
   }
 
