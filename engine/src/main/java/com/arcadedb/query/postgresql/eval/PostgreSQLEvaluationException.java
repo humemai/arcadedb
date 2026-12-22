@@ -177,11 +177,40 @@ public class PostgreSQLEvaluationException extends StatementErrorException imple
    * {@code 0A000} when PostgreSQL has one, see {@link PostgreSQLBuiltins}.
    */
   public static PostgreSQLEvaluationException noFunction(final String name, final PgType... arguments) {
+    final String[] catalogTypes = new String[arguments.length];
+    for (int i = 0; i < arguments.length; i++)
+      catalogTypes[i] = arguments[i].typeName();
+    return noFunction(name, arguments, catalogTypes, true);
+  }
+
+  /**
+   * {@link #noFunction(String, PgType...)} of compiled arguments. The language has no OIDs and holds a {@code regclass}, a
+   * {@code regtype}, and a {@code name} as text, so PostgreSQL's type of a text value is its type name (fork issue #616).
+   */
+  public static PostgreSQLEvaluationException noFunction(final String name, final Evaluable[] arguments) {
+    final PgType[] types = new PgType[arguments.length];
+    final String[] catalogTypes = new String[arguments.length];
+    String enumType = null;
+    boolean oneEnumType = true;
+    for (int i = 0; i < arguments.length; i++) {
+      types[i] = arguments[i].type();
+      catalogTypes[i] = types[i] == PgType.TEXT ? arguments[i].typeName() : types[i].typeName();
+      if (types[i] == PgType.ENUM) {
+        oneEnumType &= enumType == null || enumType.equals(arguments[i].typeName());
+        enumType = arguments[i].typeName();
+      }
+    }
+    return noFunction(name, types, catalogTypes, oneEnumType);
+  }
+
+  private static PostgreSQLEvaluationException noFunction(final String name, final PgType[] arguments,
+      final String[] catalogTypes, final boolean oneEnumType) {
     final StringBuilder call = new StringBuilder(name).append('(');
     for (int i = 0; i < arguments.length; i++)
-      call.append(i > 0 ? ", " : "").append(arguments[i].displayName());
+      call.append(i > 0 ? ", " : "").append(
+          catalogTypes[i].equals(arguments[i].typeName()) ? arguments[i].displayName() : catalogTypes[i]);
     call.append(')');
-    if (PostgreSQLBuiltins.hasFunction(name, arguments))
+    if (PostgreSQLBuiltins.hasFunction(name, arguments, catalogTypes, oneEnumType))
       return unsupported("The function " + call + " is not supported by the postgresql language" + TableFunction.wayOut(name));
     return new PostgreSQLEvaluationException("42883", "function " + call
         + " does not exist. Hint: No function matches the given name and argument types. You might need to add explicit type casts.");

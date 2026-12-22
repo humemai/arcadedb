@@ -38,6 +38,8 @@ class NotSupportedFunctionTest extends TestHelper {
   protected void beginTest() {
     SmallFixture.createSchema(database);
     SmallFixture.load(database);
+    database.transaction(() -> database.command("postgresql", "CREATE TYPE mood AS ENUM ('sad', 'ok')"));
+    database.transaction(() -> database.command("postgresql", "CREATE TYPE other AS ENUM ('sad', 'ok')"));
   }
 
   private void assertState(final String sql, final String sqlState) {
@@ -62,6 +64,23 @@ class NotSupportedFunctionTest extends TestHelper {
       "SELECT cosd(1)",
       // VARIADIC "any"
       "SELECT num_nulls(1)",
+      // a regclass, which PostgreSQL passes to an oid (fork issue #616): the calls of its regression test hash_part
+      "SELECT satisfies_hash_partition('person'::regclass, 4, 0, NULL)",
+      "SELECT satisfies_hash_partition('person'::regclass, 0, 0, NULL)",
+      "SELECT satisfies_hash_partition('person'::regclass, 1, -1, NULL)",
+      "SELECT satisfies_hash_partition('person'::regclass, 1, 1, NULL)",
+      "SELECT satisfies_hash_partition('person'::regclass, 4, 0, NULL::int, NULL::text, NULL::json)",
+      "SELECT satisfies_hash_partition('person'::regclass, 3, 1, NULL::int)",
+      "SELECT satisfies_hash_partition('person'::regclass, 2, 1, NULL::int, NULL::int)",
+      "SELECT satisfies_hash_partition(to_regclass('person'), 4, 0, NULL)",
+      // a regtype, also in FROM
+      "SELECT * FROM array_in('{1,2,3}', 'int4'::regtype, -1)",
+      "SELECT anyrange_in('[10,20)', 'int4range'::regtype, -1)",
+      // an enum, which fits anyenum
+      "SELECT enum_first(NULL::mood)",
+      "SELECT enum_last(NULL::mood)",
+      "SELECT enum_range(NULL::mood)",
+      "SELECT enum_range(NULL::mood, 'ok'::mood)",
       // a cast written as a call, to a type that the language lacks
       "SELECT regrole('x')",
       // aggregates and window functions
@@ -97,6 +116,20 @@ class NotSupportedFunctionTest extends TestHelper {
       "SELECT make_date('a', 'b')",
       "SELECT make_date(1.5, 2, 3)",
       "SELECT regrole(1, 2)",
+      // a regclass, a regtype, and an enum where PostgreSQL has no function that takes them (fork issue #616)
+      "SELECT satisfies_hash_partition('person'::text, 4, 0, NULL)",
+      "SELECT satisfies_hash_partition('person'::regclass, 'a'::text, 0, NULL)",
+      "SELECT satisfies_hash_partition('person'::regclass, 4, 0)",
+      "SELECT * FROM array_in('{1}', 'int4'::text, -1)",
+      "SELECT parse_ident('int4'::regtype)",
+      "SELECT pg_size_bytes(NULL::mood)",
+      "SELECT enum_last(1)",
+      "SELECT enum_last('a'::text)",
+      "SELECT enum_range('person'::regclass)",
+      // two enum types: anyenum is one of them
+      "SELECT enum_range(NULL::mood, NULL::other)",
+      "SELECT 'ok'::mood = 'ok'::other",
+      "SELECT 'ok'::mood < 'ok'::other",
       // operators
       "SELECT 1 || 2",
       "SELECT 1 + true",

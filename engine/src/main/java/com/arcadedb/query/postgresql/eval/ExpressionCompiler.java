@@ -3763,7 +3763,7 @@ public final class ExpressionCompiler {
         return "";
       });
     default:
-      throw PostgreSQLEvaluationException.noFunction(name, types(args));
+      throw PostgreSQLEvaluationException.noFunction(name, args);
     }
   }
 
