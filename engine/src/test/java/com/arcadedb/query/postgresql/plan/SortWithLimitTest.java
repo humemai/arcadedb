@@ -27,6 +27,7 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Random;
 
@@ -96,6 +97,31 @@ class SortWithLimitTest extends TestHelper {
     assertThat(derived("SELECT id, t FROM s ORDER BY k LIMIT 5", cap)).hasSize(5);
     assertThatThrownBy(() -> derived("SELECT id, t FROM s ORDER BY k", cap)).isInstanceOfSatisfying(
         PostgreSQLEvaluationException.class, e -> assertThat(e.getSqlState()).isEqualTo("53200"));
+  }
+
+  @Test
+  void theValuesThatDistinctHasSeenCountAgainstTheMemoryCap() {
+    // DISTINCT remembers every value it has seen, also of the rows that the limit drops
+    assertThatThrownBy(() -> derived("SELECT DISTINCT id, t FROM s ORDER BY id LIMIT 1", 32 * 1024)).isInstanceOfSatisfying(
+        PostgreSQLEvaluationException.class, e -> assertThat(e.getSqlState()).isEqualTo("53200"));
+    assertThat(derived("SELECT DISTINCT k FROM s ORDER BY k LIMIT 1", 32 * 1024)).hasSize(1);
+  }
+
+  @Test
+  void wideRowsAreDroppedWhenTheMemoryIsFull() {
+    // one row is about 8 KiB, so the cap is reached long before 64 rows are held
+    final String wide = "SELECT id, repeat('x', 4000) AS w FROM s ORDER BY id DESC LIMIT ";
+    assertThat(derived(wide + 1, 32 * 1024)).hasSize(1);
+    assertThat(derived(wide + 2, 32 * 1024)).hasSize(2);
+    assertThatThrownBy(() -> derived(wide + 10, 32 * 1024)).isInstanceOfSatisfying(
+        PostgreSQLEvaluationException.class, e -> assertThat(e.getSqlState()).isEqualTo("53200"));
+  }
+
+  @Test
+  void theRowsOfASetOperationThatTheLimitDropsAreNotCounted() {
+    // the operands share one memory: what an operand held beyond its answer is given back
+    final String operand = "(SELECT id, repeat('x', 200) FROM s ORDER BY id DESC LIMIT 1)";
+    assertThat(derived(String.join(" UNION ALL ", Collections.nCopies(12, operand)), 32 * 1024)).hasSize(12);
   }
 
   /** The rows of the query as a derived table, whose rows count against the cap. */

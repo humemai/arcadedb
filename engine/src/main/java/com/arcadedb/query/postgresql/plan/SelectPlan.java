@@ -207,7 +207,8 @@ public final class SelectPlan implements QueryPlan {
     final long wanted = limitValue == null || limitValue > Long.MAX_VALUE - skip ? Long.MAX_VALUE : skip + limitValue;
     final long cap = !sorted && !distinct ? wanted : Long.MAX_VALUE;
     // DISTINCT ON takes the first row of each key after the sort, so it needs them all
-    final FirstRows first = sorted && distinctOn.length == 0 && wanted <= FirstRows.MOST ? new FirstRows((int) wanted, memory) : null;
+    final FirstRows first = sorted && distinctOn.length == 0 && wanted <= FirstRows.MOST
+        ? new FirstRows((int) wanted, distinct ? null : memory) : null;
 
     final List<Object[]> rows = first == null ? new ArrayList<>() : first.rows;
     if (cap > 0) {
@@ -222,19 +223,22 @@ public final class SelectPlan implements QueryPlan {
           out[outputs.length + j] = extras[j].eval(in);
         if (seen != null && !seen.add(distinctKey(out, outputs.length)))
           continue;
+        // the values of every different row stay in the set of DISTINCT, so a row that the limit drops stays charged there
+        if (memory != null && (first == null || distinct))
+          memory.charge(out);
         if (first != null) {
           first.add(out);
           continue;
         }
-        if (memory != null)
-          memory.charge(out);
         rows.add(out);
         if (rows.size() >= cap)
           break;
       }
     }
 
-    if (sorted)
+    if (first != null)
+      first.trim();
+    else if (sorted)
       rows.sort(this::compareKeys);
 
     final List<Object[]> kept = distinctOn.length == 0 ? rows : firstOfEach(rows);
@@ -257,9 +261,9 @@ public final class SelectPlan implements QueryPlan {
   }
 
   /**
-   * The first rows in the order of the sort, without keeping the others: when twice the wanted number are held, they are sorted and
-   * the second half is dropped. The sort is stable and a later row that ties with the last wanted one is dropped, so tied rows come
-   * in the order of the input, as they do when every row is kept and sorted.
+   * The first rows in the order of the sort, without keeping the others: when twice the wanted number are held, or the memory is
+   * full, they are sorted and the ones past the wanted number are dropped. The sort is stable and a later row that ties with the last
+   * wanted one is dropped, so tied rows come in the order of the input, as they do when every row is kept and sorted.
    */
   private final class FirstRows {
     /** The largest number of wanted rows for which twice as many are a list. */
@@ -283,12 +287,22 @@ public final class SelectPlan implements QueryPlan {
     void add(final Object[] row) {
       if (wanted == 0 || last != null && compareKeys(row, last) >= 0)
         return;
+      // with little memory a sort drops at least a fifth of the rows, so that it is not repeated for every row
+      if (rows.size() >= full || memory != null && rows.size() > wanted + wanted / 4 && !memory.fits(row)) {
+        trim();
+        if (compareKeys(row, last) >= 0)
+          return;
+      }
       if (memory != null)
         memory.charge(row);
       rows.add(row);
-      if (rows.size() < full)
-        return;
+    }
+
+    /** Sorts the rows that are held and drops the ones past the wanted number. */
+    void trim() {
       rows.sort(SelectPlan.this::compareKeys);
+      if (rows.size() <= wanted)
+        return;
       final List<Object[]> dropped = rows.subList(wanted, rows.size());
       if (memory != null)
         dropped.forEach(memory::release);
