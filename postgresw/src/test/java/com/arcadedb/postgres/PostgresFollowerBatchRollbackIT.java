@@ -86,6 +86,15 @@ class PostgresFollowerBatchRollbackIT extends BaseRaftHATest {
         "{cypher}CREATE (:CypherBatch13760 {id: ?})");
   }
 
+  // Fork issue #348
+  /** A script is an engine the leader executes: its batch on a follower is held in the same block, and so commits nothing when it fails. */
+  @Test
+  @Timeout(120)
+  void aFailedSqlscriptBatchSentToAFollowerCommitsNothing() throws Exception {
+    assertFailedBatchCommitsNothing(firstFollowerOf(requireLeaderIndex()), "ScriptBatch348",
+        "{sqlscript}INSERT INTO ScriptBatch348 SET id = ?");
+  }
+
   // Regression: #13760
   /** A batch with no failure in it is committed by the Sync, through Raft, and so reaches every server. */
   @Test
