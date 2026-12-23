@@ -33,6 +33,7 @@ uv run --no-project python .github/scripts/pg_regress_page.py check
 | passed | the same result on both, or the same SQLSTATE on both |
 | refused | `postgresql` raises an error where PostgreSQL succeeds, or raises `0A000` where PostgreSQL raises another error. `0A000` and other codes are counted apart |
 | wrong | `postgresql` succeeds with another result or other table contents, succeeds where PostgreSQL raises an error, raises another code than PostgreSQL (`0A000` aside), crashes, or times out |
+| tied order | the values differ from PostgreSQL's only because rows that tie in a sort come in another order, which SQL does not fix (fork issue #635). It is judged and counted apart, and it is not wrong |
 | blocked | not judged: the two sides cannot be made to agree on what the statement uses or depends on |
 | out of scope | one of the three reasons below |
 
@@ -43,7 +44,7 @@ uv run --no-project python .github/scripts/pg_regress_page.py check
 - after a write, the same row count and the same contents of every table it touched;
 - after `CREATE TABLE`, the same columns, types, nullability, and keys in `information_schema`.
 
-In every run, passed + refused + wrong + blocked + out of scope equals the number of statements, and the harness fails otherwise.
+In every run, passed + refused + wrong + tied order + blocked + out of scope equals the number of statements, and the harness fails otherwise.
 
 ## Out of scope is a closed list
 
@@ -103,6 +104,7 @@ Each file starts on a fresh database on both sides. The files listed in [`setup.
 - Both SQLSTATEs equal is passed. If ArcadeDB then holds other table contents, the reason says so.
 - A crash is an exception without a SQLSTATE of the language, or `XX000`. A statement has 30 seconds on ArcadeDB. When PostgreSQL itself answers `XX000` and ArcadeDB ends in `XX000` with the same message, the answer is the same and the statement passes (fork issue #638); any other `XX000` is a crash.
 - With `ORDER BY`, a sort key that is no column of the answer is read from PostgreSQL by adding it to the select list. Where that is not possible (set operations, `DISTINCT`), the order must be the same.
+- The verdict tied order (fork issue #635, rule of 2026-12-23) is measured, not assumed. PostgreSQL's sort does not keep the order of the input for rows that tie, and a window function (`first_value`, `lag`, a `GROUPS` frame) or `DISTINCT ON` reads that order. When a query that changes no table would be wrong for its rows, the harness asks PostgreSQL the same query once more with its tied rows in the order of the input: the one item of `FROM` that the first window reads is sorted by the `PARTITION BY` and `ORDER BY` of that window and then by its own row number, and a `DISTINCT ON` keeps the first row of each group in the order of the input. Only when ArcadeDB gave exactly that answer is the verdict tied order. Any other answer stays wrong, and so does a statement that cannot be written this way: a join, a `GROUP BY` beside the window, a window inside another expression, a sort only in a later entry of the `WINDOW` clause, a `DISTINCT ON` with an `ORDER BY` of its own, a sort key that is a number or is named like a frame (`rows`, `range`, `groups`), columns with the same name, `nextval`, or bound parameters.
 - Rows are compared as written. A `LIMIT` that cuts through rows which tie, or that has no `ORDER BY`, is not given any freedom: other rows than PostgreSQL's are wrong.
 - Floating point values are equal within a relative difference of 1e-9.
 

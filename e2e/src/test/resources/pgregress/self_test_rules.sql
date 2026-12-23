@@ -153,3 +153,9 @@ SELECT column_default AS kept_default_text FROM information_schema.columns WHERE
 CREATE TYPE typed_kind AS (id int, name text);
 CREATE TABLE typed_rows OF typed_kind;
 ALTER TABLE typed_rows ADD COLUMN extra_typed int;
+CREATE TABLE ties (n int, d int);
+INSERT INTO ties VALUES (1, 3), (2, 1), (3, 6), (4, 4), (5, 2), (6, 7), (7, 7), (8, 3), (9, 1), (10, 5);
+SELECT n, lag(n) OVER (ORDER BY d GROUPS CURRENT ROW) AS tied_lag FROM ties;
+SELECT n, last_value(n) OVER w AS tied_named FROM ties t WINDOW w AS (ORDER BY t.d);
+SELECT DISTINCT ON (d) d, n AS tied_distinct FROM ties;
+SELECT n, count(*) OVER (ORDER BY d) AS tied_count FROM ties;

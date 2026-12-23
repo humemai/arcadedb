@@ -252,26 +252,11 @@ blocked	1	the statement of line n, which the language did not carry out (blocked
 blocked	1	the statement of line n, which the language did not carry out (blocked), changed it: insert into insert_tbl ( y ) values ( '...' ) ;
 blocked	1	the statement of line n, which the language did not carry out (refused), changed it: alter sequence truncate_a_id1 owned by truncate_a . id1 ;
 blocked	1	the statement of line n, which the language did not carry out (refused), changed it: create table test_jsonb_constraints ( js text , i int , x js...
-missing_function	12	pg_get_indexdef
-missing_function	6	enum_range
-missing_function	6	obj_description
-missing_function	5	satisfies_hash_partition
 missing_function	5	textrange
 missing_function	3	arrayrange
-missing_function	3	col_description
-missing_function	3	enum_last
-missing_function	3	format_type
-missing_function	3	pg_stat_reset_single_table_counters
-missing_function	2	enum_first
-missing_function	2	pg_basetype
 missing_function	2	tt14f
-missing_function	1	array_in
 missing_function	1	fipshash
 missing_function	1	functest_s_14
-missing_function	1	pg_get_acl
-missing_function	1	pg_get_function_arg_default
-missing_function	1	pg_get_viewdef
-missing_function	1	pg_sequence_parameters
 missing_function	1	textmultirange
 missing_function	1	unbounded_syntax_test1a
 missing_function	1	unbounded_syntax_test2a
@@ -450,6 +435,7 @@ refused_0a000	13	XMLPI is not supported by the postgresql language
 refused_0a000	12	A row constructor is not supported by the postgresql language
 refused_0a000	12	ALTER CONVERSION is not supported by the postgresql language
 refused_0a000	12	DROP INDEX CONCURRENTLY is not supported by the postgresql language
+refused_0a000	12	The function pg_get_indexdef(regclass) is not supported by the postgresql language
 refused_0a000	12	The index method hash is not supported by the postgresql language
 refused_0a000	12	The pattern V of to_char of a number is not supported by the postgresql language. Write the number with n, n, D, G, S, or MI, and other text in double quotes
 refused_0a000	12	WHERE CURRENT OF is not supported by the postgresql language
@@ -539,7 +525,7 @@ refused_0a000	6	An empty statement is not supported by the postgresql language
 refused_0a000	6	CREATE TYPE ATCOMP AS is not supported by the postgresql language
 refused_0a000	6	DROP CONVERSION is not supported by the postgresql language
 refused_0a000	6	The function brin_summarize_range(unknown, bigint) is not supported by the postgresql language
-refused_0a000	6	The function has_table_privilege(text, unknown, unknown) is not supported by the postgresql language
+refused_0a000	6	The function has_table_privilege(name, unknown, unknown) is not supported by the postgresql language
 refused_0a000	6	The function numrange(unknown, unknown) is not supported by the postgresql language
 refused_0a000	6	The function pg_notify(unknown, unknown) is not supported by the postgresql language
 refused_0a000	6	The function random(integer, integer) is not supported by the postgresql language
@@ -566,11 +552,13 @@ refused_0a000	5	The function date_trunc(unknown, timestamp with time zone, unkno
 refused_0a000	5	The function has_column_privilege(unknown, smallint, unknown) is not supported by the postgresql language
 refused_0a000	5	The function int4range(integer, integer, unknown) is not supported by the postgresql language
 refused_0a000	5	The function jsonb_delete(jsonb, unknown) is not supported by the postgresql language
+refused_0a000	5	The function obj_description(regclass, unknown) is not supported by the postgresql language
 refused_0a000	5	The function pg_column_size(jsonb) is not supported by the postgresql language
 refused_0a000	5	The function pg_lsn(numeric) is not supported by the postgresql language
 refused_0a000	5	The function phraseto_tsquery(unknown, unknown) is not supported by the postgresql language
 refused_0a000	5	The function random(bigint, bigint) is not supported by the postgresql language
 refused_0a000	5	The function regnamespace(unknown) is not supported by the postgresql language
+refused_0a000	5	The function satisfies_hash_partition(regclass, integer, integer, unknown) is not supported by the postgresql language
 refused_0a000	5	The function table_to_xmlschema(unknown, boolean, boolean, unknown) is not supported by the postgresql language
 refused_0a000	5	The function to_regnamespace(unknown) is not supported by the postgresql language
 refused_0a000	5	The function to_tsvector(json) is not supported by the postgresql language
@@ -598,6 +586,7 @@ refused_0a000	4	The function array_reverse(anyarray) is not supported by the pos
 refused_0a000	4	The function array_sample(anyarray, integer) is not supported by the postgresql language
 refused_0a000	4	The function array_sort(anyarray) is not supported by the postgresql language
 refused_0a000	4	The function array_sort(anyarray, boolean, boolean) is not supported by the postgresql language
+refused_0a000	4	The function enum_last(enum) is not supported by the postgresql language
 refused_0a000	4	The function has_column_privilege(unknown, unknown, unknown) is not supported by the postgresql language
 refused_0a000	4	The function json_array_length(unknown) is not supported by the postgresql language
 refused_0a000	4	The function json_to_tsvector(json, unknown) is not supported by the postgresql language
@@ -661,7 +650,9 @@ refused_0a000	3	IS TRUE is not supported by the postgresql language
 refused_0a000	3	The function array_fill(integer, anyarray, anyarray) is not supported by the postgresql language
 refused_0a000	3	The function array_positions(anyarray, unknown) is not supported by the postgresql language
 refused_0a000	3	The function array_replace(anyarray, unknown, unknown) is not supported by the postgresql language
+refused_0a000	3	The function col_description(regclass, integer) is not supported by the postgresql language
 refused_0a000	3	The function current_schemas(boolean) is not supported by the postgresql language
+refused_0a000	3	The function enum_range(enum) is not supported by the postgresql language
 refused_0a000	3	The function float8(bigint) is not supported by the postgresql language
 refused_0a000	3	The function gin_clean_pending_list(unknown) is not supported by the postgresql language
 refused_0a000	3	The function has_sequence_privilege(unknown, unknown, unknown) is not supported by the postgresql language
@@ -671,11 +662,12 @@ refused_0a000	3	The function json_extract_path_text(unknown, unknown, unknown) i
 refused_0a000	3	The function make_time(integer, integer, numeric) is not supported by the postgresql language
 refused_0a000	3	The function pg_advisory_unlock takes a lock of the session, which only a connection over the PostgreSQL protocol has
 refused_0a000	3	The function pg_advisory_unlock_all takes a lock of the session, which only a connection over the PostgreSQL protocol has
-refused_0a000	3	The function pg_get_viewdef(text, boolean) is not supported by the postgresql language
-refused_0a000	3	The function pg_index_column_has_property(text, integer, text) is not supported by the postgresql language
+refused_0a000	3	The function pg_get_viewdef(regclass, boolean) is not supported by the postgresql language
+refused_0a000	3	The function pg_index_column_has_property(regclass, integer, text) is not supported by the postgresql language
 refused_0a000	3	The function pg_restore_relation_stats(unknown, unknown, unknown, unknown, unknown, integer) is not supported by the postgresql language
 refused_0a000	3	The function pg_size_pretty(bigint) is not supported by the postgresql language
 refused_0a000	3	The function pg_stat_have_stats(unknown, integer, integer) is not supported by the postgresql language
+refused_0a000	3	The function pg_stat_reset_single_table_counters(regclass) is not supported by the postgresql language
 refused_0a000	3	The function pg_trigger_depth() is not supported by the postgresql language
 refused_0a000	3	The function regcollation(unknown) is not supported by the postgresql language
 refused_0a000	3	The function to_regoperator(unknown) is not supported by the postgresql language
@@ -767,10 +759,14 @@ refused_0a000	2	The TimeZone "..." is a POSIX rule with daylight saving time, wh
 refused_0a000	2	The function array_fill(integer, anyarray, unknown) is not supported by the postgresql language
 refused_0a000	2	The function array_fill(text, anyarray) is not supported by the postgresql language
 refused_0a000	2	The function array_fill(text, anyarray, anyarray) is not supported by the postgresql language
+refused_0a000	2	The function array_in(unknown, regtype, integer) is not supported by the postgresql language
 refused_0a000	2	The function array_positions(unknown, integer) is not supported by the postgresql language
 refused_0a000	2	The function array_shuffle(anyarray) is not supported by the postgresql language
 refused_0a000	2	The function array_sort(anyarray, boolean) is not supported by the postgresql language
 refused_0a000	2	The function cosd(integer) is not supported by the postgresql language
+refused_0a000	2	The function enum_first(enum) is not supported by the postgresql language
+refused_0a000	2	The function enum_range(enum, unknown) is not supported by the postgresql language
+refused_0a000	2	The function format_type(regtype, integer) is not supported by the postgresql language
 refused_0a000	2	The function gist_translate_cmptype_common(integer) is not supported by the postgresql language
 refused_0a000	2	The function has_column_privilege(integer, smallint, unknown) is not supported by the postgresql language
 refused_0a000	2	The function has_foreign_data_wrapper_privilege(unknown, unknown, unknown) is not supported by the postgresql language
@@ -792,8 +788,9 @@ refused_0a000	2	The function length(bytea) is not supported by the postgresql la
 refused_0a000	2	The function lo_export(integer, unknown) is not supported by the postgresql language
 refused_0a000	2	The function num_nonnulls(unknown) is not supported by the postgresql language
 refused_0a000	2	The function num_nulls(unknown) is not supported by the postgresql language
+refused_0a000	2	The function pg_basetype(regtype) is not supported by the postgresql language
 refused_0a000	2	The function pg_current_xact_id() is not supported by the postgresql language
-refused_0a000	2	The function pg_get_viewdef(text) is not supported by the postgresql language
+refused_0a000	2	The function pg_get_viewdef(regclass) is not supported by the postgresql language
 refused_0a000	2	The function pg_has_role(unknown, unknown, unknown) is not supported by the postgresql language
 refused_0a000	2	The function pg_input_error_info(text, unknown) is not supported by the postgresql language
 refused_0a000	2	The function pg_listening_channels() is not supported by the postgresql language
@@ -804,11 +801,13 @@ refused_0a000	2	The function pg_read_file(unknown, integer, integer) is not supp
 refused_0a000	2	The function pg_restore_relation_stats(unknown, unknown, unknown, unknown, unknown, integer, unknown, integer) is not supported by the postgresql language
 refused_0a000	2	The function pg_settings_get_flags(unknown) is not supported by the postgresql language
 refused_0a000	2	The function pg_size_pretty(numeric) is not supported by the postgresql language
+refused_0a000	2	The function pg_stat_get_backend_io(integer) is not supported by the postgresql language
 refused_0a000	2	The function pg_stat_reset() is not supported by the postgresql language
 refused_0a000	2	The function pg_visible_in_snapshot(unknown, unknown) is not supported by the postgresql language
 refused_0a000	2	The function plainto_tsquery(unknown) is not supported by the postgresql language
 refused_0a000	2	The function random_normal(integer, integer) is not supported by the postgresql language
 refused_0a000	2	The function row_security_active(unknown) is not supported by the postgresql language
+refused_0a000	2	The function satisfies_hash_partition(regclass, integer, integer, integer, text) is not supported by the postgresql language
 refused_0a000	2	The function schema_to_xml(unknown, boolean, boolean, unknown) is not supported by the postgresql language
 refused_0a000	2	The function schema_to_xmlschema(unknown, boolean, boolean, unknown) is not supported by the postgresql language
 refused_0a000	2	The function txid_current() is not supported by the postgresql language
@@ -1023,9 +1022,12 @@ refused_0a000	1	The function date_add(timestamp with time zone, interval, unknow
 refused_0a000	1	The function date_subtract(timestamp with time zone, interval) is not supported by the postgresql language
 refused_0a000	1	The function date_subtract(timestamp with time zone, interval, unknown) is not supported by the postgresql language
 refused_0a000	1	The function date_trunc(text, timestamp with time zone, unknown) is not supported by the postgresql language
+refused_0a000	1	The function enum_range(enum, enum) is not supported by the postgresql language
+refused_0a000	1	The function enum_range(unknown, enum) is not supported by the postgresql language
 refused_0a000	1	The function float8(integer) is not supported by the postgresql language
 refused_0a000	1	The function float8(smallint) is not supported by the postgresql language
 refused_0a000	1	The function float8send(double precision) is not supported by the postgresql language
+refused_0a000	1	The function format_type(regtype, unknown) is not supported by the postgresql language
 refused_0a000	1	The function generate_series(timestamp with time zone, timestamp with time zone, interval, unknown) is not supported by the postgresql language here: it retu...
 refused_0a000	1	The function has_column_privilege(integer, unknown, unknown) is not supported by the postgresql language
 refused_0a000	1	The function has_foreign_data_wrapper_privilege(unknown, unknown) is not supported by the postgresql language
@@ -1059,6 +1061,7 @@ refused_0a000	1	The function num_nonnulls(text, integer) is not supported by the
 refused_0a000	1	The function num_nulls(text) is not supported by the postgresql language
 refused_0a000	1	The function num_nulls(text, integer) is not supported by the postgresql language
 refused_0a000	1	The function numeric_inc(numeric) is not supported by the postgresql language
+refused_0a000	1	The function obj_description(regclass) is not supported by the postgresql language
 refused_0a000	1	The function parse_ident(text) is not supported by the postgresql language
 refused_0a000	1	The function pg_basetype(integer) is not supported by the postgresql language
 refused_0a000	1	The function pg_clear_relation_stats(unknown, unknown) is not supported by the postgresql language
@@ -1071,8 +1074,10 @@ refused_0a000	1	The function pg_control_system() is not supported by the postgre
 refused_0a000	1	The function pg_current_xact_id_if_assigned() is not supported by the postgresql language
 refused_0a000	1	The function pg_event_trigger_table_rewrite_oid() is not supported by the postgresql language
 refused_0a000	1	The function pg_get_acl(integer, integer, integer) is not supported by the postgresql language
+refused_0a000	1	The function pg_get_acl(regclass, integer, integer) is not supported by the postgresql language
 refused_0a000	1	The function pg_get_constraintdef(integer) is not supported by the postgresql language
 refused_0a000	1	The function pg_get_function_arg_default(integer, integer) is not supported by the postgresql language
+refused_0a000	1	The function pg_get_function_arg_default(regclass, integer) is not supported by the postgresql language
 refused_0a000	1	The function pg_get_function_arguments(integer) is not supported by the postgresql language
 refused_0a000	1	The function pg_get_function_identity_arguments(integer) is not supported by the postgresql language
 refused_0a000	1	The function pg_get_function_result(integer) is not supported by the postgresql language
@@ -1084,7 +1089,8 @@ refused_0a000	1	The function pg_get_sequence_data(unknown) is not supported by t
 refused_0a000	1	The function pg_get_statisticsobjdef(integer) is not supported by the postgresql language
 refused_0a000	1	The function pg_get_triggerdef(integer) is not supported by the postgresql language
 refused_0a000	1	The function pg_get_viewdef(integer) is not supported by the postgresql language
-refused_0a000	1	The function pg_index_has_property(text, text) is not supported by the postgresql language
+refused_0a000	1	The function pg_get_viewdef(regclass, integer) is not supported by the postgresql language
+refused_0a000	1	The function pg_index_has_property(regclass, text) is not supported by the postgresql language
 refused_0a000	1	The function pg_ls_archive_statusdir() is not supported by the postgresql language
 refused_0a000	1	The function pg_ls_dir(unknown) is not supported by the postgresql language
 refused_0a000	1	The function pg_ls_summariesdir() is not supported by the postgresql language
@@ -1097,16 +1103,16 @@ refused_0a000	1	The function pg_read_binary_file(unknown, boolean) is not suppor
 refused_0a000	1	The function pg_read_binary_file(unknown, integer, integer, boolean) is not supported by the postgresql language
 refused_0a000	1	The function pg_read_file(unknown, boolean) is not supported by the postgresql language
 refused_0a000	1	The function pg_read_file(unknown, integer, integer, boolean) is not supported by the postgresql language
-refused_0a000	1	The function pg_relation_size(text, unknown) is not supported by the postgresql language
+refused_0a000	1	The function pg_relation_size(regclass, unknown) is not supported by the postgresql language
 refused_0a000	1	The function pg_restore_relation_stats(unknown, unknown, unknown, unknown, unknown) is not supported by the postgresql language
 refused_0a000	1	The function pg_restore_relation_stats(unknown, unknown, unknown, unknown, unknown, integer, unknown, integer, unknown, real, unknown, integer, unknown, inte...
 refused_0a000	1	The function pg_restore_relation_stats(unknown, unknown, unknown, unknown, unknown, integer, unknown, real, unknown, integer, unknown, integer) is not suppor...
 refused_0a000	1	The function pg_restore_relation_stats(unknown, unknown, unknown, unknown, unknown, text, unknown, real, unknown, integer, unknown, integer) is not supported...
+refused_0a000	1	The function pg_sequence_parameters(regclass) is not supported by the postgresql language
 refused_0a000	1	The function pg_show_all_settings() is not supported by the postgresql language
 refused_0a000	1	The function pg_stat_clear_snapshot() is not supported by the postgresql language
 refused_0a000	1	The function pg_stat_file(unknown) is not supported by the postgresql language
 refused_0a000	1	The function pg_stat_get_backend_idset() is not supported by the postgresql language
-refused_0a000	1	The function pg_stat_get_backend_io(integer) is not supported by the postgresql language
 refused_0a000	1	The function pg_stat_get_backend_io(unknown) is not supported by the postgresql language
 refused_0a000	1	The function pg_stat_get_replication_slot(unknown) is not supported by the postgresql language
 refused_0a000	1	The function pg_stat_get_subscription_stats(unknown) is not supported by the postgresql language
@@ -1119,6 +1125,12 @@ refused_0a000	1	The function random_normal() is not supported by the postgresql 
 refused_0a000	1	The function random_normal(bigint, bigint) is not supported by the postgresql language
 refused_0a000	1	The function random_normal(integer, numeric) is not supported by the postgresql language
 refused_0a000	1	The function satisfies_hash_partition(integer, integer, integer, unknown) is not supported by the postgresql language
+refused_0a000	1	The function satisfies_hash_partition(regclass, integer, integer, integer) is not supported by the postgresql language
+refused_0a000	1	The function satisfies_hash_partition(regclass, integer, integer, integer, integer) is not supported by the postgresql language
+refused_0a000	1	The function satisfies_hash_partition(regclass, integer, integer, integer, text, json) is not supported by the postgresql language
+refused_0a000	1	The function satisfies_hash_partition(regclass, integer, integer, text) is not supported by the postgresql language
+refused_0a000	1	The function satisfies_hash_partition(regclass, integer, unknown, unknown) is not supported by the postgresql language
+refused_0a000	1	The function satisfies_hash_partition(regclass, unknown, integer, unknown) is not supported by the postgresql language
 refused_0a000	1	The function schema_to_xml_and_xmlschema(unknown, boolean, boolean, unknown) is not supported by the postgresql language
 refused_0a000	1	The function sind(integer) is not supported by the postgresql language
 refused_0a000	1	The function tand(integer) is not supported by the postgresql language
@@ -1176,10 +1188,10 @@ refused_0a000	1	numeric ^ numeric with an exponent above n is supported only whe
 refused_other	246	cursor "..." does not exist
 refused_other	70	index "..." does not exist
 refused_other	67	syntax error at or near "..." of jsonpath input
-refused_other	65	function does not exist
 refused_other	62	relation "..." does not exist
 refused_other	56	schema "..." does not exist
 refused_other	33	time zone "..." not recognized
+refused_other	15	function does not exist
 refused_other	11	missing FROM-clause entry for table "..."
 refused_other	11	syntax error at or near "..."
 refused_other	6	invalid input syntax for type timestamp with time zone: "..."

@@ -265,4 +265,32 @@ class RegressScriptTest {
     assertThat(RegressOrder.of("SELECT array_agg(a ORDER BY b) FROM t")).isNull();
     assertThat(RegressOrder.of("INSERT INTO t SELECT * FROM u ORDER BY 1")).isNull();
   }
+
+  private static String inputOrder(final String sql, final String... labels) {
+    return RegressTies.inputOrder(sql, RegressSql.tokens(sql), List.of(labels),
+        peeked -> new RegressSubject.Answer(List.of("a", "B"), List.of("int4", "int4"), List.of(), -1, null, null, false));
+  }
+
+  /** The query of a statement whose tied rows keep the order of the input (fork issue #635). */
+  @Test
+  void theTiedRowsOfAWindowAndOfDistinctOnTakeTheOrderOfTheInput() {
+    final String sorted = "(SELECT \"a\", \"B\" FROM (SELECT *, row_number() OVER () AS pgregress_row FROM ";
+    assertThat(inputOrder("SELECT lag(a) OVER (PARTITION BY b ORDER BY a DESC ROWS 1 PRECEDING) FROM s.t WHERE a > 1;", "lag"))
+        .isEqualTo("SELECT lag(a) OVER (PARTITION BY b ORDER BY a DESC ROWS 1 PRECEDING) FROM " + sorted
+            + "s.t) AS t ORDER BY b, a DESC, pgregress_row) AS t WHERE a > 1;");
+    assertThat(inputOrder("SELECT lag(a) OVER w FROM (SELECT 1 a) x WINDOW w AS (ORDER BY x.a)", "lag")).isEqualTo(
+        "SELECT lag(a) OVER w FROM " + sorted + "(SELECT 1 a) x) AS x ORDER BY x.a, pgregress_row) AS x WINDOW w AS (ORDER BY x.a)");
+    assertThat(inputOrder("SELECT * FROM (SELECT ntile(2) OVER (PARTITION BY a) FROM t) e", "ntile")).isEqualTo(
+        "SELECT * FROM (SELECT ntile(2) OVER (PARTITION BY a) FROM " + sorted + "t) AS t ORDER BY a, pgregress_row) AS t) e");
+    assertThat(inputOrder("SELECT DISTINCT ON (g) a, f(1, 3) g FROM t;", "a", "g")).isEqualTo(
+        "SELECT DISTINCT ON (\"g\") \"a\", \"g\" FROM (SELECT *, row_number() OVER () AS pgregress_row FROM (SELECT a, f(1, 3) g FROM t)"
+            + " AS pgregress_all) AS pgregress_numbered ORDER BY \"g\", pgregress_row");
+    for (final String other : List.of("SELECT a FROM t", "SELECT sum(a) OVER () FROM t", "SELECT lag(a) OVER (ORDER BY a) FROM t, u",
+        "SELECT lag(a) OVER (ORDER BY a) FROM t JOIN u USING (a)", "SELECT lag(sum(a)) OVER (ORDER BY b) FROM t GROUP BY b",
+        "SELECT lag(sum(a)) OVER (ORDER BY b) FROM t WHERE a > 0 GROUP BY b",
+        "SELECT lag(a) OVER (ORDER BY 1) FROM t", "SELECT nextval('s'), lag(a) OVER (ORDER BY a) FROM t",
+        "SELECT lag(a) OVER (ORDER BY a)", "SELECT DISTINCT ON (a) a FROM t ORDER BY a", "SELECT DISTINCT ON (a + 1) a FROM t",
+        "INSERT INTO t SELECT lag(a) OVER (ORDER BY a) FROM t"))
+      assertThat(inputOrder(other, "a")).as(other).isNull();
+  }
 }

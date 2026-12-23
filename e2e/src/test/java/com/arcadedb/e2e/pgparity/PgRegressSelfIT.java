@@ -26,6 +26,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.function.BiFunction;
@@ -44,7 +45,7 @@ class PgRegressSelfIT {
   private static final String FILE       = "self_test";
   private static final int    STATEMENTS = 27;
   private static final String RULES      = "self_test_rules";
-  private static final int    RULE_STATEMENTS = 150;
+  private static final int    RULE_STATEMENTS = 156;
   private static final String SETUP = "self_test_setup";
 
   private static RegressServer first;
@@ -258,6 +259,10 @@ class PgRegressSelfIT {
     // rows that tie in the order of a window
     assertThat(line(result, "tied_number").entry()).isEqualTo(RegressOutOfScope.TIED_ROWS);
     assertJudged(line(result, "own_number"));
+    // the values of a window or a DISTINCT ON that read the order of tied rows (fork issue #635); a count of them does not
+    for (final String part : List.of("tied_lag", "tied_named", "tied_distinct"))
+      assertThat(line(result, part).verdict()).as(RegressReport.line(line(result, part))).isEqualTo(RegressJudge.Verdict.TIED_ORDER);
+    assertThat(line(result, "tied_count").verdict()).isEqualTo(RegressJudge.Verdict.PASSED);
     // a write into a table that a publication lists, which PostgreSQL refuses here; what comes before and a read are judged
     assertJudged(line(result, "INSERT INTO published"));
     assertBlocked(line(result, "UPDATE published"), "a publication");
@@ -354,6 +359,22 @@ class PgRegressSelfIT {
 
     assertThat(line(result, "planted_read").verdict()).as(RegressReport.line(line(result, "planted_read")))
         .isEqualTo(RegressJudge.Verdict.WRONG);
+  }
+
+  /** A wrong answer of a query whose rows tie is still wrong when no order of the tied rows that the harness asks for gives it (fork issue #635). */
+  @Test
+  void aPlantedWrongRowOfAQueryWithTiesIsStillWrong() throws Exception {
+    final RegressRun.FileResult result = run(RULES, RULE_STATEMENTS, () -> new Planted(new RegressPostgresSubject(third), "tied_lag",
+        (real, send) -> {
+          final RegressSubject.Answer answer = real.execute(send, () -> "");
+          final List<List<Object>> rows = new ArrayList<>(answer.rows());
+          rows.set(0, List.of(99, 99));
+          return new RegressSubject.Answer(answer.columns(), answer.types(), rows, answer.affected(), null, null, false);
+        }));
+
+    final RegressRun.Line planted = line(result, "tied_lag");
+    assertThat(planted.verdict()).as(RegressReport.line(planted)).isEqualTo(RegressJudge.Verdict.WRONG);
+    onlyPassedOrOutOfScope(result.lines.stream().filter(each -> each != planted).toList());
   }
 
   private static RegressRun.Line startingWith(final RegressRun.FileResult result, final String word) {

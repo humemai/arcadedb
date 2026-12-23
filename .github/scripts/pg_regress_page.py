@@ -31,7 +31,7 @@ Fork only (humemai/arcadedb, PostgreSQL-style SQL prototype, fork issue #120).
 RUN_DIRECTORY holds the two sides of one run: e2e/target/pgregress, or the artifact `pgregress-results` of a CI run. Its
 folder `arcadedb` gives the counts. Its folder `postgresql`, the run with PostgreSQL on both sides, has to hold only passed and
 out of scope, or `collect` fails. The only statements that the result directory and the page copy from PostgreSQL's files are
-the wrong ones; ATTRIBUTIONS.md names both, with the licence.
+the wrong ones and those that differ in the order of tied rows; ATTRIBUTIONS.md names them, with the licence.
 
 A wrong statement gets the cause of the first rule of causes.tsv that matches it, so a new run is grouped by the same rules,
 and a statement that no rule matches makes `check` fail.
@@ -51,12 +51,13 @@ PAGE = ROOT / "docs/postgresql-regression.md"
 FORK = "https://github.com/humemai/arcadedb"
 SOURCES = "https://github.com/postgres/postgres/blob/REL_18_7/src/test/regress/sql"
 
-VERDICTS = ("passed", "refused_0a000", "refused_other", "wrong", "blocked", "out_of_scope")
+VERDICTS = ("passed", "refused_0a000", "refused_other", "wrong", "tied_order", "blocked", "out_of_scope")
 TITLES = {
     "passed": "passed",
     "refused_0a000": "refused, `0A000`",
     "refused_other": "refused, other code",
     "wrong": "wrong",
+    "tied_order": "tied order",
     "blocked": "blocked",
     "out_of_scope": "out of scope",
 }
@@ -182,8 +183,8 @@ def both_sides(run):
     """The counts of the run with PostgreSQL on both sides, which may hold only passed and out of scope."""
     tables = summary_tables((run / "summary.md").read_text(encoding="utf-8"))
     counts, commands = tables[0], tables[2]
-    total = dict(zip(("statements", *VERDICTS), (int(cell) for cell in counts[-1][1:8])))
-    other = sum(total[key] for key in ("refused_0a000", "refused_other", "wrong", "blocked"))
+    total = dict(zip(("statements", *VERDICTS), (int(cell) for cell in counts[-1][1:len(VERDICTS) + 2])))
+    other = sum(total[key] for key in ("refused_0a000", "refused_other", "wrong", "tied_order", "blocked"))
     failed = [row[0] for row in commands[1:] if row[5]]
     if other or failed:
         fail(f"PostgreSQL on both sides: {other} statements neither passed nor out of scope, files that failed: {failed}")
@@ -216,7 +217,7 @@ def collect(root):
     commands = {row[0].strip("`"): row for row in commands_table[1:]}
 
     compiled = rules()
-    files, wrong, reasons, entries, library = [], [], collections.Counter(), collections.Counter(), []
+    files, wrong, tied, reasons, entries, library = [], [], [], collections.Counter(), collections.Counter(), []
     for name, row in commands.items():
         entry = {"file": name, "psql_commands": int(row[1]), "not_sent": int(row[2]), "failure": row[5]}
         if entry["failure"]:
@@ -236,6 +237,8 @@ def collect(root):
                 wrong.append({"file": name, "line": int(line["line"]), "postgresql_sqlstate": line["postgresql_sqlstate"],
                               "tested_sqlstate": line["tested_sqlstate"], "cause": cause_of(line, compiled),
                               "statement": printable(line["statement"])})
+            elif verdict == "tied_order":
+                tied.append({"file": name, "line": int(line["line"]), "statement": printable(line["statement"])})
             elif verdict in ("refused_0a000", "refused_other", "blocked"):
                 reasons[(verdict, reason_of(verdict, line["reason"]))] += 1
             elif verdict == "out_of_scope":
@@ -269,6 +272,8 @@ def collect(root):
     order = {record["file"]: position for position, record in enumerate(files)}
     write_table(RESULT / "wrong.tsv", ("file", "line", "postgresql_sqlstate", "tested_sqlstate", "cause", "statement"),
                 sorted(wrong, key=lambda row: (order[row["file"]], row["line"], row["postgresql_sqlstate"])), STATEMENT_NOTICE)
+    write_table(RESULT / "tied_order.tsv", ("file", "line", "statement"),
+                sorted(tied, key=lambda row: (order[row["file"]], row["line"])), STATEMENT_NOTICE)
     write_table(RESULT / "reasons.tsv", ("kind", "statements", "reason"),
                 [{"kind": kind, "statements": count, "reason": reason}
                  for (kind, reason), count in sorted(reasons.items(), key=lambda item: (item[0][0], -item[1], item[0][1]))])
@@ -315,6 +320,7 @@ def load():
         for key in COUNT_COLUMNS:
             record[key] = int(record[key])
     wrong = read_table(RESULT / "wrong.tsv")
+    tied = read_table(RESULT / "tied_order.tsv")
     reasons = read_table(RESULT / "reasons.tsv")
     entries = read_table(RESULT / "out_of_scope.tsv")
     library = read_table(RESULT / "c_library.tsv")
@@ -323,7 +329,7 @@ def load():
         known = causes.setdefault(row["cause"], (row["issue"], row["title"]))
         if row["issue"] != "-" and known == ("-", "-"):
             causes[row["cause"]] = (row["issue"], row["title"])
-    return about, files, wrong, reasons, entries, causes, library
+    return about, files, wrong, tied, reasons, entries, causes, library
 
 
 def shown(statement):
@@ -339,7 +345,7 @@ def shown(statement):
     return ticks + pad + text.replace("|", "\\|") + pad + ticks
 
 
-def problems(files, wrong, reasons, entries, causes):
+def problems(files, wrong, tied, reasons, entries, causes):
     """Where the result does not add up."""
     found = []
     for record in files:
@@ -352,6 +358,8 @@ def problems(files, wrong, reasons, entries, causes):
             found.append(f"{record['file']}: the list of wrong statements does not have {record['wrong']} lines")
     if listed:
         found.append("wrong statements of files that have no row: " + ", ".join(sorted(listed)))
+    if collections.Counter(row["file"] for row in tied) != +collections.Counter({record["file"]: record["tied_order"] for record in files}):
+        found.append("tied order: the list of statements is not the one of the counts")
     for kind in ("refused_0a000", "refused_other", "blocked"):
         grouped = sum(int(row["statements"]) for row in reasons if row["kind"] == kind)
         total = sum(record[kind] for record in files)
@@ -381,7 +389,7 @@ def reason_table(out, reasons, kind, total, column):
 
 
 def render():
-    about, files, wrong, reasons, entries, causes, library = load()
+    about, files, wrong, tied, reasons, entries, causes, library = load()
     total = {key: sum(record[key] for record in files) for key in COUNT_COLUMNS}
     finished = [record for record in files if not record["failure"]]
     unfinished = [record for record in files if record["failure"]]
@@ -419,9 +427,11 @@ def render():
                "| refused | an error where PostgreSQL succeeds, or `0A000` where PostgreSQL raises another error |\n"
                "| wrong | another result or other table contents, success where PostgreSQL raises an error, another code than "
                "PostgreSQL (`0A000` aside), a crash, or a timeout |\n"
+               "| tied order | other values than PostgreSQL, only because rows that tie in a sort come in another order, which SQL does "
+               "not fix |\n"
                "| blocked | not judged: the two sides cannot be made to agree on what the statement uses or depends on |\n"
                "| out of scope | one of the entries of a closed list |\n\n")
-    judged = sum(total[key] for key in ("passed", "refused_0a000", "refused_other", "wrong"))
+    judged = sum(total[key] for key in ("passed", "refused_0a000", "refused_other", "wrong", "tied_order"))
     out.append(f"{number(judged)} statements were judged, and {number(total['on_copied_table'])} of them on a table that the "
                "harness had copied from PostgreSQL into ArcadeDB through the engine's own API. "
                f"{number(total['psql_commands'])} `psql` commands never reach a server and are not statements, and "
@@ -464,6 +474,17 @@ def render():
             place = f"[{row['file']}:{row['line']}]({SOURCES}/{row['file']}.sql#L{row['line']})"
             out.append(f"| {place} | {row['postgresql_sqlstate']} / {row['tested_sqlstate']} | {shown(row['statement'])} |\n")
         out.append("\n</details>\n\n")
+
+    out.append("## Statements that differ in the order of tied rows\n\nSQL does not fix the order of rows that tie in a sort, and "
+               "PostgreSQL's own sort does not keep the order of the input. A window function or `DISTINCT ON` that reads this order "
+               "then gives other values. Each statement here was run once more on PostgreSQL with its tied rows in the order of the "
+               f"input, and gave the answer of `postgresql`. They are {number(len(tied))} statements, and they do not count as wrong.\n\n")
+    if tied:
+        out.append("| file and line | statement |\n| --- | --- |\n")
+        for row in tied:
+            place = f"[{row['file']}:{row['line']}]({SOURCES}/{row['file']}.sql#L{row['line']})"
+            out.append(f"| {place} | {shown(row['statement'])} |\n")
+        out.append("\n")
 
     out.append("## Why statements are refused\n\nThe messages are the language's own, with names, values, and numbers taken "
                "out.\n\n### With `0A000`\n\n")
@@ -528,8 +549,8 @@ def render():
 
 
 def check():
-    _, files, wrong, reasons, entries, causes, _ = load()
-    found = problems(files, wrong, reasons, entries, causes)
+    _, files, wrong, tied, reasons, entries, causes, _ = load()
+    found = problems(files, wrong, tied, reasons, entries, causes)
     # here, because pull requests run this check and only the full suite runs the lint job
     for path in sorted(RESULT.glob("*.tsv")):
         for position, line in enumerate(path.read_text(encoding="utf-8").split("\n"), start=1):

@@ -42,6 +42,7 @@ final class RegressReport {
       new Count("refused, `0A000`", result -> refused(result, true)),
       new Count("refused, other code", result -> refused(result, false)),
       new Count("wrong", result -> result.count(RegressJudge.Verdict.WRONG)),
+      new Count("tied order", result -> result.count(RegressJudge.Verdict.TIED_ORDER)),
       new Count("blocked", result -> result.count(RegressJudge.Verdict.BLOCKED)),
       new Count("out of scope", result -> result.count(RegressJudge.Verdict.OUT_OF_SCOPE)),
       new Count("judged on a copied table", result -> result.lines.stream().filter(RegressRun.Line::onCopy).count()));
