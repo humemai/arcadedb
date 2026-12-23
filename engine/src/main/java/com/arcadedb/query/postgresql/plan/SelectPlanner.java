@@ -179,7 +179,6 @@ public class SelectPlanner {
     this.reads = reads;
   }
 
-  /** A planner for a query inside this one that reads columns of the query around it through {@code outer}. */
   /** The kept rows of a name in {@code FROM}, which go to a temporary file when they are over the cap. */
   private MaterializedSource.Materialization keptSource(final QueryPlan plan, final String holder) {
     final MaterializedSource.Materialization kept = materialization(plan, holder);
@@ -191,6 +190,7 @@ public class SelectPlanner {
     return new MaterializedSource.Materialization(plan, joinMemoryCap, holder, parameters.temporaryFiles());
   }
 
+  /** A planner for a query inside this one that reads columns of the query around it through {@code outer}. */
   private SelectPlanner inside(final ExpressionCompiler.Scope outer) {
     return new SelectPlanner(database, catalog, parameters, joinMemoryCap, ctes, outer, reads);
   }

@@ -559,7 +559,7 @@ final class WindowStage {
       default: {
         if (frame == null || frame.isDefault() || running) {
           // an aggregate over the rows from the start of the partition to the last peer of the current row (or to the current one)
-          final SelectPlan.Accumulator accumulator = SelectPlan.Accumulator.create(call.aggregate());
+          final SelectPlan.Accumulator accumulator = SelectPlan.Accumulator.create(call.aggregate(), null);
           int p = 0;
           while (p < m) {
             final int end = frameEnd[p];
@@ -574,7 +574,7 @@ final class WindowStage {
           // any other frame: the aggregate of the rows of the frame of each row
           for (int p = 0; p < m; p++) {
             final int[] range = frameOf(frame, offsets, p, m, first, last, group, bounds, keys);
-            final SelectPlan.Accumulator accumulator = SelectPlan.Accumulator.create(call.aggregate());
+            final SelectPlan.Accumulator accumulator = SelectPlan.Accumulator.create(call.aggregate(), null);
             for (int q = range[0]; q <= range[1]; q++)
               if (!excluded(frame, p, q, first, last))
                 accumulator.addRow(call.aggregate(), input.get(rows[q]), null);

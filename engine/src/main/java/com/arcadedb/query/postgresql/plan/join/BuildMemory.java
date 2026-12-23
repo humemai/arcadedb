@@ -18,12 +18,17 @@
  */
 package com.arcadedb.query.postgresql.plan.join;
 
+import com.arcadedb.query.postgresql.eval.Json;
+import com.arcadedb.query.postgresql.eval.Jsonb;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 
+import java.lang.reflect.Array;
 import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
+import java.util.List;
+import java.util.Map;
 
 /**
  * The memory cap of the rows a join keeps while it runs: the build side of a hash join and the right side of a nested loop. Each
@@ -213,7 +218,8 @@ public final class BuildMemory {
     return bytes;
   }
 
-  private static long sizeOf(final Object value) {
+  /** The estimated size in bytes of one value: a list, a map, and an array count what they hold. */
+  public static long sizeOf(final Object value) {
     if (value == null)
       return 0;
     if (value instanceof String text)
@@ -228,6 +234,29 @@ public final class BuildMemory {
       return 48;
     if (value instanceof OffsetDateTime)
       return 64;
+    if (value instanceof List<?> list) {
+      long bytes = 40;
+      for (final Object item : list)
+        bytes += 8 + sizeOf(item);
+      return bytes;
+    }
+    if (value instanceof Map<?, ?> map) {
+      long bytes = 64;
+      for (final Map.Entry<?, ?> entry : map.entrySet())
+        bytes += 48 + sizeOf(entry.getKey()) + sizeOf(entry.getValue());
+      return bytes;
+    }
+    if (value instanceof Json.Value json)
+      return 56 + 2L * json.text().length();
+    if (value instanceof Jsonb.Scalar scalar)
+      return 16 + sizeOf(scalar.value());
+    if (value instanceof byte[] bytes)
+      return 16 + bytes.length;
+    if (value instanceof float[] vector)
+      return 16 + 4L * vector.length;
+    // another array is read as a list of numbers
+    if (value.getClass().isArray())
+      return 40 + 80L * Array.getLength(value);
     return 256;
   }
 }

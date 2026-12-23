@@ -30,6 +30,7 @@ import com.arcadedb.query.postgresql.plan.join.SplitFiles;
 import com.arcadedb.query.sql.executor.ResultInternal;
 
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -175,57 +176,62 @@ final class SetOperationPlan implements QueryPlan {
         : BuildMemory.ofAnswer(capBytes, "the answer of a set operation", "the rows of an answer are kept in memory until the last "
             + "one is ready; return fewer rows with a LIMIT inside the operands or a WHERE condition, or raise the cap with the "
             + "JVM property " + BuildMemory.CAP_PROPERTY + " (MiB)");
-    final List<Object[]> out = new ArrayList<>();
+    final List<Object[]> kept = new ArrayList<>();
     final Consumer<Object[]> keep = row -> {
       answer.charge(row);
-      out.add(row);
+      kept.add(row);
     };
     if (streams()) {
       forEachRow(memory, keep);
-      return out;
+      return kept;
     }
-    combine(keep);
-
-    out.sort((a, b) -> {
-      for (final SelectPlan.SortKey key : sortKeys) {
-        final int order = key.ordering().compare(a[key.position()], b[key.position()]);
-        if (order != 0)
-          return order;
-      }
-      return 0;
-    });
 
     final Long limitValue = count(limit, "LIMIT", "2201W");
     final Long offsetValue = count(offset, "OFFSET", "2201X");
-    final int from = (int) Math.min(offsetValue == null ? 0L : offsetValue, (long) out.size());
+    final long skip = offsetValue == null ? 0L : offsetValue;
+    final Comparator<Object[]> order = (a, b) -> SelectPlan.compareKeys(sortKeys, a, b);
+    final List<Object[]> out;
+    if (limitValue != null && limitValue <= SelectPlan.FirstRows.MOST - skip) {
+      final SelectPlan.FirstRows first = new SelectPlan.FirstRows((int) (skip + limitValue), answer, order);
+      combine(first::add);
+      out = first.sorted();
+    } else {
+      combine(keep);
+      kept.sort(order);
+      out = kept;
+    }
+    final int from = (int) Math.min(skip, (long) out.size());
     final int to = limitValue == null || limitValue >= out.size() - from ? out.size() : from + (int) (long) limitValue;
     return from == 0 && to == out.size() ? out : new ArrayList<>(out.subList(from, to));
   }
 
   /** The rows of the operation, before its sort, offset and limit. The left operand runs first. */
   private void combine(final Consumer<Object[]> sink) {
-    final BuildMemory lists = newMemory();
     if (kind == SetOperationStatement.Kind.UNION) {
       if (all) {
-        feed(left, leftTypes, lists, sink);
-        feed(right, rightTypes, lists, sink);
+        concatenate(false, sink);
         return;
       }
       final Combination union = new Combination(0);
-      feed(left, leftTypes, lists, row -> union.left(row, sink));
-      feed(right, rightTypes, lists, row -> union.left(row, sink));
+      concatenate(true, row -> union.left(row, sink));
       union.finish(sink);
       return;
     }
     // the right operand is counted first, and the left one runs before it, so its rows wait
     try (final RowStore first = new RowStore(files, newMemory())) {
-      feed(left, leftTypes, lists, first::add);
+      feed(left, leftTypes, false, first::add);
       first.finish();
       final Combination combination = new Combination(0);
-      feed(right, rightTypes, lists, combination::right);
+      feed(right, rightTypes, false, combination::right);
       first.read().forEachRemaining(row -> combination.left(row, sink));
       combination.finish(sink);
     }
+  }
+
+  /** Gives the rows of the left operand, then those of the right one. */
+  private void concatenate(final boolean distinctLater, final Consumer<Object[]> sink) {
+    feed(left, leftTypes, distinctLater, sink);
+    feed(right, rightTypes, distinctLater, sink);
   }
 
   private BuildMemory newMemory() {
@@ -239,17 +245,24 @@ final class SetOperationPlan implements QueryPlan {
    * Gives the rows of an operand with every value in the result type of its column; the arrays are the operand's own, so it is
    * done in place.
    *
-   * @param lists what an operand that needs all of its rows first charges them to
+   * @param distinctLater whether the caller drops the duplicates of all rows: a {@code UNION} as the operand then gives its rows
+   *                      as they are, so that a chain of them keeps its different rows once and not once for each {@code UNION}
    */
-  private void feed(final QueryPlan side, final List<PgType> from, final BuildMemory lists, final Consumer<Object[]> sink) {
+  private void feed(final QueryPlan side, final List<PgType> from, final boolean distinctLater, final Consumer<Object[]> sink) {
     boolean same = true;
     for (int i = 0; i < from.size(); i++)
       same &= from.get(i) == types.get(i);
-    side.forEachRow(lists, same ? sink : row -> {
+    final Consumer<Object[]> target = same ? sink : row -> {
       for (int i = 0; i < row.length; i++)
         row[i] = SetTypes.convert(row[i], from.get(i), types.get(i));
       sink.accept(row);
-    });
+    };
+    if (distinctLater && side instanceof SetOperationPlan inner && inner.kind == SetOperationStatement.Kind.UNION
+        && inner.sortKeys.isEmpty() && inner.limit == null && inner.offset == null)
+      inner.concatenate(true, target);
+    else
+      // an operand that needs all of its rows first charges them to this
+      side.forEachRow(newMemory(), target);
   }
 
   /**

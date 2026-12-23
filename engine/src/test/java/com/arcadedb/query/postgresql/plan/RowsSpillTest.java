@@ -213,6 +213,57 @@ class RowsSpillTest extends TestHelper {
     assertThat(run("SELECT count(*) FROM (" + wide + " UNION ALL " + wide + ") d", SMALL).rows).containsExactly("[1000]|");
   }
 
+  /** A chain of UNIONs keeps its different rows once: eight of them open as many files as one over the same rows. */
+  @Test
+  void aChainOfUnionsKeepsItsRowsOnce() {
+    final Run one = run("SELECT id FROM a UNION SELECT id FROM b", TINY);
+    assertThat(one.written).isPositive();
+    final String chain = "SELECT id FROM a UNION SELECT id FROM b UNION ALL SELECT id FROM a UNION (SELECT id FROM b UNION SELECT id FROM a)"
+        + " UNION SELECT id FROM b UNION SELECT id FROM a UNION SELECT id FROM b UNION SELECT id FROM a";
+    same(chain);
+    final Run all = run(chain, TINY);
+    assertThat(all.rows).isEqualTo(one.rows);
+    assertThat(all.mostOpen).isEqualTo(one.mostOpen);
+    // a UNION ALL after the UNION keeps its duplicates, and the types are converted at each step
+    same("SELECT id FROM b UNION SELECT id FROM b UNION ALL SELECT id FROM a");
+    same("SELECT k FROM a UNION SELECT k FROM b UNION SELECT n FROM a UNION SELECT f FROM b");
+    // a LIMIT inside belongs to its own UNION
+    same("(SELECT id FROM a UNION SELECT id FROM a ORDER BY 1 LIMIT 7) UNION SELECT id FROM b");
+  }
+
+  /** With ORDER BY and LIMIT only the wanted rows of the answer are kept. */
+  @Test
+  void aSortedSetOperationKeepsTheWantedRows() {
+    final String wide = "SELECT repeat('x', 100000) || x AS w FROM generate_series(1000, 1500) x";
+    final Run first = run(wide + " UNION " + wide + " ORDER BY w LIMIT 2 OFFSET 1", SMALL);
+    assertThat(first.rows).hasSize(2);
+    assertThat(first.rows.get(0)).endsWith("x1001]|");
+    assertThat(first.rows.get(1)).endsWith("x1002]|");
+    assertThat(run("SELECT id FROM a UNION SELECT id FROM b ORDER BY 1 LIMIT 0", TINY).rows).isEmpty();
+    refused("SELECT id FROM a UNION SELECT id FROM b ORDER BY 1 LIMIT -1", TINY, "2201W", "LIMIT must not be negative");
+  }
+
+  /** Each operand that needs all of its rows first has the cap for itself. */
+  @Test
+  void twoOperandsThatEachFit() {
+    final String half = "SELECT DISTINCT id FROM a WHERE id < 35";
+    assertThat(run(half + " UNION ALL " + half, TINY).rows).hasSize(70);
+    refused("SELECT DISTINCT id FROM a UNION ALL " + half, TINY, "53200", "a UNION set operation holds more than");
+  }
+
+  /** What an aggregate collects from rows in files has the limit of an answer, and only its different values count with DISTINCT. */
+  @Test
+  void whatAnAggregateCollectsHasALimit() {
+    final String wide = "(SELECT repeat('x', 100000) || x AS w, x FROM generate_series(1, 500) x) d";
+    for (final String aggregate : new String[] { "array_agg(w)", "string_agg(w, ',')", "jsonb_agg(w)", "json_agg(w)", "count(DISTINCT w)",
+        "string_agg(DISTINCT w, ',')", "jsonb_object_agg(x, w)", "json_object_agg(x, w)" })
+      refused("SELECT " + aggregate + " FROM " + wide, SMALL, "53200", "an aggregate that collects values");
+    // lists that fit one by one are an answer that does not
+    refused("SELECT array_agg(w) FROM " + wide + " GROUP BY x", SMALL, "53200", "holds more than");
+    assertThat(run("SELECT max(w), count(*) FROM " + wide, SMALL).rows).hasSize(1);
+    assertThat(run("SELECT count(DISTINCT left(w, 50000)) FROM " + wide + ", generate_series(1, 5)", SMALL).rows).containsExactly("[1]|");
+  }
+
   @Test
   void whatStillCannotBeWritten() {
     refused("SELECT * FROM (SELECT DISTINCT id FROM a) d", TINY, "53200", "a derived table holds more than");
