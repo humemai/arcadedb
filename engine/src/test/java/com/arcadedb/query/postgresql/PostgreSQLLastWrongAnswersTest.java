@@ -100,6 +100,9 @@ class PostgreSQLLastWrongAnswersTest extends TestHelper {
     refused("SELECT ('[1,2]'::jsonb)[true]", "42804");
     assertThat(one("SELECT (('[1,2]'::jsonb)['1'])::text")).isEqualTo("2");
     refused("SELECT ('{}'::int[])[1][2][3][4][5][6][7]", "54000");
+    assertThatThrownBy(() -> one("SELECT ('{}'::int[])[1][2][3][4][5][6][7][8]")).hasMessageContaining("dimensions (8)");
+    // a jsonb value has no such limit
+    assertThat(one("SELECT ('[[[[[[[7]]]]]]]'::jsonb)[0][0][0][0][0][0][0]::text")).isEqualTo("7");
   }
 
   @Test
@@ -111,6 +114,9 @@ class PostgreSQLLastWrongAnswersTest extends TestHelper {
     assertThat(one("SELECT array_remove('{1,2}', 2.5)::text")).isEqualTo("{1,2}");
     refused("SELECT array_remove('{{1,2,2},{1,4,3}}', 2)", "0A000");
     refused("SELECT array_remove('nope', 2)", "22P02");
+    assertThat(one("SELECT array_cat('{1,2}', ARRAY[3])::text")).isEqualTo("{1,2,3}");
+    assertThat(one("SELECT array_cat(ARRAY[3], '{1,2}')::text")).isEqualTo("{3,1,2}");
+    assertThat(one("SELECT array_cat('{1,2}', '{3}')::text")).isEqualTo("{1,2,3}");
   }
 
   @Test
@@ -118,7 +124,9 @@ class PostgreSQLLastWrongAnswersTest extends TestHelper {
     refused("CREATE VIEW v AS SELECT 1 INTO t9", "0A000");
     refused("CREATE VIEW v AS (SELECT 1 INTO t9)", "0A000");
     refused("CREATE VIEW v AS WITH w AS (SELECT 1) SELECT * INTO t9 FROM w", "0A000");
+    refused("CREATE VIEW v AS SELECT 1 INTO t9 UNION SELECT 2", "0A000");
     refused("CREATE VIEW v AS SELECT 1 UNION SELECT 2 INTO t9", "42601");
+    refused("CREATE VIEW v AS VALUES ((SELECT 1 INTO t9))", "42601");
     refused("CREATE VIEW v AS SELECT * FROM (SELECT 1 INTO t9) s", "42601");
   }
 

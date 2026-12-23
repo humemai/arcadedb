@@ -163,6 +163,8 @@ public final class ExpressionCompiler {
 
   private final Scope      scope;
   private final Parameters parameters;
+  /** The root of the last chain of more than 6 subscripts, whose number has been checked. */
+  private Expression longSubscriptRoot;
 
   public ExpressionCompiler(final Scope scope, final Parameters parameters) {
     this.scope = scope;
@@ -1053,9 +1055,13 @@ public final class ExpressionCompiler {
       subscripts++;
       root = inner.base();
     }
-    if (subscripts > 6 && compile(root).type() == PgType.ARRAY)
-      throw new PostgreSQLEvaluationException("54000",
-          "number of array dimensions (" + subscripts + ") exceeds the maximum allowed (6)");
+    if (subscripts > 6 && root != longSubscriptRoot) {
+      // the outermost subscript looks at the root once for all the ones below it
+      longSubscriptRoot = root;
+      if (compile(root).type() == PgType.ARRAY)
+        throw new PostgreSQLEvaluationException("54000",
+            "number of array dimensions (" + subscripts + ") exceeds the maximum allowed (6)");
+    }
     final Evaluable base = compile(e.base());
     if (e.slice())
       return slice(e, base);
@@ -1594,10 +1600,16 @@ public final class ExpressionCompiler {
 
   /**
    * The array argument of an array function. A literal beside an element of a known type is an array of that type, as PostgreSQL
-   * resolves {@code anycompatiblearray}.
+   * resolves {@code anycompatiblearray}; the first literal of {@code array_cat} is one of the type of the second array, and of
+   * {@code text} beside another literal.
    */
   private static Evaluable literalArray(final String name, final Evaluable[] args, final int arrayAt) {
     final Evaluable array = args[arrayAt];
+    if (array.type() == PgType.UNKNOWN && args.length == 2 && name.equals("array_cat")) {
+      final PgType item = args[1].type() == PgType.UNKNOWN ? PgType.TEXT
+          : args[1].type() == PgType.ARRAY ? ValueInput.elementType(args[1].typeName()) : null;
+      return item == null ? array : arrayOfUntyped(array, item);
+    }
     if (array.type() == PgType.UNKNOWN && args.length >= 2 && (name.equals("array_append") || name.equals("array_prepend")
         || name.equals("array_remove") || name.equals("array_position"))) {
       final PgType item = args[1 - arrayAt].type();
@@ -1731,7 +1743,7 @@ public final class ExpressionCompiler {
     case "array_cat": {
       if (args.length != 2)
         throw PostgreSQLEvaluationException.noFunction(name, types(args));
-      final Evaluable other = args[1].type() == PgType.UNKNOWN ? require(args[1], PgType.ARRAY, name, args) : args[1];
+      final Evaluable other = args[1].type() == PgType.UNKNOWN ? arrayOfUntyped(args[1], element) : args[1];
       if (other.type() != PgType.ARRAY || ValueInput.elementType(other.typeName()) != element)
         throw PostgreSQLEvaluationException.noFunction(name, types(args));
       return new Evaluable.Node(PgType.ARRAY, arrayType, row -> {

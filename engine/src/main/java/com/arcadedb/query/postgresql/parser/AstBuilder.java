@@ -439,8 +439,8 @@ final class AstBuilder {
     if (node instanceof SimpleSelectContext select && select.intoClause() != null)
       throw new PostgreSQLFeatureNotSupportedException("views must not contain SELECT INTO",
           "Write the query of the view without INTO, or make a table with CREATE TABLE name AS SELECT ...");
-    // the first operand of each node on the way down is the only place where PostgreSQL takes an INTO
-    if (node instanceof SimpleSelectContext)
+    // the first operand of each node on the way down is the only place where PostgreSQL takes an INTO; not one in an expression
+    if (node instanceof SimpleSelectContext || node instanceof ValuesQueryContext)
       return;
     for (int i = 0; i < node.getChildCount(); i++)
       if (node.getChild(i) instanceof ParserRuleContext child && !(child instanceof WithClauseContext)) {

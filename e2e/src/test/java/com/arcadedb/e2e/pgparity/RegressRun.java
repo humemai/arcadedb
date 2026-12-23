@@ -88,7 +88,8 @@ final class RegressRun {
     final Set<String> refusedSetupDefinitions = new HashSet<>();
     /**
      * The tables and functions that a {@code CREATE} statement makes on PostgreSQL and that the language did not carry out, with that
-     * statement: PostgreSQL refuses to alter a table whose row type one of them uses (fork issue #704).
+     * statement: PostgreSQL refuses to alter a table whose row type one of them uses (fork issue #704), and the copy of such a table
+     * lacks what the statement was refused for (fork issue #559).
      */
     final Map<String, String> unmade = new LinkedHashMap<>();
     /**
@@ -331,6 +332,7 @@ final class RegressRun {
     final Map<String, String> setupsBefore = new LinkedHashMap<>(result.refusedSetups);
     final Map<String, RegressDatabase.Table> before = database.tables();
     final Map<String, RegressDatabase.OtherRelation> others = database.others();
+    final Map<String, RegressDatabase.OtherRelation> indexes = database.indexes();
     RegressOutOfScope.Entry entry = outOfScope.match(sql, catalogRelations, serverFunctions);
     final String word = RegressSql.firstWord(tokens);
 
@@ -474,7 +476,8 @@ final class RegressRun {
               new Line(file, send.line(), judgement.verdict(), serverState, state, judgement.reason(), "", onCopy, sql));
       }
     }
-    noteNotCarriedOut(send, tokens, word, expected, result, others, database.others(), database, subject);
+    noteNotCarriedOut(send, tokens, word, expected, result, both(others, indexes), both(database.others(), database.indexes()),
+        database, subject);
     // the transaction block has ended: its cursors are closed
     if (database.transactionState() == 'I') {
       result.lost.remove(OPEN_CURSOR);
@@ -633,6 +636,14 @@ final class RegressRun {
 
   private static final Set<String> DDL = Set.of("alter", "drop", "create", "comment", "reindex", "cluster", "refresh", "vacuum",
       "analyze");
+
+  /** The relations that are no tables and the indexes, in one map: both have names that are unique in their schema. */
+  private static Map<String, RegressDatabase.OtherRelation> both(final Map<String, RegressDatabase.OtherRelation> others,
+      final Map<String, RegressDatabase.OtherRelation> indexes) {
+    final Map<String, RegressDatabase.OtherRelation> all = new LinkedHashMap<>(others);
+    all.putAll(indexes);
+    return all;
+  }
 
   /**
    * Remembers the relations that a statement changed on PostgreSQL and the language did not carry out: it was blocked, out of
@@ -799,6 +810,9 @@ final class RegressRun {
           .map(column -> column.name() + " (" + column.formatted() + ")").toList();
       if (!modified.isEmpty() && writesATypeModifier)
         return "uses " + entry.getKey() + ": the copy does not carry the type modifier of " + String.join(", ", modified);
+      // the language refused the CREATE TABLE for something in it that the copy lacks too, such as NOT NULL ... NO INHERIT
+      if (property && result.unmade.containsKey(table.name()))
+        return "depends on " + entry.getKey() + ": the language refused the set-up " + result.unmade.get(table.name());
       if (property && !table.writeLimits().isEmpty())
         return "uses " + entry.getKey() + ": the copy does not carry " + String.join(", ", new LinkedHashSet<>(table.writeLimits()));
     }

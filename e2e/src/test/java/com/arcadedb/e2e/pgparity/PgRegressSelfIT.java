@@ -45,7 +45,7 @@ class PgRegressSelfIT {
   private static final String FILE       = "self_test";
   private static final int    STATEMENTS = 27;
   private static final String RULES      = "self_test_rules";
-  private static final int    RULE_STATEMENTS = 161;
+  private static final int    RULE_STATEMENTS = 170;
   private static final String SETUP = "self_test_setup";
 
   private static RegressServer first;
@@ -210,6 +210,11 @@ class PgRegressSelfIT {
     // takes the ALTER, and the statement is judged
     assertBlocked(startingWith(result, "ALTER TABLE held_type ALTER COLUMN b TYPE varchar;"), "depends on row_user");
     assertJudged(startingWith(result, "ALTER TABLE held_type ALTER COLUMN b TYPE varchar(20)"));
+    // an index that came with a refused partition is on PostgreSQL only; one that both sides made is judged (fork issue #557)
+    assertBlocked(startingWith(result, "DROP INDEX parted1_a_idx"), "parted1_a_idx");
+    assertJudged(startingWith(result, "DROP INDEX indexed_both"));
+    // the language refused the CREATE TABLE, and the copy lacks what it was refused for (fork issue #559)
+    assertBlocked(startingWith(result, "ALTER TABLE no_inherit"), "the language refused the set-up");
     assertBlocked(line(result, "INSERT INTO ruled"), "a rule");
     assertBlocked(line(result, "INSERT INTO preset"), "the table has a default");
     // judged although the harness then writes the rows of PostgreSQL into it, a NULL where the table has a default included
