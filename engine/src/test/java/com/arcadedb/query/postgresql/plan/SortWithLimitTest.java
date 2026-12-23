@@ -119,7 +119,7 @@ class SortWithLimitTest extends TestHelper {
 
   @Test
   void theRowsOfASetOperationThatTheLimitDropsAreNotCounted() {
-    // the operands share one memory: what an operand held beyond its answer is given back
+    // what an operand held beyond its answer does not count for the ones after it
     final String operand = "(SELECT id, repeat('x', 200) FROM s ORDER BY id DESC LIMIT 1)";
     assertThat(derived(String.join(" UNION ALL ", Collections.nCopies(12, operand)), 32 * 1024)).hasSize(12);
   }

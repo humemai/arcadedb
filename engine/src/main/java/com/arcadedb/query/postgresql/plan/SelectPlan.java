@@ -293,9 +293,14 @@ public final class SelectPlan implements QueryPlan {
       if (distinct) {
         final SetOperationPlan.Combination different = new SetOperationPlan.Combination(SetOperationStatement.Kind.UNION, false,
             outputs.length, sorted, this::distinctMemory, temporaryFiles, capBytes, 0);
-        while (input.hasNext())
-          different.left(project(input.next()), next);
-        different.finish(next);
+        // without a sort the LIMIT can be reached early: the rest is read, for its errors, but not kept
+        while (input.hasNext()) {
+          final Object[] row = project(input.next());
+          if (sorted || number[0] < wanted)
+            different.left(row, next);
+        }
+        if (sorted || number[0] < wanted)
+          different.finish(next);
       } else
         while (input.hasNext())
           next.accept(project(input.next()));
@@ -426,7 +431,7 @@ public final class SelectPlan implements QueryPlan {
     }
 
     void add(final Object[] row) {
-      if (wanted == 0 || last != null && order.compare(row, last) >= 0)
+      if (wanted == 0 || drops(row))
         return;
       // with little memory a sort drops at least a fifth of the rows, so that it is not repeated for every row
       if (rows.size() >= full || memory != null && rows.size() > wanted + wanted / 4 && !memory.fits(row)) {
@@ -437,6 +442,11 @@ public final class SelectPlan implements QueryPlan {
       if (memory != null)
         memory.charge(row);
       rows.add(row);
+    }
+
+    /** Whether the row is certainly not among the wanted ones. */
+    boolean drops(final Object[] row) {
+      return last != null && order.compare(row, last) >= 0;
     }
 
     /** The wanted rows, sorted. */

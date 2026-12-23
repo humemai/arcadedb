@@ -167,6 +167,25 @@ class OrderSpillTest extends TestHelper {
     refused("SELECT * FROM (SELECT 1 / (id - 500) FROM t ORDER BY k LIMIT 0) q", TINY, "22012", "division by zero");
   }
 
+  /** The ten wanted rows fit: a later row that is wider than the room left, and not wanted, does not make the sort write them. */
+  @Test
+  void aWideRowThatIsNotWantedWritesNothing() {
+    final String sql = "SELECT * FROM (SELECT x, repeat('x', CASE WHEN x > 500 THEN 2500 ELSE 1 END) FROM generate_series(1, 600) x "
+        + "ORDER BY x LIMIT 10) q";
+    final Run run = run(sql, TINY);
+    assertThat(run.rows).hasSize(10).isEqualTo(run(sql, LARGE).rows);
+    assertThat(run.written).isZero();
+  }
+
+  /** Once the wanted rows are given the rest is read, so its errors show, but nothing is written for it. */
+  @Test
+  void distinctWithALimitThatIsReachedWritesNothing() {
+    final Run run = run("SELECT * FROM (SELECT DISTINCT id FROM t LIMIT 5 OFFSET 2) q", TINY);
+    assertThat(run.rows).hasSize(5);
+    assertThat(run.written).isZero();
+    refused("SELECT * FROM (SELECT DISTINCT 1 / (id - 800), id FROM t LIMIT 5) q", TINY, "22012", "division by zero");
+  }
+
   @Test
   void distinctWithoutOrderByShowsTheFirstOfEqualRows() {
     for (final String columns : new String[] { "n, id % 90", "f, id % 90", "j, id % 90", "l, id % 90", "v", "s, k, n, f, j, l" })
@@ -315,6 +334,29 @@ class OrderSpillTest extends TestHelper {
       }
       // far more runs were written than were open at one time
       assertThat(files.mostOpenFiles()).isBetween(32, 70);
+      assertThat(files.openFiles()).isZero();
+    }
+    assertNoFiles();
+  }
+
+  /** Wide rows at the end leave many runs and let only two be merged at one time: no row is written again for each of the runs. */
+  @Test
+  void wideRowsThatComeLateDoNotWriteTheOthersOverAndOver() {
+    try (final TemporaryFiles files = new TemporaryFiles(database)) {
+      final List<Integer> rows = new ArrayList<>();
+      final long[] before = new long[1];
+      try (final ExternalSort sort = new ExternalSort(files, new BuildMemory(1L << 16, "a test sort", "none"),
+          (a, b) -> Integer.compare((Integer) a[0], (Integer) b[0]), Long.MAX_VALUE)) {
+        for (int i = 0; i < 9_000; i++)
+          sort.add(new Object[] { i * 37 % 5, i, "" });
+        for (int i = 9_000; i < 9_003; i++)
+          sort.add(new Object[] { i * 37 % 5, i, "x".repeat(25_000) });
+        before[0] = files.written();
+        sort.forEach(0, row -> rows.add((Integer) row[0] * 100_000 + (Integer) row[1]));
+      }
+      // tied rows come in the order they were added, so the numbers only go up
+      assertThat(rows).hasSize(9_003).isSorted();
+      assertThat(files.written() - before[0]).isLessThan(8 * before[0]);
       assertThat(files.openFiles()).isZero();
     }
     assertNoFiles();

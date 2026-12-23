@@ -41,8 +41,8 @@ final class ExternalSort implements AutoCloseable {
   /** The most runs that are merged at one time. */
   private static final int MOST_MERGED = 32;
 
-  /** A sorted file; its level is how often its rows have been merged. */
-  private record Run(RowFile file, int level) {
+  /** A sorted file with this many rows; its level is how often its rows have been merged. */
+  private record Run(RowFile file, int level, long rows) {
   }
 
   private final TemporaryFiles       files;
@@ -69,12 +69,16 @@ final class ExternalSort implements AutoCloseable {
   }
 
   void add(final Object[] row) {
-    if (wanted == 0)
+    // a row that is not in the answer needs no room
+    if (wanted == 0 || held.drops(row))
       return;
     if (!memory.fits(row)) {
       // as FirstRows does: a sort that drops at least a fifth of the rows makes room without a file
-      if (held.rows.size() > wanted + wanted / 4)
+      if (held.rows.size() - wanted > wanted / 4) {
         held.trim();
+        if (held.drops(row))
+          return;
+      }
       if (!memory.fits(row) && !held.rows.isEmpty())
         writeRun();
     }
@@ -102,7 +106,7 @@ final class ExternalSort implements AutoCloseable {
       writeRun();
     final int most = mostMerged();
     while (runs.size() > most)
-      mergeLast(Math.min(most, runs.size() - most + 1));
+      mergeSmallest(Math.min(most, runs.size() - most + 1));
     final long[] number = new long[1];
     merge(runs, row -> {
       if (number[0]++ >= skip)
@@ -115,7 +119,7 @@ final class ExternalSort implements AutoCloseable {
       memory.refuse();
     held.trim();
     final RowFile file = newFile();
-    runs.add(new Run(file, 0));
+    runs.add(new Run(file, 0, held.rows.size()));
     for (final Object[] row : held.rows) {
       largest = Math.max(largest, BuildMemory.sizeOf(row));
       write(file, row);
@@ -127,7 +131,7 @@ final class ExternalSort implements AutoCloseable {
     files.rowsWritten(memory.cap());
     // merged as they come, so that few files are open: as many runs of one level make one of the next
     for (int most = mostMerged(); runs.size() >= most && runs.get(runs.size() - most).level() == runs.getLast().level(); )
-      mergeLast(most);
+      merge(runs.size() - most, most);
   }
 
   /** Fewer than {@link #MOST_MERGED} when rows are wide: the rows that a merge holds, one of each run, stay within half the cap. */
@@ -135,13 +139,30 @@ final class ExternalSort implements AutoCloseable {
     return (int) Math.max(2, Math.min(MOST_MERGED, memory.cap() / 2 / (largest + RowFile.bufferSize(memory.cap()))));
   }
 
-  /** Replaces the last {@code count} runs by their merge. */
-  private void mergeLast(final int count) {
-    final List<Run> last = runs.subList(runs.size() - count, runs.size());
-    final List<Run> merged = new ArrayList<>(last);
+  /**
+   * Merges the {@code count} neighbouring runs with the fewest rows. Many runs can be left when wide rows came late, and then only
+   * few are merged at one time: always taking the last ones would write the rows of those again with every merge.
+   */
+  private void mergeSmallest(final int count) {
+    int from = 0;
+    long fewest = Long.MAX_VALUE;
+    for (int i = 0; i + count <= runs.size(); i++) {
+      final long rows = runs.subList(i, i + count).stream().mapToLong(Run::rows).sum();
+      if (rows < fewest) {
+        fewest = rows;
+        from = i;
+      }
+    }
+    merge(from, count);
+  }
+
+  /** Replaces {@code count} runs, from number {@code from}, by their merge. */
+  private void merge(final int from, final int count) {
+    final List<Run> replaced = runs.subList(from, from + count);
+    final List<Run> merged = new ArrayList<>(replaced);
     final RowFile file = newFile();
-    last.clear();
-    runs.add(new Run(file, merged.getFirst().level() + 1));
+    replaced.clear();
+    runs.add(from, new Run(file, merged.getLast().level() + 1, Math.min(wanted, merged.stream().mapToLong(Run::rows).sum())));
     try {
       merge(merged, row -> write(file, row));
       file.finish();
