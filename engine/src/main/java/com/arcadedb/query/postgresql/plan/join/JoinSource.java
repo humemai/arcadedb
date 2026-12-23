@@ -679,7 +679,7 @@ public final class JoinSource implements RelationSource {
   static final int PARTITIONS = 32;
 
   /** The most times the rows of one pair of files are split again. */
-  private static final int MAX_SPLITS = 6;
+  static final int MAX_SPLITS = 6;
 
   /**
    * The rows of the build side and of the probe side whose keys have one hash: {@code null} for a side with no rows.
@@ -768,6 +768,11 @@ public final class JoinSource implements RelationSource {
     };
   }
 
+  /** The buffer of each file; all the files of one split together stay within an eighth of the cap. */
+  static int bufferSize(final long cap) {
+    return (int) Math.max(256, Math.min(8192, cap / (8 * PARTITIONS)));
+  }
+
   /** The file of a key: a mix of its hash that is another one for each split, so that the keys of one file spread out again. */
   static int partitionOf(final Object key, final int splits) {
     int hash = key.hashCode() ^ splits * 0x9E3779B9;
@@ -778,7 +783,6 @@ public final class JoinSource implements RelationSource {
 
   private final class Partitioned extends Expanding {
     private final ArrayDeque<Pair> pending = new ArrayDeque<>();
-    /** The buffer of each file; all the files of one split together stay within an eighth of the cap. */
     private final int              bufferSize;
     /** The build rows of a {@code FULL} join with a {@code NULL} key, which match nothing: they come out last, padded. */
     private RowFile                keyless;
@@ -786,7 +790,7 @@ public final class JoinSource implements RelationSource {
     private Iterator<Object[]>     current;
 
     Partitioned(final BuildMemory memory) {
-      bufferSize = (int) Math.max(256, Math.min(8192, memory.cap() / (8 * PARTITIONS)));
+      bufferSize = bufferSize(memory.cap());
     }
 
     /** Writes both sides into the files of one split and keeps the pairs that can give a row. */
