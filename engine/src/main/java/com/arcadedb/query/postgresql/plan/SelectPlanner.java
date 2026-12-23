@@ -55,6 +55,7 @@ import com.arcadedb.query.postgresql.eval.SubqueryPlanner;
 import com.arcadedb.query.postgresql.eval.ValueInput;
 import com.arcadedb.query.postgresql.eval.VectorDistance;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
+import com.arcadedb.query.postgresql.eval.ReadTwice;
 import com.arcadedb.query.postgresql.plan.infoschema.InformationSchema;
 import com.arcadedb.query.postgresql.plan.join.BuildMemory;
 import com.arcadedb.query.postgresql.plan.join.JoinPlanner;
@@ -2176,8 +2177,11 @@ public class SelectPlanner {
     }
 
     SelectPlan.GroupStage stage(final long capBytes) {
+      // a row that goes to a file is read for its keys and arguments later, and more than once for its keys
+      final boolean mayWrite = groupAsts.stream().noneMatch(key -> ReadTwice.mayChange(key) || ReadTwice.callsVolatile(key))
+          && calls.stream().noneMatch(ReadTwice::mayChange);
       return new SelectPlan.GroupStage(groupEvaluables.toArray(new Evaluable[0]), specs, determined.toArray(new Evaluable[0]),
-          capBytes, sets);
+          capBytes, sets, mayWrite);
     }
 
     @Override

@@ -32,9 +32,11 @@ import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.postgresql.eval.TemporaryFiles;
 import com.arcadedb.query.postgresql.eval.Text;
 import com.arcadedb.query.postgresql.plan.join.BuildMemory;
+import com.arcadedb.query.postgresql.plan.join.SplitFiles;
 import com.arcadedb.query.sql.executor.ResultInternal;
 
 import java.math.BigDecimal;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
@@ -116,7 +118,7 @@ public final class SelectPlan implements QueryPlan {
   /** The output columns that are columns of record ids. */
   private final BitSet         recordIds;
 
-  /** Where the joins of this query write, {@code null} for a plan that is not run. */
+  /** Where the joins and the grouping of this query write, {@code null} for a plan that is not run. */
   private final TemporaryFiles temporaryFiles;
 
   SelectPlan(final RelationSource source, final Evaluable where, final GroupStage group, final Evaluable having,
@@ -350,12 +352,8 @@ public final class SelectPlan implements QueryPlan {
     Iterator<Object[]> rows = source.open();
     if (where != null)
       rows = filter(rows, where);
-    if (group != null) {
-      final List<Object[]> groups = group.groups(rows);
-      if (having != null)
-        groups.removeIf(row -> !Boolean.TRUE.equals(having.eval(row)));
-      rows = groups.iterator();
-    }
+    if (group != null)
+      rows = group.groups(rows, having, temporaryFiles);
     return windows == null ? rows : windows.apply(rows, offsets).iterator();
   }
 
@@ -424,10 +422,17 @@ public final class SelectPlan implements QueryPlan {
   // ---- grouping ----
 
   /**
-   * Groups the rows by the key expressions and computes the aggregates: a group row is the keys, then the aggregates. Every group
-   * is kept in memory until the input ends, so each new group of a {@code GROUP BY} is charged to a {@link BuildMemory} under the
-   * same cap as a join, and over it the statement stops with SQLSTATE {@code 53200}. What one group collects as it grows (the
-   * values of a {@code DISTINCT} aggregate, the text of {@code string_agg}) is not counted.
+   * Groups the rows by the key expressions and computes the aggregates: a group row is the keys, then the aggregates. A group is
+   * kept in memory until the input ends, so each new group of a {@code GROUP BY} is charged to a {@link BuildMemory} under the
+   * same cap as a join. What one group collects as it grows (the values of a {@code DISTINCT} aggregate, the text of
+   * {@code string_agg}) is not counted.
+   *
+   * <p>Over the cap (fork issue #699) no new group is kept: the input rows of the other groups go to files by the hash of the
+   * key, and each file is then grouped alone, and split again when it is still too large. A group is therefore either kept or in
+   * one file, with its rows in the order of the input. The rows that an ordered aggregate keeps for the kept groups go to files
+   * too, by group, when they are over the cap. The statement stops with SQLSTATE {@code 53200} when it may not write, when a
+   * file cannot keep a value, when a key or an aggregate call may give another value later in the statement, or when one group
+   * alone is over the cap.
    */
   static final class GroupStage {
     /** The estimated bytes of one group besides its key values: the key list and the two hash table entries. */
@@ -445,18 +450,17 @@ public final class SelectPlan implements QueryPlan {
      * {@code null} for a plain {@code GROUP BY}. The group row then ends with the ordinal of its set (read by {@code GROUPING}).
      */
     private final int[][]                sets;
-
-    GroupStage(final Evaluable[] keys, final List<AggregateSpec> specs, final Evaluable[] determined, final long capBytes) {
-      this(keys, specs, determined, capBytes, null);
-    }
+    /** Whether a row can be read back from a file and give the keys and the arguments that it gives now. */
+    private final boolean                mayWrite;
 
     GroupStage(final Evaluable[] keys, final List<AggregateSpec> specs, final Evaluable[] determined, final long capBytes,
-        final int[][] sets) {
+        final int[][] sets, final boolean mayWrite) {
       this.sets = sets;
       this.keys = keys;
       this.specs = List.copyOf(specs);
       this.determined = determined;
       this.capBytes = capBytes;
+      this.mayWrite = mayWrite;
     }
 
     int keyCount() {
@@ -473,114 +477,277 @@ public final class SelectPlan implements QueryPlan {
     }
 
     /**
-     * Without a {@code GROUP BY} the whole input is one group, even when it is empty; with one, an empty input has no group.
+     * The group rows that pass {@code HAVING}. Without a {@code GROUP BY} the whole input is one group, even when it is empty;
+     * with one, an empty input has no group. The groups of {@code GROUPING SETS} come set by set, unless files were written.
      *
-     * @throws PostgreSQLEvaluationException with SQLSTATE {@code 53200} when the groups of a {@code GROUP BY} are over the cap
+     * @param files where to write, {@code null} for nowhere
+     * @throws PostgreSQLEvaluationException with SQLSTATE {@code 53200} when the groups are over the cap and cannot be written
      */
-    List<Object[]> groups(final Iterator<Object[]> rows) {
-      final BuildMemory memory = new BuildMemory(capBytes, "a GROUP BY",
-          "the groups are kept in memory and do not spill to disk; group by fewer or shorter columns, narrow the input with a "
-              + "WHERE condition, or raise the cap with the JVM property " + BuildMemory.CAP_PROPERTY + " (MiB)");
-      final Map<List<Object>, Object[]> keyValues = new LinkedHashMap<>();
-      final Map<List<Object>, Accumulator[]> accumulators = new LinkedHashMap<>();
-      final Map<List<Object>, Object[]> determinedValues = new HashMap<>();
-      if (sets != null)
-        return groupsOfSets(rows, memory);
-      while (rows.hasNext()) {
-        final Object[] row = rows.next();
-        final Object[] values = new Object[keys.length];
-        for (int i = 0; i < keys.length; i++)
-          values[i] = keys[i].eval(row);
-        final List<Object> key = distinctKey(values, values.length);
-        Accumulator[] group = accumulators.get(key);
-        if (group == null) {
-          // without a GROUP BY there is one group whatever the input, so nothing grows with it
-          if (keys.length > 0) {
-            memory.charge(values);
-            memory.chargeBytes(GROUP_BYTES + ACCUMULATOR_BYTES * specs.size());
-          }
-          group = newAccumulators();
-          accumulators.put(key, group);
-          keyValues.put(key, values);
-          if (determined.length > 0) {
-            final Object[] first = determinedOf(row);
-            memory.charge(first);
-            determinedValues.put(key, first);
-          }
-        } else if (determined.length > 0)
-          requireSame(determinedValues.get(key), determinedOf(row));
-        for (int a = 0; a < specs.size(); a++)
-          group[a].addRow(specs.get(a), row, memory);
+    Iterator<Object[]> groups(final Iterator<Object[]> rows, final Evaluable having, final TemporaryFiles files) {
+      final Grouping grouping = new Grouping(mayWrite ? files : null);
+      final List<Object[]> first = grouping.aggregate(rows, 0);
+      if (!grouping.pending.isEmpty()) {
+        grouping.current = first.iterator();
+        return having == null ? grouping : filter(grouping, having);
       }
-      if (keys.length == 0 && accumulators.isEmpty()) {
-        accumulators.put(List.of(), newAccumulators());
-        keyValues.put(List.of(), new Object[0]);
-      }
-      final List<Object[]> out = new ArrayList<>(accumulators.size());
-      for (final Map.Entry<List<Object>, Accumulator[]> entry : accumulators.entrySet()) {
-        final Object[] row = new Object[keys.length + specs.size() + determined.length];
-        System.arraycopy(keyValues.get(entry.getKey()), 0, row, 0, keys.length);
-        for (int a = 0; a < specs.size(); a++)
-          row[keys.length + a] = entry.getValue()[a].result();
-        if (determined.length > 0)
-          System.arraycopy(determinedValues.get(entry.getKey()), 0, row, keys.length + specs.size(), determined.length);
-        out.add(row);
-      }
-      return out;
+      if (having != null)
+        first.removeIf(row -> !Boolean.TRUE.equals(having.eval(row)));
+      return first.iterator();
     }
 
-    /**
-     * The groups of {@code GROUPING SETS}: each input row joins one group of every set, whose key is the set and the values of the
-     * keys in it (the others are {@code NULL} in the group row). A set that is empty has a group even when the input is, as the
-     * aggregates of a query with no {@code GROUP BY}. The rows come set by set, and the group row ends with the ordinal of its set.
-     */
-    private List<Object[]> groupsOfSets(final Iterator<Object[]> rows, final BuildMemory memory) {
-      final List<Map<List<Object>, Object[]>> keyValues = new ArrayList<>();
-      final List<Map<List<Object>, Accumulator[]>> accumulators = new ArrayList<>();
-      for (int s = 0; s < sets.length; s++) {
-        keyValues.add(new LinkedHashMap<>());
-        accumulators.add(new LinkedHashMap<>());
+    /** One group: its number in the order the groups were made, its grouping set, the values of its first row, and its state. */
+    private record Group(int number, int set, Object[] values, Object[] determinedValues, Accumulator[] states) {
+    }
+
+    private BuildMemory newMemory() {
+      return new BuildMemory(capBytes, "a GROUP BY",
+          "a GROUP BY writes to temporary files only when arcadedb.postgresql.temporaryFileLimit is not 0, the data is not "
+              + "encrypted, the file can keep the values of its rows, no key calls a volatile function, no key or aggregate has a "
+              + "subquery or calls currval, lastval, or current_setting, and one group fits; group by fewer or shorter columns, "
+              + "narrow the input with a WHERE condition, or raise the cap with the JVM property " + BuildMemory.CAP_PROPERTY
+              + " (MiB)");
+    }
+
+    /** The groups of one input, and of the files it was split into. */
+    private final class Grouping implements Iterator<Object[]> {
+      private final TemporaryFiles                       files;
+      /** What is left to do with files, each answering the group rows that it completes: the next one first. */
+      private final ArrayDeque<Supplier<List<Object[]>>> pending = new ArrayDeque<>();
+      private Iterator<Object[]>                         current;
+
+      Grouping(final TemporaryFiles files) {
+        this.files = files;
       }
-      while (rows.hasNext()) {
-        final Object[] row = rows.next();
-        final Object[] all = new Object[keys.length];
-        for (int i = 0; i < keys.length; i++)
-          all[i] = keys[i].eval(row);
-        for (int s = 0; s < sets.length; s++) {
-          final Object[] values = new Object[keys.length];
-          for (final int index : sets[s])
-            values[index] = all[index];
-          final List<Object> key = distinctKey(values, values.length);
-          Accumulator[] group = accumulators.get(s).get(key);
-          if (group == null) {
-            if (sets[s].length > 0) {
-              memory.charge(values);
-              memory.chargeBytes(GROUP_BYTES + ACCUMULATOR_BYTES * specs.size());
-            }
-            group = newAccumulators();
-            accumulators.get(s).put(key, group);
-            keyValues.get(s).put(key, values);
+
+      @Override
+      public boolean hasNext() {
+        while (!current.hasNext()) {
+          final Supplier<List<Object[]>> next = pending.poll();
+          if (next == null)
+            return false;
+          current = next.get().iterator();
+        }
+        return true;
+      }
+
+      @Override
+      public Object[] next() {
+        if (!hasNext())
+          throw new NoSuchElementException();
+        return current.next();
+      }
+
+      private void requireFiles(final BuildMemory memory) {
+        if (files == null || !files.enabled())
+          memory.refuse();
+      }
+
+      /**
+       * Groups the rows of the input, or of one file of rows that did not fit. A row of a file of grouping sets ends with the
+       * ordinal of the set it is for.
+       *
+       * @param splits how often the rows have been split into files, 0 for the input
+       * @return the rows of the groups that are complete; the others are left in {@link #pending}
+       */
+      List<Object[]> aggregate(final Iterator<Object[]> rows, final int splits) {
+        final int setCount = sets == null ? 1 : sets.length;
+        final List<Map<List<Object>, Group>> groups = new ArrayList<>(setCount);
+        for (int s = 0; s < setCount; s++)
+          groups.add(new LinkedHashMap<>());
+        final BuildMemory memory = newMemory();
+        final List<Group> made = new ArrayList<>();
+        final OrderedRows ordered = new OrderedRows(made, 0, memory);
+        if (files != null) {
+          memory.whenFull(ordered::write);
+          // the buffer of the file that is read
+          if (splits > 0)
+            memory.chargeBytes(new SplitFiles(files, memory, splits).bufferSize());
+        }
+        SplitFiles over = null;
+        // whether a group that is charged to the memory is kept: without one, a split would not make the rest smaller
+        boolean charged = false;
+
+        while (rows.hasNext()) {
+          Object[] row = rows.next();
+          int first = 0;
+          int end = setCount;
+          if (splits > 0 && sets != null) {
+            first = (Integer) row[row.length - 1];
+            end = first + 1;
+            row = Arrays.copyOf(row, row.length - 1);
           }
-          for (int a = 0; a < specs.size(); a++)
-            group[a].addRow(specs.get(a), row, memory);
+          final Object[] all = new Object[keys.length];
+          for (int i = 0; i < keys.length; i++)
+            all[i] = keys[i].eval(row);
+          for (int s = first; s < end; s++) {
+            Object[] values = all;
+            if (sets != null) {
+              values = new Object[keys.length];
+              for (final int index : sets[s])
+                values[index] = all[index];
+            }
+            final List<Object> key = distinctKey(values, values.length);
+            Group group = groups.get(s).get(key);
+            if (group == null) {
+              final Object[] dependent = determined.length > 0 ? determinedOf(row) : null;
+              // without a GROUP BY, or in an empty grouping set, there is one group whatever the input: nothing grows with it
+              if ((sets == null ? keys.length : sets[s].length) > 0) {
+                // once a row is in a file, or rows of kept groups are, no group is added: a group is in one place
+                if (over != null || ordered.written != null || !memory.tryCharge(values,
+                    GROUP_BYTES + ACCUMULATOR_BYTES * specs.size() + (dependent == null ? 0 : BuildMemory.sizeOf(dependent)))) {
+                  if (over == null) {
+                    requireFiles(memory);
+                    if (!charged && ordered.written == null || splits == SplitFiles.MAX_SPLITS)
+                      memory.refuse();
+                    over = new SplitFiles(files, memory, splits);
+                  }
+                  Object[] spilled = row;
+                  if (sets != null) {
+                    spilled = Arrays.copyOf(row, row.length + 1);
+                    spilled[row.length] = s;
+                  }
+                  over.write(sets == null ? key : 31 * key.hashCode() + s, spilled);
+                  continue;
+                }
+                charged = true;
+              }
+              group = new Group(made.size(), s, values, dependent, newAccumulators());
+              groups.get(s).put(key, group);
+              made.add(group);
+            } else if (determined.length > 0)
+              requireSame(group.determinedValues(), determinedOf(row));
+            for (int a = 0; a < specs.size(); a++)
+              group.states()[a].addRow(specs.get(a), row, ordered.memory);
+          }
+        }
+
+        if (splits == 0)
+          for (int s = 0; s < setCount; s++)
+            if ((sets == null ? keys.length : sets[s].length) == 0 && groups.get(s).isEmpty()) {
+              final Group group = new Group(made.size(), s, new Object[keys.length], null, newAccumulators());
+              groups.get(s).put(List.of(), group);
+              made.add(group);
+            }
+        // the steps go to the front: the files of the kept groups come before those of the other rows, and free their memory
+        if (over != null) {
+          over.finish();
+          final SplitFiles written = over;
+          for (int i = SplitFiles.COUNT - 1; i >= 0; i--)
+            if (written.has(i)) {
+              final int number = i;
+              pending.addFirst(() -> aggregate(written.read(number), splits + 1));
+            }
+        }
+        if (ordered.written != null) {
+          ordered.finish();
+          return List.of();
+        }
+        final List<Object[]> out = new ArrayList<>(made.size());
+        for (final Map<List<Object>, Group> set : groups)
+          for (final Group group : set.values())
+            out.add(rowOf(group));
+        return out;
+      }
+
+      private Object[] rowOf(final Group group) {
+        final Object[] row = new Object[rowWidth()];
+        System.arraycopy(group.values(), 0, row, 0, keys.length);
+        for (int a = 0; a < specs.size(); a++)
+          row[keys.length + a] = group.states()[a].result();
+        if (determined.length > 0)
+          System.arraycopy(group.determinedValues(), 0, row, keys.length + specs.size(), determined.length);
+        if (sets != null)
+          row[row.length - 1] = group.set();
+        return row;
+      }
+
+      /**
+       * The rows that the ordered aggregates of some groups keep. While they fit they are in memory; else they go to files by the
+       * number of their group, and the groups of one file are completed together.
+       */
+      private final class OrderedRows {
+        private final List<Group> groups;
+        private final int         splits;
+        /** What the rows that are kept are charged to. */
+        private BuildMemory       memory;
+        private SplitFiles        written;
+
+        OrderedRows(final List<Group> groups, final int splits, final BuildMemory memory) {
+          this.groups = groups;
+          this.splits = splits;
+          this.memory = memory;
+        }
+
+        /** Writes the rows that are kept, and from then on keeps at most a quarter of the cap before writing again. */
+        void write() {
+          requireFiles(memory);
+          // the rows of one group are over the cap, which no split changes
+          if (groups.size() < 2 || splits > SplitFiles.MAX_SPLITS)
+            memory.refuse();
+          if (written == null)
+            written = new SplitFiles(files, memory, splits);
+          for (final Group group : groups)
+            for (int a = 0; a < specs.size(); a++)
+              if (group.states()[a] instanceof SortedAccumulator sorted) {
+                for (final Object[] kept : sorted.rows) {
+                  final Object[] row = new Object[kept.length + 2];
+                  row[0] = group.number();
+                  row[1] = a;
+                  System.arraycopy(kept, 0, row, 2, kept.length);
+                  written.write(group.number(), row);
+                }
+                sorted.rows = new ArrayList<>();
+              }
+          final BuildMemory next = newMemory().whenFull(this::write);
+          next.chargeBytes(capBytes - capBytes / 4);
+          memory = next;
+        }
+
+        /** Writes what is still kept and leaves one step for the groups of each file. */
+        void finish() {
+          write();
+          final SplitFiles parts = written;
+          parts.finish();
+          final List<List<Group>> byFile = new ArrayList<>(SplitFiles.COUNT);
+          for (int i = 0; i < SplitFiles.COUNT; i++)
+            byFile.add(new ArrayList<>());
+          for (final Group group : groups)
+            byFile.get(parts.fileOf(group.number())).add(group);
+          for (int i = SplitFiles.COUNT - 1; i >= 0; i--)
+            if (!byFile.get(i).isEmpty()) {
+              final int number = i;
+              final List<Group> part = byFile.get(i);
+              pending.addFirst(() -> complete(part, parts.read(number), splits + 1));
+            }
         }
       }
-      final List<Object[]> out = new ArrayList<>();
-      for (int s = 0; s < sets.length; s++) {
-        if (sets[s].length == 0 && accumulators.get(s).isEmpty()) {
-          accumulators.get(s).put(List.of(), newAccumulators());
-          keyValues.get(s).put(List.of(), new Object[keys.length]);
+
+      /** Reads the kept rows of the groups of one file back into them, or splits the file again when they are over the cap. */
+      private List<Object[]> complete(final List<Group> groups, final Iterator<Object[]> rows, final int splits) {
+        final BuildMemory memory = newMemory();
+        final OrderedRows ordered = new OrderedRows(groups, splits, memory);
+        memory.whenFull(ordered::write);
+        final Map<Integer, Group> byNumber = new HashMap<>();
+        for (final Group group : groups)
+          byNumber.put(group.number(), group);
+        while (rows.hasNext()) {
+          final Object[] row = rows.next();
+          final Object[] kept = Arrays.copyOfRange(row, 2, row.length);
+          ordered.memory.charge(kept);
+          ((SortedAccumulator) byNumber.get((Integer) row[0]).states()[(Integer) row[1]]).rows.add(kept);
         }
-        for (final Map.Entry<List<Object>, Accumulator[]> entry : accumulators.get(s).entrySet()) {
-          final Object[] row = new Object[keys.length + specs.size() + determined.length + 1];
-          System.arraycopy(keyValues.get(s).get(entry.getKey()), 0, row, 0, keys.length);
-          for (int a = 0; a < specs.size(); a++)
-            row[keys.length + a] = entry.getValue()[a].result();
-          row[row.length - 1] = s;
-          out.add(row);
+        if (ordered.written != null) {
+          ordered.finish();
+          return List.of();
         }
+        final List<Object[]> out = new ArrayList<>(groups.size());
+        for (final Group group : groups) {
+          out.add(rowOf(group));
+          // the state of a group that has its row is not needed any more
+          Arrays.fill(group.states(), null);
+        }
+        return out;
       }
-      return out;
     }
 
     private Object[] determinedOf(final Object[] row) {
@@ -869,7 +1036,7 @@ public final class SelectPlan implements QueryPlan {
   private static final class SortedAccumulator implements Accumulator {
     private final AggregateSpec  spec;
     /** The value, the second argument, then the keys of one row. */
-    private final List<Object[]> rows = new ArrayList<>();
+    private List<Object[]> rows = new ArrayList<>();
 
     SortedAccumulator(final AggregateSpec spec) {
       this.spec = spec;

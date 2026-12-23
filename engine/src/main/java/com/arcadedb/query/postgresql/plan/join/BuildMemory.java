@@ -33,8 +33,8 @@ import java.time.OffsetDateTime;
  * <p>A hash join whose build side is over the cap writes both inputs to temporary files by the hash of the key and joins them
  * in parts (fork issue #699, {@link JoinSource}), so it is refused only when it may not write (the limit of
  * {@code arcadedb.postgresql.temporaryFileLimit} is 0, or the data is encrypted), when a row holds a value the file cannot
- * keep, or when the rows of one key alone are over the cap. A nested loop join and the other steps that keep rows do not spill
- * to disk: over the cap they are refused, the way PostgreSQL refuses when it has no memory left.
+ * keep, or when the rows of one key alone are over the cap. A {@code GROUP BY} writes files in the same way. A nested loop join
+ * and the other steps that keep rows do not spill to disk: over the cap they are refused, the way PostgreSQL refuses when it has no memory left.
  *
  * <p>The cap of a planner made without one is a share of the heap of the JVM, {@link #defaultCapBytes}: a sixteenth of the maximum
  * heap, never under {@link #FLOOR_CAP_BYTES} and never over {@link #CEILING_CAP_BYTES}, or the number of MiB in the JVM property
@@ -68,6 +68,8 @@ public final class BuildMemory {
   private final String holder;
   private final String hint;
   private long         used;
+  /** What a step does instead of stopping when a charge goes over the cap, {@code null} to stop. */
+  private Runnable     whenFull;
 
   /**
    * The cap of a planner made without one for a JVM with this maximum heap: {@code maxHeapBytes / }{@link #HEAP_SHARE}, between
@@ -120,6 +122,15 @@ public final class BuildMemory {
     this.hint = hint;
   }
 
+  /**
+   * A step that can write what it keeps to files gives what to do when a charge goes over the cap: it is run, and the statement
+   * goes on. The step stops the statement itself, with {@link #refuse}, when it cannot.
+   */
+  public BuildMemory whenFull(final Runnable action) {
+    this.whenFull = action;
+    return this;
+  }
+
   public long cap() {
     return cap;
   }
@@ -141,7 +152,7 @@ public final class BuildMemory {
    * Charges one kept row, and {@code extra} bytes with it, when that stays within the cap; else charges nothing, for a step
    * that can do something other than stop.
    */
-  boolean tryCharge(final Object[] row, final long extra) {
+  public boolean tryCharge(final Object[] row, final long extra) {
     final long total = used + sizeOf(row) + extra;
     if (total > cap)
       return false;
@@ -166,8 +177,11 @@ public final class BuildMemory {
    */
   public void chargeBytes(final long bytes) {
     used += bytes;
-    if (used > cap)
-      refuse();
+    if (used > cap) {
+      if (whenFull == null)
+        refuse();
+      whenFull.run();
+    }
   }
 
   /**
@@ -175,13 +189,13 @@ public final class BuildMemory {
    *
    * @throws PostgreSQLEvaluationException with SQLSTATE {@code 53200}, always
    */
-  void refuse() {
+  public void refuse() {
     throw new PostgreSQLEvaluationException("53200",
         "out of memory: " + holder + " holds more than " + cap + " bytes of rows in memory (estimated). Hint: " + hint);
   }
 
   /** The estimated size in bytes of one row, with the share of the hash table entry that holds it. */
-  static long sizeOf(final Object[] row) {
+  public static long sizeOf(final Object[] row) {
     long bytes = ROW_OVERHEAD + 8L * row.length;
     for (final Object value : row)
       bytes += sizeOf(value);

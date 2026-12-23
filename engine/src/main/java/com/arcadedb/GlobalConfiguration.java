@@ -3709,9 +3709,10 @@ public enum GlobalConfiguration {
 
   POSTGRESQL_TEMPORARY_FILE_LIMIT("arcadedb.postgresql.temporaryFileLimit", SCOPE.DATABASE, """
       Maximum number of MiB that one statement of the postgresql query language writes to temporary files. A hash join whose \
-      smaller side does not fit its memory cap writes the rows of both sides to files in the directory of the database, which \
-      are removed when the statement ends. Every byte written counts, also in a file that is removed before the statement ends. \
-      A statement over the limit answers SQLSTATE 53400. 0 writes no file, and such a join then answers SQLSTATE 53200; a \
+      smaller side does not fit its memory cap writes the rows of both sides, and a GROUP BY whose groups do not fit writes the \
+      rows of the groups it does not keep, to files in the directory of the database, which are removed when the statement \
+      ends. Every byte written counts, also in a file that is removed before the statement ends. \
+      A statement over the limit answers SQLSTATE 53400. 0 writes no file, and such a statement then answers SQLSTATE 53200; a \
       database with data encryption writes no file either. A negative value is no limit. Default is 10240""", Long.class, 10_240L),
 
   POSTGRESQL_AUTOCOMMIT_RETRIES("arcadedb.postgresql.autocommitRetries", SCOPE.DATABASE, """
