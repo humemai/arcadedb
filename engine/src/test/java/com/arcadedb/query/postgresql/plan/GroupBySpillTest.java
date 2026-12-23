@@ -121,6 +121,19 @@ class GroupBySpillTest extends TestHelper {
       same("SELECT " + key + ", count(*), count(s), sum(id), avg(n), min(s), max(id) FROM t GROUP BY " + key, TINY);
   }
 
+  /** The rows of the answer stay in memory, so files must not turn a refusal into a full heap. */
+  @Test
+  void theAnswerOfAGroupByThatWroteFilesHasALimit() {
+    final String wide = "SELECT x, repeat('x', 100000) || x AS w FROM generate_series(1, 2000) x GROUP BY x";
+    refused(wide, SMALL, "53200");
+    // what is not kept does not count
+    final Run few = run(wide + " ORDER BY x LIMIT 3", SMALL);
+    assertThat(few.rows).hasSize(3);
+    assertThat(few.written).isPositive();
+    assertThat(run("SELECT x FROM generate_series(1, 2000) x GROUP BY x HAVING length(repeat('x', 100000) || x) = 100001", SMALL).rows)
+        .hasSize(9);
+  }
+
   @Test
   void aggregatesThatDependOnTheOrderOfTheInputKeepIt() {
     same("SELECT k, string_agg(s, ','), array_agg(id), jsonb_agg(s), json_agg(id) FROM t GROUP BY k", TINY);

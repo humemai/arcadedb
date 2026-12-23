@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.postgresql.plan.join;
 
+import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.postgresql.eval.TemporaryFiles;
 
 import java.util.Collections;
@@ -61,7 +62,7 @@ public final class SplitFiles {
     return JoinSource.partitionOf(key, splits);
   }
 
-  /** @throws com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException {@code 53200} for a row a file cannot keep */
+  /** @throws PostgreSQLEvaluationException {@code 53200} for a row a file cannot keep */
   public void write(final Object key, final Object[] row) {
     final int number = fileOf(key);
     if (parts[number] == null)

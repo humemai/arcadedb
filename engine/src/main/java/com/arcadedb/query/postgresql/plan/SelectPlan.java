@@ -220,20 +220,23 @@ public final class SelectPlan implements QueryPlan {
     }
   }
 
-  private List<Object[]> keptRows(final BuildMemory memory) {
+  private List<Object[]> keptRows(final BuildMemory given) {
     final Long limitValue = count(limit, "LIMIT", "2201W");
     final Long offsetValue = count(offset, "OFFSET", "2201X");
     final long skip = offsetValue == null ? 0L : offsetValue;
     final boolean sorted = !sortKeys.isEmpty();
     final long wanted = limitValue == null || limitValue > Long.MAX_VALUE - skip ? Long.MAX_VALUE : skip + limitValue;
     final long cap = !sorted && !distinct ? wanted : Long.MAX_VALUE;
+    // a limit of 0 reads nothing
+    final Iterator<Object[]> input = cap > 0 ? inputRows() : Collections.emptyIterator();
+    // the groups that a GROUP BY read back from files would not fit its memory, so the answer that keeps them has a limit too
+    final BuildMemory memory = given == null && input instanceof GroupStage.Grouping ? group.answerMemory() : given;
     // DISTINCT ON takes the first row of each key after the sort, so it needs them all
     final FirstRows first = sorted && distinctOn.length == 0 && wanted <= FirstRows.MOST
         ? new FirstRows((int) wanted, distinct ? null : memory) : null;
 
     final List<Object[]> rows = first == null ? new ArrayList<>() : first.rows;
     if (cap > 0) {
-      final Iterator<Object[]> input = inputRows();
       final Set<List<Object>> seen = distinct ? new HashSet<>() : null;
       while (input.hasNext()) {
         final Object[] in = input.next();
@@ -488,8 +491,9 @@ public final class SelectPlan implements QueryPlan {
       final Grouping grouping = new Grouping(mayWrite ? files : null);
       final List<Object[]> first = grouping.aggregate(rows, 0);
       if (!grouping.pending.isEmpty()) {
+        grouping.having = having;
         grouping.current = first.iterator();
-        return having == null ? grouping : filter(grouping, having);
+        return grouping;
       }
       if (having != null)
         first.removeIf(row -> !Boolean.TRUE.equals(having.eval(row)));
@@ -498,6 +502,13 @@ public final class SelectPlan implements QueryPlan {
 
     /** One group: its number in the order the groups were made, its grouping set, the values of its first row, and its state. */
     private record Group(int number, int set, Object[] values, Object[] determinedValues, Accumulator[] states) {
+    }
+
+    /** What the rows of an answer are charged to when the groups were written to files: up to a quarter of the heap. */
+    BuildMemory answerMemory() {
+      return new BuildMemory(Math.max(BuildMemory.FLOOR_CAP_BYTES, 4 * capBytes), "the answer of a GROUP BY that wrote temporary files",
+          "the rows of an answer are kept in memory until the last one is ready; return fewer groups with HAVING or with ORDER BY "
+              + "and LIMIT, or raise the cap with the JVM property " + BuildMemory.CAP_PROPERTY + " (MiB)");
     }
 
     private BuildMemory newMemory() {
@@ -509,12 +520,14 @@ public final class SelectPlan implements QueryPlan {
               + " (MiB)");
     }
 
-    /** The groups of one input, and of the files it was split into. */
+    /** The groups of one input, and of the files it was split into; as an iterator the group rows that pass {@code HAVING}. */
     private final class Grouping implements Iterator<Object[]> {
       private final TemporaryFiles                       files;
       /** What is left to do with files, each answering the group rows that it completes: the next one first. */
       private final ArrayDeque<Supplier<List<Object[]>>> pending = new ArrayDeque<>();
       private Iterator<Object[]>                         current;
+      private Evaluable                                  having;
+      private Object[]                                   ready;
 
       Grouping(final TemporaryFiles files) {
         this.files = files;
@@ -522,7 +535,13 @@ public final class SelectPlan implements QueryPlan {
 
       @Override
       public boolean hasNext() {
-        while (!current.hasNext()) {
+        while (ready == null) {
+          if (current.hasNext()) {
+            final Object[] row = current.next();
+            if (having == null || Boolean.TRUE.equals(having.eval(row)))
+              ready = row;
+            continue;
+          }
           final Supplier<List<Object[]>> next = pending.poll();
           if (next == null)
             return false;
@@ -537,7 +556,9 @@ public final class SelectPlan implements QueryPlan {
       public Object[] next() {
         if (!hasNext())
           throw new NoSuchElementException();
-        return current.next();
+        final Object[] row = ready;
+        ready = null;
+        return row;
       }
 
       private void requireFiles(final BuildMemory memory) {
