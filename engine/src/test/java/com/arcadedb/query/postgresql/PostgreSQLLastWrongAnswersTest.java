@@ -141,6 +141,21 @@ class PostgreSQLLastWrongAnswersTest extends TestHelper {
     assertThat(one("SELECT balance FROM target")).isEqualTo("9");
   }
 
+  // the literal is read when the statement is planned, so no row has to reach it
+  @Test
+  void aBadLiteralIsRefusedAlsoWhenNoRowIsWritten() {
+    database.command("postgresql", "CREATE TABLE target (tid integer PRIMARY KEY, balance integer, name varchar(3), day date)");
+    database.command("postgresql", "CREATE TABLE source (sid integer)");
+    final String merge = "MERGE INTO target t USING source s ON t.tid = s.sid WHEN ";
+    refused(merge + "MATCHED THEN UPDATE SET balance = 'x'", "22P02");
+    refused(merge + "NOT MATCHED THEN INSERT (tid, day) VALUES (1, 'nope')", "22007");
+    refused("UPDATE target t SET balance = 'x' FROM source s WHERE t.tid = s.sid", "22P02");
+    refused("UPDATE target SET balance = 'x'", "22P02");
+    refused("UPDATE target SET name = 'abcd'", "22001");
+    database.command("postgresql", "UPDATE target SET balance = '7', name = 'abc   ', day = '2026-01-02'");
+    database.command("postgresql", merge + "MATCHED THEN UPDATE SET balance = '7', name = NULL");
+  }
+
   // PostgreSQL answers 42P07 and 26000 here; the language has no SQL-level prepared statements and says so
   @Test
   void createTableAsExecuteIsNotSupported() {

@@ -206,7 +206,8 @@ class PgRegressSelfIT {
     final RegressRun.FileResult result = run(RULES, RULE_STATEMENTS, () -> new RegressArcade(30));
 
     // a write into a table with a rule, which the plan does not name, and into a table of the language with a default
-    // PostgreSQL refuses the ALTER because of a table that the language refused (fork issue #704), and only while that is so
+    // PostgreSQL refuses the ALTER because of a table that the language refused (fork issue #704); once that table is dropped PostgreSQL
+    // takes the ALTER, and the statement is judged
     assertBlocked(startingWith(result, "ALTER TABLE held_type ALTER COLUMN b TYPE varchar;"), "depends on row_user");
     assertJudged(startingWith(result, "ALTER TABLE held_type ALTER COLUMN b TYPE varchar(20)"));
     assertBlocked(line(result, "INSERT INTO ruled"), "a rule");

@@ -34,6 +34,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.Supplier;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 /**
@@ -259,10 +261,10 @@ final class RegressRun {
             if (!executed.answer().failed() && DEFINES.matcher(normalized).find())
               defined.add(send);
             // a definition that a later DROP of the setup removed is not asked of the language
-            final java.util.regex.Matcher drops = DROPS.matcher(normalized);
+            final Matcher drops = DROPS.matcher(normalized);
             if (!executed.answer().failed() && drops.find())
               defined.removeIf(each -> {
-                final java.util.regex.Matcher made = DEFINES.matcher(RegressSql.normalized(RegressSql.tokens(each.sql())));
+                final Matcher made = DEFINES.matcher(RegressSql.normalized(RegressSql.tokens(each.sql())));
                 return made.find() && made.group(1).equals(drops.group(1));
               });
             return executed;
@@ -287,7 +289,7 @@ final class RegressRun {
       if (!subject.carriesOutSetup())
         for (final RegressPsql.Send send : defined)
           if (subject.execute(send, () -> "").failed()) {
-            final java.util.regex.Matcher defines = DEFINES.matcher(RegressSql.normalized(RegressSql.tokens(send.sql())));
+            final Matcher defines = DEFINES.matcher(RegressSql.normalized(RegressSql.tokens(send.sql())));
             if (defines.find())
               result.refusedSetupDefinitions.add(defines.group(1));
           }
@@ -488,20 +490,20 @@ final class RegressRun {
     return executed;
   }
 
-  private static final java.util.regex.Pattern DEFINES = java.util.regex.Pattern.compile(
+  private static final Pattern DEFINES = Pattern.compile(
       "^create (?:or replace )?(?:function|procedure|aggregate|type|domain) (?:[^ (]+ \\. )?\"?([^ \"(]+)\"?");
-  private static final java.util.regex.Pattern DROPS = java.util.regex.Pattern.compile(
+  private static final Pattern DROPS = Pattern.compile(
       "^drop (?:function|procedure|aggregate|type|domain) (?:if exists )?(?:[^ (]+ \\. )?\"?([^ \",(;]+)\"?");
-  private static final java.util.regex.Pattern SETS_AN_ANSWER = java.util.regex.Pattern.compile(
+  private static final Pattern SETS_AN_ANSWER = Pattern.compile(
       "^set (?:session |local )?(extra_float_digits|datestyle|intervalstyle|standard_conforming_strings|bytea_output"
           + "|escape_string_warning|lc_numeric|lc_time|lc_monetary|default_transaction_read_only|transaction_read_only"
           + ")\\b");
-  private static final java.util.regex.Pattern RESETS = java.util.regex.Pattern.compile("^reset (?:session )?(\\S+)");
-  private static final java.util.regex.Pattern SESSION_READ_ONLY = java.util.regex.Pattern
+  private static final Pattern RESETS = Pattern.compile("^reset (?:session )?(\\S+)");
+  private static final Pattern SESSION_READ_ONLY = Pattern
       .compile("^set session characteristics as transaction(?: .*)? read only\\b.*");
-  private static final java.util.regex.Pattern SESSION_READ_WRITE = java.util.regex.Pattern
+  private static final Pattern SESSION_READ_WRITE = Pattern
       .compile("^set session characteristics as transaction(?: .*)? read write\\b.*");
-  private static final java.util.regex.Pattern DEFINES_RULE = java.util.regex.Pattern
+  private static final Pattern DEFINES_RULE = Pattern
       .compile("^create (?:or replace )?rule \\S+ as on (?:insert|update|delete) to\\b.*");
   private static final String                   DEFAULT_READ_ONLY = "default_transaction_read_only";
   private static final String                   DEPENDENT_OBJECTS = "2BP01";
@@ -514,10 +516,10 @@ final class RegressRun {
    */
   private static void noteRefusal(final List<RegressSql.Token> tokens, final FileResult result) {
     final String normalized = RegressSql.normalized(tokens);
-    final java.util.regex.Matcher defines = DEFINES.matcher(normalized);
+    final Matcher defines = DEFINES.matcher(normalized);
     if (defines.find())
       result.refusedDefinitions.add(defines.group(1));
-    final java.util.regex.Matcher sets = SETS_AN_ANSWER.matcher(normalized);
+    final Matcher sets = SETS_AN_ANSWER.matcher(normalized);
     if (sets.find())
       result.refusedSettings.add(sets.group(1));
     else if (SESSION_READ_ONLY.matcher(normalized).matches())
@@ -615,17 +617,17 @@ final class RegressRun {
     result.lost.keySet().removeIf(name -> name.startsWith(EVENT_TRIGGER) && !names.contains(name.substring(EVENT_TRIGGER.length())));
   }
 
-  private static final java.util.regex.Pattern TYPE_MODIFIER_WRITTEN = java.util.regex.Pattern
+  private static final Pattern TYPE_MODIFIER_WRITTEN = Pattern
       .compile("\\b(?:timestamp|timestamptz|time|timetz|interval) \\( ?\\d+ ?\\)");
   /** The table or function that a {@code CREATE} statement makes, without its schema. */
-  private static final java.util.regex.Pattern MAKES = java.util.regex.Pattern.compile(
+  private static final Pattern MAKES = Pattern.compile(
       "^create (?:or replace )?(?:(?:global |local )?(?:temp |temporary |unlogged )?table (?:if not exists )?|function )"
           + "(?:[^ (]+ \\. )?\"?([^ \"(]+)\"?");
   /** PostgreSQL's refusal to alter a table or a type whose row type something else uses; the group is what uses it. */
-  private static final java.util.regex.Pattern ROW_TYPE_USED = java.util.regex.Pattern.compile(
+  private static final Pattern ROW_TYPE_USED = Pattern.compile(
       "^cannot alter (?:table|type) \"[^\"]+\" because (.+) uses its row type$");
   /** The table or function in what uses a row type: of a column, of a table, of a constraint or a default, or a function. */
-  private static final java.util.regex.Pattern USER_OF_ROW_TYPE = java.util.regex.Pattern.compile(
+  private static final Pattern USER_OF_ROW_TYPE = Pattern.compile(
       "(?:^column \"(?:[^\".]+\\.(?=[^\".]+\\.))?([^\".]+)\\.[^\".]+\"$)|(?:(?:^| on | of )table \"?([^ \"]+?)\"?$)"
           + "|(?:^function (?:[^ (.]+\\.)?([^ (.]+)\\()");
 
@@ -664,7 +666,7 @@ final class RegressRun {
     final RegressJudge.Verdict verdict = result.lines.get(result.lines.size() - 1).verdict();
     final boolean carried = verdict != RegressJudge.Verdict.BLOCKED && verdict != RegressJudge.Verdict.OUT_OF_SCOPE
         && verdict != RegressJudge.Verdict.REFUSED;
-    final java.util.regex.Matcher makes = MAKES.matcher(normalized);
+    final Matcher makes = MAKES.matcher(normalized);
     if (makes.find()) {
       if (carried)
         result.unmade.remove(makes.group(1));
@@ -805,10 +807,10 @@ final class RegressRun {
 
   /** @return the table or function that PostgreSQL's message names as the user of a row type, {@code null} for another message */
   private static String userOfRowType(final String message) {
-    final java.util.regex.Matcher refusal = ROW_TYPE_USED.matcher(message);
+    final Matcher refusal = ROW_TYPE_USED.matcher(message);
     if (!refusal.find())
       return null;
-    final java.util.regex.Matcher user = USER_OF_ROW_TYPE.matcher(refusal.group(1));
+    final Matcher user = USER_OF_ROW_TYPE.matcher(refusal.group(1));
     if (!user.find())
       return null;
     for (int group = 1; group <= user.groupCount(); group++)
@@ -833,7 +835,7 @@ final class RegressRun {
   private static String likeRegex(final String pattern) {
     final StringBuilder regex = new StringBuilder();
     for (final char c : pattern.toCharArray())
-      regex.append(c == '%' ? ".*" : c == '_' ? "." : java.util.regex.Pattern.quote(String.valueOf(c)));
+      regex.append(c == '%' ? ".*" : c == '_' ? "." : Pattern.quote(String.valueOf(c)));
     return regex.toString();
   }
 
@@ -883,7 +885,7 @@ final class RegressRun {
       refused.clear();
       return null;
     }
-    final java.util.regex.Matcher resets = RESETS.matcher(normalized);
+    final Matcher resets = RESETS.matcher(normalized);
     if (resets.find() && refused.remove(resets.group(1)))
       return null;
     // READ WRITE as the default of the session ends a read only one (fork issue #618)

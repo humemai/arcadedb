@@ -1608,8 +1608,8 @@ public final class ExpressionCompiler {
   }
 
   /**
-   * The functions of arrays of one dimension (fork issue #242). The array argument has to have a type: a string literal there is
-   * {@code 42804}, as PostgreSQL cannot tell its type either. An array of two dimensions is refused when a row holds one.
+   * The functions of arrays of one dimension (fork issue #242). The array argument has to have a type: a string literal takes
+   * it from the element beside it ({@link #literalArray}), and is {@code 42804} when nothing decides it. An array of two dimensions is refused when a row holds one.
    */
   private Evaluable arrayFunction(final String name, final Evaluable[] args) {
     final PgType text = PgType.TEXT;

@@ -659,6 +659,7 @@ public final class WritePlanner {
         Assignments.inferParameter(value, column);
         if (!(value instanceof Evaluable.Constant constant && constant.value() == null))
           Assignments.check(type, value.typeName(), column);
+        checkLiteral(assignment.value().expression(), column);
       }
       columns.add(column);
       values.add(value);
@@ -721,6 +722,15 @@ public final class WritePlanner {
   /** A {@code NULL} or a string literal on its own, which has no type until the column it is written to gives it one. */
   private static boolean untypedLiteral(final Expression expression) {
     return expression instanceof Expression.NullLiteral || expression instanceof Expression.StringLiteral;
+  }
+
+  /**
+   * Reads a string literal as a value of its column when the statement is planned, as PostgreSQL does: a text that the type does
+   * not take is an error also when the statement writes no row.
+   */
+  private static void checkLiteral(final Expression expression, final Column column) {
+    if (expression instanceof Expression.StringLiteral literal)
+      Assignments.convert(literal.value(), PgType.UNKNOWN, column);
   }
 
   /** The types of a bound value that the column decides: text, and the Java values of the types that have no Java class of their own. */
@@ -930,6 +940,7 @@ public final class WritePlanner {
         }
         if (untypedLiteral(assignment.value().expression()))
           parameterColumns.add(columns.size() - 1);
+        checkLiteral(assignment.value().expression(), column);
         items.add(new SelectItem.Projection(position, assignment.value().expression(),
             new Name(position, "__set" + (items.size() - 1), true)));
       }
@@ -1546,6 +1557,7 @@ public final class WritePlanner {
     }
     if (untypedLiteral(value.expression()))
       branch.parameterColumns.add(index);
+    checkLiteral(value.expression(), column);
     final int slot = items.size();
     items.add(new SelectItem.Projection(position, value.expression(), new Name(position, "__v" + slot, true)));
     return slot;
