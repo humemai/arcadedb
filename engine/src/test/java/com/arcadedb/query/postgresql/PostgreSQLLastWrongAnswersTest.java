@@ -26,7 +26,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * Answers that PostgreSQL's regression files showed to differ (fork issue #562). Each expected value and SQLSTATE
+ * Answers that PostgreSQL's regression files showed to differ (fork issues #557 and #562). Each expected value and SQLSTATE
  * is the answer of PostgreSQL 18.7.
  */
 class PostgreSQLLastWrongAnswersTest extends TestHelper {
@@ -91,5 +91,60 @@ class PostgreSQLLastWrongAnswersTest extends TestHelper {
     refused("SELECT to_char(1, 'PL9S')", "42601");
     refused("SELECT to_char(1, 'S9MI')", "42601");
     refused("SELECT to_char(1, '9.9.9')", "42601");
+  }
+
+  @Test
+  void subscriptsOfTheWrongTypeOrNumberAreRefusedWithTheCodesOfPostgreSQL() {
+    refused("SELECT ('[1,2]'::jsonb)[1.0]", "42804");
+    refused("SELECT ('[1,2]'::jsonb)[1::bigint]", "42804");
+    refused("SELECT ('[1,2]'::jsonb)[true]", "42804");
+    assertThat(one("SELECT (('[1,2]'::jsonb)['1'])::text")).isEqualTo("2");
+    refused("SELECT ('{}'::int[])[1][2][3][4][5][6][7]", "54000");
+  }
+
+  @Test
+  void aLiteralBesideAnElementIsAnArrayOfItsType() {
+    assertThat(one("SELECT array_remove('{1,2,2}', 2)::text")).isEqualTo("{1}");
+    assertThat(one("SELECT array_append('{1,2}', 3)::text")).isEqualTo("{1,2,3}");
+    assertThat(one("SELECT array_position('{1,2}', 2)::text")).isEqualTo("2");
+    assertThat(one("SELECT array_prepend(0, '{1}')::text")).isEqualTo("{0,1}");
+    assertThat(one("SELECT array_remove('{1,2}', 2.5)::text")).isEqualTo("{1,2}");
+    refused("SELECT array_remove('{{1,2,2},{1,4,3}}', 2)", "0A000");
+    refused("SELECT array_remove('nope', 2)", "22P02");
+  }
+
+  @Test
+  void selectIntoInAViewIsNotSupported() {
+    refused("CREATE VIEW v AS SELECT 1 INTO t9", "0A000");
+    refused("CREATE VIEW v AS (SELECT 1 INTO t9)", "0A000");
+    refused("CREATE VIEW v AS WITH w AS (SELECT 1) SELECT * INTO t9 FROM w", "0A000");
+    refused("CREATE VIEW v AS SELECT 1 UNION SELECT 2 INTO t9", "42601");
+    refused("CREATE VIEW v AS SELECT * FROM (SELECT 1 INTO t9) s", "42601");
+  }
+
+  // merge.sql: a NULL or a string literal in a MERGE takes the type of its column
+  @Test
+  void aLiteralInAMergeTakesTheTypeOfItsColumn() {
+    database.command("postgresql", "CREATE TABLE target (tid integer PRIMARY KEY, balance integer)");
+    database.command("postgresql", "CREATE TABLE source (sid integer, delta integer)");
+    database.command("postgresql", "INSERT INTO source VALUES (4, 40)");
+    database.command("postgresql", "MERGE INTO target t USING source s ON t.tid = s.sid WHEN NOT MATCHED THEN INSERT VALUES (4, NULL)");
+    assertThat(one("SELECT count(*) FROM target WHERE tid = 4 AND balance IS NULL")).isEqualTo("1");
+    database.command("postgresql", "MERGE INTO target t USING source s ON t.tid = s.sid WHEN MATCHED THEN UPDATE SET balance = '7'");
+    assertThat(one("SELECT balance FROM target")).isEqualTo("7");
+    database.command("postgresql", "INSERT INTO source VALUES (5, 1), (5, 2)");
+    refused("MERGE INTO target t USING source s ON t.tid = s.sid WHEN NOT MATCHED THEN INSERT VALUES (5, NULL)", "23505");
+    refused("MERGE INTO target t USING source s ON t.tid = s.sid WHEN MATCHED THEN UPDATE SET balance = 'x'", "22P02");
+    database.command("postgresql", "UPDATE target t SET balance = NULL FROM source s WHERE t.tid = s.sid AND s.sid = 4");
+    assertThat(one("SELECT count(*) FROM target WHERE balance IS NULL")).isEqualTo("1");
+    database.command("postgresql", "UPDATE target t SET balance = '9' FROM source s WHERE t.tid = s.sid AND s.sid = 4");
+    assertThat(one("SELECT balance FROM target")).isEqualTo("9");
+  }
+
+  // PostgreSQL answers 42P07 and 26000 here; the language has no SQL-level prepared statements and says so
+  @Test
+  void createTableAsExecuteIsNotSupported() {
+    refused("CREATE TABLE as1 AS EXECUTE select1", "0A000");
+    refused("CREATE TABLE as1 (a) AS EXECUTE select1", "0A000");
   }
 }

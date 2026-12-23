@@ -85,6 +85,7 @@ final class Diagnostics {
       Map.entry("unsupportedTableForm", "This form of CREATE TABLE (OF, PARTITION OF, or a table option)"),
       Map.entry("unsupportedTableOption",
           "A table option (INHERITS, PARTITION BY, USING, WITH, ON COMMIT or TABLESPACE)"),
+      Map.entry("unsupportedExecute", "CREATE TABLE ... AS EXECUTE"),
       Map.entry("unsupportedTableElement", "LIKE in CREATE TABLE"),
       Map.entry("unsupportedColumnConstraint",
           "This column option (CHECK, a generated column, COLLATE, storage, a deferrable or unenforced constraint and the like)"),
@@ -187,6 +188,7 @@ final class Diagnostics {
       return "There are no typed tables: declare the columns, as in CREATE TABLE name (column type, ...), or copy them from a query"
           + " with CREATE TABLE name AS SELECT ...";
     return switch (ruleName) {
+      case "unsupportedExecute" -> "Write the query itself: CREATE TABLE name AS SELECT ...";
       case "unsupportedColumnConstraint" -> "GENERATED".equals(first) ?
           "Leave GENERATED ALWAYS AS (...) out and compute the value in the queries that read it. For generated keys write"
               + " bigserial or GENERATED ALWAYS AS IDENTITY" :

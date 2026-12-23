@@ -431,12 +431,31 @@ final class AstBuilder {
 
   // ------------------------------------------------------------------------------------------------ CREATE VIEW
 
+  /**
+   * PostgreSQL reads {@code SELECT ... INTO} at the top of the query of a view and then refuses the view with {@code 0A000}; an
+   * {@code INTO} anywhere else is the syntax error that {@link #simpleSelect} raises.
+   */
+  private static void refuseIntoOfView(final ParseTree node) {
+    if (node instanceof SimpleSelectContext select && select.intoClause() != null)
+      throw new PostgreSQLFeatureNotSupportedException("views must not contain SELECT INTO",
+          "Write the query of the view without INTO, or make a table with CREATE TABLE name AS SELECT ...");
+    // the first operand of each node on the way down is the only place where PostgreSQL takes an INTO
+    if (node instanceof SimpleSelectContext)
+      return;
+    for (int i = 0; i < node.getChildCount(); i++)
+      if (node.getChild(i) instanceof ParserRuleContext child && !(child instanceof WithClauseContext)) {
+        refuseIntoOfView(child);
+        return;
+      }
+  }
+
   private CreateViewStatement createView(final CreateViewStmtContext context) {
     final List<Name> columns = new ArrayList<>();
     if (context.columns != null)
       for (final ColIdContext column : context.columns.names)
         columns.add(name(column));
     final SelectStmtContext body = context.body;
+    refuseIntoOfView(body);
     final String text = body.getStart().getInputStream()
         .getText(Interval.of(body.getStart().getStartIndex(), body.getStop().getStopIndex()));
     return new CreateViewStatement(position(context.getStart()), context.OR() != null,

@@ -718,6 +718,11 @@ public final class WritePlanner {
     return value.type();
   }
 
+  /** A {@code NULL} or a string literal on its own, which has no type until the column it is written to gives it one. */
+  private static boolean untypedLiteral(final Expression expression) {
+    return expression instanceof Expression.NullLiteral || expression instanceof Expression.StringLiteral;
+  }
+
   /** The types of a bound value that the column decides: text, and the Java values of the types that have no Java class of their own. */
   private static boolean takesColumnType(final PgType type) {
     return type.isString() || type.isOpaque() || type == PgType.VECTOR;
@@ -923,6 +928,8 @@ public final class WritePlanner {
             parameters.inferDescribed(reference.index(), Assignments.typeOf(column));
           parameterColumns.add(columns.size() - 1);
         }
+        if (untypedLiteral(assignment.value().expression()))
+          parameterColumns.add(columns.size() - 1);
         items.add(new SelectItem.Projection(position, assignment.value().expression(),
             new Name(position, "__set" + (items.size() - 1), true)));
       }
@@ -942,7 +949,7 @@ public final class WritePlanner {
       final String typeName = selectPlan.columns().get(next++).typeName();
       final PgType type = PgType.byName(List.of(typeName));
       types[i] = type != null ? type : PgType.ARRAY;
-      // a bare parameter takes the type of its column, as in the SET list of a plain UPDATE
+      // a bare parameter, NULL or string literal takes the type of its column, as in the SET list of a plain UPDATE
       if (parameterColumns.contains(i) && takesColumnType(types[i]))
         types[i] = PgType.UNKNOWN;
       Assignments.check(types[i], typeName, columns.get(i));
@@ -1493,7 +1500,7 @@ public final class WritePlanner {
         final String typeName = plan.columns().get(branch.slots[i]).typeName();
         final PgType type = PgType.byName(List.of(typeName));
         branch.types[i] = type != null ? type : PgType.ARRAY;
-        // a bare parameter takes the type of its column, as in the SET list of a plain UPDATE
+        // a bare parameter, NULL or string literal takes the type of its column, as in the SET list of a plain UPDATE
         if (branch.parameterColumns.contains(i) && takesColumnType(branch.types[i]))
           branch.types[i] = PgType.UNKNOWN;
         Assignments.check(branch.types[i], typeName, branch.columns.get(i));
@@ -1537,6 +1544,8 @@ public final class WritePlanner {
         parameters.inferDescribed(reference.index(), Assignments.typeOf(column));
       branch.parameterColumns.add(index);
     }
+    if (untypedLiteral(value.expression()))
+      branch.parameterColumns.add(index);
     final int slot = items.size();
     items.add(new SelectItem.Projection(position, value.expression(), new Name(position, "__v" + slot, true)));
     return slot;

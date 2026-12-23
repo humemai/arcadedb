@@ -1046,6 +1046,16 @@ public final class ExpressionCompiler {
    * ({@code arr[1:2]}) is the part between two positions, clipped to the array (fork issue #488).
    */
   private Evaluable subscript(final Expression.Subscript e) {
+    // an array has at most 6 dimensions, so PostgreSQL refuses more subscripts before it looks at what they read
+    int subscripts = 0;
+    Expression root = e;
+    while (root instanceof Expression.Subscript inner) {
+      subscripts++;
+      root = inner.base();
+    }
+    if (subscripts > 6 && compile(root).type() == PgType.ARRAY)
+      throw new PostgreSQLEvaluationException("54000",
+          "number of array dimensions (" + subscripts + ") exceeds the maximum allowed (6)");
     final Evaluable base = compile(e.base());
     if (e.slice())
       return slice(e, base);
@@ -1061,6 +1071,11 @@ public final class ExpressionCompiler {
         if (name != null)
           return strictCall(PgType.JSONB, new Evaluable[] { base, name }, v -> Jsonb.subscriptName(v[0], (String) v[1]));
       }
+      // a subscript of jsonb is an integer or a text: PostgreSQL has no implicit cast to either from another type
+      if (base.type() == PgType.JSONB && index.type() != PgType.INT2 && index.type() != PgType.INT4 && !index.type().isString()
+          && index.type() != PgType.UNKNOWN)
+        throw new PostgreSQLEvaluationException("42804", "subscript type " + index.type().displayName()
+            + " is not supported. Hint: jsonb subscript must be coercible to either integer or text.");
       return jsonbAccess(Expression.BinaryOperator.JSON_FIELD, base, index);
     }
     if (base.type() == PgType.ARRAY) {
@@ -1579,6 +1594,21 @@ public final class ExpressionCompiler {
 
   /** The elements of an array of {@code from} as elements of {@code to}; {@code from} is {@code null} when the array says no type. */
   /**
+   * The array argument of an array function. A literal beside an element of a known type is an array of that type, as PostgreSQL
+   * resolves {@code anycompatiblearray}.
+   */
+  private static Evaluable literalArray(final String name, final Evaluable[] args, final int arrayAt) {
+    final Evaluable array = args[arrayAt];
+    if (array.type() == PgType.UNKNOWN && args.length >= 2 && (name.equals("array_append") || name.equals("array_prepend")
+        || name.equals("array_remove") || name.equals("array_position"))) {
+      final PgType item = args[1 - arrayAt].type();
+      if (item != PgType.UNKNOWN && item != PgType.ARRAY && ValueInput.elementType("_" + item.typeName()) == item)
+        return arrayOfUntyped(array, item);
+    }
+    return array;
+  }
+
+  /**
    * The functions of arrays of one dimension (fork issue #242). The array argument has to have a type: a string literal there is
    * {@code 42804}, as PostgreSQL cannot tell its type either. An array of two dimensions is refused when a row holds one.
    */
@@ -1598,7 +1628,7 @@ public final class ExpressionCompiler {
     final int arrayAt = name.equals("array_prepend") ? 1 : 0;
     if (args.length < 1 || arrayAt >= args.length)
       throw PostgreSQLEvaluationException.noFunction(name, types(args));
-    final Evaluable array = args[arrayAt];
+    final Evaluable array = literalArray(name, args, arrayAt);
     if (array.type() == PgType.UNKNOWN)
       throw new PostgreSQLEvaluationException("42804", "could not determine polymorphic type because input has type unknown");
     if (array.type() != PgType.ARRAY)
