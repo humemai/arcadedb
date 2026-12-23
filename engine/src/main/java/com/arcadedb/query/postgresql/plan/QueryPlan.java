@@ -68,8 +68,8 @@ public interface QueryPlan {
   List<Object[]> rows(BuildMemory memory);
 
   /**
-   * Whether {@link #forEachRow} gives each row when it is computed, without keeping the ones before it: not so for a query that
-   * needs all of its rows first ({@code DISTINCT}, {@code ORDER BY}, a window, a recursive query).
+   * Whether {@link #forEachRow} gives the rows one at a time and itself limits what it keeps, in memory and in temporary files:
+   * not so for a query that keeps all of its rows in a list ({@code DISTINCT ON}, a window, a recursive query).
    */
   default boolean streams() {
     return false;

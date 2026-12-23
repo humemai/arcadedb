@@ -640,7 +640,8 @@ public class SelectPlanner {
     }
 
     return new SelectPlan(source, filter, group, having, outputs.toArray(new Evaluable[0]), extras.toArray(new Evaluable[0]), columns,
-        select.distinct(), sortKeys, distinctKeys, limit, offset, steps, warnings, windows, recordIds, parameters.temporaryFiles());
+        select.distinct(), sortKeys, distinctKeys, limit, offset, steps, warnings, windows, recordIds, parameters.temporaryFiles(),
+        joinMemoryCap);
   }
 
   // ---- the keys of ORDER BY and DISTINCT ON ----

@@ -90,7 +90,7 @@ final class MaterializedSource implements RelationSource {
     synchronized List<Object[]> rows() {
       if (rows == null)
         rows = plan.rows(new BuildMemory(capBytes, holder, "these rows are kept in memory: the rows of a derived table or a WITH "
-            + "query go to temporary files only when its query has no DISTINCT, ORDER BY, or window and is not recursive, and "
+            + "query go to temporary files only when its query has no DISTINCT ON or window and is not recursive, and "
             + "those of a subquery do not; narrow the query with a WHERE condition or a LIMIT, or raise the cap with the JVM "
             + "property " + BuildMemory.CAP_PROPERTY + " (MiB)"));
       return rows;

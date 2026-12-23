@@ -39,10 +39,10 @@ import java.util.Map;
  * in parts (fork issue #699, {@link JoinSource}), so it is refused only when it may not write (the limit of
  * {@code arcadedb.postgresql.temporaryFileLimit} is 0, or the data is encrypted), when a row holds a value the file cannot
  * keep, or when the rows of one key alone are over the cap. A {@code GROUP BY} writes files in the same way, and so do a
- * derived table, a {@code WITH} query, and a set operation ({@link RowStore}). A nested loop join, a subquery, a recursive
- * query, and a query with {@code DISTINCT}, {@code ORDER BY}, or a window as a derived table do not spill to disk: over the cap
- * they are refused, the way PostgreSQL refuses when it has no memory left. An answer that was read back from files is kept in
- * memory up to {@link #ofAnswer}.
+ * derived table, a {@code WITH} query, and a set operation ({@link RowStore}), and {@code DISTINCT} and {@code ORDER BY} where
+ * one of those reads their rows. A nested loop join, a subquery, a recursive query, and a query with {@code DISTINCT ON} or a
+ * window as a derived table do not spill to disk: over the cap they are refused, the way PostgreSQL refuses when it has no
+ * memory left. An answer that was read back from files is kept in memory up to {@link #ofAnswer}.
  *
  * <p>The cap of a planner made without one is a share of the heap of the JVM, {@link #defaultCapBytes}: a sixteenth of the maximum
  * heap, never under {@link #FLOOR_CAP_BYTES} and never over {@link #CEILING_CAP_BYTES}, or the number of MiB in the JVM property
@@ -153,6 +153,11 @@ public final class BuildMemory {
 
   public long used() {
     return used;
+  }
+
+  /** Gives back what was charged since {@link #used} was this, without estimating each row again. */
+  public void releaseTo(final long usedBefore) {
+    used = usedBefore;
   }
 
   /**
