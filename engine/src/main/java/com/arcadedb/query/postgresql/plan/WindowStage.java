@@ -21,6 +21,7 @@ package com.arcadedb.query.postgresql.plan;
 import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
 import com.arcadedb.query.postgresql.ast.Expression;
 import com.arcadedb.query.postgresql.ast.SortItem;
+import com.arcadedb.query.postgresql.eval.Casts;
 import com.arcadedb.query.postgresql.eval.Comparison;
 import com.arcadedb.query.postgresql.eval.Evaluable;
 import com.arcadedb.query.postgresql.eval.ExpressionCompiler;
@@ -48,7 +49,7 @@ import java.util.Set;
  * {@code dense_rank}, {@code lag}, {@code lead}, {@code first_value}, {@code last_value}, and {@code count}, {@code sum},
  * {@code avg}, {@code min}, {@code max} as running aggregates. Two rows are peers when no {@code ORDER BY} key tells them apart.
  * The frame {@code ROWS UNBOUNDED PRECEDING} (also written {@code ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW}) ends at the current
- * row instead of its last peer. Any other frame, a named window, {@code FILTER}, {@code DISTINCT} and the other window functions are {@code 0A000}. The rows
+ * row instead of its last peer. {@code DISTINCT} and the aggregates that collect their rows are {@code 0A000}. The rows
  * of a partition keep their input order for ties, as a stable sort does.
  */
 final class WindowStage {
@@ -138,26 +139,41 @@ final class WindowStage {
         throw new PostgreSQLFeatureNotSupportedException("RANGE with an offset over a column of type "
             + typed.orderKeys()[0].type().displayName() + " is not supported", "Order by a number, or use ROWS or GROUPS");
     }
-    return new Frame(frame.mode(), start, offset(frame.start(), frame.mode(), input), end, offset(frame.end(), frame.mode(), input),
+    final PgType key = frame.mode() == Expression.Mode.RANGE && offsets ? typed.orderKeys()[0].type() : null;
+    return new Frame(frame.mode(), start, offset(frame.start(), frame.mode(), key, input), end,
+        offset(frame.end(), frame.mode(), key, input),
         frame.exclusion(), !over.orderBy().isEmpty() && over.orderBy().get(0).direction() == SortItem.Direction.DESC);
   }
 
-  private static Evaluable offset(final Expression.Bound bound, final Expression.Mode mode, final ExpressionCompiler input) {
+  /**
+   * The offset of a bound, typed as PostgreSQL types it: {@code ROWS} and {@code GROUPS} assign any number to {@code bigint};
+   * {@code RANGE} takes the offset types that have an {@code in_range} function for {@code key}, the type of its {@code ORDER BY}.
+   */
+  private static Evaluable offset(final Expression.Bound bound, final Expression.Mode mode, final PgType key,
+      final ExpressionCompiler input) {
     if (bound.offset() == null)
       return null;
     if (readsAColumn(bound.offset()))
       throw new PostgreSQLEvaluationException("42P10", "argument of " + mode + " must not contain variables");
     final Evaluable offset = input.compile(bound.offset());
+    final PgType type = offset.type();
     if (mode != Expression.Mode.RANGE) {
-      if (!offset.type().isInteger() && offset.type() != PgType.UNKNOWN)
-        throw new PostgreSQLEvaluationException("42804", "argument of " + mode + " must be type bigint, not type "
-            + offset.type().displayName());
-      ExpressionCompiler.inferParameter(offset, PgType.INT8);
-    } else if (!offset.type().isNumber() && offset.type() != PgType.UNKNOWN)
-      throw new PostgreSQLEvaluationException("42883", "RANGE with offset PRECEDING/FOLLOWING is not supported for column type"
-          + " and offset type " + offset.type().displayName());
-    else
-      ExpressionCompiler.inferParameter(offset, PgType.NUMERIC);
+      if (type.isInteger())
+        return offset;
+      if (type == PgType.UNKNOWN)
+        return input.coerce(offset, PgType.INT8);
+      if (type.isNumber())
+        return new Evaluable.Node(PgType.INT8, row -> Casts.cast(offset.eval(row), type, PgType.INT8, null), offset);
+      throw new PostgreSQLEvaluationException("42804",
+          "argument of " + mode + " must be type bigint, not type " + type.displayName());
+    }
+    if (type == PgType.UNKNOWN)
+      return input.coerce(offset, key.isFloat() ? PgType.FLOAT8 : key);
+    final boolean supported = key.isInteger() ? type.isInteger()
+        : key == PgType.NUMERIC ? type.isInteger() || type == PgType.NUMERIC : type.isNumber();
+    if (!supported)
+      throw new PostgreSQLFeatureNotSupportedException("RANGE with offset PRECEDING/FOLLOWING is not supported for column type "
+          + key.displayName() + " and offset type " + type.displayName(), "Cast the offset value to an appropriate type");
     return offset;
   }
 
@@ -506,8 +522,9 @@ final class WindowStage {
       final List<int[]> bounds, final BigDecimal[] keys) {
     if (frame == null || frame.isDefault())
       return new int[] { 0, last[p] };
-    final long startOffset = frame.startOffset() == null ? 0 : offsetOf(frame.startOffset(), frame.mode(), "starting");
-    final long endOffset = frame.endOffset() == null ? 0 : offsetOf(frame.endOffset(), frame.mode(), "ending");
+    // no partition has more than m rows or groups, so a larger offset means the same as m, and the sums below cannot overflow
+    final long startOffset = frame.startOffset() == null ? 0 : Math.min(m, offsetOf(frame.startOffset(), frame.mode(), "starting"));
+    final long endOffset = frame.endOffset() == null ? 0 : Math.min(m, offsetOf(frame.endOffset(), frame.mode(), "ending"));
     long lo;
     long hi;
     switch (frame.mode()) {
@@ -567,8 +584,19 @@ final class WindowStage {
     final Object value = offset.eval(new Object[0]);
     if (value == null)
       throw new PostgreSQLEvaluationException("22004", "frame " + which + " offset must not be null");
-    if (mode == Expression.Mode.RANGE)
+    if (mode == Expression.Mode.RANGE) {
+      // rangeBound reads the value itself; here it is only checked, for every row, also one whose key is NULL
+      if (value instanceof Double || value instanceof Float) {
+        final double d = ((Number) value).doubleValue();
+        if (Double.isNaN(d) || d < 0)
+          throw new PostgreSQLEvaluationException("22013", "frame " + which + " offset must not be negative or NaN");
+        if (Double.isInfinite(d))
+          throw new PostgreSQLFeatureNotSupportedException("RANGE with an infinite offset is not supported",
+              "Use UNBOUNDED PRECEDING or UNBOUNDED FOLLOWING");
+      } else if (new BigDecimal(value.toString()).signum() < 0)
+        throw new PostgreSQLEvaluationException("22013", "frame " + which + " offset must not be negative");
       return 0;
+    }
     final long n = ((Number) value).longValue();
     if (n < 0)
       throw new PostgreSQLEvaluationException("22013", "frame " + which + " offset must not be negative");
@@ -601,13 +629,9 @@ final class WindowStage {
     if (keys[p] == null)
       return start ? first[p] : last[p];
     final Object value = offset.eval(new Object[0]);
-    if (value == null)
-      throw new PostgreSQLEvaluationException("22004", "frame " + (start ? "starting" : "ending") + " offset must not be null");
     final BigDecimal n = value instanceof BigDecimal decimal ? decimal
         : value instanceof Double || value instanceof Float ? BigDecimal.valueOf(((Number) value).doubleValue())
         : BigDecimal.valueOf(((Number) value).longValue());
-    if (n.signum() < 0)
-      throw new PostgreSQLEvaluationException("22013", "frame " + (start ? "starting" : "ending") + " offset must not be negative");
     final int direction = frame.descending() ? -1 : 1;
     final BigDecimal target = kind == Expression.BoundKind.PRECEDING ? keys[p].subtract(n.multiply(BigDecimal.valueOf(direction)))
         : keys[p].add(n.multiply(BigDecimal.valueOf(direction)));

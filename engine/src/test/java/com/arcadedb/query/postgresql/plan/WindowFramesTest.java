@@ -19,6 +19,7 @@
 package com.arcadedb.query.postgresql.plan;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -73,6 +74,64 @@ class WindowFramesTest extends TestHelper {
   private void fails(final String sql, final String sqlState) {
     assertThatThrownBy(() -> run(sql)).as(sql).isInstanceOfSatisfying(PostgreSQLEvaluationException.class,
         e -> assertThat(e.getSqlState()).as(sql + ": " + e.getMessage()).isEqualTo(sqlState));
+  }
+
+  /** The count of each row in the order of {@code id}, as one line. */
+  private String counts(final String orderAndFrame) {
+    return String.join(" ", sorted("SELECT id, count(*) OVER (" + orderAndFrame + ") FROM w").stream().map(r -> r.get(1)).toList());
+  }
+
+  /** Fork issue #644: an offset larger than any partition overflowed, which gave other rows or an internal error. */
+  @Test
+  void offsetsBeyondThePartition() {
+    assertThat(counts("ORDER BY id ROWS BETWEEN CURRENT ROW AND 9223372036854775807 FOLLOWING")).isEqualTo("9 8 7 6 5 4 3 2 1");
+    assertThat(counts("ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 9223372036854775807 PRECEDING"))
+        .isEqualTo("0 0 0 0 0 0 0 0 0");
+    assertThat(counts("ORDER BY k GROUPS BETWEEN CURRENT ROW AND 9223372036854775807 FOLLOWING")).isEqualTo("6 6 4 3 8 2 2 7 9");
+    assertThat(counts("ORDER BY k GROUPS BETWEEN 9223372036854775807 FOLLOWING AND UNBOUNDED FOLLOWING"))
+        .isEqualTo("0 0 0 0 0 0 0 0 0");
+  }
+
+  /** An offset of ROWS or GROUPS is assigned to bigint, so a string literal is read as one and a fraction is rounded. */
+  @Test
+  void offsetsOfRowsAndGroupsAreAssignedToBigint() {
+    assertThat(counts("ORDER BY id ROWS BETWEEN '1' PRECEDING AND CURRENT ROW")).isEqualTo("1 2 2 2 2 2 2 2 2");
+    assertThat(counts("ORDER BY id ROWS BETWEEN 1.5 PRECEDING AND CURRENT ROW")).isEqualTo("1 2 3 3 3 3 3 3 3");
+    assertThat(counts("ORDER BY k GROUPS BETWEEN CURRENT ROW AND 1.4::float8 FOLLOWING")).isEqualTo("3 3 2 3 2 2 2 3 2");
+    fails("SELECT count(*) OVER (ORDER BY id ROWS BETWEEN 'a' PRECEDING AND CURRENT ROW) FROM w", "22P02");
+    fails("SELECT count(*) OVER (ORDER BY id ROWS BETWEEN -0.6 PRECEDING AND CURRENT ROW) FROM w", "22013");
+    fails("SELECT count(*) OVER (ORDER BY id ROWS BETWEEN true PRECEDING AND CURRENT ROW) FROM w", "42804");
+  }
+
+  /** The type of a RANGE offset depends on the type of the ORDER BY column, as the in_range functions of PostgreSQL do. */
+  @Test
+  void offsetsOfRangeFollowTheTypeOfTheOrderKey() {
+    assertThat(counts("ORDER BY k RANGE BETWEEN '10' PRECEDING AND CURRENT ROW")).isEqualTo("5 5 3 2 2 2 2 3 1");
+    assertThat(counts("ORDER BY v RANGE BETWEEN '1.5' PRECEDING AND CURRENT ROW")).isEqualTo("1 2 3 1 1 1 1 1 1");
+    assertThat(counts("ORDER BY v::float8 RANGE BETWEEN 1.5 PRECEDING AND CURRENT ROW")).isEqualTo("1 2 3 1 1 1 1 1 1");
+    for (final String refused : List.of("k RANGE BETWEEN 1.5 PRECEDING AND 1.5 FOLLOWING",
+        "v RANGE BETWEEN 1::float8 PRECEDING AND CURRENT ROW", "k RANGE BETWEEN '1 day'::interval PRECEDING AND CURRENT ROW"))
+      assertThatThrownBy(() -> counts("ORDER BY " + refused)).as(refused).isInstanceOf(PostgreSQLFeatureNotSupportedException.class);
+    fails("SELECT count(*) OVER (ORDER BY k RANGE BETWEEN '1.5' PRECEDING AND CURRENT ROW) FROM w", "22P02");
+    fails("SELECT count(*) OVER (ORDER BY k::smallint RANGE BETWEEN '40000' PRECEDING AND CURRENT ROW) FROM w", "22003");
+    fails("SELECT count(*) OVER (ORDER BY v::float8 RANGE BETWEEN 'NaN'::float8 PRECEDING AND CURRENT ROW) FROM w", "22013");
+  }
+
+  @Test
+  void offsetsAsParameters() {
+    for (final Object one : new Object[] { 1, 1L }) {
+      for (final String frame : List.of("ORDER BY id ROWS BETWEEN $1 PRECEDING AND CURRENT ROW",
+          "ORDER BY id RANGE BETWEEN $1 PRECEDING AND CURRENT ROW")) {
+        final List<String> counts = new ArrayList<>();
+        try (final ResultSet resultSet = database.command("postgresql",
+            "SELECT id, count(*) OVER (" + frame + ") AS c FROM w ORDER BY id", one)) {
+          while (resultSet.hasNext())
+            counts.add(String.valueOf((Object) resultSet.next().getProperty("c")));
+        }
+        assertThat(counts).as(frame + " with " + one.getClass().getSimpleName())
+            .containsExactly("1", "2", "2", "2", "2", "2", "2", "2", "2");
+      }
+    }
   }
 
   @Test
