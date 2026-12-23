@@ -29,6 +29,8 @@ import com.arcadedb.query.postgresql.eval.Evaluable;
 import com.arcadedb.query.postgresql.eval.Jsonb;
 import com.arcadedb.query.postgresql.eval.Numbers;
 import com.arcadedb.query.postgresql.eval.PgType;
+import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
+import com.arcadedb.query.postgresql.eval.TemporaryFiles;
 import com.arcadedb.query.postgresql.plan.RelationSource;
 import com.arcadedb.query.postgresql.plan.TableSource;
 import com.arcadedb.schema.DocumentType;
@@ -37,6 +39,7 @@ import java.math.BigDecimal;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
@@ -69,15 +72,16 @@ import java.util.function.Supplier;
  * work follows the degree of the vertex and not the size of the edge type. Each edge gives the row a scan of the edge table
  * gives, so the rows are those of the equality join, parallel edges included.</li>
  * <li>{@link Strategy#HASH}: one input is read once into a hash table keyed on the join key (the build side), the other is read
- * once and probed (the probe side). The build side counts against the memory cap ({@link BuildMemory}); over the cap the join
- * stops with SQLSTATE {@code 53200}.</li>
+ * once and probed (the probe side). The build side counts against the memory cap ({@link BuildMemory}); over the cap both sides
+ * are written to temporary files by the hash of the key, and each pair of files is joined alone (fork issue #699).</li>
  * <li>{@link Strategy#INDEX_NESTED_LOOP}: for each left row the right table is read through its index (or by record id) on the
  * join key, the {@code FETCH FROM INDEX} and {@code READ RECORD BY ID} paths of the single-table plan. Nothing is built.</li>
  * <li>{@link Strategy#NESTED_LOOP}: the right input is read into memory (under the same cap) and every left row is compared with
  * every right row. It is the strategy of a join with no equality between the two sides.</li>
  * </ul>
  * The order of the rows is the order of the probe side (the left input for every strategy but a hash join that builds on the
- * left), as the order of an unsorted result is not defined.
+ * left), as the order of an unsorted result is not defined; a hash join that wrote temporary files gives its rows in the order
+ * of its parts.
  */
 public final class JoinSource implements RelationSource {
 
@@ -151,6 +155,8 @@ public final class JoinSource implements RelationSource {
   private final Traversal                 traversal;
   private final AtomicLong                edgesRead = new AtomicLong();
   private final long                      capBytes;
+  /** Where a hash join over the cap writes, {@code null} for a statement that may not. */
+  private final TemporaryFiles            files;
   private final Supplier<String>          header;
   private final Supplier<List<String>>    rightLines;
   private final JoinSupport               support;
@@ -162,7 +168,8 @@ public final class JoinSource implements RelationSource {
   JoinSource(final Strategy strategy, final TableReference.JoinType type, final RelationSource left, final RelationSource right,
       final List<Key> keys, final Evaluable residual, final boolean buildLeft, final IndexProbe probe, final Traversal traversal,
       final long capBytes, final Supplier<String> header, final Supplier<List<String>> rightLines, final JoinSupport support,
-      final String warning, final long estimatedRows, final List<Field> hidden, final List<Merge> merges) {
+      final String warning, final long estimatedRows, final List<Field> hidden, final List<Merge> merges,
+      final TemporaryFiles files) {
     this.strategy = strategy;
     this.type = type;
     this.left = left;
@@ -173,6 +180,7 @@ public final class JoinSource implements RelationSource {
     this.probe = probe;
     this.traversal = traversal;
     this.capBytes = capBytes;
+    this.files = files;
     this.header = header;
     this.rightLines = rightLines;
     this.support = support;
@@ -323,8 +331,15 @@ public final class JoinSource implements RelationSource {
   // ---- the strategies ----
 
   private Iterator<Object[]> hashJoinBuildingRight(final BuildMemory memory) {
-    final Map<Object, List<Object[]>> table = build(right, false, memory);
-    final Iterator<Object[]> probing = left.open();
+    final Map<Object, List<Object[]>> table = new HashMap<>();
+    final Iterator<Object[]> input = right.open();
+    final Object[] over = build(input, false, memory, table);
+    if (over != null)
+      return partitioned(drained(table), over, input, memory, left);
+    return probeWithLeft(table, left.open());
+  }
+
+  private Iterator<Object[]> probeWithLeft(final Map<Object, List<Object[]>> table, final Iterator<Object[]> probing) {
     return new Expanding() {
       @Override
       boolean produce(final ArrayDeque<Object[]> out) {
@@ -351,8 +366,15 @@ public final class JoinSource implements RelationSource {
 
   /** An {@code INNER} join that builds on its left input: the right input is the probe side. */
   private Iterator<Object[]> hashJoinBuildingLeft(final BuildMemory memory) {
-    final Map<Object, List<Object[]>> table = build(left, true, memory);
-    final Iterator<Object[]> probing = right.open();
+    final Map<Object, List<Object[]>> table = new HashMap<>();
+    final Iterator<Object[]> input = left.open();
+    final Object[] over = build(input, true, memory, table);
+    if (over != null)
+      return partitioned(drained(table), over, input, memory, right);
+    return probeWithRight(table, right.open());
+  }
+
+  private Iterator<Object[]> probeWithRight(final Map<Object, List<Object[]>> table, final Iterator<Object[]> probing) {
     return new Expanding() {
       @Override
       boolean produce(final ArrayDeque<Object[]> out) {
@@ -442,21 +464,37 @@ public final class JoinSource implements RelationSource {
    * row that no probe row matched comes out padded on the other side.
    */
   private Iterator<Object[]> fullHashJoin(final BuildMemory memory) {
-    final boolean buildsLeft = buildLeft;
     final Map<Object, List<Tracked>> table = new HashMap<>();
     final List<Tracked> all = new ArrayList<>();
-    final Iterator<Object[]> input = (buildsLeft ? left : right).open();
+    final Iterator<Object[]> input = (buildLeft ? left : right).open();
+    final Object[] over = buildTracked(input, memory, table, all);
+    final RelationSource probed = buildLeft ? right : left;
+    if (over != null) {
+      table.clear();
+      return partitioned(drained(all), over, input, memory, probed);
+    }
+    return probeTracked(table, all, probed.open());
+  }
+
+  /** Reads the build side of a {@code FULL} join; the row that does not fit the cap, or {@code null} when all fit. */
+  private Object[] buildTracked(final Iterator<Object[]> input, final BuildMemory memory, final Map<Object, List<Tracked>> table,
+      final List<Tracked> all) {
     while (input.hasNext()) {
       final Object[] row = input.next();
-      memory.charge(row);
-      memory.chargeBytes(TRACKED_BYTES);
+      if (!memory.tryCharge(row, TRACKED_BYTES))
+        return row;
       final Tracked tracked = new Tracked(row);
       all.add(tracked);
-      final Object key = keyOf(row, buildsLeft);
+      final Object key = keyOf(row, buildLeft);
       if (key != null)
         table.computeIfAbsent(key, k -> new ArrayList<>()).add(tracked);
     }
-    final Iterator<Object[]> probing = (buildsLeft ? right : left).open();
+    return null;
+  }
+
+  private Iterator<Object[]> probeTracked(final Map<Object, List<Tracked>> table, final List<Tracked> all,
+      final Iterator<Object[]> probing) {
+    final boolean buildsLeft = buildLeft;
     return new Expanding() {
       private boolean flushed;
 
@@ -617,19 +655,272 @@ public final class JoinSource implements RelationSource {
 
   // ---- helpers ----
 
-  /** The rows of one input in a hash table by key; a row with a {@code NULL} key can never match, so it is not kept. */
-  private Map<Object, List<Object[]>> build(final RelationSource input, final boolean leftSide, final BuildMemory memory) {
-    final Map<Object, List<Object[]>> table = new HashMap<>();
-    final Iterator<Object[]> rows = input.open();
+  /**
+   * Reads rows into a hash table by key; a row with a {@code NULL} key can never match, so it is not kept. The row that does
+   * not fit the cap, or {@code null} when all fit.
+   */
+  private Object[] build(final Iterator<Object[]> rows, final boolean leftSide, final BuildMemory memory,
+      final Map<Object, List<Object[]>> table) {
     while (rows.hasNext()) {
       final Object[] row = rows.next();
       final Object key = keyOf(row, leftSide);
       if (key == null)
         continue;
-      memory.charge(row);
+      if (!memory.tryCharge(row, 0))
+        return row;
       table.computeIfAbsent(key, k -> new ArrayList<>()).add(row);
     }
-    return table;
+    return null;
+  }
+
+  // ---- the hash join over the cap (fork issue #699) ----
+
+  /** The files one split writes for each input. */
+  static final int PARTITIONS = 32;
+
+  /** The most times the rows of one pair of files are split again. */
+  private static final int MAX_SPLITS = 6;
+
+  /**
+   * The rows of the build side and of the probe side whose keys have one hash: {@code null} for a side with no rows.
+   *
+   * @param splits how often these rows have been split
+   */
+  private record Pair(RowFile build, RowFile probe, int splits) {
+  }
+
+  /**
+   * The join whose build side is over the cap: the rows kept so far, the row that did not fit and the rest of the build side
+   * go to files by the hash of the key, then the probe side does, and each pair of files is joined alone.
+   *
+   * @throws PostgreSQLEvaluationException {@code 53200} when the statement may not write
+   */
+  private Iterator<Object[]> partitioned(final Iterator<Object[]> kept, final Object[] over, final Iterator<Object[]> rest,
+      final BuildMemory memory, final RelationSource probed) {
+    if (files == null || !files.enabled())
+      memory.refuse();
+    final Partitioned join = new Partitioned(memory);
+    join.split(concatenated(kept, over, rest), probed::open, 0, memory);
+    return join;
+  }
+
+  /** The rows of a hash table, which gives up each list of rows as it is read: what is in a file is not kept in memory too. */
+  private static Iterator<Object[]> drained(final Map<Object, List<Object[]>> table) {
+    final Iterator<List<Object[]>> lists = table.values().iterator();
+    return new Iterator<>() {
+      private Iterator<Object[]> rows = Collections.emptyIterator();
+
+      @Override
+      public boolean hasNext() {
+        while (!rows.hasNext()) {
+          rows = Collections.emptyIterator();
+          if (!lists.hasNext())
+            return false;
+          rows = lists.next().iterator();
+          lists.remove();
+        }
+        return true;
+      }
+
+      @Override
+      public Object[] next() {
+        if (!hasNext())
+          throw new NoSuchElementException();
+        return rows.next();
+      }
+    };
+  }
+
+  /** The rows of the build side of a {@code FULL} join, last one first, each given up as it is read. */
+  private static Iterator<Object[]> drained(final List<Tracked> all) {
+    return new Iterator<>() {
+      @Override
+      public boolean hasNext() {
+        return !all.isEmpty();
+      }
+
+      @Override
+      public Object[] next() {
+        return all.removeLast().row;
+      }
+    };
+  }
+
+  private static Iterator<Object[]> concatenated(final Iterator<Object[]> kept, final Object[] over, final Iterator<Object[]> rest) {
+    return new Iterator<>() {
+      private Object[] middle = over;
+
+      @Override
+      public boolean hasNext() {
+        return kept.hasNext() || middle != null || rest.hasNext();
+      }
+
+      @Override
+      public Object[] next() {
+        if (kept.hasNext())
+          return kept.next();
+        if (middle == null)
+          return rest.next();
+        final Object[] row = middle;
+        middle = null;
+        return row;
+      }
+    };
+  }
+
+  /** The file of a key: a mix of its hash that is another one for each split, so that the keys of one file spread out again. */
+  static int partitionOf(final Object key, final int splits) {
+    int hash = key.hashCode() ^ splits * 0x9E3779B9;
+    hash = (hash ^ hash >>> 16) * 0x85EBCA6B;
+    hash = (hash ^ hash >>> 13) * 0xC2B2AE35;
+    return (hash ^ hash >>> 16) & PARTITIONS - 1;
+  }
+
+  private final class Partitioned extends Expanding {
+    private final ArrayDeque<Pair> pending = new ArrayDeque<>();
+    /** The buffer of each file; all the files of one split together stay within an eighth of the cap. */
+    private final int              bufferSize;
+    /** The build rows of a {@code FULL} join with a {@code NULL} key, which match nothing: they come out last, padded. */
+    private RowFile                keyless;
+    /** The rows of the pair that is being joined. */
+    private Iterator<Object[]>     current;
+
+    Partitioned(final BuildMemory memory) {
+      bufferSize = (int) Math.max(256, Math.min(8192, memory.cap() / (8 * PARTITIONS)));
+    }
+
+    /** Writes both sides into the files of one split and keeps the pairs that can give a row. */
+    void split(final Iterator<Object[]> buildRows, final Supplier<Iterator<Object[]>> probeRows, final int splits,
+        final BuildMemory memory) {
+      final RowFile[] built = new RowFile[PARTITIONS];
+      while (buildRows.hasNext()) {
+        final Object[] row = buildRows.next();
+        final Object key = keyOf(row, buildLeft);
+        if (key == null) {
+          // only a FULL join keeps such a row, and only before the first split
+          if (type == TableReference.JoinType.FULL) {
+            if (keyless == null)
+              keyless = new RowFile(files, bufferSize);
+            write(keyless, row, memory);
+          }
+          continue;
+        }
+        final int number = partitionOf(key, splits);
+        if (built[number] == null)
+          built[number] = new RowFile(files, bufferSize);
+        write(built[number], row, memory);
+      }
+      if (keyless != null)
+        keyless.finish();
+      for (final RowFile file : built)
+        if (file != null)
+          file.finish();
+
+      // whether a probe row without a partner is in the answer
+      final boolean preserved = type == TableReference.JoinType.FULL
+          || type == (buildLeft ? TableReference.JoinType.RIGHT : TableReference.JoinType.LEFT);
+      final RowFile[] probes = new RowFile[PARTITIONS];
+      int unkeyed = 0;
+      final Iterator<Object[]> rows = probeRows.get();
+      while (rows.hasNext()) {
+        final Object[] row = rows.next();
+        final Object key = keyOf(row, !buildLeft);
+        if (key == null && !preserved)
+          continue;
+        // a row with a NULL key matches nothing in whatever file it is
+        final int number = key == null ? unkeyed++ & PARTITIONS - 1 : partitionOf(key, splits);
+        if (built[number] == null && !preserved)
+          continue;
+        if (probes[number] == null)
+          probes[number] = new RowFile(files, bufferSize);
+        write(probes[number], row, memory);
+      }
+
+      // the new pairs come before the ones of an earlier split, so that only the files of one split of each level are open
+      for (int i = PARTITIONS - 1; i >= 0; i--) {
+        if (probes[i] != null)
+          probes[i].finish();
+        if (probes[i] != null || built[i] != null && type == TableReference.JoinType.FULL)
+          pending.addFirst(new Pair(built[i], probes[i], splits));
+        else if (built[i] != null)
+          built[i].close();
+      }
+    }
+
+    private void write(final RowFile file, final Object[] row, final BuildMemory memory) {
+      // a value that the file cannot keep: the join stops as it does when it may not write at all
+      if (!file.write(row))
+        memory.refuse();
+    }
+
+    /** Reads the build rows of a pair and starts to probe them, or splits the pair again when they are over the cap. */
+    private void join(final Pair pair) {
+      final BuildMemory memory = new BuildMemory(capBytes);
+      memory.chargeBytes(bufferSize);
+      final Iterator<Object[]> input = pair.build() == null ? Collections.emptyIterator() : pair.build().read();
+      final Supplier<Iterator<Object[]>> probing = () -> pair.probe() == null ? Collections.emptyIterator() : pair.probe().read();
+      final Object[] over;
+      final Iterator<Object[]> kept;
+      final boolean oneKey;
+      if (type == TableReference.JoinType.FULL) {
+        final Map<Object, List<Tracked>> table = new HashMap<>();
+        final List<Tracked> all = new ArrayList<>();
+        over = buildTracked(input, memory, table, all);
+        if (over == null) {
+          current = probeTracked(table, all, probing.get());
+          return;
+        }
+        oneKey = isOnlyKey(table, over);
+        table.clear();
+        kept = drained(all);
+      } else {
+        final Map<Object, List<Object[]>> table = new HashMap<>();
+        over = build(input, buildLeft, memory, table);
+        if (over == null) {
+          current = buildLeft ? probeWithRight(table, probing.get()) : probeWithLeft(table, probing.get());
+          return;
+        }
+        oneKey = isOnlyKey(table, over);
+        kept = drained(table);
+      }
+      // the rows of one key are over the cap, which no split changes
+      if (oneKey || pair.splits() == MAX_SPLITS)
+        memory.refuse();
+      split(concatenated(kept, over, input), probing, pair.splits() + 1, memory);
+    }
+
+    /** Whether the kept rows and the row that did not fit all have one key, also when that row alone is over the cap. */
+    private boolean isOnlyKey(final Map<Object, ?> table, final Object[] over) {
+      return table.isEmpty() || table.size() == 1 && table.containsKey(keyOf(over, buildLeft));
+    }
+
+    @Override
+    boolean produce(final ArrayDeque<Object[]> out) {
+      while (current == null || !current.hasNext()) {
+        current = null;
+        final Pair pair = pending.poll();
+        if (pair != null)
+          join(pair);
+        else if (keyless != null) {
+          final Iterator<Object[]> rows = keyless.read();
+          keyless = null;
+          current = new Iterator<>() {
+            @Override
+            public boolean hasNext() {
+              return rows.hasNext();
+            }
+
+            @Override
+            public Object[] next() {
+              return buildLeft ? pad(rows.next()) : padLeft(rows.next());
+            }
+          };
+        } else
+          return false;
+      }
+      out.add(current.next());
+      return true;
+    }
   }
 
   /** The join key of a row as one hash key, {@code null} when any part of it is {@code NULL}. */
