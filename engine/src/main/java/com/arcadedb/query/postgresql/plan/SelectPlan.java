@@ -358,7 +358,26 @@ public final class SelectPlan implements QueryPlan {
       rows = filter(rows, where);
     if (group != null)
       rows = group.groups(rows, having, temporaryFiles);
+    // the windows keep every row they are given
+    if (windows != null && rows instanceof GroupStage.Grouping)
+      rows = charged(rows, group.answerMemory());
     return windows == null ? rows : windows.apply(rows, offsets).iterator();
+  }
+
+  private static Iterator<Object[]> charged(final Iterator<Object[]> rows, final BuildMemory memory) {
+    return new Iterator<>() {
+      @Override
+      public boolean hasNext() {
+        return rows.hasNext();
+      }
+
+      @Override
+      public Object[] next() {
+        final Object[] row = rows.next();
+        memory.charge(row);
+        return row;
+      }
+    };
   }
 
   private static Iterator<Object[]> filter(final Iterator<Object[]> rows, final Evaluable condition) {
@@ -652,6 +671,8 @@ public final class SelectPlan implements QueryPlan {
               groups.get(s).put(List.of(), group);
               made.add(group);
             }
+        // the steps below hold the memory: it must not hold the groups that are answered by then
+        memory.whenFull(null);
         // the steps go to the front: the files of the kept groups come before those of the other rows, and free their memory
         if (over != null) {
           over.finish();
@@ -760,6 +781,7 @@ public final class SelectPlan implements QueryPlan {
           ordered.memory.charge(kept);
           ((SortedAccumulator) byNumber.get((Integer) row[0]).states()[(Integer) row[1]]).rows.add(kept);
         }
+        memory.whenFull(null);
         if (ordered.written != null) {
           ordered.finish();
           return List.of();

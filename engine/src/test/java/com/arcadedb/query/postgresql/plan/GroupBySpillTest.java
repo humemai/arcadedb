@@ -125,7 +125,14 @@ class GroupBySpillTest extends TestHelper {
   @Test
   void theAnswerOfAGroupByThatWroteFilesHasALimit() {
     final String wide = "SELECT x, repeat('x', 100000) || x AS w FROM generate_series(1, 2000) x GROUP BY x";
-    refused(wide, SMALL, "53200");
+    // the rows that a window keeps count too, whatever the limit
+    for (final String sql : new String[] { wide,
+        "SELECT x, max(repeat('x', 100000) || x), count(*) OVER () FROM generate_series(1, 2000) x GROUP BY x LIMIT 1" }) {
+      assertThatThrownBy(() -> run(sql, SMALL)).as(sql).isInstanceOf(PostgreSQLEvaluationException.class)
+          .hasMessageContaining("the answer of a GROUP BY that wrote temporary files");
+      refused(sql, SMALL, "53200");
+    }
+    same("SELECT k, count(*), count(*) OVER (), sum(count(*)) OVER (ORDER BY k) FROM t GROUP BY k", TINY);
     // what is not kept does not count
     final Run few = run(wide + " ORDER BY x LIMIT 3", SMALL);
     assertThat(few.rows).hasSize(3);

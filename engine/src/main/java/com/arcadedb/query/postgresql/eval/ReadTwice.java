@@ -36,7 +36,7 @@ public final class ReadTwice {
       "pg_advisory_unlock_all");
 
   /** The functions that read what {@code nextval}, {@code setval}, or {@code set_config} of the same statement may change. */
-  private static final Set<String> SESSION = Set.of("currval", "lastval", "current_setting");
+  private static final Set<String> SESSION = Set.of("currval", "lastval", "current_setting", "current_schema");
 
   private ReadTwice() {
   }
