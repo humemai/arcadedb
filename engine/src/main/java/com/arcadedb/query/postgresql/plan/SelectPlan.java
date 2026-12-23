@@ -36,6 +36,7 @@ import com.arcadedb.query.postgresql.plan.join.SplitFiles;
 import com.arcadedb.query.sql.executor.ResultInternal;
 
 import java.math.BigDecimal;
+import java.nio.ByteBuffer;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -438,8 +439,34 @@ public final class SelectPlan implements QueryPlan {
       return Jsonb.key(value);
     // two equal bytea values are two arrays: the key compares the bytes, not the array references (fork issue #647)
     if (value instanceof byte[] bytes)
-      return java.nio.ByteBuffer.wrap(bytes);
+      return ByteBuffer.wrap(bytes);
+    // the same for a vector, where 0 and -0 are equal, and for the arrays of numbers that are read as jsonb (fork issue #709)
+    if (value instanceof float[] vector)
+      return VectorKey.of(vector);
+    if (value != null && value.getClass().isArray())
+      return Jsonb.key(value);
     return value;
+  }
+
+  /** The numbers of a vector as a key. Not a {@code FloatBuffer}: its hash drops the fractions, so all embeddings would share one. */
+  private record VectorKey(float[] numbers) {
+    static VectorKey of(final float[] vector) {
+      final float[] numbers = new float[vector.length];
+      // -0 + 0 is 0
+      for (int i = 0; i < numbers.length; i++)
+        numbers[i] = vector[i] + 0.0f;
+      return new VectorKey(numbers);
+    }
+
+    @Override
+    public boolean equals(final Object other) {
+      return other instanceof VectorKey key && Arrays.equals(numbers, key.numbers);
+    }
+
+    @Override
+    public int hashCode() {
+      return Arrays.hashCode(numbers);
+    }
   }
 
   // ---- grouping ----
