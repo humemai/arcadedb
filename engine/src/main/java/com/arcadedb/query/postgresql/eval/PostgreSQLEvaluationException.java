@@ -210,10 +210,15 @@ public class PostgreSQLEvaluationException extends StatementErrorException imple
   public static PostgreSQLEvaluationException noCommonTypeFunction(final String name, final Evaluable[] arguments) {
     final StringBuilder call = new StringBuilder(name).append('(');
     for (int i = 0; i < arguments.length; i++)
-      call.append(i > 0 ? ", " : "").append(
-          arguments[i].type() == PgType.TEXT || arguments[i].type() == PgType.ENUM ? arguments[i].typeName()
-              : arguments[i].type().displayName());
+      call.append(i > 0 ? ", " : "").append(nameOf(arguments[i]));
     return doesNotExist(call.append(')'));
+  }
+
+  private static String nameOf(final Evaluable argument) {
+    if (argument.type() == PgType.TEXT || argument.type() == PgType.ENUM)
+      return argument.typeName();
+    final PgType element = argument.type() == PgType.ARRAY ? ValueInput.elementType(argument.typeName()) : null;
+    return element != null ? element.displayName() + "[]" : argument.type().displayName();
   }
 
   private static PostgreSQLEvaluationException doesNotExist(final CharSequence call) {

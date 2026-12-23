@@ -203,6 +203,23 @@ class WindowArgumentTypesTest extends TestHelper {
       fails("42883", "SELECT " + call + from);
     assertThatThrownBy(() -> run("SELECT lag(m, 1, 'ok'::text)" + from))
         .hasMessageStartingWith("function lag(mood, integer, text) does not exist");
+    assertThatThrownBy(() -> run("SELECT lag(ia, 1, ta)" + from)).hasMessageStartingWith(
+        "function lag(integer[], integer, text[]) does not exist");
+    // two arrays of dates and times take the wider type too
+    final String dates = "ARRAY['2026-01-01'::date]";
+    final String times = "ARRAY['2026-02-03 04:05:06'::timestamp]";
+    assertThat(run("SELECT (lag(" + dates + ", 1, " + times + ") OVER (ORDER BY id))::text FROM e ORDER BY id")).isEqualTo(
+        "{\"2026-02-03 04:05:06\"} {\"2026-01-01 00:00:00\"}");
+    assertThat(run("SELECT (lag(" + times + ", 1, " + dates + ") OVER (ORDER BY id))::text FROM e ORDER BY id")).isEqualTo(
+        "{\"2026-01-01 00:00:00\"} {\"2026-02-03 04:05:06\"}");
+  }
+
+  /** The first literal that cannot be read is the one that the error names. */
+  @Test
+  void literalsAreReadInTheOrderOfTheArguments() {
+    assertThatThrownBy(() -> over("lag(id, 'x', 'y')")).hasMessageContaining("\"x\"");
+    assertThatThrownBy(() -> over("lag('v', 'x', 1)")).hasMessageContaining("\"v\"");
+    assertThatThrownBy(() -> over("lag(id, 1, 'y')")).hasMessageContaining("\"y\"");
   }
 
   /** {@code anyelement}: a value with no type gives the function none. */

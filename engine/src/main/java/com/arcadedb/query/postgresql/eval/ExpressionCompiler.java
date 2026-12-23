@@ -255,13 +255,20 @@ public final class ExpressionCompiler {
       final PgType x = declaredElement(first);
       final PgType y = declaredElement(second);
       if (x != null && y != null && x != y && !(x.isString() && y.isString()))
-        return x.isNumber() && y.isNumber() ? PgType.ARRAY : null;
+        return widerElement(x, y) != null ? PgType.ARRAY : null;
     }
     try {
       return commonType(List.of(first, second), "window function");
     } catch (final PostgreSQLEvaluationException noCommonType) {
       return null;
     }
+  }
+
+  /** The type of the elements of two arrays, of two numbers or two dates and times that differ; {@code null} when they have none. */
+  private static PgType widerElement(final PgType a, final PgType b) {
+    if (a.isNumber() && b.isNumber())
+      return rank(a) > rank(b) ? a : b;
+    return a.isDateTime() && b.isDateTime() ? PgType.commonDateTime(a, b) : null;
   }
 
   /** A parameter of a described statement that is known to be an enum, and not of which type. */
@@ -275,14 +282,14 @@ public final class ExpressionCompiler {
     if (type == PgType.ARRAY && argument.type() == PgType.ARRAY && other.type() == PgType.ARRAY) {
       final PgType own = declaredElement(argument);
       final PgType others = declaredElement(other);
-      if (own != null && others != null && own != others && own.isNumber() && others.isNumber()) {
-        final PgType wider = rank(own) > rank(others) ? own : others;
+      final PgType wider = own != null && others != null && own != others ? widerElement(own, others) : null;
+      if (wider != null)
         return wider == own ? argument
             : new Evaluable.Node(PgType.ARRAY, "_" + wider.typeName(), row -> ValueInput.toArray(argument.eval(row), wider), argument);
-      }
     }
+    // the other argument is not read here: PostgreSQL reads the literals in the order of the arguments
     if (type != PgType.ENUM)
-      return coerceAll(List.of(argument, other), type, "window function").get(0);
+      return coerceAll(type == PgType.ARRAY ? List.of(argument, other) : List.of(argument), type, "window function").get(0);
     if (argument.type() == PgType.ENUM)
       return isUnnamedEnum(argument) ? new Evaluable.Constant(PgType.ENUM, null, null, other.typeName()) : argument;
     inferParameter(argument, PgType.ENUM);
