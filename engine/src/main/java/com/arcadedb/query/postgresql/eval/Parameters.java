@@ -49,6 +49,8 @@ public final class Parameters {
   private int                        highestReference;
   /** The time of the transaction of the statement, {@code null} when nobody told it. */
   private Instant                    time;
+  /** The time the statement started, {@code null} when nobody told it. */
+  private Instant                    statementTime;
   /** Where the statement writes what does not fit in memory, {@code null} for a plan that is not run. */
   private TemporaryFiles             temporaryFiles;
 
@@ -112,6 +114,7 @@ public final class Parameters {
   public Parameters at(final Instant instant) {
     final Parameters timed = new Parameters(values, present, described);
     timed.time = instant;
+    timed.statementTime = TransactionClock.statementStart();
     timed.temporaryFiles = temporaryFiles;
     return timed;
   }
@@ -131,6 +134,11 @@ public final class Parameters {
   /** The time that {@code CURRENT_TIMESTAMP} and the like answer for the statement; the clock when nobody told one. */
   public Instant time() {
     return time != null ? time : TransactionClock.read();
+  }
+
+  /** The time that {@code statement_timestamp()} answers: one value for the statement. */
+  Instant statementTime() {
+    return statementTime != null ? statementTime : time();
   }
 
   /** True for the parameters of {@link #describing}: the statement is planned and never run. */

@@ -24,6 +24,7 @@ import com.arcadedb.query.postgresql.eval.Evaluable;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.postgresql.eval.TemporaryFiles;
+import com.arcadedb.query.postgresql.eval.ValueInput;
 import com.arcadedb.query.postgresql.plan.join.BuildMemory;
 import com.arcadedb.query.postgresql.plan.join.RowStore;
 import com.arcadedb.query.postgresql.plan.join.SplitFiles;
@@ -265,7 +266,10 @@ final class SetOperationPlan implements QueryPlan {
       same &= from.get(i) == types.get(i);
     final Consumer<Object[]> target = same ? sink : row -> {
       for (int i = 0; i < row.length; i++)
-        row[i] = SetTypes.convert(row[i], from.get(i), types.get(i));
+        // a literal beside an array is an array of the same elements
+        row[i] = row[i] != null && from.get(i) == PgType.UNKNOWN && types.get(i) == PgType.ARRAY
+            ? ValueInput.parseArray((String) row[i], ValueInput.elementType(columns.get(i).typeName()))
+            : SetTypes.convert(row[i], from.get(i), types.get(i));
       sink.accept(row);
     };
     if (distinctLater && side instanceof SetOperationPlan inner && inner.kind == SetOperationStatement.Kind.UNION

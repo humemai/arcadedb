@@ -46,7 +46,7 @@ public final class Functions {
    * {@code round(numeric [, digits])}: half away from zero, a negative number of digits rounds to tens, hundreds and so on.
    */
   public static BigDecimal round(final BigDecimal value, final int digits) {
-    final BigDecimal rounded = value.setScale(digits, RoundingMode.HALF_UP);
+    final BigDecimal rounded = value.setScale(scale(digits), RoundingMode.HALF_UP);
     // rounding up left of the point can give one digit more than numeric holds
     Numbers.checkIntegerDigits(rounded);
     return Numbers.normalizeScale(rounded);
@@ -58,7 +58,12 @@ public final class Functions {
   }
 
   public static BigDecimal truncate(final BigDecimal value, final int digits) {
-    return Numbers.normalizeScale(value.setScale(digits, RoundingMode.DOWN));
+    return Numbers.normalizeScale(value.setScale(scale(digits), RoundingMode.DOWN));
+  }
+
+  /** The digits of {@code round} and {@code trunc} within what a {@code numeric} has, as PostgreSQL clamps them. */
+  private static int scale(final int digits) {
+    return Math.max(-Numbers.MAX_INTEGER_DIGITS, Math.min(Numbers.MAX_SCALE, digits));
   }
 
   public static BigDecimal floor(final BigDecimal value) {

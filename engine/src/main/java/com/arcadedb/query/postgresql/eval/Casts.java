@@ -385,7 +385,18 @@ public final class Casts {
         throw PostgreSQLEvaluationException.unsupported("NaN and Infinity are not supported as numeric");
       throw PostgreSQLEvaluationException.invalidText(PgType.NUMERIC, text);
     }
-    return Numbers.normalizeScale(new BigDecimal(s));
+    final BigDecimal value;
+    try {
+      value = new BigDecimal(s);
+    } catch (final NumberFormatException e) {
+      // the text is a number: its exponent is beyond the range of BigDecimal
+      throw new PostgreSQLEvaluationException("22003", "value overflows numeric format");
+    }
+    // before the zeros of a huge exponent are written out
+    Numbers.checkIntegerDigits(value);
+    if (value.signum() != 0 && value.scale() > Numbers.MAX_SCALE)
+      throw new PostgreSQLEvaluationException("22003", "value overflows numeric format");
+    return Numbers.normalizeScale(value);
   }
 
   private static Object parseFloat(final String text, final PgType type) {
@@ -936,6 +947,9 @@ public final class Casts {
       return timestamp;
     if (raw instanceof LocalDate date)
       return date.atStartOfDay();
+    // a java.sql.Timestamp has a fraction that its milliseconds do not say
+    if (raw instanceof java.sql.Timestamp timestamp)
+      return LocalDateTime.ofInstant(timestamp.toInstant(), ZoneOffset.UTC).truncatedTo(ChronoUnit.MICROS);
     if (raw instanceof java.util.Date date)
       return Instant.ofEpochMilli(date.getTime()).atZone(ZoneOffset.UTC).toLocalDateTime();
     if (raw instanceof Instant instant)

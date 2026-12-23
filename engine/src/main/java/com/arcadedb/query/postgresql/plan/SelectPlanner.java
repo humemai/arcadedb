@@ -1972,6 +1972,10 @@ public class SelectPlanner {
       final PgType leftType = left.outputTypes().get(i);
       final PgType rightType = right.outputTypes().get(i);
       final PgType type = SetTypes.resolve(leftType, rightType, operation);
+      final String leftName = left.columns().get(i).typeName();
+      final String rightName = right.columns().get(i).typeName();
+      if (leftType == PgType.ENUM && rightType == PgType.ENUM && !leftName.equals(rightName))
+        throw new PostgreSQLEvaluationException("42846", operation + " could not convert type " + rightName + " to " + leftName);
       // every set operation but UNION ALL looks for equal rows
       if (set.kind() != SetOperationStatement.Kind.UNION || !set.all())
         Comparison.requireEquality(type);
