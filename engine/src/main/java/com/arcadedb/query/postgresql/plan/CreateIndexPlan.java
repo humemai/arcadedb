@@ -127,7 +127,7 @@ public final class CreateIndexPlan {
       DeclaredIndexes.remove(changed, List.of(recorded));
       if (built != null && DeclaredIndexes.of(changed).values().stream()
           .noneMatch(index -> index.engine() && index.columns().equals(List.of(built)))) {
-        final TypeIndex index = changed.getPolymorphicIndexByProperties(built);
+        final TypeIndex index = treeIndexOf(changed, built);
         if (index != null)
           schema.dropIndex(index.getName());
       }
@@ -345,7 +345,7 @@ public final class CreateIndexPlan {
         throw unsupported("An index over a column of type " + columns.get(i).type(), statement.elements().get(i).position());
     final String[] properties = columns.stream().map(Column::property).toArray(String[]::new);
 
-    final TypeIndex existing = type.getPolymorphicIndexByProperties(properties);
+    final TypeIndex existing = treeIndexOf(type, properties);
     if (existing != null) {
       if (statement.unique() && !existing.isUnique())
         throw unsupported("A unique index over columns that have an index that is not unique", statement.position());
@@ -355,7 +355,7 @@ public final class CreateIndexPlan {
       type.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, statement.unique(), properties);
     } catch (final RuntimeException e) {
       // an index that could not be built over the rows is not left behind
-      final TypeIndex left = type.getPolymorphicIndexByProperties(properties);
+      final TypeIndex left = treeIndexOf(type, properties);
       if (left != null)
         database.getSchema().dropIndex(left.getName());
       for (Throwable cause = e; cause != null; cause = cause.getCause())
@@ -366,6 +366,12 @@ public final class CreateIndexPlan {
     }
     built = properties;
     return true;
+  }
+
+  /** The index over the values of the properties, or {@code null}: a {@code FULL_TEXT} one holds words, and the two stand side by side. */
+  private static TypeIndex treeIndexOf(final DocumentType type, final String[] properties) {
+    final TypeIndex index = type.getPolymorphicIndexByProperties(properties);
+    return index == null || index.getType() == Schema.INDEX_TYPE.FULL_TEXT ? null : index;
   }
 
   // ------------------------------------------------------------------------------------------------ the vector index

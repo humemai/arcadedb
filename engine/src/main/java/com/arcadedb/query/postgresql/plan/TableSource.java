@@ -602,7 +602,7 @@ public final class TableSource implements RelationSource {
     if (access != Access.INDEX)
       return -1;
     final DocumentType type = table.documentType();
-    final TypeIndex index = prefix != null ? prefixIndex(type) : type.getIndexByProperties(keyColumn.property());
+    final TypeIndex index = prefix != null ? prefixIndex(type) : keyIndex(type, keyColumn.property());
     if (index == null)
       return -1;
     final Object[] indexKeys = prefix != null ? prefixKeys(type) : singleKey(type);
@@ -621,6 +621,16 @@ public final class TableSource implements RelationSource {
       // the index is being built or dropped: the read of the rows has its own answer to that, and this is an estimate
       return -1;
     }
+  }
+
+  /**
+   * The index of one property that holds its values as they are, {@code null} when there is none: a {@code FULL_TEXT} index holds the
+   * words of a text, and gives no row for an empty text or one of punctuation only (fork issue #651).
+   */
+  private static TypeIndex keyIndex(final DocumentType type, final String property) {
+    final TypeIndex index = type.getIndexByProperties(property);
+    return index != null && (index.getType() == com.arcadedb.schema.Schema.INDEX_TYPE.LSM_TREE
+        || index.getType() == com.arcadedb.schema.Schema.INDEX_TYPE.HASH) ? index : null;
   }
 
   /** The narrowest index that starts with the columns of the lookup, {@code null} when there is none any more. */
@@ -731,7 +741,7 @@ public final class TableSource implements RelationSource {
       return false;
     final DocumentType type = table.documentType();
     final Property property = type.getPropertyIfExists(column.property());
-    if (property == null || type.getIndexByProperties(column.property()) == null)
+    if (property == null || keyIndex(type, column.property()) == null)
       return false;
     final Type propertyType = property.getType();
     return propertyType == Type.INTEGER || propertyType == Type.LONG || propertyType == Type.SHORT || propertyType == Type.STRING;
@@ -1145,7 +1155,7 @@ public final class TableSource implements RelationSource {
     if (prefix != null)
       return readByIndexPrefix(kept);
     final DocumentType type = table.documentType();
-    final TypeIndex index = type.getIndexByProperties(keyColumn.property());
+    final TypeIndex index = keyIndex(type, keyColumn.property());
     if (index == null)
       return scan(kept);
     final Object[] indexKeys = singleKey(type);

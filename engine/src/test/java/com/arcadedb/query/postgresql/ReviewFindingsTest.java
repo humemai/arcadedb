@@ -180,6 +180,31 @@ class ReviewFindingsTest extends TestHelper {
     assertThat(rows("SELECT z::text, w::text FROM n")).containsExactlyInAnyOrder("[z, z]", "[z, b]");
   }
 
+  /** Such an index holds words: an equality on the whole text does not read it. */
+  @Test
+  void anEqualityDoesNotReadAFullTextIndex() {
+    rows("CREATE TABLE texts (id int PRIMARY KEY, s text)");
+    database.command("sql", "CREATE INDEX ON texts (s) FULL_TEXT").close();
+    write("INSERT INTO texts VALUES (1, ''), (2, '!!!'), (3, 'two words'), (4, 'words'), (5, 'Two Words')");
+    for (final String[] each : new String[][] { { "", "1" }, { "!!!", "2" }, { "two words", "3" }, { "words", "4" } }) {
+      assertThat(rows("SELECT id FROM texts WHERE s = '" + each[0] + "'")).as(each[0]).containsExactly(each[1]);
+      assertThat(rows("SELECT t.id FROM (VALUES ('" + each[0] + "')) v(w) JOIN texts t ON t.s = v.w")).as(each[0])
+          .containsExactly(each[1]);
+    }
+    assertThat(rows("EXPLAIN SELECT id FROM texts WHERE s = 'words'").toString()).doesNotContain("FETCH FROM INDEX");
+    // the index that holds the values is read, whichever was made first
+    rows("CREATE INDEX texts_s ON texts (s)");
+    assertThat(rows("EXPLAIN SELECT id FROM texts WHERE s = '!!!'").toString()).contains("FETCH FROM INDEX");
+    assertThat(rows("SELECT id FROM texts WHERE s = '!!!'")).containsExactly("2");
+    // a unique one that the rows do not allow fails, and leaves the FULL_TEXT index alone
+    rows("DROP INDEX texts_s");
+    write("INSERT INTO texts VALUES (6, 'words')");
+    refused("CREATE UNIQUE INDEX texts_u ON texts (s)", "23505");
+    assertThat(database.getSchema().getType("texts").getAllIndexes(false)).extracting(index -> index.getType().name())
+        .contains("FULL_TEXT");
+    assertThat(rows("SELECT id FROM texts WHERE s = '!!!'")).containsExactly("2");
+  }
+
   @Test
   void aViewDoesNotTakeTheNameOfAnIndex() {
     rows("CREATE TABLE vt (a int)");
