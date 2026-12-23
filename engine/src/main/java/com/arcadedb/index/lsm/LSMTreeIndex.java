@@ -551,14 +551,20 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
     if (database.getMode() == ComponentFile.MODE.READ_ONLY)
       throw new DatabaseIsReadOnlyException("Cannot update the index '" + getName() + "'");
 
-    if (database.getPageManager().isPageFlushingSuspended(database))
-      // POSTPONE COMPACTING (DATABASE BACKUP IN PROGRESS?)
+    if (database.getPageManager().isPageFlushingSuspended(database)) {
+      // POSTPONE COMPACTING (DATABASE BACKUP IN PROGRESS?). The reservation is given back, or nothing could schedule this index again
+      // until the database is reopened (issue #15871)
+      if (status.compareAndSet(INDEX_STATUS.COMPACTION_SCHEDULED, INDEX_STATUS.AVAILABLE))
+        ((LocalDatabase) database.getEmbedded()).postponeCompaction(this);
       return false;
+    }
 
     if (!status.compareAndSet(INDEX_STATUS.COMPACTION_SCHEDULED, INDEX_STATUS.COMPACTION_IN_PROGRESS))
       // COMPACTION NOT SCHEDULED
       return false;
 
+    // A mark left on this thread by a compaction that did not take it: before any exit, the finally below reads it
+    ((LocalDatabase) database.getEmbedded()).takeCompactionDeferredToTheSessionEnd();
     try {
       if (mutable.getDetachedSubIndex() != null) {
         // Issue #12348: a compaction merges what the index serves into a new sub-index and points a new mutable file at it, so on
@@ -567,8 +573,6 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
         LogManager.instance().log(this, Level.FINE, "Compaction of index '%s' skipped: %s", null, getName(), mutable.getDetachedSubIndex());
         return false;
       }
-      // A mark left on this thread by a compaction that did not take it
-      ((LocalDatabase) database.getEmbedded()).takeCompactionDeferredToTheSessionEnd();
       return database.getWrappedDatabaseInstance().runWithCompactionReplication(
           () -> new LSMTreeIndexCompactor().compact(this));
     } catch (final TimeoutException e) {
@@ -770,7 +774,7 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
    * compaction leaves them in that state for a moment, and a read resolving them then failed the statement instead of planning
    * it again (issue #13728).
    */
-  private IndexCursor readLive(final Callable<IndexCursor> read) {
+  private <T> T readLive(final Callable<T> read) {
     try {
       return lock.executeInReadLock(read);
     } catch (final IllegalArgumentException | ConcurrentModificationException e) {
@@ -792,10 +796,10 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
     return new IndexReplacedException("Index '" + indexName + "' was replaced while it was read: its file is retired", e);
   }
 
-  /** Whether file {@code fileId} has left the database, or is on its way out: a drop closes it before it unlists it. */
+  /** Whether file {@code fileId} has left the database, or is on its way out: a drop purges its pages and closes it before it unlists it. */
   private static boolean isRetired(final LSMTreeIndexMutable read, final int fileId) {
     final ComponentFile file = read.getDatabase().getFileManager().getFileIfExists(fileId);
-    return file == null || file.isDropped();
+    return file == null || file.isRetired();
   }
 
   @Override
@@ -1138,7 +1142,7 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
       }
     }
 
-    return lock.executeInReadLock(() -> mutable.getPostings(convertedKeys));
+    return readLive(() -> mutable.getPostings(convertedKeys));
   }
 
   /**

@@ -2281,6 +2281,12 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
    */
   static final long SHUTDOWN_HAND_OFF_TARGET_GRACE_MS = 2_000L;
 
+  /**
+   * How long the shutdown hand-off waits for the index this leader is creating again after a truncate (issue #15797), so its schema
+   * entry is published while this node still leads. Taken out of the hand-off budget, at most a quarter of it.
+   */
+  static final long SHUTDOWN_INDEX_BUILD_GRACE_MS = 2_000L;
+
   /** What the hand-off of the last {@link #stop()} did; {@code null} before the first stop. Package-private for tests. */
   ShutdownHandOff getShutdownHandOff() {
     return shutdownHandOff;
@@ -2370,11 +2376,14 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
   }
 
   /**
-   * The body of {@link #handOffLeadershipOnShutdown()}: waits for an eligible follower when this leader is too fresh to
-   * have one, then runs the targeted transfer with what is left of the budget.
+   * The body of {@link #handOffLeadershipOnShutdown()}: waits for the index this leader is creating again, if any (issue #15797), and
+   * for an eligible follower when this leader is too fresh to have one, then runs the targeted transfer with what is left of the budget.
    */
   private boolean handOffToEligibleFollower(final long budgetMs) {
     final long start = System.nanoTime();
+    final ArcadeStateMachine sm = stateMachine;
+    if (sm != null)
+      sm.indexRecovery.awaitRunningBuild(Math.min(budgetMs / 4, SHUTDOWN_INDEX_BUILD_GRACE_MS));
     if (!clusterManager.awaitStepDownTarget(Math.min(budgetMs / 2, SHUTDOWN_HAND_OFF_TARGET_GRACE_MS)))
       // Leadership can also have moved on its own meanwhile, which is all the hand-off is for once it settled
       return !isLeader() && leadershipMovedAway();
@@ -2827,6 +2836,25 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
       LogManager.instance().log(this, Level.WARNING,
           "Cannot schedule the materialized view recovery of database '%s' after its open: run REFRESH MATERIALIZED VIEW on its "
               + "per-record views: %s", e, databaseName, e.getMessage());
+    }
+  }
+
+  /**
+   * Called by the database wrapper for every database the server opens (issue #14339): on the leader, the open creates again the
+   * indexes a truncate dropped and did not create again, which the leadership hook could not because the database was not open when
+   * it ran. On another node it does nothing: the leader creates them through the replicated schema.
+   */
+  void recoverPendingIndexRebuildsOfOpenedDatabase(final String databaseName, final DatabaseInternal database) {
+    final ArcadeStateMachine sm = getStateMachine();
+    if (raftServer == null || shutdownRequested || sm == null)
+      return;
+    try {
+      sm.recoverPendingIndexRebuildsOfOpenedDatabase(databaseName, database);
+    } catch (final RuntimeException e) {
+      // The open itself must not fail for the recovery: the next leader, or REBUILD INDEX, creates the indexes
+      LogManager.instance().log(this, Level.WARNING,
+          "Cannot schedule the creation of the indexes a truncate dropped in database '%s' after its open: REBUILD INDEX creates "
+              + "them: %s", e, databaseName, e.getMessage());
     }
   }
 
@@ -4706,6 +4734,14 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
     capabilityMonitor.invalidateFixedWidthFloatArraysCapability();
   }
 
+  void invalidateDownsampledGranularityCapability() {
+    capabilityMonitor.invalidateDownsampledGranularityCapability();
+  }
+
+  public boolean canWriteDownsampledGranularity() {
+    return capabilityMonitor.canWriteDownsampledGranularity();
+  }
+
   public boolean canWriteFixedWidthFloatArrays() {
     return capabilityMonitor.canWriteFixedWidthFloatArrays();
   }
@@ -4846,6 +4882,10 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
   // Asked on every write of a float or double array, so the same short-lived, membership-aware verdict as the two above
   final TxPreparedAtCapabilityCache fixedWidthFloatArraysCapability = new TxPreparedAtCapabilityCache(
       () -> capabilityMonitor.allPeersSupportOnceAsked(PeerCapabilities.FIXED_WIDTH_FLOAT_ARRAYS, false), System::currentTimeMillis, 1_000L);
+
+  // Asked for each downsampled block a rewrite of a sealed TimeSeries file writes (issue #12669)
+  final TxPreparedAtCapabilityCache downsampledGranularityCapability = new TxPreparedAtCapabilityCache(
+      () -> capabilityMonitor.allPeersSupportOnceAsked(PeerCapabilities.TS_DOWNSAMPLED_GRANULARITY, false), System::currentTimeMillis, 1_000L);
 
   /** Whether this node states the index a transaction was prepared at on the entries it replicates (issue #8686). */
   public boolean isTxSchemaCheckEnabled() {
