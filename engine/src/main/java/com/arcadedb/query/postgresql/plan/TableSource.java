@@ -18,11 +18,14 @@
  */
 package com.arcadedb.query.postgresql.plan;
 
+import com.arcadedb.database.Binary;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.database.ImmutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
+import com.arcadedb.engine.Dictionary;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.Vertex;
@@ -50,6 +53,7 @@ import java.io.IOException;
 
 import java.math.BigDecimal;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.BitSet;
 import java.util.Collections;
 import java.util.Iterator;
@@ -59,6 +63,7 @@ import java.util.NoSuchElementException;
 import java.util.Set;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 /**
  * The rows of one table. How it reads them is its access path, chosen by the planner from the {@code WHERE} clause:
@@ -85,6 +90,8 @@ public final class TableSource implements RelationSource {
   /** The value of a key that no record of the column can have. */
   private static final Object NO_MATCH = new Object();
   private static final Object[] NO_ROW  = new Object[0];
+  /** A dictionary id past this is not indexed by id: its column is read on its own. */
+  private static final int      MAX_DICTIONARY_ID = 1 << 16;
 
   private final Database       database;
   private final Table          table;
@@ -115,7 +122,10 @@ public final class TableSource implements RelationSource {
   /** The condition the scan applies before it reads the rest of a row, with the columns it needs, or {@code null}. */
   private final Evaluable      scanFilter;
   private final int[]          filterColumns;
-  private final int[]          restColumns;
+  /** The columns of a row, of the condition of the scan and of the rest of a row that passes it, each read from a record at once. */
+  private final ColumnSet      rowSet;
+  private final ColumnSet      filterSet;
+  private final ColumnSet      restSet;
   /** The column values read from records since this source was built, for the tests. Not thread safe. */
   private long                 columnsRead;
 
@@ -175,15 +185,18 @@ public final class TableSource implements RelationSource {
     this.readColumns = readColumns;
     this.scanFilter = scanFilter;
     this.filterColumns = filterColumns;
-    if (scanFilter == null)
-      this.restColumns = null;
-    else {
+    this.rowSet = new ColumnSet(readColumns != null ? readColumns : IntStream.range(0, count).toArray());
+    if (scanFilter == null) {
+      this.filterSet = null;
+      this.restSet = null;
+    } else {
       final BitSet rest = new BitSet();
       for (final int column : readColumns)
         rest.set(column);
       for (final int column : filterColumns)
         rest.clear(column);
-      this.restColumns = rest.stream().toArray();
+      this.filterSet = new ColumnSet(filterColumns);
+      this.restSet = new ColumnSet(rest.stream().toArray());
     }
   }
 
@@ -244,7 +257,7 @@ public final class TableSource implements RelationSource {
    * planner reads the edges of a vertex and turns each into the row a scan of the edge table gives.
    */
   public Object[] rowOf(final Document record) {
-    return readColumns == null ? row(record, (Vertex) null) : row(record, readColumns, null);
+    return row(record, null);
   }
 
   /**
@@ -252,7 +265,7 @@ public final class TableSource implements RelationSource {
    * the records at the ends that refer to a key.
    */
   public Object[] rowOfWalk(final Document edge, final Vertex near) {
-    return readColumns == null ? row(edge, near) : row(edge, readColumns, near);
+    return row(edge, near);
   }
 
   /** The position in a row of the record id of its record, {@code -1} when rows keep none. */
@@ -634,9 +647,9 @@ public final class TableSource implements RelationSource {
         while (next == null && records.hasNext()) {
           final Document record = records.next();
           final Object[] values = new Object[types.length];
-          fill(values, record, filterColumns, null);
+          fill(values, record, filterSet, null);
           if (Boolean.TRUE.equals(scanFilter.eval(values))) {
-            fill(values, record, restColumns, null);
+            fill(values, record, restSet, null);
             keepRecordId(values, record);
             next = values;
           }
@@ -674,26 +687,95 @@ public final class TableSource implements RelationSource {
 
   private Object[] row(final Document record, final Vertex near) {
     final Object[] values = new Object[types.length];
-    final int count = catalogColumns.size();
-    for (int i = 0; i < count; i++)
-      values[i] = read(values, record, i, near);
-    columnsRead += count;
+    fill(values, record, rowSet, near);
     keepRecordId(values, record);
     return values;
   }
 
-  /** The row of a record with only these columns read, the others {@code null}. */
-  private Object[] row(final Document record, final int[] columns, final Vertex near) {
-    final Object[] values = new Object[types.length];
-    fill(values, record, columns, near);
-    keepRecordId(values, record);
-    return values;
+  /**
+   * Reads these columns of a record into a row. Two or more plain properties of a stored record that has not been changed are
+   * located in one pass over its header, as {@code sql} does (fork issue #692); every other column is read on its own.
+   */
+  private void fill(final Object[] values, final Document record, final ColumnSet set, final Vertex near) {
+    final Binary located = record instanceof ImmutableDocument stored ? set.locate(stored) : null;
+    if (located == null)
+      for (final int i : set.columns)
+        values[i] = read(values, record, i, near);
+    else
+      fillLocated(values, (ImmutableDocument) record, set, located, near);
+    columnsRead += set.columns.length;
   }
 
-  private void fill(final Object[] values, final Document record, final int[] columns, final Vertex near) {
-    for (final int i : columns)
-      values[i] = read(values, record, i, near);
-    columnsRead += columns.length;
+  /** {@link #fill} of a record whose plain properties are located in {@code located}. */
+  private void fillLocated(final Object[] values, final ImmutableDocument record, final ColumnSet set, final Binary located,
+      final Vertex near) {
+    for (int c = 0; c < set.columns.length; c++) {
+      final int i = set.columns[c];
+      final int slot = set.slots[c];
+      if (slot < 0)
+        values[i] = read(values, record, i, near);
+      else {
+        final Column column = catalogColumns.get(i);
+        final int position = set.positions[slot];
+        final Object value = position < 0 ? null : record.getPropertyAt(located, column.property(), position, null);
+        values[i] = Casts.fromColumn(column.fromStored(record, value), column.type(), types[i]);
+      }
+    }
+  }
+
+  /**
+   * Columns that are read from a record together, with what the one pass over a record header needs for the plain ones: the
+   * dictionary ids of their properties, learned at the first stored record. Not thread safe, as its source is not.
+   */
+  private final class ColumnSet {
+    private final int[] columns;
+    /** By index in {@link #columns}, where {@link #positions} keeps the position of the column, or {@code -1}: read on its own. */
+    private int[]       slots;
+    private int[]       slotByNameId;
+    private int[]       positions;
+
+    private ColumnSet(final int[] columns) {
+      this.columns = columns;
+    }
+
+    /** The content in which the positions of this record's properties were found, or {@code null}: read column by column. */
+    private Binary locate(final ImmutableDocument record) {
+      if (slots == null)
+        prepare();
+      return positions == null ? null : record.locateProperties(slotByNameId, positions, positions.length);
+    }
+
+    private void prepare() {
+      slots = new int[columns.length];
+      Arrays.fill(slots, -1);
+      // one property is found by one walk anyway
+      if (columns.length < 2)
+        return;
+      final Dictionary dictionary = database.getSchema().getDictionary();
+      final int[] ids = new int[columns.length];
+      int wanted = 0;
+      int maxId = -1;
+      for (int c = 0; c < columns.length; c++) {
+        final Column column = catalogColumns.get(columns[c]);
+        ids[c] = column.kind() == Column.Kind.PROPERTY ? dictionary.getIdByName(column.property(), false) : -1;
+        // a name the dictionary does not know is in no record yet; the column is read by its name, as a later write can add it
+        if (ids[c] >= 0 && ids[c] < MAX_DICTIONARY_ID) {
+          ++wanted;
+          maxId = Math.max(maxId, ids[c]);
+        }
+      }
+      if (wanted < 2)
+        return;
+      slotByNameId = new int[maxId + 1];
+      Arrays.fill(slotByNameId, -1);
+      int slot = 0;
+      for (int c = 0; c < columns.length; c++)
+        if (ids[c] >= 0 && ids[c] < MAX_DICTIONARY_ID) {
+          slotByNameId[ids[c]] = slot;
+          slots[c] = slot++;
+        }
+      positions = new int[wanted];
+    }
   }
 
   /** The value of one column, and for an end that refers to a key, in a row of a walk, the record at that end in its slot. */
