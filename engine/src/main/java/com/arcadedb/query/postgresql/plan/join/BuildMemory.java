@@ -130,6 +130,16 @@ public final class BuildMemory {
     chargeBytes(sizeOf(row));
   }
 
+  /** Whether the row can be charged without going over the cap. */
+  public boolean fits(final Object[] row) {
+    return used + sizeOf(row) <= cap;
+  }
+
+  /** Takes back the charge of a row that is no longer kept. */
+  public void release(final Object[] row) {
+    used -= sizeOf(row);
+  }
+
   /**
    * Charges bytes that a step keeps besides its rows (the matched flag of a build row of a {@code FULL} join).
    *
