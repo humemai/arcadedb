@@ -130,6 +130,11 @@ public final class BuildMemory {
     chargeBytes(sizeOf(row));
   }
 
+  /** Takes back the charge of a row that is no longer kept. */
+  public void release(final Object[] row) {
+    used -= sizeOf(row);
+  }
+
   /**
    * Charges bytes that a step keeps besides its rows (the matched flag of a build row of a {@code FULL} join).
    *

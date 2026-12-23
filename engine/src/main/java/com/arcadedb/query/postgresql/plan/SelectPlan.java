@@ -196,7 +196,7 @@ public final class SelectPlan implements QueryPlan {
   /**
    * The rows of the answer, each as wide as the select list. The rows that are kept while the statement runs (before the sort, and
    * the rows of the answer) are charged to the memory, when there is one: the caller that keeps the answer, a derived table or a set
-   * operation, gives its own.
+   * operation, gives its own. A sort with a {@code LIMIT} keeps only the rows that can still be in the answer (fork issue #698).
    */
   @Override
   public List<Object[]> rows(final BuildMemory memory) {
@@ -204,11 +204,12 @@ public final class SelectPlan implements QueryPlan {
     final Long offsetValue = count(offset, "OFFSET", "2201X");
     final long skip = offsetValue == null ? 0L : offsetValue;
     final boolean sorted = !sortKeys.isEmpty();
-    long cap = Long.MAX_VALUE;
-    if (!sorted && !distinct && limitValue != null)
-      cap = limitValue > Long.MAX_VALUE - skip ? Long.MAX_VALUE : skip + limitValue;
+    final long wanted = limitValue == null || limitValue > Long.MAX_VALUE - skip ? Long.MAX_VALUE : skip + limitValue;
+    final long cap = !sorted && !distinct ? wanted : Long.MAX_VALUE;
+    // DISTINCT ON takes the first row of each key after the sort, so it needs them all
+    final FirstRows first = sorted && distinctOn.length == 0 && wanted <= FirstRows.MOST ? new FirstRows((int) wanted, memory) : null;
 
-    final List<Object[]> rows = new ArrayList<>();
+    final List<Object[]> rows = first == null ? new ArrayList<>() : first.rows;
     if (cap > 0) {
       final Iterator<Object[]> input = inputRows();
       final Set<List<Object>> seen = distinct ? new HashSet<>() : null;
@@ -221,6 +222,10 @@ public final class SelectPlan implements QueryPlan {
           out[outputs.length + j] = extras[j].eval(in);
         if (seen != null && !seen.add(distinctKey(out, outputs.length)))
           continue;
+        if (first != null) {
+          first.add(out);
+          continue;
+        }
         if (memory != null)
           memory.charge(out);
         rows.add(out);
@@ -230,14 +235,7 @@ public final class SelectPlan implements QueryPlan {
     }
 
     if (sorted)
-      rows.sort((a, b) -> {
-        for (final SortKey key : sortKeys) {
-          final int order = key.ordering().compare(a[key.position()], b[key.position()]);
-          if (order != 0)
-            return order;
-        }
-        return 0;
-      });
+      rows.sort(this::compareKeys);
 
     final List<Object[]> kept = distinctOn.length == 0 ? rows : firstOfEach(rows);
     final int from = (int) Math.min(skip, (long) kept.size());
@@ -247,6 +245,56 @@ public final class SelectPlan implements QueryPlan {
     for (int r = from; r < to; r++)
       answer.add(extras.length == 0 ? kept.get(r) : Arrays.copyOf(kept.get(r), outputs.length));
     return answer;
+  }
+
+  private int compareKeys(final Object[] a, final Object[] b) {
+    for (final SortKey key : sortKeys) {
+      final int order = key.ordering().compare(a[key.position()], b[key.position()]);
+      if (order != 0)
+        return order;
+    }
+    return 0;
+  }
+
+  /**
+   * The first rows in the order of the sort, without keeping the others: when twice the wanted number are held, they are sorted and
+   * the second half is dropped. The sort is stable and a later row that ties with the last wanted one is dropped, so tied rows come
+   * in the order of the input, as they do when every row is kept and sorted.
+   */
+  private final class FirstRows {
+    /** The largest number of wanted rows for which twice as many are a list. */
+    static final int         MOST    = 1 << 29;
+    /** Not sorted more often than once in this many rows, however few are wanted. */
+    private static final int LEAST   = 64;
+
+    private final List<Object[]> rows = new ArrayList<>();
+    private final int            wanted;
+    private final int            full;
+    private final BuildMemory    memory;
+    /** The last wanted row at the time of the last sort, {@code null} before it: a row that is not before it is not in the answer. */
+    private Object[]             last;
+
+    FirstRows(final int wanted, final BuildMemory memory) {
+      this.wanted = wanted;
+      this.full = Math.max(LEAST, 2 * wanted);
+      this.memory = memory;
+    }
+
+    void add(final Object[] row) {
+      if (wanted == 0 || last != null && compareKeys(row, last) >= 0)
+        return;
+      if (memory != null)
+        memory.charge(row);
+      rows.add(row);
+      if (rows.size() < full)
+        return;
+      rows.sort(SelectPlan.this::compareKeys);
+      final List<Object[]> dropped = rows.subList(wanted, rows.size());
+      if (memory != null)
+        dropped.forEach(memory::release);
+      dropped.clear();
+      last = rows.get(wanted - 1);
+    }
   }
 
   /** The first row, in the order of the sort, of each different value of the keys of {@code DISTINCT ON}. */
