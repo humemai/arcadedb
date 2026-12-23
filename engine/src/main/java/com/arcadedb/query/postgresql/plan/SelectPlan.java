@@ -51,6 +51,7 @@ import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /**
@@ -220,6 +221,54 @@ public final class SelectPlan implements QueryPlan {
     }
   }
 
+  @Override
+  public boolean streams() {
+    return sortKeys.isEmpty() && !distinct && windows == null && distinctOn.length == 0;
+  }
+
+  @Override
+  public void forEachRow(final BuildMemory memory, final Consumer<Object[]> sink) {
+    if (!streams()) {
+      QueryPlan.super.forEachRow(memory, sink);
+      return;
+    }
+    final long mark = temporaryFiles == null ? 0 : temporaryFiles.mark();
+    try {
+      final Long limitValue = count(limit, "LIMIT", "2201W");
+      final Long offsetValue = count(offset, "OFFSET", "2201X");
+      final long skip = offsetValue == null ? 0L : offsetValue;
+      final long wanted = limitValue == null || limitValue > Long.MAX_VALUE - skip ? Long.MAX_VALUE : skip + limitValue;
+      // a limit of 0 reads nothing
+      final Iterator<Object[]> input = wanted > 0 ? inputRows() : Collections.emptyIterator();
+      long read = 0;
+      while (read < wanted && input.hasNext()) {
+        final Object[] row = project(input.next());
+        if (++read > skip)
+          sink.accept(row);
+      }
+    } finally {
+      if (temporaryFiles != null)
+        temporaryFiles.releaseSince(mark);
+    }
+  }
+
+  private Object[] project(final Object[] in) {
+    final Object[] out = new Object[outputs.length + extras.length];
+    for (int i = 0; i < outputs.length; i++)
+      out[i] = outputs[i].eval(in);
+    for (int j = 0; j < extras.length; j++)
+      out[outputs.length + j] = extras[j].eval(in);
+    return out;
+  }
+
+  /** The memory of an answer over rows that were written to files, {@code null} when none were. */
+  private BuildMemory answerOfWrittenRows() {
+    final long capBytes = temporaryFiles == null ? 0 : temporaryFiles.capOfWrittenRows();
+    return capBytes == 0 ? null : BuildMemory.ofAnswer(capBytes, "the answer of a query over rows in temporary files",
+        "the rows of an answer are kept in memory until the last one is ready; return fewer rows with a WHERE condition or with "
+            + "ORDER BY and LIMIT, or raise the cap with the JVM property " + BuildMemory.CAP_PROPERTY + " (MiB)");
+  }
+
   private List<Object[]> keptRows(final BuildMemory given) {
     final Long limitValue = count(limit, "LIMIT", "2201W");
     final Long offsetValue = count(offset, "OFFSET", "2201X");
@@ -230,7 +279,9 @@ public final class SelectPlan implements QueryPlan {
     // a limit of 0 reads nothing
     final Iterator<Object[]> input = cap > 0 ? inputRows() : Collections.emptyIterator();
     // the groups that a GROUP BY read back from files would not fit its memory, so the answer that keeps them has a limit too
-    final BuildMemory memory = given == null && input instanceof GroupStage.Grouping ? group.answerMemory() : given;
+    // and so has one over the rows of a derived table, a WITH query, or a set operation that are in files
+    final BuildMemory memory = given != null ? given
+        : input instanceof GroupStage.Grouping ? group.answerMemory() : answerOfWrittenRows();
     // DISTINCT ON takes the first row of each key after the sort, so it needs them all
     final FirstRows first = sorted && distinctOn.length == 0 && wanted <= FirstRows.MOST
         ? new FirstRows((int) wanted, distinct ? null : memory) : null;
@@ -239,12 +290,7 @@ public final class SelectPlan implements QueryPlan {
     if (cap > 0) {
       final Set<List<Object>> seen = distinct ? new HashSet<>() : null;
       while (input.hasNext()) {
-        final Object[] in = input.next();
-        final Object[] out = new Object[outputs.length + extras.length];
-        for (int i = 0; i < outputs.length; i++)
-          out[i] = outputs[i].eval(in);
-        for (int j = 0; j < extras.length; j++)
-          out[outputs.length + j] = extras[j].eval(in);
+        final Object[] out = project(input.next());
         if (seen != null && !seen.add(distinctKey(out, outputs.length)))
           continue;
         // the values of every different row stay in the set of DISTINCT, so a row that the limit drops stays charged there
@@ -359,8 +405,11 @@ public final class SelectPlan implements QueryPlan {
     if (group != null)
       rows = group.groups(rows, having, temporaryFiles);
     // the windows keep every row they are given
-    if (windows != null && rows instanceof GroupStage.Grouping)
-      rows = charged(rows, group.answerMemory());
+    if (windows != null) {
+      final BuildMemory kept = rows instanceof GroupStage.Grouping ? group.answerMemory() : answerOfWrittenRows();
+      if (kept != null)
+        rows = charged(rows, kept);
+    }
     return windows == null ? rows : windows.apply(rows, offsets).iterator();
   }
 
@@ -525,7 +574,7 @@ public final class SelectPlan implements QueryPlan {
 
     /** What the rows of an answer are charged to when the groups were written to files: up to a quarter of the heap. */
     BuildMemory answerMemory() {
-      return new BuildMemory(Math.max(BuildMemory.FLOOR_CAP_BYTES, 4 * capBytes), "the answer of a GROUP BY that wrote temporary files",
+      return BuildMemory.ofAnswer(capBytes, "the answer of a GROUP BY that wrote temporary files",
           "the rows of an answer are kept in memory until the last one is ready; return fewer groups with HAVING or with ORDER BY "
               + "and LIMIT, or raise the cap with the JVM property " + BuildMemory.CAP_PROPERTY + " (MiB)");
     }

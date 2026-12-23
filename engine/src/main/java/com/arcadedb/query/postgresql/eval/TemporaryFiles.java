@@ -51,6 +51,7 @@ public final class TemporaryFiles implements AutoCloseable {
   private int                 mostOpen;
   private long                opened;
   private long                written;
+  private long                storedCap;
 
   public TemporaryFiles(final Database database) {
     this.database = database;
@@ -65,8 +66,13 @@ public final class TemporaryFiles implements AutoCloseable {
     return database.getConfiguration().getValueAsLong(GlobalConfiguration.POSTGRESQL_TEMPORARY_FILE_LIMIT);
   }
 
-  /** A new empty file. */
+  /** A new empty file, which a {@link #releaseSince(long)} closes. */
   public TemporaryFile create() {
+    return create(false);
+  }
+
+  /** @param kept whether only its owner, or the end of the statement, closes the file */
+  public TemporaryFile create(final boolean kept) {
     final Path path = Path.of(database.getDatabasePath(), "postgresql-" + UUID.randomUUID() + EXTENSION);
     final FileChannel channel;
     try {
@@ -77,7 +83,7 @@ public final class TemporaryFiles implements AutoCloseable {
     }
     if (open == null)
       open = new ArrayList<>();
-    final TemporaryFile file = new TemporaryFile(path, channel, opened++);
+    final TemporaryFile file = new TemporaryFile(path, channel, opened++, kept);
     open.add(file);
     mostOpen = Math.max(mostOpen, open.size());
     return file;
@@ -90,12 +96,27 @@ public final class TemporaryFiles implements AutoCloseable {
 
   /**
    * Closes the files opened since {@code mark} that are still open: those of a query that has its answer, also of a join that it
-   * stopped reading early (a {@code LIMIT}).
+   * stopped reading early (a {@code LIMIT}). The kept files stay: the rows of a derived table, a {@code WITH} query, or a set
+   * operation are written while the query that gives them runs, and are read after it.
    */
   public void releaseSince(final long mark) {
     if (open != null)
-      while (!open.isEmpty() && open.getLast().number >= mark)
-        open.getLast().close();
+      for (int i = open.size() - 1; i >= 0 && open.get(i).number >= mark; i--)
+        if (!open.get(i).kept)
+          open.get(i).close();
+  }
+
+  /**
+   * A derived table, a {@code WITH} query, or a set operation with this memory cap wrote rows to files: from then on an answer
+   * can be larger than what the cap let through before, so what keeps one in memory must limit it.
+   */
+  public void rowsWritten(final long capBytes) {
+    storedCap = capBytes;
+  }
+
+  /** The cap given to {@link #rowsWritten(long)}, 0 when nothing was. */
+  public long capOfWrittenRows() {
+    return storedCap;
   }
 
   /** The files that are open. */
@@ -115,7 +136,8 @@ public final class TemporaryFiles implements AutoCloseable {
 
   @Override
   public void close() {
-    releaseSince(0);
+    while (open != null && !open.isEmpty())
+      open.getLast().close();
   }
 
   private static PostgreSQLEvaluationException failure(final IOException e, final Path path, final int needed) {
@@ -145,9 +167,11 @@ public final class TemporaryFiles implements AutoCloseable {
     private final Path        path;
     private final FileChannel channel;
     private final long        number;
+    private final boolean     kept;
     private long              size;
 
-    private TemporaryFile(final Path path, final FileChannel channel, final long number) {
+    private TemporaryFile(final Path path, final FileChannel channel, final long number, final boolean kept) {
+      this.kept = kept;
       this.path = path;
       this.channel = channel;
       this.number = number;

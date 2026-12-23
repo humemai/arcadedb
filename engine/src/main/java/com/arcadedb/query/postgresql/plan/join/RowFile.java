@@ -59,7 +59,8 @@ import java.util.NoSuchElementException;
  * Rows in a temporary file (fork issue #699), read back in the order they were written. A tag byte before each value keeps its
  * exact class, which the serializer of the records does not for all of them. A row with a value of a class that would read back
  * differently (a record such as a vertex, an unknown object) is not written: {@link #write} answers {@code false}. Write all
- * rows, then read them once: the file is closed, and so deleted, when the last row is read.
+ * rows, then read them: {@link #read()} once, which closes, and so deletes, the file when the last row is read, or
+ * {@link #read(boolean) read(false)} as often as needed.
  */
 final class RowFile implements AutoCloseable {
   private static final byte NULL            = 0;
@@ -111,6 +112,7 @@ final class RowFile implements AutoCloseable {
 
   private final TemporaryFiles files;
   private final int            bufferSize;
+  private final boolean        kept;
   /** The databases that record ids are bound to, by the number a row holds. */
   private final List<BasicDatabase>    databases = new ArrayList<>(1);
   private TemporaryFiles.TemporaryFile file;
@@ -119,6 +121,12 @@ final class RowFile implements AutoCloseable {
 
   /** @param bufferSize the bytes the file keeps in memory while it is written, and again while it is read */
   RowFile(final TemporaryFiles files, final int bufferSize) {
+    this(files, bufferSize, false);
+  }
+
+  /** @param kept as for {@link TemporaryFiles#create(boolean)} */
+  RowFile(final TemporaryFiles files, final int bufferSize, final boolean kept) {
+    this.kept = kept;
     this.files = files;
     this.bufferSize = bufferSize;
   }
@@ -134,7 +142,7 @@ final class RowFile implements AutoCloseable {
         return false;
     try {
       if (file == null) {
-        file = files.create();
+        file = files.create(kept);
         final TemporaryFiles.TemporaryFile target = file;
         out = new DataOutputStream(new BufferedOutputStream(new OutputStream() {
           @Override
@@ -171,6 +179,16 @@ final class RowFile implements AutoCloseable {
 
   /** The rows, once, in the order they were written. The file is closed when the last one is read. */
   Iterator<Object[]> read() {
+    return read(true);
+  }
+
+  /**
+   * The rows from the first one, in the order they were written. Each call reads on its own, also while another is read, when
+   * none closes the file.
+   *
+   * @param closing whether the file is closed when the last row is read
+   */
+  Iterator<Object[]> read(final boolean closing) {
     finish();
     final DataInputStream in = file == null ? null : new DataInputStream(new BufferedInputStream(new InputStream() {
       private long position;
@@ -205,7 +223,7 @@ final class RowFile implements AutoCloseable {
           final Object[] row = new Object[in.readInt()];
           for (int i = 0; i < row.length; i++)
             row[i] = readValue(in);
-          if (--left == 0)
+          if (--left == 0 && closing)
             close();
           return row;
         } catch (final IOException e) {

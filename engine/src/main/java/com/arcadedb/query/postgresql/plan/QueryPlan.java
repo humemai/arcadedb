@@ -23,6 +23,7 @@ import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.plan.join.BuildMemory;
 
 import java.util.List;
+import java.util.function.Consumer;
 
 /**
  * A planned query of any shape: a {@link SelectPlan}, or a set operation over two other plans. {@link #execute} answers the
@@ -65,4 +66,21 @@ public interface QueryPlan {
    * is not {@code null}, which stops the statement with SQLSTATE {@code 53200} when the cap is over.
    */
   List<Object[]> rows(BuildMemory memory);
+
+  /**
+   * Whether {@link #forEachRow} gives each row when it is computed, without keeping the ones before it: not so for a query that
+   * needs all of its rows first ({@code DISTINCT}, {@code ORDER BY}, a window, a recursive query).
+   */
+  default boolean streams() {
+    return false;
+  }
+
+  /**
+   * The rows of {@link #rows}, one at a time. The caller keeps them and limits what it keeps.
+   *
+   * @param memory as for {@link #rows}, for a plan that does not stream
+   */
+  default void forEachRow(final BuildMemory memory, final Consumer<Object[]> sink) {
+    rows(memory).forEach(sink);
+  }
 }
