@@ -480,7 +480,8 @@ final class WindowStage {
   private static BuildMemory partitionMemory(final long capBytes) {
     return BuildMemory.ofAnswer(capBytes, "one partition of a window function", "the rows of a partition are kept in memory, "
         + "unless every function over the window is row_number, rank, dense_rank, lag with a constant offset of 0 or more, or an "
-        + "aggregate with the default frame or ROWS UNBOUNDED PRECEDING, and no key of PARTITION BY is jsonb, bytea, or an array; "
+        + "aggregate with the default frame or ROWS UNBOUNDED PRECEDING, and no key of PARTITION BY is jsonb, bytea, a vector, or an "
+        + "array; "
         + "use a PARTITION BY with smaller partitions, narrow the query with a WHERE "
         + "condition, or raise the cap with the JVM property " + BuildMemory.CAP_PROPERTY + " (MiB)");
   }
@@ -676,10 +677,10 @@ final class WindowStage {
     private final TemporaryFiles files;
     private final long           capBytes;
     private final BuildMemory    behindMemory;
-    /** By the place of the call in the members of the window: the rows before the current one, for {@code lag}. */
+    /** By the place of the call in the members of the window: the columns of the input of the rows before, for {@code lag}. */
     private final List<ArrayDeque<Object[]>>     behind       = new ArrayList<>();
-    /** What was charged for each row that the {@code lag} with the largest offset keeps: the rows of the others are among them. */
-    private final ArrayDeque<Long>               charged      = new ArrayDeque<>();
+    /** The rows of the {@code lag} with the largest offset, which are charged: those of the others are among them. */
+    private final ArrayDeque<Object[]>           charged      = new ArrayDeque<>();
     /** The largest offset of a {@code lag}, 0 without one. */
     private long                                 mostBehind;
     /** By the same place: the state of an aggregate. */
@@ -737,6 +738,14 @@ final class WindowStage {
         groups++;
       }
       position++;
+      // without the values of the calls, which would stay in memory with it and which no lag reads
+      final Object[] input = mostBehind > 0 ? Arrays.copyOf(row, width) : null;
+      if (input != null) {
+        if (charged.size() == mostBehind)
+          behindMemory.releaseTo(behindMemory.used() - BuildMemory.sizeOf(charged.removeFirst()));
+        behindMemory.charge(input);
+        charged.addLast(input);
+      }
       for (int i = 0; i < accumulators.length; i++) {
         final int k = window.members.get(i);
         final Call call = calls.get(k);
@@ -744,21 +753,13 @@ final class WindowStage {
         case "row_number" -> row[width + k] = position;
         case "rank" -> row[width + k] = firstPeer + 1;
         case "dense_rank" -> row[width + k] = groups;
-        case "lag" -> row[width + k] = lag(call, behind.get(i), row);
+        case "lag" -> row[width + k] = lag(call, behind.get(i), row, input);
         default -> {
           accumulators[i].addRow(call.aggregate(), row, null);
           if (!waits(call))
             row[width + k] = accumulators[i].result();
         }
         }
-      }
-      if (mostBehind > 0) {
-        // after the calls, whose values the row keeps too
-        if (charged.size() == mostBehind)
-          behindMemory.releaseTo(behindMemory.used() - charged.removeFirst());
-        final long bytes = BuildMemory.sizeOf(row);
-        behindMemory.chargeBytes(bytes);
-        charged.addLast(bytes);
       }
       if (waits) {
         if (peers == null)
@@ -768,7 +769,7 @@ final class WindowStage {
         ready = Collections.singletonList(row).iterator();
     }
 
-    private Object lag(final Call call, final ArrayDeque<Object[]> before, final Object[] row) {
+    private Object lag(final Call call, final ArrayDeque<Object[]> before, final Object[] row, final Object[] input) {
       final long offset = offsetOf(call);
       if (offset == 0)
         return call.argument().eval(row);
@@ -777,7 +778,7 @@ final class WindowStage {
         value = call.argument().eval(before.removeFirst());
       else if (call.fallback() != null)
         value = call.fallback().eval(row);
-      before.addLast(row);
+      before.addLast(input);
       return value;
     }
 

@@ -277,7 +277,9 @@ class WindowSpillTest extends TestHelper {
     for (final String call : new String[] { "row_number() OVER (ORDER BY x)", "lag(x, 5) OVER (ORDER BY x DESC)",
         "sum(x) OVER ()", "count(*) OVER (ORDER BY x / 300)",
         // the same rows are behind all three: they count once
-        "lag(x, 150) OVER w + lag(-x, 149) OVER w + lag(x * 2, 150) OVER w" }) {
+        "lag(x, 150) OVER w + lag(-x, 149) OVER w + lag(x * 2, 150) OVER w",
+        // the values of the calls are not kept with them
+        "length(lag(w || 'a', 150) OVER w || max(w || 'b') OVER w)" }) {
       final Run run = run(numbers.formatted(call), SMALL);
       assertThat(run.rows).as(call).isEqualTo(run(numbers.formatted(call), LARGE).rows);
       assertThat(run.written).as(call).isPositive();
@@ -287,10 +289,7 @@ class WindowSpillTest extends TestHelper {
         // the rows of two partitions with a key of a type without an order can come mixed, so a partition is taken whole
         "row_number() OVER (PARTITION BY '{\"a\": 1}'::jsonb ORDER BY x)" })
       refused(numbers.formatted(call), SMALL, "53200", "one partition of a window function holds more than");
-    // the values that the calls gave to the rows that lag keeps count as well
-    for (final String call : new String[] { "lag(x, 399) OVER w",
-        "length(lag(w || 'a', 150) OVER w || lag(w || 'b', 150) OVER w || lag(w || 'c', 150) OVER w)" })
-      refused(numbers.formatted(call), SMALL, "53200", "the offset of a lag function holds more than");
+    refused(numbers.formatted("lag(x, 399) OVER w"), SMALL, "53200", "the offset of a lag function holds more than");
     assertThat(run(numbers.formatted("ntile(2) OVER (PARTITION BY x % 4 ORDER BY x)"), SMALL).rows).containsExactly("[400]|[100003]|");
   }
 
