@@ -21,6 +21,7 @@ package com.arcadedb.query.postgresql.parser;
 import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
 import com.arcadedb.query.postgresql.PostgreSQLInvalidEscapeException;
 import com.arcadedb.query.postgresql.PostgreSQLSyntaxException;
+import com.arcadedb.query.postgresql.ast.AstPrinter;
 import com.arcadedb.query.postgresql.ast.AlterTableStatement;
 import com.arcadedb.query.postgresql.ast.CreateExtensionStatement;
 import com.arcadedb.query.postgresql.ast.CreateIndexStatement;
@@ -79,6 +80,7 @@ import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -1155,15 +1157,15 @@ final class AstBuilder {
       throw Diagnostics.syntaxError("multiple OFFSET clauses not allowed", start);
   }
 
-  /** The windows of the {@code WINDOW} clause of the query being built, by lower case name. */
-  private Map<String, Expression.Window> windows = new HashMap<>();
+  /** The windows of the {@code WINDOW} clause of the query being built, by lower case name, in the order they are written. */
+  private Map<String, Expression.Window> windows = new LinkedHashMap<>();
 
   /**
    * {@code window_specification}: a window that starts from a named one takes its {@code PARTITION BY}, its {@code ORDER BY}
    * when it has none of its own, and its frame when it has none, as {@code transformWindowDefinitions} of PostgreSQL does.
    */
   private Map<String, Expression.Window> windowMap(final WindowClauseContext clause) {
-    final Map<String, Expression.Window> out = new HashMap<>();
+    final Map<String, Expression.Window> out = new LinkedHashMap<>();
     if (clause == null)
       return out;
     final Map<String, Expression.Window> outer = windows;
@@ -1173,7 +1175,13 @@ final class AstBuilder {
         final String name = definition.name.getText().toLowerCase(Locale.ROOT);
         if (out.containsKey(name))
           throw new PostgreSQLEvaluationException("42P20", "window \"" + name + "\" is already defined");
-        out.put(name, windowSpec(definition.windowSpec()));
+        Expression.Window window = windowSpec(definition.windowSpec());
+        final String identity = window.identity();
+        // PostgreSQL keeps each name a window of its own, equal to another or not: an OVER (...) joins the first one
+        if (out.values().stream().anyMatch(other -> other.identity().equals(identity)))
+          window = new Expression.Window(window.position(), window.partitionBy(), window.orderBy(), window.frame(),
+              "#" + name + " " + identity);
+        out.put(name, window);
       }
     } finally {
       windows = outer;
@@ -1191,8 +1199,12 @@ final class AstBuilder {
       for (final SortByContext item : context.sortClause().items)
         order.add(sortItem((SortKeyContext) item));
     Expression.Frame frame = context.frameClause() == null ? null : frame(context.frameClause());
+    // as PostgreSQL, which compares windows as they are written: the name copied, the clauses, and BETWEEN
+    final String copied = context.existing == null ? "" : context.existing.getText().toLowerCase(Locale.ROOT);
+    final String identity = copied + "|" + AstPrinter.printWindow(new Expression.Window(at, partition, order, frame))
+        + (context.frameClause() != null && context.frameClause().endBound != null ? "|BETWEEN" : "");
     if (context.existing != null) {
-      final String name = context.existing.getText().toLowerCase(Locale.ROOT);
+      final String name = copied;
       final Expression.Window base = windows.get(name);
       if (base == null)
         throw new PostgreSQLEvaluationException("42704", "window \"" + name + "\" does not exist");
@@ -1206,7 +1218,7 @@ final class AstBuilder {
       if (order.isEmpty())
         order = base.orderBy();
     }
-    return new Expression.Window(at, partition, order, frame);
+    return new Expression.Window(at, partition, order, frame, identity);
   }
 
   private Expression.Frame frame(final FrameClauseContext context) {

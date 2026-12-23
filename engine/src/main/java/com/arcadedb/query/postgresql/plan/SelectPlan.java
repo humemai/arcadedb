@@ -265,6 +265,8 @@ public final class SelectPlan implements QueryPlan {
 
   /** The rows the select list reads: the filtered rows of the source, or the rows of the groups that pass {@code HAVING}. */
   private Iterator<Object[]> inputRows() {
+    // PostgreSQL reads the frame offsets of the windows before it reads any input
+    final WindowStage.Offsets[] offsets = windows == null ? null : windows.readOffsets();
     Iterator<Object[]> rows = source.open();
     if (where != null)
       rows = filter(rows, where);
@@ -274,7 +276,7 @@ public final class SelectPlan implements QueryPlan {
         groups.removeIf(row -> !Boolean.TRUE.equals(having.eval(row)));
       rows = groups.iterator();
     }
-    return windows == null ? rows : windows.apply(rows).iterator();
+    return windows == null ? rows : windows.apply(rows, offsets).iterator();
   }
 
   private static Iterator<Object[]> filter(final Iterator<Object[]> rows, final Evaluable condition) {

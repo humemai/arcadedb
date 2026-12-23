@@ -467,11 +467,19 @@ public sealed interface Expression extends Node {
    * @param orderBy     the {@code ORDER BY} items of the window, empty when there are none
    * @param frame       the frame clause, {@code null} for the default: {@code RANGE UNBOUNDED PRECEDING}, which ends at the last
    *                    peer of the row, and is the whole partition without an {@code ORDER BY}
+   * @param identity    the same for the windows of one query that PostgreSQL merges into one, {@code null} for a window that
+   *                    the parser did not build
    */
-  record Window(SourcePosition position, List<Expression> partitionBy, List<SortItem> orderBy, Frame frame) implements Node {
+  record Window(SourcePosition position, List<Expression> partitionBy, List<SortItem> orderBy, Frame frame, String identity)
+      implements Node {
     /** A window with the default frame. */
     public Window(final SourcePosition position, final List<Expression> partitionBy, final List<SortItem> orderBy) {
       this(position, partitionBy, orderBy, (Frame) null);
+    }
+
+    public Window(final SourcePosition position, final List<Expression> partitionBy, final List<SortItem> orderBy,
+        final Frame frame) {
+      this(position, partitionBy, orderBy, frame, null);
     }
 
     /** {@code ROWS UNBOUNDED PRECEDING}, or the default frame: the frame of the first form of the prototype. */
@@ -484,6 +492,18 @@ public sealed interface Expression extends Node {
       Objects.requireNonNull(position, "position");
       partitionBy = List.copyOf(partitionBy);
       orderBy = List.copyOf(orderBy);
+    }
+
+    /** The clauses alone: {@link #identity} says how the window was written, which its print does not keep. */
+    @Override
+    public boolean equals(final Object other) {
+      return other instanceof Window window && position.equals(window.position) && partitionBy.equals(window.partitionBy)
+          && orderBy.equals(window.orderBy) && Objects.equals(frame, window.frame);
+    }
+
+    @Override
+    public int hashCode() {
+      return Objects.hash(position, partitionBy, orderBy, frame);
     }
   }
 
