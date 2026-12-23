@@ -59,6 +59,7 @@ import com.arcadedb.engine.timeseries.TimeSeriesEngine;
 import com.arcadedb.engine.timeseries.TimeSeriesGateway;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.utility.IntHashSet;
+import com.arcadedb.utility.ScanPressureReporter;
 import java.io.IOException;
 
 import java.math.BigDecimal;
@@ -472,6 +473,8 @@ public final class TableSource implements RelationSource {
   final class BucketRecords implements Iterator<Record> {
     private final IndexRange.BucketPositions in;
     private Iterator<Record>                 pages;
+    /** The transaction and the pages it had written in any file when {@link #hasWrittenTo} was last asked. */
+    private long                             transaction;
     private int                              pagesWritten;
     private int                              at;
     private Record                           fromPages;
@@ -480,26 +483,28 @@ public final class TableSource implements RelationSource {
     BucketRecords(final IndexRange.BucketPositions in, final Iterator<Record> pages) {
       this.in = in;
       this.pages = pages;
-      this.pagesWritten = pagesWritten();
+      hasNewWrites();
     }
 
-    /** The pages the transaction has written in any file: while the number stays, it has not started to write to the bucket. */
-    private int pagesWritten() {
+    /** Whether the transaction may have started to write to the bucket: it has written other pages, or is another one. */
+    private boolean hasNewWrites() {
       final TransactionContext tx = ((DatabaseInternal) database).getTransactionIfExists();
-      return tx == null ? 0 : tx.getModifiedPages();
+      final long current = tx == null ? -1 : tx.getBeginSequence();
+      final int written = tx == null ? 0 : tx.getModifiedPages();
+      if (current == transaction && written == pagesWritten)
+        return false;
+      transaction = current;
+      pagesWritten = written;
+      return true;
     }
 
     /** The record of the iterator that is next in line, {@code null} when it has none for the positions left. */
     private Record peekPages() {
       if (pages == null)
         return null;
-      final int written = pagesWritten();
-      if (written != pagesWritten) {
-        pagesWritten = written;
-        if (hasWrittenTo(in.bucketId())) {
-          lookUpTheRest();
-          return null;
-        }
+      if (hasNewWrites() && hasWrittenTo(in.bucketId())) {
+        lookUpTheRest();
+        return null;
       }
       if (fromPages == null)
         try {
@@ -512,6 +517,8 @@ public final class TableSource implements RelationSource {
     }
 
     private void lookUpTheRest() {
+      if (pages instanceof ScanPressureReporter scan)
+        scan.releaseReadAhead();
       pages = null;
       fromPages = null;
     }

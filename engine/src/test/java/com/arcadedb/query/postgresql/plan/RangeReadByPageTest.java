@@ -20,6 +20,7 @@ package com.arcadedb.query.postgresql.plan;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
@@ -275,6 +276,31 @@ class RangeReadByPageTest extends TestHelper {
       assertThat(after).hasSize(296).extracting(Document::getIdentity).doesNotContain(before.get(20).getIdentity());
       assertThat(after.get(7).getString("s")).isEqualTo("changed");
     });
+  }
+
+  /** The next transaction has written as many pages as the one before it had, but in the bucket of the range. */
+  @Test
+  void aTransactionBegunWhileTheResultIsConsumedIsAskedAgain() {
+    buckets = 1;
+    create();
+    database.transaction(() -> database.command("sql", "CREATE DOCUMENT TYPE other BUCKETS 1"));
+    final TableSource source = source(RANGE);
+    database.begin();
+    try {
+      final RID changed = drain(source.readRecords()).get(10).getIdentity();
+      database.command("sql", "INSERT INTO other SET n = 1");
+      final Iterator<Document> records = source.readRecords();
+      records.next();
+      final int written = ((DatabaseInternal) database).getTransaction().getModifiedPages();
+      database.commit();
+      database.begin();
+      database.lookupByRID(changed, true).asDocument().modify().set("s", "changed").save();
+      assertThat(((DatabaseInternal) database).getTransaction().getModifiedPages()).as("the case the test is for").isEqualTo(written);
+      assertThat(drain(records)).filteredOn(d -> d.getIdentity().equals(changed)).extracting(d -> d.getString("s"))
+          .containsExactly("changed");
+    } finally {
+      database.rollback();
+    }
   }
 
   @Test
