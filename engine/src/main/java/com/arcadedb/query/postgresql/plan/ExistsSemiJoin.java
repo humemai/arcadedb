@@ -42,7 +42,7 @@ import java.util.function.Function;
  * A correlated {@code EXISTS} or {@code NOT EXISTS} with at least one key equality: a row of the query around it passes when a row
  * of the subquery has its keys and passes the other terms (for {@code NOT EXISTS}, when none does). The subquery runs once, when
  * the first row with keys that are not {@code NULL} asks, and its rows are kept by key: without other terms one row for each key,
- * with them each different row. A row of either side with a {@code NULL} key matches nothing.
+ * with them each row, once when its columns are of types whose equal values are the same value. A row of either side with a {@code NULL} key matches nothing.
  *
  * <p>Over the memory cap the step over the rows ({@link #filter}) writes the rows of the subquery to files by the hash of the key
  * (fork issue #716), then the rows of the outer query, and tests each pair of files alone; a pair that is still over the cap is split
@@ -64,6 +64,8 @@ final class ExistsSemiJoin implements SemiJoin {
     private final Evaluable[]                        outerLeaves;
     /** The columns of a row of the subquery after its keys, which {@code test} reads. */
     private final int                                leaves;
+    /** Whether rows whose columns are equal are tested the same way, so that one of them is enough. */
+    private final boolean                            exact;
     private final long                               capBytes;
     private final TemporaryFiles                     files;
     /** The rows by key, while they fit in memory; {@code null} before the first read and after a reset. */
@@ -71,17 +73,30 @@ final class ExistsSemiJoin implements SemiJoin {
 
     Subquery(final MaterializedSource.Materialization rows, final Evaluable[] outerKeys,
         final List<Function<Object, Object>> outerToCommon, final List<Function<Object, Object>> innerToCommon, final Evaluable test,
-        final Evaluable[] outerLeaves, final int leaves, final long capBytes, final TemporaryFiles files) {
+        final Evaluable[] outerLeaves, final List<PgType> leafTypes, final long capBytes, final TemporaryFiles files) {
       this.rows = rows;
       this.outerKeys = outerKeys;
       this.outerToCommon = outerToCommon;
       this.innerToCommon = innerToCommon;
       this.test = test;
       this.outerLeaves = outerLeaves;
-      this.leaves = leaves;
+      this.leaves = leafTypes.size();
+      this.exact = leafTypes.stream().allMatch(Subquery::equalsIsExact);
       this.capBytes = capBytes;
       this.files = files;
       rows.onReset(this::forget);
+    }
+
+    /**
+     * Whether {@code equals} of two values of the type says that no expression tells them apart: not for {@code interval}, where
+     * {@code 1 mon} equals {@code 30 days} and a date plus each differs, nor for the types that are or can hold one, nor for those
+     * whose values are arrays.
+     */
+    private static boolean equalsIsExact(final PgType type) {
+      return switch (type) {
+        case BOOL, INT2, INT4, INT8, NUMERIC, FLOAT4, FLOAT8, TEXT, VARCHAR, UUID, DATE, TIME, TIMESTAMP, TIMESTAMPTZ -> true;
+        default -> false;
+      };
     }
 
     private synchronized void forget() {
@@ -114,17 +129,17 @@ final class ExistsSemiJoin implements SemiJoin {
       return new BuildMemory(capBytes, "an EXISTS subquery", "its rows go to temporary files only when the EXISTS or NOT EXISTS is a "
           + "term of WHERE that AND joins to the others and the join does not read it row by row, arcadedb.postgresql."
           + "temporaryFileLimit is not 0, the data is not encrypted, the file can keep the values of the rows, and the rows of one "
-          + "key fit; narrow the subquery with a WHERE condition, or raise the cap with the JVM property " + BuildMemory.CAP_PROPERTY
+          + "key fit, and no key or term of the outer query calls a volatile function or has a subquery; narrow the subquery with a WHERE condition, or raise the cap with the JVM property " + BuildMemory.CAP_PROPERTY
           + " (MiB)");
     }
 
     /**
      * Keeps a row of the subquery, unless it says nothing new: without other terms its key is enough, with them a row whose columns
-     * were kept under the key already would be tested the same way. {@code false}, and not kept, when it does not fit.
+     * were kept under the key already would be tested the same way, when their types are such ({@link #equalsIsExact}). {@code false}, and not kept, when it does not fit.
      */
     private boolean keep(final Map<List<Object>, Bucket> kept, final List<Object> key, final Object[] row, final BuildMemory memory) {
       Bucket bucket = kept.get(key);
-      if (bucket != null && (test == null || bucket.holds(row, innerToCommon.size())))
+      if (bucket != null && (test == null || exact && bucket.holds(row, innerToCommon.size())))
         return true;
       if (!memory.tryCharge(row, 0))
         return false;
@@ -132,7 +147,7 @@ final class ExistsSemiJoin implements SemiJoin {
         bucket = new Bucket();
         kept.put(key, bucket);
       }
-      bucket.add(row, innerToCommon.size());
+      bucket.add(row, innerToCommon.size(), exact);
       return true;
     }
 
@@ -224,11 +239,12 @@ final class ExistsSemiJoin implements SemiJoin {
       return false;
     }
 
-    void add(final Object[] row, final int from) {
+    /** @param compared whether {@link #holds} is asked about later rows */
+    void add(final Object[] row, final int from, final boolean compared) {
       rows.add(row);
       if (seen != null)
         seen.add(Arrays.asList(row).subList(from, row.length));
-      else if (rows.size() > LINEAR) {
+      else if (compared && rows.size() > LINEAR) {
         seen = new HashSet<>();
         for (final Object[] held : rows)
           seen.add(Arrays.asList(held).subList(from, held.length));

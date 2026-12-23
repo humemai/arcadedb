@@ -146,10 +146,9 @@ public final class Pushdown {
         toLeft.add(term);
       else if (inner && term.within(right))
         toRight.add(term);
-      else if (inner && !isExists(term.expression()))
+      else if (inner)
         matching.add(term);
       else
-        // a LEFT join keeps the term above; so does an inner join an EXISTS, which the filter there can run as a join (fork issue #716)
         above.add(term);
     }
     for (final Conjunct term : on) {

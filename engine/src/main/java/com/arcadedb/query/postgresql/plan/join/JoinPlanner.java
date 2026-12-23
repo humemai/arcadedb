@@ -856,18 +856,27 @@ public final class JoinPlanner {
           conditionOf(join, placement.matching(), "JOIN/ON"), join.type == TableReference.JoinType.LEFT, join.fields(),
           join.outputs()), placement.above());
     final RelationSource right = withRemaining(join.right, build(join.right, placement.toRight()));
-    final RelationSource joined = joinSource(join, left, right, placement.matching());
-    if (join.type == TableReference.JoinType.INNER && joined instanceof JoinSource source && source.readsRightByRow()) {
-      // an EXISTS on the right side would be an expression there, which keeps its rows in memory: above the join it is a step that
-      // can write them to files (fork issue #716)
+    if (join.type != TableReference.JoinType.INNER)
+      return new Built(joinSource(join, left, right, placement.matching()), placement.above());
+    // An EXISTS is applied above an inner join, where it is a step that can write files (fork issue #716): one over both sides
+    // from the start, and one of the right side when the join would test it row by row, as an expression. Both are applied
+    // here, so a term of ON is never lost and never moves above an outer join.
+    final List<Conjunct> matching = new ArrayList<>();
+    final List<Conjunct> lifted = new ArrayList<>();
+    for (final Conjunct term : placement.matching())
+      (Pushdown.isExists(term.expression()) ? lifted : matching).add(term);
+    RelationSource joined = joinSource(join, left, right, matching);
+    if (joined instanceof JoinSource source && source.readsRightByRow()) {
       final List<Conjunct> pushed = new ArrayList<>();
-      final List<Conjunct> above = new ArrayList<>(placement.above());
+      final List<Conjunct> taken = new ArrayList<>();
       for (final Conjunct term : placement.toRight())
-        (Pushdown.isExists(term.expression()) ? above : pushed).add(term);
-      if (pushed.size() < placement.toRight().size())
-        return new Built(joinSource(join, left, withRemaining(join.right, build(join.right, pushed)), placement.matching()), above);
+        (Pushdown.isExists(term.expression()) ? taken : pushed).add(term);
+      if (!taken.isEmpty()) {
+        joined = joinSource(join, left, withRemaining(join.right, build(join.right, pushed)), matching);
+        lifted.addAll(taken);
+      }
     }
-    return new Built(joined, placement.above());
+    return new Built(lifted.isEmpty() ? joined : filtered(join, joined, lifted), placement.above());
   }
 
   /** The terms compiled over the rows of a node, as one condition, {@code null} for no term. */

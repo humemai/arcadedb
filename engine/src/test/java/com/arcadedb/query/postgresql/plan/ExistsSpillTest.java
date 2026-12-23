@@ -214,7 +214,7 @@ class ExistsSpillTest extends TestHelper {
 
   @Test
   void recursiveRounds() {
-    // the subquery is over the cap in every round, and is read again only when it reads the round
+    // the subquery is over the cap, so each round runs it and writes its rows again: files are not kept between rounds
     final String sql = "WITH RECURSIVE r (x) AS (SELECT 1 UNION ALL SELECT o.id FROM o, r WHERE o.id = r.x + 1 AND o.id < 12 "
         + "AND NOT EXISTS (SELECT 1 FROM i WHERE i.id = o.id AND i.k IS NULL)) SELECT * FROM r";
     final Run large = run(sql, LARGE);
@@ -324,6 +324,74 @@ class ExistsSpillTest extends TestHelper {
           + "(SELECT 1 FROM item u WHERE u.iid = t.iid) ORDER BY embedding <-> '[1,0,0]' LIMIT 2")).steps())
           .contains("SCAN + SORT exact distance (a WHERE clause is an exact scan)");
     }
+  }
+
+  /**
+   * An EXISTS of {@code ON} that an inner join applies above itself is applied with and without a {@code WHERE} clause, at that
+   * join, in a query and in a write. The rows are those of PostgreSQL 18.7.
+   */
+  @Test
+  void anExistsOfOnIsNeverLost() {
+    database.transaction(() -> database.command("postgresql", "INSERT INTO e VALUES (1), (2), (3)").close());
+    final String none = "o a JOIN i c ON a.id = c.id AND EXISTS (SELECT 1 FROM e WHERE e.k = c.k AND e.k > 9)";
+    final String some = "o a JOIN i c ON a.id = c.id AND EXISTS (SELECT 1 FROM e WHERE e.k = c.k)";
+    for (final long cap : new long[] { LARGE, TINY }) {
+      assertThat(run("SELECT count(*), sum(a.id) FROM " + none, cap).rows).containsExactly("[0]|[null]|");
+      assertThat(run("SELECT count(*), sum(a.id) FROM " + some, cap).rows).containsExactly("[4]|[858]|");
+      for (final String from : new String[] { "o a JOIN i c ON a.id = c.id AND EXISTS (SELECT 1 FROM e WHERE e.k = c.k AND e.k = a.k)",
+          "o a, i c WHERE a.id = c.id AND EXISTS (SELECT 1 FROM e WHERE e.k = c.k AND e.k = a.k)" })
+        assertThat(run("SELECT count(*), sum(a.id) FROM " + from, cap).rows).as(from).containsExactly("[0]|[null]|");
+      // one over both sides that rows pass
+      assertThat(run("SELECT count(*), sum(a.id) FROM o a JOIN i c ON a.id = c.id AND EXISTS "
+          + "(SELECT 1 FROM e WHERE e.k = c.k AND a.id >= 0)", cap).rows).containsExactly("[4]|[858]|");
+      assertThat(run("SELECT count(*), count(a.id), sum(x.id) FROM o x LEFT JOIN (" + some + ") ON x.id = a.id", cap).rows)
+          .containsExactly("[600]|[4]|[179700]|");
+    }
+    // no equality over the two sides but the one of EXISTS: a join that keeps its right side in memory
+    assertThat(run("SELECT count(*), sum(a.id) FROM o a JOIN i c ON a.v = c.v AND EXISTS "
+        + "(SELECT 1 FROM e WHERE e.k = c.k AND e.k = a.k)", LARGE).rows).containsExactly("[0]|[null]|");
+    write("INSERT INTO e SELECT a.id + 1000 FROM " + some, "SELECT count(*), sum(k) FROM e", "[7]|[4864]|");
+    write("UPDATE o SET v = 9 FROM " + none, "SELECT count(*) FROM o WHERE v = 9", "[0]|");
+    write("UPDATE o SET v = 9 FROM " + some + " WHERE o.id = a.id", "SELECT count(*), sum(id) FROM o WHERE v = 9", "[4]|[858]|");
+    write("DELETE FROM o USING " + some + " WHERE o.id = a.id", "SELECT count(*), sum(id) FROM o", "[596]|[178842]|");
+  }
+
+  /** Runs a write, checks what it left, and takes it back. */
+  private void write(final String sql, final String check, final String expected) {
+    database.begin();
+    try {
+      database.command("postgresql", sql).close();
+      assertThat(run(check, LARGE).rows).as(sql).containsExactly(expected);
+    } finally {
+      database.rollback();
+    }
+  }
+
+  /** A key or a term of the outer query that cannot be read again keeps the expression form, which writes no file. */
+  @Test
+  void anOuterValueThatMayChangeWritesNoFile() {
+    for (final String subquery : new String[] { "SELECT 1 FROM i WHERE i.k = o.k + (random() * 0)::int",
+        "SELECT 1 FROM i WHERE i.k = o.k AND i.v <> o.v + (random() * 0)::int",
+        "SELECT 1 FROM i WHERE i.k = o.k + (SELECT 0)" }) {
+      final String sql = "SELECT id FROM o WHERE EXISTS (" + subquery + ")";
+      assertThat(run(sql, LARGE).rows).as(sql).isNotEmpty();
+      refused(sql, TINY, "53200", "an EXISTS subquery");
+    }
+  }
+
+  /** Values that are equal and give different answers are all kept: {@code 1 mon} equals {@code 30 days}. */
+  @Test
+  void equalIntervalsAreNotOneRow() {
+    database.command("postgresql", "CREATE TABLE iv (k int, d interval)").close();
+    database.command("postgresql", "CREATE TABLE ov (k int, d date, t timestamp)").close();
+    database.transaction(() -> {
+      database.command("postgresql", "INSERT INTO iv VALUES (1, '1 mon'), (1, '30 days')").close();
+      database.command("postgresql",
+          "INSERT INTO ov VALUES (1, '2024-01-31', '2024-03-01'), (1, '2024-01-31', '2024-02-29'), (1, '2024-01-31', '2024-03-02')")
+          .close();
+    });
+    assertThat(run("SELECT id FROM (SELECT extract(day FROM o.t)::int AS id FROM ov o WHERE EXISTS "
+        + "(SELECT 1 FROM iv WHERE iv.k = o.k AND o.d + iv.d = o.t)) q ORDER BY 1", LARGE).rows).containsExactly("[1]|", "[29]|");
   }
 
   @Test
