@@ -37,7 +37,7 @@ final class RegressJudge {
   private static final String INTERNAL_ERROR = "XX000";
 
   enum Verdict {
-    PASSED("passed"), REFUSED("refused"), WRONG("wrong"), BLOCKED("blocked"), OUT_OF_SCOPE("out of scope");
+    PASSED("passed"), REFUSED("refused"), WRONG("wrong"), TIED_ORDER("tied order"), BLOCKED("blocked"), OUT_OF_SCOPE("out of scope");
 
     final String text;
 

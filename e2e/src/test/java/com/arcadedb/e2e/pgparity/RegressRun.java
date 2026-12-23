@@ -458,7 +458,11 @@ final class RegressRun {
           left.addAll(uses);
           left.addAll(writes);
           subject.forget(left);
-        } else
+        } else if (judgement.verdict() == RegressJudge.Verdict.WRONG && !expected.failed() && !actual.failed() && difference == null
+            && changed.isEmpty() && send.parameters() == null && onlyTiesDiffer(database, sql, tokens, expected, actual))
+          result.lines.add(new Line(file, send.line(), RegressJudge.Verdict.TIED_ORDER, serverState, state,
+              "PostgreSQL gives this answer too when rows that tie keep the order of the input", "", onCopy, sql));
+        else
           result.lines.add(
               new Line(file, send.line(), judgement.verdict(), serverState, state, judgement.reason(), "", onCopy, sql));
       }
@@ -870,6 +874,21 @@ final class RegressRun {
       return false;
     final RegressSubject.Answer other = database.peek(ranked);
     return other != null && RegressJudge.rows(expected.rows(), other.rows()) != null;
+  }
+
+  /** Whether the other answer is the one of PostgreSQL when rows that tie in a sort keep the order of the input (fork issue #635). */
+  private static boolean onlyTiesDiffer(final RegressDatabase database, final String sql, final List<RegressSql.Token> tokens,
+      final RegressSubject.Answer expected, final RegressSubject.Answer actual) {
+    if (expected.columns() == null)
+      return false;
+    final String inputOrder = RegressTies.inputOrder(sql, tokens, expected.columns(), database::peek);
+    final RegressSubject.Answer stable = inputOrder == null ? null : database.peek(inputOrder);
+    if (stable == null || stable.columns() == null)
+      return false;
+    // the ORDER BY of the statement itself, not the one that the harness added
+    final RegressOrder order = RegressOrder.of(sql);
+    final List<List<Object>> keys = order == null ? null : RegressOrder.of(inputOrder).keys(stable.columns(), stable.rows(), database::peek);
+    return RegressJudge.answers(stable, actual, keys) == null;
   }
 
   /**
