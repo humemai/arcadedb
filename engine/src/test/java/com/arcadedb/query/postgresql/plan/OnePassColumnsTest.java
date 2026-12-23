@@ -163,6 +163,36 @@ class OnePassColumnsTest extends TestHelper {
   }
 
   @Test
+  void lightweightEdgesHaveNoProperties() {
+    lightweightEdges();
+  }
+
+  @Test
+  void lightweightEdgesWithHighDictionaryIds() {
+    database.transaction(() -> {
+      for (int i = 0; i < 500; i++)
+        database.getSchema().getDictionary().getIdByName("filler" + i, true);
+    });
+    lightweightEdges();
+  }
+
+  /** A lightweight edge has no record: each optional property of its super type is null, in a scan and in a walk. */
+  private void lightweightEdges() {
+    sql("CREATE VERTEX TYPE v BUCKETS 1", "CREATE PROPERTY v.a INTEGER", "CREATE INDEX ON v (a) UNIQUE",
+        "CREATE EDGE TYPE base BUCKETS 1", "CREATE PROPERTY base.w INTEGER", "CREATE PROPERTY base.note STRING",
+        "CREATE EDGE TYPE l EXTENDS base LIGHTWEIGHT", "ALTER TYPE base CUSTOM source_table = 'v'",
+        "ALTER TYPE base CUSTOM target_table = 'v'", "ALTER TYPE l CUSTOM source_table = 'v'", "ALTER TYPE l CUSTOM target_table = 'v'",
+        "CREATE VERTEX v SET a = 1", "CREATE VERTEX v SET a = 2");
+    sql("CREATE EDGE l FROM (SELECT FROM v WHERE a = 1) TO (SELECT FROM v WHERE a = 2)");
+
+    assertThat(run("SELECT w, note FROM l")).containsExactly("null|null");
+    assertThat(run("SELECT w, note FROM base")).containsExactly("null|null");
+    final String join = "SELECT e.w, e.note FROM v JOIN base e ON e.source_id = v.rid WHERE v.a = 1";
+    assertThat(run("EXPLAIN " + join)).anyMatch(line -> line.contains("WALK out EDGES base"));
+    assertThat(run(join)).containsExactly("null|null");
+  }
+
+  @Test
   void aMissingPropertyAndANullAreNullAndALaterDefaultIsNotApplied() {
     sql("CREATE DOCUMENT TYPE t BUCKETS 1", "CREATE PROPERTY t.a INTEGER", "CREATE PROPERTY t.b STRING",
         "INSERT INTO t SET a = 1", "INSERT INTO t SET a = 2, b = null", "INSERT INTO t SET b = 'x'", "INSERT INTO t SET other = 1");

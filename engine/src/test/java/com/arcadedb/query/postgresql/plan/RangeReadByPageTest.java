@@ -21,6 +21,7 @@ package com.arcadedb.query.postgresql.plan;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.RID;
+import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.event.AfterRecordReadListener;
 import com.arcadedb.query.postgresql.ast.Statement;
 import com.arcadedb.query.postgresql.eval.Parameters;
@@ -47,9 +48,11 @@ class RangeReadByPageTest extends TestHelper {
   private static final int    ROWS  = 3_000;
   private static final String RANGE = "SELECT k, s FROM t WHERE k >= 100 AND k < 400";
 
+  private int buckets = 3;
+
   private void create() {
     database.transaction(() -> {
-      database.command("sql", "CREATE DOCUMENT TYPE t BUCKETS 3");
+      database.command("sql", "CREATE DOCUMENT TYPE t BUCKETS " + buckets);
       database.command("sql", "CREATE PROPERTY t.k INTEGER");
       database.command("sql", "CREATE PROPERTY t.s STRING");
       database.command("sql", "CREATE INDEX ON t (k) NOTUNIQUE");
@@ -145,6 +148,34 @@ class RangeReadByPageTest extends TestHelper {
       assertThat(after).hasSize(299).extracting(Document::getIdentity).doesNotContain(deleted);
       assertThat(after).filteredOn(d -> d.getIdentity().equals(changed)).extracting(d -> d.getString("s")).containsExactly("changed");
     });
+  }
+
+  @Test
+  void aRowThatAnotherTransactionCommittedOnAPageThisOneWroteIsRead() throws Exception {
+    buckets = 1;
+    create();
+    database.begin();
+    try {
+      // this transaction takes its own image of the last page of the bucket, then another one commits a row there
+      database.command("sql", "INSERT INTO t SET k = 5000, s = 'mine'");
+      final RID mine = database.query("sql", "SELECT FROM t WHERE k = 5000").next().getIdentity().orElseThrow();
+      final RID[] theirs = new RID[1];
+      final Thread other = new Thread(() -> database.transaction(
+          () -> theirs[0] = database.newDocument("t").set("k", 200).set("s", "theirs").save().getIdentity()));
+      other.start();
+      other.join();
+      final long perPage = ((LocalBucket) database.getSchema().getBucketById(mine.getBucketId())).getMaxRecordsInPage();
+      assertThat(theirs[0].getBucketId()).isEqualTo(mine.getBucketId());
+      assertThat(theirs[0].getPosition() / perPage).as("the same page").isEqualTo(mine.getPosition() / perPage);
+      assertThat(database.lookupByRID(theirs[0], true).asDocument().getString("s")).isEqualTo("theirs");
+
+      final List<String> rows = run(RANGE);
+      assertThat(rows).hasSize(301).contains("200|theirs");
+      final List<RID> order = drain(source(RANGE).openRecords()).stream().map(Document::getIdentity).toList();
+      assertThat(order).isSortedAccordingTo(Comparator.comparing(RID::getBucketId).thenComparing(RID::getPosition)).contains(theirs[0]);
+    } finally {
+      database.rollback();
+    }
   }
 
   @Test
