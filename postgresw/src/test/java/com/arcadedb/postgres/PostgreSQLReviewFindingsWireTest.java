@@ -134,6 +134,29 @@ class PostgreSQLReviewFindingsWireTest extends PostgresWireProtocolTestBase {
   }
 
   @Test
+  void aRenamedEnumLabelIsRenamedInPgGetExpr() throws Exception {
+    try (final Connection connection = open(); final Statement statement = connection.createStatement()) {
+      statement.execute("CREATE TYPE feel AS ENUM ('a', 'b')");
+      statement.execute("CREATE TABLE feels (x feel DEFAULT 'a'::feel)");
+      statement.execute("ALTER TYPE feel RENAME VALUE 'a' TO 'z'");
+      assertThat(one(statement, "SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'feels'::regclass"))
+          .isEqualTo("'z'::feel");
+    }
+  }
+
+  @Test
+  void aDescribeOfAStatementWithAParameterSetsNothing() throws Exception {
+    raw((out, in) -> {
+      query(out, in, "SET application_name = 'before'");
+      sendParse(out, "", "SELECT set_config('application_name', $1, false)");
+      sendDescribe(out, 'S', "");
+      sendSync(out);
+      assertThat(types(readUntilReadyForQuery(in))).containsExactly('1', 't', 'T', 'Z');
+      assertThat(query(out, in, "SHOW application_name")).containsExactly("before");
+    });
+  }
+
+  @Test
   void aPreparedSetConfigChangesNothingBeforeItsExecute() throws Exception {
     raw((out, in) -> {
       for (final String sql : List.of("SELECT pg_catalog.set_config('application_name', 'prepared', false)",

@@ -2926,7 +2926,7 @@ public class PostgresNetworkExecutor extends Thread {
       final Object[] probe = new Object[placeholders];
       Arrays.fill(probe, "");
       try {
-        answer = handleCatalogQuery(language, query, probe);
+        answer = prepareCatalogQuery(language, query, probe);
       } catch (final QueryAdmissionException | TimeoutException | QueryTerminatedException e) {
         // not a shape whose columns cannot be named: the statement was not admitted or was stopped, which the client is told
         throw e;
