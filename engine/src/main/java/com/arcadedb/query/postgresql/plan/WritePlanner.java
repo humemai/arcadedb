@@ -659,6 +659,7 @@ public final class WritePlanner {
         Assignments.inferParameter(value, column);
         if (!(value instanceof Evaluable.Constant constant && constant.value() == null))
           Assignments.check(type, value.typeName(), column);
+        checkLiteral(assignment.value().expression(), column);
       }
       columns.add(column);
       values.add(value);
@@ -716,6 +717,20 @@ public final class WritePlanner {
     if (expression instanceof Expression.ParameterRef && takesColumnType(value.type()))
       return PgType.UNKNOWN;
     return value.type();
+  }
+
+  /** A {@code NULL} or a string literal on its own, which has no type until the column it is written to gives it one. */
+  private static boolean untypedLiteral(final Expression expression) {
+    return expression instanceof Expression.NullLiteral || expression instanceof Expression.StringLiteral;
+  }
+
+  /**
+   * Reads a string literal as a value of its column when the statement is planned, as PostgreSQL does: a text that the type does
+   * not take is an error also when the statement writes no row.
+   */
+  private static void checkLiteral(final Expression expression, final Column column) {
+    if (expression instanceof Expression.StringLiteral literal)
+      Assignments.convert(literal.value(), PgType.UNKNOWN, column);
   }
 
   /** The types of a bound value that the column decides: text, and the Java values of the types that have no Java class of their own. */
@@ -923,6 +938,9 @@ public final class WritePlanner {
             parameters.inferDescribed(reference.index(), Assignments.typeOf(column));
           parameterColumns.add(columns.size() - 1);
         }
+        if (untypedLiteral(assignment.value().expression()))
+          parameterColumns.add(columns.size() - 1);
+        checkLiteral(assignment.value().expression(), column);
         items.add(new SelectItem.Projection(position, assignment.value().expression(),
             new Name(position, "__set" + (items.size() - 1), true)));
       }
@@ -942,7 +960,7 @@ public final class WritePlanner {
       final String typeName = selectPlan.columns().get(next++).typeName();
       final PgType type = PgType.byName(List.of(typeName));
       types[i] = type != null ? type : PgType.ARRAY;
-      // a bare parameter takes the type of its column, as in the SET list of a plain UPDATE
+      // a bare parameter, NULL or string literal takes the type of its column, as in the SET list of a plain UPDATE
       if (parameterColumns.contains(i) && takesColumnType(types[i]))
         types[i] = PgType.UNKNOWN;
       Assignments.check(types[i], typeName, columns.get(i));
@@ -1289,9 +1307,9 @@ public final class WritePlanner {
   }
 
   /**
-   * The items of the FROM list of an UPDATE and the USING list of a DELETE cannot read the target, not even a LATERAL one: the
-   * query is planned with the target in front of them, so a read of it plans, and PostgreSQL refuses it with 42P10. An item that
-   * reads the target is one that cannot be planned without it.
+   * The items of the FROM list of an UPDATE and the USING list of a DELETE cannot read the target, not even a LATERAL one. The
+   * statement is planned with the target in front of them before this, which raises every other error, so an item that cannot be
+   * planned without the target reads it, and PostgreSQL refuses that with 42P10.
    */
   private void rejectTargetInFrom(final List<TableReference> items, final String relation,
       final com.arcadedb.query.postgresql.ast.SourcePosition position) {
@@ -1493,7 +1511,7 @@ public final class WritePlanner {
         final String typeName = plan.columns().get(branch.slots[i]).typeName();
         final PgType type = PgType.byName(List.of(typeName));
         branch.types[i] = type != null ? type : PgType.ARRAY;
-        // a bare parameter takes the type of its column, as in the SET list of a plain UPDATE
+        // a bare parameter, NULL or string literal takes the type of its column, as in the SET list of a plain UPDATE
         if (branch.parameterColumns.contains(i) && takesColumnType(branch.types[i]))
           branch.types[i] = PgType.UNKNOWN;
         Assignments.check(branch.types[i], typeName, branch.columns.get(i));
@@ -1537,6 +1555,9 @@ public final class WritePlanner {
         parameters.inferDescribed(reference.index(), Assignments.typeOf(column));
       branch.parameterColumns.add(index);
     }
+    if (untypedLiteral(value.expression()))
+      branch.parameterColumns.add(index);
+    checkLiteral(value.expression(), column);
     final int slot = items.size();
     items.add(new SelectItem.Projection(position, value.expression(), new Name(position, "__v" + slot, true)));
     return slot;

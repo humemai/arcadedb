@@ -159,3 +159,22 @@ SELECT n, lag(n) OVER (ORDER BY d GROUPS CURRENT ROW) AS tied_lag FROM ties;
 SELECT n, last_value(n) OVER w AS tied_named FROM ties t WINDOW w AS (ORDER BY t.d);
 SELECT DISTINCT ON (d) d, n AS tied_distinct FROM ties;
 SELECT n, count(*) OVER (ORDER BY d) AS tied_count FROM ties;
+-- a row type as a column type, which the language refuses: PostgreSQL then refuses to alter the table of the row type
+CREATE TABLE held_type (a int, b text);
+CREATE TABLE row_user (x int, y held_type);
+ALTER TABLE held_type ALTER COLUMN b TYPE varchar;
+-- with what used the row type gone, the same statement is judged
+DROP TABLE row_user;
+ALTER TABLE held_type ALTER COLUMN b TYPE varchar(20);
+-- an index that only PostgreSQL has, because the language refused the partition that it came with
+CREATE TABLE parted (a int) PARTITION BY RANGE (a);
+CREATE INDEX ON parted (a);
+CREATE TABLE parted1 PARTITION OF parted FOR VALUES FROM (0) TO (10);
+DROP INDEX parted1_a_idx;
+-- an index that both sides have is judged
+CREATE TABLE indexed (a int);
+CREATE INDEX indexed_both ON indexed (a);
+DROP INDEX indexed_both;
+-- the copy lacks what the language refused in the CREATE TABLE
+CREATE TABLE no_inherit (a int NOT NULL NO INHERIT);
+ALTER TABLE no_inherit ADD PRIMARY KEY (a);

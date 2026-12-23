@@ -34,6 +34,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.Supplier;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 /**
@@ -84,6 +86,12 @@ final class RegressRun {
      * wrong: a call that PostgreSQL answers and the language refuses stays a refusal.
      */
     final Set<String> refusedSetupDefinitions = new HashSet<>();
+    /**
+     * The tables and functions that a {@code CREATE} statement makes on PostgreSQL and that the language did not carry out, with that
+     * statement: PostgreSQL refuses to alter a table whose row type one of them uses (fork issue #704), and the copy of such a table
+     * lacks what the statement was refused for (fork issue #559).
+     */
+    final Map<String, String> unmade = new LinkedHashMap<>();
     /**
      * What differs between the sides because a statement that PostgreSQL ran was not carried out by the language (blocked, out of
      * scope, or refused): the relations that are no tables and that it made, dropped or changed, by name. A later statement that
@@ -254,10 +262,10 @@ final class RegressRun {
             if (!executed.answer().failed() && DEFINES.matcher(normalized).find())
               defined.add(send);
             // a definition that a later DROP of the setup removed is not asked of the language
-            final java.util.regex.Matcher drops = DROPS.matcher(normalized);
+            final Matcher drops = DROPS.matcher(normalized);
             if (!executed.answer().failed() && drops.find())
               defined.removeIf(each -> {
-                final java.util.regex.Matcher made = DEFINES.matcher(RegressSql.normalized(RegressSql.tokens(each.sql())));
+                final Matcher made = DEFINES.matcher(RegressSql.normalized(RegressSql.tokens(each.sql())));
                 return made.find() && made.group(1).equals(drops.group(1));
               });
             return executed;
@@ -282,7 +290,7 @@ final class RegressRun {
       if (!subject.carriesOutSetup())
         for (final RegressPsql.Send send : defined)
           if (subject.execute(send, () -> "").failed()) {
-            final java.util.regex.Matcher defines = DEFINES.matcher(RegressSql.normalized(RegressSql.tokens(send.sql())));
+            final Matcher defines = DEFINES.matcher(RegressSql.normalized(RegressSql.tokens(send.sql())));
             if (defines.find())
               result.refusedSetupDefinitions.add(defines.group(1));
           }
@@ -324,6 +332,7 @@ final class RegressRun {
     final Map<String, String> setupsBefore = new LinkedHashMap<>(result.refusedSetups);
     final Map<String, RegressDatabase.Table> before = database.tables();
     final Map<String, RegressDatabase.OtherRelation> others = database.others();
+    final Map<String, RegressDatabase.OtherRelation> indexes = database.indexes();
     RegressOutOfScope.Entry entry = outOfScope.match(sql, catalogRelations, serverFunctions);
     final String word = RegressSql.firstWord(tokens);
 
@@ -448,7 +457,7 @@ final class RegressRun {
         final RegressJudge.Judgement judgement = RegressJudge.judge(expected, actual, difference, keys);
         // a wrong answer that rests on what an earlier statement left differing between the sides is not judged (fork issue #637)
         final String lostReason = judgement.verdict() == RegressJudge.Verdict.WRONG && !actual.crashed()
-            ? dependsOnWhatIsLost(word, tokens, uses, writes, expected.failed(), serverState, actual.sqlState(), setupsBefore, database, subject, result)
+            ? dependsOnWhatIsLost(word, tokens, uses, writes, expected, serverState, actual.sqlState(), setupsBefore, database, subject, result)
             : null;
         final String state = actual.sqlState() != null ? actual.sqlState() : actual.crashed() ? "-" : "00000";
         if (lostReason != null) {
@@ -467,7 +476,8 @@ final class RegressRun {
               new Line(file, send.line(), judgement.verdict(), serverState, state, judgement.reason(), "", onCopy, sql));
       }
     }
-    noteNotCarriedOut(send, tokens, word, expected, result, others, database.others(), database, subject);
+    noteNotCarriedOut(send, tokens, word, expected, result, both(others, indexes), both(database.others(), database.indexes()),
+        database, subject);
     // the transaction block has ended: its cursors are closed
     if (database.transactionState() == 'I') {
       result.lost.remove(OPEN_CURSOR);
@@ -483,20 +493,20 @@ final class RegressRun {
     return executed;
   }
 
-  private static final java.util.regex.Pattern DEFINES = java.util.regex.Pattern.compile(
+  private static final Pattern DEFINES = Pattern.compile(
       "^create (?:or replace )?(?:function|procedure|aggregate|type|domain) (?:[^ (]+ \\. )?\"?([^ \"(]+)\"?");
-  private static final java.util.regex.Pattern DROPS = java.util.regex.Pattern.compile(
+  private static final Pattern DROPS = Pattern.compile(
       "^drop (?:function|procedure|aggregate|type|domain) (?:if exists )?(?:[^ (]+ \\. )?\"?([^ \",(;]+)\"?");
-  private static final java.util.regex.Pattern SETS_AN_ANSWER = java.util.regex.Pattern.compile(
+  private static final Pattern SETS_AN_ANSWER = Pattern.compile(
       "^set (?:session |local )?(extra_float_digits|datestyle|intervalstyle|standard_conforming_strings|bytea_output"
           + "|escape_string_warning|lc_numeric|lc_time|lc_monetary|default_transaction_read_only|transaction_read_only"
           + ")\\b");
-  private static final java.util.regex.Pattern RESETS = java.util.regex.Pattern.compile("^reset (?:session )?(\\S+)");
-  private static final java.util.regex.Pattern SESSION_READ_ONLY = java.util.regex.Pattern
+  private static final Pattern RESETS = Pattern.compile("^reset (?:session )?(\\S+)");
+  private static final Pattern SESSION_READ_ONLY = Pattern
       .compile("^set session characteristics as transaction(?: .*)? read only\\b.*");
-  private static final java.util.regex.Pattern SESSION_READ_WRITE = java.util.regex.Pattern
+  private static final Pattern SESSION_READ_WRITE = Pattern
       .compile("^set session characteristics as transaction(?: .*)? read write\\b.*");
-  private static final java.util.regex.Pattern DEFINES_RULE = java.util.regex.Pattern
+  private static final Pattern DEFINES_RULE = Pattern
       .compile("^create (?:or replace )?rule \\S+ as on (?:insert|update|delete) to\\b.*");
   private static final String                   DEFAULT_READ_ONLY = "default_transaction_read_only";
   private static final String                   DEPENDENT_OBJECTS = "2BP01";
@@ -509,10 +519,10 @@ final class RegressRun {
    */
   private static void noteRefusal(final List<RegressSql.Token> tokens, final FileResult result) {
     final String normalized = RegressSql.normalized(tokens);
-    final java.util.regex.Matcher defines = DEFINES.matcher(normalized);
+    final Matcher defines = DEFINES.matcher(normalized);
     if (defines.find())
       result.refusedDefinitions.add(defines.group(1));
-    final java.util.regex.Matcher sets = SETS_AN_ANSWER.matcher(normalized);
+    final Matcher sets = SETS_AN_ANSWER.matcher(normalized);
     if (sets.find())
       result.refusedSettings.add(sets.group(1));
     else if (SESSION_READ_ONLY.matcher(normalized).matches())
@@ -610,10 +620,30 @@ final class RegressRun {
     result.lost.keySet().removeIf(name -> name.startsWith(EVENT_TRIGGER) && !names.contains(name.substring(EVENT_TRIGGER.length())));
   }
 
-  private static final java.util.regex.Pattern TYPE_MODIFIER_WRITTEN = java.util.regex.Pattern
+  private static final Pattern TYPE_MODIFIER_WRITTEN = Pattern
       .compile("\\b(?:timestamp|timestamptz|time|timetz|interval) \\( ?\\d+ ?\\)");
+  /** The table or function that a {@code CREATE} statement makes, without its schema. */
+  private static final Pattern MAKES = Pattern.compile(
+      "^create (?:or replace )?(?:(?:global |local )?(?:temp |temporary |unlogged )?table (?:if not exists )?|function )"
+          + "(?:[^ (]+ \\. )?\"?([^ \"(]+)\"?");
+  /** PostgreSQL's refusal to alter a table or a type whose row type something else uses; the group is what uses it. */
+  private static final Pattern ROW_TYPE_USED = Pattern.compile(
+      "^cannot alter (?:table|type) \"[^\"]+\" because (.+) uses its row type$");
+  /** The table or function in what uses a row type: of a column, of a table, of a constraint or a default, or a function. */
+  private static final Pattern USER_OF_ROW_TYPE = Pattern.compile(
+      "(?:^column \"(?:[^\".]+\\.(?=[^\".]+\\.))?([^\".]+)\\.[^\".]+\"$)|(?:(?:^| on | of )table \"?([^ \"]+?)\"?$)"
+          + "|(?:^function (?:[^ (.]+\\.)?([^ (.]+)\\()");
+
   private static final Set<String> DDL = Set.of("alter", "drop", "create", "comment", "reindex", "cluster", "refresh", "vacuum",
       "analyze");
+
+  /** The relations that are no tables and the indexes, in one map: both have names that are unique in their schema. */
+  private static Map<String, RegressDatabase.OtherRelation> both(final Map<String, RegressDatabase.OtherRelation> others,
+      final Map<String, RegressDatabase.OtherRelation> indexes) {
+    final Map<String, RegressDatabase.OtherRelation> all = new LinkedHashMap<>(others);
+    all.putAll(indexes);
+    return all;
+  }
 
   /**
    * Remembers the relations that a statement changed on PostgreSQL and the language did not carry out: it was blocked, out of
@@ -647,6 +677,16 @@ final class RegressRun {
     final RegressJudge.Verdict verdict = result.lines.get(result.lines.size() - 1).verdict();
     final boolean carried = verdict != RegressJudge.Verdict.BLOCKED && verdict != RegressJudge.Verdict.OUT_OF_SCOPE
         && verdict != RegressJudge.Verdict.REFUSED;
+    final Matcher makes = MAKES.matcher(normalized);
+    if (makes.find()) {
+      if (carried)
+        result.unmade.remove(makes.group(1));
+      else {
+        final String statement = RegressSql.normalized(RegressSql.tokens(send.sql()));
+        result.unmade.put(makes.group(1), "line " + send.line() + ", "
+            + (statement.length() > 60 ? statement.substring(0, 60) + "..." : statement));
+      }
+    }
     if (carried) {
       if (word.equals("drop"))
         for (final RegressDatabase.OtherRelation relation : changed)
@@ -709,9 +749,16 @@ final class RegressRun {
    *         #637)
    */
   private static String dependsOnWhatIsLost(final String word, final List<RegressSql.Token> tokens, final Set<String> uses,
-      final Set<String> writes, final boolean serverFailed, final String serverState, final String subjectState,
+      final Set<String> writes, final RegressSubject.Answer expected, final String serverState, final String subjectState,
       final Map<String, String> setupsBefore, final RegressDatabase database, final RegressSubject subject,
       final FileResult result) {
+    final boolean serverFailed = expected.failed();
+    // PostgreSQL refuses to alter a row type because of what a refused statement would have made use it (fork issue #704)
+    if (serverFailed && expected.message() != null) {
+      final String user = userOfRowType(expected.message());
+      if (user != null && result.unmade.containsKey(user))
+        return "depends on " + user + ": the language did not carry out the statement that makes it, " + result.unmade.get(user);
+    }
     final Set<String> words = new LinkedHashSet<>();
     final List<String> strings = new ArrayList<>();
     for (final RegressSql.Token token : tokens) {
@@ -763,9 +810,26 @@ final class RegressRun {
           .map(column -> column.name() + " (" + column.formatted() + ")").toList();
       if (!modified.isEmpty() && writesATypeModifier)
         return "uses " + entry.getKey() + ": the copy does not carry the type modifier of " + String.join(", ", modified);
+      // the language refused the CREATE TABLE for something in it that the copy lacks too, such as NOT NULL ... NO INHERIT
+      if (property && result.unmade.containsKey(table.name()))
+        return "depends on " + entry.getKey() + ": the language refused the set-up " + result.unmade.get(table.name());
       if (property && !table.writeLimits().isEmpty())
         return "uses " + entry.getKey() + ": the copy does not carry " + String.join(", ", new LinkedHashSet<>(table.writeLimits()));
     }
+    return null;
+  }
+
+  /** @return the table or function that PostgreSQL's message names as the user of a row type, {@code null} for another message */
+  private static String userOfRowType(final String message) {
+    final Matcher refusal = ROW_TYPE_USED.matcher(message);
+    if (!refusal.find())
+      return null;
+    final Matcher user = USER_OF_ROW_TYPE.matcher(refusal.group(1));
+    if (!user.find())
+      return null;
+    for (int group = 1; group <= user.groupCount(); group++)
+      if (user.group(group) != null)
+        return user.group(group).substring(user.group(group).lastIndexOf('.') + 1);
     return null;
   }
 
@@ -785,7 +849,7 @@ final class RegressRun {
   private static String likeRegex(final String pattern) {
     final StringBuilder regex = new StringBuilder();
     for (final char c : pattern.toCharArray())
-      regex.append(c == '%' ? ".*" : c == '_' ? "." : java.util.regex.Pattern.quote(String.valueOf(c)));
+      regex.append(c == '%' ? ".*" : c == '_' ? "." : Pattern.quote(String.valueOf(c)));
     return regex.toString();
   }
 
@@ -835,7 +899,7 @@ final class RegressRun {
       refused.clear();
       return null;
     }
-    final java.util.regex.Matcher resets = RESETS.matcher(normalized);
+    final Matcher resets = RESETS.matcher(normalized);
     if (resets.find() && refused.remove(resets.group(1)))
       return null;
     // READ WRITE as the default of the session ends a read only one (fork issue #618)

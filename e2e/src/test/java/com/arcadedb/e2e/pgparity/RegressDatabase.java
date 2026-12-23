@@ -122,6 +122,7 @@ final class RegressDatabase implements AutoCloseable {
   private       RegressWire          wire;
   private       Map<String, Table>   tables    = new LinkedHashMap<>();
   private       Map<String, OtherRelation> others = new LinkedHashMap<>();
+  private       Map<String, OtherRelation> indexes = new LinkedHashMap<>();
   private       Set<String>          schemas   = new LinkedHashSet<>();
   /** The temporary tables that were created with {@code ON COMMIT DELETE ROWS}: the catalog does not keep that. */
   private final Set<String>          emptiedAtCommit = new LinkedHashSet<>();
@@ -166,6 +167,14 @@ final class RegressDatabase implements AutoCloseable {
   /** The relations that are no tables, as the last {@link #changes} saw them. */
   Map<String, OtherRelation> others() {
     return others;
+  }
+
+  /**
+   * The indexes, as the last {@link #changes} saw them. They are apart from {@link #others}, because the language has indexes of its
+   * own: a statement that names one is judged, unless only PostgreSQL has it.
+   */
+  Map<String, OtherRelation> indexes() {
+    return indexes;
   }
 
   /** The schemas beside {@code public} and the ones of the server, as the last {@link #changes} saw them. */
@@ -374,7 +383,8 @@ final class RegressDatabase implements AutoCloseable {
     final List<String[]> besideTables = select("SELECT n.nspname::text, c.relname::text, (c.relpersistence = 't')::text, "
         + "c.relkind::text, CASE WHEN c.relkind = 'S' THEN coalesce(pg_sequence_last_value(c.oid)::text, '-') ELSE '' END "
         + "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
-        + "WHERE c.relkind IN ('v', 'm', 'f', 'S', 't') AND n.nspname NOT IN ('pg_catalog', 'information_schema') "
+        + "WHERE (c.relkind IN ('v', 'm', 'f', 'S', 't') OR c.relkind IN ('i', 'I') AND n.nspname !~ '^pg_toast') "
+        + "AND n.nspname NOT IN ('pg_catalog', 'information_schema') "
         + "AND n.nspname !~ '^pg_toast_temp' AND (n.nspname !~ '^pg_temp' OR n.oid = pg_my_temp_schema()) ORDER BY 1, 2");
     final Set<String> temporary = new LinkedHashSet<>();
     for (final List<String[]> of : columns.values())
@@ -384,8 +394,13 @@ final class RegressDatabase implements AutoCloseable {
       if ("true".equals(row[2]))
         temporary.add(row[1]);
     final Map<String, OtherRelation> relations = new LinkedHashMap<>();
+    final Map<String, OtherRelation> ofTables = new LinkedHashMap<>();
     for (final String[] row : besideTables) {
       final String key = key(row[0], row[1], "true".equals(row[2]), temporary);
+      if ("i".equalsIgnoreCase(row[3])) {
+        ofTables.put(key, new OtherRelation(key, row[0], row[1], "an index", ""));
+        continue;
+      }
       relations.put(key, new OtherRelation(key, row[0], row[1], switch (row[3]) {
         case "v" -> "a view";
         case "m" -> "a materialized view";
@@ -395,6 +410,7 @@ final class RegressDatabase implements AutoCloseable {
       }, row[4]));
     }
     others = relations;
+    indexes = ofTables;
     schemas = new LinkedHashSet<>(select("SELECT nspname::text FROM pg_namespace WHERE nspname !~ '^pg_' "
         + "AND nspname NOT IN ('public', 'information_schema') ORDER BY 1").stream().map(row -> row[0]).toList());
 

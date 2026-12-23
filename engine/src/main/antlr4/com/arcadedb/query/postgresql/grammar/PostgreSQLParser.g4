@@ -237,6 +237,8 @@ createTableBody
   | unsupportedTableForm skipRest                                                                       # createTableOtherForm
   // CREATE TABLE AS (CreateAsStmt of gram.y), fork issue #486: the columns take their names, then their types, from the query
   | (LPAREN names+=colId (COMMA names+=colId)* RPAREN)? AS body=selectStmt (WITH NO? DATA)?               # createTableAs
+  // the query of a prepared statement, which the language does not have
+  | (LPAREN colId (COMMA colId)* RPAREN)? AS unsupportedExecute skipRest                               # createTableExecute
   ;
 
 // OF a type, PARTITION OF a table, and the options of CREATE TABLE ... AS
@@ -249,6 +251,10 @@ unsupportedTableForm
   | ON
   | TABLESPACE
   | LPAREN colId (COMMA colId)* RPAREN (ON | USING | WITH | WITHOUT | TABLESPACE)
+  ;
+
+unsupportedExecute
+  : EXECUTE
   ;
 
 unsupportedTableOption
