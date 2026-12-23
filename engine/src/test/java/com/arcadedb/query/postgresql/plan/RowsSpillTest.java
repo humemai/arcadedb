@@ -254,7 +254,7 @@ class RowsSpillTest extends TestHelper {
   void twoOperandsThatEachFit() {
     final String half = "SELECT DISTINCT id FROM a WHERE id < 35";
     assertThat(run(half + " UNION ALL " + half, TINY).rows).hasSize(70);
-    refused("SELECT DISTINCT id FROM a UNION ALL " + half, TINY, "53200", "an operand of a UNION set operation holds more than");
+    refused("SELECT DISTINCT ON (id) id FROM a UNION ALL " + half, TINY, "53200", "an operand of a UNION set operation holds more than");
   }
 
   /** What an aggregate collects from rows in files has the limit of an answer, and only its different values count with DISTINCT. */
@@ -276,8 +276,8 @@ class RowsSpillTest extends TestHelper {
 
   @Test
   void whatStillCannotBeWritten() {
-    refused("SELECT * FROM (SELECT DISTINCT id FROM a) d", TINY, "53200", "a derived table holds more than");
-    refused("WITH c AS (SELECT id FROM a ORDER BY id) SELECT * FROM c", TINY, "53200", "a common table expression holds more than");
+    refused("SELECT * FROM (SELECT DISTINCT ON (id) id FROM a) d", TINY, "53200", "a derived table holds more than");
+    refused("WITH c AS (SELECT id, count(*) OVER () FROM a) SELECT * FROM c", TINY, "53200", "a common table expression holds more than");
     refused("SELECT id FROM a WHERE id IN (SELECT id FROM b)", 2_000, "53200", "holds more than");
     // not one row fits
     refused("SELECT repeat('x', 5000) UNION SELECT repeat('y', 5000)", TINY, "53200", "a UNION set operation holds more than");

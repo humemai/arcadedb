@@ -62,7 +62,7 @@ import java.util.NoSuchElementException;
  * rows, then read them: {@link #read()} once, which closes, and so deletes, the file when the last row is read, or
  * {@link #read(boolean) read(false)} as often as needed.
  */
-final class RowFile implements AutoCloseable {
+public final class RowFile implements AutoCloseable {
   private static final byte NULL            = 0;
   private static final byte TRUE            = 1;
   private static final byte FALSE           = 2;
@@ -125,10 +125,15 @@ final class RowFile implements AutoCloseable {
   }
 
   /** @param kept as for {@link TemporaryFiles#create(boolean)} */
-  RowFile(final TemporaryFiles files, final int bufferSize, final boolean kept) {
+  public RowFile(final TemporaryFiles files, final int bufferSize, final boolean kept) {
     this.kept = kept;
     this.files = files;
     this.bufferSize = bufferSize;
+  }
+
+  /** The buffer of a file of a step that keeps its rows under this cap. */
+  public static int bufferSize(final long cap) {
+    return JoinSource.bufferSize(cap);
   }
 
   long rows() {
@@ -136,7 +141,7 @@ final class RowFile implements AutoCloseable {
   }
 
   /** Writes a row, or nothing and {@code false} when one of its values would not read back as it is. */
-  boolean write(final Object[] row) {
+  public boolean write(final Object[] row) {
     for (final Object value : row)
       if (!writable(value, 0))
         return false;
@@ -167,7 +172,7 @@ final class RowFile implements AutoCloseable {
   }
 
   /** Writes what is buffered and gives the buffer back: no row is written after this. */
-  void finish() {
+  public void finish() {
     if (out != null)
       try {
         out.flush();
@@ -178,7 +183,7 @@ final class RowFile implements AutoCloseable {
   }
 
   /** The rows, once, in the order they were written. The file is closed when the last one is read. */
-  Iterator<Object[]> read() {
+  public Iterator<Object[]> read() {
     return read(true);
   }
 

@@ -30,11 +30,12 @@ import com.arcadedb.query.postgresql.plan.join.SplitFiles;
 import com.arcadedb.query.sql.executor.ResultInternal;
 
 import java.util.ArrayList;
-import java.util.Comparator;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 /**
  * A planned {@code UNION}, {@code INTERSECT} or {@code EXCEPT}: the rows of two other plans, converted to the result type of each
@@ -50,6 +51,7 @@ import java.util.function.Consumer;
  * different row, charged to a {@link BuildMemory}; over its cap (fork issue #699) no new entry is made, the rows without one go
  * to files by the hash of the whole row, and each file is then combined alone, and split again when it is still too large. The
  * statement stops with SQLSTATE {@code 53200} when it may not write, when a file cannot keep a value, or when not one row fits.
+ * An {@code ORDER BY} of the whole writes sorted runs ({@link ExternalSort}).
  */
 final class SetOperationPlan implements QueryPlan {
   private final SetOperationStatement.Kind     kind;
@@ -148,19 +150,22 @@ final class SetOperationPlan implements QueryPlan {
 
   @Override
   public boolean streams() {
-    return sortKeys.isEmpty();
+    return true;
   }
 
   @Override
   public void forEachRow(final BuildMemory memory, final Consumer<Object[]> sink) {
-    if (!streams()) {
-      QueryPlan.super.forEachRow(memory, sink);
-      return;
-    }
     final Long limitValue = count(limit, "LIMIT", "2201W");
     final Long offsetValue = count(offset, "OFFSET", "2201X");
     final long skip = offsetValue == null ? 0L : offsetValue;
     final long wanted = limitValue == null ? Long.MAX_VALUE : limitValue;
+    if (!sortKeys.isEmpty()) {
+      sorted(files, new BuildMemory(capBytes, "the sort of a set operation", "a sort writes to temporary files only when "
+          + "arcadedb.postgresql.temporaryFileLimit is not 0, the data is not encrypted, the file can keep the values of its rows, "
+          + "and one row fits; narrow the operands with a WHERE condition or a LIMIT, or raise the cap with the JVM property "
+          + BuildMemory.CAP_PROPERTY + " (MiB)"), skip, wanted > Long.MAX_VALUE - skip ? Long.MAX_VALUE : skip + wanted, sink);
+      return;
+    }
     final long[] read = new long[1];
     combine(row -> {
       final long number = read[0]++;
@@ -181,7 +186,7 @@ final class SetOperationPlan implements QueryPlan {
       answer.charge(row);
       kept.add(row);
     };
-    if (streams()) {
+    if (sortKeys.isEmpty()) {
       forEachRow(memory, keep);
       return kept;
     }
@@ -189,20 +194,21 @@ final class SetOperationPlan implements QueryPlan {
     final Long limitValue = count(limit, "LIMIT", "2201W");
     final Long offsetValue = count(offset, "OFFSET", "2201X");
     final long skip = offsetValue == null ? 0L : offsetValue;
-    final Comparator<Object[]> order = (a, b) -> SelectPlan.compareKeys(sortKeys, a, b);
-    final List<Object[]> out;
-    if (limitValue != null && limitValue <= SelectPlan.FirstRows.MOST - skip) {
-      final SelectPlan.FirstRows first = new SelectPlan.FirstRows((int) (skip + limitValue), answer, order);
-      combine(first::add);
-      out = first.sorted();
-    } else {
-      combine(keep);
-      kept.sort(order);
-      out = kept;
+    final long wanted = limitValue == null || limitValue > Long.MAX_VALUE - skip ? Long.MAX_VALUE : skip + limitValue;
+    // a caller that gives its memory keeps the rows there; without LIMIT and OFFSET every sorted row is in the answer, so files
+    // would not make it fit
+    final boolean mayWrite = memory == null && (limitValue != null || skip > 0);
+    sorted(mayWrite ? files : null, answer, skip, wanted, keep);
+    return kept;
+  }
+
+  /** Gives the rows of the operation in the order of its {@code ORDER BY}, from number {@code skip} to number {@code wanted}. */
+  private void sorted(final TemporaryFiles where, final BuildMemory memory, final long skip, final long wanted,
+      final Consumer<Object[]> sink) {
+    try (final ExternalSort sort = new ExternalSort(where, memory, (a, b) -> SelectPlan.compareKeys(sortKeys, a, b), wanted)) {
+      combine(sort::add);
+      sort.forEach(skip, sink);
     }
-    final int from = (int) Math.min(skip, (long) out.size());
-    final int to = limitValue == null || limitValue >= out.size() - from ? out.size() : from + (int) (long) limitValue;
-    return from == 0 && to == out.size() ? out : new ArrayList<>(out.subList(from, to));
   }
 
   /** The rows of the operation, before its sort, offset and limit. The left operand runs first. */
@@ -212,7 +218,7 @@ final class SetOperationPlan implements QueryPlan {
         concatenate(false, sink);
         return;
       }
-      final Combination union = new Combination(0);
+      final Combination union = combination();
       concatenate(true, row -> union.left(row, sink));
       union.finish(sink);
       return;
@@ -221,11 +227,15 @@ final class SetOperationPlan implements QueryPlan {
     try (final RowStore first = new RowStore(files, newMemory())) {
       feed(left, leftTypes, false, first::add);
       first.finish();
-      final Combination combination = new Combination(0);
+      final Combination combination = combination();
       feed(right, rightTypes, false, combination::right);
       first.read().forEachRemaining(row -> combination.left(row, sink));
       combination.finish(sink);
     }
+  }
+
+  private Combination combination() {
+    return new Combination(kind, all, types.size(), false, this::newMemory, files, capBytes, 0);
   }
 
   /** Gives the rows of the left operand, then those of the right one. */
@@ -262,26 +272,46 @@ final class SetOperationPlan implements QueryPlan {
       inner.concatenate(true, target);
     else
       // the memory is for an operand that needs all of its rows first
-      side.forEachRow(new BuildMemory(capBytes, "an operand of a " + kind + " set operation", "the rows of an operand with DISTINCT, "
-          + "ORDER BY, or a window are kept in memory and do not spill to disk; narrow it with a WHERE condition or a LIMIT, or raise "
-          + "the cap with the JVM property " + BuildMemory.CAP_PROPERTY + " (MiB)"), target);
+      side.forEachRow(new BuildMemory(capBytes, "an operand of a " + kind + " set operation", "the rows of an operand with DISTINCT "
+          + "ON or a window, or of a recursive query, are kept in memory and do not spill to disk; narrow it with a WHERE "
+          + "condition or a LIMIT, or raise the cap with the JVM property " + BuildMemory.CAP_PROPERTY + " (MiB)"), target);
   }
 
   /**
-   * {@code UNION}, {@code INTERSECT} or {@code EXCEPT} over the rows, or over one file of them: first every row of the right
-   * operand ({@code UNION} has none here, both are its left), then every row of the left, then {@link #finish}. A row is either
-   * counted in memory or, with all rows equal to it, in the files of its hash, where it keeps its place among them: the row that
-   * is shown of two equal ones is the same either way.
+   * {@code SELECT DISTINCT}, or {@code UNION}, {@code INTERSECT} or {@code EXCEPT}, over the rows, or over one file of them:
+   * first every row of the right operand ({@code UNION} has none here, both are its left, and {@code DISTINCT} is a
+   * {@code UNION} of one), then every row of the left, then {@link #finish}. A row is either counted in memory or, with all
+   * rows equal to it, in the files of its hash, where it keeps its place among them: the row that is shown of two equal ones is
+   * the same either way.
    */
-  private final class Combination {
-    private final int                 splits;
-    private final BuildMemory         memory  = newMemory();
+  static final class Combination {
+    private final SetOperationStatement.Kind kind;
+    private final boolean               all;
+    /** The first values of a row, those that make two rows equal. */
+    private final int                   width;
+    /** Whether a row that goes to a file gets its number in the input behind its values, for a sort to order equal keys by. */
+    private final boolean               numbered;
+    private final Supplier<BuildMemory> memories;
+    private final TemporaryFiles        files;
+    private final long                  capBytes;
+    private final int                   splits;
+    private final BuildMemory           memory;
+    private long                        written;
     /** For each different row how often the right operand has it, or -1 once it is in the answer of INTERSECT. */
     private Map<List<Object>, long[]> counts  = new HashMap<>();
     private SplitFiles                rightOver;
     private SplitFiles                leftOver;
 
-    Combination(final int splits) {
+    Combination(final SetOperationStatement.Kind kind, final boolean all, final int width, final boolean numbered,
+        final Supplier<BuildMemory> memories, final TemporaryFiles files, final long capBytes, final int splits) {
+      this.kind = kind;
+      this.all = all;
+      this.width = width;
+      this.numbered = numbered;
+      this.memories = memories;
+      this.files = files;
+      this.capBytes = capBytes;
+      this.memory = memories.get();
       this.splits = splits;
       // the buffer of the file that is read
       if (splits > 0)
@@ -289,7 +319,7 @@ final class SetOperationPlan implements QueryPlan {
     }
 
     void right(final Object[] row) {
-      final List<Object> key = SelectPlan.distinctKey(row, row.length);
+      final List<Object> key = SelectPlan.distinctKey(row, width);
       long[] count = counts.get(key);
       if (count == null) {
         // once a row is in a file no entry is added: equal rows are in one place
@@ -306,7 +336,7 @@ final class SetOperationPlan implements QueryPlan {
     }
 
     void left(final Object[] row, final Consumer<Object[]> sink) {
-      final List<Object> key = SelectPlan.distinctKey(row, row.length);
+      final List<Object> key = SelectPlan.distinctKey(row, width);
       final long[] count = counts.get(key);
       if (count != null) {
         if (kind == SetOperationStatement.Kind.INTERSECT) {
@@ -349,7 +379,13 @@ final class SetOperationPlan implements QueryPlan {
     private void writeLeft(final List<Object> key, final Object[] row) {
       if (leftOver == null)
         leftOver = split();
-      leftOver.write(key, row);
+      Object[] kept = row;
+      // only a row of the input: one that is read from a file has its number
+      if (numbered && splits == 0) {
+        kept = Arrays.copyOf(row, row.length + 1);
+        kept[row.length] = written++;
+      }
+      leftOver.write(key, kept);
     }
 
     private SplitFiles split() {
@@ -371,7 +407,7 @@ final class SetOperationPlan implements QueryPlan {
         leftOver.finish();
       for (int i = 0; i < SplitFiles.COUNT; i++) {
         if (leftOver != null && leftOver.has(i)) {
-          final Combination part = new Combination(splits + 1);
+          final Combination part = new Combination(kind, all, width, numbered, memories, files, capBytes, splits + 1);
           if (rightOver != null)
             rightOver.read(i).forEachRemaining(part::right);
           leftOver.read(i).forEachRemaining(row -> part.left(row, sink));

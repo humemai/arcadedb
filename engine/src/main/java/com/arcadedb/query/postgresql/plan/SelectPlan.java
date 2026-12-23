@@ -19,6 +19,7 @@
 package com.arcadedb.query.postgresql.plan;
 
 import com.arcadedb.database.Database;
+import com.arcadedb.query.postgresql.ast.SetOperationStatement;
 import com.arcadedb.query.postgresql.eval.Casts;
 import com.arcadedb.query.postgresql.eval.Comparison;
 import com.arcadedb.query.postgresql.eval.Evaluable;
@@ -128,13 +129,16 @@ public final class SelectPlan implements QueryPlan {
 
   /** Where the joins and the grouping of this query write, {@code null} for a plan that is not run. */
   private final TemporaryFiles temporaryFiles;
+  /** The memory cap of {@code DISTINCT} and of the sort, when their rows are given one at a time. */
+  private final long           capBytes;
 
   SelectPlan(final RelationSource source, final Evaluable where, final GroupStage group, final Evaluable having,
       final Evaluable[] outputs, final Evaluable[] extras, final List<PostgreSQLResultSet.Column> columns, final boolean distinct,
       final List<SortKey> sortKeys, final int[] distinctOn, final Evaluable limit, final Evaluable offset,
       final Supplier<List<String>> steps, final List<String> warnings, final WindowStage windows, final BitSet recordIds,
-      final TemporaryFiles temporaryFiles) {
+      final TemporaryFiles temporaryFiles, final long capBytes) {
     this.temporaryFiles = temporaryFiles;
+    this.capBytes = capBytes;
     this.distinctOn = distinctOn;
     this.windows = windows;
     this.recordIds = recordIds;
@@ -229,7 +233,7 @@ public final class SelectPlan implements QueryPlan {
 
   @Override
   public boolean streams() {
-    return sortKeys.isEmpty() && !distinct && windows == null && distinctOn.length == 0;
+    return windows == null && distinctOn.length == 0;
   }
 
   @Override
@@ -244,6 +248,10 @@ public final class SelectPlan implements QueryPlan {
       final Long offsetValue = count(offset, "OFFSET", "2201X");
       final long skip = offsetValue == null ? 0L : offsetValue;
       final long wanted = limitValue == null || limitValue > Long.MAX_VALUE - skip ? Long.MAX_VALUE : skip + limitValue;
+      if (distinct || !sortKeys.isEmpty()) {
+        distinctAndSorted(inputRows(), skip, wanted, sink);
+        return;
+      }
       // a limit of 0 reads nothing
       final Iterator<Object[]> input = wanted > 0 ? inputRows() : Collections.emptyIterator();
       long read = 0;
@@ -256,6 +264,51 @@ public final class SelectPlan implements QueryPlan {
       if (temporaryFiles != null)
         temporaryFiles.releaseSince(mark);
     }
+  }
+
+  /**
+   * Gives the rows of a query with {@code DISTINCT} or {@code ORDER BY} one at a time: {@code DISTINCT} is a {@code UNION} of
+   * one operand, and the sort writes sorted runs, so both can write temporary files (fork issue #699).
+   */
+  private void distinctAndSorted(final Iterator<Object[]> input, final long skip, final long wanted, final Consumer<Object[]> sink) {
+    final boolean sorted = !sortKeys.isEmpty();
+    final int width = outputs.length + extras.length;
+    final Consumer<Object[]> give = row -> sink.accept(row.length == outputs.length ? row : Arrays.copyOf(row, outputs.length));
+    // DISTINCT gives the rows that it wrote to files in another order: their numbers keep tied rows in the order of the input
+    final Comparator<Object[]> order = !distinct ? this::compareKeys : (a, b) -> {
+      final int result = compareKeys(a, b);
+      return result != 0 ? result : Long.compare(a.length > width ? (Long) a[width] : -1L, b.length > width ? (Long) b[width] : -1L);
+    };
+    try (final ExternalSort sort = !sorted ? null
+        : new ExternalSort(temporaryFiles, new BuildMemory(capBytes, "the sort of ORDER BY", "a sort writes to temporary files "
+            + "only when arcadedb.postgresql.temporaryFileLimit is not 0, the data is not encrypted, the file can keep the values "
+            + "of its rows, and one row fits; narrow the query with a WHERE condition or a LIMIT, or raise the cap with the JVM "
+            + "property " + BuildMemory.CAP_PROPERTY + " (MiB)"), order, wanted)) {
+      final long[] number = new long[1];
+      final Consumer<Object[]> next = sorted ? sort::add : row -> {
+        final long read = number[0]++;
+        if (read >= skip && read < wanted)
+          give.accept(row);
+      };
+      if (distinct) {
+        final SetOperationPlan.Combination different = new SetOperationPlan.Combination(SetOperationStatement.Kind.UNION, false,
+            outputs.length, sorted, this::distinctMemory, temporaryFiles, capBytes, 0);
+        while (input.hasNext())
+          different.left(project(input.next()), next);
+        different.finish(next);
+      } else
+        while (input.hasNext())
+          next.accept(project(input.next()));
+      if (sorted)
+        sort.forEach(skip, give);
+    }
+  }
+
+  private BuildMemory distinctMemory() {
+    return new BuildMemory(capBytes, "SELECT DISTINCT", "DISTINCT writes to temporary files only when "
+        + "arcadedb.postgresql.temporaryFileLimit is not 0, the data is not encrypted, the file can keep the values of its rows, "
+        + "and one row fits; narrow the query with a WHERE condition or a LIMIT, or raise the cap with the JVM property "
+        + BuildMemory.CAP_PROPERTY + " (MiB)");
   }
 
   private Object[] project(final Object[] in) {
@@ -357,7 +410,7 @@ public final class SelectPlan implements QueryPlan {
     /** Not sorted more often than once in this many rows, however few are wanted. */
     private static final int LEAST   = 64;
 
-    private final List<Object[]> rows = new ArrayList<>();
+    final List<Object[]>         rows = new ArrayList<>();
     private final int            wanted;
     private final int            full;
     private BuildMemory          memory;
