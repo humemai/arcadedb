@@ -189,6 +189,8 @@ final class PostgresSessionSettings {
   private record StartupRequest(String key, String value) {
   }
 
+  // True while a statement is only prepared or described, when set_config answers its value and changes nothing
+  boolean preparing = false;
   // True inside a block that BEGIN READ ONLY opened (fork issue #236), which the executor reports
   boolean transactionReadOnly = false;
   // What the startup packet named: the value SET ... TO DEFAULT and RESET restore, as in PostgreSQL.
