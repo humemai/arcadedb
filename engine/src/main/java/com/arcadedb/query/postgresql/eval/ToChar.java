@@ -578,6 +578,7 @@ final class ToChar {
    * blank, {@code 0} a digit or a zero, {@code .} and {@code D} the decimal point, {@code ,} and {@code G} a group separator,
    * {@code S}, {@code MI}, {@code PL}, and {@code SG} the sign, {@code FM} without the blanks and the trailing zeros. The sign
    * stands in front of the first digit that is written, behind the blanks and the text in front of that place.
+   * The algorithm is PostgreSQL's; {@code ATTRIBUTIONS.md} has the notice.
    */
   static String number(final Object value, final PgType type, final String format) {
     final NumberPattern pattern = parseNumber(format);

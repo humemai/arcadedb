@@ -85,11 +85,13 @@ This document provides detailed attribution information for third-party software
 
 ---
 
-### 3. PostgreSQL Regression Test Statements and Catalog List
+### 3. PostgreSQL Regression Test Statements, Catalog List, and Number Formatting
 
 The syntax corpus of the `postgresql` language (`engine/src/test/resources/postgresql/corpus/syntax.tsv`) contains statements copied from the regression tests of [PostgreSQL](https://www.postgresql.org/) `REL_18_7` (`src/test/regress/sql`), with values first read from the expected output of the same tests. They are the entries with an id of the form `<test>:<line>`. The page [`docs/postgresql-regression.md`](docs/postgresql-regression.md) quotes the statements of the same tests that the language answers wrong or with tied rows in another order, and its result files `wrong.tsv` and `tied_order.tsv` in `e2e/src/test/resources/pgregress/result` hold them. None of these copies is part of the shipped artifacts.
 
 The engine does ship one list: `engine/src/main/resources/com/arcadedb/query/postgresql/eval/postgresql-18-catalog.tsv` holds the names and argument types of the functions and operators, the implicit casts, and the type names of the system catalog of a PostgreSQL 18.7 server. The script `.github/scripts/pg_catalog_list.sh` writes it from such a server, and the file carries the notice below.
+
+The number formatting of `to_char` in `engine/src/main/java/com/arcadedb/query/postgresql/eval/ToChar.java` follows the algorithm of `NUMDesc_prepare`, `parse_format`, and `NUM_processor` in `src/backend/utils/adt/formatting.c` of PostgreSQL 18.7, under the notice below.
 
 - **License:** PostgreSQL License
 

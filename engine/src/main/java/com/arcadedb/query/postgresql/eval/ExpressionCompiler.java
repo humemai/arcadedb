@@ -1592,7 +1592,6 @@ public final class ExpressionCompiler {
     return side.type() == PgType.UNKNOWN ? arrayOfUntyped(side, element) : side;
   }
 
-  /** The elements of an array of {@code from} as elements of {@code to}; {@code from} is {@code null} when the array says no type. */
   /**
    * The array argument of an array function. A literal beside an element of a known type is an array of that type, as PostgreSQL
    * resolves {@code anycompatiblearray}.
@@ -1883,6 +1882,7 @@ public final class ExpressionCompiler {
     return element.isString() ? item.toString() : Casts.toText(item, element);
   }
 
+  /** The elements of an array of {@code from} as elements of {@code to}; {@code from} is {@code null} when the array says no type. */
   private static List<Object> converted(final Object array, final PgType from, final PgType to) {
     final PgType source = from == null ? to : from;
     final List<Object> items = elements(array, source);
