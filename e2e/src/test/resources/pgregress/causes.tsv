@@ -4,6 +4,7 @@ cause	issue	postgresql_sqlstate_re	tested_sqlstate_re	file_re	reason_re	statemen
 numeric_power_crash	563	-	-	-	^crashed	-	Numeric `^` with a huge exponent crashes
 numeric_power_digits	-	00000	00000	numeric	-	\^	Numeric `^` answers other digits than PostgreSQL
 privileges	176	42501	00000	-	-	-	A statement that PostgreSQL refuses for a missing privilege succeeds (kept as a [listed difference](postgresql-differences.md#kept-differences))
+privileges	176	42501	-	sequence	-	-	A statement that PostgreSQL refuses for a missing privilege succeeds (kept as a [listed difference](postgresql-differences.md#kept-differences))
 publication	177	42P10|55000	00000	publication	-	-	An UPDATE or DELETE that a publication forbids succeeds
 refused_set	261	00000	00000	aggregates	^rows differ	sum	After a refused SET of a setting that changes answers, a statement answers as without it
 session_read_only	618	25006	00000	transactions	-	-	A write after a refused `SET SESSION CHARACTERISTICS ... READ ONLY` succeeds, and the harness does not block it

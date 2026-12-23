@@ -45,7 +45,7 @@ class PgRegressSelfIT {
   private static final String FILE       = "self_test";
   private static final int    STATEMENTS = 27;
   private static final String RULES      = "self_test_rules";
-  private static final int    RULE_STATEMENTS = 156;
+  private static final int    RULE_STATEMENTS = 161;
   private static final String SETUP = "self_test_setup";
 
   private static RegressServer first;
@@ -206,6 +206,9 @@ class PgRegressSelfIT {
     final RegressRun.FileResult result = run(RULES, RULE_STATEMENTS, () -> new RegressArcade(30));
 
     // a write into a table with a rule, which the plan does not name, and into a table of the language with a default
+    // PostgreSQL refuses the ALTER because of a table that the language refused (fork issue #704), and only while that is so
+    assertBlocked(startingWith(result, "ALTER TABLE held_type ALTER COLUMN b TYPE varchar;"), "depends on row_user");
+    assertJudged(startingWith(result, "ALTER TABLE held_type ALTER COLUMN b TYPE varchar(20)"));
     assertBlocked(line(result, "INSERT INTO ruled"), "a rule");
     assertBlocked(line(result, "INSERT INTO preset"), "the table has a default");
     // judged although the harness then writes the rows of PostgreSQL into it, a NULL where the table has a default included

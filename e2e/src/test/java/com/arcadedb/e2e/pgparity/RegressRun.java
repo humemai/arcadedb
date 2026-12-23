@@ -85,6 +85,11 @@ final class RegressRun {
      */
     final Set<String> refusedSetupDefinitions = new HashSet<>();
     /**
+     * The tables and functions that a {@code CREATE} statement makes on PostgreSQL and that the language did not carry out, with that
+     * statement: PostgreSQL refuses to alter a table whose row type one of them uses (fork issue #704).
+     */
+    final Map<String, String> unmade = new LinkedHashMap<>();
+    /**
      * What differs between the sides because a statement that PostgreSQL ran was not carried out by the language (blocked, out of
      * scope, or refused): the relations that are no tables and that it made, dropped or changed, by name. A later statement that
      * PostgreSQL answers otherwise than the language, because of what the earlier one left, is blocked with that statement as the
@@ -448,7 +453,7 @@ final class RegressRun {
         final RegressJudge.Judgement judgement = RegressJudge.judge(expected, actual, difference, keys);
         // a wrong answer that rests on what an earlier statement left differing between the sides is not judged (fork issue #637)
         final String lostReason = judgement.verdict() == RegressJudge.Verdict.WRONG && !actual.crashed()
-            ? dependsOnWhatIsLost(word, tokens, uses, writes, expected.failed(), serverState, actual.sqlState(), setupsBefore, database, subject, result)
+            ? dependsOnWhatIsLost(word, tokens, uses, writes, expected, serverState, actual.sqlState(), setupsBefore, database, subject, result)
             : null;
         final String state = actual.sqlState() != null ? actual.sqlState() : actual.crashed() ? "-" : "00000";
         if (lostReason != null) {
@@ -612,6 +617,18 @@ final class RegressRun {
 
   private static final java.util.regex.Pattern TYPE_MODIFIER_WRITTEN = java.util.regex.Pattern
       .compile("\\b(?:timestamp|timestamptz|time|timetz|interval) \\( ?\\d+ ?\\)");
+  /** The table or function that a {@code CREATE} statement makes, without its schema. */
+  private static final java.util.regex.Pattern MAKES = java.util.regex.Pattern.compile(
+      "^create (?:or replace )?(?:(?:global |local )?(?:temp |temporary |unlogged )?table (?:if not exists )?|function )"
+          + "(?:[^ (]+ \\. )?\"?([^ \"(]+)\"?");
+  /** PostgreSQL's refusal to alter a table or a type whose row type something else uses; the group is what uses it. */
+  private static final java.util.regex.Pattern ROW_TYPE_USED = java.util.regex.Pattern.compile(
+      "^cannot alter (?:table|type) \"[^\"]+\" because (.+) uses its row type$");
+  /** The table or function in what uses a row type: of a column, of a table, of a constraint or a default, or a function. */
+  private static final java.util.regex.Pattern USER_OF_ROW_TYPE = java.util.regex.Pattern.compile(
+      "(?:^column \"(?:[^\".]+\\.(?=[^\".]+\\.))?([^\".]+)\\.[^\".]+\"$)|(?:(?:^| on | of )table \"?([^ \"]+?)\"?$)"
+          + "|(?:^function (?:[^ (.]+\\.)?([^ (.]+)\\()");
+
   private static final Set<String> DDL = Set.of("alter", "drop", "create", "comment", "reindex", "cluster", "refresh", "vacuum",
       "analyze");
 
@@ -647,6 +664,16 @@ final class RegressRun {
     final RegressJudge.Verdict verdict = result.lines.get(result.lines.size() - 1).verdict();
     final boolean carried = verdict != RegressJudge.Verdict.BLOCKED && verdict != RegressJudge.Verdict.OUT_OF_SCOPE
         && verdict != RegressJudge.Verdict.REFUSED;
+    final java.util.regex.Matcher makes = MAKES.matcher(normalized);
+    if (makes.find()) {
+      if (carried)
+        result.unmade.remove(makes.group(1));
+      else {
+        final String statement = RegressSql.normalized(RegressSql.tokens(send.sql()));
+        result.unmade.put(makes.group(1), "line " + send.line() + ", "
+            + (statement.length() > 60 ? statement.substring(0, 60) + "..." : statement));
+      }
+    }
     if (carried) {
       if (word.equals("drop"))
         for (final RegressDatabase.OtherRelation relation : changed)
@@ -709,9 +736,16 @@ final class RegressRun {
    *         #637)
    */
   private static String dependsOnWhatIsLost(final String word, final List<RegressSql.Token> tokens, final Set<String> uses,
-      final Set<String> writes, final boolean serverFailed, final String serverState, final String subjectState,
+      final Set<String> writes, final RegressSubject.Answer expected, final String serverState, final String subjectState,
       final Map<String, String> setupsBefore, final RegressDatabase database, final RegressSubject subject,
       final FileResult result) {
+    final boolean serverFailed = expected.failed();
+    // PostgreSQL refuses to alter a row type because of what a refused statement would have made use it (fork issue #704)
+    if (serverFailed && expected.message() != null) {
+      final String user = userOfRowType(expected.message());
+      if (user != null && result.unmade.containsKey(user))
+        return "depends on " + user + ": the language did not carry out the statement that makes it, " + result.unmade.get(user);
+    }
     final Set<String> words = new LinkedHashSet<>();
     final List<String> strings = new ArrayList<>();
     for (final RegressSql.Token token : tokens) {
@@ -766,6 +800,20 @@ final class RegressRun {
       if (property && !table.writeLimits().isEmpty())
         return "uses " + entry.getKey() + ": the copy does not carry " + String.join(", ", new LinkedHashSet<>(table.writeLimits()));
     }
+    return null;
+  }
+
+  /** @return the table or function that PostgreSQL's message names as the user of a row type, {@code null} for another message */
+  private static String userOfRowType(final String message) {
+    final java.util.regex.Matcher refusal = ROW_TYPE_USED.matcher(message);
+    if (!refusal.find())
+      return null;
+    final java.util.regex.Matcher user = USER_OF_ROW_TYPE.matcher(refusal.group(1));
+    if (!user.find())
+      return null;
+    for (int group = 1; group <= user.groupCount(); group++)
+      if (user.group(group) != null)
+        return user.group(group).substring(user.group(group).lastIndexOf('.') + 1);
     return null;
   }
 

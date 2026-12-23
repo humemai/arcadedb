@@ -159,3 +159,10 @@ SELECT n, lag(n) OVER (ORDER BY d GROUPS CURRENT ROW) AS tied_lag FROM ties;
 SELECT n, last_value(n) OVER w AS tied_named FROM ties t WINDOW w AS (ORDER BY t.d);
 SELECT DISTINCT ON (d) d, n AS tied_distinct FROM ties;
 SELECT n, count(*) OVER (ORDER BY d) AS tied_count FROM ties;
+-- a row type as a column type, which the language refuses: PostgreSQL then refuses to alter the table of the row type
+CREATE TABLE held_type (a int, b text);
+CREATE TABLE row_user (x int, y held_type);
+ALTER TABLE held_type ALTER COLUMN b TYPE varchar;
+-- with what used the row type gone, the same statement is judged
+DROP TABLE row_user;
+ALTER TABLE held_type ALTER COLUMN b TYPE varchar(20);
