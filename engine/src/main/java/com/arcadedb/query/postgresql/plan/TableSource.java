@@ -392,16 +392,17 @@ public final class TableSource implements RelationSource {
    * <p>
    * Each record is looked up on its own instead when a read listener is registered, so that the events run once for each record
    * that is asked for and for none ahead of a {@code LIMIT}; when the caller keeps the records, as a write does: a record from the
-   * iterator is a view of its whole page, one looked up holds its own bytes only; and when the transaction has written to the table:
+   * iterator is a view of its whole page, one looked up holds its own bytes only; and when the transaction has written to the bucket:
    * the iterator records a read of each slot it looks at in the transaction's own image of a page, also of a row only the committed
-   * page has, which fails a commit that goes through after a lookup of that row.
+   * page has, which fails a commit that goes through after a lookup of that row. This is decided for each bucket: the index of a
+   * type holds the records of the types under it too, which have listeners and buckets of their own.
    */
   private Iterator<Document> readByRange(final boolean kept) {
     final TypeIndex index = rangeIndex(range.column());
     final IndexRange.Rids found = index == null ? null : range.records(index, (long) (rows() * IndexRange.MAX_SHARE * 2));
     if (found == null)
       return null;
-    final boolean oneByOne = kept || hasReadListeners() || hasWrittenToTheTable();
+    final List<Integer> buckets = table.documentType().getBucketIds(!only);
     return new Iterator<>() {
       private Iterator<Record> records = Collections.emptyIterator();
       private Document         next;
@@ -416,11 +417,14 @@ public final class TableSource implements RelationSource {
             final IndexRange.BucketPositions inBucket = found.nextBucket();
             if (inBucket == null)
               return false;
-            // a bucket dropped since the index was read holds none of the records any more
-            final Bucket bucket = database.getSchema().getBucketByIdIfExists(inBucket.bucketId());
-            records = bucket instanceof LocalBucket local
-                ? new BucketRecords(inBucket, oneByOne ? Collections.emptyIterator() : local.iterator(inBucket.positions(), 0, inBucket.count()))
-                : Collections.emptyIterator();
+            // with ONLY the records of the types under this one are not read at all, and a bucket dropped since the index was read
+            // holds none of the records any more
+            final Bucket bucket = buckets.contains(inBucket.bucketId()) ? database.getSchema().getBucketByIdIfExists(inBucket.bucketId()) : null;
+            if (bucket instanceof LocalBucket local) {
+              final boolean oneByOne = kept || hasReadListeners(local) || hasWrittenTo(local);
+              records = new BucketRecords(inBucket,
+                  oneByOne ? Collections.emptyIterator() : local.iterator(inBucket.positions(), 0, inBucket.count()));
+            }
           }
         return true;
       }
@@ -436,23 +440,23 @@ public final class TableSource implements RelationSource {
     };
   }
 
-  /** Whether a read event can run for a record of this table. */
-  private boolean hasReadListeners() {
+  /** Whether a read event can run for a record of the bucket. */
+  private boolean hasReadListeners(final Bucket bucket) {
     final RecordEvents events = database.getEvents();
     if (!(events instanceof RecordEventsRegistry registry) || registry.hasBeforeReadListeners() || registry.hasAfterReadListeners())
       return true;
-    return !(table.documentType() instanceof LocalDocumentType type) || type.hasBeforeReadListeners() || type.hasAfterReadListeners();
+    return !(database.getSchema().getTypeByBucketId(bucket.getFileId()) instanceof LocalDocumentType type) || type.hasBeforeReadListeners()
+        || type.hasAfterReadListeners();
   }
 
-  /** Whether the transaction has written to a bucket of the table. */
-  private boolean hasWrittenToTheTable() {
+  /** Whether the transaction has written to the bucket. */
+  private boolean hasWrittenTo(final Bucket bucket) {
     final TransactionContext tx = ((DatabaseInternal) database).getTransactionIfExists();
     if (tx == null || !tx.hasChanges())
       return false;
-    final IntHashSet files = new IntHashSet();
-    for (final int bucketId : table.documentType().getBucketIds(false))
-      files.add(bucketId);
-    return tx.hasChangesInFiles(files);
+    final IntHashSet file = new IntHashSet();
+    file.add(bucket.getFileId());
+    return tx.hasChangesInFiles(file);
   }
 
   /**

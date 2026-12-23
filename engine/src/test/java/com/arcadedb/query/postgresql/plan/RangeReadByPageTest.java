@@ -234,7 +234,7 @@ class RangeReadByPageTest extends TestHelper {
   }
 
   @Test
-  void aTransactionThatWroteTheTableLooksEachRecordUp() {
+  void theRecordsOfABucketThatTheTransactionWroteAreLookedUp() {
     create();
     database.transaction(() -> database.command("sql", "CREATE DOCUMENT TYPE other BUCKETS 1"));
     final TableSource source = source(RANGE);
@@ -242,10 +242,47 @@ class RangeReadByPageTest extends TestHelper {
       database.command("sql", "INSERT INTO other SET n = 1");
       assertThat(drain(source.readRecords())).hasSize(300);
       assertThat(source.pageLoadedRecords()).isEqualTo(300);
+      // one of the three buckets, with a third of the records
       database.command("sql", "INSERT INTO t SET k = 5000");
       assertThat(drain(source.readRecords())).hasSize(300);
-      assertThat(source.pageLoadedRecords()).isEqualTo(300);
+      assertThat(source.pageLoadedRecords()).isEqualTo(500);
     });
+  }
+
+  /** The index of a type holds the records of the types under it too: with ONLY they are not read, so no event runs for them. */
+  @Test
+  void theRecordsOfATypeUnderTheTableAreNotReadWithOnly() throws Exception {
+    create();
+    database.transaction(() -> database.command("sql", "CREATE DOCUMENT TYPE child EXTENDS t BUCKETS 1"));
+    database.transaction(() -> {
+      for (int i = 100; i < 200; i++)
+        database.newDocument("child").set("k", i).set("s", "child").save();
+    });
+    final String text = RANGE.replace("FROM t", "FROM ONLY t");
+    final TableSource only = source(text);
+    final AtomicInteger calls = new AtomicInteger();
+    final AfterRecordReadListener counter = record -> {
+      calls.incrementAndGet();
+      return record;
+    };
+    database.getSchema().getType("child").getEvents().registerListener(counter);
+    try {
+      database.transaction(() -> assertThat(drain(only.readRecords())).hasSize(300).allMatch(d -> d.getTypeName().equals("t")));
+    } finally {
+      database.getSchema().getType("child").getEvents().unregisterListener(counter);
+    }
+    assertThat(calls).hasValue(0);
+    assertThat(only.pageLoadedRecords()).isEqualTo(300);
+    assertThat(run(RANGE)).as("without ONLY").hasSize(400);
+
+    // another transaction commits a row of the child type on a page that this one wrote: the commit goes through
+    database.begin();
+    database.newDocument("child").set("k", 5000).save();
+    final Thread other = new Thread(() -> database.transaction(() -> database.newDocument("child").set("k", 201).set("s", "theirs").save()));
+    other.start();
+    other.join();
+    assertThat(run(text)).hasSize(300).doesNotContain("201|theirs");
+    database.commit();
   }
 
   @Test
