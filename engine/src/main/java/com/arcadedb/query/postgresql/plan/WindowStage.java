@@ -33,6 +33,7 @@ import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -59,6 +60,10 @@ final class WindowStage {
   private static final Set<String> LIST_AGGREGATES = Set.of("string_agg", "array_agg", "jsonb_agg", "json_agg",
       "json_object_agg", "jsonb_object_agg");
 
+  /** The functions whose frame PostgreSQL drops, so that their offsets are not even read. */
+  private static final Set<String> FRAMELESS_FUNCTIONS = Set.of("row_number", "rank", "dense_rank", "ntile", "percent_rank",
+      "cume_dist");
+
   /** One window function call, typed. */
   record Call(String name, PgType resultType, String resultTypeName, Evaluable[] partition, Evaluable[] orderKeys,
               List<Comparator<Object>> orderings, Evaluable argument, Evaluable offset, Evaluable fallback, PgType fallbackTo,
@@ -78,10 +83,10 @@ final class WindowStage {
 
   /**
    * The frame clause, typed: {@code null} in a call stands for the default, {@code RANGE UNBOUNDED PRECEDING}. An offset is
-   * evaluated once for the statement, as no column may be read in it.
+   * evaluated once for the statement, as no column may be read in it. Calls over the same {@code window} share its value.
    */
-  record Frame(Expression.Mode mode, Expression.BoundKind startKind, Evaluable startOffset, Expression.BoundKind endKind,
-               Evaluable endOffset, Expression.Exclusion exclusion, boolean descending) {
+  record Frame(Expression.Window window, Expression.Mode mode, Expression.BoundKind startKind, Evaluable startOffset,
+               Expression.BoundKind endKind, Evaluable endOffset, Expression.Exclusion exclusion, boolean descending) {
     /** The default frame, or {@code RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW}: up to the last peer of the row. */
     boolean isDefault() {
       return mode == Expression.Mode.RANGE && startKind == Expression.BoundKind.UNBOUNDED_PRECEDING
@@ -94,6 +99,15 @@ final class WindowStage {
           && endKind == Expression.BoundKind.CURRENT_ROW && exclusion == Expression.Exclusion.NO_OTHERS;
     }
   }
+
+  /**
+   * The values of the offsets of a frame, {@code null} for a bound with none: a {@code Long} of rows or groups, or a
+   * {@code BigDecimal} of {@code RANGE}, negative when PostgreSQL would refuse it where it compares a key with it.
+   */
+  private record Offsets(Object start, Object end) {
+  }
+
+  private static final Offsets NO_OFFSETS = new Offsets(null, null);
 
   private final int        width;
   private final List<Call> calls;
@@ -140,7 +154,7 @@ final class WindowStage {
             + typed.orderKeys()[0].type().displayName() + " is not supported", "Order by a number, or use ROWS or GROUPS");
     }
     final PgType key = frame.mode() == Expression.Mode.RANGE && offsets ? typed.orderKeys()[0].type() : null;
-    return new Frame(frame.mode(), start, offset(frame.start(), frame.mode(), key, input), end,
+    return new Frame(over, frame.mode(), start, offset(frame.start(), frame.mode(), key, input), end,
         offset(frame.end(), frame.mode(), key, input),
         frame.exclusion(), !over.orderBy().isEmpty() && over.orderBy().get(0).direction() == SortItem.Direction.DESC);
   }
@@ -311,8 +325,16 @@ final class WindowStage {
     final List<Object[]> out = new ArrayList<>(input.size());
     for (final Object[] row : input)
       out.add(Arrays.copyOf(row, width + calls.size()));
+    // the offsets are read once, before any row and also when there is none, as PostgreSQL reads them when the scan starts
+    final Map<Expression.Window, Offsets> shared = new IdentityHashMap<>();
+    final Offsets[] offsets = new Offsets[calls.size()];
+    for (int k = 0; k < calls.size(); k++) {
+      final Frame frame = calls.get(k).frame();
+      offsets[k] = frame == null || FRAMELESS_FUNCTIONS.contains(calls.get(k).name()) ? NO_OFFSETS
+          : shared.computeIfAbsent(frame.window(), ignored -> offsets(frame));
+    }
     for (int k = 0; k < calls.size(); k++)
-      compute(calls.get(k), input, out, width + k);
+      compute(calls.get(k), offsets[k], input, out, width + k);
     return out;
   }
 
@@ -325,7 +347,7 @@ final class WindowStage {
     return 0;
   }
 
-  private static void compute(final Call call, final List<Object[]> input, final List<Object[]> out, final int slot) {
+  private static void compute(final Call call, final Offsets offsets, final List<Object[]> input, final List<Object[]> out, final int slot) {
     final int n = input.size();
     final Map<List<Object>, List<Integer>> partitions = new LinkedHashMap<>();
     final Object[][] orderValues = new Object[n][];
@@ -340,6 +362,10 @@ final class WindowStage {
         order[o] = call.orderKeys()[o].eval(row);
       orderValues[i] = order;
     }
+    // PostgreSQL refuses a negative RANGE offset in the function that compares a key with it, so only where there is a key
+    if ((isNegativeRange(offsets.start()) || isNegativeRange(offsets.end()))
+        && Arrays.stream(orderValues).anyMatch(order -> order[0] != null))
+      throw new PostgreSQLEvaluationException("22013", "invalid preceding or following size in window function");
 
     for (final List<Integer> members : partitions.values()) {
       final Integer[] rows = members.toArray(new Integer[0]);
@@ -374,7 +400,7 @@ final class WindowStage {
         for (int q = 0; q < m; q++)
           frameEnd[q] = q;
       final BigDecimal[] keys = frame != null && frame.mode() == Expression.Mode.RANGE
-          && (frame.startOffset() != null || frame.endOffset() != null) ? numericKeys(rows, orderValues) : null;
+          && (offsets.start() != null || offsets.end() != null) ? numericKeys(rows, orderValues) : null;
 
       switch (call.name()) {
       case "row_number":
@@ -442,7 +468,7 @@ final class WindowStage {
       case "last_value":
       case "nth_value": {
         for (int p = 0; p < m; p++) {
-          final int[] range = frameOf(frame, p, m, first, last, group, bounds, keys);
+          final int[] range = frameOf(frame, offsets, p, m, first, last, group, bounds, keys);
           Object value = null;
           if (call.name().equals("nth_value")) {
             final Object at = call.offset().eval(input.get(rows[p]));
@@ -492,7 +518,7 @@ final class WindowStage {
         } else
           // any other frame: the aggregate of the rows of the frame of each row
           for (int p = 0; p < m; p++) {
-            final int[] range = frameOf(frame, p, m, first, last, group, bounds, keys);
+            final int[] range = frameOf(frame, offsets, p, m, first, last, group, bounds, keys);
             final SelectPlan.Accumulator accumulator = SelectPlan.Accumulator.create(call.aggregate());
             for (int q = range[0]; q <= range[1]; q++)
               if (!excluded(frame, p, q, first, last))
@@ -518,13 +544,13 @@ final class WindowStage {
   }
 
   /** The first and the last position of the frame of the position {@code p}, the last before the first for an empty frame. */
-  private static int[] frameOf(final Frame frame, final int p, final int m, final int[] first, final int[] last, final int[] group,
-      final List<int[]> bounds, final BigDecimal[] keys) {
+  private static int[] frameOf(final Frame frame, final Offsets offsets, final int p, final int m, final int[] first,
+      final int[] last, final int[] group, final List<int[]> bounds, final BigDecimal[] keys) {
     if (frame == null || frame.isDefault())
       return new int[] { 0, last[p] };
     // no partition has more than m rows or groups, so a larger offset means the same as m, and the sums below cannot overflow
-    final long startOffset = frame.startOffset() == null ? 0 : Math.min(m, offsetOf(frame.startOffset(), frame.mode(), "starting"));
-    final long endOffset = frame.endOffset() == null ? 0 : Math.min(m, offsetOf(frame.endOffset(), frame.mode(), "ending"));
+    final long startOffset = offsets.start() instanceof Long n ? Math.min(m, n) : 0;
+    final long endOffset = offsets.end() instanceof Long n ? Math.min(m, n) : 0;
     long lo;
     long hi;
     switch (frame.mode()) {
@@ -566,13 +592,13 @@ final class WindowStage {
       lo = switch (frame.startKind()) {
         case UNBOUNDED_PRECEDING -> 0;
         case CURRENT_ROW -> first[p];
-        case PRECEDING, FOLLOWING -> rangeBound(frame, frame.startKind(), frame.startOffset(), keys, p, first, last, true);
+        case PRECEDING, FOLLOWING -> rangeBound(frame, frame.startKind(), (BigDecimal) offsets.start(), keys, p, first, last, true);
         case UNBOUNDED_FOLLOWING -> m;
       };
       hi = switch (frame.endKind()) {
         case UNBOUNDED_FOLLOWING -> m - 1;
         case CURRENT_ROW -> last[p];
-        case PRECEDING, FOLLOWING -> rangeBound(frame, frame.endKind(), frame.endOffset(), keys, p, first, last, false);
+        case PRECEDING, FOLLOWING -> rangeBound(frame, frame.endKind(), (BigDecimal) offsets.end(), keys, p, first, last, false);
         case UNBOUNDED_PRECEDING -> -1;
       };
     }
@@ -580,27 +606,39 @@ final class WindowStage {
     return new int[] { (int) Math.max(0, lo), (int) Math.min(m - 1L, hi) };
   }
 
-  private static long offsetOf(final Evaluable offset, final Expression.Mode mode, final String which) {
+  private static Offsets offsets(final Frame frame) {
+    final Object start = frame.startOffset() == null ? null : offsetOf(frame.startOffset(), frame.mode(), "starting");
+    final Object end = frame.endOffset() == null ? null : offsetOf(frame.endOffset(), frame.mode(), "ending");
+    return new Offsets(start, end);
+  }
+
+  private static Object offsetOf(final Evaluable offset, final Expression.Mode mode, final String which) {
     final Object value = offset.eval(new Object[0]);
     if (value == null)
       throw new PostgreSQLEvaluationException("22004", "frame " + which + " offset must not be null");
-    if (mode == Expression.Mode.RANGE) {
-      // rangeBound reads the value itself; here it is only checked, for every row, also one whose key is NULL
-      if (value instanceof Double || value instanceof Float) {
-        final double d = ((Number) value).doubleValue();
-        if (Double.isNaN(d) || d < 0)
-          throw new PostgreSQLEvaluationException("22013", "frame " + which + " offset must not be negative or NaN");
-        if (Double.isInfinite(d))
-          throw new PostgreSQLFeatureNotSupportedException("RANGE with an infinite offset is not supported",
-              "Use UNBOUNDED PRECEDING or UNBOUNDED FOLLOWING");
-      } else if (new BigDecimal(value.toString()).signum() < 0)
+    if (mode != Expression.Mode.RANGE) {
+      final long n = ((Number) value).longValue();
+      if (n < 0)
         throw new PostgreSQLEvaluationException("22013", "frame " + which + " offset must not be negative");
-      return 0;
+      return n;
     }
-    final long n = ((Number) value).longValue();
-    if (n < 0)
-      throw new PostgreSQLEvaluationException("22013", "frame " + which + " offset must not be negative");
-    return n;
+    if (value instanceof BigDecimal decimal)
+      return decimal;
+    if (value instanceof Double || value instanceof Float) {
+      final double d = ((Number) value).doubleValue();
+      // NaN is refused where a negative offset is
+      if (Double.isNaN(d) || d < 0)
+        return BigDecimal.ONE.negate();
+      if (Double.isInfinite(d))
+        throw new PostgreSQLFeatureNotSupportedException("RANGE with an infinite offset is not supported",
+            "Use UNBOUNDED PRECEDING or UNBOUNDED FOLLOWING");
+      return BigDecimal.valueOf(d);
+    }
+    return BigDecimal.valueOf(((Number) value).longValue());
+  }
+
+  private static boolean isNegativeRange(final Object offset) {
+    return offset instanceof BigDecimal decimal && decimal.signum() < 0;
   }
 
   /** The numeric key of each position, {@code null} for a {@code NULL} and for what no offset can reach (NaN, infinity). */
@@ -624,14 +662,10 @@ final class WindowStage {
    * of {@code RANGE}. A row whose key is {@code NULL} has its peers as its frame, and the rows with no key are not in the
    * frame of another row.
    */
-  private static long rangeBound(final Frame frame, final Expression.BoundKind kind, final Evaluable offset, final BigDecimal[] keys,
+  private static long rangeBound(final Frame frame, final Expression.BoundKind kind, final BigDecimal n, final BigDecimal[] keys,
       final int p, final int[] first, final int[] last, final boolean start) {
     if (keys[p] == null)
       return start ? first[p] : last[p];
-    final Object value = offset.eval(new Object[0]);
-    final BigDecimal n = value instanceof BigDecimal decimal ? decimal
-        : value instanceof Double || value instanceof Float ? BigDecimal.valueOf(((Number) value).doubleValue())
-        : BigDecimal.valueOf(((Number) value).longValue());
     final int direction = frame.descending() ? -1 : 1;
     final BigDecimal target = kind == Expression.BoundKind.PRECEDING ? keys[p].subtract(n.multiply(BigDecimal.valueOf(direction)))
         : keys[p].add(n.multiply(BigDecimal.valueOf(direction)));

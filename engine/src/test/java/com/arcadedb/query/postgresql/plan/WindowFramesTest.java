@@ -134,6 +134,35 @@ class WindowFramesTest extends TestHelper {
     }
   }
 
+  /** A volatile offset is read once for the statement, also by the calls that share a named window. */
+  @Test
+  void anOffsetIsEvaluatedOnce() {
+    run("CREATE SEQUENCE s");
+    assertThat(sorted("SELECT id, count(*) OVER u, max(id) OVER u FROM w "
+        + "WINDOW u AS (ORDER BY id ROWS BETWEEN nextval('s') PRECEDING AND CURRENT ROW)").stream().map(r -> r.get(1)).toList())
+        .containsExactly("1", "2", "2", "2", "2", "2", "2", "2", "2");
+    assertThat(run("SELECT currval('s')")).containsExactly(row("1"));
+  }
+
+  /** As PostgreSQL: lag and lead check the offsets of a frame they do not use, and a table with no row checks them too. */
+  @Test
+  void offsetsAreCheckedWithoutAFrameUser() {
+    run("CREATE TABLE e (id int)");
+    for (final String function : List.of("lag(id)", "lead(id)", "count(*)", "first_value(id)"))
+      for (final String table : List.of("w", "e")) {
+        fails("SELECT " + function + " OVER (ORDER BY id ROWS BETWEEN -1 PRECEDING AND CURRENT ROW) FROM " + table, "22013");
+        fails("SELECT " + function + " OVER (ORDER BY id GROUPS BETWEEN CURRENT ROW AND -1 FOLLOWING) FROM " + table, "22013");
+        fails("SELECT " + function + " OVER (ORDER BY id RANGE BETWEEN NULL PRECEDING AND CURRENT ROW) FROM " + table, "22004");
+      }
+    fails("SELECT lag(id) OVER (ORDER BY id RANGE BETWEEN -1 PRECEDING AND CURRENT ROW) FROM w", "22013");
+    // a negative RANGE offset is refused where a key is compared: not with no row, and not when every key is NULL
+    assertThat(run("SELECT count(*) OVER (ORDER BY id RANGE BETWEEN -1 PRECEDING AND CURRENT ROW) FROM e")).isEmpty();
+    assertThat(counts("ORDER BY nullif(id, id) RANGE BETWEEN -1 PRECEDING AND CURRENT ROW")).isEqualTo("9 9 9 9 9 9 9 9 9");
+    // PostgreSQL drops the frame of the functions that number rows, so their offsets are not read
+    for (final String function : List.of("row_number()", "rank()", "dense_rank()", "percent_rank()", "cume_dist()", "ntile(2)"))
+      assertThat(run("SELECT " + function + " OVER (ORDER BY id ROWS BETWEEN -1 PRECEDING AND CURRENT ROW) FROM w")).hasSize(9);
+  }
+
   @Test
   void rowsMovingSum() {
     assertThat(sorted("SELECT id, sum(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM w")).containsExactly(
