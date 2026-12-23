@@ -28,16 +28,22 @@ import com.arcadedb.query.postgresql.eval.ExpressionCompiler;
 import com.arcadedb.query.postgresql.eval.Parameters;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
+import com.arcadedb.query.postgresql.eval.TemporaryFiles;
+import com.arcadedb.query.postgresql.plan.join.BuildMemory;
+import com.arcadedb.query.postgresql.plan.join.RowStore;
 
 import java.math.BigDecimal;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Set;
 
@@ -53,6 +59,10 @@ import java.util.Set;
  * The frame {@code ROWS UNBOUNDED PRECEDING} (also written {@code ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW}) ends at the current
  * row instead of its last peer. {@code DISTINCT} and the aggregates that collect their rows are {@code 0A000}. The rows
  * of a partition keep their input order for ties, as a stable sort does.
+ *
+ * <p>The rows are kept in memory. Where the query is read by a derived table, a {@code WITH} query, or a set operation they have a
+ * memory cap, and over it they are written to temporary files (fork issue #699) and computed one partition at a time
+ * ({@link #apply(Iterator, Offsets[], TemporaryFiles, long)}).
  */
 final class WindowStage {
   private static final Set<String> NON_AGGREGATE_FUNCTIONS = Set.of("row_number", "rank", "dense_rank", "lag", "lead",
@@ -68,16 +78,17 @@ final class WindowStage {
   /** One window function call, typed. */
   record Call(String name, PgType resultType, String resultTypeName, Evaluable[] partition, Evaluable[] orderKeys,
               List<Comparator<Object>> orderings, Evaluable argument, Evaluable offset, Evaluable fallback,
-              SelectPlan.AggregateSpec aggregate, Frame frame) {
+              SelectPlan.AggregateSpec aggregate, Frame frame, Expression.Window over) {
     Call(final String name, final PgType resultType, final String resultTypeName, final Evaluable[] partition,
         final Evaluable[] orderKeys, final List<Comparator<Object>> orderings, final Evaluable argument, final Evaluable offset,
         final Evaluable fallback, final SelectPlan.AggregateSpec aggregate) {
-      this(name, resultType, resultTypeName, partition, orderKeys, orderings, argument, offset, fallback, aggregate, null);
+      this(name, resultType, resultTypeName, partition, orderKeys, orderings, argument, offset, fallback, aggregate, null, null);
     }
 
-    Call withFrame(final Frame compiled) {
+    /** This call with its {@code OVER} clause, and the frame of it, {@code null} for the default. */
+    Call over(final Expression.Window window, final Frame compiled) {
       return new Call(name, resultType, resultTypeName, partition, orderKeys, orderings, argument, offset, fallback, aggregate,
-          compiled);
+          compiled, window);
     }
   }
 
@@ -133,10 +144,10 @@ final class WindowStage {
       final Parameters parameters) {
     final Call typed = typedCall(call, input);
     if (call.over().frame() == null)
-      return typed;
+      return typed.over(call.over(), null);
     final ExpressionCompiler offsets = new ExpressionCompiler(rows.frameOffsets(call.over().frame().mode()), parameters);
     try {
-      return typed.withFrame(frame(call.over(), typed, offsets));
+      return typed.over(call.over(), frame(call.over(), typed, offsets));
     } catch (final PostgreSQLEvaluationException e) {
       if ("42P10".equals(e.getSqlState()))
         refuseAggregatesInFrame(call.over().frame(), offsets, new ExpressionCompiler(rows, parameters));
@@ -388,12 +399,421 @@ final class WindowStage {
     final List<Object[]> input = new ArrayList<>();
     while (rows.hasNext())
       input.add(rows.next());
+    return apply(input, offsets);
+  }
+
+  private List<Object[]> apply(final List<Object[]> input, final Offsets[] offsets) {
     final List<Object[]> out = new ArrayList<>(input.size());
     for (final Object[] row : input)
       out.add(Arrays.copyOf(row, width + calls.size()));
     for (int k = 0; k < calls.size(); k++)
       compute(calls.get(k), offsets[k], input, out, width + k);
     return out;
+  }
+
+  // ------------------------------------------------------------------------------------------------ over the memory cap
+
+  /**
+   * The rows of {@link #apply(Iterator, Offsets[])}, in the same order, for an input that can be over the memory cap (fork issue
+   * #699). While the input fits, nothing else is done. Else it goes to a file, and for each different window the rows are sorted
+   * by its partition and its {@code ORDER BY} ({@link ExternalSort}), get the values of its calls, and go to the sort of the next
+   * window; the last sort puts them back in the order of the input. A window whose calls all need only the rows before the
+   * current one is computed as the rows come ({@link RunningWindow}); any other one keeps one partition at a time in memory
+   * ({@link PartitionWindow}). The files are closed at the end of the query that this stage belongs to.
+   */
+  Iterator<Object[]> apply(final Iterator<Object[]> rows, final Offsets[] offsets, final TemporaryFiles files, final long capBytes) {
+    final int number = width + calls.size();
+    final List<SortedWindow> windows = new ArrayList<>();
+    Iterator<Object[]> out;
+    // the keys are computed when the input has ended, as they are in memory
+    try (final RowStore input = new RowStore(files, newMemory(capBytes), false)) {
+      while (rows.hasNext())
+        input.add(rows.next());
+      input.finish();
+      if (input.inMemory() != null)
+        return apply(input.inMemory(), offsets).iterator();
+
+      for (int k = 0; k < calls.size(); k++) {
+        final int call = k;
+        windows.stream().filter(window -> window.isOf(calls.get(call))).findFirst().orElseGet(() -> {
+          windows.add(new SortedWindow(calls.get(call), number + 1));
+          return windows.getLast();
+        }).members.add(k);
+      }
+      final SortedWindow first = windows.getFirst();
+      final ExternalSort sort = newSort(files, capBytes, first);
+      final Iterator<Object[]> read = input.read();
+      for (long i = 0; read.hasNext(); i++) {
+        final Object[] row = first.withKeys(read.next());
+        row[number] = i;
+        sort.add(row);
+      }
+      out = computed(first, sort, offsets, files, capBytes);
+    }
+    for (final SortedWindow window : windows.subList(1, windows.size())) {
+      final ExternalSort sort = newSort(files, capBytes, window);
+      while (out.hasNext())
+        sort.add(window.withKeys(out.next()));
+      out = computed(window, sort, offsets, files, capBytes);
+    }
+    final ExternalSort sort = newSort(files, capBytes, (a, b) -> Long.compare((Long) a[number], (Long) b[number]));
+    while (out.hasNext())
+      sort.add(Arrays.copyOf(out.next(), number + 1));
+    return sort.rows();
+  }
+
+  private static ExternalSort newSort(final TemporaryFiles files, final long capBytes, final Comparator<Object[]> order) {
+    return new ExternalSort(files, newMemory(capBytes), order, Long.MAX_VALUE, false);
+  }
+
+  private static BuildMemory newMemory(final long capBytes) {
+    return new BuildMemory(capBytes, "a window function", "a window function writes to temporary files only when "
+        + "arcadedb.postgresql.temporaryFileLimit is not 0, the data is not encrypted, the file can keep the values of its rows, "
+        + "and one row fits; narrow the query with a WHERE condition, or raise the cap with the JVM property "
+        + BuildMemory.CAP_PROPERTY + " (MiB)");
+  }
+
+  /**
+   * What the rows of one partition are charged to: the limit of an answer, as they are all needed at one time, and without files
+   * the input of a window has no limit.
+   */
+  private static BuildMemory partitionMemory(final long capBytes) {
+    return BuildMemory.ofAnswer(capBytes, "one partition of a window function", "the rows of a partition are kept in memory, "
+        + "unless every function over the window is row_number, rank, dense_rank, lag with a constant offset of 0 or more, or an "
+        + "aggregate with the default frame or ROWS UNBOUNDED PRECEDING, and no key of PARTITION BY is jsonb, jsonpath, "
+        + "bytea, a vector, or an array; "
+        + "use a PARTITION BY with smaller partitions, narrow the query with a WHERE "
+        + "condition, or raise the cap with the JVM property " + BuildMemory.CAP_PROPERTY + " (MiB)");
+  }
+
+  private Iterator<Object[]> computed(final SortedWindow window, final ExternalSort sort, final Offsets[] offsets,
+      final TemporaryFiles files, final long capBytes) {
+    return window.runs() ? new RunningWindow(window, sort.rows(), files, capBytes)
+        : new PartitionWindow(window, sort.rows(), offsets, capBytes);
+  }
+
+  /**
+   * The calls over one window, or over windows that differ only in their frame, and the order its rows are sorted in. A row then
+   * holds the columns of the input, the values of all calls, its number in the input, the hash of its partition, and the values
+   * of the keys of {@code PARTITION BY} and {@code ORDER BY}. The hash comes first in the order: a type with no order, such as
+   * {@code jsonb}, can be a key of {@code PARTITION BY}, and then the rows of two partitions with one hash are sorted together.
+   */
+  private final class SortedWindow implements Comparator<Object[]> {
+    private final Call          first;
+    /** Where the keys are in a row, after its number: the hash, those of {@code PARTITION BY}, then those of {@code ORDER BY}. */
+    private final int           at;
+    /** The numbers of the calls. */
+    private final List<Integer> members = new ArrayList<>();
+    /** The order of each key of {@code PARTITION BY}, {@code null} for one whose type has none. */
+    private final List<Comparator<Object>> partitionOrder = new ArrayList<>();
+
+    SortedWindow(final Call first, final int at) {
+      this.first = first;
+      this.at = at;
+      for (final Evaluable key : first.partition())
+        partitionOrder.add(Comparison.isComparable(key.type()) ? Comparison.ordering(key.type(), false, null) : null);
+    }
+
+    boolean isOf(final Call call) {
+      return first.over().partitionBy().equals(call.over().partitionBy()) && first.over().orderBy().equals(call.over().orderBy());
+    }
+
+    /** Whether each value is known from the rows up to the last peer of the current one, with no more than a few of them kept. */
+    boolean runs() {
+      return !partitionOrder.contains(null) && members.stream().allMatch(k -> isRunning(calls.get(k)));
+    }
+
+    /** A copy of the row with the keys of this window in the place of those it had. */
+    Object[] withKeys(final Object[] row) {
+      final int order = at + 1 + first.partition().length;
+      final Object[] out = Arrays.copyOf(row, order + first.orderKeys().length);
+      for (int p = 0; p < first.partition().length; p++)
+        out[at + 1 + p] = first.partition()[p].eval(row);
+      for (int o = 0; o < first.orderKeys().length; o++)
+        out[order + o] = first.orderKeys()[o].eval(row);
+      out[at] = partitionOf(out).hashCode();
+      return out;
+    }
+
+    /** What the rows of one partition have in common. */
+    List<Object> partitionOf(final Object[] row) {
+      return SelectPlan.distinctKey(Arrays.copyOfRange(row, at + 1, at + 1 + first.partition().length), first.partition().length);
+    }
+
+    Object[] orderValues(final Object[] row) {
+      return Arrays.copyOfRange(row, at + 1 + first.partition().length, row.length);
+    }
+
+    int comparePartitions(final Object[] a, final Object[] b) {
+      int result = Integer.compare((Integer) a[at], (Integer) b[at]);
+      for (int p = 0; result == 0 && p < partitionOrder.size(); p++)
+        if (partitionOrder.get(p) != null)
+          result = partitionOrder.get(p).compare(a[at + 1 + p], b[at + 1 + p]);
+      return result;
+    }
+
+    int comparePeers(final Object[] a, final Object[] b) {
+      final int order = at + 1 + first.partition().length;
+      int result = 0;
+      for (int o = 0; result == 0 && o < first.orderings().size(); o++)
+        result = first.orderings().get(o).compare(a[order + o], b[order + o]);
+      return result;
+    }
+
+    @Override
+    public int compare(final Object[] a, final Object[] b) {
+      int result = comparePartitions(a, b);
+      if (result == 0)
+        result = comparePeers(a, b);
+      // rows that tie come in the order of the input, whatever the window before this one sorted them by
+      return result != 0 ? result : Long.compare((Long) a[at - 1], (Long) b[at - 1]);
+    }
+  }
+
+  private static boolean isRunning(final Call call) {
+    return switch (call.name()) {
+      case "row_number", "rank", "dense_rank" -> true;
+      case "lag" -> call.offset() == null
+          || call.offset() instanceof Evaluable.Constant offset && offset.value() instanceof Number n && n.longValue() >= 0;
+      default -> call.aggregate() != null && (call.frame() == null || call.frame().isDefault() || call.frame().isRunning());
+    };
+  }
+
+  /** The sorted rows of a window with the values of its calls. */
+  private abstract static class ComputedRows implements Iterator<Object[]> {
+    final SortedWindow         window;
+    private final Iterator<Object[]> sorted;
+    /** The rows that have their values. */
+    Iterator<Object[]>         ready = Collections.emptyIterator();
+    private Object[]           previous;
+    private boolean            ended;
+
+    ComputedRows(final SortedWindow window, final Iterator<Object[]> sorted) {
+      this.window = window;
+      this.sorted = sorted;
+    }
+
+    /** Takes the next row; {@code previous} is the one before it, {@code null} for the first. */
+    abstract void take(Object[] previous, Object[] row);
+
+    /** Makes the rows that are held {@link #ready}. */
+    abstract void complete();
+
+    @Override
+    public boolean hasNext() {
+      while (!ready.hasNext()) {
+        // it is done, and would keep the rows of a partition while those of the next one are taken
+        ready = Collections.emptyIterator();
+        if (ended)
+          return false;
+        if (sorted.hasNext()) {
+          final Object[] row = sorted.next();
+          take(previous, row);
+          previous = row;
+        } else {
+          ended = true;
+          previous = null;
+          complete();
+        }
+      }
+      return true;
+    }
+
+    @Override
+    public Object[] next() {
+      if (!hasNext())
+        throw new NoSuchElementException();
+      return ready.next();
+    }
+  }
+
+  /** Any window: the rows of one partition are in memory at one time. */
+  private final class PartitionWindow extends ComputedRows {
+    private final Offsets[]   offsets;
+    private final BuildMemory memory;
+    private List<Object[]>    held = new ArrayList<>();
+
+    PartitionWindow(final SortedWindow window, final Iterator<Object[]> sorted, final Offsets[] offsets, final long capBytes) {
+      super(window, sorted);
+      this.offsets = offsets;
+      this.memory = partitionMemory(capBytes);
+    }
+
+    @Override
+    void take(final Object[] previous, final Object[] row) {
+      if (previous != null && window.comparePartitions(previous, row) != 0)
+        complete();
+      memory.charge(row);
+      held.add(row);
+    }
+
+    @Override
+    void complete() {
+      final List<Object[]> rows = held;
+      held = new ArrayList<>();
+      memory.releaseTo(0);
+      // more than one partition when their keys have one hash and no order
+      final Map<List<Object>, List<Integer>> partitions = new LinkedHashMap<>();
+      final Object[][] orderValues = new Object[rows.size()][];
+      for (int i = 0; i < orderValues.length; i++) {
+        partitions.computeIfAbsent(window.partitionOf(rows.get(i)), ignored -> new ArrayList<>()).add(i);
+        orderValues[i] = window.orderValues(rows.get(i));
+      }
+      for (final int k : window.members) {
+        refuseNegativeRange(offsets[k], orderValues);
+        for (final List<Integer> members : partitions.values())
+          computePartition(calls.get(k), offsets[k], members.toArray(new Integer[0]), orderValues, rows, rows, width + k);
+      }
+      ready = rows.iterator();
+    }
+  }
+
+  /**
+   * A window whose calls need only the rows before the current one ({@link SortedWindow#runs()}): the rows are given as they come.
+   * An aggregate with the default frame has its value at the last peer of a row, so the peers wait, in a file when they do not
+   * fit; {@code lag} keeps as many rows as its offset.
+   */
+  private final class RunningWindow extends ComputedRows {
+    private final TemporaryFiles files;
+    private final long           capBytes;
+    private final BuildMemory    behindMemory;
+    /** By the place of the call in the members of the window: the columns of the input of the rows before, for {@code lag}. */
+    private final List<ArrayDeque<Object[]>>     behind       = new ArrayList<>();
+    /** The rows of the {@code lag} with the largest offset, which are charged: those of the others are among them. */
+    private final ArrayDeque<Object[]>           charged      = new ArrayDeque<>();
+    /** The largest offset of a {@code lag}, 0 without one. */
+    private long                                 mostBehind;
+    /** By the same place: the state of an aggregate. */
+    private final SelectPlan.Accumulator[]       accumulators = new SelectPlan.Accumulator[window.members.size()];
+    /** Whether a call has the value of the last peer. */
+    private final boolean        waits;
+    private RowStore             peers;
+    private long                 position;
+    private long                 firstPeer;
+    private long                 groups;
+
+    RunningWindow(final SortedWindow window, final Iterator<Object[]> sorted, final TemporaryFiles files, final long capBytes) {
+      super(window, sorted);
+      this.files = files;
+      this.capBytes = capBytes;
+      this.behindMemory = BuildMemory.ofAnswer(capBytes, "the offset of a lag function", "the rows that it spans are kept in memory; use a "
+          + "smaller offset, narrow the query with a WHERE condition, or raise the cap with the JVM property "
+          + BuildMemory.CAP_PROPERTY + " (MiB)");
+      this.waits = window.members.stream().anyMatch(k -> waits(calls.get(k)));
+      for (int i = 0; i < accumulators.length; i++) {
+        behind.add(new ArrayDeque<>());
+        final Call call = calls.get(window.members.get(i));
+        if (call.name().equals("lag"))
+          mostBehind = Math.max(mostBehind, offsetOf(call));
+      }
+    }
+
+    /** The offset of a {@code lag} that {@link #isRunning} accepts, a constant. */
+    private static long offsetOf(final Call call) {
+      return call.offset() == null ? 1 : ((Number) call.offset().eval(null)).longValue();
+    }
+
+    private static boolean waits(final Call call) {
+      return call.aggregate() != null && (call.frame() == null || !call.frame().isRunning());
+    }
+
+    @Override
+    void take(final Object[] previous, final Object[] row) {
+      final boolean newPartition = previous == null || window.comparePartitions(previous, row) != 0;
+      final boolean newPeers = newPartition || window.comparePeers(previous, row) != 0;
+      if (newPeers)
+        complete();
+      if (newPartition) {
+        position = 0;
+        groups = 0;
+        behindMemory.releaseTo(0);
+        behind.forEach(ArrayDeque::clear);
+        charged.clear();
+        for (int i = 0; i < accumulators.length; i++)
+          if (calls.get(window.members.get(i)).aggregate() != null)
+            accumulators[i] = SelectPlan.Accumulator.create(calls.get(window.members.get(i)).aggregate(), null);
+      }
+      if (newPeers) {
+        firstPeer = position;
+        groups++;
+      }
+      position++;
+      // without the values of the calls, which would stay in memory with it and which no lag reads
+      final Object[] input = mostBehind > 0 ? Arrays.copyOf(row, width) : null;
+      if (input != null) {
+        if (charged.size() == mostBehind)
+          behindMemory.release(charged.removeFirst());
+        behindMemory.charge(input);
+        charged.addLast(input);
+      }
+      for (int i = 0; i < accumulators.length; i++) {
+        final int k = window.members.get(i);
+        final Call call = calls.get(k);
+        switch (call.name()) {
+        case "row_number" -> row[width + k] = position;
+        case "rank" -> row[width + k] = firstPeer + 1;
+        case "dense_rank" -> row[width + k] = groups;
+        case "lag" -> row[width + k] = lag(call, behind.get(i), row, input);
+        default -> {
+          accumulators[i].addRow(call.aggregate(), row, null);
+          if (!waits(call))
+            row[width + k] = accumulators[i].result();
+        }
+        }
+      }
+      if (waits) {
+        if (peers == null)
+          peers = new RowStore(files, newMemory(capBytes), false);
+        peers.add(row);
+      } else
+        ready = Collections.singletonList(row).iterator();
+    }
+
+    private Object lag(final Call call, final ArrayDeque<Object[]> before, final Object[] row, final Object[] input) {
+      final long offset = offsetOf(call);
+      if (offset == 0)
+        return call.argument().eval(row);
+      Object value = null;
+      if (before.size() == offset)
+        value = call.argument().eval(before.removeFirst());
+      else if (call.fallback() != null)
+        value = call.fallback().eval(row);
+      before.addLast(input);
+      return value;
+    }
+
+    /** The peers get the values that the aggregates have now. */
+    @Override
+    void complete() {
+      if (peers == null)
+        return;
+      final RowStore complete = peers;
+      peers = null;
+      complete.finish();
+      final Object[] results = new Object[accumulators.length];
+      for (int i = 0; i < results.length; i++)
+        if (waits(calls.get(window.members.get(i))))
+          results[i] = accumulators[i].result();
+      final Iterator<Object[]> rows = complete.read();
+      ready = new Iterator<>() {
+        @Override
+        public boolean hasNext() {
+          if (rows.hasNext())
+            return true;
+          complete.close();
+          return false;
+        }
+
+        @Override
+        public Object[] next() {
+          final Object[] row = rows.next();
+          for (int i = 0; i < results.length; i++)
+            if (waits(calls.get(window.members.get(i))))
+              row[width + window.members.get(i)] = results[i];
+          return row;
+        }
+      };
+    }
   }
 
   private static int compareOrder(final Call call, final Object[] a, final Object[] b) {
@@ -420,169 +840,183 @@ final class WindowStage {
         order[o] = call.orderKeys()[o].eval(row);
       orderValues[i] = order;
     }
-    // PostgreSQL refuses a negative RANGE offset in the function that compares a key with it, so only where there is a key
-    if ((isNegativeRange(offsets.start()) || isNegativeRange(offsets.end()))
-        && Arrays.stream(orderValues).anyMatch(order -> order[0] != null))
-      throw new PostgreSQLEvaluationException("22013", "invalid preceding or following size in window function");
-
+    refuseNegativeRange(offsets, orderValues);
     for (final List<Integer> members : partitions.values()) {
       final Integer[] rows = members.toArray(new Integer[0]);
       if (call.orderKeys().length > 0)
         Arrays.sort(rows, (a, b) -> compareOrder(call, orderValues[a], orderValues[b]));
-      final int m = rows.length;
+      computePartition(call, offsets, rows, orderValues, input, out, slot);
+    }
+  }
 
-      // the peer groups: the first and the last position of the group of each position, and the number of the group
-      final int[] first = new int[m];
-      final int[] last = new int[m];
-      final int[] group = new int[m];
-      final List<int[]> bounds = new ArrayList<>();
-      int start = 0;
-      int groups = 0;
-      for (int p = 1; p <= m; p++)
-        if (p == m || (call.orderKeys().length > 0 && compareOrder(call, orderValues[rows[p - 1]], orderValues[rows[p]]) != 0)) {
-          for (int q = start; q < p; q++) {
-            first[q] = start;
-            last[q] = p - 1;
-            group[q] = groups;
-          }
-          bounds.add(new int[] { start, p - 1 });
-          groups++;
-          start = p;
+  /** PostgreSQL refuses a negative RANGE offset in the function that compares a key with it, so only where there is a key. */
+  private static void refuseNegativeRange(final Offsets offsets, final Object[][] orderValues) {
+    if ((isNegativeRange(offsets.start()) || isNegativeRange(offsets.end()))
+        && Arrays.stream(orderValues).anyMatch(order -> order[0] != null))
+      throw new PostgreSQLEvaluationException("22013", "invalid preceding or following size in window function");
+  }
+
+  /**
+   * Computes one call over one partition.
+   *
+   * @param rows        the numbers of the rows of the partition in {@code input} and {@code out}, in the order of the window
+   * @param orderValues the values of the {@code ORDER BY} keys of each row, by the same numbers
+   */
+  private static void computePartition(final Call call, final Offsets offsets, final Integer[] rows, final Object[][] orderValues,
+      final List<Object[]> input, final List<Object[]> out, final int slot) {
+    final int m = rows.length;
+
+    // the peer groups: the first and the last position of the group of each position, and the number of the group
+    final int[] first = new int[m];
+    final int[] last = new int[m];
+    final int[] group = new int[m];
+    final List<int[]> bounds = new ArrayList<>();
+    int start = 0;
+    int groups = 0;
+    for (int p = 1; p <= m; p++)
+      if (p == m || (call.orderKeys().length > 0 && compareOrder(call, orderValues[rows[p - 1]], orderValues[rows[p]]) != 0)) {
+        for (int q = start; q < p; q++) {
+          first[q] = start;
+          last[q] = p - 1;
+          group[q] = groups;
         }
+        bounds.add(new int[] { start, p - 1 });
+        groups++;
+        start = p;
+      }
 
-      final Frame frame = call.frame();
-      final boolean running = frame != null && frame.isRunning();
-      // ROWS UNBOUNDED PRECEDING: the rows up to the current one, whatever its peers are
-      final int[] frameEnd = running ? new int[m] : last;
-      if (running)
-        for (int q = 0; q < m; q++)
-          frameEnd[q] = q;
-      final Object[] keys = frame != null && frame.mode() == Expression.Mode.RANGE
-          && (offsets.start() != null || offsets.end() != null) ? rangeKeys(rows, orderValues) : null;
+    final Frame frame = call.frame();
+    final boolean running = frame != null && frame.isRunning();
+    // ROWS UNBOUNDED PRECEDING: the rows up to the current one, whatever its peers are
+    final int[] frameEnd = running ? new int[m] : last;
+    if (running)
+      for (int q = 0; q < m; q++)
+        frameEnd[q] = q;
+    final Object[] keys = frame != null && frame.mode() == Expression.Mode.RANGE
+        && (offsets.start() != null || offsets.end() != null) ? rangeKeys(rows, orderValues) : null;
 
-      switch (call.name()) {
-      case "row_number":
+    switch (call.name()) {
+    case "row_number":
+      for (int p = 0; p < m; p++)
+        out.get(rows[p])[slot] = (long) p + 1;
+      break;
+    case "rank":
+      for (int p = 0; p < m; p++)
+        out.get(rows[p])[slot] = (long) first[p] + 1;
+      break;
+    case "dense_rank":
+      for (int p = 0; p < m; p++)
+        out.get(rows[p])[slot] = (long) group[p] + 1;
+      break;
+    case "percent_rank":
+      for (int p = 0; p < m; p++)
+        out.get(rows[p])[slot] = m <= 1 ? 0.0d : (double) first[p] / (double) (m - 1);
+      break;
+    case "cume_dist":
+      for (int p = 0; p < m; p++)
+        out.get(rows[p])[slot] = (double) (last[p] + 1) / (double) m;
+      break;
+    case "ntile": {
+      final Object buckets = call.offset().eval(input.get(rows[0]));
+      if (buckets == null) {
         for (int p = 0; p < m; p++)
-          out.get(rows[p])[slot] = (long) p + 1;
+          out.get(rows[p])[slot] = null;
         break;
-      case "rank":
-        for (int p = 0; p < m; p++)
-          out.get(rows[p])[slot] = (long) first[p] + 1;
-        break;
-      case "dense_rank":
-        for (int p = 0; p < m; p++)
-          out.get(rows[p])[slot] = (long) group[p] + 1;
-        break;
-      case "percent_rank":
-        for (int p = 0; p < m; p++)
-          out.get(rows[p])[slot] = m <= 1 ? 0.0d : (double) first[p] / (double) (m - 1);
-        break;
-      case "cume_dist":
-        for (int p = 0; p < m; p++)
-          out.get(rows[p])[slot] = (double) (last[p] + 1) / (double) m;
-        break;
-      case "ntile": {
-        final Object buckets = call.offset().eval(input.get(rows[0]));
-        if (buckets == null) {
-          for (int p = 0; p < m; p++)
+      }
+      final long count = ((Number) buckets).longValue();
+      if (count <= 0)
+        throw new PostgreSQLEvaluationException("22014", "argument of ntile must be greater than zero");
+      // the first (m mod count) buckets get one row more
+      final long base = m / count;
+      final long extra = m % count;
+      for (int p = 0; p < m; p++) {
+        final long bigRows = extra * (base + 1);
+        final long bucket = p < bigRows ? p / (base + 1) : extra + (p - bigRows) / Math.max(base, 1);
+        out.get(rows[p])[slot] = (int) (bucket + 1);
+      }
+      break;
+    }
+    case "lag":
+    case "lead": {
+      final int direction = call.name().equals("lag") ? -1 : 1;
+      for (int p = 0; p < m; p++) {
+        final Object[] current = input.get(rows[p]);
+        final Object offset = call.offset() == null ? (Object) 1L : call.offset().eval(current);
+        Object value = null;
+        if (offset != null) {
+          final long target = p + direction * ((Number) offset).longValue();
+          if (target >= 0 && target < m)
+            value = call.argument().eval(input.get(rows[(int) target]));
+          else if (call.fallback() != null)
+            value = call.fallback().eval(current);
+        }
+        out.get(rows[p])[slot] = value;
+      }
+      break;
+    }
+    case "first_value":
+    case "last_value":
+    case "nth_value": {
+      for (int p = 0; p < m; p++) {
+        final int[] range = frameOf(frame, offsets, p, m, first, last, group, bounds, keys);
+        Object value = null;
+        if (call.name().equals("nth_value")) {
+          final Object at = call.offset().eval(input.get(rows[p]));
+          if (at == null) {
             out.get(rows[p])[slot] = null;
-          break;
-        }
-        final long count = ((Number) buckets).longValue();
-        if (count <= 0)
-          throw new PostgreSQLEvaluationException("22014", "argument of ntile must be greater than zero");
-        // the first (m mod count) buckets get one row more
-        final long base = m / count;
-        final long extra = m % count;
-        for (int p = 0; p < m; p++) {
-          final long bigRows = extra * (base + 1);
-          final long bucket = p < bigRows ? p / (base + 1) : extra + (p - bigRows) / Math.max(base, 1);
-          out.get(rows[p])[slot] = (int) (bucket + 1);
-        }
-        break;
-      }
-      case "lag":
-      case "lead": {
-        final int direction = call.name().equals("lag") ? -1 : 1;
-        for (int p = 0; p < m; p++) {
-          final Object[] current = input.get(rows[p]);
-          final Object offset = call.offset() == null ? (Object) 1L : call.offset().eval(current);
-          Object value = null;
-          if (offset != null) {
-            final long target = p + direction * ((Number) offset).longValue();
-            if (target >= 0 && target < m)
-              value = call.argument().eval(input.get(rows[(int) target]));
-            else if (call.fallback() != null)
-              value = call.fallback().eval(current);
+            continue;
           }
-          out.get(rows[p])[slot] = value;
-        }
-        break;
+          final long wanted = ((Number) at).longValue();
+          if (wanted <= 0)
+            throw new PostgreSQLEvaluationException("22016", "argument of nth_value must be greater than zero");
+          long seen = 0;
+          for (int q = range[0]; q <= range[1]; q++)
+            if (!excluded(frame, p, q, first, last) && ++seen == wanted) {
+              value = call.argument().eval(input.get(rows[q]));
+              break;
+            }
+        } else if (call.name().equals("first_value")) {
+          for (int q = range[0]; q <= range[1]; q++)
+            if (!excluded(frame, p, q, first, last)) {
+              value = call.argument().eval(input.get(rows[q]));
+              break;
+            }
+        } else
+          for (int q = range[1]; q >= range[0]; q--)
+            if (!excluded(frame, p, q, first, last)) {
+              value = call.argument().eval(input.get(rows[q]));
+              break;
+            }
+        out.get(rows[p])[slot] = value;
       }
-      case "first_value":
-      case "last_value":
-      case "nth_value": {
+      break;
+    }
+    default: {
+      if (frame == null || frame.isDefault() || running) {
+        // an aggregate over the rows from the start of the partition to the last peer of the current row (or to the current one)
+        final SelectPlan.Accumulator accumulator = SelectPlan.Accumulator.create(call.aggregate(), null);
+        int p = 0;
+        while (p < m) {
+          final int end = frameEnd[p];
+          for (int q = p; q <= end; q++)
+            accumulator.addRow(call.aggregate(), input.get(rows[q]), null);
+          final Object result = accumulator.result();
+          for (int q = p; q <= end; q++)
+            out.get(rows[q])[slot] = result;
+          p = end + 1;
+        }
+      } else
+        // any other frame: the aggregate of the rows of the frame of each row
         for (int p = 0; p < m; p++) {
           final int[] range = frameOf(frame, offsets, p, m, first, last, group, bounds, keys);
-          Object value = null;
-          if (call.name().equals("nth_value")) {
-            final Object at = call.offset().eval(input.get(rows[p]));
-            if (at == null) {
-              out.get(rows[p])[slot] = null;
-              continue;
-            }
-            final long wanted = ((Number) at).longValue();
-            if (wanted <= 0)
-              throw new PostgreSQLEvaluationException("22016", "argument of nth_value must be greater than zero");
-            long seen = 0;
-            for (int q = range[0]; q <= range[1]; q++)
-              if (!excluded(frame, p, q, first, last) && ++seen == wanted) {
-                value = call.argument().eval(input.get(rows[q]));
-                break;
-              }
-          } else if (call.name().equals("first_value")) {
-            for (int q = range[0]; q <= range[1]; q++)
-              if (!excluded(frame, p, q, first, last)) {
-                value = call.argument().eval(input.get(rows[q]));
-                break;
-              }
-          } else
-            for (int q = range[1]; q >= range[0]; q--)
-              if (!excluded(frame, p, q, first, last)) {
-                value = call.argument().eval(input.get(rows[q]));
-                break;
-              }
-          out.get(rows[p])[slot] = value;
-        }
-        break;
-      }
-      default: {
-        if (frame == null || frame.isDefault() || running) {
-          // an aggregate over the rows from the start of the partition to the last peer of the current row (or to the current one)
           final SelectPlan.Accumulator accumulator = SelectPlan.Accumulator.create(call.aggregate(), null);
-          int p = 0;
-          while (p < m) {
-            final int end = frameEnd[p];
-            for (int q = p; q <= end; q++)
+          for (int q = range[0]; q <= range[1]; q++)
+            if (!excluded(frame, p, q, first, last))
               accumulator.addRow(call.aggregate(), input.get(rows[q]), null);
-            final Object result = accumulator.result();
-            for (int q = p; q <= end; q++)
-              out.get(rows[q])[slot] = result;
-            p = end + 1;
-          }
-        } else
-          // any other frame: the aggregate of the rows of the frame of each row
-          for (int p = 0; p < m; p++) {
-            final int[] range = frameOf(frame, offsets, p, m, first, last, group, bounds, keys);
-            final SelectPlan.Accumulator accumulator = SelectPlan.Accumulator.create(call.aggregate(), null);
-            for (int q = range[0]; q <= range[1]; q++)
-              if (!excluded(frame, p, q, first, last))
-                accumulator.addRow(call.aggregate(), input.get(rows[q]), null);
-            out.get(rows[p])[slot] = accumulator.result();
-          }
-        break;
-      }
-      }
+          out.get(rows[p])[slot] = accumulator.result();
+        }
+      break;
+    }
     }
   }
 

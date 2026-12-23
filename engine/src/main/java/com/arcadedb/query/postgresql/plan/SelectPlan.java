@@ -119,6 +119,8 @@ public final class SelectPlan implements QueryPlan {
   private final List<SortKey>  sortKeys;
   /** Where the values of the keys of {@code DISTINCT ON} are in a row, empty when there is none; the sort starts with them. */
   private final int[]          distinctOn;
+  /** The sort keys that are keys of {@code DISTINCT ON}. */
+  private final List<SortKey>  distinctOnOrder;
   private final Evaluable      limit;
   private final Evaluable      offset;
   private final Supplier<List<String>> steps;
@@ -129,7 +131,7 @@ public final class SelectPlan implements QueryPlan {
 
   /** Where the joins and the grouping of this query write, {@code null} for a plan that is not run. */
   private final TemporaryFiles temporaryFiles;
-  /** The memory cap of {@code DISTINCT} and of the sort, when their rows are given one at a time. */
+  /** The memory cap of {@code DISTINCT}, of the sort, and of the windows, when their rows are given one at a time. */
   private final long           capBytes;
 
   SelectPlan(final RelationSource source, final Evaluable where, final GroupStage group, final Evaluable having,
@@ -151,6 +153,8 @@ public final class SelectPlan implements QueryPlan {
     this.columns = List.copyOf(columns);
     this.distinct = distinct;
     this.sortKeys = List.copyOf(sortKeys);
+    this.distinctOnOrder = this.sortKeys.stream()
+        .filter(key -> Arrays.stream(distinctOn).anyMatch(position -> position == key.position())).toList();
     this.limit = limit;
     this.offset = offset;
     this.steps = steps;
@@ -231,9 +235,10 @@ public final class SelectPlan implements QueryPlan {
     }
   }
 
+  /** A window that may not write keeps its rows in memory, as it does for the statement itself. */
   @Override
   public boolean streams() {
-    return windows == null && distinctOn.length == 0;
+    return windows == null || temporaryFiles != null && temporaryFiles.enabled();
   }
 
   @Override
@@ -249,11 +254,11 @@ public final class SelectPlan implements QueryPlan {
       final long skip = offsetValue == null ? 0L : offsetValue;
       final long wanted = limitValue == null || limitValue > Long.MAX_VALUE - skip ? Long.MAX_VALUE : skip + limitValue;
       if (distinct || !sortKeys.isEmpty()) {
-        distinctAndSorted(inputRows(), skip, wanted, sink);
+        distinctAndSorted(inputRows(true), skip, wanted, sink);
         return;
       }
       // a limit of 0 reads nothing
-      final Iterator<Object[]> input = wanted > 0 ? inputRows() : Collections.emptyIterator();
+      final Iterator<Object[]> input = wanted > 0 ? inputRows(true) : Collections.emptyIterator();
       long read = 0;
       while (read < wanted && input.hasNext()) {
         final Object[] row = project(input.next());
@@ -268,10 +273,12 @@ public final class SelectPlan implements QueryPlan {
 
   /**
    * Gives the rows of a query with {@code DISTINCT} or {@code ORDER BY} one at a time: {@code DISTINCT} is a {@code UNION} of
-   * one operand, and the sort writes sorted runs, so both can write temporary files (fork issue #699).
+   * one operand, and the sort writes sorted runs, so both can write temporary files (fork issue #699). {@code DISTINCT ON} takes
+   * the first of the sorted rows of each key as they come.
    */
   private void distinctAndSorted(final Iterator<Object[]> input, final long skip, final long wanted, final Consumer<Object[]> sink) {
     final boolean sorted = !sortKeys.isEmpty();
+    final boolean on = distinctOn.length > 0;
     final int width = outputs.length + extras.length;
     final Consumer<Object[]> give = row -> sink.accept(row.length == outputs.length ? row : Arrays.copyOf(row, outputs.length));
     // DISTINCT gives the rows that it wrote to files in another order: their numbers keep tied rows in the order of the input
@@ -280,10 +287,10 @@ public final class SelectPlan implements QueryPlan {
       return result != 0 ? result : Long.compare(a.length > width ? (Long) a[width] : -1L, b.length > width ? (Long) b[width] : -1L);
     };
     try (final ExternalSort sort = !sorted ? null
-        : new ExternalSort(temporaryFiles, new BuildMemory(capBytes, "the sort of ORDER BY", "a sort writes to temporary files "
-            + "only when arcadedb.postgresql.temporaryFileLimit is not 0, the data is not encrypted, the file can keep the values "
+        : new ExternalSort(temporaryFiles, new BuildMemory(capBytes, on ? "the sort of DISTINCT ON" : "the sort of ORDER BY",
+            "a sort writes to temporary files only when arcadedb.postgresql.temporaryFileLimit is not 0, the data is not encrypted, the file can keep the values "
             + "of its rows, and one row fits; narrow the query with a WHERE condition or a LIMIT, or raise the cap with the JVM "
-            + "property " + BuildMemory.CAP_PROPERTY + " (MiB)"), order, wanted)) {
+            + "property " + BuildMemory.CAP_PROPERTY + " (MiB)"), order, on && wanted > 0 ? Long.MAX_VALUE : wanted)) {
       final long[] number = new long[1];
       final Consumer<Object[]> next = sorted ? sort::add : row -> {
         final long read = number[0]++;
@@ -304,7 +311,9 @@ public final class SelectPlan implements QueryPlan {
       } else
         while (input.hasNext())
           next.accept(project(input.next()));
-      if (sorted)
+      if (on)
+        firstOfEach(sort.rows(), skip, wanted, give);
+      else if (sorted)
         sort.forEach(skip, give);
     }
   }
@@ -341,7 +350,7 @@ public final class SelectPlan implements QueryPlan {
     final long wanted = limitValue == null || limitValue > Long.MAX_VALUE - skip ? Long.MAX_VALUE : skip + limitValue;
     final long cap = !sorted && !distinct ? wanted : Long.MAX_VALUE;
     // a limit of 0 reads nothing
-    final Iterator<Object[]> input = cap > 0 ? inputRows() : Collections.emptyIterator();
+    final Iterator<Object[]> input = cap > 0 ? inputRows(false) : Collections.emptyIterator();
     // the groups that a GROUP BY read back from files would not fit its memory, so the answer that keeps them has a limit too
     // and so has one over the rows of a derived table, a WITH query, or a set operation that are in files
     BuildMemory memory = given != null ? given
@@ -384,7 +393,9 @@ public final class SelectPlan implements QueryPlan {
     else if (sorted)
       rows.sort(this::compareKeys);
 
-    final List<Object[]> kept = distinctOn.length == 0 ? rows : firstOfEach(rows);
+    final List<Object[]> kept = distinctOn.length == 0 ? rows : new ArrayList<>();
+    if (distinctOn.length > 0)
+      firstOfEach(rows.iterator(), 0, Long.MAX_VALUE, kept::add);
     final int from = (int) Math.min(skip, (long) kept.size());
     final int to = limitValue == null || limitValue >= kept.size() - from ? kept.size() : from + (int) (long) limitValue;
 
@@ -488,22 +499,29 @@ public final class SelectPlan implements QueryPlan {
     }
   }
 
-  /** The first row, in the order of the sort, of each different value of the keys of {@code DISTINCT ON}. */
-  private List<Object[]> firstOfEach(final List<Object[]> sorted) {
-    final Set<List<Object>> seen = new HashSet<>();
-    final List<Object[]> first = new ArrayList<>();
-    for (final Object[] row : sorted) {
-      final List<Object> key = new ArrayList<>(distinctOn.length);
-      for (final int position : distinctOn)
-        key.add(normalize(row[position]));
-      if (seen.add(key))
-        first.add(row);
+  /**
+   * Gives the first row of each different value of the keys of {@code DISTINCT ON}, from number {@code skip} to number
+   * {@code wanted}. The sort starts with these keys, so the rows of one value come one after the other.
+   */
+  private void firstOfEach(final Iterator<Object[]> sorted, final long skip, final long wanted, final Consumer<Object[]> sink) {
+    Object[] first = null;
+    for (long number = 0; number < wanted && sorted.hasNext(); ) {
+      final Object[] row = sorted.next();
+      if (first != null && compareKeys(distinctOnOrder, first, row) == 0)
+        continue;
+      // a copy: what takes the row may convert its values in place
+      first = row.clone();
+      if (number++ >= skip)
+        sink.accept(row);
     }
-    return first;
   }
 
-  /** The rows the select list reads: the filtered rows of the source, or the rows of the groups that pass {@code HAVING}. */
-  private Iterator<Object[]> inputRows() {
+  /**
+   * The rows the select list reads: the filtered rows of the source, or the rows of the groups that pass {@code HAVING}.
+   *
+   * @param mayWrite whether the windows have a memory cap and write temporary files over it
+   */
+  private Iterator<Object[]> inputRows(final boolean mayWrite) {
     // PostgreSQL reads the frame offsets of the windows before it reads any input
     final WindowStage.Offsets[] offsets = windows == null ? null : windows.readOffsets();
     Iterator<Object[]> rows = source.open();
@@ -511,11 +529,12 @@ public final class SelectPlan implements QueryPlan {
       rows = filter(rows, where);
     if (group != null)
       rows = group.groups(rows, having, temporaryFiles);
+    if (windows == null)
+      return rows;
+    if (mayWrite)
+      return windows.apply(rows, offsets, temporaryFiles, capBytes);
     // the windows keep every row they are given
-    if (windows != null) {
-      rows = charged(rows, rows instanceof GroupStage.Grouping ? group.answerMemory() : null);
-    }
-    return windows == null ? rows : windows.apply(rows, offsets).iterator();
+    return windows.apply(charged(rows, rows instanceof GroupStage.Grouping ? group.answerMemory() : null), offsets).iterator();
   }
 
   /** @param given what the rows are charged to, {@code null} for the memory of an answer once rows were written to files */

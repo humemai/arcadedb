@@ -69,7 +69,7 @@ public interface QueryPlan {
 
   /**
    * Whether {@link #forEachRow} gives the rows one at a time and itself limits what it keeps, in memory and in temporary files:
-   * not so for a query that keeps all of its rows in a list ({@code DISTINCT ON}, a window, a recursive query).
+   * not so for a query that keeps all of its rows in a list (a recursive query, and one with a window that may not write files).
    */
   default boolean streams() {
     return false;

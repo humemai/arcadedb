@@ -26,6 +26,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.Iterator;
 import java.util.List;
+import java.util.NoSuchElementException;
 import java.util.PriorityQueue;
 import java.util.function.Consumer;
 
@@ -50,6 +51,7 @@ final class ExternalSort implements AutoCloseable {
   private final Comparator<Object[]> order;
   private final long                 wanted;
   private final SelectPlan.FirstRows held;
+  private final boolean              kept;
   /** What was charged to the memory before this sort. */
   private final long                 usedBefore;
   /** The runs in the order of their rows. */
@@ -63,6 +65,14 @@ final class ExternalSort implements AutoCloseable {
    * @param wanted how many of the first rows are taken
    */
   ExternalSort(final TemporaryFiles files, final BuildMemory memory, final Comparator<Object[]> order, final long wanted) {
+    // kept: the query that gives the rows may still be running, and closes its own files when it ends
+    this(files, memory, order, wanted, true);
+  }
+
+  /** @param kept as for {@link TemporaryFiles#create(boolean)} */
+  ExternalSort(final TemporaryFiles files, final BuildMemory memory, final Comparator<Object[]> order, final long wanted,
+      final boolean kept) {
+    this.kept = kept;
     this.files = files;
     this.memory = memory;
     this.order = order;
@@ -80,21 +90,39 @@ final class ExternalSort implements AutoCloseable {
     held.add(row);
   }
 
-  /**
-   * Gives the wanted rows after the first {@code skip} ones, in order, and lets go of each row that it has given. Their charge is
-   * given back first, so that what takes the rows can charge them to the same memory.
-   */
+  /** Gives the wanted rows after the first {@code skip} ones, in order, as {@link #rows()}. */
   void forEach(final long skip, final Consumer<Object[]> sink) {
+    final Iterator<Object[]> rows = rows();
+    for (long number = 0; rows.hasNext(); number++) {
+      final Object[] row = rows.next();
+      if (number >= skip)
+        sink.accept(row);
+    }
+  }
+
+  /**
+   * The wanted rows, in order, once; each row that was given is let go of. Their charge is given back first, so that what takes
+   * the rows can charge them to the same memory.
+   */
+  Iterator<Object[]> rows() {
     if (runs.isEmpty()) {
       held.trim();
       memory.releaseTo(usedBefore);
-      for (int i = 0; i < held.rows.size(); i++) {
-        final Object[] row = held.rows.set(i, null);
-        if (i >= skip)
-          sink.accept(row);
-      }
-      held.rows.clear();
-      return;
+      return new Iterator<>() {
+        private int next;
+
+        @Override
+        public boolean hasNext() {
+          return next < held.rows.size();
+        }
+
+        @Override
+        public Object[] next() {
+          if (!hasNext())
+            throw new NoSuchElementException();
+          return held.rows.set(next++, null);
+        }
+      };
     }
     // the rows that are left go to a file too: what takes the rows of the merge has the memory to itself
     if (!held.rows.isEmpty())
@@ -102,11 +130,7 @@ final class ExternalSort implements AutoCloseable {
     final int most = mostMerged();
     while (runs.size() > most)
       mergeSmallest(Math.min(most, runs.size() - most + 1));
-    final long[] number = new long[1];
-    merge(runs, row -> {
-      if (number[0]++ >= skip)
-        sink.accept(row);
-    });
+    return merge(runs);
   }
 
   private void writeRun() {
@@ -159,7 +183,7 @@ final class ExternalSort implements AutoCloseable {
     replaced.clear();
     runs.add(from, new Run(file, merged.getLast().level() + 1, Math.min(wanted, merged.stream().mapToLong(Run::rows).sum())));
     try {
-      merge(merged, row -> write(file, row));
+      merge(merged).forEachRemaining(row -> write(file, row));
       file.finish();
     } finally {
       for (final Run run : merged)
@@ -168,7 +192,7 @@ final class ExternalSort implements AutoCloseable {
   }
 
   /** The wanted rows of the runs, in order. A run is closed, and so deleted, when its last row is read. */
-  private void merge(final List<Run> inputs, final Consumer<Object[]> sink) {
+  private Iterator<Object[]> merge(final List<Run> inputs) {
     final Object[][] heads = new Object[inputs.size()][];
     final List<Iterator<Object[]>> rows = new ArrayList<>(inputs.size());
     final PriorityQueue<Integer> next = new PriorityQueue<>(inputs.size(), (a, b) -> {
@@ -180,21 +204,33 @@ final class ExternalSort implements AutoCloseable {
       heads[i] = rows.get(i).next();
       next.add(i);
     }
-    for (long given = 0; given < wanted && !next.isEmpty(); given++) {
-      final int i = next.poll();
-      final Object[] row = heads[i];
-      heads[i] = null;
-      if (rows.get(i).hasNext()) {
-        heads[i] = rows.get(i).next();
-        next.add(i);
+    return new Iterator<>() {
+      private long given;
+
+      @Override
+      public boolean hasNext() {
+        return given < wanted && !next.isEmpty();
       }
-      sink.accept(row);
-    }
+
+      @Override
+      public Object[] next() {
+        if (!hasNext())
+          throw new NoSuchElementException();
+        given++;
+        final int i = next.poll();
+        final Object[] row = heads[i];
+        heads[i] = null;
+        if (rows.get(i).hasNext()) {
+          heads[i] = rows.get(i).next();
+          next.add(i);
+        }
+        return row;
+      }
+    };
   }
 
   private RowFile newFile() {
-    // kept: the query that gives the rows may still be running, and closes its own files when it ends
-    return new RowFile(files, RowFile.bufferSize(memory.cap()), true);
+    return new RowFile(files, RowFile.bufferSize(memory.cap()), kept);
   }
 
   private void write(final RowFile file, final Object[] row) {

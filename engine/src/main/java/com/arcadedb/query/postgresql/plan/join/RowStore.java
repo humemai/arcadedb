@@ -26,19 +26,26 @@ import java.util.Iterator;
 import java.util.List;
 
 /**
- * The rows of a derived table, a {@code WITH} query, or an input of a set operation (fork issue #699): added one at a time, kept
- * in memory while they fit its cap and all in one temporary file from then on, and read from the first one as often as needed,
- * also by two readers at once. Add all rows, {@link #finish()}, then read.
+ * The rows of a derived table, a {@code WITH} query, or an input of a set operation or of a window (fork issue #699): added one
+ * at a time, kept in memory while they fit its cap and all in one temporary file from then on, and read from the first one as
+ * often as needed, also by two readers at once. Add all rows, {@link #finish()}, then read.
  */
 public final class RowStore implements AutoCloseable {
   private final TemporaryFiles files;
   private final BuildMemory    memory;
+  private final boolean        kept;
   /** The rows while they fit, {@code null} once they are in the file. */
   private List<Object[]>       rows = new ArrayList<>();
   private RowFile              file;
 
   /** @param files where to write, {@code null} for nowhere */
   public RowStore(final TemporaryFiles files, final BuildMemory memory) {
+    this(files, memory, true);
+  }
+
+  /** @param kept as for {@link TemporaryFiles#create(boolean)} */
+  public RowStore(final TemporaryFiles files, final BuildMemory memory, final boolean kept) {
+    this.kept = kept;
     this.files = files;
     this.memory = memory;
   }
@@ -53,9 +60,9 @@ public final class RowStore implements AutoCloseable {
       if (files == null || !files.enabled())
         memory.refuse();
       files.rowsWritten(memory.cap());
-      file = new RowFile(files, JoinSource.bufferSize(memory.cap()), true);
-      for (final Object[] kept : rows)
-        write(kept);
+      file = new RowFile(files, JoinSource.bufferSize(memory.cap()), kept);
+      for (final Object[] held : rows)
+        write(held);
       rows = null;
     }
     write(row);
@@ -69,6 +76,11 @@ public final class RowStore implements AutoCloseable {
   public void finish() {
     if (file != null)
       file.finish();
+  }
+
+  /** The rows when they are in memory, {@code null} when they are in the file. */
+  public List<Object[]> inMemory() {
+    return rows;
   }
 
   public Iterator<Object[]> read() {

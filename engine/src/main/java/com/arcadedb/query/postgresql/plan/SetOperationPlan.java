@@ -272,10 +272,11 @@ final class SetOperationPlan implements QueryPlan {
         && inner.sortKeys.isEmpty() && inner.limit == null && inner.offset == null)
       inner.concatenate(true, target);
     else
-      // the memory is for an operand that needs all of its rows first
-      side.forEachRow(new BuildMemory(capBytes, "an operand of a " + kind + " set operation", "the rows of an operand with DISTINCT "
-          + "ON or a window, or of a recursive query, are kept in memory and do not spill to disk; narrow it with a WHERE "
-          + "condition or a LIMIT, or raise the cap with the JVM property " + BuildMemory.CAP_PROPERTY + " (MiB)"), target);
+      // the memory is for an operand that needs all of its rows first: with a window that may not write, or recursive
+      side.forEachRow(new BuildMemory(capBytes, "an operand of a " + kind + " set operation", "the rows of a recursive "
+          + "query are kept in memory, and those of a window function go to temporary files only when "
+          + "arcadedb.postgresql.temporaryFileLimit is not 0 and the data is not encrypted; narrow it with a WHERE condition or a "
+          + "LIMIT, or raise the cap with the JVM property " + BuildMemory.CAP_PROPERTY + " (MiB)"), target);
   }
 
   /**
