@@ -184,6 +184,13 @@ class OrderSpillTest extends TestHelper {
     assertThat(run.rows).hasSize(5);
     assertThat(run.written).isZero();
     refused("SELECT * FROM (SELECT DISTINCT 1 / (id - 800), id FROM t LIMIT 5) q", TINY, "22012", "division by zero");
+    // the limit is reached in the first of the files: the others are not split again
+    final String many = "SELECT * FROM (SELECT DISTINCT x FROM generate_series(1, 20000) x LIMIT ";
+    final Run early = run(many + "100) q", TINY);
+    final Run all = run(many + "20000) q", TINY);
+    assertThat(early.rows).hasSize(100).doesNotHaveDuplicates();
+    assertThat(all.rows).hasSize(20_000).doesNotHaveDuplicates();
+    assertThat(early.written).isPositive().isLessThan(all.written * 2 / 3);
   }
 
   @Test

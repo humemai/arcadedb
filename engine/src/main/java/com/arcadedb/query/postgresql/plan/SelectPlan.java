@@ -300,7 +300,7 @@ public final class SelectPlan implements QueryPlan {
             different.left(row, next);
         }
         if (sorted || number[0] < wanted)
-          different.finish(next);
+          different.finish(next, () -> !sorted && number[0] >= wanted);
       } else
         while (input.hasNext())
           next.accept(project(input.next()));

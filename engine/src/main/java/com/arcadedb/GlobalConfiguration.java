@@ -3715,8 +3715,8 @@ public enum GlobalConfiguration {
       Maximum number of MiB that one statement of the postgresql query language writes to temporary files. A hash join whose \
       smaller side does not fit its memory cap writes the rows of both sides, a GROUP BY whose groups do not fit writes the \
       rows of the groups it does not keep, a derived table or a WITH query that does not fit writes its rows, a set \
-      operation and SELECT DISTINCT write the rows they cannot keep, and an ORDER BY whose rows do not fit writes sorted runs of \
-      them, to files in the directory of the database, which are removed when the \
+      operation writes the rows it cannot keep, and so does a SELECT DISTINCT or an ORDER BY inside a derived table, a WITH query, \
+      or a set operation, to files in the directory of the database, which are removed when the \
       statement ends. Every byte written counts, also in a file that is removed before the statement ends. \
       A statement over the limit answers SQLSTATE 53400. 0 writes no file, and such a statement then answers SQLSTATE 53200; a \
       database with data encryption writes no file either. A negative value is no limit. Default is 10240""", Long.class, 10_240L),

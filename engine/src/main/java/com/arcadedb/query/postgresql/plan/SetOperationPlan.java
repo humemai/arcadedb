@@ -34,6 +34,7 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
@@ -399,6 +400,11 @@ final class SetOperationPlan implements QueryPlan {
 
     /** Combines the rows of each file. */
     void finish(final Consumer<Object[]> sink) {
+      finish(sink, () -> false);
+    }
+
+    /** @param enough whether the caller wants no more rows: the files that are left are then not read */
+    void finish(final Consumer<Object[]> sink, final BooleanSupplier enough) {
       // the next files have their own memory
       counts = null;
       if (rightOver != null)
@@ -406,14 +412,18 @@ final class SetOperationPlan implements QueryPlan {
       if (leftOver != null)
         leftOver.finish();
       for (int i = 0; i < SplitFiles.COUNT; i++) {
-        if (leftOver != null && leftOver.has(i)) {
+        if (leftOver != null && leftOver.has(i) && !enough.getAsBoolean()) {
           final Combination part = new Combination(kind, all, width, numbered, memories, files, capBytes, splits + 1);
           if (rightOver != null)
             rightOver.read(i).forEachRemaining(part::right);
           leftOver.read(i).forEachRemaining(row -> part.left(row, sink));
-          part.finish(sink);
-        } else if (rightOver != null)
-          rightOver.discard(i);
+          part.finish(sink, enough);
+        } else {
+          if (leftOver != null)
+            leftOver.discard(i);
+          if (rightOver != null)
+            rightOver.discard(i);
+        }
       }
     }
   }
