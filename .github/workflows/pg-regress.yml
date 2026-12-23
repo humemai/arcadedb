@@ -22,7 +22,8 @@
 # fetched at the tag by .github/scripts/pg_regress.sh and are not committed.
 #
 # A pull request that changes the harness, and every push to the prototype branch, runs its self-tests and the eight files of the syntax corpus,
-# with PostgreSQL on both sides and with ArcadeDB. The job fails when the harness fails, never because of a verdict of ArcadeDB. Start it by hand for
+# with PostgreSQL on both sides and with ArcadeDB. A shard fails when the harness fails, never because of a verdict of ArcadeDB. The job `merge` also
+# fails when the run is worse than the committed result: a new wrong statement, or a file with fewer passed ones (fork issue #121). Start it by hand for
 # any other set of files ("all" for every file). "all" runs as parallel jobs, one per shard of files (fork issue #121): every file runs on
 # its own fresh databases, so a shard's verdicts do not depend on the others, and the job `merge` writes the folder that a one-job run writes.
 # Drop this file when anything goes upstream.
@@ -213,6 +214,10 @@ jobs:
           path: e2e/target/pgregress/
           if-no-files-found: warn
           retention-days: 30
+
+      # an improvement does not fail: the next full run is committed with `collect`
+      - name: Not worse than the committed result
+        run: python3 .github/scripts/pg_regress_page.py compare e2e/target/pgregress
 
       - name: Open or update the issue of this workflow
         if: ${{ failure() && github.event_name != 'pull_request' }}
