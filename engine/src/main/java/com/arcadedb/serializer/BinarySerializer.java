@@ -672,6 +672,19 @@ public class BinarySerializer {
    * answers a damaged record the way a single read always did
    */
   public boolean locateProperties(final Binary buffer, final int[] slotByNameId, final int[] positions, final int wanted) {
+    return locate(buffer, slotByNameId, null, positions, wanted);
+  }
+
+  /**
+   * {@link #locateProperties(Binary, int[], int[], int)} for the wanted ids in ascending order, the slot of each its place among
+   * them: for a few properties whose ids are high, where a table by id would be long.
+   */
+  public boolean locatePropertiesByNameId(final Binary buffer, final int[] sortedNameIds, final int[] positions) {
+    return locate(buffer, null, sortedNameIds, positions, sortedNameIds.length);
+  }
+
+  private boolean locate(final Binary buffer, final int[] slotByNameId, final int[] sortedNameIds, final int[] positions,
+      final int wanted) {
     Arrays.fill(positions, -1);
     try {
       final int initialPosition = buffer.position();
@@ -681,12 +694,11 @@ public class BinarySerializer {
       for (int i = 0; i < properties && found < wanted; ++i) {
         final int nameId = (int) buffer.getUnsignedNumber();
         final int contentPosition = (int) buffer.getUnsignedNumber();
-        if (nameId >= 0 && nameId < slotByNameId.length) {
-          final int slot = slotByNameId[nameId];
-          if (slot >= 0 && positions[slot] < 0) {
-            positions[slot] = headerEndOffset + contentPosition;
-            ++found;
-          }
+        final int slot = slotByNameId == null ? Arrays.binarySearch(sortedNameIds, nameId)
+            : nameId >= 0 && nameId < slotByNameId.length ? slotByNameId[nameId] : -1;
+        if (slot >= 0 && positions[slot] < 0) {
+          positions[slot] = headerEndOffset + contentPosition;
+          ++found;
         }
       }
       return true;

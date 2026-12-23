@@ -159,6 +159,18 @@ public class ImmutableDocument extends BaseDocument {
   }
 
   /**
+   * {@link #locateProperties} for wanted properties given as their dictionary ids in ascending order, the position of each at the
+   * same place in {@code positions}: no table as long as the highest id (fork issue #697).
+   */
+  public Binary locatePropertiesByNameId(final int[] sortedNameIds, final int[] positions) {
+    checkForLazyLoading();
+    final Binary content = buffer;
+    if (content == null || !database.getSerializer().locatePropertiesByNameId(content, sortedNameIds, positions))
+      return null;
+    return content;
+  }
+
+  /**
    * The value of the property {@code propertyName}, which {@link #locateProperties} found starting at {@code position}
    * of {@code located}: what {@link #getIfPresent} answers for a property the record has. When this record's content is
    * not {@code located} any longer - reloaded since - the property is looked up again.

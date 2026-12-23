@@ -232,16 +232,28 @@ record IndexRange(Column column, Type type, long low, long high) {
       this.count = count;
     }
 
-    /** The next one, {@code null} at the end. */
-    RID next() {
-      // an entry read while its record moved to another key may be there twice
-      while (next > 0 && next < count && ids[next] == ids[next - 1])
-        ++next;
+    /** The records of the next bucket, {@code null} at the end. */
+    BucketPositions nextBucket() {
       if (next == count)
         return null;
-      final long id = ids[next++];
-      return new RID((int) (id >>> POSITION_BITS), id & (1L << POSITION_BITS) - 1);
+      final int bucketId = (int) (ids[next] >>> POSITION_BITS);
+      int end = next;
+      while (end < count && (int) (ids[end] >>> POSITION_BITS) == bucketId)
+        ++end;
+      final long[] positions = new long[end - next];
+      int size = 0;
+      for (; next < end; ++next) {
+        final long position = ids[next] & (1L << POSITION_BITS) - 1;
+        // an entry read while its record moved to another key may be there twice
+        if (size == 0 || positions[size - 1] != position)
+          positions[size++] = position;
+      }
+      return new BucketPositions(bucketId, positions, size);
     }
+  }
+
+  /** The first {@code count} of {@code positions} are those of the records of one bucket, ascending, each once. */
+  record BucketPositions(int bucketId, long[] positions, int count) {
   }
 
   /** The plan line of the read. */
