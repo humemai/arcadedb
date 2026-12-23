@@ -1296,9 +1296,9 @@ public final class WritePlanner {
   }
 
   /**
-   * The items of the FROM list of an UPDATE and the USING list of a DELETE cannot read the target, not even a LATERAL one: the
-   * query is planned with the target in front of them, so a read of it plans, and PostgreSQL refuses it with 42P10. An item that
-   * reads the target is one that cannot be planned without it.
+   * The items of the FROM list of an UPDATE and the USING list of a DELETE cannot read the target, not even a LATERAL one. The
+   * statement is planned with the target in front of them before this, which raises every other error, so an item that cannot be
+   * planned without the target reads it, and PostgreSQL refuses that with 42P10.
    */
   private void rejectTargetInFrom(final List<TableReference> items, final String relation,
       final com.arcadedb.query.postgresql.ast.SourcePosition position) {

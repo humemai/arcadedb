@@ -26,7 +26,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * Answers that PostgreSQL's regression files showed to differ (fork issues #557 and #562). Each expected value and SQLSTATE
+ * Answers that PostgreSQL's regression files showed to differ (fork issues #557, #562 and #639). Each expected value and SQLSTATE
  * is the answer of PostgreSQL 18.7.
  */
 class PostgreSQLLastWrongAnswersTest extends TestHelper {
@@ -146,5 +146,21 @@ class PostgreSQLLastWrongAnswersTest extends TestHelper {
   void createTableAsExecuteIsNotSupported() {
     refused("CREATE TABLE as1 AS EXECUTE select1", "0A000");
     refused("CREATE TABLE as1 (a) AS EXECUTE select1", "0A000");
+  }
+
+  // only an item that reads the target is 42P10; another missing name keeps its own code
+  @Test
+  void anItemOfUpdateFromThatMissesAnotherNameKeepsItsCode() {
+    database.command("postgresql", "CREATE TABLE t (a int, b int)");
+    refused("UPDATE t SET a = 1 FROM LATERAL (SELECT no_such_column) s", "42703");
+    refused("UPDATE t SET a = 1 FROM LATERAL (SELECT 1) s, LATERAL (SELECT no_such_column) r", "42703");
+    refused("UPDATE t SET a = 1 FROM LATERAL (SELECT nosuch.a) s", "42P01");
+    refused("UPDATE t SET a = 1 FROM generate_series(1, nosuch) g", "42703");
+    refused("DELETE FROM t USING LATERAL (SELECT no_such_column) s", "42703");
+    refused("UPDATE t SET a = 1 FROM LATERAL (SELECT t.a) s", "42P10");
+    refused("UPDATE t SET a = 1 FROM LATERAL (SELECT a) s", "42P10");
+    refused("UPDATE t AS u SET a = 1 FROM LATERAL (SELECT u.a) s", "42P10");
+    refused("UPDATE t SET a = 1 FROM generate_series(1, t.a) g", "42P10");
+    refused("DELETE FROM t USING LATERAL (SELECT t.a) s", "42P10");
   }
 }
