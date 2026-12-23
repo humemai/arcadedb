@@ -48,6 +48,7 @@ public final class TemporaryFiles implements AutoCloseable {
   private final Database      database;
   /** The files that are open, in the order they were opened; {@code null} until the first one. */
   private List<TemporaryFile> open;
+  private int                 mostOpen;
   private long                opened;
   private long                written;
 
@@ -78,6 +79,7 @@ public final class TemporaryFiles implements AutoCloseable {
       open = new ArrayList<>();
     final TemporaryFile file = new TemporaryFile(path, channel, opened++);
     open.add(file);
+    mostOpen = Math.max(mostOpen, open.size());
     return file;
   }
 
@@ -99,6 +101,11 @@ public final class TemporaryFiles implements AutoCloseable {
   /** The files that are open. */
   public int openFiles() {
     return open == null ? 0 : open.size();
+  }
+
+  /** The most files that were open at one time. */
+  public int mostOpenFiles() {
+    return mostOpen;
   }
 
   /** The bytes the statement has written so far. */

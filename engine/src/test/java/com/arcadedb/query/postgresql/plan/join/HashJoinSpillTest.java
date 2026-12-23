@@ -245,6 +245,57 @@ class HashJoinSpillTest extends TestHelper {
         e -> assertThat(e.getSqlState()).isEqualTo("53200"));
   }
 
+  /** The key is computed again for a row that is read back, and {@code nextval} of an answer row may have come in between. */
+  @Test
+  void aKeyThatReadsTheSessionWritesNoFile() {
+    database.command("postgresql", "CREATE SEQUENCE s").close();
+    assertThat(one("SELECT nextval('s') AS c")).isEqualTo(1);
+    final String sql = "SELECT nextval('s') - nextval('s') AS d, a.id, b.id FROM a JOIN b ON a.k = b.k - 1 + ";
+    assertThat(run(sql + "currval('s')", LARGE).rows).isNotEmpty();
+    assertThatThrownBy(() -> run(sql + "currval('s')", TINY)).isInstanceOfSatisfying(PostgreSQLEvaluationException.class,
+        e -> assertThat(e.getSqlState()).isEqualTo("53200"));
+    assertThat(run(sql + "1", TINY).written).isPositive();
+  }
+
+  /** Every pair of the first split is over the cap too: they are split one after the other, not all at once. */
+  @Test
+  void onlyTheFilesOfOneSplitOfEachLevelAreOpen() {
+    database.getSchema().createDocumentType("many").createProperty("k", Type.INTEGER);
+    database.transaction(() -> {
+      for (int i = 0; i < 8_000; i++)
+        database.newDocument("many").set("k", i).save();
+    });
+    int rows = 0;
+    final int open;
+    try (final TemporaryFiles files = new TemporaryFiles(database);
+        final ResultSet resultSet = new SelectPlanner(database, Parameters.NONE.at(Instant.now(), files), TINY)
+            .planQuery(StatementParser.parse("SELECT x.k FROM many x JOIN many y ON x.k = y.k")).execute(database)) {
+      for (; resultSet.hasNext(); rows++)
+        resultSet.next();
+      open = files.mostOpenFiles();
+    }
+    assertThat(rows).isEqualTo(8_000);
+    // more than one split was needed, and two levels of 32 pairs are the most that is open
+    assertThat(open).isGreaterThan(2 * JoinSource.PARTITIONS).isLessThanOrEqualTo(4 * JoinSource.PARTITIONS);
+    assertNoFiles();
+  }
+
+  /** No split helps a row that is over the cap alone, and an array that {@code ||} makes from one element is kept in a file. */
+  @Test
+  void aRowOverTheCapIsRefusedAtOnceAndAnArrayOfOneElementIsWritten() {
+    database.transaction(() -> database.newDocument("b").set("id", 9_999).set("k", 3).set("s", "x".repeat(20_000)).save());
+    try (final TemporaryFiles files = new TemporaryFiles(database)) {
+      assertThatThrownBy(() -> {
+        try (final ResultSet resultSet = new SelectPlanner(database, Parameters.NONE.at(Instant.now(), files), TINY)
+            .planQuery(StatementParser.parse("SELECT a.id, b.s FROM a LEFT JOIN b ON a.k = b.k")).execute(database)) {
+          while (resultSet.hasNext())
+            resultSet.next();
+        }
+      }).isInstanceOfSatisfying(PostgreSQLEvaluationException.class, e -> assertThat(e.getSqlState()).isEqualTo("53200"));
+    }
+    sameWithATinyCap("SELECT t.w, b.id FROM (SELECT k, id || NULL::int[] AS w FROM a WHERE id < 40) t LEFT JOIN b ON t.k = b.k", 12_000);
+  }
+
   @Test
   void aNegativeOrVeryLargeLimitIsNone() {
     try {

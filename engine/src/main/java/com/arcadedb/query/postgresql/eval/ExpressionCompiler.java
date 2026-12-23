@@ -52,7 +52,6 @@ import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -1557,8 +1556,8 @@ public final class ExpressionCompiler {
     if (x == null || y == null)
       throw PostgreSQLEvaluationException.noOperator("||", a, b);
     return new Evaluable.Node(PgType.ARRAY, "_" + element.typeName(), row -> {
-      final List<Object> head = leftArray ? converted(x.eval(row), first, element) : Collections.singletonList(x.eval(row));
-      final List<Object> tail = rightArray ? converted(y.eval(row), second, element) : Collections.singletonList(y.eval(row));
+      final List<Object> head = leftArray ? converted(x.eval(row), first, element) : Arrays.asList(new Object[] { x.eval(row) });
+      final List<Object> tail = rightArray ? converted(y.eval(row), second, element) : Arrays.asList(new Object[] { y.eval(row) });
       if (head == null)
         return tail;
       if (tail == null)

@@ -836,11 +836,12 @@ public final class JoinSource implements RelationSource {
         write(probes[number], row, memory);
       }
 
-      for (int i = 0; i < PARTITIONS; i++) {
+      // the new pairs come before the ones of an earlier split, so that only the files of one split of each level are open
+      for (int i = PARTITIONS - 1; i >= 0; i--) {
         if (probes[i] != null)
           probes[i].finish();
         if (probes[i] != null || built[i] != null && type == TableReference.JoinType.FULL)
-          pending.add(new Pair(built[i], probes[i], splits));
+          pending.addFirst(new Pair(built[i], probes[i], splits));
         else if (built[i] != null)
           built[i].close();
       }
@@ -888,9 +889,9 @@ public final class JoinSource implements RelationSource {
       split(concatenated(kept, over, input), probing, pair.splits() + 1, memory);
     }
 
-    /** Whether the kept rows and the row that did not fit all have one key. */
+    /** Whether the kept rows and the row that did not fit all have one key, also when that row alone is over the cap. */
     private boolean isOnlyKey(final Map<Object, ?> table, final Object[] over) {
-      return table.size() == 1 && table.containsKey(keyOf(over, buildLeft));
+      return table.isEmpty() || table.size() == 1 && table.containsKey(keyOf(over, buildLeft));
     }
 
     @Override

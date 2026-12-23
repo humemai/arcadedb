@@ -27,7 +27,7 @@ import java.util.Set;
 public final class ReadTwice {
   /**
    * The functions that PostgreSQL marks {@code VOLATILE} and that answer differently on each call or change something, whether the
-   * language has them or not. {@code currval} and {@code lastval} are not here: reading them again answers the same.
+   * language has them or not. Those that only read what another call of the statement may change are in {@link #SESSION}.
    */
   private static final Set<String> VOLATILE = Set.of("random", "setseed", "gen_random_uuid", "uuid_generate_v4", "uuidv4", "uuidv7",
       "nextval", "setval", "set_config", "clock_timestamp", "timeofday", "pg_advisory_lock", "pg_advisory_lock_shared",
@@ -35,16 +35,31 @@ public final class ReadTwice {
       "pg_try_advisory_xact_lock", "pg_try_advisory_xact_lock_shared", "pg_advisory_unlock", "pg_advisory_unlock_shared",
       "pg_advisory_unlock_all");
 
+  /** The functions that read what {@code nextval}, {@code setval}, or {@code set_config} of the same statement may change. */
+  private static final Set<String> SESSION = Set.of("currval", "lastval", "current_setting");
+
   private ReadTwice() {
   }
 
   /** Whether the expression calls a volatile function, itself or in a part of it; the inside of a subquery is not looked at. */
   public static boolean callsVolatile(final Expression expression) {
+    return calls(expression, VOLATILE);
+  }
+
+  /**
+   * Whether reading the expression again later in the statement can give another value for the same row: it holds a subquery, or
+   * reads a value of the session that the statement may have changed since.
+   */
+  public static boolean mayChange(final Expression expression) {
+    return hasSubquery(expression) || calls(expression, SESSION);
+  }
+
+  private static boolean calls(final Expression expression, final Set<String> functions) {
     if (expression instanceof Expression.FunctionCall call
-        && VOLATILE.contains(call.name().get(call.name().size() - 1).value().toLowerCase(Locale.ROOT)))
+        && functions.contains(call.name().get(call.name().size() - 1).value().toLowerCase(Locale.ROOT)))
       return true;
     for (final Expression child : ExpressionCompiler.children(expression))
-      if (callsVolatile(child))
+      if (calls(child, functions))
         return true;
     return false;
   }

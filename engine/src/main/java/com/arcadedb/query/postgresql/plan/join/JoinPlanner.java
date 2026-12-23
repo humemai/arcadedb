@@ -89,7 +89,8 @@ import java.util.function.Supplier;
  * single-table plan either, because the index of a type covers its own buckets only, so such a join takes the hash join.</li>
  * <li>{@code HASH JOIN} otherwise. The build side is the right input of a {@code LEFT} join (the left side is kept in full and
  * has to be probed), and for an {@code INNER} join the input with the smaller estimated row count. The build side is kept in
- * memory under the cap of {@link BuildMemory}; over it the join stops with SQLSTATE {@code 53200}.</li>
+ * memory under the cap of {@link BuildMemory}; over it both inputs go to temporary files and are joined in parts
+ * ({@link JoinSource}).</li>
  * </ul>
  * The row estimates use the type counts of the schema API and nothing else: a pushed condition divides the estimate by four and
  * an index lookup by ten, constants and not statistics.
@@ -1001,13 +1002,13 @@ public final class JoinPlanner {
 
     final List<Candidate> candidates = new ArrayList<>();
     final List<Evaluable> residuals = new ArrayList<>();
-    // a join that writes files computes a key again for each time a row is read back, which a subquery may answer differently
-    boolean subqueryKey = false;
+    // a join that writes files computes a key again for each time a row is read back, so the key must stay what it was
+    boolean keyMayChange = false;
     for (final Conjunct term : matching) {
       final Candidate candidate = asKey(term, join, nodeScope, leftCompiler, rightCompiler, nodeCompiler);
       if (candidate != null) {
         candidates.add(candidate);
-        subqueryKey |= ReadTwice.hasSubquery(term.expression());
+        keyMayChange |= ReadTwice.mayChange(term.expression());
       } else
         residuals.add(nodeCompiler.compileCondition(term.expression(), "JOIN/ON"));
     }
@@ -1138,7 +1139,7 @@ public final class JoinPlanner {
     final JoinSource source = new JoinSource(strategy, join.type, left, right, keys, residual, buildLeft, probe, traversal, capBytes,
         () -> header.get() + " [" + describe(support) + "]" + reason.get(), rightLines, support,
         warns(join, support) ? warningOf(join, condition.get()) : null, estimated, hidden, merges,
-        subqueryKey ? null : parameters.temporaryFiles()).withOutputs(join.outputs());
+        keyMayChange ? null : parameters.temporaryFiles()).withOutputs(join.outputs());
     if (strategy == JoinSource.Strategy.TRAVERSE || farEnd)
       boundStarts.put(source, start);
     return source;
