@@ -22,9 +22,11 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.RID;
+import com.arcadedb.database.Record;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.event.AfterRecordReadListener;
 import com.arcadedb.event.BeforeRecordReadListener;
+import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.query.postgresql.ast.Statement;
 import com.arcadedb.query.postgresql.eval.Parameters;
@@ -246,6 +248,65 @@ class RangeReadByPageTest extends TestHelper {
       database.command("sql", "INSERT INTO t SET k = 5000");
       assertThat(drain(source.readRecords())).hasSize(300);
       assertThat(source.pageLoadedRecords()).isEqualTo(500);
+    });
+  }
+
+  @Test
+  void theRecordsLeftAreLookedUpOnceTheTransactionWritesTheBucket() {
+    buckets = 1;
+    create();
+    database.transaction(() -> database.command("sql", "CREATE DOCUMENT TYPE other BUCKETS 1"));
+    final TableSource source = source(RANGE);
+    database.transaction(() -> {
+      final List<Document> before = drain(source.readRecords());
+      assertThat(source.pageLoadedRecords()).isEqualTo(300);
+      final Iterator<Document> records = source.readRecords();
+      assertThat(records.next().getIdentity()).isEqualTo(before.getFirst().getIdentity());
+      // a write to another bucket changes nothing
+      database.command("sql", "INSERT INTO other SET n = 1");
+      records.next();
+      records.next();
+      assertThat(source.pageLoadedRecords()).isEqualTo(303);
+      // rows of the batch in hand: the change and the deletion are seen, as with a lookup of each
+      database.lookupByRID(before.get(10).getIdentity(), true).asDocument().modify().set("s", "changed").save();
+      database.deleteRecord(database.lookupByRID(before.get(20).getIdentity(), true));
+      final List<Document> after = drain(records);
+      assertThat(source.pageLoadedRecords()).isEqualTo(303);
+      assertThat(after).hasSize(296).extracting(Document::getIdentity).doesNotContain(before.get(20).getIdentity());
+      assertThat(after.get(7).getString("s")).isEqualTo("changed");
+    });
+  }
+
+  @Test
+  void aRecordReadAheadThatAnotherTransactionIsChangingFailsNoRowBeforeIt() {
+    buckets = 1;
+    create();
+    final TableSource source = source(RANGE);
+    database.transaction(() -> {
+      final List<Document> all = drain(source.readRecords());
+      final long[] positions = all.stream().mapToLong(d -> d.getIdentity().getPosition()).toArray();
+      // the iterator gives two records and fails on the batch after them
+      final Iterator<Record> two = new Iterator<>() {
+        private int at;
+
+        @Override
+        public boolean hasNext() {
+          return true;
+        }
+
+        @Override
+        public Record next() {
+          if (at == 2)
+            throw new ConcurrentModificationException("being changed");
+          return all.get(at++);
+        }
+      };
+      final Iterator<Record> records = source.new BucketRecords(
+          new IndexRange.BucketPositions(all.getFirst().getIdentity().getBucketId(), positions, positions.length), two);
+      final List<RID> read = new ArrayList<>();
+      records.forEachRemaining(record -> read.add(record.getIdentity()));
+      assertThat(read).containsExactlyElementsOf(all.stream().map(Document::getIdentity).toList());
+      assertThat(source.pageLoadedRecords()).isEqualTo(302);
     });
   }
 

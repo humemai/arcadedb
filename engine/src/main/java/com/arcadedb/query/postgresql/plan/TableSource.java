@@ -32,6 +32,7 @@ import com.arcadedb.database.TransactionContext;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.Dictionary;
 import com.arcadedb.engine.LocalBucket;
+import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.LightEdge;
@@ -388,14 +389,15 @@ public final class TableSource implements RelationSource {
    * only reads them loads them a bucket at a time through the bucket's iterator, which reads each page once for all the records it
    * holds, as {@code sql} does (fork issue #696); what the iterator does not show is looked up (see {@link BucketRecords}). It
    * reads ahead a batch at a time, as a scan of the type does: <b>a row read ahead shows the record as it was when it was read, also
-   * when the same transaction changes or deletes it while the result is consumed.</b>
+   * when another transaction changes or deletes it while the result is consumed.</b>
    * <p>
    * Each record is looked up on its own instead when a read listener is registered, so that the events run once for each record
    * that is asked for and for none ahead of a {@code LIMIT}; when the caller keeps the records, as a write does: a record from the
    * iterator is a view of its whole page, one looked up holds its own bytes only; and when the transaction has written to the bucket:
    * the iterator records a read of each slot it looks at in the transaction's own image of a page, also of a row only the committed
    * page has, which fails a commit that goes through after a lookup of that row. This is decided for each bucket: the index of a
-   * type holds the records of the types under it too, which have listeners and buckets of their own.
+   * type holds the records of the types under it too, which have listeners and buckets of their own. A bucket the transaction writes
+   * while the result is consumed is looked up from there on.
    */
   private Iterator<Document> readByRange(final boolean kept) {
     final TypeIndex index = rangeIndex(range.column());
@@ -421,7 +423,7 @@ public final class TableSource implements RelationSource {
             // holds none of the records any more
             final Bucket bucket = buckets.contains(inBucket.bucketId()) ? database.getSchema().getBucketByIdIfExists(inBucket.bucketId()) : null;
             if (bucket instanceof LocalBucket local) {
-              final boolean oneByOne = kept || hasReadListeners(local) || hasWrittenTo(local);
+              final boolean oneByOne = kept || hasReadListeners(local) || hasWrittenTo(inBucket.bucketId());
               records = new BucketRecords(inBucket,
                   oneByOne ? Collections.emptyIterator() : local.iterator(inBucket.positions(), 0, inBucket.count()));
             }
@@ -450,12 +452,12 @@ public final class TableSource implements RelationSource {
   }
 
   /** Whether the transaction has written to the bucket. */
-  private boolean hasWrittenTo(final Bucket bucket) {
+  private boolean hasWrittenTo(final int bucketId) {
     final TransactionContext tx = ((DatabaseInternal) database).getTransactionIfExists();
     if (tx == null || !tx.hasChanges())
       return false;
     final IntHashSet file = new IntHashSet();
-    file.add(bucket.getFileId());
+    file.add(bucketId);
     return tx.hasChangesInFiles(file);
   }
 
@@ -463,28 +465,64 @@ public final class TableSource implements RelationSource {
    * The records at the positions of one bucket, in the order of the positions. {@code pages}, the bucket's iterator over them, gives
    * most; a position it went past without a record is looked up in its place, so the answer is that of {@code lookupByRID}: the row
    * another transaction committed on a page this one wrote, the error of a damaged record, a record whose content a commit moved
-   * while a batch was held, and no row for one that is gone. With an empty iterator every position is looked up.
+   * while a batch was held, and no row for one that is gone. With an empty iterator every position is looked up, and so is every
+   * position left once the transaction has written to the bucket, or once the iterator met a record that another transaction was
+   * changing: that error belongs to the statement only if it asks for that record.
    */
-  private final class BucketRecords implements Iterator<Record> {
+  final class BucketRecords implements Iterator<Record> {
     private final IndexRange.BucketPositions in;
-    private final Iterator<Record>           pages;
+    private Iterator<Record>                 pages;
+    private int                              pagesWritten;
     private int                              at;
     private Record                           fromPages;
     private Record                           next;
 
-    private BucketRecords(final IndexRange.BucketPositions in, final Iterator<Record> pages) {
+    BucketRecords(final IndexRange.BucketPositions in, final Iterator<Record> pages) {
       this.in = in;
       this.pages = pages;
+      this.pagesWritten = pagesWritten();
+    }
+
+    /** The pages the transaction has written in any file: while the number stays, it has not started to write to the bucket. */
+    private int pagesWritten() {
+      final TransactionContext tx = ((DatabaseInternal) database).getTransactionIfExists();
+      return tx == null ? 0 : tx.getModifiedPages();
+    }
+
+    /** The record of the iterator that is next in line, {@code null} when it has none for the positions left. */
+    private Record peekPages() {
+      if (pages == null)
+        return null;
+      final int written = pagesWritten();
+      if (written != pagesWritten) {
+        pagesWritten = written;
+        if (hasWrittenTo(in.bucketId())) {
+          lookUpTheRest();
+          return null;
+        }
+      }
+      if (fromPages == null)
+        try {
+          if (pages.hasNext())
+            fromPages = pages.next();
+        } catch (final ConcurrentModificationException e) {
+          lookUpTheRest();
+        }
+      return fromPages;
+    }
+
+    private void lookUpTheRest() {
+      pages = null;
+      fromPages = null;
     }
 
     @Override
     public boolean hasNext() {
       while (next == null && at < in.count()) {
         final long position = in.positions()[at++];
-        if (fromPages == null && pages.hasNext())
-          fromPages = pages.next();
-        if (fromPages != null && fromPages.getIdentity().getPosition() == position) {
-          next = fromPages;
+        final Record ahead = peekPages();
+        if (ahead != null && ahead.getIdentity().getPosition() == position) {
+          next = ahead;
           fromPages = null;
           ++pageLoadedRecords;
         } else
