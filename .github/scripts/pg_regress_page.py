@@ -27,6 +27,8 @@ Fork only (humemai/arcadedb, PostgreSQL-style SQL prototype, fork issue #120).
     pg_regress_page.py write                   write the page from the result directory
     pg_regress_page.py check                   fail unless the page is the one that the result directory gives, every row adds
                                                up, and every wrong statement has a cause with an issue
+    pg_regress_page.py compare RUN_DIRECTORY   fail when a file of the run has a wrong statement that the result directory does
+                                               not have, or fewer passed statements, or failed; a run of some files will do
 
 RUN_DIRECTORY holds the two sides of one run: e2e/target/pgregress, or the artifact `pgregress-results` of a CI run. Its
 folder `arcadedb` gives the counts. Its folder `postgresql`, the run with PostgreSQL on both sides, has to hold only passed and
@@ -564,6 +566,35 @@ def check():
     print(f"the page and the result agree: {len(files)} files, {len(wrong)} wrong statements")
 
 
+def compare(root):
+    run = root / "arcadedb"
+    known = {(row["file"], row["line"]) for row in read_table(RESULT / "wrong.tsv")}
+    before = {row["file"]: row for row in read_table(RESULT / "files.tsv")}
+    commands = summary_tables((run / "summary.md").read_text(encoding="utf-8"))[2][1:]
+    if not commands:
+        fail("the run has no files")
+    found, statements = [], 0
+    for row in commands:
+        name, failure = row[0].strip("`"), row[5]
+        if name not in before:
+            fail(f"{name}: the result directory does not have this file")
+        if failure:
+            if not before[name]["failure"]:
+                found.append(f"{name}: failed: {failure}")
+            continue
+        lines = read_run_file(run / (name + ".tsv"))
+        statements += len(lines)
+        found += [f"{name}:{line['line']}: newly wrong ({line['postgresql_sqlstate']} / {line['tested_sqlstate']}): "
+                  f"{printable(line['statement'])[:120]}"
+                  for line in lines if line["verdict"] == "wrong" and (name, line["line"]) not in known]
+        passed = sum(line["verdict"] == "passed" for line in lines)
+        if passed < int(before[name]["passed"]):
+            found.append(f"{name}: {passed} statements passed, {before[name]['passed']} in the committed result")
+    if found:
+        fail("worse than the committed result:\n" + "\n".join(found))
+    print(f"not worse than the committed result: {len(commands)} files, {statements} statements")
+
+
 def main(arguments):
     if len(arguments) == 2 and arguments[0] == "collect":
         collect(pathlib.Path(arguments[1]))
@@ -573,8 +604,10 @@ def main(arguments):
         PAGE.write_text(render(), encoding="utf-8")
     elif arguments == ["check"]:
         check()
+    elif len(arguments) == 2 and arguments[0] == "compare":
+        compare(pathlib.Path(arguments[1]))
     else:
-        fail("usage: pg_regress_page.py collect RUN_DIRECTORY | write | check")
+        fail("usage: pg_regress_page.py collect RUN_DIRECTORY | write | check | compare RUN_DIRECTORY")
 
 
 if __name__ == "__main__":
