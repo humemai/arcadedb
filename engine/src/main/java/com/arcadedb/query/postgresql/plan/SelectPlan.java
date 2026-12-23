@@ -40,6 +40,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -525,6 +526,8 @@ public final class SelectPlan implements QueryPlan {
           final Supplier<List<Object[]>> next = pending.poll();
           if (next == null)
             return false;
+          // the rows that are read out are not held while the next file is grouped
+          current = Collections.emptyIterator();
           current = next.get().iterator();
         }
         return true;

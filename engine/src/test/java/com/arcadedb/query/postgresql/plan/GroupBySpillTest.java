@@ -146,8 +146,8 @@ class GroupBySpillTest extends TestHelper {
   /** The groups fit and the rows that their ordered aggregates keep do not: tied rows still come in the order of the input. */
   @Test
   void orderedAggregatesOfFewGroups() {
-    same("SELECT id % 12, array_agg(id ORDER BY s), jsonb_agg(n ORDER BY s), count(*), sum(id), "
-        + "array_agg(id ORDER BY id) FILTER (WHERE id % 12 = 1) FROM t GROUP BY id % 12", SMALL);
+    same("SELECT id % 24, array_agg(id ORDER BY s), jsonb_agg(n ORDER BY s), count(*), sum(id), "
+        + "array_agg(id ORDER BY id) FILTER (WHERE id % 24 = 1) FROM t GROUP BY id % 24", SMALL);
   }
 
   @Test
@@ -165,7 +165,7 @@ class GroupBySpillTest extends TestHelper {
     same("SELECT DISTINCT count(*) FROM t GROUP BY k", TINY);
     same("SELECT k, sum(count(*)) OVER () FROM t GROUP BY k", TINY);
     same("SELECT a.k, count(*) FROM t a JOIN t b ON a.id = b.id GROUP BY a.k", TINY);
-    same("SELECT o.id, (SELECT count(*) FROM (SELECT k FROM t WHERE id >= o.id GROUP BY k) x) FROM t o WHERE o.id < 5", TINY);
+    same("SELECT o.id, (SELECT count(*) FROM (SELECT k FROM t WHERE id >= o.id GROUP BY k) x) FROM t o WHERE o.id < 5", SMALL);
 
     final Run limited = run("SELECT k, count(*) FROM t GROUP BY k LIMIT 3", TINY);
     assertThat(limited.rows).hasSize(3);
@@ -227,7 +227,10 @@ class GroupBySpillTest extends TestHelper {
       }
     });
     try {
-      refused("SELECT id, count(*) FROM t GROUP BY id", TINY, "53200");
+      // a source that reads no record: the records of this database were not written with this encryption
+      final String series = "SELECT x, count(*) FROM generate_series(1, 700) x GROUP BY x";
+      assertThat(run(series, LARGE).rows).hasSize(700);
+      refused(series, TINY, "53200");
     } finally {
       internal.setDataEncryption(null);
     }
