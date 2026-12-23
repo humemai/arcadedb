@@ -234,7 +234,7 @@ class MissingObjectRefusalCensusTest {
           + "statement's own error (42704), not a stored object"),
       Map.entry("query/postgresql/PostgreSQLQueryEngine#fetch", SQLSTATE),
       Map.entry("query/postgresql/eval/ExpressionCompiler#regtypeName", SQLSTATE),
-      Map.entry("query/postgresql/eval/PostgreSQLEvaluationException#noFunction", SQLSTATE),
+      Map.entry("query/postgresql/eval/PostgreSQLEvaluationException#doesNotExist", SQLSTATE),
       Map.entry("query/postgresql/eval/PostgreSQLEvaluationException#noNamedParameter", SQLSTATE),
       Map.entry("query/postgresql/eval/PostgreSQLEvaluationException#noOperator", SQLSTATE),
       Map.entry("query/postgresql/plan/AlterTablePlan#changeTypes", SQLSTATE),
