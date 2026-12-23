@@ -282,11 +282,15 @@ class WindowSpillTest extends TestHelper {
       assertThat(run.rows).as(call).isEqualTo(run(numbers.formatted(call), LARGE).rows);
       assertThat(run.written).as(call).isPositive();
     }
-    for (final String call : new String[] { "ntile(2) OVER (ORDER BY x)", "lag(x, 399) OVER (ORDER BY x)",
+    for (final String call : new String[] { "ntile(2) OVER (ORDER BY x)", "lag(x, -1) OVER (ORDER BY x)",
         "sum(x) OVER (ORDER BY x ROWS 2 PRECEDING)",
         // the rows of two partitions with a key of a type without an order can come mixed, so a partition is taken whole
         "row_number() OVER (PARTITION BY '{\"a\": 1}'::jsonb ORDER BY x)" })
       refused(numbers.formatted(call), SMALL, "53200", "one partition of a window function holds more than");
+    // the values that the calls gave to the rows that lag keeps count as well
+    for (final String call : new String[] { "lag(x, 399) OVER w",
+        "length(lag(w || 'a', 150) OVER w || lag(w || 'b', 150) OVER w || lag(w || 'c', 150) OVER w)" })
+      refused(numbers.formatted(call), SMALL, "53200", "the offset of a lag function holds more than");
     assertThat(run(numbers.formatted("ntile(2) OVER (PARTITION BY x % 4 ORDER BY x)"), SMALL).rows).containsExactly("[400]|[100003]|");
   }
 

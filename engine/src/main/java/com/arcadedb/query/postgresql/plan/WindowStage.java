@@ -479,8 +479,8 @@ final class WindowStage {
    */
   private static BuildMemory partitionMemory(final long capBytes) {
     return BuildMemory.ofAnswer(capBytes, "one partition of a window function", "the rows of a partition are kept in memory, "
-        + "unless every function over the window is row_number, rank, dense_rank, lag with a constant offset, or an aggregate with "
-        + "the default frame or ROWS UNBOUNDED PRECEDING, and no key of PARTITION BY has a type without an order, such as jsonb; "
+        + "unless every function over the window is row_number, rank, dense_rank, lag with a constant offset of 0 or more, or an "
+        + "aggregate with the default frame or ROWS UNBOUNDED PRECEDING, and no key of PARTITION BY is jsonb, bytea, or an array; "
         + "use a PARTITION BY with smaller partitions, narrow the query with a WHERE "
         + "condition, or raise the cap with the JVM property " + BuildMemory.CAP_PROPERTY + " (MiB)");
   }
@@ -673,17 +673,15 @@ final class WindowStage {
    * fit; {@code lag} keeps as many rows as its offset.
    */
   private final class RunningWindow extends ComputedRows {
-    /** A row that {@code lag} still needs, and what was charged for it. */
-    private record Behind(Object[] row, long bytes) {
-    }
-
     private final TemporaryFiles files;
     private final long           capBytes;
     private final BuildMemory    behindMemory;
     /** By the place of the call in the members of the window: the rows before the current one, for {@code lag}. */
-    private final List<ArrayDeque<Behind>>       behind       = new ArrayList<>();
-    /** The place of the {@code lag} with the largest offset, which is charged: the rows of the others are among its rows. */
-    private int                                  widest       = -1;
+    private final List<ArrayDeque<Object[]>>     behind       = new ArrayList<>();
+    /** What was charged for each row that the {@code lag} with the largest offset keeps: the rows of the others are among them. */
+    private final ArrayDeque<Long>               charged      = new ArrayDeque<>();
+    /** The largest offset of a {@code lag}, 0 without one. */
+    private long                                 mostBehind;
     /** By the same place: the state of an aggregate. */
     private final SelectPlan.Accumulator[]       accumulators = new SelectPlan.Accumulator[window.members.size()];
     /** Whether a call has the value of the last peer. */
@@ -697,16 +695,15 @@ final class WindowStage {
       super(window, sorted);
       this.files = files;
       this.capBytes = capBytes;
-      this.behindMemory = partitionMemory(capBytes);
+      this.behindMemory = BuildMemory.ofAnswer(capBytes, "the offset of a lag function", "the rows that it spans are kept in memory; use a "
+          + "smaller offset, narrow the query with a WHERE condition, or raise the cap with the JVM property "
+          + BuildMemory.CAP_PROPERTY + " (MiB)");
       this.waits = window.members.stream().anyMatch(k -> waits(calls.get(k)));
-      long most = -1;
       for (int i = 0; i < accumulators.length; i++) {
         behind.add(new ArrayDeque<>());
         final Call call = calls.get(window.members.get(i));
-        if (call.name().equals("lag") && offsetOf(call) > most) {
-          most = offsetOf(call);
-          widest = i;
-        }
+        if (call.name().equals("lag"))
+          mostBehind = Math.max(mostBehind, offsetOf(call));
       }
     }
 
@@ -730,6 +727,7 @@ final class WindowStage {
         groups = 0;
         behindMemory.releaseTo(0);
         behind.forEach(ArrayDeque::clear);
+        charged.clear();
         for (int i = 0; i < accumulators.length; i++)
           if (calls.get(window.members.get(i)).aggregate() != null)
             accumulators[i] = SelectPlan.Accumulator.create(calls.get(window.members.get(i)).aggregate(), null);
@@ -746,13 +744,21 @@ final class WindowStage {
         case "row_number" -> row[width + k] = position;
         case "rank" -> row[width + k] = firstPeer + 1;
         case "dense_rank" -> row[width + k] = groups;
-        case "lag" -> row[width + k] = lag(call, behind.get(i), row, i == widest);
+        case "lag" -> row[width + k] = lag(call, behind.get(i), row);
         default -> {
           accumulators[i].addRow(call.aggregate(), row, null);
           if (!waits(call))
             row[width + k] = accumulators[i].result();
         }
         }
+      }
+      if (mostBehind > 0) {
+        // after the calls, whose values the row keeps too
+        if (charged.size() == mostBehind)
+          behindMemory.releaseTo(behindMemory.used() - charged.removeFirst());
+        final long bytes = BuildMemory.sizeOf(row);
+        behindMemory.chargeBytes(bytes);
+        charged.addLast(bytes);
       }
       if (waits) {
         if (peers == null)
@@ -762,20 +768,16 @@ final class WindowStage {
         ready = Collections.singletonList(row).iterator();
     }
 
-    private Object lag(final Call call, final ArrayDeque<Behind> before, final Object[] row, final boolean charged) {
+    private Object lag(final Call call, final ArrayDeque<Object[]> before, final Object[] row) {
       final long offset = offsetOf(call);
       if (offset == 0)
         return call.argument().eval(row);
       Object value = null;
-      if (before.size() == offset) {
-        final Behind target = before.removeFirst();
-        behindMemory.releaseTo(behindMemory.used() - target.bytes());
-        value = call.argument().eval(target.row());
-      } else if (call.fallback() != null)
+      if (before.size() == offset)
+        value = call.argument().eval(before.removeFirst());
+      else if (call.fallback() != null)
         value = call.fallback().eval(row);
-      final long bytes = charged ? BuildMemory.sizeOf(row) : 0;
-      behindMemory.chargeBytes(bytes);
-      before.addLast(new Behind(row, bytes));
+      before.addLast(row);
       return value;
     }
 
