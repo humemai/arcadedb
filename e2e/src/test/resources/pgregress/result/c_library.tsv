@@ -8,7 +8,7 @@ expressions	79	3	1	0	1	1
 encoding	75	6	17	0	32	18
 create_function_c	5	3	0	0	5	3
 create_type	95	24	3	0	46	27
-create_view	310	1	1	1	21	19
+create_view	310	1	1	0	21	19
 create_cast	24	2	0	0	3	3
 triggers	1073	1	2	0	75	72
 privileges	1402	1	1	62	244	244
@@ -24,7 +24,7 @@ indirect_toast	28	1	1	0	7	0
 equivclass	96	11	2	0	0	0
 sqljson	233	2	0	0	55	55
 conversion	65	2	1	0	38	3
-rowtypes	294	0	5	1	37	32
+rowtypes	294	0	5	0	37	32
 rowtypes_alter	495	0	2	8	84	83
 attribute_version	107	1	6	2	10	11
 compression_pglz	18	2	14	0	18	11
