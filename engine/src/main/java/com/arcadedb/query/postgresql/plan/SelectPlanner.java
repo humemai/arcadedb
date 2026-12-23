@@ -1976,13 +1976,15 @@ public class SelectPlanner {
       final String rightName = right.columns().get(i).typeName();
       if (leftType == PgType.ENUM && rightType == PgType.ENUM && !leftName.equals(rightName))
         throw new PostgreSQLEvaluationException("42846", operation + " could not convert type " + rightName + " to " + leftName);
+      final PgType widerElement = leftType == PgType.ARRAY && rightType == PgType.ARRAY ? arrayElement(leftName, rightName, operation)
+          : null;
       // every set operation but UNION ALL looks for equal rows
       if (set.kind() != SetOperationStatement.Kind.UNION || !set.all())
         Comparison.requireEquality(type);
       left.inferParameter(i, type);
       right.inferParameter(i, type);
-      final String typeName = leftType == type ? left.columns().get(i).typeName()
-          : rightType == type ? right.columns().get(i).typeName() : type.typeName();
+      final String typeName = widerElement != null ? "_" + widerElement.typeName()
+          : leftType == type ? leftName : rightType == type ? rightName : type.typeName();
       types.add(type);
       names.add(left.columns().get(i).name());
       columns.add(new PostgreSQLResultSet.Column(left.columns().get(i).name(), typeName));
@@ -2013,6 +2015,25 @@ public class SelectPlanner {
     return new SetOperationPlan(set.kind(), set.all(), left, right, types, columns, sortKeys,
         countOf(set.limit(), "LIMIT", constants), countOf(set.offset(), "OFFSET", constants), joinMemoryCap,
         parameters.temporaryFiles());
+  }
+
+  /**
+   * The element type of a column of a set operation that holds arrays on both sides: the wider of two that differ, {@code null} when
+   * the left array type stands. Arrays of elements that do not go together are {@code 42846}, as in PostgreSQL.
+   */
+  private static PgType arrayElement(final String leftName, final String rightName, final String operation) {
+    if (leftName.equals(rightName) || !leftName.startsWith("_") || !rightName.startsWith("_"))
+      return null;
+    final PgType left = ValueInput.elementType(leftName);
+    final PgType right = ValueInput.elementType(rightName);
+    if (left != null && right != null) {
+      if (left == right || left.isString() && right.isString())
+        return null;
+      if (left.isNumber() && right.isNumber() || left.isDateTime() && right.isDateTime())
+        return SetTypes.resolve(left, right, operation);
+    }
+    throw new PostgreSQLEvaluationException("42846",
+        operation + " could not convert type " + rightName.substring(1) + "[] to " + leftName.substring(1) + "[]");
   }
 
   /**

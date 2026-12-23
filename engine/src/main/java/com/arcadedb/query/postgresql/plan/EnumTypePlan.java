@@ -34,8 +34,10 @@ import com.arcadedb.query.postgresql.catalog.Column;
 import com.arcadedb.query.postgresql.catalog.EnumTypes;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.catalog.Sequences;
+import com.arcadedb.query.postgresql.catalog.TableDefinition;
 import com.arcadedb.query.postgresql.catalog.Views;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
+import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Property;
 import com.arcadedb.security.SecurityDatabaseUser;
 
@@ -168,9 +170,25 @@ public final class EnumTypePlan {
         // the engine checks a default against the pattern, and neither label is in both
         property.setRegexp(null);
         property.setDefaultValue(ContainerDefaults.sqlLiteral(to));
+        renameInDefaultText(use, from, to);
       }
       property.setRegexp(type.pattern());
     }
+  }
+
+  /** The default as {@code information_schema} and {@code pg_get_expr} show it, which the table definition keeps as written. */
+  private void renameInDefaultText(final EnumTypes.Use use, final String from, final String to) {
+    final DocumentType table = database.getSchema().getType(use.table());
+    final TableDefinition definition = TableDefinition.of(table);
+    final String column = use.property().getName();
+    final String text = definition == null ? null : definition.defaults().get(column);
+    if (text == null)
+      return;
+    final Map<String, String> defaults = new LinkedHashMap<>(definition.defaults());
+    defaults.put(column, text.replace("'" + from.replace("'", "''") + "'", "'" + to.replace("'", "''") + "'"));
+    table.setCustomValue(TableDefinition.CUSTOM_KEY, new TableDefinition(definition.columns(), definition.textColumns(),
+        definition.primaryKey(), definition.uniqueKeys(), defaults, definition.foreignKeys(), definition.timestamptzColumns(),
+        definition.identity(), definition.uuidColumns(), definition.jsonColumns()).toJson());
   }
 
   /**

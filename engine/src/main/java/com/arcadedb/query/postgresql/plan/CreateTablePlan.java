@@ -232,7 +232,8 @@ public final class CreateTablePlan {
     // a table has a row type of its own name, so an enum type of that name is in the way, IF NOT EXISTS or not (fork issue #492)
     if (EnumTypes.find(database, table) != null)
       throw PostgreSQLEvaluationException.duplicateType(table);
-    if (exists(statement.table().get(statement.table().size() - 1))) {
+    // an index and a sequence are relations too
+    if (exists(statement.table().get(statement.table().size() - 1)) || AlterTablePlan.relationNamed(database, table)) {
       if (statement.ifNotExists())
         return answer("CREATE TABLE " + table + ": the table exists, nothing to do");
       throw PostgreSQLEvaluationException.duplicateRelation(AlreadyExistsException.Kind.TYPE, table);

@@ -154,7 +154,7 @@ public final class CreateIndexPlan {
 
   private PostgreSQLResultSet create(final Table table, final Consumer<DocumentType> permitted) {
     final String given = statement.name() == null ? null : statement.name().value();
-    if (given != null && taken(database, given)) {
+    if (given != null && AlterTablePlan.relationNamed(database, given)) {
       if (statement.ifNotExists())
         return answer("CREATE INDEX " + given + ": the relation exists, nothing to do");
       throw PostgreSQLEvaluationException.duplicateRelation(
@@ -230,30 +230,11 @@ public final class CreateIndexPlan {
     return catalog.table(identifier(name.get(name.size() - 1)));
   }
 
-  /** Whether a type, a declared constraint or an index made by this statement has the name already. */
-  static boolean taken(final Database database, final String name) {
-    final Schema schema = database.getSchema();
-    if (schema.existsType(name))
-      return true;
-    for (final DocumentType type : schema.getTypes()) {
-      // a table that a DROP TABLE set aside until its message ends holds no name (fork issue #339)
-      if (TablesSetAside.isSetAside(type.getName()))
-        continue;
-      if (DeclaredIndexes.of(type).containsKey(name))
-        return true;
-      final TableDefinition definition = TableDefinition.of(type);
-      if (definition != null && (definition.primaryKey() != null && definition.primaryKey().name().equals(name)
-          || definition.uniqueKeys().stream().anyMatch(key -> key.name().equals(name))))
-        return true;
-    }
-    return false;
-  }
-
   /** The name PostgreSQL gives an index that has none: the table, the columns and {@code idx}, with a number when it is taken. */
   private String freeName(final String table, final List<String> columns) {
     final String base = table + "_" + String.join("_", columns) + "_idx";
     String name = base;
-    for (int next = 1; taken(database, name); next++)
+    for (int next = 1; AlterTablePlan.relationNamed(database, name); next++)
       name = base + next;
     return name;
   }
@@ -369,7 +350,7 @@ public final class CreateIndexPlan {
   }
 
   /** The index over the values of the properties, or {@code null}: a {@code FULL_TEXT} one holds words, and the two stand side by side. */
-  private static TypeIndex treeIndexOf(final DocumentType type, final String[] properties) {
+  static TypeIndex treeIndexOf(final DocumentType type, final String[] properties) {
     final TypeIndex index = type.getPolymorphicIndexByProperties(properties);
     return index == null || index.getType() == Schema.INDEX_TYPE.FULL_TEXT ? null : index;
   }

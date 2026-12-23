@@ -245,6 +245,11 @@ final class DateTimeFunctions {
     int extraSkip = 0;
     final String upper = format.toUpperCase(Locale.ROOT);
     final Map<String, Integer> given = new HashMap<>();
+    // the white space before the first node of the format is skipped, whatever the node is
+    while (in < text.length() && Character.isWhitespace(text.charAt(in))) {
+      in++;
+      extraSkip++;
+    }
     while (f < format.length()) {
       final String rest = upper.substring(f);
       final String pattern = patternAt(rest);

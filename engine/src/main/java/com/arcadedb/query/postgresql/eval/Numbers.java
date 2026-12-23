@@ -608,6 +608,24 @@ public final class Numbers {
       throw numericOverflow();
   }
 
+  /**
+   * The {@code numeric} of a text that is written as a number. A number out of range is {@code 22003}, a zero too when its exponent
+   * is, and that is found before a digit of it is written out.
+   */
+  public static BigDecimal numeric(final String text) {
+    final BigDecimal value;
+    try {
+      value = new BigDecimal(text);
+    } catch (final NumberFormatException e) {
+      // the text is a number: its exponent is beyond the range of BigDecimal
+      throw numericOverflow();
+    }
+    checkIntegerDigits(value);
+    if (value.scale() > MAX_SCALE || value.scale() < -(Integer.MAX_VALUE / 2))
+      throw numericOverflow();
+    return value.signum() == 0 && value.scale() < 0 ? BigDecimal.ZERO : value;
+  }
+
   private static PostgreSQLEvaluationException numericOverflow() {
     return new PostgreSQLEvaluationException("22003", "value overflows numeric format");
   }

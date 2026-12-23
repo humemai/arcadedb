@@ -97,7 +97,7 @@ public final class CreateViewPlan {
     if (before == null && exists(written.get(written.size() - 1)))
       throw PostgreSQLEvaluationException.duplicateRelation(AlreadyExistsException.Kind.TYPE, name);
     // an index is a relation too
-    if (before == null && CreateIndexPlan.taken(database, name)) {
+    if (before == null && AlterTablePlan.relationNamed(database, name)) {
       if (statement.orReplace())
         throw new PostgreSQLEvaluationException("42809", "\"" + name + "\" is not a view. Hint: Use DROP INDEX to remove the index,"
             + " then create the view");

@@ -23,6 +23,7 @@ import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.serializer.json.JSONObject;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
 import java.sql.Timestamp;
 import java.time.Instant;
@@ -249,5 +250,101 @@ class ReviewFindingsTest extends TestHelper {
     final List<Object> sql = Arrays.asList(1, null);
     for (final String statement : List.of("SELECT ($1::int[])[2] IS NULL", "SELECT ($1::jsonb)::text"))
       assertThat(rows(statement, (Object) json)).isEqualTo(rows(statement, (Object) sql));
+  }
+
+  @Test
+  void aRenamedEnumLabelIsRenamedInTheShownDefaults() {
+    rows("CREATE TYPE feel AS ENUM ('a', 'b')");
+    rows("CREATE TABLE feels (x feel DEFAULT 'a'::feel, y feel DEFAULT 'a', z feel DEFAULT 'b')");
+    rows("ALTER TYPE feel RENAME VALUE 'a' TO 'z'");
+    assertThat(rows("SELECT column_default FROM information_schema.columns WHERE table_name = 'feels' ORDER BY ordinal_position"))
+        .containsExactly("'z'::feel", "'z'::feel", "'b'::feel");
+  }
+
+  @Test
+  @Timeout(60)
+  void aNumberOutOfRangeIsRefused() {
+    for (final String sql : new String[] { "SELECT 1e1000000000", "SELECT 1e-20000", "SELECT 1e131072 > 1", "SELECT 1e100000000 > 1",
+        "SELECT 0e-1000000000", "SELECT 0e-20000", "SELECT '0e-1000000000'::numeric", "SELECT '0e-16384'::numeric",
+        "SELECT '0.0e-16383'::numeric", "SELECT '0e2147483647'::numeric", "SELECT '$ ? (@ == 1e1000000000)'::jsonpath",
+        "SELECT '$ ? (@ == 0e-1000000000)'::jsonpath" })
+      refused(sql, "22003");
+    assertThat(one("SELECT 0e1000000000")).isEqualTo("0");
+    assertThat(one("SELECT '0e1000000000'::numeric")).isEqualTo("0");
+    assertThat(one("SELECT '0e-16383'::numeric = 0")).isEqualTo("true");
+  }
+
+  @Test
+  void aRelationNameIsTakenOnce() {
+    rows("CREATE TABLE ins_a (a int)");
+    rows("CREATE TABLE other (a int)");
+    rows("CREATE INDEX ins_a_idx ON ins_a (a)");
+    rows("CREATE VIEW v1 AS SELECT 1 AS one");
+    rows("CREATE SEQUENCE s1");
+    for (final String sql : new String[] { "CREATE INDEX v1 ON ins_a (a)", "CREATE INDEX s1 ON ins_a (a)",
+        "CREATE TABLE ins_a_idx (x int)", "CREATE TABLE s1 (x int)", "CREATE SEQUENCE ins_a_idx", "CREATE VIEW ins_a_idx AS SELECT 1",
+        "CREATE VIEW s1 AS SELECT 1", "ALTER TABLE other RENAME TO ins_a_idx", "ALTER TABLE other RENAME TO v1",
+        "ALTER TABLE other RENAME TO s1", "ALTER SEQUENCE s1 RENAME TO ins_a_idx", "ALTER SEQUENCE s1 RENAME TO v1" })
+      refused(sql, "42P07");
+    rows("CREATE TABLE IF NOT EXISTS ins_a_idx (x int)");
+    rows("CREATE TABLE IF NOT EXISTS s1 (x int)");
+    rows("CREATE SEQUENCE IF NOT EXISTS ins_a_idx");
+    rows("CREATE INDEX IF NOT EXISTS v1 ON ins_a (a)");
+    assertThat(database.getSchema().existsType("ins_a_idx")).isFalse();
+    assertThat(database.getSchema().existsType("s1")).isFalse();
+  }
+
+  @Test
+  void aKeyStandsBesideAFullTextIndex() {
+    rows("CREATE TABLE ft (s text NOT NULL, t text NOT NULL)");
+    database.command("sql", "CREATE INDEX ON ft (s) FULL_TEXT").close();
+    database.command("sql", "CREATE INDEX ON ft (t) FULL_TEXT").close();
+    write("INSERT INTO ft VALUES ('x', 'x'), ('x', 'y')");
+    // a key that the rows do not allow leaves the FULL_TEXT index alone
+    refused("ALTER TABLE ft ADD UNIQUE (s)", "23505");
+    rows("ALTER TABLE ft ADD PRIMARY KEY (t)");
+    assertThatThrownBy(() -> write("INSERT INTO ft VALUES ('z', 'y')"))
+        .satisfies(e -> assertThat(PostgreSQLErrors.sqlState(e)).isEqualTo("23505"));
+    write("DELETE FROM ft WHERE t = 'y'");
+    rows("ALTER TABLE ft ADD UNIQUE (s)");
+    assertThatThrownBy(() -> write("INSERT INTO ft VALUES ('x', 'w')"))
+        .satisfies(e -> assertThat(PostgreSQLErrors.sqlState(e)).isEqualTo("23505"));
+    assertThat(database.getSchema().getType("ft").getAllIndexes(false)).extracting(index -> index.getType().name())
+        .containsExactlyInAnyOrder("FULL_TEXT", "FULL_TEXT", "LSM_TREE", "LSM_TREE");
+  }
+
+  @Test
+  void whiteSpaceBeforeTheFirstNodeOfAFormatIsSkipped() {
+    assertThat(one("SELECT to_date(' (2024)', '(YYYY)')::text")).isEqualTo("2024-01-01");
+    assertThat(one("SELECT to_date(' -2024', '-YYYY')::text")).isEqualTo("2024-01-01");
+    assertThat(one("SELECT to_date('   /2024', '/YYYY')::text")).isEqualTo("2024-01-01");
+    assertThat(one("SELECT to_date('  (2024)', ' (YYYY)')::text")).isEqualTo("2024-01-01");
+    assertThat(one("SELECT to_date('  2024', 'YYYY')::text")).isEqualTo("2024-01-01");
+    assertThat(one("SELECT to_timestamp(' (2024) 03', '(YYYY) MM')::date::text")).isEqualTo("2024-03-01");
+    // the skipped space stands for the quoted text, so the year begins at the x
+    refused("SELECT to_date('  x2024', '\"x\"YYYY')", "22007");
+  }
+
+  @Test
+  void aSetOperationOfArraysAsksTheirElements() {
+    for (final String operation : new String[] { "UNION", "UNION ALL", "INTERSECT", "EXCEPT" })
+      refused("SELECT ARRAY[1] " + operation + " SELECT ARRAY['a']", "42846");
+    assertThat(rows("SELECT ARRAY[1] UNION SELECT ARRAY[2::bigint]")).containsExactlyInAnyOrder("[1]", "[2]");
+    assertThat(rows("SELECT ARRAY[1] UNION SELECT ARRAY[1::bigint]")).containsExactly("[1]");
+    assertThat(rows("SELECT ARRAY[1] INTERSECT SELECT ARRAY[1::numeric]")).containsExactly("[1]");
+    assertThat(one("SELECT pg_typeof(u)::text FROM (SELECT ARRAY[1] AS u UNION SELECT ARRAY[2::numeric]) q LIMIT 1"))
+        .isEqualTo("numeric[]");
+    assertThat(rows("SELECT ARRAY['a'] UNION SELECT ARRAY['b'::varchar]")).containsExactlyInAnyOrder("[a]", "[b]");
+  }
+
+  @Test
+  void anUntypedLiteralBesideAnEnumIsALabelOfIt() {
+    rows("CREATE TYPE tone AS ENUM ('a', 'b')");
+    assertThat(one("SELECT greatest('a'::tone, null, 'b')::text")).isEqualTo("b");
+    assertThat(one("SELECT coalesce(null, 'a'::tone, 'b')::text")).isEqualTo("a");
+    assertThat(one("SELECT least('b'::tone, 'a')::text")).isEqualTo("a");
+    assertThat(one("SELECT (CASE WHEN false THEN 'a'::tone ELSE 'b' END)::text")).isEqualTo("b");
+    assertThat(one("SELECT greatest('a'::tone, 'b') > 'a'")).isEqualTo("true");
+    refused("SELECT greatest('a'::tone, 'zz')", "22P02");
   }
 }

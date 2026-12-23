@@ -1608,7 +1608,7 @@ public final class AlterTablePlan {
   private void uniqueIndex(final DocumentType type, final String name, final List<String> properties) {
     final String typeName = type.getName();
     final String[] columns = properties.toArray(new String[0]);
-    final TypeIndex existing = type.getPolymorphicIndexByProperties(columns);
+    final TypeIndex existing = CreateIndexPlan.treeIndexOf(type, columns);
     if (existing != null) {
       if (existing.isUnique())
         return;
@@ -1620,7 +1620,7 @@ public final class AlterTablePlan {
     }
     // pushed before the index is made: a build that fails can leave a part of it
     undo.push(() -> {
-      final TypeIndex made = database.getSchema().getType(typeName).getPolymorphicIndexByProperties(columns);
+      final TypeIndex made = CreateIndexPlan.treeIndexOf(database.getSchema().getType(typeName), columns);
       if (made != null && made.isUnique())
         database.getSchema().dropIndex(made.getName());
     });
@@ -1770,9 +1770,9 @@ public final class AlterTablePlan {
     return names;
   }
 
-  /** Whether a table, an index that {@code CREATE INDEX} named, or a key has the name. */
+  /** Whether a table, a view, a sequence, an index that {@code CREATE INDEX} named, or a key has the name. */
   static boolean relationNamed(final Database database, final String name) {
-    if (database.getSchema().existsType(name))
+    if (database.getSchema().existsType(name) || Views.find(database, name) != null || Sequences.named(database, name) != null)
       return true;
     for (final DocumentType type : database.getSchema().getTypes()) {
       // a table that a DROP TABLE set aside until its message ends holds no name (fork issue #339)

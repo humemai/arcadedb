@@ -110,12 +110,6 @@ public record EnumTypes(String name, List<String> labels) {
   public record Use(String table, com.arcadedb.schema.Property property) {
   }
 
-  /** Makes the engine's check of every column of this type say the labels of the definition (the check all languages share). */
-  public void applyToColumns(final Database database) {
-    for (final Use use : columnsOf(database, name))
-      use.property().setRegexp(pattern());
-  }
-
   public int indexOf(final String label) {
     return labels.indexOf(label);
   }

@@ -263,13 +263,13 @@ final class SetOperationPlan implements QueryPlan {
   private void feed(final QueryPlan side, final List<PgType> from, final boolean distinctLater, final Consumer<Object[]> sink) {
     boolean same = true;
     for (int i = 0; i < from.size(); i++)
-      same &= from.get(i) == types.get(i);
+      // arrays of two element types are one type here, so the names are asked too
+      same &= from.get(i) == types.get(i)
+          && (from.get(i) != PgType.ARRAY || side.columns().get(i).typeName().equals(columns.get(i).typeName()));
     final Consumer<Object[]> target = same ? sink : row -> {
       for (int i = 0; i < row.length; i++)
         // a literal beside an array is an array of the same elements
-        row[i] = row[i] != null && from.get(i) == PgType.UNKNOWN && types.get(i) == PgType.ARRAY
-            ? ValueInput.parseArray((String) row[i], ValueInput.elementType(columns.get(i).typeName()))
-            : SetTypes.convert(row[i], from.get(i), types.get(i));
+        row[i] = convert(row[i], from.get(i), side.columns().get(i).typeName(), i);
       sink.accept(row);
     };
     if (distinctLater && side instanceof SetOperationPlan inner && inner.kind == SetOperationStatement.Kind.UNION
@@ -281,6 +281,18 @@ final class SetOperationPlan implements QueryPlan {
           + "query are kept in memory, and those of a window function go to temporary files only when "
           + "arcadedb.postgresql.temporaryFileLimit is not 0 and the data is not encrypted; narrow it with a WHERE condition or a "
           + "LIMIT, or raise the cap with the JVM property " + BuildMemory.CAP_PROPERTY + " (MiB)"), target);
+  }
+
+  /** A value of an operand as a value of column {@code i} of the result. */
+  private Object convert(final Object value, final PgType from, final String fromName, final int i) {
+    final PgType type = types.get(i);
+    if (value == null || type != PgType.ARRAY)
+      return SetTypes.convert(value, from, type);
+    final PgType element = ValueInput.elementType(columns.get(i).typeName());
+    // a literal beside an array is an array of the same elements
+    if (from == PgType.UNKNOWN)
+      return ValueInput.parseArray((String) value, element);
+    return element == null || fromName.equals(columns.get(i).typeName()) ? value : ValueInput.toArray(value, element);
   }
 
   /**

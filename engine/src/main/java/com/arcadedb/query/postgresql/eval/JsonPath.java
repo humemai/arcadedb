@@ -353,12 +353,7 @@ public final class JsonPath {
         while (at < text.length() && Character.isDigit(text.charAt(at)))
           at++;
       }
-      try {
-        return new BigDecimal(text.substring(start, at));
-      } catch (final NumberFormatException e) {
-        at = start;
-        throw syntax();
-      }
+      return Numbers.numeric(text.substring(start, at));
     }
 
     private String string() {

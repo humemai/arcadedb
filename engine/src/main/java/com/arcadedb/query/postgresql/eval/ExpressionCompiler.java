@@ -663,8 +663,20 @@ public final class ExpressionCompiler {
 
   private List<Evaluable> coerceAll(final List<Evaluable> items, final PgType type, final String what) {
     final PgType element = type == PgType.ARRAY ? elementOfArrays(items, what) : null;
+    // an untyped literal beside an enum is a label of that enum
+    final EnumTypes enumType = type != PgType.ENUM ? null : items.stream()
+        .filter(item -> item.type() == PgType.ENUM && !isUnnamedEnum(item)).findFirst()
+        .map(item -> scope.enumType(item.typeName())).orElse(null);
     final List<Evaluable> out = new ArrayList<>(items.size());
     for (final Evaluable item : items) {
+      if (enumType != null && item.type() == PgType.UNKNOWN && item instanceof Evaluable.Constant constant) {
+        inferParameter(constant, PgType.ENUM);
+        final Evaluable label = enumOf(constant, enumType);
+        if (label != null) {
+          out.add(label);
+          continue;
+        }
+      }
       // a literal among arrays is an array of the same elements, as in coalesce(array_agg(id), '{}')
       final Evaluable converted = element != null && item.type() == PgType.UNKNOWN ? arrayOfUntyped(item, element)
           : implicit(item, type);
@@ -4418,7 +4430,7 @@ public final class ExpressionCompiler {
         throw PostgreSQLEvaluationException.unsupported(call.kind().name() + " of type " + type.displayName() + " is not supported");
       final Evaluable[] coerced = coerceAll(all, type, call.kind().name()).toArray(new Evaluable[0]);
       final boolean greatest = call.kind() == Expression.SpecialFunctionKind.GREATEST;
-      return new Evaluable.Node(type, row -> {
+      return new Evaluable.Node(type, branchTypeName(type, List.of(coerced)), row -> {
         Object best = null;
         for (final Evaluable item : coerced) {
           final Object value = item.eval(row);

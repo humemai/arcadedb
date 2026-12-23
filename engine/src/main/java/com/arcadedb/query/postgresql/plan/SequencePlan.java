@@ -239,12 +239,12 @@ public final class SequencePlan {
     return name;
   }
 
-  /** Whether a table, a view, an enum type or any type has the name, or a sequence of a serial column. */
+  /** Whether a relation, an enum type or any type has the name, or a sequence of a serial column. */
   private boolean taken(final Name name) {
     try {
       return catalog.findTable(CreateTablePlan.identifier(name)) != null || database.getSchema().existsType(name.value())
           || Views.find(database, name.value()) != null || EnumTypes.find(database, name.value()) != null
-          || isSerialSequence(name.value());
+          || isSerialSequence(name.value()) || AlterTablePlan.relationNamed(database, name.value());
     } catch (final PostgreSQLAmbiguousIdentifierException severalMatch) {
       return true;
     }

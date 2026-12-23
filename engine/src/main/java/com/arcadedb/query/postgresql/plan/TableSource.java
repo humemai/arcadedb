@@ -53,6 +53,7 @@ import com.arcadedb.query.postgresql.plan.join.RowCounter;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.Property;
+import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.TimeSeriesType;
 import com.arcadedb.schema.Type;
 import com.arcadedb.database.MutableDocument;
@@ -375,7 +376,7 @@ public final class TableSource implements RelationSource {
 
   private TypeIndex rangeIndex(final Column column) {
     final TypeIndex index = table.documentType().getIndexByProperties(column.property());
-    return index != null && index.getType() == com.arcadedb.schema.Schema.INDEX_TYPE.LSM_TREE ? index : null;
+    return index != null && index.getType() == Schema.INDEX_TYPE.LSM_TREE ? index : null;
   }
 
   /** The rows of the table, for the choice of a range. */
@@ -570,7 +571,7 @@ public final class TableSource implements RelationSource {
     final List<IndexedProperties> out = new ArrayList<>();
     final DocumentType type = table.documentType();
     for (final TypeIndex index : type.getAllIndexes(false)) {
-      if (index.getType() != com.arcadedb.schema.Schema.INDEX_TYPE.LSM_TREE)
+      if (index.getType() != Schema.INDEX_TYPE.LSM_TREE)
         continue;
       final List<String> names = index.getPropertyNames();
       boolean known = !names.isEmpty();
@@ -629,15 +630,15 @@ public final class TableSource implements RelationSource {
    */
   private static TypeIndex keyIndex(final DocumentType type, final String property) {
     final TypeIndex index = type.getIndexByProperties(property);
-    return index != null && (index.getType() == com.arcadedb.schema.Schema.INDEX_TYPE.LSM_TREE
-        || index.getType() == com.arcadedb.schema.Schema.INDEX_TYPE.HASH) ? index : null;
+    return index != null && (index.getType() == Schema.INDEX_TYPE.LSM_TREE
+        || index.getType() == Schema.INDEX_TYPE.HASH) ? index : null;
   }
 
   /** The narrowest index that starts with the columns of the lookup, {@code null} when there is none any more. */
   private TypeIndex prefixIndex(final DocumentType type) {
     TypeIndex index = null;
     for (final TypeIndex candidate : type.getAllIndexes(false)) {
-      if (candidate.getType() != com.arcadedb.schema.Schema.INDEX_TYPE.LSM_TREE)
+      if (candidate.getType() != Schema.INDEX_TYPE.LSM_TREE)
         continue;
       final List<String> names = candidate.getPropertyNames();
       boolean starts = names.size() >= prefix.size();
