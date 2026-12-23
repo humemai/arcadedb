@@ -431,17 +431,34 @@ public final class SelectPlan implements QueryPlan {
     }
 
     void add(final Object[] row) {
-      if (wanted == 0 || drops(row))
+      if (addIfFits(row))
         return;
-      // with little memory a sort drops at least a fifth of the rows, so that it is not repeated for every row
-      if (rows.size() >= full || memory != null && rows.size() > wanted + wanted / 4 && !memory.fits(row)) {
-        trim();
-        if (order.compare(row, last) >= 0)
-          return;
-      }
-      if (memory != null)
-        memory.charge(row);
+      // over the cap: refused
+      memory.charge(row);
       rows.add(row);
+    }
+
+    /** Keeps the row, or drops it when it is not wanted; {@code false}, and not kept, when it does not fit the memory. */
+    boolean addIfFits(final Object[] row) {
+      if (wanted == 0 || drops(row))
+        return true;
+      if (rows.size() >= full) {
+        trim();
+        if (drops(row))
+          return true;
+      }
+      if (memory != null && !memory.tryCharge(row, 0)) {
+        // with little memory a sort drops at least a fifth of the rows, so that it is not repeated for every row
+        if (rows.size() <= wanted + wanted / 4)
+          return false;
+        trim();
+        if (drops(row))
+          return true;
+        if (!memory.tryCharge(row, 0))
+          return false;
+      }
+      rows.add(row);
+      return true;
     }
 
     /** Whether the row is certainly not among the wanted ones. */

@@ -155,6 +155,11 @@ public final class BuildMemory {
     return used;
   }
 
+  /** Gives back what was charged since {@link #used} was this, without estimating each row again. */
+  public void releaseTo(final long usedBefore) {
+    used = usedBefore;
+  }
+
   /**
    * Charges one kept row.
    *

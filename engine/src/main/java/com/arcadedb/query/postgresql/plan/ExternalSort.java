@@ -50,6 +50,8 @@ final class ExternalSort implements AutoCloseable {
   private final Comparator<Object[]> order;
   private final long                 wanted;
   private final SelectPlan.FirstRows held;
+  /** What was charged to the memory before this sort. */
+  private final long                 usedBefore;
   /** The runs in the order of their rows. */
   private final List<Run>            runs = new ArrayList<>();
   /** The estimated bytes of the largest row that was written. */
@@ -65,36 +67,29 @@ final class ExternalSort implements AutoCloseable {
     this.memory = memory;
     this.order = order;
     this.wanted = wanted;
+    this.usedBefore = memory.used();
     this.held = new SelectPlan.FirstRows((int) Math.min(wanted, SelectPlan.FirstRows.MOST), memory, order);
   }
 
   void add(final Object[] row) {
-    // a row that is not in the answer needs no room
-    if (wanted == 0 || held.drops(row))
+    if (wanted == 0 || held.addIfFits(row))
       return;
-    if (!memory.fits(row)) {
-      // as FirstRows does: a sort that drops at least a fifth of the rows makes room without a file
-      if (held.rows.size() - wanted > wanted / 4) {
-        held.trim();
-        if (held.drops(row))
-          return;
-      }
-      if (!memory.fits(row) && !held.rows.isEmpty())
-        writeRun();
-    }
+    if (!held.rows.isEmpty())
+      writeRun();
+    // refused when not even one row fits
     held.add(row);
   }
 
   /**
-   * Gives the wanted rows after the first {@code skip} ones, in order, and lets go of each row that it has given: the row and its
-   * charge, so that what takes the rows can charge them to the same memory.
+   * Gives the wanted rows after the first {@code skip} ones, in order, and lets go of each row that it has given. Their charge is
+   * given back first, so that what takes the rows can charge them to the same memory.
    */
   void forEach(final long skip, final Consumer<Object[]> sink) {
     if (runs.isEmpty()) {
       held.trim();
+      memory.releaseTo(usedBefore);
       for (int i = 0; i < held.rows.size(); i++) {
         final Object[] row = held.rows.set(i, null);
-        memory.release(row);
         if (i >= skip)
           sink.accept(row);
       }
