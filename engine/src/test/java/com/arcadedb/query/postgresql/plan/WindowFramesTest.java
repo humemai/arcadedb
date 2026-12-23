@@ -19,6 +19,7 @@
 package com.arcadedb.query.postgresql.plan;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -73,6 +74,190 @@ class WindowFramesTest extends TestHelper {
   private void fails(final String sql, final String sqlState) {
     assertThatThrownBy(() -> run(sql)).as(sql).isInstanceOfSatisfying(PostgreSQLEvaluationException.class,
         e -> assertThat(e.getSqlState()).as(sql + ": " + e.getMessage()).isEqualTo(sqlState));
+  }
+
+  /** The count of each row in the order of {@code id}, as one line. */
+  private String counts(final String orderAndFrame) {
+    return String.join(" ", sorted("SELECT id, count(*) OVER (" + orderAndFrame + ") FROM w").stream().map(r -> r.get(1)).toList());
+  }
+
+  /** Fork issue #644: an offset larger than any partition overflowed, which gave other rows or an internal error. */
+  @Test
+  void offsetsBeyondThePartition() {
+    assertThat(counts("ORDER BY id ROWS BETWEEN CURRENT ROW AND 9223372036854775807 FOLLOWING")).isEqualTo("9 8 7 6 5 4 3 2 1");
+    assertThat(counts("ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 9223372036854775807 PRECEDING"))
+        .isEqualTo("0 0 0 0 0 0 0 0 0");
+    assertThat(counts("ORDER BY k GROUPS BETWEEN CURRENT ROW AND 9223372036854775807 FOLLOWING")).isEqualTo("6 6 4 3 8 2 2 7 9");
+    assertThat(counts("ORDER BY k GROUPS BETWEEN 9223372036854775807 FOLLOWING AND UNBOUNDED FOLLOWING"))
+        .isEqualTo("0 0 0 0 0 0 0 0 0");
+  }
+
+  /** An offset of ROWS or GROUPS is assigned to bigint, so a string literal is read as one and a fraction is rounded. */
+  @Test
+  void offsetsOfRowsAndGroupsAreAssignedToBigint() {
+    assertThat(counts("ORDER BY id ROWS BETWEEN '1' PRECEDING AND CURRENT ROW")).isEqualTo("1 2 2 2 2 2 2 2 2");
+    assertThat(counts("ORDER BY id ROWS BETWEEN 1.5 PRECEDING AND CURRENT ROW")).isEqualTo("1 2 3 3 3 3 3 3 3");
+    assertThat(counts("ORDER BY k GROUPS BETWEEN CURRENT ROW AND 1.4::float8 FOLLOWING")).isEqualTo("3 3 2 3 2 2 2 3 2");
+    fails("SELECT count(*) OVER (ORDER BY id ROWS BETWEEN 'a' PRECEDING AND CURRENT ROW) FROM w", "22P02");
+    fails("SELECT count(*) OVER (ORDER BY id ROWS BETWEEN -0.6 PRECEDING AND CURRENT ROW) FROM w", "22013");
+    fails("SELECT count(*) OVER (ORDER BY id ROWS BETWEEN true PRECEDING AND CURRENT ROW) FROM w", "42804");
+  }
+
+  /** The type of a RANGE offset depends on the type of the ORDER BY column, as the in_range functions of PostgreSQL do. */
+  @Test
+  void offsetsOfRangeFollowTheTypeOfTheOrderKey() {
+    assertThat(counts("ORDER BY k RANGE BETWEEN '10' PRECEDING AND CURRENT ROW")).isEqualTo("5 5 3 2 2 2 2 3 1");
+    assertThat(counts("ORDER BY v RANGE BETWEEN '1.5' PRECEDING AND CURRENT ROW")).isEqualTo("1 2 3 1 1 1 1 1 1");
+    assertThat(counts("ORDER BY v::float8 RANGE BETWEEN 1.5 PRECEDING AND CURRENT ROW")).isEqualTo("1 2 3 1 1 1 1 1 1");
+    for (final String refused : List.of("k RANGE BETWEEN 1.5 PRECEDING AND 1.5 FOLLOWING",
+        "v RANGE BETWEEN 1::float8 PRECEDING AND CURRENT ROW", "k RANGE BETWEEN '1 day'::interval PRECEDING AND CURRENT ROW"))
+      assertThatThrownBy(() -> counts("ORDER BY " + refused)).as(refused).isInstanceOf(PostgreSQLFeatureNotSupportedException.class);
+    fails("SELECT count(*) OVER (ORDER BY k RANGE BETWEEN '1.5' PRECEDING AND CURRENT ROW) FROM w", "22P02");
+    fails("SELECT count(*) OVER (ORDER BY k::smallint RANGE BETWEEN '40000' PRECEDING AND CURRENT ROW) FROM w", "22003");
+    fails("SELECT count(*) OVER (ORDER BY v::float8 RANGE BETWEEN 'NaN'::float8 PRECEDING AND CURRENT ROW) FROM w", "22013");
+  }
+
+  @Test
+  void offsetsAsParameters() {
+    for (final Object one : new Object[] { 1, 1L }) {
+      for (final String frame : List.of("ORDER BY id ROWS BETWEEN $1 PRECEDING AND CURRENT ROW",
+          "ORDER BY id RANGE BETWEEN $1 PRECEDING AND CURRENT ROW")) {
+        final List<String> counts = new ArrayList<>();
+        try (final ResultSet resultSet = database.command("postgresql",
+            "SELECT id, count(*) OVER (" + frame + ") AS c FROM w ORDER BY id", one)) {
+          while (resultSet.hasNext())
+            counts.add(String.valueOf((Object) resultSet.next().getProperty("c")));
+        }
+        assertThat(counts).as(frame + " with " + one.getClass().getSimpleName())
+            .containsExactly("1", "2", "2", "2", "2", "2", "2", "2", "2");
+      }
+    }
+  }
+
+  /** A volatile offset is read once for the statement, also by the calls that share a named window. */
+  @Test
+  void anOffsetIsEvaluatedOnce() {
+    run("CREATE SEQUENCE s");
+    assertThat(sorted("SELECT id, count(*) OVER u, max(id) OVER u FROM w "
+        + "WINDOW u AS (ORDER BY id ROWS BETWEEN nextval('s') PRECEDING AND CURRENT ROW)").stream().map(r -> r.get(1)).toList())
+        .containsExactly("1", "2", "2", "2", "2", "2", "2", "2", "2");
+    assertThat(run("SELECT currval('s')")).containsExactly(row("1"));
+  }
+
+  /** PostgreSQL merges equal windows into one, so their offsets are read once; each expected number is from PostgreSQL 18. */
+  @Test
+  void equalWindowsShareOneReadingOfTheOffset() {
+    run("CREATE SEQUENCE s");
+    final String frame = "(ORDER BY id ROWS BETWEEN nextval('s') PRECEDING AND CURRENT ROW)";
+    // a named window that ORDER BY uses too
+    evaluations(1, "SELECT id, count(*) OVER u FROM w WINDOW u AS " + frame + " ORDER BY max(id) OVER u, id");
+    // two equal inline windows, an inline one equal to a named one, in the select list and in ORDER BY
+    evaluations(1, "SELECT count(*) OVER " + frame + ", max(id) OVER " + frame + " FROM w");
+    evaluations(1, "SELECT count(*) OVER u, max(id) OVER " + frame + " FROM w WINDOW u AS " + frame);
+    evaluations(1, "SELECT count(*) OVER " + frame + " FROM w ORDER BY max(id) OVER " + frame);
+    evaluations(1, "SELECT count(*) OVER (ORDER BY (id) ROWS nextval('s') PRECEDING), "
+        + "max(id) OVER (order by ID rows nextval('s') preceding) FROM w");
+    // a window that copies a named one is equal to another copy of it
+    evaluations(1, "SELECT count(*) OVER v, max(id) OVER (u ROWS nextval('s') PRECEDING) FROM w "
+        + "WINDOW u AS (ORDER BY id), v AS (u ROWS nextval('s') PRECEDING)");
+    // and what PostgreSQL does not merge: two names, and two windows that are written differently
+    evaluations(2, "SELECT count(*) OVER u, max(id) OVER v FROM w WINDOW u AS " + frame + ", v AS " + frame);
+    evaluations(2, "SELECT count(*) OVER (ORDER BY id ROWS nextval('s') PRECEDING), max(id) OVER " + frame + " FROM w");
+    evaluations(2, "SELECT count(*) OVER " + frame + ", max(id) OVER (ORDER BY w.id ROWS BETWEEN nextval('s') PRECEDING "
+        + "AND CURRENT ROW) FROM w");
+  }
+
+  private void evaluations(final int expected, final String sql) {
+    run("ALTER SEQUENCE s RESTART");
+    run(sql);
+    assertThat(run("SELECT currval('s')")).as(sql).containsExactly(row(String.valueOf(expected)));
+  }
+
+  /** A subquery in a frame offset may not read a column of its own query, as PostgreSQL says, also with no row to read. */
+  @Test
+  void aSubqueryOffsetReadsNoColumnOfItsQuery() {
+    run("CREATE TABLE e (id int)");
+    for (final String table : List.of("w", "e w"))
+      for (final String offset : List.of("(SELECT w.id)", "(SELECT id)", "(SELECT x.id FROM w x WHERE x.id = w.id)",
+          "(EXISTS (SELECT 1 FROM w x WHERE x.id = w.id))::int", "(1 IN (SELECT w.id))::int"))
+        fails("SELECT count(*) OVER (ORDER BY id ROWS BETWEEN " + offset + " PRECEDING AND CURRENT ROW) FROM " + table, "42P10");
+    assertThat(counts("ORDER BY id ROWS BETWEEN (SELECT 1) PRECEDING AND CURRENT ROW")).isEqualTo("1 2 2 2 2 2 2 2 2");
+    assertThat(counts("ORDER BY id ROWS BETWEEN (SELECT max(x.id) FROM w x) PRECEDING AND CURRENT ROW"))
+        .isEqualTo("1 2 3 4 5 6 7 8 9");
+    // a column of a query around the one of the window is a constant there
+    for (final String offset : List.of("w.id", "(SELECT w.id)"))
+      assertThat(sorted("SELECT id, (SELECT count(*) OVER (ORDER BY x.id ROWS BETWEEN CURRENT ROW AND " + offset
+          + " FOLLOWING) FROM w x ORDER BY x.id LIMIT 1) FROM w").stream().map(r -> r.get(1)).toList()).as(offset)
+          .containsExactly("2", "3", "4", "5", "6", "7", "8", "9", "9");
+  }
+
+  /** PostgreSQL adds and subtracts a RANGE offset in double for a float key; each expected line is from PostgreSQL 18. */
+  @Test
+  void rangeOverAFloatKeyComputesInDouble() {
+    run("CREATE TABLE f (id int, k float8, r real)");
+    run("INSERT INTO f VALUES (1,0.1,0.1),(2,0.4,0.4)");
+    assertThat(range("f", "k", "BETWEEN 0.3 PRECEDING AND CURRENT ROW")).isEqualTo("1 1");
+    assertThat(range("f", "r", "BETWEEN 0.3 PRECEDING AND CURRENT ROW")).isEqualTo("1 1");
+    assertThat(range("f", "r", "BETWEEN 0.3::real PRECEDING AND CURRENT ROW")).isEqualTo("1 2");
+    assertThat(range("f", "k", "BETWEEN 0.3::numeric PRECEDING AND CURRENT ROW")).isEqualTo("1 1");
+    assertThat(range("f", "k DESC", "BETWEEN 0.3 PRECEDING AND CURRENT ROW")).isEqualTo("2 1");
+    assertThat(range("f", "k", "BETWEEN CURRENT ROW AND 0.3 FOLLOWING")).isEqualTo("2 1");
+
+    run("CREATE TABLE h (id int, k float8)");
+    run("INSERT INTO h VALUES (1,'-infinity'),(2,-1e308),(3,0),(4,1e308),(5,'infinity'),(6,'nan'),(7,'nan'),(8,NULL)");
+    final String huge = "1e308::float8";
+    final String inf = "'infinity'::float8";
+    assertThat(range("h", "k", "BETWEEN 1 PRECEDING AND 1 FOLLOWING")).isEqualTo("1 1 1 1 1 2 2 1");
+    assertThat(range("h", "k", "BETWEEN " + huge + " PRECEDING AND " + huge + " FOLLOWING")).isEqualTo("1 3 3 3 1 2 2 1");
+    assertThat(range("h", "k", "BETWEEN " + inf + " PRECEDING AND CURRENT ROW")).isEqualTo("1 2 3 4 5 2 2 1");
+    assertThat(range("h", "k", "BETWEEN CURRENT ROW AND " + inf + " FOLLOWING")).isEqualTo("5 4 3 2 1 2 2 1");
+    assertThat(range("h", "k", "BETWEEN " + inf + " FOLLOWING AND " + inf + " FOLLOWING")).isEqualTo("5 1 1 1 1 2 2 1");
+    assertThat(range("h", "k DESC", "BETWEEN " + inf + " PRECEDING AND " + inf + " PRECEDING")).isEqualTo("5 1 1 1 1 2 2 1");
+    assertThat(range("h", "k", "BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING")).isEqualTo("8 7 5 5 4 3 3 1");
+    assertThat(range("h", "k", "BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING")).isEqualTo("1 2 2 4 5 7 7 8");
+    assertThat(range("h", "k DESC", "BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING")).isEqualTo("1 2 2 4 5 7 7 8");
+    assertThat(range("h", "k DESC", "BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING")).isEqualTo("8 7 5 5 4 3 3 1");
+    fails("SELECT count(*) OVER (ORDER BY k RANGE BETWEEN 'nan'::float8 PRECEDING AND CURRENT ROW) FROM h", "22013");
+  }
+
+  private String range(final String table, final String order, final String frame) {
+    return String.join(" ", sorted("SELECT id, count(*) OVER (ORDER BY " + order + " RANGE " + frame + ") FROM " + table).stream()
+        .map(r -> r.get(1)).toList());
+  }
+
+  /** As PostgreSQL: the offsets are read before the input, so their errors come before those of the rows. */
+  @Test
+  void offsetsAreReadBeforeTheInput() {
+    final String failing = " FROM w WHERE 1 / (id - id) = 1";
+    fails("SELECT count(*) OVER (ORDER BY id ROWS BETWEEN -1 PRECEDING AND CURRENT ROW)" + failing, "22013");
+    fails("SELECT count(*) OVER (ORDER BY id ROWS BETWEEN NULL PRECEDING AND CURRENT ROW)" + failing, "22004");
+    fails("SELECT count(*) OVER (ORDER BY id ROWS BETWEEN -1 PRECEDING AND CURRENT ROW) FROM w GROUP BY id "
+        + "HAVING 1 / (id - id) = 1", "22013");
+    fails("SELECT count(*) OVER (ORDER BY id ROWS BETWEEN -1 PRECEDING AND CURRENT ROW) FROM w WHERE false", "22013");
+    // a negative RANGE offset is refused only where a key is compared, so the rows fail first
+    fails("SELECT count(*) OVER (ORDER BY id RANGE BETWEEN -1 PRECEDING AND CURRENT ROW)" + failing, "22012");
+    run("CREATE SEQUENCE s");
+    fails("SELECT count(*) OVER (ORDER BY id ROWS BETWEEN nextval('s') PRECEDING AND CURRENT ROW)" + failing, "22012");
+    assertThat(run("SELECT currval('s')")).containsExactly(row("1"));
+  }
+
+  /** As PostgreSQL: lag and lead check the offsets of a frame they do not use, and a table with no row checks them too. */
+  @Test
+  void offsetsAreCheckedWithoutAFrameUser() {
+    run("CREATE TABLE e (id int)");
+    for (final String function : List.of("lag(id)", "lead(id)", "count(*)", "first_value(id)"))
+      for (final String table : List.of("w", "e")) {
+        fails("SELECT " + function + " OVER (ORDER BY id ROWS BETWEEN -1 PRECEDING AND CURRENT ROW) FROM " + table, "22013");
+        fails("SELECT " + function + " OVER (ORDER BY id GROUPS BETWEEN CURRENT ROW AND -1 FOLLOWING) FROM " + table, "22013");
+        fails("SELECT " + function + " OVER (ORDER BY id RANGE BETWEEN NULL PRECEDING AND CURRENT ROW) FROM " + table, "22004");
+      }
+    fails("SELECT lag(id) OVER (ORDER BY id RANGE BETWEEN -1 PRECEDING AND CURRENT ROW) FROM w", "22013");
+    // a negative RANGE offset is refused where a key is compared: not with no row, and not when every key is NULL
+    assertThat(run("SELECT count(*) OVER (ORDER BY id RANGE BETWEEN -1 PRECEDING AND CURRENT ROW) FROM e")).isEmpty();
+    assertThat(counts("ORDER BY nullif(id, id) RANGE BETWEEN -1 PRECEDING AND CURRENT ROW")).isEqualTo("9 9 9 9 9 9 9 9 9");
+    // PostgreSQL drops the frame of the functions that number rows, so their offsets are not read
+    for (final String function : List.of("row_number()", "rank()", "dense_rank()", "percent_rank()", "cume_dist()", "ntile(2)"))
+      assertThat(run("SELECT " + function + " OVER (ORDER BY id ROWS BETWEEN -1 PRECEDING AND CURRENT ROW) FROM w")).hasSize(9);
   }
 
   @Test

@@ -75,6 +75,8 @@ public final class RelationScope implements ExpressionCompiler.Scope {
   private boolean                          subqueryAsked;
   /** A name that two relations of this scope have, which a statement cannot write before a column, {@code null} for none. */
   private final String                     ambiguousRelation;
+  /** The frame mode whose offset this scope compiles, which may read no column of its own, {@code null} for any other scope. */
+  private final Expression.Mode            frameMode;
 
   public RelationScope(final List<RelationSource.Field> fields, final RelationalCatalog catalog) {
     this(fields, catalog, null);
@@ -102,11 +104,13 @@ public final class RelationScope implements ExpressionCompiler.Scope {
    */
   public RelationScope(final List<RelationSource.Field> fields, final RelationalCatalog catalog, final SubqueryPlanner subqueries,
       final List<RelationSource.Output> outputs, final ExpressionCompiler.Scope outer) {
-    this(fields, catalog, subqueries, outputs, outer, null);
+    this(fields, catalog, subqueries, outputs, outer, null, null);
   }
 
   private RelationScope(final List<RelationSource.Field> fields, final RelationalCatalog catalog, final SubqueryPlanner subqueries,
-      final List<RelationSource.Output> outputs, final ExpressionCompiler.Scope outer, final String ambiguousRelation) {
+      final List<RelationSource.Output> outputs, final ExpressionCompiler.Scope outer, final String ambiguousRelation,
+      final Expression.Mode frameMode) {
+    this.frameMode = frameMode;
     this.ambiguousRelation = ambiguousRelation;
     this.fields = List.copyOf(fields);
     this.catalog = catalog;
@@ -176,7 +180,7 @@ public final class RelationScope implements ExpressionCompiler.Scope {
    * columns the expressions compiled with it read, the subqueries inside them included.
    */
   public RelationScope unused() {
-    return new RelationScope(fields, catalog, subqueries, outputs, outer, ambiguousRelation);
+    return new RelationScope(fields, catalog, subqueries, outputs, outer, ambiguousRelation, frameMode);
   }
 
   /**
@@ -185,7 +189,7 @@ public final class RelationScope implements ExpressionCompiler.Scope {
    * is such a column (fork issue #207).
    */
   RelationScope ambiguous(final String relation) {
-    return new RelationScope(fields, catalog, subqueries, outputs, outer, relation);
+    return new RelationScope(fields, catalog, subqueries, outputs, outer, relation, frameMode);
   }
 
   /** What an unqualified name finds among the columns of this query alone. */
@@ -243,14 +247,14 @@ public final class RelationScope implements ExpressionCompiler.Scope {
       throw new PostgreSQLEvaluationException("42P09", "table reference \"" + ambiguousRelation + "\" is ambiguous");
     if (outer == null)
       try {
-        return own(reference);
+        return variable(reference);
       } catch (final PostgreSQLReferenceException notHere) {
         throw wholeRowOr(reference, notHere);
       }
     if (reference.qualifier().isEmpty() && find(reference.column()) == Found.UNLISTED && outer.shows(reference.column()))
       return outer.column(reference);
     try {
-      return own(reference);
+      return variable(reference);
     } catch (final PostgreSQLReferenceException notHere) {
       if (!(reference.qualifier().isEmpty() ? "42703" : "42P01").equals(notHere.getSqlState()))
         throw notHere;
@@ -264,6 +268,22 @@ public final class RelationScope implements ExpressionCompiler.Scope {
         throw "42P01".equals(notThereEither.getSqlState()) ? notHere : notThereEither;
       }
     }
+  }
+
+  /** A column of this scope, which a frame offset may not read. */
+  private Evaluable variable(final Expression.ColumnRef reference) {
+    final Evaluable column = own(reference);
+    if (frameMode != null)
+      throw new PostgreSQLEvaluationException("42P10", "argument of " + frameMode + " must not contain variables");
+    return column;
+  }
+
+  /**
+   * The scope of a frame offset of a window of this query, as PostgreSQL has it: no column of this query may be read there, from
+   * a subquery neither; a column of a query around this one may.
+   */
+  RelationScope frameOffsets(final Expression.Mode mode) {
+    return new RelationScope(fields, catalog, subqueries, outputs, outer, ambiguousRelation, mode);
   }
 
   @Override

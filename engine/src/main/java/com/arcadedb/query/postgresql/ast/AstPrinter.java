@@ -382,7 +382,8 @@ public final class AstPrinter {
         + (item.nulls() == SortItem.Nulls.DEFAULT ? "" : " NULLS " + item.nulls());
   }
 
-  private static String printWindow(final Expression.Window window) {
+  /** What is between the parentheses of {@code OVER (...)}. */
+  public static String printWindow(final Expression.Window window) {
     final List<String> parts = new java.util.ArrayList<>();
     if (!window.partitionBy().isEmpty())
       parts.add("PARTITION BY " + printAll(window.partitionBy()));

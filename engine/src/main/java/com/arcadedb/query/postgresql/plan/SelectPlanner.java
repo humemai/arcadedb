@@ -511,8 +511,8 @@ public class SelectPlanner {
     // window functions: the select list and ORDER BY compile one to a slot after the input row, which the window stage fills;
     // WHERE, GROUP BY and HAVING refuse it (42P20). In a grouping query the input row of the windows is the group row (keys, then
     // aggregates), whose width is known when the statement is compiled, and the windows may read the keys and the aggregates.
-    final WindowScope windowScope = grouping ? new WindowScope(groupingScope, outputCompiler, -1)
-        : new WindowScope(scope, compiler, source.columns().size());
+    final WindowScope windowScope = grouping ? new WindowScope(groupingScope, outputCompiler, -1, scope, parameters)
+        : new WindowScope(scope, compiler, source.columns().size(), scope, parameters);
     final ExpressionCompiler listCompiler = new ExpressionCompiler(windowScope, parameters);
 
     // the select list
@@ -2592,10 +2592,16 @@ public class SelectPlanner {
     private final ExpressionCompiler           input;
     /** The columns of the input row; {@code -1} while the width of a group row is not known (the statement is being compiled). */
     private       int                          width;
+    /** The columns of the {@code FROM} clause, which a frame offset may not read. */
+    private final RelationScope                rows;
+    private final Parameters                   parameters;
     private final List<Expression.FunctionCall> seen  = new ArrayList<>();
     private final List<WindowStage.Call>       calls = new ArrayList<>();
 
-    WindowScope(final ExpressionCompiler.Scope base, final ExpressionCompiler input, final int width) {
+    WindowScope(final ExpressionCompiler.Scope base, final ExpressionCompiler input, final int width, final RelationScope rows,
+        final Parameters parameters) {
+      this.rows = rows;
+      this.parameters = parameters;
       this.base = base;
       this.input = input;
       this.width = width;
@@ -2659,7 +2665,7 @@ public class SelectPlanner {
       if (expression instanceof Expression.FunctionCall call && call.over() != null) {
         int known = seen.indexOf(call);
         if (known < 0) {
-          calls.add(WindowStage.call(call, input));
+          calls.add(WindowStage.call(call, input, rows, parameters));
           seen.add(call);
           known = calls.size() - 1;
         }
