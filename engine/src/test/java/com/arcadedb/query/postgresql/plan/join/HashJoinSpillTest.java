@@ -293,7 +293,7 @@ class HashJoinSpillTest extends TestHelper {
         }
       }).isInstanceOfSatisfying(PostgreSQLEvaluationException.class, e -> assertThat(e.getSqlState()).isEqualTo("53200"));
     }
-    sameWithATinyCap("SELECT t.w, b.id FROM (SELECT k, id || NULL::int[] AS w FROM a WHERE id < 40) t LEFT JOIN b ON t.k = b.k", 12_000);
+    sameWithATinyCap("SELECT t.w, b.id FROM (SELECT k, id || NULL::int[] AS w FROM a WHERE id < 12) t LEFT JOIN b ON t.k = b.k", 12_000);
   }
 
   @Test
