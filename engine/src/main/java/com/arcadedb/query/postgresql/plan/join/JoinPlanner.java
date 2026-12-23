@@ -1133,7 +1133,8 @@ public final class JoinPlanner {
         join.fields().size());
     final JoinSource source = new JoinSource(strategy, join.type, left, right, keys, residual, buildLeft, probe, traversal, capBytes,
         () -> header.get() + " [" + describe(support) + "]" + reason.get(), rightLines, support,
-        warns(join, support) ? warningOf(join, condition.get()) : null, estimated, hidden, merges).withOutputs(join.outputs());
+        warns(join, support) ? warningOf(join, condition.get()) : null, estimated, hidden, merges,
+        parameters.temporaryFiles()).withOutputs(join.outputs());
     if (strategy == JoinSource.Strategy.TRAVERSE || farEnd)
       boundStarts.put(source, start);
     return source;

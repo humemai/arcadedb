@@ -70,6 +70,7 @@ import com.arcadedb.query.postgresql.catalog.TablesSetAside;
 import com.arcadedb.query.postgresql.catalog.EnumTypes;
 import com.arcadedb.query.postgresql.catalog.Views;
 import com.arcadedb.query.postgresql.eval.Parameters;
+import com.arcadedb.query.postgresql.eval.TemporaryFiles;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.postgresql.eval.TransactionClock;
@@ -416,7 +417,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       state.open = false;
       state.failed = false;
     }
-    try {
+    // every answer is complete when this method returns, so nothing reads a temporary file of the statement after it
+    try (final TemporaryFiles files = new TemporaryFiles(database)) {
       final Statement statement = parse(query);
       if (state.failed) {
         if (statement instanceof TransactionStatement transaction && transaction.kind() != TransactionStatement.Kind.BEGIN)
@@ -448,7 +450,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         return made;
       }
       if (statement instanceof CreateTableAsStatement create) {
-        final CreateTableAsPlan plan = new CreateTableAsPlan(database, catalog(), parameters.at(TransactionClock.now(database)),
+        final CreateTableAsPlan plan = new CreateTableAsPlan(database, catalog(), parameters.at(TransactionClock.now(database), files),
             create);
         final PostgreSQLResultSet made = plan.execute();
         if (plan.created() != null && database.isTransactionActive())
@@ -502,7 +504,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         return made;
       }
       if (statement instanceof AlterTableStatement alter) {
-        final AlterTablePlan plan = new AlterTablePlan(database, catalog(), alter, parameters.at(TransactionClock.now(database)));
+        final AlterTablePlan plan = new AlterTablePlan(database, catalog(), alter, parameters.at(TransactionClock.now(database), files));
         final PostgreSQLResultSet changed;
         try {
           changed = plan.execute();
@@ -587,7 +589,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         return new MaintenancePlan(catalog(), maintenance).execute();
       }
       // the time of the transaction, which every clock function and default of the statement answers (fork issue #222)
-      final Parameters timed = parameters.at(TransactionClock.now(database));
+      final Parameters timed = parameters.at(TransactionClock.now(database), files);
       if (statement instanceof DeclareStatement declare)
         return declare(declare, state, timed);
       if (statement instanceof FetchStatement fetch)

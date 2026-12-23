@@ -29,6 +29,7 @@ import com.arcadedb.query.postgresql.eval.Numbers;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.ValueInput;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
+import com.arcadedb.query.postgresql.eval.TemporaryFiles;
 import com.arcadedb.query.postgresql.eval.Text;
 import com.arcadedb.query.postgresql.plan.join.BuildMemory;
 import com.arcadedb.query.sql.executor.ResultInternal;
@@ -115,10 +116,15 @@ public final class SelectPlan implements QueryPlan {
   /** The output columns that are columns of record ids. */
   private final BitSet         recordIds;
 
+  /** Where the joins of this query write, {@code null} for a plan that is not run. */
+  private final TemporaryFiles temporaryFiles;
+
   SelectPlan(final RelationSource source, final Evaluable where, final GroupStage group, final Evaluable having,
       final Evaluable[] outputs, final Evaluable[] extras, final List<PostgreSQLResultSet.Column> columns, final boolean distinct,
       final List<SortKey> sortKeys, final int[] distinctOn, final Evaluable limit, final Evaluable offset,
-      final Supplier<List<String>> steps, final List<String> warnings, final WindowStage windows, final BitSet recordIds) {
+      final Supplier<List<String>> steps, final List<String> warnings, final WindowStage windows, final BitSet recordIds,
+      final TemporaryFiles temporaryFiles) {
+    this.temporaryFiles = temporaryFiles;
     this.distinctOn = distinctOn;
     this.windows = windows;
     this.recordIds = recordIds;
@@ -200,6 +206,18 @@ public final class SelectPlan implements QueryPlan {
    */
   @Override
   public List<Object[]> rows(final BuildMemory memory) {
+    if (temporaryFiles == null)
+      return keptRows(memory);
+    // the answer is a list: a join that a LIMIT stopped reading early gives its files back here
+    final long mark = temporaryFiles.mark();
+    try {
+      return keptRows(memory);
+    } finally {
+      temporaryFiles.releaseSince(mark);
+    }
+  }
+
+  private List<Object[]> keptRows(final BuildMemory memory) {
     final Long limitValue = count(limit, "LIMIT", "2201W");
     final Long offsetValue = count(offset, "OFFSET", "2201X");
     final long skip = offsetValue == null ? 0L : offsetValue;

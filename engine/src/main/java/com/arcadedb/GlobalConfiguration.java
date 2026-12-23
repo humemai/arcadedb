@@ -3707,6 +3707,13 @@ public enum GlobalConfiguration {
       The plan of EXPLAIN lists the same sentence whatever this setting is. Set to false to log nothing. Default is true""",
       Boolean.class, true),
 
+  POSTGRESQL_TEMPORARY_FILE_LIMIT("arcadedb.postgresql.temporaryFileLimit", SCOPE.DATABASE, """
+      Maximum number of MiB that one statement of the postgresql query language writes to temporary files. A hash join whose \
+      smaller side does not fit its memory cap writes the rows of both sides to files in the directory of the database, which \
+      are removed when the statement ends. Every byte written counts, also in a file that is removed before the statement ends. \
+      A statement over the limit answers SQLSTATE 53400. 0 writes no file, and such a join then answers SQLSTATE 53200; a \
+      database with data encryption writes no file either. Default is 10240""", Long.class, 10_240L),
+
   POSTGRESQL_AUTOCOMMIT_RETRIES("arcadedb.postgresql.autocommitRetries", SCOPE.DATABASE, """
       Maximum number of times the PostgreSQL protocol runs an INSERT, UPDATE, or DELETE of the postgresql query language again \
       after a write conflict, when the statement is a transaction of its own (autocommit, and the only statement of its \

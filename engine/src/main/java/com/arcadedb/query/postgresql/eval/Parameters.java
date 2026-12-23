@@ -49,6 +49,8 @@ public final class Parameters {
   private int                        highestReference;
   /** The time of the transaction of the statement, {@code null} when nobody told it. */
   private Instant                    time;
+  /** Where the statement writes what does not fit in memory, {@code null} for a plan that is not run. */
+  private TemporaryFiles             temporaryFiles;
 
   /** A parameter of a described statement whose type nothing has decided yet. */
   public record Untyped(Parameters owner, int index) {
@@ -110,7 +112,20 @@ public final class Parameters {
   public Parameters at(final Instant instant) {
     final Parameters timed = new Parameters(values, present, described);
     timed.time = instant;
+    timed.temporaryFiles = temporaryFiles;
     return timed;
+  }
+
+  /** {@link #at(Instant)} for a statement that is run, which may write to {@code files}; the caller closes them. */
+  public Parameters at(final Instant instant, final TemporaryFiles files) {
+    final Parameters run = at(instant);
+    run.temporaryFiles = files;
+    return run;
+  }
+
+  /** The temporary files of the statement, {@code null} when it has none. */
+  public TemporaryFiles temporaryFiles() {
+    return temporaryFiles;
   }
 
   /** The time that {@code CURRENT_TIMESTAMP} and the like answer for the statement; the clock when nobody told one. */

@@ -28,8 +28,13 @@ import java.time.OffsetDateTime;
 /**
  * The memory cap of the rows a join keeps while it runs: the build side of a hash join and the right side of a nested loop. Each
  * row that is kept is charged an estimate of its size in bytes; when the total goes over the cap the join stops with SQLSTATE
- * {@code 53200} ({@code out_of_memory}) and a hint, and never answers from part of its input. There is no spill to disk in this
- * step: a join that does not fit is refused, the way PostgreSQL refuses when it has no memory left.
+ * {@code 53200} ({@code out_of_memory}) and a hint, and never answers from part of its input.
+ *
+ * <p>A hash join whose build side is over the cap writes both inputs to temporary files by the hash of the key and joins them
+ * in parts (fork issue #699, {@link JoinSource}), so it is refused only when it may not write (the limit of
+ * {@code arcadedb.postgresql.temporaryFileLimit} is 0, or the data is encrypted), when a row holds a value the file cannot
+ * keep, or when the rows of one key alone are over the cap. A nested loop join and the other steps that keep rows do not spill
+ * to disk: over the cap they are refused, the way PostgreSQL refuses when it has no memory left.
  *
  * <p>The cap of a planner made without one is a share of the heap of the JVM, {@link #defaultCapBytes}: a sixteenth of the maximum
  * heap, never under {@link #FLOOR_CAP_BYTES} and never over {@link #CEILING_CAP_BYTES}, or the number of MiB in the JVM property
@@ -97,7 +102,9 @@ public final class BuildMemory {
 
   /** The cap of one join. */
   public BuildMemory(final long capBytes) {
-    this(capBytes, "a join", "the join does not spill to disk; narrow the smaller side with a WHERE condition on its own columns, "
+    this(capBytes, "a join", "a nested loop join does not spill to disk, and a hash join writes to temporary files only when "
+        + "arcadedb.postgresql.temporaryFileLimit is over 0, the data is not encrypted, the file can keep the values of its rows, "
+        + "and the rows of one key fit; narrow the smaller side with a WHERE condition on its own columns, "
         + "join on a column that has an index, or raise the cap with the JVM property " + CAP_PROPERTY + " (MiB)");
   }
 
@@ -130,6 +137,18 @@ public final class BuildMemory {
     chargeBytes(sizeOf(row));
   }
 
+  /**
+   * Charges one kept row, and {@code extra} bytes with it, when that stays within the cap; else charges nothing, for a step
+   * that can do something other than stop.
+   */
+  boolean tryCharge(final Object[] row, final long extra) {
+    final long total = used + sizeOf(row) + extra;
+    if (total > cap)
+      return false;
+    used = total;
+    return true;
+  }
+
   /** Whether the row can be charged without going over the cap. */
   public boolean fits(final Object[] row) {
     return used + sizeOf(row) <= cap;
@@ -148,8 +167,17 @@ public final class BuildMemory {
   public void chargeBytes(final long bytes) {
     used += bytes;
     if (used > cap)
-      throw new PostgreSQLEvaluationException("53200",
-          "out of memory: " + holder + " holds more than " + cap + " bytes of rows in memory (estimated). Hint: " + hint);
+      refuse();
+  }
+
+  /**
+   * Stops the statement: the rows are over the cap and the step cannot do without keeping them.
+   *
+   * @throws PostgreSQLEvaluationException with SQLSTATE {@code 53200}, always
+   */
+  void refuse() {
+    throw new PostgreSQLEvaluationException("53200",
+        "out of memory: " + holder + " holds more than " + cap + " bytes of rows in memory (estimated). Hint: " + hint);
   }
 
   /** The estimated size in bytes of one row, with the share of the hash table entry that holds it. */
