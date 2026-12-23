@@ -425,13 +425,7 @@ public final class JoinPlanner {
   public static Evaluable allOf(final List<Evaluable> conditions) {
     if (conditions.size() == 1)
       return conditions.get(0);
-    final Evaluable[] all = conditions.toArray(new Evaluable[0]);
-    return new Evaluable.Node(PgType.BOOL, row -> {
-      for (final Evaluable condition : all)
-        if (!Boolean.TRUE.equals(condition.eval(row)))
-          return Boolean.FALSE;
-      return Boolean.TRUE;
-    }, all);
+    return new Evaluable.All(conditions.toArray(new Evaluable[0]));
   }
 
   // ---- the tree ----
@@ -862,7 +856,18 @@ public final class JoinPlanner {
           conditionOf(join, placement.matching(), "JOIN/ON"), join.type == TableReference.JoinType.LEFT, join.fields(),
           join.outputs()), placement.above());
     final RelationSource right = withRemaining(join.right, build(join.right, placement.toRight()));
-    return new Built(joinSource(join, left, right, placement.matching()), placement.above());
+    final RelationSource joined = joinSource(join, left, right, placement.matching());
+    if (join.type == TableReference.JoinType.INNER && joined instanceof JoinSource source && source.readsRightByRow()) {
+      // an EXISTS on the right side would be an expression there, which keeps its rows in memory: above the join it is a step that
+      // can write them to files (fork issue #716)
+      final List<Conjunct> pushed = new ArrayList<>();
+      final List<Conjunct> above = new ArrayList<>(placement.above());
+      for (final Conjunct term : placement.toRight())
+        (Pushdown.isExists(term.expression()) ? above : pushed).add(term);
+      if (pushed.size() < placement.toRight().size())
+        return new Built(joinSource(join, left, withRemaining(join.right, build(join.right, pushed)), placement.matching()), above);
+    }
+    return new Built(joined, placement.above());
   }
 
   /** The terms compiled over the rows of a node, as one condition, {@code null} for no term. */

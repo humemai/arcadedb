@@ -100,6 +100,54 @@ public interface Evaluable {
   }
 
   /**
+   * {@code left AND right}, three-valued: a false left operand needs no right one. A class of its own so that a filter can take the
+   * semi joins of a condition out of it ({@link SemiJoin}).
+   */
+  record And(Evaluable left, Evaluable right) implements Evaluable {
+    @Override
+    public PgType type() {
+      return PgType.BOOL;
+    }
+
+    @Override
+    public Object eval(final Object[] row) {
+      final Boolean a = (Boolean) left.eval(row);
+      if (Boolean.FALSE.equals(a))
+        return a;
+      return Logic.and(a, (Boolean) right.eval(row));
+    }
+
+    @Override
+    public boolean isConstant() {
+      return left.isConstant() && right.isConstant();
+    }
+  }
+
+  /** Whether every term is true; the terms after the first that is not are not evaluated. For the conditions of a filter. */
+  record All(Evaluable[] terms) implements Evaluable {
+    @Override
+    public PgType type() {
+      return PgType.BOOL;
+    }
+
+    @Override
+    public Object eval(final Object[] row) {
+      for (final Evaluable term : terms)
+        if (!Boolean.TRUE.equals(term.eval(row)))
+          return Boolean.FALSE;
+      return Boolean.TRUE;
+    }
+
+    @Override
+    public boolean isConstant() {
+      for (final Evaluable term : terms)
+        if (!term.isConstant())
+          return false;
+      return true;
+    }
+  }
+
+  /**
    * An operation over inputs. It is constant when every input is, so the planner can evaluate it once.
    */
   final class Node implements Evaluable {

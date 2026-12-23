@@ -21,13 +21,13 @@ package com.arcadedb.query.postgresql.plan.join;
 import com.arcadedb.query.postgresql.ast.AstPrinter;
 import com.arcadedb.query.postgresql.ast.Expression;
 import com.arcadedb.query.postgresql.eval.Evaluable;
+import com.arcadedb.query.postgresql.eval.SemiJoin;
 import com.arcadedb.query.postgresql.plan.RelationSource;
 
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Iterator;
 import java.util.List;
-import java.util.NoSuchElementException;
 import java.util.StringJoiner;
 import java.util.function.Supplier;
 
@@ -91,6 +91,7 @@ public final class FilteredSource implements RelationSource {
   @Override
   public Supplier<List<String>> planLines() {
     final Supplier<List<String>> below = inner.planLines();
+    final List<SemiJoin> joins = SemiJoin.Parts.of(condition).joins();
     final Collection<String> pushedTo = relations;
     final List<Expression> pushed = terms;
     return () -> {
@@ -99,34 +100,14 @@ public final class FilteredSource implements RelationSource {
       for (final Expression term : pushed)
         text.add(AstPrinter.print(term));
       lines.add("FILTER pushed to " + String.join(", ", pushedTo) + ": " + text);
+      for (final SemiJoin join : joins)
+        lines.add(join.planLine());
       return lines;
     };
   }
 
   @Override
   public Iterator<Object[]> open() {
-    final Iterator<Object[]> rows = inner.open();
-    return new Iterator<>() {
-      private Object[] next;
-
-      @Override
-      public boolean hasNext() {
-        while (next == null && rows.hasNext()) {
-          final Object[] candidate = rows.next();
-          if (Boolean.TRUE.equals(condition.eval(candidate)))
-            next = candidate;
-        }
-        return next != null;
-      }
-
-      @Override
-      public Object[] next() {
-        if (!hasNext())
-          throw new NoSuchElementException();
-        final Object[] result = next;
-        next = null;
-        return result;
-      }
-    };
+    return SemiJoin.filtered(inner.open(), condition);
   }
 }

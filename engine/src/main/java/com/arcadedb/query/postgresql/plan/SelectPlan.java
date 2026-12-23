@@ -30,6 +30,7 @@ import com.arcadedb.query.postgresql.eval.Numbers;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.ValueInput;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
+import com.arcadedb.query.postgresql.eval.SemiJoin;
 import com.arcadedb.query.postgresql.eval.TemporaryFiles;
 import com.arcadedb.query.postgresql.eval.Text;
 import com.arcadedb.query.postgresql.plan.join.BuildMemory;
@@ -164,7 +165,14 @@ public final class SelectPlan implements QueryPlan {
   /** The lines of the plan, the way the source reads first. */
   @Override
   public List<String> steps() {
-    return List.copyOf(steps.get());
+    final List<String> lines = new ArrayList<>(steps.get());
+    if (where != null) {
+      // the joins of EXISTS run after the other terms of WHERE
+      int at = lines.indexOf("FILTER WHERE") + 1;
+      for (final SemiJoin join : SemiJoin.Parts.of(where).joins())
+        lines.add(at++, join.planLine());
+    }
+    return List.copyOf(lines);
   }
 
   /**
@@ -526,7 +534,7 @@ public final class SelectPlan implements QueryPlan {
     final WindowStage.Offsets[] offsets = windows == null ? null : windows.readOffsets();
     Iterator<Object[]> rows = source.open();
     if (where != null)
-      rows = filter(rows, where);
+      rows = SemiJoin.filtered(rows, where);
     if (group != null)
       rows = group.groups(rows, having, temporaryFiles);
     if (windows == null)
@@ -555,31 +563,6 @@ public final class SelectPlan implements QueryPlan {
         if (memory != null)
           memory.charge(row);
         return row;
-      }
-    };
-  }
-
-  private static Iterator<Object[]> filter(final Iterator<Object[]> rows, final Evaluable condition) {
-    return new Iterator<>() {
-      private Object[] next;
-
-      @Override
-      public boolean hasNext() {
-        while (next == null && rows.hasNext()) {
-          final Object[] candidate = rows.next();
-          if (Boolean.TRUE.equals(condition.eval(candidate)))
-            next = candidate;
-        }
-        return next != null;
-      }
-
-      @Override
-      public Object[] next() {
-        if (!hasNext())
-          throw new NoSuchElementException();
-        final Object[] result = next;
-        next = null;
-        return result;
       }
     };
   }

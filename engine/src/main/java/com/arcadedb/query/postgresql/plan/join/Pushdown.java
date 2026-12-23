@@ -146,9 +146,10 @@ public final class Pushdown {
         toLeft.add(term);
       else if (inner && term.within(right))
         toRight.add(term);
-      else if (inner)
+      else if (inner && !isExists(term.expression()))
         matching.add(term);
       else
+        // a LEFT join keeps the term above; so does an inner join an EXISTS, which the filter there can run as a join (fork issue #716)
         above.add(term);
     }
     for (final Conjunct term : on) {
@@ -160,6 +161,12 @@ public final class Pushdown {
         matching.add(term);
     }
     return new Placement(toLeft, toRight, matching, above);
+  }
+
+  /** Whether a term is an {@code EXISTS}, with any number of {@code NOT} before it. */
+  static boolean isExists(final Expression expression) {
+    return expression instanceof Expression.Exists
+        || expression instanceof Expression.UnaryOp op && op.operator() == Expression.UnaryOperator.NOT && isExists(op.operand());
   }
 
   /** The top level {@code AND} terms of a condition, left to right. */

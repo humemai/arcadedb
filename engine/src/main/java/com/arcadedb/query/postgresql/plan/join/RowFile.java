@@ -238,6 +238,12 @@ public final class RowFile implements AutoCloseable {
     };
   }
 
+  /** As {@link TemporaryFiles.TemporaryFile#unkeep()}. */
+  void unkeep() {
+    if (file != null)
+      file.unkeep();
+  }
+
   @Override
   public void close() {
     out = null;

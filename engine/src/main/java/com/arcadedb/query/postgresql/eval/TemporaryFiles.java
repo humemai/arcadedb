@@ -167,7 +167,7 @@ public final class TemporaryFiles implements AutoCloseable {
     private final Path        path;
     private final FileChannel channel;
     private final long        number;
-    private final boolean     kept;
+    private boolean           kept;
     private long              size;
 
     private TemporaryFile(final Path path, final FileChannel channel, final long number, final boolean kept) {
@@ -179,6 +179,11 @@ public final class TemporaryFiles implements AutoCloseable {
 
     public long size() {
       return size;
+    }
+
+    /** From now on a {@link #releaseSince(long)} closes the file, as one made with {@code create(false)}. */
+    public void unkeep() {
+      kept = false;
     }
 
     public void append(final byte[] bytes, final int offset, final int length) {
