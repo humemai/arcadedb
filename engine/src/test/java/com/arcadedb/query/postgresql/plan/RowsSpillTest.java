@@ -208,6 +208,12 @@ class RowsSpillTest extends TestHelper {
     for (final String sql : new String[] { "SELECT * FROM (" + wide + ") d", "SELECT * FROM (" + wide + ") d ORDER BY w",
         "SELECT DISTINCT w FROM (" + wide + ") d", "SELECT w, count(*) OVER () FROM (" + wide + ") d LIMIT 1" })
       refused(sql, SMALL, "53200", "the answer of a query over rows in temporary files holds more than");
+    // the files are written while the rows of the answer are read
+    final String lateral = "SELECT o.x, l.w%s FROM generate_series(1, 200) o(x), LATERAL (SELECT w FROM (SELECT repeat('x', 100000) || y "
+        + "AS w, y FROM generate_series(1, 20) y) d WHERE d.y <= 3 AND o.x > 0) l%s";
+    refused(lateral.formatted("", ""), SMALL, "53200", "the answer of a query over rows in temporary files holds more than");
+    refused(lateral.formatted(", count(*) OVER ()", ""), SMALL, "53200", "the answer of a query over rows in temporary files holds more than");
+    refused(lateral.formatted("", " ORDER BY 1 LIMIT 500"), SMALL, "53200", "the answer of a query over rows in temporary files holds more than");
     // what is not kept does not count
     assertThat(run("SELECT w FROM (" + wide + ") d ORDER BY w LIMIT 3", SMALL).rows).hasSize(3);
     assertThat(run("SELECT count(*) FROM (" + wide + " UNION ALL " + wide + ") d", SMALL).rows).containsExactly("[1000]|");
@@ -248,7 +254,7 @@ class RowsSpillTest extends TestHelper {
   void twoOperandsThatEachFit() {
     final String half = "SELECT DISTINCT id FROM a WHERE id < 35";
     assertThat(run(half + " UNION ALL " + half, TINY).rows).hasSize(70);
-    refused("SELECT DISTINCT id FROM a UNION ALL " + half, TINY, "53200", "a UNION set operation holds more than");
+    refused("SELECT DISTINCT id FROM a UNION ALL " + half, TINY, "53200", "an operand of a UNION set operation holds more than");
   }
 
   /** What an aggregate collects from rows in files has the limit of an answer, and only its different values count with DISTINCT. */
@@ -261,6 +267,10 @@ class RowsSpillTest extends TestHelper {
     // lists that fit one by one are an answer that does not
     refused("SELECT array_agg(w) FROM " + wide + " GROUP BY x", SMALL, "53200", "holds more than");
     assertThat(run("SELECT max(w), count(*) FROM " + wide, SMALL).rows).hasSize(1);
+    // without files there is no new limit
+    final Run plain = run("SELECT count(DISTINCT repeat('x', 100000) || x) FROM generate_series(1, 500) x", SMALL);
+    assertThat(plain.rows).containsExactly("[500]|");
+    assertThat(plain.written).isZero();
     assertThat(run("SELECT count(DISTINCT left(w, 50000)) FROM " + wide + ", generate_series(1, 5)", SMALL).rows).containsExactly("[1]|");
   }
 

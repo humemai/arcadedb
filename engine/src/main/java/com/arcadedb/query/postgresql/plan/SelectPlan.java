@@ -285,7 +285,7 @@ public final class SelectPlan implements QueryPlan {
     final Iterator<Object[]> input = cap > 0 ? inputRows() : Collections.emptyIterator();
     // the groups that a GROUP BY read back from files would not fit its memory, so the answer that keeps them has a limit too
     // and so has one over the rows of a derived table, a WITH query, or a set operation that are in files
-    final BuildMemory memory = given != null ? given
+    BuildMemory memory = given != null ? given
         : input instanceof GroupStage.Grouping ? group.answerMemory() : answerOfWrittenRows();
     // DISTINCT ON takes the first row of each key after the sort, so it needs them all
     final FirstRows first = sorted && distinctOn.length == 0 && wanted <= FirstRows.MOST
@@ -296,6 +296,12 @@ public final class SelectPlan implements QueryPlan {
       final Set<List<Object>> seen = distinct ? new HashSet<>() : null;
       while (input.hasNext()) {
         final Object[] out = project(input.next());
+        // the first files can be written while the rows are read: by a LATERAL item, or by a subquery of the select list
+        if (memory == null) {
+          memory = answerOfWrittenRows();
+          if (first != null && !distinct)
+            first.memory = memory;
+        }
         if (seen != null && !seen.add(distinctKey(out, outputs.length)))
           continue;
         // the values of every different row stay in the set of DISTINCT, so a row that the limit drops stays charged there
@@ -353,7 +359,7 @@ public final class SelectPlan implements QueryPlan {
     private final List<Object[]> rows = new ArrayList<>();
     private final int            wanted;
     private final int            full;
-    private final BuildMemory    memory;
+    private BuildMemory          memory;
     private final Comparator<Object[]> order;
     /** The last wanted row at the time of the last sort, {@code null} before it: a row that is not before it is not in the answer. */
     private Object[]             last;
@@ -423,15 +429,16 @@ public final class SelectPlan implements QueryPlan {
       rows = group.groups(rows, having, temporaryFiles);
     // the windows keep every row they are given
     if (windows != null) {
-      final BuildMemory kept = rows instanceof GroupStage.Grouping ? group.answerMemory() : answerOfWrittenRows();
-      if (kept != null)
-        rows = charged(rows, kept);
+      rows = charged(rows, rows instanceof GroupStage.Grouping ? group.answerMemory() : null);
     }
     return windows == null ? rows : windows.apply(rows, offsets).iterator();
   }
 
-  private static Iterator<Object[]> charged(final Iterator<Object[]> rows, final BuildMemory memory) {
+  /** @param given what the rows are charged to, {@code null} for the memory of an answer once rows were written to files */
+  private Iterator<Object[]> charged(final Iterator<Object[]> rows, final BuildMemory given) {
     return new Iterator<>() {
+      private BuildMemory memory = given;
+
       @Override
       public boolean hasNext() {
         return rows.hasNext();
@@ -440,7 +447,10 @@ public final class SelectPlan implements QueryPlan {
       @Override
       public Object[] next() {
         final Object[] row = rows.next();
-        memory.charge(row);
+        if (memory == null)
+          memory = answerOfWrittenRows();
+        if (memory != null)
+          memory.charge(row);
         return row;
       }
     };
@@ -514,7 +524,8 @@ public final class SelectPlan implements QueryPlan {
    * Groups the rows by the key expressions and computes the aggregates: a group row is the keys, then the aggregates. A group is
    * kept in memory until the input ends, so each new group of a {@code GROUP BY} is charged to a {@link BuildMemory} under the
    * same cap as a join. What the groups collect as they grow (the values of a {@code DISTINCT} aggregate, the text of
-   * {@code string_agg}) does not go to files: it has the limit of an answer, {@link BuildMemory#ofAnswer}.
+   * {@code string_agg}) does not go to files: once the statement has written files, it has the limit of an answer,
+   * {@link BuildMemory#ofAnswer}, and before that none.
    *
    * <p>Over the cap (fork issue #699) no new group is kept: the input rows of the other groups go to files by the hash of the
    * key, and each file is then grouped alone, and split again when it is still too large. A group is therefore either kept or in
@@ -665,8 +676,12 @@ public final class SelectPlan implements QueryPlan {
           groups.add(new LinkedHashMap<>());
         final BuildMemory memory = newMemory();
         final BuildMemory collected = BuildMemory.ofAnswer(capBytes, "an aggregate that collects values, such as array_agg, string_agg, "
-            + "or one with DISTINCT,", "the values are kept in memory until their group is complete; narrow the input with a WHERE "
-            + "condition, or raise the cap with the JVM property " + BuildMemory.CAP_PROPERTY + " (MiB)");
+            + "or one with DISTINCT,", "the values are kept in memory; narrow the input with a WHERE condition, or raise the cap with the "
+            + "JVM property " + BuildMemory.CAP_PROPERTY + " (MiB)");
+        collected.whenFull(() -> {
+          if (files != null && files.written() > 0)
+            collected.refuse();
+        });
         final List<Group> made = new ArrayList<>();
         final OrderedRows ordered = new OrderedRows(made, 0, memory);
         if (files != null) {

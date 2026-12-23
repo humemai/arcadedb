@@ -261,8 +261,10 @@ final class SetOperationPlan implements QueryPlan {
         && inner.sortKeys.isEmpty() && inner.limit == null && inner.offset == null)
       inner.concatenate(true, target);
     else
-      // an operand that needs all of its rows first charges them to this
-      side.forEachRow(newMemory(), target);
+      // the memory is for an operand that needs all of its rows first
+      side.forEachRow(new BuildMemory(capBytes, "an operand of a " + kind + " set operation", "the rows of an operand with DISTINCT, "
+          + "ORDER BY, or a window are kept in memory and do not spill to disk; narrow it with a WHERE condition or a LIMIT, or raise "
+          + "the cap with the JVM property " + BuildMemory.CAP_PROPERTY + " (MiB)"), target);
   }
 
   /**

@@ -135,7 +135,7 @@ public final class BuildMemory {
    * temporary files: four times the cap, at least {@link #FLOOR_CAP_BYTES}, which is up to a quarter of the heap.
    */
   public static BuildMemory ofAnswer(final long capBytes, final String holder, final String hint) {
-    return new BuildMemory(Math.max(FLOOR_CAP_BYTES, 4 * capBytes), holder, hint);
+    return new BuildMemory(Math.max(FLOOR_CAP_BYTES, 4 * Math.min(capBytes, Long.MAX_VALUE / 4)), holder, hint);
   }
 
   /**
@@ -254,7 +254,13 @@ public final class BuildMemory {
       return 16 + bytes.length;
     if (value instanceof float[] vector)
       return 16 + 4L * vector.length;
-    // another array is read as a list of numbers
+    if (value instanceof Object[] array) {
+      long bytes = 40;
+      for (final Object item : array)
+        bytes += 8 + sizeOf(item);
+      return bytes;
+    }
+    // an array of numbers is read as a list of them
     if (value.getClass().isArray())
       return 40 + 80L * Array.getLength(value);
     return 256;
