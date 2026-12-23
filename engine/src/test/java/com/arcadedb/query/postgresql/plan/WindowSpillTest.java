@@ -279,7 +279,7 @@ class WindowSpillTest extends TestHelper {
         // the same rows are behind all three: they count once
         "lag(x, 150) OVER w + lag(-x, 149) OVER w + lag(x * 2, 150) OVER w",
         // the values of the calls are not kept with them
-        "length(lag(w || 'a', 150) OVER w || max(w || 'b') OVER w)" }) {
+        "length(lag(w || 'a', 150) OVER w || lag(w || 'b', 150) OVER w || lag(w || 'c', 150) OVER w)" }) {
       final Run run = run(numbers.formatted(call), SMALL);
       assertThat(run.rows).as(call).isEqualTo(run(numbers.formatted(call), LARGE).rows);
       assertThat(run.written).as(call).isPositive();

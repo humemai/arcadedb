@@ -480,8 +480,8 @@ final class WindowStage {
   private static BuildMemory partitionMemory(final long capBytes) {
     return BuildMemory.ofAnswer(capBytes, "one partition of a window function", "the rows of a partition are kept in memory, "
         + "unless every function over the window is row_number, rank, dense_rank, lag with a constant offset of 0 or more, or an "
-        + "aggregate with the default frame or ROWS UNBOUNDED PRECEDING, and no key of PARTITION BY is jsonb, bytea, a vector, or an "
-        + "array; "
+        + "aggregate with the default frame or ROWS UNBOUNDED PRECEDING, and no key of PARTITION BY is jsonb, jsonpath, "
+        + "bytea, a vector, or an array; "
         + "use a PARTITION BY with smaller partitions, narrow the query with a WHERE "
         + "condition, or raise the cap with the JVM property " + BuildMemory.CAP_PROPERTY + " (MiB)");
   }
@@ -742,7 +742,7 @@ final class WindowStage {
       final Object[] input = mostBehind > 0 ? Arrays.copyOf(row, width) : null;
       if (input != null) {
         if (charged.size() == mostBehind)
-          behindMemory.releaseTo(behindMemory.used() - BuildMemory.sizeOf(charged.removeFirst()));
+          behindMemory.release(charged.removeFirst());
         behindMemory.charge(input);
         charged.addLast(input);
       }
