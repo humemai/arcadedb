@@ -459,7 +459,7 @@ final class ToChar {
 
   // ---- numbers ----
 
-  private enum Kind {DIGIT, ZERO, POINT, COMMA, SIGN, MINUS, PLUS, PLUS_MINUS, TEXT}
+  private enum Kind {DIGIT, ZERO, POINT, COMMA, MINUS, PLUS, PLUS_MINUS, TEXT}
 
   private record Token(Kind kind, String text) {
   }
@@ -468,25 +468,34 @@ final class ToChar {
   private static final String[] REFUSED_NUMBER_PATTERNS = { "PR", "RN", "SP", "TH", "B", "C", "E", "L", "V" };
 
   /**
-   * The text of a number in the pattern {@code format}, as PostgreSQL's {@code NUM_processor} writes it: {@code 9} a digit or a
-   * blank, {@code 0} a digit or a zero, {@code .} and {@code D} the decimal point, {@code ,} and {@code G} a group separator,
-   * {@code S}, {@code MI}, {@code PL}, and {@code SG} the sign, {@code FM} without the blanks and the trailing zeros.
+   * A pattern of a number as PostgreSQL's {@code NUMDesc_prepare} reads it: the places before and after the decimal point, the
+   * places from the first to the last {@code 0}, and the signs that it asks for.
    */
-  static String number(final Object value, final PgType type, final String format) {
-    final List<Token> tokens = new ArrayList<>();
-    boolean fill = false;
-    boolean point = false;
-    boolean anyDigit = false;
-    int pre = 0;
-    int post = 0;
-    int zeroStart = -1;
-    int zeroEnd = 0;
-    boolean leadingSign = false;
-    boolean trailingSign = false;
-    boolean minus = false;
-    boolean plus = false;
+  private static final class NumberPattern {
+    private final List<Token> tokens = new ArrayList<>();
+    private int     pre;
+    private int     post;
+    /** The place, counted from 1, of the first {@code 0} in front of the point; 0 when there is none. */
+    private int     zeroStart;
+    private int     zeroEnd;
+    private boolean point;
+    private boolean fill;
+    private boolean minus;
+    private boolean plus;
+    /** Whether the pattern has an {@code S}, whether it stands in front of the point, and the digits before it. */
+    private boolean localSign;
+    private boolean signInFront;
+    private int     placesBeforeSign;
+  }
+
+  /**
+   * PostgreSQL's {@code parse_format} of a number pattern. Text in double quotes is copied, and a backslash in it quotes the next
+   * character; outside double quotes a backslash is left out only in front of a double quote.
+   */
+  private static NumberPattern parseNumber(final String format) {
+    final NumberPattern pattern = new NumberPattern();
     for (int i = 0; i < format.length(); ) {
-      final char c = format.charAt(i);
+      char c = format.charAt(i);
       if (c == '"') {
         final StringBuilder text = new StringBuilder();
         for (i++; i < format.length() && format.charAt(i) != '"'; i++) {
@@ -495,19 +504,21 @@ final class ToChar {
           text.append(format.charAt(i));
         }
         i++;
-        tokens.add(new Token(Kind.TEXT, text.toString()));
+        pattern.tokens.add(new Token(Kind.TEXT, text.toString()));
         continue;
       }
       if (word(format, i, "FM")) {
-        fill = true;
+        pattern.fill = true;
         i += 2;
         continue;
       }
       if (word(format, i, "MI") || word(format, i, "PL") || word(format, i, "SG")) {
         final String sign = format.substring(i, i + 2).toUpperCase(Locale.ROOT);
-        minus |= !sign.equals("PL");
-        plus |= !sign.equals("MI");
-        tokens.add(new Token(sign.equals("MI") ? Kind.MINUS : sign.equals("PL") ? Kind.PLUS : Kind.PLUS_MINUS, sign));
+        if (pattern.localSign)
+          throw new PostgreSQLEvaluationException("42601", "cannot use \"S\" and \"" + sign + "\" together");
+        pattern.minus |= !sign.equals("PL");
+        pattern.plus |= !sign.equals("MI");
+        pattern.tokens.add(new Token(sign.equals("MI") ? Kind.MINUS : sign.equals("PL") ? Kind.PLUS : Kind.PLUS_MINUS, sign));
         i += 2;
         continue;
       }
@@ -517,172 +528,178 @@ final class ToChar {
               + " of to_char of a number is not supported by the postgresql language. Write the number with 9, 0, D, G, S, or MI,"
               + " and other text in double quotes");
       switch (c) {
-      case '9', '0' -> {
-        if (c == '0') {
-          if (!point && zeroStart < 0)
-            zeroStart = pre;
-          zeroEnd = pre + post + 1;
-        }
-        if (point)
-          post++;
+      case '9' -> {
+        if (pattern.point)
+          pattern.post++;
         else
-          pre++;
-        anyDigit = true;
-        tokens.add(new Token(c == '0' ? Kind.ZERO : Kind.DIGIT, null));
+          pattern.pre++;
+        pattern.tokens.add(new Token(Kind.DIGIT, null));
+      }
+      case '0' -> {
+        if (pattern.zeroStart == 0 && !pattern.point)
+          pattern.zeroStart = pattern.pre + 1;
+        if (pattern.point)
+          pattern.post++;
+        else
+          pattern.pre++;
+        pattern.zeroEnd = pattern.pre + pattern.post;
+        pattern.tokens.add(new Token(Kind.ZERO, null));
       }
       case '.', 'D', 'd' -> {
-        if (point)
+        if (pattern.point)
           throw new PostgreSQLEvaluationException("42601", "multiple decimal points");
-        point = true;
-        tokens.add(new Token(Kind.POINT, null));
+        pattern.point = true;
+        pattern.tokens.add(new Token(Kind.POINT, null));
       }
-      case ',', 'G', 'g' -> tokens.add(new Token(Kind.COMMA, null));
+      case ',', 'G', 'g' -> pattern.tokens.add(new Token(Kind.COMMA, null));
       case 'S', 's' -> {
-        if (anyDigit)
-          trailingSign = true;
-        else
-          leadingSign = true;
-        tokens.add(new Token(Kind.SIGN, null));
+        if (pattern.localSign)
+          throw new PostgreSQLEvaluationException("42601", "cannot use \"S\" twice");
+        if (pattern.plus || pattern.minus)
+          throw new PostgreSQLEvaluationException("42601", "cannot use \"S\" and \"PL\"/\"MI\"/\"SG\"/\"PR\" together");
+        // the sign is written with the digits, so S has no token of its own
+        pattern.localSign = true;
+        pattern.signInFront = !pattern.point;
+        pattern.placesBeforeSign = pattern.pre;
       }
-      default -> tokens.add(new Token(Kind.TEXT, String.valueOf(c)));
+      default -> {
+        if (c == '\\' && i + 1 < format.length() && format.charAt(i + 1) == '"')
+          c = format.charAt(++i);
+        pattern.tokens.add(new Token(Kind.TEXT, String.valueOf(c)));
+      }
       }
       i++;
     }
+    return pattern;
+  }
 
-    // a float has at most 15 significant digits (6 for a real): the digits of the pattern after those are no places at all, and
-    // with none left the point goes too, as NUM_processor writes it
-    if (point && (type == PgType.FLOAT4 || type == PgType.FLOAT8) && Double.isFinite(((Number) value).doubleValue())) {
-      final int kept = floatPost(((Number) value).doubleValue(), type, post);
-      if (kept < post) {
-        int drop = post - kept;
-        for (int k = tokens.size() - 1; k >= 0 && drop > 0; k--)
-          if (tokens.get(k).kind() == Kind.DIGIT || tokens.get(k).kind() == Kind.ZERO) {
-            tokens.remove(k);
-            drop--;
-          }
-        if (kept == 0) {
-          tokens.removeIf(token -> token.kind() == Kind.POINT);
-          point = false;
-        }
-        post = kept;
-        zeroEnd = Math.min(zeroEnd, pre + post + 1);
-      }
+  /**
+   * The text of a number in the pattern {@code format}, as PostgreSQL's {@code NUM_processor} writes it: {@code 9} a digit or a
+   * blank, {@code 0} a digit or a zero, {@code .} and {@code D} the decimal point, {@code ,} and {@code G} a group separator,
+   * {@code S}, {@code MI}, {@code PL}, and {@code SG} the sign, {@code FM} without the blanks and the trailing zeros. The sign
+   * stands in front of the first digit that is written, behind the blanks and the text in front of that place.
+   */
+  static String number(final Object value, final PgType type, final String format) {
+    final NumberPattern pattern = parseNumber(format);
+    final int pre = pattern.pre;
+    int post = pattern.post;
+    // a float has at most 15 significant digits (6 for a real): the places of the pattern after those are not written
+    final boolean floating = type == PgType.FLOAT4 || type == PgType.FLOAT8;
+    if (floating) {
+      final int significant = type == PgType.FLOAT4 ? 6 : 15;
+      final int length = fixed(Math.abs(((Number) value).doubleValue()), 0).length();
+      post = length >= significant ? 0 : Math.min(post, significant - length);
     }
     // the digits of the value, rounded to the digits after the point of the pattern
-    String text = digitsOf(value, type, post);
+    String text = floating ? fixed(((Number) value).doubleValue(), post) : digitsOf(value, type, post);
     final char sign = text.startsWith("-") ? '-' : '+';
     if (sign == '-')
       text = text.substring(1);
     final int dot = text.indexOf('.');
     final int integerDigits = dot < 0 ? text.length() : dot;
-    int blanks = 0;
-    if (integerDigits < pre)
-      blanks = pre - integerDigits;
-    else if (integerDigits > pre)
-      // a value with more digits than the pattern is written as #
-      text = "#".repeat(pre) + (post > 0 ? "." + "#".repeat(post) : "");
-    final boolean zero = zeroStart >= 0;
+    final int blanks = Math.max(0, pre - integerDigits);
+    // a value with more digits than the pattern is written as #
+    if (integerDigits > pre)
+      text = "#".repeat(pre) + "." + "#".repeat(post);
+
+    final boolean zero = pattern.zeroStart > 0;
+    final int zeroStart = Math.max(0, pattern.zeroStart - 1);
     // with FM, the digits after the last one that is not zero, and not before a 0 of the pattern, are left out
     int lastRelevant = -1;
-    if (fill && point) {
-      final int dotAt = text.indexOf('.');
-      if (dotAt >= 0) {
-        // the last 0 of the pattern keeps the digits up to its place, in the text that counts the point as a place
-        lastRelevant = zeroEnd > pre ? Math.max(dotAt, Math.min(zeroEnd - blanks, text.length() - 1)) : dotAt;
-        for (int k = dotAt + 1; k < text.length(); k++)
-          if (text.charAt(k) != '0')
-            lastRelevant = Math.max(lastRelevant, k);
-      }
+    final int dotAt = text.indexOf('.');
+    if (pattern.fill && pattern.point && dotAt >= 0) {
+      lastRelevant = dotAt;
+      for (int k = dotAt + 1; k < text.length(); k++)
+        if (text.charAt(k) != '0')
+          lastRelevant = k;
+      if (pattern.zeroEnd > blanks)
+        lastRelevant = Math.max(lastRelevant, Math.min(text.length() - 1, pattern.zeroEnd - blanks));
     }
-    // S, MI, and SG write the sign; with PL alone the minus sign takes the place in front of the digits, as without a sign
-    final boolean explicitSign = leadingSign || trailingSign || minus;
-    final int positions = pre + post + (point ? 1 : 0);
-    final boolean lastIsPoint = lastRelevant >= 0 && text.charAt(lastRelevant) == '.';
+    // MI and SG write the sign at their own place; PL alone leaves the minus sign in front of the digits
+    boolean signWritten = pattern.plus || pattern.minus ? pattern.minus : sign == '+' && pattern.fill && !pattern.localSign;
+    final boolean signInFront = pattern.signInFront && pre != pattern.placesBeforeSign;
+    final int places = pre + post - 1 + (!signWritten && blanks == 0 ? 1 : 0);
 
     final StringBuilder out = new StringBuilder();
-    boolean signWritten = (minus || fill && sign == '+' && !leadingSign && !trailingSign) && !(plus && !minus);
-    boolean started = false;
     boolean inNumber = false;
     int position = 0;
     int at = 0;
-    for (final Token token : tokens) {
+    for (final Token token : pattern.tokens) {
       switch (token.kind()) {
       case TEXT -> out.append(token.text());
-      case SIGN -> {
-        // written with the digits
-      }
       case COMMA -> {
         if (inNumber)
           out.append(',');
-        else if (!fill)
+        else if (!pattern.fill)
           out.append(' ');
       }
       case MINUS -> {
         if (sign == '-')
           out.append('-');
-        else if (!fill)
+        else if (!pattern.fill)
           out.append(' ');
       }
       case PLUS -> {
         if (sign == '+')
           out.append('+');
-        else if (!fill)
+        else if (!pattern.fill)
           out.append(' ');
       }
       case PLUS_MINUS -> out.append(sign);
       case DIGIT, ZERO, POINT -> {
-        if (!started) {
-          started = true;
-          // the place of the sign, in front of the first digit of the pattern
-          if (!fill && !explicitSign)
-            out.append(' ');
-        }
-        final boolean spaceForZero = !zero && at == 0 && at < text.length() && text.charAt(0) == '0' && post != 0;
-        if (!signWritten && (position >= blanks || zero && zeroStart == position) && (!spaceForZero || lastIsPoint)) {
-          if (leadingSign) {
-            out.append(sign);
-            signWritten = true;
-          } else if (sign == '-' && !trailingSign) {
-            // a trailing S writes the sign after the digits, and none in front of them
-            if (fill || out.isEmpty())
+        inNumber = false;
+        final boolean blankForZero = !zero && at == 0 && !text.isEmpty() && text.charAt(0) == '0' && post != 0;
+        final boolean endsAtPoint = lastRelevant >= 0 && text.charAt(lastRelevant) == '.';
+        if (!signWritten && (position >= blanks || zero && zeroStart == position) && (!blankForZero || endsAtPoint)) {
+          if (pattern.localSign) {
+            if (signInFront) {
+              out.append(sign);
+              signWritten = true;
+            }
+          } else {
+            if (sign == '-')
               out.append('-');
-            else
-              out.setCharAt(out.length() - 1, '-');
+            else if (!pattern.fill)
+              out.append(' ');
             signWritten = true;
           }
         }
-        if (token.kind() != Kind.POINT && position < blanks && (!zero || zeroStart > position)) {
-          if (!fill)
+        if (position < blanks && (!zero || zeroStart > position)) {
+          if (!pattern.fill)
             out.append(' ');
-        } else if (token.kind() != Kind.POINT && zero && position < blanks) {
+        } else if (zero && position < blanks) {
           out.append('0');
           inNumber = true;
-        } else if (token.kind() == Kind.POINT) {
-          out.append('.');
-          if (at < text.length() && text.charAt(at) == '.')
-            at++;
         } else {
-          final char digit = at < text.length() ? text.charAt(at) : '0';
-          if (lastRelevant >= 0 && at > lastRelevant && token.kind() != Kind.ZERO) {
+          // past the last digit, C writes the end of the string, which cuts off all that follows, as with 'FM999.'
+          final char digit = at < text.length() ? text.charAt(at) : '\0';
+          if (digit == '.')
+            out.append('.');
+          else if (lastRelevant >= 0 && at > lastRelevant && token.kind() != Kind.ZERO) {
             // left out
-          } else if (spaceForZero) {
-            if (!fill)
+          } else if (blankForZero) {
+            if (!pattern.fill)
               out.append(' ');
-            else if (lastIsPoint)
+            else if (endsAtPoint)
               out.append('0');
           } else {
             out.append(digit);
             inNumber = true;
           }
-          at++;
+          if (at < text.length())
+            at++;
         }
-        if (position + 1 == positions && trailingSign)
+        int end = places + (blanks > 0 ? 1 : 0) + (pattern.point ? 1 : 0);
+        if (lastRelevant >= 0 && lastRelevant == at)
+          end = position;
+        if (position + 1 == end && pattern.localSign && !signInFront)
           out.append(sign);
         position++;
       }
       }
     }
-    return out.toString();
+    final int cut = out.indexOf("\0");
+    return cut < 0 ? out.toString() : out.substring(0, cut);
   }
 
   /** Whether {@code format} has the pattern at {@code at}, in upper case or in lower case. */
@@ -691,33 +708,25 @@ final class ToChar {
   }
 
   /**
-   * The digits of the value with {@code post} digits after the point, a minus sign in front of a negative one: a {@code numeric}
-   * rounded half away from zero, an integer with zeros after the point, a float as C's {@code printf} writes it, to at most 15
-   * significant digits (6 for a {@code real}) before the point.
+   * The digits of an integer or a {@code numeric} with {@code post} digits after the point, a minus sign in front of a negative
+   * one: a {@code numeric} rounded half away from zero, an integer with zeros after the point.
    */
   private static String digitsOf(final Object value, final PgType type, final int post) {
     if (type.isInteger()) {
       final String text = Long.toString(((Number) value).longValue());
       return post > 0 ? text + "." + "0".repeat(post) : text;
     }
-    if (type == PgType.NUMERIC)
-      return ((BigDecimal) value).setScale(post, RoundingMode.HALF_UP).toPlainString();
-    final double number = ((Number) value).doubleValue();
-    if (!Double.isFinite(number))
-      return Double.isNaN(number) || number > 0 ? "#".repeat(Math.max(1, post)) : "-" + "#".repeat(Math.max(1, post));
-    final int digits = floatPost(number, type, post);
-    String text = new BigDecimal(number).setScale(digits, RoundingMode.HALF_EVEN).toPlainString();
-    if (number < 0 && !text.startsWith("-"))
-      text = "-" + text;
-    return text;
+    return ((BigDecimal) value).setScale(post, RoundingMode.HALF_UP).toPlainString();
   }
 
-  /** The digits after the point of a float that PostgreSQL writes: those of the pattern while the value keeps 15 (6) digits. */
-  private static int floatPost(final double number, final PgType type, final int post) {
-    final int significant = type == PgType.FLOAT4 ? 6 : 15;
-    final int integerDigits = new BigDecimal(Math.abs(number)).setScale(0, RoundingMode.HALF_EVEN).toPlainString().length();
-    if (integerDigits >= significant)
-      return 0;
-    return integerDigits + post > significant ? significant - integerDigits : post;
+  /** A float as PostgreSQL's {@code printf} writes it with {@code %.*f}: the exact value rounded half to even. */
+  private static String fixed(final double number, final int digits) {
+    if (Double.isNaN(number))
+      return "NaN";
+    if (Double.isInfinite(number))
+      return number > 0 ? "Infinity" : "-Infinity";
+    final String text = new BigDecimal(Math.abs(number)).setScale(digits, RoundingMode.HALF_EVEN).toPlainString();
+    // the sign of a negative zero, and of a value that rounds to zero, stays
+    return Double.doubleToRawLongBits(number) < 0 ? "-" + text : text;
   }
 }
