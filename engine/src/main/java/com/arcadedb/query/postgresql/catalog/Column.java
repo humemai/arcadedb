@@ -293,17 +293,23 @@ public final class Column {
         return endKey.read(edge, this, endKey.endOf(edge, this, null));
       return (kind == Kind.SOURCE ? edge.getOut() : edge.getIn()).toString();
     }
-    default: {
-      final Object value = record.get(property);
-      if (link && value instanceof Identifiable identifiable)
-        return identifiable.getIdentity().toString();
-      if (enumType != null && value instanceof String label)
-        return enumType.valueOf(label);
-      if (type == ColumnType.JSONB && value != null)
-        return EmbeddedValues.read(record.getType().getPolymorphicPropertyIfExists(property), value);
-      return value;
+    default:
+      return fromStored(record, record.get(property));
     }
-    }
+  }
+
+  /**
+   * The value of a {@link Kind#PROPERTY} column for what the record holds under its property, {@code null} for a property the record
+   * does not have: the second half of {@link #read}, for a caller that reads several properties of a record in one pass.
+   */
+  public Object fromStored(final Document record, final Object value) {
+    if (link && value instanceof Identifiable identifiable)
+      return identifiable.getIdentity().toString();
+    if (enumType != null && value instanceof String label)
+      return enumType.valueOf(label);
+    if (type == ColumnType.JSONB && value != null)
+      return EmbeddedValues.read(record.getType().getPolymorphicPropertyIfExists(property), value);
+    return value;
   }
 
   private static Edge edge(final Document record) {
