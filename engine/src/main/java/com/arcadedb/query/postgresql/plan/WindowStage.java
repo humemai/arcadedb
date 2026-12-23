@@ -139,7 +139,7 @@ final class WindowStage {
       return typed.withFrame(frame(call.over(), typed, offsets));
     } catch (final PostgreSQLEvaluationException e) {
       if ("42P10".equals(e.getSqlState()))
-        refuseAggregatesInFrame(call.over().frame(), new ExpressionCompiler(rows, parameters));
+        refuseAggregatesInFrame(call.over().frame(), offsets, new ExpressionCompiler(rows, parameters));
       throw e;
     }
   }
@@ -147,17 +147,33 @@ final class WindowStage {
   /**
    * A column of the query was read in a frame offset. When a subquery there reads it in an aggregate over columns of this query
    * only, that aggregate is this query's, and PostgreSQL says that first ({@code 42803}). {@code columns} may read them, so the
-   * planner gets as far as telling whose the aggregate is.
+   * planner gets as far as telling whose the aggregate is. Only the bound that {@code offsets} refuses is asked, as PostgreSQL is
+   * done with the start of the frame before it reads the end; any other error there is not the one to report.
    */
-  private static void refuseAggregatesInFrame(final Expression.Frame frame, final ExpressionCompiler columns) {
-    for (final Expression.Bound bound : new Expression.Bound[] { frame.start(), frame.end() })
-      if (bound.offset() != null)
-        try {
-          columns.compile(bound.offset());
-        } catch (final PostgreSQLFeatureNotSupportedException e) {
-          if (e.getMessage().startsWith(SelectPlanner.OUTER_AGGREGATE))
-            throw new PostgreSQLEvaluationException("42803", "aggregate functions are not allowed in window " + frame.mode());
-        }
+  private static void refuseAggregatesInFrame(final Expression.Frame frame, final ExpressionCompiler offsets,
+      final ExpressionCompiler columns) {
+    final Expression refused = readsAColumn(frame.start(), offsets) ? frame.start().offset() : frame.end().offset();
+    if (refused == null)
+      return;
+    try {
+      columns.compile(refused);
+    } catch (final PostgreSQLFeatureNotSupportedException e) {
+      if (e.getMessage().startsWith(SelectPlanner.OUTER_AGGREGATE))
+        throw new PostgreSQLEvaluationException("42803", "aggregate functions are not allowed in window " + frame.mode());
+    } catch (final PostgreSQLEvaluationException other) {
+      // the caller reports the column that was read
+    }
+  }
+
+  private static boolean readsAColumn(final Expression.Bound bound, final ExpressionCompiler offsets) {
+    if (bound.offset() == null)
+      return false;
+    try {
+      offsets.compile(bound.offset());
+      return false;
+    } catch (final PostgreSQLEvaluationException e) {
+      return "42P10".equals(e.getSqlState());
+    }
   }
 
   private static Frame frame(final Expression.Window over, final Call typed, final ExpressionCompiler input) {
@@ -270,7 +286,7 @@ final class WindowStage {
         if (type == null)
           throw PostgreSQLEvaluationException.noCommonTypeFunction(name, args);
       }
-      final Evaluable argument = type == null ? elementArgument(args[0], input) : input.asCompatible(args[0], type, args[2]);
+      final Evaluable argument = type == null ? elementArgument(call, args[0], input) : input.asCompatible(args[0], type, args[2]);
       final Evaluable offset = args.length > 1 ? input.coerce(args[1], PgType.INT4) : null;
       final Evaluable fallback = type == null ? null : input.asCompatible(args[2], type, args[0]);
       return new Call(name, argument.type(), argument.typeName(), partition, orderKeys, orderings, argument, offset, fallback, null);
@@ -279,7 +295,7 @@ final class WindowStage {
     case "last_value": {
       if (call.star() || call.args().size() != 1)
         throw PostgreSQLEvaluationException.noFunction(name, input.argumentTypes(call));
-      final Evaluable argument = elementArgument(input.compile(call.args().get(0)), input);
+      final Evaluable argument = elementArgument(call, input.compile(call.args().get(0)), input);
       return new Call(name, argument.type(), argument.typeName(), partition, orderKeys, orderings, argument, null, null, null);
     }
     case "nth_value": {
@@ -288,7 +304,7 @@ final class WindowStage {
       final Evaluable[] args = arguments(call, input);
       if (!isInteger4(args[1]))
         throw PostgreSQLEvaluationException.noFunction(name, args);
-      final Evaluable argument = elementArgument(args[0], input);
+      final Evaluable argument = elementArgument(call, args[0], input);
       return new Call(name, argument.type(), argument.typeName(), partition, orderKeys, orderings, argument,
           input.coerce(args[1], PgType.INT4), null, null);
     }
@@ -335,9 +351,16 @@ final class WindowStage {
     return type == PgType.INT2 || type == PgType.INT4 || type == PgType.UNKNOWN;
   }
 
-  /** The argument of an {@code anyelement} parameter, whose type a literal or a parameter with no type does not say. */
-  private static Evaluable elementArgument(final Evaluable argument, final ExpressionCompiler input) {
-    if (argument.type() == PgType.UNKNOWN && argument instanceof Evaluable.Constant)
+  /**
+   * The first argument of the call, which is an {@code anyelement} parameter, whose type a literal or a parameter with no type does
+   * not say. A bound {@code NULL} is taken: the type that the client gave it is lost on the way here, and the answer is
+   * {@code NULL} for any type.
+   */
+  private static Evaluable elementArgument(final Expression.FunctionCall call, final Evaluable argument,
+      final ExpressionCompiler input) {
+    final boolean boundNull = call.args().get(0) instanceof Expression.ParameterRef
+        && argument instanceof Evaluable.Constant bound && bound.value() == null && bound.parameter() == null;
+    if (argument.type() == PgType.UNKNOWN && argument instanceof Evaluable.Constant && !boundNull)
       throw PostgreSQLEvaluationException.mismatch("could not determine polymorphic type because input has type unknown");
     return input.resolveOutput(argument);
   }

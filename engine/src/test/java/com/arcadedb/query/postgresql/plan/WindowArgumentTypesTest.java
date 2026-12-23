@@ -138,6 +138,22 @@ class WindowArgumentTypesTest extends TestHelper {
     fails("42883", "SELECT lag(id, 1, $1) OVER (ORDER BY id) FROM w", "7");
     fails("42804", "SELECT lag($1) OVER (ORDER BY id) FROM w", new UnknownText("a"));
     assertThat(describe("lag($1, 1, 0)", PgType.UNKNOWN).parameterTypes()).containsExactly(PgType.INT4);
+    for (final String call : List.of("lag(m, 1, $1)", "lag($1, 1, m)")) {
+      final PostgreSQLQueryEngine.Description described = ((PostgreSQLQueryEngine) ((DatabaseInternal) database).getQueryEngine(
+          "postgresql")).describeStatement("SELECT " + call + " OVER (ORDER BY id) FROM e", PgType.UNKNOWN);
+      assertThat(described.parameterTypes()).as(call).containsExactly(PgType.ENUM);
+      assertThat(described.columns().get(0).typeName()).as(call).isEqualTo("mood");
+    }
+  }
+
+  /** The type that the client declared for it does not arrive with the value. */
+  @Test
+  void aBoundNull() {
+    for (final String call : List.of("lag($1)", "lead($1)", "first_value($1)", "last_value($1)", "nth_value($1, 1)", "lag(id, $1)",
+        "nth_value(id, $1)", "ntile($1)", "lag($1, 1, NULL)"))
+      assertThat(over(call, new Object[] { null })).as(call).isEqualTo("- - -");
+    assertThat(over("lag(id, 1, $1)", new Object[] { null })).isEqualTo("- 1 2");
+    assertThat(over("lag($1, 1, 7)", new Object[] { null })).isEqualTo("7 - -");
   }
 
   /** The value and the default are {@code anycompatible}: both take the common type, which is the type of the result. */
@@ -175,6 +191,14 @@ class WindowArgumentTypesTest extends TestHelper {
     assertThat(run("SELECT lag(m, 1, 'ok')" + from)).isEqualTo("ok sad");
     assertThat(run("SELECT (lag(ia, 1, '{9}') OVER (ORDER BY id))::text FROM e ORDER BY id")).isEqualTo("{9} {1}");
     fails("22P02", "SELECT lag(m, 1, 'nope')" + from);
+    // two arrays of numbers: the elements take the wider type, whichever array has it
+    assertThat(run("SELECT (lag(ia, 1, ARRAY[2]::bigint[]) OVER (ORDER BY id))::text FROM e ORDER BY id")).isEqualTo("{2} {1}");
+    assertThat(run("SELECT (lag(ARRAY[id]::bigint[], 1, ia) OVER (ORDER BY id))::text FROM e ORDER BY id")).isEqualTo("{1} {1}");
+    assertThat(run("SELECT (lag(ia, 1, ARRAY[1.5]) OVER (ORDER BY id))::text FROM e ORDER BY id")).isEqualTo("{1.5} {1}");
+    try (final ResultSet resultSet = database.query("postgresql", "SELECT lag(ia, 1, ARRAY[2]::bigint[]) OVER (ORDER BY id) AS l FROM e")) {
+      while (resultSet.hasNext())
+        assertThat(resultSet.next().<List<Object>>getProperty("l")).hasOnlyElementsOfType(Long.class);
+    }
     for (final String call : List.of("lag(m, 1, 'ok'::text)", "lag(j, 1, js)", "lag(ia, 1, ta)", "lag(ia, 1, 1)"))
       fails("42883", "SELECT " + call + from);
     assertThatThrownBy(() -> run("SELECT lag(m, 1, 'ok'::text)" + from))
@@ -207,6 +231,16 @@ class WindowArgumentTypesTest extends TestHelper {
         "(SELECT max(x.id) FROM x WHERE x.id = w.id)", "(SELECT max(1) FROM x WHERE w.id > 0)"))
       fails("42P10", statement(offset, "ROWS"));
     assertThat(frame("(SELECT max(x.id) FROM x)", "ROWS")).isEqualTo("1 2 3");
+    // the start of the frame is settled before the end is read
+    for (final String end : List.of("nosuch", "(SELECT max(w.id) FROM x)", "(SELECT nosuch FROM x)"))
+      fails("42P10", between("id", end));
+    fails("42803", between("(SELECT max(w.id) FROM x)", "nosuch"));
+    fails("42803", between("1", "(SELECT max(w.id) FROM x)"));
+    fails("42P10", between("1", "id"));
+  }
+
+  private static String between(final String start, final String end) {
+    return "SELECT count(*) OVER (ORDER BY id ROWS BETWEEN " + start + " PRECEDING AND " + end + " FOLLOWING) FROM w";
   }
 
   private static String statement(final String offset, final String mode) {

@@ -245,7 +245,8 @@ public final class ExpressionCompiler {
     final PgType a = first.type();
     final PgType b = second.type();
     if (a == PgType.ENUM || b == PgType.ENUM) {
-      final boolean same = a == b ? first.typeName().equals(second.typeName()) : a == PgType.UNKNOWN || b == PgType.UNKNOWN;
+      final boolean same = a == b ? first.typeName().equals(second.typeName()) || isUnnamedEnum(first) || isUnnamedEnum(second)
+          : a == PgType.UNKNOWN || b == PgType.UNKNOWN;
       return same ? PgType.ENUM : null;
     }
     if (a.isString() && b.isString())
@@ -253,12 +254,8 @@ public final class ExpressionCompiler {
     if (a == PgType.ARRAY && b == PgType.ARRAY) {
       final PgType x = declaredElement(first);
       final PgType y = declaredElement(second);
-      if (x != null && y != null && x != y && !(x.isString() && y.isString())) {
-        if (x.isNumber() && y.isNumber())
-          throw PostgreSQLEvaluationException.unsupported("Arrays of " + x.displayName() + " and of " + y.displayName()
-              + " in one window function are not supported. Hint: Cast one array to the type of the other.");
-        return null;
-      }
+      if (x != null && y != null && x != y && !(x.isString() && y.isString()))
+        return x.isNumber() && y.isNumber() ? PgType.ARRAY : null;
     }
     try {
       return commonType(List.of(first, second), "window function");
@@ -267,12 +264,28 @@ public final class ExpressionCompiler {
     }
   }
 
+  /** A parameter of a described statement that is known to be an enum, and not of which type. */
+  private static boolean isUnnamedEnum(final Evaluable argument) {
+    return argument instanceof Evaluable.Constant constant && constant.type() == PgType.ENUM && constant.value() == null
+        && constant.typeName().equals(PgType.ENUM.typeName());
+  }
+
   /** {@code argument} as a value of the {@link #compatibleType} of it and {@code other}; a literal that is no such value fails. */
   public Evaluable asCompatible(final Evaluable argument, final PgType type, final Evaluable other) {
+    if (type == PgType.ARRAY && argument.type() == PgType.ARRAY && other.type() == PgType.ARRAY) {
+      final PgType own = declaredElement(argument);
+      final PgType others = declaredElement(other);
+      if (own != null && others != null && own != others && own.isNumber() && others.isNumber()) {
+        final PgType wider = rank(own) > rank(others) ? own : others;
+        return wider == own ? argument
+            : new Evaluable.Node(PgType.ARRAY, "_" + wider.typeName(), row -> ValueInput.toArray(argument.eval(row), wider), argument);
+      }
+    }
     if (type != PgType.ENUM)
       return coerceAll(List.of(argument, other), type, "window function").get(0);
     if (argument.type() == PgType.ENUM)
-      return argument;
+      return isUnnamedEnum(argument) ? new Evaluable.Constant(PgType.ENUM, null, null, other.typeName()) : argument;
+    inferParameter(argument, PgType.ENUM);
     final EnumTypes enumType = scope.enumType(other.typeName());
     final Evaluable converted = enumType == null ? null : enumOf(argument, enumType);
     if (converted == null)

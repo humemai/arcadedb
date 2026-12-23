@@ -818,7 +818,10 @@ public class SelectPlanner {
     };
   }
 
-  /** How the refusal of an aggregate that belongs to the query around its subquery starts, which {@link WindowStage} knows it by. */
+  /**
+   * How the refusal of an aggregate that belongs to the query around its subquery starts, which {@link WindowStage} knows it by. The
+   * refusal spells it out, as the census of the refusals reads the text there; {@code WindowArgumentTypesTest} fails when they differ.
+   */
   static final String OUTER_AGGREGATE = "An aggregate over columns of the outer query only";
 
   /**
