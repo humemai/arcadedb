@@ -480,7 +480,8 @@ final class WindowStage {
   private static BuildMemory partitionMemory(final long capBytes) {
     return BuildMemory.ofAnswer(capBytes, "one partition of a window function", "the rows of a partition are kept in memory, "
         + "unless every function over the window is row_number, rank, dense_rank, lag with a constant offset, or an aggregate with "
-        + "the default frame or ROWS UNBOUNDED PRECEDING; use a PARTITION BY with smaller partitions, narrow the query with a WHERE "
+        + "the default frame or ROWS UNBOUNDED PRECEDING, and no key of PARTITION BY has a type without an order, such as jsonb; "
+        + "use a PARTITION BY with smaller partitions, narrow the query with a WHERE "
         + "condition, or raise the cap with the JVM property " + BuildMemory.CAP_PROPERTY + " (MiB)");
   }
 
@@ -600,6 +601,8 @@ final class WindowStage {
     @Override
     public boolean hasNext() {
       while (!ready.hasNext()) {
+        // it is done, and would keep the rows of a partition while those of the next one are taken
+        ready = Collections.emptyIterator();
         if (ended)
           return false;
         if (sorted.hasNext()) {
@@ -679,6 +682,8 @@ final class WindowStage {
     private final BuildMemory    behindMemory;
     /** By the place of the call in the members of the window: the rows before the current one, for {@code lag}. */
     private final List<ArrayDeque<Behind>>       behind       = new ArrayList<>();
+    /** The place of the {@code lag} with the largest offset, which is charged: the rows of the others are among its rows. */
+    private int                                  widest       = -1;
     /** By the same place: the state of an aggregate. */
     private final SelectPlan.Accumulator[]       accumulators = new SelectPlan.Accumulator[window.members.size()];
     /** Whether a call has the value of the last peer. */
@@ -694,8 +699,20 @@ final class WindowStage {
       this.capBytes = capBytes;
       this.behindMemory = partitionMemory(capBytes);
       this.waits = window.members.stream().anyMatch(k -> waits(calls.get(k)));
-      for (int i = 0; i < accumulators.length; i++)
+      long most = -1;
+      for (int i = 0; i < accumulators.length; i++) {
         behind.add(new ArrayDeque<>());
+        final Call call = calls.get(window.members.get(i));
+        if (call.name().equals("lag") && offsetOf(call) > most) {
+          most = offsetOf(call);
+          widest = i;
+        }
+      }
+    }
+
+    /** The offset of a {@code lag} that {@link #isRunning} accepts, a constant. */
+    private static long offsetOf(final Call call) {
+      return call.offset() == null ? 1 : ((Number) call.offset().eval(null)).longValue();
     }
 
     private static boolean waits(final Call call) {
@@ -729,7 +746,7 @@ final class WindowStage {
         case "row_number" -> row[width + k] = position;
         case "rank" -> row[width + k] = firstPeer + 1;
         case "dense_rank" -> row[width + k] = groups;
-        case "lag" -> row[width + k] = lag(call, behind.get(i), row);
+        case "lag" -> row[width + k] = lag(call, behind.get(i), row, i == widest);
         default -> {
           accumulators[i].addRow(call.aggregate(), row, null);
           if (!waits(call))
@@ -745,8 +762,8 @@ final class WindowStage {
         ready = Collections.singletonList(row).iterator();
     }
 
-    private Object lag(final Call call, final ArrayDeque<Behind> before, final Object[] row) {
-      final long offset = call.offset() == null ? 1 : ((Number) call.offset().eval(row)).longValue();
+    private Object lag(final Call call, final ArrayDeque<Behind> before, final Object[] row, final boolean charged) {
+      final long offset = offsetOf(call);
       if (offset == 0)
         return call.argument().eval(row);
       Object value = null;
@@ -756,7 +773,7 @@ final class WindowStage {
         value = call.argument().eval(target.row());
       } else if (call.fallback() != null)
         value = call.fallback().eval(row);
-      final long bytes = BuildMemory.sizeOf(row);
+      final long bytes = charged ? BuildMemory.sizeOf(row) : 0;
       behindMemory.chargeBytes(bytes);
       before.addLast(new Behind(row, bytes));
       return value;

@@ -272,15 +272,20 @@ class WindowSpillTest extends TestHelper {
 
   @Test
   void aLargePartition() {
-    final String numbers = "SELECT count(r), max(length(w)) FROM (SELECT w, %s AS r FROM " + WIDE + ") q";
+    final String numbers = "SELECT count(r), max(length(w)) FROM (SELECT w, %s AS r FROM " + WIDE
+        + " WINDOW w AS (ORDER BY x)) q";
     for (final String call : new String[] { "row_number() OVER (ORDER BY x)", "lag(x, 5) OVER (ORDER BY x DESC)",
-        "sum(x) OVER ()", "count(*) OVER (ORDER BY x / 300)" }) {
+        "sum(x) OVER ()", "count(*) OVER (ORDER BY x / 300)",
+        // the same rows are behind all three: they count once
+        "lag(x, 150) OVER w + lag(-x, 149) OVER w + lag(x * 2, 150) OVER w" }) {
       final Run run = run(numbers.formatted(call), SMALL);
       assertThat(run.rows).as(call).isEqualTo(run(numbers.formatted(call), LARGE).rows);
       assertThat(run.written).as(call).isPositive();
     }
     for (final String call : new String[] { "ntile(2) OVER (ORDER BY x)", "lag(x, 399) OVER (ORDER BY x)",
-        "sum(x) OVER (ORDER BY x ROWS 2 PRECEDING)" })
+        "sum(x) OVER (ORDER BY x ROWS 2 PRECEDING)",
+        // the rows of two partitions with a key of a type without an order can come mixed, so a partition is taken whole
+        "row_number() OVER (PARTITION BY '{\"a\": 1}'::jsonb ORDER BY x)" })
       refused(numbers.formatted(call), SMALL, "53200", "one partition of a window function holds more than");
     assertThat(run(numbers.formatted("ntile(2) OVER (PARTITION BY x % 4 ORDER BY x)"), SMALL).rows).containsExactly("[400]|[100003]|");
   }
