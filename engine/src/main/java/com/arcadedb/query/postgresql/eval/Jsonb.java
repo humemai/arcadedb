@@ -23,6 +23,7 @@ import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 
 import java.math.BigDecimal;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -347,7 +348,8 @@ public final class Jsonb {
     if (json instanceof Document || json instanceof JSONObject || json instanceof JSONArray
         || json.getClass().isArray() && !(json instanceof byte[]))
       return key(view(json), depth);
-    return json;
+    // an element of a bytea[]: compared by its bytes, not by reference
+    return json instanceof byte[] bytes ? ByteBuffer.wrap(bytes) : json;
   }
 
   /** {@code =} of two values. */
