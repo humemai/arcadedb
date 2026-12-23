@@ -358,8 +358,11 @@ public final class SelectPlan implements QueryPlan {
         // the first files can be written while the rows are read: by a LATERAL item, or by a subquery of the select list
         if (memory == null) {
           memory = answerOfWrittenRows();
-          if (first != null && !distinct)
+          if (memory != null && first != null && !distinct) {
             first.memory = memory;
+            // what is held was not counted so far, and is given back when it is dropped
+            first.rows.forEach(memory::charge);
+          }
         }
         if (seen != null && !seen.add(distinctKey(out, outputs.length)))
           continue;

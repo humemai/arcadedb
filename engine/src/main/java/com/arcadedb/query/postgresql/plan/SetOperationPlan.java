@@ -416,8 +416,12 @@ final class SetOperationPlan implements QueryPlan {
           final Combination part = new Combination(kind, all, width, numbered, memories, files, capBytes, splits + 1);
           if (rightOver != null)
             rightOver.read(i).forEachRemaining(part::right);
-          leftOver.read(i).forEachRemaining(row -> part.left(row, sink));
-          part.finish(sink, enough);
+          leftOver.read(i).forEachRemaining(row -> {
+            if (!enough.getAsBoolean())
+              part.left(row, sink);
+          });
+          if (!enough.getAsBoolean())
+            part.finish(sink, enough);
         } else {
           if (leftOver != null)
             leftOver.discard(i);

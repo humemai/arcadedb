@@ -118,9 +118,9 @@ final class ExternalSort implements AutoCloseable {
     for (final Object[] row : held.rows) {
       largest = Math.max(largest, BuildMemory.sizeOf(row));
       write(file, row);
-      memory.release(row);
     }
     held.rows.clear();
+    memory.releaseTo(usedBefore);
     file.finish();
     // from here on an answer can be larger than what the cap let through before
     files.rowsWritten(memory.cap());
