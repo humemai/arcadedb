@@ -52,6 +52,7 @@ import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /**
@@ -93,6 +94,11 @@ public final class SelectPlan implements QueryPlan {
     /** This aggregate with the {@code FILTER} and the {@code ORDER BY} of its call. */
     AggregateSpec with(final Evaluable condition, final Evaluable[] keys, final List<Comparator<Object>> order) {
       return new AggregateSpec(name, argumentType, resultType, resultTypeName, argument, distinct, delimiter, condition, keys, order);
+    }
+
+    /** An aggregate whose result grows with its rows. */
+    boolean keepsValues() {
+      return collects() || "string_agg".equals(name) || "json_object_agg".equals(name) || "jsonb_object_agg".equals(name);
     }
 
     /** An aggregate whose result depends on the order its rows come in, so that DISTINCT has to give them in PostgreSQL's order. */
@@ -221,6 +227,54 @@ public final class SelectPlan implements QueryPlan {
     }
   }
 
+  @Override
+  public boolean streams() {
+    return sortKeys.isEmpty() && !distinct && windows == null && distinctOn.length == 0;
+  }
+
+  @Override
+  public void forEachRow(final BuildMemory memory, final Consumer<Object[]> sink) {
+    if (!streams()) {
+      QueryPlan.super.forEachRow(memory, sink);
+      return;
+    }
+    final long mark = temporaryFiles == null ? 0 : temporaryFiles.mark();
+    try {
+      final Long limitValue = count(limit, "LIMIT", "2201W");
+      final Long offsetValue = count(offset, "OFFSET", "2201X");
+      final long skip = offsetValue == null ? 0L : offsetValue;
+      final long wanted = limitValue == null || limitValue > Long.MAX_VALUE - skip ? Long.MAX_VALUE : skip + limitValue;
+      // a limit of 0 reads nothing
+      final Iterator<Object[]> input = wanted > 0 ? inputRows() : Collections.emptyIterator();
+      long read = 0;
+      while (read < wanted && input.hasNext()) {
+        final Object[] row = project(input.next());
+        if (++read > skip)
+          sink.accept(row);
+      }
+    } finally {
+      if (temporaryFiles != null)
+        temporaryFiles.releaseSince(mark);
+    }
+  }
+
+  private Object[] project(final Object[] in) {
+    final Object[] out = new Object[outputs.length + extras.length];
+    for (int i = 0; i < outputs.length; i++)
+      out[i] = outputs[i].eval(in);
+    for (int j = 0; j < extras.length; j++)
+      out[outputs.length + j] = extras[j].eval(in);
+    return out;
+  }
+
+  /** The memory of an answer over rows that were written to files, {@code null} when none were. */
+  private BuildMemory answerOfWrittenRows() {
+    final long capBytes = temporaryFiles == null ? 0 : temporaryFiles.capOfWrittenRows();
+    return capBytes == 0 ? null : BuildMemory.ofAnswer(capBytes, "the answer of a query over rows in temporary files",
+        "the rows of an answer are kept in memory until the last one is ready; return fewer rows with a WHERE condition or with "
+            + "ORDER BY and LIMIT, or raise the cap with the JVM property " + BuildMemory.CAP_PROPERTY + " (MiB)");
+  }
+
   private List<Object[]> keptRows(final BuildMemory given) {
     final Long limitValue = count(limit, "LIMIT", "2201W");
     final Long offsetValue = count(offset, "OFFSET", "2201X");
@@ -231,21 +285,24 @@ public final class SelectPlan implements QueryPlan {
     // a limit of 0 reads nothing
     final Iterator<Object[]> input = cap > 0 ? inputRows() : Collections.emptyIterator();
     // the groups that a GROUP BY read back from files would not fit its memory, so the answer that keeps them has a limit too
-    final BuildMemory memory = given == null && input instanceof GroupStage.Grouping ? group.answerMemory() : given;
+    // and so has one over the rows of a derived table, a WITH query, or a set operation that are in files
+    BuildMemory memory = given != null ? given
+        : input instanceof GroupStage.Grouping ? group.answerMemory() : answerOfWrittenRows();
     // DISTINCT ON takes the first row of each key after the sort, so it needs them all
     final FirstRows first = sorted && distinctOn.length == 0 && wanted <= FirstRows.MOST
-        ? new FirstRows((int) wanted, distinct ? null : memory) : null;
+        ? new FirstRows((int) wanted, distinct ? null : memory, this::compareKeys) : null;
 
     final List<Object[]> rows = first == null ? new ArrayList<>() : first.rows;
     if (cap > 0) {
       final Set<List<Object>> seen = distinct ? new HashSet<>() : null;
       while (input.hasNext()) {
-        final Object[] in = input.next();
-        final Object[] out = new Object[outputs.length + extras.length];
-        for (int i = 0; i < outputs.length; i++)
-          out[i] = outputs[i].eval(in);
-        for (int j = 0; j < extras.length; j++)
-          out[outputs.length + j] = extras[j].eval(in);
+        final Object[] out = project(input.next());
+        // the first files can be written while the rows are read: by a LATERAL item, or by a subquery of the select list
+        if (memory == null) {
+          memory = answerOfWrittenRows();
+          if (first != null && !distinct)
+            first.memory = memory;
+        }
         if (seen != null && !seen.add(distinctKey(out, outputs.length)))
           continue;
         // the values of every different row stay in the set of DISTINCT, so a row that the limit drops stays charged there
@@ -277,6 +334,10 @@ public final class SelectPlan implements QueryPlan {
   }
 
   private int compareKeys(final Object[] a, final Object[] b) {
+    return compareKeys(sortKeys, a, b);
+  }
+
+  static int compareKeys(final List<SortKey> sortKeys, final Object[] a, final Object[] b) {
     for (final SortKey key : sortKeys) {
       final int order = key.ordering().compare(a[key.position()], b[key.position()]);
       if (order != 0)
@@ -290,7 +351,7 @@ public final class SelectPlan implements QueryPlan {
    * full, they are sorted and the ones past the wanted number are dropped. The sort is stable and a later row that ties with the last
    * wanted one is dropped, so tied rows come in the order of the input, as they do when every row is kept and sorted.
    */
-  private final class FirstRows {
+  static final class FirstRows {
     /** The largest number of wanted rows for which twice as many are a list. */
     static final int         MOST    = 1 << 29;
     /** Not sorted more often than once in this many rows, however few are wanted. */
@@ -299,23 +360,25 @@ public final class SelectPlan implements QueryPlan {
     private final List<Object[]> rows = new ArrayList<>();
     private final int            wanted;
     private final int            full;
-    private final BuildMemory    memory;
+    private BuildMemory          memory;
+    private final Comparator<Object[]> order;
     /** The last wanted row at the time of the last sort, {@code null} before it: a row that is not before it is not in the answer. */
     private Object[]             last;
 
-    FirstRows(final int wanted, final BuildMemory memory) {
+    FirstRows(final int wanted, final BuildMemory memory, final Comparator<Object[]> order) {
+      this.order = order;
       this.wanted = wanted;
       this.full = Math.max(LEAST, 2 * wanted);
       this.memory = memory;
     }
 
     void add(final Object[] row) {
-      if (wanted == 0 || last != null && compareKeys(row, last) >= 0)
+      if (wanted == 0 || last != null && order.compare(row, last) >= 0)
         return;
       // with little memory a sort drops at least a fifth of the rows, so that it is not repeated for every row
       if (rows.size() >= full || memory != null && rows.size() > wanted + wanted / 4 && !memory.fits(row)) {
         trim();
-        if (compareKeys(row, last) >= 0)
+        if (order.compare(row, last) >= 0)
           return;
       }
       if (memory != null)
@@ -323,9 +386,15 @@ public final class SelectPlan implements QueryPlan {
       rows.add(row);
     }
 
+    /** The wanted rows, sorted. */
+    List<Object[]> sorted() {
+      trim();
+      return rows;
+    }
+
     /** Sorts the rows that are held and drops the ones past the wanted number. */
     void trim() {
-      rows.sort(SelectPlan.this::compareKeys);
+      rows.sort(order);
       if (rows.size() <= wanted)
         return;
       final List<Object[]> dropped = rows.subList(wanted, rows.size());
@@ -360,13 +429,17 @@ public final class SelectPlan implements QueryPlan {
     if (group != null)
       rows = group.groups(rows, having, temporaryFiles);
     // the windows keep every row they are given
-    if (windows != null && rows instanceof GroupStage.Grouping)
-      rows = charged(rows, group.answerMemory());
+    if (windows != null) {
+      rows = charged(rows, rows instanceof GroupStage.Grouping ? group.answerMemory() : null);
+    }
     return windows == null ? rows : windows.apply(rows, offsets).iterator();
   }
 
-  private static Iterator<Object[]> charged(final Iterator<Object[]> rows, final BuildMemory memory) {
+  /** @param given what the rows are charged to, {@code null} for the memory of an answer once rows were written to files */
+  private Iterator<Object[]> charged(final Iterator<Object[]> rows, final BuildMemory given) {
     return new Iterator<>() {
+      private BuildMemory memory = given;
+
       @Override
       public boolean hasNext() {
         return rows.hasNext();
@@ -375,7 +448,10 @@ public final class SelectPlan implements QueryPlan {
       @Override
       public Object[] next() {
         final Object[] row = rows.next();
-        memory.charge(row);
+        if (memory == null)
+          memory = answerOfWrittenRows();
+        if (memory != null)
+          memory.charge(row);
         return row;
       }
     };
@@ -474,8 +550,9 @@ public final class SelectPlan implements QueryPlan {
   /**
    * Groups the rows by the key expressions and computes the aggregates: a group row is the keys, then the aggregates. A group is
    * kept in memory until the input ends, so each new group of a {@code GROUP BY} is charged to a {@link BuildMemory} under the
-   * same cap as a join. What one group collects as it grows (the values of a {@code DISTINCT} aggregate, the text of
-   * {@code string_agg}) is not counted.
+   * same cap as a join. What the groups collect as they grow (the values of a {@code DISTINCT} aggregate, the text of
+   * {@code string_agg}) does not go to files: once the statement has written files, it has the limit of an answer,
+   * {@link BuildMemory#ofAnswer}, and before that none.
    *
    * <p>Over the cap (fork issue #699) no new group is kept: the input rows of the other groups go to files by the hash of the
    * key, and each file is then grouped alone, and split again when it is still too large. A group is therefore either kept or in
@@ -552,7 +629,7 @@ public final class SelectPlan implements QueryPlan {
 
     /** What the rows of an answer are charged to when the groups were written to files: up to a quarter of the heap. */
     BuildMemory answerMemory() {
-      return new BuildMemory(Math.max(BuildMemory.FLOOR_CAP_BYTES, 4 * capBytes), "the answer of a GROUP BY that wrote temporary files",
+      return BuildMemory.ofAnswer(capBytes, "the answer of a GROUP BY that wrote temporary files",
           "the rows of an answer are kept in memory until the last one is ready; return fewer groups with HAVING or with ORDER BY "
               + "and LIMIT, or raise the cap with the JVM property " + BuildMemory.CAP_PROPERTY + " (MiB)");
     }
@@ -625,6 +702,13 @@ public final class SelectPlan implements QueryPlan {
         for (int s = 0; s < setCount; s++)
           groups.add(new LinkedHashMap<>());
         final BuildMemory memory = newMemory();
+        final BuildMemory collected = BuildMemory.ofAnswer(capBytes, "an aggregate that collects values, such as array_agg, string_agg, "
+            + "or one with DISTINCT,", "the values are kept in memory; narrow the input with a WHERE condition, or raise the cap with the "
+            + "JVM property " + BuildMemory.CAP_PROPERTY + " (MiB)");
+        collected.whenFull(() -> {
+          if (files != null && files.written() > 0)
+            collected.refuse();
+        });
         final List<Group> made = new ArrayList<>();
         final OrderedRows ordered = new OrderedRows(made, 0, memory);
         if (files != null) {
@@ -681,7 +765,7 @@ public final class SelectPlan implements QueryPlan {
                 }
                 charged = true;
               }
-              group = new Group(made.size(), s, values, dependent, newAccumulators());
+              group = new Group(made.size(), s, values, dependent, newAccumulators(collected));
               groups.get(s).put(key, group);
               made.add(group);
             } else if (determined.length > 0)
@@ -694,7 +778,7 @@ public final class SelectPlan implements QueryPlan {
         if (splits == 0)
           for (int s = 0; s < setCount; s++)
             if ((sets == null ? keys.length : sets[s].length) == 0 && groups.get(s).isEmpty()) {
-              final Group group = new Group(made.size(), s, new Object[keys.length], null, newAccumulators());
+              final Group group = new Group(made.size(), s, new Object[keys.length], null, newAccumulators(collected));
               groups.get(s).put(List.of(), group);
               made.add(group);
             }
@@ -841,10 +925,10 @@ public final class SelectPlan implements QueryPlan {
               + " group: the primary key is NULL in these rows, so group by the column too");
     }
 
-    private Accumulator[] newAccumulators() {
+    private Accumulator[] newAccumulators(final BuildMemory collected) {
       final Accumulator[] out = new Accumulator[specs.size()];
       for (int i = 0; i < out.length; i++)
-        out[i] = Accumulator.create(specs.get(i));
+        out[i] = Accumulator.create(specs.get(i), collected);
       return out;
     }
   }
@@ -873,21 +957,41 @@ public final class SelectPlan implements QueryPlan {
           spec.delimiter() == null ? null : spec.delimiter().eval(row));
     }
 
-    static Accumulator create(final AggregateSpec spec) {
+    /** @param collected what the values that the aggregate keeps are charged to, {@code null} for none */
+    static Accumulator create(final AggregateSpec spec, final BuildMemory collected) {
       // an ORDER BY, and the order that DISTINCT gives to the rows of a list, need every row before the first is aggregated
       if (spec.orderKeys().length > 0 || spec.distinct() && spec.collects())
         return new SortedAccumulator(spec);
       final Accumulator accumulator = plain(spec);
       if (!spec.distinct())
-        return accumulator;
+        return collected == null || !spec.keepsValues() ? accumulator : new Accumulator() {
+          @Override
+          public void add(final Object value) {
+            add(value, null);
+          }
+
+          @Override
+          public void add(final Object value, final Object second) {
+            collected.chargeBytes(8 + BuildMemory.sizeOf(value) + BuildMemory.sizeOf(second));
+            accumulator.add(value, second);
+          }
+
+          @Override
+          public Object result() {
+            return accumulator.result();
+          }
+        };
       if (spec.name().equals("string_agg"))
-        return new DistinctStringAgg();
+        return new DistinctStringAgg(collected);
       final Set<Object> seen = new HashSet<>();
       return new Accumulator() {
         @Override
         public void add(final Object value) {
-          if (value != null && seen.add(normalize(value)))
+          if (value != null && seen.add(normalize(value))) {
+            if (collected != null)
+              collected.charge(new Object[] { value });
             accumulator.add(value);
+          }
         }
 
         @Override
@@ -1169,6 +1273,11 @@ public final class SelectPlan implements QueryPlan {
   private static final class DistinctStringAgg implements Accumulator {
     private final Set<List<Object>> seen = new HashSet<>();
     private final List<String[]>    rows = new ArrayList<>();
+    private final BuildMemory       collected;
+
+    DistinctStringAgg(final BuildMemory collected) {
+      this.collected = collected;
+    }
 
     @Override
     public void add(final Object value) {
@@ -1177,8 +1286,12 @@ public final class SelectPlan implements QueryPlan {
 
     @Override
     public void add(final Object value, final Object delimiter) {
-      if (value != null && seen.add(Arrays.asList(value, delimiter)))
-        rows.add(new String[] { (String) value, (String) delimiter });
+      if (value != null && seen.add(Arrays.asList(value, delimiter))) {
+        final String[] row = { (String) value, (String) delimiter };
+        if (collected != null)
+          collected.charge(row);
+        rows.add(row);
+      }
     }
 
     @Override

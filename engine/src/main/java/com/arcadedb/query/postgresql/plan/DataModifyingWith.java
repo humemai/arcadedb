@@ -194,7 +194,7 @@ final class DataModifyingWith implements QueryPlan {
     try {
       for (final Part part : parts)
         if (part.write() == null && !fedByWrite.contains(part.name()) && read.contains(part.name()))
-          part.rows().rows();
+          part.rows().read();
       PostgreSQLResultSet answer = bodyReadsWrite ? null : body.execute(database);
       for (final Part part : parts)
         if (part.write() != null)

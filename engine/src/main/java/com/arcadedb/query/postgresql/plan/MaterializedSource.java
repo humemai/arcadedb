@@ -18,7 +18,9 @@
  */
 package com.arcadedb.query.postgresql.plan;
 
+import com.arcadedb.query.postgresql.eval.TemporaryFiles;
 import com.arcadedb.query.postgresql.plan.join.BuildMemory;
+import com.arcadedb.query.postgresql.plan.join.RowStore;
 
 import java.util.ArrayList;
 import java.util.Iterator;
@@ -27,8 +29,9 @@ import java.util.List;
 /**
  * The rows of a derived table or of a common table expression: the answer of a query, computed the first time a reader opens it
  * and kept for every later read, so that a name that the statement reads twice, or the inner side of a join that is read for each
- * outer row, runs its query once. The kept rows are charged to a {@link BuildMemory} of their own: a query whose answer is over
- * the cap stops with SQLSTATE {@code 53200}, and a hint, before it answers from part of its rows.
+ * outer row, runs its query once. The kept rows are charged to a {@link BuildMemory} of their own. Over the cap the rows of a
+ * query that gives them one at a time go to a temporary file (fork issue #699, {@link RowStore}); else the statement stops with
+ * SQLSTATE {@code 53200}, and a hint, before it answers from part of its rows.
  *
  * <p>One {@link Materialization} serves every reference to a name; each reference is a {@link MaterializedSource} with its own
  * relation name and column names.
@@ -40,10 +43,14 @@ final class MaterializedSource implements RelationSource {
     private final QueryPlan plan;
     private final long      capBytes;
     private final String    holder;
+    private final TemporaryFiles files;
     private List<Object[]>  rows;
+    private RowStore        store;
     private final List<Runnable> resets = new ArrayList<>();
 
-    Materialization(final QueryPlan plan, final long capBytes, final String holder) {
+    /** @param files where the rows that a reference reads may be written, {@code null} for nowhere */
+    Materialization(final QueryPlan plan, final long capBytes, final String holder, final TemporaryFiles files) {
+      this.files = files;
       this.plan = plan;
       this.capBytes = capBytes;
       this.holder = holder;
@@ -65,17 +72,44 @@ final class MaterializedSource implements RelationSource {
 
     /** Drops the rows, which the next read runs the query for again, and what was built from them. */
     synchronized void reset() {
-      rows = null;
+      release();
       for (final Runnable reset : resets)
         reset.run();
     }
 
+    /** Drops the rows and the file they are in. */
+    synchronized void release() {
+      rows = null;
+      if (store != null) {
+        store.close();
+        store = null;
+      }
+    }
+
+    /** The rows of a subquery, and of a query that needs all of them first: a list in memory. */
     synchronized List<Object[]> rows() {
       if (rows == null)
-        rows = plan.rows(new BuildMemory(capBytes, holder, "the rows are kept in memory and do not spill to disk; narrow "
-            + "the query with a WHERE condition or a LIMIT, or raise the cap with the JVM property " + BuildMemory.CAP_PROPERTY
-            + " (MiB)"));
+        rows = plan.rows(new BuildMemory(capBytes, holder, "these rows are kept in memory: the rows of a derived table or a WITH "
+            + "query go to temporary files only when its query has no DISTINCT, ORDER BY, or window and is not recursive, and "
+            + "those of a subquery do not; narrow the query with a WHERE condition or a LIMIT, or raise the cap with the JVM "
+            + "property " + BuildMemory.CAP_PROPERTY + " (MiB)"));
       return rows;
+    }
+
+    /** The rows from the first one, for a reference in {@code FROM}; the query runs on the first call. */
+    synchronized Iterator<Object[]> read() {
+      if (rows != null || !plan.streams())
+        return rows().iterator();
+      if (store == null) {
+        final RowStore made = new RowStore(files, new BuildMemory(capBytes, holder, "the rows go to temporary files only when "
+            + "arcadedb.postgresql.temporaryFileLimit is not 0, the data is not encrypted, and the file can keep the values of "
+            + "the rows; narrow the query with a WHERE condition or a LIMIT, or raise the cap with the JVM property "
+            + BuildMemory.CAP_PROPERTY + " (MiB)"));
+        plan.forEachRow(null, made::add);
+        made.finish();
+        store = made;
+      }
+      return store.read();
     }
   }
 
@@ -96,7 +130,7 @@ final class MaterializedSource implements RelationSource {
 
   @Override
   public Iterator<Object[]> open() {
-    return materialization.rows().iterator();
+    return materialization.read();
   }
 
   @Override

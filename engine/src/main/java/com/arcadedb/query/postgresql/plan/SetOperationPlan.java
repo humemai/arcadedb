@@ -23,15 +23,18 @@ import com.arcadedb.query.postgresql.ast.SetOperationStatement;
 import com.arcadedb.query.postgresql.eval.Evaluable;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
+import com.arcadedb.query.postgresql.eval.TemporaryFiles;
 import com.arcadedb.query.postgresql.plan.join.BuildMemory;
+import com.arcadedb.query.postgresql.plan.join.RowStore;
+import com.arcadedb.query.postgresql.plan.join.SplitFiles;
 import com.arcadedb.query.sql.executor.ResultInternal;
 
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
+import java.util.function.Consumer;
 
 /**
  * A planned {@code UNION}, {@code INTERSECT} or {@code EXCEPT}: the rows of two other plans, converted to the result type of each
@@ -41,8 +44,12 @@ import java.util.Set;
  * <p>Rows are compared the way {@code DISTINCT} compares them: numbers by value, {@code NULL} equal to {@code NULL}. Without
  * {@code ALL} the result has no duplicate; with it the multiplicities count: {@code UNION ALL} keeps every row of both,
  * {@code INTERSECT ALL} keeps a row as often as the smaller of its two counts, {@code EXCEPT ALL} as often as the left count
- * minus the right count. Everything is kept in memory, and charged to a {@link BuildMemory}: over the cap the operation stops with
- * SQLSTATE {@code 53200}.
+ * minus the right count.
+ *
+ * <p>The rows of the operands are taken one at a time. {@code UNION ALL} passes them on. The others keep one entry for each
+ * different row, charged to a {@link BuildMemory}; over its cap (fork issue #699) no new entry is made, the rows without one go
+ * to files by the hash of the whole row, and each file is then combined alone, and split again when it is still too large. The
+ * statement stops with SQLSTATE {@code 53200} when it may not write, when a file cannot keep a value, or when not one row fits.
  */
 final class SetOperationPlan implements QueryPlan {
   private final SetOperationStatement.Kind     kind;
@@ -58,10 +65,12 @@ final class SetOperationPlan implements QueryPlan {
   private final Evaluable                      offset;
   private final List<String>                   steps;
   private final long                           capBytes;
+  private final TemporaryFiles                 files;
 
   SetOperationPlan(final SetOperationStatement.Kind kind, final boolean all, final QueryPlan left, final QueryPlan right,
       final List<PgType> types, final List<PostgreSQLResultSet.Column> columns, final List<SelectPlan.SortKey> sortKeys,
-      final Evaluable limit, final Evaluable offset, final long capBytes) {
+      final Evaluable limit, final Evaluable offset, final long capBytes, final TemporaryFiles files) {
+    this.files = files;
     this.kind = kind;
     this.all = all;
     this.left = left;
@@ -138,128 +147,239 @@ final class SetOperationPlan implements QueryPlan {
   }
 
   @Override
+  public boolean streams() {
+    return sortKeys.isEmpty();
+  }
+
+  @Override
+  public void forEachRow(final BuildMemory memory, final Consumer<Object[]> sink) {
+    if (!streams()) {
+      QueryPlan.super.forEachRow(memory, sink);
+      return;
+    }
+    final Long limitValue = count(limit, "LIMIT", "2201W");
+    final Long offsetValue = count(offset, "OFFSET", "2201X");
+    final long skip = offsetValue == null ? 0L : offsetValue;
+    final long wanted = limitValue == null ? Long.MAX_VALUE : limitValue;
+    final long[] read = new long[1];
+    combine(row -> {
+      final long number = read[0]++;
+      if (number >= skip && number - skip < wanted)
+        sink.accept(row);
+    });
+  }
+
+  @Override
   public List<Object[]> rows(final BuildMemory memory) {
-    final BuildMemory used = memory != null ? memory
-        : new BuildMemory(capBytes, "a " + kind + " set operation", "the rows are kept in memory and do not spill to disk; narrow "
-            + "the operands with a WHERE condition or a LIMIT, or raise the cap with the JVM property " + BuildMemory.CAP_PROPERTY
-            + " (MiB)");
-    final List<Object[]> leftRows = converted(left.rows(used), leftTypes);
-    final List<Object[]> rightRows = converted(right.rows(used), rightTypes);
-
-    List<Object[]> out = switch (kind) {
-      case UNION -> union(leftRows, rightRows, used);
-      case INTERSECT -> intersect(leftRows, rightRows, used);
-      case EXCEPT -> except(leftRows, rightRows, used);
+    // the operands can be in files, so the answer that is kept in memory has its own limit
+    final BuildMemory answer = memory != null ? memory
+        : BuildMemory.ofAnswer(capBytes, "the answer of a set operation", "the rows of an answer are kept in memory until the last "
+            + "one is ready; return fewer rows with a LIMIT inside the operands or a WHERE condition, or raise the cap with the "
+            + "JVM property " + BuildMemory.CAP_PROPERTY + " (MiB)");
+    final List<Object[]> kept = new ArrayList<>();
+    final Consumer<Object[]> keep = row -> {
+      answer.charge(row);
+      kept.add(row);
     };
-
-    if (!sortKeys.isEmpty())
-      out.sort((a, b) -> {
-        for (final SelectPlan.SortKey key : sortKeys) {
-          final int order = key.ordering().compare(a[key.position()], b[key.position()]);
-          if (order != 0)
-            return order;
-        }
-        return 0;
-      });
+    if (streams()) {
+      forEachRow(memory, keep);
+      return kept;
+    }
 
     final Long limitValue = count(limit, "LIMIT", "2201W");
     final Long offsetValue = count(offset, "OFFSET", "2201X");
-    final int from = (int) Math.min(offsetValue == null ? 0L : offsetValue, (long) out.size());
+    final long skip = offsetValue == null ? 0L : offsetValue;
+    final Comparator<Object[]> order = (a, b) -> SelectPlan.compareKeys(sortKeys, a, b);
+    final List<Object[]> out;
+    if (limitValue != null && limitValue <= SelectPlan.FirstRows.MOST - skip) {
+      final SelectPlan.FirstRows first = new SelectPlan.FirstRows((int) (skip + limitValue), answer, order);
+      combine(first::add);
+      out = first.sorted();
+    } else {
+      combine(keep);
+      kept.sort(order);
+      out = kept;
+    }
+    final int from = (int) Math.min(skip, (long) out.size());
     final int to = limitValue == null || limitValue >= out.size() - from ? out.size() : from + (int) (long) limitValue;
     return from == 0 && to == out.size() ? out : new ArrayList<>(out.subList(from, to));
   }
 
-  /** The rows with every value in the result type of its column; the arrays are the operand's own, so it is done in place. */
-  private List<Object[]> converted(final List<Object[]> rows, final List<PgType> from) {
+  /** The rows of the operation, before its sort, offset and limit. The left operand runs first. */
+  private void combine(final Consumer<Object[]> sink) {
+    if (kind == SetOperationStatement.Kind.UNION) {
+      if (all) {
+        concatenate(false, sink);
+        return;
+      }
+      final Combination union = new Combination(0);
+      concatenate(true, row -> union.left(row, sink));
+      union.finish(sink);
+      return;
+    }
+    // the right operand is counted first, and the left one runs before it, so its rows wait
+    try (final RowStore first = new RowStore(files, newMemory())) {
+      feed(left, leftTypes, false, first::add);
+      first.finish();
+      final Combination combination = new Combination(0);
+      feed(right, rightTypes, false, combination::right);
+      first.read().forEachRemaining(row -> combination.left(row, sink));
+      combination.finish(sink);
+    }
+  }
+
+  /** Gives the rows of the left operand, then those of the right one. */
+  private void concatenate(final boolean distinctLater, final Consumer<Object[]> sink) {
+    feed(left, leftTypes, distinctLater, sink);
+    feed(right, rightTypes, distinctLater, sink);
+  }
+
+  private BuildMemory newMemory() {
+    return new BuildMemory(capBytes, "a " + kind + " set operation", "a set operation writes to temporary files only when "
+        + "arcadedb.postgresql.temporaryFileLimit is not 0, the data is not encrypted, the file can keep the values of its rows, "
+        + "and one row fits; narrow the operands with a WHERE condition or a LIMIT, or raise the cap with the JVM property "
+        + BuildMemory.CAP_PROPERTY + " (MiB)");
+  }
+
+  /**
+   * Gives the rows of an operand with every value in the result type of its column; the arrays are the operand's own, so it is
+   * done in place.
+   *
+   * @param distinctLater whether the caller drops the duplicates of all rows: a {@code UNION} as the operand then gives its rows
+   *                      as they are, so that a chain of them keeps its different rows once and not once for each {@code UNION}
+   */
+  private void feed(final QueryPlan side, final List<PgType> from, final boolean distinctLater, final Consumer<Object[]> sink) {
     boolean same = true;
     for (int i = 0; i < from.size(); i++)
       same &= from.get(i) == types.get(i);
-    if (same)
-      return rows;
-    for (final Object[] row : rows)
+    final Consumer<Object[]> target = same ? sink : row -> {
       for (int i = 0; i < row.length; i++)
         row[i] = SetTypes.convert(row[i], from.get(i), types.get(i));
-    return rows;
+      sink.accept(row);
+    };
+    if (distinctLater && side instanceof SetOperationPlan inner && inner.kind == SetOperationStatement.Kind.UNION
+        && inner.sortKeys.isEmpty() && inner.limit == null && inner.offset == null)
+      inner.concatenate(true, target);
+    else
+      // the memory is for an operand that needs all of its rows first
+      side.forEachRow(new BuildMemory(capBytes, "an operand of a " + kind + " set operation", "the rows of an operand with DISTINCT, "
+          + "ORDER BY, or a window are kept in memory and do not spill to disk; narrow it with a WHERE condition or a LIMIT, or raise "
+          + "the cap with the JVM property " + BuildMemory.CAP_PROPERTY + " (MiB)"), target);
   }
 
-  private static List<Object> keyOf(final Object[] row) {
-    return SelectPlan.distinctKey(row, row.length);
-  }
+  /**
+   * {@code UNION}, {@code INTERSECT} or {@code EXCEPT} over the rows, or over one file of them: first every row of the right
+   * operand ({@code UNION} has none here, both are its left), then every row of the left, then {@link #finish}. A row is either
+   * counted in memory or, with all rows equal to it, in the files of its hash, where it keeps its place among them: the row that
+   * is shown of two equal ones is the same either way.
+   */
+  private final class Combination {
+    private final int                 splits;
+    private final BuildMemory         memory  = newMemory();
+    /** For each different row how often the right operand has it, or -1 once it is in the answer of INTERSECT. */
+    private Map<List<Object>, long[]> counts  = new HashMap<>();
+    private SplitFiles                rightOver;
+    private SplitFiles                leftOver;
 
-  private List<Object[]> union(final List<Object[]> leftRows, final List<Object[]> rightRows, final BuildMemory used) {
-    final List<Object[]> out = new ArrayList<>(leftRows.size() + rightRows.size());
-    if (all) {
-      out.addAll(leftRows);
-      out.addAll(rightRows);
-      return out;
+    Combination(final int splits) {
+      this.splits = splits;
+      // the buffer of the file that is read
+      if (splits > 0)
+        memory.chargeBytes(new SplitFiles(files, memory, splits).bufferSize());
     }
-    final Set<List<Object>> seen = new HashSet<>();
-    for (final List<Object[]> side : List.of(leftRows, rightRows))
-      for (final Object[] row : side)
-        if (seen.add(keyOf(row))) {
-          used.charge(row);
-          out.add(row);
-        }
-    return out;
-  }
 
-  /** How many times each row of the right operand is there; a row is charged once, for its entry. */
-  private static Map<List<Object>, long[]> counts(final List<Object[]> rows, final BuildMemory used) {
-    final Map<List<Object>, long[]> counts = new HashMap<>();
-    for (final Object[] row : rows) {
-      final List<Object> key = keyOf(row);
+    void right(final Object[] row) {
+      final List<Object> key = SelectPlan.distinctKey(row, row.length);
       long[] count = counts.get(key);
       if (count == null) {
-        used.charge(row);
+        // once a row is in a file no entry is added: equal rows are in one place
+        if (rightOver != null || !memory.tryCharge(row, 0)) {
+          if (rightOver == null)
+            rightOver = split();
+          rightOver.write(key, row);
+          return;
+        }
         count = new long[1];
         counts.put(key, count);
       }
       count[0]++;
     }
-    return counts;
-  }
 
-  private List<Object[]> intersect(final List<Object[]> leftRows, final List<Object[]> rightRows, final BuildMemory used) {
-    final Map<List<Object>, long[]> counts = counts(rightRows, used);
-    final List<Object[]> out = new ArrayList<>();
-    for (final Object[] row : leftRows) {
-      final long[] count = counts.get(keyOf(row));
-      if (count == null)
-        continue;
-      if (all) {
-        // as often as the smaller of the two counts
-        if (count[0] > 0) {
-          count[0]--;
-          out.add(row);
-        }
-      } else if (count[0] >= 0) {
-        // once: -1 marks a row that is already in
-        count[0] = -1;
-        out.add(row);
-      }
-    }
-    return out;
-  }
-
-  private List<Object[]> except(final List<Object[]> leftRows, final List<Object[]> rightRows, final BuildMemory used) {
-    final Map<List<Object>, long[]> counts = counts(rightRows, used);
-    final List<Object[]> out = new ArrayList<>();
-    final Set<List<Object>> emitted = new HashSet<>();
-    for (final Object[] row : leftRows) {
-      final List<Object> key = keyOf(row);
+    void left(final Object[] row, final Consumer<Object[]> sink) {
+      final List<Object> key = SelectPlan.distinctKey(row, row.length);
       final long[] count = counts.get(key);
-      if (all) {
-        // each row of the right operand takes away one equal row of the left
-        if (count != null && count[0] > 0)
-          count[0]--;
-        else
-          out.add(row);
-      } else if (count == null && emitted.add(key)) {
-        used.charge(row);
-        out.add(row);
+      if (count != null) {
+        if (kind == SetOperationStatement.Kind.INTERSECT) {
+          if (all && count[0] > 0) {
+            // as often as the smaller of the two counts
+            count[0]--;
+            sink.accept(row);
+          } else if (!all && count[0] >= 0) {
+            count[0] = -1;
+            sink.accept(row);
+          }
+        } else if (kind == SetOperationStatement.Kind.EXCEPT && all) {
+          // each row of the right operand takes away one equal row of the left
+          if (count[0] > 0)
+            count[0]--;
+          else
+            sink.accept(row);
+        }
+        return;
+      }
+      if (rightOver != null) {
+        // the equal rows of the right operand, if there are any, are in a file
+        if (kind != SetOperationStatement.Kind.INTERSECT || rightOver.has(rightOver.fileOf(key)))
+          writeLeft(key, row);
+        return;
+      }
+      if (kind == SetOperationStatement.Kind.INTERSECT)
+        return;
+      // UNION and EXCEPT without ALL keep the row, so that it comes once
+      if (kind != SetOperationStatement.Kind.EXCEPT || !all) {
+        if (leftOver != null || !memory.tryCharge(row, 0)) {
+          writeLeft(key, row);
+          return;
+        }
+        counts.put(key, new long[1]);
+      }
+      sink.accept(row);
+    }
+
+    private void writeLeft(final List<Object> key, final Object[] row) {
+      if (leftOver == null)
+        leftOver = split();
+      leftOver.write(key, row);
+    }
+
+    private SplitFiles split() {
+      // without a row in memory, a split would not make the rest smaller
+      if (files == null || !files.enabled() || counts.isEmpty() || splits == SplitFiles.MAX_SPLITS)
+        memory.refuse();
+      files.rowsWritten(capBytes);
+      // kept: the query that gives the rows may still be running, and closes its own files when it ends
+      return new SplitFiles(files, memory, splits, true);
+    }
+
+    /** Combines the rows of each file. */
+    void finish(final Consumer<Object[]> sink) {
+      // the next files have their own memory
+      counts = null;
+      if (rightOver != null)
+        rightOver.finish();
+      if (leftOver != null)
+        leftOver.finish();
+      for (int i = 0; i < SplitFiles.COUNT; i++) {
+        if (leftOver != null && leftOver.has(i)) {
+          final Combination part = new Combination(splits + 1);
+          if (rightOver != null)
+            rightOver.read(i).forEachRemaining(part::right);
+          leftOver.read(i).forEachRemaining(row -> part.left(row, sink));
+          part.finish(sink);
+        } else if (rightOver != null)
+          rightOver.discard(i);
       }
     }
-    return out;
   }
 
   private static Long count(final Evaluable expression, final String clause, final String negativeSqlState) {

@@ -131,6 +131,8 @@ public class SelectPlanner {
     final Map<MaterializedSource.Materialization, int[]> owners = new IdentityHashMap<>();
     /** The count of the recursive query being planned, {@code null} outside one. */
     int[]                                                scope;
+    /** The kept rows of the derived tables, views, and {@code WITH} queries, which can be in files. */
+    final List<MaterializedSource.Materialization>       sources    = new ArrayList<>();
 
     void clear() {
       ctes.clear();
@@ -175,6 +177,17 @@ public class SelectPlanner {
     this.ctes = ctes;
     this.outerScope = outerScope;
     this.reads = reads;
+  }
+
+  /** The kept rows of a name in {@code FROM}, which go to a temporary file when they are over the cap. */
+  private MaterializedSource.Materialization keptSource(final QueryPlan plan, final String holder) {
+    final MaterializedSource.Materialization kept = materialization(plan, holder);
+    reads.sources.add(kept);
+    return kept;
+  }
+
+  private MaterializedSource.Materialization materialization(final QueryPlan plan, final String holder) {
+    return new MaterializedSource.Materialization(plan, joinMemoryCap, holder, parameters.temporaryFiles());
   }
 
   /** A planner for a query inside this one that reads columns of the query around it through {@code outer}. */
@@ -331,7 +344,7 @@ public class SelectPlanner {
     final List<RelationSource.Field> fields = new ArrayList<>();
     for (int i = 0; i < view.columns().size(); i++)
       fields.add(passedOn(relation, view.columns().get(i), plan.outputTypes().get(i), plan.columns().get(i).typeName(), plan, i));
-    return new MaterializedSource(new MaterializedSource.Materialization(plan, joinMemoryCap, "a view"), fields,
+    return new MaterializedSource(keptSource(plan, "a view"), fields,
         "SCAN VIEW " + view.name() + (relation.equals(view.name()) ? "" : " AS " + relation));
   }
 
@@ -778,8 +791,7 @@ public class SelectPlanner {
     };
     // inside the recursive term of a recursive query, an answer kept from an earlier round is not the answer of this one: the
     // recursive term drops them with the rows that it resets (the holder runs nothing itself)
-    final MaterializedSource.Materialization holder = new MaterializedSource.Materialization(probe, joinMemoryCap,
-        "a correlated subquery");
+    final MaterializedSource.Materialization holder = materialization(probe, "a correlated subquery");
     holder.onReset(answers::clear);
     markIfReadingARound(holder, roundReads);
     return new SubqueryPlanner.CorrelatedRows() {
@@ -810,8 +822,13 @@ public class SelectPlanner {
           key.add(SelectPlan.normalize(reader.eval(outerRow)));
         List<Object[]> rows = answers.get(key);
         if (rows == null) {
+          final int planned = reads.sources.size();
           final QueryPlan plan = inside(discovery.bind(outerRow)).planQuery(query, false);
-          rows = new MaterializedSource.Materialization(plan, joinMemoryCap, "a correlated subquery").rows();
+          rows = materialization(plan, "a correlated subquery").rows();
+          // the derived tables inside this plan are not read again, and their files must not add up over the outer rows
+          final List<MaterializedSource.Materialization> made = reads.sources.subList(planned, reads.sources.size());
+          made.forEach(MaterializedSource.Materialization::release);
+          made.clear();
           answers.put(key, rows);
         }
         return rows;
@@ -983,7 +1000,7 @@ public class SelectPlanner {
   private Subquery planSubquery(final Statement query) {
     final int roundReads = reads.roundReads;
     final QueryPlan plan = planQuery(query, false);
-    final MaterializedSource.Materialization kept = new MaterializedSource.Materialization(plan, joinMemoryCap, "a subquery");
+    final MaterializedSource.Materialization kept = materialization(plan, "a subquery");
     markIfReadingARound(kept, roundReads);
     final List<PgType> types = plan.outputTypes();
     final List<String> typeNames = new ArrayList<>();
@@ -1165,7 +1182,7 @@ public class SelectPlanner {
     final int roundReads = reads.roundReads;
     final QueryPlan plan = planQuery(new SelectStatement(select.position(), false, List.of(), items, select.from(), rest, List.of(),
         null, List.of(), null, null), false);
-    final MaterializedSource.Materialization kept = new MaterializedSource.Materialization(plan, joinMemoryCap, "an EXISTS subquery");
+    final MaterializedSource.Materialization kept = materialization(plan, "an EXISTS subquery");
     markIfReadingARound(kept, roundReads);
 
     final int count = outerKeys.size();
@@ -1482,8 +1499,7 @@ public class SelectPlanner {
       final List<String> typeNames = new ArrayList<>();
       for (final PostgreSQLResultSet.Column column : plan.columns())
         typeNames.add(column.typeName());
-      final MaterializedSource.Materialization rows = new MaterializedSource.Materialization(plan, joinMemoryCap,
-          "a common table expression");
+      final MaterializedSource.Materialization rows = keptSource(plan, "a common table expression");
       scope.put(name, new Cte(definition.name(), plan, rows, names, plan.outputTypes(), typeNames));
       parts.add(new DataModifyingWith.Part(name, write, rows, Set.copyOf(recorded.ctes), List.copyOf(recorded.tables)));
     }
@@ -1519,8 +1535,7 @@ public class SelectPlanner {
       final List<String> typeNames = new ArrayList<>();
       for (final PostgreSQLResultSet.Column column : plan.columns())
         typeNames.add(column.typeName());
-      final MaterializedSource.Materialization kept = new MaterializedSource.Materialization(plan, joinMemoryCap,
-          "a common table expression");
+      final MaterializedSource.Materialization kept = keptSource(plan, "a common table expression");
       markIfReadingARound(kept, roundReads);
       scope.put(name, new Cte(definition.name(), plan, kept, names, plan.outputTypes(), typeNames));
     }
@@ -1550,8 +1565,7 @@ public class SelectPlanner {
     final List<String> typeNames = new ArrayList<>();
     for (final PostgreSQLResultSet.Column column : anchor.columns())
       typeNames.add(column.typeName());
-    final MaterializedSource.Materialization working = new MaterializedSource.Materialization(anchor, joinMemoryCap,
-        "a recursive query");
+    final MaterializedSource.Materialization working = materialization(anchor, "a recursive query");
     working.set(List.of());
     scope.put(name, new Cte(definition.name(), anchor, working, names, anchor.outputTypes(), typeNames));
     final boolean read = reads.ctes.remove(name);
@@ -1595,8 +1609,7 @@ public class SelectPlanner {
     if (modifiers != null)
       throw new PostgreSQLEvaluationException("42804", modifiers);
     final RecursiveCtePlan plan = new RecursiveCtePlan(name, set.all(), anchor, recursive, working, dependents, joinMemoryCap);
-    final MaterializedSource.Materialization kept = new MaterializedSource.Materialization(plan, joinMemoryCap,
-        "a common table expression");
+    final MaterializedSource.Materialization kept = materialization(plan, "a common table expression");
     // inside the recursive term of another recursive query, the rows of this one change with the round of that one
     markIfReadingARound(kept, roundReads);
     return new Cte(definition.name(), plan, kept, names, anchor.outputTypes(), typeNames);
@@ -1645,7 +1658,7 @@ public class SelectPlanner {
     final List<RelationSource.Field> fields = new ArrayList<>();
     for (int i = 0; i < names.size(); i++)
       fields.add(passedOn(relation, names.get(i), plan.outputTypes().get(i), plan.columns().get(i).typeName(), plan, i));
-    final MaterializedSource.Materialization kept = new MaterializedSource.Materialization(plan, joinMemoryCap, "a derived table");
+    final MaterializedSource.Materialization kept = keptSource(plan, "a derived table");
     // inside the recursive term of a recursive query, a derived table that reads the rows of the round is read again each round
     markIfReadingARound(kept, roundReads);
     return new MaterializedSource(kept, fields, "SCAN SUBQUERY " + relation);
@@ -1705,7 +1718,8 @@ public class SelectPlanner {
 
     final ExpressionCompiler constants = constants();
     return new SetOperationPlan(set.kind(), set.all(), left, right, types, columns, sortKeys,
-        countOf(set.limit(), "LIMIT", constants), countOf(set.offset(), "OFFSET", constants), joinMemoryCap);
+        countOf(set.limit(), "LIMIT", constants), countOf(set.offset(), "OFFSET", constants), joinMemoryCap,
+        parameters.temporaryFiles());
   }
 
   /**

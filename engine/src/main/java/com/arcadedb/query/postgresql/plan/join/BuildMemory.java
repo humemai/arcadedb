@@ -18,12 +18,17 @@
  */
 package com.arcadedb.query.postgresql.plan.join;
 
+import com.arcadedb.query.postgresql.eval.Json;
+import com.arcadedb.query.postgresql.eval.Jsonb;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 
+import java.lang.reflect.Array;
 import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
+import java.util.List;
+import java.util.Map;
 
 /**
  * The memory cap of the rows a join keeps while it runs: the build side of a hash join and the right side of a nested loop. Each
@@ -33,8 +38,11 @@ import java.time.OffsetDateTime;
  * <p>A hash join whose build side is over the cap writes both inputs to temporary files by the hash of the key and joins them
  * in parts (fork issue #699, {@link JoinSource}), so it is refused only when it may not write (the limit of
  * {@code arcadedb.postgresql.temporaryFileLimit} is 0, or the data is encrypted), when a row holds a value the file cannot
- * keep, or when the rows of one key alone are over the cap. A {@code GROUP BY} writes files in the same way. A nested loop join
- * and the other steps that keep rows do not spill to disk: over the cap they are refused, the way PostgreSQL refuses when it has no memory left.
+ * keep, or when the rows of one key alone are over the cap. A {@code GROUP BY} writes files in the same way, and so do a
+ * derived table, a {@code WITH} query, and a set operation ({@link RowStore}). A nested loop join, a subquery, a recursive
+ * query, and a query with {@code DISTINCT}, {@code ORDER BY}, or a window as a derived table do not spill to disk: over the cap
+ * they are refused, the way PostgreSQL refuses when it has no memory left. An answer that was read back from files is kept in
+ * memory up to {@link #ofAnswer}.
  *
  * <p>The cap of a planner made without one is a share of the heap of the JVM, {@link #defaultCapBytes}: a sixteenth of the maximum
  * heap, never under {@link #FLOOR_CAP_BYTES} and never over {@link #CEILING_CAP_BYTES}, or the number of MiB in the JVM property
@@ -123,6 +131,14 @@ public final class BuildMemory {
   }
 
   /**
+   * The memory of the rows of an answer that can be larger than the cap of the operator that gives them, because it wrote
+   * temporary files: four times the cap, at least {@link #FLOOR_CAP_BYTES}, which is up to a quarter of the heap.
+   */
+  public static BuildMemory ofAnswer(final long capBytes, final String holder, final String hint) {
+    return new BuildMemory(Math.max(FLOOR_CAP_BYTES, 4 * Math.min(capBytes, Long.MAX_VALUE / 4)), holder, hint);
+  }
+
+  /**
    * A step that can write what it keeps to files gives what to do when a charge goes over the cap: it is run, and the statement
    * goes on. The step stops the statement itself, with {@link #refuse}, when it cannot.
    */
@@ -202,7 +218,8 @@ public final class BuildMemory {
     return bytes;
   }
 
-  private static long sizeOf(final Object value) {
+  /** The estimated size in bytes of one value: a list, a map, and an array count what they hold. */
+  public static long sizeOf(final Object value) {
     if (value == null)
       return 0;
     if (value instanceof String text)
@@ -217,6 +234,35 @@ public final class BuildMemory {
       return 48;
     if (value instanceof OffsetDateTime)
       return 64;
+    if (value instanceof List<?> list) {
+      long bytes = 40;
+      for (final Object item : list)
+        bytes += 8 + sizeOf(item);
+      return bytes;
+    }
+    if (value instanceof Map<?, ?> map) {
+      long bytes = 64;
+      for (final Map.Entry<?, ?> entry : map.entrySet())
+        bytes += 48 + sizeOf(entry.getKey()) + sizeOf(entry.getValue());
+      return bytes;
+    }
+    if (value instanceof Json.Value json)
+      return 56 + 2L * json.text().length();
+    if (value instanceof Jsonb.Scalar scalar)
+      return 16 + sizeOf(scalar.value());
+    if (value instanceof byte[] bytes)
+      return 16 + bytes.length;
+    if (value instanceof float[] vector)
+      return 16 + 4L * vector.length;
+    if (value instanceof Object[] array) {
+      long bytes = 40;
+      for (final Object item : array)
+        bytes += 8 + sizeOf(item);
+      return bytes;
+    }
+    // an array of numbers is read as a list of them
+    if (value.getClass().isArray())
+      return 40 + 80L * Array.getLength(value);
     return 256;
   }
 }

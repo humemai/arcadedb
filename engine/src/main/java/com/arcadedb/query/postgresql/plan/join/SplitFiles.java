@@ -39,6 +39,7 @@ public final class SplitFiles {
   private final BuildMemory    memory;
   private final int            splits;
   private final int            bufferSize;
+  private final boolean        kept;
   private final RowFile[]      parts = new RowFile[COUNT];
 
   /**
@@ -46,6 +47,12 @@ public final class SplitFiles {
    * @param splits how often the rows have been split before
    */
   public SplitFiles(final TemporaryFiles files, final BuildMemory memory, final int splits) {
+    this(files, memory, splits, false);
+  }
+
+  /** @param kept as for {@link TemporaryFiles#create(boolean)} */
+  public SplitFiles(final TemporaryFiles files, final BuildMemory memory, final int splits, final boolean kept) {
+    this.kept = kept;
     this.files = files;
     this.memory = memory;
     this.splits = splits;
@@ -66,7 +73,7 @@ public final class SplitFiles {
   public void write(final Object key, final Object[] row) {
     final int number = fileOf(key);
     if (parts[number] == null)
-      parts[number] = new RowFile(files, bufferSize);
+      parts[number] = new RowFile(files, bufferSize, kept);
     if (!parts[number].write(row))
       memory.refuse();
   }
@@ -81,6 +88,12 @@ public final class SplitFiles {
   /** Whether a row was written to the file. */
   public boolean has(final int number) {
     return parts[number] != null;
+  }
+
+  /** Deletes a file that nothing reads. */
+  public void discard(final int number) {
+    if (parts[number] != null)
+      parts[number].close();
   }
 
   /** The rows of a file, once; the file is deleted when the last one is read. */
