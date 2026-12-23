@@ -49,6 +49,7 @@ import com.arcadedb.query.postgresql.eval.EnumValue;
 import com.arcadedb.query.postgresql.eval.Evaluable;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
+import com.arcadedb.query.postgresql.plan.join.RowCounter;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.Property;
@@ -147,19 +148,22 @@ public final class TableSource implements RelationSource {
   private long                 pageLoadedRecords;
   /** For the tests too: the length of the arrays that match the dictionary ids of the wanted properties. */
   private long                 nameMatchLength;
+  /** The records read into rows, by every table of the statement: see {@link SelectPlanner}. */
+  private final RowCounter     rowsRead;
 
   public TableSource(final Database database, final Table table, final String relation, final boolean only) {
-    this(database, table, relation, only, Access.SCAN, null, null);
+    this(database, table, relation, only, new RowCounter());
   }
 
-  private TableSource(final Database database, final Table table, final String relation, final boolean only, final Access access,
-      final Column keyColumn, final Evaluable key) {
-    this(database, table, relation, only, access, keyColumn, key, null, null, null, null, null);
+  /** @param rowsRead counts the records that this source and those made from it read into rows */
+  TableSource(final Database database, final Table table, final String relation, final boolean only, final RowCounter rowsRead) {
+    this(database, table, relation, only, Access.SCAN, null, null, null, null, null, null, null, rowsRead);
   }
 
   private TableSource(final Database database, final Table table, final String relation, final boolean only, final Access access,
       final Column keyColumn, final Evaluable key, final int[] readColumns, final Evaluable scanFilter, final int[] filterColumns,
-      final List<Column> prefix, final IndexRange range) {
+      final List<Column> prefix, final IndexRange range, final RowCounter rowsRead) {
+    this.rowsRead = rowsRead;
     this.prefix = prefix;
     this.range = range;
     this.database = database;
@@ -224,7 +228,7 @@ public final class TableSource implements RelationSource {
    * column (fork issue #85). Only a scan is changed; the planner calls it when it knows every position its expressions read.
    */
   public TableSource withReadColumns(final BitSet columns) {
-    return new TableSource(database, table, relation, only, access, keyColumn, key, columns.stream().toArray(), null, null, prefix, range);
+    return new TableSource(database, table, relation, only, access, keyColumn, key, columns.stream().toArray(), null, null, prefix, range, rowsRead);
   }
 
   /**
@@ -234,7 +238,7 @@ public final class TableSource implements RelationSource {
    */
   public TableSource withScanFilter(final Evaluable condition, final BitSet conditionColumns, final BitSet columns) {
     return new TableSource(database, table, relation, only, access, keyColumn, key, columns.stream().toArray(), condition,
-        conditionColumns.stream().toArray(), prefix, range);
+        conditionColumns.stream().toArray(), prefix, range, rowsRead);
   }
 
   /**
@@ -246,7 +250,7 @@ public final class TableSource implements RelationSource {
     for (int i = 0; i < catalogColumns.size(); i++)
       if (names.contains(catalogColumns.get(i).name().toLowerCase(Locale.ROOT)))
         columns.set(i);
-    return new TableSource(database, table, relation, only, access, keyColumn, key, columns.stream().toArray(), null, null, prefix, range);
+    return new TableSource(database, table, relation, only, access, keyColumn, key, columns.stream().toArray(), null, null, prefix, range, rowsRead);
   }
 
   /** The column values read from records since this source was built (for the tests). */
@@ -340,7 +344,7 @@ public final class TableSource implements RelationSource {
 
   /** The same table read through the index on the property of {@code column}, for the rows where it equals {@code key}. */
   public TableSource withIndexLookup(final Column column, final Evaluable key) {
-    return new TableSource(database, table, relation, only, Access.INDEX, column, key, readColumns, null, null, null, null);
+    return new TableSource(database, table, relation, only, Access.INDEX, column, key, readColumns, null, null, null, null, rowsRead);
   }
 
   /**
@@ -348,7 +352,7 @@ public final class TableSource implements RelationSource {
    * rows where they equal the values {@code key} gives as an array, in the order of the columns (fork issue #682).
    */
   public TableSource withIndexPrefixLookup(final List<Column> columns, final Evaluable key) {
-    return new TableSource(database, table, relation, only, Access.INDEX, columns.get(0), key, readColumns, null, null, columns, null);
+    return new TableSource(database, table, relation, only, Access.INDEX, columns.get(0), key, readColumns, null, null, columns, null, rowsRead);
   }
 
   /**
@@ -356,7 +360,7 @@ public final class TableSource implements RelationSource {
    * issue #686). It stays a scan for the planner: a join may still read the table by a key instead.
    */
   TableSource withRange(final IndexRange range) {
-    return new TableSource(database, table, relation, only, access, keyColumn, key, readColumns, scanFilter, filterColumns, prefix, range);
+    return new TableSource(database, table, relation, only, access, keyColumn, key, readColumns, scanFilter, filterColumns, prefix, range, rowsRead);
   }
 
   /** The whole range of a column that a scan can narrow, or {@code null}: the column has an index of its own and a type with ranges. */
@@ -713,7 +717,7 @@ public final class TableSource implements RelationSource {
 
   /** The same table read as one record, the one whose id is {@code key}. */
   public TableSource withIdLookup(final Column column, final Evaluable key) {
-    return new TableSource(database, table, relation, only, Access.ID, column, key, readColumns, null, null, null, null);
+    return new TableSource(database, table, relation, only, Access.ID, column, key, readColumns, null, null, null, null, rowsRead);
   }
 
   /**
@@ -811,6 +815,7 @@ public final class TableSource implements RelationSource {
       public boolean hasNext() {
         while (next == null && records.hasNext()) {
           final Document record = records.next();
+          rowsRead.add();
           final Object[] values = new Object[types.length];
           fill(values, record, filterSet, null);
           if (Boolean.TRUE.equals(scanFilter.eval(values))) {
@@ -860,6 +865,7 @@ public final class TableSource implements RelationSource {
   // ---- reading ----
 
   private Object[] row(final Document record, final Vertex near) {
+    rowsRead.add();
     final Object[] values = new Object[types.length];
     fill(values, record, rowSet, near);
     keepRecordId(values, record);

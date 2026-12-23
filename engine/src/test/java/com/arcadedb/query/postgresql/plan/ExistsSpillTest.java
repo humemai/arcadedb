@@ -148,6 +148,7 @@ class ExistsSpillTest extends TestHelper {
         // keys of different types on the two sides
         "SELECT 1 FROM i WHERE i.b = o.k", "SELECT 1 FROM i WHERE i.n = o.b AND i.k = o.n",
         "SELECT 1 FROM i WHERE i.k + 1 = o.k - 1 AND i.v < o.v",
+        "SELECT 1 FROM i WHERE i.b / 10.0 = o.k::real / 10", "SELECT 1 FROM i WHERE i.k::real / 10 = o.b / 10.0 AND i.v <> o.v",
         "SELECT 1 FROM i, i j WHERE i.id = j.id AND j.k = o.k AND i.v <> o.v" }) {
       same("SELECT id, k FROM o", "EXISTS (" + subquery + ")");
       same("SELECT id, k FROM o", "NOT EXISTS (" + subquery + ")");

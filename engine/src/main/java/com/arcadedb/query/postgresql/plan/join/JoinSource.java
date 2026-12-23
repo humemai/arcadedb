@@ -154,6 +154,8 @@ public final class JoinSource implements RelationSource {
   private final IndexProbe                probe;
   private final Traversal                 traversal;
   private final AtomicLong                edgesRead = new AtomicLong();
+  /** Counts the pairs of rows that are tried, {@code null} for a statement that does not bound them. */
+  private final RowCounter                tried;
   private final long                      capBytes;
   /** Where a hash join over the cap writes, {@code null} for a statement that may not. */
   private final TemporaryFiles            files;
@@ -169,7 +171,8 @@ public final class JoinSource implements RelationSource {
       final List<Key> keys, final Evaluable residual, final boolean buildLeft, final IndexProbe probe, final Traversal traversal,
       final long capBytes, final Supplier<String> header, final Supplier<List<String>> rightLines, final JoinSupport support,
       final String warning, final long estimatedRows, final List<Field> hidden, final List<Merge> merges,
-      final TemporaryFiles files) {
+      final TemporaryFiles files, final RowCounter tried) {
+    this.tried = tried;
     this.strategy = strategy;
     this.type = type;
     this.left = left;
@@ -975,6 +978,9 @@ public final class JoinSource implements RelationSource {
   }
 
   private Object[] concat(final Object[] l, final Object[] r) {
+    // every pair that a join tries, also one that the residual condition drops
+    if (tried != null)
+      tried.add();
     final Object[] row = Arrays.copyOf(l, l.length + r.length);
     System.arraycopy(r, 0, row, l.length, r.length);
     return row;

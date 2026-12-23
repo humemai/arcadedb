@@ -161,6 +161,7 @@ public final class WritePlanner {
     this.database = database;
     this.parameters = parameters;
     this.selectPlanner = new SelectPlanner(database, catalog, parameters);
+    this.selectPlanner.markWrite();
     this.catalog = selectPlanner.catalog();
     this.linkKeys = new LinkKeys(this.catalog);
     this.changes = null;
@@ -175,6 +176,7 @@ public final class WritePlanner {
     this.database = database;
     this.parameters = parameters;
     this.selectPlanner = selectPlanner;
+    selectPlanner.markWrite();
     this.catalog = selectPlanner.catalog();
     this.linkKeys = new LinkKeys(this.catalog);
     this.changes = changes;

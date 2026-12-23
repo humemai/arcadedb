@@ -385,6 +385,8 @@ public final class JoinPlanner {
   private final Tables            tables;
   private final long              capBytes;
   private final boolean           traversalRule;
+  /** What the joins count the pairs of rows that they try in, {@code null} for no count. */
+  private RowCounter              tried;
   /** The sources whose rows come from a bound start (fork issue #52), with the term that binds it. */
   private final Map<RelationSource, Expression> boundStarts = new IdentityHashMap<>();
 
@@ -399,6 +401,12 @@ public final class JoinPlanner {
     this.tables = tables;
     this.capBytes = capBytes;
     this.traversalRule = database.getConfiguration().getValueAsBoolean(GlobalConfiguration.POSTGRESQL_TRAVERSAL_RULE);
+  }
+
+  /** The joins of this planner count the pairs of rows that they try, when {@code counter} is not {@code null}. */
+  public JoinPlanner counting(final RowCounter counter) {
+    this.tried = counter;
+    return this;
   }
 
   /**
@@ -1154,7 +1162,7 @@ public final class JoinPlanner {
     final JoinSource source = new JoinSource(strategy, join.type, left, right, keys, residual, buildLeft, probe, traversal, capBytes,
         () -> header.get() + " [" + describe(support) + "]" + reason.get(), rightLines, support,
         warns(join, support) ? warningOf(join, condition.get()) : null, estimated, hidden, merges,
-        keyMayChange ? null : parameters.temporaryFiles()).withOutputs(join.outputs());
+        keyMayChange ? null : parameters.temporaryFiles(), tried).withOutputs(join.outputs());
     if (strategy == JoinSource.Strategy.TRAVERSE || farEnd)
       boundStarts.put(source, start);
     return source;

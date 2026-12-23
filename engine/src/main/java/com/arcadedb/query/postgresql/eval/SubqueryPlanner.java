@@ -43,7 +43,8 @@ public interface SubqueryPlanner {
   /**
    * A subquery that reads columns of the query around it ({@code (SELECT count(*) FROM t WHERE t.k = outer.k)}), as PostgreSQL runs
    * it: once for each row of the outer query, with the outer columns it reads fixed to that row's values. A row with the same values
-   * as an earlier one gets the earlier answer.
+   * as an earlier one gets the earlier answer. The planner may instead compute the answers of all keys at once, where that gives the
+   * same ones (fork issue #717).
    *
    * @param query a {@code SelectStatement}, a {@code SetOperationStatement} or a {@code WithStatement}
    * @param outer the compiler of the outer query, which types and reads the outer columns

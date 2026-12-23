@@ -20,6 +20,8 @@ package com.arcadedb.query.postgresql.plan;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.exception.QueryTerminatedException;
+import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.query.postgresql.PostgreSQLAmbiguousIdentifierException;
 import com.arcadedb.query.postgresql.PostgreSQLCatalogException;
 import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
@@ -48,6 +50,7 @@ import com.arcadedb.query.postgresql.eval.Comparison;
 import com.arcadedb.query.postgresql.eval.Evaluable;
 import com.arcadedb.query.postgresql.eval.ExpressionCompiler;
 import com.arcadedb.query.postgresql.eval.Json;
+import com.arcadedb.query.postgresql.eval.Numbers;
 import com.arcadedb.query.postgresql.eval.Parameters;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.Subquery;
@@ -60,10 +63,12 @@ import com.arcadedb.query.postgresql.plan.infoschema.InformationSchema;
 import com.arcadedb.query.postgresql.plan.join.BuildMemory;
 import com.arcadedb.query.postgresql.plan.join.JoinPlanner;
 import com.arcadedb.query.postgresql.plan.join.JoinWarnings;
+import com.arcadedb.query.postgresql.plan.join.RowCounter;
 import com.arcadedb.security.SecurityHelper;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.BitSet;
 import java.util.Collections;
 import java.util.Comparator;
@@ -134,6 +139,12 @@ public class SelectPlanner {
     int[]                                                scope;
     /** The kept rows of the derived tables, views, and {@code WITH} queries, which can be in files. */
     final List<MaterializedSource.Materialization>       sources    = new ArrayList<>();
+    /** The records that the tables of this statement have made rows of: what the runs of a correlated subquery have cost. */
+    final RowCounter                                     rowsRead   = new RowCounter();
+    /** Whether the query being planned counts the pairs of rows of its joins in {@link #rowsRead}, under a limit. */
+    boolean                                              bounded;
+    /** Whether the statement writes: a subquery of it then never keeps an answer for keys that nothing asked for yet. */
+    boolean                                              writes;
 
     void clear() {
       ctes.clear();
@@ -191,6 +202,16 @@ public class SelectPlanner {
     return new MaterializedSource.Materialization(plan, joinMemoryCap, holder, parameters.temporaryFiles());
   }
 
+  /** Says that the statement of this planner writes, so its rows can change between two reads of a subquery of it. */
+  void markWrite() {
+    reads.writes = true;
+  }
+
+  private JoinPlanner joinPlanner() {
+    return new JoinPlanner(database, catalog, parameters, joinTables(), joinMemoryCap)
+        .counting(reads.bounded ? reads.rowsRead : null);
+  }
+
   /** A planner for a query inside this one that reads columns of the query around it through {@code outer}. */
   private SelectPlanner inside(final ExpressionCompiler.Scope outer) {
     return new SelectPlanner(database, catalog, parameters, joinMemoryCap, ctes, outer, reads);
@@ -229,7 +250,7 @@ public class SelectPlanner {
    * for each row of them. {@code null} when it reads none.
    */
   private RelationSource planLateral(final TableReference.Subquery reference, final ExpressionCompiler before) {
-    final SubqueryPlanner.CorrelatedRows rows = planCorrelated(reference.query(), before);
+    final SubqueryPlanner.CorrelatedRows rows = planCorrelated(reference.query(), before, false);
     if (rows == null)
       return null;
     final String relation = derivedName(reference);
@@ -366,7 +387,7 @@ public class SelectPlanner {
         name.get(name.size() - 1).value());
     reads.tables.add(table.name());
     final String relation = reference.alias() != null ? reference.alias().value() : table.name();
-    final TableSource source = new TableSource(database, table, relation, reference.only());
+    final TableSource source = new TableSource(database, table, relation, reference.only(), reads.rowsRead);
     return namedColumns == null ? source : source.withColumnNames(namedColumns);
   }
 
@@ -475,7 +496,7 @@ public class SelectPlanner {
     RelationSource source;
     JoinPlanner.Result joined = null;
     if (hasJoin(select.from())) {
-      joined = new JoinPlanner(database, catalog, parameters, joinTables(), joinMemoryCap).plan(select.from(), whereClause);
+      joined = joinPlanner().plan(select.from(), whereClause);
       source = joined.source();
     } else
       source = planFrom(select.from());
@@ -761,7 +782,7 @@ public class SelectPlanner {
 
       @Override
       public CorrelatedRows correlated(final Statement query, final ExpressionCompiler outer) {
-        return planCorrelated(query, outer);
+        return planCorrelated(query, outer, true);
       }
     };
   }
@@ -771,9 +792,13 @@ public class SelectPlanner {
    * it is no correlated subquery, {@code null}), then planned again for each different row of values of those columns, run, and
    * remembered under the values. Each plan is the plan of a query whose outer columns are constants, so a key equality on an
    * indexed column is an index lookup. The answers kept are bounded in number; a subquery that reads many different rows of the
-   * outer query costs one plan and one run for each.
+   * outer query costs one plan and one run for each, until {@link CorrelatedGroups} takes over (fork issue #717).
+   *
+   * @param grouping whether the rows are those of a value of an expression, which {@link CorrelatedGroups} may compute for all
+   *                 keys at once: not for a {@code LATERAL} subquery or an {@code EXISTS}
    */
-  private SubqueryPlanner.CorrelatedRows planCorrelated(final Statement query, final ExpressionCompiler outer) {
+  private SubqueryPlanner.CorrelatedRows planCorrelated(final Statement query, final ExpressionCompiler outer,
+      final boolean grouping) {
     final OuterBindings discovery = OuterBindings.discovering(outer);
     final int roundReads = reads.roundReads;
     final QueryPlan probe = inside(discovery).planQuery(query, false);
@@ -796,6 +821,10 @@ public class SelectPlanner {
     final MaterializedSource.Materialization holder = materialization(probe, "a correlated subquery");
     holder.onReset(answers::clear);
     markIfReadingARound(holder, roundReads);
+    final CorrelatedGroups groups = grouping && query instanceof SelectStatement select
+        ? new CorrelatedGroups(select, outer, discovery) : null;
+    if (groups != null)
+      holder.onReset(groups::forget);
     return new SubqueryPlanner.CorrelatedRows() {
       @Override
       public List<PgType> types() {
@@ -823,7 +852,10 @@ public class SelectPlanner {
         for (final Evaluable reader : readers)
           key.add(SelectPlan.normalize(reader.eval(outerRow)));
         List<Object[]> rows = answers.get(key);
+        if (rows == null && groups != null)
+          rows = groups.rows(outerRow);
         if (rows == null) {
+          final long read = reads.rowsRead.rows();
           final int planned = reads.sources.size();
           final QueryPlan plan = inside(discovery.bind(outerRow)).planQuery(query, false);
           rows = materialization(plan, "a correlated subquery").rows();
@@ -831,6 +863,8 @@ public class SelectPlanner {
           final List<MaterializedSource.Materialization> made = reads.sources.subList(planned, reads.sources.size());
           made.forEach(MaterializedSource.Materialization::release);
           made.clear();
+          if (groups != null)
+            groups.ran(reads.rowsRead.rows() - read);
           answers.put(key, rows);
         }
         return rows;
@@ -1071,7 +1105,7 @@ public class SelectPlanner {
         : query;
     if (query instanceof SelectStatement select && readsInFrom(select.from())) {
       // a function or a LATERAL subquery that reads the query around, as in EXISTS (SELECT 1 FROM unnest(t.tags) u ...)
-      final SubqueryPlanner.CorrelatedRows rows = planCorrelated(asked, outer);
+      final SubqueryPlanner.CorrelatedRows rows = planCorrelated(asked, outer, false);
       if (rows != null)
         return new Evaluable.Node(PgType.BOOL, row -> !rows.rows(row).isEmpty());
     }
@@ -1113,7 +1147,7 @@ public class SelectPlanner {
   private Evaluable correlatedExists(final SelectStatement select, final ExpressionCompiler outer) {
     // the columns that the subquery's own FROM clause offers decide which references are its own and which are the outer query's
     final RelationSource innerSource = hasJoin(select.from())
-        ? new JoinPlanner(database, catalog, parameters, joinTables(), joinMemoryCap).plan(select.from(), null).source()
+        ? joinPlanner().plan(select.from(), null).source()
         : planFrom(select.from());
     final RelationScope innerScope = new RelationScope(innerSource.columns(), catalog, subqueryPlanner(), innerSource.outputs());
     final Sides sides = new Sides(innerScope, outer);
@@ -1188,21 +1222,7 @@ public class SelectPlanner {
     markIfReadingARound(kept, roundReads);
 
     final int count = outerKeys.size();
-    final Evaluable[] outerEvaluables = new Evaluable[count];
-    final List<Function<Object, Object>> innerToCommon = new ArrayList<>();
-    final List<Function<Object, Object>> outerToCommon = new ArrayList<>();
-    for (int i = 0; i < count; i++) {
-      final Evaluable key = outer.resolveOutput(outer.compile(outerKeys.get(i)));
-      final PgType innerType = plan.outputTypes().get(i);
-      final PgType outerType = key.type();
-      // "inner = outer" is typed as PostgreSQL types it: no such operator is 42883
-      outer.comparison(Expression.BinaryOperator.EQUAL, new Evaluable.Slot(innerType, plan.columns().get(i).typeName(), 0),
-          new Evaluable.Slot(outerType, key.typeName(), 1));
-      final PgType common = SetTypes.resolve(innerType, outerType, "EXISTS");
-      outerEvaluables[i] = key;
-      innerToCommon.add(value -> SelectPlan.normalize(SetTypes.convert(value, innerType, common)));
-      outerToCommon.add(value -> SelectPlan.normalize(SetTypes.convert(value, outerType, common)));
-    }
+    final KeyPairs pairs = keyPairs(outer, outerKeys, plan, "EXISTS");
 
     // the terms that are not equalities, compiled over the combined row [outer leaves..., subquery leaves...]
     Evaluable test = null;
@@ -1224,14 +1244,331 @@ public class SelectPlanner {
     // over the cap an outer row is written and its keys and terms are read later, the keys twice: not of a value that may change
     final boolean mayWrite = Stream.concat(outerKeys.stream(), outerLeaves.stream())
         .noneMatch(value -> ReadTwice.callsVolatile(value) || ReadTwice.mayChange(value));
-    final ExistsSemiJoin.Subquery answers = new ExistsSemiJoin.Subquery(kept, outerEvaluables, outerToCommon, innerToCommon, test,
-        outerLeafValues, plan.outputTypes().subList(count, count + innerLeaves.size()), tests.stream().noneMatch(ReadTwice::callsVolatile),
-        joinMemoryCap, mayWrite ? parameters.temporaryFiles() : null);
+    final ExistsSemiJoin.Subquery answers = new ExistsSemiJoin.Subquery(kept, pairs.outer(), pairs.outerToCommon(), pairs.innerToCommon(),
+        test, outerLeafValues, plan.outputTypes().subList(count, count + innerLeaves.size()),
+        tests.stream().noneMatch(ReadTwice::callsVolatile), joinMemoryCap, mayWrite ? parameters.temporaryFiles() : null);
     if (count > 0)
       return new ExistsSemiJoin(answers, false);
     // with no key equality it stays an expression: every row of the subquery is a candidate for every row
     final ExistsSemiJoin expression = new ExistsSemiJoin(answers, false);
     return new Evaluable.Node(PgType.BOOL, expression::eval);
+  }
+
+  /**
+   * The two sides of the key equalities {@code inner = outer} of a correlated subquery: how the outer side is read from a row of
+   * the outer query, and how a value of either side is turned into the key of one common type.
+   */
+  private record KeyPairs(Evaluable[] outer, List<Function<Object, Object>> innerToCommon,
+      List<Function<Object, Object>> outerToCommon) {
+  }
+
+  /**
+   * The keys of the equalities, whose inner sides are the first columns of {@code plan} and whose outer sides are
+   * {@code outerKeys}. An equality that PostgreSQL has no operator for is SQLSTATE {@code 42883}.
+   */
+  private static KeyPairs keyPairs(final ExpressionCompiler outer, final List<Expression> outerKeys, final QueryPlan plan,
+      final String context) {
+    final Evaluable[] values = new Evaluable[outerKeys.size()];
+    final List<Function<Object, Object>> innerToCommon = new ArrayList<>();
+    final List<Function<Object, Object>> outerToCommon = new ArrayList<>();
+    for (int i = 0; i < values.length; i++) {
+      final Evaluable key = outer.resolveOutput(outer.compile(outerKeys.get(i)));
+      final PgType innerType = plan.outputTypes().get(i);
+      final PgType outerType = key.type();
+      // "inner = outer" is typed as PostgreSQL types it
+      outer.comparison(Expression.BinaryOperator.EQUAL, new Evaluable.Slot(innerType, plan.columns().get(i).typeName(), 0),
+          new Evaluable.Slot(outerType, key.typeName(), 1));
+      // numbers meet where "=" compares them: an integer or a numeric with a real is double precision, not real
+      final PgType common = innerType.isNumber() && outerType.isNumber() ? Numbers.common(innerType, outerType)
+          : SetTypes.resolve(innerType, outerType, context);
+      values[i] = key;
+      innerToCommon.add(value -> SelectPlan.normalize(SetTypes.convert(value, innerType, common)));
+      outerToCommon.add(value -> SelectPlan.normalize(SetTypes.convert(value, outerType, common)));
+    }
+    return new KeyPairs(values, innerToCommon, outerToCommon);
+  }
+
+  // ---- a correlated aggregate for all keys at once ----
+
+  /**
+   * What a run of a correlated subquery costs besides the rows it reads, counted as rows of a scan: it is planned again for its
+   * key and looks the key up. Measured on 1,000,000 rows with 10 of them for each key of an index: 13 microseconds for a run,
+   * about what 50 rows of a pass with {@code GROUP BY} take (0.25 microseconds each).
+   */
+  private static final int RUN_OVERHEAD_ROWS = 40;
+
+  /**
+   * The most that computing the groups may cost, in passes over the tables: records made rows, and pairs of rows that the joins
+   * try. The key terms that are taken out can be what connects the tables, and a join on a term with few values pairs most rows, so
+   * that the groups cost the product of the tables. TPC-H at scale factor 1 needs 1.2 passes for Q2 (four tables joined along
+   * their keys), and 1.0 for Q17 and Q20.
+   */
+  private static final int GROUP_BUDGET_PASSES = 4;
+
+  /**
+   * A correlated subquery that gives one row of aggregates and reads the outer query only in {@code inner = outer} terms of its
+   * {@code WHERE} clause, computed once for all keys: {@code GROUP BY} the inner sides, kept in a map (fork issue #717).
+   *
+   * <p>It starts as one run for each key, which an index on the key makes cheap. When those runs have read as many records as the
+   * tables of the subquery hold, the groups are computed, so that the work is never much more than twice that of the better of the
+   * two ways, and no estimate of the number of keys is needed. Whatever stops the groups from being computed (an error in a group
+   * that no row asks for, more bytes than the cap, more than {@link #GROUP_BUDGET_PASSES} passes of work) leaves the runs for
+   * each key, which raise what PostgreSQL raises. A statement that is stopped or out of time is not run any further.
+   *
+   * <p>Only a {@code FROM} clause of tables is taken: what a view, a {@code WITH} query or a derived table calls is not looked at
+   * here. Not in a statement that writes, whose rows change while it runs.
+   */
+  private final class CorrelatedGroups {
+    private final SelectStatement    select;
+    private final ExpressionCompiler outer;
+    private final OuterBindings      discovery;
+    private long                     spent;
+    private int                      runs;
+    /** The size of one pass over the tables of the subquery, -1 before the first run. */
+    private long                     pass = -1;
+    /** Whether the groups were given up: the subquery has another shape, or they could not be computed. */
+    private boolean                  never;
+    private KeyPairs                 keys;
+    private Map<List<Object>, List<Object[]>> groups;
+    private SelectStatement          noInput;
+    private List<Object[]>           emptyAnswer;
+
+    CorrelatedGroups(final SelectStatement select, final ExpressionCompiler outer, final OuterBindings discovery) {
+      this.select = select;
+      this.outer = outer;
+      this.discovery = discovery;
+    }
+
+    void forget() {
+      groups = null;
+      emptyAnswer = null;
+      never = false;
+      pass = -1;
+      spent = 0;
+      runs = 0;
+    }
+
+    /** A run for one key read this many records. */
+    void ran(final long read) {
+      spent += read + RUN_OVERHEAD_ROWS;
+      ++runs;
+    }
+
+    /** The answer for this row of the outer query from the groups, {@code null} when it has to be run for its key. */
+    List<Object[]> rows(final Object[] outerRow) {
+      if (never || runs == 0 || reads.writes)
+        return null;
+      try {
+        if (groups == null) {
+          if (pass < 0)
+            pass = passRows();
+          if (never || spent < pass)
+            return null;
+          bounded(() -> {
+            build();
+            return null;
+          });
+          if (groups == null)
+            return null;
+        }
+        final List<Object> key = new ArrayList<>(keys.outer().length);
+        for (int i = 0; i < keys.outer().length; i++) {
+          final Object value = keys.outer()[i].eval(outerRow);
+          // no row is equal to NULL
+          if (value == null)
+            return emptyAnswer();
+          key.add(keys.outerToCommon().get(i).apply(value));
+        }
+        final List<Object[]> found = groups.get(key);
+        return found != null ? found : emptyAnswer();
+      } catch (final TimeoutException | QueryTerminatedException e) {
+        throw e;
+      } catch (final RuntimeException e) {
+        if (Thread.currentThread().isInterrupted())
+          throw e;
+        // the run for this key raises it, if PostgreSQL raises it
+        never = true;
+        groups = null;
+        return null;
+      }
+    }
+
+    /** The records of the tables of the {@code FROM} clause; {@link #never} when it holds anything else. */
+    private long passRows() {
+      final List<TableReference.Table> tables = new ArrayList<>();
+      if (!shapeFits() || !tablesOf(select.from(), tables)) {
+        never = true;
+        return 0;
+      }
+      long rows = 0;
+      for (final TableReference.Table table : tables) {
+        final TableSource source = planTable(table);
+        // a walk over the edges of vertices reads vertices and lightweight edges, which the count of the table does not hold
+        if (source.table().kind() == Table.Kind.EDGE && source.table().edgeScan() == Table.EdgeScan.VERTEX_WALK) {
+          never = true;
+          return 0;
+        }
+        rows += source.rows();
+      }
+      return rows;
+    }
+
+    /** One row of aggregates, with nothing that looks at more than the rows of one key, and nothing volatile. */
+    private boolean shapeFits() {
+      if (select.distinct() || !select.distinctOn().isEmpty() || !select.groupBy().isEmpty() || select.having() != null
+          || !select.orderBy().isEmpty() || select.limit() != null || select.offset() != null || select.where() == null
+          || select.from().isEmpty() || SelectListUnnest.rewrite(select) != select || !hasAggregate(select))
+        return false;
+      for (final SelectItem item : select.items())
+        if (!(item instanceof SelectItem.Projection projection) || !repeatable(projection.expression()))
+          return false;
+      return repeatable(select.where());
+    }
+
+    /** Whether the items are tables of the catalog, or joins of them on repeatable conditions. */
+    private boolean tablesOf(final List<TableReference> from, final List<TableReference.Table> out) {
+      for (final TableReference reference : from)
+        if (reference instanceof TableReference.Table table) {
+          if (table.name().size() == 1 && ctes.containsKey(table.name().get(0).value())
+              || InformationSchema.resolve(table, catalog, database) != null || viewOf(table) != null)
+            return false;
+          out.add(table);
+        } else if (!(reference instanceof TableReference.Join join) || join.condition() != null && !repeatable(join.condition())
+            || !tablesOf(List.of(join.left(), join.right()), out))
+          return false;
+      return true;
+    }
+
+    /** No subquery, window, volatile function or value of the session that the statement can change. */
+    private boolean repeatable(final Expression expression) {
+      return !ReadTwice.callsVolatile(expression) && !ReadTwice.mayChange(expression) && !hasWindow(expression);
+    }
+
+    private void build() {
+      final SelectPlanner apart = inside(new UnreadableScope(outer, outerScope));
+      final RelationSource source = hasJoin(select.from())
+          ? apart.joinPlanner().plan(select.from(), null).source()
+          : apart.planFrom(select.from());
+      final Sides sides = new Sides(new RelationScope(source.columns(), catalog, apart.subqueryPlanner(), source.outputs()), outer);
+
+      final List<Expression> innerKeys = new ArrayList<>();
+      final List<Expression> outerKeys = new ArrayList<>();
+      Expression rest = null;
+      for (final Expression term : conjuncts(select.where())) {
+        final Side whole = sides.of(term);
+        if (whole == Side.NONE || whole == Side.INNER) {
+          rest = rest == null ? term : new Expression.BinaryOp(select.position(), Expression.BinaryOperator.AND, rest, term);
+          continue;
+        }
+        // any other correlation than a column of the outer query equal to an expression of the subquery
+        if (!(term instanceof Expression.BinaryOp equality) || equality.operator() != Expression.BinaryOperator.EQUAL) {
+          never = true;
+          return;
+        }
+        final Side left = sides.of(equality.left());
+        final Side right = sides.of(equality.right());
+        final boolean innerFirst = left == Side.INNER && right == Side.OUTER;
+        final Expression own = innerFirst ? equality.left() : equality.right();
+        final Expression theirs = innerFirst ? equality.right() : equality.left();
+        if (!(innerFirst || left == Side.OUTER && right == Side.INNER) || !(theirs instanceof Expression.ColumnRef)) {
+          never = true;
+          return;
+        }
+        innerKeys.add(own);
+        outerKeys.add(theirs);
+      }
+      for (final SelectItem item : select.items()) {
+        final Side side = sides.of(((SelectItem.Projection) item).expression());
+        if (side != Side.NONE && side != Side.INNER) {
+          never = true;
+          return;
+        }
+      }
+      if (outerKeys.isEmpty()) {
+        never = true;
+        return;
+      }
+
+      final int count = innerKeys.size();
+      final List<SelectItem> items = new ArrayList<>();
+      for (int i = 0; i < count; i++)
+        items.add(new SelectItem.Projection(select.position(), innerKeys.get(i), new Name(select.position(), "__k" + i, true)));
+      items.addAll(select.items());
+      // whatever still reads the outer query (a join condition) is found by planning with the bindings
+      final OuterBindings left = discovery.fresh();
+      final QueryPlan plan = inside(left).planQuery(new SelectStatement(select.position(), false, List.of(), items, select.from(), rest,
+          innerKeys, null, List.of(), null, null), false);
+      if (!left.isEmpty()) {
+        never = true;
+        return;
+      }
+      keys = keyPairs(outer, outerKeys, plan, "a correlated subquery");
+      for (int i = 0; i < count; i++)
+        if (!comparesByValue(plan.outputTypes().get(i)) || !comparesByValue(keys.outer()[i].type())) {
+          never = true;
+          return;
+        }
+
+      final BuildMemory memory = groupMemory();
+      final Map<List<Object>, List<Object[]>> loaded = new HashMap<>();
+      plan.forEachRow(groupMemory(), row -> {
+        final List<Object> key = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+          // the group of the NULL key: no row is equal to it
+          if (row[i] == null)
+            return;
+          key.add(keys.innerToCommon().get(i).apply(row[i]));
+        }
+        memory.charge(row);
+        // two groups that the common type makes one (bigint keys compared as double precision) have no aggregate here
+        if (loaded.put(key, Collections.singletonList(Arrays.copyOfRange(row, count, row.length))) != null)
+          never = true;
+      });
+      if (!never) {
+        noInput = new SelectStatement(select.position(), false, List.of(), select.items(), select.from(),
+            new Expression.BooleanLiteral(select.position(), false), List.of(), null, List.of(), null, null);
+        groups = loaded;
+      }
+    }
+
+    /** Runs {@code work} under the budget of the groups: over it, {@link RowCounter.OverLimit}. */
+    private <T> T bounded(final Supplier<T> work) {
+      reads.rowsRead.limit(GROUP_BUDGET_PASSES * pass);
+      reads.bounded = true;
+      try {
+        return work.get();
+      } finally {
+        reads.bounded = false;
+        reads.rowsRead.unlimited();
+      }
+    }
+
+    private BuildMemory groupMemory() {
+      return new BuildMemory(joinMemoryCap, "a correlated subquery", "the answers of all keys are kept in memory");
+    }
+
+    /** The answer for a key with no rows: that of the select list over no rows, computed once. */
+    private List<Object[]> emptyAnswer() {
+      if (emptyAnswer == null)
+        // under the budget too: the tables of a WHERE false can still be joined to each other
+        emptyAnswer = bounded(
+            () -> materialization(inside(discovery.fresh()).planQuery(noInput, false), "a correlated subquery").rows());
+      return emptyAnswer;
+    }
+  }
+
+  /** Whether two equal values of this type have the same key once normalized. */
+  private static boolean comparesByValue(final PgType type) {
+    return type.isNumber() || type.isString() || type.isDateTime() || type == PgType.BOOL || type == PgType.UUID;
+  }
+
+  private static boolean hasWindow(final Expression expression) {
+    if (expression instanceof Expression.FunctionCall call && call.over() != null)
+      return true;
+    for (final Expression child : ExpressionCompiler.children(expression))
+      if (hasWindow(child))
+        return true;
+    return false;
   }
 
   /**
