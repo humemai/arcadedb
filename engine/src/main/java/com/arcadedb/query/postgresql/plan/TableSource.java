@@ -25,7 +25,9 @@ import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.ImmutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
+import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.Dictionary;
+import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.Vertex;
@@ -90,8 +92,11 @@ public final class TableSource implements RelationSource {
   /** The value of a key that no record of the column can have. */
   private static final Object NO_MATCH = new Object();
   private static final Object[] NO_ROW  = new Object[0];
-  /** A dictionary id past this is not indexed by id: its column is read on its own. */
-  private static final int      MAX_DICTIONARY_ID = 1 << 16;
+  /**
+   * A set of columns whose dictionary ids are all under this finds them in a table indexed by id; with a higher id the few wanted
+   * ids are matched in a sorted array, so what a short query allocates does not grow with the names of the database (fork issue #697).
+   */
+  private static final int      DENSE_NAME_IDS    = 256;
 
   private final Database       database;
   private final Table          table;
@@ -128,6 +133,11 @@ public final class TableSource implements RelationSource {
   private final ColumnSet      restSet;
   /** The column values read from records since this source was built, for the tests. Not thread safe. */
   private long                 columnsRead;
+  /** For the tests too: the records whose columns were found in one pass, and the rows of a range that were loaded page by page. */
+  private long                 onePassReads;
+  private long                 pageLoadedRecords;
+  /** For the tests too: the length of the arrays that match the dictionary ids of the wanted properties. */
+  private long                 nameMatchLength;
 
   public TableSource(final Database database, final Table table, final String relation, final boolean only) {
     this(database, table, relation, only, Access.SCAN, null, null);
@@ -233,6 +243,21 @@ public final class TableSource implements RelationSource {
   /** The column values read from records since this source was built (for the tests). */
   public long columnsRead() {
     return columnsRead;
+  }
+
+  /** The records whose columns were located in one pass over their header (for the tests). */
+  long onePassReads() {
+    return onePassReads;
+  }
+
+  /** The rows of a range that were loaded page by page (for the tests). */
+  long pageLoadedRecords() {
+    return pageLoadedRecords;
+  }
+
+  /** The length of the arrays allocated to match dictionary ids (for the tests). */
+  long nameMatchLength() {
+    return nameMatchLength;
   }
 
   public Table table() {
@@ -351,28 +376,38 @@ public final class TableSource implements RelationSource {
     return index == null ? 1 : of.share(index);
   }
 
-  /** The records of the range, {@code null} when they are too many or the index cannot be read. */
+  /**
+   * The records of the range, {@code null} when they are too many or the index cannot be read. They are loaded in storage order, a
+   * bucket at a time, through the bucket's iterator, which reads each page once for all the records it holds, as {@code sql} does
+   * (fork issue #696). It gives what {@code lookupByRID} gives of each: the record the transaction holds, the read events, and no
+   * record that is gone. It reads ahead a batch at a time, as a scan of the type does.
+   */
   private Iterator<Document> readByRange() {
     final TypeIndex index = rangeIndex(range.column());
     final IndexRange.Rids found = index == null ? null : range.records(index, (long) (rows() * IndexRange.MAX_SHARE * 2));
     if (found == null)
       return null;
     return new Iterator<>() {
-      private Document next;
+      private Iterator<Record> records = Collections.emptyIterator();
+      private Document         next;
 
       @Override
       public boolean hasNext() {
-        while (next == null) {
-          final RID rid = found.next();
-          if (rid == null)
-            return false;
-          try {
-            if (database.lookupByRID(rid, true) instanceof Document document && belongs(document))
+        while (next == null)
+          if (records.hasNext()) {
+            if (records.next() instanceof Document document && belongs(document)) {
               next = document;
-          } catch (final RecordNotFoundException e) {
-            // deleted by a commit after the entries were read: no row any more
+              ++pageLoadedRecords;
+            }
+          } else {
+            final IndexRange.BucketPositions inBucket = found.nextBucket();
+            if (inBucket == null)
+              return false;
+            // a bucket dropped since the index was read holds none of the records any more
+            final Bucket bucket = database.getSchema().getBucketByIdIfExists(inBucket.bucketId());
+            records = bucket instanceof LocalBucket local ? local.iterator(inBucket.positions(), 0, inBucket.count())
+                : Collections.emptyIterator();
           }
-        }
         return true;
       }
 
@@ -701,8 +736,10 @@ public final class TableSource implements RelationSource {
     if (located == null)
       for (final int i : set.columns)
         values[i] = read(values, record, i, near);
-    else
+    else {
       fillLocated(values, (ImmutableDocument) record, set, located, near);
+      ++onePassReads;
+    }
     columnsRead += set.columns.length;
   }
 
@@ -731,7 +768,10 @@ public final class TableSource implements RelationSource {
     private final int[] columns;
     /** By index in {@link #columns}, where {@link #positions} keeps the position of the column, or {@code -1}: read on its own. */
     private int[]       slots;
+    /** The slot of each wanted property by its dictionary id, when the ids are low; otherwise {@link #nameIds} is set. */
     private int[]       slotByNameId;
+    /** The wanted dictionary ids, ascending, the slot of each its place here. */
+    private int[]       nameIds;
     private int[]       positions;
 
     private ColumnSet(final int[] columns) {
@@ -742,7 +782,15 @@ public final class TableSource implements RelationSource {
     private Binary locate(final ImmutableDocument record) {
       if (slots == null)
         prepare();
-      return positions == null ? null : record.locateProperties(slotByNameId, positions, positions.length);
+      if (positions == null)
+        return null;
+      // A lazy record that an after-read event filters away fails here, as its first column would: reading that column would load
+      // it again and run the event a second time (fork issue #697)
+      if (!record.loadContent())
+        throw new RecordNotFoundException("Cannot read a property of record " + record.getIdentity()
+            + ": the record content is not available (deleted or filtered by an after-read event)", record.getIdentity());
+      return slotByNameId != null ? record.locateProperties(slotByNameId, positions, positions.length)
+          : record.locatePropertiesByNameId(nameIds, positions);
     }
 
     private void prepare() {
@@ -753,28 +801,34 @@ public final class TableSource implements RelationSource {
         return;
       final Dictionary dictionary = database.getSchema().getDictionary();
       final int[] ids = new int[columns.length];
+      final int[] found = new int[columns.length];
       int wanted = 0;
-      int maxId = -1;
       for (int c = 0; c < columns.length; c++) {
         final Column column = catalogColumns.get(columns[c]);
         ids[c] = column.kind() == Column.Kind.PROPERTY ? dictionary.getIdByName(column.property(), false) : -1;
         // a name the dictionary does not know is in no record yet; the column is read by its name, as a later write can add it
-        if (ids[c] >= 0 && ids[c] < MAX_DICTIONARY_ID) {
-          ++wanted;
-          maxId = Math.max(maxId, ids[c]);
-        }
+        if (ids[c] >= 0)
+          found[wanted++] = ids[c];
       }
       if (wanted < 2)
         return;
-      slotByNameId = new int[maxId + 1];
-      Arrays.fill(slotByNameId, -1);
-      int slot = 0;
+      Arrays.sort(found, 0, wanted);
+      final int[] sorted = Arrays.copyOf(found, wanted);
       for (int c = 0; c < columns.length; c++)
-        if (ids[c] >= 0 && ids[c] < MAX_DICTIONARY_ID) {
-          slotByNameId[ids[c]] = slot;
-          slots[c] = slot++;
-        }
+        if (ids[c] >= 0)
+          slots[c] = Arrays.binarySearch(sorted, ids[c]);
       positions = new int[wanted];
+      final int maxId = sorted[wanted - 1];
+      if (maxId < DENSE_NAME_IDS) {
+        slotByNameId = new int[maxId + 1];
+        Arrays.fill(slotByNameId, -1);
+        for (int slot = 0; slot < wanted; slot++)
+          slotByNameId[sorted[slot]] = slot;
+        nameMatchLength += slotByNameId.length;
+      } else {
+        nameIds = sorted;
+        nameMatchLength += nameIds.length;
+      }
     }
   }
 

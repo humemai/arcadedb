@@ -1,0 +1,189 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.query.postgresql.plan;
+
+import com.arcadedb.TestHelper;
+import com.arcadedb.database.Document;
+import com.arcadedb.database.RID;
+import com.arcadedb.event.AfterRecordReadListener;
+import com.arcadedb.query.postgresql.ast.Statement;
+import com.arcadedb.query.postgresql.eval.Parameters;
+import com.arcadedb.query.postgresql.parser.StatementParser;
+import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.ResultSet;
+import org.junit.jupiter.api.Test;
+
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.Iterator;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Collectors;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * The rows of an index range are loaded page by page, in storage order, as {@code sql} loads them (fork issue #696). What a lookup of
+ * each record alone gives stays: the order, the changes of the running transaction, a record removed after the index was read, the
+ * read events, and records that are not whole on their own page.
+ */
+class RangeReadByPageTest extends TestHelper {
+  private static final int    ROWS  = 3_000;
+  private static final String RANGE = "SELECT k, s FROM t WHERE k >= 100 AND k < 400";
+
+  private void create() {
+    database.transaction(() -> {
+      database.command("sql", "CREATE DOCUMENT TYPE t BUCKETS 3");
+      database.command("sql", "CREATE PROPERTY t.k INTEGER");
+      database.command("sql", "CREATE PROPERTY t.s STRING");
+      database.command("sql", "CREATE INDEX ON t (k) NOTUNIQUE");
+    });
+    database.transaction(() -> {
+      // the order of the keys is not that of storage
+      for (int i = 0; i < ROWS; i++)
+        database.newDocument("t").set("k", i * 7919 % ROWS).set("s", "v" + i * 7919 % ROWS).save();
+    });
+  }
+
+  private List<String> run(final String text) {
+    try (final ResultSet rs = database.query("postgresql", text)) {
+      final List<String> out = new ArrayList<>();
+      while (rs.hasNext()) {
+        final Result row = rs.next();
+        out.add(row.getPropertyNames().stream().map(name -> String.valueOf((Object) row.getProperty(name)))
+            .collect(Collectors.joining("|")));
+      }
+      return out;
+    }
+  }
+
+  private TableSource source(final String text) {
+    final Statement statement = StatementParser.parse(text);
+    final SelectPlan plan = (SelectPlan) new SelectPlanner(database, Parameters.of(new Object[0])).planQuery(statement);
+    final TableSource source = (TableSource) plan.source();
+    assertThat(source.describe()).contains("in a range, read in storage order");
+    return source;
+  }
+
+  /** The rows of the range in storage order, one lookup each, as a scan of the type by the engine gives the record ids. */
+  private List<String> expected(final int low, final int high) {
+    final List<Document> found = new ArrayList<>();
+    database.iterateType("t", false).forEachRemaining(record -> {
+      final Document document = (Document) record;
+      final Integer k = document.getInteger("k");
+      if (k != null && k >= low && k < high)
+        found.add(document);
+    });
+    found.sort(Comparator.comparing((Document d) -> d.getIdentity().getBucketId()).thenComparing(d -> d.getIdentity().getPosition()));
+    return found.stream().map(d -> d.getInteger("k") + "|" + d.getString("s")).toList();
+  }
+
+  private static List<Document> drain(final Iterator<Document> records) {
+    final List<Document> out = new ArrayList<>();
+    records.forEachRemaining(out::add);
+    return out;
+  }
+
+  @Test
+  void theRecordsOfARangeAreLoadedByPageInStorageOrder() {
+    create();
+    database.transaction(() -> assertThat(run(RANGE)).hasSize(300).containsExactlyElementsOf(expected(100, 400)));
+
+    final TableSource source = source(RANGE);
+    database.transaction(() -> {
+      assertThat(drain(source.openRecords())).hasSize(300);
+      assertThat(source.pageLoadedRecords()).isEqualTo(300);
+    });
+  }
+
+  @Test
+  void recordsDeletedAndChangedInTheRunningTransaction() {
+    create();
+    database.transaction(() -> {
+      database.command("sql", "DELETE FROM t WHERE k = 150");
+      database.command("sql", "UPDATE t SET s = 'changed' WHERE k = 200");
+      database.command("sql", "UPDATE t SET k = 5000 WHERE k = 250");
+      database.command("sql", "UPDATE t SET k = 399, s = 'moved in' WHERE k = 2000");
+      database.command("sql", "INSERT INTO t SET k = 101, s = 'new'");
+
+      final List<String> rows = run(RANGE);
+      assertThat(rows).containsExactlyElementsOf(expected(100, 400)).contains("200|changed", "399|moved in", "101|new")
+          .doesNotContain("150|v150", "250|v250").hasSize(300);
+    });
+  }
+
+  @Test
+  void recordsRemovedOrChangedAfterTheIndexWasRead() {
+    create();
+    final TableSource source = source(RANGE);
+    database.transaction(() -> {
+      final List<Document> before = drain(source.openRecords());
+      final RID deleted = before.get(10).getIdentity();
+      final RID changed = before.get(20).getIdentity();
+
+      final Iterator<Document> records = source.openRecords();
+      database.deleteRecord(database.lookupByRID(deleted, true));
+      database.lookupByRID(changed, true).asDocument().modify().set("s", "changed").save();
+
+      final List<Document> after = drain(records);
+      assertThat(after).hasSize(299).extracting(Document::getIdentity).doesNotContain(deleted);
+      assertThat(after).filteredOn(d -> d.getIdentity().equals(changed)).extracting(d -> d.getString("s")).containsExactly("changed");
+    });
+  }
+
+  @Test
+  void theReadEventsRunOnceForEachRecordAndCanDropIt() {
+    create();
+    final AtomicInteger calls = new AtomicInteger();
+    final AfterRecordReadListener filter = record -> {
+      calls.incrementAndGet();
+      final Document document = (Document) record;
+      return document.getInteger("k") % 2 == 0 ? record : null;
+    };
+    final TableSource source = source(RANGE);
+    database.getSchema().getType("t").getEvents().registerListener(filter);
+    try {
+      database.transaction(() -> assertThat(drain(source.openRecords())).hasSize(150));
+      assertThat(calls).hasValue(300);
+    } finally {
+      database.getSchema().getType("t").getEvents().unregisterListener(filter);
+    }
+  }
+
+  @Test
+  void recordsThatAreNotWholeOnTheirOwnPageAndExternalValues() {
+    create();
+    database.transaction(() -> {
+      database.getSchema().getType("t").createProperty("x", String.class).setExternal(true);
+    });
+    database.transaction(() -> {
+      // longer than a page, moved off its full page, and a value kept in another bucket
+      database.command("sql", "UPDATE t SET s = ? WHERE k = 110", "m".repeat(300_000));
+      database.command("sql", "UPDATE t SET s = ? WHERE k = 120", "p".repeat(3_000));
+      database.command("sql", "UPDATE t SET x = 'outside' WHERE k = 130");
+    });
+
+    database.transaction(() -> assertThat(run(RANGE)).hasSize(300).containsExactlyElementsOf(expected(100, 400)));
+    assertThat(run("SELECT k, x, length(s) FROM t WHERE k >= 110 AND k <= 130 AND k % 10 = 0"))
+        .containsExactlyInAnyOrder("110|null|300000", "120|null|3000", "130|outside|4");
+    final TableSource source = source(RANGE);
+    database.transaction(() -> assertThat(drain(source.openRecords())).hasSize(300));
+    assertThat(source.pageLoadedRecords()).isEqualTo(300);
+  }
+}
