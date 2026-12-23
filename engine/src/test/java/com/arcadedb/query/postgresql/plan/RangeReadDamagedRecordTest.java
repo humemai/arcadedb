@@ -74,16 +74,24 @@ class RangeReadDamagedRecordTest extends TestHelper {
     final Throwable ofLookup = catchThrowable(
         () -> database.transaction(() -> database.lookupByRID(new RID(bucket.getFileId(), SLOT), true)));
     assertThat(ofLookup).isNotNull();
-    for (final String limit : new String[] { "", " LIMIT 3" }) {
-      final Throwable ofStatement = catchThrowable(() -> {
-        try (final ResultSet rows = database.query("postgresql", "SELECT k, s FROM t WHERE k < 300" + limit)) {
-          while (rows.hasNext())
-            rows.next();
-        }
-      });
+    for (final String limit : new String[] { "", " LIMIT 20" }) {
+      final Throwable ofStatement = catchThrowable(() -> read("SELECT k, s FROM t WHERE k < 300" + limit));
       assertThat(ofStatement).as("statement" + limit).isNotNull();
       assertThat(rootOf(ofStatement)).hasSameClassAs(rootOf(ofLookup));
     }
+    // a statement that stops before the damaged record does not meet it, as with lookups
+    assertThat(read("SELECT k, s FROM t WHERE k < 300 LIMIT 3")).isEqualTo(3);
+  }
+
+  private int read(final String text) {
+    int count = 0;
+    try (final ResultSet rows = database.query("postgresql", text)) {
+      while (rows.hasNext()) {
+        rows.next();
+        ++count;
+      }
+    }
+    return count;
   }
 
   private static Throwable rootOf(final Throwable thrown) {

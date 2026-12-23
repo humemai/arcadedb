@@ -19,10 +19,13 @@
 package com.arcadedb.query.postgresql.plan;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.Database;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.RID;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.event.AfterRecordReadListener;
+import com.arcadedb.event.BeforeRecordReadListener;
+import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.query.postgresql.ast.Statement;
 import com.arcadedb.query.postgresql.eval.Parameters;
 import com.arcadedb.query.postgresql.parser.StatementParser;
@@ -35,6 +38,7 @@ import java.util.Comparator;
 import java.util.Iterator;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -110,7 +114,7 @@ class RangeReadByPageTest extends TestHelper {
 
     final TableSource source = source(RANGE);
     database.transaction(() -> {
-      assertThat(drain(source.openRecords())).hasSize(300);
+      assertThat(drain(source.readRecords())).hasSize(300);
       assertThat(source.pageLoadedRecords()).isEqualTo(300);
     });
   }
@@ -136,11 +140,11 @@ class RangeReadByPageTest extends TestHelper {
     create();
     final TableSource source = source(RANGE);
     database.transaction(() -> {
-      final List<Document> before = drain(source.openRecords());
+      final List<Document> before = drain(source.readRecords());
       final RID deleted = before.get(10).getIdentity();
       final RID changed = before.get(20).getIdentity();
 
-      final Iterator<Document> records = source.openRecords();
+      final Iterator<Document> records = source.readRecords();
       database.deleteRecord(database.lookupByRID(deleted, true));
       database.lookupByRID(changed, true).asDocument().modify().set("s", "changed").save();
 
@@ -171,7 +175,7 @@ class RangeReadByPageTest extends TestHelper {
 
       final List<String> rows = run(RANGE);
       assertThat(rows).hasSize(301).contains("200|theirs");
-      final List<RID> order = drain(source(RANGE).openRecords()).stream().map(Document::getIdentity).toList();
+      final List<RID> order = drain(source(RANGE).readRecords()).stream().map(Document::getIdentity).toList();
       assertThat(order).isSortedAccordingTo(Comparator.comparing(RID::getBucketId).thenComparing(RID::getPosition)).contains(theirs[0]);
     } finally {
       database.rollback();
@@ -190,11 +194,111 @@ class RangeReadByPageTest extends TestHelper {
     final TableSource source = source(RANGE);
     database.getSchema().getType("t").getEvents().registerListener(filter);
     try {
-      database.transaction(() -> assertThat(drain(source.openRecords())).hasSize(150));
+      database.transaction(() -> assertThat(drain(source.readRecords())).hasSize(150));
       assertThat(calls).hasValue(300);
+      // none ahead of what is asked for
+      calls.set(0);
+      database.transaction(() -> assertThat(source.readRecords().next()).isNotNull());
+      assertThat(calls.get()).isLessThanOrEqualTo(2);
+      assertThat(source.pageLoadedRecords()).isZero();
     } finally {
       database.getSchema().getType("t").getEvents().unregisterListener(filter);
     }
+  }
+
+  @Test
+  void aListenerOfTheDatabaseAndABeforeReadListenerMakeTheReadOneByOne() {
+    create();
+    final AtomicInteger calls = new AtomicInteger();
+    final BeforeRecordReadListener counter = rid -> {
+      calls.incrementAndGet();
+      return true;
+    };
+    final TableSource source = source(RANGE);
+    database.getEvents().registerListener(counter);
+    try {
+      database.transaction(() -> assertThat(drain(source.readRecords())).hasSize(300));
+      assertThat(calls).hasValue(300);
+      assertThat(source.pageLoadedRecords()).isZero();
+    } finally {
+      database.getEvents().unregisterListener(counter);
+    }
+  }
+
+  @Test
+  void aWriteKeepsRecordsThatHoldTheirOwnBytes() {
+    create();
+    final TableSource source = source(RANGE);
+    database.transaction(() -> assertThat(drain(source.openRecords())).hasSize(300));
+    assertThat(source.pageLoadedRecords()).isZero();
+  }
+
+  @Test
+  void aTransactionThatWroteTheTableLooksEachRecordUp() {
+    create();
+    database.transaction(() -> database.command("sql", "CREATE DOCUMENT TYPE other BUCKETS 1"));
+    final TableSource source = source(RANGE);
+    database.transaction(() -> {
+      database.command("sql", "INSERT INTO other SET n = 1");
+      assertThat(drain(source.readRecords())).hasSize(300);
+      assertThat(source.pageLoadedRecords()).isEqualTo(300);
+      database.command("sql", "INSERT INTO t SET k = 5000");
+      assertThat(drain(source.readRecords())).hasSize(300);
+      assertThat(source.pageLoadedRecords()).isEqualTo(300);
+    });
+  }
+
+  @Test
+  void aRepeatableReadTransactionAnswersAsALookupDoes() throws Exception {
+    buckets = 1;
+    create();
+    database.begin(Database.TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ);
+    try {
+      database.command("sql", "INSERT INTO t SET k = 5000, s = 'mine'");
+      assertThat(run(RANGE)).hasSize(300);
+      final RID theirs = commitElsewhere(200);
+      final List<String> rows = run(RANGE);
+      boolean seen = true;
+      try {
+        database.lookupByRID(theirs, true);
+      } catch (final RecordNotFoundException e) {
+        seen = false;
+      }
+      assertThat(rows).hasSize(seen ? 301 : 300);
+    } finally {
+      database.rollback();
+    }
+  }
+
+  @Test
+  void theCommitAfterReadingAnotherTransactionsRowGoesAsAfterALookupOfIt() throws Exception {
+    buckets = 1;
+    create();
+    final String afterLookups = commitAfter(200, theirs -> database.lookupByRID(theirs, true));
+    final String afterRange = commitAfter(201, theirs -> assertThat(run(RANGE)).contains("201|theirs"));
+    assertThat(afterRange).isEqualTo(afterLookups);
+  }
+
+  /** Writes a row, lets another transaction commit one on the same page, reads it and commits: how the commit ended. */
+  private String commitAfter(final int key, final Consumer<RID> read) throws Exception {
+    database.begin();
+    database.command("sql", "INSERT INTO t SET k = 5000, s = 'mine'");
+    read.accept(commitElsewhere(key));
+    try {
+      database.commit();
+      return "committed";
+    } catch (final RuntimeException e) {
+      return e.getClass().getSimpleName();
+    }
+  }
+
+  private RID commitElsewhere(final int key) throws InterruptedException {
+    final RID[] theirs = new RID[1];
+    final Thread other = new Thread(
+        () -> database.transaction(() -> theirs[0] = database.newDocument("t").set("k", key).set("s", "theirs").save().getIdentity()));
+    other.start();
+    other.join();
+    return theirs[0];
   }
 
   @Test
@@ -214,7 +318,7 @@ class RangeReadByPageTest extends TestHelper {
     assertThat(run("SELECT k, x, length(s) FROM t WHERE k >= 110 AND k <= 130 AND k % 10 = 0"))
         .containsExactlyInAnyOrder("110|null|300000", "120|null|3000", "130|outside|4");
     final TableSource source = source(RANGE);
-    database.transaction(() -> assertThat(drain(source.openRecords())).hasSize(300));
+    database.transaction(() -> assertThat(drain(source.readRecords())).hasSize(300));
     assertThat(source.pageLoadedRecords()).isEqualTo(300);
   }
 }

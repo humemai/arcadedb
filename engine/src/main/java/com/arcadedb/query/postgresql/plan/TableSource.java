@@ -26,13 +26,12 @@ import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.ImmutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
+import com.arcadedb.database.RecordEvents;
+import com.arcadedb.database.RecordEventsRegistry;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.engine.Bucket;
-import com.arcadedb.engine.BucketIterator;
 import com.arcadedb.engine.Dictionary;
 import com.arcadedb.engine.LocalBucket;
-import com.arcadedb.engine.PageId;
-import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.LightEdge;
@@ -50,6 +49,7 @@ import com.arcadedb.query.postgresql.eval.Evaluable;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.TimeSeriesType;
 import com.arcadedb.schema.Type;
@@ -57,6 +57,7 @@ import com.arcadedb.database.MutableDocument;
 import com.arcadedb.engine.timeseries.TimeSeriesEngine;
 import com.arcadedb.engine.timeseries.TimeSeriesGateway;
 import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.utility.IntHashSet;
 import java.io.IOException;
 
 import java.math.BigDecimal;
@@ -383,17 +384,24 @@ public final class TableSource implements RelationSource {
   }
 
   /**
-   * The records of the range, {@code null} when they are too many or the index cannot be read. They are loaded in storage order, a
-   * bucket at a time, through the bucket's iterator, which reads each page once for all the records it holds, as {@code sql} does
-   * (fork issue #696). It gives what {@code lookupByRID} gives of each: the record the transaction holds, the read events, no record
-   * that is gone, a row another transaction committed on a page this one wrote, and an error for a damaged record. It reads ahead a
-   * batch at a time, as a scan of the type does.
+   * The records of the range, {@code null} when they are too many or the index cannot be read, in storage order. A statement that
+   * only reads them loads them a bucket at a time through the bucket's iterator, which reads each page once for all the records it
+   * holds, as {@code sql} does (fork issue #696); what the iterator does not show is looked up (see {@link BucketRecords}). It
+   * reads ahead a batch at a time, as a scan of the type does: <b>a row read ahead shows the record as it was when it was read, also
+   * when the same transaction changes or deletes it while the result is consumed.</b>
+   * <p>
+   * Each record is looked up on its own instead when a read listener is registered, so that the events run once for each record
+   * that is asked for and for none ahead of a {@code LIMIT}; when the caller keeps the records, as a write does: a record from the
+   * iterator is a view of its whole page, one looked up holds its own bytes only; and when the transaction has written to the table:
+   * the iterator records a read of each slot it looks at in the transaction's own image of a page, also of a row only the committed
+   * page has, which fails a commit that goes through after a lookup of that row.
    */
-  private Iterator<Document> readByRange() {
+  private Iterator<Document> readByRange(final boolean kept) {
     final TypeIndex index = rangeIndex(range.column());
     final IndexRange.Rids found = index == null ? null : range.records(index, (long) (rows() * IndexRange.MAX_SHARE * 2));
     if (found == null)
       return null;
+    final boolean oneByOne = kept || hasReadListeners() || hasWrittenToTheTable();
     return new Iterator<>() {
       private Iterator<Record> records = Collections.emptyIterator();
       private Document         next;
@@ -410,7 +418,9 @@ public final class TableSource implements RelationSource {
               return false;
             // a bucket dropped since the index was read holds none of the records any more
             final Bucket bucket = database.getSchema().getBucketByIdIfExists(inBucket.bucketId());
-            records = bucket instanceof LocalBucket local ? new BucketRecords(local, inBucket) : Collections.emptyIterator();
+            records = bucket instanceof LocalBucket local
+                ? new BucketRecords(inBucket, oneByOne ? Collections.emptyIterator() : local.iterator(inBucket.positions(), 0, inBucket.count()))
+                : Collections.emptyIterator();
           }
         return true;
       }
@@ -426,77 +436,61 @@ public final class TableSource implements RelationSource {
     };
   }
 
+  /** Whether a read event can run for a record of this table. */
+  private boolean hasReadListeners() {
+    final RecordEvents events = database.getEvents();
+    if (!(events instanceof RecordEventsRegistry registry) || registry.hasBeforeReadListeners() || registry.hasAfterReadListeners())
+      return true;
+    return !(table.documentType() instanceof LocalDocumentType type) || type.hasBeforeReadListeners() || type.hasAfterReadListeners();
+  }
+
+  /** Whether the transaction has written to a bucket of the table. */
+  private boolean hasWrittenToTheTable() {
+    final TransactionContext tx = ((DatabaseInternal) database).getTransactionIfExists();
+    if (tx == null || !tx.hasChanges())
+      return false;
+    final IntHashSet files = new IntHashSet();
+    for (final int bucketId : table.documentType().getBucketIds(false))
+      files.add(bucketId);
+    return tx.hasChangesInFiles(files);
+  }
+
   /**
-   * The records at the positions of one bucket, in storage order, from the bucket's iterator. The iterator reads the image the
-   * transaction has of a page it wrote; a lookup under {@code READ_COMMITTED} also reads the row that another transaction committed
-   * on that page since, so such a position is looked up on its own, in its place.
+   * The records at the positions of one bucket, in the order of the positions. {@code pages}, the bucket's iterator over them, gives
+   * most; a position it went past without a record is looked up in its place, so the answer is that of {@code lookupByRID}: the row
+   * another transaction committed on a page this one wrote, the error of a damaged record, a record whose content a commit moved
+   * while a batch was held, and no row for one that is gone. With an empty iterator every position is looked up.
    */
   private final class BucketRecords implements Iterator<Record> {
     private final IndexRange.BucketPositions in;
-    private final BucketIterator             pages;
-    private final long[]                     hidden;
-    private int                              hiddenCount;
-    private int                              nextHidden;
+    private final Iterator<Record>           pages;
+    private int                              at;
     private Record                           fromPages;
     private Record                           next;
 
-    private BucketRecords(final LocalBucket bucket, final IndexRange.BucketPositions in) {
+    private BucketRecords(final IndexRange.BucketPositions in, final Iterator<Record> pages) {
       this.in = in;
-      final TransactionContext tx = ((DatabaseInternal) database).getTransactionIfExists();
-      long[] shown = in.positions();
-      int shownCount = in.count();
-      long[] unseen = null;
-      if (tx != null && !tx.isRepeatableRead()) {
-        final int perPage = bucket.getMaxRecordsInPage();
-        long page = -1;
-        boolean held = false;
-        for (int i = 0; i < in.count(); i++) {
-          final long position = in.positions()[i];
-          if (position / perPage != page) {
-            page = position / perPage;
-            held = tx.getPinnedPage(new PageId((DatabaseInternal) database, bucket.getFileId(), (int) page)) != null;
-          }
-          if (held && bucket.isRecordHiddenByOwnPageImage(new RID(in.bucketId(), position))) {
-            if (unseen == null) {
-              unseen = new long[in.count() - i];
-              shown = Arrays.copyOf(shown, in.count());
-              shownCount = i;
-            }
-            unseen[hiddenCount++] = position;
-          } else if (unseen != null)
-            shown[shownCount++] = position;
-        }
-      }
-      this.hidden = unseen;
-      this.pages = bucket.iterator(shown, 0, shownCount);
+      this.pages = pages;
     }
 
     @Override
     public boolean hasNext() {
-      while (next == null) {
-        if (fromPages == null) {
-          final boolean more = pages.hasNext();
-          failOnDamage();
-          if (more) {
-            fromPages = pages.next();
-            // next() reads the batch after this one when it hands over the last record of one
-            failOnDamage();
-          }
-        }
-        if (nextHidden < hiddenCount && (fromPages == null || hidden[nextHidden] < fromPages.getIdentity().getPosition())) {
-          try {
-            next = database.lookupByRID(new RID(in.bucketId(), hidden[nextHidden++]), true);
-          } catch (final RecordNotFoundException e) {
-            // deleted since: no row
-          }
-        } else if (fromPages != null) {
+      while (next == null && at < in.count()) {
+        final long position = in.positions()[at++];
+        if (fromPages == null && pages.hasNext())
+          fromPages = pages.next();
+        if (fromPages != null && fromPages.getIdentity().getPosition() == position) {
           next = fromPages;
           fromPages = null;
           ++pageLoadedRecords;
         } else
-          return false;
+          try {
+            next = database.lookupByRID(new RID(in.bucketId(), position), true);
+          } catch (final RecordNotFoundException e) {
+            // deleted since the index was read, or filtered by a read event: no row
+          }
       }
-      return true;
+      return next != null;
     }
 
     @Override
@@ -506,22 +500,6 @@ public final class TableSource implements RelationSource {
       final Record result = next;
       next = null;
       return result;
-    }
-
-    /**
-     * The iterator of a bucket logs a damaged record and goes on, which would leave its row out of the answer without a word. The
-     * lookup of that record raises the error.
-     */
-    private void failOnDamage() {
-      if (pages.getSkippedRecordCount() == 0)
-        return;
-      for (int i = 0; i < in.count(); i++)
-        try {
-          database.lookupByRID(new RID(in.bucketId(), in.positions()[i]), true);
-        } catch (final RecordNotFoundException e) {
-          // gone, or filtered by a read event: not the damaged one
-        }
-      throw new DatabaseOperationException("A record of bucket " + in.bucketId() + " is damaged and cannot be read");
     }
   }
 
@@ -633,11 +611,11 @@ public final class TableSource implements RelationSource {
     return indexKey == NO_MATCH ? null : new Object[] { indexKey };
   }
 
-  private Iterator<Document> readByIndexPrefix() {
+  private Iterator<Document> readByIndexPrefix(final boolean kept) {
     final DocumentType type = table.documentType();
     final TypeIndex index = prefixIndex(type);
     if (index == null)
-      return scan();
+      return scan(kept);
     final Object[] indexKeys = prefixKeys(type);
     if (indexKeys == null)
       return Collections.emptyIterator();
@@ -759,7 +737,7 @@ public final class TableSource implements RelationSource {
 
   @Override
   public Iterator<Object[]> open() {
-    final Iterator<Document> records = openRecords();
+    final Iterator<Document> records = readRecords();
     if (scanFilter != null)
       return filtered(records);
     return new Iterator<>() {
@@ -811,13 +789,22 @@ public final class TableSource implements RelationSource {
    * they change the record behind a row. {@link #rowOf(Document)} gives the row of one of them.
    */
   public Iterator<Document> openRecords() {
+    return records(true);
+  }
+
+  /** {@link #openRecords()} for a caller that is done with a record when it asks for the next: the rows of {@link #open()}. */
+  Iterator<Document> readRecords() {
+    return records(false);
+  }
+
+  private Iterator<Document> records(final boolean kept) {
     switch (access) {
     case ID:
       return readById();
     case INDEX:
-      return readByIndex();
+      return readByIndex(kept);
     default:
-      return scan();
+      return scan(kept);
     }
   }
 
@@ -967,13 +954,13 @@ public final class TableSource implements RelationSource {
     return !only && database.getSchema().getType(typeName).instanceOf(table.name());
   }
 
-  private Iterator<Document> scan() {
+  private Iterator<Document> scan(final boolean kept) {
     if (table.documentType() instanceof TimeSeriesType timeSeries)
       return samples(timeSeries);
     if (table.kind() == Table.Kind.EDGE && table.edgeScan() == Table.EdgeScan.VERTEX_WALK)
       return walk();
     if (range != null) {
-      final Iterator<Document> narrowed = readByRange();
+      final Iterator<Document> narrowed = readByRange(kept);
       if (narrowed != null)
         return narrowed;
     }
@@ -1099,13 +1086,13 @@ public final class TableSource implements RelationSource {
     return Collections.emptyIterator();
   }
 
-  private Iterator<Document> readByIndex() {
+  private Iterator<Document> readByIndex(final boolean kept) {
     if (prefix != null)
-      return readByIndexPrefix();
+      return readByIndexPrefix(kept);
     final DocumentType type = table.documentType();
     final TypeIndex index = type.getIndexByProperties(keyColumn.property());
     if (index == null)
-      return scan();
+      return scan(kept);
     final Object[] indexKeys = singleKey(type);
     if (indexKeys == null)
       return Collections.emptyIterator();
