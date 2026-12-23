@@ -185,7 +185,6 @@ public final class PostgreSQLHints {
         "Write unnest in FROM, as in SELECT tag, count(*) FROM ar, unnest(ar.tags) AS tag GROUP BY tag");
     rule("A correlated EXISTS with DISTINCT ON", "Leave DISTINCT ON out: it does not change whether the EXISTS finds a row");
     rule("string_agg over bytea", "Aggregate the hex text, as in string_agg(encode(b, 'hex'), ',')");
-    rule("The default of", "Write the default in the type of the first argument, as in lag(a, 1, 0::integer) for an integer column");
     rule("CURRENT_TIME is not supported", TIME_OF_DAY);
     rule("not supported for type jsonb", "Compare a value taken from it, as in (value->>'a')::numeric > 5");
     for (final String match : new String[] { "~", "~*", "!~", "!~*" })

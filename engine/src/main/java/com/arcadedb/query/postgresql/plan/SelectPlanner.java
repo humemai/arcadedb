@@ -819,6 +819,12 @@ public class SelectPlanner {
   }
 
   /**
+   * How the refusal of an aggregate that belongs to the query around its subquery starts, which {@link WindowStage} knows it by. The
+   * refusal spells it out, as the census of the refusals reads the text there; {@code WindowArgumentTypesTest} fails when they differ.
+   */
+  static final String OUTER_AGGREGATE = "An aggregate over columns of the outer query only";
+
+  /**
    * An aggregate whose arguments read only columns of the outer query ({@code (SELECT max(p.pid))}) is computed by the outer query in
    * PostgreSQL, over the rows of its group. Here the subquery would compute it over its own rows, which is another answer, so the
    * statement is refused. This holds for the body of a {@code WITH} too, and, in a query with no {@code FROM} clause, for the

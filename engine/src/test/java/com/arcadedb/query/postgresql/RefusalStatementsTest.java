@@ -223,9 +223,7 @@ class RefusalStatementsTest extends TestHelper {
         Arguments.of("SELECT a FROM t WHERE EXISTS (SELECT DISTINCT ON (u.x) 1 FROM u WHERE u.x = t.a)",
             "A correlated EXISTS with DISTINCT ON", "Leave DISTINCT ON out", "SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.x = t.a)"), //
         Arguments.of("SELECT string_agg(b, '\\x2c'::bytea) FROM bt", "string_agg over bytea", "string_agg(encode(b, 'hex'), ',')",
-            "SELECT string_agg(encode(b, 'hex'), ',') FROM bt"), //
-        Arguments.of("SELECT lag(a, 1, 'x') OVER () FROM t", "The default of lag has to be of the type of its first argument",
-            "lag(a, 1, 0::integer)", "SELECT lag(a, 1, 0::integer) OVER () FROM t"));
+            "SELECT string_agg(encode(b, 'hex'), ',') FROM bt"));
   }
 
   @ParameterizedTest

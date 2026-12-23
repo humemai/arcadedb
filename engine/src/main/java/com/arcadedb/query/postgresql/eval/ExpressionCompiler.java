@@ -236,6 +236,71 @@ public final class ExpressionCompiler {
     return implicit(expression, target);
   }
 
+  /**
+   * The type that PostgreSQL resolves two {@code anycompatible} arguments to, as the value and the default of {@code lag} and
+   * {@code lead}: the common type of the branches of a {@code CASE}, except that the first of two string types stays. {@code null}
+   * when they have none, and no function takes them.
+   */
+  public PgType compatibleType(final Evaluable first, final Evaluable second) {
+    final PgType a = first.type();
+    final PgType b = second.type();
+    if (a == PgType.ENUM || b == PgType.ENUM) {
+      final boolean same = a == b ? first.typeName().equals(second.typeName()) || isUnnamedEnum(first) || isUnnamedEnum(second)
+          : a == PgType.UNKNOWN || b == PgType.UNKNOWN;
+      return same ? PgType.ENUM : null;
+    }
+    if (a.isString() && b.isString())
+      return a;
+    if (a == PgType.ARRAY && b == PgType.ARRAY) {
+      final PgType x = declaredElement(first);
+      final PgType y = declaredElement(second);
+      if (x != null && y != null && x != y && !(x.isString() && y.isString()))
+        return widerElement(x, y) != null ? PgType.ARRAY : null;
+    }
+    try {
+      return commonType(List.of(first, second), "window function");
+    } catch (final PostgreSQLEvaluationException noCommonType) {
+      return null;
+    }
+  }
+
+  /** The type of the elements of two arrays, of two numbers or two dates and times that differ; {@code null} when they have none. */
+  private static PgType widerElement(final PgType a, final PgType b) {
+    if (a.isNumber() && b.isNumber())
+      return rank(a) > rank(b) ? a : b;
+    return a.isDateTime() && b.isDateTime() ? PgType.commonDateTime(a, b) : null;
+  }
+
+  /** A parameter of a described statement that is known to be an enum, and not of which type. */
+  private static boolean isUnnamedEnum(final Evaluable argument) {
+    return argument instanceof Evaluable.Constant constant && constant.type() == PgType.ENUM && constant.value() == null
+        && constant.typeName().equals(PgType.ENUM.typeName());
+  }
+
+  /** {@code argument} as a value of the {@link #compatibleType} of it and {@code other}; a literal that is no such value fails. */
+  public Evaluable asCompatible(final Evaluable argument, final PgType type, final Evaluable other) {
+    if (type == PgType.ARRAY && argument.type() == PgType.ARRAY && other.type() == PgType.ARRAY) {
+      final PgType own = declaredElement(argument);
+      final PgType others = declaredElement(other);
+      final PgType wider = own != null && others != null && own != others ? widerElement(own, others) : null;
+      if (wider != null)
+        return wider == own ? argument
+            : new Evaluable.Node(PgType.ARRAY, "_" + wider.typeName(), row -> ValueInput.toArray(argument.eval(row), wider), argument);
+    }
+    // the other argument is not read here: PostgreSQL reads the literals in the order of the arguments
+    if (type != PgType.ENUM)
+      return coerceAll(type == PgType.ARRAY ? List.of(argument, other) : List.of(argument), type, "window function").get(0);
+    if (argument.type() == PgType.ENUM)
+      return isUnnamedEnum(argument) ? new Evaluable.Constant(PgType.ENUM, null, null, other.typeName()) : argument;
+    inferParameter(argument, PgType.ENUM);
+    final EnumTypes enumType = scope.enumType(other.typeName());
+    final Evaluable converted = enumType == null ? null : enumOf(argument, enumType);
+    if (converted == null)
+      throw PostgreSQLEvaluationException.unsupported("This value of the enum type " + other.typeName()
+          + " is not supported. Hint: Write it as a literal of the type, as in 'label'::" + other.typeName() + ".");
+    return converted;
+  }
+
   /** What an output column of type {@code unknown} becomes: {@code text}, as PostgreSQL resolves it. */
   public Evaluable resolveOutput(final Evaluable expression) {
     if (expression.type() != PgType.UNKNOWN)

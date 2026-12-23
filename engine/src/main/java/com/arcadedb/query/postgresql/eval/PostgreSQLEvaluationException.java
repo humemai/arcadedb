@@ -203,6 +203,29 @@ public class PostgreSQLEvaluationException extends StatementErrorException imple
     return noFunction(name, types, catalogTypes, oneEnumType);
   }
 
+  /**
+   * {@code 42883} for arguments that fit the types of a signature of PostgreSQL one by one but have no type in common, which an
+   * {@code anycompatible} signature ({@code lag} with a default) needs.
+   */
+  public static PostgreSQLEvaluationException noCommonTypeFunction(final String name, final Evaluable[] arguments) {
+    final StringBuilder call = new StringBuilder(name).append('(');
+    for (int i = 0; i < arguments.length; i++)
+      call.append(i > 0 ? ", " : "").append(nameOf(arguments[i]));
+    return doesNotExist(call.append(')'));
+  }
+
+  private static String nameOf(final Evaluable argument) {
+    if (argument.type() == PgType.TEXT || argument.type() == PgType.ENUM)
+      return argument.typeName();
+    final PgType element = argument.type() == PgType.ARRAY ? ValueInput.elementType(argument.typeName()) : null;
+    return element != null ? element.displayName() + "[]" : argument.type().displayName();
+  }
+
+  private static PostgreSQLEvaluationException doesNotExist(final CharSequence call) {
+    return new PostgreSQLEvaluationException("42883", "function " + call
+        + " does not exist. Hint: No function matches the given name and argument types. You might need to add explicit type casts.");
+  }
+
   private static PostgreSQLEvaluationException noFunction(final String name, final PgType[] arguments,
       final String[] catalogTypes, final boolean oneEnumType) {
     final StringBuilder call = new StringBuilder(name).append('(');
@@ -212,8 +235,7 @@ public class PostgreSQLEvaluationException extends StatementErrorException imple
     call.append(')');
     if (PostgreSQLBuiltins.hasFunction(name, arguments, catalogTypes, oneEnumType))
       return unsupported("The function " + call + " is not supported by the postgresql language" + TableFunction.wayOut(name));
-    return new PostgreSQLEvaluationException("42883", "function " + call
-        + " does not exist. Hint: No function matches the given name and argument types. You might need to add explicit type casts.");
+    return doesNotExist(call);
   }
 
   /**
