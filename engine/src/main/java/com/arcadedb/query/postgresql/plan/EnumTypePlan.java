@@ -22,6 +22,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.MutableDocument;
+import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.query.postgresql.PostgreSQLAmbiguousIdentifierException;
 import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
@@ -29,6 +30,7 @@ import com.arcadedb.query.postgresql.ast.AlterTypeStatement;
 import com.arcadedb.query.postgresql.ast.CreateTypeStatement;
 import com.arcadedb.query.postgresql.ast.Name;
 import com.arcadedb.query.postgresql.ast.SourcePosition;
+import com.arcadedb.query.postgresql.catalog.Column;
 import com.arcadedb.query.postgresql.catalog.EnumTypes;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.catalog.Sequences;
@@ -41,7 +43,10 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -56,6 +61,8 @@ public final class EnumTypePlan {
   private       EnumTypes         before;
   /** the definition after the statement, {@code null} when the statement changed nothing */
   private       EnumTypes         after;
+  private       String            renamedFrom;
+  private       String            renamedTo;
 
   public EnumTypePlan(final Database database, final RelationalCatalog catalog) {
     this.database = database;
@@ -123,12 +130,21 @@ public final class EnumTypePlan {
     }
     before = type;
     after = new EnumTypes(name, labels);
-    EnumTypes.put(database, after);
-    // the columns of the type: the check of the engine says the new labels, and a renamed label is rewritten in the rows that hold it
-    after.applyToColumns(database);
-    if (statement.kind() == AlterTypeStatement.Kind.RENAME_VALUE)
-      for (final EnumTypes.Use use : EnumTypes.columnsOf(database, name))
-        renameIn(use, statement.label(), statement.renamedTo());
+    if (statement.kind() == AlterTypeStatement.Kind.RENAME_VALUE) {
+      renamedFrom = statement.label();
+      renamedTo = statement.renamedTo();
+    }
+    try {
+      EnumTypes.put(database, after);
+      // the columns of the type: their defaults and the check of the engine say the new labels, and a renamed label is rewritten
+      // in the rows that hold it
+      apply(after, renamedFrom, renamedTo);
+      if (renamedFrom != null)
+        renameRows(name, renamedFrom, renamedTo);
+    } catch (final RuntimeException e) {
+      takeBack();
+      throw e;
+    }
     return answer("ALTER TYPE " + name);
   }
 
@@ -140,28 +156,55 @@ public final class EnumTypePlan {
       EnumTypes.remove(database, after.name());
     else {
       EnumTypes.put(database, before);
-      before.applyToColumns(database);
+      apply(before, renamedTo, renamedFrom);
     }
   }
 
-  /** The rows of a column that hold the old label hold the new one: the engine keeps the label, not a number. */
-  private void renameIn(final EnumTypes.Use use, final String from, final String to) {
-    final String table = use.table();
-    final Property property = use.property();
-    final List<MutableDocument> rows = new ArrayList<>();
-    final Iterator<Record> all = database.iterateType(table, true);
-    while (all.hasNext()) {
-      final Record record = all.next();
-      if (record instanceof Document document && from.equals(document.getString(property.getName())))
-        rows.add(document.modify());
+  /** Makes the columns of the type hold to {@code type}, a default that names the label {@code from} naming {@code to}. */
+  private void apply(final EnumTypes type, final String from, final String to) {
+    for (final EnumTypes.Use use : EnumTypes.columnsOf(database, type.name())) {
+      final Property property = use.property();
+      if (from != null && from.equals(property.getDefaultValue())) {
+        // the engine checks a default against the pattern, and neither label is in both
+        property.setRegexp(null);
+        property.setDefaultValue(ContainerDefaults.sqlLiteral(to));
+      }
+      property.setRegexp(type.pattern());
+    }
+  }
+
+  /**
+   * The rows that hold the old label hold the new one: the engine keeps the label, not a number. A row is saved once, with every
+   * column of the type renamed, as the engine checks all of them at each save.
+   */
+  private void renameRows(final String name, final String from, final String to) {
+    final Set<String> tables = new LinkedHashSet<>();
+    final Set<String> columns = new LinkedHashSet<>();
+    for (final EnumTypes.Use use : EnumTypes.columnsOf(database, name)) {
+      tables.add(use.table());
+      columns.add(use.property().getName());
+    }
+    final Map<RID, MutableDocument> rows = new LinkedHashMap<>();
+    for (final String table : tables) {
+      final Iterator<Record> all = database.iterateType(table, true);
+      while (all.hasNext()) {
+        if (!(all.next() instanceof Document document) || rows.containsKey(document.getIdentity()))
+          continue;
+        MutableDocument row = null;
+        for (final String column : columns) {
+          final Property property = document.getType().getPolymorphicPropertyIfExists(column);
+          if (property != null && name.equals(property.getCustomValue(Column.ENUM_KEY)) && from.equals(document.getString(column))) {
+            if (row == null)
+              row = document.modify();
+            row.set(column, to);
+          }
+        }
+        if (row != null)
+          rows.put(document.getIdentity(), row);
+      }
     }
     // a transaction of its own, which joins the one of a transaction block
-    database.transaction(() -> {
-      for (final MutableDocument row : rows) {
-        row.set(property.getName(), to);
-        row.save();
-      }
-    });
+    database.transaction(() -> rows.values().forEach(MutableDocument::save));
   }
 
   private String typeName(final List<Name> written, final SourcePosition position) {

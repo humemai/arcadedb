@@ -103,61 +103,77 @@ public final class SequencePlan {
         return answer("ALTER SEQUENCE " + name + ": no such sequence, nothing to do");
       throw missing(name, statement.name().get(statement.name().size() - 1));
     }
-    Sequences.Named after;
     if (statement.rename() != null) {
       final String renamed = statement.rename().value();
       if (Sequences.named(database, renamed) != null || taken(statement.rename()))
         throw PostgreSQLEvaluationException.duplicateRelation(AlreadyExistsException.Kind.TYPE, renamed);
-      after = new Sequences.Named(before.key(), renamed, before.type(), before.start(), before.increment(), before.minimum(),
-          before.maximum(), before.cycle(), before.last(), before.called());
-    } else {
-      final SequenceOptions o = statement.options();
-      String type = before.type();
-      long minimum = before.minimum();
-      long maximum = before.maximum();
-      if (o.type() != null && !o.type().equals(type)) {
-        // as PostgreSQL does: a bound that is the limit of the old type moves to the limit of the new one
-        if (maximum == Sequences.Named.highest(type) && o.maximum() == null && !o.noMaximum())
-          maximum = Sequences.Named.highest(o.type());
-        if (minimum == Sequences.Named.lowest(type) && o.minimum() == null && !o.noMinimum())
-          minimum = Sequences.Named.lowest(o.type());
-        type = o.type();
-      }
-      final long increment = o.increment() == null ? before.increment() : o.increment();
-      if (increment == 0)
-        throw invalid("INCREMENT must not be zero");
-      if (o.noMinimum())
-        minimum = increment > 0 ? 1 : Sequences.Named.lowest(type);
-      else if (o.minimum() != null)
-        minimum = o.minimum();
-      if (o.noMaximum())
-        maximum = increment > 0 ? Sequences.Named.highest(type) : -1;
-      else if (o.maximum() != null)
-        maximum = o.maximum();
-      checkBounds(type, minimum, maximum, o.minimum() != null || minimum != before.minimum(),
-          o.maximum() != null || maximum != before.maximum());
-      final long start = o.start() != null ? o.start() : before.start();
-      checkStart(start, minimum, maximum);
-      checkCache(o.cache());
-      long last = before.last();
-      boolean called = before.called();
-      if (o.restart()) {
-        last = o.restartValue() != null ? o.restartValue() : start;
-        called = false;
-        if (last < minimum)
-          throw invalid("RESTART value (" + last + ") cannot be less than MINVALUE (" + minimum + ")");
-        if (last > maximum)
-          throw invalid("RESTART value (" + last + ") cannot be greater than MAXVALUE (" + maximum + ")");
-      } else if (called && (last < minimum || last > maximum)) {
-        // the value that was given is out of the new bounds: the next call reports it, as in PostgreSQL
-        last = Math.max(minimum, Math.min(maximum, last));
-      }
-      after = new Sequences.Named(before.key(), name, type, start, increment, minimum, maximum,
-          o.cycle() == null ? before.cycle() : o.cycle(), last, called);
     }
-    Sequences.put(database, after);
-    takeBack.add(() -> Sequences.put(database, before));
+    // what the sequence was and what the statement made of it, both read while no nextval runs
+    final Sequences.Named[] was = new Sequences.Named[1];
+    final Sequences.Named[] made = new Sequences.Named[1];
+    Sequences.update(database, before.key(), current -> {
+      was[0] = current;
+      return made[0] = altered(current, statement);
+    });
+    final boolean restarted = statement.rename() == null && statement.options().restart();
+    takeBack.add(() -> Sequences.update(database, before.key(), current -> {
+      // a value taken after the statement is never given again: only an untouched or restarted counter goes back
+      final boolean back = restarted || current.last() == made[0].last() && current.called() == made[0].called();
+      final Sequences.Named old = was[0];
+      return new Sequences.Named(old.key(), old.name(), old.type(), old.start(), old.increment(), old.minimum(), old.maximum(),
+          old.cycle(), back ? old.last() : current.last(), back ? old.called() : current.called());
+    }));
     return answer("ALTER SEQUENCE " + name);
+  }
+
+  /** What {@code ALTER SEQUENCE} makes of a sequence. */
+  private static Sequences.Named altered(final Sequences.Named before, final AlterSequenceStatement statement) {
+    if (statement.rename() != null)
+      return new Sequences.Named(before.key(), statement.rename().value(), before.type(), before.start(), before.increment(),
+          before.minimum(), before.maximum(), before.cycle(), before.last(), before.called());
+    final SequenceOptions o = statement.options();
+    String type = before.type();
+    long minimum = before.minimum();
+    long maximum = before.maximum();
+    if (o.type() != null && !o.type().equals(type)) {
+      // as PostgreSQL does: a bound that is the limit of the old type moves to the limit of the new one
+      if (maximum == Sequences.Named.highest(type) && o.maximum() == null && !o.noMaximum())
+        maximum = Sequences.Named.highest(o.type());
+      if (minimum == Sequences.Named.lowest(type) && o.minimum() == null && !o.noMinimum())
+        minimum = Sequences.Named.lowest(o.type());
+      type = o.type();
+    }
+    final long increment = o.increment() == null ? before.increment() : o.increment();
+    if (increment == 0)
+      throw invalid("INCREMENT must not be zero");
+    if (o.noMinimum())
+      minimum = increment > 0 ? 1 : Sequences.Named.lowest(type);
+    else if (o.minimum() != null)
+      minimum = o.minimum();
+    if (o.noMaximum())
+      maximum = increment > 0 ? Sequences.Named.highest(type) : -1;
+    else if (o.maximum() != null)
+      maximum = o.maximum();
+    checkBounds(type, minimum, maximum, o.minimum() != null || minimum != before.minimum(),
+        o.maximum() != null || maximum != before.maximum());
+    final long start = o.start() != null ? o.start() : before.start();
+    checkStart(start, minimum, maximum);
+    checkCache(o.cache());
+    long last = before.last();
+    boolean called = before.called();
+    if (o.restart()) {
+      last = o.restartValue() != null ? o.restartValue() : start;
+      called = false;
+      if (last < minimum)
+        throw invalid("RESTART value (" + last + ") cannot be less than MINVALUE (" + minimum + ")");
+      if (last > maximum)
+        throw invalid("RESTART value (" + last + ") cannot be greater than MAXVALUE (" + maximum + ")");
+    } else if (called && (last < minimum || last > maximum)) {
+      // the value that was given is out of the new bounds: the next call reports it, as in PostgreSQL
+      last = Math.max(minimum, Math.min(maximum, last));
+    }
+    return new Sequences.Named(before.key(), before.name(), type, start, increment, minimum, maximum,
+        o.cycle() == null ? before.cycle() : o.cycle(), last, called);
   }
 
   public PostgreSQLResultSet drop(final DropStatement statement) {

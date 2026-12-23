@@ -154,7 +154,7 @@ public final class CreateIndexPlan {
 
   private PostgreSQLResultSet create(final Table table, final Consumer<DocumentType> permitted) {
     final String given = statement.name() == null ? null : statement.name().value();
-    if (given != null && taken(given)) {
+    if (given != null && taken(database, given)) {
       if (statement.ifNotExists())
         return answer("CREATE INDEX " + given + ": the relation exists, nothing to do");
       throw PostgreSQLEvaluationException.duplicateRelation(
@@ -231,7 +231,7 @@ public final class CreateIndexPlan {
   }
 
   /** Whether a type, a declared constraint or an index made by this statement has the name already. */
-  private boolean taken(final String name) {
+  static boolean taken(final Database database, final String name) {
     final Schema schema = database.getSchema();
     if (schema.existsType(name))
       return true;
@@ -253,7 +253,7 @@ public final class CreateIndexPlan {
   private String freeName(final String table, final List<String> columns) {
     final String base = table + "_" + String.join("_", columns) + "_idx";
     String name = base;
-    for (int next = 1; taken(name); next++)
+    for (int next = 1; taken(database, name); next++)
       name = base + next;
     return name;
   }

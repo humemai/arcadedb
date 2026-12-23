@@ -1,0 +1,228 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.query.postgresql;
+
+import com.arcadedb.TestHelper;
+import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.serializer.json.JSONObject;
+import org.junit.jupiter.api.Test;
+
+import java.sql.Timestamp;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/**
+ * The confirmed findings of the review of the language (fork issue #651). Each expected value and SQLSTATE is the answer of
+ * PostgreSQL 18.
+ */
+class ReviewFindingsTest extends TestHelper {
+  private List<String> rows(final String sql, final Object... parameters) {
+    final List<String> out = new ArrayList<>();
+    try (final ResultSet rows = database.command("postgresql", sql, parameters)) {
+      while (rows.hasNext()) {
+        final Result row = rows.next();
+        final List<Object> values = new ArrayList<>();
+        for (final String name : row.getPropertyNames())
+          values.add(row.getProperty(name));
+        out.add(values.size() == 1 ? String.valueOf(values.get(0)) : values.toString());
+      }
+    }
+    return out;
+  }
+
+  private String one(final String sql, final Object... parameters) {
+    return rows(sql, parameters).get(0);
+  }
+
+  private void refused(final String sql, final String sqlState) {
+    assertThatThrownBy(() -> rows(sql)).as(sql).satisfies(e -> assertThat(PostgreSQLErrors.sqlState(e)).isEqualTo(sqlState));
+  }
+
+  private void write(final String sql, final Object... parameters) {
+    database.transaction(() -> rows(sql, parameters));
+  }
+
+  @Test
+  void twoEnumTypesDoNotMix() {
+    rows("CREATE TYPE first AS ENUM ('a', 'b')");
+    rows("CREATE TYPE second AS ENUM ('x', 'y')");
+    for (final String sql : List.of("SELECT greatest('a'::first, 'y'::second)",
+        "SELECT case when true then 'a'::first else 'y'::second end", "SELECT coalesce('a'::first, 'y'::second)",
+        "SELECT 'a'::first UNION ALL SELECT 'y'::second"))
+      refused(sql, "42846");
+    assertThat(rows("SELECT 'a'::first UNION ALL SELECT 'b'::first")).containsExactly("a", "b");
+  }
+
+  @Test
+  void arraysOfTwoElementTypesConcatenate() {
+    assertThat(one("SELECT array_cat(ARRAY[1], ARRAY[2.5])")).isEqualTo("[1, 2.5]");
+    assertThat(one("SELECT array_cat(ARRAY[1]::int[], ARRAY[2]::bigint[])")).isEqualTo("[1, 2]");
+    refused("SELECT array_cat(ARRAY[1], ARRAY['a'::text])", "0A000");
+    assertThat(rows("SELECT ARRAY[1] UNION ALL SELECT '{2}'")).containsExactly("[1]", "[2]");
+    assertThat(rows("SELECT '{1}' UNION SELECT ARRAY[1]")).containsExactly("[1]");
+  }
+
+  @Test
+  void datePartReadsTheUnitOfEachRow() {
+    assertThat(rows("SELECT date_part(u, timestamp '2020-05-06 07:08:09') FROM (VALUES ('year'), ('month'), (NULL)) v(u)"))
+        .containsExactly("2020.0", "5.0", "null");
+  }
+
+  @Test
+  void statementTimestampIsOneValueForTheStatement() throws InterruptedException {
+    assertThat(one("SELECT statement_timestamp() = statement_timestamp()")).isEqualTo("true");
+    assertThat(one("SELECT statement_timestamp() = now()")).isEqualTo("true");
+    database.begin();
+    try {
+      final String begun = one("SELECT now()");
+      Thread.sleep(2);
+      assertThat(one("SELECT now()")).isEqualTo(begun);
+      assertThat(one("SELECT statement_timestamp() > now()")).isEqualTo("true");
+    } finally {
+      database.rollback();
+    }
+  }
+
+  @Test
+  void convertFromRefusesBytesThatAreNoUtf8() {
+    for (final String bytes : List.of("c328", "eda080", "c080", "00", "61f09f"))
+      refused("SELECT convert_from('\\x" + bytes + "'::bytea, 'UTF8')", "22021");
+    assertThat(one("SELECT convert_from('\\x61f09f9880'::bytea, 'UTF8')")).isEqualTo("a😀");
+  }
+
+  @Test
+  void aNumericOutOfRangeIsRefused() {
+    for (final String sql : List.of("SELECT '1e1000000000'::numeric", "SELECT '1e1000000000'::numeric::int",
+        "SELECT '1e10000000000'::numeric", "SELECT '1e131072'::numeric", "SELECT '1e-20000'::numeric"))
+      refused(sql, "22003");
+    assertThat(one("SELECT length(('1e131071'::numeric)::text)")).isEqualTo("131072");
+    assertThat(one("SELECT '0e1000000000'::numeric = 0")).isEqualTo("true");
+  }
+
+  @Test
+  void roundAndTruncClampTheScale() {
+    assertThat(one("SELECT length(round(1.5, 20000)::text)")).isEqualTo("16385");
+    assertThat(one("SELECT length(trunc(1.5, 2147483647)::text)")).isEqualTo("16385");
+    assertThat(one("SELECT round(1.5, -2147483648) = 0 AND trunc(15, -2147483648) = 0")).isEqualTo("true");
+  }
+
+  @Test
+  void separatorsOfAFormatTakeNoLetterOfTheText() {
+    for (final String[] each : new String[][] { { "2000JUN", "YYYY///MON" }, { "2000 JUN", "YYYY///MON" },
+        { "2000JUN", "YYYY MON" }, { "2000-JUN", "YYYY///MON" }, { "2000 //JUN", "YYYY///MON" }, { "2000JUN", "YYYY/MON" } })
+      assertThat(one("SELECT to_date('" + each[0] + "', '" + each[1] + "')")).as(each[0] + " " + each[1]).isEqualTo("2000-06-01");
+    refused("SELECT to_date('2000/x/JUN', 'YYYY///MON')", "22007");
+    refused("SELECT to_date('2000//JUN', 'YYYY MON')", "22007");
+  }
+
+  @Test
+  void jsonpathStartsWithAndSilentErrors() {
+    assertThat(one("SELECT jsonb_path_query_array('\"abc\"', '$ ? (@ starts with $p)', '{\"p\":[\"a\"]}')::text")).isEqualTo("[]");
+    assertThat(one("SELECT jsonb_path_query_array('[{\"a\":1},{\"b\":2}]', 'strict $[*].a', '{}', true)::text")).isEqualTo("[1]");
+    assertThat(one("SELECT jsonb_path_query_first('[{\"a\":1},{\"b\":2}]', 'strict $[*].a', '{}', true)::text")).isEqualTo("1");
+    assertThat(one("SELECT jsonb_path_match('[{\"a\":true},{\"b\":2}]', 'strict $[*].a', '{}', true)")).isEqualTo("true");
+    assertThat(one("SELECT jsonb_path_exists('[{\"a\":1},{\"b\":2}]', 'strict $[*].a', '{}', true) IS NULL")).isEqualTo("true");
+  }
+
+  @Test
+  void aBoundSqlTimestampKeepsItsMicroseconds() {
+    rows("CREATE TABLE stamps (a timestamp)");
+    write("INSERT INTO stamps VALUES ($1)", Timestamp.from(Instant.parse("2020-01-02T03:04:05.123456Z")));
+    assertThat(one("SELECT a::text FROM stamps")).isEqualTo("2020-01-02 03:04:05.123456");
+  }
+
+  @Test
+  void renamingAnEnumLabelRenamesEveryColumnAndDefault() {
+    rows("CREATE TYPE mood AS ENUM ('a', 'b')");
+    rows("CREATE TABLE m (id int, x mood DEFAULT 'a', y mood)");
+    rows("CREATE TABLE n (z mood DEFAULT 'a'::mood, w mood)");
+    write("INSERT INTO m VALUES (1, 'a', 'a'), (2, 'b', 'a')");
+    write("INSERT INTO n VALUES ('a', 'a')");
+
+    rows("BEGIN");
+    rows("ALTER TYPE mood RENAME VALUE 'a' TO 'q'");
+    rows("ROLLBACK");
+    write("INSERT INTO m (id) VALUES (3)");
+    assertThat(rows("SELECT id, x::text, y::text FROM m ORDER BY id")).containsExactly("[1, a, a]", "[2, b, a]", "[3, a, null]");
+
+    rows("ALTER TYPE mood RENAME VALUE 'a' TO 'z'");
+    write("INSERT INTO m (id) VALUES (4)");
+    write("INSERT INTO n (w) VALUES ('b')");
+    assertThat(rows("SELECT id, x::text, y::text FROM m ORDER BY id")).containsExactly("[1, z, z]", "[2, b, z]", "[3, z, null]",
+        "[4, z, null]");
+    assertThat(rows("SELECT z::text, w::text FROM n")).containsExactlyInAnyOrder("[z, z]", "[z, b]");
+  }
+
+  @Test
+  void aViewDoesNotTakeTheNameOfAnIndex() {
+    rows("CREATE TABLE vt (a int)");
+    rows("CREATE INDEX vidx ON vt (a)");
+    refused("CREATE VIEW vidx AS SELECT 1 AS one", "42P07");
+    refused("CREATE OR REPLACE VIEW vidx AS SELECT 1 AS one", "42809");
+  }
+
+  @Test
+  void alterSequenceLosesNoNextval() throws InterruptedException {
+    rows("CREATE SEQUENCE sq");
+    final Set<String> seen = Collections.synchronizedSet(new HashSet<>());
+    final List<String> twice = Collections.synchronizedList(new ArrayList<>());
+    final AtomicBoolean done = new AtomicBoolean();
+    final AtomicReference<Throwable> failure = new AtomicReference<>();
+    final Thread taker = new Thread(() -> {
+      try {
+        while (!done.get()) {
+          final String value = one("SELECT nextval('sq')");
+          if (!seen.add(value))
+            twice.add(value);
+        }
+      } catch (final Throwable e) {
+        failure.set(e);
+      }
+    });
+    taker.start();
+    try {
+      for (int i = 0; i < 300; i++)
+        rows("ALTER SEQUENCE sq INCREMENT BY 1");
+    } finally {
+      done.set(true);
+      taker.join();
+    }
+    assertThat(failure.get()).isNull();
+    assertThat(twice).isEmpty();
+  }
+
+  @Test
+  void aJsonNullAndASqlNullOfABoundListAnswerAlike() {
+    final List<Object> json = Arrays.asList(1, JSONObject.NULL);
+    final List<Object> sql = Arrays.asList(1, null);
+    for (final String statement : List.of("SELECT ($1::int[])[2] IS NULL", "SELECT ($1::jsonb)::text"))
+      assertThat(rows(statement, (Object) json)).isEqualTo(rows(statement, (Object) sql));
+  }
+}
