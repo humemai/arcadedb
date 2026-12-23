@@ -3712,7 +3712,7 @@ public enum GlobalConfiguration {
       smaller side does not fit its memory cap writes the rows of both sides to files in the directory of the database, which \
       are removed when the statement ends. Every byte written counts, also in a file that is removed before the statement ends. \
       A statement over the limit answers SQLSTATE 53400. 0 writes no file, and such a join then answers SQLSTATE 53200; a \
-      database with data encryption writes no file either. Default is 10240""", Long.class, 10_240L),
+      database with data encryption writes no file either. A negative value is no limit. Default is 10240""", Long.class, 10_240L),
 
   POSTGRESQL_AUTOCOMMIT_RETRIES("arcadedb.postgresql.autocommitRetries", SCOPE.DATABASE, """
       Maximum number of times the PostgreSQL protocol runs an INSERT, UPDATE, or DELETE of the postgresql query language again \

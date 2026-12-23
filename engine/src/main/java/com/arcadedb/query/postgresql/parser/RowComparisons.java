@@ -21,15 +21,12 @@ package com.arcadedb.query.postgresql.parser;
 import com.arcadedb.query.postgresql.ast.Expression;
 import com.arcadedb.query.postgresql.ast.Expression.BinaryOperator;
 import com.arcadedb.query.postgresql.ast.Expression.UnaryOperator;
-import com.arcadedb.query.postgresql.ast.Name;
 import com.arcadedb.query.postgresql.ast.SourcePosition;
-import com.arcadedb.query.postgresql.eval.ExpressionCompiler;
+import com.arcadedb.query.postgresql.eval.ReadTwice;
 import org.antlr.v4.runtime.Token;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Locale;
-import java.util.Set;
 
 /**
  * Comparisons of two rows, written as the comparisons of their members that PostgreSQL defines them to be, with the same
@@ -42,10 +39,6 @@ import java.util.Set;
  * subquery or a function that answers differently on each call is refused there.
  */
 final class RowComparisons {
-  /** The functions of PostgreSQL that answer differently on each call, whether the language has them or not. */
-  private static final Set<String> VOLATILE = Set.of("random", "setseed", "gen_random_uuid", "uuid_generate_v4", "nextval", "setval",
-      "clock_timestamp", "timeofday");
-
   private RowComparisons() {
   }
 
@@ -110,14 +103,7 @@ final class RowComparisons {
   }
 
   private static void refuseWhatIsReadTwice(final Expression member, final Token token) {
-    final boolean subquery = member instanceof Expression.ScalarSubquery || member instanceof Expression.Exists
-        || member instanceof Expression.InSubquery;
-    if (subquery || member instanceof Expression.FunctionCall call && isVolatile(call.name()))
+    if (ReadTwice.hasSubquery(member) || ReadTwice.callsVolatile(member))
       throw Diagnostics.notSupported("A row comparison with a subquery or a volatile function in a row", token);
-    ExpressionCompiler.children(member).forEach(child -> refuseWhatIsReadTwice(child, token));
-  }
-
-  private static boolean isVolatile(final List<Name> function) {
-    return VOLATILE.contains(function.get(function.size() - 1).value().toLowerCase(Locale.ROOT));
   }
 }

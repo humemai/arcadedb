@@ -103,7 +103,7 @@ public final class BuildMemory {
   /** The cap of one join. */
   public BuildMemory(final long capBytes) {
     this(capBytes, "a join", "a nested loop join does not spill to disk, and a hash join writes to temporary files only when "
-        + "arcadedb.postgresql.temporaryFileLimit is over 0, the data is not encrypted, the file can keep the values of its rows, "
+        + "arcadedb.postgresql.temporaryFileLimit is not 0, the data is not encrypted, the file can keep the values of its rows, "
         + "and the rows of one key fit; narrow the smaller side with a WHERE condition on its own columns, "
         + "join on a column that has an index, or raise the cap with the JVM property " + CAP_PROPERTY + " (MiB)");
   }

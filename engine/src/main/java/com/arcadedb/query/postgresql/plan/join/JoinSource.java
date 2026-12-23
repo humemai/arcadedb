@@ -335,7 +335,7 @@ public final class JoinSource implements RelationSource {
     final Iterator<Object[]> input = right.open();
     final Object[] over = build(input, false, memory, table);
     if (over != null)
-      return partitioned(rowsOf(table), over, input, memory, left);
+      return partitioned(drained(table), over, input, memory, left);
     return probeWithLeft(table, left.open());
   }
 
@@ -370,7 +370,7 @@ public final class JoinSource implements RelationSource {
     final Iterator<Object[]> input = left.open();
     final Object[] over = build(input, true, memory, table);
     if (over != null)
-      return partitioned(rowsOf(table), over, input, memory, right);
+      return partitioned(drained(table), over, input, memory, right);
     return probeWithRight(table, right.open());
   }
 
@@ -470,12 +470,8 @@ public final class JoinSource implements RelationSource {
     final Object[] over = buildTracked(input, memory, table, all);
     final RelationSource probed = buildLeft ? right : left;
     if (over != null) {
-      final List<Object[]> kept = new ArrayList<>(all.size());
-      for (final Tracked tracked : all)
-        kept.add(tracked.row);
       table.clear();
-      all.clear();
-      return partitioned(kept.iterator(), over, input, memory, probed);
+      return partitioned(drained(all), over, input, memory, probed);
     }
     return probeTracked(table, all, probed.open());
   }
@@ -688,10 +684,9 @@ public final class JoinSource implements RelationSource {
   /**
    * The rows of the build side and of the probe side whose keys have one hash: {@code null} for a side with no rows.
    *
-   * @param splits     how often these rows have been split
-   * @param parentRows the build rows of the split that made this pair: a pair that still has all of them was not made smaller
+   * @param splits how often these rows have been split
    */
-  private record Pair(RowFile build, RowFile probe, int splits, long parentRows) {
+  private record Pair(RowFile build, RowFile probe, int splits) {
   }
 
   /**
@@ -709,8 +704,46 @@ public final class JoinSource implements RelationSource {
     return join;
   }
 
-  private static Iterator<Object[]> rowsOf(final Map<Object, List<Object[]>> table) {
-    return table.values().stream().flatMap(List::stream).iterator();
+  /** The rows of a hash table, which gives up each list of rows as it is read: what is in a file is not kept in memory too. */
+  private static Iterator<Object[]> drained(final Map<Object, List<Object[]>> table) {
+    final Iterator<List<Object[]>> lists = table.values().iterator();
+    return new Iterator<>() {
+      private Iterator<Object[]> rows = Collections.emptyIterator();
+
+      @Override
+      public boolean hasNext() {
+        while (!rows.hasNext()) {
+          rows = Collections.emptyIterator();
+          if (!lists.hasNext())
+            return false;
+          rows = lists.next().iterator();
+          lists.remove();
+        }
+        return true;
+      }
+
+      @Override
+      public Object[] next() {
+        if (!hasNext())
+          throw new NoSuchElementException();
+        return rows.next();
+      }
+    };
+  }
+
+  /** The rows of the build side of a {@code FULL} join, last one first, each given up as it is read. */
+  private static Iterator<Object[]> drained(final List<Tracked> all) {
+    return new Iterator<>() {
+      @Override
+      public boolean hasNext() {
+        return !all.isEmpty();
+      }
+
+      @Override
+      public Object[] next() {
+        return all.removeLast().row;
+      }
+    };
   }
 
   private static Iterator<Object[]> concatenated(final Iterator<Object[]> kept, final Object[] over, final Iterator<Object[]> rest) {
@@ -736,7 +769,7 @@ public final class JoinSource implements RelationSource {
   }
 
   /** The file of a key: a mix of its hash that is another one for each split, so that the keys of one file spread out again. */
-  private static int partitionOf(final Object key, final int splits) {
+  static int partitionOf(final Object key, final int splits) {
     int hash = key.hashCode() ^ splits * 0x9E3779B9;
     hash = (hash ^ hash >>> 16) * 0x85EBCA6B;
     hash = (hash ^ hash >>> 13) * 0xC2B2AE35;
@@ -760,7 +793,6 @@ public final class JoinSource implements RelationSource {
     void split(final Iterator<Object[]> buildRows, final Supplier<Iterator<Object[]>> probeRows, final int splits,
         final BuildMemory memory) {
       final RowFile[] built = new RowFile[PARTITIONS];
-      long total = 0;
       while (buildRows.hasNext()) {
         final Object[] row = buildRows.next();
         final Object key = keyOf(row, buildLeft);
@@ -777,7 +809,6 @@ public final class JoinSource implements RelationSource {
         if (built[number] == null)
           built[number] = new RowFile(files, bufferSize);
         write(built[number], row, memory);
-        total++;
       }
       if (keyless != null)
         keyless.finish();
@@ -809,7 +840,7 @@ public final class JoinSource implements RelationSource {
         if (probes[i] != null)
           probes[i].finish();
         if (probes[i] != null || built[i] != null && type == TableReference.JoinType.FULL)
-          pending.add(new Pair(built[i], probes[i], splits, total));
+          pending.add(new Pair(built[i], probes[i], splits));
         else if (built[i] != null)
           built[i].close();
       }
@@ -829,6 +860,7 @@ public final class JoinSource implements RelationSource {
       final Supplier<Iterator<Object[]>> probing = () -> pair.probe() == null ? Collections.emptyIterator() : pair.probe().read();
       final Object[] over;
       final Iterator<Object[]> kept;
+      final boolean oneKey;
       if (type == TableReference.JoinType.FULL) {
         final Map<Object, List<Tracked>> table = new HashMap<>();
         final List<Tracked> all = new ArrayList<>();
@@ -837,7 +869,9 @@ public final class JoinSource implements RelationSource {
           current = probeTracked(table, all, probing.get());
           return;
         }
-        kept = all.stream().map(tracked -> tracked.row).iterator();
+        oneKey = isOnlyKey(table, over);
+        table.clear();
+        kept = drained(all);
       } else {
         final Map<Object, List<Object[]>> table = new HashMap<>();
         over = build(input, buildLeft, memory, table);
@@ -845,12 +879,18 @@ public final class JoinSource implements RelationSource {
           current = buildLeft ? probeWithRight(table, probing.get()) : probeWithLeft(table, probing.get());
           return;
         }
-        kept = rowsOf(table);
+        oneKey = isOnlyKey(table, over);
+        kept = drained(table);
       }
-      // one key, or a few, that no split takes apart
-      if (pair.splits() == MAX_SPLITS || pair.build().rows() == pair.parentRows())
+      // the rows of one key are over the cap, which no split changes
+      if (oneKey || pair.splits() == MAX_SPLITS)
         memory.refuse();
       split(concatenated(kept, over, input), probing, pair.splits() + 1, memory);
+    }
+
+    /** Whether the kept rows and the row that did not fit all have one key. */
+    private boolean isOnlyKey(final Map<Object, ?> table, final Object[] over) {
+      return table.size() == 1 && table.containsKey(keyOf(over, buildLeft));
     }
 
     @Override

@@ -55,9 +55,9 @@ public final class TemporaryFiles implements AutoCloseable {
     this.database = database;
   }
 
-  /** Whether the statement may write at all: the limit is over zero and the data of the database is not encrypted. */
+  /** Whether the statement may write at all: the limit is not zero and the data of the database is not encrypted. */
   public boolean enabled() {
-    return limitMb() > 0 && ((DatabaseInternal) database).getDataEncryption() == null;
+    return limitMb() != 0 && ((DatabaseInternal) database).getDataEncryption() == null;
   }
 
   private long limitMb() {
@@ -115,7 +115,10 @@ public final class TemporaryFiles implements AutoCloseable {
     if (isDiskFull(e, path, needed))
       return new PostgreSQLEvaluationException("53100", "could not write a temporary file: no space left on device. Hint: free "
           + "space on the disk of the database, or narrow the query", e);
-    return new PostgreSQLEvaluationException("58030", "could not use the temporary file " + path + ": " + e.getMessage(), e);
+    // the path of the database is for the log of the server, not for a client
+    LogManager.instance().log(TemporaryFiles.class, Level.WARNING, "Cannot use the temporary file %s", e, path);
+    return new PostgreSQLEvaluationException("58030", "could not use a temporary file in the directory of the database. Hint: the "
+        + "log of the server has the cause", e);
   }
 
   /** Java has no error number: the text of the system, or a store with less room than the write needs. */
@@ -149,7 +152,8 @@ public final class TemporaryFiles implements AutoCloseable {
 
     public void append(final byte[] bytes, final int offset, final int length) {
       final long limit = limitMb();
-      if (written + length > limit * 1024 * 1024)
+      // in MiB, as the limit in bytes can be more than a long holds; a negative limit is none, as for PostgreSQL's temp_file_limit
+      if (limit >= 0 && (written + length - 1) / (1024 * 1024) >= limit)
         throw new PostgreSQLEvaluationException("53400", "temporary file limit exceeded: the statement wrote more than " + limit
             + " MiB to temporary files. Hint: raise arcadedb.postgresql.temporaryFileLimit (MiB), or narrow the query so that "
             + "less of it has to be written");

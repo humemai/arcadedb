@@ -207,6 +207,56 @@ class HashJoinSpillTest extends TestHelper {
     assertNoFiles();
   }
 
+  /** Two keys that each fit the cap and together do not, and that the first split leaves in one file. */
+  @Test
+  void keysThatOneSplitLeavesTogetherAreSplitAgain() {
+    final int first = 1_000_000;
+    int second = first + 1;
+    while (JoinSource.partitionOf((long) second, 0) != JoinSource.partitionOf((long) first, 0))
+      second++;
+    final int[] keys = { first, second };
+    database.command("postgresql", "CREATE TABLE two (id int, k int)").close();
+    database.transaction(() -> {
+      for (int i = 0; i < 60; i++)
+        database.command("postgresql", "INSERT INTO two VALUES (" + i + ", " + keys[i % 2] + ")").close();
+    });
+    for (final String type : new String[] { "JOIN", "LEFT JOIN", "FULL JOIN" })
+      sameWithATinyCap("SELECT x.id, y.id FROM two x " + type + " two y ON x.k = y.k", 6_000);
+  }
+
+  /** PostgreSQL 18.7 joins on such a term with a nested loop, 9 calls for 3 rows by 3, and has no FULL join on it alone. */
+  @Test
+  void aVolatileFunctionInTheConditionIsNoKey() {
+    database.command("postgresql", "CREATE SEQUENCE s").close();
+    database.command("postgresql", "CREATE TABLE p (x int)").close();
+    database.command("postgresql", "INSERT INTO p VALUES (1), (2), (3)").close();
+    assertThat(one("SELECT count(*) AS c FROM p a JOIN p b ON a.x + 0 * nextval('s') = b.x")).isEqualTo(3);
+    assertThat(one("SELECT nextval('s') AS c")).isEqualTo(10);
+    assertThatThrownBy(() -> one("SELECT count(*) AS c FROM p a FULL JOIN p b ON a.x + 0 * nextval('s') = b.x"))
+        .hasMessageContaining("FULL JOIN is only supported with merge-joinable or hash-joinable join conditions");
+    assertThat(one("SELECT count(*) AS c FROM p a FULL JOIN p b ON a.x = b.x AND a.x + 0 * nextval('s') = b.x")).isEqualTo(3);
+  }
+
+  @Test
+  void aKeyWithASubqueryWritesNoFile() {
+    final String sql = "SELECT a.id, b.id FROM a JOIN b ON (SELECT a.k) = b.k";
+    assertThat(run(sql, LARGE).rows).isEqualTo(run("SELECT a.id, b.id FROM a JOIN b ON a.k = b.k", LARGE).rows);
+    assertThatThrownBy(() -> run(sql, TINY)).isInstanceOfSatisfying(PostgreSQLEvaluationException.class,
+        e -> assertThat(e.getSqlState()).isEqualTo("53200"));
+  }
+
+  @Test
+  void aNegativeOrVeryLargeLimitIsNone() {
+    try {
+      for (final long limit : new long[] { -1, Long.MAX_VALUE }) {
+        database.getConfiguration().setValue(GlobalConfiguration.POSTGRESQL_TEMPORARY_FILE_LIMIT, limit);
+        sameWithATinyCap("SELECT a.id, b.id FROM a JOIN b ON a.k = b.k", TINY);
+      }
+    } finally {
+      database.getConfiguration().setValue(GlobalConfiguration.POSTGRESQL_TEMPORARY_FILE_LIMIT, 10_240L);
+    }
+  }
+
   @Test
   void anErrorInTheMiddleLeavesNoFile() {
     assertThatThrownBy(() -> run("SELECT 1 / (a.id - 500) FROM a JOIN b ON a.k = b.k", TINY))
