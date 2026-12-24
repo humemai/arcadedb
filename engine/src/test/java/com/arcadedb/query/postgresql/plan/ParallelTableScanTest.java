@@ -269,16 +269,17 @@ class ParallelTableScanTest extends TestHelper {
     assertNoWorkerLeft();
   }
 
-  /** About 6,700 groups of 280 estimated bytes are more than half of 2 MiB: the rest of them goes to files (fork issue #766). */
+  /** About 6,700 groups of more than 400 estimated bytes do not fit in 2 MiB, so the workers write some to files (fork issue #766). */
   @Test
   void theWorkersWriteGroupsToFiles() {
     final String before = System.getProperty(BuildMemory.CAP_PROPERTY);
     System.setProperty(BuildMemory.CAP_PROPERTY, "2");
     try {
-      for (final String query : List.of("SELECT n / 3, sum(price), count(*) FROM one GROUP BY n / 3",
-          "SELECT n / 3, sum(price), count(*) FROM one GROUP BY n / 3 HAVING sum(price) > 20",
-          "SELECT count(*), sum(c), max(s) FROM (SELECT n / 3, sum(price) AS s, count(*) AS c FROM one GROUP BY n / 3) d",
-          "SELECT n / 3, sum(n), count(*) OVER () FROM one GROUP BY n / 3")) {
+      final String states = "sum(price), count(*), min(price), max(price), avg(n)";
+      for (final String query : List.of("SELECT n / 3, " + states + " FROM one GROUP BY n / 3",
+          "SELECT n / 3, " + states + " FROM one GROUP BY n / 3 HAVING sum(price) > 20",
+          "SELECT count(*), sum(count), max(sum) FROM (SELECT n / 3, " + states + " FROM one GROUP BY n / 3) d",
+          "SELECT n / 3, " + states + ", count(*) OVER () FROM one GROUP BY n / 3")) {
         final long groupedBefore = groupedScans();
         final List<List<Object>> parallel = rows(query);
         assertThat(groupedScans() - groupedBefore).as("scans grouped by the workers of %s", query).isEqualTo(1);

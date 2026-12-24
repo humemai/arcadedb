@@ -97,6 +97,8 @@ final class PartialGroups {
   private final int             savedWidth;
   /** Where groups over the cap go, {@code null} for nowhere. */
   private final TemporaryFiles  files;
+  /** What the statement had written before this. */
+  private final long            writtenBefore;
   /** The groups of all parts that were put together, in the order of the parts, without those in {@link #over}. */
   private final Groups          all      = new Groups();
   /** The groups for which {@link #all} had no room, {@code null} for none. No group is added to {@link #all} once there are such. */
@@ -108,13 +110,20 @@ final class PartialGroups {
   /** What all groups are estimated to hold, those of a part twice until it is put together with the others. */
   private final AtomicLong      bytes    = new AtomicLong();
   private volatile boolean      givenUp;
+  private volatile long         longestWait = LONGEST_WAIT;
 
   PartialGroups(final Evaluable[] keys, final List<AggregateSpec> specs, final long capBytes, final TemporaryFiles files) {
     this.keys = keys;
     this.specs = specs.toArray(new AggregateSpec[0]);
     this.capBytes = capBytes;
     this.files = files;
+    this.writtenBefore = files == null ? 0 : files.written();
     this.savedWidth = Arrays.stream(newStates()).mapToInt(Accumulator::savedWidth).sum();
+  }
+
+  /** For a test, whose slow worker may be slower than one that works. */
+  void waitAtMost(final long nanos) {
+    longestWait = nanos;
   }
 
   Worker newWorker() {
@@ -234,7 +243,7 @@ final class PartialGroups {
         waitedFor = first;
         since = System.nanoTime();
       }
-      if (part == first || Thread.currentThread().isInterrupted() || System.nanoTime() - since > LONGEST_WAIT)
+      if (part == first || Thread.currentThread().isInterrupted() || System.nanoTime() - since > longestWait)
         throw giveUp();
     }
   }
@@ -342,13 +351,22 @@ final class PartialGroups {
     }
   }
 
-  /** Lets go of the files of work that was given up. */
+  /**
+   * Ends work that was given up, or that failed: a worker that still runs writes nothing from here on, and the statement does it again on
+   * its own thread, with all of the memory and of the limit of the files.
+   */
   void discard() {
+    givenUp = true;
     merging.lock();
     try {
-      if (over != null)
+      if (over != null) {
         for (int i = 0; i < SplitFiles.COUNT; i++)
           over.discard(i);
+        files.forgetWrittenSince(writtenBefore);
+        over = null;
+      }
+      all.byKey.clear();
+      finished.clear();
     } finally {
       merging.unlock();
     }
@@ -363,7 +381,11 @@ final class PartialGroups {
     }
     mergeBefore(Integer.MAX_VALUE);
     if (over != null)
-      over.finish();
+      try {
+        over.finish();
+      } catch (final PostgreSQLEvaluationException e) {
+        throw giveUp();
+      }
     return rows;
   }
 

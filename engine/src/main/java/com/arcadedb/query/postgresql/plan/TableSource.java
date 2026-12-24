@@ -1092,6 +1092,7 @@ public final class TableSource implements RelationSource {
         throw new CommandExecutionException("Scan of type '" + table.name() + "' interrupted");
     };
     final long rows;
+    boolean done = false;
     try {
       scan.aggregate(context, workerContext -> parts.newWorker(), (worker, row, position, workerContext) -> {
         final ScannedRow scanned = (ScannedRow) row;
@@ -1100,10 +1101,14 @@ public final class TableSource implements RelationSource {
         worker.add((int) (position >>> 32), scanned.values);
       }, check);
       rows = parts.finish();
+      done = true;
     } catch (final PartialGroups.GivenUp e) {
-      parts.discard();
       check.run();
       return false;
+    } finally {
+      // also after a timeout or a cancel, which other workers may not have seen yet
+      if (!done)
+        parts.discard();
     }
     rowsRead.add(rows);
     columnsRead += rows * (scanFilter == null ? rowSet.columns.length : filterSet.columns.length + restSet.columns.length);

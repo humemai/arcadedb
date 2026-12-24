@@ -105,6 +105,7 @@ class PartialGroupsSpillTest extends TestHelper {
   void theWorkersWaitForTheFirstPart() throws Exception {
     try (final TemporaryFiles files = new TemporaryFiles(database)) {
       final PartialGroups groups = new PartialGroups(new Evaluable[] { KEY }, SPECS.subList(0, 1), 100_000, files);
+      groups.waitAtMost(TimeUnit.MINUTES.toNanos(1));
       final PartialGroups.Worker slow = groups.newWorker();
       final PartialGroups.Worker fast = groups.newWorker();
       slow.add(0, new Object[] { BigDecimal.ZERO, "a" });
@@ -115,13 +116,30 @@ class PartialGroupsSpillTest extends TestHelper {
       assertThatThrownBy(() -> reading.get(200, TimeUnit.MILLISECONDS)).isInstanceOf(TimeoutException.class);
       // it takes no other part: that is told too
       slow.nextUnit(81);
-      reading.get(10, TimeUnit.SECONDS);
+      reading.get(1, TimeUnit.MINUTES);
       assertThat(groups.finish()).isEqualTo(8_001);
       final List<Object[]> rows = new ArrayList<>();
       groups.rows(null).forEachRemaining(rows::add);
       assertThat(files.written()).isPositive();
       assertThat(rows).hasSize(2_000);
       assertThat(rows.get(0)).containsExactly(BigDecimal.ZERO, 5L);
+    }
+  }
+
+  /** The limit of the files is met when the last buffers are written: that is work given up too, not an error of the statement. */
+  @Test
+  void overTheLimitOfTheFilesAtTheEnd() {
+    try (final TemporaryFiles files = new TemporaryFiles(database)) {
+      final PartialGroups groups = new PartialGroups(new Evaluable[] { KEY, TEXT }, SPECS, 200_000, files);
+      final PartialGroups.Worker worker = groups.newWorker();
+      int i = 0;
+      for (; files.openFiles() == 0; i++)
+        worker.add(i / 100, new Object[] { BigDecimal.valueOf(i / 4), "text " + i / 4, BigDecimal.ONE });
+      database.getConfiguration().setValue(GlobalConfiguration.POSTGRESQL_TEMPORARY_FILE_LIMIT, 0L);
+      assertThatThrownBy(groups::finish).isInstanceOf(PartialGroups.GivenUp.class);
+    } finally {
+      database.getConfiguration().setValue(GlobalConfiguration.POSTGRESQL_TEMPORARY_FILE_LIMIT,
+          GlobalConfiguration.POSTGRESQL_TEMPORARY_FILE_LIMIT.getDefValue());
     }
   }
 
@@ -136,7 +154,13 @@ class PartialGroupsSpillTest extends TestHelper {
         for (int i = 0; i < 1_000_000; i++)
           worker.add(i / 100, new Object[] { BigDecimal.valueOf(i / 4), "text " + i / 4, BigDecimal.ONE });
       }).isInstanceOf(PartialGroups.GivenUp.class);
+      assertThat(files.written()).isPositive();
       groups.discard();
+      assertThat(files.openFiles()).isZero();
+      // the statement has all of the limit for doing it another way
+      assertThat(files.written()).isZero();
+      // a worker that has not stopped yet, as after a cancel of the statement, opens no file
+      assertThatThrownBy(() -> worker.add(1_000_001, new Object[] { BigDecimal.ONE, "a", BigDecimal.ONE })).isInstanceOf(PartialGroups.GivenUp.class);
       assertThat(files.openFiles()).isZero();
     } finally {
       database.getConfiguration().setValue(GlobalConfiguration.POSTGRESQL_TEMPORARY_FILE_LIMIT,
