@@ -465,7 +465,8 @@ final class ParallelTypeScan {
   /**
    * The bytes a batch may hold: the configured bound, and no more than its share of the read-ahead pool, because every producer
    * running may take the pool past its limit by the batch it loads. With the configured 16 MB alone, twenty of them could hold
-   * more than the whole pool on top of it (#15315).
+   * more than the whole pool on top of it (#15315). All threads of the producer pool count, not those of one scan: several scans can
+   * run.
    *
    * @param poolLimit the read-ahead pool in bytes, 0 when it is disabled
    */

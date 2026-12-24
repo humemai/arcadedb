@@ -61,7 +61,9 @@ import com.arcadedb.utility.DedicatedThreadPool;
  * subquery that is run when the first row asks for it, or the build side of a join above a scan. The producers of the outer
  * scan are parked by then, on queues that nobody reads until the inner scan is over. When they held every thread of the
  * pool, the inner scan ran on the thread of its consumer alone. So a scan has at most {@link #getScanWidth()} producers, one
- * for each core, and the pool has twice as many threads by default. A parked thread costs no CPU.
+ * for each core, and the pool has twice as many threads by default. A parked thread costs no CPU. This is enough for one scan
+ * inside another: when two are open, or when a setting under twice the number of cores leaves no thread, the next one still ends,
+ * on the thread of its consumer.
  * <p>
  * <b>Operator note: concurrency ceiling.</b> Each producer occupies its thread for the whole
  * bucket scan whenever its consumer is slower (the common case), so the number of concurrently
@@ -117,7 +119,7 @@ public final class ParallelScanProducerPool extends DedicatedThreadPool {
     return configured > 0 ? configured : 2 * autoSizeThreads(0);
   }
 
-  /** The most producers of one scan: one for each core, so that the pool has threads left for a scan that starts while it is open. */
+  /** The most producers of one scan: one for each core, so that a pool of the default size has threads left while it is open. */
   public int getScanWidth() {
     return Math.min(getMaxParallelism(), autoSizeThreads(0));
   }

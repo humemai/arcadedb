@@ -50,6 +50,7 @@ import java.util.logging.Level;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assumptions.assumeThat;
 
 /**
  * Parallel type scans and what runs in their workers: filters, projections, aggregations (SQL and openCypher), DISTINCT,
@@ -846,6 +847,9 @@ class ParallelScanExecutionTest extends TestHelper {
     assertThat(ParallelRecordScan.plannedWorkers(context,
         database.getSchema().getType(LIMIT_RELEASE_TYPE).getBuckets(true).stream().map(bucket -> bucket.getFileId()).toList()))
         .isBetween(2, pool.getScanWidth());
+
+    assumeThat(pool.getMaxParallelism()).as("a pool of the default size").isGreaterThan(pool.getScanWidth());
+    Awaitility.await("no producer of another test is left").atMost(30, TimeUnit.SECONDS).until(() -> pool.getPoolStats().activeThreads() == 0);
 
     final CountDownLatch over = new CountDownLatch(1);
     final CountDownLatch readByAProducer = new CountDownLatch(1);
