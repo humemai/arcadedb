@@ -794,7 +794,7 @@ public final class SelectPlan implements QueryPlan {
             + "or one with DISTINCT,", "the values are kept in memory; narrow the input with a WHERE condition, or raise the cap with the "
             + "JVM property " + BuildMemory.CAP_PROPERTY + " (MiB)");
         collected.whenFull(() -> {
-          if (files != null && files.written() > 0)
+          if (files != null && files.wroteWhatItNeeds())
             collected.refuse();
         });
         final List<Group> made = new ArrayList<>();

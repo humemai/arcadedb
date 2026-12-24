@@ -258,6 +258,58 @@ class CorrelatedGroupsSpillTest extends TestHelper {
     }
   }
 
+  /** The groups are made again for each run of the query around them: all of them share one half of the limit. */
+  @Test
+  void groupsThatAreMadeAgainShareOneHalfOfTheLimit() {
+    database.command("postgresql", "CREATE TABLE t (x integer, k integer)").close();
+    database.transaction(() -> {
+      for (int i = 0; i < 160; i++)
+        database.command("postgresql", "INSERT INTO t VALUES ($1, $2)", i % 40, i).close();
+    });
+    final String sorted = "SELECT * FROM (SELECT o.i, repeat('x', 1000) || o.i AS w%s FROM o WHERE o.i < 600 ORDER BY w) z";
+    final String sql = sorted.formatted(", (SELECT sum((SELECT count(*) FROM g WHERE g.k = t.k)) FROM t WHERE t.x = o.i) AS m");
+    final Run large = run(sql, LARGE);
+    final long all = run(sql, SMALL).written;
+    final long sort = run(sorted.formatted(""), SMALL).written;
+    final long limit = 2 * sort / (1024 * 1024) + 1;
+    // with no share, the groups of the 40 runs would leave nothing of this limit for the sort
+    assertThat(all - sort).isGreaterThan(2 * limit * 1024 * 1024);
+    database.getConfiguration().setValue(GlobalConfiguration.POSTGRESQL_TEMPORARY_FILE_LIMIT, limit);
+    try {
+      final Run limited = run(sql, SMALL);
+      assertThat(limited.rows).hasSize(OUTER).isEqualTo(large.rows);
+      // the rows of this sort are a few bytes wider: they have the sum
+      assertThat(limited.written).isBetween(sort + 1, sort + OUTER * 20 + limit * 1024 * 1024 / 2);
+      assertNoFiles();
+    } finally {
+      database.getConfiguration().setValue(GlobalConfiguration.POSTGRESQL_TEMPORARY_FILE_LIMIT, 10_240L);
+    }
+  }
+
+  @Test
+  void optionalStepsShareHalfOfWhatIsLeftAndDoNotCountAsNeeded() {
+    final byte[] bytes = new byte[256 * 1024];
+    database.getConfiguration().setValue(GlobalConfiguration.POSTGRESQL_TEMPORARY_FILE_LIMIT, 1L);
+    try (final TemporaryFiles files = new TemporaryFiles(database)) {
+      final TemporaryFiles.TemporaryFile file = files.create();
+      files.optional(() -> {
+        file.append(bytes, 0, bytes.length);
+        assertThat(files.wroteWhatItNeeds()).as("inside the step its bytes count").isTrue();
+      });
+      assertThat(files.wroteWhatItNeeds()).isFalse();
+      // the second step has the other quarter, and not half of the 768 KiB that are left
+      files.optional(() -> file.append(bytes, 0, bytes.length - 1000));
+      assertThatThrownBy(() -> files.optional(() -> file.append(bytes, 0, 1001)))
+          .isInstanceOfSatisfying(PostgreSQLEvaluationException.class, e -> assertThat(e.getSqlState()).isEqualTo("53400"));
+      // the half of the steps that need their files
+      file.append(bytes, 0, bytes.length);
+      file.append(bytes, 0, bytes.length);
+      assertThat(files.wroteWhatItNeeds()).isTrue();
+    } finally {
+      database.getConfiguration().setValue(GlobalConfiguration.POSTGRESQL_TEMPORARY_FILE_LIMIT, 10_240L);
+    }
+  }
+
   @Test
   void keysOfTwoNumbersRarelyShareAHash() {
     final Set<Integer> hashes = new HashSet<>();

@@ -18,7 +18,6 @@
  */
 package com.arcadedb.query.postgresql.plan;
 
-import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.postgresql.eval.TemporaryFiles;
 import com.arcadedb.query.postgresql.plan.join.BuildMemory;
 import com.arcadedb.query.postgresql.plan.join.RowFile;
@@ -38,8 +37,7 @@ import java.util.Map;
  * the file where it starts and the hash of its last row: a lookup reads the block that can hold its key, and the next ones only
  * while they can go on with the same hash. Add all groups, {@link #finish()}, then {@link #get}. One thread at a time.
  *
- * <p>The groups can be given up, so their files take at most half of what is left of the limit of the temporary files when they
- * start: a sort or a join of the same statement still has the other half.
+ * <p>The groups can be given up, so they are made in a step that is {@link TemporaryFiles#optional}.
  */
 final class GroupStore implements AutoCloseable {
   /** A block of the file ends at this many rows, or at this many estimated bytes, fewer under a small cap. */
@@ -61,8 +59,6 @@ final class GroupStore implements AutoCloseable {
   /** What {@link TemporaryFiles#capOfWrittenRows()} said before the groups were written, while {@link #writing}. */
   private long                 writtenCap;
   private boolean              writing;
-  /** The bytes that the files of the groups may still take. */
-  private long                 allowance;
   /** The offset of each block, and after the last one the end of the file. */
   private long[]               starts;
   private int[]                lastHashes;
@@ -86,7 +82,7 @@ final class GroupStore implements AutoCloseable {
   /**
    * Keeps the group of a key: {@code row} holds the values of the key as the subquery gave them, then the aggregates.
    *
-   * @throws PostgreSQLEvaluationException when neither the memory nor a file can keep it, or the files would take too much
+   * @throws com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException when neither the memory nor a file can keep it
    */
   void add(final List<Object> key, final Object[] row) {
     // two groups of one key: they will not be looked up, so no more of them is kept
@@ -108,8 +104,6 @@ final class GroupStore implements AutoCloseable {
       memory.refuse();
     writtenCap = files.capOfWrittenRows();
     writing = true;
-    final long remaining = files.remaining();
-    allowance = remaining == Long.MAX_VALUE ? remaining : remaining / 2;
     sort = new ExternalSort(files, newMemory(), BY_HASH, Long.MAX_VALUE);
     for (final Iterator<Map.Entry<List<Object>, List<Object[]>>> held = map.entrySet().iterator(); held.hasNext(); ) {
       final Map.Entry<List<Object>, List<Object[]>> group = held.next();
@@ -127,20 +121,7 @@ final class GroupStore implements AutoCloseable {
     for (int i = 0; i < keys; i++)
       stored[1 + i] = key.get(i);
     System.arraycopy(row, from, stored, 1 + keys, row.length - from);
-    allowed(() -> sort.add(stored));
-  }
-
-  /** Writes files of the groups, which count against what they may still take. */
-  private void allowed(final Runnable work) {
-    final long before = files.written();
-    files.allow(allowance);
-    try {
-      work.run();
-    } finally {
-      files.allow(Long.MAX_VALUE);
-      if (allowance != Long.MAX_VALUE)
-        allowance -= files.written() - before;
-    }
+    sort.add(stored);
   }
 
   /**
@@ -168,7 +149,7 @@ final class GroupStore implements AutoCloseable {
   /** Whether the groups can be looked up: not when two of them have one key. */
   boolean finish() {
     if (map == null && !duplicate)
-      allowed(this::writeBlocks);
+      writeBlocks();
     return !duplicate;
   }
 

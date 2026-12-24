@@ -55,6 +55,7 @@ import com.arcadedb.query.postgresql.eval.Parameters;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.Subquery;
 import com.arcadedb.query.postgresql.eval.SubqueryPlanner;
+import com.arcadedb.query.postgresql.eval.TemporaryFiles;
 import com.arcadedb.query.postgresql.eval.ValueInput;
 import com.arcadedb.query.postgresql.eval.VectorDistance;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
@@ -1393,7 +1394,11 @@ public class SelectPlanner {
           if (never || spent < pass)
             return null;
           bounded(() -> thrownAway(() -> {
-            build();
+            final TemporaryFiles files = parameters.temporaryFiles();
+            if (files == null)
+              build();
+            else
+              files.optional(this::build);
             return null;
           }));
           if (groups == null)
