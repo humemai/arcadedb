@@ -95,7 +95,11 @@ class ExistsAfterJoinsTest extends TestHelper {
       "FROM item i, buyer b, tag g WHERE i.buyer = b.id AND b.land = 1 AND g.item = i.id",
       "FROM item i, buyer b WHERE i.buyer < b.id AND b.land = 1",
       "FROM item i, buyer b WHERE i.buyer = b.land AND b.name = 'buyer1'",
-      "FROM item i LEFT JOIN buyer b ON i.buyer = b.id AND b.land = 1 WHERE i.n > 0" })
+      "FROM item i LEFT JOIN buyer b ON i.buyer = b.id AND b.land = 1 WHERE i.n > 0",
+      // the condition of the other table is an EXISTS too
+      "FROM item i, buyer b WHERE i.buyer = b.id AND EXISTS (SELECT 1 FROM land l WHERE l.id = b.land)",
+      // name is that of b in its ON clause, and of b or l for the whole FROM clause
+      "FROM item i JOIN buyer b ON i.buyer = b.id AND name < 'buyer15' JOIN land l ON l.id = b.land WHERE i.n >= 0" })
   void theTableComesFirst(final String from) {
     final String select = "SELECT i.id, b.name " + from + " AND ";
     assertThat(isTestedWithItsTable(select + ANSWERS)).as(from).isTrue();

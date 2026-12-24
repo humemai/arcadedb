@@ -172,8 +172,8 @@ public final class JoinPlanner {
    * The planned {@code FROM} clause.
    *
    * @param source    the rows of the joined tables, with the terms that could be placed below the joins already applied
-   * @param remaining the {@code WHERE} terms that PostgreSQL's rules keep above the joins: the caller applies them to the rows of
-   *                  {@code source}
+   * @param remaining the {@code WHERE} terms that PostgreSQL's rules keep above the joins, and each {@code EXISTS} that is better tested
+   *                  there: the caller applies them to the rows of {@code source}
    */
   public record Result(RelationSource source, List<Expression> remaining) {
   }
@@ -446,15 +446,18 @@ public final class JoinPlanner {
     final List<Node> others = new ArrayList<>();
     final List<Conjunct> terms = new ArrayList<>();
     flatten(top, others, terms);
+    final RelationScope scope = scope(top);
+    if (!bindAsWritten(terms, scope))
+      return false;
     for (final Conjunct other : incoming)
       if (other.mentionsAny())
         terms.add(other);
     final Set<String> joined = new LinkedHashSet<>(term.relations());
     if (!others.removeIf(input -> input.relations().equals(joined)))
       return false;
-    if (others.stream().allMatch(input -> ownTerms(input, terms).isEmpty()))
+    // another EXISTS says nothing: it may be tested after the joins too
+    if (others.stream().allMatch(input -> ownTerms(input, terms).stream().allMatch(Pushdown::isExists)))
       return false;
-    final RelationScope scope = scope(top);
     while (!others.isEmpty()) {
       final Node next = others.stream().filter(input -> input instanceof Leaf leaf && leaf.table != null
           && coversKey(leaf.table.table(), keyColumns(top, scope, leaf, joined, terms))).findFirst().orElse(null);
