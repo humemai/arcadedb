@@ -21,7 +21,9 @@ package com.arcadedb.query.postgresql.plan.join;
 import com.arcadedb.query.postgresql.ast.AstPrinter;
 import com.arcadedb.query.postgresql.ast.Expression;
 import com.arcadedb.query.postgresql.eval.Evaluable;
+import com.arcadedb.query.postgresql.eval.ReadTwice;
 import com.arcadedb.query.postgresql.eval.SemiJoin;
+import com.arcadedb.query.postgresql.plan.JoinKeys;
 import com.arcadedb.query.postgresql.plan.RelationSource;
 import com.arcadedb.query.postgresql.plan.TableSource;
 
@@ -76,6 +78,14 @@ public final class FilteredSource implements RelationSource {
 
   RelationSource inner() {
     return inner;
+  }
+
+  /**
+   * Whether the condition calls a volatile function, as {@code nextval()}, outside of a subquery: it is evaluated for the rows that have
+   * no partner in a join above too.
+   */
+  boolean isVolatile() {
+    return terms.stream().anyMatch(ReadTwice::callsVolatile);
   }
 
   Evaluable condition() {
@@ -142,10 +152,16 @@ public final class FilteredSource implements RelationSource {
 
   @Override
   public Iterator<Object[]> open() {
+    return open(List.of());
+  }
+
+  @Override
+  public Iterator<Object[]> open(final List<JoinKeys> wanted) {
     if (condition.isNeverTrue())
       return Collections.emptyIterator();
-    if (scan == null)
-      return SemiJoin.filtered(inner.open(), condition);
-    return rest == null ? scan.open() : SemiJoin.filtered(scan.open(), rest);
+    if (scan != null && rest == null)
+      return scan.open(wanted);
+    final List<JoinKeys> below = wanted.isEmpty() || isVolatile() ? List.of() : wanted;
+    return scan == null ? SemiJoin.filtered(inner.open(below), condition) : SemiJoin.filtered(scan.open(below), rest);
   }
 }
