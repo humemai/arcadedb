@@ -93,8 +93,8 @@ class ParallelTableScanTest extends TestHelper {
         "SELECT n FROM one WHERE day >= DATE '2020-01-01' + INTERVAL '1' year AND day < DATE '2022-01-01' AND price * 2 BETWEEN 1 AND 7",
         "SELECT n, name FROM one WHERE (n > 100 OR k IN (1, 2)) AND NOT (name = 'name-7') AND price IS NOT NULL",
         "SELECT n FROM one WHERE price IS NULL AND day - 3 > DATE '2021-01-01' AND -n < -500 AND n IS DISTINCT FROM 1100",
-        // and ones that stay on the thread of the statement
-        "SELECT n FROM one WHERE upper(name) = 'NAME-7'",
+        "SELECT n FROM one WHERE upper(name) = 'NAME-7' OR name LIKE '%-12_' AND CASE k WHEN 3 THEN price ELSE 1 END > 0.5",
+        // and one that stays on the thread of the statement
         "SELECT n FROM one WHERE random() >= 0 AND k = 2",
         "SELECT count(name) FROM item",
         "SELECT k, count(*), sum(price) FROM item GROUP BY k",
@@ -174,7 +174,8 @@ class ParallelTableScanTest extends TestHelper {
     assertThat(condition("day >= DATE '2021-01-01' AND day < DATE '2021-01-01' + INTERVAL '1' year AND price BETWEEN 1 AND 7")
         .isPure()).isTrue();
     assertThat(condition("n > 1 OR NOT (name = 'x') OR price IS NULL OR k IN (1, 2) OR n * 2 + 1 = k").isPure()).isTrue();
-    for (final String impure : List.of("upper(name) = 'X'", "n > 1 AND random() > 0", "name LIKE 'n%'", "name ~ 'n.*'"))
+    assertThat(condition("upper(name) = 'X' OR name LIKE 'n%'").isPure()).isTrue();
+    for (final String impure : List.of("concat(name, k) = 'X'", "n > 1 AND random() > 0", "name ~ 'n.*'", "upper(current_user) = name"))
       assertThat(condition(impure).isPure()).as(impure).isFalse();
   }
 
@@ -247,7 +248,7 @@ class ParallelTableScanTest extends TestHelper {
         // these stay on the thread of the statement
         Map.entry("SELECT k, count(DISTINCT name) FROM one GROUP BY k", false),
         Map.entry("SELECT k, string_agg(name, ',' ORDER BY n) FROM one WHERE n < 2000 GROUP BY k", false),
-        Map.entry("SELECT upper(name), count(*) FROM one GROUP BY upper(name)", false),
+        Map.entry("SELECT concat(name, k), count(*) FROM one GROUP BY concat(name, k)", false),
         Map.entry("SELECT k, max(tags[1]) FROM one GROUP BY k", false),
         Map.entry("SELECT k, name, count(*) FROM one GROUP BY ROLLUP (k, name)", false)).entrySet()) {
       final String query = each.getKey();
@@ -265,6 +266,38 @@ class ParallelTableScanTest extends TestHelper {
     assertThat(catchThrowableOfType(PostgreSQLEvaluationException.class, () -> rows("SELECT k, sum(100 / (n - 15000)) FROM one GROUP BY k"))
         .getSqlState()).isEqualTo("22012");
     assertNoWorkerLeft();
+  }
+
+  /** The functions that need nothing but their arguments run on the workers, the others on the thread of the statement (fork issue #759). */
+  @Test
+  void theWorkersComputeFunctionsOfTheRow() {
+    for (final String function : List.of("extract(year FROM day)", "date_part('doy', day)", "extract(month FROM day::timestamp)",
+        "date_trunc('month', day::timestamp)", "name LIKE '%7'", "name NOT ILIKE 'NAME-1_' ESCAPE '!'",
+        "CASE WHEN price > 5 THEN 'high' WHEN price IS NULL THEN 'none' ELSE 'low' END", "CASE k % 3 WHEN 0 THEN price WHEN 1 THEN 1 END",
+        "coalesce(price, k, -1)", "nullif(k, 3)", "greatest(k, 2)", "least(price, 0.5)", "lower(name)", "upper(name)", "initcap(name)",
+        "reverse(name)", "length(name)", "octet_length(name)", "bit_length(name)", "strpos(name, '-2')", "position('9' IN name)",
+        "btrim(name, 'na')", "ltrim(name, 'n')", "rtrim(name, '0')", "substring(name, 2, 5)", "substring(name FROM '-(.)')",
+        "replace(name, 'name', 'x')", "left(name, 6)", "right(name, 2)", "split_part(name, '-', 2)",
+        "starts_with(name, 'name-1')", "translate(name, 'nam', 'xyz')", "ascii(right(name, 1))",
+        "chr(65 + k)", "md5(name)", "abs(k - 3)", "round(price)", "round(price, 1)", "trunc(price)", "floor(price)", "ceil(price)", "sqrt(k)",
+        "mod(k, 4)", "power(k, 2)", "sign(price - 5)", "exp(k)", "ln(k + 1)", "log(k + 1)", "cbrt(k)", "degrees(k)", "sin(k)", "atan2(k, 2)",
+        "div(price, 2)", "gcd(k, 6)", "lcm(k, 6)", "factorial(k)", "width_bucket(price, 0, 10, 5)", "scale(price)", "trim_scale(price)",
+        "to_hex(k)", "k::text", "price::int", "right(name, 1)::int", "k::numeric(5, 2)", "(day::timestamp + INTERVAL '0' day)::date"))
+      sameGroups(function, true);
+    for (final String function : List.of("extract(hour FROM day::timestamptz)", "date_trunc('month', day)", "day::text", "concat(k, name)",
+        "k + extract(day FROM now())", "k + floor(random())", "repeat(left(name, 6), 2)", "lpad(name, 9, '*')", "rpad(name, 9)",
+        "to_char(day, 'YYYY')"))
+      sameGroups(function, false);
+    assertNoWorkerLeft();
+  }
+
+  private void sameGroups(final String expression, final boolean onWorkers) {
+    // fewer rows than those after which a worker with many groups gives up, however few workers there are
+    final String query = "SELECT " + expression + " AS e, count(*), min(n) FROM one WHERE n < 8000 GROUP BY " + expression;
+    final long before = groupedScans();
+    final List<List<Object>> parallel = rows(query);
+    assertThat(groupedScans() - before).as("scans grouped by the workers of %s", query).isEqualTo(onWorkers ? 1 : 0);
+    assertThat(sequential(query)).as(query).isNotEmpty().isEqualTo(parallel);
   }
 
   /** One thread reads a range through the index: past a small share of the table the workers read all of it sooner (fork issue #757). */
@@ -296,7 +329,7 @@ class ParallelTableScanTest extends TestHelper {
     assertThat(parallelScans()).isEqualTo(counted);
     // a condition that stays on the thread of the statement leaves it the most of the work: the index is read
     final long before = parallelScans();
-    assertThat(rows("SELECT count(*) FROM one WHERE day < DATE '2020-01-01' + " + most + " AND upper(name) <> ''")).hasSize(1);
+    assertThat(rows("SELECT count(*) FROM one WHERE day < DATE '2020-01-01' + " + most + " AND concat(name, k) <> ''")).hasSize(1);
     assertThat(parallelScans()).isEqualTo(before);
     assertNoWorkerLeft();
   }

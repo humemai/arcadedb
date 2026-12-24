@@ -212,7 +212,7 @@ public final class ExpressionCompiler {
       case Expression.Like e -> like(e);
       case Expression.Case e -> caseExpression(e);
       case Expression.Cast e -> cast(e);
-      case Expression.FunctionCall e -> function(e);
+      case Expression.FunctionCall e -> pureFunction(e, function(e));
       case Expression.ArrayConstructor e -> arrayConstructor(e);
       case Expression.SpecialFunction e -> special(e);
     };
@@ -2086,7 +2086,7 @@ public final class ExpressionCompiler {
       throw PostgreSQLEvaluationException.noOperator(operator.symbol(), a, b);
     final boolean subtract = minus;
     final PgType type = moment.type() == PgType.TIMESTAMPTZ ? PgType.TIMESTAMPTZ : PgType.TIMESTAMP;
-    final Evaluable result = new Evaluable.Node(type, row -> {
+    final Evaluable.Node result = new Evaluable.Node(type, row -> {
       final Object when = moment.eval(row);
       if (when == null)
         return null;
@@ -2101,7 +2101,9 @@ public final class ExpressionCompiler {
           : (LocalDateTime) when;
       return PgInterval.add(start, (PgInterval) by, subtract);
     }, moment, span);
-    return result.isConstant() ? new Evaluable.Constant(type, result.eval(new Object[0])) : result;
+    if (result.isConstant())
+      return new Evaluable.Constant(type, result.eval(new Object[0]));
+    return type == PgType.TIMESTAMPTZ ? result : result.asPure();
   }
 
   /** An interval of two operands that are not {@code NULL}, computed once when both are constants. */
@@ -2743,7 +2745,7 @@ public final class ExpressionCompiler {
     final boolean negated = e.negated();
     final boolean ignoreCase = e.ignoreCase();
     final Evaluable[] inputs = escape == null ? new Evaluable[] { operand, pattern } : new Evaluable[] { operand, pattern, escape };
-    return new Evaluable.Node(PgType.BOOL, row -> {
+    return Evaluable.Node.pure(PgType.BOOL, row -> {
       final Object text = operand.eval(row);
       if (text == null)
         return null;
@@ -2784,7 +2786,7 @@ public final class ExpressionCompiler {
             held[0] = Boolean.TRUE;
           }
           return held[1];
-        }, compiled);
+        }, compiled).asPure();
     final List<Evaluable> conditions = new ArrayList<>();
     final List<Evaluable> results = new ArrayList<>();
     for (final Expression.WhenClause when : e.whens()) {
@@ -2803,7 +2805,7 @@ public final class ExpressionCompiler {
     final List<Evaluable> inputs = new ArrayList<>(conditions);
     inputs.addAll(coerced);
     return new Evaluable.Node(type, branchTypeName(type, coerced), row -> {
-      final Object[] previous = operandValue.get();
+      final Object[] previous = operand != compiled ? operandValue.get() : null;
       if (operand != compiled)
         operandValue.set(new Object[2]);
       try {
@@ -2819,7 +2821,7 @@ public final class ExpressionCompiler {
             operandValue.set(previous);
         }
       }
-    }, inputs.toArray(new Evaluable[0]));
+    }, inputs.toArray(new Evaluable[0])).asPure();
   }
 
   private static Evaluable booleanOperandOf(final Evaluable condition, final String what) {
@@ -2887,7 +2889,12 @@ public final class ExpressionCompiler {
     inferParameter(operand, target);
     if (operand instanceof Evaluable.Constant constant)
       return new Evaluable.Constant(target, Casts.cast(constant.value(), from, target, typmod));
-    return new Evaluable.Node(target, row -> Casts.cast(operand.eval(row), from, target, typmod), operand);
+    final Evaluable.Node result = new Evaluable.Node(target, row -> Casts.cast(operand.eval(row), from, target, typmod), operand);
+    // the text of a date, and a date in a text, can need the clock or a setting of the session
+    final boolean plainFrom = from.isNumber() || from == PgType.BOOL || from.isString();
+    final boolean plainTarget = target.isNumber() || target == PgType.BOOL || target.isString();
+    final boolean dates = (from == PgType.DATE || from == PgType.TIMESTAMP) && (target == PgType.DATE || target == PgType.TIMESTAMP);
+    return plainFrom && plainTarget || dates ? result.asPure() : result;
   }
 
   /** The enum type of this name that the scope knows (fork issue #492), {@code null} for none. */
@@ -3216,7 +3223,7 @@ public final class ExpressionCompiler {
   }
 
   /** A function that returns {@code NULL} when an argument is {@code NULL}. */
-  private static Evaluable strictCall(final PgType type, final Evaluable[] arguments, final Function<Object[], Object> function) {
+  private static Evaluable.Node strictCall(final PgType type, final Evaluable[] arguments, final Function<Object[], Object> function) {
     return new Evaluable.Node(type, row -> {
       final Object[] values = new Object[arguments.length];
       for (int i = 0; i < values.length; i++) {
@@ -3364,6 +3371,24 @@ public final class ExpressionCompiler {
     for (int i = 0; i < out.length; i++)
       out[i] = require(arguments[i], types[i], name, arguments);
     return out;
+  }
+
+  /**
+   * The functions whose value depends on nothing but their arguments, whatever the types of these are, so that the workers of a
+   * parallel scan may compute them (fork issue #759). Not here: a function that reads the clock, the time zone, or another setting of
+   * the session, the random seed, a sequence, or the schema, or that writes a value of any type as a text, for which it may need the
+   * time zone; and {@code repeat}, {@code lpad}, and {@code rpad}, whose texts can be so large that one at a time is enough. {@code extract} and {@code date_trunc} decide by the type of their argument.
+   */
+  private static final Set<String> PURE_FUNCTIONS = Set.of("lower", "upper", "initcap", "reverse", "length", "char_length",
+      "character_length", "octet_length", "bit_length", "strpos", "position", "btrim", "ltrim", "rtrim", "substring", "substr", "replace",
+      "left", "right", "split_part", "starts_with", "translate", "ascii", "chr", "md5", "abs", "round",
+      "trunc", "floor", "ceil", "ceiling", "sqrt", "mod", "power", "pow", "sign", "exp", "ln", "log", "log10", "cbrt", "degrees", "radians",
+      "sin", "cos", "tan", "cot", "asin", "acos", "atan", "atan2", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh", "div", "gcd", "lcm",
+      "factorial", "width_bucket", "scale", "min_scale", "trim_scale", "to_hex");
+
+  private static Evaluable pureFunction(final Expression.FunctionCall call, final Evaluable compiled) {
+    return compiled instanceof Evaluable.Node node && PURE_FUNCTIONS.contains(
+        call.name().get(call.name().size() - 1).value().toLowerCase(Locale.ROOT)) ? node.asPure() : compiled;
   }
 
   private Evaluable function(final Expression.FunctionCall call) {
@@ -4035,6 +4060,7 @@ public final class ExpressionCompiler {
   private static Evaluable substringRegex(final String name, final Evaluable[] args) {
     final PgType text = PgType.TEXT;
     final Evaluable[] a = arguments(name, args, text, text);
+    // several threads may use it at once: each reads and writes one reference to an object that never changes
     final CompiledRegex[] last = new CompiledRegex[1];
     return strictCall(text, a, v -> {
       CompiledRegex compiled = last[0];
@@ -4349,7 +4375,7 @@ public final class ExpressionCompiler {
     final Evaluable value = args[1];
     // EXTRACT answers numeric, date_part the same value as double precision
     final boolean part = "date_part".equals(name);
-    return new Evaluable.Node(part ? PgType.FLOAT8 : PgType.NUMERIC, row -> {
+    final Evaluable.Node result = new Evaluable.Node(part ? PgType.FLOAT8 : PgType.NUMERIC, row -> {
       final String unit = (String) field.eval(row);
       final Object v = value.eval(row);
       if (unit == null || v == null)
@@ -4360,6 +4386,8 @@ public final class ExpressionCompiler {
       }
       return part ? (Object) Functions.datePart(unit, v) : Functions.extract(unit, v);
     }, field, value);
+    // a timestamptz is read in the time zone of the session, which only the thread of the statement knows
+    return value.type() == PgType.TIMESTAMPTZ ? result : result.asPure();
   }
 
   /**
@@ -4378,7 +4406,8 @@ public final class ExpressionCompiler {
     if (!given.isDateTime())
       throw PostgreSQLEvaluationException.noFunction(name, types(args));
     final PgType type = given == PgType.TIMESTAMP ? PgType.TIMESTAMP : PgType.TIMESTAMPTZ;
-    return strictCall(type, new Evaluable[] { field, args[1] }, v -> Functions.dateTrunc((String) v[0], v[1]));
+    final Evaluable.Node result = strictCall(type, new Evaluable[] { field, args[1] }, v -> Functions.dateTrunc((String) v[0], v[1]));
+    return type == PgType.TIMESTAMP ? result.asPure() : result;
   }
 
   /**
@@ -4419,7 +4448,7 @@ public final class ExpressionCompiler {
             return value;
         }
         return null;
-      }, coerced);
+      }, coerced).asPure();
     }
     case NULLIF: {
       if (args.length != 2)
@@ -4434,7 +4463,7 @@ public final class ExpressionCompiler {
           return null;
         final Object y = b.eval(row);
         return y != null && Comparison.compare(type, x, y) == 0 ? null : x;
-      }, a, b);
+      }, a, b).asPure();
     }
     case GREATEST:
     case LEAST: {
@@ -4462,7 +4491,7 @@ public final class ExpressionCompiler {
             best = value;
         }
         return best;
-      }, coerced);
+      }, coerced).asPure();
     }
     // the clock is read once for a transaction, so every row of the statement has the same value (fork issues #222 and #190)
     case CURRENT_DATE: {
