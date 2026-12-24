@@ -51,6 +51,21 @@ public final class ParallelRecordScan {
   @FunctionalInterface
   public interface RowMapper {
     Result map(Record record, CommandContext workerContext);
+
+    /**
+     * The row for one of the {@link Positions} at which the bucket gave no record, or {@code null} for none: the record is gone, damaged,
+     * or being changed by another transaction, which only a look-up of its address tells.
+     */
+    default Result missing(final int bucketId, final long position) {
+      return null;
+    }
+  }
+
+  /** With fewer records, or as many, {@link #planPositions} has no work for workers. */
+  private static final int MIN_POSITIONS = 1024;
+
+  /** The first {@code count} of {@code positions} are those of some records of one bucket, ascending, each once. */
+  public record Positions(int bucketId, long[] positions, int count) {
   }
 
   /** Consumes, in a worker, the rows of the units that worker scans. */
@@ -93,6 +108,26 @@ public final class ParallelRecordScan {
 
     final ParallelTypeScan scan = ParallelTypeScan.plan(context, typeName, steps);
     return scan == null ? null : new ParallelRecordScan(scan);
+  }
+
+  /**
+   * Plans a parallel read of the records of a type at {@code positions}, which an index gave, in the order given, or returns {@code null}
+   * when it must stay sequential, as {@link #plan} does.
+   */
+  public static ParallelRecordScan planPositions(final CommandContext context, final String typeName, final List<Positions> positions,
+      final Supplier<RowMapper> mapperPerUnit) {
+    if (!ParallelTypeScan.isAllowed(context))
+      return null;
+    final long count = positions.stream().mapToLong(Positions::count).sum();
+    final int perUnit = ParallelTypeScan.entriesPerUnit(context.getDatabase(), count);
+    // the records of one unit are read sooner than the workers start, also when they are in several buckets
+    if (count <= Math.min(perUnit, MIN_POSITIONS))
+      return null;
+    final List<MappedScanStep> units = new ArrayList<>();
+    for (final Positions inBucket : positions)
+      for (int from = 0; from < inBucket.count; from += Math.min(perUnit, inBucket.count - from))
+        units.add(new MappedScanStep(inBucket, from, from + Math.min(perUnit, inBucket.count - from), mapperPerUnit, context));
+    return units.size() < 2 ? null : new ParallelRecordScan(ParallelTypeScan.ofUnits(context, typeName, units));
   }
 
   /**

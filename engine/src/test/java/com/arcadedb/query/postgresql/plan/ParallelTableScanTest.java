@@ -31,6 +31,8 @@ import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.postgresql.eval.TemporaryFiles;
 import com.arcadedb.query.postgresql.parser.StatementParser;
 import com.arcadedb.query.postgresql.plan.join.BuildMemory;
+import com.arcadedb.query.sql.executor.BasicCommandContext;
+import com.arcadedb.query.sql.executor.ParallelRecordScan;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
@@ -47,6 +49,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.stream.IntStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowableOfType;
@@ -326,26 +329,37 @@ class ParallelTableScanTest extends TestHelper {
     assertThat(sequential(query)).as(query).isNotEmpty().isEqualTo(parallel);
   }
 
-  /** One thread reads a range through the index: past a small share of the table the workers read all of it sooner (fork issue #757). */
+  /** The workers read a range through the index up to a share of the table, and all of the table past it (fork issues #757, #791). */
   @Test
-  void aRangeOfAnIndexIsReadByTheWorkersWhenItIsNotSmall() {
+  void aRangeOfAnIndexIsReadByTheWorkers() {
     database.getSchema().getType("one").createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "day");
-    // where the two meet, with the reserve that the read of a range has; 900 days, each in as many rows
-    final double meeting = IndexRange.MAX_SHARE * 2 * 2 / (1 + ParallelScanProducerPool.getInstance().getScanWidth());
+    // 900 days, each in as many rows
+    final double meeting = 900 * IndexRange.maxShare(workersOfOne());
     final int most = (int) (900 * IndexRange.MAX_SHARE) - 5;
-    final boolean sooner = most > 900 * meeting + 1;
-    for (final int days : new int[] { most, Math.max(1, (int) (900 * meeting / 2)) }) {
-      final String query = "SELECT k, count(*), sum(n) FROM one WHERE day < DATE '2020-01-01' + " + days + " GROUP BY k";
+    final int few = (int) Math.min(most, meeting / 2);
+    for (final int days : new int[] { few, most }) {
+      final String where = " FROM one WHERE day < DATE '2020-01-01' + " + days;
+      final List<ParallelRecordScan.Positions> found = source("SELECT n" + where).recordsForWorkers();
+      if (days < meeting - 5)
+        assertThat(found).as("%d days", days).hasSize(1).first().extracting(ParallelRecordScan.Positions::count)
+            .isEqualTo(sequential("SELECT n" + where).size());
+      else if (days > meeting + 5)
+        assertThat(found).as("%d days", days).isNull();
+      for (final String query : List.of("SELECT k, count(*), sum(n)" + where + " GROUP BY k", "SELECT n, name" + where,
+          "SELECT n" + where + " AND k = 3", "SELECT price, name" + where + " ORDER BY k")) {
+        final long before = parallelScans();
+        final List<List<Object>> parallel = rows(query);
+        assertThat(parallelScans() - before).as("parallel reads of %s", query).isEqualTo(1);
+        assertThat(sequential(query)).as(query).isNotEmpty().isEqualTo(parallel);
+      }
       final long before = groupedScans();
-      final List<List<Object>> parallel = rows(query);
-      assertThat(groupedScans() - before).as("scans grouped by the workers for %d days", days).isEqualTo(days == most && sooner ? 1 : 0);
-      assertThat(sequential(query)).as(query).isNotEmpty().isEqualTo(parallel);
+      assertThat(rows("SELECT k, count(*)" + where + " GROUP BY k")).hasSize(7);
+      assertThat(groupedScans() - before).as("scans grouped by the workers for %d days", days).isEqualTo(1);
     }
     // the statement may stop before the range is over
-    final long limited = parallelScans();
-    assertThat(rows("SELECT n FROM one WHERE day < DATE '2020-01-01' + " + most + " LIMIT 5")).hasSize(5);
-    assertThat(parallelScans()).isEqualTo(limited);
-    // two rows far from all others make the range look large: the entries are counted
+    assertThat(rows("SELECT n FROM one WHERE day < DATE '2020-01-01' + " + few + " LIMIT 5")).hasSize(5);
+    assertNoWorkerLeft();
+    // two rows far from all others make the range look large: the entries are counted, and one is no work for the workers
     database.transaction(() -> {
       for (final int year : new int[] { 2060, 2070 })
         database.newDocument("one").set("n", year).set("k", 1).set("day", LocalDate.of(year, 1, 1)).save();
@@ -353,11 +367,55 @@ class ParallelTableScanTest extends TestHelper {
     final long counted = parallelScans();
     assertThat(rows("SELECT k, count(*) FROM one WHERE day >= DATE '2062-01-01' GROUP BY k")).containsExactly(List.of(1, 1L));
     assertThat(parallelScans()).isEqualTo(counted);
-    // a condition that stays on the thread of the statement leaves it the most of the work: the index is read
+    // a condition that stays on the thread of the statement leaves it the most of the work: it reads the index alone
     final long before = parallelScans();
     assertThat(rows("SELECT count(*) FROM one WHERE day < DATE '2020-01-01' + " + most + " AND concat(name, k) <> ''")).hasSize(1);
     assertThat(parallelScans()).isEqualTo(before);
     assertNoWorkerLeft();
+  }
+
+  /** Their addresses stay the same. */
+  @Test
+  void aRangeReadByTheWorkersHasTheRecordsThatMovedToAnotherPage() {
+    database.getSchema().getType("one").createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "day");
+    final int days = (int) (900 * IndexRange.maxShare(workersOfOne()) / 2);
+    database.transaction(() -> database.command("postgresql", "UPDATE one SET name = repeat('long ', 600) || n WHERE n % 50 = 7").close());
+    final String where = " FROM one WHERE day < DATE '2020-01-01' + " + days;
+    for (final String query : List.of("SELECT n, name" + where, "SELECT n" + where + " AND name LIKE 'long%'",
+        "SELECT length(name), count(*)" + where + " GROUP BY 1 ORDER BY 1")) {
+      final long before = parallelScans();
+      final List<List<Object>> parallel = rows(query);
+      assertThat(parallelScans() - before).as("parallel reads of %s", query).isGreaterThanOrEqualTo(1);
+      assertThat(sequential(query)).as(query).isNotEmpty().isEqualTo(parallel);
+    }
+    final long found = (long) rows("SELECT count(*)" + where + " AND name LIKE 'long%'").getFirst().getFirst();
+    assertThat(found).isEqualTo(IntStream.range(0, ROWS).filter(i -> i % 50 == 7 && i % 900 < days).count());
+    assertNoWorkerLeft();
+  }
+
+  /** The index of a type holds the records of the types under it too. */
+  @Test
+  void aRangeReadByTheWorkersLeavesOutTheTypesUnderTheTableWithOnly() {
+    database.getSchema().getType("item").createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "day");
+    final int days = (int) (900 * IndexRange.maxShare(ParallelScanProducerPool.getInstance().getScanWidth()) / 2);
+    final String query = "SELECT n, name FROM ONLY item WHERE day < DATE '2020-01-01' + " + days;
+    final List<Integer> buckets = database.getSchema().getType("item").getBucketIds(false);
+    assertThat(source(query).recordsForWorkers()).isNotEmpty().allMatch(found -> buckets.contains(found.bucketId()));
+    final long before = parallelScans();
+    final List<List<Object>> parallel = rows(query);
+    assertThat(parallelScans() - before).isEqualTo(1);
+    assertThat(sequential(query)).isNotEmpty().isEqualTo(parallel);
+    assertNoWorkerLeft();
+  }
+
+  private int workersOfOne() {
+    final BasicCommandContext context = new BasicCommandContext();
+    context.setDatabase((DatabaseInternal) database);
+    return ParallelRecordScan.plannedWorkers(context, database.getSchema().getType("one").getBucketIds(true));
+  }
+
+  private TableSource source(final String query) {
+    return (TableSource) ((SelectPlan) new SelectPlanner(database, Parameters.of(new Object[0])).planQuery(StatementParser.parse(query))).source();
   }
 
   private long groupedScans() {

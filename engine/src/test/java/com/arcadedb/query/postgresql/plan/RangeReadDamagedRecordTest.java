@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.postgresql.plan;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Binary;
 import com.arcadedb.database.DatabaseInternal;
@@ -25,6 +26,7 @@ import com.arcadedb.database.RID;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.engine.MutablePage;
 import com.arcadedb.engine.PageId;
+import com.arcadedb.query.postgresql.PostgreSQLQueryEngine;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 
@@ -48,7 +50,45 @@ class RangeReadDamagedRecordTest extends TestHelper {
   }
 
   @Test
-  void aDamagedRecordInTheRangeFailsTheStatement() throws Exception {
+  void aDamagedRecordInTheRangeFailsTheStatement() {
+    final LocalBucket bucket = createWithADamagedRecord(2_000);
+    final Throwable ofLookup = errorOfTheLookup(bucket);
+    for (final String limit : new String[] { "", " LIMIT 20" })
+      assertFailsAsTheLookup("SELECT k, s FROM t WHERE k < 300" + limit, ofLookup);
+    // a statement that stops before the damaged record does not meet it, as with lookups
+    assertThat(read("SELECT k, s FROM t WHERE k < 300 LIMIT 3")).isEqualTo(3);
+  }
+
+  /** The workers leave the address to the thread of the statement (fork issue #791). */
+  @Test
+  void aDamagedRecordInARangeThatTheWorkersReadFailsTheStatement() {
+    database.getConfiguration().setValue(GlobalConfiguration.QUERY_PARALLEL_SCAN_PAGES_PER_UNIT, 1);
+    final LocalBucket bucket = createWithADamagedRecord(20_000);
+    final Throwable ofLookup = errorOfTheLookup(bucket);
+    final PostgreSQLQueryEngine engine = (PostgreSQLQueryEngine) ((DatabaseInternal) database).getQueryEngine("postgresql");
+    for (final String text : new String[] { "SELECT k, s FROM t WHERE k < 1000", "SELECT s, count(*) FROM t WHERE k < 1000 GROUP BY s" }) {
+      final long before = engine.parallelScans();
+      assertFailsAsTheLookup(text, ofLookup);
+      assertThat(engine.parallelScans()).as(text).isGreaterThan(before);
+    }
+    assertThat(read("SELECT k, s FROM t WHERE k < 1000 LIMIT 3")).isEqualTo(3);
+  }
+
+  private void assertFailsAsTheLookup(final String text, final Throwable ofLookup) {
+    final Throwable ofStatement = catchThrowable(() -> read(text));
+    assertThat(ofStatement).as(text).isNotNull();
+    assertThat(rootOf(ofStatement)).hasSameClassAs(rootOf(ofLookup));
+  }
+
+  private Throwable errorOfTheLookup(final LocalBucket bucket) {
+    final Throwable ofLookup = catchThrowable(
+        () -> database.transaction(() -> database.lookupByRID(new RID(bucket.getFileId(), SLOT), true)));
+    assertThat(ofLookup).isNotNull();
+    return ofLookup;
+  }
+
+  /** Table {@code t}, in one bucket, with {@code k} the slots of its first page: that of one record points nowhere. */
+  private LocalBucket createWithADamagedRecord(final int rows) {
     database.transaction(() -> {
       database.command("sql", "CREATE DOCUMENT TYPE t BUCKETS 1");
       database.command("sql", "CREATE PROPERTY t.k INTEGER");
@@ -56,7 +96,7 @@ class RangeReadDamagedRecordTest extends TestHelper {
       database.command("sql", "CREATE INDEX ON t (k) NOTUNIQUE");
     });
     database.transaction(() -> {
-      for (int k = 0; k < 2_000; k++)
+      for (int k = 0; k < rows; k++)
         database.newDocument("t").set("k", k).set("s", "v" + k).save();
     });
     final LocalBucket bucket = (LocalBucket) database.getSchema().getType("t").getBuckets(false).getFirst();
@@ -70,17 +110,7 @@ class RangeReadDamagedRecordTest extends TestHelper {
         throw new IllegalStateException(e);
       }
     });
-
-    final Throwable ofLookup = catchThrowable(
-        () -> database.transaction(() -> database.lookupByRID(new RID(bucket.getFileId(), SLOT), true)));
-    assertThat(ofLookup).isNotNull();
-    for (final String limit : new String[] { "", " LIMIT 20" }) {
-      final Throwable ofStatement = catchThrowable(() -> read("SELECT k, s FROM t WHERE k < 300" + limit));
-      assertThat(ofStatement).as("statement" + limit).isNotNull();
-      assertThat(rootOf(ofStatement)).hasSameClassAs(rootOf(ofLookup));
-    }
-    // a statement that stops before the damaged record does not meet it, as with lookups
-    assertThat(read("SELECT k, s FROM t WHERE k < 300 LIMIT 3")).isEqualTo(3);
+    return bucket;
   }
 
   private int read(final String text) {

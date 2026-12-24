@@ -32,6 +32,7 @@ import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.query.postgresql.ast.Statement;
 import com.arcadedb.query.postgresql.eval.Parameters;
 import com.arcadedb.query.postgresql.parser.StatementParser;
+import com.arcadedb.query.sql.executor.ParallelRecordScan.Positions;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
@@ -328,7 +329,7 @@ class RangeReadByPageTest extends TestHelper {
         }
       };
       final Iterator<Record> records = source.new BucketRecords(
-          new IndexRange.BucketPositions(all.getFirst().getIdentity().getBucketId(), positions, positions.length), two);
+          new Positions(all.getFirst().getIdentity().getBucketId(), positions, positions.length), two);
       final List<RID> read = new ArrayList<>();
       records.forEachRemaining(record -> read.add(record.getIdentity()));
       assertThat(read).containsExactlyElementsOf(all.stream().map(Document::getIdentity).toList());

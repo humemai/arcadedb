@@ -56,6 +56,8 @@ import com.arcadedb.query.postgresql.plan.join.RowCounter;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.ParallelRecordScan;
+import com.arcadedb.query.sql.executor.ParallelRecordScan.Positions;
+import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
@@ -79,6 +81,7 @@ import java.util.Arrays;
 import java.util.BitSet;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
@@ -476,12 +479,13 @@ public final class TableSource implements RelationSource {
    */
   private Iterator<Document> readByRange(final boolean kept) {
     final TypeIndex index = rangeIndex(range.column());
-    final IndexRange.Rids found = index == null ? null : range.records(index, (long) (rows() * IndexRange.MAX_SHARE * 2));
+    final List<Positions> found = index == null ? null : range.records(index, (long) (rows() * IndexRange.MAX_SHARE * 2));
     return found == null ? null : recordsOf(found, kept);
   }
 
-  private Iterator<Document> recordsOf(final IndexRange.Rids found, final boolean kept) {
+  private Iterator<Document> recordsOf(final List<Positions> found, final boolean kept) {
     final List<Integer> buckets = table.documentType().getBucketIds(!only);
+    final Iterator<Positions> left = found.iterator();
     return new Iterator<>() {
       private Iterator<Record> records = Collections.emptyIterator();
       private Document         next;
@@ -493,9 +497,9 @@ public final class TableSource implements RelationSource {
             if (records.next() instanceof Document document && belongs(document))
               next = document;
           } else {
-            final IndexRange.BucketPositions inBucket = found.nextBucket();
-            if (inBucket == null)
+            if (!left.hasNext())
               return false;
+            final Positions inBucket = left.next();
             // with ONLY the records of the types under this one are not read at all, and a bucket dropped since the index was read
             // holds none of the records any more
             final Bucket bucket = buckets.contains(inBucket.bucketId()) ? database.getSchema().getBucketByIdIfExists(inBucket.bucketId()) : null;
@@ -547,7 +551,7 @@ public final class TableSource implements RelationSource {
    * changing: that error belongs to the statement only if it asks for that record.
    */
   final class BucketRecords implements Iterator<Record> {
-    private final IndexRange.BucketPositions in;
+    private final Positions in;
     private Iterator<Record>                 pages;
     /** The transaction and the pages it had written in any file when {@link #hasWrittenTo} was last asked. */
     private long                             transaction;
@@ -556,7 +560,7 @@ public final class TableSource implements RelationSource {
     private Record                           fromPages;
     private Record                           next;
 
-    BucketRecords(final IndexRange.BucketPositions in, final Iterator<Record> pages) {
+    BucketRecords(final Positions in, final Iterator<Record> pages) {
       this.in = in;
       this.pages = pages;
       hasNewWrites();
@@ -907,26 +911,24 @@ public final class TableSource implements RelationSource {
       final long readTimeout = ((DatabaseInternal) database).getReadTimeout();
       final long started = System.currentTimeMillis();
       boolean grouped = false;
-      if (steps.parts != null && steps.isPure() && mayTakeSteps()) {
-        final IndexRange.Rids few = range == null ? null : fewRecords();
-        if (few != null)
-          records = recordsOf(few, false);
-        else if (groupInParallel(partners, steps, readTimeout > 0 ? started + readTimeout : 0))
+      final boolean wholeRows = mayTakeSteps();
+      final List<Positions> found = range == null || !wholeRows ? null : recordsForWorkers();
+      if (steps.parts != null && steps.isPure() && wholeRows) {
+        if (groupInParallel(found, partners, steps, readTimeout > 0 ? started + readTimeout : 0))
           return null;
-        else {
-          grouped = true;
-          left = steps.again();
-        }
+        grouped = true;
+        left = steps.again();
       }
-      if (range != null && records == null)
+      // what the workers cannot make whole leaves this thread the most of the work: it reads a range sooner than they read the table
+      if (range != null && !wholeRows)
         records = readByRange(false);
       if (records == null) {
         // the workers that gave up have used a part of the time
-        final Iterator<Object[]> parallel = scanInParallel(
+        final Iterator<Object[]> parallel = scanInParallel(found,
             grouped && readTimeout > 0 ? Math.max(1, started + readTimeout - System.currentTimeMillis()) : readTimeout, partners, left);
         if (parallel != null)
           return parallel;
-        records = typeRecords();
+        records = found == null ? typeRecords() : recordsOf(found, false);
       }
     }
     if (records == null)
@@ -963,13 +965,14 @@ public final class TableSource implements RelationSource {
    * Everything that depends on the statement or its session, and every error, stays on this thread. They take the {@code steps} of the
    * rows that they make too, when these may run there.
    *
+   * @param found       the records to read, {@code null} for all
    * @param readTimeout in milliseconds, 0 for none
    */
-  private Iterator<Object[]> scanInParallel(final long readTimeout, final Partners partners, final RowSteps steps) {
+  private Iterator<Object[]> scanInParallel(final List<Positions> found, final long readTimeout, final Partners partners, final RowSteps steps) {
     final BasicCommandContext context = newContext();
     final LongAdder dropped = new LongAdder();
     final boolean stepsOnWorkers = !steps.isEmpty() && steps.isPure() && mayTakeSteps();
-    final ParallelRecordScan scan = planParallelScan(context, readTimeout > 0 ? System.currentTimeMillis() + readTimeout : 0, partners,
+    final ParallelRecordScan scan = planParallelScan(found, context, readTimeout > 0 ? System.currentTimeMillis() + readTimeout : 0, partners,
         stepsOnWorkers ? steps : null, dropped);
     if (scan == null)
       return null;
@@ -1067,27 +1070,39 @@ public final class TableSource implements RelationSource {
 
   /** The row that a worker made or began, {@code null} when it does not pass the condition of the scan or the keys of a join. */
   private Object[] finished(final ScannedRow row, final Partners partners) {
-    if (row.record == null) {
+    final Document record = row.missing == null ? row.record : lookUp(row.missing);
+    if (record == null) {
+      if (row.missing != null)
+        return null;
       countRead();
       return row.values;
     }
     rowsRead.add();
     final Object[] values = row.values != null ? row.values : new Object[types.length];
     if (scanFilter != null) {
-      convert(values, row, filterSet);
+      convert(values, row, record, filterSet);
       if (!Boolean.TRUE.equals(scanFilter.eval(values)))
         return null;
       if (partners != null && partners.isTested()) {
-        convert(values, row, partners.first);
+        convert(values, row, record, partners.first);
         if (!partners.pass(values))
           return null;
-        convert(values, row, partners.rest);
+        convert(values, row, record, partners.rest);
       } else
-        convert(values, row, restSet);
+        convert(values, row, record, restSet);
     } else
-      convert(values, row, rowSet);
-    keepRecordId(values, row.record);
+      convert(values, row, record, rowSet);
+    keepRecordId(values, record);
     return values;
+  }
+
+  /** The record at an address where a worker found none, {@code null} when it was deleted since the index was read. */
+  private Document lookUp(final RID rid) {
+    try {
+      return database.lookupByRID(rid, true) instanceof Document document && belongs(document) ? document : null;
+    } catch (final RecordNotFoundException e) {
+      return null;
+    }
   }
 
   /** Counts a row that a worker made. */
@@ -1184,13 +1199,17 @@ public final class TableSource implements RelationSource {
   }
 
   /**
-   * The records of the range when one thread reads them sooner than the workers read the whole table, {@code null} otherwise. The
-   * share of the table where the two meet falls with the workers as it does for {@code sql} (engine issue #8333). The entries are
-   * counted, not estimated: the values of a column can be spread unevenly.
+   * The records of the range when the workers read them sooner than the whole table, {@code null} otherwise. The entries are counted,
+   * not estimated: the values of a column can be spread unevenly.
    */
-  private IndexRange.Rids fewRecords() {
+  List<Positions> recordsForWorkers() {
     final TypeIndex index = rangeIndex(range.column());
-    return index == null ? null : range.records(index, (long) (rows() * IndexRange.MAX_SHARE * 2 * 2 / (1 + workers())));
+    if (index == null)
+      return null;
+    final Set<Integer> buckets = new HashSet<>(table.documentType().getBucketIds(!only));
+    final List<Positions> found = range.records(index, (long) (rows() * IndexRange.maxShare(workers())));
+    // with ONLY the records of the types under this one are not read at all
+    return found == null ? null : found.stream().filter(positions -> buckets.contains(positions.bucketId())).toList();
   }
 
   private boolean filtersOnWorkers() {
@@ -1213,11 +1232,12 @@ public final class TableSource implements RelationSource {
   /**
    * The scan of {@link #scanInParallel}: of {@link ScannedRow}s.
    *
+   * @param found   the records to read, {@code null} for all
    * @param steps   what the workers do with each row that they make, {@code null} for nothing
    * @param dropped counts the rows of which the steps made none
    */
-  private ParallelRecordScan planParallelScan(final CommandContext context, final long deadline, final Partners partners,
-      final RowSteps steps, final LongAdder dropped) {
+  private ParallelRecordScan planParallelScan(final List<Positions> found, final CommandContext context, final long deadline,
+      final Partners partners, final RowSteps steps, final LongAdder dropped) {
     // with no column to read, handing the records over costs more than reading them
     if (Thread.currentThread().isInterrupted() || scanFilter == null && rowSet.columns.length == 0)
       return null;
@@ -1233,7 +1253,7 @@ public final class TableSource implements RelationSource {
     final int[] converted = filtersOnWorkers ? restSet.columns : rowSet.columns;
     final boolean whole = givesWholeRows();
     final Partners tested = filtersOnWorkers || scanFilter == null ? partners : null;
-    return ParallelRecordScan.plan(context, table.name(), !only, () -> {
+    final Supplier<ParallelRecordScan.RowMapper> mapper = () -> {
       // one for each unit of the scan: none of them is thread safe
       final ColumnSet firstSet = new ColumnSet(first);
       final ColumnSet otherSet = filtersOnWorkers ? new ColumnSet(rest) : null;
@@ -1241,7 +1261,7 @@ public final class TableSource implements RelationSource {
       final ColumnSet otherThanKeys = tested == null ? null : new ColumnSet(properties(tested.rest, null));
       final Object[] tried = filtersOnWorkers || tested != null ? new Object[types.length] : null;
       final AfterSteps after = steps == null ? null : new AfterSteps(steps, dropped);
-      return (read, workerContext) -> {
+      final ParallelRecordScan.RowMapper made = (read, workerContext) -> {
         final Document record = (Document) read;
         final Object[] values = new Object[types.length];
         final boolean testsKeys = tested != null && tested.isTested();
@@ -1280,7 +1300,20 @@ public final class TableSource implements RelationSource {
         // as above: steps can drop every row
         return isStopped(deadline) ? new ScannedRow(record, null) : after.rowOf(record, values);
       };
-    });
+      return found == null ? made : new ParallelRecordScan.RowMapper() {
+        @Override
+        public Result map(final Record record, final CommandContext workerContext) {
+          return made.map(record, workerContext);
+        }
+
+        @Override
+        public Result missing(final int bucketId, final long position) {
+          return new ScannedRow(new RID(bucketId, position));
+        }
+      };
+    };
+    return found == null ? ParallelRecordScan.plan(context, table.name(), !only, mapper)
+        : ParallelRecordScan.planPositions(context, table.name(), found, mapper);
   }
 
   private static boolean isStopped(final long deadline) {
@@ -1332,10 +1365,10 @@ public final class TableSource implements RelationSource {
    * Lets the workers of a parallel scan group the rows as they read them, and answers false when the rows are to be read one by one:
    * the scan is not parallel, a row can only be made on the thread of the statement, or the workers gave up.
    */
-  private boolean groupInParallel(final Partners partners, final RowSteps steps, final long deadline) {
+  private boolean groupInParallel(final List<Positions> found, final Partners partners, final RowSteps steps, final long deadline) {
     final BasicCommandContext context = newContext();
     final PartialGroups parts = steps.parts;
-    final ParallelRecordScan scan = planParallelScan(context, deadline, partners, null, null);
+    final ParallelRecordScan scan = planParallelScan(found, context, deadline, partners, null, null);
     if (scan == null)
       return false;
     final Runnable check = () -> {
@@ -1350,7 +1383,7 @@ public final class TableSource implements RelationSource {
     try {
       scan.aggregate(context, workerContext -> parts.newWorker(steps), (worker, row, position, workerContext) -> {
         final ScannedRow scanned = (ScannedRow) row;
-        if (scanned.record != null)
+        if (scanned.record != null || scanned.missing != null)
           throw parts.giveUp();
         try {
           worker.take(scanned.values);
@@ -1454,17 +1487,17 @@ public final class TableSource implements RelationSource {
   }
 
   /** {@link #fill} of a row from a worker: the properties it deserialized are converted, the other columns read from the record. */
-  private void convert(final Object[] values, final ScannedRow row, final ColumnSet set) {
+  private void convert(final Object[] values, final ScannedRow row, final Document record, final ColumnSet set) {
     if (row.values == null) {
-      fill(values, row.record, set, null);
+      fill(values, record, set, null);
       return;
     }
     for (final int i : set.columns) {
       final Column column = catalogColumns.get(i);
       if (column.kind() == Column.Kind.PROPERTY && column.endKey() == null)
-        values[i] = Casts.fromColumn(column.fromStored(row.record, values[i]), column.type(), types[i]);
+        values[i] = Casts.fromColumn(column.fromStored(record, values[i]), column.type(), types[i]);
       else
-        values[i] = read(values, row.record, i, null);
+        values[i] = read(values, record, i, null);
     }
     columnsRead += set.columns.length;
   }
@@ -1480,6 +1513,8 @@ public final class TableSource implements RelationSource {
     private final Document record;
     private final Object[] values;
     private final Object[][] made;
+    /** Where the bucket had no record for the worker, and this thread is to look, {@code null} for a row with a record or values. */
+    private final RID        missing;
 
     private ScannedRow(final Document record, final Object[] values) {
       super((Map<String, Object>) null);
@@ -1487,6 +1522,7 @@ public final class TableSource implements RelationSource {
       this.record = record;
       this.values = values;
       this.made = null;
+      this.missing = null;
     }
 
     private ScannedRow(final Object[][] made) {
@@ -1494,6 +1530,15 @@ public final class TableSource implements RelationSource {
       this.record = null;
       this.values = null;
       this.made = made;
+      this.missing = null;
+    }
+
+    private ScannedRow(final RID missing) {
+      super((Map<String, Object>) null);
+      this.record = null;
+      this.values = null;
+      this.made = null;
+      this.missing = missing;
     }
 
     @Override
