@@ -44,12 +44,24 @@ import java.util.function.Function;
  * the first row with keys that are not {@code NULL} asks, and its rows are kept by key: without other terms one row for each key,
  * with them each row, equal ones once where that cannot change an answer. A row of either side with a {@code NULL} key matches nothing.
  *
+ * <p>When the rows of the query around it that are still to come fit in memory, the step over them first reads them all, and the
+ * subquery then reads only their keys (fork issue #768, {@link Narrowing}).
+ *
  * <p>Over the memory cap the step over the rows ({@link #filter}) writes the rows of the subquery to files by the hash of the key
  * (fork issue #716), then the rows of the outer query, and tests each pair of files alone; a pair that is still over the cap is split
  * again. A row that is decided without its file (a {@code NULL} key, or a file with no row of the subquery) is not written. The
  * rows then come in another order. The expression form ({@link #eval}) writes nothing and stops with SQLSTATE {@code 53200}.
  */
 final class ExistsSemiJoin implements SemiJoin {
+
+  /** Plans the subquery for the keys of some rows of the query around it. */
+  interface Narrowing {
+    /** The rows of the tables of the subquery: it is not narrowed to the keys of more rows than that. */
+    long rows();
+
+    /** The subquery, with the same columns, that leaves out rows whose keys none of these rows has. */
+    QueryPlan plan(List<Object[]> rows);
+  }
 
   /** What the two forms of one term, {@code EXISTS} and {@code NOT EXISTS}, share. */
   static final class Subquery {
@@ -70,6 +82,10 @@ final class ExistsSemiJoin implements SemiJoin {
     private final TemporaryFiles                     files;
     /** The rows by key, while they fit in memory; {@code null} before the first read and after a reset. */
     private Map<List<Object>, Bucket>                table;
+    /** {@code null} when the subquery is always read as a whole. */
+    private Narrowing                                narrowing;
+    /** Whether a step read only the keys of its rows since the last reset. The next one reads the whole table, which is then kept. */
+    private boolean                                  narrowed;
 
     /**
      * @param repeatable whether {@code test} gives the same answer for equal values: it calls no volatile function
@@ -106,6 +122,19 @@ final class ExistsSemiJoin implements SemiJoin {
 
     private synchronized void forget() {
       table = null;
+      narrowed = false;
+    }
+
+    void narrowedBy(final Narrowing narrowing) {
+      this.narrowing = narrowing;
+    }
+
+    /** Whether the step that asks is the one that reads its rows ahead: the first one, while no rows are kept. */
+    private synchronized boolean narrows() {
+      if (narrowing == null || narrowed || table != null)
+        return false;
+      narrowed = true;
+      return true;
     }
 
     /** The keys of an outer row, {@code null} when one is {@code NULL}: the ones after it are then not evaluated. */
@@ -177,8 +206,16 @@ final class ExistsSemiJoin implements SemiJoin {
     private synchronized SplitFiles load(final boolean mayWrite) {
       if (table != null)
         return null;
-      final BuildMemory memory = memory();
       final Map<List<Object>, Bucket> kept = new HashMap<>();
+      final SplitFiles split = read(rows.plan(), kept, mayWrite);
+      if (split == null)
+        table = kept;
+      return split;
+    }
+
+    /** Runs a plan of the subquery into {@code kept}, or into the files that it returns when the rows do not fit. */
+    private SplitFiles read(final QueryPlan plan, final Map<List<Object>, Bucket> kept, final boolean mayWrite) {
+      final BuildMemory memory = memory();
       final SplitFiles[] split = new SplitFiles[1];
       final Consumer<Object[]> sink = row -> {
         final List<Object> key = innerKey(row);
@@ -195,15 +232,12 @@ final class ExistsSemiJoin implements SemiJoin {
         }
         split[0].write(key, row);
       };
-      final QueryPlan plan = rows.plan();
       if (plan.streams())
         plan.forEachRow(null, sink);
       else
         plan.rows(memory()).forEach(sink);
-      if (split[0] == null) {
-        table = kept;
+      if (split[0] == null)
         return null;
-      }
       split[0].finish();
       // from here they go as the files of any step do, also when a LIMIT stops the read early
       split[0].unkeep();
@@ -312,6 +346,8 @@ final class ExistsSemiJoin implements SemiJoin {
     private SplitFiles         inner;
     private SplitFiles         outer;
     private int                splits;
+    /** The rows of the subquery with the keys of the outer rows, when only these were read and they are in memory. */
+    private Map<List<Object>, Bucket> asked;
     private final ArrayDeque<Pair> pending = new ArrayDeque<>();
     /** The outer rows of the pair that is being tested, and the rows of the subquery of that pair. */
     private Iterator<Object[]>        probed;
@@ -370,15 +406,30 @@ final class ExistsSemiJoin implements SemiJoin {
       if (key == null)
         return anti;
       if (inner == null) {
-        inner = subquery.load(true);
+        if (asked == null && subquery.narrows())
+          readAhead(row);
+        if (asked == null && inner == null)
+          inner = subquery.load(true);
         if (inner == null)
-          return subquery.matches(subquery.table, key, row) != anti;
+          return subquery.matches(asked != null ? asked : subquery.table, key, row) != anti;
         outer = new SplitFiles(subquery.files, subquery.memory(), 0);
       }
       if (!inner.has(inner.fileOf(key)))
         return anti;
       outer.write(key, row);
       return false;
+    }
+
+    /** Reads the rows after this one into memory and, when these are all, the rows of the subquery that have a key of theirs. */
+    private void readAhead(final Object[] row) {
+      final RowsAhead ahead = RowsAhead.read(row, routed, subquery.narrowing.rows(), subquery.memory());
+      routed = ahead.rest();
+      if (ahead.all() == null)
+        return;
+      final Map<List<Object>, Bucket> kept = new HashMap<>();
+      inner = subquery.read(subquery.narrowing.plan(ahead.all()), kept, true);
+      if (inner == null)
+        asked = kept;
     }
 
     /** The pairs of the split that was just written come before those of an earlier one, so that few files are open. */
