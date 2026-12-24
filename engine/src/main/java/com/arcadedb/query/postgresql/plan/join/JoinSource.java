@@ -262,6 +262,13 @@ public final class JoinSource implements RelationSource {
   }
 
   private List<Output> outputs;
+  /** Whether the condition has a side effect, as {@code nextval()} has one: it is evaluated for each pair, whatever is above. */
+  private boolean      isVolatile;
+
+  JoinSource withVolatile(final boolean isVolatile) {
+    this.isVolatile = isVolatile;
+    return this;
+  }
 
   /** The columns an unqualified name reads: the merged columns of a {@code USING} first. */
   JoinSource withOutputs(final List<Output> outputs) {
@@ -316,7 +323,7 @@ public final class JoinSource implements RelationSource {
    * Without a row of the other side the join gives {@code NULL} in its place, which is no key.
    */
   private List<JoinKeys> wantedOf(final List<JoinKeys> wanted, final boolean leftSide) {
-    if (wanted.isEmpty() || type != TableReference.JoinType.INNER
+    if (wanted.isEmpty() || isVolatile || type != TableReference.JoinType.INNER
         && type != (leftSide ? TableReference.JoinType.LEFT : TableReference.JoinType.RIGHT))
       return List.of();
     final int leftWidth = left.columns().size();

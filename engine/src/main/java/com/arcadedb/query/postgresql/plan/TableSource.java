@@ -167,6 +167,8 @@ public final class TableSource implements RelationSource {
   private final TableScans     scans;
   /** Whether {@link #open()} already chose how to read: only its first read may start workers, not one for each outer row. */
   private boolean              openedBefore;
+  /** The keys that the last read tested, for the tests. */
+  private List<JoinKeys>       testedKeys = List.of();
 
   public TableSource(final Database database, final Table table, final String relation, final boolean only) {
     this(database, table, relation, only, new RowCounter());
@@ -871,24 +873,22 @@ public final class TableSource implements RelationSource {
         .allMatch(slot -> slot < catalogColumns.size() && isPlainValue(slot))).sorted(Comparator.comparingInt(JoinKeys::size)).toList();
     if (tested.isEmpty())
       return open();
-    final BitSet needed = new BitSet();
-    final List<Evaluable> conditions = new ArrayList<>();
-    if (scanFilter != null) {
-      conditions.add(scanFilter);
-      IntStream.of(filterColumns).forEach(needed::set);
-    }
-    for (final JoinKeys keys : tested) {
-      conditions.add(keys);
-      IntStream.of(keys.slots()).forEach(needed::set);
-    }
-    final TableSource narrowed = withScanFilter(Evaluable.All.of(conditions), needed);
-    narrowed.openedBefore = openedBefore;
-    openedBefore = true;
-    return narrowed.open();
+    return open(null, new Partners(tested));
   }
 
   /** {@link #open()}, or {@code null} when the workers of a parallel scan put the rows into {@code parts}, which can be {@code null}. */
   Iterator<Object[]> open(final PartialGroups parts) {
+    return open(parts, null);
+  }
+
+  /** The keys that the last read tested on its rows (for the tests). */
+  public List<JoinKeys> testedKeys() {
+    return testedKeys;
+  }
+
+  /** @param partners drops rows that have no partner in a join, {@code null} for none; it does not go with {@code parts} */
+  private Iterator<Object[]> open(final PartialGroups parts, final Partners partners) {
+    testedKeys = partners == null ? List.of() : partners.keys;
     if (scanFilter != null && scanFilter.isNeverTrue())
       return Collections.emptyIterator();
     Iterator<Document> records = null;
@@ -911,7 +911,7 @@ public final class TableSource implements RelationSource {
       if (records == null) {
         // the workers that gave up have used a part of the time
         final Iterator<Object[]> parallel = scanInParallel(
-            grouped && readTimeout > 0 ? Math.max(1, started + readTimeout - System.currentTimeMillis()) : readTimeout);
+            grouped && readTimeout > 0 ? Math.max(1, started + readTimeout - System.currentTimeMillis()) : readTimeout, partners);
         if (parallel != null)
           return parallel;
         records = typeRecords();
@@ -920,8 +920,8 @@ public final class TableSource implements RelationSource {
     if (records == null)
       records = readRecords();
     final Iterator<Document> read = records;
-    if (scanFilter != null)
-      return filtered(read);
+    if (scanFilter != null || partners != null)
+      return filtered(read, partners);
     return new Iterator<>() {
       @Override
       public boolean hasNext() {
@@ -952,11 +952,13 @@ public final class TableSource implements RelationSource {
    *
    * @param readTimeout in milliseconds, 0 for none
    */
-  private Iterator<Object[]> scanInParallel(final long readTimeout) {
+  private Iterator<Object[]> scanInParallel(final long readTimeout, final Partners partners) {
     final BasicCommandContext context = newContext();
-    final ParallelRecordScan scan = planParallelScan(context, readTimeout > 0 ? System.currentTimeMillis() + readTimeout : 0);
+    final ParallelRecordScan scan = planParallelScan(context, readTimeout > 0 ? System.currentTimeMillis() + readTimeout : 0, partners);
     if (scan == null)
       return null;
+    // the workers test the keys unless the condition of the scan, which comes first, is tested here
+    final Partners left = scanFilter == null || filtersOnWorkers() ? null : partners;
 
     final TableScans.Scan rows = scans.add(scan.pull(context));
     // the read timeout of a sequential scan, checked the same way
@@ -997,7 +999,13 @@ public final class TableSource implements RelationSource {
             convert(values, row, filterSet);
             if (!Boolean.TRUE.equals(scanFilter.eval(values)))
               continue;
-            convert(values, row, restSet);
+            if (left != null && left.isTested()) {
+              convert(values, row, left.first);
+              if (!left.pass(values))
+                continue;
+              convert(values, row, left.rest);
+            } else
+              convert(values, row, restSet);
           } else
             convert(values, row, rowSet);
           keepRecordId(values, row.record);
@@ -1132,7 +1140,7 @@ public final class TableSource implements RelationSource {
   }
 
   /** The scan of {@link #scanInParallel()}: of {@link ScannedRow}s. */
-  private ParallelRecordScan planParallelScan(final CommandContext context, final long deadline) {
+  private ParallelRecordScan planParallelScan(final CommandContext context, final long deadline, final Partners partners) {
     // with no column to read, handing the records over costs more than reading them
     if (Thread.currentThread().isInterrupted() || scanFilter == null && rowSet.columns.length == 0)
       return null;
@@ -1147,34 +1155,47 @@ public final class TableSource implements RelationSource {
     // rows of plain values are made whole by the workers: neither their conversion nor their record is left for this thread
     final int[] converted = filtersOnWorkers ? restSet.columns : rowSet.columns;
     final boolean whole = givesWholeRows();
+    final Partners tested = filtersOnWorkers || scanFilter == null ? partners : null;
     return ParallelRecordScan.plan(context, table.name(), !only, () -> {
       // one for each unit of the scan: none of them is thread safe
       final ColumnSet firstSet = new ColumnSet(first);
       final ColumnSet otherSet = filtersOnWorkers ? new ColumnSet(rest) : null;
-      final Object[] tried = filtersOnWorkers ? new Object[types.length] : null;
+      final ColumnSet firstWithKeys = tested == null ? null : new ColumnSet(properties(tested.first, filtersOnWorkers ? filterSet : null));
+      final ColumnSet otherThanKeys = tested == null ? null : new ColumnSet(properties(tested.rest, null));
+      final Object[] tried = filtersOnWorkers || tested != null ? new Object[types.length] : null;
       return (read, workerContext) -> {
         final Document record = (Document) read;
         final Object[] values = new Object[types.length];
-        if (!deserialize(record, firstSet, values))
+        final boolean testsKeys = tested != null && tested.isTested();
+        if (!deserialize(record, testsKeys ? firstWithKeys : firstSet, values))
           return new ScannedRow(record, null);
-        if (filtersOnWorkers) {
+        if (filtersOnWorkers || testsKeys) {
           // an interrupted worker hands every record on, so that the hand-off stops it; and past the read timeout too, so that the
           // consumer is reached, which checks it
           if (Thread.currentThread().isInterrupted() || deadline > 0 && System.currentTimeMillis() > deadline
-              || !convertPlain(filterColumns, values, tried))
+              || filtersOnWorkers && !convertPlain(filterColumns, values, tried))
             return new ScannedRow(record, null);
-          final Boolean passes = passes(tried);
+          final Boolean passes = filtersOnWorkers ? passes(tried) : Boolean.TRUE;
           if (Boolean.FALSE.equals(passes))
             return null;
-          if (passes == null || !deserialize(record, otherSet, values))
+          if (passes == null || testsKeys && !convertPlain(tested.first.columns, values, tried))
             return new ScannedRow(record, null);
-          if (whole)
-            for (final int filtered : filterColumns)
-              values[filtered] = tried[filtered];
+          if (testsKeys && !tested.pass(tried))
+            return null;
+          if (!deserialize(record, testsKeys ? otherThanKeys : otherSet, values))
+            return new ScannedRow(record, null);
+          if (whole) {
+            if (filtersOnWorkers)
+              for (final int filtered : filterColumns)
+                values[filtered] = tried[filtered];
+            if (testsKeys)
+              for (final int key : tested.first.columns)
+                values[key] = tried[key];
+          }
         }
         if (!whole)
           return new ScannedRow(record, values);
-        if (!convertPlain(converted, values, values))
+        if (!convertPlain(testsKeys ? tested.rest.columns : converted, values, values))
           return new ScannedRow(record, null);
         keepRecordId(values, record);
         return new ScannedRow(null, values);
@@ -1188,7 +1209,7 @@ public final class TableSource implements RelationSource {
    */
   private boolean groupInParallel(final PartialGroups parts, final long deadline) {
     final BasicCommandContext context = newContext();
-    final ParallelRecordScan scan = planParallelScan(context, deadline);
+    final ParallelRecordScan scan = planParallelScan(context, deadline, null);
     if (scan == null)
       return false;
     final Runnable check = () -> {
@@ -1335,8 +1356,11 @@ public final class TableSource implements RelationSource {
     }
   }
 
-  /** The rows of the records that pass the scan filter: the condition's columns first, the rest of the row for a record that passes. */
-  private Iterator<Object[]> filtered(final Iterator<Document> records) {
+  /**
+   * The rows of the records that pass the scan filter and the keys of a join: the condition's columns first, then those of the keys, and
+   * the rest of the row for a record that passes.
+   */
+  private Iterator<Object[]> filtered(final Iterator<Document> records, final Partners partners) {
     return new Iterator<>() {
       private Object[] next;
 
@@ -1346,12 +1370,20 @@ public final class TableSource implements RelationSource {
           final Document record = records.next();
           rowsRead.add();
           final Object[] values = new Object[types.length];
-          fill(values, record, filterSet, null);
-          if (Boolean.TRUE.equals(scanFilter.eval(values))) {
-            fill(values, record, restSet, null);
-            keepRecordId(values, record);
-            next = values;
+          if (scanFilter != null) {
+            fill(values, record, filterSet, null);
+            if (!Boolean.TRUE.equals(scanFilter.eval(values)))
+              continue;
           }
+          if (partners != null && partners.isTested()) {
+            fill(values, record, partners.first, null);
+            if (!partners.pass(values))
+              continue;
+            fill(values, record, partners.rest, null);
+          } else
+            fill(values, record, scanFilter == null ? rowSet : restSet, null);
+          keepRecordId(values, record);
+          next = values;
         }
         return next != null;
       }
@@ -1431,6 +1463,45 @@ public final class TableSource implements RelationSource {
         final Object value = position < 0 ? null : record.getPropertyAt(located, column.property(), position, null);
         values[i] = Casts.fromColumn(column.fromStored(record, value), column.type(), types[i]);
       }
+    }
+  }
+
+  /**
+   * The keys of joins that a read of this table tests on each row after the condition of the scan. A row whose key cannot be read there
+   * is not dropped: the join has the answer, or the error.
+   */
+  private final class Partners {
+    private final List<JoinKeys> keys;
+    /** The columns of the keys that the condition of the scan has not read, and the columns of the row after both. */
+    private final ColumnSet      first;
+    private final ColumnSet      rest;
+
+    private Partners(final List<JoinKeys> keys) {
+      this.keys = keys;
+      final BitSet asked = new BitSet();
+      for (final JoinKeys key : keys)
+        IntStream.of(key.slots()).forEach(asked::set);
+      final BitSet others = new BitSet();
+      IntStream.of((scanFilter == null ? rowSet : restSet).columns).filter(column -> !asked.get(column)).forEach(others::set);
+      if (scanFilter != null)
+        IntStream.of(filterColumns).forEach(asked::clear);
+      this.first = new ColumnSet(asked.stream().toArray());
+      this.rest = new ColumnSet(others.stream().toArray());
+    }
+
+    /** Whether some keys still drop enough rows: without any, a row is read at once. */
+    private boolean isTested() {
+      for (final JoinKeys key : keys)
+        if (!key.isOff())
+          return true;
+      return false;
+    }
+
+    private boolean pass(final Object[] row) {
+      for (final JoinKeys key : keys)
+        if (!key.passes(row))
+          return false;
+      return true;
     }
   }
 

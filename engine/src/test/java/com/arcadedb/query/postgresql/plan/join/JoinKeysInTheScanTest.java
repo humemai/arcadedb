@@ -20,8 +20,14 @@ package com.arcadedb.query.postgresql.plan.join;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
+import com.arcadedb.query.postgresql.eval.Parameters;
 import com.arcadedb.query.postgresql.eval.PgType;
+import com.arcadedb.query.postgresql.parser.StatementParser;
 import com.arcadedb.query.postgresql.plan.JoinKeys;
+import com.arcadedb.query.postgresql.plan.RelationSource;
+import com.arcadedb.query.postgresql.plan.SelectPlan;
+import com.arcadedb.query.postgresql.plan.SelectPlanner;
+import com.arcadedb.query.postgresql.plan.TableSource;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
@@ -30,6 +36,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
 
@@ -123,16 +130,68 @@ class JoinKeysInTheScanTest extends TestHelper {
         "SELECT q.id, (SELECT count(*) FROM f JOIN p ON f.a + 0 = p.a WHERE p.id > q.id) FROM q");
   }
 
+  private JoinSource join(final String sql) {
+    return (JoinSource) ((SelectPlan) new SelectPlanner(database, Parameters.NONE).planQuery(StatementParser.parse(sql))).source();
+  }
+
+  /** The table that a side of a join reads, without the condition on it. */
+  private static TableSource table(final RelationSource side) {
+    if (side instanceof FilteredSource filtered)
+      return filtered.scan() != null ? filtered.scan() : table(filtered.inner());
+    return (TableSource) side;
+  }
+
+  private static int count(final Iterator<Object[]> rows) {
+    int count = 0;
+    for (; rows.hasNext(); rows.next())
+      ++count;
+    return count;
+  }
+
+  @Test
+  void theScanGetsTheKeys() {
+    for (final String condition : new String[] { "f.a = p.a", "f.a = p.a AND f.b = p.b", "f.a = p.a WHERE f.id < 6000", "f.c = p.c WHERE p.id < 20" }) {
+      final JoinSource join = join("SELECT f.id, p.id FROM f JOIN p ON " + condition);
+      final int rows = count(join.open());
+      final TableSource f = table(join.left());
+      assertThat(f.testedKeys()).as(condition).hasSize(1);
+      assertThat(f.testedKeys().get(0).tested()).as(condition).isPositive();
+      // the scan alone gives no row without a partner, and p has some keys twice
+      assertThat(count(f.open(f.testedKeys()))).as(condition).isPositive().isLessThanOrEqualTo(rows).isLessThan(count(f.open()) / 2);
+    }
+    // through the join in between, and none for a side whose rows all stay
+    final JoinSource outer = join("SELECT f.id FROM (f LEFT JOIN p ON f.a = p.a) JOIN q ON q.id = f.b");
+    count(outer.open());
+    assertThat(table(((JoinSource) outer.left()).left()).testedKeys()).hasSize(1);
+    final JoinSource left = join("SELECT f.id FROM f LEFT JOIN p ON f.a = p.a");
+    count(left.open());
+    assertThat(table(left.left()).testedKeys()).isEmpty();
+  }
+
+  /** What a condition changes does not depend on the partners of a row. */
+  @Test
+  void aConditionWithASideEffect() {
+    database.transaction(() -> database.command("postgresql", "CREATE SEQUENCE s").close());
+    rows("SELECT f.id FROM f JOIN p ON f.a = p.a WHERE nextval('s') + f.id > 0");
+    assertThat(rows("SELECT nextval('s')")).containsExactly("[12001]");
+    // the order of an outer join and one above it is fixed
+    final String pairs = "f LEFT JOIN p ON f.a = p.a AND nextval('s') + f.id + p.id > 0";
+    final int all = rows("SELECT f.id FROM " + pairs + " WHERE p.id IS NOT NULL").size();
+    assertThat(rows("SELECT nextval('s')")).containsExactly("[" + (12002 + all) + "]");
+    rows("SELECT q.id FROM (" + pairs + ") JOIN q ON q.id = f.b");
+    assertThat(rows("SELECT nextval('s')")).containsExactly("[" + (12003 + 2 * all) + "]");
+  }
+
   @Test
   void theKeysTestARow() {
     final JoinKeys one = new JoinKeys(new int[] { 1 }, new PgType[] { PgType.INT8 }, Set.of(3L), JoinSource::normalize);
-    assertThat(one.eval(new Object[] { 5, 3 })).isEqualTo(true);
-    assertThat(one.eval(new Object[] { 3, 5 })).isEqualTo(false);
-    assertThat(one.eval(new Object[] { 3, null })).isEqualTo(false);
+    assertThat(one.passes(new Object[] { 5, 3 })).isTrue();
+    assertThat(one.passes(new Object[] { 3, 5 })).isFalse();
+    assertThat(one.passes(new Object[] { 3, null })).isFalse();
     final JoinKeys two = new JoinKeys(new int[] { 2, 3 }, new PgType[] { PgType.INT8, PgType.TEXT }, Set.of(List.of(3L, "x")),
         JoinSource::normalize);
-    assertThat(two.eval(new Object[] { 0, 0, 3, "x" })).isEqualTo(true);
-    assertThat(two.eval(new Object[] { 0, 0, 3, null })).isEqualTo(false);
+    assertThat(two.passes(new Object[] { 0, 0, 3, "x" })).isTrue();
+    assertThat(two.passes(new Object[] { 0, 0, 3, null })).isFalse();
     // for a side of a join, whose rows have some of the columns
     assertThat(two.of(2, 2).slots()).containsExactly(0, 1);
     assertThat(two.of(0, 3)).isNull();
@@ -143,10 +202,10 @@ class JoinKeysInTheScanTest extends TestHelper {
   void keysThatDropFewRowsAreNoLongerTested() {
     final JoinKeys keys = new JoinKeys(new int[] { 0 }, new PgType[] { PgType.INT4 }, Set.of(1L), JoinSource::normalize);
     for (int i = 0; i < 4096; i++)
-      assertThat(keys.eval(new Object[] { i % 10 == 0 ? 2 : 1 })).isEqualTo(i % 10 != 0);
-    assertThat(keys.eval(new Object[] { 2 })).isEqualTo(true);
+      assertThat(keys.passes(new Object[] { i % 10 == 0 ? 2 : 1 })).isEqualTo(i % 10 != 0);
+    assertThat(keys.passes(new Object[] { 2 })).isTrue();
     final JoinKeys good = new JoinKeys(new int[] { 0 }, new PgType[] { PgType.INT4 }, Set.of(1L), JoinSource::normalize);
     for (int i = 0; i < 9000; i++)
-      assertThat(good.eval(new Object[] { i % 2 })).isEqualTo(i % 2 == 1);
+      assertThat(good.passes(new Object[] { i % 2 })).isEqualTo(i % 2 == 1);
   }
 }

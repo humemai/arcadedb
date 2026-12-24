@@ -1297,7 +1297,8 @@ public final class JoinPlanner {
     final JoinSource source = new JoinSource(strategy, join.type, left, right, keys, residual, buildLeft, probe, traversal, capBytes,
         () -> header.get() + " [" + describe(support) + "]" + reason.get(), rightLines, support,
         warns(join, support) ? warningOf(join, condition.get()) : null, estimated, hidden, merges,
-        keyMayChange ? null : parameters.temporaryFiles(), tried).withOutputs(join.outputs());
+        keyMayChange ? null : parameters.temporaryFiles(), tried).withOutputs(join.outputs())
+        .withVolatile(matching.stream().anyMatch(term -> ReadTwice.callsVolatile(term.expression())));
     if (strategy == JoinSource.Strategy.TRAVERSE || farEnd)
       boundStarts.put(source, start);
     return source;

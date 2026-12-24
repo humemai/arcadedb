@@ -18,7 +18,6 @@
  */
 package com.arcadedb.query.postgresql.plan;
 
-import com.arcadedb.query.postgresql.eval.Evaluable;
 import com.arcadedb.query.postgresql.eval.PgType;
 
 import java.util.ArrayList;
@@ -30,10 +29,10 @@ import java.util.function.BiFunction;
  * The keys of the complete hash table of a join, for the scan of the other side: a row whose key is not among them has no partner, so
  * the scan can drop it (fork issue #773). The join looks up each row that comes anyway, so letting one pass is never wrong.
  *
- * <p>As the condition of a scan it is pure, and the threads of a parallel scan share it. They only read the keys, which nobody
- * changes any more. When more than three quarters of the first rows pass, it lets all others pass without a look.
+ * <p>The threads of a parallel scan share it: they only read the keys, which nobody changes any more. When more than three quarters of
+ * the first rows pass, it lets all others pass without a look.
  */
-public final class JoinKeys implements Evaluable {
+public final class JoinKeys {
   /** After this many rows the scan knows whether the keys drop enough. */
   private static final int SAMPLE = 4096;
 
@@ -78,15 +77,20 @@ public final class JoinKeys implements Evaluable {
     return keys.size();
   }
 
-  @Override
-  public PgType type() {
-    return PgType.BOOL;
+  /** Whether the keys drop too few rows to be worth a look. */
+  public boolean isOff() {
+    return off;
   }
 
-  @Override
-  public Object eval(final Object[] row) {
+  /** How many rows were tested, up to the size of the sample (for the tests). */
+  public int tested() {
+    return tested;
+  }
+
+  /** Whether a row can have a partner. */
+  public boolean passes(final Object[] row) {
     if (off)
-      return Boolean.TRUE;
+      return true;
     final boolean found = isAmong(row);
     if (tested < SAMPLE) {
       if (found)
@@ -110,10 +114,5 @@ public final class JoinKeys implements Evaluable {
       key.add(normalize.apply(value, types[i]));
     }
     return keys.contains(key);
-  }
-
-  @Override
-  public boolean isPure() {
-    return true;
   }
 }

@@ -21,6 +21,7 @@ package com.arcadedb.query.postgresql.plan.join;
 import com.arcadedb.query.postgresql.ast.AstPrinter;
 import com.arcadedb.query.postgresql.ast.Expression;
 import com.arcadedb.query.postgresql.eval.Evaluable;
+import com.arcadedb.query.postgresql.eval.ReadTwice;
 import com.arcadedb.query.postgresql.eval.SemiJoin;
 import com.arcadedb.query.postgresql.plan.JoinKeys;
 import com.arcadedb.query.postgresql.plan.RelationSource;
@@ -150,8 +151,10 @@ public final class FilteredSource implements RelationSource {
   public Iterator<Object[]> open(final List<JoinKeys> wanted) {
     if (condition.isNeverTrue())
       return Collections.emptyIterator();
-    if (scan == null)
-      return SemiJoin.filtered(inner.open(wanted), condition);
-    return rest == null ? scan.open(wanted) : SemiJoin.filtered(scan.open(wanted), rest);
+    if (scan != null && rest == null)
+      return scan.open(wanted);
+    // a condition with a side effect, as nextval() has one, is evaluated for the rows without a partner too
+    final List<JoinKeys> below = terms.stream().anyMatch(ReadTwice::callsVolatile) ? List.of() : wanted;
+    return scan == null ? SemiJoin.filtered(inner.open(below), condition) : SemiJoin.filtered(scan.open(below), rest);
   }
 }
