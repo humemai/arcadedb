@@ -546,11 +546,18 @@ public final class SelectPlan implements QueryPlan {
   private Iterator<Object[]> inputRows(final boolean mayWrite) {
     // PostgreSQL reads the frame offsets of the windows before it reads any input
     final WindowStage.Offsets[] offsets = windows == null ? null : windows.readOffsets();
-    Iterator<Object[]> rows = source.open();
-    if (where != null)
-      rows = SemiJoin.filtered(rows, where);
-    if (group != null)
-      rows = group.groups(rows, having, temporaryFiles);
+    final long counted = group != null && where == null && group.countsRowsOnly() && source instanceof TableSource table
+        ? table.countWithoutReading() : -1;
+    Iterator<Object[]> rows;
+    if (counted >= 0)
+      rows = group.ofRowCount(counted, having);
+    else {
+      rows = source.open();
+      if (where != null)
+        rows = SemiJoin.filtered(rows, where);
+      if (group != null)
+        rows = group.groups(rows, having, temporaryFiles);
+    }
     if (windows == null)
       return rows;
     if (mayWrite)
@@ -700,6 +707,24 @@ public final class SelectPlan implements QueryPlan {
 
     int aggregateCount() {
       return specs.size();
+    }
+
+    /**
+     * Whether the one group row depends on nothing but the number of the input rows: every aggregate is {@code count(*)}, or
+     * {@code count} of a constant that is not {@code NULL}, such as {@code count(1)}.
+     */
+    boolean countsRowsOnly() {
+      return keys.length == 0 && sets == null && determined.length == 0 && !specs.isEmpty() && specs.stream().allMatch(
+          spec -> spec.name().equals("count") && spec.filter() == null && !spec.distinct() && spec.orderKeys().length == 0
+              && (spec.argument() == null || spec.argument() instanceof Evaluable.Constant constant && constant.value() != null));
+    }
+
+    /** {@link #groups} of an input of {@code count} rows, when {@link #countsRowsOnly()}. */
+    Iterator<Object[]> ofRowCount(final long count, final Evaluable having) {
+      final Object[] row = new Object[specs.size()];
+      Arrays.fill(row, count);
+      return having == null || Boolean.TRUE.equals(having.eval(row)) ? Collections.singletonList(row).iterator()
+          : Collections.emptyIterator();
     }
 
     /**
