@@ -56,6 +56,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
+import java.util.function.UnaryOperator;
 
 /**
  * A planned {@code SELECT}: a {@link RelationSource}, then the steps PostgreSQL applies to its rows, in the order of its
@@ -198,6 +199,15 @@ public final class SelectPlan implements QueryPlan {
       result.add(row);
     }
     return result;
+  }
+
+  /**
+   * Puts other expressions in the place of the outputs, which are computed from the first to the last for each row. The types stay:
+   * {@code MERGE} computes only the outputs of the clause that a row takes.
+   */
+  void replaceOutputs(final UnaryOperator<Evaluable[]> change) {
+    final Evaluable[] changed = change.apply(outputs.clone());
+    System.arraycopy(changed, 0, outputs, 0, outputs.length);
   }
 
   @Override
