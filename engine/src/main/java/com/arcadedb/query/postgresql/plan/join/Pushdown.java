@@ -169,20 +169,22 @@ public final class Pushdown {
   }
 
   /**
-   * Whether a term compares with a subquery, by any operator but {@code =}, which can be a key of the join. Above an inner join it is a
+   * Whether a term compares with a subquery that reads the tables of the join, by any operator but {@code =}, which can be a key of the join. Above an inner join it is a
    * step that can look at the rows that come ({@code SubqueryComparison}, fork issue #762).
    */
-  static boolean comparesWithSubquery(final Expression expression) {
+  static boolean comparesWithSubquery(final Expression expression, final RelationScope scope, final Parameters parameters) {
     if (!(expression instanceof Expression.BinaryOp op))
       return false;
     return switch (op.operator()) {
-      case NOT_EQUAL, LESS, LESS_OR_EQUAL, GREATER, GREATER_OR_EQUAL -> hasSubquery(op);
+      case NOT_EQUAL, LESS, LESS_OR_EQUAL, GREATER, GREATER_OR_EQUAL -> hasCorrelatedSubquery(op, scope, parameters);
       default -> false;
     };
   }
 
-  private static boolean hasSubquery(final Expression expression) {
-    return expression instanceof Expression.ScalarSubquery || ExpressionCompiler.children(expression).stream().anyMatch(Pushdown::hasSubquery);
+  private static boolean hasCorrelatedSubquery(final Expression expression, final RelationScope scope, final Parameters parameters) {
+    if (expression instanceof Expression.ScalarSubquery)
+      return !relations(expression, scope, parameters).isEmpty();
+    return ExpressionCompiler.children(expression).stream().anyMatch(child -> hasCorrelatedSubquery(child, scope, parameters));
   }
 
   /** The top level {@code AND} terms of a condition, left to right. */

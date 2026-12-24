@@ -20,6 +20,7 @@ package com.arcadedb.query.postgresql.eval;
 
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -212,7 +213,7 @@ public final class Parameters {
     if (values == null || values.length == 0)
       return NONE;
     final boolean[] present = new boolean[values.length];
-    java.util.Arrays.fill(present, true);
+    Arrays.fill(present, true);
     return new Parameters(values.clone(), present);
   }
 
@@ -240,8 +241,8 @@ public final class Parameters {
 
   /** These parameters and one more, which is {@code $}{@link #size()} of the answer: a value that a plan needs and no client sends. */
   public Parameters and(final Object value) {
-    final Object[] more = java.util.Arrays.copyOf(values, values.length + 1);
-    final boolean[] bound = java.util.Arrays.copyOf(present, more.length);
+    final Object[] more = Arrays.copyOf(values, values.length + 1);
+    final boolean[] bound = Arrays.copyOf(present, more.length);
     more[values.length] = value;
     bound[values.length] = true;
     final Parameters result = new Parameters(more, bound, described);

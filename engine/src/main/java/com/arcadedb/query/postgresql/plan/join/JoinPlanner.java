@@ -866,11 +866,12 @@ public final class JoinPlanner {
       return new Built(joinSource(join, left, right, placement.matching()), placement.above());
     // An EXISTS is applied above an inner join, where it is a step that can write files (fork issue #716): one over both sides
     // from the start, and one of the right side when the join would test it row by row, as an expression. Both are applied
-    // here, so a term of ON is never lost and never moves above an outer join. So is a comparison with a subquery.
+    // here, so a term of ON is never lost and never moves above an outer join. So is a comparison with a correlated subquery.
     final List<Conjunct> matching = new ArrayList<>();
     final List<Conjunct> lifted = new ArrayList<>();
     for (final Conjunct term : placement.matching())
-      (Pushdown.isExists(term.expression()) || Pushdown.comparesWithSubquery(term.expression()) ? lifted : matching).add(term);
+      (Pushdown.isExists(term.expression()) || Pushdown.comparesWithSubquery(term.expression(), scope(join), parameters)
+          ? lifted : matching).add(term);
     RelationSource joined = joinSource(join, left, right, matching);
     if (joined instanceof JoinSource source && source.readsRightByRow()) {
       final List<Conjunct> pushed = new ArrayList<>();

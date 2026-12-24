@@ -96,7 +96,7 @@ class GroupsOfTheComingRowsTest extends TestHelper {
     // half of these pairs of two keys that both exist has no row
     assertOnePass("SELECT id FROM part p WHERE 0 < (SELECT count(*) FROM item i WHERE i.k = p.id AND i.s = p.x) AND id < 6",
         List.of("1", "3", "5"));
-    // a numeric key is looked up as well, though it does not narrow the scan
+    // the values of these two types are no keys of one set, so all groups are computed
     assertOnePass("SELECT id FROM part p WHERE n < (SELECT avg(qty) FROM item i WHERE i.num = p.id)", over(40));
   }
 
@@ -125,7 +125,33 @@ class GroupsOfTheComingRowsTest extends TestHelper {
     database.transaction(() -> rows("INSERT INTO part (id, n, x) VALUES (40, 6, 0)"));
     final String sql = "SELECT id FROM part p WHERE 10 / x > 0 AND n < (SELECT avg(qty) FROM item WHERE k = p.id)";
     assertThat(rows(sql + " LIMIT 1")).containsExactly("2");
+    // an EXISTS needs one row too, and here the rows that come are read first
+    assertThat(rows("SELECT 1 AS one WHERE EXISTS (" + sql + ")")).containsExactly("1");
     assertThatThrownBy(() -> rows(sql)).hasMessageContaining("division by zero");
+  }
+
+  /** The other terms of the subquery are tested before its key is computed: {@code z} is 0 for the key 499. */
+  @Test
+  void aTermThatGuardsTheKeyIsTestedFirst() {
+    assertOnePass("SELECT id FROM part p WHERE 0 < (SELECT count(*) FROM item WHERE z <> 0 AND 1 / z = p.id)", List.of("1"));
+  }
+
+  /** With a {@code LIMIT} the first row that passes is the last that is read, however few rows pass. */
+  @Test
+  void aLimitReadsNoRowsAhead() {
+    database.transaction(() -> rows("INSERT INTO part SELECT 2, 6, 'n2', NULL, 1 FROM generate_series(1, 4000) g"));
+    final String sql = "SELECT id FROM part p WHERE id = 2 AND n < (SELECT avg(qty) FROM item WHERE k = p.id)";
+    assertThat(rows(sql + " LIMIT 1")).containsExactly("2");
+    assertThat(recordsRead(sql + " LIMIT 1")).isLessThan(ITEMS + 2_000L);
+    assertThat(recordsRead(sql)).isGreaterThan(ITEMS + 4_000L);
+  }
+
+  /** A condition of a join with a subquery that reads no table of the join stays in the join. */
+  @Test
+  void onlyACorrelatedSubqueryLeavesTheJoin() {
+    final String join = "EXPLAIN SELECT count(*) FROM part p JOIN part q ON p.n < q.n + ";
+    assertThat(String.join("\n", rows(join + "(SELECT max(qty) FROM item)"))).contains("INNER ON").doesNotContain("INNER ON true");
+    assertThat(String.join("\n", rows(join + "(SELECT max(qty) FROM item WHERE k = p.id)"))).contains("INNER ON true");
   }
 
   /** The rows that come are more than a pass over {@code item} reads, and in the second query more than the memory holds. */

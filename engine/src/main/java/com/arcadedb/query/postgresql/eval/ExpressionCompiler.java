@@ -2417,6 +2417,11 @@ public final class ExpressionCompiler {
     });
   }
 
+  /** Whether {@code left = ANY (array of right)} over an array that no row changes is a lookup in a set, and not a comparison with each element. */
+  public static boolean looksUp(final PgType left, final PgType right) {
+    return hashKey(left, right) != null;
+  }
+
   /** The key under which two values of these types that are equal are the same, or {@code null} when equality needs a comparison. */
   private static Function<Object, Object> hashKey(final PgType left, final PgType right) {
     if (left.isInteger() && right.isInteger())

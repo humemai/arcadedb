@@ -128,6 +128,8 @@ public class SelectPlanner {
   private       TableScans         scans;
   /** {@link #scans} for the one query that computes a correlated subquery for all keys, see {@link CorrelatedGroups}. */
   private       TableScans         groupScans;
+  /** Whether the {@code SELECT} that is planned now may stop before its last input row, because of a {@code LIMIT}. */
+  private       boolean            stopsEarly;
   /** What the planning reads, for the order of the parts of a data-modifying {@code WITH} (fork issue #381); shared by copies. */
   private final Reads              reads;
 
@@ -479,10 +481,13 @@ public class SelectPlanner {
     // the tables of this query read only the columns that it names anywhere (fork issue #90); a nested query sets its own
     final Set<String> outerNames = namedColumns;
     namedColumns = ColumnNames.of(select);
+    final boolean outerStopsEarly = stopsEarly;
+    stopsEarly = select.limit() != null && select.orderBy().isEmpty() && select.groupBy().isEmpty() && !hasAggregate(select);
     try {
       return planSelect(select, keepUnknown);
     } finally {
       namedColumns = outerNames;
+      stopsEarly = outerStopsEarly;
     }
   }
 
@@ -849,6 +854,7 @@ public class SelectPlanner {
     // planned again while the statement runs: with the WITH queries that are visible here, not those that are defined after it
     final SelectPlanner later = new SelectPlanner(database, catalog, parameters, joinMemoryCap, Map.copyOf(ctes), outerScope, reads);
     later.groupScans = scans;
+    later.stopsEarly = stopsEarly;
     return later.correlatedRows(query, outer, grouping);
   }
 
@@ -882,15 +888,17 @@ public class SelectPlanner {
       holder.onReset(groups::forget);
       reads.groups.add(groups);
     }
+    // under a LIMIT the rows that come may never be asked for
+    final boolean looksAhead = groups != null && !stopsEarly;
     return new SubqueryPlanner.CorrelatedRows() {
       @Override
       public boolean looksAhead() {
-        return groups != null;
+        return looksAhead;
       }
 
       @Override
       public synchronized Iterator<Object[]> aheadOf(final Object[] outerRow, final Iterator<Object[]> rest) {
-        return groups == null ? rest : groups.aheadOf(outerRow, rest);
+        return looksAhead ? groups.aheadOf(outerRow, rest) : rest;
       }
 
       @Override
@@ -1477,6 +1485,7 @@ public class SelectPlanner {
         if (!(runs == 0 && pass < 0 ? scansForEachKey(outerRow) : due()))
           return rest;
       } catch (final RuntimeException e) {
+        rethrowWhenStopped(e);
         // the run for this key raises it, if PostgreSQL raises it
         never = true;
         return rest;
@@ -1496,6 +1505,7 @@ public class SelectPlanner {
             over = row;
         }
       } catch (final RuntimeException e) {
+        rethrowWhenStopped(e);
         raised = e;
       }
       if (over != null)
@@ -1551,16 +1561,19 @@ public class SelectPlanner {
         }
         final List<Object[]> found = groups.get(key);
         return found != null ? found : emptyAnswer();
-      } catch (final TimeoutException | QueryTerminatedException e) {
-        throw e;
       } catch (final RuntimeException e) {
-        if (Thread.currentThread().isInterrupted())
-          throw e;
+        rethrowWhenStopped(e);
         // the run for this key raises it, if PostgreSQL raises it
         never = true;
         drop();
         return null;
       }
+    }
+
+    /** A statement that is stopped or out of time ends here. */
+    private static void rethrowWhenStopped(final RuntimeException e) {
+      if (e instanceof TimeoutException || e instanceof QueryTerminatedException || Thread.currentThread().isInterrupted())
+        throw e;
     }
 
     /** Lets go of the groups and of the file they are in. */
@@ -1628,7 +1641,8 @@ public class SelectPlanner {
       final RelationSource source = hasJoin(select.from())
           ? apart.joinPlanner().plan(select.from(), null).source()
           : apart.planFrom(select.from());
-      final Sides sides = new Sides(new RelationScope(source.columns(), catalog, apart.subqueryPlanner(), source.outputs()), outer);
+      final RelationScope own = new RelationScope(source.columns(), catalog, apart.subqueryPlanner(), source.outputs());
+      final Sides sides = new Sides(own, outer);
 
       final List<Expression> innerKeys = new ArrayList<>();
       final List<Expression> outerKeys = new ArrayList<>();
@@ -1647,13 +1661,13 @@ public class SelectPlanner {
         final Side left = sides.of(equality.left());
         final Side right = sides.of(equality.right());
         final boolean innerFirst = left == Side.INNER && right == Side.OUTER;
-        final Expression own = innerFirst ? equality.left() : equality.right();
+        final Expression ours = innerFirst ? equality.left() : equality.right();
         final Expression theirs = innerFirst ? equality.right() : equality.left();
         if (!(innerFirst || left == Side.OUTER && right == Side.INNER) || !(theirs instanceof Expression.ColumnRef)) {
           never = true;
           return;
         }
-        innerKeys.add(own);
+        innerKeys.add(ours);
         outerKeys.add(theirs);
       }
       for (final SelectItem item : select.items()) {
@@ -1668,7 +1682,7 @@ public class SelectPlanner {
         return;
       }
 
-      // the rows that come are known: only the keys that they have
+      // the rows that come are known: only the keys that they have. The other terms are tested first, as they may guard the key.
       final List<Object[]> asking = ahead;
       ahead = null;
       Parameters bound = parameters;
@@ -1676,7 +1690,8 @@ public class SelectPlanner {
       if (asking != null)
         for (int i = 0; i < outerKeys.size(); i++) {
           final Evaluable key = outer.resolveOutput(outer.compile(outerKeys.get(i)));
-          if (!key.type().isInteger() && !key.type().isString() && key.type() != PgType.DATE || outer.recordIdColumn(outerKeys.get(i)) != null)
+          if (!key.type().isInteger() && !key.type().isString() && key.type() != PgType.DATE || outer.recordIdColumn(outerKeys.get(i)) != null
+              || !ExpressionCompiler.looksUp(new ExpressionCompiler(own, parameters).compile(innerKeys.get(i)).type(), key.type()))
             continue;
           final Set<Object> values = new HashSet<>();
           for (final Object[] row : asking)
@@ -1687,7 +1702,7 @@ public class SelectPlanner {
           bound = bound.and(List.copyOf(values));
           final Expression among = new Expression.Quantified(select.position(), Expression.BinaryOperator.EQUAL, innerKeys.get(i),
               new Expression.ParameterRef(select.position(), bound.size()), false);
-          rest = rest == null ? among : new Expression.BinaryOp(select.position(), Expression.BinaryOperator.AND, among, rest);
+          rest = rest == null ? among : new Expression.BinaryOp(select.position(), Expression.BinaryOperator.AND, rest, among);
           narrowed = true;
         }
 
