@@ -1486,27 +1486,38 @@ public class SelectPlanner {
       final List<Object[]> rows = new ArrayList<>();
       rows.add(outerRow);
       Object[] over = null;
-      while (over == null && rest.hasNext()) {
-        final Object[] row = rest.next();
-        if (rows.size() < pass && memory.tryCharge(row, 0))
-          rows.add(row);
-        else
-          over = row;
+      RuntimeException raised = null;
+      try {
+        while (over == null && rest.hasNext()) {
+          final Object[] row = rest.next();
+          if (rows.size() < pass && memory.tryCharge(row, 0))
+            rows.add(row);
+          else
+            over = row;
+        }
+      } catch (final RuntimeException e) {
+        raised = e;
       }
-      if (over == null)
-        ahead = rows;
-      else
+      if (over != null)
         rows.add(over);
+      else if (raised == null)
+        ahead = rows;
       final Iterator<Object[]> read = rows.subList(1, rows.size()).iterator();
+      final RuntimeException error = raised;
       return new Iterator<>() {
         @Override
         public boolean hasNext() {
-          return read.hasNext() || rest.hasNext();
+          if (read.hasNext())
+            return true;
+          // it belongs to the row after those that were read, which a LIMIT may never ask for
+          if (error != null)
+            throw error;
+          return rest.hasNext();
         }
 
         @Override
         public Object[] next() {
-          return read.hasNext() ? read.next() : rest.next();
+          return hasNext() && read.hasNext() ? read.next() : rest.next();
         }
       };
     }
