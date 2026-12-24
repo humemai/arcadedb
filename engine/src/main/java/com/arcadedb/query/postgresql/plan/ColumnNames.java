@@ -40,8 +40,10 @@ import java.util.Set;
  * lower case: a column that no expression of the statement names cannot be read by it. The qualifier of a name is ignored, so the
  * set is a superset of what each table needs.
  * <p>
- * The answer is {@code null} (read every column) when the query has a {@code *} anywhere, or has a statement or an expression of a
- * kind that this walk does not know: the walk answers for the shapes it lists, and nothing else.
+ * The answer is {@code null} (read every column) when the query has a {@code *} in its own select list or a {@code NATURAL} join, or has a
+ * statement or an expression of a kind that this walk does not know: the walk answers for the shapes it lists, and nothing else. A {@code *} in a
+ * query inside it, as in {@code EXISTS (SELECT * FROM ...)}, is every column of the {@code FROM} of that query, which has names of its
+ * own, so it reads no column of a table here. One with a qualifier, {@code t.*}, can be of a table here.
  */
 final class ColumnNames {
   private ColumnNames() {
@@ -49,12 +51,13 @@ final class ColumnNames {
 
   static Set<String> of(final Statement statement) {
     final Set<String> names = new HashSet<>();
-    return statement(statement, names) ? names : null;
+    return statement instanceof SelectStatement select && select(select, names, false) ? names : null;
   }
 
+  /** A query inside the one that the names are for. */
   private static boolean statement(final Statement statement, final Set<String> names) {
     return switch (statement) {
-      case SelectStatement select -> select(select, names);
+      case SelectStatement select -> select(select, names, true);
       case SetOperationStatement set -> statement(set.left(), names) && statement(set.right(), names) && sorts(set.orderBy(), names)
           && expression(set.limit(), names) && expression(set.offset(), names);
       case WithStatement with -> with(with, names);
@@ -69,12 +72,15 @@ final class ColumnNames {
     return statement(with.body(), names);
   }
 
-  private static boolean select(final SelectStatement select, final Set<String> names) {
+  private static boolean select(final SelectStatement select, final Set<String> names, final boolean inside) {
     for (final SelectItem item : select.items())
       switch (item) {
       case SelectItem.Projection projection -> {
         if (!expression(projection.expression(), names))
           return false;
+      }
+      case SelectItem.Star star when inside && star.qualifier().isEmpty() -> {
+        // the columns of the FROM of that query
       }
       default -> {
         return false;
@@ -95,6 +101,8 @@ final class ColumnNames {
       case TableReference.Table ignored -> true;
       case TableReference.Subquery subquery -> statement(subquery.query(), names);
       case TableReference.Function function -> expression(function.call(), names);
+      // a NATURAL join is on the columns that both sides have, which the statement does not name
+      case TableReference.Join join when join.natural() -> false;
       case TableReference.Join join -> {
         for (final Name using : join.using())
           names.add(using.value().toLowerCase(Locale.ROOT));

@@ -95,6 +95,35 @@ class RowFileTest extends TestHelper {
     }
   }
 
+  /** Values that end at, before, and after the end of a buffer, and some that no buffer holds. */
+  @Test
+  void aBufferOfAnySize() {
+    try (final TemporaryFiles files = new TemporaryFiles(database)) {
+      for (int size = 1; size <= 70; size++) {
+        final RowFile file = new RowFile(files, size);
+        final List<Object[]> written = new ArrayList<>();
+        final List<Long> offsets = new ArrayList<>();
+        for (int i = 0; i < 60; i++) {
+          offsets.add(i % 7 == 0 ? file.offset() : -1L);
+          written.add(new Object[] { i, "x".repeat(i), (long) i << 40, (short) -i, new BigDecimal(BigInteger.TEN.pow(i).negate(), i),
+              i % 2 == 0, new BigDecimal(BigInteger.valueOf(i - 30), -i), new byte[i * 3], (double) i });
+          assertThat(file.write(written.get(i))).isTrue();
+        }
+        final long end = file.offset();
+        final List<Object[]> between = file.readBetween(offsets.get(7), offsets.get(21));
+        assertThat(between).hasSize(14);
+        for (int i = 0; i < 14; i++)
+          same(written.get(7 + i), between.get(i));
+        assertThat(file.readBetween(offsets.get(56), end)).hasSize(4);
+        assertThat(file.readBetween(end, end)).isEmpty();
+        final Iterator<Object[]> rows = file.read();
+        for (final Object[] row : written)
+          same(row, rows.next());
+        assertThat(rows.hasNext()).isFalse();
+      }
+    }
+  }
+
   @Test
   void aValueThatWouldReadBackDifferentlyIsNotWritten() {
     try (final TemporaryFiles files = new TemporaryFiles(database)) {

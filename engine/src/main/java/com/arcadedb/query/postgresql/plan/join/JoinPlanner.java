@@ -92,14 +92,14 @@ import java.util.function.Supplier;
  * A table with subtypes that is read with its subtypes ({@code FROM t} without {@code ONLY}) has no index lookup in the
  * single-table plan either, because the index of a type covers its own buckets only, so such a join takes the hash join.</li>
  * <li>{@code HASH JOIN} otherwise. The build side is the right input of a {@code LEFT} join (the left side is kept in full and
- * has to be probed), and for an {@code INNER} join the input with the smaller estimated row count. The build side is kept in
- * memory under the cap of {@link BuildMemory}; over it an {@code INNER} join keeps the other input when that one
+ * has to be probed) unless that one is large and the left one is smaller, and for an {@code INNER} join the input with the smaller
+ * estimated row count. The build side is kept in memory under the cap of {@link BuildMemory}; over it an {@code INNER} join keeps the other input when that one
  * fits, and else both inputs go to temporary files and are joined in parts ({@link JoinSource}).</li>
  * </ul>
  * The row estimates start from the type counts of the schema API. A pushed condition divides the estimate by four and an index lookup
  * by ten, constants and not statistics; for a table of {@value #SAMPLED_FROM} rows or more, plain conditions are tested on a sample of
- * the table instead ({@link TableSource#sampledShare}). A join on a key of one side leaves the share of the other
- * side that the rows of the key's table are of that table.
+ * the table instead ({@link TableSource#sampledShare}), and so they are for a smaller one that is joined with such a table. A join on
+ * a key of one side leaves the share of the other side that the rows of the key's table are of that table.
  *
  * <p><b>Traversal (fork issue #8, bound start fork issue #52).</b> One hop through an edge table reads as
  * {@code v1 JOIN e ON e.source_id = v1.id JOIN v2 ON e.target_id = v2.id}, or the same with the two ends the other way round
@@ -795,25 +795,37 @@ public final class JoinPlanner {
   }
 
   private int[] chooseOrder(final JoinNode top, final List<Node> inputs, final List<Conjunct> terms) {
-    final List<JoinOrder.Input> sizes = new ArrayList<>(inputs.size());
-    for (final Node input : inputs) {
+    final JoinOrder.Input[] sized = new JoinOrder.Input[inputs.size()];
+    // whether a large table is read without a small start: then a sample of a small one, too, costs little beside the statement
+    boolean readsLarge = false;
+    boolean startsSmall = false;
+    for (int i = 0; i < sized.length; i++) {
+      final Node input = inputs.get(i);
       final long full = rowsOf(input);
       final List<Expression> own = ownTerms(input, terms);
-      final long rows;
+      final Leaf leaf = input instanceof Leaf table && table.table != null ? table : null;
       if (own.isEmpty())
-        rows = full;
-      else if (input instanceof Leaf leaf && leaf.table != null && boundKey(leaf, own) != null)
-        rows = 1L;
-      else {
-        final long found = input instanceof Leaf leaf && leaf.table != null ? lookupRows(leaf, own) : -1L;
+        sized[i] = new JoinOrder.Input(input.relations(), full, full);
+      else if (leaf != null && boundKey(leaf, own) != null) {
+        sized[i] = new JoinOrder.Input(input.relations(), 1L, full);
+        startsSmall = true;
+      } else {
+        final long found = leaf != null ? lookupRows(leaf, own) : -1L;
         if (found >= 0) {
-          sizes.add(new JoinOrder.Input(input.relations(), Math.max(1L, found), full, true));
-          continue;
+          sized[i] = new JoinOrder.Input(input.relations(), Math.max(1L, found), full, true);
+          startsSmall = true;
         }
-        rows = input instanceof Leaf leaf && leaf.table != null ? kept(full, share(leaf, own)) : Math.max(1L, full / 4);
       }
-      sizes.add(new JoinOrder.Input(input.relations(), rows, full));
+      readsLarge |= leaf != null && full >= SAMPLED_FROM;
     }
+    for (int i = 0; i < sized.length; i++)
+      if (sized[i] == null) {
+        final Node input = inputs.get(i);
+        final long full = rowsOf(input);
+        sized[i] = new JoinOrder.Input(input.relations(), input instanceof Leaf leaf && leaf.table != null
+            ? kept(full, share(leaf, ownTerms(input, terms), readsLarge && !startsSmall)) : Math.max(1L, full / 4), full);
+      }
+    final List<JoinOrder.Input> sizes = List.of(sized);
     final List<Set<String>> links = new ArrayList<>();
     for (final Conjunct term : terms)
       if (term.relations().size() > 1)
@@ -862,16 +874,19 @@ public final class JoinPlanner {
     return Math.max(1L, (long) (rows * share));
   }
 
-  /** The share of the rows of a table that its own conditions keep: from a sample of a large table, else a guess. */
-  private double share(final Leaf leaf, final List<Expression> own) {
-    if (tableRows(leaf.table) < SAMPLED_FROM)
-      return GUESSED_SHARE;
+  /**
+   * The share of the rows of a table that its own conditions keep: from a sample of a large table, or of any when {@code small}, else a
+   * guess.
+   */
+  private double share(final Leaf leaf, final List<Expression> own, final boolean small) {
     // a statement that is only described has no values for its parameters, and does not run
     if (parameters.isDescribing())
       return GUESSED_SHARE;
     final Sampled key = new Sampled(leaf.table.table().name(), leaf.table.only(), new HashSet<>(own));
     Double share = tables.shares().get(key);
     if (share == null) {
+      if (!small && tableRows(leaf.table) < SAMPLED_FROM)
+        return GUESSED_SHARE;
       share = sampledShare(leaf, own);
       tables.shares().put(key, share);
     }
@@ -1151,7 +1166,7 @@ public final class JoinPlanner {
     final Collection<String> named = relations.isEmpty() ? node.relations() : relations;
     // a lookup reads fewer rows than a sample, and its estimate is as good
     final long rows = node instanceof Leaf leaf && source instanceof TableSource read && read.access() == TableSource.Access.SCAN
-        && tableRows(leaf.table) >= SAMPLED_FROM ? kept(tableRows(leaf.table), share(leaf, expressions)) : Math.max(1L, estimate(source) / 4);
+        ? kept(tableRows(leaf.table), share(leaf, expressions, false)) : Math.max(1L, estimate(source) / 4);
     if (node instanceof Leaf && source instanceof TableSource table && table.access() == TableSource.Access.SCAN) {
       // The scan tests the terms on plain values. A term after another one, such as a scalar subquery, stays after it, as that one may
       // guard it. The semi joins run after all other terms anyway.
@@ -1244,9 +1259,14 @@ public final class JoinPlanner {
       if (probe != null)
         strategy = JoinSource.Strategy.INDEX_NESTED_LOOP;
       else
-        // RIGHT builds the left input and probes with the preserved right one, the mirror of LEFT; FULL builds the smaller side
-        buildLeft = join.type == TableReference.JoinType.RIGHT
-            || ((inner || join.type == TableReference.JoinType.FULL) && leftRows < rightRows);
+        // LEFT builds the right input and probes with the preserved left one, and RIGHT is its mirror. When the side to build is large
+        // and the preserved one is a smaller table, they build that one, as INNER and FULL do. The rows of a table are counted; those of
+        // a subquery or of a join are a guess, and if they were many, they would be kept in memory instead of streamed
+        buildLeft = switch (join.type) {
+        case LEFT -> isTable(left) && rightRows >= SAMPLED_FROM && leftRows < rightRows;
+        case RIGHT -> !isTable(right) || leftRows < SAMPLED_FROM || leftRows <= rightRows;
+        default -> leftRows < rightRows;
+        };
       walkShape |= traversalRule && probesRight && readsFarEnd(join, right, candidates);
     }
     final Located followed = strategy == JoinSource.Strategy.INDEX_NESTED_LOOP ? edgeEnd(join, candidates.get(probe.key())) : null;
@@ -1864,6 +1884,10 @@ public final class JoinPlanner {
 
   private long tableRows(final TableSource table) {
     return database.countType(table.table().name(), !table.only());
+  }
+
+  private static boolean isTable(final RelationSource source) {
+    return source instanceof TableSource || source instanceof FilteredSource filtered && filtered.inner() instanceof TableSource;
   }
 
   /** The estimated number of rows of a source: type counts of the schema API, and constant guesses for a condition and a lookup. */
