@@ -224,7 +224,10 @@ public final class ExpressionCompiler {
    * @param clause the clause for the message
    */
   public Evaluable compileCondition(final Expression expression, final String clause) {
-    final Evaluable compiled = compile(expression);
+    return condition(compile(expression), clause);
+  }
+
+  private static Evaluable condition(final Evaluable compiled, final String clause) {
     final Evaluable condition = implicit(compiled, PgType.BOOL);
     if (condition == null)
       throw PostgreSQLEvaluationException.mismatch(
@@ -239,8 +242,13 @@ public final class ExpressionCompiler {
    * a {@code NULL} passes, nor for {@code FILTER} and {@code CASE}, where PostgreSQL evaluates the term after a {@code NULL} too.
    */
   public Evaluable compileFilter(final Expression expression, final String clause) {
+    return filter(compile(expression), clause);
+  }
+
+  /** The filter that {@link #compileFilter} makes, of a condition that is compiled already. */
+  public static Evaluable filter(final Evaluable compiled, final String clause) {
     final List<Evaluable> terms = new ArrayList<>();
-    addTerms(compileCondition(expression, clause), terms);
+    addTerms(condition(compiled, clause), terms);
     return Evaluable.All.of(terms);
   }
 

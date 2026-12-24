@@ -43,6 +43,7 @@ import com.arcadedb.query.postgresql.ast.Name;
 import com.arcadedb.query.postgresql.ast.SelectItem;
 import com.arcadedb.query.postgresql.ast.SelectStatement;
 import com.arcadedb.query.postgresql.ast.TableReference;
+import com.arcadedb.query.postgresql.ast.TypeName;
 import com.arcadedb.query.postgresql.ast.UpdateStatement;
 import com.arcadedb.query.postgresql.ast.WriteStatement;
 import com.arcadedb.query.postgresql.ast.WriteValue;
@@ -1391,7 +1392,8 @@ public final class WritePlanner {
   /**
    * {@code MERGE}: the rows of the source are joined with the table by the {@code ON} condition, and for each row the first
    * {@code WHEN} clause whose match kind and {@code AND} condition fit decides what happens. Every condition and value is an output
-   * of the query that reads the rows, so all are read as the statement began, and the changes follow. A row of the table that two
+   * of the query that reads the rows, so all are read as the statement began, and the changes follow. For each row the query tests the
+   * conditions up to the first that fits and computes the values of that clause only ({@link #onlyTheClauseTaken}). A row of the table that two
    * rows of the source reach is changed or deleted once only: a second change is {@code 21000}, as in PostgreSQL. A
    * {@code NOT MATCHED BY SOURCE} clause reads the rows of the table that no row of the source matches with a second query.
    */
@@ -1450,7 +1452,10 @@ public final class WritePlanner {
       }
       if (when.condition() != null) {
         branch.condition = items.size();
-        items.add(new SelectItem.Projection(position, when.condition(), new Name(position, "__when" + branch.condition, true)));
+        // alone, a literal or a parameter is a boolean here, and not the text that the select list makes of it
+        final Expression condition = untypedLiteral(when.condition()) || when.condition() instanceof Expression.ParameterRef
+            ? new Expression.Cast(position, when.condition(), new TypeName(position, List.of("bool"), List.of(), null, 0)) : when.condition();
+        items.add(new SelectItem.Projection(position, condition, new Name(position, "__when" + branch.condition, true)));
       }
       if (when.action() instanceof MergeStatement.Update update) {
         final List<Column> columns = new ArrayList<>();
@@ -1520,6 +1525,11 @@ public final class WritePlanner {
       }
     }
 
+    if (joinedPlan != null)
+      joinedPlan.replaceOutputs(outputs -> onlyTheClauseTaken(outputs, branches, false));
+    if (orphanPlan != null)
+      orphanPlan.replaceOutputs(outputs -> onlyTheClauseTaken(outputs, branches, true));
+
     final List<String> steps = new ArrayList<>();
     steps.add("MERGE INTO " + table.name() + ": " + branches.size() + " WHEN clause(s)");
     for (final SelectPlan plan : new SelectPlan[] { joinedPlan, orphanPlan })
@@ -1542,6 +1552,44 @@ public final class WritePlanner {
         count += mergeRow(db, table, branches, row, MergeStatement.Match.NOT_MATCHED_BY_SOURCE, affected);
       return answer(db, noReturning, List.of(), count, steps);
     });
+  }
+
+  /**
+   * The outputs of a query of {@code MERGE} such that a row computes what PostgreSQL does (fork issue #728): the first output, the
+   * record id, also finds the clause that the row takes, testing the conditions in the order of the clauses. The condition of that
+   * clause is then true and its values are computed; the outputs of the other clauses are {@code NULL}.
+   */
+  private static Evaluable[] onlyTheClauseTaken(final Evaluable[] outputs, final List<Branch> branches, final boolean orphans) {
+    final Evaluable[] result = outputs.clone();
+    final Branch[] taken = new Branch[1];
+    final Map<Branch, Evaluable> conditions = new HashMap<>();
+    for (final Branch branch : branches) {
+      if (orphans != (branch.when.match() == MergeStatement.Match.NOT_MATCHED_BY_SOURCE))
+        continue;
+      if (branch.condition >= 0) {
+        conditions.put(branch, ExpressionCompiler.filter(outputs[branch.condition], "WHEN"));
+        result[branch.condition] = new Evaluable.Node(PgType.BOOL, row -> taken[0] == branch);
+      }
+      for (final int slot : branch.slots)
+        if (slot >= 0) {
+          final Evaluable value = outputs[slot];
+          result[slot] = new Evaluable.Node(value.type(), value.typeName(), row -> taken[0] == branch ? value.eval(row) : null);
+        }
+    }
+    final Evaluable rid = outputs[0];
+    result[0] = new Evaluable.Node(rid.type(), rid.typeName(), row -> {
+      final Object id = rid.eval(row);
+      final MergeStatement.Match match = orphans ? MergeStatement.Match.NOT_MATCHED_BY_SOURCE
+          : id != null ? MergeStatement.Match.MATCHED : MergeStatement.Match.NOT_MATCHED_BY_TARGET;
+      taken[0] = null;
+      for (final Branch branch : branches)
+        if (branch.when.match() == match && (branch.condition < 0 || Boolean.TRUE.equals(conditions.get(branch).eval(row)))) {
+          taken[0] = branch;
+          break;
+        }
+      return id;
+    });
+    return result;
   }
 
   /** The output at {@code items.size()} that gives a value, or {@code -1} for {@code DEFAULT}. */
