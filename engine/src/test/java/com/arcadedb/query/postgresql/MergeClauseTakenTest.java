@@ -117,8 +117,14 @@ class MergeClauseTakenTest extends TestHelper {
         .satisfies(e -> assertThat(PostgreSQLErrors.sqlState(e)).isEqualTo("42804"));
     run(ON + "WHEN MATCHED AND 't' THEN DELETE");
     assertThat(table()).containsExactly("9|null");
-    database.transaction(() -> database.command("postgresql", "MERGE INTO t USING s ON t.id = s.id + 6 WHEN MATCHED AND $1 THEN DELETE", true)
-        .close());
+    final String parameter = "MERGE INTO t USING s ON t.id = s.id + 6 WHEN MATCHED AND $1 THEN DELETE";
+    for (final Object other : new Object[] { 5, 5L, 1.5 })
+      assertThatThrownBy(() -> database.transaction(() -> database.command("postgresql", parameter, other).close()))
+          .satisfies(e -> assertThat(PostgreSQLErrors.sqlState(e)).isEqualTo("42804"));
+    database.transaction(() -> database.command("postgresql", parameter, false).close());
+    database.transaction(() -> database.command("postgresql", parameter, new Object[] { null }).close());
+    assertThat(table()).containsExactly("9|null");
+    database.transaction(() -> database.command("postgresql", parameter, true).close());
     assertThat(table()).isEmpty();
   }
 }

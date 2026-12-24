@@ -1453,8 +1453,14 @@ public final class WritePlanner {
       if (when.condition() != null) {
         branch.condition = items.size();
         // alone, a literal or a parameter is a boolean here, and not the text that the select list makes of it
-        final Expression condition = untypedLiteral(when.condition()) || when.condition() instanceof Expression.ParameterRef
-            ? new Expression.Cast(position, when.condition(), new TypeName(position, List.of("bool"), List.of(), null, 0)) : when.condition();
+        Expression condition = when.condition();
+        if (untypedLiteral(condition) || condition instanceof Expression.ParameterRef) {
+          // a parameter of another type is refused as in WHERE, before the cast could make a boolean of it
+          new ExpressionCompiler(reference -> {
+            throw new IllegalStateException("a literal and a parameter read no column");
+          }, parameters).compileFilter(condition, "WHEN");
+          condition = new Expression.Cast(position, condition, new TypeName(position, List.of("bool"), List.of(), null, 0));
+        }
         items.add(new SelectItem.Projection(position, condition, new Name(position, "__when" + branch.condition, true)));
       }
       if (when.action() instanceof MergeStatement.Update update) {
