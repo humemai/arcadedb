@@ -799,6 +799,13 @@ public class SelectPlanner {
    */
   private SubqueryPlanner.CorrelatedRows planCorrelated(final Statement query, final ExpressionCompiler outer,
       final boolean grouping) {
+    // planned again while the statement runs: with the WITH queries that are visible here, not those that are defined after it
+    return new SelectPlanner(database, catalog, parameters, joinMemoryCap, Map.copyOf(ctes), outerScope, reads)
+        .correlatedRows(query, outer, grouping);
+  }
+
+  private SubqueryPlanner.CorrelatedRows correlatedRows(final Statement query, final ExpressionCompiler outer,
+      final boolean grouping) {
     final OuterBindings discovery = OuterBindings.discovering(outer);
     final int roundReads = reads.roundReads;
     final QueryPlan probe = inside(discovery).planQuery(query, false);

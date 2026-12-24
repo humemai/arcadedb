@@ -409,8 +409,17 @@ class CorrelatedAggregateGroupsTest extends TestHelper {
     database.transaction(() -> rows("INSERT INTO q SELECT g FROM generate_series(1, 20) g"));
     final String sql = "SELECT q.id, (SELECT count(*) FROM lp v JOIN lknows e ON e.source_id = v.rid WHERE v.num = q.id) FROM q";
     assertThat(rows(sql)).hasSize(20).allMatch(row -> row.endsWith("|1"));
-    // each run for a key walks the edges itself, today; the groups would walk them once, past what the count of the tables says
+    // each run for a key walks the edges itself, until fork issue #726; the groups would walk them once, past what the count of the tables says
     assertThat(recordsRead(sql)).isGreaterThanOrEqualTo(20 * 2_000L);
+  }
+
+  /** A subquery is planned again while the statement runs, and still reads the table, not the WITH query of its name after it. */
+  @Test
+  void aLaterWithQueryIsNotReadInPlaceOfTheTable() {
+    assertAnswer("WITH a AS (SELECT p.id, (SELECT count(*) FROM l WHERE l.k = p.id) AS n FROM p WHERE p.id < 3), l AS (SELECT 1 AS k) "
+        + "SELECT a.id, a.n, l.k FROM a, l", "1|3|1", "2|1|1");
+    assertAnswer("WITH a AS (SELECT p.id, (SELECT max(qty) FROM l WHERE l.k < p.id) AS n FROM p WHERE p.id < 4), l AS (SELECT 1 AS k, "
+        + "0 AS qty) SELECT a.id, a.n FROM a", "1|null", "2|100", "3|100");
   }
 
   @Test
