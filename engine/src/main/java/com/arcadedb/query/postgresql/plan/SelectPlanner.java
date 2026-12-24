@@ -1132,6 +1132,9 @@ public class SelectPlanner {
     return false;
   }
 
+  /** Up to so many rows of two lookups are counted to take the smaller one. */
+  private static final int MOST_COMPARED_ROWS = 1000;
+
   /** How many answers of a correlated subquery are kept, by the values of the outer columns it reads. */
   private static final int MAX_REMEMBERED_ANSWERS = 10_000;
 
@@ -2400,7 +2403,7 @@ public class SelectPlanner {
         candidate = accessFor(table, right, left);
       if (candidate != null && candidate.access() == TableSource.Access.ID)
         return candidate;
-      if (candidate != null && best.access() == TableSource.Access.SCAN)
+      if (candidate != null && (best.access() == TableSource.Access.SCAN || findsFewer(candidate, best)))
         best = candidate;
       if (!keepKey(table, left, right, columnOf, valueOf))
         keepKey(table, right, left, columnOf, valueOf);
@@ -2487,7 +2490,7 @@ public class SelectPlanner {
    */
   private static TableSource widestLookup(final TableSource table, final TableSource best, final Map<String, Column> columnOf,
       final Map<String, Evaluable> valueOf) {
-    if (columnOf.isEmpty())
+    if (columnOf.isEmpty() || best.isUniqueLookup())
       return best;
     int covered = best.access() == TableSource.Access.INDEX ? 1 : 0;
     TableSource.IndexedProperties widest = null;
@@ -2515,6 +2518,20 @@ public class SelectPlanner {
         keys[i] = values[i].eval(row);
       return keys;
     }, values));
+  }
+
+  /** Whether the first of two lookups of one table finds fewer rows: they are counted in the indexes, up to a limit. */
+  private static boolean findsFewer(final TableSource lookup, final TableSource other) {
+    if (lookup.isUniqueLookup() || other.isUniqueLookup())
+      return !other.isUniqueLookup();
+    // a few entries of both first: mostly one of them has no more
+    for (int limit = 10; limit <= MOST_COMPARED_ROWS; limit *= 10) {
+      final long rows = lookup.lookupRows(limit);
+      final long others = other.lookupRows(limit);
+      if (rows < limit || others < limit)
+        return rows >= 0 && rows < others;
+    }
+    return false;
   }
 
   /** The table read through {@code column = key}, or {@code null} when that is not an access path. */

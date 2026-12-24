@@ -103,7 +103,7 @@ class JoinFiltersInTheScanTest extends TestHelper {
   }
 
   @Test
-  void aTermAfterASubqueryStaysAfterIt() {
+  void aSubqueryGuardsATermThatCostsMore() {
     final String select = "SELECT b.name, i.id FROM b JOIN i ON b.id = i.b WHERE ";
     final FilteredSource behind = filtered("i.name < 'item-3' AND i.n <> (SELECT min(id) FROM b) AND 10 / i.n > 2");
     assertThat(behind.scan()).isNotNull();
@@ -111,8 +111,14 @@ class JoinFiltersInTheScanTest extends TestHelper {
     // n is 0 in some rows, which the subquery drops
     assertThat(rows(select + "i.name < 'item-3' AND i.n <> (SELECT min(id) FROM b) AND 10 / i.n > 2")).isNotEmpty()
         .containsExactlyInAnyOrderElementsOf(rows(select + "i.name < 'item-3' AND i.n BETWEEN 1 AND 3"));
-    assertThat(filtered("i.n <> (SELECT min(id) FROM b) AND i.n = 1").scan()).isNull();
-    assertThat(filtered("random() >= 0 AND i.n = 1").scan()).isNull();
+    assertThat(filtered("i.n <> (SELECT min(id) FROM b) AND 10 / i.n > 2").scan()).isNull();
+    assertThat(filtered("i.id + random() >= 0 AND 10 / (i.n + 1) > 2").scan()).isNull();
+    // a cheap term is tested first, by the scan
+    for (final String condition : new String[] { "i.n <> (SELECT min(id) FROM b) AND i.n = 1", "i.id + random() >= 0 AND i.n = 1" }) {
+      assertThat(filtered(condition).scan()).as(condition).isNotNull();
+      assertThat(filtered(condition).rest()).as(condition).isNotNull();
+      assertThat(rows(select + condition)).as(condition).containsExactlyInAnyOrderElementsOf(rows(select + "i.n = 1"));
+    }
     // an EXISTS runs after the other terms wherever it is written
     final FilteredSource exists = filtered("EXISTS (SELECT 1 FROM b x WHERE x.id = i.n) AND i.id < 6000");
     assertThat(exists.scan()).isNotNull();

@@ -381,6 +381,14 @@ public final class TableSource implements RelationSource {
     return typeNames().toArray(new String[0]);
   }
 
+  /** Whether this is a lookup of one key in an index that has it at most once. */
+  boolean isUniqueLookup() {
+    if (access != Access.INDEX || prefix != null)
+      return false;
+    final TypeIndex index = keyIndex(table.documentType(), keyColumn.property());
+    return index != null && index.isUnique();
+  }
+
   /** The same table read through the index on the property of {@code column}, for the rows where it equals {@code key}. */
   public TableSource withIndexLookup(final Column column, final Evaluable key) {
     return new TableSource(database, table, relation, only, Access.INDEX, column, key, readColumns, null, null, null, null, rowsRead, scans);
