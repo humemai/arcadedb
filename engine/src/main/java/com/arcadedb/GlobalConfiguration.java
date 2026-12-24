@@ -1378,7 +1378,8 @@ public enum GlobalConfiguration {
       per page of the batch (issue #15811). The limit is soft: a batch always holds at least one record. The bytes are given \
       back when a batch is handed over, and by the garbage collector for a scan the caller abandoned. The rows the workers of a \
       parallel type scan queue for its consumer are charged to the same pool until the consumer takes them (issue #15491): a \
-      worker waits for room before it loads a batch, except the worker of the part of the scan the consumer is reading, which \
+      worker loads a batch only while its scan holds less than what is left of the pool, so one scan alone takes up to half \
+      of it and never all of it from the others. The worker of the part of the scan the consumer is reading \
       may always queue one batch, so a full pool slows a parallel scan down without stopping it. A queued row is charged with \
       the whole page image it keeps in the heap, not with the size of its record (issue #15315). When left at the default it is \
       an eighth of the JVM max heap, never below 16 MB nor above 200 MB. 0 or a negative value disables the pool""",

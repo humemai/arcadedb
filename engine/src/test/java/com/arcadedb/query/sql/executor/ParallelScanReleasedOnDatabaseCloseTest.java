@@ -107,11 +107,15 @@ class ParallelScanReleasedOnDatabaseCloseTest extends TestHelper {
       for (int i = 0; i < RECORDS; i++)
         database.newDocument(TYPE_NAME).set("id", i).save();
     });
+    // THE POOL IS JVM-WIDE: COUNT ONLY THE PRODUCERS OF THIS SCAN
+    Awaitility.await("the producer pool is idle").atMost(30, TimeUnit.SECONDS)
+        .until(() -> ParallelScanProducerPool.getInstance().getPoolStats().activeThreads() == 0);
+    final long completedBefore = ParallelScanProducerPool.getInstance().getPoolStats().completedTasks();
     try (final ResultSet rs = database.query("sql", "SELECT FROM " + TYPE_NAME)) {
       assertThat(rs.hasNext()).isTrue();
       Awaitility.await("the producers are done though one row was read").atMost(30, TimeUnit.SECONDS).until(() -> {
         final var stats = ParallelScanProducerPool.getInstance().getPoolStats();
-        return stats.activeThreads() == 0 && stats.completedTasks() > 0;
+        return stats.activeThreads() == 0 && stats.completedTasks() > completedBefore;
       });
       int next = 0;
       while (rs.hasNext())

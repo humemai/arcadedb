@@ -730,7 +730,8 @@ final class ParallelTypeScan {
 
   /**
    * Waits until the JVM-wide read-ahead pool ({@link GlobalConfiguration#QUERY_SCAN_READ_AHEAD_MAX_RAM}) has room for a batch
-   * of this scan. Every unit has a channel of its own and the workers run ahead of the consumer, so without the pool the
+   * of this scan: a scan reads ahead while it holds less than what is left of the pool. So one alone takes half of it, two
+   * a third each, and one that its consumer reads slowly, or left open, never takes the pool from the others. Every unit has a channel of its own and the workers run ahead of the consumer, so without the pool the
    * rows a scan holds grew with its units, not with its workers nor the heap: a scan of wide records left open, or consumed
    * slower than it is produced, held about the whole type (#15491).
    * <p>
@@ -762,8 +763,8 @@ final class ParallelTypeScan {
   }
 
   private boolean hasReadAheadRoom(final int unitIndex, final UnitChannel channel) {
-    return readAheadLimit <= 0 || ScanReadAheadBudget.getReservedBytes() < readAheadLimit || (unitIndex == consumerUnit
-        && channel.queue.isEmpty());
+    return readAheadLimit <= 0 || readAhead.getHeldBytes() < readAheadLimit - ScanReadAheadBudget.getReservedBytes() || (
+        unitIndex == consumerUnit && channel.queue.isEmpty());
   }
 
   /** Wakes the producers waiting for room, when there is any: the consumer took a batch or moved to the next unit. */
