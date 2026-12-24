@@ -29,6 +29,7 @@ import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.TransactionException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.RunningQuery;
+import com.arcadedb.query.postgresql.SessionState;
 import com.arcadedb.query.sql.executor.QueryAdmissionGate;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.serializer.json.JSONObject;
@@ -299,6 +300,8 @@ public abstract class DatabaseAbstractHandler extends AbstractServerHttpHandler 
           .getValueAsBoolean(GlobalConfiguration.SERVER_HTTP_TERMINATE_ON_CLIENT_DISCONNECT))
         // A client that goes away while the statement runs terminates it: nobody is left to read the answer (issue #9689)
         disconnectWatch = HttpClientDisconnectWatch.arm(exchange, runningQuery);
+      // The next request of this thread is of another session, and the next one of this session may be served by another thread
+      SessionState.enter(activeSession != null ? activeSession.getLanguageState() : new SessionState());
       if (activeSession != null) {
         // EXECUTE THE CODE LOCKING THE CURRENT SESSION. THIS AVOIDS USING THE SAME SESSION FROM MULTIPLE THREADS AT THE SAME TIME
         try {
@@ -367,6 +370,7 @@ public abstract class DatabaseAbstractHandler extends AbstractServerHttpHandler 
           }
         }
       } finally {
+        SessionState.leave();
         try {
           // LAST: THE SLOT COVERS THE WHOLE REQUEST, ITS COMMIT AND ITS CLEANUP INCLUDED
           if (admission != null)

@@ -23,25 +23,22 @@ import java.util.Map;
 
 /**
  * What {@code currval} and {@code lastval} answer (fork issue #477): the value that {@code nextval} gave last in this session, for
- * each sequence, and the value it gave last of all. A session is the thread that runs the statements of one connection, as for
- * {@link AdvisoryLocks}; a database that is used without a connection has one session for each thread. {@code setval} with the
+ * each sequence, and the value it gave last of all. What a session is, {@link SessionState} says. {@code setval} with the
  * value called (the default) sets what {@code currval} of its sequence answers, and with {@code false} sets nothing, as in
  * PostgreSQL.
  */
 public final class SessionSequences {
-  private static final class Values {
+  static final class Values {
     private final Map<String, Long> bySequence = new HashMap<>();
     private       String            lastKey;
   }
-
-  private static final ThreadLocal<Values> SESSION = ThreadLocal.withInitial(Values::new);
 
   private SessionSequences() {
   }
 
   /** Notes the value that {@code nextval} gave: the sequence is the one {@code lastval} reads from now on. */
   public static void given(final String key, final long value) {
-    final Values values = SESSION.get();
+    final Values values = values();
     values.bySequence.put(key, value);
     values.lastKey = key;
   }
@@ -51,27 +48,34 @@ public final class SessionSequences {
    * does only when that sequence is the one {@code nextval} used last, as in PostgreSQL.
    */
   public static void set(final String key, final long value) {
-    SESSION.get().bySequence.put(key, value);
+    values().bySequence.put(key, value);
   }
 
   /** The value of {@code nextval} last given for the sequence in this session, {@code null} when there is none. */
   public static Long current(final String key) {
-    return SESSION.get().bySequence.get(key);
+    return values().bySequence.get(key);
   }
 
   /** What {@code lastval} answers: the value of the sequence that {@code nextval} used last, {@code null} when there is none. */
   public static Long last() {
-    final Values values = SESSION.get();
+    final Values values = values();
     return values.lastKey == null ? null : values.bySequence.get(values.lastKey);
   }
 
   /** The key of the sequence that {@code nextval} used last, {@code null} when none. */
   public static String lastKey() {
-    return SESSION.get().lastKey;
+    return values().lastKey;
   }
 
   /** Forgets the values: the session ended. */
   public static void clear() {
-    SESSION.remove();
+    SessionState.current().sequences = null;
+  }
+
+  private static Values values() {
+    final SessionState session = SessionState.current();
+    if (session.sequences == null)
+      session.sequences = new Values();
+    return session.sequences;
   }
 }

@@ -24,16 +24,13 @@ import java.util.concurrent.ThreadLocalRandom;
  * The generator behind {@code random()} and {@code setseed()} (fork issue #633), the one of PostgreSQL 18: xoroshiro128** seeded
  * through splitmix64, a double of its high 52 bits as {@code pg_prng_double} makes it. {@code setseed(x)} seeds it with
  * {@code (long) (x * (2^52 - 1))}, as {@code pg_prng_fseed} does, so the values after it are PostgreSQL's. Without a
- * {@code setseed} it starts from a random seed. A session is the thread that runs the statements of one connection, as for
- * {@link SessionSequences}; a database that is used without a connection has one generator for each thread.
+ * {@code setseed} it starts from a random seed. What a session is, {@link SessionState} says.
  */
 public final class SessionRandom {
-  private static final class State {
+  static final class State {
     private long s0;
     private long s1;
   }
-
-  private static final ThreadLocal<State> SESSION = new ThreadLocal<>();
 
   private SessionRandom() {
   }
@@ -46,11 +43,10 @@ public final class SessionRandom {
 
   /** The next value of {@code random()}: {@code 0 <= x < 1}. */
   public static double next() {
-    State state = SESSION.get();
-    if (state == null) {
+    final SessionState session = SessionState.current();
+    if (session.random == null)
       seed(ThreadLocalRandom.current().nextLong());
-      state = SESSION.get();
-    }
+    final State state = session.random;
     final long s0 = state.s0;
     final long sx = state.s1 ^ s0;
     final long value = Long.rotateLeft(s0 * 5, 7) * 9;
@@ -61,7 +57,7 @@ public final class SessionRandom {
 
   /** Forgets the seed: the session ended. */
   public static void clear() {
-    SESSION.remove();
+    SessionState.current().random = null;
   }
 
   private static void seed(final long seed) {
@@ -72,7 +68,7 @@ public final class SessionRandom {
     // PostgreSQL avoids the all-zero state, which would give zeros for ever
     if (state.s0 == 0 && state.s1 == 0)
       state.s0 = 1;
-    SESSION.set(state);
+    SessionState.current().random = state;
   }
 
   private static long splitmix64(final long[] state) {
