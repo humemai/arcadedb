@@ -1116,7 +1116,7 @@ public final class WritePlanner {
     final ExpressionCompiler compiler = new ExpressionCompiler(new RelationScope(source.columns(), catalog, selectPlanner.subqueries()),
         parameters);
 
-    final Expression whereClause = OrFactoring.factor(update.where());
+    final Expression whereClause = parameters.isDescribing() ? update.where() : OrFactoring.factor(update.where());
     final Evaluable where = whereClause == null ? null : compiler.compileFilter(whereClause, "WHERE");
     if (whereClause != null)
       source = selectPlanner.chooseAccessPath(source, whereClause, compiler);
@@ -1264,7 +1264,7 @@ public final class WritePlanner {
     final ExpressionCompiler compiler = new ExpressionCompiler(new RelationScope(source.columns(), catalog, selectPlanner.subqueries()),
         parameters);
 
-    final Expression whereClause = OrFactoring.factor(delete.where());
+    final Expression whereClause = parameters.isDescribing() ? delete.where() : OrFactoring.factor(delete.where());
     final Evaluable where = whereClause == null ? null : compiler.compileFilter(whereClause, "WHERE");
     if (whereClause != null)
       source = selectPlanner.chooseAccessPath(source, whereClause, compiler);
