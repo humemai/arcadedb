@@ -205,6 +205,11 @@ final class DateTimeFunctions {
   private static final String[] MONTHS = { "january", "february", "march", "april", "may", "june", "july", "august", "september",
       "october", "november", "december" };
 
+  /** PostgreSQL's {@code is_separator_char}: a printable ASCII character that is no letter and no digit. */
+  private static boolean isSeparator(final char c) {
+    return c > 0x20 && c < 0x7F && !Character.isLetterOrDigit(c);
+  }
+
   /**
    * PostgreSQL's {@code from_char_set_int}: a field that an earlier pattern set to a value other than 0 and that a later pattern
    * sets to another value is {@code 22007}, named by the pattern as written ({@code Mon}, not {@code MON}).
@@ -236,8 +241,15 @@ final class DateTimeFunctions {
     long secondsOfDay = -1;
     int in = 0;
     int f = 0;
+    // how many spaces the last skip took beyond the separators of the format, as in DCH_from_char of PostgreSQL
+    int extraSkip = 0;
     final String upper = format.toUpperCase(Locale.ROOT);
     final Map<String, Integer> given = new HashMap<>();
+    // the white space before the first node of the format is skipped, whatever the node is
+    while (in < text.length() && Character.isWhitespace(text.charAt(in))) {
+      in++;
+      extraSkip++;
+    }
     while (f < format.length()) {
       final String rest = upper.substring(f);
       final String pattern = patternAt(rest);
@@ -247,17 +259,27 @@ final class DateTimeFunctions {
         if (c == '"') {
           final int close = format.indexOf('"', f + 1);
           final String literal = close < 0 ? format.substring(f + 1) : format.substring(f + 1, close);
-          in += literal.length();
+          for (int i = 0; i < literal.length(); i++)
+            if (extraSkip > 0)
+              extraSkip--;
+            else
+              in++;
           f = close < 0 ? format.length() : close + 1;
           continue;
         }
         if (Character.isLetter(c))
           throw PostgreSQLEvaluationException.unsupported("The pattern \"" + format.substring(f) + "\" of to_date and to_timestamp is not"
               + " supported by the postgresql language. Hint: Use YYYY, YY, MM, MON, MONTH, DD, HH, HH12, HH24, MI, SS, SSSS, MS, US, AM or PM");
-        if (Character.isWhitespace(c)) {
-          while (in < text.length() && Character.isWhitespace(text.charAt(in)))
+        if (Character.isWhitespace(c) || isSeparator(c)) {
+          // a space or a separator of the format takes one of the text, and never a letter or a digit
+          extraSkip--;
+          if (in < text.length() && (Character.isWhitespace(text.charAt(in)) || isSeparator(text.charAt(in)))) {
             in++;
-        } else
+            extraSkip++;
+          }
+        } else if (extraSkip > 0)
+          extraSkip--;
+        else
           in++;
         f++;
         continue;
@@ -265,6 +287,7 @@ final class DateTimeFunctions {
       f += pattern.length();
       while (in < text.length() && Character.isWhitespace(text.charAt(in)))
         in++;
+      extraSkip = 0;
       switch (pattern) {
       case "AM", "PM", "A.M.", "P.M." -> {
         final int len = pattern.length();
@@ -343,6 +366,10 @@ final class DateTimeFunctions {
         default -> throw new IllegalStateException(pattern);
         }
       }
+      }
+      while (in < text.length() && Character.isWhitespace(text.charAt(in))) {
+        in++;
+        extraSkip++;
       }
     }
     // the seconds after midnight set the time first, and then a field of the time that is not 0 sets its own part: PostgreSQL treats

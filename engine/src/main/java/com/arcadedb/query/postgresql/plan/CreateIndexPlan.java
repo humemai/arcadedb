@@ -127,7 +127,7 @@ public final class CreateIndexPlan {
       DeclaredIndexes.remove(changed, List.of(recorded));
       if (built != null && DeclaredIndexes.of(changed).values().stream()
           .noneMatch(index -> index.engine() && index.columns().equals(List.of(built)))) {
-        final TypeIndex index = changed.getPolymorphicIndexByProperties(built);
+        final TypeIndex index = treeIndexOf(changed, built);
         if (index != null)
           schema.dropIndex(index.getName());
       }
@@ -154,11 +154,11 @@ public final class CreateIndexPlan {
 
   private PostgreSQLResultSet create(final Table table, final Consumer<DocumentType> permitted) {
     final String given = statement.name() == null ? null : statement.name().value();
-    if (given != null && taken(given)) {
+    if (given != null && AlterTablePlan.relationNamed(database, given)) {
       if (statement.ifNotExists())
         return answer("CREATE INDEX " + given + ": the relation exists, nothing to do");
       throw PostgreSQLEvaluationException.duplicateRelation(
-          database.getSchema().existsType(given) ? AlreadyExistsException.Kind.TYPE : AlreadyExistsException.Kind.INDEX, given);
+          AlterTablePlan.holderOf(database, given), given);
     }
 
     final String method = statement.method() == null ? "btree" : statement.method().value();
@@ -230,30 +230,11 @@ public final class CreateIndexPlan {
     return catalog.table(identifier(name.get(name.size() - 1)));
   }
 
-  /** Whether a type, a declared constraint or an index made by this statement has the name already. */
-  private boolean taken(final String name) {
-    final Schema schema = database.getSchema();
-    if (schema.existsType(name))
-      return true;
-    for (final DocumentType type : schema.getTypes()) {
-      // a table that a DROP TABLE set aside until its message ends holds no name (fork issue #339)
-      if (TablesSetAside.isSetAside(type.getName()))
-        continue;
-      if (DeclaredIndexes.of(type).containsKey(name))
-        return true;
-      final TableDefinition definition = TableDefinition.of(type);
-      if (definition != null && (definition.primaryKey() != null && definition.primaryKey().name().equals(name)
-          || definition.uniqueKeys().stream().anyMatch(key -> key.name().equals(name))))
-        return true;
-    }
-    return false;
-  }
-
   /** The name PostgreSQL gives an index that has none: the table, the columns and {@code idx}, with a number when it is taken. */
   private String freeName(final String table, final List<String> columns) {
     final String base = table + "_" + String.join("_", columns) + "_idx";
     String name = base;
-    for (int next = 1; taken(name); next++)
+    for (int next = 1; AlterTablePlan.relationNamed(database, name); next++)
       name = base + next;
     return name;
   }
@@ -345,7 +326,7 @@ public final class CreateIndexPlan {
         throw unsupported("An index over a column of type " + columns.get(i).type(), statement.elements().get(i).position());
     final String[] properties = columns.stream().map(Column::property).toArray(String[]::new);
 
-    final TypeIndex existing = type.getPolymorphicIndexByProperties(properties);
+    final TypeIndex existing = treeIndexOf(type, properties);
     if (existing != null) {
       if (statement.unique() && !existing.isUnique())
         throw unsupported("A unique index over columns that have an index that is not unique", statement.position());
@@ -355,7 +336,7 @@ public final class CreateIndexPlan {
       type.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, statement.unique(), properties);
     } catch (final RuntimeException e) {
       // an index that could not be built over the rows is not left behind
-      final TypeIndex left = type.getPolymorphicIndexByProperties(properties);
+      final TypeIndex left = treeIndexOf(type, properties);
       if (left != null)
         database.getSchema().dropIndex(left.getName());
       for (Throwable cause = e; cause != null; cause = cause.getCause())
@@ -366,6 +347,20 @@ public final class CreateIndexPlan {
     }
     built = properties;
     return true;
+  }
+
+  /** The index over the values of the properties, or {@code null}: a {@code FULL_TEXT} one holds words, and the two stand side by side. */
+  static TypeIndex treeIndexOf(final DocumentType type, final String[] properties) {
+    final TypeIndex own = type.getIndexByProperties(List.of(properties));
+    if (own != null && own.getType() != Schema.INDEX_TYPE.FULL_TEXT)
+      return own;
+    // a FULL_TEXT index of a subtype does not hide the index over the values that the subtype inherits
+    for (final DocumentType parent : type.getSuperTypes()) {
+      final TypeIndex inherited = treeIndexOf(parent, properties);
+      if (inherited != null)
+        return inherited;
+    }
+    return null;
   }
 
   // ------------------------------------------------------------------------------------------------ the vector index

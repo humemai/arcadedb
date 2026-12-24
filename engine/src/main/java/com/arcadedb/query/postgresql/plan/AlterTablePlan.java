@@ -1315,7 +1315,7 @@ public final class AlterTablePlan {
         definition.primaryKey() :
         definition.uniqueKeys().stream().filter(each -> each.name().equals(name)).findFirst().orElse(null);
     if (key != null) {
-      final TypeIndex index = type.getPolymorphicIndexByProperties(key.columns().toArray(new String[0]));
+      final TypeIndex index = CreateIndexPlan.treeIndexOf(type, key.columns().toArray(new String[0]));
       if (index != null && index.isUnique()) {
         dropKey(table, drop, key, index);
         return;
@@ -1492,7 +1492,8 @@ public final class AlterTablePlan {
         new TableDefinition(definition.columns(), definition.textColumns(), primary ? null : definition.primaryKey(), unique,
             definition.defaults(), definition.foreignKeys(), definition.timestamptzColumns(), definition.identity(),
             definition.uuidColumns(), definition.jsonColumns()).toJson());
-    if (remaining.contains(key.columns()))
+    // an index that a supertype passes down stays with it
+    if (remaining.contains(key.columns()) || !index.getTypeName().equals(typeName))
       return;
     final String[] properties = index.getPropertyNames().toArray(new String[0]);
     drop(typeName, IndexSnapshot.of(index));
@@ -1608,10 +1609,13 @@ public final class AlterTablePlan {
   private void uniqueIndex(final DocumentType type, final String name, final List<String> properties) {
     final String typeName = type.getName();
     final String[] columns = properties.toArray(new String[0]);
-    final TypeIndex existing = type.getPolymorphicIndexByProperties(columns);
+    final TypeIndex existing = CreateIndexPlan.treeIndexOf(type, columns);
     if (existing != null) {
       if (existing.isUnique())
         return;
+      if (!existing.getTypeName().equals(typeName))
+        throw refused("A key over columns whose index the type " + existing.getTypeName() + " passes down,", statement.position(),
+            "Add the key to " + existing.getTypeName());
       if (existing.getType() != Schema.INDEX_TYPE.LSM_TREE)
         throw refused("A key over columns that have an index of another kind", statement.position(),
             "Drop the index first: {sql}DROP INDEX `" + existing.getName() + "`");
@@ -1620,7 +1624,7 @@ public final class AlterTablePlan {
     }
     // pushed before the index is made: a build that fails can leave a part of it
     undo.push(() -> {
-      final TypeIndex made = database.getSchema().getType(typeName).getPolymorphicIndexByProperties(columns);
+      final TypeIndex made = CreateIndexPlan.treeIndexOf(database.getSchema().getType(typeName), columns);
       if (made != null && made.isUnique())
         database.getSchema().dropIndex(made.getName());
     });
@@ -1770,9 +1774,9 @@ public final class AlterTablePlan {
     return names;
   }
 
-  /** Whether a table, an index that {@code CREATE INDEX} named, or a key has the name. */
+  /** Whether a table, a view, a sequence, an index that {@code CREATE INDEX} named, or a key has the name. */
   static boolean relationNamed(final Database database, final String name) {
-    if (database.getSchema().existsType(name))
+    if (database.getSchema().existsType(name) || Views.find(database, name) != null || Sequences.named(database, name) != null)
       return true;
     for (final DocumentType type : database.getSchema().getTypes()) {
       // a table that a DROP TABLE set aside until its message ends holds no name (fork issue #339)
@@ -1786,6 +1790,12 @@ public final class AlterTablePlan {
         return true;
     }
     return false;
+  }
+
+  /** The kind of object that holds a name that is taken: an index or a key, else a relation that PostgreSQL gives a type. */
+  static AlreadyExistsException.Kind holderOf(final Database database, final String name) {
+    return database.getSchema().existsType(name) || Views.find(database, name) != null || Sequences.named(database, name) != null
+        || !relationNamed(database, name) ? AlreadyExistsException.Kind.TYPE : AlreadyExistsException.Kind.INDEX;
   }
 
   /** Changes a custom value of the type, and keeps how to take that back. */

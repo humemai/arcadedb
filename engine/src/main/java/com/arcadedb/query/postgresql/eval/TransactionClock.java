@@ -43,15 +43,25 @@ public final class TransactionClock {
 
   private static final ThreadLocal<Reading> KEPT = new ThreadLocal<>();
   private static final ThreadLocal<Instant> STATEMENT = new ThreadLocal<>();
+  private static final ThreadLocal<Instant> STARTED = new ThreadLocal<>();
 
   private TransactionClock() {
   }
 
   /** The time of the transaction of this thread on {@code database}, to the microsecond. */
   public static Instant now(final DatabaseInternal database) {
+    final Reading before = KEPT.get();
     final Instant time = reading(database);
     STATEMENT.set(time);
+    // the statement that begins its transaction starts with it; a later one of the same transaction starts now
+    STARTED.set(database.isTransactionActive() && KEPT.get() == before ? read() : time);
     return time;
+  }
+
+  /** When the statement that last called {@link #now} on this thread started: what {@code statement_timestamp()} answers. */
+  static Instant statementStart() {
+    final Instant time = STARTED.get();
+    return time != null ? time : read();
   }
 
   private static Instant reading(final DatabaseInternal database) {

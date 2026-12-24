@@ -24,6 +24,7 @@ import com.arcadedb.query.postgresql.catalog.ColumnType;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.math.RoundingMode;
+import java.sql.Timestamp;
 import java.time.DateTimeException;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -34,6 +35,7 @@ import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.List;
 import java.util.Locale;
 import java.util.regex.Matcher;
@@ -385,7 +387,8 @@ public final class Casts {
         throw PostgreSQLEvaluationException.unsupported("NaN and Infinity are not supported as numeric");
       throw PostgreSQLEvaluationException.invalidText(PgType.NUMERIC, text);
     }
-    return Numbers.normalizeScale(new BigDecimal(s));
+    final BigDecimal value = Numbers.numeric(s);
+    return Numbers.normalizeScale(value);
   }
 
   private static Object parseFloat(final String text, final PgType type) {
@@ -926,7 +929,7 @@ public final class Casts {
       return date;
     if (raw instanceof java.sql.Date date)
       return date.toLocalDate();
-    if (raw instanceof java.util.Date date)
+    if (raw instanceof Date date)
       return Instant.ofEpochMilli(date.getTime()).atZone(ZoneOffset.UTC).toLocalDate();
     return toTimestamp(raw).toLocalDate();
   }
@@ -936,13 +939,16 @@ public final class Casts {
       return timestamp;
     if (raw instanceof LocalDate date)
       return date.atStartOfDay();
-    if (raw instanceof java.util.Date date)
+    // a java.sql.Timestamp has a fraction that its milliseconds do not say
+    if (raw instanceof Timestamp timestamp)
+      return LocalDateTime.ofInstant(timestamp.toInstant(), ZoneOffset.UTC).truncatedTo(ChronoUnit.MICROS);
+    if (raw instanceof Date date)
       return Instant.ofEpochMilli(date.getTime()).atZone(ZoneOffset.UTC).toLocalDateTime();
     if (raw instanceof Instant instant)
       return instant.atZone(ZoneOffset.UTC).toLocalDateTime();
     if (raw instanceof ZonedDateTime zoned)
       return zoned.withZoneSameInstant(ZoneOffset.UTC).toLocalDateTime();
-    if (raw instanceof java.time.OffsetDateTime offset)
+    if (raw instanceof OffsetDateTime offset)
       return offset.withOffsetSameInstant(ZoneOffset.UTC).toLocalDateTime();
     if (raw instanceof Number number)
       return Instant.ofEpochMilli(number.longValue()).atZone(ZoneOffset.UTC).toLocalDateTime();

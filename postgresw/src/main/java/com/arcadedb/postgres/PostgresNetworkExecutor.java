@@ -893,7 +893,49 @@ public class PostgresNetworkExecutor extends Thread {
       // left a parsed SQL statement behind: a portal in a non-"sql" language (cypher/gremlin/graphql) and a
       // catalog query whose filters are bound parameters both arrive here with no statement and no columns,
       // and both do produce rows.
-      if (portal.isExpectingResult && !portal.executed && !portal.ignoreExecution) {
+      if (portal.isExpectingResult && !portal.executed && !portal.ignoreExecution && isLanguageWrite(portal)) {
+        // A write is not run by a Describe: PostgreSQL's runs nothing, so a client that then syncs or closes without an Execute
+        // has written nothing (fork issue #651). The plan names the columns
+        try {
+          // a Describe of the statement has named them already
+          if (!portal.columnsDescribed || portal.columns == null || portal.columns.isEmpty())
+            portal.columns = describeLanguageStatement(portal);
+        } catch (final RuntimeException e) {
+          setExtendedProtocolError();
+          writeError(ERROR_SEVERITY.ERROR, clientMessage("Error on describing query: " + e.getMessage(), e), sqlStateFor(e));
+          return;
+        }
+        if (portal.columns == null) {
+          portal.describedNoData = true;
+          writeNoData();
+        } else {
+          answerWithColumns(portal);
+          portal.rowsDescribed = true;
+          portal.columnsDescribed = true;
+          rememberDescribedLayout(portal);
+        }
+      } else if (portal.isExpectingResult && !portal.executed && !portal.ignoreExecution && portal.catalogQuery
+          && portal.query.toLowerCase(Locale.ROOT).contains("set_config")) {
+        // a Describe changes no setting: the columns are named as for a prepared statement, and the Execute runs the query
+        final CatalogAnswer described;
+        try {
+          described = prepareCatalogQuery(portal.language, portal.query, getParams(portal));
+        } catch (final RuntimeException e) {
+          setExtendedProtocolError();
+          writeError(ERROR_SEVERITY.ERROR, clientMessage("Error on describing query: " + e.getMessage(), e), sqlStateFor(e));
+          return;
+        }
+        if (described == null || described.columns().isEmpty()) {
+          portal.describedNoData = true;
+          writeNoData();
+        } else {
+          portal.columns = described.columns();
+          answerWithColumns(portal);
+          portal.rowsDescribed = true;
+          portal.columnsDescribed = true;
+          rememberDescribedLayout(portal);
+        }
+      } else if (portal.isExpectingResult && !portal.executed && !portal.ignoreExecution) {
         // Runs the query now and answers from the rows it actually produced - the truthful answer, and the
         // only one available for a language whose columns no schema resolution can name ahead of execution.
         // Guarded on !executed so a second Describe('P') on the same portal (or one arriving after an Execute
@@ -2253,6 +2295,19 @@ public class PostgresNetworkExecutor extends Thread {
     }
   }
 
+  /**
+   * {@link #handleCatalogQuery} for a Parse or a Describe, which run nothing: a {@code set_config} of the query changes no setting
+   * until its Execute (fork issue #651).
+   */
+  private CatalogAnswer prepareCatalogQuery(final String language, final String query, final Object... parameters) {
+    sessionSettings.preparing = true;
+    try {
+      return handleCatalogQuery(language, query, parameters);
+    } finally {
+      sessionSettings.preparing = false;
+    }
+  }
+
   /** {@link #handleCatalogQuery} for a caller that already runs the query as a statement and knows it may be answered. */
   private CatalogAnswer answerCatalogQuery(final String language, final String query, final Object[] parameters) {
     if (DEBUG)
@@ -2884,7 +2939,7 @@ public class PostgresNetworkExecutor extends Thread {
    * asked again with a placeholder for each of them: only the columns are kept, never the rows of that probe (issue #8562).
    */
   private Map<String, PostgresType> describeCatalogColumns(final String language, final String query) {
-    CatalogAnswer answer = handleCatalogQuery(language, query);
+    CatalogAnswer answer = prepareCatalogQuery(language, query);
     if (answer != null && !answer.columns().isEmpty())
       return answer.columns();
 
@@ -2894,7 +2949,7 @@ public class PostgresNetworkExecutor extends Thread {
       final Object[] probe = new Object[placeholders];
       Arrays.fill(probe, "");
       try {
-        answer = handleCatalogQuery(language, query, probe);
+        answer = prepareCatalogQuery(language, query, probe);
       } catch (final QueryAdmissionException | TimeoutException | QueryTerminatedException e) {
         // not a shape whose columns cannot be named: the statement was not admitted or was stopped, which the client is told
         throw e;
@@ -4799,7 +4854,7 @@ public class PostgresNetworkExecutor extends Thread {
         // One that carries parameters cannot be answered yet: the JDBC driver puts the name patterns of its
         // table and column lists in them, and their values only arrive with the Bind message. It is marked
         // here and answered in executeCommand, with the values in hand.
-        final CatalogAnswer catalogAnswer = handleCatalogQuery(portal.language, portal.query);
+        final CatalogAnswer catalogAnswer = prepareCatalogQuery(portal.language, portal.query);
         if (catalogAnswer != null && actualParamCount > 0) {
           // Recognised, but its filters are bound parameters whose values only arrive with Bind: the answer
           // computed here would ignore them, so it is thrown away and recomputed in executeCommand.
@@ -6475,6 +6530,23 @@ public class PostgresNetworkExecutor extends Thread {
         .toList();
     portal.columnOrigins = PostgresLanguageAnswer.origins(description.columns());
     return description.columns().isEmpty() ? null : PostgresLanguageAnswer.wireColumns(description.columns());
+  }
+
+  /**
+   * Whether the portal is a statement of the {@code postgresql} language that changes something and that this node runs. A
+   * follower's write is run by its leader, whose answer says nothing about a RETURNING: its Describe runs it as before.
+   */
+  private boolean isLanguageWrite(final PostgresPortal portal) {
+    if (!PostgresQueryLanguages.POSTGRESQL.equals(portal.language) || portal.catalogQuery || isHAFollower())
+      return false;
+    try {
+      // set_config is a SELECT that changes a setting of the session, so it is described from its plan as a write is
+      return portal.query.toLowerCase(Locale.ROOT).contains("set_config")
+          || !database.getQueryEngine(PostgresQueryLanguages.POSTGRESQL).analyze(portal.query).isIdempotent();
+    } catch (final RuntimeException refused) {
+      // the statement is refused, and answered, when it runs
+      return false;
+    }
   }
 
   /** The number of characters that {@link #normalizeStatementText} takes off the front of {@code text}. */

@@ -21,9 +21,14 @@ package com.arcadedb.query.postgresql.eval;
 import com.arcadedb.serializer.json.JSONObject;
 
 import java.math.BigDecimal;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Deque;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Pattern;
 
 /**
  * The SQL/JSON path language of PostgreSQL ({@code jsonpath}), the part that agents and their libraries write (fork issue #390):
@@ -38,6 +43,8 @@ import java.util.Map;
  * calls (the operators {@code @?} and {@code @@}, and the argument {@code silent}) as no answer.
  */
 public final class JsonPath {
+  private static final Pattern NUMBER = Pattern.compile("-?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?");
+
   private sealed interface Node permits Root, Current, Variable, Literal, Path, Compare, StartsWith, Exists, And, Or, Not {
   }
 
@@ -353,12 +360,12 @@ public final class JsonPath {
         while (at < text.length() && Character.isDigit(text.charAt(at)))
           at++;
       }
-      try {
-        return new BigDecimal(text.substring(start, at));
-      } catch (final NumberFormatException e) {
+      final String token = text.substring(start, at);
+      if (!NUMBER.matcher(token).matches()) {
         at = start;
         throw syntax();
       }
+      return Numbers.numeric(token);
     }
 
     private String string() {
@@ -672,13 +679,12 @@ public final class JsonPath {
 
   /** {@code jsonb_path_match}: the one boolean the path gives; {@code null} for the JSON null and for an error of a silent call. */
   public Boolean match(final Object document, final Object vars, final boolean silent) {
-    final List<Object> items;
+    final List<Object> items = new ArrayList<>();
     try {
-      items = new Run(document, vars).items(root, null);
+      new Run(document, vars).collect(root, null, items);
     } catch (final Failure failure) {
-      if (silent)
-        return null;
-      throw new PostgreSQLEvaluationException(failure.sqlState, failure.getMessage());
+      if (!silent)
+        throw new PostgreSQLEvaluationException(failure.sqlState, failure.getMessage());
     }
     if (items.size() == 1) {
       final Object item = Jsonb.view(items.getFirst());
@@ -694,17 +700,18 @@ public final class JsonPath {
 
   /** {@code jsonb_path_query}: the items as {@code jsonb} values; none for an error of a silent call. */
   public List<Object> query(final Object document, final Object vars, final boolean silent) {
+    final List<Object> items = new ArrayList<>();
     try {
-      final List<Object> items = new Run(document, vars).items(root, null);
-      final List<Object> out = new ArrayList<>(items.size());
-      for (final Object item : items)
-        out.add(Jsonb.wrap(item));
-      return out;
+      new Run(document, vars).collect(root, null, items);
     } catch (final Failure failure) {
-      if (silent)
-        return List.of();
-      throw new PostgreSQLEvaluationException(failure.sqlState, failure.getMessage());
+      // a silent call keeps the items found before the error, as PostgreSQL does
+      if (!silent)
+        throw new PostgreSQLEvaluationException(failure.sqlState, failure.getMessage());
     }
+    final List<Object> out = new ArrayList<>(items.size());
+    for (final Object item : items)
+      out.add(Jsonb.wrap(item));
+    return out;
   }
 
   /** {@code jsonb_path_query_array}: the items in one array. */
@@ -738,6 +745,12 @@ public final class JsonPath {
 
     private List<Object> items(final Node node, final Object current) {
       final List<Object> out = new ArrayList<>();
+      collect(node, current, out);
+      return out;
+    }
+
+    /** Adds the items of the node to {@code out}, which holds those found so far when an error ends the walk. */
+    private void collect(final Node node, final Object current, final List<Object> out) {
       switch (node) {
       case Root ignored -> out.add(document);
       case Current ignored -> out.add(current);
@@ -748,21 +761,37 @@ public final class JsonPath {
       }
       case Literal literal -> out.add(literal.value());
       case Path path -> {
-        List<Object> items = items(path.start(), current);
-        for (final Step step : path.steps()) {
-          final List<Object> next = new ArrayList<>();
-          for (final Object item : items)
-            apply(step, Jsonb.view(item), next, true);
-          items = next;
-        }
-        out.addAll(items);
+        for (final Object item : items(path.start(), current))
+          walk(path.steps(), 0, item, out);
       }
       default -> {
         final Boolean result = predicate(node, current);
         out.add(result == null ? JSONObject.NULL : result);
       }
       }
-      return out;
+    }
+
+    /** One item through all the steps left before the next item, as {@code executeNextItem} of PostgreSQL. */
+    private void walk(final List<Step> steps, final int at, final Object item, final List<Object> out) {
+      // the items still to walk, one level for each step taken: a path may have more steps than the stack of the thread holds
+      final Deque<Iterator<Object>> levels = new ArrayDeque<>();
+      levels.push(Collections.singletonList(item).iterator());
+      while (!levels.isEmpty()) {
+        final Iterator<Object> level = levels.peek();
+        if (!level.hasNext()) {
+          levels.pop();
+          continue;
+        }
+        final Object each = level.next();
+        final int step = at + levels.size() - 1;
+        if (step == steps.size())
+          out.add(each);
+        else {
+          final List<Object> next = new ArrayList<>();
+          apply(steps.get(step), Jsonb.view(each), next, true);
+          levels.push(next.iterator());
+        }
+      }
     }
 
     private void apply(final Step step, final Object item, final List<Object> out, final boolean unwrap) {
@@ -857,10 +886,10 @@ public final class JsonPath {
         }
       }
       case Compare compare -> {
-        return pairs(compare.left(), compare.right(), current, (left, right) -> compare(compare.operator(), left, right));
+        return pairs(compare.left(), compare.right(), current, true, (left, right) -> compare(compare.operator(), left, right));
       }
       case StartsWith startsWith -> {
-        return pairs(startsWith.left(), startsWith.prefix(), current,
+        return pairs(startsWith.left(), startsWith.prefix(), current, false,
             (left, right) -> left instanceof String text && right instanceof String prefix ? text.startsWith(prefix) : null);
       }
       default -> throw new IllegalStateException("Not a predicate: " + node);
@@ -868,13 +897,13 @@ public final class JsonPath {
     }
 
     /** Any pair of the two sides for which the test holds, as {@code executePredicate} of PostgreSQL. */
-    private Boolean pairs(final Node leftNode, final Node rightNode, final Object current,
+    private Boolean pairs(final Node leftNode, final Node rightNode, final Object current, final boolean unwrapRight,
         final java.util.function.BiFunction<Object, Object, Boolean> test) {
       final List<Object> lefts;
       final List<Object> rights;
       try {
         lefts = operand(leftNode, current);
-        rights = operand(rightNode, current);
+        rights = unwrapRight ? operand(rightNode, current) : items(rightNode, current).stream().map(Jsonb::view).toList();
       } catch (final Failure failure) {
         return null;
       }

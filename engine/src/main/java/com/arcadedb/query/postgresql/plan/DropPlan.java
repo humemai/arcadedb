@@ -448,8 +448,9 @@ public final class DropPlan {
         index = type.getAllIndexes(false).stream().filter(one -> one.getName().equals(each.name())).findFirst().orElse(null);
       else
         index = each.declared().engine() ?
-            type.getPolymorphicIndexByProperties(each.declared().columns().toArray(new String[0])) : null;
-      if (index == null || engine.contains(index.getName()))
+            CreateIndexPlan.treeIndexOf(type, each.declared().columns().toArray(new String[0])) : null;
+      // an index that a supertype passes down stays with it: only the name goes
+      if (index == null || !index.getTypeName().equals(type.getName()) || engine.contains(index.getName()))
         continue;
       final List<String> properties = index.getPropertyNames();
       final TableDefinition definition = TableDefinition.of(type);

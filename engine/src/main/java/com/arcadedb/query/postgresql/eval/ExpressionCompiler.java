@@ -630,10 +630,19 @@ public final class ExpressionCompiler {
   /** The type that {@code select_common_type} gives the branches of a {@code CASE} and the like. */
   private static PgType commonType(final List<Evaluable> items, final String what) {
     PgType result = null;
+    String enumName = null;
     for (final Evaluable item : items) {
       final PgType type = item.type();
       if (type == PgType.UNKNOWN)
         continue;
+      // a parameter known to be an enum and not of which one takes the type of the others
+      if (type == PgType.ENUM && !isUnnamedEnum(item)) {
+        // two enum types are two types: their positions say nothing about each other
+        if (enumName != null && !enumName.equals(item.typeName()))
+          throw new PostgreSQLEvaluationException("42846",
+              what + " could not convert type " + item.typeName() + " to " + enumName);
+        enumName = item.typeName();
+      }
       if (result == null || result == type)
         result = type;
       else if (result.isNumber() && type.isNumber())
@@ -655,8 +664,20 @@ public final class ExpressionCompiler {
 
   private List<Evaluable> coerceAll(final List<Evaluable> items, final PgType type, final String what) {
     final PgType element = type == PgType.ARRAY ? elementOfArrays(items, what) : null;
+    // an untyped literal beside an enum is a label of that enum
+    final EnumTypes enumType = type != PgType.ENUM ? null : items.stream()
+        .filter(item -> item.type() == PgType.ENUM && !isUnnamedEnum(item)).findFirst()
+        .map(item -> scope.enumType(item.typeName())).orElse(null);
     final List<Evaluable> out = new ArrayList<>(items.size());
     for (final Evaluable item : items) {
+      if (enumType != null && item.type() == PgType.UNKNOWN && item instanceof Evaluable.Constant constant) {
+        inferParameter(constant, PgType.ENUM);
+        final Evaluable label = enumOf(constant, enumType);
+        if (label != null) {
+          out.add(label);
+          continue;
+        }
+      }
       // a literal among arrays is an array of the same elements, as in coalesce(array_agg(id), '{}')
       final Evaluable converted = element != null && item.type() == PgType.UNKNOWN ? arrayOfUntyped(item, element)
           : implicit(item, type);
@@ -688,7 +709,7 @@ public final class ExpressionCompiler {
   private static String branchTypeName(final PgType type, final List<Evaluable> branches) {
     final PgType element = type == PgType.ARRAY ? elementOfArrays(branches, "CASE") : null;
     if (type == PgType.ENUM)
-      return branches.stream().filter(branch -> branch.type() == PgType.ENUM).map(Evaluable::typeName).findFirst().orElse("enum");
+      return branches.stream().filter(branch -> branch.type() == PgType.ENUM && !isUnnamedEnum(branch)).map(Evaluable::typeName).findFirst().orElse("enum");
     return element == null ? type.typeName() : "_" + element.typeName();
   }
 
@@ -1766,8 +1787,14 @@ public final class ExpressionCompiler {
       if (args.length != 2)
         throw PostgreSQLEvaluationException.noFunction(name, types(args));
       final Evaluable other = args[1].type() == PgType.UNKNOWN ? arrayOfUntyped(args[1], element) : args[1];
-      if (other.type() != PgType.ARRAY || ValueInput.elementType(other.typeName()) != element)
-        throw PostgreSQLEvaluationException.noFunction(name, types(args));
+      final PgType added = other.type() == PgType.ARRAY ? ValueInput.elementType(other.typeName()) : null;
+      if (added != element) {
+        // anycompatiblearray: the elements take the type that || gives them
+        if (added == null || !(element.isNumber() && added.isNumber() || element.isString() && added.isString()
+            || element.isDateTime() && added.isDateTime()))
+          throw PostgreSQLEvaluationException.noFunction(name, types(args));
+        return arrayConcat(array, other);
+      }
       return new Evaluable.Node(PgType.ARRAY, arrayType, row -> {
         final Object first = array.eval(row);
         final Object second = other.eval(row);
@@ -3568,7 +3595,7 @@ public final class ExpressionCompiler {
       final Evaluable[] a = arguments(name, args, PgType.BYTEA, text);
       return strictCall(text, a, v -> {
         TextFunctions.requireUtf8((String) v[1]);
-        return new String((byte[]) v[0], StandardCharsets.UTF_8);
+        return TextFunctions.fromUtf8((byte[]) v[0]);
       });
     }
     case "convert_to": {
@@ -3748,7 +3775,7 @@ public final class ExpressionCompiler {
       if (args.length != 0)
         throw PostgreSQLEvaluationException.noFunction(name, types(args));
       if (name.equals("statement_timestamp")) {
-        final OffsetDateTime started = Casts.instant(LocalDateTime.now(ZoneOffset.UTC).truncatedTo(java.time.temporal.ChronoUnit.MICROS));
+        final OffsetDateTime started = Casts.instant(LocalDateTime.ofInstant(parameters.statementTime(), ZoneOffset.UTC));
         return new Evaluable.Node(PgType.TIMESTAMPTZ, row -> started);
       }
       // read for each row: a node with no input is never folded
@@ -4294,22 +4321,24 @@ public final class ExpressionCompiler {
   }
 
   private Evaluable extract(final String name, final Evaluable[] args) {
-    if (args.length != 2 || !(args[0] instanceof Evaluable.Constant field) || !(field.value() instanceof String unit)
+    if (args.length != 2 || args[0].type() != PgType.UNKNOWN && !args[0].type().isString()
         || !args[1].type().isDateTime() && args[1].type() != PgType.INTERVAL)
       throw PostgreSQLEvaluationException.noFunction(name, types(args));
+    final Evaluable field = require(args[0], PgType.TEXT, name, args);
     final Evaluable value = args[1];
     // EXTRACT answers numeric, date_part the same value as double precision
     final boolean part = "date_part".equals(name);
     return new Evaluable.Node(part ? PgType.FLOAT8 : PgType.NUMERIC, row -> {
+      final String unit = (String) field.eval(row);
       final Object v = value.eval(row);
-      if (v == null)
+      if (unit == null || v == null)
         return null;
       if (v instanceof PgInterval interval) {
         final String read = DateUnits.read(unit, "interval", false);
         return part ? (Object) interval.datePart(read) : interval.extract(read);
       }
       return part ? (Object) Functions.datePart(unit, v) : Functions.extract(unit, v);
-    }, value);
+    }, field, value);
   }
 
   /**
@@ -4378,7 +4407,7 @@ public final class ExpressionCompiler {
       final PgType type = unified.type();
       final Evaluable a = unified.left();
       final Evaluable b = unified.right();
-      return new Evaluable.Node(type, row -> {
+      return new Evaluable.Node(type, branchTypeName(type, List.of(a)), row -> {
         final Object x = a.eval(row);
         if (x == null)
           return null;
@@ -4402,7 +4431,7 @@ public final class ExpressionCompiler {
         throw PostgreSQLEvaluationException.unsupported(call.kind().name() + " of type " + type.displayName() + " is not supported");
       final Evaluable[] coerced = coerceAll(all, type, call.kind().name()).toArray(new Evaluable[0]);
       final boolean greatest = call.kind() == Expression.SpecialFunctionKind.GREATEST;
-      return new Evaluable.Node(type, row -> {
+      return new Evaluable.Node(type, branchTypeName(type, List.of(coerced)), row -> {
         Object best = null;
         for (final Evaluable item : coerced) {
           final Object value = item.eval(row);

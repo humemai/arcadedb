@@ -1968,17 +1968,28 @@ public class SelectPlanner {
     final List<PgType> types = new ArrayList<>();
     final List<String> names = new ArrayList<>();
     final List<PostgreSQLResultSet.Column> columns = new ArrayList<>();
+    final List<EnumTypes> enums = new ArrayList<>();
     for (int i = 0; i < left.columns().size(); i++) {
       final PgType leftType = left.outputTypes().get(i);
       final PgType rightType = right.outputTypes().get(i);
       final PgType type = SetTypes.resolve(leftType, rightType, operation);
+      final String leftName = left.columns().get(i).typeName();
+      final String rightName = right.columns().get(i).typeName();
+      // a parameter known to be an enum and not of which one has the bare name, and takes the type of the other side
+      final boolean leftUnnamed = leftType == PgType.ENUM && leftName.equals(PgType.ENUM.typeName());
+      final boolean rightUnnamed = rightType == PgType.ENUM && rightName.equals(PgType.ENUM.typeName());
+      if (leftType == PgType.ENUM && rightType == PgType.ENUM && !leftUnnamed && !rightUnnamed && !leftName.equals(rightName))
+        throw new PostgreSQLEvaluationException("42846", operation + " could not convert type " + rightName + " to " + leftName);
+      final PgType widerElement = leftType == PgType.ARRAY && rightType == PgType.ARRAY ? arrayElement(leftName, rightName, operation)
+          : null;
       // every set operation but UNION ALL looks for equal rows
       if (set.kind() != SetOperationStatement.Kind.UNION || !set.all())
         Comparison.requireEquality(type);
       left.inferParameter(i, type);
       right.inferParameter(i, type);
-      final String typeName = leftType == type ? left.columns().get(i).typeName()
-          : rightType == type ? right.columns().get(i).typeName() : type.typeName();
+      final String typeName = widerElement != null ? "_" + widerElement.typeName()
+          : leftType == type && !leftUnnamed ? leftName : rightType == type ? rightName : type.typeName();
+      enums.add(type == PgType.ENUM ? EnumTypes.find(database, typeName) : null);
       types.add(type);
       names.add(left.columns().get(i).name());
       columns.add(new PostgreSQLResultSet.Column(left.columns().get(i).name(), typeName));
@@ -2006,9 +2017,28 @@ public class SelectPlanner {
     }
 
     final ExpressionCompiler constants = constants();
-    return new SetOperationPlan(set.kind(), set.all(), left, right, types, columns, sortKeys,
+    return new SetOperationPlan(set.kind(), set.all(), left, right, types, enums, columns, sortKeys,
         countOf(set.limit(), "LIMIT", constants), countOf(set.offset(), "OFFSET", constants), joinMemoryCap,
         parameters.temporaryFiles());
+  }
+
+  /**
+   * The element type of a column of a set operation that holds arrays on both sides: the wider of two that differ, {@code null} when
+   * the left array type stands. Arrays of elements that do not go together are {@code 42846}, as in PostgreSQL.
+   */
+  private static PgType arrayElement(final String leftName, final String rightName, final String operation) {
+    if (leftName.equals(rightName) || !leftName.startsWith("_") || !rightName.startsWith("_"))
+      return null;
+    final PgType left = ValueInput.elementType(leftName);
+    final PgType right = ValueInput.elementType(rightName);
+    if (left != null && right != null) {
+      if (left == right || left.isString() && right.isString())
+        return null;
+      if (left.isNumber() && right.isNumber() || left.isDateTime() && right.isDateTime())
+        return SetTypes.resolve(left, right, operation);
+    }
+    throw new PostgreSQLEvaluationException("42846",
+        operation + " could not convert type " + rightName.substring(1) + "[] to " + leftName.substring(1) + "[]");
   }
 
   /**

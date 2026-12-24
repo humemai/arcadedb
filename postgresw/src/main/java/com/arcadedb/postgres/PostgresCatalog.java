@@ -5131,8 +5131,9 @@ public class PostgresCatalog {
         return null;
       final String name = PostgresCatalogExpression.asString(arguments.get(0));
       try {
-        context.settings().set(name, PostgresCatalogExpression.asString(arguments.get(1)),
-            PostgresCatalogExpression.truth(arguments.get(2)));
+        if (!context.settings().preparing)
+          context.settings().set(name, PostgresCatalogExpression.asString(arguments.get(1)),
+              PostgresCatalogExpression.truth(arguments.get(2)));
       } catch (final PostgresSessionSettings.SettingException e) {
         return PostgresCatalogExpression.UNKNOWN;
       }

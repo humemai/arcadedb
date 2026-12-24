@@ -24,6 +24,7 @@ import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -162,16 +163,25 @@ final class PostgresAdvisoryLocks {
         released.add(taken);
         return true;
       }
+      // a hold that only a failed run took is not one that this run has: PostgreSQL never ran that run
+      if (kept != null && sessionHolds(this, taken.key(), shared) <= Collections.frequency(kept, taken)) {
+        warnNotOwned(shared);
+        return false;
+      }
       if (release(this, taken.key(), shared, false)) {
         if (released != null)
           released.add(taken);
         return true;
       }
-      // PostgreSQL's warning, SQLSTATE 01000
+      warnNotOwned(shared);
+      return false;
+    }
+
+    /** PostgreSQL's warning, SQLSTATE 01000. */
+    private void warnNotOwned(final boolean shared) {
       if (warnings == null)
         warnings = new ArrayList<>(1);
       warnings.add("you don't own a lock of type " + (shared ? "ShareLock" : "ExclusiveLock"));
-      return false;
     }
 
     @Override
@@ -370,6 +380,13 @@ final class PostgresAdvisoryLocks {
     else
       hold.sessionExclusive++;
     session.keys.add(key);
+  }
+
+  /** How many times the session holds the key in the mode at the session level. */
+  private synchronized int sessionHolds(final Session session, final Key key, final boolean shared) {
+    final Map<Session, Hold> held = holders.get(key);
+    final Hold hold = held != null ? held.get(session) : null;
+    return hold == null ? 0 : shared ? hold.sessionShared : hold.sessionExclusive;
   }
 
   /** Releases one hold of the key in the mode and at the level: {@code false} when the session has none. */

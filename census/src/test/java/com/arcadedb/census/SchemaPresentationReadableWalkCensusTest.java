@@ -195,11 +195,8 @@ class SchemaPresentationReadableWalkCensusTest {
           "the foreign keys and link endpoints that follow a renamed table to its new name: DDL, which moves them on every type "
               + "and presents nothing"),
       Map.entry("query/postgresql/plan/AlterTablePlan#relationNamed",
-          "whether a table, an index or a key of any type holds a name, for ALTER TABLE ... ADD CONSTRAINT: DDL, as "
-              + "CreateIndexPlan#taken"),
-      Map.entry("query/postgresql/plan/CreateIndexPlan#taken",
-          "whether an index or a constraint of any type holds a name, for CREATE INDEX: DDL, where a name is taken whoever may "
-              + "read the type that holds it"),
+          "whether an index or a key of any type holds a name, for the DDL that makes or renames a relation or a constraint: a "
+              + "name is taken whoever may read the type that holds it"),
       Map.entry("query/postgresql/plan/DropPlan#dependencies",
           "what depends on a table that DROP TABLE drops: DDL, where a type that the caller cannot read holds the table too, and "
               + "the refusal asks for the permission to change the schema first"),

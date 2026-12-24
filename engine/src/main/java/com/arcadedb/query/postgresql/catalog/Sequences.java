@@ -37,6 +37,7 @@ import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.UnaryOperator;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -318,6 +319,18 @@ public final class Sequences {
       final MutableDocument document = found.hasNext() ? found.next().asDocument().modify() : database.newDocument(TYPE_NAME);
       Named.write(document, named);
       document.save();
+    });
+  }
+
+  /**
+   * Replaces the sequence of this key by what {@code change} makes of it, read and written while no {@code nextval} can take a
+   * value in between.
+   */
+  public static void update(final Database database, final String key, final UnaryOperator<Named> change) {
+    committed(database, () -> {
+      final MutableDocument counter = counter(database, key).modify();
+      Named.write(counter, change.apply(Named.of(counter)));
+      counter.save();
     });
   }
 

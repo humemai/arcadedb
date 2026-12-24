@@ -20,10 +20,12 @@ package com.arcadedb.query.postgresql.plan;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.query.postgresql.ast.SetOperationStatement;
+import com.arcadedb.query.postgresql.catalog.EnumTypes;
 import com.arcadedb.query.postgresql.eval.Evaluable;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.postgresql.eval.TemporaryFiles;
+import com.arcadedb.query.postgresql.eval.ValueInput;
 import com.arcadedb.query.postgresql.plan.join.BuildMemory;
 import com.arcadedb.query.postgresql.plan.join.RowStore;
 import com.arcadedb.query.postgresql.plan.join.SplitFiles;
@@ -63,6 +65,8 @@ final class SetOperationPlan implements QueryPlan {
   private final List<PgType>                   rightTypes;
   private final List<PgType>                   types;
   private final List<PostgreSQLResultSet.Column> columns;
+  /** The enum type of each column that holds one, {@code null} for the others. */
+  private final List<EnumTypes>                enums;
   private final List<SelectPlan.SortKey>       sortKeys;
   private final Evaluable                      limit;
   private final Evaluable                      offset;
@@ -71,7 +75,7 @@ final class SetOperationPlan implements QueryPlan {
   private final TemporaryFiles                 files;
 
   SetOperationPlan(final SetOperationStatement.Kind kind, final boolean all, final QueryPlan left, final QueryPlan right,
-      final List<PgType> types, final List<PostgreSQLResultSet.Column> columns, final List<SelectPlan.SortKey> sortKeys,
+      final List<PgType> types, final List<EnumTypes> enums, final List<PostgreSQLResultSet.Column> columns, final List<SelectPlan.SortKey> sortKeys,
       final Evaluable limit, final Evaluable offset, final long capBytes, final TemporaryFiles files) {
     this.files = files;
     this.kind = kind;
@@ -81,6 +85,7 @@ final class SetOperationPlan implements QueryPlan {
     this.leftTypes = List.copyOf(left.outputTypes());
     this.rightTypes = List.copyOf(right.outputTypes());
     this.types = List.copyOf(types);
+    this.enums = new ArrayList<>(enums);
     this.columns = List.copyOf(columns);
     this.sortKeys = List.copyOf(sortKeys);
     this.limit = limit;
@@ -262,10 +267,14 @@ final class SetOperationPlan implements QueryPlan {
   private void feed(final QueryPlan side, final List<PgType> from, final boolean distinctLater, final Consumer<Object[]> sink) {
     boolean same = true;
     for (int i = 0; i < from.size(); i++)
-      same &= from.get(i) == types.get(i);
+      // arrays of two element types are one type here, so the names are asked too
+      same &= from.get(i) == types.get(i)
+          && (from.get(i) != PgType.ARRAY && from.get(i) != PgType.ENUM
+          || side.columns().get(i).typeName().equals(columns.get(i).typeName()));
     final Consumer<Object[]> target = same ? sink : row -> {
       for (int i = 0; i < row.length; i++)
-        row[i] = SetTypes.convert(row[i], from.get(i), types.get(i));
+        // a literal beside an array is an array of the same elements
+        row[i] = convert(row[i], from.get(i), side.columns().get(i).typeName(), i);
       sink.accept(row);
     };
     if (distinctLater && side instanceof SetOperationPlan inner && inner.kind == SetOperationStatement.Kind.UNION
@@ -277,6 +286,24 @@ final class SetOperationPlan implements QueryPlan {
           + "query are kept in memory, and those of a window function go to temporary files only when "
           + "arcadedb.postgresql.temporaryFileLimit is not 0 and the data is not encrypted; narrow it with a WHERE condition or a "
           + "LIMIT, or raise the cap with the JVM property " + BuildMemory.CAP_PROPERTY + " (MiB)"), target);
+  }
+
+  /** A value of an operand as a value of column {@code i} of the result. */
+  private Object convert(final Object value, final PgType from, final String fromName, final int i) {
+    final PgType type = types.get(i);
+    // an untyped literal or parameter beside an enum is a label of it
+    if (value instanceof String label && type == PgType.ENUM && enums.get(i) != null) {
+      if (enums.get(i).indexOf(label) < 0)
+        throw PostgreSQLEvaluationException.invalidEnumLabel(label, enums.get(i).name());
+      return enums.get(i).valueOf(label);
+    }
+    if (value == null || type != PgType.ARRAY)
+      return SetTypes.convert(value, from, type);
+    final PgType element = ValueInput.elementType(columns.get(i).typeName());
+    // a literal beside an array is an array of the same elements
+    if (from == PgType.UNKNOWN)
+      return ValueInput.parseArray((String) value, element);
+    return element == null || fromName.equals(columns.get(i).typeName()) ? value : ValueInput.toArray(value, element);
   }
 
   /**

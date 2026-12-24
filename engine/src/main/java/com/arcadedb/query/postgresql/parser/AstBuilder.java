@@ -65,6 +65,7 @@ import com.arcadedb.query.postgresql.ast.WithStatement;
 import com.arcadedb.query.postgresql.ast.WriteStatement;
 import com.arcadedb.query.postgresql.ast.WriteValue;
 import com.arcadedb.query.postgresql.eval.ExpressionCompiler;
+import com.arcadedb.query.postgresql.eval.Numbers;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.postgresql.eval.TableFunction;
 import com.arcadedb.query.postgresql.grammar.PostgreSQLParser;
@@ -2085,7 +2086,7 @@ final class AstBuilder {
   }
 
   private Expression decimal(final Token token, final boolean negative) {
-    final BigDecimal value = new BigDecimal(token.getText().replace("_", ""));
+    final BigDecimal value = Numbers.numeric(token.getText().replace("_", ""));
     return new Expression.DecimalLiteral(position(token), negative ? value.negate() : value);
   }
 

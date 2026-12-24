@@ -53,6 +53,7 @@ import com.arcadedb.query.postgresql.plan.join.RowCounter;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.Property;
+import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.TimeSeriesType;
 import com.arcadedb.schema.Type;
 import com.arcadedb.database.MutableDocument;
@@ -375,7 +376,7 @@ public final class TableSource implements RelationSource {
 
   private TypeIndex rangeIndex(final Column column) {
     final TypeIndex index = table.documentType().getIndexByProperties(column.property());
-    return index != null && index.getType() == com.arcadedb.schema.Schema.INDEX_TYPE.LSM_TREE ? index : null;
+    return index != null && index.getType() == Schema.INDEX_TYPE.LSM_TREE ? index : null;
   }
 
   /** The rows of the table, for the choice of a range. */
@@ -570,7 +571,7 @@ public final class TableSource implements RelationSource {
     final List<IndexedProperties> out = new ArrayList<>();
     final DocumentType type = table.documentType();
     for (final TypeIndex index : type.getAllIndexes(false)) {
-      if (index.getType() != com.arcadedb.schema.Schema.INDEX_TYPE.LSM_TREE)
+      if (index.getType() != Schema.INDEX_TYPE.LSM_TREE)
         continue;
       final List<String> names = index.getPropertyNames();
       boolean known = !names.isEmpty();
@@ -602,7 +603,7 @@ public final class TableSource implements RelationSource {
     if (access != Access.INDEX)
       return -1;
     final DocumentType type = table.documentType();
-    final TypeIndex index = prefix != null ? prefixIndex(type) : type.getIndexByProperties(keyColumn.property());
+    final TypeIndex index = prefix != null ? prefixIndex(type) : keyIndex(type, keyColumn.property());
     if (index == null)
       return -1;
     final Object[] indexKeys = prefix != null ? prefixKeys(type) : singleKey(type);
@@ -623,11 +624,21 @@ public final class TableSource implements RelationSource {
     }
   }
 
+  /**
+   * The index of one property that holds its values as they are, {@code null} when there is none: a {@code FULL_TEXT} index holds the
+   * words of a text, and gives no row for an empty text or one of punctuation only (fork issue #651).
+   */
+  private static TypeIndex keyIndex(final DocumentType type, final String property) {
+    final TypeIndex index = type.getIndexByProperties(property);
+    return index != null && (index.getType() == Schema.INDEX_TYPE.LSM_TREE
+        || index.getType() == Schema.INDEX_TYPE.HASH) ? index : null;
+  }
+
   /** The narrowest index that starts with the columns of the lookup, {@code null} when there is none any more. */
   private TypeIndex prefixIndex(final DocumentType type) {
     TypeIndex index = null;
     for (final TypeIndex candidate : type.getAllIndexes(false)) {
-      if (candidate.getType() != com.arcadedb.schema.Schema.INDEX_TYPE.LSM_TREE)
+      if (candidate.getType() != Schema.INDEX_TYPE.LSM_TREE)
         continue;
       final List<String> names = candidate.getPropertyNames();
       boolean starts = names.size() >= prefix.size();
@@ -731,7 +742,7 @@ public final class TableSource implements RelationSource {
       return false;
     final DocumentType type = table.documentType();
     final Property property = type.getPropertyIfExists(column.property());
-    if (property == null || type.getIndexByProperties(column.property()) == null)
+    if (property == null || keyIndex(type, column.property()) == null)
       return false;
     final Type propertyType = property.getType();
     return propertyType == Type.INTEGER || propertyType == Type.LONG || propertyType == Type.SHORT || propertyType == Type.STRING;
@@ -1145,7 +1156,7 @@ public final class TableSource implements RelationSource {
     if (prefix != null)
       return readByIndexPrefix(kept);
     final DocumentType type = table.documentType();
-    final TypeIndex index = type.getIndexByProperties(keyColumn.property());
+    final TypeIndex index = keyIndex(type, keyColumn.property());
     if (index == null)
       return scan(kept);
     final Object[] indexKeys = singleKey(type);

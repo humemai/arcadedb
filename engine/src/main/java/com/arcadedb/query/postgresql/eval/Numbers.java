@@ -52,7 +52,9 @@ public final class Numbers {
   /** {@code NUMERIC_MAX_DISPLAY_SCALE}. */
   private static final int        MAX_DISPLAY_SCALE      = 1000;
   /** {@code (NUMERIC_WEIGHT_MAX + 1) * DEC_DIGITS}: the most digits that a {@code numeric} has before its decimal point. */
-  private static final int        MAX_INTEGER_DIGITS     = 32_768 * 4;
+  static final int                MAX_INTEGER_DIGITS     = 32_768 * 4;
+  /** NUMERIC_DSCALE_MAX of PostgreSQL: the digits after the point that a numeric can show. */
+  static final int                MAX_SCALE              = 16_383;
   /** {@code NUMERIC_MAX_RESULT_SCALE * 3}: the largest natural logarithm of a power whose exponent is not an {@code int4}. */
   private static final int        MAX_LONG_POWER_LOG     = 6_000;
   private static final double     LN_10                  = Math.log(10.0);
@@ -604,6 +606,24 @@ public final class Numbers {
   static void checkIntegerDigits(final BigDecimal value) {
     if (value.signum() != 0 && (long) value.precision() - value.scale() > MAX_INTEGER_DIGITS)
       throw numericOverflow();
+  }
+
+  /**
+   * The {@code numeric} of a text that is written as a number. A number out of range is {@code 22003}, a zero too when its exponent
+   * is, and that is found before a digit of it is written out.
+   */
+  public static BigDecimal numeric(final String text) {
+    final BigDecimal value;
+    try {
+      value = new BigDecimal(text);
+    } catch (final NumberFormatException e) {
+      // the text is a number: its exponent is beyond the range of BigDecimal
+      throw numericOverflow();
+    }
+    checkIntegerDigits(value);
+    if (value.scale() > MAX_SCALE || value.scale() < -(Integer.MAX_VALUE / 2))
+      throw numericOverflow();
+    return value.signum() == 0 && value.scale() < 0 ? BigDecimal.ZERO : value;
   }
 
   private static PostgreSQLEvaluationException numericOverflow() {

@@ -18,6 +18,10 @@
  */
 package com.arcadedb.query.postgresql.eval;
 
+import java.nio.ByteBuffer;
+import java.nio.CharBuffer;
+import java.nio.charset.CharsetDecoder;
+import java.nio.charset.CoderResult;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -302,6 +306,31 @@ final class TextFunctions {
     } catch (final NoSuchAlgorithmException e) {
       throw new IllegalStateException(e);
     }
+  }
+
+  static String fromUtf8(final byte[] bytes) {
+    final CharsetDecoder decoder = StandardCharsets.UTF_8.newDecoder();
+    final ByteBuffer in = ByteBuffer.wrap(bytes);
+    final CharBuffer out = CharBuffer.allocate(bytes.length);
+    final CoderResult result = decoder.decode(in, out, true);
+    // PostgreSQL's text holds no zero byte
+    int bad = result.isError() ? in.position() : -1;
+    int length = result.isError() ? result.length() : 1;
+    for (int i = 0; i < (bad < 0 ? bytes.length : bad); i++)
+      if (bytes[i] == 0) {
+        bad = i;
+        length = 1;
+        break;
+      }
+    if (bad < 0)
+      return out.flip().toString();
+    // as report_invalid_encoding: the bytes that the lead byte announces, as far as the value has them
+    final int lead = bytes[bad] & 0xFF;
+    final int announced = lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 : lead >= 0xC0 ? 2 : length;
+    final StringBuilder shown = new StringBuilder();
+    for (int i = bad; i < Math.min(bad + announced, bytes.length); i++)
+      shown.append(i > bad ? " " : "").append(String.format("0x%02x", bytes[i] & 0xFF));
+    throw new PostgreSQLEvaluationException("22021", "invalid byte sequence for encoding \"UTF8\": " + shown);
   }
 
   static void requireUtf8(final String encoding) {
