@@ -1206,12 +1206,8 @@ public final class TableSource implements RelationSource {
     final TypeIndex index = rangeIndex(range.column());
     if (index == null)
       return null;
-    final double most = IndexRange.maxShare(workers());
-    // far over it by the estimate too: the entries are not worth a look
-    if (range.share(index) > 2 * most)
-      return null;
     final Set<Integer> buckets = new HashSet<>(table.documentType().getBucketIds(!only));
-    final List<Positions> found = range.records(index, (long) (rows() * most));
+    final List<Positions> found = range.records(index, (long) (rows() * IndexRange.maxShare(workers())));
     // with ONLY the records of the types under this one are not read at all
     return found == null ? null : found.stream().filter(positions -> buckets.contains(positions.bucketId())).toList();
   }
