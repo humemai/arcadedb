@@ -165,7 +165,9 @@ public class SelectPlanner {
     /** The shares of a table that its index lookups find, all from samples: {@link #shares} has guesses too. */
     final Map<JoinPlanner.Sampled, Double>               lookupShares = new HashMap<>();
     /** The subqueries that were planned and read no row around them, which is so wherever they are planned again (fork issue #796). */
-    final Set<Statement>                                 uncorrelated = Collections.newSetFromMap(new IdentityHashMap<>());
+    private final Set<Statement>                         uncorrelated = Collections.newSetFromMap(new IdentityHashMap<>());
+    /** {@link #uncorrelated} in the order in which it was learned, for {@link SelectPlanner#thrownAway}. */
+    private final List<Statement>                        learned    = new ArrayList<>();
     /** Whether the query being planned counts the pairs of rows of its joins in {@link #rowsRead}, under a limit. */
     boolean                                              bounded;
     /** Whether the statement writes: a subquery of it then never keeps an answer for keys that nothing asked for yet. */
@@ -889,7 +891,8 @@ public class SelectPlanner {
     final int roundReads = reads.roundReads;
     final QueryPlan probe = inside(discovery).planQuery(query, false);
     if (discovery.isEmpty()) {
-      reads.uncorrelated.add(query);
+      if (reads.uncorrelated.add(query))
+        reads.learned.add(query);
       return null;
     }
     refuseAggregatesOfTheOuterQuery(query, discovery);
@@ -972,14 +975,18 @@ public class SelectPlanner {
   /**
    * Runs a query that is planned, run, and then thrown away. What its plans keep goes with them, since nothing reads it again and
    * the files must not add up over the outer rows: the rows of derived tables, and the groups of correlated aggregates
-   * (fork issue #731).
+   * (fork issue #731). So does what was learned of its subqueries: a view in it is parsed again for each outer row.
    */
   private <T> T thrownAway(final Supplier<T> work) {
     final int sources = reads.sources.size();
     final int groups = reads.groups.size();
+    final int learned = reads.learned.size();
     try {
       return work.get();
     } finally {
+      final List<Statement> forgotten = reads.learned.subList(learned, reads.learned.size());
+      forgotten.forEach(reads.uncorrelated::remove);
+      forgotten.clear();
       final List<MaterializedSource.Materialization> made = reads.sources.subList(sources, reads.sources.size());
       made.forEach(MaterializedSource.Materialization::release);
       made.clear();
@@ -2505,11 +2512,11 @@ public class SelectPlanner {
 
   /**
    * Narrows the range of the column by {@code column operator value}, when the column has one and the value is a constant. The value is
-   * compiled only for such a column: it may be a subquery.
+   * compiled only for such a column, and not when it has a subquery, whose value is not known yet.
    */
   private static void bound(final TableSource table, final Expression columnSide, final Expression.BinaryOperator operator,
       final Expression valueSide, final ExpressionCompiler compiler, final Map<String, IndexRange> rangeOf) {
-    if (!(columnSide instanceof Expression.ColumnRef) || !(compiler.compile(columnSide) instanceof Evaluable.Slot slot)
+    if (!(columnSide instanceof Expression.ColumnRef) || ReadTwice.hasSubquery(valueSide) || !(compiler.compile(columnSide) instanceof Evaluable.Slot slot)
         || slot.index() >= table.table().columns().size())
       return;
     final Column column = table.table().columns().get(slot.index());

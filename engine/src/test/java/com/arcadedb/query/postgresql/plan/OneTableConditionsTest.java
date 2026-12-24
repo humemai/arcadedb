@@ -160,18 +160,14 @@ class OneTableConditionsTest extends TestHelper {
   @Timeout(60)
   void subqueriesInsideEachOtherArePlannedOnce() {
     guarded();
-    String query = "SELECT 1";
-    for (int i = 0; i < 40; i++)
-      query = "SELECT max(x) FROM a WHERE x + 0 > 0 AND x <= (" + query + ")";
-    assertThat(column("SELECT id FROM a WHERE x + 0 > 0 AND x <= (" + query + ")")).containsExactly(2);
-    query = "SELECT 1";
-    for (int i = 0; i < 40; i++)
-      query = "SELECT max(x) FROM a WHERE x = (" + query + ")";
-    assertThat(column("SELECT id FROM a WHERE x = (" + query + ")")).containsExactly(2);
-    query = "SELECT 1";
-    for (int i = 0; i < 40; i++)
-      query = "SELECT x FROM a WHERE x IN (" + query + ")";
-    assertThat(column("SELECT id FROM a WHERE x IN (" + query + ")")).containsExactly(2);
+    // x has no index, and id has one
+    for (final String level : List.of("SELECT max(x) FROM a WHERE x + 0 > 0 AND x <= (@)", "SELECT max(x) FROM a WHERE x = (@)",
+        "SELECT x FROM a WHERE x IN (@)", "SELECT max(id) - 1 FROM a WHERE id >= (@)")) {
+      String query = "SELECT 1";
+      for (int i = 0; i < 40; i++)
+        query = level.replace("@", query);
+      assertThat(column("SELECT id FROM a WHERE x = (" + query + ")")).as(level).containsExactly(2);
+    }
   }
 
   @Test
