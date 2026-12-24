@@ -277,15 +277,16 @@ class ParallelTableScanTest extends TestHelper {
         "coalesce(price, k, -1)", "nullif(k, 3)", "greatest(k, 2)", "least(price, 0.5)", "lower(name)", "upper(name)", "initcap(name)",
         "reverse(name)", "length(name)", "octet_length(name)", "bit_length(name)", "strpos(name, '-2')", "position('9' IN name)",
         "btrim(name, 'na')", "ltrim(name, 'n')", "rtrim(name, '0')", "substring(name, 2, 5)", "substring(name FROM '-(.)')",
-        "replace(name, 'name', 'x')", "left(name, 6)", "right(name, 2)", "repeat(left(name, 6), 2)", "split_part(name, '-', 2)",
-        "lpad(name, 9, '*')", "rpad(name, 9)", "starts_with(name, 'name-1')", "translate(name, 'nam', 'xyz')", "ascii(right(name, 1))",
+        "replace(name, 'name', 'x')", "left(name, 6)", "right(name, 2)", "split_part(name, '-', 2)",
+        "starts_with(name, 'name-1')", "translate(name, 'nam', 'xyz')", "ascii(right(name, 1))",
         "chr(65 + k)", "md5(name)", "abs(k - 3)", "round(price)", "round(price, 1)", "trunc(price)", "floor(price)", "ceil(price)", "sqrt(k)",
         "mod(k, 4)", "power(k, 2)", "sign(price - 5)", "exp(k)", "ln(k + 1)", "log(k + 1)", "cbrt(k)", "degrees(k)", "sin(k)", "atan2(k, 2)",
         "div(price, 2)", "gcd(k, 6)", "lcm(k, 6)", "factorial(k)", "width_bucket(price, 0, 10, 5)", "scale(price)", "trim_scale(price)",
         "to_hex(k)", "k::text", "price::int", "right(name, 1)::int", "k::numeric(5, 2)", "(day::timestamp + INTERVAL '0' day)::date"))
       sameGroups(function, true);
     for (final String function : List.of("extract(hour FROM day::timestamptz)", "date_trunc('month', day)", "day::text", "concat(k, name)",
-        "k + extract(day FROM now())", "k + floor(random())", "to_char(day, 'YYYY')"))
+        "k + extract(day FROM now())", "k + floor(random())", "repeat(left(name, 6), 2)", "lpad(name, 9, '*')", "rpad(name, 9)",
+        "to_char(day, 'YYYY')"))
       sameGroups(function, false);
     assertNoWorkerLeft();
   }

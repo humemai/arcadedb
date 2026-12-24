@@ -2805,7 +2805,7 @@ public final class ExpressionCompiler {
     final List<Evaluable> inputs = new ArrayList<>(conditions);
     inputs.addAll(coerced);
     return new Evaluable.Node(type, branchTypeName(type, coerced), row -> {
-      final Object[] previous = operandValue.get();
+      final Object[] previous = operand != compiled ? operandValue.get() : null;
       if (operand != compiled)
         operandValue.set(new Object[2]);
       try {
@@ -3377,11 +3377,11 @@ public final class ExpressionCompiler {
    * The functions whose value depends on nothing but their arguments, whatever the types of these are, so that the workers of a
    * parallel scan may compute them (fork issue #759). Not here: a function that reads the clock, the time zone, or another setting of
    * the session, the random seed, a sequence, or the schema, or that writes a value of any type as a text, for which it may need the
-   * time zone. {@code extract} and {@code date_trunc} decide by the type of their argument.
+   * time zone; and {@code repeat}, {@code lpad}, and {@code rpad}, whose texts can be so large that one at a time is enough. {@code extract} and {@code date_trunc} decide by the type of their argument.
    */
   private static final Set<String> PURE_FUNCTIONS = Set.of("lower", "upper", "initcap", "reverse", "length", "char_length",
       "character_length", "octet_length", "bit_length", "strpos", "position", "btrim", "ltrim", "rtrim", "substring", "substr", "replace",
-      "left", "right", "repeat", "split_part", "lpad", "rpad", "starts_with", "translate", "ascii", "chr", "md5", "abs", "round",
+      "left", "right", "split_part", "starts_with", "translate", "ascii", "chr", "md5", "abs", "round",
       "trunc", "floor", "ceil", "ceiling", "sqrt", "mod", "power", "pow", "sign", "exp", "ln", "log", "log10", "cbrt", "degrees", "radians",
       "sin", "cos", "tan", "cot", "asin", "acos", "atan", "atan2", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh", "div", "gcd", "lcm",
       "factorial", "width_bucket", "scale", "min_scale", "trim_scale", "to_hex");
@@ -4060,6 +4060,7 @@ public final class ExpressionCompiler {
   private static Evaluable substringRegex(final String name, final Evaluable[] args) {
     final PgType text = PgType.TEXT;
     final Evaluable[] a = arguments(name, args, text, text);
+    // several threads may use it at once: each reads and writes one reference to an object that never changes
     final CompiledRegex[] last = new CompiledRegex[1];
     return strictCall(text, a, v -> {
       CompiledRegex compiled = last[0];
