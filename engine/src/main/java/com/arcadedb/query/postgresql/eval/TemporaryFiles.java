@@ -52,6 +52,8 @@ public final class TemporaryFiles implements AutoCloseable {
   private long                opened;
   private long                written;
   private long                storedCap;
+  /** The most that {@link #written} may reach for now, besides the limit: see {@link #allow(long)}. */
+  private long                ceiling = Long.MAX_VALUE;
 
   public TemporaryFiles(final Database database) {
     this.database = database;
@@ -117,6 +119,20 @@ public final class TemporaryFiles implements AutoCloseable {
   /** The cap given to {@link #rowsWritten(long)}, 0 when nothing was. */
   public long capOfWrittenRows() {
     return storedCap;
+  }
+
+  /** The bytes that the statement may still write before it is over the limit, {@link Long#MAX_VALUE} with no limit. */
+  public long remaining() {
+    final long limit = limitMb();
+    return limit < 0 || limit > Long.MAX_VALUE / (1024 * 1024) ? Long.MAX_VALUE : Math.max(0, limit * 1024 * 1024 - written);
+  }
+
+  /**
+   * Until the next call, the statement may write only this many bytes more, {@link Long#MAX_VALUE} for no bound but the limit:
+   * for a step that can do without its files, and must leave the rest of the limit to the steps after it.
+   */
+  public void allow(final long more) {
+    ceiling = more >= Long.MAX_VALUE - written ? Long.MAX_VALUE : written + more;
   }
 
   /** The files that are open. */
@@ -193,6 +209,9 @@ public final class TemporaryFiles implements AutoCloseable {
         throw new PostgreSQLEvaluationException("53400", "temporary file limit exceeded: the statement wrote more than " + limit
             + " MiB to temporary files. Hint: raise arcadedb.postgresql.temporaryFileLimit (MiB), or narrow the query so that "
             + "less of it has to be written");
+      if (written + length > ceiling)
+        throw new PostgreSQLEvaluationException("53400", "temporary file limit exceeded: a step that can do without temporary files "
+            + "may write only a part of arcadedb.postgresql.temporaryFileLimit");
       final ByteBuffer buffer = ByteBuffer.wrap(bytes, offset, length);
       try {
         while (buffer.hasRemaining())

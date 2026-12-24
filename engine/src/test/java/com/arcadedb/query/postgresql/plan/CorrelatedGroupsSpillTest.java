@@ -32,7 +32,9 @@ import java.io.File;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -204,6 +206,65 @@ class CorrelatedGroupsSpillTest extends TestHelper {
     } finally {
       database.getConfiguration().setValue(GlobalConfiguration.POSTGRESQL_TEMPORARY_FILE_LIMIT, 10_240L);
     }
+  }
+
+  /** A middle query that is planned again for each value of x, with the groups of the query inside it each time. */
+  @Test
+  void theGroupsOfAPlanThatIsThrownAwayAreClosed() {
+    database.command("postgresql", "CREATE TABLE t (x integer, k integer)").close();
+    database.transaction(() -> {
+      for (int i = 0; i < 24; i++)
+        database.command("postgresql", "INSERT INTO t VALUES ($1, $2)", i % 6, i).close();
+    });
+    for (final String end : new String[] { " LIMIT 1", "" }) {
+      final String sql = "SELECT o.i, (SELECT sum((SELECT count(*) FROM g WHERE g.k = t.k)) FROM t WHERE t.x = o.i" + end
+          + ") FROM o WHERE o.i < 6";
+      final Run large = run(sql, LARGE);
+      final Run small = run(sql, SMALL);
+      assertThat(small.rows).as(sql).hasSize(6).isEqualTo(large.rows);
+      assertThat(small.written).as("wrote files: %s", sql).isPositive();
+      assertThat(small.openAfter).as("files open after %s", sql).isZero();
+      assertNoFiles();
+    }
+  }
+
+  /** The groups leave half of what is left of the limit, so a sort after them has room for its files. */
+  @Test
+  void theGroupsLeaveALaterSortItsShareOfTheLimit() {
+    database.transaction(() -> {
+      for (int i = 0; i < 20_000; i++)
+        database.command("postgresql", "INSERT INTO g (k, s, v) VALUES ($1, $2, $3)", 10_000 + i, "y".repeat(40) + i, i).close();
+    });
+    final String sorted = "SELECT * FROM (SELECT o.i, repeat('x', 1000) || o.i AS w%s FROM o WHERE o.i < 600 ORDER BY w) z";
+    final String sql = sorted.formatted(", (SELECT max(s) FROM g WHERE g.k = o.k) AS m");
+    final Run large = run(sql, LARGE);
+    final long all = run(sql, SMALL).written;
+    final Run alone = run(sorted.formatted(""), SMALL);
+    final long sort = alone.written;
+    assertThat(sort).isGreaterThan(1024L * 1024);
+    // room for the groups, and not for the groups and all of the sort
+    final long limit = (all - 1) / (1024 * 1024);
+    assertThat(limit * 1024 * 1024).isBetween(all - sort, all);
+    database.getConfiguration().setValue(GlobalConfiguration.POSTGRESQL_TEMPORARY_FILE_LIMIT, limit);
+    try {
+      final Run limited = run(sql, SMALL);
+      assertThat(limited.rows).isEqualTo(large.rows);
+      // the groups were given up, and only the rows of the derived table are still in a file
+      assertThat(limited.read).isGreaterThan(10L * ROWS);
+      assertThat(limited.openAfter).isEqualTo(alone.openAfter);
+      assertNoFiles();
+    } finally {
+      database.getConfiguration().setValue(GlobalConfiguration.POSTGRESQL_TEMPORARY_FILE_LIMIT, 10_240L);
+    }
+  }
+
+  @Test
+  void keysOfTwoNumbersRarelyShareAHash() {
+    final Set<Integer> hashes = new HashSet<>();
+    for (int a = 0; a < 300; a++)
+      for (int b = 0; b < 300; b++)
+        hashes.add(GroupStore.hashOf(List.of(a, b)));
+    assertThat(hashes).hasSizeGreaterThan(300 * 300 * 99 / 100);
   }
 
   @Test

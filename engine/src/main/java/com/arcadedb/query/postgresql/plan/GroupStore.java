@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.postgresql.plan;
 
+import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.postgresql.eval.TemporaryFiles;
 import com.arcadedb.query.postgresql.plan.join.BuildMemory;
 import com.arcadedb.query.postgresql.plan.join.RowFile;
@@ -36,6 +37,9 @@ import java.util.Map;
  * map. When they do not, all of them go to one temporary file, sorted by the hash of the key, and memory keeps for each block of
  * the file where it starts and the hash of its last row: a lookup reads the block that can hold its key, and the next ones only
  * while they can go on with the same hash. Add all groups, {@link #finish()}, then {@link #get}. One thread at a time.
+ *
+ * <p>The groups can be given up, so their files take at most half of what is left of the limit of the temporary files when they
+ * start: a sort or a join of the same statement still has the other half.
  */
 final class GroupStore implements AutoCloseable {
   /** A block of the file ends at this many rows, or at this many estimated bytes, fewer under a small cap. */
@@ -57,6 +61,8 @@ final class GroupStore implements AutoCloseable {
   /** What {@link TemporaryFiles#capOfWrittenRows()} said before the groups were written, while {@link #writing}. */
   private long                 writtenCap;
   private boolean              writing;
+  /** The bytes that the files of the groups may still take. */
+  private long                 allowance;
   /** The offset of each block, and after the last one the end of the file. */
   private long[]               starts;
   private int[]                lastHashes;
@@ -80,9 +86,12 @@ final class GroupStore implements AutoCloseable {
   /**
    * Keeps the group of a key: {@code row} holds the values of the key as the subquery gave them, then the aggregates.
    *
-   * @throws com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException when neither the memory nor a file can keep it
+   * @throws PostgreSQLEvaluationException when neither the memory nor a file can keep it, or the files would take too much
    */
   void add(final List<Object> key, final Object[] row) {
+    // two groups of one key: they will not be looked up, so no more of them is kept
+    if (duplicate)
+      return;
     if (map != null) {
       if (memory.tryCharge(row, 0)) {
         if (map.put(key, Collections.singletonList(Arrays.copyOfRange(row, keys, row.length))) != null)
@@ -99,6 +108,8 @@ final class GroupStore implements AutoCloseable {
       memory.refuse();
     writtenCap = files.capOfWrittenRows();
     writing = true;
+    final long remaining = files.remaining();
+    allowance = remaining == Long.MAX_VALUE ? remaining : remaining / 2;
     sort = new ExternalSort(files, newMemory(), BY_HASH, Long.MAX_VALUE);
     for (final Iterator<Map.Entry<List<Object>, List<Object[]>>> held = map.entrySet().iterator(); held.hasNext(); ) {
       final Map.Entry<List<Object>, List<Object[]>> group = held.next();
@@ -112,11 +123,42 @@ final class GroupStore implements AutoCloseable {
   /** Gives the sort the row of the file for a group whose aggregates start at {@code from}. */
   private void write(final List<Object> key, final Object[] row, final int from) {
     final Object[] stored = new Object[1 + keys + row.length - from];
-    stored[0] = key.hashCode();
+    stored[0] = hashOf(key);
     for (int i = 0; i < keys; i++)
       stored[1 + i] = key.get(i);
     System.arraycopy(row, from, stored, 1 + keys, row.length - from);
-    sort.add(stored);
+    allowed(() -> sort.add(stored));
+  }
+
+  /** Writes files of the groups, which count against what they may still take. */
+  private void allowed(final Runnable work) {
+    final long before = files.written();
+    files.allow(allowance);
+    try {
+      work.run();
+    } finally {
+      files.allow(Long.MAX_VALUE);
+      if (allowance != Long.MAX_VALUE)
+        allowance -= files.written() - before;
+    }
+  }
+
+  /**
+   * The hash that the file is sorted by. {@link List#hashCode()} gives one value to many pairs of numbers, {@code (a, b)} and
+   * {@code (a + 1, b - 31)} for one, so the bits of each value are mixed first (the finaliser of MurmurHash3).
+   */
+  static int hashOf(final List<Object> key) {
+    int hash = 0;
+    for (final Object value : key) {
+      int mixed = value.hashCode();
+      mixed ^= mixed >>> 16;
+      mixed *= 0x85ebca6b;
+      mixed ^= mixed >>> 13;
+      mixed *= 0xc2b2ae35;
+      mixed ^= mixed >>> 16;
+      hash = 31 * hash + mixed;
+    }
+    return hash;
   }
 
   private BuildMemory newMemory() {
@@ -126,7 +168,7 @@ final class GroupStore implements AutoCloseable {
   /** Whether the groups can be looked up: not when two of them have one key. */
   boolean finish() {
     if (map == null && !duplicate)
-      writeBlocks();
+      allowed(this::writeBlocks);
     return !duplicate;
   }
 
@@ -199,7 +241,7 @@ final class GroupStore implements AutoCloseable {
   List<Object[]> get(final List<Object> key) {
     if (map != null)
       return map.get(key);
-    final int hash = key.hashCode();
+    final int hash = hashOf(key);
     // the first block whose last hash is not below that of the key
     int low = 0;
     for (int high = blocks; low < high; ) {

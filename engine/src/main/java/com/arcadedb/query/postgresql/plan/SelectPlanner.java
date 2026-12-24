@@ -139,6 +139,8 @@ public class SelectPlanner {
     int[]                                                scope;
     /** The kept rows of the derived tables, views, and {@code WITH} queries, which can be in files. */
     final List<MaterializedSource.Materialization>       sources    = new ArrayList<>();
+    /** The groups of the correlated aggregates that were planned, which can be in files. */
+    final List<CorrelatedGroups>                         groups     = new ArrayList<>();
     /** The records that the tables of this statement have made rows of: what the runs of a correlated subquery have cost. */
     final RowCounter                                     rowsRead   = new RowCounter();
     /** Whether the query being planned counts the pairs of rows of its joins in {@link #rowsRead}, under a limit. */
@@ -830,8 +832,10 @@ public class SelectPlanner {
     markIfReadingARound(holder, roundReads);
     final CorrelatedGroups groups = grouping && query instanceof SelectStatement select
         ? new CorrelatedGroups(select, outer, discovery) : null;
-    if (groups != null)
+    if (groups != null) {
       holder.onReset(groups::forget);
+      reads.groups.add(groups);
+    }
     return new SubqueryPlanner.CorrelatedRows() {
       @Override
       public List<PgType> types() {
@@ -863,13 +867,8 @@ public class SelectPlanner {
           rows = groups.rows(outerRow);
         if (rows == null) {
           final long read = reads.rowsRead.rows();
-          final int planned = reads.sources.size();
-          final QueryPlan plan = inside(discovery.bind(outerRow)).planQuery(query, false);
-          rows = materialization(plan, "a correlated subquery").rows();
-          // the derived tables inside this plan are not read again, and their files must not add up over the outer rows
-          final List<MaterializedSource.Materialization> made = reads.sources.subList(planned, reads.sources.size());
-          made.forEach(MaterializedSource.Materialization::release);
-          made.clear();
+          rows = thrownAway(() -> materialization(inside(discovery.bind(outerRow)).planQuery(query, false),
+              "a correlated subquery").rows());
           if (groups != null)
             groups.ran(reads.rowsRead.rows() - read);
           answers.put(key, rows);
@@ -877,6 +876,26 @@ public class SelectPlanner {
         return rows;
       }
     };
+  }
+
+  /**
+   * Runs a query that is planned, run, and then thrown away. What its plans keep goes with them, since nothing reads it again and
+   * the files must not add up over the outer rows: the rows of derived tables, and the groups of correlated aggregates
+   * (fork issue #731).
+   */
+  private <T> T thrownAway(final Supplier<T> work) {
+    final int sources = reads.sources.size();
+    final int groups = reads.groups.size();
+    try {
+      return work.get();
+    } finally {
+      final List<MaterializedSource.Materialization> made = reads.sources.subList(sources, reads.sources.size());
+      made.forEach(MaterializedSource.Materialization::release);
+      made.clear();
+      final List<CorrelatedGroups> grouped = reads.groups.subList(groups, reads.groups.size());
+      grouped.forEach(CorrelatedGroups::drop);
+      grouped.clear();
+    }
   }
 
   /**
@@ -1373,10 +1392,10 @@ public class SelectPlanner {
             pass = passRows();
           if (never || spent < pass)
             return null;
-          bounded(() -> {
+          bounded(() -> thrownAway(() -> {
             build();
             return null;
-          });
+          }));
           if (groups == null)
             return null;
         }
@@ -1572,8 +1591,8 @@ public class SelectPlanner {
     private List<Object[]> emptyAnswer() {
       if (emptyAnswer == null)
         // under the budget too: the tables of a WHERE false can still be joined to each other
-        emptyAnswer = bounded(
-            () -> materialization(inside(discovery.fresh()).planQuery(noInput, false), "a correlated subquery").rows());
+        emptyAnswer = bounded(() -> thrownAway(
+            () -> materialization(inside(discovery.fresh()).planQuery(noInput, false), "a correlated subquery").rows()));
       return emptyAnswer;
     }
   }
