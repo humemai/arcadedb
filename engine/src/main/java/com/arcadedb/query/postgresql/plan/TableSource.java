@@ -50,6 +50,7 @@ import com.arcadedb.query.postgresql.eval.EnumValue;
 import com.arcadedb.query.postgresql.eval.Evaluable;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
+import com.arcadedb.query.postgresql.plan.join.BuildMemory;
 import com.arcadedb.query.postgresql.plan.join.RowCounter;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.ParallelRecordScan;
@@ -876,35 +877,30 @@ public final class TableSource implements RelationSource {
       if (bucket.getFileId() <= 0 || hasReadListeners(bucket))
         return null;
 
-    // the plain properties of the columns that a row holds; the other columns are read by this thread
-    final BitSet wanted = new BitSet();
-    for (final int column : rowSet.columns)
-      wanted.set(column);
-    if (scanFilter != null)
-      for (final int column : filterColumns)
-        wanted.set(column);
-    for (int i = wanted.nextSetBit(0); i >= 0; i = wanted.nextSetBit(i + 1))
-      if (catalogColumns.get(i).kind() != Column.Kind.PROPERTY || catalogColumns.get(i).endKey() != null)
-        wanted.clear(i);
-    final int[] plain = wanted.stream().toArray();
-
     final boolean filtersOnWorkers = scanFilter != null && scanFilter.isPure() && IntStream.of(filterColumns).allMatch(this::isPlainValue);
+    // a worker reads what the filter needs first, and the rest of the row only for a record that it keeps
+    final int[] first = properties(scanFilter == null ? rowSet : filterSet, filtersOnWorkers || scanFilter == null ? null : restSet);
+    final int[] rest = filtersOnWorkers ? properties(restSet, null) : null;
     final long readTimeout = ((DatabaseInternal) database).getReadTimeout();
     final long deadline = readTimeout > 0 ? System.currentTimeMillis() + readTimeout : 0;
     final BasicCommandContext context = new BasicCommandContext();
     context.setDatabase((DatabaseInternal) database);
     final ParallelRecordScan scan = ParallelRecordScan.plan(context, table.name(), !only, () -> {
-      // one for each unit of the scan: neither is thread safe
-      final ColumnSet set = new ColumnSet(plain);
+      // one for each unit of the scan: none of them is thread safe
+      final ColumnSet firstSet = new ColumnSet(first);
+      final ColumnSet otherSet = filtersOnWorkers ? new ColumnSet(rest) : null;
       final Object[] tried = filtersOnWorkers ? new Object[types.length] : null;
       return (record, workerContext) -> {
-        final Object[] values = deserialize((Document) record, set);
+        final Object[] values = new Object[types.length];
+        if (!deserialize((Document) record, firstSet, values))
+          return new ScannedRow((Document) record, null);
         // an interrupted worker hands every record on, so that the hand-off stops it; and past the read timeout too, so that the
         // consumer is reached, which checks it
-        if (tried != null && values != null && !Thread.currentThread().isInterrupted()
+        if (tried != null && !Thread.currentThread().isInterrupted()
             && (deadline <= 0 || System.currentTimeMillis() <= deadline) && rejects(values, tried))
           return null;
-        return new ScannedRow((Document) record, values);
+        final boolean complete = otherSet == null || deserialize((Document) record, otherSet, values);
+        return new ScannedRow((Document) record, complete ? values : null);
       };
     });
     if (scan == null)
@@ -1003,14 +999,19 @@ public final class TableSource implements RelationSource {
     }
   }
 
+  /** The columns of both sets that are a property of the record: the workers read these, and the consumer all others. */
+  private int[] properties(final ColumnSet set, final ColumnSet more) {
+    return IntStream.concat(IntStream.of(set.columns), more == null ? IntStream.empty() : IntStream.of(more.columns))
+        .filter(i -> catalogColumns.get(i).kind() == Column.Kind.PROPERTY && catalogColumns.get(i).endKey() == null).toArray();
+  }
+
   /**
-   * On a worker: what the record holds under the properties of {@code set}, each at the position of its column in a row, or
-   * {@code null} when that fails. The consumer then reads the record as a sequential scan does, and raises the error there, only
-   * for a row and a column that the statement reaches.
+   * On a worker: puts what the record holds under the properties of {@code set} into {@code values}, each at the position of its
+   * column in a row, and answers false when that fails. The consumer then reads the record as a sequential scan does, and raises
+   * the error there, only for a row and a column that the statement reaches.
    */
-  private Object[] deserialize(final Document record, final ColumnSet set) {
+  private boolean deserialize(final Document record, final ColumnSet set, final Object[] values) {
     try {
-      final Object[] values = new Object[types.length];
       final Binary located = record instanceof ImmutableDocument stored ? set.locate(stored) : null;
       for (int c = 0; c < set.columns.length; c++) {
         final int i = set.columns[c];
@@ -1023,9 +1024,9 @@ public final class TableSource implements RelationSource {
           values[i] = position < 0 ? null : ((ImmutableDocument) record).getPropertyAt(located, property, position, null);
         }
       }
-      return values;
+      return true;
     } catch (final RuntimeException e) {
-      return null;
+      return false;
     }
   }
 
@@ -1045,7 +1046,7 @@ public final class TableSource implements RelationSource {
     columnsRead += set.columns.length;
   }
 
-  /** A record on its way from a worker to the consumer. The engine counts the bytes of its record against its read-ahead. */
+  /** A record on its way from a worker to the consumer. The engine counts its bytes against the read-ahead of the scan. */
   private static final class ScannedRow extends ResultInternal {
     private final Document record;
     private final Object[] values;
@@ -1054,6 +1055,11 @@ public final class TableSource implements RelationSource {
       super(record);
       this.record = record;
       this.values = values;
+    }
+
+    @Override
+    protected long bytesBesidesElement() {
+      return values == null ? 0L : BuildMemory.sizeOf(values);
     }
   }
 
