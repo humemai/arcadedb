@@ -23,6 +23,7 @@ import com.arcadedb.query.postgresql.ast.Expression;
 import com.arcadedb.query.postgresql.eval.Evaluable;
 import com.arcadedb.query.postgresql.eval.SemiJoin;
 import com.arcadedb.query.postgresql.plan.RelationSource;
+import com.arcadedb.query.postgresql.plan.TableSource;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -43,6 +44,10 @@ public final class FilteredSource implements RelationSource {
   private final Collection<String> relations;
   private final List<Expression>   terms;
   private final long           estimatedRows;
+  /** The table when its scan tests the first terms of the condition, {@code null} for a source that gives all its rows. */
+  private final TableSource    scan;
+  /** What is left of the condition for the rows of {@link #scan}, {@code null} for nothing. */
+  private final Evaluable      rest;
 
   /**
    * @param relations the relation names the condition is pushed to, for the plan line
@@ -50,6 +55,18 @@ public final class FilteredSource implements RelationSource {
    */
   FilteredSource(final RelationSource inner, final Evaluable condition, final Collection<String> relations,
       final List<Expression> terms, final long estimatedRows) {
+    this(inner, condition, relations, terms, estimatedRows, null, null);
+  }
+
+  /**
+   * @param scan {@code inner} with a part of the condition as the filter of its scan, which the threads of a parallel scan can test (fork
+   *             issue #771)
+   * @param rest the other part, {@code null} for none
+   */
+  FilteredSource(final RelationSource inner, final Evaluable condition, final Collection<String> relations,
+      final List<Expression> terms, final long estimatedRows, final TableSource scan, final Evaluable rest) {
+    this.scan = scan;
+    this.rest = rest;
     this.inner = inner;
     this.condition = condition;
     this.relations = relations;
@@ -67,6 +84,15 @@ public final class FilteredSource implements RelationSource {
 
   long estimatedRows() {
     return estimatedRows;
+  }
+
+  /** The table with the terms that its scan tests, {@code null} when it tests none, and what is left for its rows (for the tests). */
+  TableSource scan() {
+    return scan;
+  }
+
+  Evaluable rest() {
+    return rest;
   }
 
   @Override
@@ -116,6 +142,10 @@ public final class FilteredSource implements RelationSource {
 
   @Override
   public Iterator<Object[]> open() {
-    return condition.isNeverTrue() ? Collections.emptyIterator() : SemiJoin.filtered(inner.open(), condition);
+    if (condition.isNeverTrue())
+      return Collections.emptyIterator();
+    if (scan == null)
+      return SemiJoin.filtered(inner.open(), condition);
+    return rest == null ? scan.open() : SemiJoin.filtered(scan.open(), rest);
   }
 }
