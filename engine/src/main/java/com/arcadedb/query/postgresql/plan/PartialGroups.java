@@ -110,12 +110,6 @@ final class PartialGroups {
     }
   }
 
-  /** The groups of the part that a worker reads, and what they are estimated to hold. */
-  private static final class Groups {
-    private final Map<List<Object>, Group> byKey = new LinkedHashMap<>();
-    private long                           bytes;
-  }
-
   /** The groups of a part that go to one slice, in the order of their first rows, and what they are estimated to hold. */
   private static final class Chunk {
     private final List<List<Object>> keys   = new ArrayList<>();
@@ -153,7 +147,6 @@ final class PartialGroups {
   private volatile boolean      givenUp;
   private volatile long         longestWait = LONGEST_WAIT;
   private volatile long         deadline;
-  private volatile boolean      isFewWorkers = true;
 
   PartialGroups(final Evaluable[] keys, final List<AggregateSpec> specs, final long capBytes, final TemporaryFiles files) {
     this.keys = keys;
@@ -166,11 +159,9 @@ final class PartialGroups {
   }
 
   /**
-   * @param workers  how many there will be
    * @param deadline when the statement is out of time, in milliseconds since the epoch, 0 for never
    */
-  void begin(final int workers, final long deadline) {
-    this.isFewWorkers = workers < ENOUGH_WORKERS;
+  void until(final long deadline) {
     this.deadline = deadline;
   }
 
@@ -205,7 +196,8 @@ final class PartialGroups {
   final class Worker implements ParallelRecordScan.UnitAware, Consumer<Object[]> {
     /** The part that the worker reads, or one after the last when it is done. It is done with every part before it. */
     private volatile int part = -1;
-    private Groups       groups;
+    /** The groups of the part, {@code null} before its first row. */
+    private Map<List<Object>, Group> groups;
     private Group        only;
     private long         rows;
     /** The groups that this worker made, the same one again for each part. */
@@ -241,11 +233,12 @@ final class PartialGroups {
       if (number != part)
         nextUnit(number);
       if (groups == null)
-        groups = new Groups();
+        groups = new LinkedHashMap<>();
       // one row of the table can come here many times, below joins
       if ((rows & CHECKED_ROWS - 1) == 0 && isStopped())
         throw giveUp();
-      if (++rows == FIRST_ROWS && made > FIRST_ROWS / ROWS_PER_GROUP && scanned <= FIRST_SCANNED && mayStop && isFewWorkers)
+      if (++rows == FIRST_ROWS && made > FIRST_ROWS / ROWS_PER_GROUP && scanned <= FIRST_SCANNED && mayStop
+          && workers.size() < ENOUGH_WORKERS)
         throw giveUp();
       try {
         final Group group = keys.length == 0 ? theOnly() : groupOf(row);
@@ -273,7 +266,7 @@ final class PartialGroups {
       final Chunk[] chunks = new Chunk[slices.length];
       long kept = 0;
       long number = (long) part << 32;
-      for (final Map.Entry<List<Object>, Group> entry : groups.byKey.entrySet()) {
+      for (final Map.Entry<List<Object>, Group> entry : groups.entrySet()) {
         final Group group = entry.getValue();
         group.first = number++;
         final int slice = slices.length == 1 ? 0 : SplitFiles.fileOf(entry.getKey(), 0);
@@ -288,7 +281,7 @@ final class PartialGroups {
         chunk.bytes += sizeOf(group.values) + keptHere;
       }
       if (kept > 0)
-        chargePart(part, groups, kept);
+        chargePart(part, kept);
       for (int i = 0; i < chunks.length; i++)
         if (chunks[i] != null)
           slices[i].finished.put(part, chunks[i]);
@@ -298,8 +291,8 @@ final class PartialGroups {
     private Group theOnly() {
       if (only == null) {
         only = newGroup(new Object[0]);
-        chargePart(part, groups, sizeOf(only.values));
-        groups.byKey.put(List.of(), only);
+        chargePart(part, sizeOf(only.values));
+        groups.put(List.of(), only);
       }
       return only;
     }
@@ -309,11 +302,11 @@ final class PartialGroups {
       for (int i = 0; i < values.length; i++)
         values[i] = keys[i].eval(row);
       final List<Object> key = SelectPlan.distinctKey(values, values.length);
-      Group group = groups.byKey.get(key);
+      Group group = groups.get(key);
       if (group == null) {
-        chargePart(part, groups, sizeOf(values));
+        chargePart(part, sizeOf(values));
         group = newGroup(values);
-        groups.byKey.put(key, group);
+        groups.put(key, group);
         ++made;
       }
       return group;
@@ -330,8 +323,7 @@ final class PartialGroups {
    * {@link #charge} for the part that a worker reads. When three quarters of the memory are full, also of parts that wait for the first
    * one, the worker waits too. The one that reads the first part goes on, up to a quarter over the cap.
    */
-  private void chargePart(final int part, final Groups to, final long more) {
-    to.bytes += more;
+  private void chargePart(final int part, final long more) {
     final long now = bytes.addAndGet(more);
     if (!mayWrite()) {
       if (now > capBytes)
@@ -412,7 +404,9 @@ final class PartialGroups {
       if (!wait) {
         if (slice.finished.isEmpty() || !slice.merging.tryLock())
           continue;
-      } else
+      } else if (slice.finished.isEmpty() && !slice.merging.isLocked())
+        continue;
+      else
         slice.merging.lock();
       try {
         mergeBefore(slice, end);
@@ -592,8 +586,11 @@ final class PartialGroups {
     }
 
     private void add(final Iterator<Group> groups) {
-      if (groups.hasNext())
-        left.add(new Left(groups.next(), groups));
+      if (!groups.hasNext())
+        return;
+      left.add(new Left(groups.next(), groups));
+      // a group is not held once its row is out: the groups of the files come after these
+      groups.remove();
     }
 
     @Override

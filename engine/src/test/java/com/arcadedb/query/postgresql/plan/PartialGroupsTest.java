@@ -109,7 +109,6 @@ class PartialGroupsTest {
     final int parts = 200;
     final int size = 1_000;
     final PartialGroups groups = new PartialGroups(BY_FIRST, List.of(max()), 256 * 1024 * 1024, null);
-    groups.begin(8, 0);
     final AtomicInteger next = new AtomicInteger();
     try (final ExecutorService threads = Executors.newFixedThreadPool(8)) {
       final List<Future<?>> runs = new ArrayList<>();
