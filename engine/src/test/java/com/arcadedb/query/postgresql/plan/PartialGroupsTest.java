@@ -98,6 +98,18 @@ class PartialGroupsTest {
     }
   }
 
+  /** As when one thread groups: the client gets the error, and no row before it. */
+  @Test
+  void anErrorInHavingComesBeforeTheFirstRow() {
+    final PartialGroups groups = new PartialGroups(BY_FIRST, List.of(max()), 1024 * 1024, null);
+    final PartialGroups.Worker worker = groups.newWorker();
+    for (int i = 0; i < 100; i++)
+      worker.add(0, new Object[] { i, "a" });
+    groups.finish();
+    final Evaluable having = new Evaluable.Node(PgType.BOOL, row -> 10 / (99 - (Integer) row[0]) >= 0);
+    assertThatThrownBy(() -> groups.rows(having)).isInstanceOf(ArithmeticException.class);
+  }
+
   /** The largest value of each part is kept until the parts are put together, without a GROUP BY too. */
   @Test
   void largeValuesCount() {

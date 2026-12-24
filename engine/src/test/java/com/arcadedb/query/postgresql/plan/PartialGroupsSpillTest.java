@@ -33,8 +33,13 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.IntStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -128,6 +133,67 @@ class PartialGroupsSpillTest extends TestHelper {
       assertThat(files.written()).isPositive();
       assertThat(rows).hasSize(2_000);
       assertThat(rows).contains(new Object[] { BigDecimal.ZERO, 5L }, new Object[] { BigDecimal.TEN, 4L });
+    }
+  }
+
+  /** Many threads put many groups together, in the order of the first row of each. */
+  @Test
+  void manyWorkersDoNotGiveUpWhenThereAreManyGroups() throws Exception {
+    final int parts = 200;
+    final int size = 1_000;
+    final TemporaryFiles files = new TemporaryFiles(database);
+    final PartialGroups groups = new PartialGroups(new Evaluable[] { KEY }, SPECS.subList(SPECS.size() - 1, SPECS.size()), 256 * 1024 * 1024, files);
+    final AtomicInteger next = new AtomicInteger();
+    try (final ExecutorService threads = Executors.newFixedThreadPool(8)) {
+      final List<Future<?>> runs = new ArrayList<>();
+      for (int w = 0; w < 8; w++) {
+        final PartialGroups.Worker worker = groups.newWorker();
+        runs.add(threads.submit(() -> {
+          for (int part; (part = next.getAndIncrement()) < parts; ) {
+            worker.nextUnit(part);
+            // half of the keys of a part are those of the one before it
+            for (int i = 0; i < size; i++)
+              worker.accept(new Object[] { BigDecimal.valueOf(part * size / 2 + i), "text " + part });
+          }
+          worker.nextUnit(parts);
+        }));
+      }
+      for (final Future<?> run : runs)
+        run.get(1, TimeUnit.MINUTES);
+      assertThat(groups.finish(tasks -> tasks.stream().map(threads::submit).toList().forEach(task -> {
+        try {
+          task.get(1, TimeUnit.MINUTES);
+        } catch (final Exception e) {
+          throw new IllegalStateException(e);
+        }
+      }))).isEqualTo((long) parts * size);
+    }
+    final List<Object[]> rows = new ArrayList<>();
+    groups.rows(null).forEachRemaining(rows::add);
+    assertThat(files.written()).isZero();
+    files.close();
+    assertThat(rows).hasSize((parts + 1) * size / 2);
+    for (int i = 0; i < rows.size(); i++)
+      assertThat(rows.get(i)[0]).isEqualTo(BigDecimal.valueOf(i));
+    // the largest text of the two parts that a key is in
+    assertThat(rows.get(4_999)[1]).isEqualTo("text 9");
+    assertThat(rows.get(5_000)[1]).isEqualTo("text 9");
+  }
+
+  /** The rows of an outer join without a partner come after those of all workers: their groups go to files like the others. */
+  @Test
+  void theLastRowsAreGroupedInFilesToo() {
+    try (final TemporaryFiles files = new TemporaryFiles(database)) {
+      final PartialGroups groups = new PartialGroups(new Evaluable[] { KEY }, SPECS.subList(0, 1), 8_000_000, files);
+      final PartialGroups.Worker worker = groups.newWorker();
+      worker.add(0, new Object[] { BigDecimal.ZERO, "a" });
+      worker.nextUnit(1);
+      groups.addLast(IntStream.range(0, 100_000).mapToObj(i -> new Object[] { BigDecimal.valueOf(i), "b" }).iterator());
+      assertThat(groups.finish()).isEqualTo(100_001);
+      final List<Object[]> rows = new ArrayList<>();
+      groups.rows(null).forEachRemaining(rows::add);
+      assertThat(files.written()).isPositive();
+      assertThat(rows).hasSize(100_000).contains(new Object[] { BigDecimal.ZERO, 2L });
     }
   }
 

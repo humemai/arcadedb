@@ -92,8 +92,8 @@ class JoinsOnTheWorkersTest extends TestHelper {
         // 5,700 rows of each row of fact are too many for a worker to keep, but not to group
         { "SELECT f.id, m.id, n.id FROM fact f JOIN many m ON m.k = f.m JOIN many n ON n.n = m.n WHERE f.id % 5000 = 0", false },
         { "SELECT n.n, count(*) FROM fact f JOIN many m ON m.k = f.m JOIN many n ON n.n = m.n WHERE f.id % 5000 = 0 GROUP BY n.n", true },
-        // more than one group for each two rows: the workers give up, and the rows are read again
-        { "SELECT d.id, f.id, m.id, count(*) FROM fact f JOIN many m ON m.k = f.m RIGHT JOIN dim d ON f.k = d.id GROUP BY 1, 2, 3", false },
+        // 20,000 groups, but not one for each two rows, where a few workers give up
+        { "SELECT f.id / 3, count(d.id), count(*) FROM fact f RIGHT JOIN dim d ON f.k = d.id GROUP BY 1", true },
         // derived tables: one that only computes its rows, and others that need all of them
         { "SELECT r, sum(v), count(*) FROM (SELECT d.region AS r, f.price * 2 AS v FROM fact f JOIN dim d ON f.k = d.id) t GROUP BY r", true },
         { "SELECT v + 1 FROM (SELECT f.price * 2 AS v, f.id FROM fact f JOIN dim d ON f.k = d.id WHERE f.price > d.region) t WHERE v < 9", false },

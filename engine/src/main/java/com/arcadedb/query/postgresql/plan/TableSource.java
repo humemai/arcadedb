@@ -1397,7 +1397,7 @@ public final class TableSource implements RelationSource {
       final Iterator<Object[]> left = RowSteps.leftOf(steps);
       if (left.hasNext())
         parts.addLast(left);
-      parts.finish();
+      parts.finish(tasks -> scan.run(tasks, true));
       rows = parts.scanned();
       done = true;
     } catch (final PartialGroups.GivenUp e) {
