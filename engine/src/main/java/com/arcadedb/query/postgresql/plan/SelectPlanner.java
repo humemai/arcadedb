@@ -29,6 +29,7 @@ import com.arcadedb.query.postgresql.PostgreSQLReferenceException;
 import com.arcadedb.query.postgresql.PostgreSQLSyntaxException;
 import com.arcadedb.query.postgresql.ast.DeleteStatement;
 import com.arcadedb.query.postgresql.ast.Expression;
+import com.arcadedb.query.postgresql.ast.InsertStatement;
 import com.arcadedb.query.postgresql.ast.Name;
 import com.arcadedb.query.postgresql.ast.SelectItem;
 import com.arcadedb.query.postgresql.ast.SelectStatement;
@@ -1850,7 +1851,7 @@ public class SelectPlanner {
         // the rules for an item that reads its own name apply to an item that writes too (fork issue #613)
         if (recursive)
           RecursiveWithCheck.check(definition);
-        part = scoped.writePart(name, statement, changes, recorded);
+        part = scoped.writePart(name, statement, changes, recorded, false);
         cte = scoped.cte(definition, part);
       } else
         cte = scoped.queryCte(definition, scope, recursive);
@@ -1858,22 +1859,26 @@ public class SelectPlanner {
       parts.add(new DataModifyingWith.Part(name, part, cte.rows(), Set.copyOf(recorded.ctes), List.copyOf(recorded.tables)));
     }
     recorded.clear();
+    // the rows that the statement inserted are skipped by their record ids, rows that it changed or removed cannot be matched as
+    // they were before it
+    final boolean onlyInserts = definitions.stream().allMatch(definition -> !(definition.query() instanceof WriteStatement earlier)
+        || earlier instanceof InsertStatement insert && (insert.onConflict() == null || insert.onConflict().doNothing()));
     final QueryPlan body = write == null ? scoped.planQuery(query, false)
-        : scoped.writePart("the statement", write, changes, recorded);
+        : scoped.writePart("the statement", write, changes, recorded, onlyInserts);
     return new DataModifyingWith(parts, body, Set.copyOf(recorded.ctes), List.copyOf(recorded.tables));
   }
 
   /** A write of a statement with a {@code WITH}, planned by this planner, which knows the names before it. */
   private DataModifyingWith.Write writePart(final String name, final WriteStatement statement, final StatementChanges changes,
-      final Reads recorded) {
+      final Reads recorded, final boolean deleteSkipsInserted) {
     final WritePlan plan = new WritePlanner(database, this, parameters, changes).plan(statement);
     final List<Name> target = statement.table().name();
     final Table table = target.size() == 1 ? catalog.table(identifier(target.get(0)))
         : catalog.table(identifier(target.get(0)), identifier(target.get(1)));
-    // UPDATE ... FROM and DELETE ... USING read their target as the first item of a join: that read is the write's own, not a read
-    // of the table
+    // UPDATE ... FROM, and a DELETE ... USING behind a WITH that only inserts, read their target as the first item of a join: that
+    // read is the write's own, not a read of the table
     if (statement instanceof UpdateStatement update && !update.from().isEmpty()
-        || statement instanceof DeleteStatement delete && !delete.using().isEmpty())
+        || deleteSkipsInserted && statement instanceof DeleteStatement delete && !delete.using().isEmpty())
       recorded.tables.remove(table.name());
     return new DataModifyingWith.Write(name, plan, table.name());
   }

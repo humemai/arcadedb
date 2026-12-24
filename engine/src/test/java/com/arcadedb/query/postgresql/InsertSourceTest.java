@@ -278,6 +278,11 @@ class InsertSourceTest {
     check(softly, "SELECT a FROM t ORDER BY a", "[2][5]");
     check(softly, "WITH w AS (INSERT INTO t VALUES (2), (6) RETURNING a) DELETE FROM t USING w WHERE t.a = w.a RETURNING t.a", "[2]");
     check(softly, "SELECT a FROM t ORDER BY a", "[2][5][6]");
+    // PostgreSQL matches the rows as they were: after an UPDATE or a DELETE of them that would be another answer, so it is refused
+    for (final String write : List.of("UPDATE t SET a = 9 WHERE a = 2 RETURNING a", "DELETE FROM t WHERE a = 2 RETURNING a",
+        "INSERT INTO t VALUES (8) RETURNING a), x AS (UPDATE t SET a = 9 WHERE a = 2 RETURNING a"))
+      check(softly, "WITH w AS (" + write + ") DELETE FROM t USING u WHERE t.a = u.a", "0A000");
+    check(softly, "SELECT a FROM t ORDER BY a", "[2][5][6]");
     // a second read of the table stays refused, as does a MERGE, which reads it
     check(softly, "WITH w AS (INSERT INTO t VALUES (7) RETURNING a) DELETE FROM t USING u WHERE t.a = u.a"
         + " AND EXISTS (SELECT 1 FROM t WHERE a = 7)", "0A000");
