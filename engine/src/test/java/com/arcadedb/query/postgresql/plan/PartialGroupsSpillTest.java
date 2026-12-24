@@ -1,0 +1,146 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.query.postgresql.plan;
+
+import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.TestHelper;
+import com.arcadedb.query.postgresql.eval.Evaluable;
+import com.arcadedb.query.postgresql.eval.PgType;
+import com.arcadedb.query.postgresql.eval.TemporaryFiles;
+import com.arcadedb.query.postgresql.plan.SelectPlan.AggregateSpec;
+import org.junit.jupiter.api.Test;
+
+import java.math.BigDecimal;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/**
+ * The groups that the workers of a parallel scan make go to temporary files when they are over the memory cap (fork issue #766). Each
+ * answer is compared with the one for a cap that holds all groups.
+ */
+class PartialGroupsSpillTest extends TestHelper {
+  private static final long       LARGE = 1L << 30;
+  private static final Evaluable  KEY   = new Evaluable.Slot(PgType.NUMERIC, 0);
+  private static final Evaluable  TEXT  = new Evaluable.Slot(PgType.TEXT, 1);
+  private static final Evaluable  VALUE = new Evaluable.Slot(PgType.NUMERIC, 2);
+  private static final List<AggregateSpec> SPECS = List.of(new AggregateSpec("count", PgType.INT8, PgType.TEXT, TEXT, false, null),
+      new AggregateSpec("sum", PgType.NUMERIC, PgType.NUMERIC, VALUE, false, null),
+      new AggregateSpec("avg", PgType.NUMERIC, PgType.NUMERIC, VALUE, false, null),
+      new AggregateSpec("min", PgType.NUMERIC, PgType.NUMERIC, VALUE, false, null),
+      new AggregateSpec("max", PgType.TEXT, PgType.TEXT, TEXT, false, null));
+
+  private record Run(List<String> rows, long written) {
+  }
+
+  /** Three workers read {@code parts} parts in turn, each of {@code size} rows whose keys are met again in later parts. */
+  private Run run(final int parts, final int size, final int keys, final long cap, final Evaluable having) {
+    try (final TemporaryFiles files = new TemporaryFiles(database)) {
+      final PartialGroups groups = new PartialGroups(new Evaluable[] { KEY, TEXT }, SPECS, cap, files);
+      final PartialGroups.Worker[] workers = { groups.newWorker(), groups.newWorker(), groups.newWorker() };
+      for (int part = 0; part < parts; part++)
+        for (int i = 0; i < size; i++) {
+          final int key = (part * size / 4 + i / 4) % keys;
+          // the scale of a key differs between the rows of its group: the answer has that of the first row
+          final BigDecimal number = BigDecimal.valueOf(key).setScale((part + i) % 3);
+          workers[part % 3].add(part, new Object[] { key % 97 == 0 ? null : number, key % 5 == 0 ? null : "t" + key,
+              i % 7 == 0 ? null : BigDecimal.valueOf(part * i, part % 2) });
+        }
+      assertThat(groups.finish()).isEqualTo((long) parts * size);
+      final List<String> rows = new ArrayList<>();
+      groups.rows(having).forEachRemaining(row -> rows.add(Arrays.toString(row)));
+      final long written = files.written();
+      // each file is deleted when it is read
+      assertThat(files.openFiles()).isZero();
+      rows.sort(null);
+      return new Run(rows, written);
+    }
+  }
+
+  @Test
+  void theGroupsOfFilesAreThoseOfTheMemory() {
+    for (final long cap : new long[] { 400_000, 100_000 }) {
+      final Run large = run(300, 40, 2_000, LARGE, null);
+      final Run small = run(300, 40, 2_000, cap, null);
+      assertThat(large.written()).isZero();
+      assertThat(small.written()).as("cap %d", cap).isPositive();
+      assertThat(large.rows()).hasSizeGreaterThan(1_500);
+      assertThat(small.rows()).as("cap %d", cap).isEqualTo(large.rows());
+    }
+  }
+
+  @Test
+  void havingIsTestedOnWholeGroups() {
+    // min(value) = 0: a part of a group can have it when the group has not, and the other way round
+    final Evaluable having = new Evaluable.Node(PgType.BOOL, row -> ((Long) row[2]) > 5 && row[5] != null && ((BigDecimal) row[5]).signum() > 0);
+    final Run large = run(300, 40, 2_000, LARGE, having);
+    assertThat(large.rows()).isNotEmpty().hasSizeLessThan(run(300, 40, 2_000, LARGE, null).rows().size());
+    assertThat(run(300, 40, 2_000, 100_000, having).rows()).isEqualTo(large.rows());
+  }
+
+  /** One worker is slow, and what the others read does not fit until its part is done: they wait for it. */
+  @Test
+  void theWorkersWaitForTheFirstPart() throws Exception {
+    try (final TemporaryFiles files = new TemporaryFiles(database)) {
+      final PartialGroups groups = new PartialGroups(new Evaluable[] { KEY }, SPECS.subList(0, 1), 100_000, files);
+      final PartialGroups.Worker slow = groups.newWorker();
+      final PartialGroups.Worker fast = groups.newWorker();
+      slow.add(0, new Object[] { BigDecimal.ZERO, "a" });
+      final CompletableFuture<Void> reading = CompletableFuture.runAsync(() -> {
+        for (int i = 0; i < 8_000; i++)
+          fast.add(1 + i / 100, new Object[] { BigDecimal.valueOf(i / 4), "b" });
+      });
+      assertThatThrownBy(() -> reading.get(200, TimeUnit.MILLISECONDS)).isInstanceOf(TimeoutException.class);
+      // it takes no other part: that is told too
+      slow.nextUnit(81);
+      reading.get(10, TimeUnit.SECONDS);
+      assertThat(groups.finish()).isEqualTo(8_001);
+      final List<Object[]> rows = new ArrayList<>();
+      groups.rows(null).forEachRemaining(rows::add);
+      assertThat(files.written()).isPositive();
+      assertThat(rows).hasSize(2_000);
+      assertThat(rows.get(0)).containsExactly(BigDecimal.ZERO, 5L);
+    }
+  }
+
+  /** The limit of the files is met by a worker: it gives up, the thread of the statement goes on without this, and no file is left. */
+  @Test
+  void overTheLimitOfTheFilesTheWorkersGiveUp() {
+    database.getConfiguration().setValue(GlobalConfiguration.POSTGRESQL_TEMPORARY_FILE_LIMIT, 1L);
+    try (final TemporaryFiles files = new TemporaryFiles(database)) {
+      final PartialGroups groups = new PartialGroups(new Evaluable[] { KEY, TEXT }, SPECS, 200_000, files);
+      final PartialGroups.Worker worker = groups.newWorker();
+      assertThatThrownBy(() -> {
+        for (int i = 0; i < 1_000_000; i++)
+          worker.add(i / 100, new Object[] { BigDecimal.valueOf(i / 4), "text " + i / 4, BigDecimal.ONE });
+      }).isInstanceOf(PartialGroups.GivenUp.class);
+      groups.discard();
+      assertThat(files.openFiles()).isZero();
+    } finally {
+      database.getConfiguration().setValue(GlobalConfiguration.POSTGRESQL_TEMPORARY_FILE_LIMIT,
+          GlobalConfiguration.POSTGRESQL_TEMPORARY_FILE_LIMIT.getDefValue());
+    }
+  }
+}

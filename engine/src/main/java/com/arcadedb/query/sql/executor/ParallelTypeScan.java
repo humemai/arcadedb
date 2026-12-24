@@ -863,6 +863,8 @@ final class ParallelTypeScan {
       final P partial = partialFactory.apply(workerContext);
       while (true) {
         final int unitIndex = nextUnit.getAndIncrement();
+        if (partial instanceof ParallelRecordScan.UnitAware aware)
+          aware.nextUnit(unitIndex);
         if (unitIndex >= units.size())
           return partial;
 

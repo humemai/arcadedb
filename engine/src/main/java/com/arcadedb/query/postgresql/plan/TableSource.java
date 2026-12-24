@@ -1101,6 +1101,7 @@ public final class TableSource implements RelationSource {
       }, check);
       rows = parts.finish();
     } catch (final PartialGroups.GivenUp e) {
+      parts.discard();
       check.run();
       return false;
     }

@@ -39,7 +39,8 @@ import java.util.logging.Level;
  * memory cap writes rows to. A file is in the directory of the database and is opened with "delete on close", which on Linux and
  * macOS removes its name at once, so a crash leaves nothing either. All the bytes the statement writes count against
  * {@code arcadedb.postgresql.temporaryFileLimit}, also those of a file that is closed again. {@link #close()} closes what is
- * still open. A statement that never writes opens nothing. One statement is one thread: nothing here is synchronized.
+ * still open. A statement that never writes opens nothing. Nothing here is synchronized: one
+ * thread at a time uses it, the one of the statement, or while that waits, a worker that holds the lock of its work.
  */
 public final class TemporaryFiles implements AutoCloseable {
   /** The extension of the files, which no component of the engine has. */
