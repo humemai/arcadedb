@@ -455,8 +455,10 @@ public final class TableSource implements RelationSource {
   private Iterator<Document> readByRange(final boolean kept) {
     final TypeIndex index = rangeIndex(range.column());
     final IndexRange.Rids found = index == null ? null : range.records(index, (long) (rows() * IndexRange.MAX_SHARE * 2));
-    if (found == null)
-      return null;
+    return found == null ? null : recordsOf(found, kept);
+  }
+
+  private Iterator<Document> recordsOf(final IndexRange.Rids found, final boolean kept) {
     final List<Integer> buckets = table.documentType().getBucketIds(!only);
     return new Iterator<>() {
       private Iterator<Record> records = Collections.emptyIterator();
@@ -858,12 +860,24 @@ public final class TableSource implements RelationSource {
     Iterator<Document> records = null;
     if (mayScanInParallel()) {
       openedBefore = true;
-      if (range != null && !workersReadAllFaster())
+      final long readTimeout = ((DatabaseInternal) database).getReadTimeout();
+      final long started = System.currentTimeMillis();
+      boolean grouped = false;
+      if (parts != null && mayGroupInParallel()) {
+        final IndexRange.Rids few = range == null ? null : fewRecords();
+        if (few != null)
+          records = recordsOf(few, false);
+        else if (groupInParallel(parts, readTimeout > 0 ? started + readTimeout : 0))
+          return null;
+        else
+          grouped = true;
+      }
+      if (range != null && records == null)
         records = readByRange(false);
       if (records == null) {
-        if (parts != null && groupInParallel(parts))
-          return null;
-        final Iterator<Object[]> parallel = scanInParallel();
+        // the workers that gave up have used a part of the time
+        final Iterator<Object[]> parallel = scanInParallel(
+            grouped && readTimeout > 0 ? Math.max(1, started + readTimeout - System.currentTimeMillis()) : readTimeout);
         if (parallel != null)
           return parallel;
         records = typeRecords();
@@ -901,9 +915,10 @@ public final class TableSource implements RelationSource {
    * thread, a small type), and when a read event could run, which is not to run on a worker nor for a row nobody asks for. The
    * workers load the records and deserialize their properties, and drop the records that a pure condition on plain values rejects.
    * Everything that depends on the statement or its session, and every error, stays on this thread.
+   *
+   * @param readTimeout in milliseconds, 0 for none
    */
-  private Iterator<Object[]> scanInParallel() {
-    final long readTimeout = ((DatabaseInternal) database).getReadTimeout();
+  private Iterator<Object[]> scanInParallel(final long readTimeout) {
     final BasicCommandContext context = newContext();
     final ParallelRecordScan scan = planParallelScan(context, readTimeout > 0 ? System.currentTimeMillis() + readTimeout : 0);
     if (scan == null)
@@ -968,18 +983,29 @@ public final class TableSource implements RelationSource {
     };
   }
 
-  /**
-   * Whether a parallel scan of the whole table beats the read of the range, which one thread does. The share of the table where the
-   * two meet falls with the workers as it does for {@code sql} (engine issue #8333).
-   */
-  private boolean workersReadAllFaster() {
-    if (!givesWholeRows())
+  /** Whether the workers of a parallel scan can make every row that a grouping needs. */
+  private boolean mayGroupInParallel() {
+    if (rowsRead.isLimited() || !givesWholeRows())
       return false;
     for (final Bucket bucket : table.documentType().getBuckets(!only))
       if (hasReadListeners(bucket))
         return false;
-    final int workers = ParallelRecordScan.plannedWorkers(newContext(), table.documentType().getBucketIds(!only));
-    return workers > 1 && share(range) > IndexRange.MAX_SHARE * 2 / (1 + workers);
+    return workers() > 1;
+  }
+
+  /** How many workers a parallel scan of the table would have, 1 for none. */
+  private int workers() {
+    return ParallelRecordScan.plannedWorkers(newContext(), table.documentType().getBucketIds(!only));
+  }
+
+  /**
+   * The records of the range when one thread reads them sooner than the workers read the whole table, {@code null} otherwise. The
+   * share of the table where the two meet falls with the workers as it does for {@code sql} (engine issue #8333). The entries are
+   * counted, not estimated: the values of a column can be spread unevenly.
+   */
+  private IndexRange.Rids fewRecords() {
+    final TypeIndex index = rangeIndex(range.column());
+    return index == null ? null : range.records(index, (long) (rows() * IndexRange.MAX_SHARE * 2 * 2 / (1 + workers())));
   }
 
   private boolean filtersOnWorkers() {
@@ -1054,11 +1080,7 @@ public final class TableSource implements RelationSource {
    * Lets the workers of a parallel scan group the rows as they read them, and answers false when the rows are to be read one by one:
    * the scan is not parallel, a row can only be made on the thread of the statement, or the workers gave up.
    */
-  private boolean groupInParallel(final PartialGroups parts) {
-    if (rowsRead.isLimited() || !givesWholeRows())
-      return false;
-    final long readTimeout = ((DatabaseInternal) database).getReadTimeout();
-    final long deadline = readTimeout > 0 ? System.currentTimeMillis() + readTimeout : 0;
+  private boolean groupInParallel(final PartialGroups parts, final long deadline) {
     final BasicCommandContext context = newContext();
     final ParallelRecordScan scan = planParallelScan(context, deadline);
     if (scan == null)
@@ -1069,19 +1091,19 @@ public final class TableSource implements RelationSource {
       if (Thread.currentThread().isInterrupted())
         throw new CommandExecutionException("Scan of type '" + table.name() + "' interrupted");
     };
-    final List<PartialGroups.Worker> workers;
+    final long rows;
     try {
-      workers = scan.aggregate(context, workerContext -> parts.new Worker(), (worker, row, position, workerContext) -> {
+      scan.aggregate(context, workerContext -> parts.newWorker(), (worker, row, position, workerContext) -> {
         final ScannedRow scanned = (ScannedRow) row;
         if (scanned.record != null)
-          throw new PartialGroups.GivenUp();
+          throw parts.giveUp();
         worker.add((int) (position >>> 32), scanned.values);
       }, check);
+      rows = parts.finish();
     } catch (final PartialGroups.GivenUp e) {
       check.run();
       return false;
     }
-    final long rows = parts.rowsAdded(workers);
     rowsRead.add(rows);
     columnsRead += rows * (scanFilter == null ? rowSet.columns.length : filterSet.columns.length + restSet.columns.length);
     scans.addGrouped();

@@ -1101,6 +1101,11 @@ public final class SelectPlan implements QueryPlan {
 
     Object result();
 
+    /** A value of the input that the state holds, whose size may matter; {@code null} for none. */
+    default Object kept() {
+      return null;
+    }
+
     /** Adds the rows of another state of the same aggregate, which come after the rows of this one. */
     default void merge(final Accumulator later) {
       throw new UnsupportedOperationException();
@@ -1407,6 +1412,11 @@ public final class SelectPlan implements QueryPlan {
     @Override
     public void merge(final Accumulator later) {
       add(((Extreme) later).best);
+    }
+
+    @Override
+    public Object kept() {
+      return best;
     }
 
     @Override

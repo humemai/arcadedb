@@ -269,16 +269,29 @@ class ParallelTableScanTest extends TestHelper {
   @Test
   void aRangeOfAnIndexIsReadByTheWorkersWhenItIsNotSmall() {
     database.getSchema().getType("one").createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "day");
-    final double meeting = IndexRange.MAX_SHARE * 2 / (1 + ParallelScanProducerPool.getInstance().getMaxParallelism());
-    // 900 days, each in as many rows
+    // where the two meet, with the reserve that the read of a range has; 900 days, each in as many rows
+    final double meeting = IndexRange.MAX_SHARE * 2 * 2 / (1 + ParallelScanProducerPool.getInstance().getMaxParallelism());
     final int most = (int) (900 * IndexRange.MAX_SHARE) - 5;
-    for (final int days : new int[] { most, Math.max(1, (int) (900 * meeting) - 1) }) {
+    final boolean sooner = most > 900 * meeting + 1;
+    for (final int days : new int[] { most, Math.max(1, (int) (900 * meeting / 2)) }) {
       final String query = "SELECT k, count(*), sum(n) FROM one WHERE day < DATE '2020-01-01' + " + days + " GROUP BY k";
-      final long before = parallelScans();
+      final long before = groupedScans();
       final List<List<Object>> parallel = rows(query);
-      assertThat(parallelScans() - before).as("parallel scans for %d days", days).isEqualTo(days == most ? 1 : 0);
+      assertThat(groupedScans() - before).as("scans grouped by the workers for %d days", days).isEqualTo(days == most && sooner ? 1 : 0);
       assertThat(sequential(query)).as(query).isNotEmpty().isEqualTo(parallel);
     }
+    // the statement may stop before the range is over
+    final long limited = parallelScans();
+    assertThat(rows("SELECT n FROM one WHERE day < DATE '2020-01-01' + " + most + " LIMIT 5")).hasSize(5);
+    assertThat(parallelScans()).isEqualTo(limited);
+    // two rows far from all others make the range look large: the entries are counted
+    database.transaction(() -> {
+      for (final int year : new int[] { 2060, 2070 })
+        database.newDocument("one").set("n", year).set("k", 1).set("day", LocalDate.of(year, 1, 1)).save();
+    });
+    final long counted = parallelScans();
+    assertThat(rows("SELECT k, count(*) FROM one WHERE day >= DATE '2062-01-01' GROUP BY k")).containsExactly(List.of(1, 1L));
+    assertThat(parallelScans()).isEqualTo(counted);
     // a condition that stays on the thread of the statement leaves it the most of the work: the index is read
     final long before = parallelScans();
     assertThat(rows("SELECT count(*) FROM one WHERE day < DATE '2020-01-01' + " + most + " AND upper(name) <> ''")).hasSize(1);
