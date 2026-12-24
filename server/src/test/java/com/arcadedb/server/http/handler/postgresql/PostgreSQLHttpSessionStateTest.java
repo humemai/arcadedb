@@ -92,6 +92,21 @@ class PostgreSQLHttpSessionStateTest extends BaseGraphServerTest {
       requests.get();
   }
 
+  /** A cursor that is held belongs to the session that declared it, on every thread that serves its requests. */
+  @Test
+  void aHeldCursorIsOfItsSession() throws Exception {
+    final String session = begin();
+    final String other = begin();
+    value(session, "DECLARE c CURSOR WITH HOLD FOR SELECT i::text AS t FROM generate_series(1, 1000) AS i");
+    value(session, "COMMIT");
+    for (int i = 1; i <= REQUESTS; i++) {
+      assertThat(value(session, "FETCH 1 FROM c")).isEqualTo(String.valueOf(i));
+      // an error ends an HTTP session, so the others ask without failing
+      assertThat(value(null, "FETCH 1 FROM c")).contains("cursor \\\"c\\\" does not exist");
+    }
+    assertThat(value(other, "FETCH 1 FROM c")).contains("cursor \\\"c\\\" does not exist");
+  }
+
   /** The value of the column {@code t} of the one row, or the text of the error. */
   private String value(final String session, final String sql) throws Exception {
     final HttpURLConnection connection = open("command", session);

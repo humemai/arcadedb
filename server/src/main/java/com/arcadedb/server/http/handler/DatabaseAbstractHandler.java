@@ -301,7 +301,10 @@ public abstract class DatabaseAbstractHandler extends AbstractServerHttpHandler 
         // A client that goes away while the statement runs terminates it: nobody is left to read the answer (issue #9689)
         disconnectWatch = HttpClientDisconnectWatch.arm(exchange, runningQuery);
       // The next request of this thread is of another session, and the next one of this session may be served by another thread
-      SessionState.enter(activeSession != null ? activeSession.getLanguageState() : new SessionState());
+      if (activeSession == null)
+        SessionState.leave();
+      else
+        SessionState.enter(activeSession.getLanguageState());
       if (activeSession != null) {
         // EXECUTE THE CODE LOCKING THE CURRENT SESSION. THIS AVOIDS USING THE SAME SESSION FROM MULTIPLE THREADS AT THE SAME TIME
         try {

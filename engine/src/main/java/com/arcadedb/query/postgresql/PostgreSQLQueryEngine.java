@@ -427,9 +427,9 @@ public class PostgreSQLQueryEngine implements QueryEngine {
   }
 
   /**
-   * The transaction block of one session ({@link SessionState}) of this database. {@code BEGIN} opens it, and an error inside it fails it: every statement
-   * after that is {@code 25P02} until {@code ROLLBACK} or {@code COMMIT}, and {@code COMMIT} of a failed block is a rollback, as in
-   * PostgreSQL. A block exists only when this language opened the transaction: a transaction that the caller opened with
+   * The transaction block of one session ({@link SessionState}) of this database. {@code BEGIN} opens it, and an error inside it
+   * fails it: every statement after that is {@code 25P02} until {@code ROLLBACK} or {@code COMMIT}, and {@code COMMIT} of a failed
+   * block is a rollback, as in PostgreSQL. A block exists only when this language opened the transaction: a transaction that the caller opened with
    * {@code Database.begin()} is the caller's, and a failed statement in it is taken back by the database and leaves it usable.
    */
   static final class Block {
