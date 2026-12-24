@@ -18,13 +18,11 @@
  */
 package com.arcadedb.database;
 
+import com.arcadedb.engine.MurmurHash;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.ImmutableVertex;
 import com.arcadedb.graph.Vertex;
-
-import java.util.zip.CRC32;
-import java.util.zip.CRC32C;
 
 public abstract class BaseRecord implements Record {
   protected final DatabaseInternal database;
@@ -227,12 +225,7 @@ public abstract class BaseRecord implements Record {
     if (content == null)
       return null;
     final int from = this instanceof Vertex ? ImmutableVertex.PROPERTIES_OFFSET : Binary.BYTE_SERIALIZED_SIZE;
-    final byte[] bytes = content.getContent();
-    final CRC32 high = new CRC32();
-    high.update(bytes, content.getContentBeginOffset() + from, content.size() - from);
-    final CRC32C low = new CRC32C();
-    low.update(bytes, content.getContentBeginOffset() + from, content.size() - from);
-    return high.getValue() << 32 | low.getValue();
+    return MurmurHash.hash64(content.getContent(), content.getContentBeginOffset() + from, content.size() - from, 0);
   }
 
   /** Whether {@link #getBuffer()} holds the content an after-read listener returned instead of the stored image. */

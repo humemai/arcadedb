@@ -265,6 +265,7 @@ class WriteOfAJoinedRowTest extends TestHelper {
     database.transaction(() -> {
       assertThat(rows("UPDATE a SET s = 'y' FROM d WHERE d.id = a.id AND a.id = 1 RETURNING a.*")).containsExactly("1|0|y");
       assertThatThrownBy(() -> rows("UPDATE a SET v = a.nothing FROM d WHERE d.id = a.id")).hasMessageNotContaining("content");
+      assertThatThrownBy(() -> rows("UPDATE a SET v = a.\"\u0000content\" FROM d WHERE d.id = a.id")).isInstanceOf(RuntimeException.class);
     });
   }
 }

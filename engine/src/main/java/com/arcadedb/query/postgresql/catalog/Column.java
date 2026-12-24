@@ -68,8 +68,8 @@ public final class Column {
   public static final String RID        = "rid";
   public static final String SOURCE_ID  = "source_id";
   public static final String TARGET_ID  = "target_id";
-  /** The name of the {@link Kind#CONTENT} column, which no statement writes. */
-  public static final String CONTENT    = "(content of the row)";
+  /** The name of the {@link Kind#CONTENT} column, which no statement can write: PostgreSQL has no such character in a text. */
+  public static final String CONTENT    = "\u0000content";
 
   private final String     name;
   private final ColumnType type;

@@ -1724,7 +1724,7 @@ public final class WritePlanner {
     return null;
   }
 
-  /** The rows of a query of {@code MERGE}. The second value of a row that will be written becomes its record, see {@link #asRead}. */
+  /** The rows of a query of {@code MERGE} that a clause writes. The second value of a row of the table becomes its record, see {@link #asRead}. */
   private static List<Object[]> readRows(final Database db, final SelectPlan plan, final List<Branch> branches, final boolean orphans,
       final MatchedRows kept) {
     final List<Object[]> rows = new ArrayList<>();
@@ -1738,7 +1738,9 @@ public final class WritePlanner {
         for (int i = 0; i < row.length; i++)
           row[i] = result.getProperty(keys.get(i));
         final Branch taken = clauseOf(branches, row, orphans);
-        if (row[0] != null && taken != null && !(taken.when.action() instanceof MergeStatement.DoNothing)) {
+        if (taken == null || taken.when.action() instanceof MergeStatement.DoNothing)
+          continue;
+        if (row[0] != null) {
           final Document record = asRead(db, new RID(row[0].toString()), row[1]);
           row[1] = null;
           kept.keep(record, row);
@@ -1753,8 +1755,6 @@ public final class WritePlanner {
 
   /** What the clause that a row takes does to it; the number of records it inserted, changed, or deleted. */
   private long mergeRow(final Database db, final Table table, final Branch branch, final Object[] row, final Set<RID> affected) {
-    if (branch == null || branch.when.action() instanceof MergeStatement.DoNothing)
-      return 0;
     final MergeStatement.Action action = branch.when.action();
     if (action instanceof MergeStatement.Insert) {
       final Object[] values = mergeValues(branch, row);
