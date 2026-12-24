@@ -162,6 +162,8 @@ public class SelectPlanner {
     final RowCounter                                     rowsRead   = new RowCounter();
     /** What the planner found in samples of large tables: a correlated subquery is planned again for each row around it. */
     final Map<JoinPlanner.Sampled, Double>               shares     = new HashMap<>();
+    /** The shares of a table that its index lookups find, all from samples: {@link #shares} has guesses too. */
+    final Map<JoinPlanner.Sampled, Double>               lookupShares = new HashMap<>();
     /** Whether the query being planned counts the pairs of rows of its joins in {@link #rowsRead}, under a limit. */
     boolean                                              bounded;
     /** Whether the statement writes: a subquery of it then never keeps an answer for keys that nothing asked for yet. */
@@ -2567,7 +2569,7 @@ public class SelectPlanner {
 
   /**
    * Whether the first of two lookups of one table finds fewer rows: they are counted in the indexes, up to a limit, and when both
-   * reach it a sample of a large table decides.
+   * reach it a sample of the table decides.
    *
    * @param termOf the equality on each property
    */
@@ -2582,7 +2584,8 @@ public class SelectPlanner {
       if (rows < limit || others < limit)
         return rows >= 0 && rows < others;
     }
-    if (lookup.rows() < JoinPlanner.SAMPLED_FROM)
+    // under a LIMIT the sample could cost more than the few rows that are read
+    if (stopsEarly)
       return false;
     final double share = sampledShare(lookup, termOf, compiler);
     return share >= 0 && share < sampledShare(other, termOf, compiler);
@@ -2592,7 +2595,7 @@ public class SelectPlanner {
   private double sampledShare(final TableSource lookup, final Map<String, Expression> termOf, final ExpressionCompiler compiler) {
     final List<Expression> terms = lookup.keyColumns().stream().map(column -> termOf.get(column.property())).toList();
     final JoinPlanner.Sampled key = new JoinPlanner.Sampled(lookup.table().name(), lookup.only(), Set.copyOf(terms));
-    final Double known = reads.shares.get(key);
+    final Double known = reads.lookupShares.get(key);
     if (known != null)
       return known;
     final BitSet columns = new BitSet();
@@ -2601,7 +2604,7 @@ public class SelectPlanner {
     final double share = lookup.withScanFilter(
         Evaluable.All.of(terms.stream().map(term -> compiler.compileFilter(term, "WHERE")).toList()), columns).sampledShare();
     if (share >= 0)
-      reads.shares.put(key, share);
+      reads.lookupShares.put(key, share);
     return share;
   }
 

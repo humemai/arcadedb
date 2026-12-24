@@ -246,7 +246,7 @@ public final class JoinPlanner {
   private static final int MAX_COUNTED_ROWS = 256;
 
   /** The rows from which on a table is worth a sample, which reads about 2,000 of them. */
-  public static final long SAMPLED_FROM = 50_000;
+  static final long SAMPLED_FROM = 50_000;
 
   /** The share of the rows that a condition is taken to keep when nothing tells. */
   private static final double GUESSED_SHARE = 0.25;

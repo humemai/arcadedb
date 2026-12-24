@@ -119,7 +119,8 @@ class ConstantFalseReadsNothingTest extends TestHelper {
     // no row is tested, so the division that would fail is not made: i is a value of the outer row
     readBy("SELECT count((SELECT a FROM nothing WHERE 1 / (o.i - 40) > 0)) FROM o", "0");
     // PostgreSQL works from the left: a constant false decides what stands behind it, not what stands before it
-    for (final String condition : new String[] { "1 / 0 = 1", "1 / 0 = 1 AND 1 = 0", "1 / 0 = 1 AND false" })
+    for (final String condition : new String[] { "1 / 0 = 1", "1 / 0 = 1 AND 1 = 0", "1 / 0 = 1 AND false",
+        "abs(1 / 0) = 1 AND false" })
       assertThatThrownBy(() -> readBy("SELECT v FROM g WHERE " + condition), condition)
           .isInstanceOfSatisfying(PostgreSQLEvaluationException.class, e -> assertThat(e.getSqlState()).isEqualTo("22012"));
     assertThat(readBy("SELECT v FROM g WHERE 1 = 0 AND 1 / 0 = 1")).isZero();

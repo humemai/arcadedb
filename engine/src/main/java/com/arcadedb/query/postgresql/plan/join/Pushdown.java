@@ -403,7 +403,7 @@ public final class Pushdown {
     if (expression instanceof Expression.Exists || expression instanceof Expression.InSubquery)
       return SUBQUERY_COST;
     // a constant is computed once
-    if (JoinPlanner.fixed(expression))
+    if (!ExpressionCompiler.readsColumns(expression) && !ReadTwice.callsVolatile(expression))
       return 0;
     int cost = switch (expression) {
       case Expression.BinaryOp op -> op.operator() == Expression.BinaryOperator.AND || op.operator() == Expression.BinaryOperator.OR ? 0 : 1;

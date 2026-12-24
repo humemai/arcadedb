@@ -128,14 +128,14 @@ class OneTableConditionsTest extends TestHelper {
   void ofTwoIndexesThatBothFindManyRowsASampleTellsTheSmallerOne() {
     run("CREATE TABLE big (id integer PRIMARY KEY, status integer, kind integer, customer integer, area integer, town integer)",
         "CREATE INDEX ON big (status, kind)", "CREATE INDEX ON big (customer)", "CREATE INDEX ON big (area, town)",
-        "INSERT INTO big SELECT g, g % 2, g % 2, g % 20, g % 3, g % 3 FROM generate_series(0, 59999) g");
-    // 30,000 rows, 20,000 rows, and 3,000 rows
+        "INSERT INTO big SELECT g, g % 2, g % 2, g % 20, g % 3, g % 3 FROM generate_series(0, 29999) g");
+    // 15,000 rows, 10,000 rows, and 1,500 rows
     final String all = "SELECT count(*) AS id FROM big WHERE status = 1 AND kind = 1 AND area = 2 AND town = 2";
     assertThat(plan(all)).contains("FETCH FROM INDEX big[area, town]");
-    assertThat(column(all)).containsExactly(10_000L);
+    assertThat(column(all)).containsExactly(5_000L);
     assertThat(plan(all + " AND customer = 5")).contains("FETCH FROM INDEX big[customer]");
-    assertThat(column(all + " AND customer = 5")).containsExactly(1_000L);
-    // an index on two columns that is read by its first one, 20,000 rows, before one that is read by both, 30,000 rows
+    assertThat(column(all + " AND customer = 5")).containsExactly(500L);
+    // an index on two columns that is read by its first one, 10,000 rows, before one that is read by both, 15,000 rows
     assertThat(plan("SELECT id FROM big WHERE status = 1 AND kind = 1 AND area = 2")).contains("FETCH FROM INDEX big[area]");
   }
 
