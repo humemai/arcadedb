@@ -1392,7 +1392,7 @@ public enum GlobalConfiguration {
       alone predicts. A row counts for the memory it keeps: the buffer of a multi-page record, the whole page image for a record \
       that fits in its page, once for all the rows of the batch on that page. Once a batch's total bytes reach this bound, the \
       producer stops adding to it early even if under 256 rows, and starts a new one. Every unit of the scan (a range of pages) has a queue of \
-      its own of up to 16 such batches, and the batches queued across all the units of all the parallel scans of the \
+      its own of up to 128 such batches (16 when that pool is disabled), and the batches queued across all the units of all the parallel scans of the \
       JVM are bounded together by arcadedb.queryScanReadAheadMaxRAM (issue #15491), so this is the per-batch slice of \
       that budget, not the whole of it. A batch is also held to its share of that pool: a quarter of it divided by the threads of \
       the scan producer pool, never below 512 KB (issue #15315). 0 or a negative value disables this bound only, and that share still holds: a batch is \
