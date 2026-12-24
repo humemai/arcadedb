@@ -35,6 +35,7 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.stream.IntStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -128,6 +129,23 @@ class PartialGroupsSpillTest extends TestHelper {
       assertThat(files.written()).isPositive();
       assertThat(rows).hasSize(2_000);
       assertThat(rows).contains(new Object[] { BigDecimal.ZERO, 5L }, new Object[] { BigDecimal.TEN, 4L });
+    }
+  }
+
+  /** The rows of an outer join without a partner come after those of all workers: their groups go to files like the others. */
+  @Test
+  void theLastRowsAreGroupedInFilesToo() {
+    try (final TemporaryFiles files = new TemporaryFiles(database)) {
+      final PartialGroups groups = new PartialGroups(new Evaluable[] { KEY }, SPECS.subList(0, 1), 8_000_000, files);
+      final PartialGroups.Worker worker = groups.newWorker();
+      worker.add(0, new Object[] { BigDecimal.ZERO, "a" });
+      worker.nextUnit(1);
+      groups.addLast(IntStream.range(0, 100_000).mapToObj(i -> new Object[] { BigDecimal.valueOf(i), "b" }).iterator());
+      assertThat(groups.finish()).isEqualTo(100_001);
+      final List<Object[]> rows = new ArrayList<>();
+      groups.rows(null).forEachRemaining(rows::add);
+      assertThat(files.written()).isPositive();
+      assertThat(rows).hasSize(100_000).contains(new Object[] { BigDecimal.ZERO, 2L });
     }
   }
 

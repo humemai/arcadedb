@@ -26,6 +26,11 @@ import org.junit.jupiter.api.Test;
 import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -96,6 +101,47 @@ class PartialGroupsTest {
           other.add(i / rowsOfPart, new Object[] { i, "a" });
       }).as("parts of %d rows", rowsOfPart).isInstanceOf(PartialGroups.GivenUp.class);
     }
+  }
+
+  /** Many threads put many groups together, in the order of the first row of each. */
+  @Test
+  void manyWorkersDoNotGiveUpWhenThereAreManyGroups() throws Exception {
+    final int parts = 200;
+    final int size = 1_000;
+    final PartialGroups groups = new PartialGroups(BY_FIRST, List.of(max()), 256 * 1024 * 1024, null);
+    groups.begin(8, 0);
+    final AtomicInteger next = new AtomicInteger();
+    try (final ExecutorService threads = Executors.newFixedThreadPool(8)) {
+      final List<Future<?>> runs = new ArrayList<>();
+      for (int w = 0; w < 8; w++) {
+        final PartialGroups.Worker worker = groups.newWorker();
+        runs.add(threads.submit(() -> {
+          for (int part; (part = next.getAndIncrement()) < parts; ) {
+            worker.nextUnit(part);
+            // half of the keys of a part are those of the one before it
+            for (int i = 0; i < size; i++)
+              worker.accept(new Object[] { part * size / 2 + i, "text " + part });
+          }
+          worker.nextUnit(parts);
+        }));
+      }
+      for (final Future<?> run : runs)
+        run.get(1, TimeUnit.MINUTES);
+      assertThat(groups.finish(tasks -> tasks.stream().map(threads::submit).toList().forEach(task -> {
+        try {
+          task.get(1, TimeUnit.MINUTES);
+        } catch (final Exception e) {
+          throw new IllegalStateException(e);
+        }
+      }))).isEqualTo((long) parts * size);
+    }
+    final List<Object[]> rows = rows(groups);
+    assertThat(rows).hasSize((parts + 1) * size / 2);
+    for (int i = 0; i < rows.size(); i++)
+      assertThat(rows.get(i)[0]).isEqualTo(i);
+    // the largest text of the two parts that a key is in
+    assertThat(rows.get(4_999)[1]).isEqualTo("text 9");
+    assertThat(rows.get(5_000)[1]).isEqualTo("text 9");
   }
 
   /** The largest value of each part is kept until the parts are put together, without a GROUP BY too. */

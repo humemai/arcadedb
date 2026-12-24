@@ -1377,7 +1377,7 @@ public final class TableSource implements RelationSource {
       if (Thread.currentThread().isInterrupted())
         throw new CommandExecutionException("Scan of type '" + table.name() + "' interrupted");
     };
-    parts.until(deadline);
+    parts.begin(scan.getWorkerCount(), deadline);
     final long rows;
     boolean done = false;
     try {
@@ -1397,7 +1397,7 @@ public final class TableSource implements RelationSource {
       final Iterator<Object[]> left = RowSteps.leftOf(steps);
       if (left.hasNext())
         parts.addLast(left);
-      parts.finish();
+      parts.finish(tasks -> scan.run(tasks, true));
       rows = parts.scanned();
       done = true;
     } catch (final PartialGroups.GivenUp e) {

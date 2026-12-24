@@ -66,6 +66,11 @@ public final class SplitFiles {
 
   /** The number of the file of a key. */
   public int fileOf(final Object key) {
+    return fileOf(key, splits);
+  }
+
+  /** The number of the file of a key in rows that were split {@code splits} times before. */
+  public static int fileOf(final Object key, final int splits) {
     return JoinSource.partitionOf(key, splits);
   }
 
