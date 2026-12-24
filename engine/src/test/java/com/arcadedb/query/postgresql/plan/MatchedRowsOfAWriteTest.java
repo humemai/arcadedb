@@ -127,7 +127,7 @@ class MatchedRowsOfAWriteTest extends TestHelper {
         assertThat(rows("INSERT INTO big SELECT id, s FROM big WHERE id < 200 RETURNING s")).hasSize(100);
         throw new IllegalStateException("taken back");
       })).hasMessageContaining("taken back");
-      // a new table keeps no row
+      // the rows of a new table go to a file
       database.command("postgresql", "CREATE TABLE copy AS SELECT * FROM big").close();
       assertThat(rows("SELECT count(*), sum(id) FROM copy")).isEqualTo(rows("SELECT count(*), sum(id) FROM big"));
       // one text for all the rows is one text in memory: 280 times 256 KB would be over the limit
@@ -151,18 +151,27 @@ class MatchedRowsOfAWriteTest extends TestHelper {
     assertThat(database.getSchema().existsType("copy")).isFalse();
 
     assertThatThrownBy(() -> database.transaction(() -> rows(fails))).hasMessageContaining("division by zero");
-    rows("SELECT 1");
     assertThat(database.getSchema().existsType("copy")).isFalse();
 
     // the caller goes on in its transaction: what it wrote before stays, the table does not
     database.begin();
     rows("DELETE FROM t WHERE id = 0");
     assertThatThrownBy(() -> rows(fails)).hasMessageContaining("division by zero");
+    assertThat(database.getSchema().existsType("copy")).isFalse();
+    rows("CREATE TABLE copy AS SELECT id, 10 / (id - 300) AS q FROM t WHERE id < 300");
     database.commit();
     assertThat(rows("SELECT count(*) FROM t")).containsExactly("499");
-    assertThat(database.getSchema().existsType("copy")).isFalse();
+    assertThat(rows("SELECT count(*) FROM copy")).containsExactly("299");
 
-    rows("CREATE TABLE copy AS SELECT id, 10 / (id - 300) AS q FROM t WHERE id < 300");
+    // a table that is there stops the statement before its query runs
+    assertThatThrownBy(() -> rows(fails)).hasMessageContaining("already exists");
+    rows(fails.replace("TABLE copy", "TABLE IF NOT EXISTS copy"));
+
+    // a table of the name that the block has dropped comes back with the block
+    rows("BEGIN");
+    rows("DROP TABLE copy");
+    assertThatThrownBy(() -> rows(fails)).hasMessageContaining("division by zero");
+    rows("ROLLBACK");
     assertThat(rows("SELECT count(*) FROM copy")).containsExactly("299");
   }
 

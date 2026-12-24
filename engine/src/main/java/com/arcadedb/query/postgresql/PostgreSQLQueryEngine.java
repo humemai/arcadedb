@@ -520,23 +520,17 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       if (statement instanceof CreateTableAsStatement create) {
         final CreateTableAsPlan plan = new CreateTableAsPlan(database, catalog(), parameters.at(TransactionClock.now(database), files),
             create);
-        final PostgreSQLResultSet made;
         try {
-          made = plan.execute();
+          return plan.execute();
         } catch (final RuntimeException e) {
-          // an error of the query leaves no table behind (fork issue #750). In a transaction the rows are still to be taken back, so
-          // the table goes once it has ended, and not as something that the transaction owes: the database cannot take back a
-          // statement that attached something to its transaction, and would refuse to commit what the caller did before
-          if (plan.created() != null)
-            if (database.isTransactionActive())
-              ended.add(() -> dropIfEmpty(plan.created()));
-            else
-              dropIfEmpty(plan.created());
+          // the rows could not be written, and the table was made before them (fork issue #750)
+          if (plan.created() != null && !database.isTransactionActive())
+            dropIfEmpty(plan.created());
           throw e;
+        } finally {
+          if (plan.created() != null && database.isTransactionActive())
+            dropIfRolledBack(plan.created());
         }
-        if (plan.created() != null && database.isTransactionActive())
-          dropIfRolledBack(plan.created());
-        return made;
       }
       if (statement instanceof CreateViewStatement create) {
         final CreateViewPlan plan = new CreateViewPlan(database, catalog(), create);

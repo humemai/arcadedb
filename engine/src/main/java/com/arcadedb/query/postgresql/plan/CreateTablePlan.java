@@ -219,6 +219,12 @@ public final class CreateTablePlan {
 
   /** Makes the table; the answer has no column and no row. */
   public PostgreSQLResultSet execute() {
+    return execute(() -> {
+    });
+  }
+
+  /** @param before runs when nothing is left that refuses the table, and before it is there: when it fails, no table is made */
+  PostgreSQLResultSet execute(final Runnable before) {
     // asked before anything is looked up, as by AlterTablePlan: the answers below say which tables, columns, and keys there
     // are, and IF NOT EXISTS would answer for a table that is there (fork issue #357)
     ((DatabaseInternal) database).checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
@@ -313,6 +319,7 @@ public final class CreateTablePlan {
       if (definition.primaryKey() != null && definition.primaryKey().name().equals(check.name())
           || definition.uniqueKeys().stream().anyMatch(key -> key.name().equals(check.name())))
         throw unsupported("A CHECK with the name " + check.name() + " of a key", statement.position());
+    before.run();
     create(table, columns, unique, endTables, uniqueEnds, definition, checked, checks);
     if (!notNull.isEmpty()) {
       final DocumentType type = database.getSchema().getType(table);

@@ -66,6 +66,7 @@ import com.arcadedb.query.postgresql.catalog.ClockDefault;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.postgresql.plan.infoschema.InformationSchema;
 import com.arcadedb.query.postgresql.plan.join.BuildMemory;
+import com.arcadedb.query.postgresql.plan.join.RowStore;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
@@ -175,7 +176,7 @@ public final class WritePlanner {
       return keep(values, NO_VALUES);
     }
 
-    /** Counts a row of {@code RETURNING}, without the values that the row holds that was written: they are counted already. */
+    /** Counts a row of {@code RETURNING}, without the values of the row that was written, which is counted already. */
     Object[] keep(final Object[] values, final Object[] written) {
       long bytes = BuildMemory.sizeOf(values);
       for (int i = 0; i < values.length; i++)
@@ -305,19 +306,30 @@ public final class WritePlanner {
 
   // ------------------------------------------------------------------------------------------------ INSERT
 
-  /**
-   * The plan of an {@code INSERT} from a query into a table that the statement has just made, as {@code CREATE TABLE AS} does. The
-   * query was written before there was such a table, so it cannot read it: each row is written as it is found, and none is kept.
-   */
-  WritePlan planFill(final InsertStatement insert) {
-    return insert(insert, true);
+  /** The write of the rows of a query, whose columns have these types, into a table that {@code CREATE TABLE AS} has just made. */
+  WritePlan planFill(final TableReference.Table reference, final PgType[] types, final RowStore rows) {
+    final Table table = resolveTable(reference, "INSERT");
+    final List<Column> targets = table.insertColumns();
+    final Returning nothing = returning(List.of(), new TableSource(database, table, table.name(), false));
+    return new WritePlan(List.of("INSERT INTO " + table.name()), List.of(), db -> {
+      long written = 0;
+      for (final Iterator<Object[]> each = rows.read(); each.hasNext(); written++)
+        newRecord(db, table, targets, converted(each.next(), types, targets)).save();
+      return answer(db, nothing, List.of(), written, List.of());
+    });
+  }
+
+  /** The rows of the query of a write, one at a time, so that the write counts each one before the next is made. */
+  static void forEachRow(final QueryPlan plan, final Parameters parameters, final Consumer<Object[]> sink) {
+    // a sort or a DISTINCT that gives its rows one at a time writes files over its cap; where it may not, it runs as in an answer,
+    // which has no cap
+    if (parameters.temporaryFiles() != null && parameters.temporaryFiles().enabled())
+      plan.forEachRow(null, sink);
+    else
+      plan.rows(null).forEach(sink);
   }
 
   private WritePlan insert(final InsertStatement insert) {
-    return insert(insert, false);
-  }
-
-  private WritePlan insert(final InsertStatement insert, final boolean fill) {
     final Table table = resolveTable(insert.table(), "INSERT");
     final TableSource shape = new TableSource(database, table, relationOf(insert.table(), table), false);
     final ExpressionCompiler constants = new ExpressionCompiler(new RelationScope(List.of(), catalog, selectPlanner.subqueries()), parameters);
@@ -411,15 +423,6 @@ public final class WritePlanner {
     final List<Slot[]> plannedRows = valueRows;
     final QueryPlan plannedSelect = selectPlan;
     final PgType[] plannedTypes = selectTypes;
-    if (fill)
-      return new WritePlan(steps, List.of(), db -> {
-        final long[] filled = new long[1];
-        plannedSelect.forEachRow(null, row -> {
-          newRecord(db, table, targets, converted(row, plannedTypes, targets)).save();
-          filled[0]++;
-        });
-        return answer(db, returning, List.of(), filled[0], steps);
-      });
     return new WritePlan(steps, returning.present() ? returning.columns() : List.of(), db -> {
       // the rows are all found before the first is written, so INSERT INTO t SELECT ... FROM t sees the table as it was
       final List<Object[]> rows = new ArrayList<>();
@@ -433,7 +436,7 @@ public final class WritePlanner {
           rows.add(values);
         }
       } else {
-        plannedSelect.forEachRow(null, row -> rows.add(kept.keep(converted(row, plannedTypes, targets))));
+        forEachRow(plannedSelect, parameters, row -> rows.add(kept.keep(converted(row, plannedTypes, targets))));
       }
 
       final List<Object[]> returned = new ArrayList<>();
@@ -450,8 +453,8 @@ public final class WritePlanner {
               endpoint(db, table, Column.Kind.TARGET, edge.target()).getIdentity() });
         long made = 0;
         for (int i = 0; i < edges.size(); i++) {
-          final Vertex from = db.lookupByRID(ends.get(i)[0], true).asVertex();
-          final Vertex to = db.lookupByRID(ends.get(i)[1], true).asVertex();
+          final Vertex from = asRead(db, ends.get(i)[0], null).asVertex();
+          final Vertex to = asRead(db, ends.get(i)[1], null).asVertex();
           if (upsert != null) {
             // the link that holds the key of the proposed one (fork issue #429): found by its ends and the other columns
             final MutableEdge proposal = upsert.proposal(db, table, from, to, edges.get(i));
@@ -481,7 +484,8 @@ public final class WritePlanner {
             upsert.inserted(table, db, edge);
           made++;
           if (returning.present())
-            returned.add(kept.keep(project(returning, shape.rowOf(edge), INSERTED), rows.get(i)));
+            returned.add(kept.keep(project(returning, shape.rowOf(edge), INSERTED),
+                plannedRows == null ? rows.get(i) : MatchedRows.NO_VALUES));
         }
         return answer(db, returning, returned, made, steps);
       }
@@ -509,7 +513,7 @@ public final class WritePlanner {
           upsert.inserted(table, db, record);
         written++;
         if (returning.present())
-          returned.add(kept.keep(project(returning, shape.rowOf(record), INSERTED), values));
+          returned.add(kept.keep(project(returning, shape.rowOf(record), INSERTED), plannedRows == null ? values : MatchedRows.NO_VALUES));
       }
       return answer(db, returning, returned, written, steps);
     });
@@ -1067,7 +1071,7 @@ public final class WritePlanner {
       final Map<RID, Match> chosen = new LinkedHashMap<>();
       final MatchedRows kept = new MatchedRows();
       final List<Object[]> returned = new ArrayList<>();
-      selectPlan.forEachRow(null, row -> {
+      forEachRow(selectPlan, parameters, row -> {
         if (row[0] == null)
           return;
         final RID rid = new RID(row[0].toString());
@@ -1349,7 +1353,7 @@ public final class WritePlanner {
       final Map<RID, Document> matched = new LinkedHashMap<>();
       final MatchedRows kept = new MatchedRows();
       final List<Object[]> returned = new ArrayList<>();
-      selectPlan.forEachRow(null, row -> {
+      forEachRow(selectPlan, parameters, row -> {
         if (row[0] == null)
           return;
         final RID rid = new RID(row[0].toString());
@@ -1752,12 +1756,12 @@ public final class WritePlanner {
   }
 
   /** The rows of a query of {@code MERGE} that a clause writes. The second value of a row of the table becomes its record, see {@link #asRead}. */
-  private static List<Object[]> readRows(final Database db, final SelectPlan plan, final List<Branch> branches, final boolean orphans,
+  private List<Object[]> readRows(final Database db, final SelectPlan plan, final List<Branch> branches, final boolean orphans,
       final MatchedRows kept) {
     final List<Object[]> rows = new ArrayList<>();
     if (plan == null)
       return rows;
-    plan.forEachRow(null, row -> {
+    forEachRow(plan, parameters, row -> {
       final Branch taken = clauseOf(branches, row, orphans);
       if (taken == null || taken.when.action() instanceof MergeStatement.DoNothing)
         return;
