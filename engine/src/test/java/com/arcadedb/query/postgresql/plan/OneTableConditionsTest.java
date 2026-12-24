@@ -166,6 +166,10 @@ class OneTableConditionsTest extends TestHelper {
     assertThat(column("SELECT id FROM a WHERE x + 0 > 0 AND x <= (" + query + ")")).containsExactly(2);
     query = "SELECT 1";
     for (int i = 0; i < 40; i++)
+      query = "SELECT max(x) FROM a WHERE x = (" + query + ")";
+    assertThat(column("SELECT id FROM a WHERE x = (" + query + ")")).containsExactly(2);
+    query = "SELECT 1";
+    for (int i = 0; i < 40; i++)
       query = "SELECT x FROM a WHERE x IN (" + query + ")";
     assertThat(column("SELECT id FROM a WHERE x IN (" + query + ")")).containsExactly(2);
   }

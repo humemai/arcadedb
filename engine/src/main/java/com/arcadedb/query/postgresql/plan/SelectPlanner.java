@@ -2440,7 +2440,8 @@ public class SelectPlanner {
     // the equality on each property, for a sample
     final Map<String, Expression> termOf = new HashMap<>();
     for (final Expression conjunct : terms) {
-      if (!(conjunct instanceof Expression.BinaryOp op) || op.operator() != Expression.BinaryOperator.EQUAL)
+      // the value of a subquery is not known before the query runs, and to compile it here would plan it once more
+      if (!(conjunct instanceof Expression.BinaryOp op) || op.operator() != Expression.BinaryOperator.EQUAL || ReadTwice.hasSubquery(conjunct))
         continue;
       final Evaluable left = compiler.compile(op.left());
       final Evaluable right = compiler.compile(op.right());
