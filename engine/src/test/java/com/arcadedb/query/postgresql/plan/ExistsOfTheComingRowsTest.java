@@ -145,6 +145,8 @@ class ExistsOfTheComingRowsTest extends TestHelper {
   @Test
   void aTermThatGuardsTheKeyIsTestedFirst() {
     same("SELECT id FROM part p", "EXISTS (SELECT 1 FROM item i WHERE i.z <> 0 AND i.k / i.z = p.id)", true);
+    // the join drops the row of item whose key cannot be computed
+    same("SELECT id FROM part p", "EXISTS (SELECT 1 FROM item i JOIN item j ON i.id = j.id AND j.n = 3 WHERE i.k / (i.n - 4) = p.id)", false);
     // an error of a row whose key no row has is raised as before
     assertThatThrownBy(() -> run("SELECT id FROM part p WHERE EXISTS (SELECT 1 FROM item i WHERE i.k / i.z = p.id)", SMALL))
         .hasMessageContaining("division by zero");

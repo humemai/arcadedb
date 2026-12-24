@@ -1358,9 +1358,15 @@ public class SelectPlanner {
   private ExistsSemiJoin.Narrowing narrowing(final SelectStatement keyed, final Expression where, final RelationScope inner,
       final List<Expression> innerKeys, final ExpressionCompiler outer, final List<Expression> outerKeys) {
     final List<TableReference.Table> tables = new ArrayList<>();
-    if (stopsEarly || reads.writes || !repeatable(where) || !tablesOf(keyed.from(), tables)
-        || IntStream.range(0, outerKeys.size()).noneMatch(i -> canAsk(inner, innerKeys.get(i), outer, outerKeys.get(i))))
+    if (stopsEarly || reads.writes || !repeatable(where) || !tablesOf(keyed.from(), tables))
       return null;
+    // a join could compute the key of a row that it drops, and an expression can fail for such a row
+    final int[] asking = IntStream.range(0, outerKeys.size()).filter(i -> (tables.size() == 1 || innerKeys.get(i) instanceof Expression.ColumnRef)
+        && canAsk(inner, innerKeys.get(i), outer, outerKeys.get(i))).toArray();
+    if (asking.length == 0)
+      return null;
+    final List<Expression> ours = Arrays.stream(asking).mapToObj(innerKeys::get).toList();
+    final List<Expression> theirs = Arrays.stream(asking).mapToObj(outerKeys::get).toList();
     // it is planned while the statement runs: with the WITH queries that are visible here, not those that are defined after it
     final Map<String, Cte> visible = Map.copyOf(ctes);
     return new ExistsSemiJoin.Narrowing() {
@@ -1371,7 +1377,7 @@ public class SelectPlanner {
 
       @Override
       public QueryPlan plan(final List<Object[]> rows) {
-        final Asked asked = asked(keyed.where(), inner, innerKeys, outer, outerKeys, rows);
+        final Asked asked = asked(keyed.where(), inner, ours, outer, theirs, rows);
         return new SelectPlanner(database, catalog, asked.parameters(), joinMemoryCap, visible, outerScope, reads)
             .scanningInParallel(scans)
             .planQuery(new SelectStatement(keyed.position(), false, List.of(), keyed.items(), keyed.from(), asked.where(), List.of(),
