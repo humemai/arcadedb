@@ -167,8 +167,8 @@ public final class TableSource implements RelationSource {
   private final TableScans     scans;
   /** Whether {@link #open()} already chose how to read: only its first read may start workers, not one for each outer row. */
   private boolean              openedBefore;
-  /** The keys that the last read tested, for the tests. */
-  private List<JoinKeys>       testedKeys = List.of();
+  /** The columns of each join whose keys the last read tested, for the tests. */
+  private List<int[]>          testedKeys = List.of();
 
   public TableSource(final Database database, final Table table, final String relation, final boolean only) {
     this(database, table, relation, only, new RowCounter());
@@ -881,14 +881,14 @@ public final class TableSource implements RelationSource {
     return open(parts, null);
   }
 
-  /** The keys that the last read tested on its rows (for the tests). */
-  public List<JoinKeys> testedKeys() {
+  /** The columns of each join whose keys the last read tested on its rows (for the tests). */
+  public List<int[]> testedKeys() {
     return testedKeys;
   }
 
   /** @param partners drops rows that have no partner in a join, {@code null} for none; it does not go with {@code parts} */
   private Iterator<Object[]> open(final PartialGroups parts, final Partners partners) {
-    testedKeys = partners == null ? List.of() : partners.keys;
+    testedKeys = partners == null ? List.of() : partners.keys.stream().map(JoinKeys::slots).toList();
     if (scanFilter != null && scanFilter.isNeverTrue())
       return Collections.emptyIterator();
     Iterator<Document> records = null;

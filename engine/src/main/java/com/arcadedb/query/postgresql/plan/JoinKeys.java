@@ -82,11 +82,6 @@ public final class JoinKeys {
     return off;
   }
 
-  /** How many rows were tested, up to the size of the sample (for the tests). */
-  public int tested() {
-    return tested;
-  }
-
   /** Whether a row can have a partner. */
   public boolean passes(final Object[] row) {
     if (off)

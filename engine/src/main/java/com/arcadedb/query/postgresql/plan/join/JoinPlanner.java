@@ -1298,7 +1298,9 @@ public final class JoinPlanner {
         () -> header.get() + " [" + describe(support) + "]" + reason.get(), rightLines, support,
         warns(join, support) ? warningOf(join, condition.get()) : null, estimated, hidden, merges,
         keyMayChange ? null : parameters.temporaryFiles(), tried).withOutputs(join.outputs())
-        .withVolatile(matching.stream().anyMatch(term -> ReadTwice.callsVolatile(term.expression())));
+        .withVolatile(matching.stream().anyMatch(term -> ReadTwice.callsVolatile(term.expression()))
+            // a lookup or a walk tests the condition on the right side for each left row
+            || (probe != null || traversal != null) && right instanceof FilteredSource filtered && filtered.isVolatile());
     if (strategy == JoinSource.Strategy.TRAVERSE || farEnd)
       boundStarts.put(source, start);
     return source;

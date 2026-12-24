@@ -80,6 +80,14 @@ public final class FilteredSource implements RelationSource {
     return inner;
   }
 
+  /**
+   * Whether the condition calls a volatile function, as {@code nextval()}, outside of a subquery: it is evaluated for the rows that have
+   * no partner in a join above too.
+   */
+  boolean isVolatile() {
+    return terms.stream().anyMatch(ReadTwice::callsVolatile);
+  }
+
   Evaluable condition() {
     return condition;
   }
@@ -153,8 +161,7 @@ public final class FilteredSource implements RelationSource {
       return Collections.emptyIterator();
     if (scan != null && rest == null)
       return scan.open(wanted);
-    // a condition with a side effect, as nextval() has one, is evaluated for the rows without a partner too
-    final List<JoinKeys> below = terms.stream().anyMatch(ReadTwice::callsVolatile) ? List.of() : wanted;
+    final List<JoinKeys> below = wanted.isEmpty() || isVolatile() ? List.of() : wanted;
     return scan == null ? SemiJoin.filtered(inner.open(below), condition) : SemiJoin.filtered(scan.open(below), rest);
   }
 }

@@ -39,6 +39,8 @@ import java.util.Arrays;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
+import java.util.stream.Collectors;
+import java.util.stream.LongStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -152,12 +154,8 @@ class JoinKeysInTheScanTest extends TestHelper {
   void theScanGetsTheKeys() {
     for (final String condition : new String[] { "f.a = p.a", "f.a = p.a AND f.b = p.b", "f.a = p.a WHERE f.id < 6000", "f.c = p.c WHERE p.id < 20" }) {
       final JoinSource join = join("SELECT f.id, p.id FROM f JOIN p ON " + condition);
-      final int rows = count(join.open());
-      final TableSource f = table(join.left());
-      assertThat(f.testedKeys()).as(condition).hasSize(1);
-      assertThat(f.testedKeys().get(0).tested()).as(condition).isPositive();
-      // the scan alone gives no row without a partner, and p has some keys twice
-      assertThat(count(f.open(f.testedKeys()))).as(condition).isPositive().isLessThanOrEqualTo(rows).isLessThan(count(f.open()) / 2);
+      count(join.open());
+      assertThat(table(join.left()).testedKeys()).as(condition).hasSize(1);
     }
     // through the join in between, and none for a side whose rows all stay
     final JoinSource outer = join("SELECT f.id FROM (f LEFT JOIN p ON f.a = p.a) JOIN q ON q.id = f.b");
@@ -166,6 +164,27 @@ class JoinKeysInTheScanTest extends TestHelper {
     final JoinSource left = join("SELECT f.id FROM f LEFT JOIN p ON f.a = p.a");
     count(left.open());
     assertThat(table(left.left()).testedKeys()).isEmpty();
+  }
+
+  /** The scan alone gives no row without a partner, and its condition is tested before the keys. */
+  @Test
+  void theScanDropsTheRows() {
+    final JoinSource join = join("SELECT f.id, f.a, f.b FROM f JOIN p ON f.a = p.a");
+    final TableSource f = (TableSource) join.left();
+    final List<String> names = f.columns().stream().map(RelationSource.Field::name).toList();
+    final int[] a = { names.indexOf("a") };
+    final int[] b = { names.indexOf("b") };
+    final PgType[] type = { PgType.INT8 };
+    final JoinKeys twoOfA = new JoinKeys(a, type, Set.of(20L, 40L), JoinSource::normalize);
+    for (final boolean parallel : new boolean[] { true, false }) {
+      database.getConfiguration().setValue(GlobalConfiguration.QUERY_PARALLEL_SCAN, parallel);
+      assertThat(count(f.open(List.of(twoOfA)))).isEqualTo(48);
+      assertThat(count(f.open(List.of(twoOfA, new JoinKeys(b, type, Set.of(20L), JoinSource::normalize))))).isEqualTo(8);
+      // all rows but those with NULL have a partner: the keys are given up, and the join drops the rest
+      final Set<Object> all = LongStream.range(0, 500).boxed().collect(Collectors.toSet());
+      assertThat(count(f.open(List.of(new JoinKeys(a, type, all, JoinSource::normalize))))).isBetween(11_976, 12_000);
+    }
+    database.getConfiguration().setValue(GlobalConfiguration.QUERY_PARALLEL_SCAN, true);
   }
 
   /** What a condition changes does not depend on the partners of a row. */
@@ -180,6 +199,22 @@ class JoinKeysInTheScanTest extends TestHelper {
     assertThat(rows("SELECT nextval('s')")).containsExactly("[" + (12002 + all) + "]");
     rows("SELECT q.id FROM (" + pairs + ") JOIN q ON q.id = f.b");
     assertThat(rows("SELECT nextval('s')")).containsExactly("[" + (12003 + 2 * all) + "]");
+  }
+
+  /** A lookup tests the condition on the table for each row of the other side. */
+  @Test
+  void aConditionWithASideEffectInALookup() {
+    database.transaction(() -> {
+      database.command("postgresql", "CREATE SEQUENCE s").close();
+      database.command("postgresql", "CREATE TABLE k (id integer PRIMARY KEY, n integer)").close();
+    });
+    database.transaction(() -> database.command("postgresql", "INSERT INTO k SELECT g, g FROM generate_series(0, 11999) g").close());
+    final String sql = "SELECT q.id FROM (p LEFT JOIN ONLY k ON p.a = k.id AND nextval('s') + k.n > 0) JOIN q ON q.id = p.id";
+    final JoinSource join = join(sql);
+    assertThat(((JoinSource) join.left()).strategy()).isEqualTo(JoinSource.Strategy.INDEX_NESTED_LOOP);
+    assertThat(rows(sql)).hasSize(14);
+    // two of the 40 rows have no key
+    assertThat(rows("SELECT nextval('s')")).containsExactly("[39]");
   }
 
   @Test
