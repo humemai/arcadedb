@@ -71,6 +71,26 @@ class JoinOrderTest {
   }
 
   @Test
+  void anInputThatRefersToAKeyLeavesTheShareOfItThatIsLeft() {
+    // p keeps 5 of 100 rows, so 300 rows of f are left. Then half of them have a partner in d, and 100 rows of g one in p
+    final List<JoinOrder.Input> inputs = List.of(new JoinOrder.Input(Set.of("p"), 5, 100), new JoinOrder.Input(Set.of("d"), 500, 1000),
+        input("g", 2000), input("f", 6000));
+    final List<Set<String>> links = List.of(Set.of("f", "d"), Set.of("f", "g"), Set.of("p", "f"));
+    final JoinOrder.Keys keys = new JoinOrder.Keys() {
+      @Override
+      public boolean unique(final int input, final Set<String> joined) {
+        return input == 1;
+      }
+
+      @Override
+      public boolean references(final int input, final Set<String> joined) {
+        return input >= 2;
+      }
+    };
+    assertThat(names(inputs, JoinOrder.order(inputs, links, keys))).containsExactly("p", "f", "g", "d");
+  }
+
+  @Test
   void aTieKeepsTheWrittenOrder() {
     final List<JoinOrder.Input> inputs = List.of(input("a", 10), input("b", 10), input("c", 10));
     final List<Set<String>> links = List.of(Set.of("a", "b"), Set.of("b", "c"), Set.of("a", "c"));

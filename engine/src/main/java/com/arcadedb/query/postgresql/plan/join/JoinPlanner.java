@@ -54,6 +54,7 @@ import com.arcadedb.security.SecurityHelper;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
@@ -93,8 +94,10 @@ import java.util.function.Supplier;
  * memory under the cap of {@link BuildMemory}; over it an {@code INNER} join keeps the other input when that one
  * fits, and else both inputs go to temporary files and are joined in parts ({@link JoinSource}).</li>
  * </ul>
- * The row estimates use the type counts of the schema API and nothing else: a pushed condition divides the estimate by four and
- * an index lookup by ten, constants and not statistics.
+ * The row estimates start from the type counts of the schema API. A pushed condition divides the estimate by four and an index lookup
+ * by ten, constants and not statistics; for a table of {@value #SAMPLED_FROM} rows or more, plain conditions are tested on a sample of
+ * the table instead ({@link TableSource#sampledShare}). A join on a key of one side leaves the share of the other
+ * side that the rows of the key's table are of that table.
  *
  * <p><b>Traversal (fork issue #8, bound start fork issue #52).</b> One hop through an edge table reads as
  * {@code v1 JOIN e ON e.source_id = v1.id JOIN v2 ON e.target_id = v2.id}, or the same with the two ends the other way round
@@ -225,6 +228,12 @@ public final class JoinPlanner {
 
   /** The most entries of an index that the planner counts for an estimate: a lookup that finds more is no small start of a join. */
   private static final int MAX_COUNTED_ROWS = 256;
+
+  /** The rows from which on a table is worth a sample, which reads about 2,000 of them. */
+  static final long SAMPLED_FROM = 50_000;
+
+  /** The share of the rows that a condition is taken to keep when nothing tells. */
+  private static final double GUESSED_SHARE = 0.25;
 
   private static final class Leaf extends Node {
     /** The rows of the leaf: a table, or a view of {@code information_schema}, which has no {@link #table}. */
@@ -385,6 +394,8 @@ public final class JoinPlanner {
   private final Parameters        parameters;
   private final Tables            tables;
   private final long              capBytes;
+  /** The share of its rows that some conditions keep, for each large table. */
+  private final Map<TableSource, Map<List<Expression>, Double>> shares = new IdentityHashMap<>();
   private final boolean           traversalRule;
   /** What the joins count the pairs of rows that they try in, {@code null} for no count. */
   private RowCounter              tried;
@@ -761,7 +772,7 @@ public final class JoinPlanner {
           sizes.add(new JoinOrder.Input(input.relations(), Math.max(1L, found), full, true));
           continue;
         }
-        rows = Math.max(1L, full / 4);
+        rows = input instanceof Leaf leaf && leaf.table != null ? kept(full, share(leaf, own)) : Math.max(1L, full / 4);
       }
       sizes.add(new JoinOrder.Input(input.relations(), rows, full));
     }
@@ -807,6 +818,43 @@ public final class JoinPlanner {
       return -1L;
     final long rows = tables.narrow(leaf.table, equalities, compiler(leaf)).lookupRows(MAX_COUNTED_ROWS);
     return rows < MAX_COUNTED_ROWS ? rows : -1L;
+  }
+
+  private static long kept(final long rows, final double share) {
+    return Math.max(1L, (long) (rows * share));
+  }
+
+  /** The share of the rows of a table that its own conditions keep: from a sample of a large table, else a guess. */
+  private double share(final Leaf leaf, final List<Expression> own) {
+    if (tableRows(leaf.table) < SAMPLED_FROM)
+      return GUESSED_SHARE;
+    return shares.computeIfAbsent(leaf.table, table -> new HashMap<>()).computeIfAbsent(own, terms -> sampledShare(leaf, terms));
+  }
+
+  private double sampledShare(final Leaf leaf, final List<Expression> own) {
+    // without the query around it, whose row is not there yet: a condition that reads it does not compile
+    final RelationScope asked = new RelationScope(leaf.fields(), catalog, tables.subqueries(), leaf.outputs(), null);
+    final ExpressionCompiler compiler = new ExpressionCompiler(asked, parameters);
+    final List<Evaluable> plain = new ArrayList<>();
+    for (final Expression term : own)
+      if (!hasSubquery(term))
+        try {
+          final Evaluable condition = compiler.compileFilter(term, "WHERE");
+          if (condition.isPure())
+            plain.add(condition);
+        } catch (final RuntimeException e) {
+          // it is compiled again for the plan, which raises what is an error
+        }
+    final double sampled = plain.isEmpty() ? -1 : leaf.table.withScanFilter(allOf(plain), asked.usedColumns()).sampledShare();
+    if (sampled < 0)
+      return GUESSED_SHARE;
+    return plain.size() == own.size() ? sampled : sampled * GUESSED_SHARE;
+  }
+
+  private static boolean hasSubquery(final Expression expression) {
+    return expression instanceof Expression.ScalarSubquery || expression instanceof Expression.InSubquery
+        || expression instanceof Expression.Exists
+        || ExpressionCompiler.children(expression).stream().anyMatch(JoinPlanner::hasSubquery);
   }
 
   private static boolean plain(final Expression expression) {
@@ -1056,7 +1104,8 @@ public final class JoinPlanner {
       relations.addAll(term.relations());
     }
     final Collection<String> named = relations.isEmpty() ? node.relations() : relations;
-    final long rows = Math.max(1L, estimate(source) / 4);
+    final long rows = node instanceof Leaf leaf && leaf.table != null && tableRows(leaf.table) >= SAMPLED_FROM
+        ? Math.min(estimate(source), kept(tableRows(leaf.table), share(leaf, expressions))) : Math.max(1L, estimate(source) / 4);
     if (node instanceof Leaf && source instanceof TableSource table && table.access() == TableSource.Access.SCAN) {
       // The scan tests the terms on plain values. A term after another one, such as a scalar subquery, stays after it, as that one may
       // guard it. The semi joins run after all other terms anyway.
@@ -1203,7 +1252,7 @@ public final class JoinPlanner {
     if (keys.isEmpty())
       estimated = leftRows > Long.MAX_VALUE / Math.max(1L, rightRows) ? Long.MAX_VALUE : leftRows * Math.max(1L, rightRows);
     else
-      estimated = inner ? Math.max(leftRows, rightRows) : join.type == TableReference.JoinType.RIGHT ? rightRows
+      estimated = inner ? rowsOfInner(join, candidates, leftRows, rightRows) : join.type == TableReference.JoinType.RIGHT ? rightRows
           : join.type == TableReference.JoinType.FULL ? Math.max(leftRows, rightRows) : leftRows;
     final Supplier<String> reason;
     if (strategy == JoinSource.Strategy.TRAVERSE || farEnd)
@@ -1334,6 +1383,36 @@ public final class JoinPlanner {
   // ---- the index probe ----
 
   /**
+   * The rows of an inner join with keys. When the keys fix a key of a table on one side, each row of the other side has at most one
+   * partner in that table, and has it as often as its rows are left.
+   */
+  private long rowsOfInner(final JoinNode join, final List<Candidate> candidates, final long leftRows, final long rightRows) {
+    final double left = shareOfKeyed(join.left, candidates, true, leftRows);
+    final double right = shareOfKeyed(join.right, candidates, false, rightRows);
+    if (left < 0 && right < 0)
+      return Math.max(leftRows, rightRows);
+    return Math.min(left < 0 ? Long.MAX_VALUE : kept(rightRows, left), right < 0 ? Long.MAX_VALUE : kept(leftRows, right));
+  }
+
+  /** The share of a table of the side that is left, when the join fixes a key of that table; below 0 when there is none. */
+  private double shareOfKeyed(final Node side, final List<Candidate> candidates, final boolean leftSide, final long rows) {
+    final Map<TableSource, Set<String>> columns = new IdentityHashMap<>();
+    for (final Candidate candidate : candidates)
+      if ((leftSide ? candidate.rawLeft() : candidate.rawRight()) instanceof Evaluable.Slot slot) {
+        final Located located = side.locate(slot.index());
+        if (located != null)
+          columns.computeIfAbsent(located.table(), table -> new HashSet<>()).add(located.column().name());
+      }
+    double share = -1;
+    for (final Map.Entry<TableSource, Set<String>> table : columns.entrySet())
+      if (coversKey(table.getKey().table(), table.getValue())) {
+        final double its = Math.min(1.0, (double) rows / Math.max(1L, tableRows(table.getKey())));
+        share = share < 0 ? its : Math.min(share, its);
+      }
+    return share;
+  }
+
+  /**
    * The lookup an index nested loop uses, or {@code null} when the join cannot use one: the right input is a table scan (with or
    * without a pushed condition, which is then checked on every row the lookup returns), a key is a column of it that the
    * single-table plan can look up (a property with an index of its own, or {@code id}), the types of the key are two integers or
@@ -1349,7 +1428,9 @@ public final class JoinPlanner {
     }
     if (!(base instanceof TableSource table) || table.access() != TableSource.Access.SCAN)
       return null;
-    final boolean smaller = leftRows <= Math.max(1L, tableRows(table));
+    // a lookup reads one record at a random place: the scan of a large table, whose threads test the condition, reads some in that time
+    final long tableRows = Math.max(1L, tableRows(table));
+    final boolean smaller = leftRows <= (tableRows < SAMPLED_FROM ? tableRows : tableRows / 8);
     final Map<String, Integer> keyOf = new java.util.LinkedHashMap<>();
     final Map<String, Column> columnOf = new java.util.HashMap<>();
     for (int i = 0; i < candidates.size(); i++) {

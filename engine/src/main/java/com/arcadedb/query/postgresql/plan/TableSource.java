@@ -1001,6 +1001,58 @@ public final class TableSource implements RelationSource {
     return workers() > 1;
   }
 
+  /** The records of the sample of {@link #sampledShare}: a condition that keeps 1 in 100 is seen some 20 times. */
+  static final int SAMPLED_PAGES   = 32;
+  static final int SAMPLED_IN_PAGE = 64;
+
+  /**
+   * The share of the rows that the condition of the scan keeps, by a sample: the first records of some pages spread over the table.
+   * Below 0 when that cannot be told here: the condition is no plain test of the row, it fails, or reading a record has side effects.
+   */
+  public double sampledShare() {
+    if (!filtersOnWorkers() || table.documentType() instanceof TimeSeriesType)
+      return -1;
+    final List<LocalBucket> buckets = new ArrayList<>();
+    long pages = 0;
+    for (final Bucket bucket : table.documentType().getBuckets(!only)) {
+      if (!(bucket instanceof LocalBucket stored) || hasReadListeners(bucket) || hasWrittenTo(bucket.getFileId()))
+        return -1;
+      buckets.add(stored);
+      pages += stored.getTotalPages();
+    }
+    final ColumnSet columns = new ColumnSet(filterColumns);
+    final Object[] values = new Object[types.length];
+    final int wanted = (int) Math.min(SAMPLED_PAGES, pages);
+    long read = 0;
+    long kept = 0;
+    try {
+      long before = 0;
+      int bucket = 0;
+      for (int i = 0; i < wanted; i++) {
+        final long page = (2L * i + 1) * pages / (2L * wanted);
+        while (page - before >= buckets.get(bucket).getTotalPages())
+          before += buckets.get(bucket++).getTotalPages();
+        final int first = (int) (page - before);
+        final Iterator<Record> records = buckets.get(bucket).iterator(first, first + 1);
+        for (int n = 0; n < SAMPLED_IN_PAGE && records.hasNext(); n++) {
+          if (!deserialize((Document) records.next(), columns, values) || !convertPlain(filterColumns, values, values))
+            return -1;
+          final Boolean passes = passes(values);
+          if (passes == null)
+            return -1;
+          ++read;
+          if (passes)
+            ++kept;
+        }
+      }
+    } catch (final RuntimeException e) {
+      // the scan of the statement meets the same, and says so: this is an estimate
+      return -1;
+    }
+    // no row in the sample is not no row in the table
+    return read == 0 ? -1 : (kept + 0.5) / (read + 1);
+  }
+
   /** How many workers a parallel scan of the table would have, 1 for none. */
   private int workers() {
     return ParallelRecordScan.plannedWorkers(newContext(), table.documentType().getBucketIds(!only));
