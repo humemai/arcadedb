@@ -126,6 +126,12 @@ class OuterJoinBuildSideTest extends TestHelper {
     }
   }
 
+  @Test
+  void aKeyThatIsToBeComputedOnce() {
+    assertThat(build("SELECT 1 FROM few LEFT JOIN big ON few.k + (random() * 0)::integer = big.k")).isEqualTo("big");
+    assertThat(build("SELECT 1 FROM big RIGHT JOIN few ON few.k + (random() * 0)::integer = big.k")).isEqualTo("big");
+  }
+
   /** What a subquery or another join gives is not counted, and could be far more than the table on the other side. */
   @Test
   void onlyATableIsKeptForItsSize() {

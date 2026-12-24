@@ -51,8 +51,7 @@ final class ColumnNames {
 
   static Set<String> of(final Statement statement) {
     final Set<String> names = new HashSet<>();
-    final boolean walked = statement instanceof SelectStatement select ? select(select, names, false) : statement(statement, names);
-    return walked ? names : null;
+    return statement instanceof SelectStatement select && select(select, names, false) ? names : null;
   }
 
   /** A query inside the one that the names are for. */

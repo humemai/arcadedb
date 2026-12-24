@@ -1258,15 +1258,18 @@ public final class JoinPlanner {
       probe = probesRight ? indexProbe(join, left, right, candidates, leftRows, start != null) : null;
       if (probe != null)
         strategy = JoinSource.Strategy.INDEX_NESTED_LOOP;
-      else
+      else {
         // LEFT builds the right input and probes with the preserved left one, and RIGHT is its mirror. When the side to build is large
         // and the preserved one is a smaller table, they build that one, as INNER and FULL do. The rows of a table are counted; those of
-        // a subquery or of a join are a guess, and if they were many, they would be kept in memory instead of streamed
+        // a subquery or of a join are a guess, and if they were many, they would be kept in memory instead of streamed. Over the cap the
+        // key of the rows that were kept is computed again, so not with a volatile function in it
+        final boolean once = matching.stream().anyMatch(term -> ReadTwice.callsVolatile(term.expression()));
         buildLeft = switch (join.type) {
-        case LEFT -> isTable(left) && rightRows >= SAMPLED_FROM && leftRows < rightRows;
-        case RIGHT -> !isTable(right) || leftRows < SAMPLED_FROM || leftRows <= rightRows;
+        case LEFT -> !once && isTable(left) && rightRows >= SAMPLED_FROM && leftRows < rightRows;
+        case RIGHT -> once || !isTable(right) || leftRows < SAMPLED_FROM || leftRows <= rightRows;
         default -> leftRows < rightRows;
         };
+      }
       walkShape |= traversalRule && probesRight && readsFarEnd(join, right, candidates);
     }
     final Located followed = strategy == JoinSource.Strategy.INDEX_NESTED_LOOP ? edgeEnd(join, candidates.get(probe.key())) : null;
