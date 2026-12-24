@@ -387,7 +387,8 @@ public enum GlobalConfiguration {
       Maximum number of threads in the JVM-wide pool that runs the (blocking) producer tasks of \
       parallel bucket scans. Kept separate from the query-parallelism pool because scan producers \
       block on each query's bounded result queue and would starve non-blocking compute work. One scan \
-      uses at most as many of them as there are cores, and a scan that starts inside another one needs those that are left. \
+      uses at most as many of them as there are cores, or half of them if that is more, and a scan that starts inside another \
+      one needs those that are left. \
       0 = twice the available cores (min 4); consider capping explicitly on very high core-count machines""",
       Integer.class, 0),
 

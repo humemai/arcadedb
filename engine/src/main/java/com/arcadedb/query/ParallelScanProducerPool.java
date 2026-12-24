@@ -100,7 +100,7 @@ public final class ParallelScanProducerPool extends DedicatedThreadPool {
 
   private ParallelScanProducerPool() {
     // 0 = auto-size to twice the available cores (with a floor of DEFAULT_THREADS_FLOOR cores). An explicit positive value
-    // wins, so an operator can cap the pool on very high core-count machines where (cores) blocking
+    // wins, so an operator can cap the pool on very high core-count machines where that many blocking
     // producers would be excessive. Negative values are coerced to auto for safety.
     //
     // The one pool here with an UNBOUNDED queue and NO caller-runs policy, which the base class treats as a pair
@@ -119,8 +119,11 @@ public final class ParallelScanProducerPool extends DedicatedThreadPool {
     return configured > 0 ? configured : 2 * autoSizeThreads(0);
   }
 
-  /** The most producers of one scan: one for each core, so that a pool of the default size has threads left while it is open. */
+  /**
+   * The most producers of one scan: one for each core, so that a pool of the default size has threads left while it is open. A pool
+   * that was set larger, for scans that wait for a disk, gives one scan half of its threads.
+   */
   public int getScanWidth() {
-    return Math.min(getMaxParallelism(), autoSizeThreads(0));
+    return Math.max(Math.min(getMaxParallelism(), autoSizeThreads(0)), getMaxParallelism() / 2);
   }
 }
