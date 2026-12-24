@@ -934,7 +934,7 @@ public final class JoinPlanner {
     final Located located = top.locate(slot.index());
     if (located == null || located.table() != leaf.table)
       return;
-    final Set<String> tied = Pushdown.relations(other, scope, parameters);
+    final Set<String> tied = Pushdown.relationsOfOperand(other, scope, parameters);
     if (!tied.isEmpty() && joined.containsAll(tied))
       columns.add(located.column().name());
   }
@@ -1136,7 +1136,8 @@ public final class JoinPlanner {
     }
   }
 
-  private RelationSource filtered(final Node node, final RelationSource source, final List<Conjunct> terms) {
+  private RelationSource filtered(final Node node, final RelationSource source, final List<Conjunct> asPlaced) {
+    final List<Conjunct> terms = Pushdown.inOrderOfCost(asPlaced, scope(node), parameters);
     final ExpressionCompiler compiler = compiler(node);
     final List<Evaluable> conditions = new ArrayList<>();
     final List<Expression> expressions = new ArrayList<>();
@@ -1188,7 +1189,7 @@ public final class JoinPlanner {
     final ExpressionCompiler nodeCompiler = new ExpressionCompiler(nodeScope, parameters);
 
     final List<Candidate> candidates = new ArrayList<>();
-    final List<Evaluable> residuals = new ArrayList<>();
+    final List<Conjunct> others = new ArrayList<>();
     // a join that writes files computes a key again for each time a row is read back, so the key must stay what it was
     boolean keyMayChange = false;
     for (final Conjunct term : matching) {
@@ -1197,8 +1198,11 @@ public final class JoinPlanner {
         candidates.add(candidate);
         keyMayChange |= ReadTwice.mayChange(term.expression());
       } else
-        residuals.add(nodeCompiler.compileFilter(term.expression(), "JOIN/ON"));
+        others.add(term);
     }
+    final List<Evaluable> residuals = new ArrayList<>();
+    for (final Conjunct term : Pushdown.inOrderOfCost(others, nodeScope, parameters))
+      residuals.add(nodeCompiler.compileFilter(term.expression(), "JOIN/ON"));
     final List<JoinSource.Key> keys = new ArrayList<>();
     for (final Candidate candidate : candidates)
       keys.add(candidate.key());
@@ -1386,8 +1390,8 @@ public final class JoinPlanner {
     if (!(term.expression() instanceof Expression.BinaryOp op) || op.operator() != Expression.BinaryOperator.EQUAL
         || ReadTwice.callsVolatile(op))
       return null;
-    final Set<String> a = Pushdown.relations(op.left(), nodeScope, parameters);
-    final Set<String> b = Pushdown.relations(op.right(), nodeScope, parameters);
+    final Set<String> a = Pushdown.relationsOfOperand(op.left(), nodeScope, parameters);
+    final Set<String> b = Pushdown.relationsOfOperand(op.right(), nodeScope, parameters);
     if (a.isEmpty() || b.isEmpty())
       return null;
     final Expression leftExpression;

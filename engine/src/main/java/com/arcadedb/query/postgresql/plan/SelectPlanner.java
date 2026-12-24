@@ -2400,7 +2400,7 @@ public class SelectPlanner {
         candidate = accessFor(table, right, left);
       if (candidate != null && candidate.access() == TableSource.Access.ID)
         return candidate;
-      if (candidate != null && best.access() == TableSource.Access.SCAN)
+      if (candidate != null && (best.access() == TableSource.Access.SCAN || candidate.isUniqueLookup() && !best.isUniqueLookup()))
         best = candidate;
       if (!keepKey(table, left, right, columnOf, valueOf))
         keepKey(table, right, left, columnOf, valueOf);

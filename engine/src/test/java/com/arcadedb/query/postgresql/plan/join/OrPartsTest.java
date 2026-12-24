@@ -219,6 +219,10 @@ class OrPartsTest extends TestHelper {
       assertThat(rows("SELECT v.k FROM v JOIN w USING (k) WHERE " + condition)).as(condition).startsWith("1");
     assertThat(rows("SELECT k FROM v JOIN l USING (k) WHERE k * 1000000000 > 0")).containsExactlyInAnyOrder("1", "5");
     assertThat(rows("SELECT k FROM v JOIN l USING (k) WHERE k + 2147483647 IN (2147483648, 0)")).containsExactly("1");
+    // a text in quotes has the type of the column, which is bigint
+    assertThat(rows("SELECT k FROM v JOIN l USING (k) WHERE k = '5000000000'")).isEmpty();
+    assertThat(rows("SELECT k FROM v JOIN l USING (k) WHERE k IN ('5000000000', '5')")).containsExactly("5");
+    assertThat(plan("SELECT k FROM v JOIN l USING (k) JOIN a ON k = a.id")).contains("HASH JOIN INNER ON (k = a.id)");
     // a comparison is still a lookup in the index of one table
     assertThat(plan("SELECT k FROM v JOIN l USING (k) WHERE k = 5")).contains("FETCH FROM INDEX v[k]");
     assertThat(rows("SELECT k FROM v JOIN l USING (k) WHERE k = 5")).containsExactly("5");
@@ -229,8 +233,25 @@ class OrPartsTest extends TestHelper {
   void aConditionOfTheInnerJoinGuardsOneFromAbove() {
     assertThat(rows("SELECT b.id, a.x FROM b LEFT JOIN (a JOIN c ON a.id = c.id AND a.x > 0) ON a.id = b.id AND 10 / a.x = 10 WHERE b.id < 2"))
         .containsExactlyInAnyOrder("0|null", "1|1");
+    for (final String sql : new String[] { "a.x > 0 WHERE 10 / a.x = 10", "10 / a.x = 10 WHERE a.x > 0", "10 / a.x = 10 AND a.x > 0 WHERE true",
+        "a.x <> (SELECT min(x) FROM b) WHERE 10 / a.x = 10", "10 / (a.x * c.y) = 10 WHERE a.x * c.y > 0",
+        "a.x = a.x + 0 * 1 WHERE a.x > 0 AND 10 / a.x = 10 AND a.id = ANY (ARRAY[1, 5, 9, 13])" })
+      assertThat(rows("SELECT a.id FROM a JOIN c ON a.id = c.id AND " + sql + " AND a.id < 6")).as(sql).contains("5");
     assertThat(rows("SELECT a.id FROM a JOIN c ON a.id = c.id AND a.x > 0 WHERE 10 / a.x = 10 AND a.id < 6")).containsExactlyInAnyOrder("1", "5");
     assertThat(rows("SELECT a.id FROM c JOIN a ON a.id = c.id AND a.x > 0 WHERE 10 / a.x = 10 AND a.id < 6")).containsExactlyInAnyOrder("1", "5");
+  }
+
+  /** The lookup in a unique index is taken, wherever its condition is written. */
+  @Test
+  void aUniqueIndexIsPreferred() {
+    database.command("postgresql", "CREATE TABLE u (id integer PRIMARY KEY, status integer)").close();
+    database.command("postgresql", "CREATE INDEX ON u (status)").close();
+    database.transaction(() -> rows("INSERT INTO u SELECT g, g % 2 FROM generate_series(0, 15) g"));
+    for (final String sql : new String[] { "SELECT u.id FROM u JOIN a ON a.id = u.id AND u.status = 1 WHERE u.id = 5",
+        "SELECT u.id FROM u JOIN a ON a.id = u.id AND u.id = 5 WHERE u.status = 1", "SELECT id FROM u WHERE status = 1 AND id = 5" }) {
+      assertThat(plan(sql)).as(sql).contains("FETCH FROM INDEX u[id]");
+      assertThat(rows(sql)).as(sql).containsExactly("5");
+    }
   }
 
   /** The two nations of TPC-H Q7: one table twice, with two names. */

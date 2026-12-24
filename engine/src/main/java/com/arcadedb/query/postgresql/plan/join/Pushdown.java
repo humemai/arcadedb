@@ -30,6 +30,8 @@ import com.arcadedb.query.postgresql.plan.SelectPlanner;
 
 import java.util.ArrayList;
 import java.util.BitSet;
+import java.util.Comparator;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -81,6 +83,8 @@ import java.util.Set;
  * mention both sides become its match condition, which is what PostgreSQL does with them.
  */
 public final class Pushdown {
+  private static final int SUBQUERY_COST = 1_000_000;
+
   private Pushdown() {
   }
 
@@ -152,7 +156,7 @@ public final class Pushdown {
       }
       return new Placement(toLeft, toRight, matching, above);
     }
-    // the terms of the node come first: one of them may guard a term from above from an error
+    // the terms of the node come first, as in PostgreSQL: one of them may guard a term from above from an error
     for (final Conjunct term : on) {
       if (inner && term.mentionsAny() && term.within(left))
         toLeft.add(term);
@@ -356,12 +360,60 @@ public final class Pushdown {
     }
   }
 
-  /** Whether an expression only compares the values of its operands. */
+  /** {@link #relations} of an operand of a comparison that is a join key. */
+  static Set<String> relationsOfOperand(final Expression operand, final RelationScope scope, final Parameters parameters) {
+    final Set<String> out = new LinkedHashSet<>();
+    collect(operand, scope, parameters, true, out);
+    return out;
+  }
+
+  /**
+   * The terms in the order in which they are tested: the cheap ones first, as in PostgreSQL ({@code order_qual_clauses}), and terms of
+   * one cost as they come. So {@code x > 0} is tested before {@code 10 / x = 5} wherever the two are written.
+   */
+  static List<Conjunct> inOrderOfCost(final List<Conjunct> terms, final RelationScope scope, final Parameters parameters) {
+    if (terms.size() < 2)
+      return terms;
+    final Map<Conjunct, Integer> cost = new IdentityHashMap<>();
+    for (final Conjunct term : terms)
+      // of two terms of one cost, the one without a subquery can be tested by the threads of a scan
+      cost.put(term, 2 * cost(term.expression(), scope, parameters) + (ReadTwice.hasSubquery(term.expression()) ? 1 : 0));
+    return terms.stream().sorted(Comparator.comparingInt(cost::get)).toList();
+  }
+
+  /** The operators, functions, and casts of an expression. A subquery that reads the row costs more than all of them, and one that does not runs once. */
+  private static int cost(final Expression expression, final RelationScope scope, final Parameters parameters) {
+    if (expression instanceof Expression.ScalarSubquery)
+      return relations(expression, scope, parameters).isEmpty() ? 0 : SUBQUERY_COST;
+    if (expression instanceof Expression.Exists || expression instanceof Expression.InSubquery)
+      return SUBQUERY_COST;
+    int cost = switch (expression) {
+      case Expression.BinaryOp op -> op.operator() == Expression.BinaryOperator.AND || op.operator() == Expression.BinaryOperator.OR ? 0 : 1;
+      case Expression.UnaryOp op -> op.operator() == Expression.UnaryOperator.NOT ? 0 : 1;
+      case Expression.Between between -> 2;
+      case Expression.InList in -> Math.max(1, in.values().size() / 2);
+      case Expression.FunctionCall call -> 1;
+      case Expression.SpecialFunction call -> 1;
+      case Expression.Cast cast -> 1;
+      case Expression.Like like -> 1;
+      case Expression.Quantified quantified -> 1;
+      default -> 0;
+    };
+    for (final Expression child : ExpressionCompiler.children(expression))
+      cost = Math.min(SUBQUERY_COST, cost + cost(child, scope, parameters));
+    return cost;
+  }
+
+  /**
+   * Whether an expression only compares the values of its operands. Not with a text in quotes, which is read in the type of the other
+   * operand and can be out of range there.
+   */
   private static boolean compares(final Expression expression) {
-    return expression instanceof Expression.InList || expression instanceof Expression.Between || expression instanceof Expression.IsNull
+    return ExpressionCompiler.children(expression).stream().noneMatch(Expression.StringLiteral.class::isInstance)
+        && (expression instanceof Expression.InList || expression instanceof Expression.Quantified || expression instanceof Expression.Between || expression instanceof Expression.IsNull
         || expression instanceof Expression.BinaryOp op && switch (op.operator()) {
           case EQUAL, NOT_EQUAL, LESS, LESS_OR_EQUAL, GREATER, GREATER_OR_EQUAL, IS_DISTINCT_FROM, IS_NOT_DISTINCT_FROM -> true;
           default -> false;
-        };
+        });
   }
 }
