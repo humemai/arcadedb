@@ -46,6 +46,8 @@ final class MaterializedSource implements RelationSource {
     private final TemporaryFiles files;
     private List<Object[]>  rows;
     private RowStore        store;
+    /** Whether a reference read the rows without keeping them. */
+    private boolean         passedOn;
     private final List<Runnable> resets = new ArrayList<>();
 
     /** @param files where the rows that a reference reads may be written, {@code null} for nowhere */
@@ -96,6 +98,17 @@ final class MaterializedSource implements RelationSource {
       return rows;
     }
 
+    /** Whether {@link #passOn} can answer. Only the first read can: a query that is read again keeps its rows. */
+    synchronized boolean mayPassOn() {
+      return rows == null && store == null && !passedOn && plan instanceof SelectPlan select && select.isProjection();
+    }
+
+    /** The rows after {@code steps}, not kept, when {@link #mayPassOn}: the query only computes its rows from those of its source. */
+    synchronized Iterator<Object[]> passOn(final RowSteps steps) {
+      passedOn = true;
+      return ((SelectPlan) plan).open(steps);
+    }
+
     /** The rows from the first one, for a reference in {@code FROM}; the query runs on the first call. */
     synchronized Iterator<Object[]> read() {
       if (rows != null || !plan.streams())
@@ -116,9 +129,12 @@ final class MaterializedSource implements RelationSource {
   private final Materialization materialization;
   private final List<Field>     columns;
   private final String          description;
+  /** Whether this is the one reference to the query, and it is read once: the recursive term of a query is read each round. */
+  private final boolean         isOnly;
 
-  MaterializedSource(final Materialization materialization, final List<Field> columns, final String description) {
+  MaterializedSource(final Materialization materialization, final List<Field> columns, final String description, final boolean isOnly) {
     this.materialization = materialization;
+    this.isOnly = isOnly;
     this.columns = List.copyOf(columns);
     this.description = description;
   }
@@ -131,6 +147,13 @@ final class MaterializedSource implements RelationSource {
   @Override
   public Iterator<Object[]> open() {
     return materialization.read();
+  }
+
+  @Override
+  public Iterator<Object[]> open(final List<JoinKeys> wanted, final RowSteps steps) {
+    if (isOnly && materialization.mayPassOn())
+      return materialization.passOn(steps);
+    return RowSteps.over(open(), steps);
   }
 
   @Override

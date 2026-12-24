@@ -151,25 +151,27 @@ class RowsSpillTest extends TestHelper {
 
   @Test
   void derivedTablesAndWithQueries() {
-    same("SELECT * FROM (SELECT id, k, n, f, s, j, l FROM a) d");
-    same("SELECT count(*), sum(d.id), sum(e.id) FROM (SELECT id, k FROM a) d JOIN b e ON d.id = e.id");
-    same("SELECT count(*), sum(d.id), sum(e.id) FROM a d JOIN (SELECT id, k FROM b) e ON d.id = e.id");
+    // OFFSET needs all rows first: a derived table that only computes its rows passes them on, and keeps none
+    same("SELECT * FROM (SELECT id, k, n, f, s, j, l FROM a OFFSET 0) d");
+    assertThat(run("SELECT * FROM (SELECT id, k, n, f, s, j, l FROM a) d", TINY).written).isZero();
+    same("SELECT count(*), sum(d.id), sum(e.id) FROM (SELECT id, k FROM a OFFSET 0) d JOIN b e ON d.id = e.id");
+    same("SELECT count(*), sum(d.id), sum(e.id) FROM a d JOIN (SELECT id, k FROM b OFFSET 0) e ON d.id = e.id");
     // the right side of a nested loop is kept by the join, the left side is read from the file
-    same("SELECT count(*) FROM (SELECT id FROM a) d JOIN (SELECT id FROM b LIMIT 3) e ON d.id > e.id");
+    same("SELECT count(*) FROM (SELECT id FROM a OFFSET 0) d JOIN (SELECT id FROM b LIMIT 3) e ON d.id > e.id");
     // read twice, and by two readers at once
     same("WITH c AS (SELECT id, k, s FROM a) SELECT x.id, y.s FROM c x JOIN c y ON x.id = y.id");
     same("WITH c AS (SELECT id, k FROM a) SELECT id FROM c UNION ALL SELECT k FROM c");
     same("WITH c AS (SELECT id, k FROM a), d AS (SELECT c.id FROM c JOIN c e ON c.id = e.id) "
         + "SELECT * FROM (SELECT id FROM d) x WHERE id IN (SELECT id FROM c WHERE id < 20)");
     same("SELECT * FROM (WITH c AS (SELECT id FROM a) SELECT id FROM c UNION SELECT id FROM c) x");
-    same("SELECT o.id, l.total FROM a o, LATERAL (SELECT count(*) AS total FROM (SELECT id FROM b) x WHERE x.id < o.id) l "
+    same("SELECT o.id, l.total FROM a o, LATERAL (SELECT count(*) AS total FROM (SELECT id FROM b OFFSET 0) x WHERE x.id < o.id) l "
         + "WHERE o.id < 20");
     same("WITH c AS (SELECT id FROM a) SELECT o.id, (SELECT count(*) FROM c WHERE c.id < o.id) FROM c o WHERE o.id < 20");
-    same("SELECT k, count(*) FROM (SELECT k FROM a) d GROUP BY k");
-    same("SELECT DISTINCT s FROM (SELECT s FROM a) d");
-    same("SELECT id, count(*) OVER () FROM (SELECT id FROM a) d ORDER BY id DESC");
+    same("SELECT k, count(*) FROM (SELECT k FROM a OFFSET 0) d GROUP BY k");
+    same("SELECT DISTINCT s FROM (SELECT s FROM a OFFSET 0) d");
+    same("SELECT id, count(*) OVER () FROM (SELECT id FROM a OFFSET 0) d ORDER BY id DESC");
 
-    final Run limited = run("SELECT * FROM (SELECT id FROM a) d LIMIT 3", TINY);
+    final Run limited = run("SELECT * FROM (SELECT id FROM a OFFSET 0) d LIMIT 3", TINY);
     assertThat(limited.rows).hasSize(3);
     assertThat(limited.written).isPositive();
     assertNoFiles();
@@ -191,7 +193,7 @@ class RowsSpillTest extends TestHelper {
       assertThat(run.openAfter).as(sql).isZero();
     }
     // 100 outer rows, and each writes the rows of a derived table
-    final Run lateral = run("SELECT o.id, l.total FROM a o, LATERAL (SELECT count(*) AS total FROM (SELECT id FROM b) x "
+    final Run lateral = run("SELECT o.id, l.total FROM a o, LATERAL (SELECT count(*) AS total FROM (SELECT id FROM b OFFSET 0) x "
         + "WHERE x.id < o.id) l WHERE o.id < 100", TINY);
     assertThat(lateral.rows).hasSize(100);
     assertThat(lateral.written).isPositive();
@@ -295,7 +297,7 @@ class RowsSpillTest extends TestHelper {
 
   @Test
   void theLimitOfTheFilesAndEncryption() {
-    final String derived = "SELECT * FROM (SELECT x FROM generate_series(1, 700) x) d";
+    final String derived = "SELECT * FROM (SELECT x FROM generate_series(1, 700) x OFFSET 0) d";
     final String union = "SELECT x FROM generate_series(1, 700) x UNION SELECT 1";
     try {
       database.getConfiguration().setValue(GlobalConfiguration.POSTGRESQL_TEMPORARY_FILE_LIMIT, 0L);

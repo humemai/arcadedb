@@ -25,6 +25,7 @@ import com.arcadedb.query.postgresql.eval.ReadTwice;
 import com.arcadedb.query.postgresql.eval.SemiJoin;
 import com.arcadedb.query.postgresql.plan.JoinKeys;
 import com.arcadedb.query.postgresql.plan.RelationSource;
+import com.arcadedb.query.postgresql.plan.RowSteps;
 import com.arcadedb.query.postgresql.plan.TableSource;
 
 import java.util.ArrayList;
@@ -157,11 +158,20 @@ public final class FilteredSource implements RelationSource {
 
   @Override
   public Iterator<Object[]> open(final List<JoinKeys> wanted) {
+    return open(wanted, RowSteps.NONE);
+  }
+
+  @Override
+  public Iterator<Object[]> open(final List<JoinKeys> wanted, final RowSteps steps) {
     if (condition.isNeverTrue())
-      return Collections.emptyIterator();
+      return RowSteps.over(Collections.emptyIterator(), steps);
     if (scan != null && rest == null)
-      return scan.open(wanted);
+      return scan.open(wanted, steps);
     final List<JoinKeys> below = wanted.isEmpty() || isVolatile() ? List.of() : wanted;
-    return scan == null ? SemiJoin.filtered(inner.open(below), condition) : SemiJoin.filtered(scan.open(below), rest);
+    final RelationSource read = scan == null ? inner : scan;
+    final Evaluable tested = scan == null ? condition : rest;
+    if (tested.isPure())
+      return read.open(below, RowSteps.where(tested, steps));
+    return RowSteps.over(SemiJoin.filtered(read.open(below), tested), steps);
   }
 }

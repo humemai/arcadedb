@@ -71,7 +71,9 @@ class NestedQueryPlanTest extends TestHelper {
 
   @Test
   void aDerivedTableOverTheCapStopsWithOutOfMemory() {
-    assertCapStops("SELECT count(*) FROM (SELECT name FROM person) t", "a derived table");
+    // OFFSET needs all rows first: a derived table that only computes its rows keeps none
+    assertCapStops("SELECT count(*) FROM (SELECT name FROM person OFFSET 0) t", "a derived table");
+    assertThat(planned("SELECT count(*) FROM (SELECT name FROM person) t", 100L).execute(database).next().<Long>getProperty("count")).isPositive();
   }
 
   @Test

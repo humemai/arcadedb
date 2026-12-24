@@ -228,6 +228,11 @@ public class SelectPlanner {
     return this;
   }
 
+  /** The records that the tables of the statement have made rows of (for the tests). */
+  public RowCounter rowsRead() {
+    return reads.rowsRead;
+  }
+
   /** Says that this reference names the table that a write changes: joined to its sources, it is still that table. */
   void markTarget(final TableReference.Table reference) {
     reads.targets.add(reference);
@@ -414,7 +419,7 @@ public class SelectPlanner {
     for (int i = 0; i < view.columns().size(); i++)
       fields.add(passedOn(relation, view.columns().get(i), plan.outputTypes().get(i), plan.columns().get(i).typeName(), plan, i));
     return new MaterializedSource(keptSource(plan, "a view"), fields,
-        "SCAN VIEW " + view.name() + (relation.equals(view.name()) ? "" : " AS " + relation));
+        "SCAN VIEW " + view.name() + (relation.equals(view.name()) ? "" : " AS " + relation), reads.scope == null);
   }
 
   /** What the planning has read so far: every table and every view, in the order they were read, each once. */
@@ -2248,7 +2253,7 @@ public class SelectPlanner {
     for (int i = 0; i < cte.names().size(); i++)
       fields.add(passedOn(relation, cte.names().get(i), cte.types().get(i), cte.typeNames().get(i), cte.plan(), i));
     final String name = cte.name().value();
-    return new MaterializedSource(cte.rows(), fields, "SCAN CTE " + name + (relation.equals(name) ? "" : " AS " + relation));
+    return new MaterializedSource(cte.rows(), fields, "SCAN CTE " + name + (relation.equals(name) ? "" : " AS " + relation), false);
   }
 
   /** A subquery in {@code FROM}: its answer is read once, and its columns carry the alias as their relation. */
@@ -2263,7 +2268,7 @@ public class SelectPlanner {
     final MaterializedSource.Materialization kept = keptSource(plan, "a derived table");
     // inside the recursive term of a recursive query, a derived table that reads the rows of the round is read again each round
     markIfReadingARound(kept, roundReads);
-    return new MaterializedSource(kept, fields, "SCAN SUBQUERY " + relation);
+    return new MaterializedSource(kept, fields, "SCAN SUBQUERY " + relation, reads.scope == null);
   }
 
   /**

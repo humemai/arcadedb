@@ -24,6 +24,8 @@ import com.arcadedb.query.postgresql.eval.Evaluable;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.TemporaryFiles;
 import com.arcadedb.query.postgresql.plan.SelectPlan.AggregateSpec;
+import com.arcadedb.query.postgresql.plan.join.BuildMemory;
+import com.arcadedb.query.postgresql.plan.join.SplitFiles;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
@@ -153,18 +155,26 @@ class PartialGroupsSpillTest extends TestHelper {
     try (final TemporaryFiles files = new TemporaryFiles(database)) {
       final PartialGroups groups = new PartialGroups(new Evaluable[] { KEY, TEXT }, SPECS, 200_000, files);
       final PartialGroups.Worker worker = groups.newWorker();
+      // a join below the groups writes a file before the first group: that counts on
+      final SplitFiles ofJoin = new SplitFiles(files, new BuildMemory(200_000), 0);
+      for (int i = 0; i < 1_000; i++)
+        ofJoin.write(i, new Object[] { "row " + i });
+      ofJoin.finish();
+      final long before = files.written();
+      final int open = files.openFiles();
+      assertThat(before).isPositive();
       assertThatThrownBy(() -> {
         for (int i = 0; i < 1_000_000; i++)
           worker.add(i / 100, new Object[] { BigDecimal.valueOf(i / 4), "text " + i / 4, BigDecimal.ONE });
       }).isInstanceOf(PartialGroups.GivenUp.class);
-      assertThat(files.written()).isPositive();
+      assertThat(files.written()).isGreaterThan(before);
       groups.discard();
-      assertThat(files.openFiles()).isZero();
-      // the statement has all of the limit for doing it another way
-      assertThat(files.written()).isZero();
+      assertThat(files.openFiles()).isEqualTo(open);
+      // the statement has all that was left of the limit for doing it another way
+      assertThat(files.written()).isEqualTo(before);
       // a worker that has not stopped yet, as after a cancel of the statement, opens no file
       assertThatThrownBy(() -> worker.add(1_000_001, new Object[] { BigDecimal.ONE, "a", BigDecimal.ONE })).isInstanceOf(PartialGroups.GivenUp.class);
-      assertThat(files.openFiles()).isZero();
+      assertThat(files.openFiles()).isEqualTo(open);
     } finally {
       database.getConfiguration().setValue(GlobalConfiguration.POSTGRESQL_TEMPORARY_FILE_LIMIT,
           GlobalConfiguration.POSTGRESQL_TEMPORARY_FILE_LIMIT.getDefValue());

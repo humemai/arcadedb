@@ -109,6 +109,14 @@ public interface RelationSource {
     return open();
   }
 
+  /**
+   * {@link #open(List)}, and {@code steps} for each row. A source that reads with the workers of a parallel scan lets them take the steps
+   * too. {@code null} when they also put the rows where {@link RowSteps#groupedInto} says, and none is left to read.
+   */
+  default Iterator<Object[]> open(final List<JoinKeys> wanted, final RowSteps steps) {
+    return RowSteps.over(open(wanted), steps);
+  }
+
   /** One line of the plan: how this source reads its rows. */
   String describe();
 

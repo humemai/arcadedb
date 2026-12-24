@@ -340,6 +340,42 @@ public final class SelectPlan implements QueryPlan {
     }
   }
 
+  /** Whether each row of the answer comes from one row of the source alone, by expressions that any thread can compute. */
+  boolean isProjection() {
+    return group == null && having == null && windows == null && !distinct && sortKeys.isEmpty() && limit == null && offset == null
+        && extras.length == 0 && (where == null || where.isPure()) && Arrays.stream(outputs).allMatch(Evaluable::isPure);
+  }
+
+  /** The rows of the answer of a {@link #isProjection projection} as they are read, after {@code steps}. */
+  Iterator<Object[]> open(final RowSteps steps) {
+    if (where != null && where.isNeverTrue())
+      return RowSteps.leftOf(steps);
+    final RowSteps projected = new Projection(steps);
+    return source.open(List.of(), where == null ? projected : RowSteps.where(where, projected));
+  }
+
+  /** The select list, as a step of a read. */
+  private final class Projection extends RowSteps {
+    private Projection(final RowSteps next) {
+      super(next);
+    }
+
+    @Override
+    protected void make(final Object[] row, final Consumer<Object[]> out) {
+      out.accept(project(row));
+    }
+
+    @Override
+    public boolean isPure() {
+      return next.isPure();
+    }
+
+    @Override
+    public RowSteps again() {
+      return new Projection(next.again());
+    }
+  }
+
   private BuildMemory distinctMemory() {
     return new BuildMemory(capBytes, "SELECT DISTINCT", "DISTINCT writes to temporary files only when "
         + "arcadedb.postgresql.temporaryFileLimit is not 0, the data is not encrypted, the file can keep the values of its rows, "
@@ -553,15 +589,20 @@ public final class SelectPlan implements QueryPlan {
       rows = Collections.emptyIterator();
     else if (counted >= 0)
       rows = group.ofRowCount(counted, having);
-    else if (group != null && where == null && source instanceof TableSource table && group.mayGroupInParts()) {
-      final PartialGroups parts = group.inParts(temporaryFiles);
-      rows = table.open(parts);
-      rows = rows == null ? group.ofParts(parts, having) : group.groups(rows, having, temporaryFiles);
-    } else {
-      rows = where != null && where.isNeverTrue() ? Collections.emptyIterator() : source.open();
-      if (where != null)
-        rows = SemiJoin.filtered(rows, where);
-      if (group != null)
+    else {
+      final PartialGroups parts = group != null && group.mayGroupInParts() ? group.inParts(temporaryFiles) : null;
+      final RowSteps grouped = parts == null ? RowSteps.NONE : RowSteps.groupedInto(parts);
+      if (where == null)
+        rows = source.open(List.of(), grouped);
+      else if (where.isNeverTrue())
+        rows = Collections.emptyIterator();
+      else if (where.isPure())
+        rows = source.open(List.of(), RowSteps.where(where, grouped));
+      else
+        rows = SemiJoin.filtered(source.open(), where);
+      if (rows == null)
+        rows = group.ofParts(parts, having);
+      else if (group != null)
         rows = group.groups(rows, having, temporaryFiles);
     }
     if (windows == null)
