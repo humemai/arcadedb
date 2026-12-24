@@ -1001,16 +1001,28 @@ public final class TableSource implements RelationSource {
     return workers() > 1;
   }
 
+  /** Whether a condition on these columns can be tested by the workers of a scan, and on a sample. */
+  public boolean arePlain(final BitSet columns) {
+    return columns.stream().allMatch(this::isPlainValue);
+  }
+
+  /** Whether a scan of the table has more than one thread. */
+  public boolean hasWorkers() {
+    return mayScanInParallel() && workers() > 1;
+  }
+
   /** The records of the sample of {@link #sampledShare}: a condition that keeps 1 in 100 is seen some 20 times. */
   static final int SAMPLED_PAGES   = 32;
   static final int SAMPLED_IN_PAGE = 64;
 
   /**
    * The share of the rows that the condition of the scan keeps, by a sample: the first records of some pages spread over the table.
-   * Below 0 when that cannot be told here: the condition is no plain test of the row, it fails, or reading a record has side effects.
+   * Below 0 when that cannot be told here: the condition is no plain test of the row, it fails, or reading a record has side effects,
+   * as in a transaction that keeps every page it reads.
    */
   public double sampledShare() {
-    if (!filtersOnWorkers() || table.documentType() instanceof TimeSeriesType)
+    final TransactionContext transaction = ((DatabaseInternal) database).getTransactionIfExists();
+    if (!filtersOnWorkers() || table.documentType() instanceof TimeSeriesType || transaction != null && transaction.isRepeatableRead())
       return -1;
     final List<LocalBucket> buckets = new ArrayList<>();
     long pages = 0;

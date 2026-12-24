@@ -72,7 +72,7 @@ class JoinOrderTest {
 
   @Test
   void anInputThatRefersToAKeyLeavesTheShareOfItThatIsLeft() {
-    // p keeps 5 of 100 rows, so 300 rows of f are left. Then half of them have a partner in d, and 100 rows of g one in p
+    // p keeps 5 of 100 rows, so 300 rows of f are left. Then half of them have a partner in d, and 100 rows of g one in f
     final List<JoinOrder.Input> inputs = List.of(new JoinOrder.Input(Set.of("p"), 5, 100), new JoinOrder.Input(Set.of("d"), 500, 1000),
         input("g", 2000), input("f", 6000));
     final List<Set<String>> links = List.of(Set.of("f", "d"), Set.of("f", "g"), Set.of("p", "f"));
@@ -83,11 +83,20 @@ class JoinOrderTest {
       }
 
       @Override
-      public boolean references(final int input, final Set<String> joined) {
-        return input >= 2;
+      public int referred(final int input, final Set<String> joined) {
+        return input == 3 && joined.contains("p") ? 0 : input == 2 && joined.contains("f") ? 3 : -1;
       }
     };
     assertThat(names(inputs, JoinOrder.order(inputs, links, keys))).containsExactly("p", "f", "g", "d");
+  }
+
+  @Test
+  void twoTablesThatReferToTheSameRowsMultiply() {
+    // 5 of 100 rows of d leave 300 rows of f and 100 of g, but each of these has 60 partners in f
+    assertThat(JoinOrder.matches(5, 6000, 100)).isEqualTo(300);
+    assertThat(JoinOrder.matches(300, 2000, 100)).isEqualTo(6000);
+    assertThat(JoinOrder.matches(1, 1, 100)).isEqualTo(1);
+    assertThat(JoinOrder.matches(Long.MAX_VALUE, 1000, 10)).isEqualTo(Long.MAX_VALUE);
   }
 
   @Test
@@ -123,8 +132,8 @@ class JoinOrderTest {
       }
 
       @Override
-      public boolean references(final int input, final Set<String> joined) {
-        return input == 1 && (joined.contains("supplier") || joined.contains("customer"));
+      public int referred(final int input, final Set<String> joined) {
+        return input != 1 ? -1 : joined.contains("supplier") ? 2 : joined.contains("customer") ? 0 : -1;
       }
     });
     assertThat(names(inputs, order)).containsExactly("supplier", "lineitem", "customer");
@@ -141,9 +150,9 @@ class JoinOrderTest {
       }
 
       @Override
-      public boolean references(final int input, final Set<String> joined) {
+      public int referred(final int input, final Set<String> joined) {
         return input == 0 && joined.contains("supplier") || input == 1 && joined.contains("nation")
-            || input == 2 && joined.contains("region");
+            || input == 2 && joined.contains("region") ? input + 1 : -1;
       }
     };
     final List<Set<String>> links = List.of(Set.of("partsupp", "supplier"), Set.of("supplier", "nation"), Set.of("nation", "region"));

@@ -159,6 +159,8 @@ public class SelectPlanner {
     final List<CorrelatedGroups>                         groups     = new ArrayList<>();
     /** The records that the tables of this statement have made rows of: what the runs of a correlated subquery have cost. */
     final RowCounter                                     rowsRead   = new RowCounter();
+    /** What the planner found in samples of large tables: a correlated subquery is planned again for each row around it. */
+    final Map<JoinPlanner.Sampled, Double>               shares     = new HashMap<>();
     /** Whether the query being planned counts the pairs of rows of its joins in {@link #rowsRead}, under a limit. */
     boolean                                              bounded;
     /** Whether the statement writes: a subquery of it then never keeps an answer for keys that nothing asked for yet. */
@@ -336,6 +338,16 @@ public class SelectPlanner {
       @Override
       public ExpressionCompiler.Scope outer() {
         return outerScope;
+      }
+
+      @Override
+      public Map<JoinPlanner.Sampled, Double> shares() {
+        return reads.shares;
+      }
+
+      @Override
+      public boolean stopsEarly() {
+        return stopsEarly;
       }
 
       @Override

@@ -35,9 +35,8 @@ import java.util.Set;
  * <li>the next input is, among those that a condition links to the inputs joined so far (and that the condition can be tested on,
  * that is, every other relation it mentions is joined too), the one expected to leave the fewest rows after the join. An input
  * whose key is fixed by the join (an equality on its primary key or a unique key, all the columns of it) leaves at most the rows of
- * the left side, scaled by the share of the table that its own conditions keep; an input that refers to a key joined before leaves its
- * own rows, scaled by the share of the inputs before it that is left; any other join leaves as many as the larger of the two
- * sides;</li>
+ * the left side, scaled by the share of the table that its own conditions keep; an input that refers to a key of a table joined before
+ * leaves the pairs of rows divided by the rows of that table; any other join leaves as many as the larger of the two sides;</li>
  * <li>only when no input is linked, the one with the fewest rows is taken, and that is a cross join;</li>
  * <li>a tie goes to the input written first, so a plan is the same for the same statement.</li>
  * </ol>
@@ -68,9 +67,9 @@ final class JoinOrder {
     /** Whether the equalities between the input and the relations {@code joined} fix a primary key or a unique key of it. */
     boolean unique(int input, Set<String> joined);
 
-    /** Whether the equalities between the input and the relations {@code joined} fix a key of one of those relations. */
-    default boolean references(final int input, final Set<String> joined) {
-      return false;
+    /** The position of an input among {@code joined} that the equalities with this input fix a key of, below 0 for none. */
+    default int referred(final int input, final Set<String> joined) {
+      return -1;
     }
   }
 
@@ -117,8 +116,6 @@ final class JoinOrder {
     taken[start] = true;
     long rows = inputs.get(start).rows();
     long sum = rows;
-    // the share of a table joined before that is left, for an input that refers to it
-    double left = share(inputs.get(start));
     for (int step = 1; step < n; step++) {
       int best = -1;
       long bestRows = Long.MAX_VALUE;
@@ -127,9 +124,9 @@ final class JoinOrder {
         for (int i = 0; i < n; i++) {
           if (taken[i] || (pass < 2 && !linked(inputs, links, i, joined)))
             continue;
-          if (pass == 0 && !keys.unique(i, joined) && !keys.references(i, joined))
+          if (pass == 0 && !keys.unique(i, joined) && keys.referred(i, joined) < 0)
             continue;
-          final long estimate = pass < 2 ? after(inputs.get(i), i, rows, left, joined, keys) : inputs.get(i).rows();
+          final long estimate = pass < 2 ? after(inputs, i, rows, joined, keys) : inputs.get(i).rows();
           if (estimate < bestRows) {
             best = i;
             bestRows = estimate;
@@ -139,7 +136,6 @@ final class JoinOrder {
       order[step] = best;
       taken[best] = true;
       joined.addAll(inputs.get(best).relations());
-      left *= share(inputs.get(best));
       rows = Math.max(1L, bestRows);
       sum += rows;
     }
@@ -147,18 +143,18 @@ final class JoinOrder {
   }
 
   /** The rows after joining the input to {@code rows} rows of the relations {@code joined}. */
-  private static long after(final Input input, final int position, final long rows, final double left, final Set<String> joined,
-      final Keys keys) {
+  private static long after(final List<Input> inputs, final int position, final long rows, final Set<String> joined, final Keys keys) {
+    final Input input = inputs.get(position);
     if (keys.unique(position, joined))
-      return Math.max(1L, (long) (rows * share(input)));
-    if (keys.references(position, joined))
-      return Math.max(1L, (long) (input.rows() * left));
-    return Math.max(rows, input.rows());
+      return Math.min(Math.max(1L, rows), matches(rows, input.rows(), input.fullRows()));
+    final int referred = keys.referred(position, joined);
+    return referred < 0 ? Math.max(rows, input.rows()) : matches(rows, input.rows(), inputs.get(referred).fullRows());
   }
 
-  /** The share of its rows that the conditions of the input keep. */
-  private static double share(final Input input) {
-    return Math.min(1.0, (double) Math.max(1L, input.rows()) / Math.max(1L, input.fullRows()));
+  /** The rows of a join on a key of a table: the pairs of rows, of which one in {@code keys}, the rows of that table, has the same key. */
+  static long matches(final long left, final long right, final long keys) {
+    final double rows = (double) left * right / Math.max(1L, keys);
+    return rows >= Long.MAX_VALUE ? Long.MAX_VALUE : Math.max(1L, (long) rows);
   }
 
   /**

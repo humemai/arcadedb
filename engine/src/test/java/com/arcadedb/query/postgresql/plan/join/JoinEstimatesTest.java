@@ -74,7 +74,11 @@ class JoinEstimatesTest extends TestHelper {
 
   /** The share of {@code table} that the plan expects the condition to keep. */
   private double share(final String table, final double rows, final String condition) {
-    final JoinSource join = join("SELECT o.n FROM o JOIN " + table + " t ON t.o = o.id WHERE " + condition);
+    return share(table, rows, condition, "o");
+  }
+
+  private double share(final String table, final double rows, final String condition, final String key) {
+    final JoinSource join = join("SELECT o.n FROM o JOIN " + table + " t ON t." + key + " = o.id WHERE " + condition);
     return ((FilteredSource) (join.left() instanceof FilteredSource ? join.left() : join.right())).estimatedRows() / rows;
   }
 
@@ -109,8 +113,36 @@ class JoinEstimatesTest extends TestHelper {
   void aJoinOnAKeyKeepsTheShareOfTheOtherSide() {
     assertThat(join("SELECT 1 FROM f JOIN o ON f.o = o.id WHERE f.n < 10").estimatedRows()).isBetween(5_000L, 7_000L);
     assertThat(join("SELECT 1 FROM f JOIN o ON f.o = o.id WHERE o.n = 1").estimatedRows()).isEqualTo(15_000L);
+    // each row of o is there twice before the last join, and gives two rows for each of its rows in s
+    assertThat(join("SELECT 1 FROM o JOIN f ON f.o = o.id LEFT JOIN o p ON p.id = o.id JOIN s ON s.o = o.id").estimatedRows())
+        .isEqualTo(80_000L);
     // no key: as many as the larger side
     assertThat(join("SELECT 1 FROM f JOIN s ON f.n = s.n").estimatedRows()).isEqualTo(60_000L);
+  }
+
+  @Test
+  void aLookupTakesNoSample() {
+    database.command("postgresql", "CREATE TABLE k (id integer PRIMARY KEY, v numeric, d jsonb)").close();
+    database.transaction(() -> database.command("postgresql", "INSERT INTO k SELECT g, g, '{}' FROM generate_series(0, 59999) g").close());
+    assertThat(((FilteredSource) join("SELECT 1 FROM k JOIN f ON f.id = k.id WHERE k.id = 5").left()).estimatedRows()).isEqualTo(1);
+    // jsonb is compared on the thread of the statement: the other condition alone is tested
+    final double share = share("k", 60_000, "t.v < 0 AND t.d = '{}'", "id");
+    assertThat(share).isLessThan(0.01);
+  }
+
+  /** Each of some rows finds its partner by a lookup, but for all rows a hash table is faster. */
+  @Test
+  void aLimitKeepsTheLookups() {
+    final String select = "SELECT f.id, o.n FROM f JOIN ONLY o ON f.o = o.id WHERE f.n < 40";
+    assertThat(join(select + " LIMIT 5").strategy()).isEqualTo(JoinSource.Strategy.INDEX_NESTED_LOOP);
+    assertThat(rows(select + " LIMIT 5")).hasSize(5);
+  }
+
+  @Test
+  void aStatementThatIsDescribedTakesNoSample() {
+    final JoinSource join = (JoinSource) ((SelectPlan) new SelectPlanner(database, Parameters.describing()).planQuery(
+        StatementParser.parse("SELECT o.n FROM o JOIN f t ON t.o = o.id WHERE t.n < 0"))).source();
+    assertThat(((FilteredSource) (join.left() instanceof FilteredSource ? join.left() : join.right())).estimatedRows()).isEqualTo(15_000);
   }
 
   @Test

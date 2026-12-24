@@ -52,6 +52,7 @@ import com.arcadedb.schema.Schema;
 import com.arcadedb.security.SecurityHelper;
 
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
@@ -168,8 +169,22 @@ public final class JoinPlanner {
     /** The source of a function in the {@code FROM} clause, which is {@link LateralRows} too. */
     RelationSource function(TableReference.Function reference, ExpressionCompiler before);
 
+    /** The shares that samples gave, kept for all queries of the statement. */
+    default Map<Sampled, Double> shares() {
+      return new HashMap<>();
+    }
+
+    /** Whether the query may stop before it has read all rows, because of a {@code LIMIT}. */
+    default boolean stopsEarly() {
+      return false;
+    }
+
     /** The table read through the best access path that the terms (single table conditions) offer, as the single-table plan. */
     TableSource narrow(TableSource table, List<Expression> terms, ExpressionCompiler compiler);
+  }
+
+  /** Some conditions on a table: what a sample is taken for. */
+  public record Sampled(String table, boolean only, Set<Expression> terms) {
   }
 
   /**
@@ -394,8 +409,6 @@ public final class JoinPlanner {
   private final Parameters        parameters;
   private final Tables            tables;
   private final long              capBytes;
-  /** The share of its rows that some conditions keep, for each large table. */
-  private final Map<TableSource, Map<List<Expression>, Double>> shares = new IdentityHashMap<>();
   private final boolean           traversalRule;
   /** What the joins count the pairs of rows that they try in, {@code null} for no count. */
   private RowCounter              tried;
@@ -788,11 +801,11 @@ public final class JoinPlanner {
       }
 
       @Override
-      public boolean references(final int input, final Set<String> joined) {
-        for (final Node other : inputs)
-          if (joined.containsAll(other.relations()) && tiesKey(other, inputs.get(input).relations()))
-            return true;
-        return false;
+      public int referred(final int input, final Set<String> joined) {
+        for (int i = 0; i < inputs.size(); i++)
+          if (joined.containsAll(inputs.get(i).relations()) && tiesKey(inputs.get(i), inputs.get(input).relations()))
+            return i;
+        return -1;
       }
 
       private boolean tiesKey(final Node node, final Set<String> others) {
@@ -828,24 +841,35 @@ public final class JoinPlanner {
   private double share(final Leaf leaf, final List<Expression> own) {
     if (tableRows(leaf.table) < SAMPLED_FROM)
       return GUESSED_SHARE;
-    return shares.computeIfAbsent(leaf.table, table -> new HashMap<>()).computeIfAbsent(own, terms -> sampledShare(leaf, terms));
+    // a statement that is only described has no values for its parameters, and does not run
+    if (parameters.isDescribing())
+      return GUESSED_SHARE;
+    final Sampled key = new Sampled(leaf.table.table().name(), leaf.table.only(), new HashSet<>(own));
+    Double share = tables.shares().get(key);
+    if (share == null) {
+      share = sampledShare(leaf, own);
+      tables.shares().put(key, share);
+    }
+    return share;
   }
 
   private double sampledShare(final Leaf leaf, final List<Expression> own) {
-    // without the query around it, whose row is not there yet: a condition that reads it does not compile
-    final RelationScope asked = new RelationScope(leaf.fields(), catalog, tables.subqueries(), leaf.outputs(), null);
-    final ExpressionCompiler compiler = new ExpressionCompiler(asked, parameters);
     final List<Evaluable> plain = new ArrayList<>();
+    final BitSet columns = new BitSet();
     for (final Expression term : own)
       if (!hasSubquery(term))
         try {
-          final Evaluable condition = compiler.compileFilter(term, "WHERE");
-          if (condition.isPure())
+          // without the query around it, whose row is not there yet: a condition that reads it does not compile
+          final RelationScope asked = new RelationScope(leaf.fields(), catalog, tables.subqueries(), leaf.outputs(), null);
+          final Evaluable condition = new ExpressionCompiler(asked, parameters).compileFilter(term, "WHERE");
+          if (condition.isPure() && leaf.table.arePlain(asked.usedColumns())) {
             plain.add(condition);
+            columns.or(asked.usedColumns());
+          }
         } catch (final RuntimeException e) {
           // it is compiled again for the plan, which raises what is an error
         }
-    final double sampled = plain.isEmpty() ? -1 : leaf.table.withScanFilter(allOf(plain), asked.usedColumns()).sampledShare();
+    final double sampled = plain.isEmpty() ? -1 : leaf.table.withScanFilter(allOf(plain), columns).sampledShare();
     if (sampled < 0)
       return GUESSED_SHARE;
     return plain.size() == own.size() ? sampled : sampled * GUESSED_SHARE;
@@ -1104,8 +1128,9 @@ public final class JoinPlanner {
       relations.addAll(term.relations());
     }
     final Collection<String> named = relations.isEmpty() ? node.relations() : relations;
-    final long rows = node instanceof Leaf leaf && leaf.table != null && tableRows(leaf.table) >= SAMPLED_FROM
-        ? Math.min(estimate(source), kept(tableRows(leaf.table), share(leaf, expressions))) : Math.max(1L, estimate(source) / 4);
+    // a lookup reads fewer rows than a sample, and its estimate is as good
+    final long rows = node instanceof Leaf leaf && source instanceof TableSource read && read.access() == TableSource.Access.SCAN
+        && tableRows(leaf.table) >= SAMPLED_FROM ? kept(tableRows(leaf.table), share(leaf, expressions)) : Math.max(1L, estimate(source) / 4);
     if (node instanceof Leaf && source instanceof TableSource table && table.access() == TableSource.Access.SCAN) {
       // The scan tests the terms on plain values. A term after another one, such as a scalar subquery, stays after it, as that one may
       // guard it. The semi joins run after all other terms anyway.
@@ -1383,19 +1408,16 @@ public final class JoinPlanner {
   // ---- the index probe ----
 
   /**
-   * The rows of an inner join with keys. When the keys fix a key of a table on one side, each row of the other side has at most one
-   * partner in that table, and has it as often as its rows are left.
+   * The rows of an inner join with keys. When they fix a key of a table on one side, a pair of rows has the same key once in as many
+   * pairs as that table has rows, without its conditions. This holds also when joins below have repeated the rows of the table.
    */
   private long rowsOfInner(final JoinNode join, final List<Candidate> candidates, final long leftRows, final long rightRows) {
-    final double left = shareOfKeyed(join.left, candidates, true, leftRows);
-    final double right = shareOfKeyed(join.right, candidates, false, rightRows);
-    if (left < 0 && right < 0)
-      return Math.max(leftRows, rightRows);
-    return Math.min(left < 0 ? Long.MAX_VALUE : kept(rightRows, left), right < 0 ? Long.MAX_VALUE : kept(leftRows, right));
+    final long keys = Math.max(keyedRows(join.left, candidates, true), keyedRows(join.right, candidates, false));
+    return keys == 0 ? Math.max(leftRows, rightRows) : JoinOrder.matches(leftRows, rightRows, keys);
   }
 
-  /** The share of a table of the side that is left, when the join fixes a key of that table; below 0 when there is none. */
-  private double shareOfKeyed(final Node side, final List<Candidate> candidates, final boolean leftSide, final long rows) {
+  /** The rows of the largest table of the side that the join fixes a key of, 0 when there is none. */
+  private long keyedRows(final Node side, final List<Candidate> candidates, final boolean leftSide) {
     final Map<TableSource, Set<String>> columns = new IdentityHashMap<>();
     for (final Candidate candidate : candidates)
       if ((leftSide ? candidate.rawLeft() : candidate.rawRight()) instanceof Evaluable.Slot slot) {
@@ -1403,20 +1425,19 @@ public final class JoinPlanner {
         if (located != null)
           columns.computeIfAbsent(located.table(), table -> new HashSet<>()).add(located.column().name());
       }
-    double share = -1;
+    long rows = 0;
     for (final Map.Entry<TableSource, Set<String>> table : columns.entrySet())
-      if (coversKey(table.getKey().table(), table.getValue())) {
-        final double its = Math.min(1.0, (double) rows / Math.max(1L, tableRows(table.getKey())));
-        share = share < 0 ? its : Math.min(share, its);
-      }
-    return share;
+      if (coversKey(table.getKey().table(), table.getValue()))
+        rows = Math.max(rows, Math.max(1L, tableRows(table.getKey())));
+    return rows;
   }
 
   /**
    * The lookup an index nested loop uses, or {@code null} when the join cannot use one: the right input is a table scan (with or
    * without a pushed condition, which is then checked on every row the lookup returns), a key is a column of it that the
    * single-table plan can look up (a property with an index of its own, or {@code id}), the types of the key are two integers or
-   * two strings, and the left input is not larger than the right table.
+   * two strings, and the left input is not larger than the right table, or than an eighth of it when several threads would scan a large
+   * one to its end.
    */
   private JoinSource.IndexProbe indexProbe(final JoinNode join, final RelationSource left, final RelationSource right,
       final List<Candidate> candidates, final long leftRows, final boolean startBound) {
@@ -1428,9 +1449,11 @@ public final class JoinPlanner {
     }
     if (!(base instanceof TableSource table) || table.access() != TableSource.Access.SCAN)
       return null;
-    // a lookup reads one record at a random place: the scan of a large table, whose threads test the condition, reads some in that time
+    // A lookup reads one record at a random place: the threads that scan a large table read many in that time. A LIMIT may need only a
+    // few lookups, and no table to be read to its end before the first row
     final long tableRows = Math.max(1L, tableRows(table));
-    final boolean smaller = leftRows <= (tableRows < SAMPLED_FROM ? tableRows : tableRows / 8);
+    final boolean scansFast = tableRows >= SAMPLED_FROM && !tables.stopsEarly() && table.hasWorkers();
+    final boolean smaller = leftRows <= (scansFast ? tableRows / 8 : tableRows);
     final Map<String, Integer> keyOf = new java.util.LinkedHashMap<>();
     final Map<String, Column> columnOf = new java.util.HashMap<>();
     for (int i = 0; i < candidates.size(); i++) {
