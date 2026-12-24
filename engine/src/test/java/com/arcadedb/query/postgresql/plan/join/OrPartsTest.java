@@ -237,6 +237,11 @@ class OrPartsTest extends TestHelper {
         "a.x <> (SELECT min(x) FROM b) WHERE 10 / a.x = 10", "10 / (a.x * c.y) = 10 WHERE a.x * c.y > 0",
         "a.x = a.x + 0 * 1 WHERE a.x > 0 AND 10 / a.x = 10 AND a.id = ANY (ARRAY[1, 5, 9, 13])" })
       assertThat(rows("SELECT a.id FROM a JOIN c ON a.id = c.id AND " + sql + " AND a.id < 6")).as(sql).contains("5");
+    // above an outer join, on the rows of a LATERAL item, and with a constant that is converted
+    final String guarded = " WHERE 10 / c.x = 10 AND c.x > CAST(0 AS integer) AND a.id < 6";
+    for (final String from : new String[] { "a LEFT JOIN c ON a.id = c.id", "a, LATERAL (SELECT c.* FROM c WHERE c.id = a.id LIMIT 1) c",
+        "a JOIN c ON a.id = c.id" })
+      assertThat(rows("SELECT a.id FROM " + from + guarded)).as(from).containsExactlyInAnyOrder("1", "5");
     assertThat(rows("SELECT a.id FROM a JOIN c ON a.id = c.id AND a.x > 0 WHERE 10 / a.x = 10 AND a.id < 6")).containsExactlyInAnyOrder("1", "5");
     assertThat(rows("SELECT a.id FROM c JOIN a ON a.id = c.id AND a.x > 0 WHERE 10 / a.x = 10 AND a.id < 6")).containsExactlyInAnyOrder("1", "5");
   }
@@ -250,6 +255,17 @@ class OrPartsTest extends TestHelper {
     for (final String sql : new String[] { "SELECT u.id FROM u JOIN a ON a.id = u.id AND u.status = 1 WHERE u.id = 5",
         "SELECT u.id FROM u JOIN a ON a.id = u.id AND u.id = 5 WHERE u.status = 1", "SELECT id FROM u WHERE status = 1 AND id = 5" }) {
       assertThat(plan(sql)).as(sql).contains("FETCH FROM INDEX u[id]");
+      assertThat(rows(sql)).as(sql).containsExactly("5");
+    }
+    // nor does an index on more columns take its place, and of two others the one with fewer rows is read
+    database.command("postgresql", "CREATE TABLE t (id integer PRIMARY KEY, status integer, kind integer, customer integer)").close();
+    for (final String columns : new String[] { "status, kind", "status", "customer" })
+      database.command("postgresql", "CREATE INDEX ON t (" + columns + ")").close();
+    database.transaction(() -> rows("INSERT INTO t SELECT g, g % 2, g % 2, g % 100 FROM generate_series(0, 999) g"));
+    assertThat(plan("SELECT id FROM t WHERE status = 1 AND kind = 1 AND id = 5")).contains("FETCH FROM INDEX t[id]");
+    for (final String sql : new String[] { "SELECT t.id FROM a JOIN t ON a.id = t.id AND t.status = 1 WHERE t.customer = 5",
+        "SELECT t.id FROM a JOIN t ON a.id = t.id AND t.customer = 5 WHERE t.status = 1", "SELECT id FROM t WHERE status = 1 AND customer = 5 AND id < 9" }) {
+      assertThat(plan(sql)).as(sql).contains("FETCH FROM INDEX t[customer]");
       assertThat(rows(sql)).as(sql).containsExactly("5");
     }
   }

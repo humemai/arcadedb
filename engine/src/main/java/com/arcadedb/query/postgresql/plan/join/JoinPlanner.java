@@ -458,9 +458,9 @@ public final class JoinPlanner {
     early.addAll(Pushdown.partsOfOrs(early, filterable(tree), scope(tree), parameters));
     final Built built = build(reorder(tree, early), early);
     final List<Expression> remaining = new ArrayList<>();
-    for (final Conjunct term : built.remaining())
-      remaining.add(term.expression());
-    for (final Conjunct term : late)
+    final List<Conjunct> above = new ArrayList<>(built.remaining());
+    above.addAll(late);
+    for (final Conjunct term : Pushdown.inOrderOfCost(above, scope(tree), parameters))
       remaining.add(term.expression());
     return new Result(built.source(), remaining);
   }
@@ -1030,7 +1030,7 @@ public final class JoinPlanner {
       return null;
     final ExpressionCompiler compiler = compiler(node);
     final List<Evaluable> conditions = new ArrayList<>(terms.size());
-    for (final Conjunct term : terms)
+    for (final Conjunct term : Pushdown.inOrderOfCost(terms, scope(node), parameters))
       conditions.add(compiler.compileFilter(term.expression(), clause));
     return allOf(conditions);
   }

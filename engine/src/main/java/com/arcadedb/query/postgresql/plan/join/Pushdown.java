@@ -394,7 +394,8 @@ public final class Pushdown {
       case Expression.InList in -> Math.max(1, in.values().size() / 2);
       case Expression.FunctionCall call -> 1;
       case Expression.SpecialFunction call -> 1;
-      case Expression.Cast cast -> 1;
+      // a constant is converted once
+      case Expression.Cast cast -> ExpressionCompiler.children(cast.operand()).isEmpty() && !(cast.operand() instanceof Expression.ColumnRef) ? 0 : 1;
       case Expression.Like like -> 1;
       case Expression.Quantified quantified -> 1;
       default -> 0;
