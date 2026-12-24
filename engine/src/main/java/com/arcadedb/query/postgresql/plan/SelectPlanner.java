@@ -55,6 +55,7 @@ import com.arcadedb.query.postgresql.eval.Parameters;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.Subquery;
 import com.arcadedb.query.postgresql.eval.SubqueryPlanner;
+import com.arcadedb.query.postgresql.eval.TemporaryFiles;
 import com.arcadedb.query.postgresql.eval.ValueInput;
 import com.arcadedb.query.postgresql.eval.VectorDistance;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
@@ -139,6 +140,8 @@ public class SelectPlanner {
     int[]                                                scope;
     /** The kept rows of the derived tables, views, and {@code WITH} queries, which can be in files. */
     final List<MaterializedSource.Materialization>       sources    = new ArrayList<>();
+    /** The groups of the correlated aggregates that were planned, which can be in files. */
+    final List<CorrelatedGroups>                         groups     = new ArrayList<>();
     /** The records that the tables of this statement have made rows of: what the runs of a correlated subquery have cost. */
     final RowCounter                                     rowsRead   = new RowCounter();
     /** Whether the query being planned counts the pairs of rows of its joins in {@link #rowsRead}, under a limit. */
@@ -830,8 +833,10 @@ public class SelectPlanner {
     markIfReadingARound(holder, roundReads);
     final CorrelatedGroups groups = grouping && query instanceof SelectStatement select
         ? new CorrelatedGroups(select, outer, discovery) : null;
-    if (groups != null)
+    if (groups != null) {
       holder.onReset(groups::forget);
+      reads.groups.add(groups);
+    }
     return new SubqueryPlanner.CorrelatedRows() {
       @Override
       public List<PgType> types() {
@@ -863,13 +868,8 @@ public class SelectPlanner {
           rows = groups.rows(outerRow);
         if (rows == null) {
           final long read = reads.rowsRead.rows();
-          final int planned = reads.sources.size();
-          final QueryPlan plan = inside(discovery.bind(outerRow)).planQuery(query, false);
-          rows = materialization(plan, "a correlated subquery").rows();
-          // the derived tables inside this plan are not read again, and their files must not add up over the outer rows
-          final List<MaterializedSource.Materialization> made = reads.sources.subList(planned, reads.sources.size());
-          made.forEach(MaterializedSource.Materialization::release);
-          made.clear();
+          rows = thrownAway(() -> materialization(inside(discovery.bind(outerRow)).planQuery(query, false),
+              "a correlated subquery").rows());
           if (groups != null)
             groups.ran(reads.rowsRead.rows() - read);
           answers.put(key, rows);
@@ -877,6 +877,26 @@ public class SelectPlanner {
         return rows;
       }
     };
+  }
+
+  /**
+   * Runs a query that is planned, run, and then thrown away. What its plans keep goes with them, since nothing reads it again and
+   * the files must not add up over the outer rows: the rows of derived tables, and the groups of correlated aggregates
+   * (fork issue #731).
+   */
+  private <T> T thrownAway(final Supplier<T> work) {
+    final int sources = reads.sources.size();
+    final int groups = reads.groups.size();
+    try {
+      return work.get();
+    } finally {
+      final List<MaterializedSource.Materialization> made = reads.sources.subList(sources, reads.sources.size());
+      made.forEach(MaterializedSource.Materialization::release);
+      made.clear();
+      final List<CorrelatedGroups> grouped = reads.groups.subList(groups, reads.groups.size());
+      grouped.forEach(CorrelatedGroups::drop);
+      grouped.clear();
+    }
   }
 
   /**
@@ -1314,13 +1334,15 @@ public class SelectPlanner {
 
   /**
    * A correlated subquery that gives one row of aggregates and reads the outer query only in {@code inner = outer} terms of its
-   * {@code WHERE} clause, computed once for all keys: {@code GROUP BY} the inner sides, kept in a map (fork issue #717).
+   * {@code WHERE} clause, computed once for all keys: {@code GROUP BY} the inner sides, kept in a {@link GroupStore}: in memory,
+   * or in a temporary file when they do not fit (fork issues #717 and #731).
    *
    * <p>It starts as one run for each key, which an index on the key makes cheap. When those runs have read as many records as the
    * tables of the subquery hold, the groups are computed, so that the work is never much more than twice that of the better of the
    * two ways, and no estimate of the number of keys is needed. Whatever stops the groups from being computed (an error in a group
-   * that no row asks for, more bytes than the cap, more than {@link #GROUP_BUDGET_PASSES} passes of work) leaves the runs for
-   * each key, which raise what PostgreSQL raises. A statement that is stopped or out of time is not run any further.
+   * that no row asks for, more bytes than the cap where no file can be written, more than {@link #GROUP_BUDGET_PASSES} passes of
+   * work) leaves the runs for each key, which raise what PostgreSQL raises. A statement that is stopped or out of time is not run
+   * any further.
    *
    * <p>Only a {@code FROM} clause of tables is taken: what a view, a {@code WITH} query or a derived table calls is not looked at
    * here. Not in a statement that writes, whose rows change while it runs.
@@ -1336,7 +1358,7 @@ public class SelectPlanner {
     /** Whether the groups were given up: the subquery has another shape, or they could not be computed. */
     private boolean                  never;
     private KeyPairs                 keys;
-    private Map<List<Object>, List<Object[]>> groups;
+    private GroupStore               groups;
     private SelectStatement          noInput;
     private List<Object[]>           emptyAnswer;
 
@@ -1347,7 +1369,7 @@ public class SelectPlanner {
     }
 
     void forget() {
-      groups = null;
+      drop();
       emptyAnswer = null;
       never = false;
       pass = -1;
@@ -1371,10 +1393,14 @@ public class SelectPlanner {
             pass = passRows();
           if (never || spent < pass)
             return null;
-          bounded(() -> {
-            build();
+          bounded(() -> thrownAway(() -> {
+            final TemporaryFiles files = parameters.temporaryFiles();
+            if (files == null)
+              build();
+            else
+              files.optional(this::build);
             return null;
-          });
+          }));
           if (groups == null)
             return null;
         }
@@ -1395,8 +1421,16 @@ public class SelectPlanner {
           throw e;
         // the run for this key raises it, if PostgreSQL raises it
         never = true;
-        groups = null;
+        drop();
         return null;
+      }
+    }
+
+    /** Lets go of the groups and of the file they are in. */
+    private void drop() {
+      if (groups != null) {
+        groups.close();
+        groups = null;
       }
     }
 
@@ -1516,25 +1550,28 @@ public class SelectPlanner {
           return;
         }
 
-      final BuildMemory memory = groupMemory();
-      final Map<List<Object>, List<Object[]>> loaded = new HashMap<>();
-      plan.forEachRow(groupMemory(), row -> {
-        final List<Object> key = new ArrayList<>(count);
-        for (int i = 0; i < count; i++) {
-          // the group of the NULL key: no row is equal to it
-          if (row[i] == null)
-            return;
-          key.add(keys.innerToCommon().get(i).apply(row[i]));
-        }
-        memory.charge(row);
+      final GroupStore loaded = new GroupStore(parameters.temporaryFiles(), groupMemory(), count);
+      try {
+        plan.forEachRow(groupMemory(), row -> {
+          final List<Object> key = new ArrayList<>(count);
+          for (int i = 0; i < count; i++) {
+            // the group of the NULL key: no row is equal to it
+            if (row[i] == null)
+              return;
+            key.add(keys.innerToCommon().get(i).apply(row[i]));
+          }
+          loaded.add(key, row);
+        });
         // two groups that the common type makes one (bigint keys compared as double precision) have no aggregate here
-        if (loaded.put(key, Collections.singletonList(Arrays.copyOfRange(row, count, row.length))) != null)
+        if (loaded.finish()) {
+          noInput = new SelectStatement(select.position(), false, List.of(), select.items(), select.from(),
+              new Expression.BooleanLiteral(select.position(), false), List.of(), null, List.of(), null, null);
+          groups = loaded;
+        } else
           never = true;
-      });
-      if (!never) {
-        noInput = new SelectStatement(select.position(), false, List.of(), select.items(), select.from(),
-            new Expression.BooleanLiteral(select.position(), false), List.of(), null, List.of(), null, null);
-        groups = loaded;
+      } finally {
+        if (groups != loaded)
+          loaded.close();
       }
     }
 
@@ -1551,15 +1588,16 @@ public class SelectPlanner {
     }
 
     private BuildMemory groupMemory() {
-      return new BuildMemory(joinMemoryCap, "a correlated subquery", "the answers of all keys are kept in memory");
+      return new BuildMemory(joinMemoryCap, "a correlated subquery", "the answers of all keys are kept in memory, or in temporary "
+          + "files when arcadedb.postgresql.temporaryFileLimit is not 0 and the data is not encrypted");
     }
 
     /** The answer for a key with no rows: that of the select list over no rows, computed once. */
     private List<Object[]> emptyAnswer() {
       if (emptyAnswer == null)
         // under the budget too: the tables of a WHERE false can still be joined to each other
-        emptyAnswer = bounded(
-            () -> materialization(inside(discovery.fresh()).planQuery(noInput, false), "a correlated subquery").rows());
+        emptyAnswer = bounded(() -> thrownAway(
+            () -> materialization(inside(discovery.fresh()).planQuery(noInput, false), "a correlated subquery").rows()));
       return emptyAnswer;
     }
   }

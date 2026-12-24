@@ -52,6 +52,12 @@ public final class TemporaryFiles implements AutoCloseable {
   private long                opened;
   private long                written;
   private long                storedCap;
+  /** The most that {@link #written} may reach while an {@link #optional} step runs, besides the limit. */
+  private long                ceiling       = Long.MAX_VALUE;
+  private boolean             inOptional;
+  /** What the {@link #optional} steps of the statement may still write together, -1 before the first one. */
+  private long                optionalShare = -1;
+  private long                optionalWritten;
 
   public TemporaryFiles(final Database database) {
     this.database = database;
@@ -117,6 +123,45 @@ public final class TemporaryFiles implements AutoCloseable {
   /** The cap given to {@link #rowsWritten(long)}, 0 when nothing was. */
   public long capOfWrittenRows() {
     return storedCap;
+  }
+
+  /** The bytes that the statement may still write before it is over the limit, {@link Long#MAX_VALUE} with no limit. */
+  private long remaining() {
+    final long limit = limitMb();
+    return limit < 0 || limit > Long.MAX_VALUE / (1024 * 1024) ? Long.MAX_VALUE : Math.max(0, limit * 1024 * 1024 - written);
+  }
+
+  /**
+   * Runs a step that the statement can do without. All such steps of a statement share half of what was left of the limit when the
+   * first one began, so that the steps that need their files find the other half. Over it, the step fails with SQLSTATE 53400.
+   */
+  public void optional(final Runnable step) {
+    if (inOptional) {
+      step.run();
+      return;
+    }
+    if (optionalShare < 0) {
+      final long remaining = remaining();
+      optionalShare = remaining == Long.MAX_VALUE ? remaining : remaining / 2;
+    }
+    final long before = written;
+    inOptional = true;
+    ceiling = optionalShare == Long.MAX_VALUE ? Long.MAX_VALUE : written + optionalShare;
+    try {
+      step.run();
+    } finally {
+      ceiling = Long.MAX_VALUE;
+      inOptional = false;
+      final long took = written - before;
+      optionalWritten += took;
+      if (optionalShare != Long.MAX_VALUE)
+        optionalShare -= took;
+    }
+  }
+
+  /** Whether a step wrote to a file, without the {@link #optional} ones that are over: they change nothing for the steps after them. */
+  public boolean wroteWhatItNeeds() {
+    return written > optionalWritten;
   }
 
   /** The files that are open. */
@@ -193,6 +238,9 @@ public final class TemporaryFiles implements AutoCloseable {
         throw new PostgreSQLEvaluationException("53400", "temporary file limit exceeded: the statement wrote more than " + limit
             + " MiB to temporary files. Hint: raise arcadedb.postgresql.temporaryFileLimit (MiB), or narrow the query so that "
             + "less of it has to be written");
+      if (written + length > ceiling)
+        throw new PostgreSQLEvaluationException("53400", "temporary file limit exceeded: a step that can do without temporary files "
+            + "may write only a part of arcadedb.postgresql.temporaryFileLimit");
       final ByteBuffer buffer = ByteBuffer.wrap(bytes, offset, length);
       try {
         while (buffer.hasRemaining())

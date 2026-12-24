@@ -31,6 +31,7 @@ import com.arcadedb.serializer.json.JSONObject;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
+import java.io.ByteArrayInputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
@@ -182,6 +183,48 @@ public final class RowFile implements AutoCloseable {
       }
   }
 
+  /** Writes what is buffered and answers the offset at which the next row starts, for {@link #readBetween}. */
+  public long offset() {
+    if (out != null)
+      try {
+        out.flush();
+      } catch (final IOException e) {
+        throw new UncheckedIOException(e);
+      }
+    return file == null ? 0 : file.size();
+  }
+
+  /**
+   * The rows from one {@link #offset()} to another, read at their position (fork issue #731): it does not disturb other reads of
+   * the file, and buffers only the bytes of these rows.
+   */
+  public List<Object[]> readBetween(final long from, final long to) {
+    final byte[] bytes = new byte[Math.toIntExact(to - from)];
+    for (int read = 0; read < bytes.length; ) {
+      final int count = file.read(from + read, bytes, read, bytes.length - read);
+      if (count < 0)
+        throw new IllegalStateException("A temporary file ends before its rows do");
+      read += count;
+    }
+    final ByteArrayInputStream in = new ByteArrayInputStream(bytes);
+    final DataInputStream data = new DataInputStream(in);
+    final List<Object[]> result = new ArrayList<>();
+    try {
+      while (in.available() > 0)
+        result.add(readRow(data));
+    } catch (final IOException e) {
+      throw new UncheckedIOException(e);
+    }
+    return result;
+  }
+
+  private Object[] readRow(final DataInputStream in) throws IOException {
+    final Object[] row = new Object[in.readInt()];
+    for (int i = 0; i < row.length; i++)
+      row[i] = readValue(in);
+    return row;
+  }
+
   /** The rows, once, in the order they were written. The file is closed when the last one is read. */
   public Iterator<Object[]> read() {
     return read(true);
@@ -225,9 +268,7 @@ public final class RowFile implements AutoCloseable {
         if (left == 0)
           throw new NoSuchElementException();
         try {
-          final Object[] row = new Object[in.readInt()];
-          for (int i = 0; i < row.length; i++)
-            row[i] = readValue(in);
+          final Object[] row = readRow(in);
           if (--left == 0 && closing)
             close();
           return row;
