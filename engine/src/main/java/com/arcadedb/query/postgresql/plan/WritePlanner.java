@@ -160,7 +160,19 @@ public final class WritePlanner {
     /** Counts a record that is kept, which gives up the page it was read from, and the values that go with it, if any. */
     void keep(final Document record, final Object[] values) {
       final int content = record instanceof ImmutableDocument stored ? stored.ownContent() : 0;
-      memory.chargeBytes(RECORD_BYTES + content + (values == null ? 0 : BuildMemory.sizeOf(values)));
+      memory.chargeBytes(RECORD_BYTES + content);
+      if (values != null)
+        keep(values);
+    }
+
+    /** Counts values that are kept without their record: what a row is set to, or a row of {@code RETURNING}. */
+    Object[] keep(final Object[] values) {
+      long bytes = BuildMemory.sizeOf(values);
+      for (final Object value : values)
+        if (value == DEFAULT) // one object for all of them
+          bytes -= BuildMemory.sizeOf(DEFAULT);
+      memory.chargeBytes(bytes);
+      return values;
     }
   }
 
@@ -1008,6 +1020,7 @@ public final class WritePlanner {
 
     return new WritePlan(steps, returning.present() ? returning.columns() : List.of(), db -> {
       final Map<RID, Object[]> chosen = new LinkedHashMap<>();
+      final MatchedRows kept = new MatchedRows();
       final List<Object[]> returned = new ArrayList<>();
       final List<String> keys = PostgreSQLResultSet.uniqueKeys(selectPlan.columns());
       try (final ResultSet resultSet = selectPlan.execute(db)) {
@@ -1025,7 +1038,7 @@ public final class WritePlanner {
           int slot = 1;
           for (int i = 0; i < set.length; i++)
             set[i] = defaults.get(i) ? DEFAULT : Assignments.convert(result.getProperty(keys.get(slot++)), types[i], columns.get(i));
-          chosen.put(rid, set);
+          chosen.put(rid, kept.keep(set));
         }
       }
       if (!linkKeys.isEmpty()) {
@@ -1042,7 +1055,7 @@ public final class WritePlanner {
         checkUnique(db, record, changed);
         record.save();
         if (returning.present())
-          returned.add(project(returning, shape.rowOf(record)));
+          returned.add(kept.keep(project(returning, shape.rowOf(record))));
       }
       return answer(db, returning, returned, chosen.size(), steps);
     });
@@ -1124,7 +1137,7 @@ public final class WritePlanner {
           if (changes != null)
             changes.inserted(edge);
           if (returning.present())
-            returned.add(project(returning, found.rowOf(edge)));
+            returned.add(kept.keep(project(returning, found.rowOf(edge))));
           continue;
         }
         final MutableDocument record = match.record().modify();
@@ -1134,7 +1147,7 @@ public final class WritePlanner {
         checkUnique(db, record, changed);
         record.save();
         if (returning.present())
-          returned.add(project(returning, found.rowOf(record)));
+          returned.add(kept.keep(project(returning, found.rowOf(record))));
       }
       return answer(db, returning, returned, matches.size(), steps);
     });
@@ -1238,7 +1251,7 @@ public final class WritePlanner {
         kept.keep(record, null);
         matched.add(record);
         if (returning.present())
-          returned.add(project(returning, row));
+          returned.add(kept.keep(project(returning, row)));
       }
       if (!linkKeys.isEmpty()) {
         // the rules of the ends that refer to a key, checked for all the rows before the first is deleted
@@ -1310,7 +1323,7 @@ public final class WritePlanner {
           kept.keep(record, null);
           matched.put(rid, record);
           if (returning.present())
-            returned.add(project(returning, shape.rowOf(record)));
+            returned.add(kept.keep(project(returning, shape.rowOf(record))));
         }
       }
       if (!linkKeys.isEmpty()) {

@@ -110,7 +110,10 @@ class MatchedRowsOfAWriteTest extends TestHelper {
     System.setProperty(BuildMemory.CAP_PROPERTY, "1");
     try {
       for (final String sql : new String[] { "UPDATE big SET id = id + 1", "DELETE FROM big WHERE id >= 0",
-          "DELETE FROM big USING t WHERE big.id = t.id" })
+          "DELETE FROM big USING t WHERE big.id = t.id", "UPDATE big SET s = big.s || 'x' FROM t WHERE big.id = t.id",
+          // the records are under the limit, the rows of the answer are not
+          "DELETE FROM big WHERE id < 100 RETURNING s || '1', s || '2'", "UPDATE big SET id = id WHERE id < 100 RETURNING s || '1', s || '2'",
+          "UPDATE big SET id = big.id FROM t WHERE big.id = t.id AND t.id < 100 RETURNING s || '1', s || '2', s || '3'" })
         assertThatThrownBy(() -> database.transaction(() -> rows(sql)), sql)
             .isInstanceOfSatisfying(PostgreSQLEvaluationException.class, e -> assertThat(e.getSqlState()).isEqualTo("53200"));
       database.transaction(() -> assertThat(rows("DELETE FROM big WHERE id < 100")).containsExactly("100"));
