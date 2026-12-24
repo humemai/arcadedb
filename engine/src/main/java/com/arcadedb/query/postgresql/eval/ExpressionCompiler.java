@@ -257,7 +257,22 @@ public final class ExpressionCompiler {
       addTerms(and.left(), out);
       addTerms(and.right(), out);
     } else
-      out.add(condition);
+      out.add(folded(condition));
+  }
+
+  /**
+   * The value of a term over constants only, such as {@code 1 = 0}, so that a filter knows whether it can ever be true. A term
+   * that calls anything whose value can change is not {@link Evaluable#isPure()} and stays, and so does one that fails: the
+   * constants of a correlated subquery are the values of an outer row, and it may have no row to test (fork issue #738).
+   */
+  private static Evaluable folded(final Evaluable term) {
+    if (term instanceof Evaluable.Constant || !term.isConstant() || !term.isPure())
+      return term;
+    try {
+      return new Evaluable.Constant(PgType.BOOL, term.eval(new Object[0]));
+    } catch (final PostgreSQLEvaluationException e) {
+      return term;
+    }
   }
 
   /** The expression in the given type if an implicit cast leads there, else {@code null}. */
@@ -2210,6 +2225,9 @@ public final class ExpressionCompiler {
     return switch (condition) {
       case SemiJoin join -> join.negated();
       case Evaluable.Not not -> not.condition();
+      // not of NULL: a constant NULL is taken for a literal without a type where a value is stored
+      case Evaluable.Constant constant when constant.parameter() == null && constant.value() != null ->
+          new Evaluable.Constant(PgType.BOOL, Logic.not((Boolean) constant.value()));
       case Evaluable.Or or -> new Evaluable.And(negate(or.left()), negate(or.right()));
       default -> new Evaluable.Not(condition);
     };

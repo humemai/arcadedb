@@ -845,6 +845,8 @@ public final class TableSource implements RelationSource {
 
   @Override
   public Iterator<Object[]> open() {
+    if (scanFilter != null && scanFilter.isNeverTrue())
+      return Collections.emptyIterator();
     Iterator<Document> records = null;
     if (mayScanInParallel()) {
       openedBefore = true;

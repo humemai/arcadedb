@@ -53,6 +53,14 @@ public interface Evaluable {
     return false;
   }
 
+  /**
+   * True for the condition of a filter that lets no row through, whatever the row is: the constant {@code false} or {@code NULL}.
+   * Such a filter opens nothing, the {@code One-Time Filter: false} of PostgreSQL (fork issue #738).
+   */
+  default boolean isNeverTrue() {
+    return false;
+  }
+
   /** One row to value function. */
   @FunctionalInterface
   interface RowFunction {
@@ -89,6 +97,11 @@ public interface Evaluable {
     @Override
     public Object eval(final Object[] row) {
       return value;
+    }
+
+    @Override
+    public boolean isNeverTrue() {
+      return !Boolean.TRUE.equals(value);
     }
 
     @Override
@@ -199,11 +212,17 @@ public interface Evaluable {
 
   /** Whether every term is true; the terms after the first that is not are not evaluated. For the conditions of a filter. */
   record All(Evaluable[] terms) implements Evaluable {
-    /** The filter of these terms. A constant that is not true decides it before a row is read, as in PostgreSQL. */
+    /**
+     * The filter of these terms. A constant that is not true decides it before a row is read, as in PostgreSQL. Not behind a term
+     * over constants that has no value, such as {@code 1 / 0 = 1}: PostgreSQL works from the left and fails there.
+     */
     public static Evaluable of(final List<Evaluable> terms) {
       for (final Evaluable term : terms)
-        if (term instanceof Constant constant && !Boolean.TRUE.equals(constant.value()))
-          return new Constant(PgType.BOOL, Boolean.FALSE);
+        if (term instanceof Constant constant) {
+          if (!Boolean.TRUE.equals(constant.value()))
+            return new Constant(PgType.BOOL, Boolean.FALSE);
+        } else if (term.isConstant() && term.isPure())
+          break;
       return terms.size() == 1 ? terms.get(0) : new All(terms.toArray(new Evaluable[0]));
     }
 

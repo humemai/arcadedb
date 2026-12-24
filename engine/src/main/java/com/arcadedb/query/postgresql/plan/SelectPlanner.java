@@ -476,6 +476,9 @@ public class SelectPlanner {
     }
   }
 
+  /** The line of a plan whose condition is constantly not true, the {@code One-Time Filter: false} of PostgreSQL (fork issue #738). */
+  static final String NEVER_TRUE = "READ NOTHING, the condition is never true";
+
   /**
    * The lines of a plan: those of the source, then one for each step applied to its rows, then the warnings. They are built when
    * they are read, from these values alone.
@@ -484,19 +487,21 @@ public class SelectPlanner {
    * @param groupKeys   the number of group keys, -1 for a statement that does not group
    * @param windows     the number of window functions, 0 for none
    */
-  private record PlanSteps(Supplier<List<String>> source, String exactReason, boolean where, int groupKeys, int aggregates,
-      boolean having, int windows, int outputs, boolean distinct, int sortKeys, int distinctOnKeys, boolean offset, boolean limit,
+  private record PlanSteps(Supplier<List<String>> source, String exactReason, Evaluable where, int groupKeys, int aggregates,
+      Evaluable having, int windows, int outputs, boolean distinct, int sortKeys, int distinctOnKeys, boolean offset, boolean limit,
       List<String> warnings) implements Supplier<List<String>> {
     @Override
     public List<String> get() {
       final List<String> steps = new ArrayList<>(source.get());
       if (exactReason != null)
         steps.add("SCAN + SORT exact distance (" + exactReason + ")");
-      if (where)
+      if (where != null)
         steps.add("FILTER WHERE");
+      if (where != null && where.isNeverTrue() || having != null && having.isNeverTrue())
+        steps.add(NEVER_TRUE);
       if (groupKeys >= 0)
         steps.add("AGGREGATE " + groupKeys + " group key(s), " + aggregates + " aggregate(s)");
-      if (having)
+      if (having != null)
         steps.add("FILTER HAVING");
       if (windows > 0)
         steps.add("WINDOW " + windows + " function(s)");
@@ -535,7 +540,7 @@ public class SelectPlanner {
     Evaluable where = null;
     if (whereClause != null) {
       where = compiler.compileFilter(whereClause, "WHERE");
-      if (joined != null) {
+      if (joined != null && !where.isNeverTrue()) {
         // the join planner applied the terms it could place below the joins; the others are the filter on top
         final List<Evaluable> above = new ArrayList<>();
         for (final Expression term : joined.remaining())
@@ -676,8 +681,8 @@ public class SelectPlanner {
     final List<String> warnings = JoinWarnings.of(source);
     final WindowStage windows = windowScope.isEmpty() ? null : windowScope.stage(group == null ? -1 : group.rowWidth());
     // the plan lines are built when they are read (EXPLAIN, the plan of a result set): a statement is planned on every call
-    final PlanSteps steps = new PlanSteps(source.planLines(), exactReason, where != null, group == null ? -1 : group.keyCount(),
-        group == null ? 0 : group.aggregateCount(), having != null, windows == null ? 0 : windows.count(), outputs.size(),
+    final PlanSteps steps = new PlanSteps(source.planLines(), exactReason, where, group == null ? -1 : group.keyCount(),
+        group == null ? 0 : group.aggregateCount(), having, windows == null ? 0 : windows.count(), outputs.size(),
         select.distinct(), sortKeys.size(), distinctKeys.length, offset != null, limit != null, warnings);
 
     // A scan of one table reads only the columns that the compiled expressions read, and applies the WHERE clause to a row that holds
@@ -1624,7 +1629,7 @@ public class SelectPlanner {
     /** The answer for a key with no rows: that of the select list over no rows, computed once. */
     private List<Object[]> emptyAnswer() {
       if (emptyAnswer == null)
-        // under the budget too: the tables of a WHERE false can still be joined to each other
+        // under the budget as everything the groups run, although a WHERE false opens no table
         emptyAnswer = bounded(() -> thrownAway(
             () -> materialization(inside(discovery.fresh()).planQuery(noInput, false), "a correlated subquery").rows()));
       return emptyAnswer;
