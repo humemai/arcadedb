@@ -943,8 +943,9 @@ public class PostgresNetworkExecutor extends Thread {
         // Execute(s) depend on this same fullResultSet being run exactly once.
         try {
           final boolean ownTransaction = isRetriedOnItsOwn(portal, portalName);
+          final boolean noTransaction = ownTransaction || isQueryOnItsOwn(portal, portalName);
           executedSinceSync = true;
-          if (!ownTransaction) {
+          if (!noTransaction) {
             beginImplicitTransactionBlock(portal, portalName);
             noteStatementsThatFollow(portal, portalName);
           }
@@ -1361,10 +1362,11 @@ public class PostgresNetworkExecutor extends Thread {
       // A write that is a transaction of its own is run, committed, and after a conflict run again before a row of it is
       // sent, so it opens no implicit block (fork issue #239). Decided first: running it counts as a statement of the run
       final boolean ownTransaction = isRetriedOnItsOwn(portal, null);
+      final boolean queryOnItsOwn = isQueryOnItsOwn(portal, null);
       executedSinceSync = true;
       // Not "apply, then decide": applyTransactionControl() clears the marker it acted on, so a guard inside
       // beginImplicitTransactionBlock() reading portal.transactionControl afterwards would never see one.
-      if (!applyTransactionControl(portal) && !ownTransaction) {
+      if (!applyTransactionControl(portal) && !ownTransaction && !queryOnItsOwn) {
         beginImplicitTransactionBlock(portal, null);
         noteStatementsThatFollow(portal, null);
       }
@@ -2072,6 +2074,34 @@ public class PostgresNetworkExecutor extends Thread {
       return PostgresAutocommitRetry.onlySyncFollows(channel.getDataInput(), described);
     } catch (final IOException e) {
       // the read of the next message meets the same failure, and answers it
+      return false;
+    }
+  }
+
+  /**
+   * Whether the statement of this portal is a query of the {@code postgresql} language that is the whole of its run: the first
+   * statement, no transaction open, and nothing but the Sync behind it. It needs no implicit block, as a query of {@code sql}
+   * needs none, and without one its tables can be scanned in parallel (fork issue #695). Nothing shares its transaction, so no
+   * write has to be seen or rolled back with it, and {@code now()} has no second statement to agree with. What ends at the Sync,
+   * a transaction-level advisory lock or a local setting, ends there with no transaction of the database too.
+   * <p>
+   * The block is kept where one could matter: for a database whose isolation is above read committed, which gives the reads of one
+   * statement one image of the pages, and for a database with triggers, which may write as a record is read.
+   *
+   * @param described the name of the portal when a Describe is about to run it, {@code null} at an Execute
+   */
+  private boolean isQueryOnItsOwn(final PostgresPortal portal, final String described) {
+    if (executedSinceSync || portal.executed || portal.ignoreExecution || portal.catalogQuery || portal.emptyQuery
+        || portal.copyStatement != null || portal.transactionControl != null || explicitTransactionStarted
+        || !PostgresQueryLanguages.POSTGRESQL.equals(portal.language) || database.isTransactionActive()
+        || ((DatabaseInternal) database).getTransactionIsolationLevel() != Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED
+        || database.getSchema().getTriggers().length > 0)
+      return false;
+    try {
+      return ((PostgreSQLQueryEngine) ((DatabaseInternal) database).getQueryEngine(PostgresQueryLanguages.POSTGRESQL)).isQuery(
+          portal.query) && PostgresAutocommitRetry.onlySyncFollows(channel.getDataInput(), described);
+    } catch (final IOException | RuntimeException e) {
+      // a statement that is refused, or a next message that cannot be read, is answered as it was
       return false;
     }
   }

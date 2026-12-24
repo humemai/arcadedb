@@ -59,6 +59,8 @@ import com.arcadedb.query.postgresql.ast.Name;
 import com.arcadedb.query.postgresql.ast.Statement;
 import com.arcadedb.query.postgresql.ast.TransactionStatement;
 import com.arcadedb.query.postgresql.ast.UpdateStatement;
+import com.arcadedb.query.postgresql.ast.SelectStatement;
+import com.arcadedb.query.postgresql.ast.SetOperationStatement;
 import com.arcadedb.query.postgresql.ast.WithStatement;
 import com.arcadedb.query.postgresql.ast.WriteStatement;
 import com.arcadedb.query.postgresql.catalog.Column;
@@ -280,6 +282,21 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         case MergeStatement ignored -> UPDATE;
       };
       default -> READ;
+    };
+  }
+
+  /**
+   * Whether the statement is a query: a {@code SELECT}, a set operation, or a {@code WITH} that writes nothing. It changes no row,
+   * so a server needs no transaction to roll it back (fork issue #695). {@link #analyze} calls more than these a read.
+   *
+   * @throws PostgreSQLSyntaxException or another error of the parser, as {@link #analyze}
+   */
+  public boolean isQuery(final String query) {
+    return switch (parse(query)) {
+      case SelectStatement ignored -> true;
+      case SetOperationStatement ignored -> true;
+      case WithStatement with -> !with.modifiesData();
+      default -> false;
     };
   }
 
