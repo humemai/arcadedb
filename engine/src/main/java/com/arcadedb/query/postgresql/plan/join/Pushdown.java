@@ -23,13 +23,13 @@ import com.arcadedb.query.postgresql.ast.SelectStatement;
 import com.arcadedb.query.postgresql.ast.TableReference;
 import com.arcadedb.query.postgresql.eval.ExpressionCompiler;
 import com.arcadedb.query.postgresql.eval.Parameters;
-import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.ReadTwice;
 import com.arcadedb.query.postgresql.plan.RelationScope;
 import com.arcadedb.query.postgresql.plan.RelationSource;
 import com.arcadedb.query.postgresql.plan.SelectPlanner;
 
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -152,6 +152,15 @@ public final class Pushdown {
       }
       return new Placement(toLeft, toRight, matching, above);
     }
+    // the terms of the node come first: one of them may guard a term from above from an error
+    for (final Conjunct term : on) {
+      if (inner && term.mentionsAny() && term.within(left))
+        toLeft.add(term);
+      else if (term.mentionsAny() && term.within(right))
+        toRight.add(term);
+      else
+        matching.add(term);
+    }
     for (final Conjunct term : incoming) {
       if (term.within(left))
         toLeft.add(term);
@@ -161,14 +170,6 @@ public final class Pushdown {
         matching.add(term);
       else
         above.add(term);
-    }
-    for (final Conjunct term : on) {
-      if (inner && term.mentionsAny() && term.within(left))
-        toLeft.add(term);
-      else if (term.mentionsAny() && term.within(right))
-        toRight.add(term);
-      else
-        matching.add(term);
     }
     return new Placement(toLeft, toRight, matching, above);
   }
@@ -288,26 +289,18 @@ public final class Pushdown {
    */
   static Set<String> relations(final Expression expression, final RelationScope scope, final Parameters parameters) {
     final Set<String> out = new LinkedHashSet<>();
-    collect(expression, scope, parameters, out);
+    collect(expression, scope, parameters, false, out);
     return out;
   }
 
-  private static void collect(final Expression expression, final RelationScope scope, final Parameters parameters,
+  /** @param compared whether the expression is an operand of a comparison */
+  private static void collect(final Expression expression, final RelationScope scope, final Parameters parameters, final boolean compared,
       final Set<String> out) {
     if (expression instanceof Expression.ColumnRef reference) {
       final RelationScope asked = scope.unused();
-      final PgType type = asked.column(reference).type();
-      // none for a column of a query around this one
-      for (final int index : asked.usedColumns().stream().toArray()) {
-        final RelationSource.Field field = scope.fields().get(index);
-        out.add(field.relation());
-        // A column of USING whose two sides have different types has a type of its own above their join only. The tables alone do for
-        // integers and for texts, which are compared the same way.
-        if (field.type() != type && !(field.type().isInteger() && type.isInteger()) && !(field.type().isString() && type.isString()))
-          for (final RelationSource.Field side : scope.fields())
-            if (side.name().equalsIgnoreCase(field.name()))
-              out.add(side.relation());
-      }
+      // the values of two integer types compare the same way, but a computation can be out of range in one of them only
+      final boolean integer = asked.column(reference).type().isInteger();
+      addRead(asked, compared && integer, out);
       return;
     }
     if (expression instanceof Expression.ScalarSubquery || expression instanceof Expression.InSubquery) {
@@ -319,7 +312,7 @@ public final class Pushdown {
       // keeps the term higher than it could be); the others belong to the subquery and are its own business
       for (final Expression child : ExpressionCompiler.children(expression)) {
         try {
-          collect(child, scope, parameters, out);
+          collect(child, scope, parameters, false, out);
         } catch (final RuntimeException ignored) {
           // not a column of this scope
         }
@@ -328,8 +321,9 @@ public final class Pushdown {
       readByPlanning(expression, scope, parameters, out);
       return;
     }
+    final boolean comparesThem = compares(expression);
     for (final Expression child : ExpressionCompiler.children(expression))
-      collect(child, scope, parameters, out);
+      collect(child, scope, parameters, comparesThem, out);
   }
 
   /**
@@ -341,6 +335,33 @@ public final class Pushdown {
       final Set<String> out) {
     final RelationScope asked = scope.unused();
     new ExpressionCompiler(asked, parameters).compile(expression);
-    asked.usedColumns().stream().forEach(column -> out.add(asked.fields().get(column).relation()));
+    addRead(asked, false, out);
+  }
+
+  /**
+   * Adds the relations of the columns that a scope recorded. A column of {@code USING} whose two sides have different types has a type of
+   * its own above their join only, so it is of both sides, unless one of them alone gives the same.
+   */
+  private static void addRead(final RelationScope asked, final boolean oneSideDoes, final Set<String> out) {
+    final BitSet converted = asked.convertedColumns();
+    // none for a column of a query around this one
+    for (final int index : asked.usedColumns().stream().toArray()) {
+      final RelationSource.Field field = asked.fields().get(index);
+      out.add(field.relation());
+      // a text is the same in both of its types
+      if (converted.get(index) && !field.type().isString() && !(oneSideDoes && field.type().isInteger()))
+        for (final RelationSource.Field side : asked.fields())
+          if (side.name().equalsIgnoreCase(field.name()))
+            out.add(side.relation());
+    }
+  }
+
+  /** Whether an expression only compares the values of its operands. */
+  private static boolean compares(final Expression expression) {
+    return expression instanceof Expression.InList || expression instanceof Expression.Between || expression instanceof Expression.IsNull
+        || expression instanceof Expression.BinaryOp op && switch (op.operator()) {
+          case EQUAL, NOT_EQUAL, LESS, LESS_OR_EQUAL, GREATER, GREATER_OR_EQUAL, IS_DISTINCT_FROM, IS_NOT_DISTINCT_FROM -> true;
+          default -> false;
+        };
   }
 }

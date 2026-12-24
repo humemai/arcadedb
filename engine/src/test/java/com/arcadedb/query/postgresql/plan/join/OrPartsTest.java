@@ -205,6 +205,34 @@ class OrPartsTest extends TestHelper {
     }
   }
 
+  /** In a subquery neither, nor where a computation is out of range for one of two integer types. */
+  @Test
+  void aColumnOfUsingInASubqueryAndInAComputation() {
+    database.command("postgresql", "CREATE TABLE v (k integer PRIMARY KEY)").close();
+    database.command("postgresql", "CREATE TABLE w (k numeric)").close();
+    database.command("postgresql", "CREATE TABLE l (k bigint)").close();
+    database.transaction(() -> {
+      for (final String table : new String[] { "v", "w", "l" })
+        rows("INSERT INTO " + table + " VALUES (1), (5)");
+    });
+    for (final String condition : new String[] { "k / 2 IN (SELECT 0.5)", "k / 2 = (SELECT 0.5)", "EXISTS (SELECT 1 FROM a WHERE a.id + 0.5 = k / 2)" })
+      assertThat(rows("SELECT v.k FROM v JOIN w USING (k) WHERE " + condition)).as(condition).startsWith("1");
+    assertThat(rows("SELECT k FROM v JOIN l USING (k) WHERE k * 1000000000 > 0")).containsExactlyInAnyOrder("1", "5");
+    assertThat(rows("SELECT k FROM v JOIN l USING (k) WHERE k + 2147483647 IN (2147483648, 0)")).containsExactly("1");
+    // a comparison is still a lookup in the index of one table
+    assertThat(plan("SELECT k FROM v JOIN l USING (k) WHERE k = 5")).contains("FETCH FROM INDEX v[k]");
+    assertThat(rows("SELECT k FROM v JOIN l USING (k) WHERE k = 5")).containsExactly("5");
+  }
+
+  /** A condition from above is tested after those of the join inside. */
+  @Test
+  void aConditionOfTheInnerJoinGuardsOneFromAbove() {
+    assertThat(rows("SELECT b.id, a.x FROM b LEFT JOIN (a JOIN c ON a.id = c.id AND a.x > 0) ON a.id = b.id AND 10 / a.x = 10 WHERE b.id < 2"))
+        .containsExactlyInAnyOrder("0|null", "1|1");
+    assertThat(rows("SELECT a.id FROM a JOIN c ON a.id = c.id AND a.x > 0 WHERE 10 / a.x = 10 AND a.id < 6")).containsExactlyInAnyOrder("1", "5");
+    assertThat(rows("SELECT a.id FROM c JOIN a ON a.id = c.id AND a.x > 0 WHERE 10 / a.x = 10 AND a.id < 6")).containsExactlyInAnyOrder("1", "5");
+  }
+
   /** The two nations of TPC-H Q7: one table twice, with two names. */
   @Test
   void aTableThatIsReadTwice() {

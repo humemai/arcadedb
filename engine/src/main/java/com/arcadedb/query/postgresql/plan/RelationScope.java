@@ -71,6 +71,7 @@ public final class RelationScope implements ExpressionCompiler.Scope {
   private final ExpressionCompiler.Scope   outer;
   /** The positions of the row that the expressions compiled with this scope read (fork issue #85). */
   private final BitSet                     used = new BitSet();
+  private final BitSet                     converted = new BitSet();
   /** True once an expression of this scope asked for a subquery: what such an expression reads of the row is not tracked here. */
   private boolean                          subqueryAsked;
   /** A name that two relations of this scope have, which a statement cannot write before a column, {@code null} for none. */
@@ -164,6 +165,11 @@ public final class RelationScope implements ExpressionCompiler.Scope {
    */
   public BitSet usedColumns() {
     return (BitSet) used.clone();
+  }
+
+  /** Those of {@link #usedColumns} that were read as a column of {@code USING} that has another type, which it has above the join only. */
+  public BitSet convertedColumns() {
+    return (BitSet) converted.clone();
   }
 
   /** Whether an expression of this scope has a subquery, which can read the row of the query around it by a path this scope does not mark. */
@@ -395,6 +401,7 @@ public final class RelationScope implements ExpressionCompiler.Scope {
       if (output.type() == source.type())
         return new Evaluable.Slot(source.type(), source.typeName(), output.index());
       // a merged column of two types is read in the common type
+      converted.set(output.index());
       final int position = output.index();
       final PgType from = source.type();
       final PgType to = output.type();
