@@ -18,6 +18,11 @@
  */
 package com.arcadedb.server.http.handler.postgresql;
 
+import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseContext;
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.TransactionContext;
+import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.BaseGraphServerTest;
 import com.arcadedb.utility.FileUtils;
@@ -26,12 +31,16 @@ import org.junit.jupiter.api.Test;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URI;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -46,15 +55,16 @@ class PostgreSQLHttpTransactionClockTest extends BaseGraphServerTest {
   @Test
   void nowIsOneTimeForEveryStatementOfAnHttpTransaction() throws Exception {
     final AtomicBoolean done = new AtomicBoolean();
+    final List<Future<?>> background = new ArrayList<>();
     final ExecutorService others = Executors.newFixedThreadPool(4);
     try {
       // other requests keep threads of the server busy, so that the requests of the session are served by more than one
       for (int i = 0; i < 4; i++)
-        others.submit(() -> {
+        background.add(others.submit(() -> {
           while (!done.get())
             now(null);
           return null;
-        });
+        }));
 
       final String first = begin();
       final Set<String> times = new HashSet<>();
@@ -69,7 +79,43 @@ class PostgreSQLHttpTransactionClockTest extends BaseGraphServerTest {
       send("rollback", second, null);
     } finally {
       done.set(true);
-      others.shutdownNow();
+      others.shutdown();
+      assertThat(others.awaitTermination(30, TimeUnit.SECONDS)).isTrue();
+    }
+    for (final Future<?> requests : background)
+      requests.get();
+  }
+
+  /** The same without a server: the transaction goes from one thread to another between two statements. */
+  @Test
+  void nowIsOneTimeForATransactionThatChangesItsThread() throws Exception {
+    final DatabaseInternal database = (DatabaseInternal) getServerDatabase(0, getDatabaseName());
+    database.begin();
+    try {
+      final TransactionContext transaction = database.getTransaction();
+      final String here = nowIn(database);
+      final ExecutorService other = Executors.newSingleThreadExecutor();
+      try {
+        final String there = other.submit(() -> {
+          DatabaseContext.INSTANCE.init(database, transaction);
+          try {
+            return nowIn(database);
+          } finally {
+            DatabaseContext.INSTANCE.removeContext(database.getDatabasePath());
+          }
+        }).get();
+        assertThat(there).isEqualTo(here).isEqualTo(nowIn(database));
+      } finally {
+        other.shutdown();
+      }
+    } finally {
+      database.rollback();
+    }
+  }
+
+  private static String nowIn(final Database database) {
+    try (final ResultSet result = database.query("postgresql", "SELECT now()::text AS t")) {
+      return result.next().getProperty("t");
     }
   }
 
