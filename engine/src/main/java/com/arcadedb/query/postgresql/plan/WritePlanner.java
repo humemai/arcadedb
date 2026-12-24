@@ -148,16 +148,16 @@ public final class WritePlanner {
   }
 
   /**
-   * The memory of the rows that an {@code UPDATE}, a {@code DELETE}, or a {@code MERGE} keeps until it has found the last of them and begins to write
-   * (fork issue #715). The records themselves are kept, not their ids: a record knows when it was read, so a value that was
+   * The memory of the rows that an {@code INSERT}, an {@code UPDATE}, a {@code DELETE}, or a {@code MERGE} keeps until it has found
+   * the last of them and begins to write (fork issues #715 and #750). The records themselves are kept, not their ids: a record knows when it was read, so a value that was
    * computed from it is not written over what another transaction committed since.
    */
   private static final class MatchedRows {
     /** An estimate of a record without its content, and of the entry that holds it. */
     private static final long RECORD_BYTES = 200;
 
-    private final BuildMemory memory = BuildMemory.ofAnswer(BuildMemory.configuredCapBytes(), "an UPDATE, a DELETE, or a MERGE",
-        "every row that it changes is kept in memory until the last one is found; change the rows in parts, with a condition on a "
+    private final BuildMemory memory = BuildMemory.ofAnswer(BuildMemory.configuredCapBytes(), "an INSERT, an UPDATE, a DELETE, or a MERGE",
+        "every row that it writes is kept in memory until the last one is found; write the rows in parts, with a condition on a "
             + "key, or raise the cap with the JVM property " + BuildMemory.CAP_PROPERTY + " (MiB)");
 
     private Object[] last;
@@ -389,6 +389,7 @@ public final class WritePlanner {
     return new WritePlan(steps, returning.present() ? returning.columns() : List.of(), db -> {
       // the rows are all found before the first is written, so INSERT INTO t SELECT ... FROM t sees the table as it was
       final List<Object[]> rows = new ArrayList<>();
+      final MatchedRows kept = new MatchedRows();
       if (plannedRows != null) {
         for (final Slot[] slots : plannedRows) {
           final Object[] values = new Object[slots.length];
@@ -405,7 +406,7 @@ public final class WritePlanner {
             final Object[] values = new Object[keys.size()];
             for (int i = 0; i < values.length; i++)
               values[i] = Assignments.convert(result.getProperty(keys.get(i)), plannedTypes[i], targets.get(i));
-            rows.add(values);
+            rows.add(kept.keep(values));
           }
         }
       }
@@ -434,7 +435,7 @@ public final class WritePlanner {
               if (updated != null) {
                 made++;
                 if (returning.present())
-                  returned.add(project(returning, shape.rowOf(updated), UPDATED));
+                  returned.add(kept.keep(project(returning, shape.rowOf(updated), UPDATED)));
               }
               continue;
             }
@@ -452,7 +453,7 @@ public final class WritePlanner {
             upsert.inserted(table, db, edge);
           made++;
           if (returning.present())
-            returned.add(project(returning, shape.rowOf(edge), INSERTED));
+            returned.add(kept.keep(project(returning, shape.rowOf(edge), INSERTED)));
         }
         return answer(db, returning, returned, made, steps);
       }
@@ -467,7 +468,7 @@ public final class WritePlanner {
             if (updated != null) {
               written++;
               if (returning.present())
-                returned.add(project(returning, shape.rowOf(updated), UPDATED));
+                returned.add(kept.keep(project(returning, shape.rowOf(updated), UPDATED)));
             }
             continue;
           }
@@ -480,7 +481,7 @@ public final class WritePlanner {
           upsert.inserted(table, db, record);
         written++;
         if (returning.present())
-          returned.add(project(returning, shape.rowOf(record), INSERTED));
+          returned.add(kept.keep(project(returning, shape.rowOf(record), INSERTED)));
       }
       return answer(db, returning, returned, written, steps);
     });
