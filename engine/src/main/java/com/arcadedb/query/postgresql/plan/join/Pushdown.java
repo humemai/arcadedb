@@ -371,7 +371,7 @@ public final class Pushdown {
    * The terms in the order in which they are tested: the cheap ones first, as in PostgreSQL ({@code order_qual_clauses}), and terms of
    * one cost as they come. So {@code x > 0} is tested before {@code 10 / x = 5} wherever the two are written.
    */
-  static List<Conjunct> inOrderOfCost(final List<Conjunct> terms, final RelationScope scope, final Parameters parameters) {
+  public static List<Conjunct> inOrderOfCost(final List<Conjunct> terms, final RelationScope scope, final Parameters parameters) {
     if (terms.size() < 2)
       return terms;
     final Map<Conjunct, Integer> cost = new IdentityHashMap<>();
