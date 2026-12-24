@@ -100,6 +100,25 @@ class JoinOrderTest {
   }
 
   @Test
+  void rowsBeyondEveryNumberStillMakeNoCrossJoin() {
+    final long huge = Long.MAX_VALUE / 2;
+    final List<JoinOrder.Input> inputs = List.of(input("a", 10), input("lonely", 1), input("b", huge), input("c", huge));
+    final List<Set<String>> links = List.of(Set.of("a", "b"), Set.of("b", "c"));
+    final JoinOrder.Keys keys = new JoinOrder.Keys() {
+      @Override
+      public boolean unique(final int input, final Set<String> joined) {
+        return false;
+      }
+
+      @Override
+      public int referred(final int input, final Set<String> joined) {
+        return input >= 2 ? 0 : -1;
+      }
+    };
+    assertThat(names(inputs, JoinOrder.order(inputs, links, keys))).containsExactly("a", "b", "c", "lonely");
+  }
+
+  @Test
   void aTieKeepsTheWrittenOrder() {
     final List<JoinOrder.Input> inputs = List.of(input("a", 10), input("b", 10), input("c", 10));
     final List<Set<String>> links = List.of(Set.of("a", "b"), Set.of("b", "c"), Set.of("a", "c"));

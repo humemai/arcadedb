@@ -127,7 +127,7 @@ final class JoinOrder {
           if (pass == 0 && !keys.unique(i, joined) && keys.referred(i, joined) < 0)
             continue;
           final long estimate = pass < 2 ? after(inputs, i, rows, joined, keys) : inputs.get(i).rows();
-          if (estimate < bestRows) {
+          if (best < 0 || estimate < bestRows) {
             best = i;
             bestRows = estimate;
           }
@@ -137,7 +137,7 @@ final class JoinOrder {
       taken[best] = true;
       joined.addAll(inputs.get(best).relations());
       rows = Math.max(1L, bestRows);
-      sum += rows;
+      sum = rows > Long.MAX_VALUE - sum ? Long.MAX_VALUE : sum + rows;
     }
     return new Candidate(order, sum);
   }

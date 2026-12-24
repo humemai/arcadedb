@@ -857,7 +857,7 @@ public final class JoinPlanner {
     final List<Evaluable> plain = new ArrayList<>();
     final BitSet columns = new BitSet();
     for (final Expression term : own)
-      if (!hasSubquery(term))
+      if (!ReadTwice.hasSubquery(term))
         try {
           // without the query around it, whose row is not there yet: a condition that reads it does not compile
           final RelationScope asked = new RelationScope(leaf.fields(), catalog, tables.subqueries(), leaf.outputs(), null);
@@ -873,12 +873,6 @@ public final class JoinPlanner {
     if (sampled < 0)
       return GUESSED_SHARE;
     return plain.size() == own.size() ? sampled : sampled * GUESSED_SHARE;
-  }
-
-  private static boolean hasSubquery(final Expression expression) {
-    return expression instanceof Expression.ScalarSubquery || expression instanceof Expression.InSubquery
-        || expression instanceof Expression.Exists
-        || ExpressionCompiler.children(expression).stream().anyMatch(JoinPlanner::hasSubquery);
   }
 
   private static boolean plain(final Expression expression) {
@@ -1436,8 +1430,8 @@ public final class JoinPlanner {
    * The lookup an index nested loop uses, or {@code null} when the join cannot use one: the right input is a table scan (with or
    * without a pushed condition, which is then checked on every row the lookup returns), a key is a column of it that the
    * single-table plan can look up (a property with an index of its own, or {@code id}), the types of the key are two integers or
-   * two strings, and the left input is not larger than the right table, or than an eighth of it when several threads would scan a large
-   * one to its end.
+   * two strings, and the left input is not larger than the right table, or than an eighth of it for an inner join when
+   * several threads would scan a large one to its end.
    */
   private JoinSource.IndexProbe indexProbe(final JoinNode join, final RelationSource left, final RelationSource right,
       final List<Candidate> candidates, final long leftRows, final boolean startBound) {
@@ -1450,9 +1444,10 @@ public final class JoinPlanner {
     if (!(base instanceof TableSource table) || table.access() != TableSource.Access.SCAN)
       return null;
     // A lookup reads one record at a random place: the threads that scan a large table read many in that time. A LIMIT may need only a
-    // few lookups, and no table to be read to its end before the first row
+    // few lookups, and no table to be read to its end before the first row. An outer join would keep the large table in memory
     final long tableRows = Math.max(1L, tableRows(table));
-    final boolean scansFast = tableRows >= SAMPLED_FROM && !tables.stopsEarly() && table.hasWorkers();
+    final boolean scansFast = join.type == TableReference.JoinType.INNER && tableRows >= SAMPLED_FROM && !tables.stopsEarly()
+        && table.hasWorkers();
     final boolean smaller = leftRows <= (scansFast ? tableRows / 8 : tableRows);
     final Map<String, Integer> keyOf = new java.util.LinkedHashMap<>();
     final Map<String, Column> columnOf = new java.util.HashMap<>();
@@ -1487,7 +1482,7 @@ public final class JoinPlanner {
         columnOf.put(column.property(), column);
       }
     }
-    return widest(table, filter, keyOf, columnOf, leftRows * 8 <= Math.max(1L, tableRows(table)));
+    return widest(table, filter, keyOf, columnOf, leftRows <= tableRows / 8);
   }
 
   /**

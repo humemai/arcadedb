@@ -27,13 +27,11 @@ import com.arcadedb.query.postgresql.plan.SelectPlanner;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.CsvSource;
-import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.within;
@@ -82,22 +80,25 @@ class JoinEstimatesTest extends TestHelper {
     return ((FilteredSource) (join.left() instanceof FilteredSource ? join.left() : join.right())).estimatedRows() / rows;
   }
 
-  @ParameterizedTest
-  @CsvSource(delimiter = '|', value = { "t.n = 3 | 0.01", "t.n < 90 | 0.9", "t.n >= 0 | 1", "t.n < 0 | 0", "t.c IS NULL | 0.02",
-      "t.n < 50 AND t.c LIKE 'c%' | 0.49", "t.id < 30000 | 0.5" })
-  void aSampleOfALargeTable(final String condition, final double expected) {
-    assertThat(share("f", 60_000, condition)).isCloseTo(expected, within(0.03));
-    assertThat(share("s", 40_000, condition)).as("too small for a sample").isEqualTo(GUESS);
+  @Test
+  void aSampleOfALargeTable() {
+    final Map<String, Double> kept = Map.of("t.n = 3", 0.01, "t.n < 90", 0.9, "t.n >= 0", 1.0, "t.n < 0", 0.0, "t.c IS NULL", 0.02,
+        "t.n < 50 AND t.c LIKE 'c%'", 0.49, "t.id < 30000", 0.5);
+    kept.forEach((condition, expected) -> {
+      assertThat(share("f", 60_000, condition)).as(condition).isCloseTo(expected, within(0.03));
+      assertThat(share("s", 40_000, condition)).as("too small for a sample: " + condition).isEqualTo(GUESS);
+    });
   }
 
-  @ParameterizedTest
-  @ValueSource(strings = { "t.n + random() >= 0", "t.n <> (SELECT min(id) FROM s)", "t.n IN (SELECT id FROM s)", "EXISTS (SELECT 1 FROM s WHERE s.id = t.n)",
-      // it fails for some rows
-      "10 / t.n > 2" })
-  void aGuessWhereASampleTellsNothing(final String condition) {
-    assertThat(share("f", 60_000, condition)).isEqualTo(GUESS);
-    // the other conditions are tested on the sample
-    assertThat(share("f", 60_000, "t.n < 0 AND " + condition)).isLessThan(0.01);
+  @Test
+  void aGuessWhereASampleTellsNothing() {
+    // the last one fails for some rows
+    for (final String condition : new String[] { "t.n + random() >= 0", "t.n <> (SELECT min(id) FROM s)", "t.n IN (SELECT id FROM s)",
+        "EXISTS (SELECT 1 FROM s WHERE s.id = t.n)", "10 / t.n > 2" }) {
+      assertThat(share("f", 60_000, condition)).as(condition).isEqualTo(GUESS);
+      // the other conditions are tested on the sample
+      assertThat(share("f", 60_000, "t.n < 0 AND " + condition)).as(condition).isLessThan(0.01);
+    }
   }
 
   @Test
@@ -136,6 +137,8 @@ class JoinEstimatesTest extends TestHelper {
     final String select = "SELECT f.id, o.n FROM f JOIN ONLY o ON f.o = o.id WHERE f.n < 40";
     assertThat(join(select + " LIMIT 5").strategy()).isEqualTo(JoinSource.Strategy.INDEX_NESTED_LOOP);
     assertThat(rows(select + " LIMIT 5")).hasSize(5);
+    // an outer join would keep all rows of o in its hash table
+    assertThat(join(select.replace("JOIN", "LEFT JOIN")).strategy()).isEqualTo(JoinSource.Strategy.INDEX_NESTED_LOOP);
   }
 
   @Test

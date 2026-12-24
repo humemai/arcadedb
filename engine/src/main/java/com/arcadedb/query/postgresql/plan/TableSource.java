@@ -1008,7 +1008,12 @@ public final class TableSource implements RelationSource {
 
   /** Whether a scan of the table has more than one thread. */
   public boolean hasWorkers() {
-    return mayScanInParallel() && workers() > 1;
+    if (!mayScanInParallel())
+      return false;
+    for (final Bucket bucket : table.documentType().getBuckets(!only))
+      if (hasReadListeners(bucket))
+        return false;
+    return workers() > 1;
   }
 
   /** The records of the sample of {@link #sampledShare}: a condition that keeps 1 in 100 is seen some 20 times. */
@@ -1023,6 +1028,9 @@ public final class TableSource implements RelationSource {
   public double sampledShare() {
     final TransactionContext transaction = ((DatabaseInternal) database).getTransactionIfExists();
     if (!filtersOnWorkers() || table.documentType() instanceof TimeSeriesType || transaction != null && transaction.isRepeatableRead())
+      return -1;
+    // the edges without a record are in no bucket
+    if (table.kind() == Table.Kind.EDGE && table.edgeScan() == Table.EdgeScan.VERTEX_WALK)
       return -1;
     final List<LocalBucket> buckets = new ArrayList<>();
     long pages = 0;
