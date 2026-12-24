@@ -158,21 +158,14 @@ public final class SelectPlan implements QueryPlan {
         .filter(key -> Arrays.stream(distinctOn).anyMatch(position -> position == key.position())).toList();
     this.limit = limit;
     this.offset = offset;
-    this.steps = steps;
+    this.steps = SemiJoin.withPlanLines(steps, where);
     this.warnings = List.copyOf(warnings);
   }
 
   /** The lines of the plan, the way the source reads first. */
   @Override
   public List<String> steps() {
-    final List<String> lines = new ArrayList<>(steps.get());
-    if (where != null) {
-      // the joins of EXISTS run after the other terms of WHERE
-      int at = lines.indexOf("FILTER WHERE") + 1;
-      for (final SemiJoin join : SemiJoin.Parts.of(where).joins())
-        lines.add(at++, join.planLine());
-    }
-    return List.copyOf(lines);
+    return List.copyOf(steps.get());
   }
 
   /**

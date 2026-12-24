@@ -42,7 +42,7 @@ import java.util.function.Function;
  * A correlated {@code EXISTS} or {@code NOT EXISTS} with at least one key equality: a row of the query around it passes when a row
  * of the subquery has its keys and passes the other terms (for {@code NOT EXISTS}, when none does). The subquery runs once, when
  * the first row with keys that are not {@code NULL} asks, and its rows are kept by key: without other terms one row for each key,
- * with them each row, once when its columns are of types whose equal values are the same value. A row of either side with a {@code NULL} key matches nothing.
+ * with them each row, equal ones once where that cannot change an answer. A row of either side with a {@code NULL} key matches nothing.
  *
  * <p>Over the memory cap the step over the rows ({@link #filter}) writes the rows of the subquery to files by the hash of the key
  * (fork issue #716), then the rows of the outer query, and tests each pair of files alone; a pair that is still over the cap is split
@@ -71,9 +71,14 @@ final class ExistsSemiJoin implements SemiJoin {
     /** The rows by key, while they fit in memory; {@code null} before the first read and after a reset. */
     private Map<List<Object>, Bucket>                table;
 
+    /**
+     * @param repeatable whether {@code test} gives the same answer for equal values: it calls no volatile function
+     * @param files      where the step may write, {@code null} for nowhere
+     */
     Subquery(final MaterializedSource.Materialization rows, final Evaluable[] outerKeys,
         final List<Function<Object, Object>> outerToCommon, final List<Function<Object, Object>> innerToCommon, final Evaluable test,
-        final Evaluable[] outerLeaves, final List<PgType> leafTypes, final long capBytes, final TemporaryFiles files) {
+        final Evaluable[] outerLeaves, final List<PgType> leafTypes, final boolean repeatable, final long capBytes,
+        final TemporaryFiles files) {
       this.rows = rows;
       this.outerKeys = outerKeys;
       this.outerToCommon = outerToCommon;
@@ -81,7 +86,7 @@ final class ExistsSemiJoin implements SemiJoin {
       this.test = test;
       this.outerLeaves = outerLeaves;
       this.leaves = leafTypes.size();
-      this.exact = leafTypes.stream().allMatch(Subquery::equalsIsExact);
+      this.exact = repeatable && leafTypes.stream().allMatch(Subquery::equalsIsExact);
       this.capBytes = capBytes;
       this.files = files;
       rows.onReset(this::forget);
@@ -127,15 +132,17 @@ final class ExistsSemiJoin implements SemiJoin {
 
     private BuildMemory memory() {
       return new BuildMemory(capBytes, "an EXISTS subquery", "its rows go to temporary files only when the EXISTS or NOT EXISTS is a "
-          + "term of WHERE that AND joins to the others and the join does not read it row by row, arcadedb.postgresql."
+          + "term of WHERE that AND joins to the others, it has an equality between the two queries, the join does not read it row by "
+          + "row, no key or term of the outer query calls a volatile function or has a subquery, arcadedb.postgresql."
           + "temporaryFileLimit is not 0, the data is not encrypted, the file can keep the values of the rows, and the rows of one "
-          + "key fit, and no key or term of the outer query calls a volatile function or has a subquery; narrow the subquery with a WHERE condition, or raise the cap with the JVM property " + BuildMemory.CAP_PROPERTY
+          + "key fit; narrow the subquery with a WHERE condition, or raise the cap with the JVM property " + BuildMemory.CAP_PROPERTY
           + " (MiB)");
     }
 
     /**
      * Keeps a row of the subquery, unless it says nothing new: without other terms its key is enough, with them a row whose columns
-     * were kept under the key already would be tested the same way, when their types are such ({@link #equalsIsExact}). {@code false}, and not kept, when it does not fit.
+     * were kept under the key already would be tested the same way, when their types are such ({@link #equalsIsExact}).
+     * {@code false}, and not kept, when it does not fit.
      */
     private boolean keep(final Map<List<Object>, Bucket> kept, final List<Object> key, final Object[] row, final BuildMemory memory) {
       Bucket bucket = kept.get(key);

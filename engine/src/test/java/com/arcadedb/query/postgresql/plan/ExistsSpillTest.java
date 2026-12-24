@@ -310,7 +310,27 @@ class ExistsSpillTest extends TestHelper {
       assertThat(String.join("\n", planner(files, TINY).planQuery(StatementParser.parse(
           "SELECT a.id FROM o a, o c WHERE a.id = c.id AND EXISTS (SELECT 1 FROM i WHERE i.k = a.k)")).steps()))
           .contains("SEMI JOIN (EXISTS) on 1 key(s)");
+      // the right side of an index lookup tests the term for each row it reads: that is no step
+      assertThat(String.join("\n", planner(files, TINY).planQuery(StatementParser.parse(
+          "SELECT a.id FROM o a LEFT JOIN i c ON a.id = c.id AND EXISTS (SELECT 1 FROM e WHERE e.k = c.k)")).steps()))
+          .contains("INDEX NESTED LOOP").contains("EXISTS").doesNotContain("SEMI JOIN");
     }
+    try (final ResultSet resultSet = database.query("postgresql", "SELECT id FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.k = o.k)")) {
+      assertThat(resultSet.getExecutionPlan().orElseThrow().prettyPrint(0, 2)).contains("SEMI JOIN (EXISTS) on 1 key(s)");
+    }
+  }
+
+  /** A volatile function in a term over both sides is called for each row, also for rows that are equal (5 in PostgreSQL 18.7). */
+  @Test
+  void aVolatileTermIsTestedForEqualRowsToo() {
+    database.command("postgresql", "CREATE SEQUENCE calls").close();
+    database.command("postgresql", "CREATE TABLE eq (k int, v int)").close();
+    database.transaction(() -> database.command("postgresql", "INSERT INTO eq VALUES (1, 0), (1, 0), (1, 0), (1, 0), (1, 0)").close());
+    database.transaction(() -> {
+      assertThat(run("SELECT x.k FROM (VALUES (1, 0)) x (k, v) WHERE EXISTS "
+          + "(SELECT 1 FROM eq WHERE eq.k = x.k AND (eq.v > x.v OR nextval('calls') < 0))", LARGE).rows).isEmpty();
+      assertThat(run("SELECT nextval('calls')", LARGE).rows).containsExactly("[6]|");
+    });
   }
 
   /** A step is a WHERE clause to the choice of a vector search: the index would cut the rows before the step. */

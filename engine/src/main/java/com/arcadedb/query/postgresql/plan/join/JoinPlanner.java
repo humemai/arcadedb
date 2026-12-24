@@ -1080,7 +1080,8 @@ public final class JoinPlanner {
     // suppliers below keep is names, parsed terms and catalog objects
     final Supplier<String> condition = () -> conditionText(matching);
     final TableReference.JoinType type = join.type;
-    final Supplier<List<String>> rightRead = right.planLines();
+    final Supplier<List<String>> rightRead = right instanceof FilteredSource filtered && (probe != null || traversal != null)
+        ? filtered.planLinesByRow() : right.planLines();
     final Supplier<String> header;
     final Supplier<List<String>> rightLines;
     switch (strategy) {

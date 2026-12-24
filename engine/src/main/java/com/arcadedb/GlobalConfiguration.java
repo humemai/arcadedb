@@ -3714,9 +3714,9 @@ public enum GlobalConfiguration {
   POSTGRESQL_TEMPORARY_FILE_LIMIT("arcadedb.postgresql.temporaryFileLimit", SCOPE.DATABASE, """
       Maximum number of MiB that one statement of the postgresql query language writes to temporary files. A hash join whose \
       smaller side does not fit its memory cap writes the rows of both sides, a GROUP BY whose groups do not fit writes the \
-      rows of the groups it does not keep, a correlated EXISTS or NOT EXISTS of WHERE whose subquery does not fit writes the rows of \
-      both sides, a derived table or a WITH query that does not fit writes its rows, a set \
-      operation writes the rows it cannot keep, and so does a DISTINCT, a DISTINCT ON, an ORDER BY, or a window function inside a \
+      rows of the groups it does not keep, a correlated EXISTS or NOT EXISTS of WHERE with an equality between the two queries \
+      whose subquery does not fit writes the rows of both sides, a derived table or a WITH query that does not fit writes its \
+      rows, a set operation writes the rows it cannot keep, and so does a DISTINCT, a DISTINCT ON, an ORDER BY, or a window function inside a \
       derived table, a WITH query, or a set operation, and the ORDER BY of a set operation with a LIMIT or an OFFSET, to files \
       in the directory of the database, which are removed when the statement ends. Every byte written counts, \
       also in a file that is removed before the statement ends. \

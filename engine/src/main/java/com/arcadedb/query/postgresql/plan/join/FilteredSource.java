@@ -90,8 +90,16 @@ public final class FilteredSource implements RelationSource {
 
   @Override
   public Supplier<List<String>> planLines() {
+    return planLines(SemiJoin.planLines(condition));
+  }
+
+  /** The lines for a join that tests the condition for each row it reads: an {@code EXISTS} is no step there. */
+  Supplier<List<String>> planLinesByRow() {
+    return planLines(List.of());
+  }
+
+  private Supplier<List<String>> planLines(final List<String> joins) {
     final Supplier<List<String>> below = inner.planLines();
-    final List<SemiJoin> joins = SemiJoin.Parts.of(condition).joins();
     final Collection<String> pushedTo = relations;
     final List<Expression> pushed = terms;
     return () -> {
@@ -100,8 +108,7 @@ public final class FilteredSource implements RelationSource {
       for (final Expression term : pushed)
         text.add(AstPrinter.print(term));
       lines.add("FILTER pushed to " + String.join(", ", pushedTo) + ": " + text);
-      for (final SemiJoin join : joins)
-        lines.add(join.planLine());
+      lines.addAll(joins);
       return lines;
     };
   }

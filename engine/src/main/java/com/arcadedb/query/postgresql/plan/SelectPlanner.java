@@ -1222,10 +1222,11 @@ public class SelectPlanner {
       test = new ExpressionCompiler(new RelationScope(fields, catalog), parameters).compileCondition(whole, "WHERE");
     }
     // over the cap an outer row is written and its keys and terms are read later, the keys twice: not of a value that may change
-    final boolean readTwice = Stream.concat(outerKeys.stream(), outerLeaves.stream())
+    final boolean mayWrite = Stream.concat(outerKeys.stream(), outerLeaves.stream())
         .noneMatch(value -> ReadTwice.callsVolatile(value) || ReadTwice.mayChange(value));
     final ExistsSemiJoin.Subquery answers = new ExistsSemiJoin.Subquery(kept, outerEvaluables, outerToCommon, innerToCommon, test,
-        outerLeafValues, plan.outputTypes().subList(count, count + innerLeaves.size()), joinMemoryCap, readTwice ? parameters.temporaryFiles() : null);
+        outerLeafValues, plan.outputTypes().subList(count, count + innerLeaves.size()), tests.stream().noneMatch(ReadTwice::callsVolatile),
+        joinMemoryCap, mayWrite ? parameters.temporaryFiles() : null);
     if (count > 0)
       return new ExistsSemiJoin(answers, false);
     // with no key equality it stays an expression: every row of the subquery is a candidate for every row

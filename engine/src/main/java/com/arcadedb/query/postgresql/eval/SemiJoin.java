@@ -22,6 +22,7 @@ import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 import java.util.NoSuchElementException;
+import java.util.function.Supplier;
 
 /**
  * A condition that can also be applied to a stream of rows as a whole: a correlated {@code EXISTS} or {@code NOT EXISTS} with a key
@@ -77,6 +78,23 @@ public interface SemiJoin extends Evaluable {
       }
       return condition;
     }
+  }
+
+  /** The lines of the semi joins of a condition ({@code null} for none): text, which keeps no row of them. */
+  static List<String> planLines(final Evaluable condition) {
+    return condition == null ? List.of() : Parts.of(condition).joins().stream().map(SemiJoin::planLine).toList();
+  }
+
+  /** The lines of a plan with those of the semi joins of its {@code WHERE} clause, which run after the other terms of it. */
+  static Supplier<List<String>> withPlanLines(final Supplier<List<String>> steps, final Evaluable where) {
+    final List<String> joins = planLines(where);
+    if (joins.isEmpty())
+      return steps;
+    return () -> {
+      final List<String> lines = new ArrayList<>(steps.get());
+      lines.addAll(lines.indexOf("FILTER WHERE") + 1, joins);
+      return lines;
+    };
   }
 
   /** The rows for which the condition is true. */
