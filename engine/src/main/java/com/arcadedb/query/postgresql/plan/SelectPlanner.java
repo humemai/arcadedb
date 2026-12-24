@@ -1133,7 +1133,7 @@ public class SelectPlanner {
   }
 
   /** Up to so many rows of two lookups are counted to take the smaller one. */
-  private static final int COMPARED_LOOKUP_ROWS = 1000;
+  private static final int MOST_COMPARED_ROWS = 1000;
 
   /** How many answers of a correlated subquery are kept, by the values of the outer columns it reads. */
   private static final int MAX_REMEMBERED_ANSWERS = 10_000;
@@ -2524,8 +2524,14 @@ public class SelectPlanner {
   private static boolean findsFewer(final TableSource lookup, final TableSource other) {
     if (lookup.isUniqueLookup() || other.isUniqueLookup())
       return !other.isUniqueLookup();
-    final long rows = lookup.lookupRows(COMPARED_LOOKUP_ROWS);
-    return rows >= 0 && rows < other.lookupRows(COMPARED_LOOKUP_ROWS);
+    // a few entries of both first: mostly one of them has no more
+    for (int limit = 10; limit <= MOST_COMPARED_ROWS; limit *= 10) {
+      final long rows = lookup.lookupRows(limit);
+      final long others = other.lookupRows(limit);
+      if (rows < limit || others < limit)
+        return rows >= 0 && rows < others;
+    }
+    return false;
   }
 
   /** The table read through {@code column = key}, or {@code null} when that is not an access path. */

@@ -387,6 +387,9 @@ public final class Pushdown {
       return relations(expression, scope, parameters).isEmpty() ? 0 : SUBQUERY_COST;
     if (expression instanceof Expression.Exists || expression instanceof Expression.InSubquery)
       return SUBQUERY_COST;
+    // a constant is computed once
+    if (JoinPlanner.fixed(expression))
+      return 0;
     int cost = switch (expression) {
       case Expression.BinaryOp op -> op.operator() == Expression.BinaryOperator.AND || op.operator() == Expression.BinaryOperator.OR ? 0 : 1;
       case Expression.UnaryOp op -> op.operator() == Expression.UnaryOperator.NOT ? 0 : 1;
@@ -394,8 +397,7 @@ public final class Pushdown {
       case Expression.InList in -> Math.max(1, in.values().size() / 2);
       case Expression.FunctionCall call -> 1;
       case Expression.SpecialFunction call -> 1;
-      // a constant is converted once
-      case Expression.Cast cast -> ExpressionCompiler.children(cast.operand()).isEmpty() && !(cast.operand() instanceof Expression.ColumnRef) ? 0 : 1;
+      case Expression.Cast cast -> 1;
       case Expression.Like like -> 1;
       case Expression.Quantified quantified -> 1;
       default -> 0;

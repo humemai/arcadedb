@@ -1106,7 +1106,8 @@ public final class JoinPlanner {
     return fixed(expression) && compiler.compile(expression).isConstant();
   }
 
-  private static boolean fixed(final Expression expression) {
+  /** Whether an expression is made of literals, parameters, operators, and casts only. */
+  static boolean fixed(final Expression expression) {
     return switch (expression) {
       case Expression.IntegerLiteral e -> true;
       case Expression.DecimalLiteral e -> true;

@@ -234,7 +234,7 @@ class OrPartsTest extends TestHelper {
     assertThat(rows("SELECT b.id, a.x FROM b LEFT JOIN (a JOIN c ON a.id = c.id AND a.x > 0) ON a.id = b.id AND 10 / a.x = 10 WHERE b.id < 2"))
         .containsExactlyInAnyOrder("0|null", "1|1");
     for (final String sql : new String[] { "a.x > 0 WHERE 10 / a.x = 10", "10 / a.x = 10 WHERE a.x > 0", "10 / a.x = 10 AND a.x > 0 WHERE true",
-        "a.x <> (SELECT min(x) FROM b) WHERE 10 / a.x = 10", "10 / (a.x * c.y) = 10 WHERE a.x * c.y > 0",
+        "a.x <> (SELECT min(x) FROM b) WHERE 10 / a.x = 10", "a.x > 1000 - 999 - 1 WHERE 10 / a.x = 10", "10 / a.x = 10 WHERE a.x > 1000 - 999 - 1", "10 / (a.x * c.y) = 10 WHERE a.x * c.y > 0",
         "a.x = a.x + 0 * 1 WHERE a.x > 0 AND 10 / a.x = 10 AND a.id = ANY (ARRAY[1, 5, 9, 13])" })
       assertThat(rows("SELECT a.id FROM a JOIN c ON a.id = c.id AND " + sql + " AND a.id < 6")).as(sql).contains("5");
     // above an outer join, on the rows of a LATERAL item, and with a constant that is converted
