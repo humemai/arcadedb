@@ -22,8 +22,11 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.query.ParallelScanProducerPool;
 import org.awaitility.Awaitility;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.concurrent.TimeUnit;
 
@@ -44,12 +47,23 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  */
 class ParallelScanReleasedOnDatabaseCloseTest extends TestHelper {
   private static final String TYPE_NAME = "Doc";
-  // UNITS OF 8 PAGES, OVER 16,000 ROWS EACH, FAR MORE THAN A UNIT'S CHANNEL HOLDS (4096): A PRODUCER NOBODY DRAINS PARKS
+  // UNITS OF 8 PAGES, OVER 16,000 ROWS EACH, FAR MORE THAN A UNIT'S CHANNEL HOLDS WITHOUT THE READ-AHEAD POOL (4096): A PRODUCER
+  // NOBODY DRAINS PARKS
   private static final int    RECORDS   = 100_000;
 
-  @Test
+  private final Object pool = GlobalConfiguration.QUERY_SCAN_READ_AHEAD_MAX_RAM.getValue();
+
+  @AfterEach
+  void restorePool() {
+    GlobalConfiguration.QUERY_SCAN_READ_AHEAD_MAX_RAM.setValue(pool);
+  }
+
+  @ParameterizedTest
+  @ValueSource(longs = { 0L, 1L })
   @Timeout(value = 120, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
-  void closingTheDatabaseReleasesTheProducersOfAScanLeftOpen() {
+  void closingTheDatabaseReleasesTheProducersOfAScanLeftOpen(final long poolMegabytes) {
+    // 0: THE PRODUCERS PARK ON THEIR FULL CHANNELS. 1: ON THE FULL READ-AHEAD POOL
+    GlobalConfiguration.QUERY_SCAN_READ_AHEAD_MAX_RAM.setValue(poolMegabytes);
     database.getConfiguration().setValue(GlobalConfiguration.QUERY_PARALLEL_SCAN_PAGES_PER_UNIT, 8);
     database.getSchema().createDocumentType(TYPE_NAME);
     database.transaction(() -> {
@@ -84,6 +98,35 @@ class ParallelScanReleasedOnDatabaseCloseTest extends TestHelper {
     // THE REOPENED DATABASE SCANS IN PARALLEL AS BEFORE
     try (final ResultSet count = database.query("sql", "SELECT count(*) AS c FROM " + TYPE_NAME + " WHERE id >= 0")) {
       assertThat(count.next().<Long>getProperty("c")).isEqualTo(RECORDS);
+    }
+  }
+
+  /** The consumer drains the units in their order: a worker must not wait for it with a unit read in part, or one worker reads alone. */
+  @Test
+  @Timeout(value = 120, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+  void theWorkersReadTheirUnitsToTheEndBeforeTheConsumerGetsThere() {
+    // ROOM FOR THE WHOLE TYPE, WHATEVER THE HEAP OF THE TEST
+    GlobalConfiguration.QUERY_SCAN_READ_AHEAD_MAX_RAM.setValue(200L);
+    database.getConfiguration().setValue(GlobalConfiguration.QUERY_PARALLEL_SCAN_PAGES_PER_UNIT, 8);
+    database.getSchema().createDocumentType(TYPE_NAME);
+    database.transaction(() -> {
+      for (int i = 0; i < RECORDS; i++)
+        database.newDocument(TYPE_NAME).set("id", i).save();
+    });
+    // THE POOL IS JVM-WIDE: COUNT ONLY THE PRODUCERS OF THIS SCAN
+    Awaitility.await("the producer pool is idle").atMost(30, TimeUnit.SECONDS)
+        .until(() -> ParallelScanProducerPool.getInstance().getPoolStats().activeThreads() == 0);
+    final long completedBefore = ParallelScanProducerPool.getInstance().getPoolStats().completedTasks();
+    try (final ResultSet rs = database.query("sql", "SELECT FROM " + TYPE_NAME)) {
+      assertThat(rs.hasNext()).isTrue();
+      Awaitility.await("the producers are done though one row was read").atMost(30, TimeUnit.SECONDS).until(() -> {
+        final var stats = ParallelScanProducerPool.getInstance().getPoolStats();
+        return stats.activeThreads() == 0 && stats.completedTasks() > completedBefore;
+      });
+      int next = 0;
+      while (rs.hasNext())
+        assertThat(rs.next().<Integer>getProperty("id")).isEqualTo(next++);
+      assertThat(next).isEqualTo(RECORDS);
     }
   }
 }

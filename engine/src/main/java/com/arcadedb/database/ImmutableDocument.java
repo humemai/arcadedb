@@ -160,6 +160,18 @@ public class ImmutableDocument extends BaseDocument {
   }
 
   /**
+   * {@link #locateProperties} for wanted properties given as their dictionary ids in ascending order, the position of each at the
+   * same place in {@code positions}: no table as long as the highest id (fork issue #697).
+   */
+  public Binary locatePropertiesByNameId(final int[] sortedNameIds, final int[] positions) {
+    checkForLazyLoading();
+    final Binary content = buffer;
+    if (content == null || !database.getSerializer().locatePropertiesByNameId(content, sortedNameIds, positions))
+      return null;
+    return content;
+  }
+
+  /**
    * The value of the property {@code propertyName}, which {@link #locateProperties} found starting at {@code position}
    * of {@code located}: what {@link #getIfPresent} answers for a property the record has. When this record's content is
    * not {@code located} any longer - reloaded since - the property is looked up again.
@@ -180,6 +192,32 @@ public class ImmutableDocument extends BaseDocument {
   public boolean loadContent() {
     checkForLazyLoading();
     return buffer != null;
+  }
+
+  /**
+   * Makes this record hold its own bytes only, for a caller that keeps many records before it writes them (fork issue #715). The
+   * content that a scan hands out is a view of the page it was read from, and the whole page stays in memory for as long as the
+   * record does. The content is the same, and so is what the record knows about its read: a page that has moved on since is
+   * noticed as before.
+   *
+   * @return the size of the content in bytes, 0 for a record that has not loaded it
+   */
+  public int ownContent() {
+    final Binary content = buffer;
+    if (content == null)
+      return 0;
+    if (content.getContent().length > content.size() && !isContentRewrittenByListener()) {
+      final Binary own = content.copyOfContent();
+      own.position(content.position());
+      buffer = own;
+    }
+    return content.size();
+  }
+
+  @Override
+  public Long contentFingerprint() {
+    checkForLazyLoading();
+    return super.contentFingerprint();
   }
 
   /**

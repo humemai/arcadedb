@@ -73,10 +73,19 @@ public final class ParallelRecordScan {
    * @param mapperPerUnit called once per unit of the scan, on the worker that scans it, for that unit's own mapper
    */
   public static ParallelRecordScan plan(final CommandContext context, final String typeName, final Supplier<RowMapper> mapperPerUnit) {
+    return plan(context, typeName, true, mapperPerUnit);
+  }
+
+  /**
+   * {@link #plan(CommandContext, String, Supplier)} of the type and its subtypes when {@code polymorphic}, else of the type alone:
+   * what {@code FROM ONLY} of the postgresql language reads (fork issue #695).
+   */
+  public static ParallelRecordScan plan(final CommandContext context, final String typeName, final boolean polymorphic,
+      final Supplier<RowMapper> mapperPerUnit) {
     final DocumentType type = context.getDatabase().getSchema().getType(typeName);
     // IN THE ORDER OF THE TYPE'S BUCKET LIST, AS THE SEQUENTIAL LABEL SCAN (iterateType) MEETS THEM, NOT SORTED BY ID: A ROW'S
     // POSITION BREAKS THE TIES OF A PARALLEL TOP K, WHICH MUST KEEP THE ROWS THE SEQUENTIAL SCAN MEETS FIRST (ISSUE #11873)
-    final int[] bucketIds = type.getBuckets(true).stream().mapToInt(Bucket::getFileId).distinct().toArray();
+    final int[] bucketIds = type.getBuckets(polymorphic).stream().mapToInt(Bucket::getFileId).distinct().toArray();
     final List<ExecutionStep> steps = new ArrayList<>(bucketIds.length);
     for (final int bucketId : bucketIds)
       if (bucketId > 0) // as the SQL planner's scan steps do
@@ -94,11 +103,21 @@ public final class ParallelRecordScan {
     return scan.pull(context, Integer.MAX_VALUE);
   }
 
+  /** A partial state that wants to know where its worker is in the scan, see {@link #aggregate}. */
+  public interface UnitAware {
+    /**
+     * Called in the worker, before the first unit too: it is done with every unit before {@code unit} that it took, and from now on
+     * scans that one, or none when there are not that many. The units are the high 32 bits of the positions of the rows, and each
+     * worker takes them in ascending order.
+     */
+    void nextUnit(int unit);
+  }
+
   /**
    * Runs every row of the scan, in the workers, through a partial state each worker creates with {@code partialFactory}
    * in its own context, and returns the partials - at most one per worker, the caller being one of them - once every row
    * has gone through one (issue #8797). The caller merges them. Blocks; a worker's failure cancels the others and is
-   * rethrown. Takes the place of {@link #pull}: a scan is either pulled or aggregated.
+   * rethrown. Takes the place of {@link #pull}: a scan is either pulled or aggregated. A partial state can be {@link UnitAware}.
    *
    * @param onWait called on the caller's thread after every batch it scans and about every 50ms while it waits, e.g. to
    *               enforce a timeout

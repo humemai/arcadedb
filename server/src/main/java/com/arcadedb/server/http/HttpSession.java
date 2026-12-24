@@ -22,6 +22,7 @@ import com.arcadedb.database.TransactionContext;
 import com.arcadedb.exception.LockTimeoutException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.QuerySession;
+import com.arcadedb.query.postgresql.SessionState;
 import com.arcadedb.server.security.ServerSecurityUser;
 
 import java.util.Collections;
@@ -54,6 +55,8 @@ public class HttpSession implements QuerySession {
   // Set when a failed command rolled the transaction back (issue #9006): what the client wrote before is gone, so the session
   // refuses every request that would run in it, instead of running them in autocommit and letting /commit report success.
   private volatile     boolean             rolledBackByFailure;
+  // What the postgresql language keeps between the statements of the session, whichever thread serves the next request
+  private final        SessionState        languageState   = new SessionState();
   // The label the client gave the session at /begin (issue #9680): the statements run in it are listed with it, unless a
   // request carries a label of its own, and "terminate transaction" finds the session by it
   private volatile     String              tag;
@@ -89,6 +92,11 @@ public class HttpSession implements QuerySession {
     // Invalidate the session so later references to its id fail, then roll back its open transaction.
     manager.removeSession(id);
     cancel();
+  }
+
+  /** What the {@code postgresql} language keeps for the session. Used only under the session lock, see {@link #execute}. */
+  public SessionState getLanguageState() {
+    return languageState;
   }
 
   public String getTag() {

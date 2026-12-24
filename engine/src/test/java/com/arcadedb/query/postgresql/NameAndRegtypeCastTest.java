@@ -1,0 +1,75 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.query.postgresql;
+
+import com.arcadedb.TestHelper;
+import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
+import com.arcadedb.query.sql.executor.ResultSet;
+import org.junit.jupiter.api.Test;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/**
+ * The casts to {@code name} and {@code regtype} (fork issue #560): the values and the errors are those of PostgreSQL 18 (the
+ * values are also compared with a container in {@code PostgreSQLNameTypeTest} of the {@code postgresw} module).
+ */
+class NameAndRegtypeCastTest extends TestHelper {
+  private String text(final String query) {
+    try (final ResultSet rows = database.query("postgresql", query)) {
+      final Object value = rows.next().getProperty("v");
+      return String.valueOf(value);
+    }
+  }
+
+  @Test
+  void aNameIsCutTo63Bytes() {
+    assertThat(text("SELECT repeat('a', 100)::name::text AS v")).hasSize(63);
+    // 40 accented letters are 80 bytes: 31 of them fit, and a letter is never cut in two
+    assertThat(text("SELECT repeat('é', 40)::name::text AS v")).hasSize(31);
+    assertThat(text("SELECT 'abc'::name AS v")).isEqualTo("abc");
+    assertThat(text("SELECT pg_typeof('abc'::name) AS v")).isEqualTo("name");
+  }
+
+  @Test
+  void aRegtypeIsTheNameOfTheType() {
+    assertThat(text("SELECT 'int4'::regtype AS v")).isEqualTo("integer");
+    assertThat(text("SELECT 'varchar'::regtype AS v")).isEqualTo("character varying");
+    assertThat(text("SELECT 'pg_catalog.timestamptz'::regtype AS v")).isEqualTo("timestamp with time zone");
+    assertThat(text("SELECT 'int8[]'::regtype AS v")).isEqualTo("bigint[]");
+    assertThat(text("SELECT pg_typeof('text'::regtype) AS v")).isEqualTo("regtype");
+    assertThat(text("SELECT NULL::regtype AS v")).isEqualTo("null");
+  }
+
+  @Test
+  void aNameThatIsNoTypeIsRefusedAsPostgreSqlRefusesIt() {
+    assertThatThrownBy(() -> text("SELECT 'nosuch'::regtype AS v")).isInstanceOfSatisfying(PostgreSQLEvaluationException.class, e -> {
+      assertThat(e.getSqlState()).isEqualTo("42704");
+      assertThat(e.getMessage()).contains("type \"nosuch\" does not exist");
+    });
+  }
+
+  @Test
+  void aValueOfAnotherTypeHasNoCastToName() {
+    assertThatThrownBy(() -> text("SELECT 5::name AS v")).isInstanceOfSatisfying(PostgreSQLEvaluationException.class, e -> {
+      assertThat(e.getSqlState()).isEqualTo("42846");
+      assertThat(e.getMessage()).contains("cannot cast type integer to name");
+    });
+  }
+}

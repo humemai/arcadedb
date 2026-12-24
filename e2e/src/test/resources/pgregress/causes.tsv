@@ -1,0 +1,53 @@
+# The cause of each wrong statement of a regression run (fork issue #121): the first rule that matches wins.
+# A column with - matches anything; the SQLSTATE and file columns match the whole value, the others a part of it.
+cause	issue	postgresql_sqlstate_re	tested_sqlstate_re	file_re	reason_re	statement_re	title
+numeric_power_crash	563	-	-	-	^crashed	-	Numeric `^` with a huge exponent crashes
+numeric_power_digits	-	00000	00000	numeric	-	\^	Numeric `^` answers other digits than PostgreSQL
+privileges	176	42501	00000	-	-	-	A statement that PostgreSQL refuses for a missing privilege succeeds (kept as a [listed difference](postgresql-differences.md#kept-differences))
+privileges	176	42501	-	sequence	-	-	A statement that PostgreSQL refuses for a missing privilege succeeds (kept as a [listed difference](postgresql-differences.md#kept-differences))
+publication	177	42P10|55000	00000	publication	-	-	An UPDATE or DELETE that a publication forbids succeeds
+refused_set	261	00000	00000	aggregates	^rows differ	sum	After a refused SET of a setting that changes answers, a statement answers as without it
+session_read_only	618	25006	00000	transactions	-	-	A write after a refused `SET SESSION CHARACTERISTICS ... READ ONLY` succeeds, and the harness does not block it
+refused_set	261	0A000	42601	strings	-	U&	After a refused SET of a setting that changes answers, a statement answers as without it
+refused_set	261	22008	22007	date	-	date '99 Jan 08'	After a refused SET of a setting that changes answers, a statement answers as without it
+jsonb_equal	189	00000	00000	jsonb	-	distinct|group by	DISTINCT and GROUP BY keep two jsonb values that PostgreSQL treats as equal
+localtimestamp	190	00000	00000	-	-	localtimestamp|current_timestamp|current_date	LOCALTIMESTAMP is read from the clock for each call
+shadowed_function	191	00000	00000	polymorphism	-	concat\s*\(	After a refused CREATE FUNCTION the built-in function of the same name answers (kept as a [listed difference](postgresql-differences.md#kept-differences))
+internal_error_quirk	638	XX000	00000	alter_column_type	-	alter table attbl	An internal error that only PostgreSQL's code raises (`unexpected object depending on column`) has no behaviour here to match (kept as a [listed difference](postgresql-differences.md#kept-differences))
+two_digit_year	193	22008|00000	00000	date	-	date '\d\d[-/ ]	A date with a two-digit year is read as a year of the first century
+outer_aggregate_cte	194	0A000	00000	with	-	count\s*\(	An outer aggregate over a nested WITH succeeds where PostgreSQL refuses it
+refused_rule	619	0A000	00000	with	-	-	A statement that depends on a refused `CREATE RULE` is judged wrong, not blocked
+constraint_name	195	42710	00000	-	-	create table	CREATE TABLE accepts two constraints of one name
+add_column_constraint_name	620	42710	00000	-	-	alter table	ALTER TABLE ADD COLUMN accepts a constraint name that the table already has
+constant_division	196	22012	00000	-	-	case	A constant division by zero in a branch that never runs succeeds (kept as a [listed difference](postgresql-differences.md#kept-differences))
+catalog_function_args	616	-	42883	hash_part|enum|polymorphism	-	satisfies_hash_partition|enum_last|enum_range|array_in|anyrange_in	A call of a PostgreSQL function with a regclass, regtype, enum, or VARIADIC any argument answers 42883 instead of 0A000
+cast_code	203	-	42846	-	-	-	A cast that the language lacks answers 42846
+bind_parameter_code	204	08P01	42P02	-	-	-	Too few parameters in a Bind answer 42P02 instead of 08P01
+whole_row_code	205	-	42703	privileges|rowtypes|json|jsonb	-	-	A reference to a whole row answers 42703 instead of 0A000
+extract_unit_code	206	0A000	22023	-	-	extract|date_part	EXTRACT of a time zone from a date answers 22023 instead of 0A000
+excluded_ambiguous	207	-	42702	insert_conflict	-	-	ON CONFLICT on a table named excluded answers 42702
+merge_insert_ambiguous	621	-	42702	privileges	-	merge into	MERGE ... WHEN NOT MATCHED INSERT VALUES (a) answers 42702 for a column of both target and source
+internal_tables_visible	553	-	-	-	it has a table _postgresql_	-	A table of the language's own (`_postgresql_views`, `_postgresql_types`) is listed beside the user's tables
+jsonpath_type	564	-	-	-	\[jsonpath\]|jsonpath input|jsonpath|radix	-	The `jsonpath` type is not a type of the language: values answer as text and bad input is not refused
+jsonpath_operator_name	565	-	-	jsonb_jsonpath	^column names differ	-	The operators `@?` and `@@` name their column `jsonb_path_exists_opr` where PostgreSQL names it `?column?`
+jsonpath_query_result	566	-	-	jsonb_jsonpath	-	-	jsonb_path_query and its relatives answer other rows or errors than PostgreSQL
+json_value_text	567	-	-	json|jsonb|json_encoding	^rows differ	-	A `json` or `jsonb` value reads back as another text than PostgreSQL's
+timestamp_text_form	558	-	-	-	^rows differ.*got \[.*\d{4}-\d\d-\d\dT\d\d:\d\d	-	A `timestamptz` value answers as ISO text with `T` and `Z` where PostgreSQL answers its session format with the session's zone
+cursor_missing	556	-	-	-	cursor .* does not exist	-	FETCH and CLOSE of a cursor that the statements declared answer that the cursor does not exist (kept as a [listed difference](postgresql-differences.md#kept-differences))
+dependency_check	555	2BP01|0A000	-	-	cannot (alter|drop)[^;]* because|cannot drop [^;]*because|cannot alter type of a column	-	A DROP or ALTER that other objects depend on succeeds where PostgreSQL refuses it
+catalog_type_names	560	-	-	-	column types differ: PostgreSQL \[(regtype|regclass|regproc|name|oid)	-	`regtype`, `regclass`, and `name` values answer as `text`
+vacuum_options	551	0A000	00000	vacuum	-	-	ANALYZE and VACUUM FULL of a table whose index function PostgreSQL runs as a nested ANALYZE succeed (kept as a [listed difference](postgresql-differences.md#kept-differences))
+typed_table	552	-	-	typed_table	-	-	Typed tables (`CREATE TABLE ... OF type`) are not refused as PostgreSQL refuses their ALTER
+set_returning_in_select	554	-	-	tsrf|join	set-returning|row counts differ	-	A set-returning function beside other select items or with DISTINCT ON answers other rows
+sequence_values	561	-	-	sequence	-	-	A sequence made by `serial` answers other values than PostgreSQL after DDL on its table
+nested_array_values	568	-	-	arrays	got \[\[\[	-	An array of arrays answers as a nested list where PostgreSQL answers `{{...}}` text
+to_char_format	562	-	-	numeric|int8|float8|text|numerology	^rows differ	to_char	`to_char` of a number answers other text than PostgreSQL
+jsonpath_text	612	-	-	jsonpath|jsonpath_encoding	-	::jsonpath	A `jsonpath` value reads back as the text that was written, not as PostgreSQL's canonical text
+recursive_shape	613	-	-	with	-	(?i)recursive	A `WITH RECURSIVE` query that PostgreSQL refuses with `42P19` answers `42P01` or succeeds
+set_timezone_refused	614	-	-	timestamptz	-	now\(\)	A refused `SET TimeZone` is not a refused setting for the harness, so later statements count as wrong
+kept_error_code_enum	557	55P04	22P02	enum	-	'new'::bogus	A label that a transaction block added cannot be used in it on PostgreSQL, and a refused `SAVEPOINT` took the label back here (kept as a [listed difference](postgresql-differences.md#kept-differences))
+kept_error_code_fraction	557	22008	22007	horology	-	'0\.-2147483648'	`to_timestamp` of a negative fraction of a second answers `22007` instead of `22008` (kept as a [listed difference](postgresql-differences.md#kept-differences))
+kept_error_code_alias	557	42P09	42712	join	-	int4_tbl x cross join lateral	A table name used twice in `FROM` is refused before the ambiguous reference to it (kept as a [listed difference](postgresql-differences.md#kept-differences))
+other_error_code	557	-	-	-	^another SQLSTATE	-	Another SQLSTATE than PostgreSQL's where both refuse (one-off differences, to split)
+other_accepted	559	-	-	-	^succeeds where	-	A statement that PostgreSQL refuses succeeds (one-off differences, to split)
+other_rows	550	-	-	-	^(rows differ|row counts differ|column names differ|column types differ|the rows|table .* differs)	-	Another answer than PostgreSQL's for a single statement (one-off differences, to split)

@@ -786,6 +786,9 @@ class ParallelScanExecutionTest extends TestHelper {
         .contains("CALCULATE AGGREGATE PROJECTIONS (parallel");
 
     final List<ResultSet> abandoned = new ArrayList<>();
+    // WITH THE READ-AHEAD POOL THE PRODUCERS OF A TYPE OF THIS SIZE ARE DONE BEFORE THEIR CONSUMER: WITHOUT IT THEY PARK ON FULL CHANNELS
+    final Object readAheadPool = GlobalConfiguration.QUERY_SCAN_READ_AHEAD_MAX_RAM.getValue();
+    GlobalConfiguration.QUERY_SCAN_READ_AHEAD_MAX_RAM.setValue(0L);
     try {
       for (int i = 0; i < maxThreads; i++) {
         final ResultSet rs = database.query("sql", scan);
@@ -823,6 +826,7 @@ class ParallelScanExecutionTest extends TestHelper {
         assertThat(groups).isEqualTo(LIMIT_RELEASE_RECORDS);
       }
     } finally {
+      GlobalConfiguration.QUERY_SCAN_READ_AHEAD_MAX_RAM.setValue(readAheadPool);
       for (final ResultSet rs : abandoned)
         rs.close();
     }

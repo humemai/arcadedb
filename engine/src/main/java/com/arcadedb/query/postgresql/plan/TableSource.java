@@ -1,0 +1,1787 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.query.postgresql.plan;
+
+import com.arcadedb.database.Binary;
+import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.Document;
+import com.arcadedb.database.Identifiable;
+import com.arcadedb.database.ImmutableDocument;
+import com.arcadedb.database.RID;
+import com.arcadedb.database.Record;
+import com.arcadedb.database.RecordEvents;
+import com.arcadedb.database.RecordEventsRegistry;
+import com.arcadedb.database.TransactionContext;
+import com.arcadedb.engine.Bucket;
+import com.arcadedb.engine.Dictionary;
+import com.arcadedb.engine.LocalBucket;
+import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.TimeoutException;
+import com.arcadedb.exception.ConcurrentModificationException;
+import com.arcadedb.exception.RecordNotFoundException;
+import com.arcadedb.graph.Edge;
+import com.arcadedb.graph.LightEdge;
+import com.arcadedb.graph.Vertex;
+import com.arcadedb.index.ConsistentKeyLookup;
+import com.arcadedb.index.IndexCursor;
+import com.arcadedb.index.IndexException;
+import com.arcadedb.index.TypeIndex;
+import com.arcadedb.query.postgresql.catalog.Column;
+import com.arcadedb.query.postgresql.catalog.EndKey;
+import com.arcadedb.query.postgresql.catalog.Table;
+import com.arcadedb.query.postgresql.eval.Casts;
+import com.arcadedb.query.postgresql.eval.EnumValue;
+import com.arcadedb.query.postgresql.eval.Evaluable;
+import com.arcadedb.query.postgresql.eval.PgType;
+import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
+import com.arcadedb.query.postgresql.plan.join.BuildMemory;
+import com.arcadedb.query.postgresql.plan.join.RowCounter;
+import com.arcadedb.query.sql.executor.BasicCommandContext;
+import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.ParallelRecordScan;
+import com.arcadedb.query.sql.executor.ResultInternal;
+import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.EdgeType;
+import com.arcadedb.schema.LocalDocumentType;
+import com.arcadedb.schema.Property;
+import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.TimeSeriesType;
+import com.arcadedb.schema.Type;
+import com.arcadedb.database.MutableDocument;
+import com.arcadedb.engine.timeseries.TimeSeriesEngine;
+import com.arcadedb.engine.timeseries.TimeSeriesGateway;
+import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.utility.IntHashSet;
+import com.arcadedb.utility.MultiIterator;
+import com.arcadedb.utility.ScanPressureReporter;
+import java.io.IOException;
+
+import java.math.BigDecimal;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.BitSet;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.NoSuchElementException;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
+
+/**
+ * The rows of one table. How it reads them is its access path, chosen by the planner from the {@code WHERE} clause:
+ * <ul>
+ * <li>{@link Access#SCAN}: every record of the type. {@code FROM t} reads the type and its subtypes (a polymorphic read),
+ * {@code FROM ONLY t} reads the type alone. An edge table is read as the catalog says ({@link Table#edgeScan()}): the buckets
+ * of the type, or, when a lightweight edge is possible and a bucket scan would miss it, a walk over the outgoing edges of the
+ * vertices of {@link Table#walkFromTables()}. A scan with an {@link IndexRange} reads the records that the index has in the
+ * range, when they are few, in the order of the scan.</li>
+ * <li>{@link Access#INDEX}: the records an index returns for one key, for {@code WHERE col = $1} or a literal, on a property
+ * with an index of its own on exactly that property. The table must not have subtypes unless it is read {@code ONLY}, because
+ * the index of a type covers its own buckets.</li>
+ * <li>{@link Access#ID}: one record by its record id, for {@code WHERE id = '#12:3'}. The record is read only if it belongs to
+ * the table.</li>
+ * </ul>
+ * An access path only narrows what is read: the planner keeps the whole {@code WHERE} clause as a filter on top, so the answer
+ * never depends on the path.
+ */
+public final class TableSource implements RelationSource {
+  public enum Access {
+    SCAN, INDEX, ID
+  }
+
+  /** The value of a key that no record of the column can have. */
+  private static final Object NO_MATCH = new Object();
+  private static final Object[] NO_ROW  = new Object[0];
+  /**
+   * A set of columns whose dictionary ids are all under this finds them in a table indexed by id; with a higher id the few wanted
+   * ids are matched in a sorted array, so what a short query allocates does not grow with the names of the database (fork issue #697).
+   */
+  private static final int      DENSE_NAME_IDS    = 256;
+
+  private final Database       database;
+  private final Table          table;
+  private final String         relation;
+  private final boolean        only;
+  private final List<Column>   catalogColumns;
+  private final List<RelationSource.Field> columns;
+  private final PgType[]       types;
+  /**
+   * Where a row keeps the record id of its record, for a walk that starts at it, or {@code -1}: only a table whose key an end of an
+   * edge table refers to has the slot (fork issue #213).
+   */
+  private final int            ownRecordSlot;
+  /**
+   * By column, where a row of a walk keeps the record at an end that refers to a key, or {@code -1}: the join that reads that record
+   * takes it from the row.
+   */
+  private final int[]          endRecordSlots;
+  private final Access         access;
+  private final Column         keyColumn;
+  private final Evaluable      key;
+  /** The columns of an index that a lookup reads by their first properties, in index order; {@code key} then gives their values as an array. {@code null} for one column. */
+  private final List<Column>   prefix;
+  /** The part of an indexed column that a scan has to read, {@code null} for the whole table (fork issue #686). */
+  private final IndexRange     range;
+  /** The columns a row holds, {@code null} for all of them; the others stay {@code null} (fork issue #85). */
+  private final int[]          readColumns;
+  /** The condition the scan applies before it reads the rest of a row, with the columns it needs, or {@code null}. */
+  private final Evaluable      scanFilter;
+  private final int[]          filterColumns;
+  /** The columns of a row, of the condition of the scan and of the rest of a row that passes it, each read from a record at once. */
+  private final ColumnSet      rowSet;
+  private final ColumnSet      filterSet;
+  private final ColumnSet      restSet;
+  /** The column values read from records since this source was built, for the tests. Not thread safe. */
+  private long                 columnsRead;
+  /** For the tests too: the records whose columns were found in one pass, and the rows of a range that were loaded page by page. */
+  private long                 onePassReads;
+  private long                 pageLoadedRecords;
+  /** For the tests too: the length of the arrays that match the dictionary ids of the wanted properties. */
+  private final AtomicLong     nameMatchLength = new AtomicLong();
+  /** The records read into rows, by every table of the statement: see {@link SelectPlanner}. */
+  private final RowCounter     rowsRead;
+  /** Where a parallel scan of this table is closed with its statement, {@code null} for a source that always reads sequentially. */
+  private final TableScans     scans;
+  /** Whether {@link #open()} already chose how to read: only its first read may start workers, not one for each outer row. */
+  private boolean              openedBefore;
+  /** The columns of each join whose keys the last read tested, for the tests. */
+  private List<int[]>          testedKeys = List.of();
+
+  public TableSource(final Database database, final Table table, final String relation, final boolean only) {
+    this(database, table, relation, only, new RowCounter());
+  }
+
+  /** @param rowsRead counts the records that this source and those made from it read into rows */
+  TableSource(final Database database, final Table table, final String relation, final boolean only, final RowCounter rowsRead) {
+    this(database, table, relation, only, Access.SCAN, null, null, null, null, null, null, null, rowsRead, null);
+  }
+
+  private TableSource(final Database database, final Table table, final String relation, final boolean only, final Access access,
+      final Column keyColumn, final Evaluable key, final int[] readColumns, final Evaluable scanFilter, final int[] filterColumns,
+      final List<Column> prefix, final IndexRange range, final RowCounter rowsRead, final TableScans scans) {
+    this.rowsRead = rowsRead;
+    this.scans = scans;
+    this.prefix = prefix;
+    this.range = range;
+    this.database = database;
+    this.table = table;
+    this.relation = relation;
+    this.only = only;
+    if (table.broken() != null)
+      throw new PostgreSQLEvaluationException("55000", table.broken());
+    this.catalogColumns = table.columns();
+    final int count = catalogColumns.size();
+    int width = count;
+    this.ownRecordSlot = table.isReferencedByKey() ? width++ : -1;
+    this.endRecordSlots = new int[count];
+    for (int i = 0; i < count; i++)
+      endRecordSlots[i] = catalogColumns.get(i).endKey() != null ? width++ : -1;
+    this.types = new PgType[width];
+    final List<RelationSource.Field> described = new ArrayList<>(width);
+    int listed = 0;
+    for (int i = 0; i < count; i++) {
+      final Column column = catalogColumns.get(i);
+      types[i] = PgType.of(column.type());
+      final String typeName = column.type().isArray() ? "_" + column.type().elementType().typeName() : column.typeName();
+      final RelationSource.RecordIds recordIds = column.kind() == Column.Kind.IDENTITY ? RelationSource.RecordIds.OWN
+          // an end that refers to a key holds the key's value, not a record id
+          : (column.kind() == Column.Kind.SOURCE || column.kind() == Column.Kind.TARGET) && column.endKey() == null || column.isLink()
+              ? RelationSource.RecordIds.REFERRED : RelationSource.RecordIds.NONE;
+      if (column.isListed())
+        ++listed;
+      described.add(new RelationSource.Field(relation, column.name(), types[i], typeName, column.isHidden(), column.isListed(),
+          recordIds, table.name(), column.isListed() ? listed : 0));
+    }
+    // the slots after the columns, which no statement can name: they hold records for the walks of the join planner
+    for (int i = count; i < width; i++) {
+      types[i] = PgType.UNKNOWN;
+      described.add(new RelationSource.Field(relation, "\u0000" + i, PgType.UNKNOWN, "unknown", true, false,
+          RelationSource.RecordIds.NONE));
+    }
+    this.columns = List.copyOf(described);
+    this.access = access;
+    this.keyColumn = keyColumn;
+    this.key = key;
+    this.readColumns = readColumns;
+    this.scanFilter = scanFilter;
+    this.filterColumns = filterColumns;
+    this.rowSet = new ColumnSet(readColumns != null ? readColumns : IntStream.range(0, count).toArray());
+    if (scanFilter == null) {
+      this.filterSet = null;
+      this.restSet = null;
+    } else {
+      final BitSet rest = new BitSet();
+      for (final int column : readColumns)
+        rest.set(column);
+      for (final int column : filterColumns)
+        rest.clear(column);
+      this.filterSet = new ColumnSet(filterColumns);
+      this.restSet = new ColumnSet(rest.stream().toArray());
+    }
+  }
+
+  /**
+   * The same scan, whose rows hold only these columns, the others {@code null}: for a statement whose expressions read no other
+   * column (fork issue #85). Only a scan is changed; the planner calls it when it knows every position its expressions read.
+   */
+  public TableSource withReadColumns(final BitSet columns) {
+    return new TableSource(database, table, relation, only, access, keyColumn, key, columns.stream().toArray(), null, null, prefix, range, rowsRead, scans);
+  }
+
+  /**
+   * The same scan, which evaluates {@code condition} on a row that holds only {@code conditionColumns} and reads the rest of the
+   * row, up to {@code columns}, only for a record that passes. The condition is true or the record is dropped, as in a {@code WHERE};
+   * the caller leaves the condition out of the rows it takes from this source.
+   */
+  public TableSource withScanFilter(final Evaluable condition, final BitSet conditionColumns, final BitSet columns) {
+    return new TableSource(database, table, relation, only, access, keyColumn, key, columns.stream().toArray(), condition,
+        conditionColumns.stream().toArray(), prefix, range, rowsRead, scans);
+  }
+
+  /** {@link #withScanFilter(Evaluable, BitSet, BitSet)} for the columns that the rows of this source hold already. */
+  public TableSource withScanFilter(final Evaluable condition, final BitSet conditionColumns) {
+    final BitSet columns = (BitSet) conditionColumns.clone();
+    for (final int column : rowSet.columns)
+      columns.set(column);
+    return withScanFilter(condition, conditionColumns, columns);
+  }
+
+  /**
+   * The same source, whose rows hold only the columns that have one of these names (lower case), the others {@code null}: for a
+   * table that a join reads, when the statement names no other column (fork issue #90, {@link ColumnNames}).
+   */
+  public TableSource withColumnNames(final Set<String> names) {
+    final BitSet columns = new BitSet();
+    for (int i = 0; i < catalogColumns.size(); i++)
+      if (names.contains(catalogColumns.get(i).name().toLowerCase(Locale.ROOT)))
+        columns.set(i);
+    return new TableSource(database, table, relation, only, access, keyColumn, key, columns.stream().toArray(), null, null, prefix, range, rowsRead, scans);
+  }
+
+  /** The same source, whose first scan may read in parallel: {@code statementScans} closes it when the statement ends. */
+  TableSource withScans(final TableScans statementScans) {
+    return new TableSource(database, table, relation, only, access, keyColumn, key, readColumns, scanFilter, filterColumns, prefix, range,
+        rowsRead, statementScans);
+  }
+
+  /** The condition the scan applies, or {@code null} (for the tests). */
+  Evaluable scanFilter() {
+    return scanFilter;
+  }
+
+  /** The column values read from records since this source was built (for the tests). */
+  public long columnsRead() {
+    return columnsRead;
+  }
+
+  /** The records whose columns were located in one pass over their header (for the tests). */
+  long onePassReads() {
+    return onePassReads;
+  }
+
+  /** The rows of a range that were loaded page by page (for the tests). */
+  long pageLoadedRecords() {
+    return pageLoadedRecords;
+  }
+
+  /** The length of the arrays allocated to match dictionary ids (for the tests). */
+  long nameMatchLength() {
+    return nameMatchLength.get();
+  }
+
+  public Table table() {
+    return table;
+  }
+
+  public boolean only() {
+    return only;
+  }
+
+  public Access access() {
+    return access;
+  }
+
+  /** The name the statement uses for this table: its alias, or the table name when there is no alias. */
+  public String relation() {
+    return relation;
+  }
+
+  /**
+   * The row of a record of this table, the values of its columns in the evaluator's value space. The traversal of the join
+   * planner reads the edges of a vertex and turns each into the row a scan of the edge table gives.
+   */
+  public Object[] rowOf(final Document record) {
+    return row(record, null);
+  }
+
+  /**
+   * {@link #rowOf(Document)} of an edge that a walk from the vertex {@code near} reached: that end is read from it, and the row keeps
+   * the records at the ends that refer to a key.
+   */
+  public Object[] rowOfWalk(final Document edge, final Vertex near) {
+    return row(edge, near);
+  }
+
+  /** The position in a row of the record id of its record, {@code -1} when rows keep none. */
+  public int ownRecordSlot() {
+    return ownRecordSlot;
+  }
+
+  /** The position in a row of a walk of the record at this end, which refers to a key. */
+  public int endRecordSlot(final Column end) {
+    return endRecordSlots[catalogColumns.indexOf(end)];
+  }
+
+  /**
+   * The rows that can match a join on the key of a record that a walk read: the row of that record when it is one of this table.
+   * With no record, which the walk gives only for a link it did not read the end of, every row. The join compares the keys.
+   */
+  public Iterator<Object[]> openRecord(final Object record) {
+    if (!(record instanceof Document document))
+      return open();
+    return belongs(document) ? Collections.singletonList(rowOf(document)).iterator() : Collections.emptyIterator();
+  }
+
+  /** The plan line of {@link #openRecord}. */
+  public Supplier<String> recordLine() {
+    final String name = table.name() + (relation.equals(table.name()) ? "" : " AS " + relation);
+    return () -> "READ RECORD " + name + " (the record at the end of the edge)";
+  }
+
+  /** Whether a record is a row of this table: of the type, or of a subtype unless the read is {@code ONLY}. */
+  public boolean holds(final Document record) {
+    return belongs(record);
+  }
+
+  /** The edge types a read of this table covers: the type and, unless the read is {@code ONLY}, all its subtypes. */
+  public String[] edgeTypeNames() {
+    return typeNames().toArray(new String[0]);
+  }
+
+  /** Whether this is a lookup of one key in an index that has it at most once. */
+  boolean isUniqueLookup() {
+    if (access != Access.INDEX || prefix != null)
+      return false;
+    final TypeIndex index = keyIndex(table.documentType(), keyColumn.property());
+    return index != null && index.isUnique();
+  }
+
+  /** The same table read through the index on the property of {@code column}, for the rows where it equals {@code key}. */
+  public TableSource withIndexLookup(final Column column, final Evaluable key) {
+    return new TableSource(database, table, relation, only, Access.INDEX, column, key, readColumns, null, null, null, null, rowsRead, scans);
+  }
+
+  /**
+   * The same table read through an index whose first properties are those of {@code columns} (the index may have more), for the
+   * rows where they equal the values {@code key} gives as an array, in the order of the columns (fork issue #682).
+   */
+  public TableSource withIndexPrefixLookup(final List<Column> columns, final Evaluable key) {
+    return new TableSource(database, table, relation, only, Access.INDEX, columns.get(0), key, readColumns, null, null, columns, null, rowsRead, scans);
+  }
+
+  /**
+   * The same scan, which reads only the records of the range when the index says they are few, and the whole table otherwise (fork
+   * issue #686). It stays a scan for the planner: a join may still read the table by a key instead.
+   */
+  TableSource withRange(final IndexRange range) {
+    return new TableSource(database, table, relation, only, access, keyColumn, key, readColumns, scanFilter, filterColumns, prefix, range, rowsRead, scans);
+  }
+
+  /** The whole range of a column that a scan can narrow, or {@code null}: the column has an index of its own and a type with ranges. */
+  IndexRange rangeOf(final Column column) {
+    if (access != Access.SCAN || column.kind() != Column.Kind.PROPERTY || column.property() == null
+        || !only && !table.subTables().isEmpty() || table.documentType() instanceof TimeSeriesType)
+      return null;
+    final Property property = table.documentType().getPropertyIfExists(column.property());
+    return property != null && IndexRange.has(property.getType()) && rangeIndex(column) != null
+        ? IndexRange.all(column, property.getType()) : null;
+  }
+
+  private TypeIndex rangeIndex(final Column column) {
+    final TypeIndex index = table.documentType().getIndexByProperties(column.property());
+    return index != null && index.getType() == Schema.INDEX_TYPE.LSM_TREE ? index : null;
+  }
+
+  /**
+   * How many rows {@link #open()} gives, from the number of records that the buckets keep, as {@code sql} answers a
+   * {@code count(*)}: with the changes of the open transaction. -1 where the rows are not those records, where a read event could
+   * run, which can hide a record, and in a transaction whose reads repeat: it keeps the pages that it read first, and the number of
+   * records apart from them, so the two may be of different moments (fork issue #740).
+   */
+  long countWithoutReading() {
+    final DocumentType type = table.documentType();
+    if (access != Access.SCAN || scanFilter != null || type instanceof TimeSeriesType || table.kind() == Table.Kind.EDGE
+        && (table.edgeScan() == Table.EdgeScan.VERTEX_WALK || EdgeType.holdsLightweightEdges(type)))
+      return -1;
+    final TransactionContext transaction = ((DatabaseInternal) database).getTransactionIfExists();
+    if (transaction != null && transaction.isRepeatableRead())
+      return -1;
+    for (final Bucket bucket : type.getBuckets(!only))
+      if (hasReadListeners(bucket))
+        return -1;
+    return rows();
+  }
+
+  /** The rows of the table, for the choice of a range. */
+  long rows() {
+    return database.countType(table.name(), !only);
+  }
+
+  /** The share of the table that a range of {@link #rangeOf} reads, as its index has it. */
+  double share(final IndexRange of) {
+    final TypeIndex index = rangeIndex(of.column());
+    return index == null ? 1 : of.share(index);
+  }
+
+  /**
+   * The records of the range, {@code null} when they are too many or the index cannot be read, in storage order. A statement that
+   * only reads them loads them a bucket at a time through the bucket's iterator, which reads each page once for all the records it
+   * holds, as {@code sql} does (fork issue #696); what the iterator does not show is looked up (see {@link BucketRecords}). It
+   * reads ahead a batch at a time, as a scan of the type does: <b>a row read ahead shows the record as it was when it was read, also
+   * when another transaction changes or deletes it while the result is consumed.</b>
+   * <p>
+   * Each record is looked up on its own instead when a read listener is registered, so that the events run once for each record
+   * that is asked for and for none ahead of a {@code LIMIT}; when the caller keeps the records, as a write does: a record from the
+   * iterator is a view of its whole page, one looked up holds its own bytes only; and when the transaction has written to the bucket:
+   * the iterator records a read of each slot it looks at in the transaction's own image of a page, also of a row only the committed
+   * page has, which fails a commit that goes through after a lookup of that row. This is decided for each bucket: the index of a
+   * type holds the records of the types under it too, which have listeners and buckets of their own. A bucket the transaction writes
+   * while the result is consumed is looked up from there on.
+   */
+  private Iterator<Document> readByRange(final boolean kept) {
+    final TypeIndex index = rangeIndex(range.column());
+    final IndexRange.Rids found = index == null ? null : range.records(index, (long) (rows() * IndexRange.MAX_SHARE * 2));
+    return found == null ? null : recordsOf(found, kept);
+  }
+
+  private Iterator<Document> recordsOf(final IndexRange.Rids found, final boolean kept) {
+    final List<Integer> buckets = table.documentType().getBucketIds(!only);
+    return new Iterator<>() {
+      private Iterator<Record> records = Collections.emptyIterator();
+      private Document         next;
+
+      @Override
+      public boolean hasNext() {
+        while (next == null)
+          if (records.hasNext()) {
+            if (records.next() instanceof Document document && belongs(document))
+              next = document;
+          } else {
+            final IndexRange.BucketPositions inBucket = found.nextBucket();
+            if (inBucket == null)
+              return false;
+            // with ONLY the records of the types under this one are not read at all, and a bucket dropped since the index was read
+            // holds none of the records any more
+            final Bucket bucket = buckets.contains(inBucket.bucketId()) ? database.getSchema().getBucketByIdIfExists(inBucket.bucketId()) : null;
+            if (bucket instanceof LocalBucket local) {
+              final boolean oneByOne = kept || hasReadListeners(local) || hasWrittenTo(inBucket.bucketId());
+              records = new BucketRecords(inBucket,
+                  oneByOne ? Collections.emptyIterator() : local.iterator(inBucket.positions(), 0, inBucket.count()));
+            }
+          }
+        return true;
+      }
+
+      @Override
+      public Document next() {
+        if (!hasNext())
+          throw new NoSuchElementException();
+        final Document result = next;
+        next = null;
+        return result;
+      }
+    };
+  }
+
+  /** Whether a read event can run for a record of the bucket. */
+  private boolean hasReadListeners(final Bucket bucket) {
+    final RecordEvents events = database.getEvents();
+    if (!(events instanceof RecordEventsRegistry registry) || registry.hasBeforeReadListeners() || registry.hasAfterReadListeners())
+      return true;
+    return !(database.getSchema().getTypeByBucketId(bucket.getFileId()) instanceof LocalDocumentType type) || type.hasBeforeReadListeners()
+        || type.hasAfterReadListeners();
+  }
+
+  /** Whether the transaction has written to the bucket. */
+  private boolean hasWrittenTo(final int bucketId) {
+    final TransactionContext tx = ((DatabaseInternal) database).getTransactionIfExists();
+    if (tx == null || !tx.hasChanges())
+      return false;
+    final IntHashSet file = new IntHashSet();
+    file.add(bucketId);
+    return tx.hasChangesInFiles(file);
+  }
+
+  /**
+   * The records at the positions of one bucket, in the order of the positions. {@code pages}, the bucket's iterator over them, gives
+   * most; a position it went past without a record is looked up in its place, so the answer is that of {@code lookupByRID}: the row
+   * another transaction committed on a page this one wrote, the error of a damaged record, a record whose content a commit moved
+   * while a batch was held, and no row for one that is gone. With an empty iterator every position is looked up, and so is every
+   * position left once the transaction has written to the bucket, or once the iterator met a record that another transaction was
+   * changing: that error belongs to the statement only if it asks for that record.
+   */
+  final class BucketRecords implements Iterator<Record> {
+    private final IndexRange.BucketPositions in;
+    private Iterator<Record>                 pages;
+    /** The transaction and the pages it had written in any file when {@link #hasWrittenTo} was last asked. */
+    private long                             transaction;
+    private int                              pagesWritten;
+    private int                              at;
+    private Record                           fromPages;
+    private Record                           next;
+
+    BucketRecords(final IndexRange.BucketPositions in, final Iterator<Record> pages) {
+      this.in = in;
+      this.pages = pages;
+      hasNewWrites();
+    }
+
+    /** Whether the transaction may have started to write to the bucket: it has written other pages, or is another one. */
+    private boolean hasNewWrites() {
+      final TransactionContext tx = ((DatabaseInternal) database).getTransactionIfExists();
+      final long current = tx == null ? -1 : tx.getBeginSequence();
+      final int written = tx == null ? 0 : tx.getModifiedPages();
+      if (current == transaction && written == pagesWritten)
+        return false;
+      transaction = current;
+      pagesWritten = written;
+      return true;
+    }
+
+    /** The record of the iterator that is next in line, {@code null} when it has none for the positions left. */
+    private Record peekPages() {
+      if (pages == null)
+        return null;
+      if (hasNewWrites() && hasWrittenTo(in.bucketId())) {
+        lookUpTheRest();
+        return null;
+      }
+      if (fromPages == null)
+        try {
+          if (pages.hasNext())
+            fromPages = pages.next();
+        } catch (final ConcurrentModificationException e) {
+          lookUpTheRest();
+        }
+      return fromPages;
+    }
+
+    private void lookUpTheRest() {
+      if (pages instanceof ScanPressureReporter scan)
+        scan.releaseReadAhead();
+      pages = null;
+      fromPages = null;
+    }
+
+    @Override
+    public boolean hasNext() {
+      while (next == null && at < in.count()) {
+        final long position = in.positions()[at++];
+        final Record ahead = peekPages();
+        if (ahead != null && ahead.getIdentity().getPosition() == position) {
+          next = ahead;
+          fromPages = null;
+          ++pageLoadedRecords;
+        } else
+          try {
+            next = database.lookupByRID(new RID(in.bucketId(), position), true);
+          } catch (final RecordNotFoundException e) {
+            // deleted since the index was read, or filtered by a read event: no row
+          }
+      }
+      return next != null;
+    }
+
+    @Override
+    public Record next() {
+      if (!hasNext())
+        throw new NoSuchElementException();
+      final Record result = next;
+      next = null;
+      return result;
+    }
+  }
+
+  /** The properties of an index in index order, and whether it is unique. */
+  public record IndexedProperties(List<String> properties, boolean unique) {
+  }
+
+  /**
+   * The property names of each index that a lookup can read the table through, in index order (a table with subtypes, read with
+   * them, has none, as for {@link #hasIndexOn}). A lookup uses the first properties of one of them.
+   */
+  public List<IndexedProperties> indexedProperties() {
+    if (!only && !table.subTables().isEmpty())
+      return List.of();
+    final List<IndexedProperties> out = new ArrayList<>();
+    final DocumentType type = table.documentType();
+    for (final TypeIndex index : type.getAllIndexes(false)) {
+      if (index.getType() != Schema.INDEX_TYPE.LSM_TREE)
+        continue;
+      final List<String> names = index.getPropertyNames();
+      boolean known = !names.isEmpty();
+      for (final String name : names) {
+        final Property property = type.getPropertyIfExists(name);
+        known &= property != null && (property.getType() == Type.INTEGER || property.getType() == Type.LONG
+            || property.getType() == Type.SHORT || property.getType() == Type.STRING);
+      }
+      if (known)
+        out.add(new IndexedProperties(List.copyOf(names), index.isUnique()));
+    }
+    return out;
+  }
+
+  /** The plan line of a lookup of this table by several columns, built when it is read. */
+  public Supplier<String> lookupLine(final List<Column> columns) {
+    final Table named = table;
+    final String properties = columns.stream().map(Column::property).collect(Collectors.joining(", "));
+    final String terms = columns.stream().map(column -> column.name() + " = key").collect(Collectors.joining(", "));
+    return () -> "FETCH FROM INDEX " + named.name() + "[" + properties + "] (" + terms + ")";
+  }
+
+  /**
+   * The rows that the index lookup of this source returns, counted in the index: the keys are constants when the planner chose the
+   * lookup, so the count is the true one and costs a short read (fork issue #683). At most {@code cap}; {@code -1} when this is no
+   * index lookup or its index cannot be read now, and the caller then has its constants only.
+   */
+  public long lookupRows(final int cap) {
+    if (access != Access.INDEX)
+      return -1;
+    final DocumentType type = table.documentType();
+    final TypeIndex index = prefix != null ? prefixIndex(type) : keyIndex(type, keyColumn.property());
+    if (index == null)
+      return -1;
+    final Object[] indexKeys = prefix != null ? prefixKeys(type) : singleKey(type);
+    if (indexKeys == null)
+      return 0;
+    // both reads stop at the cap: the first is streamed, the second takes it as its limit
+    try (final IndexCursor cursor = prefix != null ? index.rangeForQuery(true, indexKeys, true, indexKeys, true)
+        : index.get(indexKeys, cap)) {
+      long rows = 0;
+      while (rows < cap && cursor.hasNext()) {
+        cursor.next();
+        ++rows;
+      }
+      return rows;
+    } catch (final IndexException e) {
+      // the index is being built or dropped: the read of the rows has its own answer to that, and this is an estimate
+      return -1;
+    }
+  }
+
+  /**
+   * The index of one property that holds its values as they are, {@code null} when there is none: a {@code FULL_TEXT} index holds the
+   * words of a text, and gives no row for an empty text or one of punctuation only (fork issue #651).
+   */
+  private static TypeIndex keyIndex(final DocumentType type, final String property) {
+    final TypeIndex index = type.getIndexByProperties(property);
+    return index != null && (index.getType() == Schema.INDEX_TYPE.LSM_TREE
+        || index.getType() == Schema.INDEX_TYPE.HASH) ? index : null;
+  }
+
+  /** The narrowest index that starts with the columns of the lookup, {@code null} when there is none any more. */
+  private TypeIndex prefixIndex(final DocumentType type) {
+    TypeIndex index = null;
+    for (final TypeIndex candidate : type.getAllIndexes(false)) {
+      if (candidate.getType() != Schema.INDEX_TYPE.LSM_TREE)
+        continue;
+      final List<String> names = candidate.getPropertyNames();
+      boolean starts = names.size() >= prefix.size();
+      for (int i = 0; starts && i < prefix.size(); i++)
+        starts = names.get(i).equals(prefix.get(i).property());
+      if (starts && (index == null || names.size() < index.getPropertyNames().size()))
+        index = candidate;
+    }
+    return index;
+  }
+
+  /** The values of the lookup as the index holds them, {@code null} when no record can have one of them. */
+  private Object[] prefixKeys(final DocumentType type) {
+    final Object[] values = (Object[]) key.eval(NO_ROW);
+    if (values == null)
+      return null;
+    final Object[] indexKeys = new Object[prefix.size()];
+    for (int i = 0; i < indexKeys.length; i++) {
+      if (values[i] == null)
+        return null;
+      indexKeys[i] = toIndexKey(values[i], type.getProperty(prefix.get(i).property()).getType());
+      if (indexKeys[i] == NO_MATCH)
+        return null;
+    }
+    return indexKeys;
+  }
+
+  /** {@link #prefixKeys} of a lookup by one column. */
+  private Object[] singleKey(final DocumentType type) {
+    final Object value = key.eval(NO_ROW);
+    if (value == null)
+      return null;
+    final Object indexKey = toIndexKey(value, type.getProperty(keyColumn.property()).getType());
+    return indexKey == NO_MATCH ? null : new Object[] { indexKey };
+  }
+
+  private Iterator<Document> readByIndexPrefix(final boolean kept) {
+    final DocumentType type = table.documentType();
+    final TypeIndex index = prefixIndex(type);
+    if (index == null)
+      return scan(kept);
+    final Object[] indexKeys = prefixKeys(type);
+    if (indexKeys == null)
+      return Collections.emptyIterator();
+    // the entries and their records are read from one commit, as in readByIndex
+    return documents(ConsistentKeyLookup.prefixForQuery(database, index, indexKeys));
+  }
+
+  /**
+   * The records of the entries that are rows of this table. A lookup of few entries has its records loaded, from one commit
+   * ({@link ConsistentKeyLookup}); of a larger one only the record ids are held, and each record is loaded when its row is asked for,
+   * so a {@code LIMIT} loads no more than it returns. The cursor is read to its end and closed here: an iterator has no close, and the
+   * index counts an open cursor as a reader of its pages.
+   */
+  private Iterator<Document> documents(final IndexCursor cursor) {
+    final List<Identifiable> found = new ArrayList<>();
+    try (cursor) {
+      while (cursor.hasNext())
+        found.add(cursor.next());
+    }
+    final Iterator<Identifiable> entries = found.iterator();
+    return new Iterator<>() {
+      private Document next;
+
+      @Override
+      public boolean hasNext() {
+        while (next == null && entries.hasNext())
+          try {
+            if (entries.next().getRecord() instanceof Document document && belongs(document))
+              next = document;
+          } catch (final RecordNotFoundException e) {
+            // deleted by a commit after the entries were read: no row any more
+          }
+        return next != null;
+      }
+
+      @Override
+      public Document next() {
+        if (!hasNext())
+          throw new NoSuchElementException();
+        final Document result = next;
+        next = null;
+        return result;
+      }
+    };
+  }
+
+  /** The same table read as one record, the one whose id is {@code key}. */
+  public TableSource withIdLookup(final Column column, final Evaluable key) {
+    return new TableSource(database, table, relation, only, Access.ID, column, key, readColumns, null, null, null, null, rowsRead, scans);
+  }
+
+  /**
+   * Whether a property can be read through an index on it: the type has an index of its own on exactly this property, the
+   * table can be read through the index (see the class comment) and the property has a type whose key the lookup knows.
+   */
+  public boolean hasIndexOn(final Column column) {
+    if (column.kind() != Column.Kind.PROPERTY || column.property() == null)
+      return false;
+    if (!only && !table.subTables().isEmpty())
+      return false;
+    final DocumentType type = table.documentType();
+    final Property property = type.getPropertyIfExists(column.property());
+    if (property == null || keyIndex(type, column.property()) == null)
+      return false;
+    final Type propertyType = property.getType();
+    return propertyType == Type.INTEGER || propertyType == Type.LONG || propertyType == Type.SHORT || propertyType == Type.STRING;
+  }
+
+  @Override
+  public List<RelationSource.Field> columns() {
+    return columns;
+  }
+
+  @Override
+  public String describe() {
+    return prefix != null ? lookupLine(prefix).get() : range != null ? range.line(table.name(), relation) : describe(database, table, relation, only, access, keyColumn);
+  }
+
+  @Override
+  public Supplier<List<String>> planLines() {
+    final IndexRange narrowed = range;
+    final String name = table.name();
+    final String as = relation;
+    final Supplier<String> line = prefix != null ? lookupLine(prefix)
+        : narrowed != null ? () -> narrowed.line(name, as) : line(access, keyColumn);
+    return () -> List.of(line.get());
+  }
+
+  /** The plan line of a lookup of this table by {@code column}, built when it is read. */
+  public Supplier<String> lookupLine(final Column column) {
+    return line(column.kind() == Column.Kind.IDENTITY ? Access.ID : Access.INDEX, column);
+  }
+
+  /** A plan line built from the names alone: it keeps neither this source nor its keys. */
+  private Supplier<String> line(final Access how, final Column column) {
+    final Database in = database;
+    final Table named = table;
+    final String as = relation;
+    final boolean exact = only;
+    return () -> describe(in, named, as, exact, how, column);
+  }
+
+  private static String describe(final Database database, final Table table, final String relation, final boolean only,
+      final Access access,
+      final Column keyColumn) {
+    final String name = table.name() + (relation.equals(table.name()) ? "" : " AS " + relation);
+    switch (access) {
+    case ID:
+      return "READ RECORD BY ID " + name + " (" + keyColumn.name() + " = key)";
+    case INDEX:
+      return "FETCH FROM INDEX " + table.name() + "[" + keyColumn.property() + "] (" + keyColumn.name() + " = key)";
+    default:
+      if (table.kind() == Table.Kind.EDGE && table.edgeScan() == Table.EdgeScan.VERTEX_WALK)
+        return "WALK EDGES " + name + " FROM " + table.walkFromTables().stream().map(from -> ReadPermission.shown(database, from))
+            .collect(Collectors.joining(", ")) + (only ? " ONLY" : " (polymorphic)");
+      return "SCAN TYPE " + name + (only ? " ONLY" : " (polymorphic)");
+    }
+  }
+
+  @Override
+  public Iterator<Object[]> open() {
+    return open((PartialGroups) null);
+  }
+
+  @Override
+  public Iterator<Object[]> open(final List<JoinKeys> wanted) {
+    if (wanted.isEmpty() || access != Access.SCAN)
+      return open();
+    // the fewest keys first, as they are likely to drop the most
+    final List<JoinKeys> tested = wanted.stream().filter(keys -> IntStream.of(keys.slots())
+        .allMatch(slot -> slot < catalogColumns.size() && isPlainValue(slot))).sorted(Comparator.comparingInt(JoinKeys::size)).toList();
+    if (tested.isEmpty())
+      return open();
+    return open(null, new Partners(tested));
+  }
+
+  /** {@link #open()}, or {@code null} when the workers of a parallel scan put the rows into {@code parts}, which can be {@code null}. */
+  Iterator<Object[]> open(final PartialGroups parts) {
+    return open(parts, null);
+  }
+
+  /** The columns of each join whose keys the last read tested on its rows (for the tests). */
+  public List<int[]> testedKeys() {
+    return testedKeys;
+  }
+
+  /** @param partners drops rows that have no partner in a join, {@code null} for none; it does not go with {@code parts} */
+  private Iterator<Object[]> open(final PartialGroups parts, final Partners partners) {
+    testedKeys = partners == null ? List.of() : partners.keys.stream().map(JoinKeys::slots).toList();
+    if (scanFilter != null && scanFilter.isNeverTrue())
+      return Collections.emptyIterator();
+    Iterator<Document> records = null;
+    if (mayScanInParallel()) {
+      openedBefore = true;
+      final long readTimeout = ((DatabaseInternal) database).getReadTimeout();
+      final long started = System.currentTimeMillis();
+      boolean grouped = false;
+      if (parts != null && mayGroupInParallel()) {
+        final IndexRange.Rids few = range == null ? null : fewRecords();
+        if (few != null)
+          records = recordsOf(few, false);
+        else if (groupInParallel(parts, readTimeout > 0 ? started + readTimeout : 0))
+          return null;
+        else
+          grouped = true;
+      }
+      if (range != null && records == null)
+        records = readByRange(false);
+      if (records == null) {
+        // the workers that gave up have used a part of the time
+        final Iterator<Object[]> parallel = scanInParallel(
+            grouped && readTimeout > 0 ? Math.max(1, started + readTimeout - System.currentTimeMillis()) : readTimeout, partners);
+        if (parallel != null)
+          return parallel;
+        records = typeRecords();
+      }
+    }
+    if (records == null)
+      records = readRecords();
+    final Iterator<Document> read = records;
+    if (scanFilter != null || partners != null)
+      return filtered(read, partners);
+    return new Iterator<>() {
+      @Override
+      public boolean hasNext() {
+        return read.hasNext();
+      }
+
+      @Override
+      public Object[] next() {
+        return rowOf(read.next());
+      }
+    };
+  }
+
+  // ---- reading in parallel ----
+
+  /** Whether this read is a first scan of the records of a type, by a statement that can close the workers. */
+  private boolean mayScanInParallel() {
+    return scans != null && !openedBefore && access == Access.SCAN && !(table.documentType() instanceof TimeSeriesType)
+        && !(table.kind() == Table.Kind.EDGE && table.edgeScan() == Table.EdgeScan.VERTEX_WALK);
+  }
+
+  /**
+   * The rows of a scan of the type by the engine's parallel scan, which {@code sql} uses, in the order of the sequential scan
+   * (fork issue #695), or {@code null} when it has to be sequential: by the rules of the engine (the setting, a transaction, the
+   * thread, a small type), and when a read event could run, which is not to run on a worker nor for a row nobody asks for. The
+   * workers load the records and deserialize their properties, and drop the records that a pure condition on plain values rejects.
+   * Everything that depends on the statement or its session, and every error, stays on this thread.
+   *
+   * @param readTimeout in milliseconds, 0 for none
+   */
+  private Iterator<Object[]> scanInParallel(final long readTimeout, final Partners partners) {
+    final BasicCommandContext context = newContext();
+    final ParallelRecordScan scan = planParallelScan(context, readTimeout > 0 ? System.currentTimeMillis() + readTimeout : 0, partners);
+    if (scan == null)
+      return null;
+    // the workers test the keys unless the condition of the scan, which comes first, is tested here
+    final Partners left = scanFilter == null || filtersOnWorkers() ? null : partners;
+
+    final TableScans.Scan rows = scans.add(scan.pull(context));
+    // the read timeout of a sequential scan, checked the same way
+    final MultiIterator<ScannedRow> timed = new MultiIterator<>();
+    timed.setTimeout(readTimeout, true);
+    timed.addIterator(new Iterator<ScannedRow>() {
+      @Override
+      public boolean hasNext() {
+        if (rows.hasNext())
+          return true;
+        // the engine ends the rows early for an interrupted consumer, which is no answer
+        if (Thread.currentThread().isInterrupted())
+          throw new CommandExecutionException("Scan of type '" + table.name() + "' interrupted");
+        rows.complete();
+        return false;
+      }
+
+      @Override
+      public ScannedRow next() {
+        return (ScannedRow) rows.next();
+      }
+    });
+    return new Iterator<>() {
+      private Object[] next;
+
+      @Override
+      public boolean hasNext() {
+        while (next == null && timed.hasNext()) {
+          final ScannedRow row = timed.next();
+          rowsRead.add();
+          if (row.record == null) {
+            columnsRead += scanFilter == null ? rowSet.columns.length : filterSet.columns.length + restSet.columns.length;
+            next = row.values;
+            break;
+          }
+          final Object[] values = row.values != null ? row.values : new Object[types.length];
+          if (scanFilter != null) {
+            convert(values, row, filterSet);
+            if (!Boolean.TRUE.equals(scanFilter.eval(values)))
+              continue;
+            if (left != null && left.isTested()) {
+              convert(values, row, left.first);
+              if (!left.pass(values))
+                continue;
+              convert(values, row, left.rest);
+            } else
+              convert(values, row, restSet);
+          } else
+            convert(values, row, rowSet);
+          keepRecordId(values, row.record);
+          next = values;
+        }
+        return next != null;
+      }
+
+      @Override
+      public Object[] next() {
+        if (!hasNext())
+          throw new NoSuchElementException();
+        final Object[] result = next;
+        next = null;
+        return result;
+      }
+    };
+  }
+
+  /** Whether the workers of a parallel scan can make every row that a grouping needs. */
+  private boolean mayGroupInParallel() {
+    if (rowsRead.isLimited() || !givesWholeRows())
+      return false;
+    for (final Bucket bucket : table.documentType().getBuckets(!only))
+      if (hasReadListeners(bucket))
+        return false;
+    return workers() > 1;
+  }
+
+  /** Whether a condition on these columns can be tested by the workers of a scan, and on a sample. */
+  public boolean arePlain(final BitSet columns) {
+    return columns.stream().allMatch(this::isPlainValue);
+  }
+
+  /** Whether a scan of the table has more than one thread. */
+  public boolean hasWorkers() {
+    if (!mayScanInParallel())
+      return false;
+    for (final Bucket bucket : table.documentType().getBuckets(!only))
+      if (hasReadListeners(bucket))
+        return false;
+    return workers() > 1;
+  }
+
+  /** The records of the sample of {@link #sampledShare}: a condition that keeps 1 in 100 is seen some 20 times. */
+  static final int SAMPLED_PAGES   = 32;
+  static final int SAMPLED_IN_PAGE = 64;
+
+  /**
+   * The share of the rows that the condition of the scan keeps, by a sample: the first records of some pages spread over the table.
+   * Below 0 when that cannot be told here: the condition is no plain test of the row, it fails, or reading a record has side effects,
+   * as in a transaction that keeps every page it reads.
+   */
+  public double sampledShare() {
+    final TransactionContext transaction = ((DatabaseInternal) database).getTransactionIfExists();
+    if (!filtersOnWorkers() || table.documentType() instanceof TimeSeriesType || transaction != null && transaction.isRepeatableRead())
+      return -1;
+    // the edges without a record are in no bucket
+    if (table.kind() == Table.Kind.EDGE && table.edgeScan() == Table.EdgeScan.VERTEX_WALK)
+      return -1;
+    final List<LocalBucket> buckets = new ArrayList<>();
+    long pages = 0;
+    for (final Bucket bucket : table.documentType().getBuckets(!only)) {
+      if (!(bucket instanceof LocalBucket stored) || hasReadListeners(bucket) || hasWrittenTo(bucket.getFileId()))
+        return -1;
+      buckets.add(stored);
+      pages += stored.getTotalPages();
+    }
+    final ColumnSet columns = new ColumnSet(filterColumns);
+    final Object[] values = new Object[types.length];
+    final int wanted = (int) Math.min(SAMPLED_PAGES, pages);
+    long read = 0;
+    long kept = 0;
+    try {
+      long before = 0;
+      int bucket = 0;
+      for (int i = 0; i < wanted; i++) {
+        final long page = (2L * i + 1) * pages / (2L * wanted);
+        while (page - before >= buckets.get(bucket).getTotalPages())
+          before += buckets.get(bucket++).getTotalPages();
+        final int first = (int) (page - before);
+        final Iterator<Record> records = buckets.get(bucket).iterator(first, first + 1);
+        for (int n = 0; n < SAMPLED_IN_PAGE && records.hasNext(); n++) {
+          if (!deserialize((Document) records.next(), columns, values) || !convertPlain(filterColumns, values, values))
+            return -1;
+          final Boolean passes = passes(values);
+          if (passes == null)
+            return -1;
+          ++read;
+          if (passes)
+            ++kept;
+        }
+      }
+    } catch (final RuntimeException e) {
+      // the scan of the statement meets the same, and says so: this is an estimate
+      return -1;
+    }
+    // no row in the sample is not no row in the table
+    return read == 0 ? -1 : (kept + 0.5) / (read + 1);
+  }
+
+  /** How many workers a parallel scan of the table would have, 1 for none. */
+  private int workers() {
+    return ParallelRecordScan.plannedWorkers(newContext(), table.documentType().getBucketIds(!only));
+  }
+
+  /**
+   * The records of the range when one thread reads them sooner than the workers read the whole table, {@code null} otherwise. The
+   * share of the table where the two meet falls with the workers as it does for {@code sql} (engine issue #8333). The entries are
+   * counted, not estimated: the values of a column can be spread unevenly.
+   */
+  private IndexRange.Rids fewRecords() {
+    final TypeIndex index = rangeIndex(range.column());
+    return index == null ? null : range.records(index, (long) (rows() * IndexRange.MAX_SHARE * 2 * 2 / (1 + workers())));
+  }
+
+  private boolean filtersOnWorkers() {
+    return scanFilter != null && scanFilter.isPure() && IntStream.of(filterColumns).allMatch(this::isPlainValue);
+  }
+
+  /** Whether the workers make the rows, all but those that fail there. */
+  private boolean givesWholeRows() {
+    final boolean filtersOnWorkers = filtersOnWorkers();
+    return (filtersOnWorkers || scanFilter == null) && IntStream.of(filtersOnWorkers ? restSet.columns : rowSet.columns)
+        .allMatch(this::isPlainValue);
+  }
+
+  private BasicCommandContext newContext() {
+    final BasicCommandContext context = new BasicCommandContext();
+    context.setDatabase((DatabaseInternal) database);
+    return context;
+  }
+
+  /** The scan of {@link #scanInParallel()}: of {@link ScannedRow}s. */
+  private ParallelRecordScan planParallelScan(final CommandContext context, final long deadline, final Partners partners) {
+    // with no column to read, handing the records over costs more than reading them
+    if (Thread.currentThread().isInterrupted() || scanFilter == null && rowSet.columns.length == 0)
+      return null;
+    for (final Bucket bucket : table.documentType().getBuckets(!only))
+      if (bucket.getFileId() <= 0 || hasReadListeners(bucket))
+        return null;
+
+    final boolean filtersOnWorkers = filtersOnWorkers();
+    // a worker reads what the filter needs first, and the rest of the row only for a record that it keeps
+    final int[] first = properties(scanFilter == null ? rowSet : filterSet, filtersOnWorkers || scanFilter == null ? null : restSet);
+    final int[] rest = filtersOnWorkers ? properties(restSet, null) : null;
+    // rows of plain values are made whole by the workers: neither their conversion nor their record is left for this thread
+    final int[] converted = filtersOnWorkers ? restSet.columns : rowSet.columns;
+    final boolean whole = givesWholeRows();
+    final Partners tested = filtersOnWorkers || scanFilter == null ? partners : null;
+    return ParallelRecordScan.plan(context, table.name(), !only, () -> {
+      // one for each unit of the scan: none of them is thread safe
+      final ColumnSet firstSet = new ColumnSet(first);
+      final ColumnSet otherSet = filtersOnWorkers ? new ColumnSet(rest) : null;
+      final ColumnSet firstWithKeys = tested == null ? null : new ColumnSet(properties(tested.first, filtersOnWorkers ? filterSet : null));
+      final ColumnSet otherThanKeys = tested == null ? null : new ColumnSet(properties(tested.rest, null));
+      final Object[] tried = filtersOnWorkers || tested != null ? new Object[types.length] : null;
+      return (read, workerContext) -> {
+        final Document record = (Document) read;
+        final Object[] values = new Object[types.length];
+        final boolean testsKeys = tested != null && tested.isTested();
+        if (!deserialize(record, testsKeys ? firstWithKeys : firstSet, values))
+          return new ScannedRow(record, null);
+        if (filtersOnWorkers || testsKeys) {
+          // an interrupted worker hands every record on, so that the hand-off stops it; and past the read timeout too, so that the
+          // consumer is reached, which checks it
+          if (Thread.currentThread().isInterrupted() || deadline > 0 && System.currentTimeMillis() > deadline
+              || filtersOnWorkers && !convertPlain(filterColumns, values, tried))
+            return new ScannedRow(record, null);
+          final Boolean passes = filtersOnWorkers ? passes(tried) : Boolean.TRUE;
+          if (Boolean.FALSE.equals(passes))
+            return null;
+          if (passes == null || testsKeys && !convertPlain(tested.first.columns, values, tried))
+            return new ScannedRow(record, null);
+          if (testsKeys && !tested.pass(tried))
+            return null;
+          if (!deserialize(record, testsKeys ? otherThanKeys : otherSet, values))
+            return new ScannedRow(record, null);
+          if (whole) {
+            if (filtersOnWorkers)
+              for (final int filtered : filterColumns)
+                values[filtered] = tried[filtered];
+            if (testsKeys)
+              for (final int key : tested.first.columns)
+                values[key] = tried[key];
+          }
+        }
+        if (!whole)
+          return new ScannedRow(record, values);
+        if (!convertPlain(testsKeys ? tested.rest.columns : converted, values, values))
+          return new ScannedRow(record, null);
+        keepRecordId(values, record);
+        return new ScannedRow(null, values);
+      };
+    });
+  }
+
+  /**
+   * Lets the workers of a parallel scan group the rows as they read them, and answers false when the rows are to be read one by one:
+   * the scan is not parallel, a row can only be made on the thread of the statement, or the workers gave up.
+   */
+  private boolean groupInParallel(final PartialGroups parts, final long deadline) {
+    final BasicCommandContext context = newContext();
+    final ParallelRecordScan scan = planParallelScan(context, deadline, null);
+    if (scan == null)
+      return false;
+    final Runnable check = () -> {
+      if (deadline > 0 && System.currentTimeMillis() > deadline)
+        throw new TimeoutException("Timeout on iteration");
+      if (Thread.currentThread().isInterrupted())
+        throw new CommandExecutionException("Scan of type '" + table.name() + "' interrupted");
+    };
+    parts.until(deadline);
+    final long rows;
+    boolean done = false;
+    try {
+      scan.aggregate(context, workerContext -> parts.newWorker(), (worker, row, position, workerContext) -> {
+        final ScannedRow scanned = (ScannedRow) row;
+        if (scanned.record != null)
+          throw parts.giveUp();
+        worker.add((int) (position >>> 32), scanned.values);
+      }, check);
+      rows = parts.finish();
+      done = true;
+    } catch (final PartialGroups.GivenUp e) {
+      check.run();
+      return false;
+    } finally {
+      // also after a timeout or a cancel, which other workers may not have seen yet
+      if (!done)
+        parts.discard();
+    }
+    rowsRead.add(rows);
+    columnsRead += rows * (scanFilter == null ? rowSet.columns.length : filterSet.columns.length + restSet.columns.length);
+    scans.addGrouped();
+    return true;
+  }
+
+  /**
+   * Whether a column is a property whose stored value is converted the same way on every thread, so that a worker may filter on it:
+   * not one that is read in the time zone or by the clock of the session, parsed, or read through the schema.
+   */
+  private boolean isPlainValue(final int i) {
+    final Column column = catalogColumns.get(i);
+    if (column.kind() != Column.Kind.PROPERTY || column.endKey() != null || column.isLink() || column.enumType() != null)
+      return false;
+    return switch (types[i]) {
+      case BOOL, INT2, INT4, INT8, FLOAT4, FLOAT8, NUMERIC, TEXT, VARCHAR, DATE, TIMESTAMP -> true;
+      default -> false;
+    };
+  }
+
+  /**
+   * On a worker: converts stored values of plain columns as {@link #convert} does, and answers false when one cannot be converted, or
+   * only on the thread of the statement. The consumer then reads the record, and raises the error if the statement gets there.
+   */
+  private boolean convertPlain(final int[] columns, final Object[] stored, final Object[] into) {
+    try {
+      for (final int i : columns) {
+        // a text in a date or a timestamp may be a word like 'today', which the clock of the statement gives
+        if (stored[i] instanceof String && (types[i] == PgType.DATE || types[i] == PgType.TIMESTAMP))
+          return false;
+        into[i] = Casts.fromColumn(stored[i], catalogColumns.get(i).type(), types[i]);
+      }
+      return true;
+    } catch (final RuntimeException e) {
+      return false;
+    }
+  }
+
+  /** On a worker: whether the condition of the scan, which is pure, lets a row pass; {@code null} when it fails. */
+  private Boolean passes(final Object[] values) {
+    try {
+      return Boolean.TRUE.equals(scanFilter.eval(values));
+    } catch (final RuntimeException e) {
+      return null;
+    }
+  }
+
+  /** The columns of both sets that are a property of the record: the workers read these, and the consumer all others. */
+  private int[] properties(final ColumnSet set, final ColumnSet more) {
+    return IntStream.concat(IntStream.of(set.columns), more == null ? IntStream.empty() : IntStream.of(more.columns))
+        .filter(i -> catalogColumns.get(i).kind() == Column.Kind.PROPERTY && catalogColumns.get(i).endKey() == null).toArray();
+  }
+
+  /**
+   * On a worker: puts what the record holds under the properties of {@code set} into {@code values}, each at the position of its
+   * column in a row, and answers false when that fails. The consumer then reads the record as a sequential scan does, and raises
+   * the error there, only for a row and a column that the statement reaches.
+   */
+  private boolean deserialize(final Document record, final ColumnSet set, final Object[] values) {
+    try {
+      final Binary located = record instanceof ImmutableDocument stored ? set.locate(stored) : null;
+      for (int c = 0; c < set.columns.length; c++) {
+        final int i = set.columns[c];
+        final String property = catalogColumns.get(i).property();
+        final int slot = located == null ? -1 : set.slots[c];
+        if (slot < 0)
+          values[i] = record.get(property);
+        else {
+          final int position = set.positions[slot];
+          values[i] = position < 0 ? null : ((ImmutableDocument) record).getPropertyAt(located, property, position, null);
+        }
+      }
+      return true;
+    } catch (final RuntimeException e) {
+      return false;
+    }
+  }
+
+  /** {@link #fill} of a row from a worker: the properties it deserialized are converted, the other columns read from the record. */
+  private void convert(final Object[] values, final ScannedRow row, final ColumnSet set) {
+    if (row.values == null) {
+      fill(values, row.record, set, null);
+      return;
+    }
+    for (final int i : set.columns) {
+      final Column column = catalogColumns.get(i);
+      if (column.kind() == Column.Kind.PROPERTY && column.endKey() == null)
+        values[i] = Casts.fromColumn(column.fromStored(row.record, values[i]), column.type(), types[i]);
+      else
+        values[i] = read(values, row.record, i, null);
+    }
+    columnsRead += set.columns.length;
+  }
+
+  /**
+   * A row on its way from a worker to the consumer. The engine counts its bytes against the read-ahead of the scan, and a record is
+   * the whole page that it was read from, which holds the workers up long before the rows would.
+   *
+   * <p>With no record it is a row that is ready. With a record and values, they are what is stored, to be converted. With a record
+   * alone, the consumer reads it as a sequential scan does.
+   */
+  private static final class ScannedRow extends ResultInternal {
+    private final Document record;
+    private final Object[] values;
+
+    private ScannedRow(final Document record, final Object[] values) {
+      super((Map<String, Object>) null);
+      this.element = record;
+      this.record = record;
+      this.values = values;
+    }
+
+    @Override
+    protected long bytesBesidesElement() {
+      return values == null ? 0L : BuildMemory.sizeOf(values);
+    }
+  }
+
+  /**
+   * The rows of the records that pass the scan filter and the keys of a join: the condition's columns first, then those of the keys, and
+   * the rest of the row for a record that passes.
+   */
+  private Iterator<Object[]> filtered(final Iterator<Document> records, final Partners partners) {
+    return new Iterator<>() {
+      private Object[] next;
+
+      @Override
+      public boolean hasNext() {
+        while (next == null && records.hasNext()) {
+          final Document record = records.next();
+          rowsRead.add();
+          final Object[] values = new Object[types.length];
+          if (scanFilter != null) {
+            fill(values, record, filterSet, null);
+            if (!Boolean.TRUE.equals(scanFilter.eval(values)))
+              continue;
+          }
+          if (partners != null && partners.isTested()) {
+            fill(values, record, partners.first, null);
+            if (!partners.pass(values))
+              continue;
+            fill(values, record, partners.rest, null);
+          } else
+            fill(values, record, scanFilter == null ? rowSet : restSet, null);
+          keepRecordId(values, record);
+          next = values;
+        }
+        return next != null;
+      }
+
+      @Override
+      public Object[] next() {
+        if (!hasNext())
+          throw new NoSuchElementException();
+        final Object[] result = next;
+        next = null;
+        return result;
+      }
+    };
+  }
+
+  /**
+   * The records of the rows, by the same access path as {@link #open()}: what {@code UPDATE} and {@code DELETE} need, because
+   * they change the record behind a row. {@link #rowOf(Document)} gives the row of one of them.
+   */
+  public Iterator<Document> openRecords() {
+    return records(true);
+  }
+
+  /** {@link #openRecords()} for a caller that is done with a record when it asks for the next: the rows of {@link #open()}. */
+  Iterator<Document> readRecords() {
+    return records(false);
+  }
+
+  private Iterator<Document> records(final boolean kept) {
+    switch (access) {
+    case ID:
+      return readById();
+    case INDEX:
+      return readByIndex(kept);
+    default:
+      return scan(kept);
+    }
+  }
+
+  // ---- reading ----
+
+  private Object[] row(final Document record, final Vertex near) {
+    rowsRead.add();
+    final Object[] values = new Object[types.length];
+    fill(values, record, rowSet, near);
+    keepRecordId(values, record);
+    return values;
+  }
+
+  /**
+   * Reads these columns of a record into a row. Two or more plain properties of a stored record that has not been changed are
+   * located in one pass over its header, as {@code sql} does (fork issue #692); every other column is read on its own.
+   */
+  private void fill(final Object[] values, final Document record, final ColumnSet set, final Vertex near) {
+    final Binary located = record instanceof ImmutableDocument stored ? set.locate(stored) : null;
+    if (located == null)
+      for (final int i : set.columns)
+        values[i] = read(values, record, i, near);
+    else {
+      fillLocated(values, (ImmutableDocument) record, set, located, near);
+      ++onePassReads;
+    }
+    columnsRead += set.columns.length;
+  }
+
+  /** {@link #fill} of a record whose plain properties are located in {@code located}. */
+  private void fillLocated(final Object[] values, final ImmutableDocument record, final ColumnSet set, final Binary located,
+      final Vertex near) {
+    for (int c = 0; c < set.columns.length; c++) {
+      final int i = set.columns[c];
+      final int slot = set.slots[c];
+      if (slot < 0)
+        values[i] = read(values, record, i, near);
+      else {
+        final Column column = catalogColumns.get(i);
+        final int position = set.positions[slot];
+        final Object value = position < 0 ? null : record.getPropertyAt(located, column.property(), position, null);
+        values[i] = Casts.fromColumn(column.fromStored(record, value), column.type(), types[i]);
+      }
+    }
+  }
+
+  /**
+   * The keys of joins that a read of this table tests on each row after the condition of the scan. A row whose key cannot be read there
+   * is not dropped: the join has the answer, or the error.
+   */
+  private final class Partners {
+    private final List<JoinKeys> keys;
+    /** The columns of the keys that the condition of the scan has not read, and the columns of the row after both. */
+    private final ColumnSet      first;
+    private final ColumnSet      rest;
+
+    private Partners(final List<JoinKeys> keys) {
+      this.keys = keys;
+      final BitSet asked = new BitSet();
+      for (final JoinKeys key : keys)
+        IntStream.of(key.slots()).forEach(asked::set);
+      final BitSet others = new BitSet();
+      IntStream.of((scanFilter == null ? rowSet : restSet).columns).filter(column -> !asked.get(column)).forEach(others::set);
+      if (scanFilter != null)
+        IntStream.of(filterColumns).forEach(asked::clear);
+      this.first = new ColumnSet(asked.stream().toArray());
+      this.rest = new ColumnSet(others.stream().toArray());
+    }
+
+    /** Whether some keys still drop enough rows: without any, a row is read at once. */
+    private boolean isTested() {
+      for (final JoinKeys key : keys)
+        if (!key.isOff())
+          return true;
+      return false;
+    }
+
+    private boolean pass(final Object[] row) {
+      for (final JoinKeys key : keys)
+        if (!key.passes(row))
+          return false;
+      return true;
+    }
+  }
+
+  /**
+   * Columns that are read from a record together, with what the one pass over a record header needs for the plain ones: the
+   * dictionary ids of their properties, learned at the first stored record. Not thread safe, as its source is not.
+   */
+  private final class ColumnSet {
+    private final int[] columns;
+    /** By index in {@link #columns}, where {@link #positions} keeps the position of the column, or {@code -1}: read on its own. */
+    private int[]       slots;
+    /** The slot of each wanted property by its dictionary id, when the ids are low; otherwise {@link #nameIds} is set. */
+    private int[]       slotByNameId;
+    /** The wanted dictionary ids, ascending, the slot of each its place here. */
+    private int[]       nameIds;
+    private int[]       positions;
+
+    private ColumnSet(final int[] columns) {
+      this.columns = columns;
+    }
+
+    /** The content in which the positions of this record's properties were found, or {@code null}: read column by column. */
+    private Binary locate(final ImmutableDocument record) {
+      if (slots == null)
+        prepare();
+      // a lightweight edge has no record and no properties: each column is read on its own, as NULL
+      if (positions == null || record instanceof LightEdge)
+        return null;
+      // A lazy record that an after-read event filters away fails here, as its first column would: reading that column would load
+      // it again and run the event a second time (fork issue #697)
+      if (!record.loadContent())
+        throw new RecordNotFoundException("Cannot read a property of record " + record.getIdentity()
+            + ": the record content is not available (deleted or filtered by an after-read event)", record.getIdentity());
+      return slotByNameId != null ? record.locateProperties(slotByNameId, positions, positions.length)
+          : record.locatePropertiesByNameId(nameIds, positions);
+    }
+
+    private void prepare() {
+      slots = new int[columns.length];
+      Arrays.fill(slots, -1);
+      // one property is found by one walk anyway
+      if (columns.length < 2)
+        return;
+      final Dictionary dictionary = database.getSchema().getDictionary();
+      final int[] ids = new int[columns.length];
+      final int[] found = new int[columns.length];
+      int wanted = 0;
+      for (int c = 0; c < columns.length; c++) {
+        final Column column = catalogColumns.get(columns[c]);
+        ids[c] = column.kind() == Column.Kind.PROPERTY ? dictionary.getIdByName(column.property(), false) : -1;
+        // a name the dictionary does not know is in no record yet; the column is read by its name, as a later write can add it
+        if (ids[c] >= 0)
+          found[wanted++] = ids[c];
+      }
+      if (wanted < 2)
+        return;
+      Arrays.sort(found, 0, wanted);
+      final int[] sorted = Arrays.copyOf(found, wanted);
+      for (int c = 0; c < columns.length; c++)
+        if (ids[c] >= 0)
+          slots[c] = Arrays.binarySearch(sorted, ids[c]);
+      positions = new int[wanted];
+      final int maxId = sorted[wanted - 1];
+      if (maxId < DENSE_NAME_IDS) {
+        slotByNameId = new int[maxId + 1];
+        Arrays.fill(slotByNameId, -1);
+        for (int slot = 0; slot < wanted; slot++)
+          slotByNameId[sorted[slot]] = slot;
+        nameMatchLength.addAndGet(slotByNameId.length);
+      } else {
+        nameIds = sorted;
+        nameMatchLength.addAndGet(nameIds.length);
+      }
+    }
+  }
+
+  /** The value of one column, and for an end that refers to a key, in a row of a walk, the record at that end in its slot. */
+  private Object read(final Object[] values, final Document record, final int i, final Vertex near) {
+    final Column column = catalogColumns.get(i);
+    final EndKey key = column.endKey();
+    final Object value;
+    if (key == null)
+      value = column.read(record);
+    else {
+      final Edge edge = record instanceof Edge found ? found : record.asEdge();
+      final Vertex end = key.endOf(edge, column, near);
+      if (near != null)
+        values[endRecordSlots[i]] = end;
+      value = key.read(edge, column, end);
+    }
+    return Casts.fromColumn(value, column.type(), types[i]);
+  }
+
+  /** Puts the record id of a record in its slot, when rows have one. */
+  void keepRecordId(final Object[] values, final Document record) {
+    if (ownRecordSlot >= 0)
+      values[ownRecordSlot] = record.getIdentity();
+  }
+
+  /** Whether a record is a row of this table: of the type, or of a subtype unless the read is {@code ONLY}. */
+  private boolean belongs(final Document record) {
+    final String typeName = record.getTypeName();
+    if (typeName == null || typeName.equals(table.name()))
+      return true;
+    return !only && database.getSchema().getType(typeName).instanceOf(table.name());
+  }
+
+  private Iterator<Document> scan(final boolean kept) {
+    if (table.documentType() instanceof TimeSeriesType timeSeries)
+      return samples(timeSeries);
+    if (table.kind() == Table.Kind.EDGE && table.edgeScan() == Table.EdgeScan.VERTEX_WALK)
+      return walk();
+    if (range != null) {
+      final Iterator<Document> narrowed = readByRange(kept);
+      if (narrowed != null)
+        return narrowed;
+    }
+    return typeRecords();
+  }
+
+  /** Every record of the type, one after the other. */
+  private Iterator<Document> typeRecords() {
+    final Iterator<Record> records = database.iterateType(table.name(), !only);
+    return new Iterator<>() {
+      @Override
+      public boolean hasNext() {
+        return records.hasNext();
+      }
+
+      @Override
+      public Document next() {
+        return (Document) records.next();
+      }
+    };
+  }
+
+  /**
+   * The samples of a time series type, each as a document that is not stored (fork issue #36). The engine hands over a row of the
+   * timestamp and then the other columns in the order of the schema; the whole series is read, and the planner's filter on top
+   * keeps the answer right. A bound on the timestamp is not pushed into the engine yet.
+   */
+  private Iterator<Document> samples(final TimeSeriesType type) {
+    final TimeSeriesEngine engine = ((com.arcadedb.schema.LocalTimeSeriesType) type).getEngine(SecurityDatabaseUser.ACCESS.READ_RECORD);
+    if (engine == null)
+      throw new PostgreSQLEvaluationException("55000", "The time series engine of \"" + type.getName() + "\" is not available");
+    final List<String> names = TimeSeriesGateway.columnNames(type.getTsColumns(), null);
+    final Iterator<Object[]> rows;
+    try {
+      rows = engine.iterateQuery(Long.MIN_VALUE, Long.MAX_VALUE, null, null);
+    } catch (final IOException e) {
+      throw new PostgreSQLEvaluationException("XX000", "The samples of \"" + type.getName() + "\" cannot be read: " + e.getMessage());
+    }
+    return new Iterator<>() {
+      @Override
+      public boolean hasNext() {
+        return rows.hasNext();
+      }
+
+      @Override
+      public Document next() {
+        final Object[] row = rows.next();
+        final MutableDocument sample = database.newDocument(type.getName());
+        for (int i = 0; i < names.size() && i < row.length; i++)
+          sample.set(names.get(i), row[i]);
+        return sample;
+      }
+    };
+  }
+
+  /** The type of the table and, unless the read is {@code ONLY}, all its subtypes: the edge types a walk asks for. */
+  private List<String> typeNames() {
+    final List<String> names = new ArrayList<>();
+    names.add(table.name());
+    if (!only)
+      collectSubTypes(table.documentType(), names);
+    return names;
+  }
+
+  private static void collectSubTypes(final DocumentType type, final List<String> names) {
+    for (final DocumentType subType : type.getSubTypes()) {
+      names.add(subType.getName());
+      collectSubTypes(subType, names);
+    }
+  }
+
+  /** The outgoing edges of the vertices a lightweight edge can start at: nothing else sees a lightweight edge. */
+  private Iterator<Document> walk() {
+    final String[] edgeTypes = typeNames().toArray(new String[0]);
+    final Iterator<String> fromTables = table.walkFromTables().iterator();
+    return new Iterator<>() {
+      private Iterator<Record> vertices;
+      private Iterator<Edge>   edges = Collections.emptyIterator();
+      private Document         next;
+
+      private boolean advance() {
+        while (true) {
+          if (edges.hasNext()) {
+            final Edge edge = edges.next();
+            if (belongs(edge)) {
+              next = edge;
+              return true;
+            }
+          } else if (vertices != null && vertices.hasNext()) {
+            final Vertex vertex = (Vertex) vertices.next();
+            edges = vertex.getEdges(Vertex.DIRECTION.OUT, edgeTypes).iterator();
+          } else if (fromTables.hasNext())
+            vertices = database.iterateType(fromTables.next(), true);
+          else
+            return false;
+        }
+      }
+
+      @Override
+      public boolean hasNext() {
+        return next != null || advance();
+      }
+
+      @Override
+      public Document next() {
+        if (!hasNext())
+          throw new NoSuchElementException();
+        final Document result = next;
+        next = null;
+        return result;
+      }
+    };
+  }
+
+  private Iterator<Document> readById() {
+    final Object value = key.eval(NO_ROW);
+    if (!(value instanceof String text))
+      return Collections.emptyIterator();
+    final Record record;
+    try {
+      record = database.lookupByRID(new RID(text), true);
+    } catch (final RuntimeException e) {
+      // not a record id, or a record that does not exist: no row has this id
+      return Collections.emptyIterator();
+    }
+    if (record instanceof Document document && belongs(document))
+      return Collections.singletonList(document).iterator();
+    return Collections.emptyIterator();
+  }
+
+  private Iterator<Document> readByIndex(final boolean kept) {
+    if (prefix != null)
+      return readByIndexPrefix(kept);
+    final DocumentType type = table.documentType();
+    final TypeIndex index = keyIndex(type, keyColumn.property());
+    if (index == null)
+      return scan(kept);
+    final Object[] indexKeys = singleKey(type);
+    if (indexKeys == null)
+      return Collections.emptyIterator();
+    // the entries and their records are read from one commit, as in LinkKeys and in ON CONFLICT (fork issue #371)
+    return documents(ConsistentKeyLookup.get(database, index, indexKeys));
+  }
+
+  /** The key as the index of a property of this type holds it, or {@link #NO_MATCH} when no value of the type is equal. */
+  private static Object toIndexKey(final Object value, final Type propertyType) {
+    if (propertyType == Type.STRING)
+      return value instanceof String ? value : value instanceof EnumValue label ? label.label() : NO_MATCH;
+    final long number;
+    if (value instanceof Number integral && !(value instanceof BigDecimal) && !(value instanceof Float)
+        && !(value instanceof Double))
+      number = integral.longValue();
+    else
+      return NO_MATCH;
+    if (propertyType == Type.INTEGER)
+      return number >= Integer.MIN_VALUE && number <= Integer.MAX_VALUE ? (Object) (int) number : NO_MATCH;
+    if (propertyType == Type.SHORT)
+      return number >= Short.MIN_VALUE && number <= Short.MAX_VALUE ? (Object) (short) number : NO_MATCH;
+    return number;
+  }
+}

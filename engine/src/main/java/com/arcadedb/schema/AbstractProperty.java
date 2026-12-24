@@ -29,6 +29,7 @@ import com.arcadedb.graph.MutableEdge;
 import com.arcadedb.index.Index;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.SQLQueryEngine;
+import com.arcadedb.query.postgresql.catalog.Sequences;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.SqlAstInspector;
 import com.arcadedb.query.sql.antlr.SQLAntlrParser;
@@ -187,6 +188,13 @@ public abstract class AbstractProperty implements Property {
   @Override
   public Object getDefaultValue() {
     final DefaultValue current = defaultValue;
+    final String counter = Sequences.keyOf(current.value());
+    if (counter != null) {
+      // a serial or identity column of the postgresql language: the next value of its counter (fork issue #221)
+      final Database database = owner.getSchema().getEmbedded().getDatabase();
+      return Type.convert(database, Sequences.next(database, counter), type.javaDefaultType);
+    }
+
     if (current.expression() == null)
       // Nothing to evaluate: the default is unset, is null, is not a String (set through the API and used verbatim), or
       // is a persisted one that does not compile, which falls back to its source text. The DEFAULT_NOT_SET sentinel is
@@ -284,7 +292,9 @@ public abstract class AbstractProperty implements Property {
     // so a lookup made now would refuse a default that works.
     final boolean schemaLoaded = owner.getSchema().getEmbedded().isSchemaLoaded();
     RuntimeException unresolvedCall = null;
-    if (reason == null && schemaLoaded && !compiled.isLiteral()) {
+    // The default of a PostgreSQL sequence column, postgresql_nextval('key'), is a marker that getDefaultValue() reads and answers from
+    // the counter: no function of that name is registered, and none has to be.
+    if (reason == null && schemaLoaded && !compiled.isLiteral() && Sequences.keyOf(text) == null) {
       try {
         final SQLQueryEngine sql = (SQLQueryEngine) database.getQueryEngine("sql");
         SqlAstInspector.allNodesMatch(compiled, node -> {

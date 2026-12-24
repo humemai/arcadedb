@@ -28,6 +28,7 @@ import com.arcadedb.query.sql.parser.ConstantOperandConversion;
 import com.arcadedb.query.sql.parser.OperandComparison;
 import com.arcadedb.schema.Type;
 import com.arcadedb.serializer.BinaryComparator;
+import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.CollectionUtils;
 import com.arcadedb.utility.DateUtils;
 
@@ -87,6 +88,10 @@ public class QueryOperatorEquals {
 
     if (left == right)
       return true;
+
+    // the JSON null of a JSON property equals itself and nothing else: not the text "null" that it converts to
+    if (left == JSONObject.NULL || right == JSONObject.NULL)
+      return false;
 
     // Two parallel lightweight edges of one type over the same ordered pair share their RID, the triple (type, out, in), but
     // are two relationships, as they are for openCypher and SQL DISTINCT (#10008, #12132): the RID cannot tell them apart and

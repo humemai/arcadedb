@@ -926,6 +926,8 @@ class MaxMinFromIndexTest {
           case ARRAY_OF_LONGS -> new Object[] { new long[] { 0, 9 }, new long[] { 1, 2 } };
           case ARRAY_OF_FLOATS -> new Object[] { new float[] { 0, 9 }, new float[] { 1, 2 } };
           case ARRAY_OF_DOUBLES -> new Object[] { new double[] { 0, 9 }, new double[] { 1, 2 } };
+          // values of one kind: a JSON property holds any, and min() refuses two kinds as it does elsewhere
+          case JSON -> new Object[] { "a", "b" };
           case EMBEDDED -> null;
         };
 
