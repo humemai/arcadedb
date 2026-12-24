@@ -95,8 +95,6 @@ class ExistsOfTheComingRowsTest extends TestHelper {
     for (final String subquery : new String[] { "SELECT 1 FROM item i WHERE i.k = p.id", "SELECT * FROM item i WHERE p.id = i.k AND i.n > 8",
         "SELECT 1 FROM item i WHERE i.k = p.id AND i.n < p.n - 9", "SELECT 1 FROM item i WHERE i.k = p.id AND (i.n > p.n OR p.id < 100)",
         "SELECT 1 FROM item i WHERE i.name = p.name", "SELECT 1 FROM item i WHERE i.day = p.day AND i.n = p.n",
-        // the expression of the subquery is of any form
-        "SELECT 1 FROM item i WHERE i.k + 1 = p.id", "SELECT 1 FROM item i WHERE lower(i.name) = p.name",
         // one of two keys is enough
         "SELECT 1 FROM item i WHERE i.n = p.num AND i.k = p.id",
         "SELECT 1 FROM item i JOIN item j ON i.id = j.id WHERE j.k = p.id AND i.n <> p.n" }) {
@@ -118,6 +116,8 @@ class ExistsOfTheComingRowsTest extends TestHelper {
     for (final String subquery : new String[] {
         // a type that is no key of a set, and an expression of the outer query, which could raise an error
         "SELECT 1 FROM item i WHERE i.k = p.num", "SELECT 1 FROM item i WHERE i.k = p.id + 1",
+        // an expression of the subquery, which could raise one for a row that another term drops
+        "SELECT 1 FROM item i WHERE i.k + 1 = p.id", "SELECT 1 FROM item i WHERE lower(i.name) = p.name",
         // not a table
         "SELECT 1 FROM (SELECT k FROM item) i WHERE i.k = p.id",
         // a second run of it could give other rows
@@ -141,15 +141,13 @@ class ExistsOfTheComingRowsTest extends TestHelper {
         .isEqualTo(new Run(List.of("[0]"), 0));
   }
 
-  /** The other terms of the subquery are tested before its key is computed: {@code z} is 0 for the key 499. */
+  /** A key is computed only for the rows that pass the other terms: {@code z} is 0 for the key 499, whose {@code n} becomes {@code NULL}. */
   @Test
-  void aTermThatGuardsTheKeyIsTestedFirst() {
-    same("SELECT id FROM part p", "EXISTS (SELECT 1 FROM item i WHERE i.z <> 0 AND i.k / i.z = p.id)", true);
-    // the join drops the row of item whose key cannot be computed
+  void aKeyThatOtherTermsGuard() {
+    same("SELECT id FROM part p", "EXISTS (SELECT 1 FROM item i WHERE i.z <> 0 AND i.k / i.z = p.id)", false);
     same("SELECT id FROM part p", "EXISTS (SELECT 1 FROM item i JOIN item j ON i.id = j.id AND j.n = 3 WHERE i.k / (i.n - 4) = p.id)", false);
-    // an error of a row whose key no row has is raised as before
-    assertThatThrownBy(() -> run("SELECT id FROM part p WHERE EXISTS (SELECT 1 FROM item i WHERE i.k / i.z = p.id)", SMALL))
-        .hasMessageContaining("division by zero");
+    database.transaction(() -> database.command("postgresql", "UPDATE item SET n = NULL WHERE k = 499").close());
+    same("SELECT id FROM part p", "EXISTS (SELECT 1 FROM item i WHERE i.n >= 0 AND i.k / i.z = p.id)", false);
   }
 
   /** The rows that come do not fit in memory, or are more than the subquery has. */

@@ -1349,7 +1349,7 @@ public class SelectPlanner {
 
   /**
    * How the subquery of an {@code EXISTS} reads only the keys of the rows that come (fork issue #768), {@code null} when it can not: it
-   * reads anything but tables, a second run of it could give other rows, or no key can be looked up among many. Not under a
+   * reads anything but tables, a second run of it could give other rows, or no key is a column that can be looked up among many. Not under a
    * {@code LIMIT}, where the rows that come may never be asked for, and not in a statement that writes.
    *
    * @param keyed the subquery without the terms that read the query around it
@@ -1360,8 +1360,8 @@ public class SelectPlanner {
     final List<TableReference.Table> tables = new ArrayList<>();
     if (stopsEarly || reads.writes || !repeatable(where) || !tablesOf(keyed.from(), tables))
       return null;
-    // a join could compute the key of a row that it drops, and an expression can fail for such a row
-    final int[] asking = IntStream.range(0, outerKeys.size()).filter(i -> (tables.size() == 1 || innerKeys.get(i) instanceof Expression.ColumnRef)
+    // only a column: an expression would be computed for rows that the other terms drop too, and can fail for such a row
+    final int[] asking = IntStream.range(0, outerKeys.size()).filter(i -> innerKeys.get(i) instanceof Expression.ColumnRef
         && canAsk(inner, innerKeys.get(i), outer, outerKeys.get(i))).toArray();
     if (asking.length == 0)
       return null;
