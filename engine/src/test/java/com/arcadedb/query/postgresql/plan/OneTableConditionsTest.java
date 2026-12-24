@@ -155,15 +155,19 @@ class OneTableConditionsTest extends TestHelper {
     assertThat(plan("SELECT id FROM big WHERE status = 1 AND kind = 1 AND area = 2")).contains("FETCH FROM INDEX big[area]");
   }
 
-  /** The order of the conditions plans no subquery once more: with that at each level, these took minutes and not less than a second. */
+  /** A subquery is not planned twice at each level (fork issue #796): these would take hours. */
   @Test
   @Timeout(60)
-  void subqueriesInsideEachOtherAreNotPlannedOnceMore() {
+  void subqueriesInsideEachOtherArePlannedOnce() {
     guarded();
     String query = "SELECT 1";
-    for (int i = 0; i < 12; i++)
+    for (int i = 0; i < 40; i++)
       query = "SELECT max(x) FROM a WHERE x + 0 > 0 AND x <= (" + query + ")";
     assertThat(column("SELECT id FROM a WHERE x + 0 > 0 AND x <= (" + query + ")")).containsExactly(2);
+    query = "SELECT 1";
+    for (int i = 0; i < 40; i++)
+      query = "SELECT x FROM a WHERE x IN (" + query + ")";
+    assertThat(column("SELECT id FROM a WHERE x IN (" + query + ")")).containsExactly(2);
   }
 
   @Test

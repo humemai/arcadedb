@@ -164,6 +164,8 @@ public class SelectPlanner {
     final Map<JoinPlanner.Sampled, Double>               shares     = new HashMap<>();
     /** The shares of a table that its index lookups find, all from samples: {@link #shares} has guesses too. */
     final Map<JoinPlanner.Sampled, Double>               lookupShares = new HashMap<>();
+    /** The subqueries that were planned and read no row around them, which is so wherever they are planned again (fork issue #796). */
+    final Set<Statement>                                 uncorrelated = Collections.newSetFromMap(new IdentityHashMap<>());
     /** Whether the query being planned counts the pairs of rows of its joins in {@link #rowsRead}, under a limit. */
     boolean                                              bounded;
     /** Whether the statement writes: a subquery of it then never keeps an answer for keys that nothing asked for yet. */
@@ -871,6 +873,9 @@ public class SelectPlanner {
    */
   private SubqueryPlanner.CorrelatedRows planCorrelated(final Statement query, final ExpressionCompiler outer,
       final boolean grouping) {
+    // to learn it once more at each level of subqueries inside each other would double the work with each level
+    if (reads.uncorrelated.contains(query))
+      return null;
     // planned again while the statement runs: with the WITH queries that are visible here, not those that are defined after it
     final SelectPlanner later = new SelectPlanner(database, catalog, parameters, joinMemoryCap, Map.copyOf(ctes), outerScope, reads);
     later.groupScans = scans;
@@ -883,8 +888,10 @@ public class SelectPlanner {
     final OuterBindings discovery = OuterBindings.discovering(outer);
     final int roundReads = reads.roundReads;
     final QueryPlan probe = inside(discovery).planQuery(query, false);
-    if (discovery.isEmpty())
+    if (discovery.isEmpty()) {
+      reads.uncorrelated.add(query);
       return null;
+    }
     refuseAggregatesOfTheOuterQuery(query, discovery);
     final List<Evaluable> readers = discovery.readers();
     final List<PgType> types = probe.outputTypes();
