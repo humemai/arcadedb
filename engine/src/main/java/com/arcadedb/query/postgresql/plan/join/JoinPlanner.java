@@ -894,7 +894,7 @@ public final class JoinPlanner {
     final ExpressionCompiler compiler = compiler(node);
     final List<Evaluable> conditions = new ArrayList<>(terms.size());
     for (final Conjunct term : terms)
-      conditions.add(compiler.compileCondition(term.expression(), clause));
+      conditions.add(compiler.compileFilter(term.expression(), clause));
     return allOf(conditions);
   }
 
@@ -1005,7 +1005,7 @@ public final class JoinPlanner {
     final List<Expression> expressions = new ArrayList<>();
     final Set<String> relations = new LinkedHashSet<>();
     for (final Conjunct term : terms) {
-      conditions.add(compiler.compileCondition(term.expression(), "WHERE"));
+      conditions.add(compiler.compileFilter(term.expression(), "WHERE"));
       expressions.add(term.expression());
       relations.addAll(term.relations());
     }
@@ -1032,7 +1032,7 @@ public final class JoinPlanner {
         candidates.add(candidate);
         keyMayChange |= ReadTwice.mayChange(term.expression());
       } else
-        residuals.add(nodeCompiler.compileCondition(term.expression(), "JOIN/ON"));
+        residuals.add(nodeCompiler.compileFilter(term.expression(), "JOIN/ON"));
     }
     final List<JoinSource.Key> keys = new ArrayList<>();
     for (final Candidate candidate : candidates)

@@ -232,6 +232,26 @@ public final class ExpressionCompiler {
     return condition;
   }
 
+  /**
+   * As {@link #compileCondition}, for a condition that keeps a row only when it is true: the {@code AND} terms at its top are tested
+   * from the left, and the first that is false or {@code NULL} ends the test, as PostgreSQL does (fork issue #725). For
+   * {@code WHERE}, {@code HAVING} and {@code ON}, whose answer nobody tells {@code NULL} from false in; not for {@code CHECK}, which
+   * a {@code NULL} passes, nor for {@code FILTER} and {@code CASE}, where PostgreSQL evaluates the term after a {@code NULL} too.
+   */
+  public Evaluable compileFilter(final Expression expression, final String clause) {
+    final List<Evaluable> terms = new ArrayList<>();
+    addTerms(compileCondition(expression, clause), terms);
+    return terms.size() == 1 ? terms.get(0) : new Evaluable.All(terms.toArray(new Evaluable[0]));
+  }
+
+  private static void addTerms(final Evaluable condition, final List<Evaluable> out) {
+    if (condition instanceof Evaluable.And and) {
+      addTerms(and.left(), out);
+      addTerms(and.right(), out);
+    } else
+      out.add(condition);
+  }
+
   /** The expression in the given type if an implicit cast leads there, else {@code null}. */
   public Evaluable coerce(final Evaluable expression, final PgType target) {
     return implicit(expression, target);

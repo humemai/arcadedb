@@ -126,10 +126,11 @@ class CorrelatedAggregateGroupsTest extends TestHelper {
         "three|20",
         "null|null",
         "four|null");
-    assertAnswer("SELECT name, (SELECT sum(qty) FROM l WHERE l.k = p.id AND 10 / l.z > 0) FROM p WHERE p.id IS NOT NULL",
+    assertAnswer("SELECT name, (SELECT sum(qty) FROM l WHERE l.k = p.id AND 10 / l.z > 0) FROM p",
         "one|130",
         "two|5",
         "three|7",
+        "null|null",
         "four|null");
     assertState("SELECT name, (SELECT 1 / count(*) FROM l WHERE l.k = p.id) FROM p", "22012");
     database.transaction(() -> rows("INSERT INTO p (id, name) VALUES (99, 'asked')"));
