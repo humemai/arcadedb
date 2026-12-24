@@ -1231,7 +1231,6 @@ public final class JoinPlanner {
 
     final long leftRows = estimate(left);
     final long rightRows = estimate(right);
-    final boolean mayWrite = !keyMayChange && parameters.temporaryFiles() != null && parameters.temporaryFiles().enabled();
     final JoinSupport support = support(join, candidates);
     final boolean inner = join.type == TableReference.JoinType.INNER;
     // an index nested loop and a walk read the right input for each left row: only a join that keeps no unmatched right row
@@ -1261,12 +1260,11 @@ public final class JoinPlanner {
         strategy = JoinSource.Strategy.INDEX_NESTED_LOOP;
       else
         // LEFT builds the right input and probes with the preserved left one, and RIGHT is its mirror. When the side to build is large
-        // and the preserved one is a smaller table, they build that one, as INNER and FULL do. The rows of a table are counted; those of
-        // a subquery or of a join are a guess, and a large one would be kept here that is only read otherwise. When the table is too
-        // large for the memory, the join needs files to go back to the other side.
+        // and the preserved one is smaller, they build that one, as INNER and FULL do. An estimate that is far too low costs little: over
+        // the cap of the memory the join goes back to the other side.
         buildLeft = switch (join.type) {
-        case LEFT -> mayWrite && isTable(left) && rightRows >= SAMPLED_FROM && leftRows < rightRows;
-        case RIGHT -> !(mayWrite && isTable(right) && leftRows >= SAMPLED_FROM && rightRows < leftRows);
+        case LEFT -> rightRows >= SAMPLED_FROM && leftRows < rightRows;
+        case RIGHT -> leftRows < SAMPLED_FROM || leftRows <= rightRows;
         default -> leftRows < rightRows;
         };
       walkShape |= traversalRule && probesRight && readsFarEnd(join, right, candidates);
@@ -1886,10 +1884,6 @@ public final class JoinPlanner {
 
   private long tableRows(final TableSource table) {
     return database.countType(table.table().name(), !table.only());
-  }
-
-  private static boolean isTable(final RelationSource source) {
-    return source instanceof TableSource || source instanceof FilteredSource filtered && filtered.inner() instanceof TableSource;
   }
 
   /** The estimated number of rows of a source: type counts of the schema API, and constant guesses for a condition and a lookup. */

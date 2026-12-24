@@ -162,9 +162,7 @@ public final class JoinSource implements RelationSource {
   private final List<Key>                 keys;
   private final Evaluable                 residual;
   private final boolean                   buildLeft;
-  /** Whether a row of the build side without a partner is in the answer: that side is the one an outer join preserves. */
-  private final boolean                   keepsBuilt;
-  /** As {@link #keepsBuilt}, for the side that is looked up in the hash table. */
+  /** Whether a row of the side that is looked up in the hash table is in the answer without a partner too. */
   private final boolean                   keepsProbed;
   private final IndexProbe                probe;
   private final Traversal                 traversal;
@@ -195,8 +193,6 @@ public final class JoinSource implements RelationSource {
     this.keys = List.copyOf(keys);
     this.residual = residual;
     this.buildLeft = buildLeft;
-    this.keepsBuilt = type == TableReference.JoinType.FULL
-        || type == (buildLeft ? TableReference.JoinType.LEFT : TableReference.JoinType.RIGHT);
     this.keepsProbed = type == TableReference.JoinType.FULL
         || type == (buildLeft ? TableReference.JoinType.RIGHT : TableReference.JoinType.LEFT);
     this.probe = probe;
@@ -360,8 +356,10 @@ public final class JoinSource implements RelationSource {
     final BuildMemory memory = new BuildMemory(capBytes);
     switch (strategy) {
     case HASH:
-      if (keepsBuilt)
-        return hashJoinKeepingBuilt(memory, wanted);
+      if (type == TableReference.JoinType.FULL)
+        return fullHashJoin(memory);
+      if (type == (buildLeft ? TableReference.JoinType.LEFT : TableReference.JoinType.RIGHT))
+        return hashJoinBuildingPreserved(memory, wanted);
       return buildLeft ? hashJoinBuildingLeft(memory, wanted) : hashJoinBuildingRight(memory, wanted);
     case INDEX_NESTED_LOOP:
       return indexNestedLoop(wanted);
@@ -528,22 +526,49 @@ public final class JoinSource implements RelationSource {
   private static final long TRACKED_BYTES = 24 + 8 + 8;
 
   /**
-   * A {@code FULL} join, or a {@code LEFT} or {@code RIGHT} one that builds on the side it preserves, as that is the smaller one: this
-   * input is kept in a hash table by key (rows with a {@code NULL} key too, as they can never match but have to come out), the other
-   * is probed. A probe row without a partner comes out padded in a {@code FULL} join; after the probe side ends, every kept row that
-   * no probe row matched comes out padded on the other side.
+   * A {@code FULL} join: one input is kept in a hash table by key (rows with a {@code NULL} key too, as they can never match but
+   * have to come out), the other is probed. A probe row without a partner comes out padded; after the probe side ends, every kept
+   * row that no probe row matched comes out padded on the other side.
    */
-  private Iterator<Object[]> hashJoinKeepingBuilt(final BuildMemory memory, final List<JoinKeys> wanted) {
+  private Iterator<Object[]> fullHashJoin(final BuildMemory memory) {
     final Map<Object, List<Tracked>> table = new HashMap<>();
     final List<Tracked> all = new ArrayList<>();
-    final Iterator<Object[]> input = (buildLeft ? left : right).open(wantedOf(wanted, buildLeft));
+    final Iterator<Object[]> input = (buildLeft ? left : right).open();
     final Object[] over = buildTracked(input, memory, table, all);
+    final RelationSource probed = buildLeft ? right : left;
     if (over != null) {
       table.clear();
-      return partitioned(drained(all), over, input, memory,
-          () -> (buildLeft ? right : left).open(wantedOf(wanted, !buildLeft)));
+      return partitioned(drained(all), over, input, memory, probed::open);
     }
-    return probeTracked(table, all, openProbed(table.keySet(), wanted));
+    return probeTracked(table, all, probed.open());
+  }
+
+  /**
+   * A {@code LEFT} or {@code RIGHT} join that builds on the side it preserves, as the smaller one, and marks its rows as a {@code FULL}
+   * join does. When they are over the cap, the other side is built, as if the planner had chosen it, and the rows that were read are the
+   * first ones that probe it. So for that time the join holds at most twice the cap.
+   */
+  private Iterator<Object[]> hashJoinBuildingPreserved(final BuildMemory memory, final List<JoinKeys> wanted) {
+    final Map<Object, List<Tracked>> table = new HashMap<>();
+    final List<Tracked> all = new ArrayList<>();
+    final Iterator<Object[]> preserved = (buildLeft ? left : right).open(wantedOf(wanted, buildLeft));
+    final Object[] over = buildTracked(preserved, memory, table, all);
+    if (over == null)
+      return probeTracked(table, all, openProbed(table.keySet(), wanted));
+    table.clear();
+    return new JoinSource(strategy, type, left, right, keys, residual, !buildLeft, probe, traversal, capBytes, header, rightLines, support,
+        warning, estimatedRows, List.of(), merges, files, tried).probeWith(concatenated(drained(all), over, preserved));
+  }
+
+  /** An outer join that builds the side it does not preserve, for rows of the other side that are read already. */
+  private Iterator<Object[]> probeWith(final Iterator<Object[]> preserved) {
+    final BuildMemory memory = new BuildMemory(capBytes);
+    final Map<Object, List<Object[]>> table = new HashMap<>();
+    final Iterator<Object[]> input = (buildLeft ? left : right).open();
+    final Object[] over = build(input, buildLeft, memory, table);
+    if (over != null)
+      return partitioned(drained(table), over, input, memory, () -> preserved);
+    return buildLeft ? probeWithRight(table, preserved) : probeWithLeft(table, preserved);
   }
 
   /** Reads a build side that the join preserves; the row that does not fit the cap, or {@code null} when all fit. */
@@ -566,18 +591,20 @@ public final class JoinSource implements RelationSource {
       final Iterator<Object[]> probing) {
     final boolean buildsLeft = buildLeft;
     return new Expanding() {
-      private boolean flushed;
+      /** The next row of the build side to come out, or not, when the probe side is over. */
+      private int next;
 
       @Override
       boolean produce(final ArrayDeque<Object[]> out) {
         if (!probing.hasNext()) {
-          if (flushed)
-            return false;
-          flushed = true;
-          for (final Tracked tracked : all)
-            if (!tracked.matched)
+          while (next < all.size()) {
+            final Tracked tracked = all.get(next++);
+            if (!tracked.matched) {
               out.add(buildsLeft ? pad(tracked.row) : padLeft(tracked.row));
-          return !out.isEmpty();
+              return true;
+            }
+          }
+          return false;
         }
         final Object[] p = probing.next();
         boolean matched = false;
@@ -764,11 +791,10 @@ public final class JoinSource implements RelationSource {
    * files is joined alone.
    *
    * <p>The planner picks the build side by the size of the tables, and cannot see how few rows a condition leaves of the other one
-   * (fork issue #758). So an {@code INNER} join, and an outer one that builds on the side it preserves, reads the other side into memory
-   * before it writes a row of it, and keeps that one when it fits. The rows of the build side that are in memory stay there until this
-   * is known, so for that time the join holds at most twice the cap. While the other side runs joins of its own, that is one cap, as for
-   * a build side that fits. The rest of the build side is in files by then: a scan of it that was left in part read would keep its
-   * workers from the scan of the other side.
+   * (fork issue #758). So an {@code INNER} join reads the other side into memory before it writes a row of it, and keeps that one when
+   * it fits. The rows of the build side that are in memory stay there until this is known, so for that time the join holds at most twice
+   * the cap. While the other side runs joins of its own, that is one cap, as for a build side that fits. The rest of the build side is in files by then: a scan of it that was left in part read would keep its workers from the
+   * scan of the other side.
    *
    * @throws PostgreSQLEvaluationException {@code 53200} when the statement may not write
    */
@@ -777,7 +803,7 @@ public final class JoinSource implements RelationSource {
     if (files == null || !files.enabled())
       memory.refuse();
     final Partitioned join = new Partitioned(memory);
-    if (keepsProbed) {
+    if (type != TableReference.JoinType.INNER) {
       join.split(concatenated(kept, over, rest), probed, 0, memory);
       return join;
     }
@@ -791,20 +817,17 @@ public final class JoinSource implements RelationSource {
       join.writeProbe(built, () -> concatenated(drained(table), overToo, input), 0, memory);
       return join;
     }
-    final RowFile[] all = Arrays.copyOf(built, PARTITIONS + 1);
-    all[PARTITIONS] = join.keyless;
-    final boolean empty = table.isEmpty() && !keepsBuilt;
-    for (final RowFile file : all)
+    for (final RowFile file : built)
       if (file != null)
-        if (empty)
+        if (table.isEmpty())
           file.close();
         else
           // an error of the last write is raised before the first row of the answer
           file.finish();
-    if (empty)
+    if (table.isEmpty())
       return Collections.emptyIterator();
-    final Iterator<Object[]> rows = concatenated(kept, null, rowsOf(all));
-    return buildLeft ? probeWithLeft(table, rows) : probeWithRight(table, rows);
+    final Iterator<Object[]> all = concatenated(kept, null, rowsOf(built));
+    return buildLeft ? probeWithLeft(table, all) : probeWithRight(table, all);
   }
 
   /** The rows of the files, one file after the other, each closed when it is read. */
@@ -912,7 +935,7 @@ public final class JoinSource implements RelationSource {
   private final class Partitioned extends Expanding {
     private final ArrayDeque<Pair> pending = new ArrayDeque<>();
     private final int              bufferSize;
-    /** The build rows with a {@code NULL} key of a join that preserves them, which match nothing: they come out last, padded. */
+    /** The build rows of a {@code FULL} join with a {@code NULL} key, which match nothing: they come out last, padded. */
     private RowFile                keyless;
     /** The rows of the pair that is being joined. */
     private Iterator<Object[]>     current;
@@ -935,8 +958,8 @@ public final class JoinSource implements RelationSource {
         final Object[] row = buildRows.next();
         final Object key = keyOf(row, buildLeft);
         if (key == null) {
-          // only a join that preserves this side keeps such a row, and only before the first split
-          if (keepsBuilt) {
+          // only a FULL join keeps such a row, and only before the first split
+          if (type == TableReference.JoinType.FULL) {
             if (keyless == null)
               keyless = new RowFile(files, bufferSize);
             write(keyless, row, memory);
@@ -979,7 +1002,7 @@ public final class JoinSource implements RelationSource {
       for (int i = PARTITIONS - 1; i >= 0; i--) {
         if (probes[i] != null)
           probes[i].finish();
-        if (probes[i] != null || built[i] != null && keepsBuilt)
+        if (probes[i] != null || built[i] != null && type == TableReference.JoinType.FULL)
           pending.addFirst(new Pair(built[i], probes[i], splits));
         else if (built[i] != null)
           built[i].close();
@@ -1001,7 +1024,7 @@ public final class JoinSource implements RelationSource {
       final Object[] over;
       final Iterator<Object[]> kept;
       final boolean oneKey;
-      if (keepsBuilt) {
+      if (type == TableReference.JoinType.FULL) {
         final Map<Object, List<Tracked>> table = new HashMap<>();
         final List<Tracked> all = new ArrayList<>();
         over = buildTracked(input, memory, table, all);

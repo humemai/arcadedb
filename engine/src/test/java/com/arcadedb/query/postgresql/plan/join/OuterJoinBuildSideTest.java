@@ -18,7 +18,6 @@
  */
 package com.arcadedb.query.postgresql.plan.join;
 
-import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.query.postgresql.eval.Parameters;
 import com.arcadedb.query.postgresql.eval.TemporaryFiles;
@@ -106,11 +105,11 @@ class OuterJoinBuildSideTest extends TestHelper {
   }
 
   /**
-   * The small side is over the cap and the large one is not: that one is kept instead. All rows of the small side
-   * have one key, which no split makes smaller.
+   * The small side is over the cap: the join builds on the other side, as if it had been planned so. No file is needed when that one fits.
+   * All rows of the small side have one key, so the files of a join that kept it could not be split.
    */
   @Test
-  void aSmallSideOverTheCapIsNotKept() {
+  void aSmallSideOverTheCap() {
     database.transaction(() -> {
       database.command("postgresql", "CREATE TABLE wide (id integer, k integer, t text)").close();
       database.command("postgresql", "INSERT INTO wide SELECT g, CASE WHEN g % 10 = 0 THEN NULL ELSE 7 END, repeat('x', 20000) "
@@ -119,32 +118,25 @@ class OuterJoinBuildSideTest extends TestHelper {
     for (final String from : new String[] { "wide LEFT JOIN big", "big RIGHT JOIN wide" }) {
       final String sql = "SELECT count(*), count(big.id), sum(length(wide.t)) FROM " + from + " ON wide.k = big.";
       assertThat(build(sql + "id")).isEqualTo("wide");
-      assertThat(rows(sql + "id", 40_000_000, true)).containsExactly("[1500, 1350, 30000000]");
-      assertThat(rows(sql + "k", 40_000_000, true)).containsExactly("[1500, 0, 30000000]");
+      for (final long cap : new long[] { 40_000_000, 4_000_000 }) {
+        final boolean writes = cap < 10_000_000;
+        assertThat(rows(sql + "id", cap, writes)).containsExactly("[1500, 1350, 30000000]");
+        assertThat(rows(sql + "k", cap, writes)).containsExactly("[1500, 0, 30000000]");
+      }
     }
   }
 
-  /** Without files the join could not go back to the other side. */
+  /** The planner takes a subquery for 1,000 rows. */
   @Test
-  void aStatementThatMayNotWriteBuildsTheSideItDoesNotPreserve() {
-    final String sql = "SELECT 1 FROM few LEFT JOIN big ON few.k = big.k";
-    final long limit = database.getConfiguration().getValueAsLong(GlobalConfiguration.POSTGRESQL_TEMPORARY_FILE_LIMIT);
-    database.getConfiguration().setValue(GlobalConfiguration.POSTGRESQL_TEMPORARY_FILE_LIMIT, 0L);
-    try {
-      assertThat(build(sql)).isEqualTo("big");
-    } finally {
-      database.getConfiguration().setValue(GlobalConfiguration.POSTGRESQL_TEMPORARY_FILE_LIMIT, limit);
+  void anEstimateThatIsTooLow() {
+    for (final String join : new String[] { "q LEFT JOIN big ON q.k = big.k", "big RIGHT JOIN q ON q.k = big.k" }) {
+      final String sql = "SELECT count(*), count(big.id), sum(q.id) FROM " + join.replace("q ", "(SELECT * FROM big OFFSET 0) q ");
+      assertThat(build(sql)).isEqualTo("q");
+      // 59,400 rows of big have a key, and each finds the two rows with that key; 600 have none
+      final String expected = "[119400, 118800, 3581969400]";
+      assertThat(rows(sql, LARGE, false)).containsExactly(expected);
+      assertThat(rows(sql, 1_000_000, true)).containsExactly(expected);
     }
-    assertThat(build(sql)).isEqualTo("few");
-  }
-
-  /** What a subquery or another join gives is not counted, and could be far more than the table on the other side. */
-  @Test
-  void onlyATableIsKeptForItsSize() {
-    final String q = "(SELECT * FROM few OFFSET 0) q";
-    assertThat(build("SELECT 1 FROM " + q + " LEFT JOIN big ON q.k = big.k")).isEqualTo("big");
-    assertThat(build("SELECT 1 FROM big RIGHT JOIN " + q + " ON q.k = big.k")).isEqualTo("big");
-    assertThat(build("SELECT 1 FROM few LEFT JOIN big ON few.k = big.k LEFT JOIN big b ON b.k = few.n")).isEqualTo("b");
   }
 
   /** A join above that tells which keys it has: the preserved side alone may leave out the rows that have none of them. */
