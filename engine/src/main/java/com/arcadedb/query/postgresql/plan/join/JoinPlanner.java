@@ -89,8 +89,8 @@ import java.util.function.Supplier;
  * single-table plan either, because the index of a type covers its own buckets only, so such a join takes the hash join.</li>
  * <li>{@code HASH JOIN} otherwise. The build side is the right input of a {@code LEFT} join (the left side is kept in full and
  * has to be probed), and for an {@code INNER} join the input with the smaller estimated row count. The build side is kept in
- * memory under the cap of {@link BuildMemory}; over it both inputs go to temporary files and are joined in parts
- * ({@link JoinSource}).</li>
+ * memory under the cap of {@link BuildMemory}; over it an {@code INNER} join keeps the other input when that one
+ * fits, and else both inputs go to temporary files and are joined in parts ({@link JoinSource}).</li>
  * </ul>
  * The row estimates use the type counts of the schema API and nothing else: a pushed condition divides the estimate by four and
  * an index lookup by ten, constants and not statistics.
