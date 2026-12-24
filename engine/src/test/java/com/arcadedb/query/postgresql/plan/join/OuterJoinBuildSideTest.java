@@ -126,17 +126,13 @@ class OuterJoinBuildSideTest extends TestHelper {
     }
   }
 
-  /** The planner takes a subquery for 1,000 rows. */
+  /** What a subquery or another join gives is not counted, and could be far more than the table on the other side. */
   @Test
-  void anEstimateThatIsTooLow() {
-    for (final String join : new String[] { "q LEFT JOIN big ON q.k = big.k", "big RIGHT JOIN q ON q.k = big.k" }) {
-      final String sql = "SELECT count(*), count(big.id), sum(q.id) FROM " + join.replace("q ", "(SELECT * FROM big OFFSET 0) q ");
-      assertThat(build(sql)).isEqualTo("q");
-      // 59,400 rows of big have a key, and each finds the two rows with that key; 600 have none
-      final String expected = "[119400, 118800, 3581969400]";
-      assertThat(rows(sql, LARGE, false)).containsExactly(expected);
-      assertThat(rows(sql, 1_000_000, true)).containsExactly(expected);
-    }
+  void onlyATableIsKeptForItsSize() {
+    final String q = "(SELECT * FROM few OFFSET 0) q";
+    assertThat(build("SELECT 1 FROM " + q + " LEFT JOIN big ON q.k = big.k")).isEqualTo("big");
+    assertThat(build("SELECT 1 FROM big RIGHT JOIN " + q + " ON q.k = big.k")).isEqualTo("big");
+    assertThat(build("SELECT 1 FROM few LEFT JOIN big ON few.k = big.k LEFT JOIN big b ON b.k = few.n")).isEqualTo("b");
   }
 
   /** A join above that tells which keys it has: the preserved side alone may leave out the rows that have none of them. */

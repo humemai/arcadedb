@@ -57,7 +57,7 @@ import java.util.stream.IntStream;
  * rows that matches, the left row followed by the right row. {@code INNER} keeps the matching pairs; {@code LEFT} also keeps
  * every left row that has no partner, with {@code NULL} in the right columns; {@code RIGHT} keeps every right row that has no
  * partner, with {@code NULL} in the left columns; {@code FULL} keeps both. A {@code RIGHT} join is the mirror of {@code LEFT}: it
- * builds the left input and probes with the right one. A {@code FULL} join, and a {@code LEFT} or {@code RIGHT} one that builds on the
+ * builds the left input and probes with the right one, unless the planner chose the other side. A {@code FULL} join, and a {@code LEFT} or {@code RIGHT} one that builds on the
  * side it preserves, marks each row of its build side that a probe row matched, and after the probe side ends it gives the rows that
  * were not marked (a hash join), or does the same over the right rows it holds (a nested loop). Neither is an index nested loop or a walk, which read the right input for each left row.
  *

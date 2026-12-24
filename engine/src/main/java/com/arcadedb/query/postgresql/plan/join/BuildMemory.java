@@ -37,7 +37,8 @@ import java.util.Map;
  *
  * <p>A hash join whose build side is over the cap writes both inputs to temporary files by the hash of the key and joins them
  * in parts (fork issue #699, {@link JoinSource}). An {@code INNER} join reads up to a cap of its other input into memory first, so that
- * it holds up to twice the cap for that time, and keeps it when it fits (fork issue #758). It is refused only when it may not write (the limit of
+ * it holds up to twice the cap for that time, and keeps it when it fits (fork issue #758). So does an outer join that began with the
+ * side it preserves. It is refused only when it may not write (the limit of
  * {@code arcadedb.postgresql.temporaryFileLimit} is 0, or the data is encrypted), when a row holds a value the file cannot
  * keep, or when the rows of one key alone are over the cap. A {@code GROUP BY} writes files in the same way, and so do a
  * derived table, a {@code WITH} query, and a set operation ({@link RowStore}), and {@code DISTINCT}, {@code DISTINCT ON},
