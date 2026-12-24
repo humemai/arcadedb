@@ -1142,7 +1142,7 @@ public final class JoinPlanner {
     final List<Expression> expressions = new ArrayList<>();
     final Set<String> relations = new LinkedHashSet<>();
     for (final Conjunct term : terms) {
-      conditions.add(compiler.compileFilter(term.expression(), "WHERE"));
+      conditions.add(filterOf(term, compiler));
       expressions.add(term.expression());
       relations.addAll(term.relations());
     }
@@ -1162,7 +1162,7 @@ public final class JoinPlanner {
         final Evaluable condition = conditions.get(i);
         before &= condition instanceof SemiJoin || condition.isPure();
         if (before && !(condition instanceof SemiJoin))
-          scanned.add(apart.compileFilter(expressions.get(i), "WHERE"));
+          scanned.add(filterOf(terms.get(i), apart));
         else
           rest.add(condition);
       }
@@ -1171,6 +1171,11 @@ public final class JoinPlanner {
             table.withScanFilter(allOf(scanned), asked.usedColumns()), rest.isEmpty() ? null : allOf(rest));
     }
     return new FilteredSource(source, allOf(conditions), named, expressions, rows);
+  }
+
+  private static Evaluable filterOf(final Conjunct term, final ExpressionCompiler compiler) {
+    final Evaluable condition = compiler.compileFilter(term.expression(), "WHERE");
+    return term.derived() ? new DerivedFilter(condition) : condition;
   }
 
   // ---- one join ----
