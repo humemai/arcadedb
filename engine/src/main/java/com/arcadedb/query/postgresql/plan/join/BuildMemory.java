@@ -40,7 +40,8 @@ import java.util.Map;
  * {@code arcadedb.postgresql.temporaryFileLimit} is 0, or the data is encrypted), when a row holds a value the file cannot
  * keep, or when the rows of one key alone are over the cap. A {@code GROUP BY} writes files in the same way, and so do a
  * derived table, a {@code WITH} query, and a set operation ({@link RowStore}), and {@code DISTINCT}, {@code DISTINCT ON},
- * {@code ORDER BY}, and the window functions where one of those reads their rows. A nested loop join, a subquery, and a recursive
+ * {@code ORDER BY}, and the window functions where one of those reads their rows, and the groups of a correlated aggregate that is
+ * computed for all keys at once (fork issue #731). A nested loop join, a subquery, and a recursive
  * query do not spill to disk: over the cap they are refused, the way PostgreSQL refuses when it has no memory left. An answer that
  * was read back from files, and one partition of a window whose functions need all of it, is kept in memory up to
  * {@link #ofAnswer}.

@@ -1314,13 +1314,15 @@ public class SelectPlanner {
 
   /**
    * A correlated subquery that gives one row of aggregates and reads the outer query only in {@code inner = outer} terms of its
-   * {@code WHERE} clause, computed once for all keys: {@code GROUP BY} the inner sides, kept in a map (fork issue #717).
+   * {@code WHERE} clause, computed once for all keys: {@code GROUP BY} the inner sides, kept in a {@link GroupStore}: in memory,
+   * or in a temporary file when they do not fit (fork issues #717 and #731).
    *
    * <p>It starts as one run for each key, which an index on the key makes cheap. When those runs have read as many records as the
    * tables of the subquery hold, the groups are computed, so that the work is never much more than twice that of the better of the
    * two ways, and no estimate of the number of keys is needed. Whatever stops the groups from being computed (an error in a group
-   * that no row asks for, more bytes than the cap, more than {@link #GROUP_BUDGET_PASSES} passes of work) leaves the runs for
-   * each key, which raise what PostgreSQL raises. A statement that is stopped or out of time is not run any further.
+   * that no row asks for, more bytes than the cap where no file can be written, more than {@link #GROUP_BUDGET_PASSES} passes of
+   * work) leaves the runs for each key, which raise what PostgreSQL raises. A statement that is stopped or out of time is not run
+   * any further.
    *
    * <p>Only a {@code FROM} clause of tables is taken: what a view, a {@code WITH} query or a derived table calls is not looked at
    * here. Not in a statement that writes, whose rows change while it runs.
@@ -1336,7 +1338,7 @@ public class SelectPlanner {
     /** Whether the groups were given up: the subquery has another shape, or they could not be computed. */
     private boolean                  never;
     private KeyPairs                 keys;
-    private Map<List<Object>, List<Object[]>> groups;
+    private GroupStore               groups;
     private SelectStatement          noInput;
     private List<Object[]>           emptyAnswer;
 
@@ -1347,7 +1349,7 @@ public class SelectPlanner {
     }
 
     void forget() {
-      groups = null;
+      drop();
       emptyAnswer = null;
       never = false;
       pass = -1;
@@ -1395,8 +1397,16 @@ public class SelectPlanner {
           throw e;
         // the run for this key raises it, if PostgreSQL raises it
         never = true;
-        groups = null;
+        drop();
         return null;
+      }
+    }
+
+    /** Lets go of the groups and of the file they are in. */
+    private void drop() {
+      if (groups != null) {
+        groups.close();
+        groups = null;
       }
     }
 
@@ -1516,25 +1526,28 @@ public class SelectPlanner {
           return;
         }
 
-      final BuildMemory memory = groupMemory();
-      final Map<List<Object>, List<Object[]>> loaded = new HashMap<>();
-      plan.forEachRow(groupMemory(), row -> {
-        final List<Object> key = new ArrayList<>(count);
-        for (int i = 0; i < count; i++) {
-          // the group of the NULL key: no row is equal to it
-          if (row[i] == null)
-            return;
-          key.add(keys.innerToCommon().get(i).apply(row[i]));
-        }
-        memory.charge(row);
+      final GroupStore loaded = new GroupStore(parameters.temporaryFiles(), groupMemory(), count);
+      try {
+        plan.forEachRow(groupMemory(), row -> {
+          final List<Object> key = new ArrayList<>(count);
+          for (int i = 0; i < count; i++) {
+            // the group of the NULL key: no row is equal to it
+            if (row[i] == null)
+              return;
+            key.add(keys.innerToCommon().get(i).apply(row[i]));
+          }
+          loaded.add(key, row);
+        });
         // two groups that the common type makes one (bigint keys compared as double precision) have no aggregate here
-        if (loaded.put(key, Collections.singletonList(Arrays.copyOfRange(row, count, row.length))) != null)
+        if (loaded.finish()) {
+          noInput = new SelectStatement(select.position(), false, List.of(), select.items(), select.from(),
+              new Expression.BooleanLiteral(select.position(), false), List.of(), null, List.of(), null, null);
+          groups = loaded;
+        } else
           never = true;
-      });
-      if (!never) {
-        noInput = new SelectStatement(select.position(), false, List.of(), select.items(), select.from(),
-            new Expression.BooleanLiteral(select.position(), false), List.of(), null, List.of(), null, null);
-        groups = loaded;
+      } finally {
+        if (groups != loaded)
+          loaded.close();
       }
     }
 
@@ -1551,7 +1564,8 @@ public class SelectPlanner {
     }
 
     private BuildMemory groupMemory() {
-      return new BuildMemory(joinMemoryCap, "a correlated subquery", "the answers of all keys are kept in memory");
+      return new BuildMemory(joinMemoryCap, "a correlated subquery", "the answers of all keys are kept in memory, or in temporary "
+          + "files when arcadedb.postgresql.temporaryFileLimit is not 0 and the data is not encrypted");
     }
 
     /** The answer for a key with no rows: that of the select list over no rows, computed once. */
