@@ -185,6 +185,9 @@ public final class WritePlanner {
   }
 
   public WritePlan plan(final WriteStatement statement) {
+    // a write behind a WITH marks its target when it is planned itself
+    if (!(statement instanceof WithWriteStatement))
+      selectPlanner.markTarget(statement.table());
     if (statement instanceof InsertStatement insert) {
       final Table table = resolveTable(insert.table(), "INSERT");
       final String written = insert.table().name().get(insert.table().name().size() - 1).value();

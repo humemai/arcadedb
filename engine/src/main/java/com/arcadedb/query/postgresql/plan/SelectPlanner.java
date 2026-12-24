@@ -27,6 +27,7 @@ import com.arcadedb.query.postgresql.PostgreSQLCatalogException;
 import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
 import com.arcadedb.query.postgresql.PostgreSQLReferenceException;
 import com.arcadedb.query.postgresql.PostgreSQLSyntaxException;
+import com.arcadedb.query.postgresql.ast.DeleteStatement;
 import com.arcadedb.query.postgresql.ast.Expression;
 import com.arcadedb.query.postgresql.ast.Name;
 import com.arcadedb.query.postgresql.ast.SelectItem;
@@ -128,6 +129,8 @@ public class SelectPlanner {
   /** The names of a {@code WITH} and the tables that the planning of one part resolved, a table once for each time it is read. */
   static final class Reads {
     final Set<String>  ctes   = new HashSet<>();
+    /** The references that name the target of a write, by identity. */
+    final Set<TableReference.Table> targets = Collections.newSetFromMap(new IdentityHashMap<>());
     final List<String> tables = new ArrayList<>();
     /** The views that were read (fork issue #491), a view once for each time it is read. */
     final List<String> views  = new ArrayList<>();
@@ -215,6 +218,11 @@ public class SelectPlanner {
   public SelectPlanner scanningInParallel(final TableScans statementScans) {
     this.scans = statementScans;
     return this;
+  }
+
+  /** Says that this reference names the table that a write changes: joined to its sources, it is still that table. */
+  void markTarget(final TableReference.Table reference) {
+    reads.targets.add(reference);
   }
 
   /** Says that the statement of this planner writes, so its rows can change between two reads of a subquery of it. */
@@ -332,8 +340,8 @@ public class SelectPlanner {
    * to tables and to each other.
    */
   protected RelationSource planRelation(final TableReference.Table reference) {
-    // a name that a WITH defines hides a table of that name
-    if (reference.name().size() == 1) {
+    // a name that a WITH defines hides a table of that name, never from the write whose target it is (fork issue #719)
+    if (reference.name().size() == 1 && !reads.targets.contains(reference)) {
       final Cte cte = ctes.get(reference.name().get(0).value());
       if (cte != null) {
         if (cte.plan() instanceof DataModifyingWith.Write write && write.columns().isEmpty())
@@ -1862,8 +1870,10 @@ public class SelectPlanner {
     final List<Name> target = statement.table().name();
     final Table table = target.size() == 1 ? catalog.table(identifier(target.get(0)))
         : catalog.table(identifier(target.get(0)), identifier(target.get(1)));
-    // UPDATE ... FROM reads its target as the first item of a join: that read is the write's own, not a read of the table
-    if (statement instanceof UpdateStatement update && !update.from().isEmpty())
+    // UPDATE ... FROM and DELETE ... USING read their target as the first item of a join: that read is the write's own, not a read
+    // of the table
+    if (statement instanceof UpdateStatement update && !update.from().isEmpty()
+        || statement instanceof DeleteStatement delete && !delete.using().isEmpty())
       recorded.tables.remove(table.name());
     return new DataModifyingWith.Write(name, plan, table.name());
   }
@@ -3104,7 +3114,6 @@ public class SelectPlanner {
 
   // ---- ORDER BY, LIMIT and names ----
 
-  /** The output column a key of {@code clause} names by position or by output name, {@code -1} for neither. */
   /**
    * An output that is sorted by or compared for {@code DISTINCT} needs a type before the column of an {@code INSERT}
    * is looked at: an {@code unknown} one is {@code text} then, as in PostgreSQL.
@@ -3124,6 +3133,7 @@ public class SelectPlanner {
         outputs.set(position, compiler.resolveOutput(outputs.get(position)));
   }
 
+  /** The output column a key of {@code clause} names by position or by output name, {@code -1} for neither. */
   private static int outputIndex(final Expression expression, final List<String> names, final String clause) {
     if (expression instanceof Expression.IntegerLiteral position) {
       final int index = position.value().bitLength() > 31 ? 0 : position.value().intValue();

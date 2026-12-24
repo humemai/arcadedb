@@ -152,4 +152,18 @@ class PostgresCommandTagTest {
     assertThat(classNames.size()).as("no class read from the engine's class root " + root).isGreaterThan(1000);
     return statements;
   }
+
+  /** The tag of the {@code postgresql} language is read off the text: a write behind a {@code WITH} is that write (fork issue #719). */
+  @Test
+  void aWriteBehindAWithIsTaggedAsTheWrite() {
+    for (final String with : List.of("WITH w AS (SELECT 1) ", "/* a */ with\nw AS (SELECT 1) ", "WITH/* a */w AS (SELECT 1) ",
+        "WITH\"w\" AS (SELECT 1) ", "WITH w (a) AS (SELECT ') select'), v AS MATERIALIZED (SELECT 2) ")) {
+      assertThat(PostgresLanguageAnswer.commandTag(with + "INSERT INTO t SELECT * FROM w", 2)).as(with).isEqualTo("INSERT 0 2");
+      assertThat(PostgresLanguageAnswer.commandTag(with + "UPDATE t SET a = 1", 2)).as(with).isEqualTo("UPDATE 2");
+      assertThat(PostgresLanguageAnswer.commandTag(with + "DELETE FROM t", 2)).as(with).isEqualTo("DELETE 2");
+      assertThat(PostgresLanguageAnswer.commandTag(with + "MERGE INTO t USING w ON TRUE WHEN MATCHED THEN DELETE", 2)).as(with)
+          .isEqualTo("MERGE 2");
+      assertThat(PostgresLanguageAnswer.commandTag(with + "SELECT * FROM w", 2)).as(with).isEqualTo("SELECT 2");
+    }
+  }
 }

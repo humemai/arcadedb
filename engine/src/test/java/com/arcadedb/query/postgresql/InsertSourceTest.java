@@ -22,6 +22,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.query.OperationType;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -224,6 +225,69 @@ class InsertSourceTest {
   }
 
   @Test
+  void theOperationsOfAStatementAreThoseOfEveryWriteOfIt() {
+    final SoftAssertions softly = new SoftAssertions();
+    operations(softly, "INSERT INTO t VALUES (1)", OperationType.CREATE);
+    operations(softly, "INSERT INTO d (id) VALUES (1) ON CONFLICT DO NOTHING", OperationType.CREATE);
+    operations(softly, "INSERT INTO d (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET c = 1", OperationType.CREATE, OperationType.UPDATE);
+    operations(softly, "WITH d AS (DELETE FROM t RETURNING *) INSERT INTO u SELECT * FROM d", OperationType.CREATE,
+        OperationType.DELETE);
+    operations(softly, "WITH d AS (DELETE FROM t RETURNING a), i AS (INSERT INTO u VALUES (1) RETURNING a) UPDATE t SET a = 1",
+        OperationType.CREATE, OperationType.UPDATE, OperationType.DELETE);
+    operations(softly, "WITH i AS (INSERT INTO u VALUES (1) RETURNING a), d AS (DELETE FROM t RETURNING a) SELECT * FROM i",
+        OperationType.CREATE, OperationType.DELETE);
+    operations(softly, "WITH q AS (SELECT 1) DELETE FROM t", OperationType.DELETE);
+    operations(softly, "MERGE INTO t USING u ON t.a = u.a WHEN NOT MATCHED THEN INSERT VALUES (u.a)", OperationType.CREATE);
+    operations(softly, "MERGE INTO t USING u ON t.a = u.a WHEN MATCHED THEN DELETE", OperationType.DELETE);
+    operations(softly, "MERGE INTO t USING u ON t.a = u.a WHEN MATCHED AND u.a = 1 THEN DELETE WHEN MATCHED THEN UPDATE SET a = 2"
+        + " WHEN NOT MATCHED THEN INSERT VALUES (u.a)", OperationType.CREATE, OperationType.UPDATE, OperationType.DELETE);
+    // a MERGE that only does nothing is still not a read
+    operations(softly, "MERGE INTO t USING u ON t.a = u.a WHEN MATCHED THEN DO NOTHING", OperationType.UPDATE);
+    softly.assertAll();
+  }
+
+  @Test
+  void theTargetOfAWriteIsATableWhateverTheWithNames() {
+    run("INSERT INTO t VALUES (1), (2), (3)");
+    run("INSERT INTO u VALUES (1), (2)");
+    final SoftAssertions softly = new SoftAssertions();
+    check(softly, "WITH t AS (SELECT 1 AS x) UPDATE t SET a = 20 FROM u WHERE t.a = u.a AND u.a = 1 RETURNING t.a", "[20]");
+    check(softly, "WITH t AS (SELECT 1 AS x) DELETE FROM t USING u WHERE t.a = u.a RETURNING t.a", "[2]");
+    check(softly, "WITH t AS (SELECT 3 AS x) MERGE INTO t USING u ON t.a = u.a WHEN NOT MATCHED THEN INSERT VALUES (u.a)", "2");
+    check(softly, "SELECT a FROM t ORDER BY a", "[1][2][3][20]");
+    // a column of the WITH query that has the name of the record id is not the record id of the target
+    check(softly, "WITH t AS (SELECT 'no' AS rid, 1 AS a) UPDATE t SET a = t.a + 100 FROM u WHERE t.a = u.a AND u.a = 1"
+        + " RETURNING t.a", "[101]");
+    check(softly, "WITH t AS (SELECT 'no' AS rid, 2 AS a) DELETE FROM t USING u WHERE t.a = u.a RETURNING t.a", "[2]");
+    check(softly, "WITH t AS (SELECT 7 AS a) UPDATE t SET a = a + 1 WHERE a = 3 RETURNING a", "[4]");
+    // everywhere else the name is the WITH query
+    check(softly, "WITH t AS (SELECT 7 AS a) UPDATE t SET a = (SELECT a FROM t) WHERE t.a = 4 RETURNING a", "[7]");
+    check(softly, "WITH t AS (SELECT 7 AS a) INSERT INTO t SELECT a FROM t RETURNING a", "[7]");
+    check(softly, "WITH t AS (SELECT 7 AS a) DELETE FROM t WHERE a IN (SELECT a FROM t) RETURNING a", "[7][7]");
+    check(softly, "WITH t AS (SELECT 101 AS a) MERGE INTO t USING t AS s ON t.a = s.a WHEN MATCHED THEN UPDATE SET a = 41", "1");
+    check(softly, "SELECT a FROM t ORDER BY a", "[41]");
+    softly.assertAll();
+  }
+
+  @Test
+  void aDeleteUsingBehindAnInsertInTheWithLeavesTheInsertedRows() {
+    run("INSERT INTO t VALUES (1), (2)");
+    run("INSERT INTO u VALUES (1), (5)");
+    final SoftAssertions softly = new SoftAssertions();
+    check(softly, "WITH w AS (INSERT INTO t VALUES (5) RETURNING a) DELETE FROM t USING u WHERE t.a = u.a RETURNING t.a", "[1]");
+    check(softly, "SELECT a FROM t ORDER BY a", "[2][5]");
+    check(softly, "WITH w AS (INSERT INTO t VALUES (2), (6) RETURNING a) DELETE FROM t USING w WHERE t.a = w.a RETURNING t.a", "[2]");
+    check(softly, "SELECT a FROM t ORDER BY a", "[2][5][6]");
+    // a second read of the table stays refused, as does a MERGE, which reads it
+    check(softly, "WITH w AS (INSERT INTO t VALUES (7) RETURNING a) DELETE FROM t USING u WHERE t.a = u.a"
+        + " AND EXISTS (SELECT 1 FROM t WHERE a = 7)", "0A000");
+    check(softly, "WITH w AS (INSERT INTO t VALUES (7) RETURNING a) DELETE FROM t USING t AS s WHERE t.a = s.a", "0A000");
+    check(softly, "WITH w AS (INSERT INTO t VALUES (7) RETURNING a) MERGE INTO t USING u ON t.a = u.a WHEN MATCHED THEN DELETE",
+        "0A000");
+    softly.assertAll();
+  }
+
+  @Test
   void parametersTakeTheTypesPostgreSQLGivesThem() {
     final SoftAssertions softly = new SoftAssertions();
     for (final String statement : List.of("INSERT INTO t SELECT $1", "INSERT INTO t SELECT $1 UNION ALL SELECT 2",
@@ -271,6 +335,10 @@ class InsertSourceTest {
 
   private void check(final SoftAssertions softly, final String statement, final String expected) {
     softly.assertThat(answer(statement)).as(statement).isEqualTo(expected);
+  }
+
+  private void operations(final SoftAssertions softly, final String statement, final OperationType... expected) {
+    softly.assertThat(engine().analyze(statement).getOperationTypes()).as(statement).containsExactlyInAnyOrder(expected);
   }
 
   private void run(final String statement) {

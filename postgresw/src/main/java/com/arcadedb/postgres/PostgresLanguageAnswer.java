@@ -385,8 +385,9 @@ final class PostgresLanguageAnswer {
    */
   static String commandTag(final String text, final long count) {
     String words = PostgresCommandTag.leadingWords(text);
-    // a write behind a WITH is tagged as the write it is (fork issue #719)
-    if (words.startsWith("WITH "))
+    // a write behind a WITH is tagged as the write it is (fork issue #719). A comment or a quoted name may follow WITH with no
+    // space, so the lexer says whether the first token is that word
+    if (words.startsWith("WITH"))
       words = StatementParser.keywordAfterWith(text);
     if (words.startsWith("INSERT ") || words.equals("INSERT"))
       return "INSERT 0 " + count;

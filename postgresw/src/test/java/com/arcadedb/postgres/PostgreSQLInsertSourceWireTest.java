@@ -32,7 +32,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * An {@code INSERT} from any query and a {@code WITH} in front of a write over the protocol, against PostgreSQL 18 (fork issue
- * #719): the count of the command tag, which the server reads off the text, and the columns that {@code Describe} gives.
+ * #719): the counts of the command tag and the columns that {@code Describe} gives. The driver reports a count for any tag, so the
+ * words of the tag are checked in {@code PostgresCommandTagTest}.
  */
 class PostgreSQLInsertSourceWireTest extends PostgreSQLSideBySideTestBase {
   private static final List<String> WRITES = List.of(//
@@ -44,7 +45,9 @@ class PostgreSQLInsertSourceWireTest extends PostgreSQLSideBySideTestBase {
       "WITH v AS (SELECT 1 AS a), w AS (SELECT a FROM v) UPDATE t SET a = a WHERE a IN (SELECT a FROM w)", //
       "WITH w AS (SELECT 2 AS a) DELETE FROM t WHERE a IN (SELECT a FROM w)", //
       "WITH w AS (SELECT 9 AS a) MERGE INTO t USING w ON t.a = w.a WHEN NOT MATCHED THEN INSERT VALUES (w.a)", //
-      "WITH w AS (DELETE FROM t WHERE a = 9 RETURNING a) INSERT INTO u SELECT a FROM w");
+      "WITH w AS (DELETE FROM t WHERE a = 9 RETURNING a) INSERT INTO u SELECT a FROM w", //
+      "WITH/* note */w AS (SELECT 20 AS a) INSERT INTO t SELECT a FROM w", //
+      "WITH\"w\" AS (SELECT 21 AS a) INSERT INTO t SELECT a FROM \"w\"");
 
   private static final String RETURNING = "INSERT INTO t (a) SELECT ? UNION SELECT 8 ORDER BY 1 RETURNING a AS x";
 

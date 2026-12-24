@@ -75,18 +75,22 @@ public final class StatementParser {
    * a server that has only the text can tell a write behind a {@code WITH} from a query (fork issue #719). It is the first token
    * after a parenthesis of the clause that neither a comma nor the {@code AS} of a column list follows.
    *
-   * @param text a statement that starts with {@code WITH} and has been run, so it is PostgreSQL syntax
+   * @param text a statement that has been run, so it is PostgreSQL syntax
    *
-   * @return the token, or the empty string when there is none
+   * @return the token, or the empty string when the text does not start with {@code WITH}
    */
   public static String keywordAfterWith(final String text) {
     final PostgreSQLLexer lexer = new PostgreSQLLexer(CharStreams.fromString(text));
     lexer.removeErrorListeners();
     int depth = 0;
+    boolean first = true;
     boolean closed = false;
     for (Token token = lexer.nextToken(); token.getType() != Token.EOF; token = lexer.nextToken()) {
       if (token.getChannel() != Token.DEFAULT_CHANNEL)
         continue;
+      if (first && token.getType() != PostgreSQLLexer.WITH)
+        break;
+      first = false;
       if (closed && token.getType() != PostgreSQLLexer.COMMA && token.getType() != PostgreSQLLexer.AS)
         return token.getText().toUpperCase(Locale.ROOT);
       if (token.getType() == PostgreSQLLexer.LPAREN)
