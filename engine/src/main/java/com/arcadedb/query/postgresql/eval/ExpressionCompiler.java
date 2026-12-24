@@ -671,6 +671,9 @@ public final class ExpressionCompiler {
     switch (e.operator()) {
     case NOT: {
       final Evaluable condition = booleanOperand(operand, "NOT");
+      // NOT EXISTS stays a join that a filter can run as a step
+      if (condition instanceof SemiJoin join)
+        return join.negated();
       return new Evaluable.Node(PgType.BOOL, row -> Logic.not((Boolean) condition.eval(row)), condition);
     }
     case MINUS: {
@@ -748,14 +751,14 @@ public final class ExpressionCompiler {
     case OR: {
       final Evaluable left = booleanOperand(compile(e.left()), operator.symbol());
       final Evaluable right = booleanOperand(compile(e.right()), operator.symbol());
-      final boolean and = operator == Expression.BinaryOperator.AND;
+      if (operator == Expression.BinaryOperator.AND)
+        return new Evaluable.And(left, right);
       return new Evaluable.Node(PgType.BOOL, row -> {
         final Boolean a = (Boolean) left.eval(row);
-        // a false AND and a true OR need no right operand
-        if (and ? Boolean.FALSE.equals(a) : Boolean.TRUE.equals(a))
+        // a true OR needs no right operand
+        if (Boolean.TRUE.equals(a))
           return a;
-        final Boolean b = (Boolean) right.eval(row);
-        return and ? Logic.and(a, b) : Logic.or(a, b);
+        return Logic.or(a, (Boolean) right.eval(row));
       }, left, right);
     }
     case EQUAL:

@@ -220,6 +220,11 @@ public final class JoinSource implements RelationSource {
     return traversal;
   }
 
+  /** Whether the right input is read for each left row, by an index or by a walk, and its filter tested row by row. */
+  boolean readsRightByRow() {
+    return probe != null || traversal != null;
+  }
+
   /**
    * The edge entries a traversal took from the adjacency lists of vertices since this source was built, before any condition
    * dropped one: what a test reads to tell the work of a walk from the size of the edge type. Zero for any other strategy.

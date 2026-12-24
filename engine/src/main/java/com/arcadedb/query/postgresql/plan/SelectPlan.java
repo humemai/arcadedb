@@ -30,6 +30,7 @@ import com.arcadedb.query.postgresql.eval.Numbers;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.ValueInput;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
+import com.arcadedb.query.postgresql.eval.SemiJoin;
 import com.arcadedb.query.postgresql.eval.TemporaryFiles;
 import com.arcadedb.query.postgresql.eval.Text;
 import com.arcadedb.query.postgresql.plan.join.BuildMemory;
@@ -157,7 +158,7 @@ public final class SelectPlan implements QueryPlan {
         .filter(key -> Arrays.stream(distinctOn).anyMatch(position -> position == key.position())).toList();
     this.limit = limit;
     this.offset = offset;
-    this.steps = steps;
+    this.steps = SemiJoin.withPlanLines(steps, where);
     this.warnings = List.copyOf(warnings);
   }
 
@@ -526,7 +527,7 @@ public final class SelectPlan implements QueryPlan {
     final WindowStage.Offsets[] offsets = windows == null ? null : windows.readOffsets();
     Iterator<Object[]> rows = source.open();
     if (where != null)
-      rows = filter(rows, where);
+      rows = SemiJoin.filtered(rows, where);
     if (group != null)
       rows = group.groups(rows, having, temporaryFiles);
     if (windows == null)
@@ -555,31 +556,6 @@ public final class SelectPlan implements QueryPlan {
         if (memory != null)
           memory.charge(row);
         return row;
-      }
-    };
-  }
-
-  private static Iterator<Object[]> filter(final Iterator<Object[]> rows, final Evaluable condition) {
-    return new Iterator<>() {
-      private Object[] next;
-
-      @Override
-      public boolean hasNext() {
-        while (next == null && rows.hasNext()) {
-          final Object[] candidate = rows.next();
-          if (Boolean.TRUE.equals(condition.eval(candidate)))
-            next = candidate;
-        }
-        return next != null;
-      }
-
-      @Override
-      public Object[] next() {
-        if (!hasNext())
-          throw new NoSuchElementException();
-        final Object[] result = next;
-        next = null;
-        return result;
       }
     };
   }

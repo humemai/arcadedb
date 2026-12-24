@@ -85,6 +85,13 @@ public final class SplitFiles {
         part.finish();
   }
 
+  /** As {@link TemporaryFiles.TemporaryFile#unkeep()}, for each file. */
+  public void unkeep() {
+    for (final RowFile part : parts)
+      if (part != null)
+        part.unkeep();
+  }
+
   /** Whether a row was written to the file. */
   public boolean has(final int number) {
     return parts[number] != null;

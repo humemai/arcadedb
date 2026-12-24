@@ -425,13 +425,7 @@ public final class JoinPlanner {
   public static Evaluable allOf(final List<Evaluable> conditions) {
     if (conditions.size() == 1)
       return conditions.get(0);
-    final Evaluable[] all = conditions.toArray(new Evaluable[0]);
-    return new Evaluable.Node(PgType.BOOL, row -> {
-      for (final Evaluable condition : all)
-        if (!Boolean.TRUE.equals(condition.eval(row)))
-          return Boolean.FALSE;
-      return Boolean.TRUE;
-    }, all);
+    return new Evaluable.All(conditions.toArray(new Evaluable[0]));
   }
 
   // ---- the tree ----
@@ -862,7 +856,27 @@ public final class JoinPlanner {
           conditionOf(join, placement.matching(), "JOIN/ON"), join.type == TableReference.JoinType.LEFT, join.fields(),
           join.outputs()), placement.above());
     final RelationSource right = withRemaining(join.right, build(join.right, placement.toRight()));
-    return new Built(joinSource(join, left, right, placement.matching()), placement.above());
+    if (join.type != TableReference.JoinType.INNER)
+      return new Built(joinSource(join, left, right, placement.matching()), placement.above());
+    // An EXISTS is applied above an inner join, where it is a step that can write files (fork issue #716): one over both sides
+    // from the start, and one of the right side when the join would test it row by row, as an expression. Both are applied
+    // here, so a term of ON is never lost and never moves above an outer join.
+    final List<Conjunct> matching = new ArrayList<>();
+    final List<Conjunct> lifted = new ArrayList<>();
+    for (final Conjunct term : placement.matching())
+      (Pushdown.isExists(term.expression()) ? lifted : matching).add(term);
+    RelationSource joined = joinSource(join, left, right, matching);
+    if (joined instanceof JoinSource source && source.readsRightByRow()) {
+      final List<Conjunct> pushed = new ArrayList<>();
+      final List<Conjunct> taken = new ArrayList<>();
+      for (final Conjunct term : placement.toRight())
+        (Pushdown.isExists(term.expression()) ? taken : pushed).add(term);
+      if (!taken.isEmpty()) {
+        joined = joinSource(join, left, withRemaining(join.right, build(join.right, pushed)), matching);
+        lifted.addAll(taken);
+      }
+    }
+    return new Built(lifted.isEmpty() ? joined : filtered(join, joined, lifted), placement.above());
   }
 
   /** The terms compiled over the rows of a node, as one condition, {@code null} for no term. */
@@ -1066,7 +1080,8 @@ public final class JoinPlanner {
     // suppliers below keep is names, parsed terms and catalog objects
     final Supplier<String> condition = () -> conditionText(matching);
     final TableReference.JoinType type = join.type;
-    final Supplier<List<String>> rightRead = right.planLines();
+    final Supplier<List<String>> rightRead = right instanceof FilteredSource filtered && (probe != null || traversal != null)
+        ? filtered.planLinesByRow() : right.planLines();
     final Supplier<String> header;
     final Supplier<List<String>> rightLines;
     switch (strategy) {

@@ -80,6 +80,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.function.Function;
 import java.util.function.Supplier;
+import java.util.stream.Stream;
 
 /**
  * Turns a {@code SELECT} of the subset into a {@link SelectPlan}: binds the names, types every expression with the evaluator,
@@ -1220,33 +1221,17 @@ public class SelectPlanner {
         whole = whole == null ? term : new Expression.BinaryOp(select.position(), Expression.BinaryOperator.AND, whole, term);
       test = new ExpressionCompiler(new RelationScope(fields, catalog), parameters).compileCondition(whole, "WHERE");
     }
-    final Evaluable residualTest = test;
-    final int outerWidth = outerLeaves.size();
-
-    final ExistsKeys probe = new ExistsKeys(kept, innerToCommon, innerLeaves.size());
-    return new Evaluable.Node(PgType.BOOL, row -> {
-      final List<Object> key = new ArrayList<>(count);
-      for (int i = 0; i < count; i++) {
-        final Object value = outerEvaluables[i].eval(row);
-        if (value == null)
-          return Boolean.FALSE;
-        key.add(outerToCommon.get(i).apply(value));
-      }
-      final List<Object[]> candidates = probe.load().get(key);
-      if (candidates == null)
-        return Boolean.FALSE;
-      if (residualTest == null)
-        return Boolean.TRUE;
-      final Object[] combined = new Object[outerWidth + innerLeaves.size()];
-      for (int i = 0; i < outerWidth; i++)
-        combined[i] = outerLeafValues[i].eval(row);
-      for (final Object[] leaves : candidates) {
-        System.arraycopy(leaves, 0, combined, outerWidth, leaves.length);
-        if (Boolean.TRUE.equals(residualTest.eval(combined)))
-          return Boolean.TRUE;
-      }
-      return Boolean.FALSE;
-    });
+    // over the cap an outer row is written and its keys and terms are read later, the keys twice: not of a value that may change
+    final boolean mayWrite = Stream.concat(outerKeys.stream(), outerLeaves.stream())
+        .noneMatch(value -> ReadTwice.callsVolatile(value) || ReadTwice.mayChange(value));
+    final ExistsSemiJoin.Subquery answers = new ExistsSemiJoin.Subquery(kept, outerEvaluables, outerToCommon, innerToCommon, test,
+        outerLeafValues, plan.outputTypes().subList(count, count + innerLeaves.size()), tests.stream().noneMatch(ReadTwice::callsVolatile),
+        joinMemoryCap, mayWrite ? parameters.temporaryFiles() : null);
+    if (count > 0)
+      return new ExistsSemiJoin(answers, false);
+    // with no key equality it stays an expression: every row of the subquery is a candidate for every row
+    final ExistsSemiJoin expression = new ExistsSemiJoin(answers, false);
+    return new Evaluable.Node(PgType.BOOL, expression::eval);
   }
 
   /**
@@ -1280,47 +1265,6 @@ public class SelectPlanner {
     throw new PostgreSQLFeatureNotSupportedException("A correlated subquery is supported in EXISTS and NOT EXISTS when a term of its "
         + "WHERE clause that reads a column of the outer query is a comparison, AND, OR or NOT of expressions that each read the "
         + "subquery or the outer query, not both");
-  }
-
-  /**
-   * The rows of a correlated subquery by their key, loaded on the first probe: for each key the values of the columns that the
-   * residual terms read. A row with a {@code NULL} key matches nothing. Without key equalities every row is under the empty key.
-   */
-  private static final class ExistsKeys {
-    private final MaterializedSource.Materialization rows;
-    private final List<Function<Object, Object>>      toCommon;
-    private final int                                 leaves;
-    private       Map<List<Object>, List<Object[]>>   buckets;
-
-    ExistsKeys(final MaterializedSource.Materialization rows, final List<Function<Object, Object>> toCommon, final int leaves) {
-      this.rows = rows;
-      this.toCommon = toCommon;
-      this.leaves = leaves;
-      rows.onReset(this::forget);
-    }
-
-    private synchronized void forget() {
-      buckets = null;
-    }
-
-    synchronized Map<List<Object>, List<Object[]>> load() {
-      if (buckets == null) {
-        final Map<List<Object>, List<Object[]>> loaded = new HashMap<>();
-        for (final Object[] row : rows.rows()) {
-          final List<Object> key = new ArrayList<>(toCommon.size());
-          boolean complete = true;
-          for (int i = 0; i < toCommon.size() && complete; i++)
-            if (row[i] == null)
-              complete = false;
-            else
-              key.add(toCommon.get(i).apply(row[i]));
-          if (complete)
-            loaded.computeIfAbsent(key, k -> new ArrayList<>()).add(java.util.Arrays.copyOfRange(row, toCommon.size(), toCommon.size() + leaves));
-        }
-        buckets = loaded;
-      }
-      return buckets;
-    }
   }
 
   private static boolean hasExists(final Expression expression) {

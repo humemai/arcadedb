@@ -162,6 +162,12 @@ public final class Pushdown {
     return new Placement(toLeft, toRight, matching, above);
   }
 
+  /** Whether a term is an {@code EXISTS}, with any number of {@code NOT} before it. */
+  static boolean isExists(final Expression expression) {
+    return expression instanceof Expression.Exists
+        || expression instanceof Expression.UnaryOp op && op.operator() == Expression.UnaryOperator.NOT && isExists(op.operand());
+  }
+
   /** The top level {@code AND} terms of a condition, left to right. */
   public static List<Expression> conjuncts(final Expression expression) {
     final List<Expression> out = new ArrayList<>();
