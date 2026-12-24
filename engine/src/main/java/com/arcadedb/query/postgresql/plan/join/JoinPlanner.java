@@ -431,9 +431,7 @@ public final class JoinPlanner {
 
   /** The conjunction of conditions as one, for a filter: it is {@code true} when every condition is. */
   public static Evaluable allOf(final List<Evaluable> conditions) {
-    if (conditions.size() == 1)
-      return conditions.get(0);
-    return new Evaluable.All(conditions.toArray(new Evaluable[0]));
+    return Evaluable.All.of(conditions);
   }
 
   // ---- the tree ----

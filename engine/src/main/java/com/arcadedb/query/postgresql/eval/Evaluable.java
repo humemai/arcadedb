@@ -18,6 +18,8 @@
  */
 package com.arcadedb.query.postgresql.eval;
 
+import java.util.List;
+
 /**
  * A typed expression, ready to run: the result of {@link ExpressionCompiler} for one syntax tree. The type is known before any
  * row is read, as in PostgreSQL, and {@link #eval(Object[])} takes one row as an array of values in the canonical Java classes
@@ -123,8 +125,55 @@ public interface Evaluable {
     }
   }
 
+  /** {@code left OR right}, with the three-valued logic; a true {@code left} needs no {@code right}. */
+  record Or(Evaluable left, Evaluable right) implements Evaluable {
+    @Override
+    public PgType type() {
+      return PgType.BOOL;
+    }
+
+    @Override
+    public Object eval(final Object[] row) {
+      final Boolean a = (Boolean) left.eval(row);
+      if (Boolean.TRUE.equals(a))
+        return a;
+      return Logic.or(a, (Boolean) right.eval(row));
+    }
+
+    @Override
+    public boolean isConstant() {
+      return left.isConstant() && right.isConstant();
+    }
+  }
+
+  /** {@code NOT condition}, with the three-valued logic. */
+  record Not(Evaluable condition) implements Evaluable {
+    @Override
+    public PgType type() {
+      return PgType.BOOL;
+    }
+
+    @Override
+    public Object eval(final Object[] row) {
+      return Logic.not((Boolean) condition.eval(row));
+    }
+
+    @Override
+    public boolean isConstant() {
+      return condition.isConstant();
+    }
+  }
+
   /** Whether every term is true; the terms after the first that is not are not evaluated. For the conditions of a filter. */
   record All(Evaluable[] terms) implements Evaluable {
+    /** The filter of these terms. A constant that is not true decides it before a row is read, as in PostgreSQL. */
+    public static Evaluable of(final List<Evaluable> terms) {
+      for (final Evaluable term : terms)
+        if (term instanceof Constant constant && !Boolean.TRUE.equals(constant.value()))
+          return new Constant(PgType.BOOL, Boolean.FALSE);
+      return terms.size() == 1 ? terms.get(0) : new All(terms.toArray(new Evaluable[0]));
+    }
+
     @Override
     public PgType type() {
       return PgType.BOOL;

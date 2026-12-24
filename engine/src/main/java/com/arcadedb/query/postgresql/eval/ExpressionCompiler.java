@@ -241,7 +241,7 @@ public final class ExpressionCompiler {
   public Evaluable compileFilter(final Expression expression, final String clause) {
     final List<Evaluable> terms = new ArrayList<>();
     addTerms(compileCondition(expression, clause), terms);
-    return terms.size() == 1 ? terms.get(0) : new Evaluable.All(terms.toArray(new Evaluable[0]));
+    return Evaluable.All.of(terms);
   }
 
   private static void addTerms(final Evaluable condition, final List<Evaluable> out) {
@@ -690,11 +690,7 @@ public final class ExpressionCompiler {
     final Evaluable operand = compile(e.operand());
     switch (e.operator()) {
     case NOT: {
-      final Evaluable condition = booleanOperand(operand, "NOT");
-      // NOT EXISTS stays a join that a filter can run as a step
-      if (condition instanceof SemiJoin join)
-        return join.negated();
-      return new Evaluable.Node(PgType.BOOL, row -> Logic.not((Boolean) condition.eval(row)), condition);
+      return negate(booleanOperand(operand, "NOT"));
     }
     case MINUS: {
       final PgType type = operand.type();
@@ -771,15 +767,11 @@ public final class ExpressionCompiler {
     case OR: {
       final Evaluable left = booleanOperand(compile(e.left()), operator.symbol());
       final Evaluable right = booleanOperand(compile(e.right()), operator.symbol());
-      if (operator == Expression.BinaryOperator.AND)
-        return new Evaluable.And(left, right);
-      return new Evaluable.Node(PgType.BOOL, row -> {
-        final Boolean a = (Boolean) left.eval(row);
-        // a true OR needs no right operand
-        if (Boolean.TRUE.equals(a))
-          return a;
-        return Logic.or(a, (Boolean) right.eval(row));
-      }, left, right);
+      final boolean and = operator == Expression.BinaryOperator.AND;
+      // a constant that decides the answer does so wherever it is written: PostgreSQL folds it before it runs the query
+      if (!left.isConstant() && right instanceof Evaluable.Constant constant && Boolean.valueOf(!and).equals(constant.value()))
+        return right;
+      return and ? new Evaluable.And(left, right) : new Evaluable.Or(left, right);
     }
     case EQUAL:
     case NOT_EQUAL:
@@ -2172,8 +2164,17 @@ public final class ExpressionCompiler {
     return result;
   }
 
+  /**
+   * {@code NOT condition}. As in PostgreSQL, {@code NOT (a OR b)} is {@code NOT a AND NOT b}, so that a filter tests one term after
+   * the other, and {@code NOT EXISTS} stays a join that a filter can run as a step.
+   */
   private static Evaluable negate(final Evaluable condition) {
-    return new Evaluable.Node(PgType.BOOL, row -> Logic.not((Boolean) condition.eval(row)), condition);
+    return switch (condition) {
+      case SemiJoin join -> join.negated();
+      case Evaluable.Not not -> not.condition();
+      case Evaluable.Or or -> new Evaluable.And(negate(or.left()), negate(or.right()));
+      default -> new Evaluable.Not(condition);
+    };
   }
 
   /** {@code x IN (a, b)} is {@code x = a OR x = b}, with the three-valued logic of those operators. */
@@ -2595,8 +2596,7 @@ public final class ExpressionCompiler {
     final Evaluable operand = compile(e.operand());
     final Evaluable low = comparison(Expression.BinaryOperator.GREATER_OR_EQUAL, e.operand(), operand, e.low(), compile(e.low()));
     final Evaluable high = comparison(Expression.BinaryOperator.LESS_OR_EQUAL, e.operand(), operand, e.high(), compile(e.high()));
-    final Evaluable inside = new Evaluable.Node(PgType.BOOL,
-        row -> Logic.and((Boolean) low.eval(row), (Boolean) high.eval(row)), low, high);
+    final Evaluable inside = new Evaluable.And(low, high);
     return e.negated() ? negate(inside) : inside;
   }
 

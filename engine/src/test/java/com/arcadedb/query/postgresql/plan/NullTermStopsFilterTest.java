@@ -91,14 +91,47 @@ class NullTermStopsFilterTest extends TestHelper {
     assertThat(rows("SELECT v FROM c")).containsExactly("null");
   }
 
+  /** {@code BETWEEN} is an {@code AND} of two comparisons, and {@code NOT (a OR b)} one of two negations. */
+  @Test
+  void aBetweenAndANegatedOrAreTermsToo() {
+    assertThat(rows("SELECT qty FROM l WHERE z BETWEEN 5 AND 10 / z")).isEmpty();
+    assertThat(rows("SELECT qty FROM l WHERE k IS NULL AND qty BETWEEN k AND 10 / z")).isEmpty();
+    assertThat(rows("SELECT qty FROM l WHERE k IS NULL AND NOT (k > 5 OR 1 / z > 0)")).isEmpty();
+    assertThat(rows("SELECT qty FROM l WHERE k IS NULL AND NOT (qty > 5 OR NOT (k > 5 AND 1 / z > 0))")).isEmpty();
+    // a false first comparison decides the answer everywhere
+    assertThat(rows("SELECT z BETWEEN 1 AND 100 / z FROM l")).containsExactlyInAnyOrder("true", "false", "false");
+    assertThat(rows("SELECT qty FROM l WHERE z NOT BETWEEN 1 AND 100 / z")).containsExactlyInAnyOrder("1", "3");
+    for (final String sql : new String[] { "SELECT qty BETWEEN k AND 10 / z FROM l WHERE k IS NULL",
+        "SELECT NOT (k > 5 OR 1 / z > 0) FROM l WHERE k IS NULL", "SELECT qty FROM l WHERE k IS NULL AND NOT (k > 5 AND 1 / z > 0)",
+        "SELECT qty FROM l WHERE k IS NULL AND qty NOT BETWEEN k AND 10 / z" })
+      assertDivisionByZero(sql);
+  }
+
+  /** A constant that decides an {@code AND} or an {@code OR} is folded before the query runs, wherever it is written. */
+  @Test
+  void aConstantAfterAFailingTermDecides() {
+    assertThat(rows("SELECT qty FROM l WHERE 1 / z > 0 AND NULL")).isEmpty();
+    assertThat(rows("SELECT qty FROM l WHERE 1 / z > 0 AND false")).isEmpty();
+    assertThat(rows("SELECT z, count(*) FROM l GROUP BY z HAVING 1 / z > 0 AND false")).isEmpty();
+    assertThat(rows("SELECT qty FROM l WHERE NOT (1 / z > 0 OR true)")).isEmpty();
+    assertThat(rows("SELECT qty FROM l WHERE 1 / z > 0 OR true")).hasSize(3);
+    assertThat(rows("SELECT 1 / z > 0 AND false FROM l")).containsExactly("false", "false", "false");
+    assertThat(rows("SELECT CASE WHEN 1 / z > 0 AND false THEN 1 ELSE 2 END FROM l")).containsExactly("2", "2", "2");
+    assertThat(rows("SELECT count(*) FILTER (WHERE 1 / z > 0 AND false) FROM l")).containsExactly("0");
+  }
+
+  private void assertDivisionByZero(final String sql) {
+    assertThatThrownBy(() -> rows(sql), sql).isInstanceOfSatisfying(PostgreSQLEvaluationException.class,
+        e -> assertThat(e.getSqlState()).isEqualTo("22012"));
+  }
+
   /** Where {@code NULL} is an answer of its own, the term after it is evaluated, in PostgreSQL too. */
   @Test
   void anywhereElseTheTermAfterANullIsEvaluated() {
     for (final String sql : new String[] { "SELECT qty FROM l WHERE NOT (k + NULL > 0 AND 10 / z > 0)",
         "SELECT count(*) FILTER (WHERE k + NULL > 0 AND 10 / z > 0) FROM l",
         "SELECT CASE WHEN k + NULL > 0 AND 10 / z > 0 THEN 1 ELSE 2 END FROM l", "SELECT k + NULL > 0 AND 10 / z > 0 FROM l" })
-      assertThatThrownBy(() -> rows(sql)).as(sql).isInstanceOfSatisfying(PostgreSQLEvaluationException.class,
-          e -> assertThat(e.getSqlState()).isEqualTo("22012"));
+      assertDivisionByZero(sql);
     database.command("postgresql", "CREATE TABLE ck (a int, z int, CHECK (a > 0 AND 10 / z > 0))").close();
     assertThatThrownBy(() -> database.transaction(() -> rows("INSERT INTO ck VALUES (NULL, 0)"))).hasStackTraceContaining(
         "division by zero");
