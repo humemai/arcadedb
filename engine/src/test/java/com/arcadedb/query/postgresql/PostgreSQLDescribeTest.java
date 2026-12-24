@@ -205,4 +205,13 @@ class PostgreSQLDescribeTest extends TestHelper {
     assertThat(parameters("SELECT 1 FROM small s, large l WHERE (l.n = $1 AND s.n = $1) OR (l.id = 1 AND s.n = $1)")).containsExactly(PgType.INT8);
     assertThat(parameters("SELECT 1 FROM small s JOIN large l ON (l.n = $1 AND s.id = 1) OR (l.id = 1 AND s.n = $1)")).containsExactly(PgType.INT8);
   }
+
+  @Test
+  void aParameterInAWriteHasTheTypeOfItsFirstPlaceInTheText() {
+    database.command("postgresql", "CREATE TABLE both_sizes (id integer, small smallint, large bigint)").close();
+    final String where = " WHERE (small = $1 AND large = $1) OR (id = 1 AND large = $1)";
+    assertThat(parameters("DELETE FROM both_sizes" + where)).containsExactly(PgType.INT2);
+    assertThat(parameters("UPDATE both_sizes SET id = 2" + where)).containsExactly(PgType.INT2);
+    assertThat(parameters("SELECT 1 FROM both_sizes" + where)).containsExactly(PgType.INT2);
+  }
 }

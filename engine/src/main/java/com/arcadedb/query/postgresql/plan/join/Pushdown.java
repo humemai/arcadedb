@@ -29,6 +29,7 @@ import com.arcadedb.query.postgresql.plan.RelationScope;
 import com.arcadedb.query.postgresql.plan.SelectPlanner;
 
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -88,8 +89,14 @@ public final class Pushdown {
    *
    * @param expression the term
    * @param relations  the names (alias or table name) of the relations whose columns it mentions, in order of appearance
+   * @param derived    whether it was taken out of an {@code OR} ({@link #partsOfOrs}): it is tested after the terms that are written, as
+   *                   one of those may guard it from an error
    */
-  public record Conjunct(Expression expression, Set<String> relations) {
+  public record Conjunct(Expression expression, Set<String> relations, boolean derived) {
+    Conjunct(final Expression expression, final Set<String> relations) {
+      this(expression, relations, false);
+    }
+
     /** True when every relation the term mentions is in {@code side}; a term that mentions none is within every side. */
     boolean within(final Set<String> side) {
       return side.containsAll(relations);
@@ -109,6 +116,11 @@ public final class Pushdown {
    * @param above    terms that stay above this node
    */
   public record Placement(List<Conjunct> toLeft, List<Conjunct> toRight, List<Conjunct> matching, List<Conjunct> above) {
+    public Placement {
+      // the terms of ON come after those from above
+      toLeft.sort(Comparator.comparing(Conjunct::derived));
+      toRight.sort(Comparator.comparing(Conjunct::derived));
+    }
   }
 
   /**
@@ -231,7 +243,7 @@ public final class Pushdown {
         continue;
       partsOf(expression, scope, parameters).byRelation().forEach((relation, part) -> {
         if (part.narrow() && filterable.contains(relation))
-          out.add(new Conjunct(part.condition(), Set.of(relation)));
+          out.add(new Conjunct(part.condition(), Set.of(relation), true));
       });
     }
     return out;

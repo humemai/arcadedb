@@ -125,6 +125,17 @@ class OrPartsTest extends TestHelper {
         .doesNotContain("FILTER pushed");
   }
 
+  /** What is taken out of an {@code OR} is tested after the conditions that are written, wherever they are. */
+  @Test
+  void aWrittenConditionGuardsTheOneFromTheOr() {
+    final String or = "((10 / a.x = 10 AND b.y = 2) OR (10 / a.x = 5 AND b.y = 1))";
+    for (final String sql : new String[] { "SELECT a.id FROM a JOIN b ON a.id = b.id AND a.x > 0 WHERE " + or,
+        "SELECT a.id FROM b JOIN a ON a.id = b.id AND a.x > 0 WHERE " + or,
+        "SELECT a.id FROM (a JOIN c ON a.id = c.id AND a.x > 0) JOIN b ON a.id = b.id AND " + or,
+        "SELECT a.id FROM a, b WHERE " + or + " AND a.id = b.id AND a.x > 0" })
+      assertThat(rows(sql)).as(sql).containsExactlyInAnyOrder("9", "6");
+  }
+
   /** The two nations of TPC-H Q7: one table twice, with two names. */
   @Test
   void aTableThatIsReadTwice() {
