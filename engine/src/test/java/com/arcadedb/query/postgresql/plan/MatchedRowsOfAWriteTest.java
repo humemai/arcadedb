@@ -122,6 +122,14 @@ class MatchedRowsOfAWriteTest extends TestHelper {
       // rows that no clause writes are not kept
       database.transaction(() -> assertThat(rows("MERGE INTO big USING t ON big.id = t.id WHEN MATCHED AND big.s = '' THEN DELETE "
           + "WHEN MATCHED THEN DO NOTHING")).containsExactly("0"));
+      // a returned value that is the inserted one is one value in memory
+      assertThatThrownBy(() -> database.transaction(() -> {
+        assertThat(rows("INSERT INTO big SELECT id, s FROM big WHERE id < 200 RETURNING s")).hasSize(100);
+        throw new IllegalStateException("taken back");
+      })).hasMessageContaining("taken back");
+      // a new table keeps no row
+      database.command("postgresql", "CREATE TABLE copy AS SELECT * FROM big").close();
+      assertThat(rows("SELECT count(*), sum(id) FROM copy")).isEqualTo(rows("SELECT count(*), sum(id) FROM big"));
       // one text for all the rows is one text in memory: 280 times 256 KB would be over the limit
       try (final ResultSet updated = database.command("postgresql", "UPDATE t SET s = $1 WHERE id < 280", text)) {
         assertThat((Object) updated.next().getProperty("count")).hasToString("280");
@@ -133,6 +141,29 @@ class MatchedRowsOfAWriteTest extends TestHelper {
         System.setProperty(BuildMemory.CAP_PROPERTY, before);
     }
     assertThat(rows("SELECT count(*), min(id) FROM big")).containsExactly("200|100");
+  }
+
+  /** An error in the middle of the rows leaves no table behind, whoever owns the transaction (fork issue #750). */
+  @Test
+  void aTableWhoseQueryFailsIsNotLeftBehind() {
+    final String fails = "CREATE TABLE copy AS SELECT id, 10 / (id - 300) AS q FROM t";
+    assertThatThrownBy(() -> rows(fails)).hasMessageContaining("division by zero");
+    assertThat(database.getSchema().existsType("copy")).isFalse();
+
+    assertThatThrownBy(() -> database.transaction(() -> rows(fails))).hasMessageContaining("division by zero");
+    rows("SELECT 1");
+    assertThat(database.getSchema().existsType("copy")).isFalse();
+
+    // the caller goes on in its transaction: what it wrote before stays, the table does not
+    database.begin();
+    rows("DELETE FROM t WHERE id = 0");
+    assertThatThrownBy(() -> rows(fails)).hasMessageContaining("division by zero");
+    database.commit();
+    assertThat(rows("SELECT count(*) FROM t")).containsExactly("499");
+    assertThat(database.getSchema().existsType("copy")).isFalse();
+
+    rows("CREATE TABLE copy AS SELECT id, 10 / (id - 300) AS q FROM t WHERE id < 300");
+    assertThat(rows("SELECT count(*) FROM copy")).containsExactly("299");
   }
 
   /** Another transaction changes a row that the statement has read and not yet written: its change is not lost. */

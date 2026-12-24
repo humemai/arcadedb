@@ -41,7 +41,7 @@ import java.util.Set;
  * {@code CREATE TABLE ... AS query} and {@code SELECT ... INTO} (fork issue #486). The query is planned first, so that an error in
  * it is the error of the statement and nothing is made; its columns give the columns of the table (their names, or the names the
  * statement lists, and their types), the table is made as {@code CREATE TABLE} makes one, and the rows go in as an
- * {@code INSERT ... SELECT} writes them, so every rule of that statement holds. The table has no key and no default, as in
+ * {@code INSERT ... SELECT} writes them, so every rule of that statement holds, but one at a time as the query finds them. The table has no key and no default, as in
  * PostgreSQL. A {@code numeric(p,s)} or {@code varchar(n)} of the query is a plain {@code numeric} or {@code varchar} column.
  */
 public final class CreateTableAsPlan {
@@ -101,7 +101,7 @@ public final class CreateTableAsPlan {
     final InsertStatement insert = new InsertStatement(position,
         new TableReference.Table(position, statement.table(), false, null), List.of(),
         new InsertStatement.Query(position, asSelect(position, columnNames), true), null, List.of());
-    return new WritePlanner(database, fresh, parameters).plan(insert).execute(database);
+    return new WritePlanner(database, fresh, parameters).planFill(insert).execute(database);
   }
 
   /** The query as the {@code SELECT} that an {@code INSERT} reads: itself, or a read of it as a derived table. */

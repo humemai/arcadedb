@@ -66,9 +66,7 @@ import com.arcadedb.query.postgresql.catalog.ClockDefault;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.postgresql.plan.infoschema.InformationSchema;
 import com.arcadedb.query.postgresql.plan.join.BuildMemory;
-import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
-import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.Property;
@@ -149,12 +147,14 @@ public final class WritePlanner {
 
   /**
    * The memory of the rows that an {@code INSERT}, an {@code UPDATE}, a {@code DELETE}, or a {@code MERGE} keeps until it has found
-   * the last of them and begins to write (fork issues #715 and #750). The records themselves are kept, not their ids: a record knows when it was read, so a value that was
-   * computed from it is not written over what another transaction committed since.
+   * the last of them and begins to write (fork issues #715 and #750). The records themselves are kept, not their ids: a record
+   * knows when it was read, so a value that was computed from it is not written over what another transaction committed since.
    */
   private static final class MatchedRows {
     /** An estimate of a record without its content, and of the entry that holds it. */
     private static final long RECORD_BYTES = 200;
+
+    private static final Object[] NO_VALUES = new Object[0];
 
     private final BuildMemory memory = BuildMemory.ofAnswer(BuildMemory.configuredCapBytes(), "an INSERT, an UPDATE, a DELETE, or a MERGE",
         "every row that it writes is kept in memory until the last one is found; write the rows in parts, with a condition on a "
@@ -172,14 +172,27 @@ public final class WritePlanner {
 
     /** Counts values that are kept without their record: what a row is set to, or a row of {@code RETURNING}. */
     Object[] keep(final Object[] values) {
+      return keep(values, NO_VALUES);
+    }
+
+    /** Counts a row of {@code RETURNING}, without the values that the row holds that was written: they are counted already. */
+    Object[] keep(final Object[] values, final Object[] written) {
       long bytes = BuildMemory.sizeOf(values);
-      // one object that every row holds: a DEFAULT, a constant, a parameter
       for (int i = 0; i < values.length; i++)
-        if (values[i] == DEFAULT || last != null && i < last.length && values[i] == last[i])
+        // one object that every row holds: a DEFAULT, a constant, a parameter
+        if (values[i] == DEFAULT || last != null && i < last.length && values[i] == last[i] || holds(written, values[i]))
           bytes -= BuildMemory.sizeOf(values[i]);
       last = values;
       memory.chargeBytes(bytes);
       return values;
+    }
+
+    /** Whether the row holds this very object. */
+    private static boolean holds(final Object[] row, final Object value) {
+      for (final Object held : row)
+        if (held == value)
+          return true;
+      return false;
     }
   }
 
@@ -292,7 +305,19 @@ public final class WritePlanner {
 
   // ------------------------------------------------------------------------------------------------ INSERT
 
+  /**
+   * The plan of an {@code INSERT} from a query into a table that the statement has just made, as {@code CREATE TABLE AS} does. The
+   * query was written before there was such a table, so it cannot read it: each row is written as it is found, and none is kept.
+   */
+  WritePlan planFill(final InsertStatement insert) {
+    return insert(insert, true);
+  }
+
   private WritePlan insert(final InsertStatement insert) {
+    return insert(insert, false);
+  }
+
+  private WritePlan insert(final InsertStatement insert, final boolean fill) {
     final Table table = resolveTable(insert.table(), "INSERT");
     final TableSource shape = new TableSource(database, table, relationOf(insert.table(), table), false);
     final ExpressionCompiler constants = new ExpressionCompiler(new RelationScope(List.of(), catalog, selectPlanner.subqueries()), parameters);
@@ -386,6 +411,15 @@ public final class WritePlanner {
     final List<Slot[]> plannedRows = valueRows;
     final QueryPlan plannedSelect = selectPlan;
     final PgType[] plannedTypes = selectTypes;
+    if (fill)
+      return new WritePlan(steps, List.of(), db -> {
+        final long[] filled = new long[1];
+        plannedSelect.forEachRow(null, row -> {
+          newRecord(db, table, targets, converted(row, plannedTypes, targets)).save();
+          filled[0]++;
+        });
+        return answer(db, returning, List.of(), filled[0], steps);
+      });
     return new WritePlan(steps, returning.present() ? returning.columns() : List.of(), db -> {
       // the rows are all found before the first is written, so INSERT INTO t SELECT ... FROM t sees the table as it was
       final List<Object[]> rows = new ArrayList<>();
@@ -399,16 +433,7 @@ public final class WritePlanner {
           rows.add(values);
         }
       } else {
-        final List<String> keys = PostgreSQLResultSet.uniqueKeys(plannedSelect.columns());
-        try (final ResultSet resultSet = plannedSelect.execute(db)) {
-          while (resultSet.hasNext()) {
-            final Result result = resultSet.next();
-            final Object[] values = new Object[keys.size()];
-            for (int i = 0; i < values.length; i++)
-              values[i] = Assignments.convert(result.getProperty(keys.get(i)), plannedTypes[i], targets.get(i));
-            rows.add(kept.keep(values));
-          }
-        }
+        plannedSelect.forEachRow(null, row -> rows.add(kept.keep(converted(row, plannedTypes, targets))));
       }
 
       final List<Object[]> returned = new ArrayList<>();
@@ -418,15 +443,18 @@ public final class WritePlanner {
         final List<NewEdge> edges = new ArrayList<>(rows.size());
         for (final Object[] values : rows)
           edges.add(readEdge(db, table, targets, values));
-        final List<Vertex[]> ends = new ArrayList<>(edges.size());
+        // their ids alone: the vertices, with all they hold, are not kept
+        final List<RID[]> ends = new ArrayList<>(edges.size());
         for (final NewEdge edge : edges)
-          ends.add(new Vertex[] { endpoint(db, table, Column.Kind.SOURCE, edge.source()),
-              endpoint(db, table, Column.Kind.TARGET, edge.target()) });
+          ends.add(new RID[] { endpoint(db, table, Column.Kind.SOURCE, edge.source()).getIdentity(),
+              endpoint(db, table, Column.Kind.TARGET, edge.target()).getIdentity() });
         long made = 0;
         for (int i = 0; i < edges.size(); i++) {
+          final Vertex from = db.lookupByRID(ends.get(i)[0], true).asVertex();
+          final Vertex to = db.lookupByRID(ends.get(i)[1], true).asVertex();
           if (upsert != null) {
             // the link that holds the key of the proposed one (fork issue #429): found by its ends and the other columns
-            final MutableEdge proposal = upsert.proposal(db, table, ends.get(i)[0], ends.get(i)[1], edges.get(i));
+            final MutableEdge proposal = upsert.proposal(db, table, from, to, edges.get(i));
             final Document conflicting = upsert.find(db, table, proposal);
             if (conflicting != null) {
               if (changes != null && !upsert.doNothing())
@@ -440,10 +468,10 @@ public final class WritePlanner {
               continue;
             }
           }
-          checkEdgeKeys(db, table, ends.get(i)[0], ends.get(i)[1], edges.get(i));
+          checkEdgeKeys(db, table, from, to, edges.get(i));
           final Edge edge;
           try {
-            edge = createEdge(db, table, ends.get(i)[0], ends.get(i)[1], edges.get(i));
+            edge = createEdge(db, table, from, to, edges.get(i));
           } catch (final DuplicatedKeyException e) {
             throw WriteErrors.translate(e, db);
           }
@@ -453,7 +481,7 @@ public final class WritePlanner {
             upsert.inserted(table, db, edge);
           made++;
           if (returning.present())
-            returned.add(kept.keep(project(returning, shape.rowOf(edge), INSERTED)));
+            returned.add(kept.keep(project(returning, shape.rowOf(edge), INSERTED), rows.get(i)));
         }
         return answer(db, returning, returned, made, steps);
       }
@@ -481,10 +509,18 @@ public final class WritePlanner {
           upsert.inserted(table, db, record);
         written++;
         if (returning.present())
-          returned.add(kept.keep(project(returning, shape.rowOf(record), INSERTED)));
+          returned.add(kept.keep(project(returning, shape.rowOf(record), INSERTED), values));
       }
       return answer(db, returning, returned, written, steps);
     });
+  }
+
+  /** A row of the query of an {@code INSERT} as the columns that it goes into hold it. */
+  private static Object[] converted(final Object[] row, final PgType[] types, final List<Column> targets) {
+    final Object[] values = new Object[row.length];
+    for (int i = 0; i < values.length; i++)
+      values[i] = Assignments.convert(row[i], types[i], targets.get(i));
+    return values;
   }
 
   /** The record that a row of values makes, checked but not saved. */
@@ -1031,27 +1067,22 @@ public final class WritePlanner {
       final Map<RID, Match> chosen = new LinkedHashMap<>();
       final MatchedRows kept = new MatchedRows();
       final List<Object[]> returned = new ArrayList<>();
-      final List<String> keys = PostgreSQLResultSet.uniqueKeys(selectPlan.columns());
-      try (final ResultSet resultSet = selectPlan.execute(db)) {
-        while (resultSet.hasNext()) {
-          final Result result = resultSet.next();
-          final Object id = result.getProperty(keys.get(0));
-          if (id == null)
-            continue;
-          final RID rid = new RID(id.toString());
-          if (chosen.containsKey(rid) || changes != null && changes.insertedBefore(rid))
-            continue;
-          if (changes != null)
-            changes.change(rid);
-          final Object[] set = new Object[columns.size()];
-          int slot = 1;
-          for (int i = 0; i < set.length; i++)
-            set[i] = defaults.get(i) ? DEFAULT : Assignments.convert(result.getProperty(keys.get(slot++)), types[i], columns.get(i));
-          final Document record = asRead(db, rid, result.getProperty(keys.get(slot)));
-          kept.keep(record, set);
-          chosen.put(rid, new Match(record, set));
-        }
-      }
+      selectPlan.forEachRow(null, row -> {
+        if (row[0] == null)
+          return;
+        final RID rid = new RID(row[0].toString());
+        if (chosen.containsKey(rid) || changes != null && changes.insertedBefore(rid))
+          return;
+        if (changes != null)
+          changes.change(rid);
+        final Object[] set = new Object[columns.size()];
+        int slot = 1;
+        for (int i = 0; i < set.length; i++)
+          set[i] = defaults.get(i) ? DEFAULT : Assignments.convert(row[slot++], types[i], columns.get(i));
+        final Document record = asRead(db, rid, row[slot]);
+        kept.keep(record, set);
+        chosen.put(rid, new Match(record, set));
+      });
       if (!linkKeys.isEmpty()) {
         final List<LinkKeys.Change> changes = new ArrayList<>();
         for (final Match match : chosen.values())
@@ -1318,27 +1349,22 @@ public final class WritePlanner {
       final Map<RID, Document> matched = new LinkedHashMap<>();
       final MatchedRows kept = new MatchedRows();
       final List<Object[]> returned = new ArrayList<>();
-      final List<String> keys = PostgreSQLResultSet.uniqueKeys(selectPlan.columns());
-      try (final ResultSet resultSet = selectPlan.execute(db)) {
-        while (resultSet.hasNext()) {
-          final Result result = resultSet.next();
-          final Object id = result.getProperty(keys.get(0));
-          if (id == null)
-            continue;
-          final RID rid = new RID(id.toString());
-          if (matched.containsKey(rid))
-            continue;
-          final Document record = asRead(db, rid, result.getProperty(keys.get(1)));
-          if (changes != null && changes.insertedBefore(record))
-            continue;
-          if (changes != null)
-            changes.change(record);
-          kept.keep(record, null);
-          matched.put(rid, record);
-          if (returning.present())
-            returned.add(kept.keep(project(returning, shape.rowOf(record))));
-        }
-      }
+      selectPlan.forEachRow(null, row -> {
+        if (row[0] == null)
+          return;
+        final RID rid = new RID(row[0].toString());
+        if (matched.containsKey(rid))
+          return;
+        final Document record = asRead(db, rid, row[1]);
+        if (changes != null && changes.insertedBefore(record))
+          return;
+        if (changes != null)
+          changes.change(record);
+        kept.keep(record, null);
+        matched.put(rid, record);
+        if (returning.present())
+          returned.add(kept.keep(project(returning, shape.rowOf(record))));
+      });
       if (!linkKeys.isEmpty()) {
         final Map<RID, Vertex> vertices = new LinkedHashMap<>();
         for (final Document record : matched.values())
@@ -1731,26 +1757,19 @@ public final class WritePlanner {
     final List<Object[]> rows = new ArrayList<>();
     if (plan == null)
       return rows;
-    final List<String> keys = PostgreSQLResultSet.uniqueKeys(plan.columns());
-    try (final ResultSet resultSet = plan.execute(db)) {
-      while (resultSet.hasNext()) {
-        final Result result = resultSet.next();
-        final Object[] row = new Object[keys.size()];
-        for (int i = 0; i < row.length; i++)
-          row[i] = result.getProperty(keys.get(i));
-        final Branch taken = clauseOf(branches, row, orphans);
-        if (taken == null || taken.when.action() instanceof MergeStatement.DoNothing)
-          continue;
-        if (row[0] != null) {
-          final Document record = asRead(db, new RID(row[0].toString()), row[1]);
-          row[1] = null;
-          kept.keep(record, row);
-          row[1] = record;
-        } else
-          kept.keep(row);
-        rows.add(row);
-      }
-    }
+    plan.forEachRow(null, row -> {
+      final Branch taken = clauseOf(branches, row, orphans);
+      if (taken == null || taken.when.action() instanceof MergeStatement.DoNothing)
+        return;
+      if (row[0] != null) {
+        final Document record = asRead(db, new RID(row[0].toString()), row[1]);
+        row[1] = null;
+        kept.keep(record, row);
+        row[1] = record;
+      } else
+        kept.keep(row);
+      rows.add(row);
+    });
     return rows;
   }
 
