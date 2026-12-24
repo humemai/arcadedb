@@ -162,6 +162,8 @@ public final class ExpressionCompiler {
 
   private final Scope      scope;
   private final Parameters parameters;
+  /** The correlated subqueries compiled so far that can look at the rows that come: a comparison takes those of its operands. */
+  private final List<SubqueryPlanner.CorrelatedRows> lookingAhead = new ArrayList<>();
   /** The root of the last chain of more than 6 subscripts, whose number has been checked. */
   private Expression longSubscriptRoot;
 
@@ -828,7 +830,10 @@ public final class ExpressionCompiler {
     case GREATER_OR_EQUAL:
     case IS_DISTINCT_FROM:
     case IS_NOT_DISTINCT_FROM:
-      return comparison(operator, e.left(), compile(e.left()), e.right(), compile(e.right()));
+      final int before = lookingAhead.size();
+      final Evaluable compared = comparison(operator, e.left(), compile(e.left()), e.right(), compile(e.right()));
+      return lookingAhead.size() == before ? compared
+          : new SubqueryComparison(compared, List.copyOf(lookingAhead.subList(before, lookingAhead.size())));
     case CONCAT:
       return concat(compile(e.left()), compile(e.right()));
     case CONTAINS:
@@ -2353,6 +2358,8 @@ public final class ExpressionCompiler {
     final List<String> typeNames;
     final Function<Object[], List<Object[]>> rowsOf;
     if (correlated != null) {
+      if (correlated.looksAhead())
+        lookingAhead.add(correlated);
       types = correlated.types();
       typeNames = correlated.typeNames();
       rowsOf = correlated::rows;
@@ -2408,6 +2415,11 @@ public final class ExpressionCompiler {
         out.add(one[0]);
       return nested ? ValueInput.arrayOfArrays(out) : out;
     });
+  }
+
+  /** Whether {@code left = ANY (array of right)} over an array that no row changes is a lookup in a set, and not a comparison with each element. */
+  public static boolean looksUp(final PgType left, final PgType right) {
+    return hashKey(left, right) != null;
   }
 
   /** The key under which two values of these types that are equal are the same, or {@code null} when equality needs a comparison. */
@@ -2528,7 +2540,7 @@ public final class ExpressionCompiler {
           else
             keys.add(key.apply(item));
       final boolean unknown = hasNull;
-      return new Evaluable.Node(PgType.BOOL, row -> {
+      return Evaluable.Node.pure(PgType.BOOL, row -> {
         if (items == null)
           return null;
         if (items.isEmpty())

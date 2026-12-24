@@ -80,6 +80,7 @@ import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -127,6 +128,8 @@ public class SelectPlanner {
   private       TableScans         scans;
   /** {@link #scans} for the one query that computes a correlated subquery for all keys, see {@link CorrelatedGroups}. */
   private       TableScans         groupScans;
+  /** Whether the {@code SELECT} that is planned now may stop before its last input row, because of a {@code LIMIT}. */
+  private       boolean            stopsEarly;
   /** What the planning reads, for the order of the parts of a data-modifying {@code WITH} (fork issue #381); shared by copies. */
   private final Reads              reads;
 
@@ -478,10 +481,13 @@ public class SelectPlanner {
     // the tables of this query read only the columns that it names anywhere (fork issue #90); a nested query sets its own
     final Set<String> outerNames = namedColumns;
     namedColumns = ColumnNames.of(select);
+    final boolean outerStopsEarly = stopsEarly;
+    stopsEarly = select.limit() != null && select.orderBy().isEmpty() && select.groupBy().isEmpty() && !hasAggregate(select);
     try {
       return planSelect(select, keepUnknown);
     } finally {
       namedColumns = outerNames;
+      stopsEarly = outerStopsEarly;
     }
   }
 
@@ -848,6 +854,7 @@ public class SelectPlanner {
     // planned again while the statement runs: with the WITH queries that are visible here, not those that are defined after it
     final SelectPlanner later = new SelectPlanner(database, catalog, parameters, joinMemoryCap, Map.copyOf(ctes), outerScope, reads);
     later.groupScans = scans;
+    later.stopsEarly = stopsEarly;
     return later.correlatedRows(query, outer, grouping);
   }
 
@@ -881,7 +888,19 @@ public class SelectPlanner {
       holder.onReset(groups::forget);
       reads.groups.add(groups);
     }
+    // under a LIMIT the rows that come may never be asked for
+    final boolean looksAhead = groups != null && !stopsEarly && oneRowOfAggregates((SelectStatement) query);
     return new SubqueryPlanner.CorrelatedRows() {
+      @Override
+      public boolean looksAhead() {
+        return looksAhead;
+      }
+
+      @Override
+      public synchronized Iterator<Object[]> aheadOf(final Object[] outerRow, final Iterator<Object[]> rest) {
+        return looksAhead ? groups.aheadOf(outerRow, rest) : rest;
+      }
+
       @Override
       public List<PgType> types() {
         return types;
@@ -1383,7 +1402,8 @@ public class SelectPlanner {
    *
    * <p>It starts as one run for each key, which an index on the key makes cheap. When those runs have read as many records as the
    * tables of the subquery hold, the groups are computed, so that the work is never much more than twice that of the better of the
-   * two ways, and no estimate of the number of keys is needed. Whatever stops the groups from being computed (an error in a group
+   * two ways, and no estimate of the number of keys is needed. When the rows of the outer query that are still to come fit in memory,
+   * only the groups of their keys are computed (fork issue #762). Whatever stops the groups from being computed (an error in a group
    * that no row asks for, more bytes than the cap where no file can be written, more than {@link #GROUP_BUDGET_PASSES} passes of
    * work) leaves the runs for each key, which raise what PostgreSQL raises. A statement that is stopped or out of time is not run
    * any further.
@@ -1405,6 +1425,12 @@ public class SelectPlanner {
     private GroupStore               groups;
     private SelectStatement          noInput;
     private List<Object[]>           emptyAnswer;
+    /** Whether the rows that come were looked at, which is done once. */
+    private boolean                  looked;
+    /** All rows that are still to come, for {@link #build}; {@code null} when they are not known. */
+    private List<Object[]>           ahead;
+    /** The keys that {@link #groups} was computed for, {@code null} for all keys. */
+    private Set<List<Object>>        covered;
 
     CorrelatedGroups(final SelectStatement select, final ExpressionCompiler outer, final OuterBindings discovery) {
       this.select = select;
@@ -1415,6 +1441,8 @@ public class SelectPlanner {
     void forget() {
       drop();
       emptyAnswer = null;
+      looked = false;
+      ahead = null;
       never = false;
       pass = -1;
       spent = 0;
@@ -1427,15 +1455,92 @@ public class SelectPlanner {
       ++runs;
     }
 
+    /** Whether the runs for each key have cost a pass over the tables. */
+    private boolean due() {
+      if (runs == 0)
+        return false;
+      if (pass < 0)
+        pass = passRows();
+      return !never && spent >= pass;
+    }
+
+    /** Whether the subquery reads one table, and all of it (or a range that does not depend on the key) for each key. */
+    private boolean scansForEachKey(final Object[] outerRow) {
+      if (select.from().size() != 1 || !(select.from().get(0) instanceof TableReference.Table))
+        return false;
+      pass = passRows();
+      return !never && inside(discovery.bind(outerRow)).planQuery(select, false) instanceof SelectPlan one
+          && one.source() instanceof TableSource table && table.access() == TableSource.Access.SCAN;
+    }
+
+    /**
+     * When the groups are about to be computed, reads the rows that come into memory, so that only the groups that these ask for are
+     * computed (fork issue #762). That is before the first run for a key, when each run would be a scan. Not more rows than a pass over
+     * the tables of the subquery reads, and when there are more, or they do not fit, it goes on without this. So a reader that stops
+     * after a few rows, such as an {@code EXISTS}, pays about one such pass at most, and under a {@code LIMIT} this is not called.
+     */
+    Iterator<Object[]> aheadOf(final Object[] outerRow, final Iterator<Object[]> rest) {
+      if (looked || never || reads.writes || groups != null)
+        return rest;
+      try {
+        if (!(runs == 0 && pass < 0 ? scansForEachKey(outerRow) : due()))
+          return rest;
+      } catch (final RuntimeException e) {
+        rethrowWhenStopped(e);
+        // the run for this key raises it, if PostgreSQL raises it
+        never = true;
+        return rest;
+      }
+      looked = true;
+      final BuildMemory memory = groupMemory();
+      final List<Object[]> rows = new ArrayList<>();
+      rows.add(outerRow);
+      Object[] over = null;
+      RuntimeException raised = null;
+      try {
+        while (over == null && rest.hasNext()) {
+          final Object[] row = rest.next();
+          if (rows.size() < pass && memory.tryCharge(row, 0))
+            rows.add(row);
+          else
+            over = row;
+        }
+      } catch (final RuntimeException e) {
+        rethrowWhenStopped(e);
+        raised = e;
+      }
+      if (over != null)
+        rows.add(over);
+      else if (raised == null)
+        ahead = rows;
+      // apart from the list, which the groups let go of when they are made: a row that was handed on is free
+      final Deque<Object[]> read = new ArrayDeque<>(rows.subList(1, rows.size()));
+      final RuntimeException error = raised;
+      return new Iterator<>() {
+        @Override
+        public boolean hasNext() {
+          if (!read.isEmpty())
+            return true;
+          // it belongs to the row after those that were read, which a LIMIT may never ask for
+          if (error != null)
+            throw error;
+          return rest.hasNext();
+        }
+
+        @Override
+        public Object[] next() {
+          return hasNext() && !read.isEmpty() ? read.poll() : rest.next();
+        }
+      };
+    }
+
     /** The answer for this row of the outer query from the groups, {@code null} when it has to be run for its key. */
     List<Object[]> rows(final Object[] outerRow) {
-      if (never || runs == 0 || reads.writes)
+      if (never || reads.writes)
         return null;
       try {
         if (groups == null) {
-          if (pass < 0)
-            pass = passRows();
-          if (never || spent < pass)
+          if (ahead == null && !due())
             return null;
           bounded(() -> thrownAway(() -> {
             final TemporaryFiles files = parameters.temporaryFiles();
@@ -1448,21 +1553,18 @@ public class SelectPlanner {
           if (groups == null)
             return null;
         }
-        final List<Object> key = new ArrayList<>(keys.outer().length);
-        for (int i = 0; i < keys.outer().length; i++) {
-          final Object value = keys.outer()[i].eval(outerRow);
-          // no row is equal to NULL
-          if (value == null)
-            return emptyAnswer();
-          key.add(keys.outerToCommon().get(i).apply(value));
+        final List<Object> key = keyOf(outerRow);
+        if (key == null)
+          return emptyAnswer();
+        if (covered != null && !covered.contains(key)) {
+          // a row that was not among those that were to come: the groups of all keys are computed for the next one
+          drop();
+          return null;
         }
         final List<Object[]> found = groups.get(key);
         return found != null ? found : emptyAnswer();
-      } catch (final TimeoutException | QueryTerminatedException e) {
-        throw e;
       } catch (final RuntimeException e) {
-        if (Thread.currentThread().isInterrupted())
-          throw e;
+        rethrowWhenStopped(e);
         // the run for this key raises it, if PostgreSQL raises it
         never = true;
         drop();
@@ -1470,8 +1572,15 @@ public class SelectPlanner {
       }
     }
 
+    /** A statement that is stopped or out of time ends here. */
+    private static void rethrowWhenStopped(final RuntimeException e) {
+      if (e instanceof TimeoutException || e instanceof QueryTerminatedException || Thread.currentThread().isInterrupted())
+        throw e;
+    }
+
     /** Lets go of the groups and of the file they are in. */
     private void drop() {
+      covered = null;
       if (groups != null) {
         groups.close();
         groups = null;
@@ -1481,7 +1590,7 @@ public class SelectPlanner {
     /** The records of the tables of the {@code FROM} clause; {@link #never} when it holds anything else. */
     private long passRows() {
       final List<TableReference.Table> tables = new ArrayList<>();
-      if (!shapeFits() || !tablesOf(select.from(), tables)) {
+      if (!oneRowOfAggregates(select) || !tablesOf(select.from(), tables)) {
         never = true;
         return 0;
       }
@@ -1498,18 +1607,6 @@ public class SelectPlanner {
       return rows;
     }
 
-    /** One row of aggregates, with nothing that looks at more than the rows of one key, and nothing volatile. */
-    private boolean shapeFits() {
-      if (select.distinct() || !select.distinctOn().isEmpty() || !select.groupBy().isEmpty() || select.having() != null
-          || !select.orderBy().isEmpty() || select.limit() != null || select.offset() != null || select.where() == null
-          || select.from().isEmpty() || SelectListUnnest.rewrite(select) != select || !hasAggregate(select))
-        return false;
-      for (final SelectItem item : select.items())
-        if (!(item instanceof SelectItem.Projection projection) || !repeatable(projection.expression()))
-          return false;
-      return repeatable(select.where());
-    }
-
     /** Whether the items are tables of the catalog, or joins of them on repeatable conditions. */
     private boolean tablesOf(final List<TableReference> from, final List<TableReference.Table> out) {
       for (final TableReference reference : from)
@@ -1524,17 +1621,15 @@ public class SelectPlanner {
       return true;
     }
 
-    /** No subquery, window, volatile function or value of the session that the statement can change. */
-    private boolean repeatable(final Expression expression) {
-      return !ReadTwice.callsVolatile(expression) && !ReadTwice.mayChange(expression) && !hasWindow(expression);
-    }
-
     private void build() {
+      final List<Object[]> asking = ahead;
+      ahead = null;
       final SelectPlanner apart = inside(new UnreadableScope(outer, outerScope));
       final RelationSource source = hasJoin(select.from())
           ? apart.joinPlanner().plan(select.from(), null).source()
           : apart.planFrom(select.from());
-      final Sides sides = new Sides(new RelationScope(source.columns(), catalog, apart.subqueryPlanner(), source.outputs()), outer);
+      final RelationScope own = new RelationScope(source.columns(), catalog, apart.subqueryPlanner(), source.outputs());
+      final Sides sides = new Sides(own, outer);
 
       final List<Expression> innerKeys = new ArrayList<>();
       final List<Expression> outerKeys = new ArrayList<>();
@@ -1553,13 +1648,13 @@ public class SelectPlanner {
         final Side left = sides.of(equality.left());
         final Side right = sides.of(equality.right());
         final boolean innerFirst = left == Side.INNER && right == Side.OUTER;
-        final Expression own = innerFirst ? equality.left() : equality.right();
+        final Expression ours = innerFirst ? equality.left() : equality.right();
         final Expression theirs = innerFirst ? equality.right() : equality.left();
         if (!(innerFirst || left == Side.OUTER && right == Side.INNER) || !(theirs instanceof Expression.ColumnRef)) {
           never = true;
           return;
         }
-        innerKeys.add(own);
+        innerKeys.add(ours);
         outerKeys.add(theirs);
       }
       for (final SelectItem item : select.items()) {
@@ -1574,6 +1669,28 @@ public class SelectPlanner {
         return;
       }
 
+      // the rows that come are known: only the keys that they have. The other terms are tested first, as they may guard the key.
+      Parameters bound = parameters;
+      boolean narrowed = false;
+      if (asking != null)
+        for (int i = 0; i < outerKeys.size(); i++) {
+          final Evaluable key = outer.resolveOutput(outer.compile(outerKeys.get(i)));
+          if (!key.type().isInteger() && !key.type().isString() && key.type() != PgType.DATE || outer.recordIdColumn(outerKeys.get(i)) != null
+              || !ExpressionCompiler.looksUp(new ExpressionCompiler(own, parameters).compile(innerKeys.get(i)).type(), key.type()))
+            continue;
+          final Set<Object> values = new HashSet<>();
+          for (final Object[] row : asking)
+            values.add(key.eval(row));
+          values.remove(null);
+          if (values.isEmpty())
+            continue;
+          bound = bound.and(List.copyOf(values));
+          final Expression among = new Expression.Quantified(select.position(), Expression.BinaryOperator.EQUAL, innerKeys.get(i),
+              new Expression.ParameterRef(select.position(), bound.size()), false);
+          rest = rest == null ? among : new Expression.BinaryOp(select.position(), Expression.BinaryOperator.AND, rest, among);
+          narrowed = true;
+        }
+
       final int count = innerKeys.size();
       final List<SelectItem> items = new ArrayList<>();
       for (int i = 0; i < count; i++)
@@ -1581,7 +1698,8 @@ public class SelectPlanner {
       items.addAll(select.items());
       // whatever still reads the outer query (a join condition) is found by planning with the bindings
       final OuterBindings left = discovery.fresh();
-      final QueryPlan plan = insideOnce(left, groupScans).planQuery(new SelectStatement(select.position(), false, List.of(), items, select.from(), rest,
+      final SelectPlanner once = new SelectPlanner(database, catalog, bound, joinMemoryCap, ctes, left, reads);
+      final QueryPlan plan = once.scanningInParallel(groupScans).planQuery(new SelectStatement(select.position(), false, List.of(), items, select.from(), rest,
           innerKeys, null, List.of(), null, null), false);
       if (!left.isEmpty()) {
         never = true;
@@ -1611,12 +1729,36 @@ public class SelectPlanner {
           noInput = new SelectStatement(select.position(), false, List.of(), select.items(), select.from(),
               new Expression.BooleanLiteral(select.position(), false), List.of(), null, List.of(), null, null);
           groups = loaded;
+          covered = narrowed ? keysOf(asking) : null;
         } else
           never = true;
       } finally {
         if (groups != loaded)
           loaded.close();
       }
+    }
+
+    /** The keys of these rows of the outer query, without those that have a {@code NULL}. */
+    private Set<List<Object>> keysOf(final List<Object[]> rows) {
+      final Set<List<Object>> found = new HashSet<>();
+      for (final Object[] row : rows) {
+        final List<Object> key = keyOf(row);
+        if (key != null)
+          found.add(key);
+      }
+      return found;
+    }
+
+    /** The key of a row of the outer query, {@code null} when a value of it is {@code NULL}: no row is equal to that. */
+    private List<Object> keyOf(final Object[] outerRow) {
+      final List<Object> key = new ArrayList<>(keys.outer().length);
+      for (int i = 0; i < keys.outer().length; i++) {
+        final Object value = keys.outer()[i].eval(outerRow);
+        if (value == null)
+          return null;
+        key.add(keys.outerToCommon().get(i).apply(value));
+      }
+      return key;
     }
 
     /** Runs {@code work} under the budget of the groups: over it, {@link RowCounter.OverLimit}. */
@@ -1649,6 +1791,26 @@ public class SelectPlanner {
   /** Whether two equal values of this type have the same key once normalized. */
   private static boolean comparesByValue(final PgType type) {
     return type.isNumber() || type.isString() || type.isDateTime() || type == PgType.BOOL || type == PgType.UUID;
+  }
+
+  /**
+   * Whether a query is one row of aggregates, with nothing that looks at more than the rows of one key, and nothing volatile. Only such a
+   * correlated subquery can be computed for many keys at once.
+   */
+  public static boolean oneRowOfAggregates(final SelectStatement select) {
+    if (select.distinct() || !select.distinctOn().isEmpty() || !select.groupBy().isEmpty() || select.having() != null
+        || !select.orderBy().isEmpty() || select.limit() != null || select.offset() != null || select.where() == null
+        || select.from().isEmpty() || SelectListUnnest.rewrite(select) != select || !hasAggregate(select))
+      return false;
+    for (final SelectItem item : select.items())
+      if (!(item instanceof SelectItem.Projection projection) || !repeatable(projection.expression()))
+        return false;
+    return repeatable(select.where());
+  }
+
+  /** No subquery, window, volatile function or value of the session that the statement can change. */
+  private static boolean repeatable(final Expression expression) {
+    return !ReadTwice.callsVolatile(expression) && !ReadTwice.mayChange(expression) && !hasWindow(expression);
   }
 
   private static boolean hasWindow(final Expression expression) {

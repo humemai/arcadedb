@@ -19,11 +19,13 @@
 package com.arcadedb.query.postgresql.plan.join;
 
 import com.arcadedb.query.postgresql.ast.Expression;
+import com.arcadedb.query.postgresql.ast.SelectStatement;
 import com.arcadedb.query.postgresql.ast.TableReference;
 import com.arcadedb.query.postgresql.eval.Evaluable;
 import com.arcadedb.query.postgresql.eval.ExpressionCompiler;
 import com.arcadedb.query.postgresql.eval.Parameters;
 import com.arcadedb.query.postgresql.plan.RelationScope;
+import com.arcadedb.query.postgresql.plan.SelectPlanner;
 
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
@@ -166,6 +168,26 @@ public final class Pushdown {
   static boolean isExists(final Expression expression) {
     return expression instanceof Expression.Exists
         || expression instanceof Expression.UnaryOp op && op.operator() == Expression.UnaryOperator.NOT && isExists(op.operand());
+  }
+
+  /**
+   * Whether a term compares with an aggregate subquery that reads the tables of the join, by any operator but {@code =}, which can be a key of the join. Above an inner join it is a
+   * step that can look at the rows that come ({@code SubqueryComparison}, fork issue #762).
+   */
+  static boolean comparesWithSubquery(final Expression expression, final RelationScope scope, final Parameters parameters) {
+    if (!(expression instanceof Expression.BinaryOp op))
+      return false;
+    return switch (op.operator()) {
+      case NOT_EQUAL, LESS, LESS_OR_EQUAL, GREATER, GREATER_OR_EQUAL -> hasCorrelatedSubquery(op, scope, parameters);
+      default -> false;
+    };
+  }
+
+  private static boolean hasCorrelatedSubquery(final Expression expression, final RelationScope scope, final Parameters parameters) {
+    if (expression instanceof Expression.ScalarSubquery subquery)
+      return subquery.query() instanceof SelectStatement select && SelectPlanner.oneRowOfAggregates(select)
+          && !relations(expression, scope, parameters).isEmpty();
+    return ExpressionCompiler.children(expression).stream().anyMatch(child -> hasCorrelatedSubquery(child, scope, parameters));
   }
 
   /** The top level {@code AND} terms of a condition, left to right. */
