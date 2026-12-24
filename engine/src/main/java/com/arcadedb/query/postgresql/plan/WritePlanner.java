@@ -1113,11 +1113,11 @@ public final class WritePlanner {
     if (!update.from().isEmpty())
       return updateFrom(update, table);
     TableSource source = new TableSource(database, table, relationOf(update.table(), table), update.table().only());
-    final RelationScope scope = new RelationScope(source.columns(), catalog, selectPlanner.subqueries());
-    final ExpressionCompiler compiler = new ExpressionCompiler(scope, parameters);
+    final ExpressionCompiler compiler = new ExpressionCompiler(new RelationScope(source.columns(), catalog, selectPlanner.subqueries()),
+        parameters);
 
     final Expression whereClause = parameters.isDescribing() ? update.where() : OrFactoring.factor(update.where());
-    final Evaluable where = whereClause == null ? null : selectPlanner.filterOfOneTable(whereClause, scope, compiler);
+    final Evaluable where = whereClause == null ? null : selectPlanner.filterOfOneTable(whereClause, compiler);
     if (whereClause != null)
       source = selectPlanner.chooseAccessPath(source, whereClause, compiler);
 
@@ -1261,11 +1261,11 @@ public final class WritePlanner {
     if (!delete.using().isEmpty())
       return deleteUsing(delete, table);
     TableSource source = new TableSource(database, table, relationOf(delete.table(), table), delete.table().only());
-    final RelationScope scope = new RelationScope(source.columns(), catalog, selectPlanner.subqueries());
-    final ExpressionCompiler compiler = new ExpressionCompiler(scope, parameters);
+    final ExpressionCompiler compiler = new ExpressionCompiler(new RelationScope(source.columns(), catalog, selectPlanner.subqueries()),
+        parameters);
 
     final Expression whereClause = parameters.isDescribing() ? delete.where() : OrFactoring.factor(delete.where());
-    final Evaluable where = whereClause == null ? null : selectPlanner.filterOfOneTable(whereClause, scope, compiler);
+    final Evaluable where = whereClause == null ? null : selectPlanner.filterOfOneTable(whereClause, compiler);
     if (whereClause != null)
       source = selectPlanner.chooseAccessPath(source, whereClause, compiler);
 

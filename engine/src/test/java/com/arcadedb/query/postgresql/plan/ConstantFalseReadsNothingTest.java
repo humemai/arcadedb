@@ -66,7 +66,8 @@ class ConstantFalseReadsNothingTest extends TestHelper {
   @Test
   void aQueryReadsNothing() {
     for (final String condition : new String[] { "false", "NULL", "v > 3 AND false", "1 / z > 0 AND false", "NOT (v > 3 OR true)", "1 = 0", "v > 3 AND 2 < 1",
-        "1 = 0 OR 'a' = 'b'", "NOT (1 = 1)", "3 BETWEEN 4 AND 5", "NULL = 1", "NULL IS NOT NULL", "1 IN (2, 3)" }) {
+        "1 = 0 OR 'a' = 'b'", "NOT (1 = 1)", "3 BETWEEN 4 AND 5", "NULL = 1", "NULL IS NOT NULL", "1 IN (2, 3)",
+        "1 BETWEEN 0 AND 2 AND 2 BETWEEN 3 AND 4" }) {
       assertThat(readBy("SELECT v FROM g WHERE " + condition)).as(condition).isZero();
       assertThat(readBy("SELECT count(*), sum(v) FROM g WHERE " + condition, "0|null")).as(condition).isZero();
       assertThat(readBy("SELECT k, count(*) FROM g WHERE " + condition + " GROUP BY k")).as(condition).isZero();

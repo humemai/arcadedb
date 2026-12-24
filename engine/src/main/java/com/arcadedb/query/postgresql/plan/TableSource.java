@@ -387,9 +387,9 @@ public final class TableSource implements RelationSource {
     return typeNames().toArray(new String[0]);
   }
 
-  /** The property of an index lookup by one column. */
-  String keyProperty() {
-    return keyColumn.property();
+  /** The columns that an index lookup finds its rows by. */
+  List<Column> keyColumns() {
+    return prefix != null ? prefix : List.of(keyColumn);
   }
 
   /** Whether this is a lookup of one key in an index that has it at most once. */

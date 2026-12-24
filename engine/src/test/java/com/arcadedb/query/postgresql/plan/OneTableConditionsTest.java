@@ -23,6 +23,7 @@ import com.arcadedb.query.postgresql.PostgreSQLReferenceException;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
 import java.util.List;
 
@@ -121,6 +122,32 @@ class OneTableConditionsTest extends TestHelper {
     }
     // the other way round: no row has status 1 and kind 0
     assertThat(plan("SELECT id FROM t WHERE status = 1 AND kind = 0 AND area = 5 AND town = 5")).contains("FETCH FROM INDEX t[status, kind]");
+  }
+
+  @Test
+  void ofTwoIndexesThatBothFindManyRowsASampleTellsTheSmallerOne() {
+    run("CREATE TABLE big (id integer PRIMARY KEY, status integer, kind integer, customer integer, area integer, town integer)",
+        "CREATE INDEX ON big (status, kind)", "CREATE INDEX ON big (customer)", "CREATE INDEX ON big (area, town)",
+        "INSERT INTO big SELECT g, g % 2, g % 2, g % 20, g % 3, g % 3 FROM generate_series(0, 59999) g");
+    // 30,000 rows, 20,000 rows, and 3,000 rows
+    final String all = "SELECT count(*) AS id FROM big WHERE status = 1 AND kind = 1 AND area = 2 AND town = 2";
+    assertThat(plan(all)).contains("FETCH FROM INDEX big[area, town]");
+    assertThat(column(all)).containsExactly(10_000L);
+    assertThat(plan(all + " AND customer = 5")).contains("FETCH FROM INDEX big[customer]");
+    assertThat(column(all + " AND customer = 5")).containsExactly(1_000L);
+    // an index on two columns that is read by its first one, 20,000 rows, before one that is read by both, 30,000 rows
+    assertThat(plan("SELECT id FROM big WHERE status = 1 AND kind = 1 AND area = 2")).contains("FETCH FROM INDEX big[area]");
+  }
+
+  /** The order of the conditions plans no subquery once more: with that at each level, these took minutes and not less than a second. */
+  @Test
+  @Timeout(60)
+  void subqueriesInsideEachOtherAreNotPlannedOnceMore() {
+    guarded();
+    String query = "SELECT 1";
+    for (int i = 0; i < 12; i++)
+      query = "SELECT max(x) FROM a WHERE x + 0 > 0 AND x <= (" + query + ")";
+    assertThat(column("SELECT id FROM a WHERE x + 0 > 0 AND x <= (" + query + ")")).containsExactly(2);
   }
 
   @Test
