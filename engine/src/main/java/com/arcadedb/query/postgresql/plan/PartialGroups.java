@@ -44,6 +44,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Consumer;
 
 /**
  * The groups of a {@code GROUP BY}, or the one group of an aggregate without it, that the workers of a parallel scan make (fork issue
@@ -76,6 +77,8 @@ final class PartialGroups {
    */
   private static final int  FIRST_ROWS     = 8192;
   private static final int  ROWS_PER_GROUP = 2;
+  /** When a worker has read this many rows of its table to get so far, as below a join that drops most, too much would be read twice. */
+  private static final int  FIRST_SCANNED  = 4 * FIRST_ROWS;
   /** The estimated bytes of a group besides its key values: the key list and the hash table entry. */
   private static final long GROUP_BYTES    = 128;
   private static final long STATE_BYTES    = 64;
@@ -145,7 +148,7 @@ final class PartialGroups {
   }
 
   /** What one worker has at hand: the groups of the part that it reads. It takes the parts in the order of their numbers. */
-  final class Worker implements ParallelRecordScan.UnitAware {
+  final class Worker implements ParallelRecordScan.UnitAware, Consumer<Object[]> {
     /** The part that the worker reads, or one after the last when it is done. It is done with every part before it. */
     private volatile int part = -1;
     private Groups       groups;
@@ -153,8 +156,23 @@ final class PartialGroups {
     private long         rows;
     /** The groups that this worker made, the same one again for each part. */
     private long         made;
+    /** The rows of the table that the worker read, of which the steps after the scan made those that it added. */
+    private long         scanned;
+    /** Whether it can be better to group the rows on one thread. */
+    private boolean      mayStop = true;
 
     private Worker() {
+    }
+
+    /** Counts a row of the table. */
+    void scanned() {
+      ++scanned;
+    }
+
+    /** Adds a row of the part that the worker reads. */
+    @Override
+    public void accept(final Object[] row) {
+      add(part, row);
     }
 
     /** Adds a row of a part. */
@@ -166,7 +184,7 @@ final class PartialGroups {
         nextUnit(number);
       if (groups == null)
         groups = new Groups();
-      if (++rows == FIRST_ROWS && made > FIRST_ROWS / ROWS_PER_GROUP)
+      if (++rows == FIRST_ROWS && made > FIRST_ROWS / ROWS_PER_GROUP && scanned <= FIRST_SCANNED && mayStop)
         throw giveUp();
       try {
         final Group group = keys.length == 0 ? theOnly() : groupOf(row);
@@ -387,6 +405,23 @@ final class PartialGroups {
     } finally {
       merging.unlock();
     }
+  }
+
+  /** The workers are done: adds rows that come after those of all parts. */
+  void addLast(final Iterator<Object[]> rows) {
+    for (final Worker worker : workers) {
+      worker.finish();
+      worker.part = Integer.MAX_VALUE;
+    }
+    final Worker last = newWorker();
+    last.mayStop = false;
+    last.nextUnit(Integer.MAX_VALUE - 1);
+    rows.forEachRemaining(last);
+  }
+
+  /** How many rows of the table the workers read. */
+  long scanned() {
+    return workers.stream().mapToLong(worker -> worker.scanned).sum();
   }
 
   /** The workers are done: answers how many rows they added. */
