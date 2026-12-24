@@ -715,8 +715,8 @@ public final class SelectPlan implements QueryPlan {
      */
     boolean countsRowsOnly() {
       return keys.length == 0 && sets == null && determined.length == 0 && !specs.isEmpty() && specs.stream().allMatch(
-          spec -> spec.name().equals("count") && spec.filter() == null && !spec.distinct() && (spec.argument() == null
-              || spec.argument() instanceof Evaluable.Constant constant && constant.value() != null));
+          spec -> spec.name().equals("count") && spec.filter() == null && !spec.distinct() && spec.orderKeys().length == 0
+              && (spec.argument() == null || spec.argument() instanceof Evaluable.Constant constant && constant.value() != null));
     }
 
     /** {@link #groups} of an input of {@code count} rows, when {@link #countsRowsOnly()}. */

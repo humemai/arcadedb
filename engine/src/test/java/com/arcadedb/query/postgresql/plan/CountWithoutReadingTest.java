@@ -19,6 +19,7 @@
 package com.arcadedb.query.postgresql.plan;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.Database;
 import com.arcadedb.event.AfterRecordReadListener;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -92,6 +93,7 @@ class CountWithoutReadingTest extends TestHelper {
     read("SELECT count(b) FROM t", ROWS, "220");
     read("SELECT count(DISTINCT 1) FROM t", ROWS, "1");
     read("SELECT count(NULL) FROM t", ROWS, "0");
+    read("SELECT count(1 ORDER BY a) FROM t", ROWS, "320");
     read("SELECT count(*), max(a) FROM t", ROWS, "320|1019");
     read("SELECT count(*) FILTER (WHERE a < 10) FROM t", ROWS, "10");
     read("SELECT count(*) FROM t WHERE a < 10", ROWS, "10");
@@ -113,6 +115,27 @@ class CountWithoutReadingTest extends TestHelper {
       database.rollback();
     }
     counted("SELECT count(*) FROM t", "320");
+  }
+
+  /** Another transaction commits a row between the read of the rows and the count: both are of the moment of the first read. */
+  @Test
+  void aTransactionWhoseReadsRepeatCountsTheRowsThatItReads() throws Exception {
+    for (final boolean rowsFirst : new boolean[] { true, false }) {
+      database.begin(Database.TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ);
+      try {
+        final String first = rowsFirst ? "SELECT a FROM t" : "SELECT count(*) FROM t";
+        final String second = rowsFirst ? "SELECT count(*) FROM t" : "SELECT a FROM t";
+        final List<String> before = rows(first);
+        final Thread other = new Thread(() -> database.transaction(() -> rows("INSERT INTO t VALUES (5000, 1)")));
+        other.start();
+        other.join();
+        final List<String> after = rows(second);
+        final List<String> read = rowsFirst ? before : after;
+        assertThat(rowsFirst ? after : before).containsExactly(String.valueOf(read.size()));
+      } finally {
+        database.rollback();
+      }
+    }
   }
 
   /** The rows of a statement are those before its writes, or it is refused, as with a scan. */

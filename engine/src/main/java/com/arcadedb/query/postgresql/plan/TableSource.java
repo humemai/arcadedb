@@ -405,13 +405,17 @@ public final class TableSource implements RelationSource {
 
   /**
    * How many rows {@link #open()} gives, from the number of records that the buckets keep, as {@code sql} answers a
-   * {@code count(*)}: with the changes of the open transaction. -1 where the rows are not those records, or where a read event could
-   * run, which can hide a record (fork issue #740).
+   * {@code count(*)}: with the changes of the open transaction. -1 where the rows are not those records, where a read event could
+   * run, which can hide a record, and in a transaction whose reads repeat: it keeps the pages that it read first, and the number of
+   * records apart from them, so the two may be of different moments (fork issue #740).
    */
   long countWithoutReading() {
     final DocumentType type = table.documentType();
     if (access != Access.SCAN || scanFilter != null || type instanceof TimeSeriesType || table.kind() == Table.Kind.EDGE
         && (table.edgeScan() == Table.EdgeScan.VERTEX_WALK || EdgeType.holdsLightweightEdges(type)))
+      return -1;
+    final TransactionContext transaction = ((DatabaseInternal) database).getTransactionIfExists();
+    if (transaction != null && transaction.isRepeatableRead())
       return -1;
     for (final Bucket bucket : type.getBuckets(!only))
       if (hasReadListeners(bucket))
