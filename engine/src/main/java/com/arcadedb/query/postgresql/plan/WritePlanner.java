@@ -1043,6 +1043,8 @@ public final class WritePlanner {
     steps.addAll(found.describeTree().stream().map(line -> "  " + line).toList());
     if (where != null)
       steps.add("  FILTER WHERE");
+    if (where != null && where.isNeverTrue())
+      steps.add("  " + SelectPlanner.NEVER_TRUE);
     if (returning.present())
       steps.add("RETURNING " + returning.columns().size() + " column(s)");
 
@@ -1182,6 +1184,8 @@ public final class WritePlanner {
     steps.addAll(found.describeTree().stream().map(line -> "  " + line).toList());
     if (where != null)
       steps.add("  FILTER WHERE");
+    if (where != null && where.isNeverTrue())
+      steps.add("  " + SelectPlanner.NEVER_TRUE);
     if (returning.present())
       steps.add("RETURNING " + returning.columns().size() + " column(s)");
 

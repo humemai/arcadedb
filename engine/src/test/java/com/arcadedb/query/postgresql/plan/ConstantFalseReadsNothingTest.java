@@ -86,10 +86,26 @@ class ConstantFalseReadsNothingTest extends TestHelper {
   void aConditionOfAnInnerJoinOrOfHavingToo() {
     assertThat(readBy("SELECT count(*) FROM g JOIN o ON false", "0")).isZero();
     assertThat(readBy("SELECT count(*) FROM g JOIN o ON g.k = o.i AND 1 = 0", "0")).isZero();
+    assertThat(readBy("SELECT count(*) FROM g JOIN LATERAL (SELECT i FROM o WHERE o.i = g.k) x ON 1 = 0", "0")).isZero();
     assertThat(readBy("SELECT k, count(*) FROM g GROUP BY k HAVING false")).isZero();
     assertThat(readBy("SELECT sum(v) FROM g HAVING 1 = 0")).isZero();
     // an outer join keeps its rows
     readBy("SELECT count(*), count(o.i) FROM g LEFT JOIN o ON false", ROWS + "|0");
+  }
+
+  @Test
+  void thePlanSaysSo() {
+    final String line = "READ NOTHING, the condition is never true";
+    for (final String sql : new String[] { "SELECT v FROM g WHERE 1 = 0", "SELECT sum(v) FROM g HAVING false", "UPDATE g SET v = 1 WHERE false",
+        "DELETE FROM g WHERE v > 3 AND NULL" })
+      assertThat(plan(sql)).as(sql).contains(line);
+    assertThat(plan("SELECT v FROM g WHERE v > 3")).doesNotContain(line);
+  }
+
+  private String plan(final String sql) {
+    try (final ResultSet resultSet = database.command("postgresql", "EXPLAIN " + sql)) {
+      return resultSet.stream().map(row -> row.toJSON().toString()).collect(Collectors.joining());
+    }
   }
 
   /** What can change from row to row, or fails, is no constant. */
@@ -101,8 +117,11 @@ class ConstantFalseReadsNothingTest extends TestHelper {
     database.command("postgresql", "CREATE TABLE nothing (a integer)").close();
     // no row is tested, so the division that would fail is not made: i is a value of the outer row
     readBy("SELECT count((SELECT a FROM nothing WHERE 1 / (o.i - 40) > 0)) FROM o", "0");
-    assertThatThrownBy(() -> readBy("SELECT v FROM g WHERE 1 / 0 = 1"))
-        .isInstanceOfSatisfying(PostgreSQLEvaluationException.class, e -> assertThat(e.getSqlState()).isEqualTo("22012"));
+    // PostgreSQL works from the left: a constant false decides what stands behind it, not what stands before it
+    for (final String condition : new String[] { "1 / 0 = 1", "1 / 0 = 1 AND 1 = 0", "1 / 0 = 1 AND false" })
+      assertThatThrownBy(() -> readBy("SELECT v FROM g WHERE " + condition), condition)
+          .isInstanceOfSatisfying(PostgreSQLEvaluationException.class, e -> assertThat(e.getSqlState()).isEqualTo("22012"));
+    assertThat(readBy("SELECT v FROM g WHERE 1 = 0 AND 1 / 0 = 1")).isZero();
   }
 
   /** The type of a NULL that an operator gives is still checked against the column. */

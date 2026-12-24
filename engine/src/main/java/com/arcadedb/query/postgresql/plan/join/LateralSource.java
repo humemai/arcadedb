@@ -22,6 +22,7 @@ import com.arcadedb.query.postgresql.eval.Evaluable;
 import com.arcadedb.query.postgresql.plan.RelationSource;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.NoSuchElementException;
@@ -71,6 +72,8 @@ final class LateralSource implements RelationSource {
 
   @Override
   public Iterator<Object[]> open() {
+    if (!keepsLeft && (condition != null && condition.isNeverTrue() || filter != null && filter.isNeverTrue()))
+      return Collections.emptyIterator();
     final Iterator<Object[]> outer = left.open();
     final int width = columns.size() - right.columns().size();
     return new Iterator<>() {
