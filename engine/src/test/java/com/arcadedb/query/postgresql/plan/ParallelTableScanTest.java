@@ -94,7 +94,7 @@ class ParallelTableScanTest extends TestHelper {
         // and ones that stay on the thread of the statement
         "SELECT n FROM one WHERE upper(name) = 'NAME-7'",
         "SELECT n FROM one WHERE random() >= 0 AND k = 2",
-        "SELECT count(*) FROM item",
+        "SELECT count(name) FROM item",
         "SELECT k, count(*), sum(price) FROM item GROUP BY k",
         "SELECT n, row_number() OVER (PARTITION BY k ORDER BY name), rank() OVER (ORDER BY k) FROM one WHERE n < 3000",
         "SELECT DISTINCT ON (k) k, n, name FROM one ORDER BY k",
@@ -209,6 +209,15 @@ class ParallelTableScanTest extends TestHelper {
     // the scan of the outer table only
     assertThat(parallelScans()).isEqualTo(before + 1);
     assertThat(sequential(query)).isEqualTo(parallel);
+  }
+
+  /** Handing the records over costs more than reading them when no column of them is wanted (fork issue #740). */
+  @Test
+  void aScanThatReadsNoColumnStaysSequential() {
+    final long before = parallelScans();
+    assertThat(rows("SELECT 1 FROM one")).hasSize(ROWS);
+    assertThat(rows("SELECT count(*) FILTER (WHERE random() >= 0) FROM one")).containsExactly(List.of((long) ROWS));
+    assertThat(parallelScans()).isEqualTo(before);
   }
 
   @Test

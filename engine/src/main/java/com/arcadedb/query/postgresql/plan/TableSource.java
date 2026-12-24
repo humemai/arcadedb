@@ -56,6 +56,7 @@ import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.ParallelRecordScan;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
@@ -400,6 +401,22 @@ public final class TableSource implements RelationSource {
   private TypeIndex rangeIndex(final Column column) {
     final TypeIndex index = table.documentType().getIndexByProperties(column.property());
     return index != null && index.getType() == Schema.INDEX_TYPE.LSM_TREE ? index : null;
+  }
+
+  /**
+   * How many rows {@link #open()} gives, from the number of records that the buckets keep, as {@code sql} answers a
+   * {@code count(*)}: with the changes of the open transaction. -1 where the rows are not those records, or where a read event could
+   * run, which can hide a record (fork issue #740).
+   */
+  long countWithoutReading() {
+    final DocumentType type = table.documentType();
+    if (access != Access.SCAN || scanFilter != null || type instanceof TimeSeriesType || table.kind() == Table.Kind.EDGE
+        && (table.edgeScan() == Table.EdgeScan.VERTEX_WALK || EdgeType.holdsLightweightEdges(type)))
+      return -1;
+    for (final Bucket bucket : type.getBuckets(!only))
+      if (hasReadListeners(bucket))
+        return -1;
+    return rows();
   }
 
   /** The rows of the table, for the choice of a range. */
@@ -870,7 +887,8 @@ public final class TableSource implements RelationSource {
    * Everything that depends on the statement or its session, and every error, stays on this thread.
    */
   private Iterator<Object[]> scanInParallel() {
-    if (Thread.currentThread().isInterrupted())
+    // with no column to read, handing the records over costs more than reading them
+    if (Thread.currentThread().isInterrupted() || scanFilter == null && rowSet.columns.length == 0)
       return null;
     for (final Bucket bucket : table.documentType().getBuckets(!only))
       if (bucket.getFileId() <= 0 || hasReadListeners(bucket))
