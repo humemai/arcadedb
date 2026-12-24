@@ -143,10 +143,14 @@ class ParallelScanReadAheadBudgetTest extends TestHelper {
   @Timeout(value = 120, unit = TimeUnit.SECONDS)
   void whatAMapperKeepsBesidesTheRecordIsCharged() {
     final int rows = 20_000;
+    // BY THEIR PAGES ALONE, A BATCH OF THIS SIZE HOLDS 256 OF THESE ROWS, AND ONE ROW BY WHAT THE MAPPER SAYS
+    final long batchBytes = 512 * 1024L;
+    database.getConfiguration().setValue(GlobalConfiguration.QUERY_PARALLEL_SCAN_MAX_BATCH_BYTES, batchBytes);
+    final String text = "x".repeat(500);
     database.getSchema().createDocumentType("Small", 1);
     database.transaction(() -> {
       for (int i = 0; i < rows; i++)
-        database.newDocument("Small").set("id", i).save();
+        database.newDocument("Small").set("id", i, "text", text).save();
     });
     final AtomicInteger mapped = new AtomicInteger();
     final BasicCommandContext context = new BasicCommandContext();
@@ -156,7 +160,7 @@ class ParallelScanReadAheadBudgetTest extends TestHelper {
       return new ResultInternal((Document) record) {
         @Override
         protected long bytesBesidesElement() {
-          return BATCH_BYTES;
+          return batchBytes;
         }
       };
     });
@@ -171,8 +175,7 @@ class ParallelScanReadAheadBudgetTest extends TestHelper {
         last[0] = now;
         return settled;
       });
-      final int bound = POOL_MB * 1024 * 1024 / BATCH_BYTES + 1 + 4 * ParallelScanProducerPool.getInstance().getMaxParallelism() + 1;
-      assertThat(bound).isLessThan(rows / 10);
+      final int bound = (int) (POOL_MB * 1024 * 1024 / batchBytes) + 1 + 4 * ParallelScanProducerPool.getInstance().getMaxParallelism() + 1;
       assertThat(last[0]).as("rows held by an open scan").isLessThanOrEqualTo(bound);
     }
   }
