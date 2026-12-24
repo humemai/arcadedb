@@ -218,7 +218,7 @@ public abstract class DedicatedThreadPool {
    * The auto-sizing every one of these pools shares: an explicit positive setting wins, anything else means "as many
    * threads as cores, and never fewer than {@link #DEFAULT_THREADS_FLOOR}". A negative value is coerced rather than
    * refused - {@code GlobalConfiguration} already rejects one at parse time, and the coercion keeps a test-side
-   * bypass safe.
+   * bypass safe. {@code ParallelScanProducerPool} doubles the automatic size, because its threads wait most of the time.
    */
   public static int autoSizeThreads(final int configuredThreads) {
     return configuredThreads > 0 ?

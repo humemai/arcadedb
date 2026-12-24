@@ -331,7 +331,7 @@ class ParallelTableScanTest extends TestHelper {
   void aRangeOfAnIndexIsReadByTheWorkersWhenItIsNotSmall() {
     database.getSchema().getType("one").createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "day");
     // where the two meet, with the reserve that the read of a range has; 900 days, each in as many rows
-    final double meeting = IndexRange.MAX_SHARE * 2 * 2 / (1 + ParallelScanProducerPool.getInstance().getMaxParallelism());
+    final double meeting = IndexRange.MAX_SHARE * 2 * 2 / (1 + ParallelScanProducerPool.getInstance().getScanWidth());
     final int most = (int) (900 * IndexRange.MAX_SHARE) - 5;
     final boolean sooner = most > 900 * meeting + 1;
     for (final int days : new int[] { most, Math.max(1, (int) (900 * meeting / 2)) }) {

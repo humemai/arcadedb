@@ -413,7 +413,7 @@ class CypherParallelLabelScanTest extends TestHelper {
     final List<Integer> bucketIds = database.getSchema().getType("T").getBuckets(true).stream().map(b -> b.getFileId()).toList();
     final BasicCommandContext statement = new BasicCommandContext();
     statement.setDatabase(database);
-    if (ParallelScanProducerPool.getInstance().getMaxParallelism() > 1)
+    if (ParallelScanProducerPool.getInstance().getScanWidth() > 1)
       assertThat(ParallelRecordScan.plannedWorkers(statement, bucketIds)).isGreaterThan(1);
 
     // a correlated subquery: the enclosing statement's row is its context's "current"

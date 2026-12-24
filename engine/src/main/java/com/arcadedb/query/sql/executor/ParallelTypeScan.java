@@ -62,7 +62,7 @@ import java.util.logging.Level;
  * <b>Units.</b> The work is cut in units, each one a range of pages of one bucket, scanned by the bucket step of the
  * owning fetch step (a copy restricted to the range, or the step itself when the bucket is not split). A bucket too
  * small to split is one unit; a large one is cut in ranges, so a type with a single bucket - the default - is scanned
- * in parallel too. Workers, never more than the producer pool has threads, take the units in order from a shared
+ * in parallel too. Workers, at most {@link ParallelScanProducerPool#getScanWidth()}, take the units in order from a shared
  * counter. An index range loaded in physical order (issue #8333) is cut in units too, each one a slice of the sorted
  * record addresses of one bucket, see {@link #ofUnits}.
  * <p>
@@ -163,7 +163,7 @@ final class ParallelTypeScan {
     this.database = database;
     this.typeName = typeName;
     this.units = units;
-    this.workers = Math.min(units.size(), ParallelScanProducerPool.getInstance().getMaxParallelism());
+    this.workers = Math.min(units.size(), ParallelScanProducerPool.getInstance().getScanWidth());
     final DatabaseContext.DatabaseContextTL callerContext = DatabaseContext.INSTANCE.getContextIfExists(database.getDatabasePath());
     this.user = callerContext != null ? callerContext.getCurrentUser() : null;
   }
@@ -287,7 +287,7 @@ final class ParallelTypeScan {
     final int minBuckets = db.getConfiguration().getValueAsInteger(GlobalConfiguration.QUERY_PARALLEL_SCAN_MIN_BUCKETS);
     if (units < 2 || (pages.length < minBuckets && units == pages.length))
       return 1;
-    return (int) Math.min(units, ParallelScanProducerPool.getInstance().getMaxParallelism());
+    return (int) Math.min(units, ParallelScanProducerPool.getInstance().getScanWidth());
   }
 
   private static int pagesOf(final DatabaseInternal db, final int bucketId) {
@@ -313,7 +313,7 @@ final class ParallelTypeScan {
   /** The most units a type is cut in, see {@link #MAX_UNITS}. */
   private static int maxUnits() {
     return ScanReadAheadBudget.isEnabled() ? MAX_UNITS
-        : ParallelScanProducerPool.getInstance().getMaxParallelism() * UNPOOLED_UNITS_PER_WORKER;
+        : ParallelScanProducerPool.getInstance().getScanWidth() * UNPOOLED_UNITS_PER_WORKER;
   }
 
   /** The units a bucket of {@code pages} pages is cut in. */
@@ -465,7 +465,8 @@ final class ParallelTypeScan {
   /**
    * The bytes a batch may hold: the configured bound, and no more than its share of the read-ahead pool, because every producer
    * running may take the pool past its limit by the batch it loads. With the configured 16 MB alone, twenty of them could hold
-   * more than the whole pool on top of it (#15315).
+   * more than the whole pool on top of it (#15315). All threads of the producer pool count, not those of one scan: several scans can
+   * run.
    *
    * @param poolLimit the read-ahead pool in bytes, 0 when it is disabled
    */
@@ -1004,7 +1005,7 @@ final class ParallelTypeScan {
     }
 
     final AtomicInteger nextTask = new AtomicInteger();
-    runAssisted(Math.min(tasks.size(), ParallelScanProducerPool.getInstance().getMaxParallelism()) - 1, false, onCaller -> {
+    runAssisted(Math.min(tasks.size(), ParallelScanProducerPool.getInstance().getScanWidth()) - 1, false, onCaller -> {
       int i;
       while ((i = nextTask.getAndIncrement()) < tasks.size())
         tasks.get(i).run();
