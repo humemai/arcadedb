@@ -72,8 +72,9 @@ import java.util.function.Supplier;
  * work follows the degree of the vertex and not the size of the edge type. Each edge gives the row a scan of the edge table
  * gives, so the rows are those of the equality join, parallel edges included.</li>
  * <li>{@link Strategy#HASH}: one input is read once into a hash table keyed on the join key (the build side), the other is read
- * once and probed (the probe side). The build side counts against the memory cap ({@link BuildMemory}); over the cap both sides
- * are written to temporary files by the hash of the key, and each pair of files is joined alone (fork issue #699).</li>
+ * once and probed (the probe side). The build side counts against the memory cap ({@link BuildMemory}). Over the cap an
+ * {@code INNER} join keeps the other side when that one fits (fork issue #758); else both sides are written to temporary files by the
+ * hash of the key, and each pair of files is joined alone (fork issue #699).</li>
  * <li>{@link Strategy#INDEX_NESTED_LOOP}: for each left row the right table is read through its index (or by record id) on the
  * join key, the {@code FETCH FROM INDEX} and {@code READ RECORD BY ID} paths of the single-table plan. Nothing is built.</li>
  * <li>{@link Strategy#NESTED_LOOP}: the right input is read into memory (under the same cap) and every left row is compared with
@@ -345,7 +346,7 @@ public final class JoinSource implements RelationSource {
     final Iterator<Object[]> input = right.open();
     final Object[] over = build(input, false, memory, table);
     if (over != null)
-      return partitioned(drained(table), over, input, memory, left);
+      return overTheCap(drained(table), over, input, memory, left);
     return probeWithLeft(table, left.open());
   }
 
@@ -380,7 +381,7 @@ public final class JoinSource implements RelationSource {
     final Iterator<Object[]> input = left.open();
     final Object[] over = build(input, true, memory, table);
     if (over != null)
-      return partitioned(drained(table), over, input, memory, right);
+      return overTheCap(drained(table), over, input, memory, right);
     return probeWithRight(table, right.open());
   }
 
@@ -481,7 +482,7 @@ public final class JoinSource implements RelationSource {
     final RelationSource probed = buildLeft ? right : left;
     if (over != null) {
       table.clear();
-      return partitioned(drained(all), over, input, memory, probed);
+      return partitioned(concatenated(drained(all), over, input), probed::open, memory);
     }
     return probeTracked(table, all, probed.open());
   }
@@ -700,17 +701,37 @@ public final class JoinSource implements RelationSource {
   }
 
   /**
-   * The join whose build side is over the cap: the rows kept so far, the row that did not fit and the rest of the build side
-   * go to files by the hash of the key, then the probe side does, and each pair of files is joined alone.
+   * The join whose build side is over the cap. The planner picks the side by the size of the tables, and cannot see how few rows a
+   * condition leaves of the other one (fork issue #758). So an {@code INNER} join reads the other side into memory before it writes
+   * a file, and keeps that one when it fits. Until then it holds the rows of both, at most twice the cap.
+   */
+  private Iterator<Object[]> overTheCap(final Iterator<Object[]> kept, final Object[] over, final Iterator<Object[]> rest,
+      final BuildMemory memory, final RelationSource probed) {
+    final Iterator<Object[]> large = concatenated(kept, over, rest);
+    if (type != TableReference.JoinType.INNER)
+      return partitioned(large, probed::open, memory);
+    final Map<Object, List<Object[]>> table = new HashMap<>();
+    final Iterator<Object[]> input = probed.open();
+    final Object[] overToo = build(input, !buildLeft, new BuildMemory(capBytes), table);
+    if (overToo != null)
+      return partitioned(large, () -> concatenated(drained(table), overToo, input), memory);
+    if (table.isEmpty())
+      return Collections.emptyIterator();
+    return buildLeft ? probeWithLeft(table, large) : probeWithRight(table, large);
+  }
+
+  /**
+   * The join of two sides that are both over the cap: the build side goes to files by the hash of the key, then the probe side does,
+   * and each pair of files is joined alone.
    *
    * @throws PostgreSQLEvaluationException {@code 53200} when the statement may not write
    */
-  private Iterator<Object[]> partitioned(final Iterator<Object[]> kept, final Object[] over, final Iterator<Object[]> rest,
-      final BuildMemory memory, final RelationSource probed) {
+  private Iterator<Object[]> partitioned(final Iterator<Object[]> buildRows, final Supplier<Iterator<Object[]>> probeRows,
+      final BuildMemory memory) {
     if (files == null || !files.enabled())
       memory.refuse();
     final Partitioned join = new Partitioned(memory);
-    join.split(concatenated(kept, over, rest), probed::open, 0, memory);
+    join.split(buildRows, probeRows, 0, memory);
     return join;
   }
 

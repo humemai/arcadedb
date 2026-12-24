@@ -161,6 +161,33 @@ class HashJoinSpillTest extends TestHelper {
       }
   }
 
+  /**
+   * The planner takes a subquery for 1,000 rows and so builds on the 500 rows of the table, which are over the cap. The few rows of
+   * the subquery fit, and are kept instead (fork issue #758). Only an INNER join can do so.
+   */
+  @Test
+  void theOtherSideIsKeptWhenItFits() {
+    for (final String[] sides : new String[][] { { "", " d JOIN b" }, { "b JOIN ", " d" } }) {
+      final String few = "SELECT b.id, b.s, d.id FROM " + sides[0] + "(SELECT id, k FROM a WHERE id < 12 OR id = 23)" + sides[1]
+          + " ON b.k = d.k";
+      for (final String sql : new String[] { few, few + " AND b.id > d.id * 20" }) {
+        final Run tiny = run(sql, TINY);
+        assertThat(tiny.rows).as(sql).isNotEmpty().isEqualTo(run(sql, LARGE).rows);
+        assertThat(tiny.written).as(sql).isZero();
+      }
+      final String none = few.replace("id < 12 OR id = 23", "id < 0");
+      assertThat(run(none, TINY).rows).isEmpty();
+      sameWithATinyCap(few.replace("JOIN", sides[0].isEmpty() ? "LEFT JOIN" : "RIGHT JOIN"), TINY);
+    }
+    // and without files, which such a join does not need
+    try {
+      database.getConfiguration().setValue(GlobalConfiguration.POSTGRESQL_TEMPORARY_FILE_LIMIT, 0L);
+      assertThat(run("SELECT b.id FROM (SELECT k FROM a WHERE id < 12) d JOIN b ON b.k = d.k", TINY).rows).isNotEmpty();
+    } finally {
+      database.getConfiguration().setValue(GlobalConfiguration.POSTGRESQL_TEMPORARY_FILE_LIMIT, 10_240L);
+    }
+  }
+
   @Test
   void keysOfDifferentNumberTypesMatchAsTheyDoInMemory() {
     for (final String condition : new String[] { "a.k = b.l", "a.l = b.n", "a.n = b.n", "a.k = b.f", "a.f = b.n" })
