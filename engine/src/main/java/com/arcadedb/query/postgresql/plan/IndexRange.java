@@ -27,14 +27,17 @@ import com.arcadedb.query.postgresql.catalog.Column;
 import com.arcadedb.query.postgresql.eval.Evaluable;
 import com.arcadedb.query.postgresql.eval.PgInfinity;
 import com.arcadedb.query.postgresql.eval.PgType;
+import com.arcadedb.query.sql.executor.ParallelRecordScan.Positions;
 import com.arcadedb.schema.Type;
 import com.arcadedb.utility.DateUtils;
 
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Date;
+import java.util.List;
 
 /**
  * The part of an indexed column that the terms of a {@code WHERE} clause leave: {@code d >= DATE '1995-09-01' AND d < DATE
@@ -52,10 +55,17 @@ import java.util.Date;
 record IndexRange(Column column, Type type, long low, long high) {
   /**
    * The share of a table up to which its records are read through the index. The records are loaded in the order they are stored, so
-   * a page is read once, but each load still finds its page and its slot, which a scan does not. A parallel scan that also
-   * groups the rows wins from a smaller share on.
+   * a page is read once, but each load still finds its page and its slot, which a scan does not.
    */
   static final double MAX_SHARE = 0.2;
+  /**
+   * The largest share of a table that its {@code workers} read through the index. They share the load of the records, but one thread reads
+   * the entries, so the share falls with their number.
+   */
+  static double maxShare(final int workers) {
+    return MAX_SHARE * 2 * 5 / (4 + workers);
+  }
+
   /** A table with fewer rows is scanned: the scan costs less than the look at the index. */
   static final long   MIN_ROWS  = 1000;
 
@@ -196,13 +206,13 @@ record IndexRange(Column column, Type type, long low, long high) {
   }
 
   /**
-   * The record ids of the entries in the range, in the order the records are stored: the order a scan gives its rows in.
+   * The positions of the records of the entries in the range, in the order the records are stored: the order a scan gives its rows in.
    *
    * @return {@code null} when there are more than {@code most}, or when the index cannot be read now: the table is then scanned
    */
-  Rids records(final TypeIndex index, final long most) {
+  List<Positions> records(final TypeIndex index, final long most) {
     if (isEmpty())
-      return new Rids(new long[0], 0);
+      return List.of();
     long[] found = new long[1024];
     int count = 0;
     try (final IndexCursor cursor = index.rangeForQuery(true, key(low), true, key(high), true)) {
@@ -219,24 +229,13 @@ record IndexRange(Column column, Type type, long low, long high) {
       return null;
     }
     Arrays.sort(found, 0, count);
-    return new Rids(found, count);
+    return byBucket(found, count);
   }
 
-  /** Record ids in storage order, each once. */
-  static final class Rids {
-    private final long[] ids;
-    private final int    count;
-    private int          next;
-
-    private Rids(final long[] ids, final int count) {
-      this.ids = ids;
-      this.count = count;
-    }
-
-    /** The records of the next bucket, {@code null} at the end. */
-    BucketPositions nextBucket() {
-      if (next == count)
-        return null;
+  /** The positions of the records, bucket by bucket: {@code ids} are the first {@code count}, in storage order. */
+  private static List<Positions> byBucket(final long[] ids, final int count) {
+    final List<Positions> buckets = new ArrayList<>();
+    for (int next = 0; next < count; ) {
       final int bucketId = (int) (ids[next] >>> POSITION_BITS);
       int end = next;
       while (end < count && (int) (ids[end] >>> POSITION_BITS) == bucketId)
@@ -249,12 +248,9 @@ record IndexRange(Column column, Type type, long low, long high) {
         if (size == 0 || positions[size - 1] != position)
           positions[size++] = position;
       }
-      return new BucketPositions(bucketId, positions, size);
+      buckets.add(new Positions(bucketId, positions, size));
     }
-  }
-
-  /** The first {@code count} of {@code positions} are those of the records of one bucket, ascending, each once. */
-  record BucketPositions(int bucketId, long[] positions, int count) {
+    return buckets;
   }
 
   /** The plan line of the read. */

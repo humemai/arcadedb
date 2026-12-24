@@ -19,8 +19,10 @@
 package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.database.Record;
+import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.BucketIterator;
 import com.arcadedb.engine.LocalBucket;
+import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.utility.ScanPressureReporter;
 
@@ -29,8 +31,8 @@ import java.util.NoSuchElementException;
 import java.util.function.Supplier;
 
 /**
- * Scans one bucket (or a range of its pages) and hands every record to a {@link ParallelRecordScan.RowMapper}, which
- * turns it into the row the caller wants or rejects it. The unit of work of a {@link ParallelRecordScan}: what
+ * Scans one bucket (or a range of its pages, or the records at some of its positions) and hands every record to a
+ * {@link ParallelRecordScan.RowMapper}, which turns it into the row the caller wants or rejects it. The unit of work of a {@link ParallelRecordScan}: what
  * {@link ScanWithFilterStep} is for a SQL WHERE clause, for a caller whose filter and row shape are not SQL's
  * (issue #8725).
  *
@@ -45,6 +47,12 @@ final class MappedScanStep extends AbstractExecutionStep {
   private       int                                    fromPage = -1;
   private       int                                    toPage   = -1;
   private       boolean                                warnedAboutSkippedRecords;
+  // The records to read, positions[nextPosition, toPosition), or null for all of the pages
+  private       long[]                                 positions;
+  private       int                                    nextPosition;
+  private       int                                    toPosition;
+  // Read ahead of nextPosition
+  private       Record                                 ahead;
 
   private Iterator<Record> iterator;
 
@@ -52,6 +60,15 @@ final class MappedScanStep extends AbstractExecutionStep {
     super(context);
     this.bucketId = bucketId;
     this.mapperPerUnit = mapperPerUnit;
+  }
+
+  /** Reads the records at {@code in.positions()[from, to)}. */
+  MappedScanStep(final ParallelRecordScan.Positions in, final int from, final int to,
+      final Supplier<ParallelRecordScan.RowMapper> mapperPerUnit, final CommandContext context) {
+    this(in.bucketId(), mapperPerUnit, context);
+    this.positions = in.positions();
+    this.nextPosition = from;
+    this.toPosition = to;
   }
 
   int getBucketId() {
@@ -67,8 +84,15 @@ final class MappedScanStep extends AbstractExecutionStep {
   public ResultSet syncPull(final CommandContext context, final int nRecords) throws TimeoutException {
     // A filter that rejects every record scans the whole bucket inside one hasNext() (issue #6266)
     final WorkGuard guard = WorkGuard.forCommandDeadline(context);
-    if (iterator == null) {
-      if (fromPage > -1)
+    if (mapper == null) {
+      if (positions != null) {
+        // A bucket dropped since the index was read holds none of the records any more
+        final Bucket bucket = context.getDatabase().getSchema().getBucketByIdIfExists(bucketId);
+        if (bucket instanceof LocalBucket local)
+          iterator = local.iterator(positions, nextPosition, toPosition);
+        else
+          nextPosition = toPosition;
+      } else if (fromPage > -1)
         iterator = ((LocalBucket) context.getDatabase().getSchema().getBucketById(bucketId)).iterator(fromPage, toPage);
       else
         iterator = context.getDatabase().getSchema().getBucketById(bucketId).iterator();
@@ -82,6 +106,13 @@ final class MappedScanStep extends AbstractExecutionStep {
 
       private void fetchNextItem() {
         nextItem = null;
+        if (positions != null) {
+          while (nextItem == null && nextPosition < toPosition) {
+            guard.check();
+            nextItem = atNextPosition(mapper, context);
+          }
+          return;
+        }
         while (iterator.hasNext()) {
           guard.check();
           final Result row = mapper.map(iterator.next(), context);
@@ -116,6 +147,23 @@ final class MappedScanStep extends AbstractExecutionStep {
         return result;
       }
     };
+  }
+
+  private Result atNextPosition(final ParallelRecordScan.RowMapper mapper, final CommandContext context) {
+    if (ahead == null && iterator != null)
+      try {
+        ahead = iterator.hasNext() ? iterator.next() : null;
+      } catch (final ConcurrentModificationException e) {
+        // FOR THE CALLER TO MEET AGAIN, AND ONLY IF IT ASKS FOR THIS RECORD
+        ScanPressureReporter.release(iterator);
+        iterator = null;
+      }
+    final long position = positions[nextPosition++];
+    if (ahead == null || ahead.getIdentity().getPosition() != position)
+      return mapper.missing(bucketId, position);
+    final Record record = ahead;
+    ahead = null;
+    return mapper.map(record, context);
   }
 
   @Override
