@@ -1788,6 +1788,12 @@ public final class AlterTablePlan {
     return false;
   }
 
+  /** The kind of object that holds a name that is taken: an index or a key, else a relation that PostgreSQL gives a type. */
+  static AlreadyExistsException.Kind holderOf(final Database database, final String name) {
+    return database.getSchema().existsType(name) || Views.find(database, name) != null || Sequences.named(database, name) != null
+        || !relationNamed(database, name) ? AlreadyExistsException.Kind.TYPE : AlreadyExistsException.Kind.INDEX;
+  }
+
   /** Changes a custom value of the type, and keeps how to take that back. */
   private void setCustomValue(final String typeName, final String key, final Object value) {
     final DocumentType type = database.getSchema().getType(typeName);

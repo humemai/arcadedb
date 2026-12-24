@@ -19,6 +19,7 @@
 package com.arcadedb.query.postgresql;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.serializer.json.JSONObject;
@@ -346,5 +347,63 @@ class ReviewFindingsTest extends TestHelper {
     assertThat(one("SELECT (CASE WHEN false THEN 'a'::tone ELSE 'b' END)::text")).isEqualTo("b");
     assertThat(one("SELECT greatest('a'::tone, 'b') > 'a'")).isEqualTo("true");
     refused("SELECT greatest('a'::tone, 'zz')", "22P02");
+  }
+
+  @Test
+  void anUntypedLiteralInASetOperationIsALabelOfTheEnum() {
+    rows("CREATE TYPE hue AS ENUM ('a', 'b')");
+    assertThat(rows("SELECT u::text FROM (SELECT 'a'::hue AS u UNION SELECT 'b') q ORDER BY u")).containsExactly("a", "b");
+    assertThat(rows("SELECT u::text FROM (SELECT 'b' AS u UNION SELECT 'a'::hue) q ORDER BY u")).containsExactly("a", "b");
+    assertThat(rows("SELECT 'a'::hue UNION SELECT 'a'")).hasSize(1);
+    refused("SELECT 'a'::hue UNION SELECT 'zz'", "22P02");
+  }
+
+  @Test
+  void aLongJsonPathDoesNotExhaustTheStack() {
+    assertThat(one("SELECT jsonb_path_query_array('[1]', ('$' || repeat('[*]', 100000))::jsonpath)::text")).isEqualTo("[1]");
+    assertThat(one("SELECT ('$' || repeat('.a', 100000))::jsonpath")).startsWith("$").hasSizeGreaterThan(200_000);
+  }
+
+  @Test
+  void aTextThatIsNoNumberIsASyntaxErrorOfJsonPath() {
+    for (final String path : new String[] { "$ == 1.2.3", "1.2.3", "$ == 1e", "1e", "$ == .", ".", "$ == 1e+", "$ == -" })
+      refused("SELECT '" + path + "'::jsonpath", "42601");
+  }
+
+  @Test
+  void aViewOverAnotherRelationNamesItsKind() {
+    rows("CREATE TABLE kt (a int)");
+    rows("CREATE INDEX kix ON kt (a)");
+    rows("CREATE SEQUENCE ks");
+    rows("CREATE VIEW kv AS SELECT 1 AS one");
+    for (final String[] each : new String[][] { { "ks", "DROP SEQUENCE" }, { "kix", "DROP INDEX" }, { "kt", "DROP TABLE" } }) {
+      assertThatThrownBy(() -> rows("CREATE OR REPLACE VIEW " + each[0] + " AS SELECT 1 AS one"))
+          .satisfies(e -> assertThat(PostgreSQLErrors.sqlState(e)).isEqualTo("42809"))
+          .hasMessageContaining("is not a view").hasMessageContaining(each[1]);
+      refused("CREATE VIEW " + each[0] + " AS SELECT 1 AS one", "42P07");
+    }
+    for (final String sql : new String[] { "CREATE INDEX kv ON kt (a)", "CREATE INDEX ks ON kt (a)", "CREATE VIEW ks AS SELECT 1" })
+      assertThatThrownBy(() -> rows(sql)).as(sql).hasStackTraceContaining("AlreadyExistsException")
+          .satisfies(e -> assertThat(kindOfTheTaken(e)).isEqualTo(AlreadyExistsException.Kind.TYPE));
+  }
+
+  private static AlreadyExistsException.Kind kindOfTheTaken(final Throwable error) {
+    for (Throwable cause = error; cause != null; cause = cause.getCause())
+      if (cause instanceof AlreadyExistsException taken)
+        return taken.getKind();
+    return null;
+  }
+
+  /** The FULL_TEXT index of a subtype stands beside the index over the values that it inherits. */
+  @Test
+  void anInheritedIndexIsFoundBesideAFullTextIndexOfTheSubtype() {
+    database.command("sql", "CREATE DOCUMENT TYPE base").close();
+    database.command("sql", "CREATE PROPERTY base.s STRING").close();
+    database.command("sql", "CREATE DOCUMENT TYPE derived EXTENDS base").close();
+    database.command("sql", "CREATE INDEX ON base (s) NOTUNIQUE").close();
+    database.command("sql", "CREATE INDEX ON derived (s) FULL_TEXT").close();
+    final int before = database.getSchema().getIndexes().length;
+    rows("CREATE INDEX derived_s ON derived (s)");
+    assertThat(database.getSchema().getIndexes()).hasSize(before);
   }
 }

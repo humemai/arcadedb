@@ -98,10 +98,13 @@ public final class CreateViewPlan {
       throw PostgreSQLEvaluationException.duplicateRelation(AlreadyExistsException.Kind.TYPE, name);
     // an index is a relation too
     if (before == null && AlterTablePlan.relationNamed(database, name)) {
+      if (statement.orReplace() && Sequences.named(database, name) != null)
+        throw new PostgreSQLEvaluationException("42809", "\"" + name + "\" is not a view. Hint: Use DROP SEQUENCE to remove the"
+            + " sequence, then create the view");
       if (statement.orReplace())
         throw new PostgreSQLEvaluationException("42809", "\"" + name + "\" is not a view. Hint: Use DROP INDEX to remove the index,"
             + " then create the view");
-      throw PostgreSQLEvaluationException.duplicateRelation(AlreadyExistsException.Kind.INDEX, name);
+      throw PostgreSQLEvaluationException.duplicateRelation(AlterTablePlan.holderOf(database, name), name);
     }
     if (before != null && !statement.orReplace())
       throw PostgreSQLEvaluationException.duplicateRelation(AlreadyExistsException.Kind.TYPE, name);

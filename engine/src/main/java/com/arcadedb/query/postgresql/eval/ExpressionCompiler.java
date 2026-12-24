@@ -635,7 +635,8 @@ public final class ExpressionCompiler {
       final PgType type = item.type();
       if (type == PgType.UNKNOWN)
         continue;
-      if (type == PgType.ENUM) {
+      // a parameter known to be an enum and not of which one takes the type of the others
+      if (type == PgType.ENUM && !isUnnamedEnum(item)) {
         // two enum types are two types: their positions say nothing about each other
         if (enumName != null && !enumName.equals(item.typeName()))
           throw new PostgreSQLEvaluationException("42846",
@@ -708,7 +709,7 @@ public final class ExpressionCompiler {
   private static String branchTypeName(final PgType type, final List<Evaluable> branches) {
     final PgType element = type == PgType.ARRAY ? elementOfArrays(branches, "CASE") : null;
     if (type == PgType.ENUM)
-      return branches.stream().filter(branch -> branch.type() == PgType.ENUM).map(Evaluable::typeName).findFirst().orElse("enum");
+      return branches.stream().filter(branch -> branch.type() == PgType.ENUM && !isUnnamedEnum(branch)).map(Evaluable::typeName).findFirst().orElse("enum");
     return element == null ? type.typeName() : "_" + element.typeName();
   }
 

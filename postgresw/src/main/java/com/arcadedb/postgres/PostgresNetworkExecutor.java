@@ -912,6 +912,27 @@ public class PostgresNetworkExecutor extends Thread {
           portal.columnsDescribed = true;
           rememberDescribedLayout(portal);
         }
+      } else if (portal.isExpectingResult && !portal.executed && !portal.ignoreExecution && portal.catalogQuery
+          && portal.query.toLowerCase(Locale.ROOT).contains("set_config")) {
+        // a Describe changes no setting: the columns are named as for a prepared statement, and the Execute runs the query
+        final CatalogAnswer described;
+        try {
+          described = prepareCatalogQuery(portal.language, portal.query, getParams(portal));
+        } catch (final RuntimeException e) {
+          setExtendedProtocolError();
+          writeError(ERROR_SEVERITY.ERROR, clientMessage("Error on describing query: " + e.getMessage(), e), sqlStateFor(e));
+          return;
+        }
+        if (described == null || described.columns().isEmpty()) {
+          portal.describedNoData = true;
+          writeNoData();
+        } else {
+          portal.columns = described.columns();
+          answerWithColumns(portal);
+          portal.rowsDescribed = true;
+          portal.columnsDescribed = true;
+          rememberDescribedLayout(portal);
+        }
       } else if (portal.isExpectingResult && !portal.executed && !portal.ignoreExecution) {
         // Runs the query now and answers from the rows it actually produced - the truthful answer, and the
         // only one available for a language whose columns no schema resolution can name ahead of execution.
@@ -6517,7 +6538,9 @@ public class PostgresNetworkExecutor extends Thread {
     if (!PostgresQueryLanguages.POSTGRESQL.equals(portal.language) || portal.catalogQuery || isHAFollower())
       return false;
     try {
-      return !database.getQueryEngine(PostgresQueryLanguages.POSTGRESQL).analyze(portal.query).isIdempotent();
+      // set_config is a SELECT that changes a setting of the session, so it is described from its plan as a write is
+      return portal.query.toLowerCase(Locale.ROOT).contains("set_config")
+          || !database.getQueryEngine(PostgresQueryLanguages.POSTGRESQL).analyze(portal.query).isIdempotent();
     } catch (final RuntimeException refused) {
       // the statement is refused, and answered, when it runs
       return false;

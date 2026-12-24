@@ -21,9 +21,14 @@ package com.arcadedb.query.postgresql.eval;
 import com.arcadedb.serializer.json.JSONObject;
 
 import java.math.BigDecimal;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Deque;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Pattern;
 
 /**
  * The SQL/JSON path language of PostgreSQL ({@code jsonpath}), the part that agents and their libraries write (fork issue #390):
@@ -38,6 +43,8 @@ import java.util.Map;
  * calls (the operators {@code @?} and {@code @@}, and the argument {@code silent}) as no answer.
  */
 public final class JsonPath {
+  private static final Pattern NUMBER = Pattern.compile("-?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?");
+
   private sealed interface Node permits Root, Current, Variable, Literal, Path, Compare, StartsWith, Exists, And, Or, Not {
   }
 
@@ -353,7 +360,12 @@ public final class JsonPath {
         while (at < text.length() && Character.isDigit(text.charAt(at)))
           at++;
       }
-      return Numbers.numeric(text.substring(start, at));
+      final String token = text.substring(start, at);
+      if (!NUMBER.matcher(token).matches()) {
+        at = start;
+        throw syntax();
+      }
+      return Numbers.numeric(token);
     }
 
     private String string() {
@@ -761,14 +773,25 @@ public final class JsonPath {
 
     /** One item through all the steps left before the next item, as {@code executeNextItem} of PostgreSQL. */
     private void walk(final List<Step> steps, final int at, final Object item, final List<Object> out) {
-      if (at == steps.size()) {
-        out.add(item);
-        return;
+      // the items still to walk, one level for each step taken: a path may have more steps than the stack of the thread holds
+      final Deque<Iterator<Object>> levels = new ArrayDeque<>();
+      levels.push(Collections.singletonList(item).iterator());
+      while (!levels.isEmpty()) {
+        final Iterator<Object> level = levels.peek();
+        if (!level.hasNext()) {
+          levels.pop();
+          continue;
+        }
+        final Object each = level.next();
+        final int step = at + levels.size() - 1;
+        if (step == steps.size())
+          out.add(each);
+        else {
+          final List<Object> next = new ArrayList<>();
+          apply(steps.get(step), Jsonb.view(each), next, true);
+          levels.push(next.iterator());
+        }
       }
-      final List<Object> next = new ArrayList<>();
-      apply(steps.get(at), Jsonb.view(item), next, true);
-      for (final Object each : next)
-        walk(steps, at + 1, each, out);
     }
 
     private void apply(final Step step, final Object item, final List<Object> out, final boolean unwrap) {

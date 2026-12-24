@@ -30,6 +30,9 @@ import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.ArrayList;
+import java.sql.Types;
+import java.sql.PreparedStatement;
 import java.sql.Statement;
 import java.util.List;
 import java.util.Properties;
@@ -226,5 +229,63 @@ class PostgreSQLReviewFindingsWireTest extends PostgresWireProtocolTestBase {
       statement.execute("COMMIT");
       assertThat(one(statement, "SELECT now() = statement_timestamp()")).isEqualTo("t");
     }
+  }
+
+  @Test
+  void anUntypedParameterBesideAnEnumIsDescribed() throws Exception {
+    try (final Connection connection = open(); final Statement statement = connection.createStatement()) {
+      statement.execute("CREATE TYPE shade AS ENUM ('a', 'b')");
+      statement.execute("CREATE TABLE shades (m shade)");
+      statement.execute("INSERT INTO shades VALUES ('a')");
+      final String plain;
+      try (final ResultSet rows = statement.executeQuery("SELECT m FROM shades")) {
+        plain = rows.getMetaData().getColumnTypeName(1);
+      }
+      for (final String sql : List.of("SELECT coalesce(?, m) FROM shades", "SELECT CASE WHEN true THEN ? ELSE m END FROM shades",
+          "SELECT greatest(?, m) FROM shades", "SELECT coalesce(m, ?) FROM shades", "SELECT m FROM shades UNION SELECT ? ORDER BY 1",
+          "SELECT ? UNION SELECT m FROM shades ORDER BY 1"))
+        try (final PreparedStatement prepared = connection.prepareStatement(sql)) {
+          prepared.setObject(1, "b", Types.OTHER);
+          assertThat(prepared.getMetaData().getColumnTypeName(1)).as(sql).isEqualTo(plain);
+          final List<String> values = new ArrayList<>();
+          try (final ResultSet rows = prepared.executeQuery()) {
+            while (rows.next())
+              values.add(rows.getString(1));
+          }
+          if (sql.contains("UNION"))
+            assertThat(values).as(sql).containsExactly("a", "b");
+          else
+            assertThat(values).as(sql).containsExactly(sql.contains("coalesce(m") ? "a" : "b");
+        }
+    }
+  }
+
+  @Test
+  void aDescribeOfAPortalWithAParameterSetsNothing() throws Exception {
+    raw((out, in) -> {
+      // the first is run by the language, the second is a query of the catalog emulation
+      for (final String sql : List.of("SELECT set_config('application_name', $1, false)",
+          "SELECT set_config('application_name', 'after', false) FROM pg_catalog.pg_namespace WHERE nspname = $1")) {
+        final String parameter = sql.contains("nspname") ? "public" : "after";
+        query(out, in, "SET application_name = 'before'");
+        sendParse(out, "", sql);
+        sendBindWithFormats(out, "", "", new int[0], parameter);
+        sendDescribe(out, 'P', "");
+        sendSync(out);
+        assertThat(types(readUntilReadyForQuery(in))).as(sql).contains('T').doesNotContain('D', 'E');
+        assertThat(query(out, in, "SHOW application_name")).as(sql).containsExactly("before");
+
+        // and the Execute that follows sets it
+        sendParse(out, "", sql);
+        sendBindWithFormats(out, "", "", new int[0], parameter);
+        sendDescribe(out, 'P', "");
+        sendExecute(out, "");
+        sendSync(out);
+        final List<WireMessage> answer = readUntilReadyForQuery(in);
+        assertThat(types(answer)).as(sql).contains('T', 'D').doesNotContain('E');
+        assertThat(firstValues(answer)).as(sql).containsExactly("after");
+        assertThat(query(out, in, "SHOW application_name")).as(sql).containsExactly("after");
+      }
+    });
   }
 }

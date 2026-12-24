@@ -158,7 +158,7 @@ public final class CreateIndexPlan {
       if (statement.ifNotExists())
         return answer("CREATE INDEX " + given + ": the relation exists, nothing to do");
       throw PostgreSQLEvaluationException.duplicateRelation(
-          database.getSchema().existsType(given) ? AlreadyExistsException.Kind.TYPE : AlreadyExistsException.Kind.INDEX, given);
+          AlterTablePlan.holderOf(database, given), given);
     }
 
     final String method = statement.method() == null ? "btree" : statement.method().value();
@@ -351,8 +351,16 @@ public final class CreateIndexPlan {
 
   /** The index over the values of the properties, or {@code null}: a {@code FULL_TEXT} one holds words, and the two stand side by side. */
   static TypeIndex treeIndexOf(final DocumentType type, final String[] properties) {
-    final TypeIndex index = type.getPolymorphicIndexByProperties(properties);
-    return index == null || index.getType() == Schema.INDEX_TYPE.FULL_TEXT ? null : index;
+    final TypeIndex own = type.getIndexByProperties(List.of(properties));
+    if (own != null && own.getType() != Schema.INDEX_TYPE.FULL_TEXT)
+      return own;
+    // a FULL_TEXT index of a subtype does not hide the index over the values that the subtype inherits
+    for (final DocumentType parent : type.getSuperTypes()) {
+      final TypeIndex inherited = treeIndexOf(parent, properties);
+      if (inherited != null)
+        return inherited;
+    }
+    return null;
   }
 
   // ------------------------------------------------------------------------------------------------ the vector index
