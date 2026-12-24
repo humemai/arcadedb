@@ -348,6 +348,8 @@ public final class SelectPlan implements QueryPlan {
 
   /** The rows of the answer of a {@link #isProjection projection} as they are read, after {@code steps}. */
   Iterator<Object[]> open(final RowSteps steps) {
+    if (where != null && where.isNeverTrue())
+      return RowSteps.leftOf(steps);
     final RowSteps projected = new Projection(steps);
     return source.open(List.of(), where == null ? projected : RowSteps.where(where, projected));
   }
@@ -359,8 +361,8 @@ public final class SelectPlan implements QueryPlan {
     }
 
     @Override
-    public void take(final Object[] row, final Consumer<Object[]> out) {
-      next.take(project(row), out);
+    protected void make(final Object[] row, final Consumer<Object[]> out) {
+      out.accept(project(row));
     }
 
     @Override

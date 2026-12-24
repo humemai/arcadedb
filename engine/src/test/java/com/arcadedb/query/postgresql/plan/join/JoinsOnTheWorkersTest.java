@@ -89,6 +89,9 @@ class JoinsOnTheWorkersTest extends TestHelper {
         { "SELECT d.id / 20, count(f.id), count(*) FROM dim d LEFT JOIN fact f ON f.k = d.id GROUP BY 1", true },
         { "SELECT d.region, count(m.id), count(f.id), count(*) FROM dim d LEFT JOIN fact f ON f.k = d.id LEFT JOIN many m ON m.k = f.m "
             + "GROUP BY d.region", true },
+        // 5,700 rows of each row of fact are too many for a worker to keep, but not to group
+        { "SELECT f.id, m.id, n.id FROM fact f JOIN many m ON m.k = f.m JOIN many n ON n.n = m.n WHERE f.id % 5000 = 0", false },
+        { "SELECT n.n, count(*) FROM fact f JOIN many m ON m.k = f.m JOIN many n ON n.n = m.n WHERE f.id % 5000 = 0 GROUP BY n.n", true },
         // more than one group for each two rows: the workers give up, and the rows are read again
         { "SELECT d.id, f.id, m.id, count(*) FROM fact f JOIN many m ON m.k = f.m RIGHT JOIN dim d ON f.k = d.id GROUP BY 1, 2, 3", false },
         // derived tables: one that only computes its rows, and others that need all of them
@@ -123,6 +126,71 @@ class JoinsOnTheWorkersTest extends TestHelper {
         () -> rows("SELECT sum(v) FROM (SELECT 1 / (f.id - 15100) AS v FROM fact f JOIN dim d ON f.k = d.id) t")).getSqlState()).isEqualTo("22012");
   }
 
+  /** One row of a join above another one can have millions of partners: they are made as they are asked for. */
+  @Test
+  void theStepsMakeOnlyTheRowsThatAreAskedFor() {
+    final AtomicLong made = new AtomicLong();
+    final class Thousand extends RowSteps {
+      private Thousand(final RowSteps next) {
+        super(next);
+      }
+
+      @Override
+      protected void make(final Object[] row, final Consumer<Object[]> out) {
+        for (int i = 0; i < 1000; i++) {
+          made.incrementAndGet();
+          out.accept(new Object[] { row[0], i });
+        }
+      }
+
+      @Override
+      public boolean isPure() {
+        return true;
+      }
+
+      @Override
+      public RowSteps again() {
+        return this;
+      }
+    }
+    final RowSteps steps = new Thousand(new Thousand(new Thousand(RowSteps.NONE)));
+    final Iterator<Object[]> rows = RowSteps.over(List.of(new Object[] { "a" }, new Object[] { "b" }).iterator(), steps);
+    for (int i = 0; i < 1001; i++)
+      assertThat(rows.next()).containsExactly("a", i % 1000);
+    assertThat(made).hasValue(4000);
+  }
+
+  @Test
+  void aDerivedTableWhoseConditionIsNeverTrueReadsNothing() {
+    final long scans = engine().parallelScans();
+    assertThat(rows("SELECT * FROM (SELECT id, price FROM fact WHERE false) t")).isEmpty();
+    assertThat(rows("SELECT d.id, t.id FROM (SELECT id, k FROM fact WHERE false) t FULL JOIN dim d ON d.id = t.k")).hasSize(650);
+    assertThat(rows("SELECT r, count(*) FROM (SELECT price AS r FROM fact WHERE false) t GROUP BY r")).isEmpty();
+    assertThat(engine().parallelScans()).isEqualTo(scans);
+  }
+
+  /** Each round of a recursive query reads the derived tables of its term. */
+  @Test
+  void aDerivedTableInARecursiveTermIsReadOnce() {
+    final long scans = engine().parallelScans();
+    assertThat(rows("WITH RECURSIVE r AS (SELECT 0 AS id UNION ALL SELECT t.id + 1 FROM r JOIN (SELECT id, k FROM fact) t ON t.id = r.id "
+        + "WHERE t.id < 5) SELECT id FROM r")).hasSize(6);
+    assertThat(engine().parallelScans() - scans).isEqualTo(1);
+  }
+
+  /** A row that the joins drop was read: the cost of a correlated subquery is known by the rows. */
+  @Test
+  void theRowsThatTheStepsDropAreCounted() {
+    // no price is over 10, and no id under 50
+    final String sql = "SELECT f.price FROM fact f JOIN dim d ON f.k = d.id AND f.price > d.id";
+    try (final TemporaryFiles files = new TemporaryFiles(database); final TableScans scans = new TableScans(new AtomicLong())) {
+      final SelectPlanner planner = new SelectPlanner(database, Parameters.NONE.at(Instant.now(), files));
+      final SelectPlan plan = (SelectPlan) planner.scanningInParallel(scans).planQuery(StatementParser.parse(sql));
+      assertThat(plan.source().open().hasNext()).isFalse();
+      assertThat(planner.rowsRead().rows()).isGreaterThan(50_000);
+    }
+  }
+
   /** The step after the join runs where the look-up runs. */
   @Test
   void theWorkersTakeTheStepsWhenAllAreThePureOnes() {
@@ -141,9 +209,9 @@ class JoinsOnTheWorkersTest extends TestHelper {
       }
 
       @Override
-      public void take(final Object[] row, final Consumer<Object[]> out) {
+      protected void make(final Object[] row, final Consumer<Object[]> out) {
         onWorkers.add(Thread.currentThread() instanceof ParallelScanProducerPool.ProducerThread);
-        next.take(row, out);
+        out.accept(row);
       }
 
       @Override

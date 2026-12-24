@@ -79,6 +79,8 @@ final class PartialGroups {
   private static final int  ROWS_PER_GROUP = 2;
   /** When a worker has read this many rows of its table to get so far, as below a join that drops most, too much would be read twice. */
   private static final int  FIRST_SCANNED  = 4 * FIRST_ROWS;
+  /** How often a worker looks whether the statement is stopped, in rows; a power of two. */
+  private static final int  CHECKED_ROWS   = 4096;
   /** The estimated bytes of a group besides its key values: the key list and the hash table entry. */
   private static final long GROUP_BYTES    = 128;
   private static final long STATE_BYTES    = 64;
@@ -101,8 +103,8 @@ final class PartialGroups {
   private final int             savedWidth;
   /** Where groups over the cap go, {@code null} for nowhere. */
   private final TemporaryFiles  files;
-  /** What the statement had written before this. */
-  private final long            writtenBefore;
+  /** What the statement had written before {@link #over}. */
+  private long                  writtenBefore;
   /** The groups of all parts that were put together, in the order of the parts, without those in {@link #over}. */
   private final Groups          all      = new Groups();
   /** The groups for which {@link #all} had no room, {@code null} for none. No group is added to {@link #all} once there are such. */
@@ -122,7 +124,6 @@ final class PartialGroups {
     this.specs = specs.toArray(new AggregateSpec[0]);
     this.capBytes = capBytes;
     this.files = files;
-    this.writtenBefore = files == null ? 0 : files.written();
     this.savedWidth = Arrays.stream(newStates()).mapToInt(Accumulator::savedWidth).sum();
   }
 
@@ -142,6 +143,13 @@ final class PartialGroups {
     return worker;
   }
 
+  /** A worker that takes the rows of its table through {@code steps} first. */
+  Worker newWorker(final RowSteps steps) {
+    final Worker worker = newWorker();
+    worker.steps = steps.into(worker);
+    return worker;
+  }
+
   GivenUp giveUp() {
     givenUp = true;
     return new GivenUp();
@@ -158,15 +166,17 @@ final class PartialGroups {
     private long         made;
     /** The rows of the table that the worker read, of which the steps after the scan made those that it added. */
     private long         scanned;
+    private Consumer<Object[]> steps = this;
     /** Whether it can be better to group the rows on one thread. */
     private boolean      mayStop = true;
 
     private Worker() {
     }
 
-    /** Counts a row of the table. */
-    void scanned() {
+    /** Takes a row of the table. */
+    void take(final Object[] row) {
       ++scanned;
+      steps.accept(row);
     }
 
     /** Adds a row of the part that the worker reads. */
@@ -184,6 +194,9 @@ final class PartialGroups {
         nextUnit(number);
       if (groups == null)
         groups = new Groups();
+      // one row of the table can come here many times, below joins
+      if ((rows & CHECKED_ROWS - 1) == 0 && (Thread.currentThread().isInterrupted() || deadline > 0 && System.currentTimeMillis() > deadline))
+        throw giveUp();
       if (++rows == FIRST_ROWS && made > FIRST_ROWS / ROWS_PER_GROUP && scanned <= FIRST_SCANNED && mayStop)
         throw giveUp();
       try {
@@ -369,6 +382,7 @@ final class PartialGroups {
       throw new GivenUp();
     try {
       if (over == null) {
+        writtenBefore = files.written();
         over = new SplitFiles(files, GroupStage.newMemory(capBytes), 0);
         charge(all, (long) SplitFiles.COUNT * over.bufferSize());
       }

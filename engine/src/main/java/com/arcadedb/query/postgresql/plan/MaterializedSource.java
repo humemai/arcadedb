@@ -129,7 +129,7 @@ final class MaterializedSource implements RelationSource {
   private final Materialization materialization;
   private final List<Field>     columns;
   private final String          description;
-  /** Whether this is the one reference to the query. */
+  /** Whether this is the one reference to the query, and it is read once: the recursive term of a query is read each round. */
   private final boolean         isOnly;
 
   MaterializedSource(final Materialization materialization, final List<Field> columns, final String description, final boolean isOnly) {

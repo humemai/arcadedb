@@ -86,6 +86,8 @@ import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.LongAdder;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
@@ -965,9 +967,10 @@ public final class TableSource implements RelationSource {
    */
   private Iterator<Object[]> scanInParallel(final long readTimeout, final Partners partners, final RowSteps steps) {
     final BasicCommandContext context = newContext();
+    final LongAdder dropped = new LongAdder();
     final boolean stepsOnWorkers = !steps.isEmpty() && steps.isPure() && mayTakeSteps();
     final ParallelRecordScan scan = planParallelScan(context, readTimeout > 0 ? System.currentTimeMillis() + readTimeout : 0, partners,
-        stepsOnWorkers ? steps : null);
+        stepsOnWorkers ? steps : null, dropped);
     if (scan == null)
       return null;
     // the workers test the keys unless the condition of the scan, which comes first, is tested here
@@ -995,7 +998,7 @@ public final class TableSource implements RelationSource {
       }
     });
     if (stepsOnWorkers)
-      return afterSteps(timed, left, steps);
+      return afterSteps(timed, left, steps, dropped);
     return RowSteps.over(new Iterator<>() {
       private Object[] next;
 
@@ -1018,37 +1021,37 @@ public final class TableSource implements RelationSource {
   }
 
   /** The rows after steps that the workers took, but for the rows that they could not make: those take the steps here. */
-  private Iterator<Object[]> afterSteps(final Iterator<ScannedRow> scanned, final Partners partners, final RowSteps steps) {
+  private Iterator<Object[]> afterSteps(final Iterator<ScannedRow> scanned, final Partners partners, final RowSteps steps,
+      final LongAdder dropped) {
     return new Iterator<>() {
-      private Object[][]         made = NO_ROWS;
-      private int                at;
+      private Iterator<Object[]> made = Collections.emptyIterator();
       /** What the steps still have after the last row, {@code null} before it. */
       private Iterator<Object[]> last;
 
       @Override
       public boolean hasNext() {
-        while (at == made.length) {
+        while (!made.hasNext()) {
           if (last == null && scanned.hasNext()) {
             final ScannedRow row = scanned.next();
             if (row.made == null) {
               final Object[] values = finished(row, partners);
               if (values == null)
                 continue;
-              final List<Object[]> rows = new ArrayList<>();
-              steps.take(values, rows::add);
-              made = rows.toArray(NO_ROWS);
+              made = RowSteps.of(values, steps);
             } else {
               countRead();
-              made = row.made;
+              made = Arrays.asList(row.made).iterator();
             }
           } else {
-            if (last == null)
-              last = RowSteps.leftOf(steps);
-            if (!last.hasNext())
+            if (last != null)
               return false;
-            made = new Object[][] { last.next() };
+            last = RowSteps.leftOf(steps);
+            made = last;
+            // the rows that no step let through
+            final long none = dropped.sum();
+            rowsRead.add(none);
+            columnsRead += none * rowSet.columns.length;
           }
-          at = 0;
         }
         return true;
       }
@@ -1057,7 +1060,7 @@ public final class TableSource implements RelationSource {
       public Object[] next() {
         if (!hasNext())
           throw new NoSuchElementException();
-        return made[at++];
+        return made.next();
       }
     };
   }
@@ -1210,10 +1213,11 @@ public final class TableSource implements RelationSource {
   /**
    * The scan of {@link #scanInParallel}: of {@link ScannedRow}s.
    *
-   * @param steps what the workers do with each row that they make, {@code null} for nothing
+   * @param steps   what the workers do with each row that they make, {@code null} for nothing
+   * @param dropped counts the rows of which the steps made none
    */
   private ParallelRecordScan planParallelScan(final CommandContext context, final long deadline, final Partners partners,
-      final RowSteps steps) {
+      final RowSteps steps, final LongAdder dropped) {
     // with no column to read, handing the records over costs more than reading them
     if (Thread.currentThread().isInterrupted() || scanFilter == null && rowSet.columns.length == 0)
       return null;
@@ -1236,6 +1240,7 @@ public final class TableSource implements RelationSource {
       final ColumnSet firstWithKeys = tested == null ? null : new ColumnSet(properties(tested.first, filtersOnWorkers ? filterSet : null));
       final ColumnSet otherThanKeys = tested == null ? null : new ColumnSet(properties(tested.rest, null));
       final Object[] tried = filtersOnWorkers || tested != null ? new Object[types.length] : null;
+      final AfterSteps after = steps == null ? null : new AfterSteps(steps, dropped);
       return (read, workerContext) -> {
         final Document record = (Document) read;
         final Object[] values = new Object[types.length];
@@ -1273,7 +1278,7 @@ public final class TableSource implements RelationSource {
         if (steps == null)
           return new ScannedRow(null, values);
         // as above: steps can drop every row
-        return isStopped(deadline) ? new ScannedRow(record, null) : afterSteps(record, values, steps);
+        return isStopped(deadline) ? new ScannedRow(record, null) : after.rowOf(record, values);
       };
     });
   }
@@ -1282,15 +1287,45 @@ public final class TableSource implements RelationSource {
     return Thread.currentThread().isInterrupted() || deadline > 0 && System.currentTimeMillis() > deadline;
   }
 
-  /** On a worker: what the steps make of a row, {@code null} for nothing. When one fails, the consumer takes them, and raises the error. */
-  private static ScannedRow afterSteps(final Document record, final Object[] values, final RowSteps steps) {
-    final List<Object[]> made = new ArrayList<>(1);
-    try {
-      steps.take(values, made::add);
-    } catch (final RuntimeException e) {
-      return new ScannedRow(record, null);
+  /** On a worker: takes the rows of a unit of the scan through the steps. */
+  private static final class AfterSteps {
+    /** When more comes of one row, it is made as it is asked for, on the thread of the statement: joins can make millions of it. */
+    private static final int MOST = 1024;
+
+    /** Ends the steps of a row of which too much comes. */
+    private static final class TooMany extends RuntimeException {
+      private TooMany() {
+        super("too many rows of one", null, false, false);
+      }
     }
-    return made.isEmpty() ? null : new ScannedRow(made.toArray(NO_ROWS));
+
+    private final List<Object[]>     made = new ArrayList<>();
+    private final Consumer<Object[]> steps;
+    private final LongAdder          dropped;
+
+    private AfterSteps(final RowSteps steps, final LongAdder dropped) {
+      this.dropped = dropped;
+      this.steps = steps.into(row -> {
+        if (made.size() == MOST)
+          throw new TooMany();
+        made.add(row);
+      });
+    }
+
+    /** What the steps make of a row, {@code null} for nothing. When one fails, the consumer takes them, and raises the error. */
+    private ScannedRow rowOf(final Document record, final Object[] values) {
+      made.clear();
+      try {
+        steps.accept(values);
+      } catch (final RuntimeException e) {
+        return new ScannedRow(record, null);
+      }
+      if (made.isEmpty()) {
+        dropped.increment();
+        return null;
+      }
+      return new ScannedRow(made.toArray(NO_ROWS));
+    }
   }
 
   /**
@@ -1300,7 +1335,7 @@ public final class TableSource implements RelationSource {
   private boolean groupInParallel(final Partners partners, final RowSteps steps, final long deadline) {
     final BasicCommandContext context = newContext();
     final PartialGroups parts = steps.parts;
-    final ParallelRecordScan scan = planParallelScan(context, deadline, partners, null);
+    final ParallelRecordScan scan = planParallelScan(context, deadline, partners, null, null);
     if (scan == null)
       return false;
     final Runnable check = () -> {
@@ -1313,13 +1348,12 @@ public final class TableSource implements RelationSource {
     final long rows;
     boolean done = false;
     try {
-      scan.aggregate(context, workerContext -> parts.newWorker(), (worker, row, position, workerContext) -> {
+      scan.aggregate(context, workerContext -> parts.newWorker(steps), (worker, row, position, workerContext) -> {
         final ScannedRow scanned = (ScannedRow) row;
         if (scanned.record != null)
           throw parts.giveUp();
-        worker.scanned();
         try {
-          steps.take(scanned.values, worker);
+          worker.take(scanned.values);
         } catch (final PartialGroups.GivenUp e) {
           throw e;
         } catch (final RuntimeException e) {

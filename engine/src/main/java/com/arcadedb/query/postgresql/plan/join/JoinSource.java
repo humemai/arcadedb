@@ -384,7 +384,7 @@ public final class JoinSource implements RelationSource {
     }
 
     @Override
-    public void take(final Object[] row, final Consumer<Object[]> out) {
+    protected void make(final Object[] row, final Consumer<Object[]> out) {
       final int leftWidth = left.columns().size();
       final int rightWidth = right.columns().size();
       final Object[] l = Arrays.copyOfRange(row, 0, leftWidth);
@@ -394,7 +394,7 @@ public final class JoinSource implements RelationSource {
         final Object value = merges.get(i).left().eval(l);
         merged[leftWidth + rightWidth + i] = value != null ? value : merges.get(i).right().eval(r);
       }
-      next.take(merged, out);
+      out.accept(merged);
     }
 
     @Override
@@ -440,7 +440,7 @@ public final class JoinSource implements RelationSource {
     }
 
     @Override
-    public void take(final Object[] row, final Consumer<Object[]> out) {
+    protected void make(final Object[] row, final Consumer<Object[]> out) {
       boolean matched = false;
       final Object key = keyOf(row, probesLeft);
       final List<Object[]> bucket = key == null ? null : table.get(key);
@@ -449,11 +449,11 @@ public final class JoinSource implements RelationSource {
           final Object[] joined = probesLeft ? concat(row, other) : concat(other, row);
           if (accepts(joined)) {
             matched = true;
-            next.take(joined, out);
+            out.accept(joined);
           }
         }
       if (!matched && keepsProbed)
-        next.take(probesLeft ? pad(row) : padLeft(row), out);
+        out.accept(probesLeft ? pad(row) : padLeft(row));
     }
 
     @Override
@@ -606,7 +606,7 @@ public final class JoinSource implements RelationSource {
     }
 
     @Override
-    public void take(final Object[] row, final Consumer<Object[]> out) {
+    protected void make(final Object[] row, final Consumer<Object[]> out) {
       boolean found = false;
       final Object key = keyOf(row, !buildLeft);
       final List<Tracked> bucket = key == null ? null : table.get(key);
@@ -616,11 +616,11 @@ public final class JoinSource implements RelationSource {
           if (accepts(joined)) {
             matched[other.number] = true;
             found = true;
-            next.take(joined, out);
+            out.accept(joined);
           }
         }
       if (!found && keepsProbed)
-        next.take(buildLeft ? padLeft(row) : pad(row), out);
+        out.accept(buildLeft ? padLeft(row) : pad(row));
     }
 
     @Override
