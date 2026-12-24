@@ -153,7 +153,7 @@ class ParallelScanReadAheadBudgetTest extends TestHelper {
       rs.next();
       settledLoads();
       // HALF THE POOL, AND WHAT EVERY WORKER ADDS PAST IT: THE BATCH IT LOADED AND WHAT ITS BUCKET SCAN READ AHEAD
-      final long bound = poolBytes / 2 + 3L * PAYLOAD_BYTES * ParallelScanProducerPool.getInstance().getMaxParallelism();
+      final long bound = poolBytes / 2 + 3L * PAYLOAD_BYTES * ParallelScanProducerPool.getInstance().getScanWidth();
       assumeThat(bound).as("a machine with so many cores needs a larger pool and type to tell the two apart").isLessThan(poolBytes * 9 / 10);
       assertThat(ScanReadAheadBudget.getReservedBytes() - reservedBefore).as("bytes one open scan holds")
           .isGreaterThan(poolBytes / 4).isLessThanOrEqualTo(bound);
@@ -197,7 +197,7 @@ class ParallelScanReadAheadBudgetTest extends TestHelper {
         last[0] = now;
         return settled;
       });
-      final int bound = (int) (POOL_MB * 1024 * 1024 / batchBytes) + 1 + 4 * ParallelScanProducerPool.getInstance().getMaxParallelism() + 1;
+      final int bound = (int) (POOL_MB * 1024 * 1024 / batchBytes) + 1 + 4 * ParallelScanProducerPool.getInstance().getScanWidth() + 1;
       assertThat(last[0]).as("rows held by an open scan").isLessThanOrEqualTo(bound);
     }
   }
@@ -222,7 +222,7 @@ class ParallelScanReadAheadBudgetTest extends TestHelper {
    */
   private static int boundInRows(final int scans) {
     final int poolRows = POOL_MB * 1024 * 1024 / PAYLOAD_BYTES + 1;
-    final int workers = ParallelScanProducerPool.getInstance().getMaxParallelism();
+    final int workers = ParallelScanProducerPool.getInstance().getScanWidth();
     final int bound = poolRows + scans * (4 * workers + 1);
     // THE TEST MEANS SOMETHING ONLY IF THE BOUND IS WELL UNDER WHAT AN UNBOUNDED SCAN HOLDS: THE WHOLE TYPE
     assertThat(bound).as("the fixture is larger than the bound").isLessThan(scans * ROWS / 2);

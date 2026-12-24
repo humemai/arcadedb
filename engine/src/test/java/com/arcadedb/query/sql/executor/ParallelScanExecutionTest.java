@@ -832,6 +832,50 @@ class ParallelScanExecutionTest extends TestHelper {
     }
   }
 
+  /**
+   * The producers of one open scan, parked until somebody reads it, leave threads for a scan that starts before that: a subquery, or
+   * the build side of a join. Tasks that wait stand in for these producers, as many as one scan has at most.
+   */
+  @Test
+  @Timeout(value = 120, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+  void aScanInsideAnotherOneHasWorkersOfItsOwn() throws Exception {
+    createLimitReleaseFixture();
+    final ParallelScanProducerPool pool = ParallelScanProducerPool.getInstance();
+    final BasicCommandContext context = new BasicCommandContext();
+    context.setDatabase((DatabaseInternal) database);
+    assertThat(ParallelRecordScan.plannedWorkers(context,
+        database.getSchema().getType(LIMIT_RELEASE_TYPE).getBuckets(true).stream().map(bucket -> bucket.getFileId()).toList()))
+        .isBetween(2, pool.getScanWidth());
+
+    final CountDownLatch over = new CountDownLatch(1);
+    final CountDownLatch readByAProducer = new CountDownLatch(1);
+    final AtomicBoolean waited = new AtomicBoolean();
+    final AfterRecordReadListener listener = record -> {
+      if (Thread.currentThread() instanceof ParallelScanProducerPool.ProducerThread)
+        readByAProducer.countDown();
+      else if (waited.compareAndSet(false, true))
+        // THE CALLER SCANS TOO: IT WAITS ONCE, OR IT COULD BE DONE BEFORE A HELPER BEGINS
+        try {
+          readByAProducer.await(20, TimeUnit.SECONDS);
+        } catch (final InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+      return record;
+    };
+    database.getSchema().getType(LIMIT_RELEASE_TYPE).getEvents().registerListener(listener);
+    try {
+      for (int i = 0; i < pool.getScanWidth(); i++)
+        pool.getExecutorService().submit(() -> over.await(100, TimeUnit.SECONDS));
+      try (final ResultSet rs = database.query("sql", "SELECT count(*) AS c FROM " + LIMIT_RELEASE_TYPE + " WHERE rating >= 0")) {
+        assertThat(rs.next().<Long>getProperty("c")).isEqualTo(LIMIT_RELEASE_RECORDS);
+      }
+      assertThat(readByAProducer.getCount()).as("a worker other than the caller read a part of the type").isZero();
+    } finally {
+      over.countDown();
+      database.getSchema().getType(LIMIT_RELEASE_TYPE).getEvents().unregisterListener(listener);
+    }
+  }
+
   // ---- #10747: a cancelled parallel scan is not logged as a failure ----
   // Closing a parallel scan cancels its producers with an interrupt, and a producer interrupted while it waits for the I/O
   // lock of a page another thread is loading does not return, it throws (InterruptedIOException wrapped by the read lock as

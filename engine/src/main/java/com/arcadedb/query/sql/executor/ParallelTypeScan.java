@@ -163,7 +163,7 @@ final class ParallelTypeScan {
     this.database = database;
     this.typeName = typeName;
     this.units = units;
-    this.workers = Math.min(units.size(), ParallelScanProducerPool.getInstance().getMaxParallelism());
+    this.workers = Math.min(units.size(), ParallelScanProducerPool.getInstance().getScanWidth());
     final DatabaseContext.DatabaseContextTL callerContext = DatabaseContext.INSTANCE.getContextIfExists(database.getDatabasePath());
     this.user = callerContext != null ? callerContext.getCurrentUser() : null;
   }
@@ -287,7 +287,7 @@ final class ParallelTypeScan {
     final int minBuckets = db.getConfiguration().getValueAsInteger(GlobalConfiguration.QUERY_PARALLEL_SCAN_MIN_BUCKETS);
     if (units < 2 || (pages.length < minBuckets && units == pages.length))
       return 1;
-    return (int) Math.min(units, ParallelScanProducerPool.getInstance().getMaxParallelism());
+    return (int) Math.min(units, ParallelScanProducerPool.getInstance().getScanWidth());
   }
 
   private static int pagesOf(final DatabaseInternal db, final int bucketId) {
@@ -313,7 +313,7 @@ final class ParallelTypeScan {
   /** The most units a type is cut in, see {@link #MAX_UNITS}. */
   private static int maxUnits() {
     return ScanReadAheadBudget.isEnabled() ? MAX_UNITS
-        : ParallelScanProducerPool.getInstance().getMaxParallelism() * UNPOOLED_UNITS_PER_WORKER;
+        : ParallelScanProducerPool.getInstance().getScanWidth() * UNPOOLED_UNITS_PER_WORKER;
   }
 
   /** The units a bucket of {@code pages} pages is cut in. */
@@ -1004,7 +1004,7 @@ final class ParallelTypeScan {
     }
 
     final AtomicInteger nextTask = new AtomicInteger();
-    runAssisted(Math.min(tasks.size(), ParallelScanProducerPool.getInstance().getMaxParallelism()) - 1, false, onCaller -> {
+    runAssisted(Math.min(tasks.size(), ParallelScanProducerPool.getInstance().getScanWidth()) - 1, false, onCaller -> {
       int i;
       while ((i = nextTask.getAndIncrement()) < tasks.size())
         tasks.get(i).run();

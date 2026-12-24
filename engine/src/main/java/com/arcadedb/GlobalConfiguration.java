@@ -386,8 +386,9 @@ public enum GlobalConfiguration {
       """
       Maximum number of threads in the JVM-wide pool that runs the (blocking) producer tasks of \
       parallel bucket scans. Kept separate from the query-parallelism pool because scan producers \
-      block on each query's bounded result queue and would starve non-blocking compute work. \
-      0 = available cores (min 2); consider capping explicitly on very high core-count machines""",
+      block on each query's bounded result queue and would starve non-blocking compute work. One scan \
+      uses at most as many of them as there are cores. \
+      0 = twice the available cores (min 4); consider capping explicitly on very high core-count machines""",
       Integer.class, 0),
 
   COLUMNAR_FLUSH_INTERVAL("arcadedb.columnar.flushInterval", SCOPE.DATABASE,
