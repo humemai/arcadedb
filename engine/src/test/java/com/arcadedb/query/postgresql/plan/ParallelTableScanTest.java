@@ -42,6 +42,7 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -209,6 +210,25 @@ class ParallelTableScanTest extends TestHelper {
     // the scan of the outer table only
     assertThat(parallelScans()).isEqualTo(before + 1);
     assertThat(sequential(query)).isEqualTo(parallel);
+  }
+
+  /** A subquery that runs once however many rows the statement has is scanned as the statement is (fork issue #737). */
+  @Test
+  void aSubqueryThatRunsOnceIsScannedInParallel() {
+    // each with the parallel scans it starts: one of the table of the statement, when it has one, and one of the subquery
+    for (final Map.Entry<String, Integer> each : Map.of(//
+        "SELECT 1 WHERE EXISTS (SELECT 1 FROM one WHERE name = 'name-7')", 1,
+        "SELECT o.n FROM item o WHERE EXISTS (SELECT 1 FROM one b WHERE b.n = o.n AND b.k = 2)", 2,
+        "SELECT o.n FROM item o WHERE NOT EXISTS (SELECT 1 FROM one b WHERE b.n = o.n AND b.k = 2)", 2,
+        "SELECT o.n FROM item o WHERE EXISTS (SELECT 1 FROM one b WHERE b.n = o.n AND EXISTS (SELECT 1 FROM one c WHERE c.n = b.n AND c.k = 1))", 3,
+        "SELECT o.n, (SELECT sum(b.price) FROM one b WHERE b.k = o.n) FROM item o WHERE o.n < 5000", 2).entrySet()) {
+      final String query = each.getKey();
+      final long before = parallelScans();
+      final List<List<Object>> parallel = rows(query);
+      assertThat(parallelScans() - before).as("parallel scans of %s", query).isEqualTo((long) each.getValue());
+      assertThat(sequential(query)).as(query).isNotEmpty().isEqualTo(parallel);
+    }
+    assertNoWorkerLeft();
   }
 
   /** Handing the records over costs more than reading them when no column of them is wanted (fork issue #740). */
