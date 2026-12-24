@@ -156,13 +156,13 @@ A `vector` column is announced as pgvector's type `vector`, as PostgreSQL with p
 
 ## Writes inside `WITH`
 
-In PostgreSQL every part of a statement with `INSERT`, `UPDATE`, or `DELETE` inside `WITH` reads the rows as they were before the statement. A transaction of the engine reads its own changes, so the language runs the parts in an order in which none reads a change, in one transaction: the plain queries of the `WITH` first, then the main query when it reads no write, then the writes in the order written, and the main query last when it reads a write. Where no such order exists, the statement is refused before anything runs (fork issue [#381](https://github.com/humemai/arcadedb/issues/381)).
+In PostgreSQL every part of a statement with `INSERT`, `UPDATE`, or `DELETE` inside `WITH` reads the rows as they were before the statement. A transaction of the engine reads its own changes, so the language runs the parts in an order in which none reads a change, in one transaction: the plain queries of the `WITH` first, then the main query when it reads no write, then the writes in the order written, and the main query last when it reads a write. A write after `WITH` is the last of those writes. Where no such order exists, the statement is refused before anything runs (fork issue [#381](https://github.com/humemai/arcadedb/issues/381)).
 
 | statement | PostgreSQL 18 | `postgresql` |
 | --- | --- | --- |
 | `WITH u AS (UPDATE t SET v = 5 WHERE id = 1 RETURNING id) SELECT t.v FROM t JOIN u ON t.id = u.id`: a part after a write reads the table it changes | the old `v` | `0A000`; read the changed rows through `RETURNING`, or run the read as a statement of its own in the same transaction |
 | `WITH a AS (UPDATE t SET v = 7 WHERE id = 1 RETURNING id), b AS (DELETE FROM t WHERE id = 1 RETURNING id) SELECT count(*) FROM a`: two writes change one row | one of the two changes, and the manual says which is not predictable | `21000`, and nothing is changed |
-| `WITH a AS (SELECT 5 AS id) INSERT INTO t SELECT id, 0 FROM a`: a write after `WITH` | runs | `0A000`; put the write in the `WITH` and select its `RETURNING`: `WITH a AS (SELECT 5 AS id), b AS (INSERT INTO t SELECT id, 0 FROM a RETURNING id) SELECT count(*) FROM b` |
+| `WITH a AS (INSERT INTO t VALUES (9, 0) RETURNING id) INSERT INTO u SELECT id FROM t`: the statement after `WITH` reads a table that a write in it changes | the old rows | `0A000`; read the changed rows through `RETURNING` |
 | `MERGE` inside `WITH` | runs | `0A000`; `MERGE` runs as a statement of its own, and inside `WITH` write `INSERT ... ON CONFLICT DO UPDATE` |
 
 A later write skips the rows that an earlier write of the same statement inserted, as PostgreSQL does.

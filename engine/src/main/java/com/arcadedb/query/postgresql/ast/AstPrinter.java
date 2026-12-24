@@ -59,6 +59,7 @@ public final class AstPrinter {
       case SelectStatement select -> print(select);
       case SetOperationStatement setOperation -> print(setOperation);
       case WithStatement with -> print(with);
+      case WithWriteStatement with -> printWith(with.ctes(), with.recursive()).append(' ').append(print(with.write())).toString();
       case InsertStatement insert -> print(insert);
       case UpdateStatement update -> print(update);
       case DeleteStatement delete -> print(delete);
@@ -209,7 +210,7 @@ public final class AstPrinter {
     case InsertStatement.Values values -> text.append(" VALUES ").append(values.rows().stream()
         .map(row -> row.stream().map(AstPrinter::print).collect(Collectors.joining(", ", "(", ")")))
         .collect(Collectors.joining(", ")));
-    case InsertStatement.Query query -> text.append(' ').append(print(query.select()));
+    case InsertStatement.Query query -> text.append(' ').append(print(query.query()));
     }
     if (insert.onConflict() != null) {
       final InsertStatement.OnConflict conflict = insert.onConflict();
@@ -331,10 +332,10 @@ public final class AstPrinter {
     return text.toString();
   }
 
-  private static String print(final WithStatement with) {
-    final StringBuilder text = new StringBuilder(with.recursive() ? "WITH RECURSIVE " : "WITH ");
-    for (int i = 0; i < with.ctes().size(); i++) {
-      final WithStatement.Cte cte = with.ctes().get(i);
+  private static StringBuilder printWith(final List<WithStatement.Cte> ctes, final boolean recursive) {
+    final StringBuilder text = new StringBuilder(recursive ? "WITH RECURSIVE " : "WITH ");
+    for (int i = 0; i < ctes.size(); i++) {
+      final WithStatement.Cte cte = ctes.get(i);
       if (i > 0)
         text.append(", ");
       text.append(print(cte.name()));
@@ -342,6 +343,11 @@ public final class AstPrinter {
         text.append(" (").append(cte.columns().stream().map(AstPrinter::print).collect(Collectors.joining(", "))).append(')');
       text.append(" AS (").append(print(cte.query())).append(')');
     }
+    return text;
+  }
+
+  private static String print(final WithStatement with) {
+    final StringBuilder text = printWith(with.ctes(), with.recursive());
     // the body is a query of its own: in parentheses it is read back whatever it holds
     return text.append(" (").append(print(with.body())).append(')').toString();
   }

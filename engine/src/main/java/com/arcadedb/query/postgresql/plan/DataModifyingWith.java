@@ -33,7 +33,7 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * A {@code WITH} with INSERT, UPDATE or DELETE in it (fork issue #381). In PostgreSQL every part reads the rows as they were before
+ * A {@code WITH} with INSERT, UPDATE or DELETE in it (fork issue #381) or behind it (fork issue #719). In PostgreSQL every part reads the rows as they were before
  * the statement, each write runs once whether or not anything reads it, and its RETURNING rows are what the other parts see of it.
  * A transaction of ArcadeDB reads its own changes, so the parts run in an order in which none reads a change that it should not see,
  * all in one transaction:
@@ -44,6 +44,8 @@ import java.util.Set;
  * <li>the foreign keys, checked once for the statement;</li>
  * <li>the main query, when it reads a write: over its RETURNING rows.</li>
  * </ol>
+ * A write behind the {@code WITH} is the main query of this list and the last of the writes: it runs after them, before the foreign
+ * keys are checked.
  * A part that runs after a write and reads the table it changes is refused before anything runs; a later write skips the rows that
  * an earlier one inserted, and a row that two writes change is {@code 21000} ({@link StatementChanges}).
  */
@@ -109,7 +111,8 @@ final class DataModifyingWith implements QueryPlan {
 
     @Override
     public PostgreSQLResultSet execute(final Database database) {
-      throw new IllegalStateException("The write of WITH query \"" + name + "\" runs as a part of its statement");
+      // the write behind the WITH (fork issue #719), whose answer is the answer of the statement
+      return plan.runInStatement(database);
     }
 
     @Override
@@ -153,7 +156,6 @@ final class DataModifyingWith implements QueryPlan {
     // the tables that the writes change, each with the first write that changes it
     final Map<String, String> changed = new LinkedHashMap<>();
     for (final Part part : parts) {
-      read.addAll(part.ctes());
       if (part.write() != null || part.ctes().stream().anyMatch(fedByWrite::contains))
         fedByWrite.add(part.name());
       if (part.write() != null) {
@@ -170,11 +172,17 @@ final class DataModifyingWith implements QueryPlan {
             throw readsAChange("The WITH query \"" + part.name() + "\", which reads the RETURNING rows of a write,", table,
                 changed.get(table));
     read.addAll(bodyCtes);
-    bodyReadsWrite = bodyCtes.stream().anyMatch(fedByWrite::contains);
+    // from the last to the first: a query reads only names before it, and one that nothing reads does not read them either
+    for (final Part part : parts.reversed())
+      if (part.write() != null || read.contains(part.name()))
+        read.addAll(part.ctes());
+    // a write behind the WITH runs after the writes in it, whether or not it reads their rows
+    bodyReadsWrite = body instanceof Write || bodyCtes.stream().anyMatch(fedByWrite::contains);
     if (bodyReadsWrite)
       for (final String table : bodyTables)
         if (changed.containsKey(table))
-          throw readsAChange("A query that reads the RETURNING rows of a write", table, changed.get(table));
+          throw readsAChange(body instanceof Write ? "The write behind the WITH" : "A query that reads the RETURNING rows of a write",
+              table, changed.get(table));
   }
 
   private static PostgreSQLFeatureNotSupportedException readsAChange(final String reader, final String table, final String write) {
@@ -199,6 +207,9 @@ final class DataModifyingWith implements QueryPlan {
       for (final Part part : parts)
         if (part.write() != null)
           part.write().run(database);
+      // a write behind the WITH is a part of the statement too: the keys it brings count for the writes before it
+      if (body instanceof Write)
+        answer = body.execute(database);
       // at the end of the statement, as PostgreSQL does (fork issue #228)
       if (database instanceof DatabaseInternal internal)
         internal.getTransaction().checkForeignKeys();

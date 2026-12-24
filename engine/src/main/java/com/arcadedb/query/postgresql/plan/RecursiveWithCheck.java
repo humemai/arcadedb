@@ -67,8 +67,7 @@ final class RecursiveWithCheck {
    * Refuses items of a {@code WITH RECURSIVE} that read each other in a cycle, as PostgreSQL does in {@code makeDependencyGraph} of
    * {@code parse_cte.c} (fork issue #613): {@code 0A000}. An item that reads only itself is no mutual recursion.
    */
-  static void noMutualRecursion(final WithStatement with) {
-    final List<WithStatement.Cte> items = with.ctes();
+  static void noMutualRecursion(final List<WithStatement.Cte> items) {
     final int count = items.size();
     final boolean[][] reads = new boolean[count][count];
     for (int i = 0; i < count; i++)

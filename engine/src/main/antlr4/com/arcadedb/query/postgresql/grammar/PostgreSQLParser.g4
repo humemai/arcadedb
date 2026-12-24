@@ -550,7 +550,7 @@ unsupportedExtensionOption
 // ============================================================================
 
 insertStmt
-  : INSERT INTO target=insertTarget rest=insertRest onConflict=onConflictClause? returningClause?
+  : withClause? INSERT INTO target=insertTarget rest=insertRest onConflict=onConflictClause? returningClause?
   ;
 
 insertTarget
@@ -572,15 +572,12 @@ insertColumn
 
 insertSource
   : unsupportedInsertSource skipRest   # insertUnsupported
-  | valuesClause                       # insertFromValues
-  | {_input.LA(1) != VALUES}? selectStmt   # insertFromSelect
+  // any query (fork issue #719), a bare VALUES list included: the tree builder tells it apart, because DEFAULT is allowed in it
+  | selectStmt                         # insertFromQuery
   ;
 
 unsupportedInsertSource
   : OVERRIDING
-  | WITH
-  | TABLE
-  | LPAREN+ (SELECT | WITH | VALUES | TABLE)
   ;
 
 // ON CONFLICT of PostgreSQL. The target items are read as expressions: an item that is not a plain column name (an expression, an
@@ -599,10 +596,6 @@ conflictAction
   | UPDATE SET items+=setClause (COMMA items+=setClause)* (WHERE condition=aExpr)?    # conflictUpdate
   ;
 
-valuesClause
-  : VALUES rows+=valuesRow (COMMA rows+=valuesRow)*
-  ;
-
 valuesRow
   : LPAREN items+=writeValue (COMMA items+=writeValue)* RPAREN
   ;
@@ -619,7 +612,7 @@ returningClause
   ;
 
 updateStmt
-  : UPDATE target=updateTarget SET items+=setClause (COMMA items+=setClause)*
+  : withClause? UPDATE target=updateTarget SET items+=setClause (COMMA items+=setClause)*
     (FROM fromItems+=tableRef (COMMA fromItems+=tableRef)*)? writeWhereClause? returningClause?
   ;
 
@@ -639,12 +632,12 @@ unsupportedMultiAssign
   ;
 
 deleteStmt
-  : DELETE FROM target=updateTarget (USING usingItems+=tableRef (COMMA usingItems+=tableRef)*)? writeWhereClause? returningClause?
+  : withClause? DELETE FROM target=updateTarget (USING usingItems+=tableRef (COMMA usingItems+=tableRef)*)? writeWhereClause? returningClause?
   ;
 
 // MERGE of PostgreSQL 18 (MergeStmt of gram.y), fork issue #391. RETURNING is read and refused by the tree builder
 mergeStmt
-  : MERGE INTO target=updateTarget USING source=tableRef ON condition=aExpr whens+=mergeWhen+ returningClause?
+  : withClause? MERGE INTO target=updateTarget USING source=tableRef ON condition=aExpr whens+=mergeWhen+ returningClause?
   ;
 
 mergeWhen
@@ -709,12 +702,6 @@ unsupportedTransactionStmt
 
 selectStmt
   : withClause? queryExpr sortClause? (unsupportedLockingClause skipRest)? selectLimit? (unsupportedLockingClause skipRest)?
-  | withClause unsupportedWithWrite skipRest
-  ;
-
-// WITH x AS (...) INSERT, UPDATE, DELETE or MERGE: the statement is not a query
-unsupportedWithWrite
-  : INSERT | UPDATE | DELETE | MERGE
   ;
 
 // WITH RECURSIVE (fork issue #498): a query of the form non_recursive_term UNION [ALL] recursive_term may read its own name
@@ -767,7 +754,7 @@ queryPrimary
   ;
 
 // VALUES as a query (values_clause of gram.y): the rows of constants and expressions that a FROM item, an IN list, a WITH query or a
-// statement of its own reads. INSERT ... VALUES is the separate rule valuesClause (its items may be DEFAULT)
+// statement of its own reads. The source of an INSERT is this rule too, where a bare list may hold DEFAULT
 valuesQuery
   : VALUES rows+=valuesQueryRow (COMMA rows+=valuesQueryRow)*
   ;

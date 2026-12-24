@@ -23,7 +23,8 @@ import java.util.Objects;
 
 /**
  * {@code INSERT INTO table [AS alias] [(column, ...)] source [ON CONFLICT ...] [RETURNING ...]}: {@code InsertStmt} of
- * {@code gram.y} without {@code WITH} and {@code OVERRIDING}, which are refused with SQLSTATE 0A000.
+ * {@code gram.y} without {@code OVERRIDING}, which is refused with SQLSTATE 0A000. A {@code WITH} in front of it is a
+ * {@link WithWriteStatement}.
  *
  * @param table      the table, with its alias if it has one ({@code only} is always false: {@code INSERT INTO ONLY} is not syntax)
  * @param columns    the column list; empty when the statement has none, which means every column in the declared order
@@ -92,11 +93,18 @@ public record InsertStatement(SourcePosition position, TableReference.Table tabl
     }
   }
 
-  /** {@code INSERT ... SELECT ...}: the rows of a query. */
-  public record Query(SourcePosition position, SelectStatement select) implements Source {
+  /**
+   * {@code INSERT ... query}: the rows of a query of any shape, a {@link SelectStatement}, a {@link SetOperationStatement} or a
+   * {@link WithStatement} (fork issue #719).
+   *
+   * @param untypedLiterals true when a string literal or {@code NULL} of a plain {@code SELECT} list takes the type of the column it
+   *                        goes into; false for a {@code VALUES} list with a clause of its own ({@code ORDER BY}, {@code LIMIT},
+   *                        {@code WITH}), which PostgreSQL types before the column is looked at
+   */
+  public record Query(SourcePosition position, Statement query, boolean untypedLiterals) implements Source {
     public Query {
       Objects.requireNonNull(position, "position");
-      Objects.requireNonNull(select, "select");
+      Objects.requireNonNull(query, "query");
     }
   }
 }

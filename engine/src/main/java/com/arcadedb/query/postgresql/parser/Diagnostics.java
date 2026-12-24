@@ -55,7 +55,6 @@ final class Diagnostics {
       Map.entry("unsupportedColumnAliases", "A column alias list"),
       Map.entry("unsupportedTableRef", "This form of FROM (ROWS FROM, XMLTABLE, JSON_TABLE and the like)"),
       Map.entry("unsupportedColumnDefinitions", "A column definition list of a function in FROM"),
-      Map.entry("unsupportedWithWrite", "A WITH clause on INSERT, UPDATE, DELETE or MERGE"),
       Map.entry("unsupportedCteBody", "MERGE in WITH"),
       Map.entry("unsupportedCteClause", "SEARCH and CYCLE in WITH"),
       Map.entry("unsupportedInSubquery", "A subquery"),
@@ -208,8 +207,6 @@ final class Diagnostics {
       case "unsupportedTableRef" -> "Write a subquery, as in FROM (SELECT ...) AS s, or a function that returns rows, as in"
           + " FROM generate_series(1, 3) AS g";
       case "unsupportedColumnDefinitions" -> "Name the columns only, as in AS t(a, b), and cast them where they are read";
-      case "unsupportedWithWrite" -> "Put the write in the WITH and select from its RETURNING, as in WITH a AS (...), b AS"
-          + " (INSERT INTO t SELECT ... FROM a RETURNING id) SELECT count(*) FROM b";
       case "unsupportedCteBody" -> "Write INSERT ... ON CONFLICT DO UPDATE in the WITH, or UPDATE and INSERT as two parts of it";
       case "unsupportedInSubquery" -> "Name the query in a WITH clause, or run it first and send its values as parameters";
       case "unsupportedSymmetric" -> "Write x BETWEEN low AND high with the smaller bound first";
@@ -249,7 +246,7 @@ final class Diagnostics {
       case "unsupportedIndexElementOption" -> "Name the column with ASC or DESC only, and its operator class for a vector index;"
           + " ORDER BY in the query still sorts as it says";
       case "unsupportedIndexParameter" -> "Give a whole number";
-      case "unsupportedInsertSource" -> "Write INSERT INTO name (columns) VALUES (...) or INSERT INTO name (columns) SELECT ...";
+      case "unsupportedInsertSource" -> "Leave OVERRIDING out: a value written for an identity column is stored";
       default -> hintOfWords(what);
     };
   }
@@ -275,8 +272,7 @@ final class Diagnostics {
     final List<String> words = new ArrayList<>();
     if ("unsupportedPrimary".equals(ruleName) && marker.getStart().getType() == PostgreSQLParser.LPAREN)
       return "A subquery";
-    if (("unsupportedStatement".equals(ruleName) || "unsupportedInsertSource".equals(ruleName))
-        && marker.getStart().getType() == PostgreSQLParser.LPAREN)
+    if ("unsupportedStatement".equals(ruleName) && marker.getStart().getType() == PostgreSQLParser.LPAREN)
       return "A parenthesised query";
     collect(marker, words);
     if (words.isEmpty())

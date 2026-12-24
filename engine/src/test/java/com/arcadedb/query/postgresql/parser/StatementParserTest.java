@@ -459,7 +459,6 @@ class StatementParserTest {
         new String[] { "EXPLAIN ANALYZE SELECT 1", "EXPLAIN with an option is not supported by the postgresql language (line 1, column 9)" },
         new String[] { "EXPLAIN CREATE TABLE t (a int)", "CREATE is not supported" },
         new String[] { "SELECT * FROM a JOIN b USING (x) AS j", "A join alias (USING ... AS name) is not supported" },
-        new String[] { "WITH x AS (SELECT 1) DELETE FROM t", "A WITH clause on INSERT, UPDATE, DELETE or MERGE is not supported" },
         new String[] { "SELECT * FROM ROWS FROM (generate_series(1, 3))", "ROWS FROM" },
         new String[] { "SELECT ROW(1, 2)", "ROW is not supported" },
         new String[] { "SELECT (1, 2)", "A row constructor is not supported" },

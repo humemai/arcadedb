@@ -100,7 +100,7 @@ public final class CreateTableAsPlan {
     final RelationalCatalog fresh = RelationalCatalog.of(database);
     final InsertStatement insert = new InsertStatement(position,
         new TableReference.Table(position, statement.table(), false, null), List.of(),
-        new InsertStatement.Query(position, asSelect(position, columnNames)), null, List.of());
+        new InsertStatement.Query(position, asSelect(position, columnNames), true), null, List.of());
     return new WritePlanner(database, fresh, parameters).plan(insert).execute(database);
   }
 

@@ -25,6 +25,7 @@ import com.arcadedb.query.postgresql.eval.PgInfinity;
 import com.arcadedb.query.postgresql.eval.PgInterval;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.ValueInput;
+import com.arcadedb.query.postgresql.parser.StatementParser;
 import com.arcadedb.query.postgresql.plan.PostgreSQLResultSet;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
@@ -383,7 +384,11 @@ final class PostgresLanguageAnswer {
    * has no statement class the wire could be asked. {@code count} is the number of rows a {@code SELECT} returned or a write changed.
    */
   static String commandTag(final String text, final long count) {
-    final String words = PostgresCommandTag.leadingWords(text);
+    String words = PostgresCommandTag.leadingWords(text);
+    // a write behind a WITH is tagged as the write it is (fork issue #719). A comment or a quoted name may follow WITH with no
+    // space, so the lexer says whether the first token is that word
+    if (words.startsWith("WITH"))
+      words = StatementParser.keywordAfterWith(text);
     if (words.startsWith("INSERT ") || words.equals("INSERT"))
       return "INSERT 0 " + count;
     if (words.startsWith("UPDATE ") || words.equals("UPDATE"))

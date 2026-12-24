@@ -62,6 +62,7 @@ import com.arcadedb.query.postgresql.ast.UpdateStatement;
 import com.arcadedb.query.postgresql.ast.SelectStatement;
 import com.arcadedb.query.postgresql.ast.SetOperationStatement;
 import com.arcadedb.query.postgresql.ast.WithStatement;
+import com.arcadedb.query.postgresql.ast.WithWriteStatement;
 import com.arcadedb.query.postgresql.ast.WriteStatement;
 import com.arcadedb.query.postgresql.catalog.Column;
 import com.arcadedb.query.postgresql.catalog.Identifier;
@@ -107,6 +108,7 @@ import com.arcadedb.utility.CollectionUtils;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
@@ -150,24 +152,23 @@ public class PostgreSQLQueryEngine implements QueryEngine {
   static final String PLAN_COLUMN = "QUERY PLAN";
 
   /** The analysis of a {@code SELECT} and of an {@code EXPLAIN}: a read, never schema, never a write. */
-  private static final AnalyzedQuery READ = new Analysis(true, false, OperationType.READ);
+  private static final AnalyzedQuery READ = new Analysis(true, false, CollectionUtils.singletonSet(OperationType.READ));
 
-  private static final AnalyzedQuery INSERT = new Analysis(false, false, OperationType.CREATE);
+  /** {@code TRUNCATE}. */
+  private static final AnalyzedQuery DELETE = new Analysis(false, false, CollectionUtils.singletonSet(OperationType.DELETE));
 
-  private static final AnalyzedQuery UPDATE = new Analysis(false, false, OperationType.UPDATE);
-
-  private static final AnalyzedQuery DELETE = new Analysis(false, false, OperationType.DELETE);
+  private static final Set<OperationType> UPDATE_ONLY = CollectionUtils.singletonSet(OperationType.UPDATE);
 
   /** {@code BEGIN}, {@code COMMIT} and {@code ROLLBACK} read and write nothing themselves: a request about the transaction. */
-  private static final AnalyzedQuery TRANSACTION = new Analysis(false, true, OperationType.READ);
+  private static final AnalyzedQuery TRANSACTION = new Analysis(false, true, CollectionUtils.singletonSet(OperationType.READ));
 
   /**
    * {@code CREATE TABLE} and {@code CREATE INDEX} change the schema: the servers run them on the leader and ask for the permission
    * to change it.
    */
-  private static final AnalyzedQuery SCHEMA_CHANGE = new Analysis(false, false, OperationType.SCHEMA);
+  private static final AnalyzedQuery SCHEMA_CHANGE = new Analysis(false, false, CollectionUtils.singletonSet(OperationType.SCHEMA));
 
-  private record Analysis(boolean idempotent, boolean transactionControl, OperationType operation) implements AnalyzedQuery {
+  private record Analysis(boolean idempotent, boolean transactionControl, Set<OperationType> operations) implements AnalyzedQuery {
     @Override
     public boolean isIdempotent() {
       return idempotent;
@@ -175,7 +176,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
 
     @Override
     public boolean isDDL() {
-      return operation == OperationType.SCHEMA;
+      return operations.contains(OperationType.SCHEMA);
     }
 
     @Override
@@ -185,7 +186,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
 
     @Override
     public Set<OperationType> getOperationTypes() {
-      return CollectionUtils.singletonSet(operation);
+      return operations;
     }
   }
 
@@ -257,11 +258,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
   @Override
   public AnalyzedQuery analyze(final String query) {
     return switch (parse(query)) {
-      case InsertStatement ignored -> INSERT;
-      case UpdateStatement ignored -> UPDATE;
-      case DeleteStatement ignored -> DELETE;
-      // a merge may insert, change and delete: it is the widest of the three, and is analyzed as a change
-      case MergeStatement ignored -> UPDATE;
+      case WriteStatement write -> analyzeWrite(write);
       case TruncateStatement ignored -> DELETE;
       case TransactionStatement ignored -> TRANSACTION;
       case CreateTableStatement ignored -> SCHEMA_CHANGE;
@@ -275,14 +272,57 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       case AlterTableStatement ignored -> SCHEMA_CHANGE;
       case DropStatement ignored -> SCHEMA_CHANGE;
       // a WITH with a write is a write, which a server runs through command and sends to the leader (fork issue #381)
-      case WithStatement with when with.modifiesData() -> switch (with.firstWrite()) {
-        case InsertStatement ignored -> INSERT;
-        case UpdateStatement ignored -> UPDATE;
-        case DeleteStatement ignored -> DELETE;
-        case MergeStatement ignored -> UPDATE;
-      };
+      case WithStatement with when with.modifiesData() -> analyzeWrite(with);
       default -> READ;
     };
+  }
+
+  /**
+   * The analysis of a statement that writes: the operations of every write of it, the ones in its {@code WITH} included (fork
+   * issues #381 and #719). A caller that permits some operations and not others asks for each of them.
+   */
+  private static AnalyzedQuery analyzeWrite(final Statement statement) {
+    final Set<OperationType> operations = EnumSet.noneOf(OperationType.class);
+    addOperations(statement, operations);
+    return new Analysis(false, false, Collections.unmodifiableSet(operations));
+  }
+
+  private static void addOperations(final Statement statement, final Set<OperationType> operations) {
+    switch (statement) {
+    case InsertStatement insert -> {
+      operations.add(OperationType.CREATE);
+      if (insert.onConflict() != null && !insert.onConflict().doNothing())
+        operations.add(OperationType.UPDATE);
+    }
+    case UpdateStatement ignored -> operations.add(OperationType.UPDATE);
+    case DeleteStatement ignored -> operations.add(OperationType.DELETE);
+    case MergeStatement merge -> {
+      final Set<OperationType> clauses = EnumSet.noneOf(OperationType.class);
+      for (final MergeStatement.When when : merge.whens())
+        switch (when.action()) {
+        case MergeStatement.Insert ignored -> clauses.add(OperationType.CREATE);
+        case MergeStatement.Update ignored -> clauses.add(OperationType.UPDATE);
+        case MergeStatement.Delete ignored -> clauses.add(OperationType.DELETE);
+        case MergeStatement.DoNothing ignored -> {
+        }
+        }
+      // a merge that only does nothing is a write all the same: it is not run as a read
+      operations.addAll(clauses.isEmpty() ? UPDATE_ONLY : clauses);
+    }
+    case WithWriteStatement with -> {
+      addWritesOfWith(with.ctes(), operations);
+      addOperations(with.write(), operations);
+    }
+    case WithStatement with -> addWritesOfWith(with.ctes(), operations);
+    default -> {
+    }
+    }
+  }
+
+  private static void addWritesOfWith(final List<WithStatement.Cte> ctes, final Set<OperationType> operations) {
+    for (final WithStatement.Cte cte : ctes)
+      if (cte.query() instanceof WriteStatement write)
+        addOperations(write, operations);
   }
 
   /**
@@ -967,6 +1007,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       case UpdateStatement ignored -> "UPDATE";
       case DeleteStatement ignored -> "DELETE";
       case MergeStatement ignored -> "MERGE";
+      case WithWriteStatement with -> statementName(with.write());
       case ExplainWriteStatement ignored -> "EXPLAIN of a write";
       case WithStatement with when with.modifiesData() -> "a WITH with " + statementName(with.firstWrite());
       case CreateTableStatement ignored -> "CREATE TABLE";
@@ -1036,10 +1077,24 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     if (locked != null)
       return locked;
     final DuplicatedKeyException duplicate = CauseChain.find(error, DuplicatedKeyException.class);
-    if (duplicate != null && parse(query) instanceof InsertStatement insert && insert.onConflict() != null
-        && answersFor(insert, duplicate))
-      return duplicate;
+    if (duplicate != null)
+      for (final InsertStatement insert : insertsOf(parse(query)))
+        if (insert.onConflict() != null && answersFor(insert, duplicate))
+          return duplicate;
     return null;
+  }
+
+  /** Every {@code INSERT} that a statement runs: itself, the write behind its {@code WITH}, and the ones in it. */
+  private static List<InsertStatement> insertsOf(final Statement statement) {
+    final List<InsertStatement> inserts = new ArrayList<>();
+    final List<WithStatement.Cte> ctes = statement instanceof WithWriteStatement with ? with.ctes()
+        : statement instanceof WithStatement query ? query.ctes() : List.of();
+    for (final WithStatement.Cte cte : ctes)
+      if (cte.query() instanceof InsertStatement insert)
+        inserts.add(insert);
+    if ((statement instanceof WithWriteStatement with ? with.write() : statement) instanceof InsertStatement insert)
+      inserts.add(insert);
+    return inserts;
   }
 
   /** Whether the unique index that holds the duplicate is one that the {@code ON CONFLICT} clause answers for. */

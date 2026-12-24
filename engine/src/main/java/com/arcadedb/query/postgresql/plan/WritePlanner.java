@@ -45,6 +45,7 @@ import com.arcadedb.query.postgresql.ast.SelectStatement;
 import com.arcadedb.query.postgresql.ast.TableReference;
 import com.arcadedb.query.postgresql.ast.TypeName;
 import com.arcadedb.query.postgresql.ast.UpdateStatement;
+import com.arcadedb.query.postgresql.ast.WithWriteStatement;
 import com.arcadedb.query.postgresql.ast.WriteStatement;
 import com.arcadedb.query.postgresql.ast.WriteValue;
 import com.arcadedb.query.postgresql.catalog.Column;
@@ -184,6 +185,9 @@ public final class WritePlanner {
   }
 
   public WritePlan plan(final WriteStatement statement) {
+    // a write behind a WITH marks its target when it is planned itself
+    if (!(statement instanceof WithWriteStatement))
+      selectPlanner.markTarget(statement.table());
     if (statement instanceof InsertStatement insert) {
       final Table table = resolveTable(insert.table(), "INSERT");
       final String written = insert.table().name().get(insert.table().name().size() - 1).value();
@@ -192,6 +196,10 @@ public final class WritePlanner {
         return ReadPermission.withoutDescribing(database, table.name(), written, "42", () -> insert(insert));
       SecurityHelper.requireReadOfTable((DatabaseInternal) database, table.documentType(), true, written);
       return insert(insert);
+    }
+    if (statement instanceof WithWriteStatement with) {
+      final DataModifyingWith plan = selectPlanner.planWithWrite(with);
+      return new WritePlan(plan.steps(), plan.columns(), plan::execute);
     }
     if (statement instanceof UpdateStatement update)
       return update(update);
@@ -258,7 +266,7 @@ public final class WritePlanner {
 
     final List<String> steps = new ArrayList<>();
     List<Slot[]> valueRows = null;
-    SelectPlan selectPlan = null;
+    QueryPlan selectPlan = null;
     PgType[] selectTypes = null;
     final int width;
 
@@ -287,7 +295,7 @@ public final class WritePlanner {
           + (table.kind() == Table.Kind.EDGE ? ", one edge each between source_id and target_id" : ""));
     } else {
       final InsertStatement.Query query = (InsertStatement.Query) insert.source();
-      selectPlan = selectPlanner.planForInsert(query.select());
+      selectPlan = selectPlanner.planForInsert(query.query(), query.untypedLiterals());
       width = selectPlan.columns().size();
       selectTypes = new PgType[width];
       for (int i = 0; i < width; i++) {
@@ -334,7 +342,7 @@ public final class WritePlanner {
       steps.add("RETURNING " + returning.columns().size() + " column(s)");
 
     final List<Slot[]> plannedRows = valueRows;
-    final SelectPlan plannedSelect = selectPlan;
+    final QueryPlan plannedSelect = selectPlan;
     final PgType[] plannedTypes = selectTypes;
     return new WritePlan(steps, returning.present() ? returning.columns() : List.of(), db -> {
       // the rows are all found before the first is written, so INSERT INTO t SELECT ... FROM t sees the table as it was

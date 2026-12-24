@@ -214,9 +214,9 @@ class PostgreSQLDataModifyingWithTest extends PostgreSQLSideBySideTestBase {
             "RETURNING");
         compare("a row changed twice", "21000", state(arcade, "WITH a AS (UPDATE t SET v = 7 WHERE id = 1 RETURNING id),"
             + " b AS (DELETE FROM t WHERE id = 1 RETURNING id) SELECT count(*) FROM a"));
-        compare("a write as the main statement", "0A000", state(arcade, "WITH a AS (SELECT 5 AS id) INSERT INTO t SELECT id, 0 FROM a"));
         same(postgres, arcade, "SELECT id, v FROM t ORDER BY id");
-        // and the way out that the refusal names
+        // a write in the WITH, and one behind it (fork issue #719)
+        same(postgres, arcade, "WITH a AS (SELECT 6 AS id) INSERT INTO t SELECT id, 0 FROM a RETURNING id, v");
         same(postgres, arcade, "WITH a AS (SELECT 5 AS id), b AS (INSERT INTO t SELECT id, 0 FROM a RETURNING id) SELECT count(*) FROM b");
         same(postgres, arcade, "SELECT id, v FROM t ORDER BY id");
         assertThat(failures).as(String.join("\n", failures)).isEmpty();
