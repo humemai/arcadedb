@@ -22,6 +22,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.database.ImmutableDocument;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
@@ -61,6 +62,7 @@ import com.arcadedb.query.postgresql.eval.TransactionClock;
 import com.arcadedb.query.postgresql.catalog.ClockDefault;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.postgresql.plan.infoschema.InformationSchema;
+import com.arcadedb.query.postgresql.plan.join.BuildMemory;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -140,6 +142,42 @@ public final class WritePlanner {
 
   /** A row of an {@code UPDATE} or a {@code DELETE} that the {@code WHERE} clause let through, with what it will be set to. */
   private record Match(Document record, Object[] values) {
+  }
+
+  /**
+   * The memory of the rows that an {@code UPDATE} or a {@code DELETE} keeps until it has found the last of them and begins to write
+   * (fork issue #715). The records themselves are kept, not their ids: a record knows when it was read, so a value that was
+   * computed from it is not written over what another transaction committed since.
+   */
+  private static final class MatchedRows {
+    /** An estimate of a record without its content, and of the entry that holds it. */
+    private static final long RECORD_BYTES = 200;
+
+    private final BuildMemory memory = BuildMemory.ofAnswer(BuildMemory.configuredCapBytes(), "an UPDATE or a DELETE",
+        "every row that it changes is kept in memory until the last one is found; change the rows in parts, with a condition on a "
+            + "key, or raise the cap with the JVM property " + BuildMemory.CAP_PROPERTY + " (MiB)");
+
+    private Object[] last;
+
+    /** Counts a record that is kept, which gives up the page it was read from, and the values that go with it, if any. */
+    void keep(final Document record, final Object[] values) {
+      final int content = record instanceof ImmutableDocument stored ? stored.ownContent() : 0;
+      memory.chargeBytes(RECORD_BYTES + content);
+      if (values != null)
+        keep(values);
+    }
+
+    /** Counts values that are kept without their record: what a row is set to, or a row of {@code RETURNING}. */
+    Object[] keep(final Object[] values) {
+      long bytes = BuildMemory.sizeOf(values);
+      // one object that every row holds: a DEFAULT, a constant, a parameter
+      for (int i = 0; i < values.length; i++)
+        if (values[i] == DEFAULT || last != null && i < last.length && values[i] == last[i])
+          bytes -= BuildMemory.sizeOf(values[i]);
+      last = values;
+      memory.chargeBytes(bytes);
+      return values;
+    }
   }
 
   /** A row of an {@code INSERT} on an edge table: the values of its two ends and the properties of its edge. */
@@ -986,6 +1024,7 @@ public final class WritePlanner {
 
     return new WritePlan(steps, returning.present() ? returning.columns() : List.of(), db -> {
       final Map<RID, Object[]> chosen = new LinkedHashMap<>();
+      final MatchedRows kept = new MatchedRows();
       final List<Object[]> returned = new ArrayList<>();
       final List<String> keys = PostgreSQLResultSet.uniqueKeys(selectPlan.columns());
       try (final ResultSet resultSet = selectPlan.execute(db)) {
@@ -1003,7 +1042,7 @@ public final class WritePlanner {
           int slot = 1;
           for (int i = 0; i < set.length; i++)
             set[i] = defaults.get(i) ? DEFAULT : Assignments.convert(result.getProperty(keys.get(slot++)), types[i], columns.get(i));
-          chosen.put(rid, set);
+          chosen.put(rid, kept.keep(set));
         }
       }
       if (!linkKeys.isEmpty()) {
@@ -1020,7 +1059,7 @@ public final class WritePlanner {
         checkUnique(db, record, changed);
         record.save();
         if (returning.present())
-          returned.add(project(returning, shape.rowOf(record)));
+          returned.add(kept.keep(project(returning, shape.rowOf(record))));
       }
       return answer(db, returning, returned, chosen.size(), steps);
     });
@@ -1059,6 +1098,7 @@ public final class WritePlanner {
     return new WritePlan(steps, returning.present() ? returning.columns() : List.of(), db -> {
       // find the rows first and compute what each is set to from the row as it is now, so no row sees another's change
       final List<Match> matches = new ArrayList<>();
+      final MatchedRows kept = new MatchedRows();
       final Iterator<Document> records = where != null && where.isNeverTrue() ? Collections.emptyIterator() : found.openRecords();
       while (records.hasNext()) {
         final Document record = records.next();
@@ -1073,6 +1113,7 @@ public final class WritePlanner {
         final Object[] set = new Object[columns.size()];
         for (int i = 0; i < set.length; i++)
           set[i] = values.get(i) == null ? DEFAULT : Assignments.convert(values.get(i).eval(row), types.get(i), columns.get(i));
+        kept.keep(record, set);
         matches.add(new Match(record, set));
       }
       if (!linkKeys.isEmpty()) {
@@ -1100,7 +1141,7 @@ public final class WritePlanner {
           if (changes != null)
             changes.inserted(edge);
           if (returning.present())
-            returned.add(project(returning, found.rowOf(edge)));
+            returned.add(kept.keep(project(returning, found.rowOf(edge))));
           continue;
         }
         final MutableDocument record = match.record().modify();
@@ -1110,7 +1151,7 @@ public final class WritePlanner {
         checkUnique(db, record, changed);
         record.save();
         if (returning.present())
-          returned.add(project(returning, found.rowOf(record)));
+          returned.add(kept.keep(project(returning, found.rowOf(record))));
       }
       return answer(db, returning, returned, matches.size(), steps);
     });
@@ -1199,6 +1240,7 @@ public final class WritePlanner {
 
     return new WritePlan(steps, returning.present() ? returning.columns() : List.of(), db -> {
       final List<Document> matched = new ArrayList<>();
+      final MatchedRows kept = new MatchedRows();
       final List<Object[]> returned = new ArrayList<>();
       final Iterator<Document> records = where != null && where.isNeverTrue() ? Collections.emptyIterator() : found.openRecords();
       while (records.hasNext()) {
@@ -1210,9 +1252,10 @@ public final class WritePlanner {
           continue;
         if (changes != null)
           changes.change(record);
+        kept.keep(record, null);
         matched.add(record);
         if (returning.present())
-          returned.add(project(returning, row));
+          returned.add(kept.keep(project(returning, row)));
       }
       if (!linkKeys.isEmpty()) {
         // the rules of the ends that refer to a key, checked for all the rows before the first is deleted
@@ -1265,6 +1308,7 @@ public final class WritePlanner {
 
     return new WritePlan(steps, returning.present() ? returning.columns() : List.of(), db -> {
       final Map<RID, Document> matched = new LinkedHashMap<>();
+      final MatchedRows kept = new MatchedRows();
       final List<Object[]> returned = new ArrayList<>();
       final String key = PostgreSQLResultSet.uniqueKeys(selectPlan.columns()).get(0);
       try (final ResultSet resultSet = selectPlan.execute(db)) {
@@ -1280,9 +1324,10 @@ public final class WritePlanner {
             continue;
           if (changes != null)
             changes.change(record);
+          kept.keep(record, null);
           matched.put(rid, record);
           if (returning.present())
-            returned.add(project(returning, shape.rowOf(record)));
+            returned.add(kept.keep(project(returning, shape.rowOf(record))));
         }
       }
       if (!linkKeys.isEmpty()) {
