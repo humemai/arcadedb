@@ -389,7 +389,8 @@ public enum GlobalConfiguration {
       block on each query's bounded result queue and would starve non-blocking compute work. One scan \
       uses at most as many of them as there are cores, or half of them if that is more, and a scan that starts inside another \
       one needs those that are left. \
-      0 = twice the available cores (min 4); consider capping explicitly on very high core-count machines""",
+      0 = twice the available cores (min 4); consider capping explicitly on very high core-count machines, but a cap at or below \
+      the number of cores leaves none for a scan inside another one""",
       Integer.class, 0),
 
   COLUMNAR_FLUSH_INTERVAL("arcadedb.columnar.flushInterval", SCOPE.DATABASE,

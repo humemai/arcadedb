@@ -62,7 +62,7 @@ import java.util.logging.Level;
  * <b>Units.</b> The work is cut in units, each one a range of pages of one bucket, scanned by the bucket step of the
  * owning fetch step (a copy restricted to the range, or the step itself when the bucket is not split). A bucket too
  * small to split is one unit; a large one is cut in ranges, so a type with a single bucket - the default - is scanned
- * in parallel too. Workers, never more than the producer pool has threads, take the units in order from a shared
+ * in parallel too. Workers, at most {@link ParallelScanProducerPool#getScanWidth()}, take the units in order from a shared
  * counter. An index range loaded in physical order (issue #8333) is cut in units too, each one a slice of the sorted
  * record addresses of one bucket, see {@link #ofUnits}.
  * <p>

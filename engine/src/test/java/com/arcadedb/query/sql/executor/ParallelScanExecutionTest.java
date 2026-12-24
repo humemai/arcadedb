@@ -848,7 +848,8 @@ class ParallelScanExecutionTest extends TestHelper {
         database.getSchema().getType(LIMIT_RELEASE_TYPE).getBuckets(true).stream().map(bucket -> bucket.getFileId()).toList()))
         .isBetween(2, pool.getScanWidth());
 
-    assumeThat(pool.getMaxParallelism()).as("a pool of the default size").isGreaterThan(pool.getScanWidth());
+    assumeThat(GlobalConfiguration.PARALLEL_SCAN_PRODUCER_POOL_THREADS.getValueAsInteger()).as("a pool of the default size").isZero();
+    assertThat(pool.getMaxParallelism()).isGreaterThan(pool.getScanWidth());
     Awaitility.await("no producer of another test is left").atMost(30, TimeUnit.SECONDS).until(() -> pool.getPoolStats().activeThreads() == 0);
 
     final CountDownLatch over = new CountDownLatch(1);
