@@ -37,6 +37,7 @@ import com.arcadedb.query.postgresql.ast.Statement;
 import com.arcadedb.query.postgresql.ast.TableReference;
 import com.arcadedb.query.postgresql.ast.UpdateStatement;
 import com.arcadedb.query.postgresql.ast.WithStatement;
+import com.arcadedb.query.postgresql.ast.WithWriteStatement;
 import com.arcadedb.query.postgresql.ast.WriteStatement;
 import com.arcadedb.query.postgresql.catalog.Column;
 import com.arcadedb.query.postgresql.catalog.EnumTypes;
@@ -443,12 +444,15 @@ public class SelectPlanner {
   }
 
   /**
-   * The plan of the {@code SELECT} of an {@code INSERT ... SELECT}: an output that is only a string literal or {@code NULL} keeps the
-   * type {@code unknown}, and the column that takes it decides what it is, as PostgreSQL resolves it (a {@code NULL} is a
-   * {@code bigint} for a {@code bigint} column, {@code '5'} is a number for a number column).
+   * The plan of the query of an {@code INSERT}. In a plain {@code SELECT}, also inside parentheses or behind a {@code WITH}, an
+   * output that is only a string literal or {@code NULL} keeps the type {@code unknown}, and the column that takes it decides what
+   * it is, as PostgreSQL resolves it (a {@code NULL} is a {@code bigint} for a {@code bigint} column, {@code '5'} is a number for
+   * a number column). The operands of a set operation agree on a type before the column is looked at.
+   *
+   * @param untypedLiterals false for a query whose literals are typed here ({@code VALUES} with a clause of its own)
    */
-  public SelectPlan planForInsert(final SelectStatement select) {
-    return plan(select, true);
+  public QueryPlan planForInsert(final Statement query, final boolean untypedLiterals) {
+    return planQuery(query, untypedLiterals);
   }
 
   private SelectPlan plan(final SelectStatement written, final boolean keepUnknown) {
@@ -546,7 +550,8 @@ public class SelectPlanner {
       final List<Expression> groupAsts = built.keys();
       final List<Evaluable> groupEvaluables = new ArrayList<>();
       for (final Expression expression : groupAsts) {
-        final Evaluable key = compiler.compile(expression);
+        // grouped by, an unknown literal is text, as in PostgreSQL, also in the query of an INSERT
+        final Evaluable key = compiler.resolveOutput(compiler.compile(expression));
         Comparison.requireEquality(key.type());
         groupEvaluables.add(key);
       }
@@ -590,6 +595,8 @@ public class SelectPlanner {
         asts.add(projection.expression());
       }
     }
+    if (keepUnknown)
+      typeComparedOutputs(select, names, outputs, listCompiler);
     if (select.distinct())
       for (final Evaluable output : outputs)
         Comparison.requireEquality(output.type());
@@ -1793,59 +1800,97 @@ public class SelectPlanner {
 
   /** {@code WITH}: each name is planned in order, and the ones after it can read it; the body reads all of them. */
   private QueryPlan planWith(final WithStatement with, final boolean operand) {
-    for (final WithStatement.Cte definition : with.ctes())
-      if (definition.query() instanceof WriteStatement)
-        return planDataModifyingWith(with);
+    if (with.modifiesData())
+      return planDataModifyingWith(with.ctes(), with.recursive(), with.body(), null);
     return withNames(with).planQuery(with.body(), operand);
   }
 
+  /** A write with a {@code WITH} in front of it (fork issue #719). */
+  DataModifyingWith planWithWrite(final WithWriteStatement with) {
+    return planDataModifyingWith(with.ctes(), with.recursive(), null, with.write());
+  }
+
   /**
-   * A {@code WITH} with an INSERT, UPDATE or DELETE in it (fork issue #381): each part is planned with the names before it, a write
-   * by the write planner, and {@link DataModifyingWith} runs them in an order in which none reads a change that PostgreSQL would
-   * not show it. The parser allows one only at the top level of the statement, as PostgreSQL does.
+   * A {@code WITH} with an INSERT, UPDATE or DELETE in it (fork issue #381) or behind it (fork issue #719): each part is planned
+   * with the names before it, a write by the write planner, and {@link DataModifyingWith} runs them in an order in which none
+   * reads a change that PostgreSQL would not show it. The parser allows one only at the top level of the statement, as PostgreSQL
+   * does.
+   *
+   * @param query the query that the names are for, or {@code null} when a write is behind the {@code WITH}
+   * @param write that write, or {@code null}
    */
-  private QueryPlan planDataModifyingWith(final WithStatement with) {
+  private DataModifyingWith planDataModifyingWith(final List<WithStatement.Cte> definitions, final boolean recursive,
+      final Statement query, final WriteStatement write) {
     final Map<String, Cte> scope = new HashMap<>(ctes);
     final Reads recorded = new Reads();
     final SelectPlanner scoped = new SelectPlanner(database, catalog, parameters, joinMemoryCap, scope, outerScope, recorded);
-    final StatementChanges changes = new StatementChanges();
+    // only several writes of one statement have to know of each other: the write behind a WITH of queries alone is a plain one
+    final boolean writes = definitions.stream().anyMatch(definition -> definition.query() instanceof WriteStatement);
+    final StatementChanges changes = writes ? new StatementChanges() : null;
     final List<DataModifyingWith.Part> parts = new ArrayList<>();
     final Set<String> defined = new HashSet<>();
-    if (with.recursive())
-      RecursiveWithCheck.noMutualRecursion(with);
-    for (final WithStatement.Cte definition : with.ctes()) {
+    if (recursive)
+      RecursiveWithCheck.noMutualRecursion(definitions);
+    for (final WithStatement.Cte definition : definitions) {
       final String name = definition.name().value();
       if (!defined.add(name))
         throw PostgreSQLReferenceException.duplicateAlias(name);
-      // the rules for an item that reads its own name apply to an item that writes too (fork issue #613)
-      if (with.recursive())
-        RecursiveWithCheck.check(definition);
       recorded.clear();
-      final QueryPlan plan;
-      DataModifyingWith.Write write = null;
+      DataModifyingWith.Write part = null;
+      final Cte cte;
       if (definition.query() instanceof WriteStatement statement) {
-        final List<Name> target = statement.table().name();
-        final Table table = target.size() == 1 ? catalog.table(identifier(target.get(0)))
-            : catalog.table(identifier(target.get(0)), identifier(target.get(1)));
-        write = new DataModifyingWith.Write(name, new WritePlanner(database, scoped, parameters, changes).plan(statement),
-            table.name());
-        // UPDATE ... FROM reads its target as the first item of a join: that read is the write's own, not a read of the table
-        if (statement instanceof UpdateStatement update && !update.from().isEmpty())
-          recorded.tables.remove(table.name());
-        plan = write;
+        // the rules for an item that reads its own name apply to an item that writes too (fork issue #613)
+        if (recursive)
+          RecursiveWithCheck.check(definition);
+        part = scoped.writePart(name, statement, changes, recorded);
+        cte = scoped.cte(definition, part);
       } else
-        plan = scoped.planQuery(definition.query(), false);
-      final List<String> names = columnNames(plan, definition.columns(), "WITH query \"" + name + "\"");
-      final List<String> typeNames = new ArrayList<>();
-      for (final PostgreSQLResultSet.Column column : plan.columns())
-        typeNames.add(column.typeName());
-      final MaterializedSource.Materialization rows = keptSource(plan, "a common table expression");
-      scope.put(name, new Cte(definition.name(), plan, rows, names, plan.outputTypes(), typeNames));
-      parts.add(new DataModifyingWith.Part(name, write, rows, Set.copyOf(recorded.ctes), List.copyOf(recorded.tables)));
+        cte = scoped.queryCte(definition, scope, recursive);
+      scope.put(name, cte);
+      parts.add(new DataModifyingWith.Part(name, part, cte.rows(), Set.copyOf(recorded.ctes), List.copyOf(recorded.tables)));
     }
     recorded.clear();
-    final QueryPlan body = scoped.planQuery(with.body(), false);
+    final QueryPlan body = write == null ? scoped.planQuery(query, false)
+        : scoped.writePart("the statement", write, changes, recorded);
     return new DataModifyingWith(parts, body, Set.copyOf(recorded.ctes), List.copyOf(recorded.tables));
+  }
+
+  /** A write of a statement with a {@code WITH}, planned by this planner, which knows the names before it. */
+  private DataModifyingWith.Write writePart(final String name, final WriteStatement statement, final StatementChanges changes,
+      final Reads recorded) {
+    final WritePlan plan = new WritePlanner(database, this, parameters, changes).plan(statement);
+    final List<Name> target = statement.table().name();
+    final Table table = target.size() == 1 ? catalog.table(identifier(target.get(0)))
+        : catalog.table(identifier(target.get(0)), identifier(target.get(1)));
+    // UPDATE ... FROM reads its target as the first item of a join: that read is the write's own, not a read of the table
+    if (statement instanceof UpdateStatement update && !update.from().isEmpty())
+      recorded.tables.remove(table.name());
+    return new DataModifyingWith.Write(name, plan, table.name());
+  }
+
+  /** The common table expression over a plan: its kept rows, and the names and types its readers see. */
+  private Cte cte(final WithStatement.Cte definition, final QueryPlan plan) {
+    final List<String> names = columnNames(plan, definition.columns(), "WITH query \"" + definition.name().value() + "\"");
+    final List<String> typeNames = new ArrayList<>();
+    for (final PostgreSQLResultSet.Column column : plan.columns())
+      typeNames.add(column.typeName());
+    return new Cte(definition.name(), plan, keptSource(plan, "a common table expression"), names, plan.outputTypes(), typeNames);
+  }
+
+  /** A common table expression that is a query, planned by this planner with the names of {@code scope}, the ones before it. */
+  private Cte queryCte(final WithStatement.Cte definition, final Map<String, Cte> scope, final boolean recursive) {
+    // PostgreSQL's rules for an item that reads its own name (fork issue #613): a refused shape answers 42P19
+    final boolean selfReading = recursive && RecursiveWithCheck.check(definition);
+    if (selfReading && definition.query() instanceof SetOperationStatement set
+        && set.kind() == SetOperationStatement.Kind.UNION) {
+      final Cte fixpoint = recursiveCte(definition, set, scope);
+      if (fixpoint != null)
+        return fixpoint;
+    }
+    final int roundReads = reads.roundReads;
+    final Cte cte = cte(definition, planQuery(definition.query(), false));
+    markIfReadingARound(cte.rows(), roundReads);
+    return cte;
   }
 
   /** The planner of the body of a {@code WITH}: this one with the names that it defines. */
@@ -1855,30 +1900,12 @@ public class SelectPlanner {
     scoped.scans = scans;
     final Set<String> defined = new HashSet<>();
     if (with.recursive())
-      RecursiveWithCheck.noMutualRecursion(with);
+      RecursiveWithCheck.noMutualRecursion(with.ctes());
     for (final WithStatement.Cte definition : with.ctes()) {
       final String name = definition.name().value();
       if (!defined.add(name))
         throw PostgreSQLReferenceException.duplicateAlias(name);
-      // PostgreSQL's rules for an item that reads its own name (fork issue #613): a refused shape answers 42P19
-      final boolean selfReading = with.recursive() && RecursiveWithCheck.check(definition);
-      if (selfReading && definition.query() instanceof SetOperationStatement set
-          && set.kind() == SetOperationStatement.Kind.UNION) {
-        final Cte recursive = scoped.recursiveCte(definition, set, scope);
-        if (recursive != null) {
-          scope.put(name, recursive);
-          continue;
-        }
-      }
-      final int roundReads = reads.roundReads;
-      final QueryPlan plan = scoped.planQuery(definition.query(), false);
-      final List<String> names = columnNames(plan, definition.columns(), "WITH query \"" + name + "\"");
-      final List<String> typeNames = new ArrayList<>();
-      for (final PostgreSQLResultSet.Column column : plan.columns())
-        typeNames.add(column.typeName());
-      final MaterializedSource.Materialization kept = keptSource(plan, "a common table expression");
-      markIfReadingARound(kept, roundReads);
-      scope.put(name, new Cte(definition.name(), plan, kept, names, plan.outputTypes(), typeNames));
+      scope.put(name, scoped.queryCte(definition, scope, with.recursive()));
     }
     return scoped;
   }
@@ -3078,6 +3105,25 @@ public class SelectPlanner {
   // ---- ORDER BY, LIMIT and names ----
 
   /** The output column a key of {@code clause} names by position or by output name, {@code -1} for neither. */
+  /**
+   * An output that is sorted by or compared for {@code DISTINCT} needs a type before the column of an {@code INSERT}
+   * is looked at: an {@code unknown} one is {@code text} then, as in PostgreSQL.
+   */
+  private static void typeComparedOutputs(final SelectStatement select, final List<String> names, final List<Evaluable> outputs,
+      final ExpressionCompiler compiler) {
+    final Set<Integer> compared = new HashSet<>();
+    if (select.distinct())
+      for (int i = 0; i < outputs.size(); i++)
+        compared.add(i);
+    for (final SortItem item : select.orderBy())
+      compared.add(outputIndex(item.expression(), names, "ORDER BY"));
+    for (final Expression key : select.distinctOn())
+      compared.add(outputIndex(key, names, "DISTINCT ON"));
+    for (final int position : compared)
+      if (position >= 0)
+        outputs.set(position, compiler.resolveOutput(outputs.get(position)));
+  }
+
   private static int outputIndex(final Expression expression, final List<String> names, final String clause) {
     if (expression instanceof Expression.IntegerLiteral position) {
       final int index = position.value().bitLength() > 31 ? 0 : position.value().intValue();

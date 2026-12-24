@@ -32,6 +32,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.util.List;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -196,6 +197,25 @@ class WriteStatementParserTest {
     assertThat(AstPrinter.print(statement)).isEqualTo(kind);
   }
 
+  /** The source of an INSERT is any query, and a WITH may stand in front of a write (fork issue #719): the print reads back. */
+  @ParameterizedTest
+  @ValueSource(strings = { "INSERT INTO t SELECT 1 UNION ALL SELECT 2", "INSERT INTO t WITH w AS (SELECT 3 AS a) SELECT a FROM w",
+      "INSERT INTO t (SELECT 4 EXCEPT SELECT 5)", "WITH w AS (SELECT 3 AS a) INSERT INTO t SELECT a FROM w",
+      "WITH RECURSIVE w AS (SELECT 1) UPDATE t SET a = 1", "WITH w AS (SELECT 1) DELETE FROM t", "EXPLAIN WITH w AS (SELECT 1) DELETE FROM t",
+      "WITH w AS (SELECT 1) MERGE INTO t USING w ON TRUE WHEN MATCHED THEN DELETE", "INSERT INTO t VALUES (1) ORDER BY 1" })
+  void aQueryAsTheSourceAndAWithInFrontOfAWriteReadBack(final String text) {
+    final String printed = print(text);
+    assertThat(print(printed)).isEqualTo(printed);
+  }
+
+  @Test
+  void aValuesListIsTheOneOfTheInsertOnlyWithNothingButParenthesesAroundIt() {
+    for (final String text : List.of("INSERT INTO t VALUES (1)", "INSERT INTO t ((VALUES (1)))", "WITH w AS (SELECT 1) INSERT INTO t VALUES (1)"))
+      assertThat(print(text)).as(text).contains("VALUES (1)").doesNotContain("SELECT 1 AS");
+    for (final String text : List.of("INSERT INTO t VALUES (1) LIMIT 1", "INSERT INTO t WITH w AS (SELECT 1) VALUES (1)"))
+      assertThat(print(text)).as(text).contains("column1");
+  }
+
   // ------------------------------------------------------------------------------------------------ what is refused
 
   static Stream<String[]> refusals() {
@@ -207,8 +227,6 @@ class WriteStatementParserTest {
         new String[] { "INSERT INTO t VALUES (1) ON CONFLICT (a) DO UPDATE SET (a, b) = (SELECT 1, 2)", "A multiple-column assignment is not supported",
             "(a, b)" },
         new String[] { "INSERT INTO t OVERRIDING SYSTEM VALUE VALUES (1)", "OVERRIDING is not supported", "OVERRIDING" },
-        new String[] { "INSERT INTO t WITH x AS (SELECT 1) SELECT * FROM x", "WITH is not supported", "WITH" },
-        new String[] { "INSERT INTO t (SELECT 1)", "A parenthesised query is not supported", "(SELECT" },
         new String[] { "INSERT INTO t (a.b) VALUES (1)", "A field selection or a subscript is not supported", ".b" },
         new String[] { "UPDATE t SET (a, b) = (SELECT 1, 2)", "A multiple-column assignment is not supported", "(a, b)" },
         new String[] { "UPDATE t SET a = 1 WHERE CURRENT OF c", "WHERE CURRENT OF is not supported", "CURRENT" },

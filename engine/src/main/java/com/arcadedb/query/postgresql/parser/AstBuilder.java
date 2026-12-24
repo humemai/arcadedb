@@ -62,6 +62,7 @@ import com.arcadedb.query.postgresql.ast.TruncateStatement;
 import com.arcadedb.query.postgresql.ast.TypeName;
 import com.arcadedb.query.postgresql.ast.UpdateStatement;
 import com.arcadedb.query.postgresql.ast.WithStatement;
+import com.arcadedb.query.postgresql.ast.WithWriteStatement;
 import com.arcadedb.query.postgresql.ast.WriteStatement;
 import com.arcadedb.query.postgresql.ast.WriteValue;
 import com.arcadedb.query.postgresql.eval.ExpressionCompiler;
@@ -109,13 +110,13 @@ final class AstBuilder {
       return into == null ? query : new CreateTableAsStatement(into.get(0).position(), into, false, List.of(), query, true);
     }
     if (stmt instanceof InsertCommandContext command)
-      return insert(command.insertStmt());
+      return withWrite(command.insertStmt().withClause(), insert(command.insertStmt()));
     if (stmt instanceof UpdateCommandContext command)
-      return update(command.updateStmt());
+      return withWrite(command.updateStmt().withClause(), update(command.updateStmt()));
     if (stmt instanceof DeleteCommandContext command)
-      return delete(command.deleteStmt());
+      return withWrite(command.deleteStmt().withClause(), delete(command.deleteStmt()));
     if (stmt instanceof MergeCommandContext command)
-      return merge(command.mergeStmt());
+      return withWrite(command.mergeStmt().withClause(), merge(command.mergeStmt()));
     if (stmt instanceof TransactionCommandContext command)
       return transaction(command.transactionStmt());
     if (stmt instanceof ExplainCommandContext command) {
@@ -123,7 +124,8 @@ final class AstBuilder {
       if (explain.writeStmt() != null)
         return new ExplainWriteStatement(position(command.getStart()), write(explain.writeStmt()));
       if (explain.mergeStmt() != null)
-        return new ExplainWriteStatement(position(command.getStart()), merge(explain.mergeStmt()));
+        return new ExplainWriteStatement(position(command.getStart()),
+            withWrite(explain.mergeStmt().withClause(), merge(explain.mergeStmt())));
       return new ExplainStatement(position(command.getStart()), query(explain.selectStmt()));
     }
     if (stmt instanceof CreateTableCommandContext command)
@@ -770,10 +772,42 @@ final class AstBuilder {
 
   private WriteStatement write(final WriteStmtContext context) {
     if (context.insertStmt() != null)
-      return insert(context.insertStmt());
+      return withWrite(context.insertStmt().withClause(), insert(context.insertStmt()));
     if (context.updateStmt() != null)
-      return update(context.updateStmt());
-    return delete(context.deleteStmt());
+      return withWrite(context.updateStmt().withClause(), update(context.updateStmt()));
+    return withWrite(context.deleteStmt().withClause(), delete(context.deleteStmt()));
+  }
+
+  /** The write with the {@code WITH} in front of it, when it has one (fork issue #719). */
+  private WriteStatement withWrite(final WithClauseContext with, final WriteStatement write) {
+    if (with == null)
+      return write;
+    return new WithWriteStatement(position(with.getStart()), commonTableExpressions(with, true), with.RECURSIVE() != null, write);
+  }
+
+  private List<WithStatement.Cte> commonTableExpressions(final WithClauseContext with, final boolean topLevel) {
+    final List<WithStatement.Cte> ctes = new ArrayList<>();
+    for (final CommonTableExprContext cte : with.items) {
+      final List<Name> columns = new ArrayList<>();
+      if (cte.columns != null)
+        for (final ColIdContext column : cte.columns.names)
+          columns.add(name(column));
+      if (cte.write != null && !topLevel)
+        // as PostgreSQL: the statement runs once, so it cannot be in a query that may run for each row of another
+        throw new PostgreSQLFeatureNotSupportedException("WITH clause containing a data-modifying statement must be at the top"
+            + " level (" + Diagnostics.position(cte.getStart()) + ")", "Move the write to the WITH clause of the statement itself");
+      final Statement query;
+      if (cte.write == null)
+        query = query(cte.body);
+      else {
+        final WriteStatement write = write(cte.write);
+        if (write instanceof WithWriteStatement)
+          throw Diagnostics.notSupported("A WITH clause on a write inside a WITH query", cte.write.getStart());
+        query = write;
+      }
+      ctes.add(new WithStatement.Cte(name(cte.name), columns, query));
+    }
+    return ctes;
   }
 
   private InsertStatement insert(final InsertStmtContext context) {
@@ -791,29 +825,52 @@ final class AstBuilder {
       if (rest.columns != null)
         for (final InsertColumnContext column : rest.columns.items)
           columns.add(name(column.colId()));
-      if (rest.source instanceof InsertFromSelectContext query) {
-        // INSERT ... SELECT reads one SELECT; a set operation or a WITH in the source is outside the subset
-        if (!(query(query.selectStmt()) instanceof SelectStatement select))
-          throw Diagnostics.notSupported("A set operation or a WITH in the source of an INSERT", query.getStart());
-        source = new InsertStatement.Query(position(query.getStart()), select);
-      } else if (rest.source instanceof InsertFromValuesContext values) {
-        final List<List<WriteValue>> rows = new ArrayList<>();
-        for (final ValuesRowContext row : values.valuesClause().rows) {
-          final List<WriteValue> items = new ArrayList<>();
-          for (final WriteValueContext item : row.items)
-            items.add(writeValue(item));
-          // PostgreSQL checks the rows against the first one while it reads the VALUES list
-          if (!rows.isEmpty() && items.size() != rows.get(0).size())
-            throw Diagnostics.syntaxError("VALUES lists must all be the same length", row.getStart());
-          rows.add(items);
-        }
-        source = new InsertStatement.Values(position(values.getStart()), rows);
-      } else {
+      if (rest.source instanceof InsertFromQueryContext query)
+        source = insertSource(query.selectStmt());
+      else
         throw new IllegalStateException("An INSERT source the parser did not refuse has no tree: " + rest.source.getText());
-      }
     }
     return new InsertStatement(position(context.getStart()), table, columns, source, onConflict(context.onConflictClause()),
         returning(context.returningClause()));
+  }
+
+  /**
+   * The rows of an {@code INSERT} that names no {@code DEFAULT VALUES}. A {@code VALUES} list with nothing but parentheses around
+   * it is the list of the {@code INSERT} itself: {@code DEFAULT} is one of its values, and a literal takes the type of its column.
+   * With an {@code ORDER BY}, a {@code LIMIT}, an {@code OFFSET} or a {@code WITH} it is a query like any other, as in PostgreSQL.
+   */
+  private InsertStatement.Source insertSource(final SelectStmtContext context) {
+    SelectStmtContext select = context;
+    boolean bare = true;
+    while (true) {
+      bare &= select.withClause() == null && select.sortClause() == null && select.selectLimit() == null
+          && select.unsupportedLockingClause().isEmpty();
+      if (!(select.queryExpr() instanceof PrimaryQueryContext primary))
+        break;
+      if (primary.queryPrimary() instanceof ParenQueryContext paren)
+        select = paren.selectStmt();
+      else if (primary.queryPrimary() instanceof ValuesQueryPrimaryContext values) {
+        if (bare)
+          return valuesSource(values.valuesQuery());
+        return new InsertStatement.Query(position(context.getStart()), query(context), false);
+      } else
+        break;
+    }
+    return new InsertStatement.Query(position(context.getStart()), query(context), true);
+  }
+
+  private InsertStatement.Values valuesSource(final ValuesQueryContext context) {
+    final List<List<WriteValue>> rows = new ArrayList<>();
+    for (final ValuesQueryRowContext row : context.rows) {
+      final List<WriteValue> items = new ArrayList<>();
+      for (final WriteValueContext item : row.items)
+        items.add(writeValue(item));
+      // PostgreSQL checks the rows against the first one while it reads the VALUES list
+      if (!rows.isEmpty() && items.size() != rows.get(0).size())
+        throw Diagnostics.syntaxError("VALUES lists must all be the same length", row.getStart());
+      rows.add(items);
+    }
+    return new InsertStatement.Values(position(context.getStart()), rows);
   }
 
   private InsertStatement.OnConflict onConflict(final OnConflictClauseContext context) {
@@ -1052,19 +1109,8 @@ final class AstBuilder {
     final WithClauseContext with = context.withClause();
     if (with == null)
       return body;
-    final List<WithStatement.Cte> ctes = new ArrayList<>();
-    for (final CommonTableExprContext cte : with.items) {
-      final List<Name> columns = new ArrayList<>();
-      if (cte.columns != null)
-        for (final ColIdContext column : cte.columns.names)
-          columns.add(name(column));
-      if (cte.write != null && !atTheTopLevel(context))
-        // as PostgreSQL: the statement runs once, so it cannot be in a query that may run for each row of another
-        throw new PostgreSQLFeatureNotSupportedException("WITH clause containing a data-modifying statement must be at the top"
-            + " level (" + Diagnostics.position(cte.getStart()) + ")", "Move the write to the WITH clause of the statement itself");
-      ctes.add(new WithStatement.Cte(name(cte.name), columns, cte.write != null ? write(cte.write) : query(cte.body)));
-    }
-    return new WithStatement(position(with.getStart()), ctes, body, with.RECURSIVE() != null);
+    return new WithStatement(position(with.getStart()), commonTableExpressions(with, atTheTopLevel(context)), body,
+        with.RECURSIVE() != null);
   }
 
   /** A query that is the statement itself, or the query of its {@code EXPLAIN}: not a subquery, nor a part of a {@code WITH}. */

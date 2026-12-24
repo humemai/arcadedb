@@ -62,6 +62,7 @@ import com.arcadedb.query.postgresql.ast.UpdateStatement;
 import com.arcadedb.query.postgresql.ast.SelectStatement;
 import com.arcadedb.query.postgresql.ast.SetOperationStatement;
 import com.arcadedb.query.postgresql.ast.WithStatement;
+import com.arcadedb.query.postgresql.ast.WithWriteStatement;
 import com.arcadedb.query.postgresql.ast.WriteStatement;
 import com.arcadedb.query.postgresql.catalog.Column;
 import com.arcadedb.query.postgresql.catalog.Identifier;
@@ -257,11 +258,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
   @Override
   public AnalyzedQuery analyze(final String query) {
     return switch (parse(query)) {
-      case InsertStatement ignored -> INSERT;
-      case UpdateStatement ignored -> UPDATE;
-      case DeleteStatement ignored -> DELETE;
-      // a merge may insert, change and delete: it is the widest of the three, and is analyzed as a change
-      case MergeStatement ignored -> UPDATE;
+      case WriteStatement write -> analyzed(write);
       case TruncateStatement ignored -> DELETE;
       case TransactionStatement ignored -> TRANSACTION;
       case CreateTableStatement ignored -> SCHEMA_CHANGE;
@@ -275,13 +272,19 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       case AlterTableStatement ignored -> SCHEMA_CHANGE;
       case DropStatement ignored -> SCHEMA_CHANGE;
       // a WITH with a write is a write, which a server runs through command and sends to the leader (fork issue #381)
-      case WithStatement with when with.modifiesData() -> switch (with.firstWrite()) {
-        case InsertStatement ignored -> INSERT;
-        case UpdateStatement ignored -> UPDATE;
-        case DeleteStatement ignored -> DELETE;
-        case MergeStatement ignored -> UPDATE;
-      };
+      case WithStatement with when with.modifiesData() -> analyzed(with.firstWrite());
       default -> READ;
+    };
+  }
+
+  private static AnalyzedQuery analyzed(final WriteStatement write) {
+    return switch (write) {
+      case InsertStatement ignored -> INSERT;
+      case UpdateStatement ignored -> UPDATE;
+      case DeleteStatement ignored -> DELETE;
+      // a merge may insert, change and delete: it is the widest of the three, and is analyzed as a change
+      case MergeStatement ignored -> UPDATE;
+      case WithWriteStatement with -> analyzed(with.write());
     };
   }
 
@@ -967,6 +970,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       case UpdateStatement ignored -> "UPDATE";
       case DeleteStatement ignored -> "DELETE";
       case MergeStatement ignored -> "MERGE";
+      case WithWriteStatement with -> statementName(with.write());
       case ExplainWriteStatement ignored -> "EXPLAIN of a write";
       case WithStatement with when with.modifiesData() -> "a WITH with " + statementName(with.firstWrite());
       case CreateTableStatement ignored -> "CREATE TABLE";
@@ -1036,10 +1040,15 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     if (locked != null)
       return locked;
     final DuplicatedKeyException duplicate = CauseChain.find(error, DuplicatedKeyException.class);
-    if (duplicate != null && parse(query) instanceof InsertStatement insert && insert.onConflict() != null
+    if (duplicate != null && withoutWith(parse(query)) instanceof InsertStatement insert && insert.onConflict() != null
         && answersFor(insert, duplicate))
       return duplicate;
     return null;
+  }
+
+  /** The statement, without the {@code WITH} in front of it when it is a write that has one. */
+  private static Statement withoutWith(final Statement statement) {
+    return statement instanceof WithWriteStatement with ? with.write() : statement;
   }
 
   /** Whether the unique index that holds the duplicate is one that the {@code ON CONFLICT} clause answers for. */
