@@ -28,6 +28,7 @@ import com.arcadedb.query.postgresql.PostgreSQLQueryEngine;
 import com.arcadedb.query.postgresql.eval.Evaluable;
 import com.arcadedb.query.postgresql.eval.Parameters;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
+import com.arcadedb.query.postgresql.eval.TemporaryFiles;
 import com.arcadedb.query.postgresql.parser.StatementParser;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -37,10 +38,12 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowableOfType;
@@ -177,6 +180,25 @@ class ParallelTableScanTest extends TestHelper {
     final SelectPlan plan = (SelectPlan) new SelectPlanner(database, Parameters.NONE).planQuery(
         StatementParser.parse("SELECT count(*) FROM one WHERE " + where));
     return ((TableSource) plan.source()).scanFilter();
+  }
+
+  /** The subquery stops after its first row. Its workers end with it, so that the scan of the statement finds the pool free. */
+  @Test
+  void aSubqueryThatStopsEarlyEndsItsWorkersBeforeTheStatementIsOver() {
+    final AtomicLong started = new AtomicLong();
+    try (final TemporaryFiles files = new TemporaryFiles(database); final TableScans scans = new TableScans(started)) {
+      for (final String query : List.of("SELECT n FROM one LIMIT 3", "SELECT * FROM (SELECT n FROM one LIMIT 3) d",
+          "WITH w AS (SELECT n FROM one LIMIT 3) SELECT * FROM w", "SELECT 1 FROM (SELECT 1) x WHERE (SELECT n FROM one LIMIT 1) = 0")) {
+        final long before = started.get();
+        final QueryPlan plan = new SelectPlanner(database, Parameters.NONE.at(Instant.now(), files)).scanningInParallel(scans)
+            .planQuery(StatementParser.parse(query));
+        assertThat(plan.rows(null)).as(query).isNotEmpty();
+        assertThat(started.get()).as("parallel scans of %s", query).isEqualTo(before + 1);
+        // the statement is not over: nothing closed the scans of it
+        assertThat(scans.mark()).as("scans still open after %s", query).isZero();
+        assertNoWorkerLeft();
+      }
+    }
   }
 
   @Test

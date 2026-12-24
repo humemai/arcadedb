@@ -55,7 +55,6 @@ import com.arcadedb.query.postgresql.plan.join.RowCounter;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.ParallelRecordScan;
 import com.arcadedb.query.sql.executor.ResultInternal;
-import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.Property;
@@ -906,24 +905,19 @@ public final class TableSource implements RelationSource {
     if (scan == null)
       return null;
 
-    final ResultSet rows = scans.add(scan.pull(context));
+    final TableScans.Scan rows = scans.add(scan.pull(context));
     // the read timeout of a sequential scan, checked the same way
     final MultiIterator<ScannedRow> timed = new MultiIterator<>();
     timed.setTimeout(readTimeout, true);
     timed.addIterator(new Iterator<ScannedRow>() {
-      private boolean done;
-
       @Override
       public boolean hasNext() {
-        if (done)
-          return false;
         if (rows.hasNext())
           return true;
         // the engine ends the rows early for an interrupted consumer, which is no answer
         if (Thread.currentThread().isInterrupted())
           throw new CommandExecutionException("Scan of type '" + table.name() + "' interrupted");
-        done = true;
-        rows.close();
+        rows.complete();
         return false;
       }
 

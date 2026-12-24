@@ -133,6 +133,7 @@ public final class SelectPlan implements QueryPlan {
 
   /** Where the joins and the grouping of this query write, {@code null} for a plan that is not run. */
   private final TemporaryFiles temporaryFiles;
+  private final TableScans     scans;
   /** The memory cap of {@code DISTINCT}, of the sort, and of the windows, when their rows are given one at a time. */
   private final long           capBytes;
 
@@ -140,8 +141,9 @@ public final class SelectPlan implements QueryPlan {
       final Evaluable[] outputs, final Evaluable[] extras, final List<PostgreSQLResultSet.Column> columns, final boolean distinct,
       final List<SortKey> sortKeys, final int[] distinctOn, final Evaluable limit, final Evaluable offset,
       final Supplier<List<String>> steps, final List<String> warnings, final WindowStage windows, final BitSet recordIds,
-      final TemporaryFiles temporaryFiles, final long capBytes) {
+      final TemporaryFiles temporaryFiles, final TableScans scans, final long capBytes) {
     this.temporaryFiles = temporaryFiles;
+    this.scans = scans;
     this.capBytes = capBytes;
     this.distinctOn = distinctOn;
     this.windows = windows;
@@ -235,14 +237,23 @@ public final class SelectPlan implements QueryPlan {
    */
   @Override
   public List<Object[]> rows(final BuildMemory memory) {
-    if (temporaryFiles == null)
-      return keptRows(memory);
-    // the answer is a list: a join that a LIMIT stopped reading early gives its files back here
-    final long mark = temporaryFiles.mark();
+    // the answer is a list: a join or a scan that a LIMIT stopped reading early gives its files and its workers back here
+    final long filesMark = temporaryFiles == null ? 0 : temporaryFiles.mark();
+    final int scansMark = scans == null ? 0 : scans.mark();
     try {
       return keptRows(memory);
     } finally {
-      temporaryFiles.releaseSince(mark);
+      release(filesMark, scansMark);
+    }
+  }
+
+  private void release(final long filesMark, final int scansMark) {
+    try {
+      if (temporaryFiles != null)
+        temporaryFiles.releaseSince(filesMark);
+    } finally {
+      if (scans != null)
+        scans.releaseSince(scansMark);
     }
   }
 
@@ -258,7 +269,8 @@ public final class SelectPlan implements QueryPlan {
       QueryPlan.super.forEachRow(memory, sink);
       return;
     }
-    final long mark = temporaryFiles == null ? 0 : temporaryFiles.mark();
+    final long filesMark = temporaryFiles == null ? 0 : temporaryFiles.mark();
+    final int scansMark = scans == null ? 0 : scans.mark();
     try {
       final Long limitValue = count(limit, "LIMIT", "2201W");
       final Long offsetValue = count(offset, "OFFSET", "2201X");
@@ -277,8 +289,7 @@ public final class SelectPlan implements QueryPlan {
           sink.accept(row);
       }
     } finally {
-      if (temporaryFiles != null)
-        temporaryFiles.releaseSince(mark);
+      release(filesMark, scansMark);
     }
   }
 
