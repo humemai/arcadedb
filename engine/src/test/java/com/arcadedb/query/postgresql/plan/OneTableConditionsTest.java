@@ -69,6 +69,16 @@ class OneTableConditionsTest extends TestHelper {
   }
 
   @Test
+  void aCallOfTheSessionIsNoConstant() {
+    guarded();
+    run("CREATE SEQUENCE s");
+    // currval has no value before nextval ran
+    assertThat(column("SELECT id FROM a WHERE nextval('s') > 0 AND currval('s') > 0 ORDER BY id")).containsExactly(1, 2);
+    // no row passes the first condition, so the setting is not asked for
+    assertThat(column("SELECT id FROM a WHERE id < 0 AND current_setting('no.such') = 'x'")).isEmpty();
+  }
+
+  @Test
   void aSubqueryThatReadsTheRowIsTestedLast() {
     guarded();
     assertThat(column("SELECT id FROM a WHERE (SELECT 10 / a.x) = 10 AND x > 0")).containsExactly(2);
@@ -135,6 +145,8 @@ class OneTableConditionsTest extends TestHelper {
     assertThat(column(all)).containsExactly(5_000L);
     assertThat(plan(all + " AND customer = 5")).contains("FETCH FROM INDEX big[customer]");
     assertThat(column(all + " AND customer = 5")).containsExactly(500L);
+    // a LIMIT can still read all that the lookup finds
+    assertThat(plan("SELECT id FROM big WHERE status = 1 AND kind = 1 AND customer = 5 AND id < 0 LIMIT 1")).contains("FETCH FROM INDEX big[customer]");
     // an index on two columns that is read by its first one, 10,000 rows, before one that is read by both, 15,000 rows
     assertThat(plan("SELECT id FROM big WHERE status = 1 AND kind = 1 AND area = 2")).contains("FETCH FROM INDEX big[area]");
   }

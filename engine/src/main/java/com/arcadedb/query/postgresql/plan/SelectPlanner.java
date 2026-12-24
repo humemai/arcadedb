@@ -2400,9 +2400,21 @@ public class SelectPlanner {
     if (terms.size() < 2 || parameters.isDescribing())
       return compiler.compileFilter(where, "WHERE");
     final Map<Expression, Evaluable> conditions = new IdentityHashMap<>();
-    for (final Expression term : terms)
-      conditions.put(term, compiler.compileFilter(term, "AND"));
-    return Evaluable.All.of(Pushdown.inOrderOfCost(terms, Function.identity(), compiler::readsRow).stream().map(conditions::get).toList());
+    // what PostgreSQL computes before it runs the query comes first: a constant decides or fails there
+    final List<Evaluable> ordered = new ArrayList<>();
+    final List<Expression> others = new ArrayList<>();
+    for (final Expression term : terms) {
+      final Evaluable condition = compiler.compileFilter(term, "AND");
+      if (condition.isConstant() && condition.isPure() && !ExpressionCompiler.readsColumns(term))
+        ordered.add(condition);
+      else {
+        conditions.put(term, condition);
+        others.add(term);
+      }
+    }
+    for (final Expression term : Pushdown.inOrderOfCost(others, Function.identity(), compiler::readsRow))
+      ordered.add(conditions.get(term));
+    return Evaluable.All.of(ordered);
   }
 
   /** The access path of the table for a {@code WHERE} clause; the write planner uses it for {@code UPDATE} and {@code DELETE}. */
@@ -2569,7 +2581,7 @@ public class SelectPlanner {
 
   /**
    * Whether the first of two lookups of one table finds fewer rows: they are counted in the indexes, up to a limit, and when both
-   * reach it a sample of the table decides.
+   * reach it a sample of the table decides, unless the table is small.
    *
    * @param termOf the equality on each property
    */
@@ -2584,8 +2596,7 @@ public class SelectPlanner {
       if (rows < limit || others < limit)
         return rows >= 0 && rows < others;
     }
-    // under a LIMIT the sample could cost more than the few rows that are read
-    if (stopsEarly)
+    if (lookup.rows() < TableSource.CHOICE_SAMPLED_FROM)
       return false;
     final double share = sampledShare(lookup, termOf, compiler);
     return share >= 0 && share < sampledShare(other, termOf, compiler);
