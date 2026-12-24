@@ -19,6 +19,7 @@
 package com.arcadedb.query.postgresql.eval;
 
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.TransactionContext;
 import com.arcadedb.query.postgresql.SessionTimeZone;
 import com.arcadedb.query.postgresql.catalog.ClockDefault;
 import com.arcadedb.query.postgresql.catalog.ColumnType;
@@ -33,15 +34,15 @@ import java.time.temporal.ChronoUnit;
  * {@code CURRENT_DATE} answer (fork issues #222 and #190): as in PostgreSQL, one value for each transaction, read from the
  * clock when it begins. A statement outside a transaction is a transaction of its own.
  * <p>
- * The reading is kept by thread, with the number that the engine gives each begin of a transaction. A server that begins a
- * transaction for a client, as the PostgreSQL protocol does at {@code BEGIN}, calls {@link #now} then; for a transaction that
- * something else began, the first statement of the language in it reads the clock.
+ * The reading is kept with the transaction, whose statements may run on several threads: an HTTP session is served by another
+ * thread for each request (fork issue #735). A server that begins a transaction for a client, as the PostgreSQL protocol does at
+ * {@code BEGIN}, calls {@link #now} then; for a transaction that something else began, the first statement of the language in it
+ * reads the clock.
  */
 public final class TransactionClock {
-  private record Reading(long transaction, Instant instant) {
-  }
+  /** The key of the reading in the transaction, which drops it when it ends. */
+  private static final String KEPT = TransactionClock.class.getName();
 
-  private static final ThreadLocal<Reading> KEPT = new ThreadLocal<>();
   private static final ThreadLocal<Instant> STATEMENT = new ThreadLocal<>();
   private static final ThreadLocal<Instant> STARTED = new ThreadLocal<>();
 
@@ -50,11 +51,14 @@ public final class TransactionClock {
 
   /** The time of the transaction of this thread on {@code database}, to the microsecond. */
   public static Instant now(final DatabaseInternal database) {
-    final Reading before = KEPT.get();
-    final Instant time = reading(database);
+    final TransactionContext transaction = database.isTransactionActive() ? database.getTransaction() : null;
+    final Instant kept = transaction == null ? null : (Instant) transaction.getAttachment(KEPT);
+    final Instant time = kept != null ? kept : read();
+    if (transaction != null && kept == null)
+      transaction.setAttachmentOutsideStatements(KEPT, time);
     STATEMENT.set(time);
     // the statement that begins its transaction starts with it; a later one of the same transaction starts now
-    STARTED.set(database.isTransactionActive() && KEPT.get() == before ? read() : time);
+    STARTED.set(kept != null ? read() : time);
     return time;
   }
 
@@ -62,18 +66,6 @@ public final class TransactionClock {
   static Instant statementStart() {
     final Instant time = STARTED.get();
     return time != null ? time : read();
-  }
-
-  private static Instant reading(final DatabaseInternal database) {
-    if (!database.isTransactionActive())
-      return read();
-    final long transaction = database.getTransaction().getBeginSequence();
-    Reading reading = KEPT.get();
-    if (reading == null || reading.transaction() != transaction) {
-      reading = new Reading(transaction, read());
-      KEPT.set(reading);
-    }
-    return reading.instant();
   }
 
   /**
