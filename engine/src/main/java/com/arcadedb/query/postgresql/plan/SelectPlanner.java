@@ -889,7 +889,7 @@ public class SelectPlanner {
       reads.groups.add(groups);
     }
     // under a LIMIT the rows that come may never be asked for
-    final boolean looksAhead = groups != null && !stopsEarly;
+    final boolean looksAhead = groups != null && !stopsEarly && oneRowOfAggregates((SelectStatement) query);
     return new SubqueryPlanner.CorrelatedRows() {
       @Override
       public boolean looksAhead() {
@@ -1476,7 +1476,8 @@ public class SelectPlanner {
     /**
      * When the groups are about to be computed, reads the rows that come into memory, so that only the groups that these ask for are
      * computed (fork issue #762). That is before the first run for a key, when each run would be a scan. Not more rows than a pass over
-     * the tables of the subquery reads, and when there are more, or they do not fit, it goes on without this.
+     * the tables of the subquery reads, and when there are more, or they do not fit, it goes on without this. So a reader that stops
+     * after a few rows, such as an {@code EXISTS}, pays about one such pass at most, and under a {@code LIMIT} this is not called.
      */
     Iterator<Object[]> aheadOf(final Object[] outerRow, final Iterator<Object[]> rest) {
       if (looked || never || reads.writes || groups != null)
@@ -1512,12 +1513,13 @@ public class SelectPlanner {
         rows.add(over);
       else if (raised == null)
         ahead = rows;
-      final Iterator<Object[]> read = rows.subList(1, rows.size()).iterator();
+      // apart from the list, which the groups let go of when they are made: a row that was handed on is free
+      final Deque<Object[]> read = new ArrayDeque<>(rows.subList(1, rows.size()));
       final RuntimeException error = raised;
       return new Iterator<>() {
         @Override
         public boolean hasNext() {
-          if (read.hasNext())
+          if (!read.isEmpty())
             return true;
           // it belongs to the row after those that were read, which a LIMIT may never ask for
           if (error != null)
@@ -1527,7 +1529,7 @@ public class SelectPlanner {
 
         @Override
         public Object[] next() {
-          return hasNext() && read.hasNext() ? read.next() : rest.next();
+          return hasNext() && !read.isEmpty() ? read.poll() : rest.next();
         }
       };
     }
@@ -1588,7 +1590,7 @@ public class SelectPlanner {
     /** The records of the tables of the {@code FROM} clause; {@link #never} when it holds anything else. */
     private long passRows() {
       final List<TableReference.Table> tables = new ArrayList<>();
-      if (!shapeFits() || !tablesOf(select.from(), tables)) {
+      if (!oneRowOfAggregates(select) || !tablesOf(select.from(), tables)) {
         never = true;
         return 0;
       }
@@ -1605,18 +1607,6 @@ public class SelectPlanner {
       return rows;
     }
 
-    /** One row of aggregates, with nothing that looks at more than the rows of one key, and nothing volatile. */
-    private boolean shapeFits() {
-      if (select.distinct() || !select.distinctOn().isEmpty() || !select.groupBy().isEmpty() || select.having() != null
-          || !select.orderBy().isEmpty() || select.limit() != null || select.offset() != null || select.where() == null
-          || select.from().isEmpty() || SelectListUnnest.rewrite(select) != select || !hasAggregate(select))
-        return false;
-      for (final SelectItem item : select.items())
-        if (!(item instanceof SelectItem.Projection projection) || !repeatable(projection.expression()))
-          return false;
-      return repeatable(select.where());
-    }
-
     /** Whether the items are tables of the catalog, or joins of them on repeatable conditions. */
     private boolean tablesOf(final List<TableReference> from, final List<TableReference.Table> out) {
       for (final TableReference reference : from)
@@ -1631,12 +1621,9 @@ public class SelectPlanner {
       return true;
     }
 
-    /** No subquery, window, volatile function or value of the session that the statement can change. */
-    private boolean repeatable(final Expression expression) {
-      return !ReadTwice.callsVolatile(expression) && !ReadTwice.mayChange(expression) && !hasWindow(expression);
-    }
-
     private void build() {
+      final List<Object[]> asking = ahead;
+      ahead = null;
       final SelectPlanner apart = inside(new UnreadableScope(outer, outerScope));
       final RelationSource source = hasJoin(select.from())
           ? apart.joinPlanner().plan(select.from(), null).source()
@@ -1683,8 +1670,6 @@ public class SelectPlanner {
       }
 
       // the rows that come are known: only the keys that they have. The other terms are tested first, as they may guard the key.
-      final List<Object[]> asking = ahead;
-      ahead = null;
       Parameters bound = parameters;
       boolean narrowed = false;
       if (asking != null)
@@ -1806,6 +1791,26 @@ public class SelectPlanner {
   /** Whether two equal values of this type have the same key once normalized. */
   private static boolean comparesByValue(final PgType type) {
     return type.isNumber() || type.isString() || type.isDateTime() || type == PgType.BOOL || type == PgType.UUID;
+  }
+
+  /**
+   * Whether a query is one row of aggregates, with nothing that looks at more than the rows of one key, and nothing volatile. Only such a
+   * correlated subquery can be computed for many keys at once.
+   */
+  public static boolean oneRowOfAggregates(final SelectStatement select) {
+    if (select.distinct() || !select.distinctOn().isEmpty() || !select.groupBy().isEmpty() || select.having() != null
+        || !select.orderBy().isEmpty() || select.limit() != null || select.offset() != null || select.where() == null
+        || select.from().isEmpty() || SelectListUnnest.rewrite(select) != select || !hasAggregate(select))
+      return false;
+    for (final SelectItem item : select.items())
+      if (!(item instanceof SelectItem.Projection projection) || !repeatable(projection.expression()))
+        return false;
+    return repeatable(select.where());
+  }
+
+  /** No subquery, window, volatile function or value of the session that the statement can change. */
+  private static boolean repeatable(final Expression expression) {
+    return !ReadTwice.callsVolatile(expression) && !ReadTwice.mayChange(expression) && !hasWindow(expression);
   }
 
   private static boolean hasWindow(final Expression expression) {

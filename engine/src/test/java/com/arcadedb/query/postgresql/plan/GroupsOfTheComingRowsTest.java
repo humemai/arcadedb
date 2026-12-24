@@ -146,12 +146,13 @@ class GroupsOfTheComingRowsTest extends TestHelper {
     assertThat(recordsRead(sql)).isGreaterThan(ITEMS + 4_000L);
   }
 
-  /** A condition of a join with a subquery that reads no table of the join stays in the join. */
+  /** A condition of a join whose subquery reads no table of the join, or has no aggregate, stays in the join. */
   @Test
-  void onlyACorrelatedSubqueryLeavesTheJoin() {
+  void onlyACorrelatedAggregateLeavesTheJoin() {
     final String join = "EXPLAIN SELECT count(*) FROM part p JOIN part q ON p.n < q.n + ";
     assertThat(String.join("\n", rows(join + "(SELECT max(qty) FROM item)"))).contains("INNER ON").doesNotContain("INNER ON true");
     assertThat(String.join("\n", rows(join + "(SELECT max(qty) FROM item WHERE k = p.id)"))).contains("INNER ON true");
+    assertThat(String.join("\n", rows(join + "(SELECT qty FROM item WHERE k = p.id LIMIT 1)"))).doesNotContain("INNER ON true");
   }
 
   /** The rows that come are more than a pass over {@code item} reads, and in the second query more than the memory holds. */
