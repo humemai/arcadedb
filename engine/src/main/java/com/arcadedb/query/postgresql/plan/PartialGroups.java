@@ -39,7 +39,7 @@ import java.util.concurrent.locks.ReentrantLock;
  * come in the order of their first row, a group has the key values of its first row, and of two equal values {@code min} and
  * {@code max} give the first, as when one thread reads the rows in order. The one difference is the rounding of a sum of
  * {@code real} or {@code double precision} values: it depends on the parts, as it does in PostgreSQL, but not on which worker was
- * faster, so the same table gives the same answer each time.
+ * faster. Only when the groups are close to the cap of the memory can the workers give up in one run and not in another.
  *
  * <p>A worker that cannot go on throws {@link GivenUp}: the caller then groups the rows on its own thread, which can write files,
  * and raises the error of a row only if the statement gets there.
@@ -52,9 +52,12 @@ final class PartialGroups {
     }
   }
 
-  /** After this many rows of a part, more than one group for each {@link #ROWS_PER_GROUP} rows would leave most of the work to the end. */
-  private static final int  FIRST_ROWS     = 1024;
-  private static final int  ROWS_PER_GROUP = 4;
+  /**
+   * After this many rows of a worker, more than one group for each {@link #ROWS_PER_GROUP} of them would leave too much of the work to
+   * the end. Not fewer rows: 1,000 rows are nearly all of another day when a year of them is grouped by the day.
+   */
+  private static final int  FIRST_ROWS     = 8192;
+  private static final int  ROWS_PER_GROUP = 2;
   /** The estimated bytes of a group besides its key values: the key list and the hash table entry. */
   private static final long GROUP_BYTES    = 128;
   private static final long STATE_BYTES    = 64;
@@ -104,8 +107,9 @@ final class PartialGroups {
     private volatile int part = -1;
     private Groups       groups;
     private Group        only;
-    private long         rowsOfPart;
     private long         rows;
+    /** The groups that this worker made, the same one again for each part. */
+    private long         made;
 
     private Worker() {
     }
@@ -122,7 +126,7 @@ final class PartialGroups {
         only = null;
         mergeFinished();
       }
-      if (++rowsOfPart == FIRST_ROWS && groups.byKey.size() > FIRST_ROWS / ROWS_PER_GROUP)
+      if (++rows == FIRST_ROWS && made > FIRST_ROWS / ROWS_PER_GROUP)
         throw giveUp();
       try {
         final Group group = keys.length == 0 ? theOnly() : groupOf(row);
@@ -137,8 +141,6 @@ final class PartialGroups {
     }
 
     private void finish() {
-      rows += rowsOfPart;
-      rowsOfPart = 0;
       if (groups == null)
         return;
       // the values that min and max keep: counted when the part is over, as they change from row to row
@@ -166,6 +168,7 @@ final class PartialGroups {
         charge(groups, sizeOf(values));
         group = newGroup(values);
         groups.byKey.put(key, group);
+        ++made;
       }
       return group;
     }

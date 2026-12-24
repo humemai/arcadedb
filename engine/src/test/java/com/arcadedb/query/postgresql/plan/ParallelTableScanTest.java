@@ -249,9 +249,7 @@ class ParallelTableScanTest extends TestHelper {
         Map.entry("SELECT k, string_agg(name, ',' ORDER BY n) FROM one WHERE n < 2000 GROUP BY k", false),
         Map.entry("SELECT upper(name), count(*) FROM one GROUP BY upper(name)", false),
         Map.entry("SELECT k, max(tags[1]) FROM one GROUP BY k", false),
-        Map.entry("SELECT k, name, count(*) FROM one GROUP BY ROLLUP (k, name)", false),
-        // the workers begin, and give up: a group for each row, and a row that fails
-        Map.entry("SELECT n, count(*) FROM one GROUP BY n", false)).entrySet()) {
+        Map.entry("SELECT k, name, count(*) FROM one GROUP BY ROLLUP (k, name)", false)).entrySet()) {
       final String query = each.getKey();
       final long scansBefore = parallelScans();
       final long groupedBefore = groupedScans();
@@ -260,6 +258,10 @@ class ParallelTableScanTest extends TestHelper {
       assertThat(groupedScans() - groupedBefore).as("scans grouped by the workers of %s", query).isEqualTo(each.getValue() ? 1 : 0);
       assertThat(sequential(query)).as(query).isNotEmpty().isEqualTo(parallel);
     }
+    // a group for each row: whether the workers give up depends on how many there are, the answer does not
+    final String many = "SELECT n, count(*) FROM one GROUP BY n";
+    assertThat(sequential(many)).isNotEmpty().isEqualTo(rows(many));
+    // the workers begin, and give up at a row that fails
     assertThat(catchThrowableOfType(PostgreSQLEvaluationException.class, () -> rows("SELECT k, sum(100 / (n - 15000)) FROM one GROUP BY k"))
         .getSqlState()).isEqualTo("22012");
     assertNoWorkerLeft();

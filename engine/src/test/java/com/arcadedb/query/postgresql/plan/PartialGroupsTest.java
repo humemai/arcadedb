@@ -44,9 +44,9 @@ class PartialGroupsTest {
     final PartialGroups.Worker one = groups.newWorker();
     final PartialGroups.Worker two = groups.newWorker();
     for (int part = 0; part < 1000; part++)
-      for (int k = 0; k < 20; k++)
-        (part % 2 == 0 ? one : two).add(part, new Object[] { 19 - k, "text " + part });
-    assertThat(groups.finish()).isEqualTo(20_000);
+      for (int k = 0; k < 100; k++)
+        (part % 2 == 0 ? one : two).add(part, new Object[] { 19 - k % 20, "text " + part });
+    assertThat(groups.finish()).isEqualTo(100_000);
     final List<Object[]> rows = groups.rows();
     assertThat(rows).hasSize(20);
     // in the order of their first row
@@ -68,6 +68,27 @@ class PartialGroupsTest {
     }).isInstanceOf(PartialGroups.GivenUp.class);
     // and the other worker stops with it
     assertThatThrownBy(() -> slow.add(0, new Object[] { 1, "a" })).isInstanceOf(PartialGroups.GivenUp.class);
+  }
+
+  /** The days of a year are few groups, though 1,000 rows are nearly all of another day. A group for each row is too many. */
+  @Test
+  void theWorkersGiveUpWhenThereAreManyGroups() {
+    final PartialGroups days = new PartialGroups(BY_FIRST, List.of(max()), 64 * 1024 * 1024);
+    final PartialGroups.Worker worker = days.newWorker();
+    for (int i = 0; i < 100_000; i++)
+      worker.add(i / 10_000, new Object[] { i % 365, "a" });
+    assertThat(days.finish()).isEqualTo(100_000);
+    assertThat(days.rows()).hasSize(365);
+
+    // in one large part, and in parts of a few rows each
+    for (final int rowsOfPart : new int[] { 100_000, 100 }) {
+      final PartialGroups many = new PartialGroups(BY_FIRST, List.of(max()), 64 * 1024 * 1024);
+      final PartialGroups.Worker other = many.newWorker();
+      assertThatThrownBy(() -> {
+        for (int i = 0; i < 100_000; i++)
+          other.add(i / rowsOfPart, new Object[] { i, "a" });
+      }).as("parts of %d rows", rowsOfPart).isInstanceOf(PartialGroups.GivenUp.class);
+    }
   }
 
   /** The largest value of each part is kept until the parts are put together, without a GROUP BY too. */
