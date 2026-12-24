@@ -170,21 +170,22 @@ class HashJoinSpillTest extends TestHelper {
     for (final String[] sides : new String[][] { { "", " d JOIN b" }, { "b JOIN ", " d" } }) {
       final String few = "SELECT b.id, b.s, d.id FROM " + sides[0] + "(SELECT id, k FROM a WHERE id < 12 OR id = 23)" + sides[1]
           + " ON b.k = d.k";
-      for (final String sql : new String[] { few, few + " AND b.id > d.id * 20" }) {
-        final Run tiny = run(sql, TINY);
-        assertThat(tiny.rows).as(sql).isNotEmpty().isEqualTo(run(sql, LARGE).rows);
-        assertThat(tiny.written).as(sql).isZero();
-      }
-      final String none = few.replace("id < 12 OR id = 23", "id < 0");
-      assertThat(run(none, TINY).rows).isEmpty();
-      sameWithATinyCap(few.replace("JOIN", sides[0].isEmpty() ? "LEFT JOIN" : "RIGHT JOIN"), TINY);
-    }
-    // and without files, which such a join does not need
-    try {
-      database.getConfiguration().setValue(GlobalConfiguration.POSTGRESQL_TEMPORARY_FILE_LIMIT, 0L);
-      assertThat(run("SELECT b.id FROM (SELECT k FROM a WHERE id < 12) d JOIN b ON b.k = d.k", TINY).rows).isNotEmpty();
-    } finally {
-      database.getConfiguration().setValue(GlobalConfiguration.POSTGRESQL_TEMPORARY_FILE_LIMIT, 10_240L);
+      sameWithATinyCap(few, TINY);
+      sameWithATinyCap(few + " AND b.id > d.id * 20", TINY);
+      // all rows of the table have one key, which no split makes smaller: this join is possible only with the other side in memory
+      sameWithATinyCap(few.replace("b.k = d.k", "b.k * 0 = d.k * 0"), TINY);
+      final String outer = few.replace("JOIN", sides[0].isEmpty() ? "LEFT JOIN" : "RIGHT JOIN");
+      sameWithATinyCap(outer, TINY);
+      assertThatThrownBy(() -> run(outer.replace("b.k = d.k", "b.k * 0 = d.k * 0"), TINY)).isInstanceOfSatisfying(
+          PostgreSQLEvaluationException.class, e -> assertThat(e.getSqlState()).isEqualTo("53200"));
+
+      final Run limited = run(few + " LIMIT 2", TINY);
+      assertThat(limited.rows).hasSize(2);
+      assertThat(limited.openAfter).isZero();
+      final Run none = run(few.replace("id < 12 OR id = 23", "id < 0"), TINY);
+      assertThat(none.rows).isEmpty();
+      assertThat(none.openAfter).isZero();
+      assertNoFiles();
     }
   }
 
@@ -282,6 +283,10 @@ class HashJoinSpillTest extends TestHelper {
     assertThatThrownBy(() -> run(sql + "currval('s')", TINY)).isInstanceOfSatisfying(PostgreSQLEvaluationException.class,
         e -> assertThat(e.getSqlState()).isEqualTo("53200"));
     assertThat(run(sql + "1", TINY).written).isPositive();
+    // also when the other side would fit: the rows in memory would get their key a second time
+    assertThatThrownBy(() -> run("SELECT nextval('s') AS n, b.id FROM (SELECT id, k FROM a WHERE id < 12) d JOIN b"
+        + " ON b.k = d.k - 1 + currval('s')", TINY)).isInstanceOfSatisfying(PostgreSQLEvaluationException.class,
+            e -> assertThat(e.getSqlState()).isEqualTo("53200"));
   }
 
   /** Every pair of the first split is over the cap too: they are split one after the other, not all at once. */

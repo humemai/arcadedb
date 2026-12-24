@@ -73,16 +73,16 @@ import java.util.function.Supplier;
  * gives, so the rows are those of the equality join, parallel edges included.</li>
  * <li>{@link Strategy#HASH}: one input is read once into a hash table keyed on the join key (the build side), the other is read
  * once and probed (the probe side). The build side counts against the memory cap ({@link BuildMemory}). Over the cap an
- * {@code INNER} join keeps the other side when that one fits (fork issue #758); else both sides are written to temporary files by the
- * hash of the key, and each pair of files is joined alone (fork issue #699).</li>
+ * {@code INNER} join writes that side to temporary files and keeps the other one when it fits (fork issue #758); else both sides are
+ * written by the hash of the key, and each pair of files is joined alone (fork issue #699).</li>
  * <li>{@link Strategy#INDEX_NESTED_LOOP}: for each left row the right table is read through its index (or by record id) on the
  * join key, the {@code FETCH FROM INDEX} and {@code READ RECORD BY ID} paths of the single-table plan. Nothing is built.</li>
  * <li>{@link Strategy#NESTED_LOOP}: the right input is read into memory (under the same cap) and every left row is compared with
  * every right row. It is the strategy of a join with no equality between the two sides.</li>
  * </ul>
  * The order of the rows is the order of the probe side (the left input for every strategy but a hash join that builds on the
- * left), as the order of an unsorted result is not defined; a hash join that wrote temporary files gives its rows in the order
- * of its parts.
+ * left), as the order of an unsorted result is not defined; a hash join over the cap gives its rows in the order of its parts, or of
+ * its build side when it kept the probe side.
  */
 public final class JoinSource implements RelationSource {
 
@@ -346,7 +346,7 @@ public final class JoinSource implements RelationSource {
     final Iterator<Object[]> input = right.open();
     final Object[] over = build(input, false, memory, table);
     if (over != null)
-      return overTheCap(drained(table), over, input, memory, left);
+      return partitioned(drained(table), over, input, memory, left);
     return probeWithLeft(table, left.open());
   }
 
@@ -381,7 +381,7 @@ public final class JoinSource implements RelationSource {
     final Iterator<Object[]> input = left.open();
     final Object[] over = build(input, true, memory, table);
     if (over != null)
-      return overTheCap(drained(table), over, input, memory, right);
+      return partitioned(drained(table), over, input, memory, right);
     return probeWithRight(table, right.open());
   }
 
@@ -482,7 +482,7 @@ public final class JoinSource implements RelationSource {
     final RelationSource probed = buildLeft ? right : left;
     if (over != null) {
       table.clear();
-      return partitioned(concatenated(drained(all), over, input), probed::open, memory);
+      return partitioned(drained(all), over, input, memory, probed);
     }
     return probeTracked(table, all, probed.open());
   }
@@ -701,38 +701,69 @@ public final class JoinSource implements RelationSource {
   }
 
   /**
-   * The join whose build side is over the cap. The planner picks the side by the size of the tables, and cannot see how few rows a
-   * condition leaves of the other one (fork issue #758). So an {@code INNER} join reads the other side into memory before it writes
-   * a file, and keeps that one when it fits. Until then it holds the rows of both, at most twice the cap.
-   */
-  private Iterator<Object[]> overTheCap(final Iterator<Object[]> kept, final Object[] over, final Iterator<Object[]> rest,
-      final BuildMemory memory, final RelationSource probed) {
-    final Iterator<Object[]> large = concatenated(kept, over, rest);
-    if (type != TableReference.JoinType.INNER)
-      return partitioned(large, probed::open, memory);
-    final Map<Object, List<Object[]>> table = new HashMap<>();
-    final Iterator<Object[]> input = probed.open();
-    final Object[] overToo = build(input, !buildLeft, new BuildMemory(capBytes), table);
-    if (overToo != null)
-      return partitioned(large, () -> concatenated(drained(table), overToo, input), memory);
-    if (table.isEmpty())
-      return Collections.emptyIterator();
-    return buildLeft ? probeWithLeft(table, large) : probeWithRight(table, large);
-  }
-
-  /**
-   * The join of two sides that are both over the cap: the build side goes to files by the hash of the key, then the probe side does,
-   * and each pair of files is joined alone.
+   * The join whose build side is over the cap: it goes to files by the hash of the key, then the probe side does, and each pair of
+   * files is joined alone.
+   *
+   * <p>The planner picks the build side by the size of the tables, and cannot see how few rows a condition leaves of the other one
+   * (fork issue #758). So an {@code INNER} join reads the other side into memory before it writes a row of it, and keeps that one when
+   * it fits. The rows of the build side that are in memory stay there until this is known, so for that time the join holds at most twice
+   * the cap. The rest of the build side is in files by then: a scan of it that was left in part read would keep its workers from the
+   * scan of the other side.
    *
    * @throws PostgreSQLEvaluationException {@code 53200} when the statement may not write
    */
-  private Iterator<Object[]> partitioned(final Iterator<Object[]> buildRows, final Supplier<Iterator<Object[]>> probeRows,
-      final BuildMemory memory) {
+  private Iterator<Object[]> partitioned(final Iterator<Object[]> kept, final Object[] over, final Iterator<Object[]> rest,
+      final BuildMemory memory, final RelationSource probed) {
     if (files == null || !files.enabled())
       memory.refuse();
     final Partitioned join = new Partitioned(memory);
-    join.split(buildRows, probeRows, 0, memory);
-    return join;
+    if (type != TableReference.JoinType.INNER) {
+      join.split(concatenated(kept, over, rest), probed::open, 0, memory);
+      return join;
+    }
+    final RowFile[] built = new RowFile[PARTITIONS];
+    join.writeBuild(built, concatenated(Collections.emptyIterator(), over, rest), 0, memory);
+    final Map<Object, List<Object[]>> table = new HashMap<>();
+    final Iterator<Object[]> input = probed.open();
+    final Object[] overToo = build(input, !buildLeft, new BuildMemory(capBytes), table);
+    if (overToo != null) {
+      join.writeBuild(built, kept, 0, memory);
+      join.writeProbe(built, () -> concatenated(drained(table), overToo, input), 0, memory);
+      return join;
+    }
+    if (table.isEmpty()) {
+      for (final RowFile file : built)
+        if (file != null)
+          file.close();
+      return Collections.emptyIterator();
+    }
+    final Iterator<Object[]> all = concatenated(kept, null, rowsOf(built));
+    return buildLeft ? probeWithLeft(table, all) : probeWithRight(table, all);
+  }
+
+  /** The rows of the files, one file after the other, each closed when it is read. */
+  private static Iterator<Object[]> rowsOf(final RowFile[] files) {
+    return new Iterator<>() {
+      private int                next;
+      private Iterator<Object[]> rows = Collections.emptyIterator();
+
+      @Override
+      public boolean hasNext() {
+        while (!rows.hasNext() && next < files.length) {
+          final RowFile file = files[next++];
+          if (file != null)
+            rows = file.read();
+        }
+        return rows.hasNext();
+      }
+
+      @Override
+      public Object[] next() {
+        if (!hasNext())
+          throw new NoSuchElementException();
+        return rows.next();
+      }
+    };
   }
 
   /** The rows of a hash table, which gives up each list of rows as it is read: what is in a file is not kept in memory too. */
@@ -828,6 +859,12 @@ public final class JoinSource implements RelationSource {
     void split(final Iterator<Object[]> buildRows, final Supplier<Iterator<Object[]>> probeRows, final int splits,
         final BuildMemory memory) {
       final RowFile[] built = new RowFile[PARTITIONS];
+      writeBuild(built, buildRows, splits, memory);
+      writeProbe(built, probeRows, splits, memory);
+    }
+
+    /** Writes rows of the build side into the files of one split, which are made when they get their first row. */
+    void writeBuild(final RowFile[] built, final Iterator<Object[]> buildRows, final int splits, final BuildMemory memory) {
       while (buildRows.hasNext()) {
         final Object[] row = buildRows.next();
         final Object key = keyOf(row, buildLeft);
@@ -845,6 +882,10 @@ public final class JoinSource implements RelationSource {
           built[number] = new RowFile(files, bufferSize);
         write(built[number], row, memory);
       }
+    }
+
+    /** The build side is written: writes the probe side, and keeps the pairs that can give a row. */
+    void writeProbe(final RowFile[] built, final Supplier<Iterator<Object[]>> probeRows, final int splits, final BuildMemory memory) {
       if (keyless != null)
         keyless.finish();
       for (final RowFile file : built)
