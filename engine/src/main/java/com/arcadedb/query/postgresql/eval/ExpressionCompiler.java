@@ -4407,7 +4407,7 @@ public final class ExpressionCompiler {
       final PgType type = unified.type();
       final Evaluable a = unified.left();
       final Evaluable b = unified.right();
-      return new Evaluable.Node(type, row -> {
+      return new Evaluable.Node(type, branchTypeName(type, List.of(a)), row -> {
         final Object x = a.eval(row);
         if (x == null)
           return null;

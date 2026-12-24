@@ -897,7 +897,9 @@ public class PostgresNetworkExecutor extends Thread {
         // A write is not run by a Describe: PostgreSQL's runs nothing, so a client that then syncs or closes without an Execute
         // has written nothing (fork issue #651). The plan names the columns
         try {
-          portal.columns = describeLanguageStatement(portal);
+          // a Describe of the statement has named them already
+          if (!portal.columnsDescribed || portal.columns == null || portal.columns.isEmpty())
+            portal.columns = describeLanguageStatement(portal);
         } catch (final RuntimeException e) {
           setExtendedProtocolError();
           writeError(ERROR_SEVERITY.ERROR, clientMessage("Error on describing query: " + e.getMessage(), e), sqlStateFor(e));

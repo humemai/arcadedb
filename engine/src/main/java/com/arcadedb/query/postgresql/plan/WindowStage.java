@@ -339,7 +339,7 @@ final class WindowStage {
     case "min":
     case "max": {
       final SelectPlan.AggregateSpec spec = SelectPlanner.aggregateSpec(call, input);
-      return new Call(name, spec.resultType(), spec.resultType().typeName(), partition, orderKeys, orderings, null, null, null,
+      return new Call(name, spec.resultType(), spec.resultTypeName(), partition, orderKeys, orderings, null, null, null,
           spec);
     }
     default:

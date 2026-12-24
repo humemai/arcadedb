@@ -338,6 +338,18 @@ class ReviewFindingsTest extends TestHelper {
     assertThat(rows("SELECT ARRAY['a'] UNION SELECT ARRAY['b'::varchar]")).containsExactlyInAnyOrder("[a]", "[b]");
   }
 
+  /** The type of {@code NULLIF} and of a window {@code max} of an enum is that enum, which a {@code COALESCE} beside it asks for. */
+  @Test
+  void nullifAndAWindowKeepTheEnum() {
+    rows("CREATE TYPE kept AS ENUM ('sad', 'ok')");
+    rows("CREATE TABLE ke (id int, m kept)");
+    write("INSERT INTO ke VALUES (1, 'sad'), (2, 'ok')");
+    assertThat(rows("SELECT coalesce(nullif(m, 'sad'), m) FROM ke ORDER BY id")).containsExactly("sad", "ok");
+    assertThat(rows("SELECT CASE WHEN id = 1 THEN m ELSE nullif(m, 'ok') END FROM ke ORDER BY id")).containsExactly("sad", "null");
+    assertThat(rows("SELECT coalesce(max(m) OVER (), m) FROM ke ORDER BY id")).containsExactly("ok", "ok");
+    assertThat(rows("SELECT pg_typeof(nullif(m, 'sad'))::text FROM ke ORDER BY id")).containsExactly("kept", "kept");
+  }
+
   @Test
   void anUntypedLiteralBesideAnEnumIsALabelOfIt() {
     rows("CREATE TYPE tone AS ENUM ('a', 'b')");
@@ -404,6 +416,10 @@ class ReviewFindingsTest extends TestHelper {
     database.command("sql", "CREATE INDEX ON derived (s) FULL_TEXT").close();
     final int before = database.getSchema().getIndexes().length;
     rows("CREATE INDEX derived_s ON derived (s)");
+    assertThat(database.getSchema().getIndexes()).hasSize(before);
+    // it stays with the type that passes it down, and the FULL_TEXT index stays too
+    refused("ALTER TABLE derived ADD UNIQUE (s)", "0A000");
+    rows("DROP INDEX derived_s");
     assertThat(database.getSchema().getIndexes()).hasSize(before);
   }
 }
