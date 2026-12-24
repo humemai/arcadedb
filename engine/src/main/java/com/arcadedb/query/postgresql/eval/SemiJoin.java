@@ -22,6 +22,7 @@ import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 import java.util.NoSuchElementException;
+import java.util.Objects;
 import java.util.function.Supplier;
 
 /**
@@ -40,7 +41,7 @@ public interface SemiJoin extends Evaluable {
   /** The rows that pass. */
   Iterator<Object[]> filter(Iterator<Object[]> rows);
 
-  /** The line of the step in a plan. */
+  /** The line of the step in a plan, {@code null} for none. */
   String planLine();
 
   /** A condition taken apart: the terms that are tested row by row ({@code null} for none), then the semi joins, in order. */
@@ -82,7 +83,8 @@ public interface SemiJoin extends Evaluable {
 
   /** The lines of the semi joins of a condition ({@code null} for none): text, which keeps no row of them. */
   static List<String> planLines(final Evaluable condition) {
-    return condition == null ? List.of() : Parts.of(condition).joins().stream().map(SemiJoin::planLine).toList();
+    return condition == null ? List.of() : Parts.of(condition).joins().stream().map(SemiJoin::planLine)
+        .filter(Objects::nonNull).toList();
   }
 
   /** The lines of a plan with those of the semi joins of its {@code WHERE} clause, which run after the other terms of it. */

@@ -20,6 +20,7 @@ package com.arcadedb.query.postgresql.eval;
 
 import com.arcadedb.query.postgresql.ast.Statement;
 
+import java.util.Iterator;
 import java.util.List;
 
 /** What the expression compiler asks the planner when it meets a subquery: plan it with the names that are visible here. */
@@ -70,5 +71,20 @@ public interface SubqueryPlanner {
 
     /** The rows of the answer for this row of the outer query. The rows are held in memory under the cap of the planner ({@code 53200}). */
     List<Object[]> rows(Object[] outerRow);
+
+    /** Whether {@link #aheadOf} can do anything. */
+    default boolean looksAhead() {
+      return false;
+    }
+
+    /**
+     * Told of the next row of the outer query before {@link #rows} is asked for it, and of the rows that come after it. It may read
+     * those, to know the keys that will be asked for (fork issue #762).
+     *
+     * @return the rows after {@code outerRow}, all of them and in their order, also those that were read here
+     */
+    default Iterator<Object[]> aheadOf(final Object[] outerRow, final Iterator<Object[]> rest) {
+      return rest;
+    }
   }
 }

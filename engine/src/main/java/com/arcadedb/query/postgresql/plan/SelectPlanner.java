@@ -80,6 +80,7 @@ import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -883,6 +884,16 @@ public class SelectPlanner {
     }
     return new SubqueryPlanner.CorrelatedRows() {
       @Override
+      public boolean looksAhead() {
+        return groups != null;
+      }
+
+      @Override
+      public synchronized Iterator<Object[]> aheadOf(final Object[] outerRow, final Iterator<Object[]> rest) {
+        return groups == null ? rest : groups.aheadOf(outerRow, rest);
+      }
+
+      @Override
       public List<PgType> types() {
         return types;
       }
@@ -1383,7 +1394,8 @@ public class SelectPlanner {
    *
    * <p>It starts as one run for each key, which an index on the key makes cheap. When those runs have read as many records as the
    * tables of the subquery hold, the groups are computed, so that the work is never much more than twice that of the better of the
-   * two ways, and no estimate of the number of keys is needed. Whatever stops the groups from being computed (an error in a group
+   * two ways, and no estimate of the number of keys is needed. When the rows of the outer query that are still to come fit in memory,
+   * only the groups of their keys are computed (fork issue #762). Whatever stops the groups from being computed (an error in a group
    * that no row asks for, more bytes than the cap where no file can be written, more than {@link #GROUP_BUDGET_PASSES} passes of
    * work) leaves the runs for each key, which raise what PostgreSQL raises. A statement that is stopped or out of time is not run
    * any further.
@@ -1405,6 +1417,12 @@ public class SelectPlanner {
     private GroupStore               groups;
     private SelectStatement          noInput;
     private List<Object[]>           emptyAnswer;
+    /** Whether the rows that come were looked at, which is done once. */
+    private boolean                  looked;
+    /** All rows that are still to come, for {@link #build}; {@code null} when they are not known. */
+    private List<Object[]>           ahead;
+    /** The keys that {@link #groups} was computed for, {@code null} for all keys. */
+    private Set<List<Object>>        covered;
 
     CorrelatedGroups(final SelectStatement select, final ExpressionCompiler outer, final OuterBindings discovery) {
       this.select = select;
@@ -1415,6 +1433,8 @@ public class SelectPlanner {
     void forget() {
       drop();
       emptyAnswer = null;
+      looked = false;
+      ahead = null;
       never = false;
       pass = -1;
       spent = 0;
@@ -1427,15 +1447,77 @@ public class SelectPlanner {
       ++runs;
     }
 
+    /** Whether the runs for each key have cost a pass over the tables. */
+    private boolean due() {
+      if (runs == 0)
+        return false;
+      if (pass < 0)
+        pass = passRows();
+      return !never && spent >= pass;
+    }
+
+    /** Whether the subquery reads one table, and all of it (or a range that does not depend on the key) for each key. */
+    private boolean scansForEachKey(final Object[] outerRow) {
+      if (select.from().size() != 1 || !(select.from().get(0) instanceof TableReference.Table))
+        return false;
+      pass = passRows();
+      return !never && inside(discovery.bind(outerRow)).planQuery(select, false) instanceof SelectPlan one
+          && one.source() instanceof TableSource table && table.access() == TableSource.Access.SCAN;
+    }
+
+    /**
+     * When the groups are about to be computed, reads the rows that come into memory, so that only the groups that these ask for are
+     * computed (fork issue #762). That is before the first run for a key, when each run would be a scan. Not more rows than a pass over
+     * the tables of the subquery reads, and when there are more, or they do not fit, it goes on without this.
+     */
+    Iterator<Object[]> aheadOf(final Object[] outerRow, final Iterator<Object[]> rest) {
+      if (looked || never || reads.writes || groups != null)
+        return rest;
+      try {
+        if (!(runs == 0 && pass < 0 ? scansForEachKey(outerRow) : due()))
+          return rest;
+      } catch (final RuntimeException e) {
+        // the run for this key raises it, if PostgreSQL raises it
+        never = true;
+        return rest;
+      }
+      looked = true;
+      final BuildMemory memory = groupMemory();
+      final List<Object[]> rows = new ArrayList<>();
+      rows.add(outerRow);
+      Object[] over = null;
+      while (over == null && rest.hasNext()) {
+        final Object[] row = rest.next();
+        if (rows.size() < pass && memory.tryCharge(row, 0))
+          rows.add(row);
+        else
+          over = row;
+      }
+      if (over == null)
+        ahead = rows;
+      else
+        rows.add(over);
+      final Iterator<Object[]> read = rows.subList(1, rows.size()).iterator();
+      return new Iterator<>() {
+        @Override
+        public boolean hasNext() {
+          return read.hasNext() || rest.hasNext();
+        }
+
+        @Override
+        public Object[] next() {
+          return read.hasNext() ? read.next() : rest.next();
+        }
+      };
+    }
+
     /** The answer for this row of the outer query from the groups, {@code null} when it has to be run for its key. */
     List<Object[]> rows(final Object[] outerRow) {
-      if (never || runs == 0 || reads.writes)
+      if (never || reads.writes)
         return null;
       try {
         if (groups == null) {
-          if (pass < 0)
-            pass = passRows();
-          if (never || spent < pass)
+          if (ahead == null && !due())
             return null;
           bounded(() -> thrownAway(() -> {
             final TemporaryFiles files = parameters.temporaryFiles();
@@ -1448,13 +1530,13 @@ public class SelectPlanner {
           if (groups == null)
             return null;
         }
-        final List<Object> key = new ArrayList<>(keys.outer().length);
-        for (int i = 0; i < keys.outer().length; i++) {
-          final Object value = keys.outer()[i].eval(outerRow);
-          // no row is equal to NULL
-          if (value == null)
-            return emptyAnswer();
-          key.add(keys.outerToCommon().get(i).apply(value));
+        final List<Object> key = keyOf(outerRow);
+        if (key == null)
+          return emptyAnswer();
+        if (covered != null && !covered.contains(key)) {
+          // a row that was not among those that were to come: the groups of all keys are computed for the next one
+          drop();
+          return null;
         }
         final List<Object[]> found = groups.get(key);
         return found != null ? found : emptyAnswer();
@@ -1472,6 +1554,7 @@ public class SelectPlanner {
 
     /** Lets go of the groups and of the file they are in. */
     private void drop() {
+      covered = null;
       if (groups != null) {
         groups.close();
         groups = null;
@@ -1574,6 +1657,29 @@ public class SelectPlanner {
         return;
       }
 
+      // the rows that come are known: only the keys that they have
+      final List<Object[]> asking = ahead;
+      ahead = null;
+      Parameters bound = parameters;
+      boolean narrowed = false;
+      if (asking != null)
+        for (int i = 0; i < outerKeys.size(); i++) {
+          final Evaluable key = outer.resolveOutput(outer.compile(outerKeys.get(i)));
+          if (!key.type().isInteger() && !key.type().isString() && key.type() != PgType.DATE || outer.recordIdColumn(outerKeys.get(i)) != null)
+            continue;
+          final Set<Object> values = new HashSet<>();
+          for (final Object[] row : asking)
+            values.add(key.eval(row));
+          values.remove(null);
+          if (values.isEmpty())
+            continue;
+          bound = bound.and(List.copyOf(values));
+          final Expression among = new Expression.Quantified(select.position(), Expression.BinaryOperator.EQUAL, innerKeys.get(i),
+              new Expression.ParameterRef(select.position(), bound.size()), false);
+          rest = rest == null ? among : new Expression.BinaryOp(select.position(), Expression.BinaryOperator.AND, among, rest);
+          narrowed = true;
+        }
+
       final int count = innerKeys.size();
       final List<SelectItem> items = new ArrayList<>();
       for (int i = 0; i < count; i++)
@@ -1581,7 +1687,8 @@ public class SelectPlanner {
       items.addAll(select.items());
       // whatever still reads the outer query (a join condition) is found by planning with the bindings
       final OuterBindings left = discovery.fresh();
-      final QueryPlan plan = insideOnce(left, groupScans).planQuery(new SelectStatement(select.position(), false, List.of(), items, select.from(), rest,
+      final SelectPlanner once = new SelectPlanner(database, catalog, bound, joinMemoryCap, ctes, left, reads);
+      final QueryPlan plan = once.scanningInParallel(groupScans).planQuery(new SelectStatement(select.position(), false, List.of(), items, select.from(), rest,
           innerKeys, null, List.of(), null, null), false);
       if (!left.isEmpty()) {
         never = true;
@@ -1611,12 +1718,36 @@ public class SelectPlanner {
           noInput = new SelectStatement(select.position(), false, List.of(), select.items(), select.from(),
               new Expression.BooleanLiteral(select.position(), false), List.of(), null, List.of(), null, null);
           groups = loaded;
+          covered = narrowed ? keysOf(asking) : null;
         } else
           never = true;
       } finally {
         if (groups != loaded)
           loaded.close();
       }
+    }
+
+    /** The keys of these rows of the outer query, without those that have a {@code NULL}. */
+    private Set<List<Object>> keysOf(final List<Object[]> rows) {
+      final Set<List<Object>> found = new HashSet<>();
+      for (final Object[] row : rows) {
+        final List<Object> key = keyOf(row);
+        if (key != null)
+          found.add(key);
+      }
+      return found;
+    }
+
+    /** The key of a row of the outer query, {@code null} when a value of it is {@code NULL}: no row is equal to that. */
+    private List<Object> keyOf(final Object[] outerRow) {
+      final List<Object> key = new ArrayList<>(keys.outer().length);
+      for (int i = 0; i < keys.outer().length; i++) {
+        final Object value = keys.outer()[i].eval(outerRow);
+        if (value == null)
+          return null;
+        key.add(keys.outerToCommon().get(i).apply(value));
+      }
+      return key;
     }
 
     /** Runs {@code work} under the budget of the groups: over it, {@link RowCounter.OverLimit}. */

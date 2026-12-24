@@ -238,6 +238,19 @@ public final class Parameters {
     return new Parameters(values, present);
   }
 
+  /** These parameters and one more, which is {@code $}{@link #size()} of the answer: a value that a plan needs and no client sends. */
+  public Parameters and(final Object value) {
+    final Object[] more = java.util.Arrays.copyOf(values, values.length + 1);
+    final boolean[] bound = java.util.Arrays.copyOf(present, more.length);
+    more[values.length] = value;
+    bound[values.length] = true;
+    final Parameters result = new Parameters(more, bound, described);
+    result.time = time;
+    result.statementTime = statementTime;
+    result.temporaryFiles = temporaryFiles;
+    return result;
+  }
+
   private static int indexOf(final String key) {
     final String digits = key.startsWith("$") ? key.substring(1) : key;
     if (digits.isEmpty() || digits.length() > 6 || !digits.chars().allMatch(Character::isDigit))

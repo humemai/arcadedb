@@ -168,6 +168,23 @@ public final class Pushdown {
         || expression instanceof Expression.UnaryOp op && op.operator() == Expression.UnaryOperator.NOT && isExists(op.operand());
   }
 
+  /**
+   * Whether a term compares with a subquery, by any operator but {@code =}, which can be a key of the join. Above an inner join it is a
+   * step that can look at the rows that come ({@code SubqueryComparison}, fork issue #762).
+   */
+  static boolean comparesWithSubquery(final Expression expression) {
+    if (!(expression instanceof Expression.BinaryOp op))
+      return false;
+    return switch (op.operator()) {
+      case NOT_EQUAL, LESS, LESS_OR_EQUAL, GREATER, GREATER_OR_EQUAL -> hasSubquery(op);
+      default -> false;
+    };
+  }
+
+  private static boolean hasSubquery(final Expression expression) {
+    return expression instanceof Expression.ScalarSubquery || ExpressionCompiler.children(expression).stream().anyMatch(Pushdown::hasSubquery);
+  }
+
   /** The top level {@code AND} terms of a condition, left to right. */
   public static List<Expression> conjuncts(final Expression expression) {
     final List<Expression> out = new ArrayList<>();
