@@ -38,6 +38,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assumptions.assumeThat;
 
 /**
  * Regression tests for issue #15491: the rows the producers of a parallel type scan queue for its consumer are read ahead
@@ -136,6 +137,27 @@ class ParallelScanReadAheadBudgetTest extends TestHelper {
     // EVERY BYTE GOES BACK TO THE POOL ONCE THE SCANS ARE DONE
     Awaitility.await("the scans give their bytes back").atMost(30, TimeUnit.SECONDS)
         .until(() -> ScanReadAheadBudget.getReservedBytes() <= reservedBefore);
+  }
+
+  /** A scan that its consumer reads slowly, or left open, does not take the pool from the scans of the other queries. */
+  @Test
+  @Timeout(value = 120, unit = TimeUnit.SECONDS)
+  void anOpenScanLeavesRoomInThePoolForTheOthers() {
+    final long poolBytes = 24L * 1024 * 1024;
+    GlobalConfiguration.QUERY_SCAN_READ_AHEAD_MAX_RAM.setValue(poolBytes / 1024 / 1024);
+    // THE READ-AHEAD OF THE BUCKET SCAN UNDER A WORKER: ONE RECORD
+    database.getConfiguration().setValue(GlobalConfiguration.QUERY_BATCH_MAX_BYTES, (long) BATCH_BYTES);
+    final long reservedBefore = ScanReadAheadBudget.getReservedBytes();
+    try (final ResultSet rs = database.query("sql", "SELECT id, payload FROM Wide")) {
+      assertThat(rs.hasNext()).isTrue();
+      rs.next();
+      settledLoads();
+      // HALF THE POOL, AND WHAT EVERY WORKER ADDS PAST IT: THE BATCH IT LOADED AND WHAT ITS BUCKET SCAN READ AHEAD
+      final long bound = poolBytes / 2 + 3L * PAYLOAD_BYTES * ParallelScanProducerPool.getInstance().getMaxParallelism();
+      assumeThat(bound).as("a machine with so many cores needs a larger pool and type to tell the two apart").isLessThan(poolBytes * 9 / 10);
+      assertThat(ScanReadAheadBudget.getReservedBytes() - reservedBefore).as("bytes one open scan holds")
+          .isGreaterThan(poolBytes / 4).isLessThanOrEqualTo(bound);
+    }
   }
 
   /** What a mapper made of a record on the worker counts against the pool too, however small the record is (fork issue #695). */

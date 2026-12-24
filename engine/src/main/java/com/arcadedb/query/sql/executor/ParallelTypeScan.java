@@ -97,12 +97,17 @@ final class ParallelTypeScan {
   // Small enough to keep DDL/close waits bounded, large enough to amortize the uncontended read lock to noise; and
   // batches, not single rows (#8265): one hand-off per batch instead of one per row.
   static final         int SCAN_BATCH_SIZE    = 256;
-  // Channel capacity in batches per unit: the 4096-row look-ahead the single queue of the unordered scan used to have. Per
-  // unit, so not a bound of the scan: the bytes of all the channels are bounded by the read-ahead pool (#15491).
-  private static final int UNIT_QUEUE_BATCHES = (4096 + SCAN_BATCH_SIZE - 1) / SCAN_BATCH_SIZE;
-  // Units per worker a large type is cut in: more than one, so a worker that drew a slow range does not leave the
-  // others idle at the end, not so many that the per-unit set-up shows.
-  private static final int UNITS_PER_WORKER   = 4;
+  // Channel capacity in batches per unit: enough for a unit of the default size, 32 pages of up to 2048 records. The consumer drains the units in
+  // their order, so a worker whose channel is full waits until the consumer gets to its unit: with room for a small part of a
+  // unit, every worker but one waited, and the scan was as slow as a sequential one, or slower. Not a bound of the memory: the
+  // bytes of all the channels are bounded by the read-ahead pool (#15491). Without the pool these two are the only bound, and small.
+  private static final int UNIT_QUEUE_BATCHES = 256;
+  // The most units a type is cut in. A unit is as small as configured up to there: the workers take the units in order, so what
+  // they have read ahead when the read-ahead pool is full is what the consumer needs next, not the start of a few large ranges.
+  private static final int MAX_UNITS          = 16 * 1024;
+  // The same two without the read-ahead pool: batches per channel, and units per worker.
+  private static final int UNPOOLED_QUEUE_BATCHES    = 16;
+  private static final int UNPOOLED_UNITS_PER_WORKER = 4;
   // Entries of an index range loaded in physical order per page of the configured unit (#8333): a unit of 32 pages
   // holds at least 1024 of them. Loading a record by its address costs more than reading it in a page scan, so a unit
   // of entries is smaller than the records of a unit of pages.
@@ -234,16 +239,16 @@ final class ParallelTypeScan {
   /**
    * How many of the {@code entries} of an index range loaded in physical order one unit holds (issue #8333): at least
    * {@link #ENTRIES_PER_UNIT_PAGE} per page of {@link GlobalConfiguration#QUERY_PARALLEL_SCAN_PAGES_PER_UNIT}, and more
-   * on a large range, so it is cut in about {@link #UNITS_PER_WORKER} units per worker. {@link Integer#MAX_VALUE} when
+   * on a range so large that it would be cut in more than {@link #maxUnits} units. {@link Integer#MAX_VALUE} when
    * the split is disabled: every bucket is then one unit, as in a scan.
    */
   static int entriesPerUnit(final DatabaseInternal db, final long entries) {
     final int pagesPerUnit = db.getConfiguration().getValueAsInteger(GlobalConfiguration.QUERY_PARALLEL_SCAN_PAGES_PER_UNIT);
     if (pagesPerUnit <= 0)
       return Integer.MAX_VALUE;
-    final long unitsWanted = (long) ParallelScanProducerPool.getInstance().getMaxParallelism() * UNITS_PER_WORKER;
+    final int maxUnits = maxUnits();
     return (int) Math.min(Integer.MAX_VALUE,
-        Math.max((long) pagesPerUnit * ENTRIES_PER_UNIT_PAGE, (entries + unitsWanted - 1) / unitsWanted));
+        Math.max((long) pagesPerUnit * ENTRIES_PER_UNIT_PAGE, (entries + maxUnits - 1) / maxUnits));
   }
 
   /**
@@ -291,9 +296,8 @@ final class ParallelTypeScan {
   }
 
   /**
-   * The pages of a unit: at least the configured size, and larger on a large type, so it is cut in about
-   * UNITS_PER_WORKER units per worker rather than in thousands of small ones. {@link Long#MAX_VALUE} when the split is
-   * disabled.
+   * The pages of a unit: the configured size, and larger on a type so large that it would be cut in more than
+   * {@link #maxUnits} units. {@link Long#MAX_VALUE} when the split is disabled.
    */
   private static long pagesPerUnit(final DatabaseInternal db, final int[] pages) {
     final int configuredPagesPerUnit = db.getConfiguration().getValueAsInteger(GlobalConfiguration.QUERY_PARALLEL_SCAN_PAGES_PER_UNIT);
@@ -302,8 +306,14 @@ final class ParallelTypeScan {
     long totalPages = 0;
     for (final int bucketPages : pages)
       totalPages += bucketPages;
-    final long unitsWanted = (long) ParallelScanProducerPool.getInstance().getMaxParallelism() * UNITS_PER_WORKER;
-    return Math.max(configuredPagesPerUnit, (totalPages + unitsWanted - 1) / unitsWanted);
+    final int maxUnits = maxUnits();
+    return Math.max(configuredPagesPerUnit, (totalPages + maxUnits - 1) / maxUnits);
+  }
+
+  /** The most units a type is cut in, see {@link #MAX_UNITS}. */
+  private static int maxUnits() {
+    return ScanReadAheadBudget.isEnabled() ? MAX_UNITS
+        : ParallelScanProducerPool.getInstance().getMaxParallelism() * UNPOOLED_UNITS_PER_WORKER;
   }
 
   /** The units a bucket of {@code pages} pages is cut in. */
@@ -476,7 +486,11 @@ final class ParallelTypeScan {
    * and a scan whose filter keeps few rows ends most of its units with nothing else to deliver.
    */
   private static final class UnitChannel {
-    final LinkedBlockingQueue<QueuedBatch> queue = new LinkedBlockingQueue<>(UNIT_QUEUE_BATCHES);
+    final LinkedBlockingQueue<QueuedBatch> queue;
+
+    UnitChannel(final boolean pooled) {
+      queue = new LinkedBlockingQueue<>(pooled ? UNIT_QUEUE_BATCHES : UNPOOLED_QUEUE_BATCHES);
+    }
   }
 
   /** A batch in a channel, with the bytes it holds of the read-ahead pool, given back when the consumer takes it. */
@@ -622,7 +636,7 @@ final class ParallelTypeScan {
   private void startProducers(final CommandContext context) {
     channels = new UnitChannel[units.size()];
     for (int i = 0; i < channels.length; i++)
-      channels[i] = new UnitChannel();
+      channels[i] = new UnitChannel(readAheadLimit > 0);
     // GIVEN BACK BY close(), OR BY THE GARBAGE COLLECTOR FOR A RESULT SET NEVER CLOSED
     readAhead = ScanReadAheadBudget.newReservation(this);
     lastConsumed = System.currentTimeMillis();
@@ -716,7 +730,8 @@ final class ParallelTypeScan {
 
   /**
    * Waits until the JVM-wide read-ahead pool ({@link GlobalConfiguration#QUERY_SCAN_READ_AHEAD_MAX_RAM}) has room for a batch
-   * of this scan. Every unit has a channel of its own and the workers run ahead of the consumer, so without the pool the
+   * of this scan: a scan reads ahead while it holds less than what is left of the pool. So one alone stops at about half of it,
+   * two at about a third each, and one that its consumer reads slowly, or left open, leaves room for the others. Every unit has a channel of its own and the workers run ahead of the consumer, so without the pool the
    * rows a scan holds grew with its units, not with its workers nor the heap: a scan of wide records left open, or consumed
    * slower than it is produced, held about the whole type (#15491).
    * <p>
@@ -748,8 +763,8 @@ final class ParallelTypeScan {
   }
 
   private boolean hasReadAheadRoom(final int unitIndex, final UnitChannel channel) {
-    return readAheadLimit <= 0 || ScanReadAheadBudget.getReservedBytes() < readAheadLimit || (unitIndex == consumerUnit
-        && channel.queue.isEmpty());
+    return readAheadLimit <= 0 || readAhead.getHeldBytes() < readAheadLimit - ScanReadAheadBudget.getReservedBytes() || (
+        unitIndex == consumerUnit && channel.queue.isEmpty());
   }
 
   /** Wakes the producers waiting for room, when there is any: the consumer took a batch or moved to the next unit. */
@@ -1033,7 +1048,7 @@ final class ParallelTypeScan {
       for (final Object value : internal.content.values())
         if (value instanceof Document document)
           bytes += arrays.add(document);
-    return bytes;
+    return bytes + internal.bytesBesidesElement();
   }
 
   /** The arrays the rows of one batch keep, each one counted once: the rows read from one page are views of the same array. */

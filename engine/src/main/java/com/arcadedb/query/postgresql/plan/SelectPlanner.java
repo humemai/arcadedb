@@ -121,9 +121,12 @@ public class SelectPlanner {
   private       int                unnamedSubqueries;
   /**
    * Closes the parallel scans of the statement; {@code null} for scans that are all sequential, as those of a correlated subquery,
-   * which is planned and run again for each row of the query around it (fork issue #695).
+   * which is planned and run again for each row of the query around it (fork issue #695). So a planner that has it plans a query that
+   * runs once.
    */
   private       TableScans         scans;
+  /** {@link #scans} for the one query that computes a correlated subquery for all keys, see {@link CorrelatedGroups}. */
+  private       TableScans         groupScans;
   /** What the planning reads, for the order of the parts of a data-modifying {@code WITH} (fork issue #381); shared by copies. */
   private final Reads              reads;
 
@@ -239,6 +242,11 @@ public class SelectPlanner {
   /** A planner for a query inside this one that reads columns of the query around it through {@code outer}. */
   private SelectPlanner inside(final ExpressionCompiler.Scope outer) {
     return new SelectPlanner(database, catalog, parameters, joinMemoryCap, ctes, outer, reads);
+  }
+
+  /** {@link #inside} for a query that runs once however many rows the query around it has: scanned in parallel as that one is. */
+  private SelectPlanner insideOnce(final ExpressionCompiler.Scope outer, final TableScans onceScans) {
+    return inside(outer).scanningInParallel(onceScans);
   }
 
   public RelationalCatalog catalog() {
@@ -838,8 +846,9 @@ public class SelectPlanner {
   private SubqueryPlanner.CorrelatedRows planCorrelated(final Statement query, final ExpressionCompiler outer,
       final boolean grouping) {
     // planned again while the statement runs: with the WITH queries that are visible here, not those that are defined after it
-    return new SelectPlanner(database, catalog, parameters, joinMemoryCap, Map.copyOf(ctes), outerScope, reads)
-        .correlatedRows(query, outer, grouping);
+    final SelectPlanner later = new SelectPlanner(database, catalog, parameters, joinMemoryCap, Map.copyOf(ctes), outerScope, reads);
+    later.groupScans = scans;
+    return later.correlatedRows(query, outer, grouping);
   }
 
   private SubqueryPlanner.CorrelatedRows correlatedRows(final Statement query, final ExpressionCompiler outer,
@@ -1153,7 +1162,7 @@ public class SelectPlanner {
     // an unnest in the select list decides whether there is a row, so the paths below have to see it in FROM
     final Statement query = written instanceof SelectStatement select ? SelectListUnnest.rewrite(select) : written;
     // the subquery is planned apart from the query around it; the terms taken out as keys are compiled by that query's compiler
-    final SelectPlanner apart = inside(new UnreadableScope(outer, outerScope));
+    final SelectPlanner apart = insideOnce(new UnreadableScope(outer, outerScope), scans);
     if (query instanceof SelectStatement select && !select.from().isEmpty() && select.where() != null
         && !readsInFrom(select.from())) {
       final Evaluable correlated = apart.correlatedExists(select, outer);
@@ -1572,7 +1581,7 @@ public class SelectPlanner {
       items.addAll(select.items());
       // whatever still reads the outer query (a join condition) is found by planning with the bindings
       final OuterBindings left = discovery.fresh();
-      final QueryPlan plan = inside(left).planQuery(new SelectStatement(select.position(), false, List.of(), items, select.from(), rest,
+      final QueryPlan plan = insideOnce(left, groupScans).planQuery(new SelectStatement(select.position(), false, List.of(), items, select.from(), rest,
           innerKeys, null, List.of(), null, null), false);
       if (!left.isEmpty()) {
         never = true;

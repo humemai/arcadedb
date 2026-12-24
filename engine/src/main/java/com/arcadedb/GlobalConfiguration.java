@@ -1378,7 +1378,8 @@ public enum GlobalConfiguration {
       per page of the batch (issue #15811). The limit is soft: a batch always holds at least one record. The bytes are given \
       back when a batch is handed over, and by the garbage collector for a scan the caller abandoned. The rows the workers of a \
       parallel type scan queue for its consumer are charged to the same pool until the consumer takes them (issue #15491): a \
-      worker waits for room before it loads a batch, except the worker of the part of the scan the consumer is reading, which \
+      worker loads a batch only while its scan holds less than what is left of the pool, so one scan alone stops at \
+      about half of it. The worker of the part of the scan the consumer is reading \
       may always queue one batch, so a full pool slows a parallel scan down without stopping it. A queued row is charged with \
       the whole page image it keeps in the heap, not with the size of its record (issue #15315). When left at the default it is \
       an eighth of the JVM max heap, never below 16 MB nor above 200 MB. 0 or a negative value disables the pool""",
@@ -1392,7 +1393,7 @@ public enum GlobalConfiguration {
       alone predicts. A row counts for the memory it keeps: the buffer of a multi-page record, the whole page image for a record \
       that fits in its page, once for all the rows of the batch on that page. Once a batch's total bytes reach this bound, the \
       producer stops adding to it early even if under 256 rows, and starts a new one. Every unit of the scan (a range of pages) has a queue of \
-      its own of up to 16 such batches, and the batches queued across all the units of all the parallel scans of the \
+      its own of up to 256 such batches (16 when that pool is disabled), and the batches queued across all the units of all the parallel scans of the \
       JVM are bounded together by arcadedb.queryScanReadAheadMaxRAM (issue #15491), so this is the per-batch slice of \
       that budget, not the whole of it. A batch is also held to its share of that pool: a quarter of it divided by the threads of \
       the scan producer pool, never below 512 KB (issue #15315). 0 or a negative value disables this bound only, and that share still holds: a batch is \

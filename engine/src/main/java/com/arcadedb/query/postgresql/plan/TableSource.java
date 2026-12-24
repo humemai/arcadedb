@@ -79,6 +79,7 @@ import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
@@ -893,6 +894,7 @@ public final class TableSource implements RelationSource {
    * Everything that depends on the statement or its session, and every error, stays on this thread.
    */
   private Iterator<Object[]> scanInParallel() {
+    final boolean filtersOnWorkers = scanFilter != null && scanFilter.isPure() && IntStream.of(filterColumns).allMatch(this::isPlainValue);
     // with no column to read, handing the records over costs more than reading them
     if (Thread.currentThread().isInterrupted() || scanFilter == null && rowSet.columns.length == 0)
       return null;
@@ -900,10 +902,12 @@ public final class TableSource implements RelationSource {
       if (bucket.getFileId() <= 0 || hasReadListeners(bucket))
         return null;
 
-    final boolean filtersOnWorkers = scanFilter != null && scanFilter.isPure() && IntStream.of(filterColumns).allMatch(this::isPlainValue);
     // a worker reads what the filter needs first, and the rest of the row only for a record that it keeps
     final int[] first = properties(scanFilter == null ? rowSet : filterSet, filtersOnWorkers || scanFilter == null ? null : restSet);
     final int[] rest = filtersOnWorkers ? properties(restSet, null) : null;
+    // rows of plain values are made whole by the workers: neither their conversion nor their record is left for this thread
+    final int[] converted = filtersOnWorkers ? restSet.columns : rowSet.columns;
+    final boolean whole = (filtersOnWorkers || scanFilter == null) && IntStream.of(converted).allMatch(this::isPlainValue);
     final long readTimeout = ((DatabaseInternal) database).getReadTimeout();
     final long deadline = readTimeout > 0 ? System.currentTimeMillis() + readTimeout : 0;
     final BasicCommandContext context = new BasicCommandContext();
@@ -913,17 +917,32 @@ public final class TableSource implements RelationSource {
       final ColumnSet firstSet = new ColumnSet(first);
       final ColumnSet otherSet = filtersOnWorkers ? new ColumnSet(rest) : null;
       final Object[] tried = filtersOnWorkers ? new Object[types.length] : null;
-      return (record, workerContext) -> {
+      return (read, workerContext) -> {
+        final Document record = (Document) read;
         final Object[] values = new Object[types.length];
-        if (!deserialize((Document) record, firstSet, values))
-          return new ScannedRow((Document) record, null);
-        // an interrupted worker hands every record on, so that the hand-off stops it; and past the read timeout too, so that the
-        // consumer is reached, which checks it
-        if (tried != null && !Thread.currentThread().isInterrupted()
-            && (deadline <= 0 || System.currentTimeMillis() <= deadline) && rejects(values, tried))
-          return null;
-        final boolean complete = otherSet == null || deserialize((Document) record, otherSet, values);
-        return new ScannedRow((Document) record, complete ? values : null);
+        if (!deserialize(record, firstSet, values))
+          return new ScannedRow(record, null);
+        if (filtersOnWorkers) {
+          // an interrupted worker hands every record on, so that the hand-off stops it; and past the read timeout too, so that the
+          // consumer is reached, which checks it
+          if (Thread.currentThread().isInterrupted() || deadline > 0 && System.currentTimeMillis() > deadline
+              || !convertPlain(filterColumns, values, tried))
+            return new ScannedRow(record, null);
+          final Boolean passes = passes(tried);
+          if (Boolean.FALSE.equals(passes))
+            return null;
+          if (passes == null || !deserialize(record, otherSet, values))
+            return new ScannedRow(record, null);
+          if (whole)
+            for (final int filtered : filterColumns)
+              values[filtered] = tried[filtered];
+        }
+        if (!whole)
+          return new ScannedRow(record, values);
+        if (!convertPlain(converted, values, values))
+          return new ScannedRow(record, null);
+        keepRecordId(values, record);
+        return new ScannedRow(null, values);
       };
     });
     if (scan == null)
@@ -958,6 +977,11 @@ public final class TableSource implements RelationSource {
         while (next == null && timed.hasNext()) {
           final ScannedRow row = timed.next();
           rowsRead.add();
+          if (row.record == null) {
+            columnsRead += scanFilter == null ? rowSet.columns.length : filterSet.columns.length + restSet.columns.length;
+            next = row.values;
+            break;
+          }
           final Object[] values = row.values != null ? row.values : new Object[types.length];
           if (scanFilter != null) {
             convert(values, row, filterSet);
@@ -998,22 +1022,29 @@ public final class TableSource implements RelationSource {
   }
 
   /**
-   * On a worker: whether the condition of the scan, which is pure, certainly drops the row of these stored values. A row whose values
-   * cannot be converted or compared is kept, so that the consumer raises the error if the statement gets there.
-   *
-   * @param tried the row to evaluate on, reused from record to record
+   * On a worker: converts stored values of plain columns as {@link #convert} does, and answers false when one cannot be converted, or
+   * only on the thread of the statement. The consumer then reads the record, and raises the error if the statement gets there.
    */
-  private boolean rejects(final Object[] stored, final Object[] tried) {
+  private boolean convertPlain(final int[] columns, final Object[] stored, final Object[] into) {
     try {
-      for (final int i : filterColumns) {
+      for (final int i : columns) {
         // a text in a date or a timestamp may be a word like 'today', which the clock of the statement gives
         if (stored[i] instanceof String && (types[i] == PgType.DATE || types[i] == PgType.TIMESTAMP))
           return false;
-        tried[i] = Casts.fromColumn(stored[i], catalogColumns.get(i).type(), types[i]);
+        into[i] = Casts.fromColumn(stored[i], catalogColumns.get(i).type(), types[i]);
       }
-      return !Boolean.TRUE.equals(scanFilter.eval(tried));
+      return true;
     } catch (final RuntimeException e) {
       return false;
+    }
+  }
+
+  /** On a worker: whether the condition of the scan, which is pure, lets a row pass; {@code null} when it fails. */
+  private Boolean passes(final Object[] values) {
+    try {
+      return Boolean.TRUE.equals(scanFilter.eval(values));
+    } catch (final RuntimeException e) {
+      return null;
     }
   }
 
@@ -1064,13 +1095,20 @@ public final class TableSource implements RelationSource {
     columnsRead += set.columns.length;
   }
 
-  /** A record on its way from a worker to the consumer. The engine counts its bytes against the read-ahead of the scan. */
+  /**
+   * A row on its way from a worker to the consumer. The engine counts its bytes against the read-ahead of the scan, and a record is
+   * the whole page that it was read from, which holds the workers up long before the rows would.
+   *
+   * <p>With no record it is a row that is ready. With a record and values, they are what is stored, to be converted. With a record
+   * alone, the consumer reads it as a sequential scan does.
+   */
   private static final class ScannedRow extends ResultInternal {
     private final Document record;
     private final Object[] values;
 
     private ScannedRow(final Document record, final Object[] values) {
-      super(record);
+      super((Map<String, Object>) null);
+      this.element = record;
       this.record = record;
       this.values = values;
     }
