@@ -427,19 +427,21 @@ public class PostgreSQLQueryEngine implements QueryEngine {
   }
 
   /**
-   * The transaction block of one thread of this database. {@code BEGIN} opens it, and an error inside it fails it: every statement
-   * after that is {@code 25P02} until {@code ROLLBACK} or {@code COMMIT}, and {@code COMMIT} of a failed block is a rollback, as in
-   * PostgreSQL. A block exists only when this language opened the transaction: a transaction that the caller opened with
+   * The transaction block of one session ({@link SessionState}) of this database. {@code BEGIN} opens it, and an error inside it
+   * fails it: every statement after that is {@code 25P02} until {@code ROLLBACK} or {@code COMMIT}, and {@code COMMIT} of a failed
+   * block is a rollback, as in PostgreSQL. A block exists only when this language opened the transaction: a transaction that the caller opened with
    * {@code Database.begin()} is the caller's, and a failed statement in it is taken back by the database and leaves it usable.
    */
-  private static final class Block {
+  static final class Block {
     private boolean open;
     private boolean failed;
     /** the cursors of {@code DECLARE ... WITH HOLD}, which outlive the transaction that made them (fork issue #392) */
     private final Map<String, Cursor> held = new HashMap<>();
   }
 
-  private final ThreadLocal<Block> block = ThreadLocal.withInitial(Block::new);
+  private Block block() {
+    return SessionState.current().blockOf(this);
+  }
 
   /**
    * What a transaction owes the schema (fork issues #229 and #230). The schema of the engine is not transactional: what a
@@ -460,7 +462,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
   /** What is owed by transactions that have ended, until the next statement outside a transaction. */
   private final ConcurrentLinkedDeque<Runnable> ended = new ConcurrentLinkedDeque<>();
 
-  /** The engine keeps the block of each thread and what ended transactions owe, so one instance serves the database. */
+  /** The engine keeps what ended transactions owe, so one instance serves the database. */
   @Override
   public boolean isReusable() {
     return true;
@@ -476,7 +478,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     SessionIdentity.set(database.getName(), database.getCurrentUserName());
     // a transaction that the caller ended itself left its schema changes to this statement (fork issues #229 and #230)
     settle();
-    final Block state = block.get();
+    final Block state = block();
     if (state.open && !database.isTransactionActive()) {
       // the transaction ended in another way: the caller committed it, or the database closed it
       state.open = false;
@@ -771,7 +773,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
   /** {@code DISCARD ALL} closes every cursor of the session, those that hold too (fork issue #392). */
   public static void discardCursors(final Database database) {
     if (database instanceof DatabaseInternal internal && internal.getQueryEngine(ENGINE_NAME) instanceof PostgreSQLQueryEngine engine)
-      engine.block.get().held.clear();
+      engine.block().held.clear();
   }
 
   /**
@@ -780,7 +782,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
    */
   public static List<PostgreSQLResultSet.Column> cursorColumns(final Database database, final String name) {
     if (database instanceof DatabaseInternal internal && internal.getQueryEngine(ENGINE_NAME) instanceof PostgreSQLQueryEngine engine) {
-      final Cursor found = engine.cursorNamed(name, engine.block.get());
+      final Cursor found = engine.cursorNamed(name, engine.block());
       return found == null ? null : found.columns();
     }
     return null;
@@ -1180,7 +1182,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       return List.of();
     // as PostgreSQL describes it: the columns of a cursor that exists, nothing for one that does not (yet)
     if (statement instanceof FetchStatement fetch) {
-      final Cursor cursor = fetch.move() ? null : cursorNamed(fetch.name().value(), block.get());
+      final Cursor cursor = fetch.move() ? null : cursorNamed(fetch.name().value(), block());
       return cursor == null ? List.of() : cursor.columns();
     }
     if (statement instanceof ExplainWriteStatement explain)
