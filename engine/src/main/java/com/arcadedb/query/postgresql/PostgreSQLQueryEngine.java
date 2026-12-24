@@ -91,6 +91,7 @@ import com.arcadedb.query.postgresql.plan.PostgreSQLResultSet;
 import com.arcadedb.query.postgresql.plan.QueryPlan;
 import com.arcadedb.query.postgresql.plan.ReadPermission;
 import com.arcadedb.query.postgresql.plan.SelectPlanner;
+import com.arcadedb.query.postgresql.plan.TableScans;
 import com.arcadedb.query.postgresql.plan.WriteErrors;
 import com.arcadedb.query.postgresql.plan.WritePlanner;
 import com.arcadedb.query.postgresql.plan.join.JoinWarnings;
@@ -114,6 +115,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Level;
 
 /**
@@ -199,6 +201,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
 
   private final DatabaseInternal database;
   private final StatementCache   statements;
+  private final AtomicLong       parallelScans = new AtomicLong();
 
   protected PostgreSQLQueryEngine(final DatabaseInternal database) {
     this.database = database;
@@ -231,6 +234,11 @@ public class PostgreSQLQueryEngine implements QueryEngine {
   /** The parsed statements this engine keeps (fork issue #76), for the tests. */
   StatementCache statements() {
     return statements;
+  }
+
+  /** The parallel scans of tables that statements have started (fork issue #695), for the tests. */
+  public long parallelScans() {
+    return parallelScans.get();
   }
 
   @Override
@@ -418,7 +426,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       state.failed = false;
     }
     // every answer is complete when this method returns, so nothing reads a temporary file of the statement after it
-    try (final TemporaryFiles files = new TemporaryFiles(database)) {
+    // nor a parallel scan of it: what it stopped reading early, by a LIMIT or an error, has its workers ended here (fork issue #695)
+    try (final TemporaryFiles files = new TemporaryFiles(database); final TableScans scans = new TableScans(parallelScans)) {
       final Statement statement = parse(query);
       if (state.failed) {
         if (statement instanceof TransactionStatement transaction && transaction.kind() != TransactionStatement.Kind.BEGIN)
@@ -605,7 +614,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         return explain(new WritePlanner(database, catalog(), timed).plan(explain.statement()).steps());
       if (statement instanceof WriteStatement write)
         return inSessionZone(new WritePlanner(database, catalog(), timed).plan(write).execute(database));
-      final SelectPlanner planner = new SelectPlanner(database, catalog(), timed);
+      final SelectPlanner planner = new SelectPlanner(database, catalog(), timed).scanningInParallel(scans);
       if (statement instanceof ExplainStatement explain) {
         final QueryPlan explained = planner.planQuery(explain.select());
         return explain(explained.steps(), explained.warnings());

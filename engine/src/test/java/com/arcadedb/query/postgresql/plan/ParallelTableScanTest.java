@@ -1,0 +1,246 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.query.postgresql.plan;
+
+import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.TestHelper;
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.engine.ScanReadAheadBudget;
+import com.arcadedb.event.AfterRecordReadListener;
+import com.arcadedb.query.ParallelScanProducerPool;
+import com.arcadedb.query.postgresql.PostgreSQLQueryEngine;
+import com.arcadedb.query.postgresql.eval.Evaluable;
+import com.arcadedb.query.postgresql.eval.Parameters;
+import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
+import com.arcadedb.query.postgresql.parser.StatementParser;
+import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.Type;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import java.math.BigDecimal;
+import java.time.LocalDate;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.ThreadPoolExecutor;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowableOfType;
+import static org.awaitility.Awaitility.await;
+
+/**
+ * A table scan of the postgresql language reads in parallel where sql does, with the same rows in the same order (fork issue #695).
+ */
+class ParallelTableScanTest extends TestHelper {
+  private static final int ROWS = 20_000;
+
+  @BeforeEach
+  void createTables() {
+    database.getConfiguration().setValue(GlobalConfiguration.QUERY_PARALLEL_SCAN_PAGES_PER_UNIT, 1);
+    database.transaction(() -> {
+      // several buckets, and a single one that is large enough to be cut in page ranges
+      final DocumentType item = database.getSchema().buildDocumentType().withName("item").withTotalBuckets(4).create();
+      final DocumentType one = database.getSchema().buildDocumentType().withName("one").withTotalBuckets(1).create();
+      for (final DocumentType type : List.of(item, one)) {
+        type.createProperty("n", Type.INTEGER);
+        type.createProperty("k", Type.INTEGER);
+        type.createProperty("price", Type.DECIMAL);
+        type.createProperty("name", Type.STRING);
+        type.createProperty("day", Type.DATE);
+        type.createProperty("tags", Type.LIST);
+      }
+      database.getSchema().buildDocumentType().withName("special").withTotalBuckets(2).create().addSuperType(item);
+      for (int i = 0; i < ROWS; i++)
+        for (final String type : i % 10 == 0 ? new String[] { "item", "one", "special" } : new String[] { "item", "one" })
+          database.newDocument(type).set("n", i).set("k", i % 7).set("price", i % 11 == 0 ? null : BigDecimal.valueOf(i % 1000, 2))
+              .set("name", "name-" + i % 500).set("day", LocalDate.of(2020, 1, 1).plusDays(i % 900)).set("tags", List.of("a" + i % 3))
+              .save();
+    });
+  }
+
+  @Test
+  void sameRowsInTheSameOrderAsTheSequentialScan() {
+    for (final String query : List.of(//
+        "SELECT rid, n, price, name, day, tags FROM item",
+        "SELECT n FROM ONLY item",
+        "SELECT n, name FROM one",
+        "SELECT * FROM one WHERE k = 3 AND price > 2.5",
+        "SELECT sum(price), count(*), min(day) FROM one WHERE day >= DATE '2020-06-01' AND k BETWEEN 1 AND 3",
+        // conditions that the workers apply: comparisons and arithmetic over plain columns
+        "SELECT n FROM one WHERE day >= DATE '2020-01-01' + INTERVAL '1' year AND day < DATE '2022-01-01' AND price * 2 BETWEEN 1 AND 7",
+        "SELECT n, name FROM one WHERE (n > 100 OR k IN (1, 2)) AND NOT (name = 'name-7') AND price IS NOT NULL",
+        "SELECT n FROM one WHERE price IS NULL AND day - 3 > DATE '2021-01-01' AND -n < -500 AND n IS DISTINCT FROM 1100",
+        // and ones that stay on the thread of the statement
+        "SELECT n FROM one WHERE upper(name) = 'NAME-7'",
+        "SELECT n FROM one WHERE random() >= 0 AND k = 2",
+        "SELECT count(*) FROM item",
+        "SELECT k, count(*), sum(price) FROM item GROUP BY k",
+        "SELECT n, row_number() OVER (PARTITION BY k ORDER BY name), rank() OVER (ORDER BY k) FROM one WHERE n < 3000",
+        "SELECT DISTINCT ON (k) k, n, name FROM one ORDER BY k",
+        "SELECT DISTINCT name FROM one",
+        "SELECT n FROM one ORDER BY k LIMIT 20",
+        "SELECT n FROM one LIMIT 20 OFFSET 15000",
+        "SELECT a.n, b.name FROM item a JOIN one b ON a.n = b.n WHERE a.k = 2 AND b.price < 1",
+        "SELECT n FROM one WHERE n IN (SELECT n FROM item WHERE k = 1) AND k = 1",
+        "WITH w AS (SELECT n, k FROM one WHERE k < 3) SELECT k, count(*) FROM w GROUP BY k",
+        "SELECT n FROM one WHERE k = 1 UNION ALL SELECT n FROM item WHERE k = 2")) {
+      final long before = parallelScans();
+      final List<List<Object>> parallel = rows(query);
+      assertThat(parallelScans()).as("parallel scans of %s", query).isGreaterThan(before);
+
+      final long after = parallelScans();
+      assertThat(sequential(query)).as(query).isNotEmpty().isEqualTo(parallel);
+      assertThat(parallelScans()).as("with the setting off: %s", query).isEqualTo(after);
+    }
+    assertNoWorkerLeft();
+  }
+
+  @Test
+  void aStatementThatStopsEarlyLeavesNoWorker() {
+    // a sequential scan left in part read gives its read-ahead back only when it is collected, so only parallel scans run here
+    final long reserved = ScanReadAheadBudget.getReservedBytes();
+    for (int i = 0; i < 20; i++) {
+      final long before = parallelScans();
+      assertThat(rows("SELECT n FROM one LIMIT 3")).hasSize(3);
+      assertThat(rows("SELECT (SELECT n FROM item LIMIT 1)")).hasSize(1);
+      assertThat(parallelScans()).isEqualTo(before + 2);
+    }
+    assertNoWorkerLeft();
+    await().untilAsserted(() -> assertThat(ScanReadAheadBudget.getReservedBytes()).isLessThanOrEqualTo(reserved));
+  }
+
+  @Test
+  void changesOfTheOpenTransactionAreSeen() {
+    database.begin();
+    try {
+      database.newDocument("one").set("n", -1).set("k", 0).save();
+      final long before = parallelScans();
+      assertThat(rows("SELECT n FROM one WHERE n < 0")).containsExactly(List.of(-1));
+      assertThat(parallelScans()).isEqualTo(before);
+    } finally {
+      database.rollback();
+    }
+  }
+
+  @Test
+  void anErrorOfARowIsTheSameAsInASequentialScan() {
+    final String query = "SELECT n FROM one WHERE 100 / (n - 15000) > 0";
+    final long before = parallelScans();
+    final PostgreSQLEvaluationException parallel = catchThrowableOfType(PostgreSQLEvaluationException.class, () -> rows(query));
+    assertThat(parallelScans()).isGreaterThan(before);
+    assertThat(parallel.getSqlState()).isEqualTo("22012");
+    database.getConfiguration().setValue(GlobalConfiguration.QUERY_PARALLEL_SCAN, false);
+    assertThat(catchThrowableOfType(PostgreSQLEvaluationException.class, () -> rows(query)).getSqlState()).isEqualTo("22012");
+    database.getConfiguration().setValue(GlobalConfiguration.QUERY_PARALLEL_SCAN, true);
+    // a row past the LIMIT, which workers may have read already, raises nothing
+    assertThat(rows("SELECT 100 / (n - 15000) FROM one LIMIT 5")).hasSize(5);
+    assertNoWorkerLeft();
+  }
+
+  @Test
+  void aConditionThatFailsInAWorkerFailsAsInASequentialScan() {
+    // the arithmetic of the condition is pure: a worker evaluates it, and leaves the row that fails to the thread of the statement
+    final String query = "SELECT n FROM one WHERE n / (k - k) = 1 AND n > 10";
+    assertThat(catchThrowableOfType(PostgreSQLEvaluationException.class, () -> rows(query)).getSqlState()).isEqualTo("22012");
+    assertThat(rows("SELECT n FROM one WHERE 100 / (n - 15000) < 0 LIMIT 5")).hasSize(5);
+    assertNoWorkerLeft();
+  }
+
+  @Test
+  void aConditionIsPureOnlyWhenEveryOperationOfItIs() {
+    assertThat(condition("day >= DATE '2021-01-01' AND day < DATE '2021-01-01' + INTERVAL '1' year AND price BETWEEN 1 AND 7")
+        .isPure()).isTrue();
+    assertThat(condition("n > 1 OR NOT (name = 'x') OR price IS NULL OR k IN (1, 2) OR n * 2 + 1 = k").isPure()).isTrue();
+    for (final String impure : List.of("upper(name) = 'X'", "n > 1 AND random() > 0", "name LIKE 'n%'", "name ~ 'n.*'"))
+      assertThat(condition(impure).isPure()).as(impure).isFalse();
+  }
+
+  private Evaluable condition(final String where) {
+    final SelectPlan plan = (SelectPlan) new SelectPlanner(database, Parameters.NONE).planQuery(
+        StatementParser.parse("SELECT count(*) FROM one WHERE " + where));
+    return ((TableSource) plan.source()).scanFilter();
+  }
+
+  @Test
+  void aCorrelatedSubqueryStartsNoWorkersForEachOuterRow() {
+    final long before = parallelScans();
+    final String query = "SELECT n, (SELECT count(*) FROM item i WHERE i.n < o.k) FROM one o WHERE o.n < 30";
+    final List<List<Object>> parallel = rows(query);
+    // the scan of the outer table only
+    assertThat(parallelScans()).isEqualTo(before + 1);
+    assertThat(sequential(query)).isEqualTo(parallel);
+  }
+
+  @Test
+  void aReadListenerKeepsTheScanSequential() {
+    final Thread caller = Thread.currentThread();
+    final List<Thread> others = new ArrayList<>();
+    final AfterRecordReadListener listener = record -> {
+      if (Thread.currentThread() != caller)
+        others.add(Thread.currentThread());
+      return record;
+    };
+    database.getEvents().registerListener(listener);
+    try {
+      final long before = parallelScans();
+      assertThat(rows("SELECT n FROM one")).hasSize(ROWS);
+      assertThat(parallelScans()).isEqualTo(before);
+      assertThat(others).isEmpty();
+    } finally {
+      database.getEvents().unregisterListener(listener);
+    }
+  }
+
+  private long parallelScans() {
+    return ((PostgreSQLQueryEngine) ((DatabaseInternal) database).getQueryEngine("postgresql")).parallelScans();
+  }
+
+  private List<List<Object>> sequential(final String query) {
+    database.getConfiguration().setValue(GlobalConfiguration.QUERY_PARALLEL_SCAN, false);
+    try {
+      return rows(query);
+    } finally {
+      database.getConfiguration().setValue(GlobalConfiguration.QUERY_PARALLEL_SCAN, true);
+    }
+  }
+
+  private List<List<Object>> rows(final String query) {
+    final List<List<Object>> rows = new ArrayList<>();
+    try (final ResultSet result = database.query("postgresql", query)) {
+      while (result.hasNext()) {
+        final Result row = result.next();
+        final List<Object> values = new ArrayList<>();
+        for (final PostgreSQLResultSet.Column column : ((PostgreSQLResultSet) result).columns())
+          values.add(row.getProperty(column.name()));
+        rows.add(values);
+      }
+    }
+    return rows;
+  }
+
+  private static void assertNoWorkerLeft() {
+    final ThreadPoolExecutor pool = (ThreadPoolExecutor) ParallelScanProducerPool.getInstance().getExecutorService();
+    await().untilAsserted(() -> {
+      assertThat(pool.getActiveCount()).isZero();
+      assertThat(pool.getQueue()).isEmpty();
+    });
+  }
+}

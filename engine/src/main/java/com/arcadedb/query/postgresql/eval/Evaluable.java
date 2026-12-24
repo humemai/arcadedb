@@ -45,6 +45,14 @@ public interface Evaluable {
     return false;
   }
 
+  /**
+   * True when {@link #eval} reads nothing but the row and what it was built with, keeps no state, depends on nothing of the thread
+   * that runs it, and so may run on several threads at once (fork issue #695). False unless an operation says so.
+   */
+  default boolean isPure() {
+    return false;
+  }
+
   /** One row to value function. */
   @FunctionalInterface
   interface RowFunction {
@@ -87,6 +95,11 @@ public interface Evaluable {
     public boolean isConstant() {
       return true;
     }
+
+    @Override
+    public boolean isPure() {
+      return true;
+    }
   }
 
   /** A value read from a column of the row: {@code row[index]}. */
@@ -98,6 +111,11 @@ public interface Evaluable {
     @Override
     public Object eval(final Object[] row) {
       return row[index];
+    }
+
+    @Override
+    public boolean isPure() {
+      return true;
     }
   }
 
@@ -123,6 +141,11 @@ public interface Evaluable {
     public boolean isConstant() {
       return left.isConstant() && right.isConstant();
     }
+
+    @Override
+    public boolean isPure() {
+      return left.isPure() && right.isPure();
+    }
   }
 
   /** {@code left OR right}, with the three-valued logic; a true {@code left} needs no {@code right}. */
@@ -144,6 +167,11 @@ public interface Evaluable {
     public boolean isConstant() {
       return left.isConstant() && right.isConstant();
     }
+
+    @Override
+    public boolean isPure() {
+      return left.isPure() && right.isPure();
+    }
   }
 
   /** {@code NOT condition}, with the three-valued logic. */
@@ -161,6 +189,11 @@ public interface Evaluable {
     @Override
     public boolean isConstant() {
       return condition.isConstant();
+    }
+
+    @Override
+    public boolean isPure() {
+      return condition.isPure();
     }
   }
 
@@ -194,6 +227,14 @@ public interface Evaluable {
           return false;
       return true;
     }
+
+    @Override
+    public boolean isPure() {
+      for (final Evaluable term : terms)
+        if (!term.isPure())
+          return false;
+      return true;
+    }
   }
 
   /**
@@ -204,6 +245,7 @@ public interface Evaluable {
     private final String      typeName;
     private final boolean     constant;
     private final RowFunction function;
+    private final boolean     pure;
 
     public Node(final PgType type, final RowFunction function, final Evaluable... inputs) {
       this(type, type.typeName(), function, inputs);
@@ -211,6 +253,22 @@ public interface Evaluable {
 
     /** A node whose type name says more than its type: an array, whose name carries the element type ({@code _int4}). */
     public Node(final PgType type, final String typeName, final RowFunction function, final Evaluable... inputs) {
+      this(type, typeName, function, false, inputs);
+    }
+
+    /**
+     * A node whose function is pure ({@link Evaluable#isPure()}) when its inputs are: it calls them and otherwise reads only values
+     * that never change.
+     */
+    static Node pure(final PgType type, final RowFunction function, final Evaluable... inputs) {
+      boolean allPure = true;
+      for (final Evaluable input : inputs)
+        allPure &= input.isPure();
+      return new Node(type, type.typeName(), function, allPure, inputs);
+    }
+
+    private Node(final PgType type, final String typeName, final RowFunction function, final boolean pure, final Evaluable[] inputs) {
+      this.pure = pure;
       this.type = type;
       this.typeName = typeName;
       this.function = function;
@@ -238,6 +296,11 @@ public interface Evaluable {
     @Override
     public boolean isConstant() {
       return constant;
+    }
+
+    @Override
+    public boolean isPure() {
+      return pure;
     }
   }
 }

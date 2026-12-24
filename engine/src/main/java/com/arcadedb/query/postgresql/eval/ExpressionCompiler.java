@@ -606,9 +606,12 @@ public final class ExpressionCompiler {
     if (from.isString() && target.isString())
       return expression;
     if (from.isNumber() && target.isNumber() && rank(from) < rank(target))
-      return new Evaluable.Node(target, row -> Numbers.widen(expression.eval(row), target), expression);
+      return Evaluable.Node.pure(target, row -> Numbers.widen(expression.eval(row), target), expression);
     if (from == PgType.DATE && target == PgType.TIMESTAMP || target == PgType.TIMESTAMPTZ && from.isDateTime())
-      return new Evaluable.Node(target, row -> Casts.cast(expression.eval(row), from, target, null), expression);
+      // a timestamptz is read in the time zone of the session, which only the thread of the statement knows
+      return target == PgType.TIMESTAMPTZ
+          ? new Evaluable.Node(target, row -> Casts.cast(expression.eval(row), from, target, null), expression)
+          : Evaluable.Node.pure(target, row -> Casts.cast(expression.eval(row), from, target, null), expression);
     return null;
   }
 
@@ -728,7 +731,7 @@ public final class ExpressionCompiler {
             (value, unused) -> ((PgInterval) value).opposite());
       if (!type.isNumber())
         throw PostgreSQLEvaluationException.noOperator("-", type);
-      return new Evaluable.Node(type, row -> {
+      return Evaluable.Node.pure(type, row -> {
         final Object value = operand.eval(row);
         return value == null ? null : Numbers.negate(type, value);
       }, operand);
@@ -1017,14 +1020,14 @@ public final class ExpressionCompiler {
     if (operator == Expression.BinaryOperator.IS_DISTINCT_FROM || operator == Expression.BinaryOperator.IS_NOT_DISTINCT_FROM) {
       // two NULLs are the same, a NULL and a value are not, and the answer is never NULL
       final boolean wantSame = operator == Expression.BinaryOperator.IS_NOT_DISTINCT_FROM;
-      return new Evaluable.Node(PgType.BOOL, row -> {
+      return Evaluable.Node.pure(PgType.BOOL, row -> {
         final Object x = l.eval(row);
         final Object y = r.eval(row);
         final boolean same = x == null || y == null ? x == null && y == null : Comparison.compare(type, x, y) == 0;
         return same == wantSame;
       }, l, r);
     }
-    return new Evaluable.Node(PgType.BOOL, row -> {
+    return Evaluable.Node.pure(PgType.BOOL, row -> {
       final Object x = l.eval(row);
       if (x == null)
         return null;
@@ -1997,20 +2000,20 @@ public final class ExpressionCompiler {
     final Evaluable x = l;
     final Evaluable y = r;
     if ((plus || minus) && a == PgType.DATE && (b == PgType.INT2 || b == PgType.INT4))
-      return new Evaluable.Node(PgType.DATE, row -> {
+      return Evaluable.Node.pure(PgType.DATE, row -> {
         final Object date = x.eval(row);
         final Object days = y.eval(row);
         return date == null || days == null ? null : shift((LocalDate) date, minus ? -((Number) days).longValue()
             : ((Number) days).longValue());
       }, x, y);
     if (plus && (a == PgType.INT2 || a == PgType.INT4) && b == PgType.DATE)
-      return new Evaluable.Node(PgType.DATE, row -> {
+      return Evaluable.Node.pure(PgType.DATE, row -> {
         final Object days = x.eval(row);
         final Object date = y.eval(row);
         return date == null || days == null ? null : shift((LocalDate) date, ((Number) days).longValue());
       }, x, y);
     if (minus && a == PgType.DATE && b == PgType.DATE)
-      return new Evaluable.Node(PgType.INT4, row -> {
+      return Evaluable.Node.pure(PgType.INT4, row -> {
         final Object first = x.eval(row);
         final Object second = y.eval(row);
         if (first == null || second == null)
@@ -2158,7 +2161,7 @@ public final class ExpressionCompiler {
     final PgType type = common;
     final Evaluable x = implicit(left, type);
     final Evaluable y = implicit(right, type);
-    return new Evaluable.Node(type, row -> {
+    return Evaluable.Node.pure(type, row -> {
       final Object p = x.eval(row);
       if (p == null)
         return null;
@@ -2181,7 +2184,7 @@ public final class ExpressionCompiler {
   private Evaluable isNull(final Expression.IsNull e) {
     final Evaluable operand = compile(e.operand());
     final boolean negated = e.negated();
-    return new Evaluable.Node(PgType.BOOL, row -> (operand.eval(row) == null) != negated, operand);
+    return Evaluable.Node.pure(PgType.BOOL, row -> (operand.eval(row) == null) != negated, operand);
   }
 
   private Evaluable orChain(final List<Evaluable> comparisons) {
@@ -2189,7 +2192,7 @@ public final class ExpressionCompiler {
     for (int i = 1; i < comparisons.size(); i++) {
       final Evaluable a = result;
       final Evaluable b = comparisons.get(i);
-      result = new Evaluable.Node(PgType.BOOL, row -> {
+      result = Evaluable.Node.pure(PgType.BOOL, row -> {
         final Boolean x = (Boolean) a.eval(row);
         if (Boolean.TRUE.equals(x))
           return x;
