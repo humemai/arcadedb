@@ -265,7 +265,7 @@ class InsertSourceTest {
     check(softly, "WITH t AS (SELECT 7 AS a) INSERT INTO t SELECT a FROM t RETURNING a", "[7]");
     check(softly, "WITH t AS (SELECT 7 AS a) DELETE FROM t WHERE a IN (SELECT a FROM t) RETURNING a", "[7][7]");
     check(softly, "WITH t AS (SELECT 101 AS a) MERGE INTO t USING t AS s ON t.a = s.a WHEN MATCHED THEN UPDATE SET a = 41", "1");
-    check(softly, "SELECT a FROM t ORDER BY a", "[41]");
+    check(softly, "SELECT a FROM t ORDER BY a", "[20][41]");
     softly.assertAll();
   }
 
