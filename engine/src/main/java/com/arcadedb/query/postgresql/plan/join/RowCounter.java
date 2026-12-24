@@ -48,6 +48,14 @@ public final class RowCounter {
     limit = rows + more;
   }
 
+  public boolean isLimited() {
+    return limit != Long.MAX_VALUE;
+  }
+
+  public void add(final long more) {
+    rows += more;
+  }
+
   public void unlimited() {
     limit = Long.MAX_VALUE;
   }

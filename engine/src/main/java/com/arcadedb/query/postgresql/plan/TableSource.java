@@ -33,6 +33,7 @@ import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.Dictionary;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.Edge;
@@ -53,6 +54,7 @@ import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.postgresql.plan.join.BuildMemory;
 import com.arcadedb.query.postgresql.plan.join.RowCounter;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
+import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.ParallelRecordScan;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.schema.DocumentType;
@@ -453,8 +455,10 @@ public final class TableSource implements RelationSource {
   private Iterator<Document> readByRange(final boolean kept) {
     final TypeIndex index = rangeIndex(range.column());
     final IndexRange.Rids found = index == null ? null : range.records(index, (long) (rows() * IndexRange.MAX_SHARE * 2));
-    if (found == null)
-      return null;
+    return found == null ? null : recordsOf(found, kept);
+  }
+
+  private Iterator<Document> recordsOf(final IndexRange.Rids found, final boolean kept) {
     final List<Integer> buckets = table.documentType().getBucketIds(!only);
     return new Iterator<>() {
       private Iterator<Record> records = Collections.emptyIterator();
@@ -846,15 +850,34 @@ public final class TableSource implements RelationSource {
 
   @Override
   public Iterator<Object[]> open() {
+    return open(null);
+  }
+
+  /** {@link #open()}, or {@code null} when the workers of a parallel scan put the rows into {@code parts}, which can be {@code null}. */
+  Iterator<Object[]> open(final PartialGroups parts) {
     if (scanFilter != null && scanFilter.isNeverTrue())
       return Collections.emptyIterator();
     Iterator<Document> records = null;
     if (mayScanInParallel()) {
       openedBefore = true;
-      if (range != null)
+      final long readTimeout = ((DatabaseInternal) database).getReadTimeout();
+      final long started = System.currentTimeMillis();
+      boolean grouped = false;
+      if (parts != null && mayGroupInParallel()) {
+        final IndexRange.Rids few = range == null ? null : fewRecords();
+        if (few != null)
+          records = recordsOf(few, false);
+        else if (groupInParallel(parts, readTimeout > 0 ? started + readTimeout : 0))
+          return null;
+        else
+          grouped = true;
+      }
+      if (range != null && records == null)
         records = readByRange(false);
       if (records == null) {
-        final Iterator<Object[]> parallel = scanInParallel();
+        // the workers that gave up have used a part of the time
+        final Iterator<Object[]> parallel = scanInParallel(
+            grouped && readTimeout > 0 ? Math.max(1, started + readTimeout - System.currentTimeMillis()) : readTimeout);
         if (parallel != null)
           return parallel;
         records = typeRecords();
@@ -892,59 +915,12 @@ public final class TableSource implements RelationSource {
    * thread, a small type), and when a read event could run, which is not to run on a worker nor for a row nobody asks for. The
    * workers load the records and deserialize their properties, and drop the records that a pure condition on plain values rejects.
    * Everything that depends on the statement or its session, and every error, stays on this thread.
+   *
+   * @param readTimeout in milliseconds, 0 for none
    */
-  private Iterator<Object[]> scanInParallel() {
-    final boolean filtersOnWorkers = scanFilter != null && scanFilter.isPure() && IntStream.of(filterColumns).allMatch(this::isPlainValue);
-    // with no column to read, handing the records over costs more than reading them
-    if (Thread.currentThread().isInterrupted() || scanFilter == null && rowSet.columns.length == 0)
-      return null;
-    for (final Bucket bucket : table.documentType().getBuckets(!only))
-      if (bucket.getFileId() <= 0 || hasReadListeners(bucket))
-        return null;
-
-    // a worker reads what the filter needs first, and the rest of the row only for a record that it keeps
-    final int[] first = properties(scanFilter == null ? rowSet : filterSet, filtersOnWorkers || scanFilter == null ? null : restSet);
-    final int[] rest = filtersOnWorkers ? properties(restSet, null) : null;
-    // rows of plain values are made whole by the workers: neither their conversion nor their record is left for this thread
-    final int[] converted = filtersOnWorkers ? restSet.columns : rowSet.columns;
-    final boolean whole = (filtersOnWorkers || scanFilter == null) && IntStream.of(converted).allMatch(this::isPlainValue);
-    final long readTimeout = ((DatabaseInternal) database).getReadTimeout();
-    final long deadline = readTimeout > 0 ? System.currentTimeMillis() + readTimeout : 0;
-    final BasicCommandContext context = new BasicCommandContext();
-    context.setDatabase((DatabaseInternal) database);
-    final ParallelRecordScan scan = ParallelRecordScan.plan(context, table.name(), !only, () -> {
-      // one for each unit of the scan: none of them is thread safe
-      final ColumnSet firstSet = new ColumnSet(first);
-      final ColumnSet otherSet = filtersOnWorkers ? new ColumnSet(rest) : null;
-      final Object[] tried = filtersOnWorkers ? new Object[types.length] : null;
-      return (read, workerContext) -> {
-        final Document record = (Document) read;
-        final Object[] values = new Object[types.length];
-        if (!deserialize(record, firstSet, values))
-          return new ScannedRow(record, null);
-        if (filtersOnWorkers) {
-          // an interrupted worker hands every record on, so that the hand-off stops it; and past the read timeout too, so that the
-          // consumer is reached, which checks it
-          if (Thread.currentThread().isInterrupted() || deadline > 0 && System.currentTimeMillis() > deadline
-              || !convertPlain(filterColumns, values, tried))
-            return new ScannedRow(record, null);
-          final Boolean passes = passes(tried);
-          if (Boolean.FALSE.equals(passes))
-            return null;
-          if (passes == null || !deserialize(record, otherSet, values))
-            return new ScannedRow(record, null);
-          if (whole)
-            for (final int filtered : filterColumns)
-              values[filtered] = tried[filtered];
-        }
-        if (!whole)
-          return new ScannedRow(record, values);
-        if (!convertPlain(converted, values, values))
-          return new ScannedRow(record, null);
-        keepRecordId(values, record);
-        return new ScannedRow(null, values);
-      };
-    });
+  private Iterator<Object[]> scanInParallel(final long readTimeout) {
+    final BasicCommandContext context = newContext();
+    final ParallelRecordScan scan = planParallelScan(context, readTimeout > 0 ? System.currentTimeMillis() + readTimeout : 0);
     if (scan == null)
       return null;
 
@@ -1005,6 +981,133 @@ public final class TableSource implements RelationSource {
         return result;
       }
     };
+  }
+
+  /** Whether the workers of a parallel scan can make every row that a grouping needs. */
+  private boolean mayGroupInParallel() {
+    if (rowsRead.isLimited() || !givesWholeRows())
+      return false;
+    for (final Bucket bucket : table.documentType().getBuckets(!only))
+      if (hasReadListeners(bucket))
+        return false;
+    return workers() > 1;
+  }
+
+  /** How many workers a parallel scan of the table would have, 1 for none. */
+  private int workers() {
+    return ParallelRecordScan.plannedWorkers(newContext(), table.documentType().getBucketIds(!only));
+  }
+
+  /**
+   * The records of the range when one thread reads them sooner than the workers read the whole table, {@code null} otherwise. The
+   * share of the table where the two meet falls with the workers as it does for {@code sql} (engine issue #8333). The entries are
+   * counted, not estimated: the values of a column can be spread unevenly.
+   */
+  private IndexRange.Rids fewRecords() {
+    final TypeIndex index = rangeIndex(range.column());
+    return index == null ? null : range.records(index, (long) (rows() * IndexRange.MAX_SHARE * 2 * 2 / (1 + workers())));
+  }
+
+  private boolean filtersOnWorkers() {
+    return scanFilter != null && scanFilter.isPure() && IntStream.of(filterColumns).allMatch(this::isPlainValue);
+  }
+
+  /** Whether the workers make the rows, all but those that fail there. */
+  private boolean givesWholeRows() {
+    final boolean filtersOnWorkers = filtersOnWorkers();
+    return (filtersOnWorkers || scanFilter == null) && IntStream.of(filtersOnWorkers ? restSet.columns : rowSet.columns)
+        .allMatch(this::isPlainValue);
+  }
+
+  private BasicCommandContext newContext() {
+    final BasicCommandContext context = new BasicCommandContext();
+    context.setDatabase((DatabaseInternal) database);
+    return context;
+  }
+
+  /** The scan of {@link #scanInParallel()}: of {@link ScannedRow}s. */
+  private ParallelRecordScan planParallelScan(final CommandContext context, final long deadline) {
+    // with no column to read, handing the records over costs more than reading them
+    if (Thread.currentThread().isInterrupted() || scanFilter == null && rowSet.columns.length == 0)
+      return null;
+    for (final Bucket bucket : table.documentType().getBuckets(!only))
+      if (bucket.getFileId() <= 0 || hasReadListeners(bucket))
+        return null;
+
+    final boolean filtersOnWorkers = filtersOnWorkers();
+    // a worker reads what the filter needs first, and the rest of the row only for a record that it keeps
+    final int[] first = properties(scanFilter == null ? rowSet : filterSet, filtersOnWorkers || scanFilter == null ? null : restSet);
+    final int[] rest = filtersOnWorkers ? properties(restSet, null) : null;
+    // rows of plain values are made whole by the workers: neither their conversion nor their record is left for this thread
+    final int[] converted = filtersOnWorkers ? restSet.columns : rowSet.columns;
+    final boolean whole = givesWholeRows();
+    return ParallelRecordScan.plan(context, table.name(), !only, () -> {
+      // one for each unit of the scan: none of them is thread safe
+      final ColumnSet firstSet = new ColumnSet(first);
+      final ColumnSet otherSet = filtersOnWorkers ? new ColumnSet(rest) : null;
+      final Object[] tried = filtersOnWorkers ? new Object[types.length] : null;
+      return (read, workerContext) -> {
+        final Document record = (Document) read;
+        final Object[] values = new Object[types.length];
+        if (!deserialize(record, firstSet, values))
+          return new ScannedRow(record, null);
+        if (filtersOnWorkers) {
+          // an interrupted worker hands every record on, so that the hand-off stops it; and past the read timeout too, so that the
+          // consumer is reached, which checks it
+          if (Thread.currentThread().isInterrupted() || deadline > 0 && System.currentTimeMillis() > deadline
+              || !convertPlain(filterColumns, values, tried))
+            return new ScannedRow(record, null);
+          final Boolean passes = passes(tried);
+          if (Boolean.FALSE.equals(passes))
+            return null;
+          if (passes == null || !deserialize(record, otherSet, values))
+            return new ScannedRow(record, null);
+          if (whole)
+            for (final int filtered : filterColumns)
+              values[filtered] = tried[filtered];
+        }
+        if (!whole)
+          return new ScannedRow(record, values);
+        if (!convertPlain(converted, values, values))
+          return new ScannedRow(record, null);
+        keepRecordId(values, record);
+        return new ScannedRow(null, values);
+      };
+    });
+  }
+
+  /**
+   * Lets the workers of a parallel scan group the rows as they read them, and answers false when the rows are to be read one by one:
+   * the scan is not parallel, a row can only be made on the thread of the statement, or the workers gave up.
+   */
+  private boolean groupInParallel(final PartialGroups parts, final long deadline) {
+    final BasicCommandContext context = newContext();
+    final ParallelRecordScan scan = planParallelScan(context, deadline);
+    if (scan == null)
+      return false;
+    final Runnable check = () -> {
+      if (deadline > 0 && System.currentTimeMillis() > deadline)
+        throw new TimeoutException("Timeout on iteration");
+      if (Thread.currentThread().isInterrupted())
+        throw new CommandExecutionException("Scan of type '" + table.name() + "' interrupted");
+    };
+    final long rows;
+    try {
+      scan.aggregate(context, workerContext -> parts.newWorker(), (worker, row, position, workerContext) -> {
+        final ScannedRow scanned = (ScannedRow) row;
+        if (scanned.record != null)
+          throw parts.giveUp();
+        worker.add((int) (position >>> 32), scanned.values);
+      }, check);
+      rows = parts.finish();
+    } catch (final PartialGroups.GivenUp e) {
+      check.run();
+      return false;
+    }
+    rowsRead.add(rows);
+    columnsRead += rows * (scanFilter == null ? rowSet.columns.length : filterSet.columns.length + restSet.columns.length);
+    scans.addGrouped();
+    return true;
   }
 
   /**
