@@ -405,16 +405,17 @@ public class SelectPlanner {
   /** The rows of one table of the {@code FROM} clause, read by a scan until the {@code WHERE} clause picks an index. */
   protected TableSource planTable(final TableReference.Table reference) {
     final List<Name> name = reference.name();
-    final Table table = name.size() == 1 ? catalog.table(identifier(name.get(0)))
+    final Table named = name.size() == 1 ? catalog.table(identifier(name.get(0)))
         : catalog.table(identifier(name.get(0)), identifier(name.get(1)));
+    final Table table = reads.targets.contains(reference) ? named.withContentColumn() : named;
     // before any of its columns is looked up, and any of its rows: an index finds no row without reading one (fork issue #361)
     SecurityHelper.requireReadOfTable((DatabaseInternal) database, table.documentType(), !reference.only(),
         name.get(name.size() - 1).value());
     reads.tables.add(table.name());
     final String relation = reference.alias() != null ? reference.alias().value() : table.name();
     final TableSource source = new TableSource(database, table, relation, reference.only(), reads.rowsRead);
-    final TableSource named = namedColumns == null ? source : source.withColumnNames(namedColumns);
-    return scans == null ? named : named.withScans(scans);
+    final TableSource narrow = namedColumns == null ? source : source.withColumnNames(namedColumns);
+    return scans == null ? narrow : narrow.withScans(scans);
   }
 
   /** The column names of the query being planned, {@code null} when its tables read every column (fork issue #90). */

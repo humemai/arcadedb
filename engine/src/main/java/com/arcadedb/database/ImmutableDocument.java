@@ -213,6 +213,12 @@ public class ImmutableDocument extends BaseDocument {
     return content.size();
   }
 
+  @Override
+  public Long contentFingerprint() {
+    checkForLazyLoading();
+    return super.contentFingerprint();
+  }
+
   /**
    * Records the version of the page the content of this record was read from. Only for content read whole from the
    * record's own page (not through a placeholder, not a multi-page record), which is the page {@link #modify()} pins.

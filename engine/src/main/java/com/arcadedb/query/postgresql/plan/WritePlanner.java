@@ -26,7 +26,9 @@ import com.arcadedb.database.ImmutableDocument;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
+import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.DuplicatedKeyException;
+import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.MutableEdge;
 import com.arcadedb.graph.Vertex;
@@ -43,6 +45,7 @@ import com.arcadedb.query.postgresql.ast.MergeStatement;
 import com.arcadedb.query.postgresql.ast.Name;
 import com.arcadedb.query.postgresql.ast.SelectItem;
 import com.arcadedb.query.postgresql.ast.SelectStatement;
+import com.arcadedb.query.postgresql.ast.SourcePosition;
 import com.arcadedb.query.postgresql.ast.TableReference;
 import com.arcadedb.query.postgresql.ast.TypeName;
 import com.arcadedb.query.postgresql.ast.UpdateStatement;
@@ -145,7 +148,7 @@ public final class WritePlanner {
   }
 
   /**
-   * The memory of the rows that an {@code UPDATE} or a {@code DELETE} keeps until it has found the last of them and begins to write
+   * The memory of the rows that an {@code UPDATE}, a {@code DELETE}, or a {@code MERGE} keeps until it has found the last of them and begins to write
    * (fork issue #715). The records themselves are kept, not their ids: a record knows when it was read, so a value that was
    * computed from it is not written over what another transaction committed since.
    */
@@ -153,7 +156,7 @@ public final class WritePlanner {
     /** An estimate of a record without its content, and of the entry that holds it. */
     private static final long RECORD_BYTES = 200;
 
-    private final BuildMemory memory = BuildMemory.ofAnswer(BuildMemory.configuredCapBytes(), "an UPDATE or a DELETE",
+    private final BuildMemory memory = BuildMemory.ofAnswer(BuildMemory.configuredCapBytes(), "an UPDATE, a DELETE, or a MERGE",
         "every row that it changes is kept in memory until the last one is found; change the rows in parts, with a condition on a "
             + "key, or raise the cap with the JVM property " + BuildMemory.CAP_PROPERTY + " (MiB)");
 
@@ -995,6 +998,7 @@ public final class WritePlanner {
             new Name(position, "__set" + (items.size() - 1), true)));
       }
     }
+    items.add(contentItem(position, relation));
     final List<TableReference> from = new ArrayList<>();
     from.add(update.table());
     from.addAll(update.from());
@@ -1023,7 +1027,7 @@ public final class WritePlanner {
       steps.add("RETURNING " + returning.columns().size() + " column(s)");
 
     return new WritePlan(steps, returning.present() ? returning.columns() : List.of(), db -> {
-      final Map<RID, Object[]> chosen = new LinkedHashMap<>();
+      final Map<RID, Match> chosen = new LinkedHashMap<>();
       final MatchedRows kept = new MatchedRows();
       final List<Object[]> returned = new ArrayList<>();
       final List<String> keys = PostgreSQLResultSet.uniqueKeys(selectPlan.columns());
@@ -1042,18 +1046,20 @@ public final class WritePlanner {
           int slot = 1;
           for (int i = 0; i < set.length; i++)
             set[i] = defaults.get(i) ? DEFAULT : Assignments.convert(result.getProperty(keys.get(slot++)), types[i], columns.get(i));
-          chosen.put(rid, kept.keep(set));
+          final Document record = asRead(db, rid, result.getProperty(keys.get(slot)));
+          kept.keep(record, set);
+          chosen.put(rid, new Match(record, set));
         }
       }
       if (!linkKeys.isEmpty()) {
         final List<LinkKeys.Change> changes = new ArrayList<>();
-        for (final Map.Entry<RID, Object[]> match : chosen.entrySet())
-          addKeyChanges(changes, db, table, db.lookupByRID(match.getKey(), true).asDocument(), columns, match.getValue());
+        for (final Match match : chosen.values())
+          addKeyChanges(changes, db, table, match.record(), columns, match.values());
         linkKeys.beforeUpdate(db, changes);
       }
-      for (final Map.Entry<RID, Object[]> match : chosen.entrySet()) {
-        final MutableDocument record = db.lookupByRID(match.getKey(), true).asDocument().modify();
-        final Set<String> changed = applySet(db, table, record, columns, match.getValue());
+      for (final Match match : chosen.values()) {
+        final MutableDocument record = match.record().modify();
+        final Set<String> changed = applySet(db, table, record, columns, match.values());
         requireValues(table, record);
         record.validate();
         checkUnique(db, record, changed);
@@ -1292,7 +1298,8 @@ public final class WritePlanner {
     final TableSource shape = new TableSource(database, table, relation, false);
     final Returning returning = returningOfTarget(delete.returning(), shape, "DELETE ... USING");
     final List<SelectItem> items = List.of(new SelectItem.Projection(position, new Expression.ColumnRef(position,
-        List.of(new Name(position, relation, true)), new Name(position, identity.name(), true)), new Name(position, "__rid", true)));
+        List.of(new Name(position, relation, true)), new Name(position, identity.name(), true)), new Name(position, "__rid", true)),
+        contentItem(position, relation));
     final List<TableReference> from = new ArrayList<>();
     from.add(delete.table());
     from.addAll(delete.using());
@@ -1310,16 +1317,17 @@ public final class WritePlanner {
       final Map<RID, Document> matched = new LinkedHashMap<>();
       final MatchedRows kept = new MatchedRows();
       final List<Object[]> returned = new ArrayList<>();
-      final String key = PostgreSQLResultSet.uniqueKeys(selectPlan.columns()).get(0);
+      final List<String> keys = PostgreSQLResultSet.uniqueKeys(selectPlan.columns());
       try (final ResultSet resultSet = selectPlan.execute(db)) {
         while (resultSet.hasNext()) {
-          final Object id = resultSet.next().getProperty(key);
+          final Result result = resultSet.next();
+          final Object id = result.getProperty(keys.get(0));
           if (id == null)
             continue;
           final RID rid = new RID(id.toString());
           if (matched.containsKey(rid))
             continue;
-          final Document record = db.lookupByRID(rid, true).asDocument();
+          final Document record = asRead(db, rid, result.getProperty(keys.get(1)));
           if (changes != null && changes.insertedBefore(record))
             continue;
           if (changes != null)
@@ -1348,6 +1356,33 @@ public final class WritePlanner {
     });
   }
 
+  /** The output that holds the fingerprint of the row of the target, see {@link #asRead}. */
+  private static SelectItem contentItem(final SourcePosition position, final String relation) {
+    return new SelectItem.Projection(position, new Expression.ColumnRef(position, List.of(new Name(position, relation, true)),
+        new Name(position, Column.CONTENT, true)), new Name(position, "__content", true));
+  }
+
+  /**
+   * The record of a row that a join gives, for the write that follows. The join read it earlier, and other transactions may have
+   * committed since: what the statement computes from the row must not be written over their change (fork issue #747). A record
+   * that changed since, or is gone, is a conflict ({@code 40001}), as it is for an {@code UPDATE} of one table. The record knows
+   * when it was read, so a change after this is noticed when it is written.
+   *
+   * @param content the fingerprint of the record that the join read, {@code null} for a record that this transaction has made and not stored
+   */
+  private static Document asRead(final Database db, final RID rid, final Object content) {
+    final Document record;
+    try {
+      record = db.lookupByRID(rid, true).asDocument();
+    } catch (final RecordNotFoundException e) {
+      throw new ConcurrentModificationException("The row " + rid + " was deleted by another transaction while the statement ran");
+    }
+    final Long now = Column.contentOf(record);
+    if (content != null && now != null && now.longValue() != ((Number) content).longValue())
+      throw new ConcurrentModificationException("The row " + rid + " was changed by another transaction while the statement ran");
+    return record;
+  }
+
   // ------------------------------------------------------------------------------------------------ MERGE
 
   /**
@@ -1373,7 +1408,7 @@ public final class WritePlanner {
    * planned without the target reads it, and PostgreSQL refuses that with 42P10.
    */
   private void rejectTargetInFrom(final List<TableReference> items, final String relation,
-      final com.arcadedb.query.postgresql.ast.SourcePosition position) {
+      final SourcePosition position) {
     boolean reads = false;
     final ArrayDeque<TableReference> pending = new ArrayDeque<>(items);
     while (!pending.isEmpty()) {
@@ -1399,7 +1434,7 @@ public final class WritePlanner {
   }
 
   /** The names of the columns of a source, from planning {@code SELECT * FROM source}. */
-  private Set<String> columnsOf(final TableReference source, final com.arcadedb.query.postgresql.ast.SourcePosition position) {
+  private Set<String> columnsOf(final TableReference source, final SourcePosition position) {
     final SelectPlan plan = selectPlanner.plan(new SelectStatement(position, false, List.of(),
         List.of(new SelectItem.Star(position, List.of())), List.of(source), null, List.of(), null, List.of(), null, null));
     final Set<String> names = new HashSet<>();
@@ -1473,8 +1508,10 @@ public final class WritePlanner {
         new Name(position, identity.name(), true));
     final List<SelectItem> joinedItems = new ArrayList<>();
     final List<SelectItem> orphanItems = new ArrayList<>();
-    joinedItems.add(new SelectItem.Projection(position, rid, new Name(position, "__rid", true)));
-    orphanItems.add(new SelectItem.Projection(position, rid, new Name(position, "__rid", true)));
+    for (final List<SelectItem> items : List.of(joinedItems, orphanItems)) {
+      items.add(new SelectItem.Projection(position, rid, new Name(position, "__rid", true)));
+      items.add(contentItem(position, relation));
+    }
 
     final List<Branch> branches = new ArrayList<>();
     boolean joined = false;
@@ -1605,15 +1642,15 @@ public final class WritePlanner {
 
     return new WritePlan(steps, List.of(), db -> {
       // every row is read before the first change, so the clauses see the table and the source as the statement found them
-      final List<Object[]> joinedRows = readRows(db, readJoined);
-      final List<Object[]> orphanRows = readRows(db, readOrphans);
+      final MatchedRows kept = new MatchedRows();
+      final List<Object[]> joinedRows = readRows(db, readJoined, branches, false, kept);
+      final List<Object[]> orphanRows = readRows(db, readOrphans, branches, true, kept);
       final Set<RID> affected = new HashSet<>();
       long count = 0;
       for (final Object[] row : joinedRows)
-        count += mergeRow(db, table, branches, row, row[0] != null ? MergeStatement.Match.MATCHED
-            : MergeStatement.Match.NOT_MATCHED_BY_TARGET, affected);
+        count += mergeRow(db, table, clauseOf(branches, row, false), row, affected);
       for (final Object[] row : orphanRows)
-        count += mergeRow(db, table, branches, row, MergeStatement.Match.NOT_MATCHED_BY_SOURCE, affected);
+        count += mergeRow(db, table, clauseOf(branches, row, true), row, affected);
       return answer(db, noReturning, List.of(), count, steps);
     });
   }
@@ -1657,7 +1694,7 @@ public final class WritePlanner {
   }
 
   /** The output at {@code items.size()} that gives a value, or {@code -1} for {@code DEFAULT}. */
-  private int mergeValue(final List<SelectItem> items, final com.arcadedb.query.postgresql.ast.SourcePosition position,
+  private int mergeValue(final List<SelectItem> items, final SourcePosition position,
       final WriteValue value, final Column column, final Branch branch, final int index) {
     if (value.isDefault())
       return -1;
@@ -1677,7 +1714,19 @@ public final class WritePlanner {
     return slot;
   }
 
-  private static List<Object[]> readRows(final Database db, final SelectPlan plan) {
+  /** The first clause that fits a row, {@code null} when none does. */
+  private static Branch clauseOf(final List<Branch> branches, final Object[] row, final boolean orphan) {
+    final MergeStatement.Match match = orphan ? MergeStatement.Match.NOT_MATCHED_BY_SOURCE
+        : row[0] != null ? MergeStatement.Match.MATCHED : MergeStatement.Match.NOT_MATCHED_BY_TARGET;
+    for (final Branch branch : branches)
+      if (branch.when.match() == match && (branch.condition < 0 || Boolean.TRUE.equals(row[branch.condition])))
+        return branch;
+    return null;
+  }
+
+  /** The rows of a query of {@code MERGE} that a clause writes. The second value of a row of the table becomes its record, see {@link #asRead}. */
+  private static List<Object[]> readRows(final Database db, final SelectPlan plan, final List<Branch> branches, final boolean orphans,
+      final MatchedRows kept) {
     final List<Object[]> rows = new ArrayList<>();
     if (plan == null)
       return rows;
@@ -1688,58 +1737,60 @@ public final class WritePlanner {
         final Object[] row = new Object[keys.size()];
         for (int i = 0; i < row.length; i++)
           row[i] = result.getProperty(keys.get(i));
+        final Branch taken = clauseOf(branches, row, orphans);
+        if (taken == null || taken.when.action() instanceof MergeStatement.DoNothing)
+          continue;
+        if (row[0] != null) {
+          final Document record = asRead(db, new RID(row[0].toString()), row[1]);
+          row[1] = null;
+          kept.keep(record, row);
+          row[1] = record;
+        } else
+          kept.keep(row);
         rows.add(row);
       }
     }
     return rows;
   }
 
-  /** What the first clause that fits a row does to it; the number of records it inserted, changed, or deleted. */
-  private long mergeRow(final Database db, final Table table, final List<Branch> branches, final Object[] row,
-      final MergeStatement.Match match, final Set<RID> affected) {
-    for (final Branch branch : branches) {
-      if (branch.when.match() != match || branch.condition >= 0 && !Boolean.TRUE.equals(row[branch.condition]))
-        continue;
-      final MergeStatement.Action action = branch.when.action();
-      if (action instanceof MergeStatement.DoNothing)
-        return 0;
-      if (action instanceof MergeStatement.Insert) {
-        final Object[] values = mergeValues(branch, row);
-        final MutableDocument record = newRecord(db, table, branch.columns, values);
-        checkUnique(db, record, null);
-        record.save();
-        return 1;
-      }
-      final RID rid = new RID(row[0].toString());
-      if (!affected.add(rid))
-        throw new PostgreSQLEvaluationException("21000", "MERGE command cannot affect row a second time. Hint: Ensure that not more "
-            + "than one source row matches any one target row.");
-      final Document found = db.lookupByRID(rid, true).asDocument();
-      if (action instanceof MergeStatement.Delete) {
-        if (!linkKeys.isEmpty() && found instanceof Vertex vertex)
-          for (final Edge link : linkKeys.beforeDelete(db, Map.of(vertex.getIdentity(), vertex)))
-            link.delete();
-        if (found instanceof Edge edge)
-          edge.delete();
-        else
-          db.deleteRecord(found);
-        return 1;
-      }
-      final Object[] set = mergeValues(branch, row);
-      if (!linkKeys.isEmpty()) {
-        final List<LinkKeys.Change> keyChanges = new ArrayList<>();
-        addKeyChanges(keyChanges, db, table, found, branch.columns, set);
-        linkKeys.beforeUpdate(db, keyChanges);
-      }
-      final MutableDocument record = found.modify();
-      final Set<String> changed = applySet(db, table, record, branch.columns, set);
-      requireValues(table, record);
-      record.validate();
-      checkUnique(db, record, changed);
+  /** What the clause that a row takes does to it; the number of records it inserted, changed, or deleted. */
+  private long mergeRow(final Database db, final Table table, final Branch branch, final Object[] row, final Set<RID> affected) {
+    final MergeStatement.Action action = branch.when.action();
+    if (action instanceof MergeStatement.Insert) {
+      final Object[] values = mergeValues(branch, row);
+      final MutableDocument record = newRecord(db, table, branch.columns, values);
+      checkUnique(db, record, null);
       record.save();
       return 1;
     }
-    return 0;
+    final RID rid = new RID(row[0].toString());
+    if (!affected.add(rid))
+      throw new PostgreSQLEvaluationException("21000", "MERGE command cannot affect row a second time. Hint: Ensure that not more "
+          + "than one source row matches any one target row.");
+    final Document found = (Document) row[1];
+    if (action instanceof MergeStatement.Delete) {
+      if (!linkKeys.isEmpty() && found instanceof Vertex vertex)
+        for (final Edge link : linkKeys.beforeDelete(db, Map.of(vertex.getIdentity(), vertex)))
+          link.delete();
+      if (found instanceof Edge edge)
+        edge.delete();
+      else
+        db.deleteRecord(found);
+      return 1;
+    }
+    final Object[] set = mergeValues(branch, row);
+    if (!linkKeys.isEmpty()) {
+      final List<LinkKeys.Change> keyChanges = new ArrayList<>();
+      addKeyChanges(keyChanges, db, table, found, branch.columns, set);
+      linkKeys.beforeUpdate(db, keyChanges);
+    }
+    final MutableDocument record = found.modify();
+    final Set<String> changed = applySet(db, table, record, branch.columns, set);
+    requireValues(table, record);
+    record.validate();
+    checkUnique(db, record, changed);
+    record.save();
+    return 1;
   }
 
   private static Object[] mergeValues(final Branch branch, final Object[] row) {

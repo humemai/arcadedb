@@ -111,12 +111,16 @@ class MatchedRowsOfAWriteTest extends TestHelper {
     try {
       for (final String sql : new String[] { "UPDATE big SET id = id + 1", "DELETE FROM big WHERE id >= 0",
           "DELETE FROM big USING t WHERE big.id = t.id", "UPDATE big SET s = big.s || 'x' FROM t WHERE big.id = t.id",
+          "MERGE INTO big USING t ON big.id = t.id WHEN MATCHED THEN UPDATE SET id = big.id",
           // the records are under the limit, the rows of the answer are not
           "DELETE FROM big WHERE id < 100 RETURNING s || '1', s || '2'", "UPDATE big SET id = id WHERE id < 100 RETURNING s || '1', s || '2'",
           "UPDATE big SET id = big.id FROM t WHERE big.id = t.id AND t.id < 100 RETURNING s || '1', s || '2', s || '3'" })
         assertThatThrownBy(() -> database.transaction(() -> rows(sql)), sql)
             .isInstanceOfSatisfying(PostgreSQLEvaluationException.class, e -> assertThat(e.getSqlState()).isEqualTo("53200"));
       database.transaction(() -> assertThat(rows("DELETE FROM big WHERE id < 100")).containsExactly("100"));
+      // rows that no clause writes are not kept
+      database.transaction(() -> assertThat(rows("MERGE INTO big USING t ON big.id = t.id WHEN MATCHED AND big.s = '' THEN DELETE "
+          + "WHEN MATCHED THEN DO NOTHING")).containsExactly("0"));
       // one text for all the rows is one text in memory: 280 times 256 KB would be over the limit
       try (final ResultSet updated = database.command("postgresql", "UPDATE t SET s = $1 WHERE id < 280", text)) {
         assertThat((Object) updated.next().getProperty("count")).hasToString("280");

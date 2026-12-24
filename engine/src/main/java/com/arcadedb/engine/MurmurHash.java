@@ -20,6 +20,10 @@ package com.arcadedb.engine;
 
 import com.arcadedb.database.DatabaseFactory;
 
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
+import java.nio.ByteOrder;
+
 /**
  * Murmur hash 2.0.
  * <br>
@@ -36,6 +40,7 @@ import com.arcadedb.database.DatabaseFactory;
  * @version 1.0.2
  */
 public final class MurmurHash {
+  private static final VarHandle LONGS = MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.LITTLE_ENDIAN);
 
   /**
    * Generates 32-bit hash from byte array of the given length and
@@ -119,6 +124,38 @@ public final class MurmurHash {
    */
   public static int hash32(final String text, final int from, final int length) {
     return hash32(text.substring(from, from + length));
+  }
+
+  /**
+   * {@link #hash64(byte[], int, int)} of a part of an array, the same value as for a copy of that part. It reads eight bytes at a
+   * time, for a caller that hashes many records.
+   */
+  public static long hash64(final byte[] data, final int from, final int length, final int seed) {
+    final long m = 0xc6a4a7935bd1e995L;
+    final int r = 47;
+    long h = (seed & 0xffffffffL) ^ (length * m);
+
+    final int end = from + length;
+    int i = from;
+    for (; i <= end - Long.BYTES; i += Long.BYTES) {
+      long k = (long) LONGS.get(data, i);
+      k *= m;
+      k ^= k >>> r;
+      k *= m;
+      h ^= k;
+      h *= m;
+    }
+
+    if (i < end) {
+      for (int shift = 0; i < end; i++, shift += 8)
+        h ^= (data[i] & 0xffL) << shift;
+      h *= m;
+    }
+
+    h ^= h >>> r;
+    h *= m;
+    h ^= h >>> r;
+    return h;
   }
 
   /**

@@ -121,6 +121,11 @@ class PostgreSQLAutocommitRetryTest extends PostgreSQLSessionAgainstPostgresTest
           assertThat(together(side, simple, "UPDATE " + acct + " SET bal = bal + 1 WHERE id = 2 RETURNING bal")).as(description)
               .containsExactlyInAnyOrderElementsOf(IntStream.rangeClosed(401, 800).mapToObj(i -> "rows [" + i + "]").toList());
 
+          // the new value comes from a join, which reads the row before it is written (fork issue #747)
+          assertThat(together(side, simple, "UPDATE " + acct + " SET bal = " + acct + ".bal + more.n FROM (VALUES (2, 1)) AS more (id, n) "
+              + "WHERE more.id = " + acct + ".id")).as(description).containsOnly("count 1");
+          assertThat(one(side, simple, "SELECT bal FROM " + acct + " WHERE id = 2")).as(description).isEqualTo("rows [1200]");
+
           // inserts that take the values of a counter, which a run that is lost does not give back
           assertThat(together(side, simple, "INSERT INTO " + entry + " (note) VALUES ('x')")).as(description)
               .containsOnly("count 1");
