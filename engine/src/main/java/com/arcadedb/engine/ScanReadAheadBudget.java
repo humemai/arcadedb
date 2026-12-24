@@ -42,7 +42,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * <p>
  * The rows the producers of a parallel type scan queue for its consumer are read ahead too, and are charged here until the consumer
  * takes them (issue #15491), each one with the whole page image it keeps in the heap (issue #15315): a producer loads a batch only
- * while its scan holds less than what is left of the pool, so no scan takes all of it from the others. The producer of the unit the
+ * while its scan holds less than what is left of the pool, so one scan alone stops at about half of it. The producer of the unit the
  * consumer waits on may always queue one batch, so a full pool slows a scan down and never wedges it.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)

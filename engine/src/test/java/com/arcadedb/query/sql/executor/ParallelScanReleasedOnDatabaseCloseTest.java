@@ -25,6 +25,8 @@ import org.awaitility.Awaitility;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.concurrent.TimeUnit;
 
@@ -56,10 +58,12 @@ class ParallelScanReleasedOnDatabaseCloseTest extends TestHelper {
     GlobalConfiguration.QUERY_SCAN_READ_AHEAD_MAX_RAM.setValue(pool);
   }
 
-  @Test
+  @ParameterizedTest
+  @ValueSource(longs = { 0L, 1L })
   @Timeout(value = 120, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
-  void closingTheDatabaseReleasesTheProducersOfAScanLeftOpen() {
-    GlobalConfiguration.QUERY_SCAN_READ_AHEAD_MAX_RAM.setValue(0L);
+  void closingTheDatabaseReleasesTheProducersOfAScanLeftOpen(final long poolMegabytes) {
+    // 0: THE PRODUCERS PARK ON THEIR FULL CHANNELS. 1: ON THE FULL READ-AHEAD POOL
+    GlobalConfiguration.QUERY_SCAN_READ_AHEAD_MAX_RAM.setValue(poolMegabytes);
     database.getConfiguration().setValue(GlobalConfiguration.QUERY_PARALLEL_SCAN_PAGES_PER_UNIT, 8);
     database.getSchema().createDocumentType(TYPE_NAME);
     database.transaction(() -> {
@@ -101,6 +105,8 @@ class ParallelScanReleasedOnDatabaseCloseTest extends TestHelper {
   @Test
   @Timeout(value = 120, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
   void theWorkersReadTheirUnitsToTheEndBeforeTheConsumerGetsThere() {
+    // ROOM FOR THE WHOLE TYPE, WHATEVER THE HEAP OF THE TEST
+    GlobalConfiguration.QUERY_SCAN_READ_AHEAD_MAX_RAM.setValue(200L);
     database.getConfiguration().setValue(GlobalConfiguration.QUERY_PARALLEL_SCAN_PAGES_PER_UNIT, 8);
     database.getSchema().createDocumentType(TYPE_NAME);
     database.transaction(() -> {

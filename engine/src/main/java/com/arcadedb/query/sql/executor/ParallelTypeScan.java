@@ -97,11 +97,11 @@ final class ParallelTypeScan {
   // Small enough to keep DDL/close waits bounded, large enough to amortize the uncontended read lock to noise; and
   // batches, not single rows (#8265): one hand-off per batch instead of one per row.
   static final         int SCAN_BATCH_SIZE    = 256;
-  // Channel capacity in batches per unit: enough for the rows of a unit of the default size. The consumer drains the units in
+  // Channel capacity in batches per unit: enough for a unit of the default size, 32 pages of up to 2048 records. The consumer drains the units in
   // their order, so a worker whose channel is full waits until the consumer gets to its unit: with room for a small part of a
   // unit, every worker but one waited, and the scan was as slow as a sequential one, or slower. Not a bound of the memory: the
   // bytes of all the channels are bounded by the read-ahead pool (#15491). Without the pool these two are the only bound, and small.
-  private static final int UNIT_QUEUE_BATCHES = 128;
+  private static final int UNIT_QUEUE_BATCHES = 256;
   // The most units a type is cut in. A unit is as small as configured up to there: the workers take the units in order, so what
   // they have read ahead when the read-ahead pool is full is what the consumer needs next, not the start of a few large ranges.
   private static final int MAX_UNITS          = 16 * 1024;
@@ -730,8 +730,8 @@ final class ParallelTypeScan {
 
   /**
    * Waits until the JVM-wide read-ahead pool ({@link GlobalConfiguration#QUERY_SCAN_READ_AHEAD_MAX_RAM}) has room for a batch
-   * of this scan: a scan reads ahead while it holds less than what is left of the pool. So one alone takes half of it, two
-   * a third each, and one that its consumer reads slowly, or left open, never takes the pool from the others. Every unit has a channel of its own and the workers run ahead of the consumer, so without the pool the
+   * of this scan: a scan reads ahead while it holds less than what is left of the pool. So one alone stops at about half of it,
+   * two at about a third each, and one that its consumer reads slowly, or left open, leaves room for the others. Every unit has a channel of its own and the workers run ahead of the consumer, so without the pool the
    * rows a scan holds grew with its units, not with its workers nor the heap: a scan of wide records left open, or consumed
    * slower than it is produced, held about the whole type (#15491).
    * <p>

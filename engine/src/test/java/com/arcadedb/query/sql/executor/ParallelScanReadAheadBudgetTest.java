@@ -38,6 +38,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assumptions.assumeThat;
 
 /**
  * Regression tests for issue #15491: the rows the producers of a parallel type scan queue for its consumer are read ahead
@@ -153,7 +154,7 @@ class ParallelScanReadAheadBudgetTest extends TestHelper {
       settledLoads();
       // HALF THE POOL, AND WHAT EVERY WORKER ADDS PAST IT: THE BATCH IT LOADED AND WHAT ITS BUCKET SCAN READ AHEAD
       final long bound = poolBytes / 2 + 3L * PAYLOAD_BYTES * ParallelScanProducerPool.getInstance().getMaxParallelism();
-      assertThat(bound).as("the bound is under the whole pool, or this test proves nothing").isLessThan(poolBytes * 9 / 10);
+      assumeThat(bound).as("a machine with so many cores needs a larger pool and type to tell the two apart").isLessThan(poolBytes * 9 / 10);
       assertThat(ScanReadAheadBudget.getReservedBytes() - reservedBefore).as("bytes one open scan holds")
           .isGreaterThan(poolBytes / 4).isLessThanOrEqualTo(bound);
     }
