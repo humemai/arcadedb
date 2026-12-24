@@ -321,12 +321,13 @@ public final class WritePlanner {
 
   /** The rows of the query of a write, one at a time, so that the write counts each one before the next is made. */
   static void forEachRow(final QueryPlan plan, final Parameters parameters, final Consumer<Object[]> sink) {
-    // a sort or a DISTINCT that gives its rows one at a time writes files over its cap; where it may not, it runs as in an answer,
-    // which has no cap
+    // a sort or a DISTINCT that gives its rows one at a time writes files over its cap; where it may not, it has the cap of an answer
     if (parameters.temporaryFiles() != null && parameters.temporaryFiles().enabled())
       plan.forEachRow(null, sink);
     else
-      plan.rows(null).forEach(sink);
+      plan.rows(BuildMemory.ofAnswer(BuildMemory.configuredCapBytes(), "the query of a write",
+          "its rows are kept in memory, because arcadedb.postgresql.temporaryFileLimit is 0 or the data is encrypted; write the rows in "
+              + "parts, or raise the cap with the JVM property " + BuildMemory.CAP_PROPERTY + " (MiB)")).forEach(sink);
   }
 
   private WritePlan insert(final InsertStatement insert) {
@@ -1408,9 +1409,11 @@ public final class WritePlanner {
     } catch (final RecordNotFoundException e) {
       throw new ConcurrentModificationException("The row " + rid + " was deleted by another transaction while the statement ran");
     }
-    final Long now = Column.contentOf(record);
-    if (content != null && now != null && now.longValue() != ((Number) content).longValue())
-      throw new ConcurrentModificationException("The row " + rid + " was changed by another transaction while the statement ran");
+    if (content != null) {
+      final Long now = Column.contentOf(record);
+      if (now != null && now.longValue() != ((Number) content).longValue())
+        throw new ConcurrentModificationException("The row " + rid + " was changed by another transaction while the statement ran");
+    }
     return record;
   }
 
