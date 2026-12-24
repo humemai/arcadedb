@@ -111,6 +111,7 @@ class MatchedRowsOfAWriteTest extends TestHelper {
     try {
       for (final String sql : new String[] { "UPDATE big SET id = id + 1", "DELETE FROM big WHERE id >= 0",
           "DELETE FROM big USING t WHERE big.id = t.id", "UPDATE big SET s = big.s || 'x' FROM t WHERE big.id = t.id",
+          "MERGE INTO big USING t ON big.id = t.id WHEN MATCHED THEN UPDATE SET id = big.id",
           // the records are under the limit, the rows of the answer are not
           "DELETE FROM big WHERE id < 100 RETURNING s || '1', s || '2'", "UPDATE big SET id = id WHERE id < 100 RETURNING s || '1', s || '2'",
           "UPDATE big SET id = big.id FROM t WHERE big.id = t.id AND t.id < 100 RETURNING s || '1', s || '2', s || '3'" })

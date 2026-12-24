@@ -20,11 +20,15 @@ package com.arcadedb.query.postgresql.plan;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
+import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.database.RecordEvents;
+import com.arcadedb.event.AfterRecordReadListener;
 import com.arcadedb.event.BeforeRecordDeleteListener;
 import com.arcadedb.event.BeforeRecordUpdateListener;
 import com.arcadedb.exception.ConcurrentModificationException;
+import com.arcadedb.query.postgresql.catalog.Column;
+import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
@@ -103,13 +107,7 @@ class WriteOfAJoinedRowTest extends TestHelper {
     final Predicate<Record> first = record -> {
       if (once.getAndSet(false)) {
         other[0] = record.asDocument().getInteger("id") < ROWS / 2 ? ids.getLast() : ids.getFirst();
-        final Thread writer = new Thread(() -> database.transaction(() -> rows(change + other[0])));
-        writer.start();
-        try {
-          writer.join();
-        } catch (final InterruptedException e) {
-          throw new IllegalStateException(e);
-        }
+        changeInAnotherThread(change + other[0]);
       }
       return true;
     };
@@ -149,7 +147,7 @@ class WriteOfAJoinedRowTest extends TestHelper {
             : "MERGE INTO a USING d ON a.id = d.id AND d.id = 7 WHEN MATCHED THEN UPDATE SET v = a.v + d.more";
         running.add(pool.submit(() -> {
           for (int write = 0; write < writes; write++)
-            database.transaction(() -> rows(sql), false, 10_000);
+            untilNoConflict(sql);
         }));
       }
       for (final Future<?> session : running)
@@ -158,6 +156,56 @@ class WriteOfAJoinedRowTest extends TestHelper {
       pool.shutdownNow();
     }
     assertThat(rows("SELECT v FROM a WHERE id = 7")).containsExactly(String.valueOf(sessions * writes));
+  }
+
+  /** As a client does after 40001. */
+  private void untilNoConflict(final String sql) {
+    while (true)
+      try {
+        database.transaction(() -> rows(sql), false, 10_000);
+        return;
+      } catch (final PostgreSQLEvaluationException e) {
+        if (!"40001".equals(e.getSqlState()))
+          throw e;
+      }
+  }
+
+  /** A listener may answer a scan and a lookup with a record of its own making, which is not a change of the transaction. */
+  @Test
+  void aChangeOfARowThatAListenerRewritesIsNotOverwrittenEither() {
+    final AfterRecordReadListener listener = record -> record.asDocument().modify().set("s", "rewritten");
+    final RecordEvents events = database.getSchema().getType("a").getEvents();
+    events.registerListener(listener);
+    try {
+      aChangeCommittedAfterTheJoinIsNotOverwritten();
+      final RID rid = new RID(rows("SELECT rid FROM a WHERE id = 1").getFirst());
+      final Long before = fingerprint(rid);
+      assertThat(before).isNotNull().isEqualTo(fingerprint(rid));
+      changeInAnotherThread("UPDATE a SET v = 1000 WHERE id = 1");
+      assertThat(fingerprint(rid)).isNotNull().isNotEqualTo(before);
+    } finally {
+      events.unregisterListener(listener);
+    }
+  }
+
+  private Long fingerprint(final RID rid) {
+    final Long[] result = new Long[1];
+    database.transaction(() -> {
+      final Record record = database.lookupByRID(rid, true);
+      assertThat(record.asDocument().getString("s")).isEqualTo("rewritten");
+      result[0] = Column.contentOf(record.asDocument());
+    });
+    return result[0];
+  }
+
+  private void changeInAnotherThread(final String sql) {
+    final Thread writer = new Thread(() -> database.transaction(() -> rows(sql)));
+    writer.start();
+    try {
+      writer.join();
+    } catch (final InterruptedException e) {
+      throw new IllegalStateException(e);
+    }
   }
 
   /** A row that the transaction itself changed or inserted before is no conflict. */

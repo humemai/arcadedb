@@ -74,7 +74,6 @@ public final class PostgreSQLErrors {
       case PostgreSQLInvalidEscapeException e -> e.getSqlState();
       case PostgreSQLCatalogException e -> e.getSqlState();
       case PostgreSQLEvaluationException e -> e.getSqlState();
-      case PostgreSQLConflictException e -> e.getSqlState();
       default -> null;
     };
   }

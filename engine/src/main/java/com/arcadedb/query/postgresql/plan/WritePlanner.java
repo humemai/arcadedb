@@ -45,6 +45,7 @@ import com.arcadedb.query.postgresql.ast.MergeStatement;
 import com.arcadedb.query.postgresql.ast.Name;
 import com.arcadedb.query.postgresql.ast.SelectItem;
 import com.arcadedb.query.postgresql.ast.SelectStatement;
+import com.arcadedb.query.postgresql.ast.SourcePosition;
 import com.arcadedb.query.postgresql.ast.TableReference;
 import com.arcadedb.query.postgresql.ast.TypeName;
 import com.arcadedb.query.postgresql.ast.UpdateStatement;
@@ -147,7 +148,7 @@ public final class WritePlanner {
   }
 
   /**
-   * The memory of the rows that an {@code UPDATE} or a {@code DELETE} keeps until it has found the last of them and begins to write
+   * The memory of the rows that an {@code UPDATE}, a {@code DELETE}, or a {@code MERGE} keeps until it has found the last of them and begins to write
    * (fork issue #715). The records themselves are kept, not their ids: a record knows when it was read, so a value that was
    * computed from it is not written over what another transaction committed since.
    */
@@ -155,7 +156,7 @@ public final class WritePlanner {
     /** An estimate of a record without its content, and of the entry that holds it. */
     private static final long RECORD_BYTES = 200;
 
-    private final BuildMemory memory = BuildMemory.ofAnswer(BuildMemory.configuredCapBytes(), "an UPDATE or a DELETE",
+    private final BuildMemory memory = BuildMemory.ofAnswer(BuildMemory.configuredCapBytes(), "an UPDATE, a DELETE, or a MERGE",
         "every row that it changes is kept in memory until the last one is found; change the rows in parts, with a condition on a "
             + "key, or raise the cap with the JVM property " + BuildMemory.CAP_PROPERTY + " (MiB)");
 
@@ -1356,7 +1357,7 @@ public final class WritePlanner {
   }
 
   /** The output that holds the fingerprint of the row of the target, see {@link #asRead}. */
-  private static SelectItem contentItem(final com.arcadedb.query.postgresql.ast.SourcePosition position, final String relation) {
+  private static SelectItem contentItem(final SourcePosition position, final String relation) {
     return new SelectItem.Projection(position, new Expression.ColumnRef(position, List.of(new Name(position, relation, true)),
         new Name(position, Column.CONTENT, true)), new Name(position, "__content", true));
   }
@@ -1367,7 +1368,7 @@ public final class WritePlanner {
    * that changed since, or is gone, is a conflict ({@code 40001}), as it is for an {@code UPDATE} of one table. The record knows
    * when it was read, so a change after this is noticed when it is written.
    *
-   * @param content the fingerprint of the record that the join read, {@code null} for a record that this transaction had changed
+   * @param content the fingerprint of the record that the join read, {@code null} for a record that this transaction has made and not stored
    */
   private static Document asRead(final Database db, final RID rid, final Object content) {
     final Document record;
@@ -1377,7 +1378,6 @@ public final class WritePlanner {
       throw new ConcurrentModificationException("The row " + rid + " was deleted by another transaction while the statement ran");
     }
     final Long now = Column.contentOf(record);
-    // null: the transaction itself has changed the record, and no other can change it unnoticed
     if (content != null && now != null && now.longValue() != ((Number) content).longValue())
       throw new ConcurrentModificationException("The row " + rid + " was changed by another transaction while the statement ran");
     return record;
@@ -1408,7 +1408,7 @@ public final class WritePlanner {
    * planned without the target reads it, and PostgreSQL refuses that with 42P10.
    */
   private void rejectTargetInFrom(final List<TableReference> items, final String relation,
-      final com.arcadedb.query.postgresql.ast.SourcePosition position) {
+      final SourcePosition position) {
     boolean reads = false;
     final ArrayDeque<TableReference> pending = new ArrayDeque<>(items);
     while (!pending.isEmpty()) {
@@ -1434,7 +1434,7 @@ public final class WritePlanner {
   }
 
   /** The names of the columns of a source, from planning {@code SELECT * FROM source}. */
-  private Set<String> columnsOf(final TableReference source, final com.arcadedb.query.postgresql.ast.SourcePosition position) {
+  private Set<String> columnsOf(final TableReference source, final SourcePosition position) {
     final SelectPlan plan = selectPlanner.plan(new SelectStatement(position, false, List.of(),
         List.of(new SelectItem.Star(position, List.of())), List.of(source), null, List.of(), null, List.of(), null, null));
     final Set<String> names = new HashSet<>();
@@ -1642,8 +1642,9 @@ public final class WritePlanner {
 
     return new WritePlan(steps, List.of(), db -> {
       // every row is read before the first change, so the clauses see the table and the source as the statement found them
-      final List<Object[]> joinedRows = readRows(db, readJoined, branches, false);
-      final List<Object[]> orphanRows = readRows(db, readOrphans, branches, true);
+      final MatchedRows kept = new MatchedRows();
+      final List<Object[]> joinedRows = readRows(db, readJoined, branches, false, kept);
+      final List<Object[]> orphanRows = readRows(db, readOrphans, branches, true, kept);
       final Set<RID> affected = new HashSet<>();
       long count = 0;
       for (final Object[] row : joinedRows)
@@ -1693,7 +1694,7 @@ public final class WritePlanner {
   }
 
   /** The output at {@code items.size()} that gives a value, or {@code -1} for {@code DEFAULT}. */
-  private int mergeValue(final List<SelectItem> items, final com.arcadedb.query.postgresql.ast.SourcePosition position,
+  private int mergeValue(final List<SelectItem> items, final SourcePosition position,
       final WriteValue value, final Column column, final Branch branch, final int index) {
     if (value.isDefault())
       return -1;
@@ -1724,7 +1725,8 @@ public final class WritePlanner {
   }
 
   /** The rows of a query of {@code MERGE}. The second value of a row that will be written becomes its record, see {@link #asRead}. */
-  private static List<Object[]> readRows(final Database db, final SelectPlan plan, final List<Branch> branches, final boolean orphans) {
+  private static List<Object[]> readRows(final Database db, final SelectPlan plan, final List<Branch> branches, final boolean orphans,
+      final MatchedRows kept) {
     final List<Object[]> rows = new ArrayList<>();
     if (plan == null)
       return rows;
@@ -1738,10 +1740,11 @@ public final class WritePlanner {
         final Branch taken = clauseOf(branches, row, orphans);
         if (row[0] != null && taken != null && !(taken.when.action() instanceof MergeStatement.DoNothing)) {
           final Document record = asRead(db, new RID(row[0].toString()), row[1]);
-          if (record instanceof ImmutableDocument stored)
-            stored.ownContent();
+          row[1] = null;
+          kept.keep(record, row);
           row[1] = record;
-        }
+        } else
+          kept.keep(row);
         rows.add(row);
       }
     }

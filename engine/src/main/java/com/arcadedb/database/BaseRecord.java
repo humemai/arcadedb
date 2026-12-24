@@ -20,7 +20,11 @@ package com.arcadedb.database;
 
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.Edge;
+import com.arcadedb.graph.ImmutableVertex;
 import com.arcadedb.graph.Vertex;
+
+import java.util.zip.CRC32;
+import java.util.zip.CRC32C;
 
 public abstract class BaseRecord implements Record {
   protected final DatabaseInternal database;
@@ -209,6 +213,26 @@ public abstract class BaseRecord implements Record {
   public Binary getStoredBuffer() {
     final Binary current = buffer;
     return current instanceof ListenerRewrittenBinary rewritten ? rewritten.getStoredImage() : current;
+  }
+
+  /**
+   * A fingerprint of the stored image of this record ({@link #getStoredBuffer()}), for a caller that reads a record twice and must
+   * know whether another transaction changed it in between (fork issue #747). As for {@code modify()} of an immutable record, the
+   * edge lists of a vertex are no part of it: they change with every edge that is added.
+   *
+   * @return {@code null} for a record that was never stored
+   */
+  public Long contentFingerprint() {
+    final Binary content = getStoredBuffer();
+    if (content == null)
+      return null;
+    final int from = this instanceof Vertex ? ImmutableVertex.PROPERTIES_OFFSET : Binary.BYTE_SERIALIZED_SIZE;
+    final byte[] bytes = content.getContent();
+    final CRC32 high = new CRC32();
+    high.update(bytes, content.getContentBeginOffset() + from, content.size() - from);
+    final CRC32C low = new CRC32C();
+    low.update(bytes, content.getContentBeginOffset() + from, content.size() - from);
+    return high.getValue() << 32 | low.getValue();
   }
 
   /** Whether {@link #getBuffer()} holds the content an after-read listener returned instead of the stored image. */

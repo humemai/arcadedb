@@ -18,9 +18,9 @@
  */
 package com.arcadedb.query.postgresql.catalog;
 
+import com.arcadedb.database.BaseRecord;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
-import com.arcadedb.database.ImmutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.schema.TypeModifier;
@@ -305,12 +305,9 @@ public final class Column {
     }
   }
 
-  /**
-   * A fingerprint of a record as it is stored: two reads that give different ones saw a change of the record between them.
-   * {@code null} for a record that this transaction has changed itself, which no other transaction can change unnoticed.
-   */
+  /** A fingerprint of a record as it is stored, see {@link BaseRecord#contentFingerprint()}. */
   public static Long contentOf(final Document record) {
-    return record instanceof ImmutableDocument stored ? stored.contentFingerprint() : null;
+    return record instanceof BaseRecord stored ? stored.contentFingerprint() : null;
   }
 
   /**

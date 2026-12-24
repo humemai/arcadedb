@@ -38,8 +38,6 @@ import java.util.Collections;
 import java.util.Map;
 import java.util.Set;
 import java.util.logging.Level;
-import java.util.zip.CRC32;
-import java.util.zip.CRC32C;
 
 import static com.arcadedb.schema.Property.CAT_PROPERTY;
 import static com.arcadedb.schema.Property.RID_PROPERTY;
@@ -215,24 +213,10 @@ public class ImmutableDocument extends BaseDocument {
     return content.size();
   }
 
-  /**
-   * A fingerprint of what the record holds, for a caller that reads a record twice and must know whether it changed in between
-   * (fork issue #747). As for {@link #modify()}, the edge lists of a vertex are no part of it ({@link #contentChangeOffset()}).
-   *
-   * @return {@code null} for a record without content
-   */
+  @Override
   public Long contentFingerprint() {
     checkForLazyLoading();
-    final Binary content = getStoredBuffer();
-    if (content == null)
-      return null;
-    final int from = contentChangeOffset();
-    final byte[] bytes = content.getContent();
-    final CRC32 high = new CRC32();
-    high.update(bytes, content.getContentBeginOffset() + from, content.size() - from);
-    final CRC32C low = new CRC32C();
-    low.update(bytes, content.getContentBeginOffset() + from, content.size() - from);
-    return high.getValue() << 32 | low.getValue();
+    return super.contentFingerprint();
   }
 
   /**

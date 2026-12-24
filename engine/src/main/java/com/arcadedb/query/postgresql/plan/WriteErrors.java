@@ -24,8 +24,6 @@ import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.ForeignKeyException;
 import com.arcadedb.exception.ValidationException;
-import com.arcadedb.exception.WALVersionGapException;
-import com.arcadedb.query.postgresql.PostgreSQLConflictException;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 
 /**
@@ -36,8 +34,7 @@ import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
  * <table>
  * <caption>Engine exceptions and SQLSTATEs</caption>
  * <tr><td>{@code DuplicatedKeyException}</td><td>{@code 23505} unique_violation</td></tr>
- * <tr><td>{@code ConcurrentModificationException}</td><td>{@code 40001} serialization_failure: a client retries, and so does
- * {@code database.transaction(...)} ({@link PostgreSQLConflictException})</td></tr>
+ * <tr><td>{@code ConcurrentModificationException}</td><td>{@code 40001} serialization_failure: a client retries</td></tr>
  * <tr><td>{@code ValidationException} MANDATORY, NOT_NULL</td><td>{@code 23502} not_null_violation</td></tr>
  * <tr><td>{@code ValidationException} MIN, MAX, REGEXP, READONLY</td><td>{@code 23514} check_violation</td></tr>
  * <tr><td>{@code ValidationException} MAX_LENGTH</td><td>{@code 22001} string_data_right_truncation</td></tr>
@@ -63,10 +60,7 @@ public final class WriteErrors {
           "duplicate key value violates unique constraint \"" + ConstraintNames.of(database, duplicate.getIndexName()) + "\": key "
               + duplicate.getKeys()
               + " already exists", duplicate);
-    // a gap in the write-ahead log is a database that diverged, not another writer: running again does not mend it
-    if (error instanceof ConcurrentModificationException conflict && !(error instanceof WALVersionGapException))
-      return new PostgreSQLConflictException(conflict);
-    if (error instanceof WALVersionGapException)
+    if (error instanceof ConcurrentModificationException)
       return new PostgreSQLEvaluationException("40001", "could not serialize access due to concurrent update: " + error.getMessage(),
           error);
     // fork issue #227: so does a check constraint
