@@ -23,6 +23,7 @@ import com.arcadedb.query.postgresql.PostgreSQLCatalogException;
 import com.arcadedb.query.postgresql.PostgreSQLUndefinedColumnException;
 import com.arcadedb.schema.DocumentType;
 
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -233,6 +234,17 @@ public final class Table {
         sourceTable, targetTable, walkFromTables, ends, referencedByKey);
   }
 
+  /**
+   * This table with a hidden column that holds a fingerprint of the stored record ({@link Column#contentOf}): how a write that
+   * joins its table with others finds out that a row changed since the join read it (fork issue #747).
+   */
+  public Table withContentColumn() {
+    final List<Column> all = new ArrayList<>(columns);
+    all.add(new Column(Column.CONTENT, ColumnType.INT8, true, Column.Kind.CONTENT, null, false).hide(false));
+    return new Table(name, kind, documentType, all, primaryKey, uniqueKeys, foreignKeys, superTables, subTables, edgeStorage,
+        sourceTable, targetTable, walkFromTables, ends, referencedByKey);
+  }
+
   /** This table as a planner sees it without one column: the test of whether a view still plans (fork issue #555). */
   Table withoutColumn(final String column) {
     return new Table(name, kind, documentType, columns.stream().filter(each -> !each.name().equals(column)).toList(), primaryKey,
@@ -339,7 +351,8 @@ public final class Table {
   public Column column(final Identifier identifier) {
     final Column column = findColumn(identifier);
     if (column == null)
-      throw new PostgreSQLUndefinedColumnException(identifier.text(), name, columns.stream().map(Column::name).toList(),
+      throw new PostgreSQLUndefinedColumnException(identifier.text(), name,
+          columns.stream().filter(each -> each.kind() != Column.Kind.CONTENT).map(Column::name).toList(),
           identityColumn != null && PostgreSQLCatalogException.isId(identifier.text(), identifier.quoted()));
     return column;
   }

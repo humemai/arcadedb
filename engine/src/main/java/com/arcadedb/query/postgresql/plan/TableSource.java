@@ -202,7 +202,7 @@ public final class TableSource implements RelationSource {
       final String typeName = column.type().isArray() ? "_" + column.type().elementType().typeName() : column.typeName();
       final RelationSource.RecordIds recordIds = column.kind() == Column.Kind.IDENTITY ? RelationSource.RecordIds.OWN
           // an end that refers to a key holds the key's value, not a record id
-          : (column.kind() != Column.Kind.PROPERTY && column.endKey() == null) || column.isLink()
+          : (column.kind() == Column.Kind.SOURCE || column.kind() == Column.Kind.TARGET) && column.endKey() == null || column.isLink()
               ? RelationSource.RecordIds.REFERRED : RelationSource.RecordIds.NONE;
       if (column.isListed())
         ++listed;

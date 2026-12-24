@@ -20,6 +20,7 @@ package com.arcadedb.query.postgresql.catalog;
 
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.database.ImmutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.schema.TypeModifier;
@@ -49,7 +50,9 @@ public final class Column {
     /** {@code target_id}: the record id of the in vertex of an edge, read from the edge record. */
     TARGET,
     /** A declared property. */
-    PROPERTY
+    PROPERTY,
+    /** A fingerprint of the stored record, in the table that a write joins with others only, see {@link Table#withContentColumn()}. */
+    CONTENT
   }
 
   /** The custom value of the property of an enum column: the name of its type (fork issue #492). */
@@ -65,6 +68,8 @@ public final class Column {
   public static final String RID        = "rid";
   public static final String SOURCE_ID  = "source_id";
   public static final String TARGET_ID  = "target_id";
+  /** The name of the {@link Kind#CONTENT} column, which no statement writes. */
+  public static final String CONTENT    = "(content of the row)";
 
   private final String     name;
   private final ColumnType type;
@@ -293,9 +298,19 @@ public final class Column {
         return endKey.read(edge, this, endKey.endOf(edge, this, null));
       return (kind == Kind.SOURCE ? edge.getOut() : edge.getIn()).toString();
     }
+    case CONTENT:
+      return contentOf(record);
     default:
       return fromStored(record, record.get(property));
     }
+  }
+
+  /**
+   * A fingerprint of a record as it is stored: two reads that give different ones saw a change of the record between them.
+   * {@code null} for a record that this transaction has changed itself, which no other transaction can change unnoticed.
+   */
+  public static Long contentOf(final Document record) {
+    return record instanceof ImmutableDocument stored ? stored.contentFingerprint() : null;
   }
 
   /**
