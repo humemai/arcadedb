@@ -1,0 +1,173 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.query.postgresql.plan;
+
+import com.arcadedb.TestHelper;
+import com.arcadedb.database.Database;
+import com.arcadedb.database.ImmutableDocument;
+import com.arcadedb.database.Record;
+import com.arcadedb.database.RecordEvents;
+import com.arcadedb.event.BeforeRecordDeleteListener;
+import com.arcadedb.event.BeforeRecordUpdateListener;
+import com.arcadedb.exception.ConcurrentModificationException;
+import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
+import com.arcadedb.query.postgresql.plan.join.BuildMemory;
+import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.ResultSet;
+import org.junit.jupiter.api.Test;
+
+import java.util.ArrayList;
+import java.util.Iterator;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Predicate;
+import java.util.stream.Collectors;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/** The rows that an {@code UPDATE} or a {@code DELETE} keeps until it writes them (fork issue #715). */
+class MatchedRowsOfAWriteTest extends TestHelper {
+  @Override
+  protected void beginTest() {
+    database.command("postgresql", "CREATE TABLE t (id integer PRIMARY KEY, v integer, s text)").close();
+    database.transaction(() -> {
+      for (int i = 0; i < 500; i++)
+        database.command("postgresql", "INSERT INTO t VALUES ($1, $2, $3)", i, i % 5, "text " + i).close();
+    });
+  }
+
+  private List<String> rows(final String sql) {
+    final List<String> rows = new ArrayList<>();
+    try (final ResultSet resultSet = database.command("postgresql", sql)) {
+      while (resultSet.hasNext()) {
+        final Result row = resultSet.next();
+        rows.add(row.getPropertyNames().stream().map(name -> String.valueOf((Object) row.getProperty(name))).collect(Collectors.joining("|")));
+      }
+    }
+    return rows;
+  }
+
+  /** A record of a scan is a view of its page; one that owns its content is not, and answers and writes the same. */
+  @Test
+  void aRecordOwnsItsContentWithoutThePage() {
+    database.transaction(() -> {
+      int records = 0;
+      for (final Iterator<Record> scan = database.iterateType("t", false); scan.hasNext(); ++records) {
+        final ImmutableDocument record = (ImmutableDocument) scan.next();
+        final var before = record.toMap();
+        assertThat(record.getBuffer().getContent().length).isGreaterThan(record.getBuffer().size());
+
+        final int size = record.ownContent();
+        assertThat(record.getBuffer().getContent()).hasSize(size);
+        assertThat(record.ownContent()).isEqualTo(size);
+        assertThat(record.toMap()).isEqualTo(before);
+        record.modify().set("s", "new " + record.getInteger("id")).save();
+      }
+      assertThat(records).isEqualTo(500);
+    });
+    assertThat(rows("SELECT count(*) FROM t WHERE s = 'new ' || id")).containsExactly("500");
+  }
+
+  @Test
+  void anUpdateOfTheColumnThatItFiltersOnChangesEachRowOnce() {
+    database.command("postgresql", "CREATE INDEX tv ON t (v)").close();
+    database.transaction(() -> assertThat(rows("UPDATE t SET v = v + 1 WHERE v >= 0")).containsExactly("500"));
+    assertThat(rows("SELECT v, count(*) FROM t GROUP BY v ORDER BY v")).containsExactly("1|100", "2|100", "3|100", "4|100", "5|100");
+    database.transaction(() -> assertThat(rows("DELETE FROM t WHERE v > 1 RETURNING v")).hasSize(400));
+    assertThat(rows("SELECT count(*) FROM t")).containsExactly("100");
+  }
+
+  /** 300 rows of 256 KB are over the 64 MiB that such a list has at the least. */
+  @Test
+  void theRowsCountAgainstTheMemoryOfTheStatement() {
+    database.command("postgresql", "CREATE TABLE big (id integer, s text)").close();
+    final String text = "x".repeat(256 * 1024);
+    for (int i = 0; i < 300; i += 50) {
+      final int from = i;
+      database.transaction(() -> {
+        for (int j = from; j < from + 50; j++)
+          database.command("postgresql", "INSERT INTO big VALUES ($1, $2)", j, text).close();
+      });
+    }
+    final String before = System.getProperty(BuildMemory.CAP_PROPERTY);
+    System.setProperty(BuildMemory.CAP_PROPERTY, "1");
+    try {
+      for (final String sql : new String[] { "UPDATE big SET id = id + 1", "DELETE FROM big WHERE id >= 0",
+          "DELETE FROM big USING t WHERE big.id = t.id" })
+        assertThatThrownBy(() -> database.transaction(() -> rows(sql)), sql)
+            .isInstanceOfSatisfying(PostgreSQLEvaluationException.class, e -> assertThat(e.getSqlState()).isEqualTo("53200"));
+      database.transaction(() -> assertThat(rows("DELETE FROM big WHERE id < 100")).containsExactly("100"));
+    } finally {
+      if (before == null)
+        System.clearProperty(BuildMemory.CAP_PROPERTY);
+      else
+        System.setProperty(BuildMemory.CAP_PROPERTY, before);
+    }
+    assertThat(rows("SELECT count(*), min(id) FROM big")).containsExactly("200|100");
+  }
+
+  /** Another transaction changes a row that the statement has read and not yet written: its change is not lost. */
+  @Test
+  void aChangeCommittedBetweenTheReadAndTheWriteIsNotOverwritten() {
+    // two rows or fewer on a page of 64 KB
+    database.command("postgresql", "CREATE TABLE a (id integer, v integer, s text)").close();
+    database.transaction(() -> rows("INSERT INTO a SELECT id, 0, repeat('x', 30000) FROM t WHERE id < 20"));
+    for (final String sql : new String[] { "UPDATE a SET v = v + 1", "DELETE FROM a WHERE v = 0" }) {
+      final AtomicBoolean once = new AtomicBoolean(true);
+      final int[] other = new int[1];
+      final Predicate<Record> first = record -> {
+        if (once.getAndSet(false)) {
+          // a row on another page than the first that is written
+          other[0] = record.asDocument().getInteger("id") < 10 ? 19 : 0;
+          final Thread writer = new Thread(() -> database.transaction(() -> rows("UPDATE a SET v = 1000 WHERE id = " + other[0])));
+          writer.start();
+          try {
+            writer.join();
+          } catch (final InterruptedException e) {
+            throw new IllegalStateException(e);
+          }
+        }
+        return true;
+      };
+      final BeforeRecordUpdateListener update = first::test;
+      final BeforeRecordDeleteListener delete = first::test;
+      final RecordEvents events = database.getSchema().getType("a").getEvents();
+      events.registerListener(update);
+      events.registerListener(delete);
+      try {
+        assertThatThrownBy(() -> {
+          database.begin(Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED);
+          try {
+            rows(sql);
+            database.commit();
+          } finally {
+            if (database.isTransactionActive())
+              database.rollback();
+          }
+        }, sql).hasStackTraceContaining(ConcurrentModificationException.class.getSimpleName());
+      } finally {
+        events.unregisterListener(update);
+        events.unregisterListener(delete);
+      }
+      assertThat(rows("SELECT v FROM a WHERE id = " + other[0])).as(sql).containsExactly("1000");
+      database.transaction(() -> rows("UPDATE a SET v = 0"));
+    }
+  }
+}

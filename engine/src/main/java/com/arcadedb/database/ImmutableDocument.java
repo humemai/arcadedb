@@ -194,6 +194,26 @@ public class ImmutableDocument extends BaseDocument {
   }
 
   /**
+   * Makes this record hold its own bytes only, for a caller that keeps many records before it writes them (fork issue #715). The
+   * content that a scan hands out is a view of the page it was read from, and the whole page stays in memory for as long as the
+   * record does. The content is the same, and so is what the record knows about its read: a page that has moved on since is
+   * noticed as before.
+   *
+   * @return the size of the content in bytes, 0 for a record that has not loaded it
+   */
+  public int ownContent() {
+    final Binary content = buffer;
+    if (content == null)
+      return 0;
+    if (content.getContent().length > content.size() && !isContentRewrittenByListener()) {
+      final Binary own = content.copyOfContent();
+      own.position(content.position());
+      buffer = own;
+    }
+    return content.size();
+  }
+
+  /**
    * Records the version of the page the content of this record was read from. Only for content read whole from the
    * record's own page (not through a placeholder, not a multi-page record), which is the page {@link #modify()} pins.
    */
