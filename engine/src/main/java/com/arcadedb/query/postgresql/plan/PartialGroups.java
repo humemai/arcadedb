@@ -54,12 +54,14 @@ import java.util.function.Consumer;
  * come in the order of their first row, a group has the key values of its first row, and of two equal values {@code min} and
  * {@code max} give the first, as when one thread reads the rows in order. The one difference is the rounding of a sum of
  * {@code real} or {@code double precision} values: it depends on the parts, as it does in PostgreSQL, but not on which worker was
- * faster. Only when the groups are close to the cap of the memory can the workers give up in one run and not in another.
+ * faster. The workers can give up in one run and not in another when the groups are close to the cap of the memory, or when there are many
+ * groups and only a few workers found a free thread in time.
  *
  * <p>When half of the cap holds the groups that are put together, or three quarters of it these and the parts that wait, a group that is
  * not among them goes to a file, chosen by the hash of its key, as a row of the key values and the states of the aggregates (fork issue
  * #766). So putting a part together gives its memory back from then on.
- * A file holds its groups in the order of the parts too, and {@link #rows} puts them together, one file after the other.
+ * A file holds its groups in the order of the parts too, and {@link #rows} puts them together, one file after the other. Which groups are
+ * in files, and so the order of all, depends on which worker was faster.
  *
  * <p>The groups that are put together are cut by their keys in {@link Slice}s, which go to one file each. One worker at a time adds to a
  * slice, under its lock, and several work on different slices, so many groups are put together by many threads.
@@ -81,7 +83,10 @@ final class PartialGroups {
    */
   private static final int  FIRST_ROWS     = 8192;
   private static final int  ROWS_PER_GROUP = 2;
-  /** From this many workers on they are sooner done with any number of groups than one thread is, as they put them together too. */
+  /**
+   * From this many workers on they are sooner done with any number of groups than one thread is, as they put them together too. That is
+   * when groups can go to files: without these, all of the work can be for nothing, as the groups of each part need memory as well.
+   */
   private static final int  ENOUGH_WORKERS = 4;
   /** When a worker has read this many rows of its table to get so far, as below a join that drops most, too much would be read twice. */
   private static final int  FIRST_SCANNED  = 4 * FIRST_ROWS;
@@ -238,7 +243,7 @@ final class PartialGroups {
       if ((rows & CHECKED_ROWS - 1) == 0 && isStopped())
         throw giveUp();
       if (++rows == FIRST_ROWS && made > FIRST_ROWS / ROWS_PER_GROUP && scanned <= FIRST_SCANNED && mayStop
-          && workers.size() < ENOUGH_WORKERS)
+          && (workers.size() < ENOUGH_WORKERS || !mayWrite()))
         throw giveUp();
       try {
         final Group group = keys.length == 0 ? theOnly() : groupOf(row);
@@ -335,7 +340,7 @@ final class PartialGroups {
       return;
     long since = System.nanoTime();
     for (int waitedFor = firstPart(); ; LockSupport.parkNanos(100_000)) {
-      mergeFinished(true);
+      final int end = mergeFinished(true);
       final int first = firstPart();
       if (bytes.get() <= (part == first ? mostBytes() : most))
         return;
@@ -345,6 +350,9 @@ final class PartialGroups {
         waitedFor = first;
         since = System.nanoTime();
       }
+      // more parts can be put together by now
+      if (first > end && !isStopped())
+        continue;
       if (part == first || System.nanoTime() - since > longestWait || isStopped())
         throw giveUp();
     }
@@ -394,8 +402,9 @@ final class PartialGroups {
    * parts. The parts are taken in the order of their numbers, so those before the part of every worker are done.
    *
    * @param wait whether to wait for another worker that does it, instead of going on reading
+   * @return the first part that was not put together, as a worker may still have been reading it
    */
-  private void mergeFinished(final boolean wait) {
+  private int mergeFinished(final boolean wait) {
     final int end = firstPart();
     // the workers begin at different slices, so that they seldom meet
     final int from = slices.length == 1 ? 0 : ThreadLocalRandom.current().nextInt(slices.length);
@@ -414,12 +423,15 @@ final class PartialGroups {
         slice.merging.unlock();
       }
     }
+    return end;
   }
 
   private void mergeBefore(final Slice slice, final int end) {
     for (Map.Entry<Integer, Chunk> next; (next = slice.finished.firstEntry()) != null && next.getKey() < end; ) {
       if (givenUp)
         throw new GivenUp();
+      if (isStopped())
+        throw giveUp();
       final Chunk chunk = slice.finished.remove(next.getKey());
       // its groups are charged again, one by one, or are in a file
       bytes.addAndGet(-chunk.bytes);
@@ -565,8 +577,10 @@ final class PartialGroups {
   Iterator<Object[]> rows(final Evaluable having) {
     if (keys.length == 0 && slices[0].byKey.isEmpty())
       slices[0].byKey.put(List.of(), newGroup(new Object[0]));
-    final Iterator<Object[]> first = new RowsInOrder(having);
-    return over == null ? first : new RowsOfFiles(first, having);
+    // all of them now: an error in having comes before the first row of the answer
+    final List<Object[]> first = new ArrayList<>();
+    new RowsInOrder(having).forEachRemaining(first::add);
+    return over == null ? first.iterator() : new RowsOfFiles(first.iterator(), having);
   }
 
   /** The rows of the groups in memory, in the order of the first row of each. */
