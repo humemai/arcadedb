@@ -387,6 +387,11 @@ public final class TableSource implements RelationSource {
     return typeNames().toArray(new String[0]);
   }
 
+  /** The columns that an index lookup finds its rows by. */
+  List<Column> keyColumns() {
+    return prefix != null ? prefix : List.of(keyColumn);
+  }
+
   /** Whether this is a lookup of one key in an index that has it at most once. */
   boolean isUniqueLookup() {
     if (access != Access.INDEX || prefix != null)
@@ -1139,6 +1144,8 @@ public final class TableSource implements RelationSource {
   /** The records of the sample of {@link #sampledShare}: a condition that keeps 1 in 100 is seen some 20 times. */
   static final int SAMPLED_PAGES   = 32;
   static final int SAMPLED_IN_PAGE = 64;
+  /** The rows from which on a table is worth two samples to choose between two indexes: they read a fifth of it at most. */
+  static final int CHOICE_SAMPLED_FROM = 10 * SAMPLED_PAGES * SAMPLED_IN_PAGE;
 
   /**
    * The share of the rows that the condition of the scan keeps, by a sample: the first records of some pages spread over the table.

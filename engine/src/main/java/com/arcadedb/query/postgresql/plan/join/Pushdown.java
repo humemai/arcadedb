@@ -37,6 +37,8 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Function;
+import java.util.function.Predicate;
 
 /**
  * Where a condition of a join query is evaluated. A condition is a top level {@code AND} term (a conjunct) of a {@code WHERE} or
@@ -372,19 +374,32 @@ public final class Pushdown {
    * one cost as they come. So {@code x > 0} is tested before {@code 10 / x = 5} wherever the two are written.
    */
   static List<Conjunct> inOrderOfCost(final List<Conjunct> terms, final RelationScope scope, final Parameters parameters) {
+    return inOrderOfCost(terms, Conjunct::expression, subquery -> !relations(subquery, scope, parameters).isEmpty());
+  }
+
+  /**
+   * {@link #inOrderOfCost(List, RelationScope, Parameters)} for terms of any kind.
+   *
+   * @param expressionOf the expression of a term
+   * @param readsRow     whether a subquery reads the row that is tested
+   */
+  public static <T> List<T> inOrderOfCost(final List<T> terms, final Function<T, Expression> expressionOf,
+      final Predicate<Expression.ScalarSubquery> readsRow) {
     if (terms.size() < 2)
       return terms;
-    final Map<Conjunct, Integer> cost = new IdentityHashMap<>();
-    for (final Conjunct term : terms)
+    final Map<T, Integer> cost = new IdentityHashMap<>();
+    for (final T term : terms) {
+      final Expression expression = expressionOf.apply(term);
       // of two terms of one cost, the one without a subquery can be tested by the threads of a scan
-      cost.put(term, 2 * cost(term.expression(), scope, parameters) + (ReadTwice.hasSubquery(term.expression()) ? 1 : 0));
+      cost.put(term, 2 * cost(expression, readsRow) + (ReadTwice.hasSubquery(expression) ? 1 : 0));
+    }
     return terms.stream().sorted(Comparator.comparingInt(cost::get)).toList();
   }
 
   /** The operators, functions, and casts of an expression. A subquery that reads the row costs more than all of them, and one that does not runs once. */
-  private static int cost(final Expression expression, final RelationScope scope, final Parameters parameters) {
-    if (expression instanceof Expression.ScalarSubquery)
-      return relations(expression, scope, parameters).isEmpty() ? 0 : SUBQUERY_COST;
+  private static int cost(final Expression expression, final Predicate<Expression.ScalarSubquery> readsRow) {
+    if (expression instanceof Expression.ScalarSubquery subquery)
+      return readsRow.test(subquery) ? SUBQUERY_COST : 0;
     if (expression instanceof Expression.Exists || expression instanceof Expression.InSubquery)
       return SUBQUERY_COST;
     // a constant is computed once
@@ -403,7 +418,7 @@ public final class Pushdown {
       default -> 0;
     };
     for (final Expression child : ExpressionCompiler.children(expression))
-      cost = Math.min(SUBQUERY_COST, cost + cost(child, scope, parameters));
+      cost = Math.min(SUBQUERY_COST, cost + cost(child, readsRow));
     return cost;
   }
 

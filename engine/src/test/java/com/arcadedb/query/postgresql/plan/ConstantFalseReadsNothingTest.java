@@ -66,7 +66,8 @@ class ConstantFalseReadsNothingTest extends TestHelper {
   @Test
   void aQueryReadsNothing() {
     for (final String condition : new String[] { "false", "NULL", "v > 3 AND false", "1 / z > 0 AND false", "NOT (v > 3 OR true)", "1 = 0", "v > 3 AND 2 < 1",
-        "1 = 0 OR 'a' = 'b'", "NOT (1 = 1)", "3 BETWEEN 4 AND 5", "NULL = 1", "NULL IS NOT NULL", "1 IN (2, 3)" }) {
+        "1 = 0 OR 'a' = 'b'", "NOT (1 = 1)", "3 BETWEEN 4 AND 5", "NULL = 1", "NULL IS NOT NULL", "1 IN (2, 3)",
+        "1 BETWEEN 0 AND 2 AND 2 BETWEEN 3 AND 4" }) {
       assertThat(readBy("SELECT v FROM g WHERE " + condition)).as(condition).isZero();
       assertThat(readBy("SELECT count(*), sum(v) FROM g WHERE " + condition, "0|null")).as(condition).isZero();
       assertThat(readBy("SELECT k, count(*) FROM g WHERE " + condition + " GROUP BY k")).as(condition).isZero();
@@ -118,7 +119,8 @@ class ConstantFalseReadsNothingTest extends TestHelper {
     // no row is tested, so the division that would fail is not made: i is a value of the outer row
     readBy("SELECT count((SELECT a FROM nothing WHERE 1 / (o.i - 40) > 0)) FROM o", "0");
     // PostgreSQL works from the left: a constant false decides what stands behind it, not what stands before it
-    for (final String condition : new String[] { "1 / 0 = 1", "1 / 0 = 1 AND 1 = 0", "1 / 0 = 1 AND false" })
+    for (final String condition : new String[] { "1 / 0 = 1", "1 / 0 = 1 AND 1 = 0", "1 / 0 = 1 AND false",
+        "abs(1 / 0) = 1 AND false" })
       assertThatThrownBy(() -> readBy("SELECT v FROM g WHERE " + condition), condition)
           .isInstanceOfSatisfying(PostgreSQLEvaluationException.class, e -> assertThat(e.getSqlState()).isEqualTo("22012"));
     assertThat(readBy("SELECT v FROM g WHERE 1 = 0 AND 1 / 0 = 1")).isZero();

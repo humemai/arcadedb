@@ -19,6 +19,7 @@
 package com.arcadedb.query.postgresql.eval;
 
 import java.util.List;
+import java.util.stream.Stream;
 
 /**
  * A typed expression, ready to run: the result of {@link ExpressionCompiler} for one syntax tree. The type is known before any
@@ -216,7 +217,9 @@ public interface Evaluable {
      * The filter of these terms. A constant that is not true decides it before a row is read, as in PostgreSQL. Not behind a term
      * over constants that has no value, such as {@code 1 / 0 = 1}: PostgreSQL works from the left and fails there.
      */
-    public static Evaluable of(final List<Evaluable> terms) {
+    public static Evaluable of(final List<Evaluable> conditions) {
+      // the terms of a filter that is a term itself are terms of this one: a constant among them decides too
+      final List<Evaluable> terms = conditions.stream().flatMap(term -> term instanceof All all ? Stream.of(all.terms) : Stream.of(term)).toList();
       for (final Evaluable term : terms)
         if (term instanceof Constant constant) {
           if (!Boolean.TRUE.equals(constant.value()))

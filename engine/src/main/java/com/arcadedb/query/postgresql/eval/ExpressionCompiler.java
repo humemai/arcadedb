@@ -52,7 +52,9 @@ import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -164,6 +166,8 @@ public final class ExpressionCompiler {
   private final Parameters parameters;
   /** The correlated subqueries compiled so far that can look at the rows that come: a comparison takes those of its operands. */
   private final List<SubqueryPlanner.CorrelatedRows> lookingAhead = new ArrayList<>();
+  /** The subqueries compiled so far that read a row around them. */
+  private final Set<Expression>                      correlatedSubqueries = Collections.newSetFromMap(new IdentityHashMap<>());
   /** The root of the last chain of more than 6 subscripts, whose number has been checked. */
   private Expression longSubscriptRoot;
 
@@ -173,6 +177,11 @@ public final class ExpressionCompiler {
   }
 
   // ---- entry points ----
+
+  /** Whether this subquery, which this compiler has compiled, reads the row around it, so that it runs for more than one row. */
+  public boolean readsRow(final Expression.ScalarSubquery subquery) {
+    return correlatedSubqueries.contains(subquery);
+  }
 
   /** {@link Scope#shows} of the scope of this compiler. */
   public boolean shows(final Name column) {
@@ -2358,6 +2367,7 @@ public final class ExpressionCompiler {
     final List<String> typeNames;
     final Function<Object[], List<Object[]>> rowsOf;
     if (correlated != null) {
+      correlatedSubqueries.add(e);
       if (correlated.looksAhead())
         lookingAhead.add(correlated);
       types = correlated.types();

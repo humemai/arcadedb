@@ -1117,7 +1117,7 @@ public final class WritePlanner {
         parameters);
 
     final Expression whereClause = parameters.isDescribing() ? update.where() : OrFactoring.factor(update.where());
-    final Evaluable where = whereClause == null ? null : compiler.compileFilter(whereClause, "WHERE");
+    final Evaluable where = whereClause == null ? null : selectPlanner.filterOfOneTable(whereClause, compiler);
     if (whereClause != null)
       source = selectPlanner.chooseAccessPath(source, whereClause, compiler);
 
@@ -1265,7 +1265,7 @@ public final class WritePlanner {
         parameters);
 
     final Expression whereClause = parameters.isDescribing() ? delete.where() : OrFactoring.factor(delete.where());
-    final Evaluable where = whereClause == null ? null : compiler.compileFilter(whereClause, "WHERE");
+    final Evaluable where = whereClause == null ? null : selectPlanner.filterOfOneTable(whereClause, compiler);
     if (whereClause != null)
       source = selectPlanner.chooseAccessPath(source, whereClause, compiler);
 

@@ -65,6 +65,7 @@ import com.arcadedb.query.postgresql.plan.infoschema.InformationSchema;
 import com.arcadedb.query.postgresql.plan.join.BuildMemory;
 import com.arcadedb.query.postgresql.plan.join.JoinPlanner;
 import com.arcadedb.query.postgresql.plan.join.JoinWarnings;
+import com.arcadedb.query.postgresql.plan.join.Pushdown;
 import com.arcadedb.query.postgresql.plan.join.RowCounter;
 import com.arcadedb.security.SecurityHelper;
 
@@ -161,6 +162,8 @@ public class SelectPlanner {
     final RowCounter                                     rowsRead   = new RowCounter();
     /** What the planner found in samples of large tables: a correlated subquery is planned again for each row around it. */
     final Map<JoinPlanner.Sampled, Double>               shares     = new HashMap<>();
+    /** The shares of a table that its index lookups find, all from samples: {@link #shares} has guesses too. */
+    final Map<JoinPlanner.Sampled, Double>               lookupShares = new HashMap<>();
     /** Whether the query being planned counts the pairs of rows of its joins in {@link #rowsRead}, under a limit. */
     boolean                                              bounded;
     /** Whether the statement writes: a subquery of it then never keeps an answer for keys that nothing asked for yet. */
@@ -571,7 +574,7 @@ public class SelectPlanner {
 
     Evaluable where = null;
     if (whereClause != null) {
-      where = compiler.compileFilter(whereClause, "WHERE");
+      where = joined != null ? compiler.compileFilter(whereClause, "WHERE") : filterOfOneTable(whereClause, compiler);
       if (joined != null && !where.isNeverTrue()) {
         // the join planner applied the terms it could place below the joins; the others are the filter on top
         final List<Evaluable> above = new ArrayList<>();
@@ -2388,6 +2391,35 @@ public class SelectPlanner {
     return out;
   }
 
+  /**
+   * The {@code WHERE} of a query on one table, whose terms are tested in the order of {@link Pushdown#inOrderOfCost} (fork issue #781).
+   * They are compiled as they are written, so of two mistakes the first is reported.
+   */
+  Evaluable filterOfOneTable(final Expression where, final ExpressionCompiler compiler) {
+    final List<Expression> terms = conjuncts(where);
+    if (terms.size() < 2 || parameters.isDescribing())
+      return compiler.compileFilter(where, "WHERE");
+    final Map<Expression, Evaluable> conditions = new IdentityHashMap<>();
+    // what PostgreSQL computes before it reads a row comes first, constants before what it computes when the query starts
+    final List<Evaluable> ordered = new ArrayList<>();
+    final List<Expression> once = new ArrayList<>();
+    final List<Expression> others = new ArrayList<>();
+    for (final Expression term : terms) {
+      final Evaluable condition = compiler.compileFilter(term, "AND");
+      conditions.put(term, condition);
+      if (!ReadTwice.isTestedOnce(term))
+        others.add(term);
+      else if (condition.isConstant() && condition.isPure())
+        ordered.add(condition);
+      else
+        once.add(term);
+    }
+    for (final List<Expression> part : List.of(once, others))
+      for (final Expression term : Pushdown.inOrderOfCost(part, Function.identity(), compiler::readsRow))
+        ordered.add(conditions.get(term));
+    return Evaluable.All.of(ordered);
+  }
+
   /** The access path of the table for a {@code WHERE} clause; the write planner uses it for {@code UPDATE} and {@code DELETE}. */
   TableSource chooseAccessPath(final TableSource table, final Expression where, final ExpressionCompiler compiler) {
     return chooseAccessPath(table, conjuncts(where), compiler);
@@ -2398,6 +2430,8 @@ public class SelectPlanner {
     TableSource best = table;
     final Map<String, Column> columnOf = new HashMap<>();
     final Map<String, Evaluable> valueOf = new HashMap<>();
+    // the equality on each property, for a sample
+    final Map<String, Expression> termOf = new HashMap<>();
     for (final Expression conjunct : terms) {
       if (!(conjunct instanceof Expression.BinaryOp op) || op.operator() != Expression.BinaryOperator.EQUAL)
         continue;
@@ -2408,12 +2442,17 @@ public class SelectPlanner {
         candidate = accessFor(table, right, left);
       if (candidate != null && candidate.access() == TableSource.Access.ID)
         return candidate;
-      if (candidate != null && (best.access() == TableSource.Access.SCAN || findsFewer(candidate, best)))
-        best = candidate;
-      if (!keepKey(table, left, right, columnOf, valueOf))
-        keepKey(table, right, left, columnOf, valueOf);
+      if (candidate != null) {
+        termOf.putIfAbsent(candidate.keyColumns().get(0).property(), conjunct);
+        if (best.access() == TableSource.Access.SCAN || findsFewer(candidate, best, termOf, compiler))
+          best = candidate;
+      }
+      final Column kept = keepKey(table, left, right, columnOf, valueOf);
+      final Column keyed = kept != null ? kept : keepKey(table, right, left, columnOf, valueOf);
+      if (keyed != null)
+        termOf.putIfAbsent(keyed.property(), conjunct);
     }
-    final TableSource lookup = widestLookup(table, best, columnOf, valueOf);
+    final TableSource lookup = bestLookup(table, best, columnOf, valueOf, termOf, compiler);
     return lookup.access() == TableSource.Access.SCAN ? narrowed(table, terms, compiler) : lookup;
   }
 
@@ -2474,50 +2513,68 @@ public class SelectPlanner {
       rangeOf.put(column.name(), before.narrow(operator, ExpressionCompiler.untypedAs(value, slot.type())));
   }
 
-  /** Keeps the value of {@code column = value} under the property of the column, the first one of each, when an index can hold it. */
-  private static boolean keepKey(final TableSource table, final Evaluable columnSide, final Evaluable keySide,
+  /**
+   * Keeps the value of {@code column = value} under the property of the column, the first one of each, when an index can hold it.
+   *
+   * @return the column, {@code null} when this is no such equality
+   */
+  private static Column keepKey(final TableSource table, final Evaluable columnSide, final Evaluable keySide,
       final Map<String, Column> columnOf, final Map<String, Evaluable> valueOf) {
     if (!(columnSide instanceof Evaluable.Slot slot) || !keySide.isConstant() || !fitsKey(slot.type(), keySide))
-      return false;
+      return null;
     final Column column = table.table().columns().get(slot.index());
     if (column.kind() != Column.Kind.PROPERTY || column.property() == null)
-      return false;
+      return null;
     if (columnOf.putIfAbsent(column.property(), column) == null)
       valueOf.put(column.property(), keySide);
-    return true;
+    return column;
   }
 
   /**
-   * The lookup by the index that covers the most of the equalities with its first properties (fork issue #683): {@code a = 1 AND
-   * b = 2} reads an index on {@code (a, b)} by both, and {@code a = 1} reads it by the first when no index on {@code a} alone is
-   * there. {@code best}, the lookup by one column or the scan, stays when no index covers more. On a tie a unique index wins, then
-   * the index with fewer properties.
+   * The best lookup by an index that starts with columns of the equalities (fork issue #683): {@code a = 1 AND b = 2} reads an index on
+   * {@code (a, b)} by both, and {@code a = 1} reads it by the first when no index on {@code a} alone is there. {@code best} is the
+   * lookup by one column, or the scan. A lookup by more columns is taken unless the other one finds fewer rows, and a lookup by as many
+   * or less when it finds fewer (fork issue #782). A lookup of all columns of a unique index is taken at once.
    */
-  private static TableSource widestLookup(final TableSource table, final TableSource best, final Map<String, Column> columnOf,
-      final Map<String, Evaluable> valueOf) {
+  private TableSource bestLookup(final TableSource table, final TableSource best, final Map<String, Column> columnOf,
+      final Map<String, Evaluable> valueOf, final Map<String, Expression> termOf, final ExpressionCompiler compiler) {
     if (columnOf.isEmpty() || best.isUniqueLookup())
       return best;
-    int covered = best.access() == TableSource.Access.INDEX ? 1 : 0;
-    TableSource.IndexedProperties widest = null;
+    // the lists of columns that a lookup can use, each one the start of an index
+    final Set<List<String>> starts = new HashSet<>();
     for (final TableSource.IndexedProperties index : table.indexedProperties()) {
       int leading = 0;
       while (leading < index.properties().size() && columnOf.containsKey(index.properties().get(leading)))
         leading++;
-      if (leading > covered || (widest != null && leading == covered && (index.unique() != widest.unique() ? index.unique()
-          : index.properties().size() < widest.properties().size()))) {
-        widest = index;
-        covered = leading;
+      if (index.unique() && leading == index.properties().size())
+        // one row at most
+        return lookupBy(table, index.properties(), columnOf, valueOf);
+      if (leading > 0)
+        starts.add(index.properties().subList(0, leading));
+    }
+    TableSource chosen = best;
+    Set<String> chosenBy = best.access() == TableSource.Access.INDEX ? Set.of(best.keyColumns().get(0).property()) : Set.of();
+    final List<List<String>> lists = new ArrayList<>(starts);
+    lists.sort(Comparator.comparingInt((List<String> list) -> -list.size()).thenComparing(Object::toString));
+    for (final List<String> columns : lists) {
+      final Set<String> by = Set.copyOf(columns);
+      if (chosenBy.containsAll(by))
+        continue;
+      final TableSource candidate = lookupBy(table, columns, columnOf, valueOf);
+      if (by.containsAll(chosenBy) || (by.size() > chosenBy.size() ? !findsFewer(chosen, candidate, termOf, compiler)
+          : findsFewer(candidate, chosen, termOf, compiler))) {
+        chosen = candidate;
+        chosenBy = by;
       }
     }
-    if (widest == null)
-      return best;
-    final List<Column> columns = new ArrayList<>(covered);
-    final Evaluable[] values = new Evaluable[covered];
-    for (int i = 0; i < covered; i++) {
-      columns.add(columnOf.get(widest.properties().get(i)));
-      values[i] = valueOf.get(widest.properties().get(i));
-    }
-    return table.withIndexPrefixLookup(List.copyOf(columns), new Evaluable.Node(values[0].type(), row -> {
+    return chosen;
+  }
+
+  /** The lookup by these properties, which have a value each. */
+  private static TableSource lookupBy(final TableSource table, final List<String> properties, final Map<String, Column> columnOf,
+      final Map<String, Evaluable> valueOf) {
+    final Evaluable[] values = properties.stream().map(valueOf::get).toArray(Evaluable[]::new);
+    return table.withIndexPrefixLookup(properties.stream().map(columnOf::get).toList(), new Evaluable.Node(values[0].type(), row -> {
       final Object[] keys = new Object[values.length];
       for (int i = 0; i < keys.length; i++)
         keys[i] = values[i].eval(row);
@@ -2525,8 +2582,14 @@ public class SelectPlanner {
     }, values));
   }
 
-  /** Whether the first of two lookups of one table finds fewer rows: they are counted in the indexes, up to a limit. */
-  private static boolean findsFewer(final TableSource lookup, final TableSource other) {
+  /**
+   * Whether the first of two lookups of one table finds fewer rows: they are counted in the indexes, up to a limit, and when both
+   * reach it a sample of the table decides, unless the table is small.
+   *
+   * @param termOf the equality on each property
+   */
+  private boolean findsFewer(final TableSource lookup, final TableSource other, final Map<String, Expression> termOf,
+      final ExpressionCompiler compiler) {
     if (lookup.isUniqueLookup() || other.isUniqueLookup())
       return !other.isUniqueLookup();
     // a few entries of both first: mostly one of them has no more
@@ -2536,7 +2599,27 @@ public class SelectPlanner {
       if (rows < limit || others < limit)
         return rows >= 0 && rows < others;
     }
-    return false;
+    if (lookup.rows() < TableSource.CHOICE_SAMPLED_FROM)
+      return false;
+    final double share = sampledShare(lookup, termOf, compiler);
+    return share >= 0 && share < sampledShare(other, termOf, compiler);
+  }
+
+  /** The share of the table that a lookup finds, by a sample that is taken once in a statement. Below 0 when it cannot be told. */
+  private double sampledShare(final TableSource lookup, final Map<String, Expression> termOf, final ExpressionCompiler compiler) {
+    final List<Expression> terms = lookup.keyColumns().stream().map(column -> termOf.get(column.property())).toList();
+    final JoinPlanner.Sampled key = new JoinPlanner.Sampled(lookup.table().name(), lookup.only(), Set.copyOf(terms));
+    final Double known = reads.lookupShares.get(key);
+    if (known != null)
+      return known;
+    final BitSet columns = new BitSet();
+    for (final Column column : lookup.keyColumns())
+      columns.set(lookup.table().columns().indexOf(column));
+    final double share = lookup.withScanFilter(
+        Evaluable.All.of(terms.stream().map(term -> compiler.compileFilter(term, "WHERE")).toList()), columns).sampledShare();
+    if (share >= 0)
+      reads.lookupShares.put(key, share);
+    return share;
   }
 
   /** The table read through {@code column = key}, or {@code null} when that is not an access path. */
