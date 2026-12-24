@@ -143,8 +143,10 @@ final class PartialGroups {
   private final Slice[]         slices;
   /** What the groups in all slices are estimated to hold. */
   private final AtomicLong      mergedBytes = new AtomicLong();
-  private final ReentrantLock   writing  = new ReentrantLock();
-  /** The groups for which the memory had no room, {@code null} for none. No group is added to a slice once there are such. */
+  /**
+   * The groups for which the memory had no room, {@code null} for none. No group is added to a slice once there are such. The groups of a
+   * slice go to one file, so who has the lock of the slice is the only one that writes it.
+   */
   private volatile SplitFiles   over;
   private final List<Worker>    workers  = new CopyOnWriteArrayList<>();
   /** What all groups are estimated to hold, those of a part twice until it is put together with the others. */
@@ -465,22 +467,24 @@ final class PartialGroups {
       state.save(row, at);
       at += state.savedWidth();
     }
-    writing.lock();
+    if (givenUp)
+      throw new GivenUp();
     try {
-      if (givenUp)
-        throw new GivenUp();
-      if (over == null) {
-        writtenBefore = files.written();
-        over = new SplitFiles(files, GroupStage.newMemory(capBytes), 0);
-        charge((long) SplitFiles.COUNT * over.bufferSize());
-      }
-      over.write(key, row);
+      (over == null ? firstOver() : over).write(key, row);
     } catch (final PostgreSQLEvaluationException e) {
       // a value that no file keeps, no space, or the limit of the files: the thread of the statement answers without this, or raises it
       throw giveUp();
-    } finally {
-      writing.unlock();
     }
+  }
+
+  private synchronized SplitFiles firstOver() {
+    if (over == null) {
+      writtenBefore = files.written();
+      final SplitFiles split = new SplitFiles(files, GroupStage.newMemory(capBytes), 0);
+      charge((long) SplitFiles.COUNT * split.bufferSize());
+      over = split;
+    }
+    return over;
   }
 
   /**
@@ -498,18 +502,14 @@ final class PartialGroups {
         slice.merging.unlock();
       }
     }
-    writing.lock();
-    try {
-      if (over != null) {
-        for (int i = 0; i < SplitFiles.COUNT; i++)
-          over.discard(i);
-        files.forgetWrittenSince(writtenBefore);
-        over = null;
-      }
-      workers.clear();
-    } finally {
-      writing.unlock();
+    // nobody writes any more: who gets the lock of a slice after this sees that the work is given up
+    if (over != null) {
+      for (int i = 0; i < SplitFiles.COUNT; i++)
+        over.discard(i);
+      files.forgetWrittenSince(writtenBefore);
+      over = null;
     }
+    workers.clear();
   }
 
   /** The workers are done: adds rows that come after those of all parts. */

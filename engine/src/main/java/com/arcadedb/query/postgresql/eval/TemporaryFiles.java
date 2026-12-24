@@ -40,8 +40,10 @@ import java.util.logging.Level;
  * memory cap writes rows to. A file is in the directory of the database and is opened with "delete on close", which on Linux and
  * macOS removes its name at once, so a crash leaves nothing either. All the bytes the statement writes count against
  * {@code arcadedb.postgresql.temporaryFileLimit}, also those of a file that is closed again. {@link #close()} closes what is
- * still open. A statement that never writes opens nothing. Nothing here is synchronized: one
- * thread at a time uses it, the one of the statement, or while that waits, a worker that holds the lock of its work.
+ * still open. A statement that never writes opens nothing.
+ *
+ * <p>One thread at a time uses it, the one of the statement. While that waits for its workers, or works as one of them, they open, write
+ * and close files at the same time: only that is synchronized, and each of them has files of its own.
  */
 public final class TemporaryFiles implements AutoCloseable {
   /** The extension of the files, which no component of the engine has. */
@@ -89,12 +91,14 @@ public final class TemporaryFiles implements AutoCloseable {
     } catch (final IOException e) {
       throw failure(e, path, 0);
     }
-    if (open == null)
-      open = new ArrayList<>();
-    final TemporaryFile file = new TemporaryFile(path, channel, opened++, kept);
-    open.add(file);
-    mostOpen = Math.max(mostOpen, open.size());
-    return file;
+    synchronized (this) {
+      if (open == null)
+        open = new ArrayList<>();
+      final TemporaryFile file = new TemporaryFile(path, channel, opened++, kept);
+      open.add(file);
+      mostOpen = Math.max(mostOpen, open.size());
+      return file;
+    }
   }
 
   /** A point to {@link #releaseSince(long)} from. */
@@ -133,6 +137,20 @@ public final class TemporaryFiles implements AutoCloseable {
     return limit < 0 || limit > Long.MAX_VALUE / (1024 * 1024) ? Long.MAX_VALUE : Math.max(0, limit * 1024 * 1024 - written);
   }
 
+  /** Counts bytes that are about to be written against the limit. */
+  private synchronized void count(final int length) {
+    final long limit = limitMb();
+    // in MiB, as the limit in bytes can be more than a long holds; a negative limit is none, as for PostgreSQL's temp_file_limit
+    if (limit >= 0 && (written + length - 1) / (1024 * 1024) >= limit)
+      throw new PostgreSQLEvaluationException("53400", "temporary file limit exceeded: the statement wrote more than " + limit
+          + " MiB to temporary files. Hint: raise arcadedb.postgresql.temporaryFileLimit (MiB), or narrow the query so that "
+          + "less of it has to be written");
+    if (written + length > ceiling)
+      throw new PostgreSQLEvaluationException("53400", "temporary file limit exceeded: a step that can do without temporary files "
+          + "may write only a part of arcadedb.postgresql.temporaryFileLimit");
+    written += length;
+  }
+
   /**
    * Runs a step that the statement can do without. All such steps of a statement share half of what was left of the limit when the
    * first one began, so that the steps that need their files find the other half. Over it, the step fails with SQLSTATE 53400.
@@ -167,7 +185,7 @@ public final class TemporaryFiles implements AutoCloseable {
   }
 
   /** The files that are open. */
-  public int openFiles() {
+  public synchronized int openFiles() {
     return open == null ? 0 : open.size();
   }
 
@@ -177,7 +195,7 @@ public final class TemporaryFiles implements AutoCloseable {
   }
 
   /** The bytes the statement has written so far. */
-  public long written() {
+  public synchronized long written() {
     return written;
   }
 
@@ -244,23 +262,17 @@ public final class TemporaryFiles implements AutoCloseable {
     }
 
     public void append(final byte[] bytes, final int offset, final int length) {
-      final long limit = limitMb();
-      // in MiB, as the limit in bytes can be more than a long holds; a negative limit is none, as for PostgreSQL's temp_file_limit
-      if (limit >= 0 && (written + length - 1) / (1024 * 1024) >= limit)
-        throw new PostgreSQLEvaluationException("53400", "temporary file limit exceeded: the statement wrote more than " + limit
-            + " MiB to temporary files. Hint: raise arcadedb.postgresql.temporaryFileLimit (MiB), or narrow the query so that "
-            + "less of it has to be written");
-      if (written + length > ceiling)
-        throw new PostgreSQLEvaluationException("53400", "temporary file limit exceeded: a step that can do without temporary files "
-            + "may write only a part of arcadedb.postgresql.temporaryFileLimit");
+      count(length);
       final ByteBuffer buffer = ByteBuffer.wrap(bytes, offset, length);
       try {
         while (buffer.hasRemaining())
           size += channel.write(buffer, size);
       } catch (final IOException e) {
+        synchronized (TemporaryFiles.this) {
+          written -= length;
+        }
         throw failure(e, path, length);
       }
-      written += length;
     }
 
     /** Reads up to {@code length} bytes at {@code position}, and answers how many, or -1 at the end of the file. */
@@ -274,7 +286,11 @@ public final class TemporaryFiles implements AutoCloseable {
 
     @Override
     public void close() {
-      if (open.remove(this))
+      final boolean wasOpen;
+      synchronized (TemporaryFiles.this) {
+        wasOpen = open.remove(this);
+      }
+      if (wasOpen)
         try {
           channel.close();
         } catch (final IOException e) {

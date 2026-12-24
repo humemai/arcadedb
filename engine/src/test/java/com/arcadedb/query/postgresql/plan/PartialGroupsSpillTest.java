@@ -181,6 +181,73 @@ class PartialGroupsSpillTest extends TestHelper {
     assertThat(rows.get(5_000)[1]).isEqualTo("text 9");
   }
 
+  /** The parts of {@link #addOnThreads}, their rows, and the threads. */
+  private static final int PARTS   = 300;
+  private static final int SIZE    = 1_000;
+  private static final int THREADS = 8;
+
+  /** Eight threads add rows with many keys: half of those of a part are in the one before it too. */
+  private static List<Future<?>> addOnThreads(final PartialGroups groups, final ExecutorService threads) {
+    groups.waitAtMost(TimeUnit.MINUTES.toNanos(1));
+    final List<PartialGroups.Worker> workers = IntStream.range(0, THREADS).mapToObj(w -> groups.newWorker()).toList();
+    final AtomicInteger next = new AtomicInteger();
+    final List<Future<?>> runs = new ArrayList<>();
+    for (final PartialGroups.Worker worker : workers)
+      runs.add(threads.submit(() -> {
+        for (int part; (part = next.getAndIncrement()) < PARTS; ) {
+          worker.nextUnit(part);
+          for (int i = 0; i < SIZE; i++)
+            worker.accept(new Object[] { BigDecimal.valueOf(part * SIZE / 2 + i), "text " + part % 7, BigDecimal.valueOf(i) });
+        }
+        worker.nextUnit(PARTS);
+        return null;
+      }));
+    return runs;
+  }
+
+  /** Several threads write to the files at the same time, each to those of the slices whose locks it has. */
+  @Test
+  void theGroupsThatManyThreadsWriteAreThoseOfTheMemory() throws Exception {
+    final List<List<String>> answers = new ArrayList<>();
+    for (final long cap : new long[] { LARGE, 16 * 1024 * 1024 })
+      try (final TemporaryFiles files = new TemporaryFiles(database); final ExecutorService threads = Executors.newFixedThreadPool(THREADS)) {
+        final PartialGroups groups = new PartialGroups(new Evaluable[] { KEY }, SPECS, cap, files);
+        for (final Future<?> run : addOnThreads(groups, threads))
+          run.get(1, TimeUnit.MINUTES);
+        assertThat(groups.finish()).isEqualTo((long) PARTS * SIZE);
+        final List<String> rows = new ArrayList<>();
+        groups.rows(null).forEachRemaining(row -> rows.add(Arrays.toString(row)));
+        rows.sort(null);
+        answers.add(rows);
+        assertThat(files.written() > 0).as("cap %d", cap).isEqualTo(cap < LARGE);
+        assertThat(files.openFiles()).isZero();
+      }
+    assertThat(answers.get(0)).hasSize((PARTS + 1) * SIZE / 2);
+    assertThat(answers.get(1).equals(answers.get(0))).isTrue();
+  }
+
+  /** The work is given up while other threads still write: none of them opens a file, or counts bytes, after that. */
+  @Test
+  void nothingIsWrittenAfterTheWorkIsGivenUp() {
+    database.getConfiguration().setValue(GlobalConfiguration.POSTGRESQL_TEMPORARY_FILE_LIMIT, 2L);
+    try (final TemporaryFiles files = new TemporaryFiles(database); final ExecutorService threads = Executors.newFixedThreadPool(THREADS)) {
+      final PartialGroups groups = new PartialGroups(new Evaluable[] { KEY }, SPECS, 16 * 1024 * 1024, files);
+      final List<Future<?>> runs = addOnThreads(groups, threads);
+      while (files.openFiles() < SplitFiles.COUNT / 2 && !runs.stream().allMatch(Future::isDone))
+        Thread.onSpinWait();
+      assertThat(files.openFiles()).isPositive();
+      groups.discard();
+      assertThat(files.openFiles()).isZero();
+      for (final Future<?> run : runs)
+        assertThatThrownBy(() -> run.get(1, TimeUnit.MINUTES)).hasCauseInstanceOf(PartialGroups.GivenUp.class);
+      assertThat(files.openFiles()).isZero();
+      assertThat(files.written()).isZero();
+    } finally {
+      database.getConfiguration().setValue(GlobalConfiguration.POSTGRESQL_TEMPORARY_FILE_LIMIT,
+          GlobalConfiguration.POSTGRESQL_TEMPORARY_FILE_LIMIT.getDefValue());
+    }
+  }
+
   /** The rows of an outer join without a partner come after those of all workers: their groups go to files like the others. */
   @Test
   void theLastRowsAreGroupedInFilesToo() {
