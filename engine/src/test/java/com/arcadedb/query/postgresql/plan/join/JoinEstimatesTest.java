@@ -90,6 +90,25 @@ class JoinEstimatesTest extends TestHelper {
     });
   }
 
+  /** Beside the scan of a large table, a sample of a small one costs little. Without it, a condition that keeps one row of 25 is taken for 6. */
+  @Test
+  void aSampleOfASmallTableThatIsJoinedWithALargeOne() {
+    database.command("postgresql", "CREATE TABLE d (id integer PRIMARY KEY, name text)").close();
+    database.transaction(() -> database.command("postgresql", "INSERT INTO d SELECT g, 'd' || g FROM generate_series(0, 24) g").close());
+    final String select = "SELECT count(*), min(o.id), max(d.name) FROM d, o, f WHERE d.id = o.n AND o.id = f.o AND ";
+    final JoinSource large = join(select + "d.name = 'd3'");
+    assertThat(large.describe()).contains("(build d, o)");
+    assertThat(((FilteredSource) ((JoinSource) large.left()).left()).estimatedRows()).isEqualTo(1);
+    assertThat(rows(select + "d.name = 'd3'")).containsExactly("[6000, 3, d3]");
+    // no large table, or one that is read by a lookup: a guess
+    final JoinSource small = join("SELECT 1 FROM d, o WHERE d.id = o.n AND d.name = 'd3'");
+    assertThat(((FilteredSource) small.left()).estimatedRows()).isEqualTo(6);
+    database.command("postgresql", "CREATE INDEX f_id ON f (id)").close();
+    final JoinSource lookup = join("SELECT 1 FROM d, f WHERE d.id = f.n AND d.name = 'd3' AND f.id = 3");
+    assertThat(List.of(((FilteredSource) lookup.left()).estimatedRows(), ((FilteredSource) lookup.right()).estimatedRows()))
+        .containsExactlyInAnyOrder(1L, 6L);
+  }
+
   @Test
   void aGuessWhereASampleTellsNothing() {
     // the last one fails for some rows

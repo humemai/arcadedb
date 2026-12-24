@@ -137,13 +137,27 @@ class JoinColumnPruningTest extends TestHelper {
   }
 
   @Test
+  void aStarInAQueryInsideReadsItsOwnTablesAlone() {
+    final long expected = knows.stream().filter(k -> knows.stream().anyMatch(o -> o.from() == k.to() && o.since() > k.since())).count();
+    assertThat(run("SELECT count(*) AS n, count(q.name) AS named" + FROM_JOIN
+        + " WHERE EXISTS (SELECT * FROM jknows o WHERE o.source_id = q.rid AND o.since > k.since)"))
+        .containsExactly("n=" + expected + ",named=" + expected);
+    assertThat(run("SELECT p.name AS name FROM jp p JOIN (SELECT * FROM jp) q ON q.age = p.age + 12 WHERE p.id = 0"))
+        .isEqualTo(persons.stream().filter(q -> q.age() == 32).map(q -> "name=name0").collect(Collectors.toList()));
+  }
+
+  @Test
   void theWalkNamesTheColumnsOfEveryClauseAndSaysNothingForAStar() {
     final var names = ColumnNames.of(StatementParser.parse(
         "SELECT a, count(b) FROM t JOIN u USING (z) WHERE c > 1 AND d IN (SELECT e FROM v WHERE f = t.g) GROUP BY a HAVING sum(h) > 0 "
             + "ORDER BY i LIMIT 1"));
     assertThat(names).containsExactlyInAnyOrder("a", "b", "z", "c", "d", "e", "f", "g", "h", "i");
     assertThat(ColumnNames.of(StatementParser.parse("SELECT * FROM t"))).isNull();
-    assertThat(ColumnNames.of(StatementParser.parse("SELECT a FROM t WHERE x IN (SELECT * FROM u)"))).isNull();
+    // the star of a query inside is of its own tables, whose names it finds out for itself; one with a qualifier can be of a table outside
+    assertThat(ColumnNames.of(StatementParser.parse("SELECT a FROM t WHERE x IN (SELECT * FROM u WHERE y = t.z)")))
+        .containsExactlyInAnyOrder("a", "x", "y", "z");
+    assertThat(ColumnNames.of(StatementParser.parse("SELECT a FROM t WHERE EXISTS (SELECT t.* FROM u)"))).isNull();
+    assertThat(ColumnNames.of(StatementParser.parse("SELECT a FROM t WHERE x = (SELECT to_jsonb(t) FROM u)"))).isNull();
     assertThat(ColumnNames.of(StatementParser.parse("SELECT row_number() OVER (PARTITION BY a ORDER BY b) FROM t")))
         .containsExactlyInAnyOrder("a", "b");
   }

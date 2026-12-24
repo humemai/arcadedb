@@ -29,18 +29,12 @@ import com.arcadedb.query.postgresql.eval.PgInterval;
 import com.arcadedb.query.postgresql.eval.TemporaryFiles;
 import com.arcadedb.serializer.json.JSONObject;
 
-import java.io.BufferedInputStream;
-import java.io.BufferedOutputStream;
-import java.io.ByteArrayInputStream;
-import java.io.DataInputStream;
-import java.io.DataOutputStream;
-import java.io.IOException;
-import java.io.InputStream;
-import java.io.OutputStream;
-import java.io.UncheckedIOException;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -101,6 +95,10 @@ public final class RowFile implements AutoCloseable {
   private static final byte JSONB_TEXT      = 34;
   private static final byte JSON_NULL       = 35;
   private static final byte SHORT_LIST      = 36;
+  private static final byte SMALL_DECIMAL   = 37;
+
+  /** The most digits of a number that always fit in a {@code long}. */
+  private static final int LONG_DIGITS = 18;
 
   /** The classes of the lists of {@code List.of} and {@code Stream.toList}. */
   private static final Class<?> SHORT_FIXED_LIST  = List.of(0).getClass();
@@ -117,7 +115,7 @@ public final class RowFile implements AutoCloseable {
   /** The databases that record ids are bound to, by the number a row holds. */
   private final List<BasicDatabase>    databases = new ArrayList<>(1);
   private TemporaryFiles.TemporaryFile file;
-  private DataOutputStream             out;
+  private Output                       out;
   private long                         rows;
 
   /** @param bufferSize the bytes the file keeps in memory while it is written, and again while it is read */
@@ -146,51 +144,29 @@ public final class RowFile implements AutoCloseable {
     for (final Object value : row)
       if (!writable(value, 0))
         return false;
-    try {
-      if (file == null) {
-        file = files.create(kept);
-        final TemporaryFiles.TemporaryFile target = file;
-        out = new DataOutputStream(new BufferedOutputStream(new OutputStream() {
-          @Override
-          public void write(final int b) {
-            write(new byte[] { (byte) b }, 0, 1);
-          }
-
-          @Override
-          public void write(final byte[] bytes, final int offset, final int length) {
-            target.append(bytes, offset, length);
-          }
-        }, bufferSize));
-      }
-      out.writeInt(row.length);
-      for (final Object value : row)
-        writeValue(value);
-    } catch (final IOException e) {
-      throw new UncheckedIOException(e);
+    if (file == null) {
+      file = files.create(kept);
+      out = new Output(file, bufferSize);
     }
+    out.writeInt(row.length);
+    for (final Object value : row)
+      writeValue(value);
     rows++;
     return true;
   }
 
   /** Writes what is buffered and gives the buffer back: no row is written after this. */
   public void finish() {
-    if (out != null)
-      try {
-        out.flush();
-        out = null;
-      } catch (final IOException e) {
-        throw new UncheckedIOException(e);
-      }
+    if (out != null) {
+      out.flush();
+      out = null;
+    }
   }
 
   /** Writes what is buffered and answers the offset at which the next row starts, for {@link #readBetween}. */
   public long offset() {
     if (out != null)
-      try {
-        out.flush();
-      } catch (final IOException e) {
-        throw new UncheckedIOException(e);
-      }
+      out.flush();
     return file == null ? 0 : file.size();
   }
 
@@ -199,26 +175,14 @@ public final class RowFile implements AutoCloseable {
    * the file, and buffers only the bytes of these rows.
    */
   public List<Object[]> readBetween(final long from, final long to) {
-    final byte[] bytes = new byte[Math.toIntExact(to - from)];
-    for (int read = 0; read < bytes.length; ) {
-      final int count = file.read(from + read, bytes, read, bytes.length - read);
-      if (count < 0)
-        throw new IllegalStateException("A temporary file ends before its rows do");
-      read += count;
-    }
-    final ByteArrayInputStream in = new ByteArrayInputStream(bytes);
-    final DataInputStream data = new DataInputStream(in);
+    final Input in = new Input(file, from, to, Math.toIntExact(to - from));
     final List<Object[]> result = new ArrayList<>();
-    try {
-      while (in.available() > 0)
-        result.add(readRow(data));
-    } catch (final IOException e) {
-      throw new UncheckedIOException(e);
-    }
+    while (in.hasMore())
+      result.add(readRow(in));
     return result;
   }
 
-  private Object[] readRow(final DataInputStream in) throws IOException {
+  private Object[] readRow(final Input in) {
     final Object[] row = new Object[in.readInt()];
     for (int i = 0; i < row.length; i++)
       row[i] = readValue(in);
@@ -238,23 +202,7 @@ public final class RowFile implements AutoCloseable {
    */
   Iterator<Object[]> read(final boolean closing) {
     finish();
-    final DataInputStream in = file == null ? null : new DataInputStream(new BufferedInputStream(new InputStream() {
-      private long position;
-
-      @Override
-      public int read() {
-        final byte[] one = new byte[1];
-        return read(one, 0, 1) < 0 ? -1 : one[0] & 0xFF;
-      }
-
-      @Override
-      public int read(final byte[] bytes, final int offset, final int length) {
-        final int read = file.read(position, bytes, offset, length);
-        if (read > 0)
-          position += read;
-        return read;
-      }
-    }, bufferSize));
+    final Input in = file == null ? null : new Input(file, 0, file.size(), bufferSize);
     return new Iterator<>() {
       private long left = rows;
 
@@ -267,14 +215,10 @@ public final class RowFile implements AutoCloseable {
       public Object[] next() {
         if (left == 0)
           throw new NoSuchElementException();
-        try {
-          final Object[] row = readRow(in);
-          if (--left == 0 && closing)
-            close();
-          return row;
-        } catch (final IOException e) {
-          throw new UncheckedIOException(e);
-        }
+        final Object[] row = readRow(in);
+        if (--left == 0 && closing)
+          close();
+        return row;
       }
     };
   }
@@ -328,7 +272,7 @@ public final class RowFile implements AutoCloseable {
     return true;
   }
 
-  private void writeValue(final Object value) throws IOException {
+  private void writeValue(final Object value) {
     switch (value) {
     case null -> out.writeByte(NULL);
     case Boolean flag -> out.writeByte(flag ? TRUE : FALSE);
@@ -353,9 +297,13 @@ public final class RowFile implements AutoCloseable {
       out.writeLong(Double.doubleToRawLongBits(number));
     }
     case BigDecimal number -> {
-      out.writeByte(DECIMAL);
+      final boolean small = number.precision() <= LONG_DIGITS;
+      out.writeByte(small ? SMALL_DECIMAL : DECIMAL);
       out.writeInt(number.scale());
-      writeBytes(number.unscaledValue().toByteArray());
+      if (small)
+        out.writeLong(number.unscaledValue().longValue());
+      else
+        writeBytes(number.unscaledValue().toByteArray());
     }
     case String text -> writeString(text);
     case LocalDate date -> {
@@ -474,25 +422,25 @@ public final class RowFile implements AutoCloseable {
     }
   }
 
-  private void writeItems(final byte tag, final List<?> items) throws IOException {
+  private void writeItems(final byte tag, final List<?> items) {
     out.writeByte(tag);
     out.writeInt(items.size());
     for (final Object item : items)
       writeValue(item);
   }
 
-  private void writeTimestamp(final LocalDateTime timestamp) throws IOException {
+  private void writeTimestamp(final LocalDateTime timestamp) {
     out.writeLong(timestamp.toLocalDate().toEpochDay());
     out.writeLong(timestamp.toLocalTime().toNanoOfDay());
   }
 
-  private void writeBytes(final byte[] bytes) throws IOException {
+  private void writeBytes(final byte[] bytes) {
     out.writeInt(bytes.length);
     out.write(bytes);
   }
 
   /** Every code unit as it is, also a surrogate without its pair, which no character set encodes. */
-  private void writeString(final String text) throws IOException {
+  private void writeString(final String text) {
     boolean latin = true;
     for (int i = 0; latin && i < text.length(); i++)
       latin = text.charAt(i) < 256;
@@ -507,7 +455,7 @@ public final class RowFile implements AutoCloseable {
     }
   }
 
-  private Object readValue(final DataInputStream in) throws IOException {
+  private Object readValue(final Input in) {
     final byte tag = in.readByte();
     switch (tag) {
     case NULL:
@@ -529,6 +477,10 @@ public final class RowFile implements AutoCloseable {
     case DECIMAL: {
       final int scale = in.readInt();
       return new BigDecimal(new BigInteger(readBytes(in)), scale);
+    }
+    case SMALL_DECIMAL: {
+      final int scale = in.readInt();
+      return BigDecimal.valueOf(in.readLong(), scale);
     }
     case LATIN_STRING:
       return new String(readBytes(in), StandardCharsets.ISO_8859_1);
@@ -618,7 +570,7 @@ public final class RowFile implements AutoCloseable {
     }
   }
 
-  private List<Object> readItems(final DataInputStream in) throws IOException {
+  private List<Object> readItems(final Input in) {
     final int size = in.readInt();
     final List<Object> items = new ArrayList<>(size);
     for (int i = 0; i < size; i++)
@@ -626,14 +578,157 @@ public final class RowFile implements AutoCloseable {
     return items;
   }
 
-  private static LocalDateTime readTimestamp(final DataInputStream in) throws IOException {
+  private static LocalDateTime readTimestamp(final Input in) {
     final long day = in.readLong();
     return LocalDateTime.of(LocalDate.ofEpochDay(day), LocalTime.ofNanoOfDay(in.readLong()));
   }
 
-  private static byte[] readBytes(final DataInputStream in) throws IOException {
+  private static byte[] readBytes(final Input in) {
     final byte[] bytes = new byte[in.readInt()];
     in.readFully(bytes);
     return bytes;
+  }
+
+  /** What is written, in a buffer of its own: the streams of the JDK take a lock for each value. */
+  private static final class Output {
+    private final TemporaryFiles.TemporaryFile target;
+    private final byte[]                       buffer;
+    private int                                used;
+
+    Output(final TemporaryFiles.TemporaryFile target, final int size) {
+      this.target = target;
+      this.buffer = new byte[Math.max(Long.BYTES, size)];
+    }
+
+    void writeByte(final byte value) {
+      buffer[room(1)] = value;
+    }
+
+    void writeShort(final short value) {
+      Bytes.SHORT.set(buffer, room(Short.BYTES), value);
+    }
+
+    void writeInt(final int value) {
+      Bytes.INT.set(buffer, room(Integer.BYTES), value);
+    }
+
+    void writeLong(final long value) {
+      Bytes.LONG.set(buffer, room(Long.BYTES), value);
+    }
+
+    void write(final byte[] bytes) {
+      if (bytes.length > buffer.length - used)
+        flush();
+      if (bytes.length > buffer.length)
+        target.append(bytes, 0, bytes.length);
+      else
+        System.arraycopy(bytes, 0, buffer, room(bytes.length), bytes.length);
+    }
+
+    /** Where the next bytes go: the buffer is written first when they do not fit. */
+    private int room(final int bytes) {
+      if (bytes > buffer.length - used)
+        flush();
+      final int at = used;
+      used += bytes;
+      return at;
+    }
+
+    void flush() {
+      if (used > 0)
+        target.append(buffer, 0, used);
+      used = 0;
+    }
+  }
+
+  /** The bytes of a file from one position to another, read through a buffer of its own. */
+  private static final class Input {
+    private final TemporaryFiles.TemporaryFile source;
+    private final byte[]                       buffer;
+    private final long                         end;
+    /** The position in the file after the bytes of the buffer. */
+    private long                               position;
+    private int                                next;
+    private int                                limit;
+
+    Input(final TemporaryFiles.TemporaryFile source, final long from, final long end, final int size) {
+      this.source = source;
+      this.position = from;
+      this.end = end;
+      this.buffer = new byte[(int) Math.max(Long.BYTES, Math.min(size, end - from))];
+    }
+
+    boolean hasMore() {
+      return next < limit || position < end;
+    }
+
+    byte readByte() {
+      return buffer[take(1)];
+    }
+
+    short readShort() {
+      return (short) Bytes.SHORT.get(buffer, take(Short.BYTES));
+    }
+
+    int readInt() {
+      return (int) Bytes.INT.get(buffer, take(Integer.BYTES));
+    }
+
+    long readLong() {
+      return (long) Bytes.LONG.get(buffer, take(Long.BYTES));
+    }
+
+    void readFully(final byte[] bytes) {
+      final int buffered = Math.min(bytes.length, limit - next);
+      System.arraycopy(buffer, next, bytes, 0, buffered);
+      next += buffered;
+      final int missing = bytes.length - buffered;
+      if (missing > buffer.length)
+        readFile(bytes, buffered, missing);
+      else if (missing > 0)
+        System.arraycopy(buffer, take(missing), bytes, buffered, missing);
+    }
+
+    /** Where the next bytes are in the buffer, which is filled first when it does not hold all of them. */
+    private int take(final int bytes) {
+      if (bytes > limit - next)
+        fill(bytes);
+      final int at = next;
+      next += bytes;
+      return at;
+    }
+
+    private void fill(final int bytes) {
+      final int kept = limit - next;
+      System.arraycopy(buffer, next, buffer, 0, kept);
+      next = 0;
+      limit = kept;
+      final int count = (int) Math.min(buffer.length - kept, end - position);
+      if (kept + count < bytes)
+        throw endsEarly();
+      readFile(buffer, kept, count);
+      limit += count;
+    }
+
+    private void readFile(final byte[] bytes, final int offset, final int length) {
+      for (int read = 0; read < length; ) {
+        final int count = source.read(position, bytes, offset + read, length - read);
+        if (count <= 0)
+          throw endsEarly();
+        read += count;
+        position += count;
+      }
+    }
+
+    private static IllegalStateException endsEarly() {
+      return new IllegalStateException("A temporary file ends before its rows do");
+    }
+  }
+
+  /** Numbers in an array of bytes. */
+  private static final class Bytes {
+    static final VarHandle SHORT = MethodHandles.byteArrayViewVarHandle(short[].class, ByteOrder.BIG_ENDIAN);
+    static final VarHandle INT   = MethodHandles.byteArrayViewVarHandle(int[].class, ByteOrder.BIG_ENDIAN);
+    static final VarHandle LONG  = MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.BIG_ENDIAN);
   }
 }
