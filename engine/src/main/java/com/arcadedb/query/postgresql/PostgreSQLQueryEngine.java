@@ -520,10 +520,17 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       if (statement instanceof CreateTableAsStatement create) {
         final CreateTableAsPlan plan = new CreateTableAsPlan(database, catalog(), parameters.at(TransactionClock.now(database), files),
             create);
-        final PostgreSQLResultSet made = plan.execute();
-        if (plan.created() != null && database.isTransactionActive())
-          dropIfRolledBack(plan.created());
-        return made;
+        try {
+          return plan.execute();
+        } catch (final RuntimeException e) {
+          // the rows could not be written, and the table was made before them (fork issue #750)
+          if (plan.created() != null && !database.isTransactionActive())
+            dropIfEmpty(plan.created());
+          throw e;
+        } finally {
+          if (plan.created() != null && database.isTransactionActive())
+            dropIfRolledBack(plan.created());
+        }
       }
       if (statement instanceof CreateViewStatement create) {
         final CreateViewPlan plan = new CreateViewPlan(database, catalog(), create);

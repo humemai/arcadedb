@@ -21,15 +21,16 @@ package com.arcadedb.query.postgresql.plan;
 import com.arcadedb.database.Database;
 import com.arcadedb.query.postgresql.ast.CreateTableAsStatement;
 import com.arcadedb.query.postgresql.ast.CreateTableStatement;
-import com.arcadedb.query.postgresql.ast.InsertStatement;
 import com.arcadedb.query.postgresql.ast.Name;
-import com.arcadedb.query.postgresql.ast.SelectItem;
-import com.arcadedb.query.postgresql.ast.SelectStatement;
 import com.arcadedb.query.postgresql.ast.TableReference;
 import com.arcadedb.query.postgresql.ast.TypeName;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.eval.Parameters;
+import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
+import com.arcadedb.query.postgresql.eval.TemporaryFiles;
+import com.arcadedb.query.postgresql.plan.join.BuildMemory;
+import com.arcadedb.query.postgresql.plan.join.RowStore;
 import com.arcadedb.schema.DocumentType;
 
 import java.util.ArrayList;
@@ -41,8 +42,10 @@ import java.util.Set;
  * {@code CREATE TABLE ... AS query} and {@code SELECT ... INTO} (fork issue #486). The query is planned first, so that an error in
  * it is the error of the statement and nothing is made; its columns give the columns of the table (their names, or the names the
  * statement lists, and their types), the table is made as {@code CREATE TABLE} makes one, and the rows go in as an
- * {@code INSERT ... SELECT} writes them, so every rule of that statement holds. The table has no key and no default, as in
- * PostgreSQL. A {@code numeric(p,s)} or {@code varchar(n)} of the query is a plain {@code numeric} or {@code varchar} column.
+ * {@code INSERT ... SELECT} writes them. The query runs before the table is made, its rows in memory or in a temporary file: a table
+ * is there at once, also for other sessions, so an error of the query must come before it (fork issue #750). The table has no key
+ * and no default, as in PostgreSQL. A {@code numeric(p,s)} or {@code varchar(n)} of the query is a plain {@code numeric} or
+ * {@code varchar} column.
  */
 public final class CreateTableAsPlan {
   private final Database                database;
@@ -83,35 +86,42 @@ public final class CreateTableAsPlan {
 
     final var position = statement.position();
     final List<CreateTableStatement.Column> columns = new ArrayList<>();
-    final List<Name> columnNames = new ArrayList<>();
     for (int i = 0; i < names.size(); i++) {
       final Name name = new Name(position, names.get(i), true);
-      columnNames.add(name);
       columns.add(new CreateTableStatement.Column(position, name, typeOf(position, types.get(i)), List.of()));
     }
     final CreateTablePlan make = new CreateTablePlan(database, catalog, new CreateTableStatement(position, statement.table(),
         statement.ifNotExists(), columns, List.of()));
-    final PostgreSQLResultSet made = make.execute();
-    created = make.created();
-    if (created == null || !statement.withData())
+    if (!statement.withData()) {
+      final PostgreSQLResultSet made = make.execute();
+      created = make.created();
       return made;
+    }
 
-    // the table is there now: the catalog that planned the query does not know it
-    final RelationalCatalog fresh = RelationalCatalog.of(database);
-    final InsertStatement insert = new InsertStatement(position,
-        new TableReference.Table(position, statement.table(), false, null), List.of(),
-        new InsertStatement.Query(position, asSelect(position, columnNames), true), null, List.of());
-    return new WritePlanner(database, fresh, parameters).plan(insert).execute(database);
-  }
-
-  /** The query as the {@code SELECT} that an {@code INSERT} reads: itself, or a read of it as a derived table. */
-  private SelectStatement asSelect(final com.arcadedb.query.postgresql.ast.SourcePosition position, final List<Name> columnNames) {
-    if (statement.query() instanceof SelectStatement select && statement.columns().isEmpty())
-      return select;
-    final Name alias = new Name(position, "ctas", true);
-    return new SelectStatement(position, false, List.of(), List.of(new SelectItem.Star(position, List.of())),
-        List.of(new TableReference.Subquery(position, statement.query(), alias, columnNames, false)), null, List.of(), null,
-        List.of(), null, null);
+    final TemporaryFiles files = parameters.temporaryFiles();
+    final long capBytes = BuildMemory.configuredCapBytes();
+    final String holder = "the query of a CREATE TABLE AS";
+    final String hint = "its rows go to temporary files only when arcadedb.postgresql.temporaryFileLimit is not 0, the data is not "
+        + "encrypted, and the file can keep the values of the rows; make the table from a part of the rows and insert the others, or "
+        + "raise the cap with the JVM property " + BuildMemory.CAP_PROPERTY + " (MiB)";
+    try (final RowStore rows = new RowStore(files, files != null && files.enabled() ? new BuildMemory(capBytes, holder, hint)
+        : BuildMemory.ofAnswer(capBytes, holder, hint))) {
+      final PostgreSQLResultSet made = make.execute(() -> {
+        WritePlanner.forEachRow(plan, parameters, rows::add);
+        rows.finish();
+      });
+      created = make.created();
+      if (created == null)
+        return made;
+      final PgType[] read = new PgType[types.size()];
+      for (int i = 0; i < read.length; i++) {
+        final PgType named = PgType.byName(List.of(types.get(i)));
+        read[i] = named != null ? named : PgType.ARRAY;
+      }
+      // the table is there now: the catalog that planned the query does not know it
+      return new WritePlanner(database, RelationalCatalog.of(database), parameters).planFill(
+          new TableReference.Table(position, statement.table(), false, null), read, rows).execute(database);
+    }
   }
 
   /** The column type that the engine writes for the type name of a column of the query. */

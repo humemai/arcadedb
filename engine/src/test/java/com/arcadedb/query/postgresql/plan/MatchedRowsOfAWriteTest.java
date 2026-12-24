@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.postgresql.plan;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.ImmutableDocument;
@@ -26,7 +27,10 @@ import com.arcadedb.database.RecordEvents;
 import com.arcadedb.event.BeforeRecordDeleteListener;
 import com.arcadedb.event.BeforeRecordUpdateListener;
 import com.arcadedb.exception.ConcurrentModificationException;
+import com.arcadedb.query.postgresql.ast.CreateTableStatement;
+import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
+import com.arcadedb.query.postgresql.parser.StatementParser;
 import com.arcadedb.query.postgresql.plan.join.BuildMemory;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -112,6 +116,7 @@ class MatchedRowsOfAWriteTest extends TestHelper {
       for (final String sql : new String[] { "UPDATE big SET id = id + 1", "DELETE FROM big WHERE id >= 0",
           "DELETE FROM big USING t WHERE big.id = t.id", "UPDATE big SET s = big.s || 'x' FROM t WHERE big.id = t.id",
           "MERGE INTO big USING t ON big.id = t.id WHEN MATCHED THEN UPDATE SET id = big.id",
+          "INSERT INTO big SELECT id, s FROM big", "INSERT INTO big SELECT id, s FROM big WHERE id < 100 RETURNING s || '1', s || '2'",
           // the records are under the limit, the rows of the answer are not
           "DELETE FROM big WHERE id < 100 RETURNING s || '1', s || '2'", "UPDATE big SET id = id WHERE id < 100 RETURNING s || '1', s || '2'",
           "UPDATE big SET id = big.id FROM t WHERE big.id = t.id AND t.id < 100 RETURNING s || '1', s || '2', s || '3'" })
@@ -121,6 +126,14 @@ class MatchedRowsOfAWriteTest extends TestHelper {
       // rows that no clause writes are not kept
       database.transaction(() -> assertThat(rows("MERGE INTO big USING t ON big.id = t.id WHEN MATCHED AND big.s = '' THEN DELETE "
           + "WHEN MATCHED THEN DO NOTHING")).containsExactly("0"));
+      // a returned value that is the inserted one is one value in memory
+      assertThatThrownBy(() -> database.transaction(() -> {
+        assertThat(rows("INSERT INTO big SELECT id, s FROM big WHERE id < 200 RETURNING s")).hasSize(100);
+        throw new IllegalStateException("taken back");
+      })).hasMessageContaining("taken back");
+      // the rows of a new table go to a file
+      database.command("postgresql", "CREATE TABLE copy AS SELECT * FROM big").close();
+      assertThat(rows("SELECT count(*), sum(id) FROM copy")).isEqualTo(rows("SELECT count(*), sum(id) FROM big"));
       // one text for all the rows is one text in memory: 280 times 256 KB would be over the limit
       try (final ResultSet updated = database.command("postgresql", "UPDATE t SET s = $1 WHERE id < 280", text)) {
         assertThat((Object) updated.next().getProperty("count")).hasToString("280");
@@ -132,6 +145,81 @@ class MatchedRowsOfAWriteTest extends TestHelper {
         System.setProperty(BuildMemory.CAP_PROPERTY, before);
     }
     assertThat(rows("SELECT count(*), min(id) FROM big")).containsExactly("200|100");
+  }
+
+  /** An error in the middle of the rows leaves no table behind, whoever owns the transaction (fork issue #750). */
+  @Test
+  void aTableWhoseQueryFailsIsNotLeftBehind() {
+    final String fails = "CREATE TABLE copy AS SELECT id, 10 / (id - 300) AS q FROM t";
+    assertThatThrownBy(() -> rows(fails)).hasMessageContaining("division by zero");
+    assertThat(database.getSchema().existsType("copy")).isFalse();
+
+    assertThatThrownBy(() -> database.transaction(() -> rows(fails))).hasMessageContaining("division by zero");
+    assertThat(database.getSchema().existsType("copy")).isFalse();
+
+    // the caller goes on in its transaction: what it wrote before stays, the table does not
+    database.begin();
+    rows("DELETE FROM t WHERE id = 0");
+    assertThatThrownBy(() -> rows(fails)).hasMessageContaining("division by zero");
+    assertThat(database.getSchema().existsType("copy")).isFalse();
+    rows("CREATE TABLE copy AS SELECT id, 10 / (id - 300) AS q FROM t WHERE id < 300");
+    database.commit();
+    assertThat(rows("SELECT count(*) FROM t")).containsExactly("499");
+    assertThat(rows("SELECT count(*) FROM copy")).containsExactly("299");
+
+    // a table that is there stops the statement before its query runs
+    assertThatThrownBy(() -> rows(fails)).hasMessageContaining("already exists");
+    rows(fails.replace("TABLE copy", "TABLE IF NOT EXISTS copy"));
+
+    // a table of the name that the block has dropped comes back with the block
+    rows("BEGIN");
+    rows("DROP TABLE copy");
+    assertThatThrownBy(() -> rows(fails)).hasMessageContaining("division by zero");
+    rows("ROLLBACK");
+    assertThat(rows("SELECT count(*) FROM copy")).containsExactly("299");
+  }
+
+  /** Another session makes a table of the name while the query of a CREATE TABLE AS runs (fork issue #750). */
+  @Test
+  void aTableMadeWhileTheQueryRunsIsSeen() {
+    for (final String sql : new String[] { "CREATE TABLE copy (id integer)", "CREATE TABLE IF NOT EXISTS copy (id integer)" }) {
+      final CreateTablePlan plan = new CreateTablePlan(database, RelationalCatalog.of(database),
+          (CreateTableStatement) StatementParser.parse(sql));
+      final Runnable query = () -> rows("CREATE TABLE copy (other integer)");
+      if (sql.contains("IF NOT EXISTS"))
+        plan.execute(query);
+      else
+        assertThatThrownBy(() -> plan.execute(query)).isInstanceOfSatisfying(PostgreSQLEvaluationException.class,
+            e -> assertThat(e.getSqlState()).isEqualTo("42P07"));
+      assertThat(plan.created()).isNull();
+      assertThat(rows("SELECT count(other) FROM copy")).containsExactly("0");
+      rows("DROP TABLE copy");
+    }
+  }
+
+  /** Where no file may be written, the rows of the query count while they are made (fork issue #750). */
+  @Test
+  void withoutTemporaryFilesTheQueryOfAWriteHasALimit() {
+    database.command("postgresql", "CREATE TABLE sorted (id integer, s text)").close();
+    final String before = System.getProperty(BuildMemory.CAP_PROPERTY);
+    System.setProperty(BuildMemory.CAP_PROPERTY, "1");
+    database.getConfiguration().setValue(GlobalConfiguration.POSTGRESQL_TEMPORARY_FILE_LIMIT, 0);
+    try {
+      for (final String sql : new String[] { "INSERT INTO sorted SELECT id, repeat('x', 100000) FROM t ORDER BY id",
+          "CREATE TABLE copy AS SELECT id, repeat('x', 100000) AS s FROM t" })
+        assertThatThrownBy(() -> rows(sql), sql).isInstanceOfSatisfying(PostgreSQLEvaluationException.class,
+            e -> assertThat(e.getSqlState()).isEqualTo("53200"));
+      assertThat(database.getSchema().existsType("copy")).isFalse();
+      // over the limit of a sort that could write files, under the one of an answer
+      rows("INSERT INTO sorted SELECT id, repeat('x', 100000) FROM t WHERE id < 50 ORDER BY id");
+      rows("CREATE TABLE copy AS SELECT * FROM sorted ORDER BY id DESC");
+    } finally {
+      if (before == null)
+        System.clearProperty(BuildMemory.CAP_PROPERTY);
+      else
+        System.setProperty(BuildMemory.CAP_PROPERTY, before);
+    }
+    assertThat(rows("SELECT count(*) FROM copy")).containsExactly("50");
   }
 
   /** Another transaction changes a row that the statement has read and not yet written: its change is not lost. */
