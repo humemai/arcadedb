@@ -38,6 +38,8 @@ public final class ReadTwice {
   /** The functions that read what {@code nextval}, {@code setval}, or {@code set_config} of the same statement may change. */
   private static final Set<String> SESSION = Set.of("currval", "lastval", "current_setting", "current_schema");
 
+  private static final Set<String> SEQUENCE_READS = Set.of("currval", "lastval");
+
   private ReadTwice() {
   }
 
@@ -52,6 +54,14 @@ public final class ReadTwice {
    */
   public static boolean mayChange(final Expression expression) {
     return hasSubquery(expression) || calls(expression, SESSION);
+  }
+
+  /**
+   * Whether PostgreSQL evaluates a condition once, before it reads a row (its {@code One-Time Filter}): it reads no column and calls
+   * nothing that PostgreSQL marks {@code VOLATILE}, as it does {@code currval} and {@code lastval} too.
+   */
+  public static boolean isTestedOnce(final Expression condition) {
+    return !ExpressionCompiler.readsColumns(condition) && !callsVolatile(condition) && !calls(condition, SEQUENCE_READS);
   }
 
   private static boolean calls(final Expression expression, final Set<String> functions) {

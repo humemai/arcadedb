@@ -69,13 +69,16 @@ class OneTableConditionsTest extends TestHelper {
   }
 
   @Test
-  void aCallOfTheSessionIsNoConstant() {
+  void aConditionThatReadsNoColumnIsTestedFirst() {
     guarded();
     run("CREATE SEQUENCE s");
+    for (final String where : List.of("lower(current_schema()) = 'other' AND 10 / x = 1",
+        "10 / x = 1 AND lower(current_schema()) = 'other'", "current_setting('no.such') = 'x' AND 1 = 0"))
+      assertThat(column("SELECT id FROM a WHERE " + where)).as(where).isEmpty();
+    // PostgreSQL asks for the setting before it reads a row
+    assertThatThrownBy(() -> column("SELECT id FROM a WHERE id < 0 AND current_setting('no.such') = 'x'")).hasMessageContaining("current_setting");
     // currval has no value before nextval ran
     assertThat(column("SELECT id FROM a WHERE nextval('s') > 0 AND currval('s') > 0 ORDER BY id")).containsExactly(1, 2);
-    // no row passes the first condition, so the setting is not asked for
-    assertThat(column("SELECT id FROM a WHERE id < 0 AND current_setting('no.such') = 'x'")).isEmpty();
   }
 
   @Test

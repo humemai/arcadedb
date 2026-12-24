@@ -2400,18 +2400,20 @@ public class SelectPlanner {
     if (terms.size() < 2 || parameters.isDescribing())
       return compiler.compileFilter(where, "WHERE");
     final Map<Expression, Evaluable> conditions = new IdentityHashMap<>();
-    // what PostgreSQL computes before it runs the query comes first: a constant decides or fails there
+    // what PostgreSQL computes before it reads a row comes first, constants before what it computes when the query starts
     final List<Evaluable> ordered = new ArrayList<>();
+    final List<Evaluable> once = new ArrayList<>();
     final List<Expression> others = new ArrayList<>();
     for (final Expression term : terms) {
       final Evaluable condition = compiler.compileFilter(term, "AND");
-      if (condition.isConstant() && condition.isPure() && !ExpressionCompiler.readsColumns(term))
-        ordered.add(condition);
+      if (ReadTwice.isTestedOnce(term))
+        (condition.isConstant() && condition.isPure() ? ordered : once).add(condition);
       else {
         conditions.put(term, condition);
         others.add(term);
       }
     }
+    ordered.addAll(once);
     for (final Expression term : Pushdown.inOrderOfCost(others, Function.identity(), compiler::readsRow))
       ordered.add(conditions.get(term));
     return Evaluable.All.of(ordered);
