@@ -26,6 +26,7 @@ import com.arcadedb.query.postgresql.plan.RelationSource;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.StringJoiner;
@@ -115,6 +116,6 @@ public final class FilteredSource implements RelationSource {
 
   @Override
   public Iterator<Object[]> open() {
-    return SemiJoin.filtered(inner.open(), condition);
+    return condition.isNeverTrue() ? Collections.emptyIterator() : SemiJoin.filtered(inner.open(), condition);
   }
 }

@@ -73,6 +73,7 @@ import java.time.ZoneOffset;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -1048,7 +1049,7 @@ public final class WritePlanner {
     return new WritePlan(steps, returning.present() ? returning.columns() : List.of(), db -> {
       // find the rows first and compute what each is set to from the row as it is now, so no row sees another's change
       final List<Match> matches = new ArrayList<>();
-      final Iterator<Document> records = found.openRecords();
+      final Iterator<Document> records = where != null && where.isNeverTrue() ? Collections.emptyIterator() : found.openRecords();
       while (records.hasNext()) {
         final Document record = records.next();
         // a row that another write of the same WITH inserted is not in the rows as they were (fork issue #381)
@@ -1187,7 +1188,7 @@ public final class WritePlanner {
     return new WritePlan(steps, returning.present() ? returning.columns() : List.of(), db -> {
       final List<Document> matched = new ArrayList<>();
       final List<Object[]> returned = new ArrayList<>();
-      final Iterator<Document> records = found.openRecords();
+      final Iterator<Document> records = where != null && where.isNeverTrue() ? Collections.emptyIterator() : found.openRecords();
       while (records.hasNext()) {
         final Document record = records.next();
         if (changes != null && changes.insertedBefore(record))

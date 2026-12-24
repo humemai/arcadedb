@@ -549,10 +549,12 @@ public final class SelectPlan implements QueryPlan {
     final long counted = group != null && where == null && group.countsRowsOnly() && source instanceof TableSource table
         ? table.countWithoutReading() : -1;
     Iterator<Object[]> rows;
-    if (counted >= 0)
+    if (having != null && having.isNeverTrue())
+      rows = Collections.emptyIterator();
+    else if (counted >= 0)
       rows = group.ofRowCount(counted, having);
     else {
-      rows = source.open();
+      rows = where != null && where.isNeverTrue() ? Collections.emptyIterator() : source.open();
       if (where != null)
         rows = SemiJoin.filtered(rows, where);
       if (group != null)

@@ -53,6 +53,14 @@ public interface Evaluable {
     return false;
   }
 
+  /**
+   * True for the condition of a filter that lets no row through, whatever the row is: the constant {@code false} or {@code NULL}.
+   * Such a filter opens nothing, the {@code One-Time Filter: false} of PostgreSQL (fork issue #738).
+   */
+  default boolean isNeverTrue() {
+    return false;
+  }
+
   /** One row to value function. */
   @FunctionalInterface
   interface RowFunction {
@@ -89,6 +97,11 @@ public interface Evaluable {
     @Override
     public Object eval(final Object[] row) {
       return value;
+    }
+
+    @Override
+    public boolean isNeverTrue() {
+      return !Boolean.TRUE.equals(value);
     }
 
     @Override

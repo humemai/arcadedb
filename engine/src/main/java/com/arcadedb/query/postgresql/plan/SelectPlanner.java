@@ -522,7 +522,7 @@ public class SelectPlanner {
     Evaluable where = null;
     if (whereClause != null) {
       where = compiler.compileFilter(whereClause, "WHERE");
-      if (joined != null) {
+      if (joined != null && !where.isNeverTrue()) {
         // the join planner applied the terms it could place below the joins; the others are the filter on top
         final List<Evaluable> above = new ArrayList<>();
         for (final Expression term : joined.remaining())
@@ -1608,7 +1608,7 @@ public class SelectPlanner {
     /** The answer for a key with no rows: that of the select list over no rows, computed once. */
     private List<Object[]> emptyAnswer() {
       if (emptyAnswer == null)
-        // under the budget too: the tables of a WHERE false can still be joined to each other
+        // under the budget as everything the groups run, although a WHERE false opens no table
         emptyAnswer = bounded(() -> thrownAway(
             () -> materialization(inside(discovery.fresh()).planQuery(noInput, false), "a correlated subquery").rows()));
       return emptyAnswer;

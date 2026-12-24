@@ -296,6 +296,8 @@ public final class JoinSource implements RelationSource {
   }
 
   private Iterator<Object[]> openRows() {
+    if (type == TableReference.JoinType.INNER && residual != null && residual.isNeverTrue())
+      return Collections.emptyIterator();
     final BuildMemory memory = new BuildMemory(capBytes);
     switch (strategy) {
     case HASH:

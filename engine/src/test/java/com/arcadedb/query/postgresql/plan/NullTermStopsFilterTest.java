@@ -114,6 +114,10 @@ class NullTermStopsFilterTest extends TestHelper {
     assertThat(rows("SELECT qty FROM l WHERE 1 / z > 0 AND false")).isEmpty();
     assertThat(rows("SELECT z, count(*) FROM l GROUP BY z HAVING 1 / z > 0 AND false")).isEmpty();
     assertThat(rows("SELECT qty FROM l WHERE NOT (1 / z > 0 OR true)")).isEmpty();
+    assertThat(rows("SELECT qty FROM l WHERE 1 / z > 0 AND NOT true")).isEmpty();
+    assertThat(rows("SELECT NOT NULL::boolean, NOT false FROM p WHERE id = 1")).containsExactly("null|true");
+    // the constant ends a join too, before a term that fails
+    assertThat(rows("SELECT * FROM p JOIN l ON p.id = l.k WHERE 1 / (l.z - 1) > 0 AND false")).isEmpty();
     assertThat(rows("SELECT qty FROM l WHERE 1 / z > 0 OR true")).hasSize(3);
     assertThat(rows("SELECT 1 / z > 0 AND false FROM l")).containsExactly("false", "false", "false");
     assertThat(rows("SELECT CASE WHEN 1 / z > 0 AND false THEN 1 ELSE 2 END FROM l")).containsExactly("2", "2", "2");
