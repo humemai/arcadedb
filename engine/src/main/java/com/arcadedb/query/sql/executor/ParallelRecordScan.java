@@ -73,10 +73,19 @@ public final class ParallelRecordScan {
    * @param mapperPerUnit called once per unit of the scan, on the worker that scans it, for that unit's own mapper
    */
   public static ParallelRecordScan plan(final CommandContext context, final String typeName, final Supplier<RowMapper> mapperPerUnit) {
+    return plan(context, typeName, true, mapperPerUnit);
+  }
+
+  /**
+   * {@link #plan(CommandContext, String, Supplier)} of the type and its subtypes when {@code polymorphic}, else of the type alone:
+   * what {@code FROM ONLY} of the postgresql language reads (fork issue #695).
+   */
+  public static ParallelRecordScan plan(final CommandContext context, final String typeName, final boolean polymorphic,
+      final Supplier<RowMapper> mapperPerUnit) {
     final DocumentType type = context.getDatabase().getSchema().getType(typeName);
     // IN THE ORDER OF THE TYPE'S BUCKET LIST, AS THE SEQUENTIAL LABEL SCAN (iterateType) MEETS THEM, NOT SORTED BY ID: A ROW'S
     // POSITION BREAKS THE TIES OF A PARALLEL TOP K, WHICH MUST KEEP THE ROWS THE SEQUENTIAL SCAN MEETS FIRST (ISSUE #11873)
-    final int[] bucketIds = type.getBuckets(true).stream().mapToInt(Bucket::getFileId).distinct().toArray();
+    final int[] bucketIds = type.getBuckets(polymorphic).stream().mapToInt(Bucket::getFileId).distinct().toArray();
     final List<ExecutionStep> steps = new ArrayList<>(bucketIds.length);
     for (final int bucketId : bucketIds)
       if (bucketId > 0) // as the SQL planner's scan steps do

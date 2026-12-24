@@ -116,6 +116,11 @@ public class SelectPlanner {
   /** The scope of the query around this one when this is a correlated subquery run for one row of it; {@code null} otherwise. */
   private final ExpressionCompiler.Scope outerScope;
   private       int                unnamedSubqueries;
+  /**
+   * Closes the parallel scans of the statement; {@code null} for scans that are all sequential, as those of a correlated subquery,
+   * which is planned and run again for each row of the query around it (fork issue #695).
+   */
+  private       TableScans         scans;
   /** What the planning reads, for the order of the parts of a data-modifying {@code WITH} (fork issue #381); shared by copies. */
   private final Reads              reads;
 
@@ -203,6 +208,12 @@ public class SelectPlanner {
 
   private MaterializedSource.Materialization materialization(final QueryPlan plan, final String holder) {
     return new MaterializedSource.Materialization(plan, joinMemoryCap, holder, parameters.temporaryFiles());
+  }
+
+  /** Lets the tables of this query be scanned in parallel, by scans that {@code statementScans} closes. */
+  public SelectPlanner scanningInParallel(final TableScans statementScans) {
+    this.scans = statementScans;
+    return this;
   }
 
   /** Says that the statement of this planner writes, so its rows can change between two reads of a subquery of it. */
@@ -360,6 +371,7 @@ public class SelectPlanner {
    */
   private RelationSource planView(final TableReference.Table reference, final Views view) {
     final SelectPlanner inner = new SelectPlanner(database, catalog, parameters, joinMemoryCap, Map.of(), null, reads);
+    inner.scans = scans;
     final QueryPlan plan = inner.planQuery(StatementParser.parse(view.query()), false);
     if (plan.columns().size() < view.columns().size())
       throw new PostgreSQLEvaluationException("55000", "the view \"" + view.name() + "\" reads a column that no longer exists."
@@ -391,7 +403,8 @@ public class SelectPlanner {
     reads.tables.add(table.name());
     final String relation = reference.alias() != null ? reference.alias().value() : table.name();
     final TableSource source = new TableSource(database, table, relation, reference.only(), reads.rowsRead);
-    return namedColumns == null ? source : source.withColumnNames(namedColumns);
+    final TableSource named = namedColumns == null ? source : source.withColumnNames(namedColumns);
+    return scans == null ? named : named.withScans(scans);
   }
 
   /** The column names of the query being planned, {@code null} when its tables read every column (fork issue #90). */
@@ -666,7 +679,7 @@ public class SelectPlanner {
 
     return new SelectPlan(source, filter, group, having, outputs.toArray(new Evaluable[0]), extras.toArray(new Evaluable[0]), columns,
         select.distinct(), sortKeys, distinctKeys, limit, offset, steps, warnings, windows, recordIds, parameters.temporaryFiles(),
-        joinMemoryCap);
+        scans, joinMemoryCap);
   }
 
   // ---- the keys of ORDER BY and DISTINCT ON ----
@@ -1839,6 +1852,7 @@ public class SelectPlanner {
   private SelectPlanner withNames(final WithStatement with) {
     final Map<String, Cte> scope = new HashMap<>(ctes);
     final SelectPlanner scoped = new SelectPlanner(database, catalog, parameters, joinMemoryCap, scope, outerScope, reads);
+    scoped.scans = scans;
     final Set<String> defined = new HashSet<>();
     if (with.recursive())
       RecursiveWithCheck.noMutualRecursion(with);

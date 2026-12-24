@@ -32,6 +32,7 @@ import com.arcadedb.database.TransactionContext;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.Dictionary;
 import com.arcadedb.engine.LocalBucket;
+import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.Edge;
@@ -49,7 +50,11 @@ import com.arcadedb.query.postgresql.eval.EnumValue;
 import com.arcadedb.query.postgresql.eval.Evaluable;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
+import com.arcadedb.query.postgresql.plan.join.BuildMemory;
 import com.arcadedb.query.postgresql.plan.join.RowCounter;
+import com.arcadedb.query.sql.executor.BasicCommandContext;
+import com.arcadedb.query.sql.executor.ParallelRecordScan;
+import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.Property;
@@ -61,6 +66,7 @@ import com.arcadedb.engine.timeseries.TimeSeriesEngine;
 import com.arcadedb.engine.timeseries.TimeSeriesGateway;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.utility.IntHashSet;
+import com.arcadedb.utility.MultiIterator;
 import com.arcadedb.utility.ScanPressureReporter;
 import java.io.IOException;
 
@@ -74,6 +80,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.NoSuchElementException;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
@@ -148,9 +155,13 @@ public final class TableSource implements RelationSource {
   private long                 onePassReads;
   private long                 pageLoadedRecords;
   /** For the tests too: the length of the arrays that match the dictionary ids of the wanted properties. */
-  private long                 nameMatchLength;
+  private final AtomicLong     nameMatchLength = new AtomicLong();
   /** The records read into rows, by every table of the statement: see {@link SelectPlanner}. */
   private final RowCounter     rowsRead;
+  /** Where a parallel scan of this table is closed with its statement, {@code null} for a source that always reads sequentially. */
+  private final TableScans     scans;
+  /** Whether {@link #open()} already chose how to read: only its first read may start workers, not one for each outer row. */
+  private boolean              openedBefore;
 
   public TableSource(final Database database, final Table table, final String relation, final boolean only) {
     this(database, table, relation, only, new RowCounter());
@@ -158,13 +169,14 @@ public final class TableSource implements RelationSource {
 
   /** @param rowsRead counts the records that this source and those made from it read into rows */
   TableSource(final Database database, final Table table, final String relation, final boolean only, final RowCounter rowsRead) {
-    this(database, table, relation, only, Access.SCAN, null, null, null, null, null, null, null, rowsRead);
+    this(database, table, relation, only, Access.SCAN, null, null, null, null, null, null, null, rowsRead, null);
   }
 
   private TableSource(final Database database, final Table table, final String relation, final boolean only, final Access access,
       final Column keyColumn, final Evaluable key, final int[] readColumns, final Evaluable scanFilter, final int[] filterColumns,
-      final List<Column> prefix, final IndexRange range, final RowCounter rowsRead) {
+      final List<Column> prefix, final IndexRange range, final RowCounter rowsRead, final TableScans scans) {
     this.rowsRead = rowsRead;
+    this.scans = scans;
     this.prefix = prefix;
     this.range = range;
     this.database = database;
@@ -229,7 +241,7 @@ public final class TableSource implements RelationSource {
    * column (fork issue #85). Only a scan is changed; the planner calls it when it knows every position its expressions read.
    */
   public TableSource withReadColumns(final BitSet columns) {
-    return new TableSource(database, table, relation, only, access, keyColumn, key, columns.stream().toArray(), null, null, prefix, range, rowsRead);
+    return new TableSource(database, table, relation, only, access, keyColumn, key, columns.stream().toArray(), null, null, prefix, range, rowsRead, scans);
   }
 
   /**
@@ -239,7 +251,7 @@ public final class TableSource implements RelationSource {
    */
   public TableSource withScanFilter(final Evaluable condition, final BitSet conditionColumns, final BitSet columns) {
     return new TableSource(database, table, relation, only, access, keyColumn, key, columns.stream().toArray(), condition,
-        conditionColumns.stream().toArray(), prefix, range, rowsRead);
+        conditionColumns.stream().toArray(), prefix, range, rowsRead, scans);
   }
 
   /**
@@ -251,7 +263,18 @@ public final class TableSource implements RelationSource {
     for (int i = 0; i < catalogColumns.size(); i++)
       if (names.contains(catalogColumns.get(i).name().toLowerCase(Locale.ROOT)))
         columns.set(i);
-    return new TableSource(database, table, relation, only, access, keyColumn, key, columns.stream().toArray(), null, null, prefix, range, rowsRead);
+    return new TableSource(database, table, relation, only, access, keyColumn, key, columns.stream().toArray(), null, null, prefix, range, rowsRead, scans);
+  }
+
+  /** The same source, whose first scan may read in parallel: {@code statementScans} closes it when the statement ends. */
+  TableSource withScans(final TableScans statementScans) {
+    return new TableSource(database, table, relation, only, access, keyColumn, key, readColumns, scanFilter, filterColumns, prefix, range,
+        rowsRead, statementScans);
+  }
+
+  /** The condition the scan applies, or {@code null} (for the tests). */
+  Evaluable scanFilter() {
+    return scanFilter;
   }
 
   /** The column values read from records since this source was built (for the tests). */
@@ -271,7 +294,7 @@ public final class TableSource implements RelationSource {
 
   /** The length of the arrays allocated to match dictionary ids (for the tests). */
   long nameMatchLength() {
-    return nameMatchLength;
+    return nameMatchLength.get();
   }
 
   public Table table() {
@@ -345,7 +368,7 @@ public final class TableSource implements RelationSource {
 
   /** The same table read through the index on the property of {@code column}, for the rows where it equals {@code key}. */
   public TableSource withIndexLookup(final Column column, final Evaluable key) {
-    return new TableSource(database, table, relation, only, Access.INDEX, column, key, readColumns, null, null, null, null, rowsRead);
+    return new TableSource(database, table, relation, only, Access.INDEX, column, key, readColumns, null, null, null, null, rowsRead, scans);
   }
 
   /**
@@ -353,7 +376,7 @@ public final class TableSource implements RelationSource {
    * rows where they equal the values {@code key} gives as an array, in the order of the columns (fork issue #682).
    */
   public TableSource withIndexPrefixLookup(final List<Column> columns, final Evaluable key) {
-    return new TableSource(database, table, relation, only, Access.INDEX, columns.get(0), key, readColumns, null, null, columns, null, rowsRead);
+    return new TableSource(database, table, relation, only, Access.INDEX, columns.get(0), key, readColumns, null, null, columns, null, rowsRead, scans);
   }
 
   /**
@@ -361,7 +384,7 @@ public final class TableSource implements RelationSource {
    * issue #686). It stays a scan for the planner: a join may still read the table by a key instead.
    */
   TableSource withRange(final IndexRange range) {
-    return new TableSource(database, table, relation, only, access, keyColumn, key, readColumns, scanFilter, filterColumns, prefix, range, rowsRead);
+    return new TableSource(database, table, relation, only, access, keyColumn, key, readColumns, scanFilter, filterColumns, prefix, range, rowsRead, scans);
   }
 
   /** The whole range of a column that a scan can narrow, or {@code null}: the column has an index of its own and a type with ranges. */
@@ -728,7 +751,7 @@ public final class TableSource implements RelationSource {
 
   /** The same table read as one record, the one whose id is {@code key}. */
   public TableSource withIdLookup(final Column column, final Evaluable key) {
-    return new TableSource(database, table, relation, only, Access.ID, column, key, readColumns, null, null, null, null, rowsRead);
+    return new TableSource(database, table, relation, only, Access.ID, column, key, readColumns, null, null, null, null, rowsRead, scans);
   }
 
   /**
@@ -801,20 +824,237 @@ public final class TableSource implements RelationSource {
 
   @Override
   public Iterator<Object[]> open() {
-    final Iterator<Document> records = readRecords();
+    Iterator<Document> records = null;
+    if (mayScanInParallel()) {
+      openedBefore = true;
+      if (range != null)
+        records = readByRange(false);
+      if (records == null) {
+        final Iterator<Object[]> parallel = scanInParallel();
+        if (parallel != null)
+          return parallel;
+        records = typeRecords();
+      }
+    }
+    if (records == null)
+      records = readRecords();
+    final Iterator<Document> read = records;
     if (scanFilter != null)
-      return filtered(records);
+      return filtered(read);
     return new Iterator<>() {
       @Override
       public boolean hasNext() {
-        return records.hasNext();
+        return read.hasNext();
       }
 
       @Override
       public Object[] next() {
-        return rowOf(records.next());
+        return rowOf(read.next());
       }
     };
+  }
+
+  // ---- reading in parallel ----
+
+  /** Whether this read is a first scan of the records of a type, by a statement that can close the workers. */
+  private boolean mayScanInParallel() {
+    return scans != null && !openedBefore && access == Access.SCAN && !(table.documentType() instanceof TimeSeriesType)
+        && !(table.kind() == Table.Kind.EDGE && table.edgeScan() == Table.EdgeScan.VERTEX_WALK);
+  }
+
+  /**
+   * The rows of a scan of the type by the engine's parallel scan, which {@code sql} uses, in the order of the sequential scan
+   * (fork issue #695), or {@code null} when it has to be sequential: by the rules of the engine (the setting, a transaction, the
+   * thread, a small type), and when a read event could run, which is not to run on a worker nor for a row nobody asks for. The
+   * workers load the records and deserialize their properties, and drop the records that a pure condition on plain values rejects.
+   * Everything that depends on the statement or its session, and every error, stays on this thread.
+   */
+  private Iterator<Object[]> scanInParallel() {
+    if (Thread.currentThread().isInterrupted())
+      return null;
+    for (final Bucket bucket : table.documentType().getBuckets(!only))
+      if (bucket.getFileId() <= 0 || hasReadListeners(bucket))
+        return null;
+
+    final boolean filtersOnWorkers = scanFilter != null && scanFilter.isPure() && IntStream.of(filterColumns).allMatch(this::isPlainValue);
+    // a worker reads what the filter needs first, and the rest of the row only for a record that it keeps
+    final int[] first = properties(scanFilter == null ? rowSet : filterSet, filtersOnWorkers || scanFilter == null ? null : restSet);
+    final int[] rest = filtersOnWorkers ? properties(restSet, null) : null;
+    final long readTimeout = ((DatabaseInternal) database).getReadTimeout();
+    final long deadline = readTimeout > 0 ? System.currentTimeMillis() + readTimeout : 0;
+    final BasicCommandContext context = new BasicCommandContext();
+    context.setDatabase((DatabaseInternal) database);
+    final ParallelRecordScan scan = ParallelRecordScan.plan(context, table.name(), !only, () -> {
+      // one for each unit of the scan: none of them is thread safe
+      final ColumnSet firstSet = new ColumnSet(first);
+      final ColumnSet otherSet = filtersOnWorkers ? new ColumnSet(rest) : null;
+      final Object[] tried = filtersOnWorkers ? new Object[types.length] : null;
+      return (record, workerContext) -> {
+        final Object[] values = new Object[types.length];
+        if (!deserialize((Document) record, firstSet, values))
+          return new ScannedRow((Document) record, null);
+        // an interrupted worker hands every record on, so that the hand-off stops it; and past the read timeout too, so that the
+        // consumer is reached, which checks it
+        if (tried != null && !Thread.currentThread().isInterrupted()
+            && (deadline <= 0 || System.currentTimeMillis() <= deadline) && rejects(values, tried))
+          return null;
+        final boolean complete = otherSet == null || deserialize((Document) record, otherSet, values);
+        return new ScannedRow((Document) record, complete ? values : null);
+      };
+    });
+    if (scan == null)
+      return null;
+
+    final TableScans.Scan rows = scans.add(scan.pull(context));
+    // the read timeout of a sequential scan, checked the same way
+    final MultiIterator<ScannedRow> timed = new MultiIterator<>();
+    timed.setTimeout(readTimeout, true);
+    timed.addIterator(new Iterator<ScannedRow>() {
+      @Override
+      public boolean hasNext() {
+        if (rows.hasNext())
+          return true;
+        // the engine ends the rows early for an interrupted consumer, which is no answer
+        if (Thread.currentThread().isInterrupted())
+          throw new CommandExecutionException("Scan of type '" + table.name() + "' interrupted");
+        rows.complete();
+        return false;
+      }
+
+      @Override
+      public ScannedRow next() {
+        return (ScannedRow) rows.next();
+      }
+    });
+    return new Iterator<>() {
+      private Object[] next;
+
+      @Override
+      public boolean hasNext() {
+        while (next == null && timed.hasNext()) {
+          final ScannedRow row = timed.next();
+          rowsRead.add();
+          final Object[] values = row.values != null ? row.values : new Object[types.length];
+          if (scanFilter != null) {
+            convert(values, row, filterSet);
+            if (!Boolean.TRUE.equals(scanFilter.eval(values)))
+              continue;
+            convert(values, row, restSet);
+          } else
+            convert(values, row, rowSet);
+          keepRecordId(values, row.record);
+          next = values;
+        }
+        return next != null;
+      }
+
+      @Override
+      public Object[] next() {
+        if (!hasNext())
+          throw new NoSuchElementException();
+        final Object[] result = next;
+        next = null;
+        return result;
+      }
+    };
+  }
+
+  /**
+   * Whether a column is a property whose stored value is converted the same way on every thread, so that a worker may filter on it:
+   * not one that is read in the time zone or by the clock of the session, parsed, or read through the schema.
+   */
+  private boolean isPlainValue(final int i) {
+    final Column column = catalogColumns.get(i);
+    if (column.kind() != Column.Kind.PROPERTY || column.endKey() != null || column.isLink() || column.enumType() != null)
+      return false;
+    return switch (types[i]) {
+      case BOOL, INT2, INT4, INT8, FLOAT4, FLOAT8, NUMERIC, TEXT, VARCHAR, DATE, TIMESTAMP -> true;
+      default -> false;
+    };
+  }
+
+  /**
+   * On a worker: whether the condition of the scan, which is pure, certainly drops the row of these stored values. A row whose values
+   * cannot be converted or compared is kept, so that the consumer raises the error if the statement gets there.
+   *
+   * @param tried the row to evaluate on, reused from record to record
+   */
+  private boolean rejects(final Object[] stored, final Object[] tried) {
+    try {
+      for (final int i : filterColumns) {
+        // a text in a date or a timestamp may be a word like 'today', which the clock of the statement gives
+        if (stored[i] instanceof String && (types[i] == PgType.DATE || types[i] == PgType.TIMESTAMP))
+          return false;
+        tried[i] = Casts.fromColumn(stored[i], catalogColumns.get(i).type(), types[i]);
+      }
+      return !Boolean.TRUE.equals(scanFilter.eval(tried));
+    } catch (final RuntimeException e) {
+      return false;
+    }
+  }
+
+  /** The columns of both sets that are a property of the record: the workers read these, and the consumer all others. */
+  private int[] properties(final ColumnSet set, final ColumnSet more) {
+    return IntStream.concat(IntStream.of(set.columns), more == null ? IntStream.empty() : IntStream.of(more.columns))
+        .filter(i -> catalogColumns.get(i).kind() == Column.Kind.PROPERTY && catalogColumns.get(i).endKey() == null).toArray();
+  }
+
+  /**
+   * On a worker: puts what the record holds under the properties of {@code set} into {@code values}, each at the position of its
+   * column in a row, and answers false when that fails. The consumer then reads the record as a sequential scan does, and raises
+   * the error there, only for a row and a column that the statement reaches.
+   */
+  private boolean deserialize(final Document record, final ColumnSet set, final Object[] values) {
+    try {
+      final Binary located = record instanceof ImmutableDocument stored ? set.locate(stored) : null;
+      for (int c = 0; c < set.columns.length; c++) {
+        final int i = set.columns[c];
+        final String property = catalogColumns.get(i).property();
+        final int slot = located == null ? -1 : set.slots[c];
+        if (slot < 0)
+          values[i] = record.get(property);
+        else {
+          final int position = set.positions[slot];
+          values[i] = position < 0 ? null : ((ImmutableDocument) record).getPropertyAt(located, property, position, null);
+        }
+      }
+      return true;
+    } catch (final RuntimeException e) {
+      return false;
+    }
+  }
+
+  /** {@link #fill} of a row from a worker: the properties it deserialized are converted, the other columns read from the record. */
+  private void convert(final Object[] values, final ScannedRow row, final ColumnSet set) {
+    if (row.values == null) {
+      fill(values, row.record, set, null);
+      return;
+    }
+    for (final int i : set.columns) {
+      final Column column = catalogColumns.get(i);
+      if (column.kind() == Column.Kind.PROPERTY && column.endKey() == null)
+        values[i] = Casts.fromColumn(column.fromStored(row.record, values[i]), column.type(), types[i]);
+      else
+        values[i] = read(values, row.record, i, null);
+    }
+    columnsRead += set.columns.length;
+  }
+
+  /** A record on its way from a worker to the consumer. The engine counts its bytes against the read-ahead of the scan. */
+  private static final class ScannedRow extends ResultInternal {
+    private final Document record;
+    private final Object[] values;
+
+    private ScannedRow(final Document record, final Object[] values) {
+      super(record);
+      this.record = record;
+      this.values = values;
+    }
+
+    @Override
+    protected long bytesBesidesElement() {
+      return values == null ? 0L : BuildMemory.sizeOf(values);
+    }
   }
 
   /** The rows of the records that pass the scan filter: the condition's columns first, the rest of the row for a record that passes. */
@@ -981,10 +1221,10 @@ public final class TableSource implements RelationSource {
         Arrays.fill(slotByNameId, -1);
         for (int slot = 0; slot < wanted; slot++)
           slotByNameId[sorted[slot]] = slot;
-        nameMatchLength += slotByNameId.length;
+        nameMatchLength.addAndGet(slotByNameId.length);
       } else {
         nameIds = sorted;
-        nameMatchLength += nameIds.length;
+        nameMatchLength.addAndGet(nameIds.length);
       }
     }
   }
@@ -1030,6 +1270,11 @@ public final class TableSource implements RelationSource {
       if (narrowed != null)
         return narrowed;
     }
+    return typeRecords();
+  }
+
+  /** Every record of the type, one after the other. */
+  private Iterator<Document> typeRecords() {
     final Iterator<Record> records = database.iterateType(table.name(), !only);
     return new Iterator<>() {
       @Override

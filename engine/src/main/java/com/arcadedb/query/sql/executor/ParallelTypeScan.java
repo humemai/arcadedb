@@ -503,7 +503,8 @@ final class ParallelTypeScan {
         if (failure != null)
           throw failureToThrow();
 
-        if (dispatched >= nRecords) {
+        // Integer.MAX_VALUE IS NO PAGE: A SCAN OF MORE ROWS GOES ON, AND THE COUNT, WHICH NOTHING READS THEN, MAY WRAP
+        if (nRecords != Integer.MAX_VALUE && dispatched >= nRecords) {
           // PAGE BOUNDARY: THE CONSUMER IS ALIVE, SO A PAUSE OF THE UPSTREAM STEPS BETWEEN PAGES IS NOT ABANDONMENT
           lastConsumed = System.currentTimeMillis();
           return false;
@@ -1026,7 +1027,7 @@ final class ParallelTypeScan {
     if (!(result instanceof ResultInternal internal))
       return 0L;
     if (internal.element != null)
-      return arrays.add(internal.element);
+      return arrays.add(internal.element) + internal.bytesBesidesElement();
     long bytes = 0L;
     if (internal.content != null)
       for (final Object value : internal.content.values())

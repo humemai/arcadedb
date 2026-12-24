@@ -974,6 +974,14 @@ public class ResultInternal implements Result {
     return metadata == null ? Collections.emptySet() : metadata.keySet();
   }
 
+  /**
+   * The heap that a row keeps besides the record behind it, estimated: what a mapper of a parallel scan made of the record on the
+   * worker. It counts against the read-ahead of the scan, as the content of the record does.
+   */
+  protected long bytesBesidesElement() {
+    return 0L;
+  }
+
   public ResultInternal setElement(final Document element) {
     this.element = element;
     return this;
