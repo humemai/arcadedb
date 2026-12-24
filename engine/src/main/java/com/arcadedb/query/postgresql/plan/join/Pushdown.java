@@ -217,8 +217,9 @@ public final class Pushdown {
    * OR (a.x = 3 AND b.y = 4)} can only be true for a row of {@code a} with {@code a.x = 1 OR a.x = 3}. These terms are added to the
    * others and take the place of none, so they filter an input of a join early and change no row of the answer (fork issue #764). It
    * is {@code extract_restriction_or_clauses} of PostgreSQL's {@code orclauses.c}, and as there a part is tested without the terms
-   * on the other relations beside it, so it can raise an error for a row that they would have dropped. A term with a subquery, a
-   * volatile function, or a function of the session gives none.
+   * on the other relations beside it, so it can raise an error for a row that they would have dropped. PostgreSQL leaves out a part
+   * that its statistics say most rows pass; here a part is left out unless every branch of it has an equality or an {@code IN}. A term
+   * with a subquery, a volatile function, or a function of the session gives none.
    */
   static List<Conjunct> partsOfOrs(final List<Conjunct> terms, final Set<String> filterable, final RelationScope scope,
       final Parameters parameters) {
@@ -229,11 +230,15 @@ public final class Pushdown {
           || ReadTwice.callsVolatile(expression) || ReadTwice.mayChange(expression))
         continue;
       partsOf(expression, scope, parameters).byRelation().forEach((relation, part) -> {
-        if (filterable.contains(relation))
-          out.add(new Conjunct(part, Set.of(relation)));
+        if (part.narrow() && filterable.contains(relation))
+          out.add(new Conjunct(part.condition(), Set.of(relation)));
       });
     }
     return out;
+  }
+
+  /** A condition on one relation, and whether it is likely to keep few rows: each way for it to be true has an equality. */
+  private record Part(Expression condition, boolean narrow) {
   }
 
   /**
@@ -242,28 +247,30 @@ public final class Pushdown {
    * @param read       the relations that the condition reads
    * @param byRelation for a relation, a condition that reads it alone and is true whenever the whole condition is
    */
-  private record Parts(Set<String> read, Map<String, Expression> byRelation) {
+  private record Parts(Set<String> read, Map<String, Part> byRelation) {
   }
 
   private static Parts partsOf(final Expression expression, final RelationScope scope, final Parameters parameters) {
     if (!(expression instanceof Expression.BinaryOp op)
         || op.operator() != Expression.BinaryOperator.AND && op.operator() != Expression.BinaryOperator.OR) {
       final Set<String> read = relations(expression, scope, parameters);
-      return new Parts(read, read.size() == 1 ? Map.of(read.iterator().next(), expression) : Map.of());
+      final boolean narrow = expression instanceof Expression.BinaryOp compared && compared.operator() == Expression.BinaryOperator.EQUAL
+          || expression instanceof Expression.InList in && !in.negated();
+      return new Parts(read, read.size() == 1 ? Map.of(read.iterator().next(), new Part(expression, narrow)) : Map.of());
     }
     final Parts left = partsOf(op.left(), scope, parameters);
     final Parts right = partsOf(op.right(), scope, parameters);
     final Set<String> read = new LinkedHashSet<>(left.read());
     read.addAll(right.read());
-    if (read.size() == 1)
-      return new Parts(read, Map.of(read.iterator().next(), expression));
-    final Map<String, Expression> byRelation = new LinkedHashMap<>();
+    final boolean and = op.operator() == Expression.BinaryOperator.AND;
+    final Map<String, Part> byRelation = new LinkedHashMap<>();
     for (final String relation : read) {
-      final Expression first = left.byRelation().get(relation);
-      final Expression second = right.byRelation().get(relation);
+      final Part first = left.byRelation().get(relation);
+      final Part second = right.byRelation().get(relation);
       if (first != null && second != null)
-        byRelation.put(relation, new Expression.BinaryOp(op.position(), op.operator(), first, second));
-      else if (op.operator() == Expression.BinaryOperator.AND && (first != null || second != null))
+        byRelation.put(relation, new Part(new Expression.BinaryOp(op.position(), op.operator(), first.condition(), second.condition()),
+            and ? first.narrow() || second.narrow() : first.narrow() && second.narrow()));
+      else if (and && (first != null || second != null))
         byRelation.put(relation, first != null ? first : second);
     }
     return new Parts(read, byRelation);

@@ -549,8 +549,9 @@ public class SelectPlanner {
   }
 
   private SelectPlan planSelect(final SelectStatement select, final boolean keepUnknown) {
-    // PostgreSQL takes the terms that every branch of an OR has in common out of it before it plans (prepqual.c)
-    final Expression whereClause = OrFactoring.factor(select.where());
+    // PostgreSQL takes the terms that every branch of an OR has in common out of it before it plans
+    // (prepqual.c); a statement that is only described stays as written, as the first place of a parameter in the text gives its type
+    final Expression whereClause = parameters.isDescribing() ? select.where() : OrFactoring.factor(select.where());
     final boolean grouping = !select.groupBy().isEmpty() || select.having() != null || hasAggregate(select);
 
     RelationSource source;

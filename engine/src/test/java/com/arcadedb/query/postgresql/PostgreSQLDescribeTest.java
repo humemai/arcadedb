@@ -202,6 +202,7 @@ class PostgreSQLDescribeTest extends TestHelper {
     database.command("postgresql", "CREATE TABLE large (id integer, n bigint)").close();
     assertThat(parameters("SELECT 1 FROM small s, large l WHERE l.n = $1 AND s.n = $1")).containsExactly(PgType.INT8);
     assertThat(parameters("SELECT 1 FROM small s, large l WHERE (l.n = $1 AND s.id = 1) OR (l.id = 1 AND s.n = $1)")).containsExactly(PgType.INT8);
+    assertThat(parameters("SELECT 1 FROM small s, large l WHERE (l.n = $1 AND s.n = $1) OR (l.id = 1 AND s.n = $1)")).containsExactly(PgType.INT8);
     assertThat(parameters("SELECT 1 FROM small s JOIN large l ON (l.n = $1 AND s.id = 1) OR (l.id = 1 AND s.n = $1)")).containsExactly(PgType.INT8);
   }
 }

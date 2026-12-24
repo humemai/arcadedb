@@ -99,6 +99,9 @@ class OrPartsTest extends TestHelper {
     assertThat(plan("SELECT a.id FROM a, b WHERE a.id = b.id AND ((a.x = 1 AND b.y = 2) OR a.x = 0)"))
         .contains("FILTER pushed to a: ").doesNotContain("FILTER pushed to b: ");
     assertThat(plan("SELECT a.id FROM a, b WHERE a.id = b.id AND (a.x = 1 OR b.y = 2)")).doesNotContain("FILTER pushed");
+    // ranges alone can keep every row
+    assertThat(plan("SELECT a.id FROM a, b WHERE a.id = b.id AND ((a.x >= 1 AND b.y = 2) OR (a.x < 1 AND a.y > 0 AND b.y IN (0, 1)))"))
+        .contains("FILTER pushed to b: ").doesNotContain("FILTER pushed to a: ");
   }
 
   /** The table that an outer join fills with {@code NULL} is filtered by {@code ON}, and the other one by {@code WHERE}. */
