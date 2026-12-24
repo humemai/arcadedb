@@ -29,8 +29,10 @@ import com.arcadedb.query.postgresql.plan.RelationScope;
 import com.arcadedb.query.postgresql.plan.SelectPlanner;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -213,9 +215,10 @@ public final class Pushdown {
   /**
    * What the {@code OR} terms that read several relations say about each one of {@code filterable} alone: {@code (a.x = 1 AND b.y = 2)
    * OR (a.x = 3 AND b.y = 4)} can only be true for a row of {@code a} with {@code a.x = 1 OR a.x = 3}. These terms are added to the
-   * others and take the place of none, so they filter an input of a join early and change no answer (fork issue #764). It is
-   * {@code extract_restriction_or_clauses} of PostgreSQL's {@code orclauses.c}. A term with a subquery, a volatile function, or a
-   * function of the session gives none.
+   * others and take the place of none, so they filter an input of a join early and change no row of the answer (fork issue #764). It
+   * is {@code extract_restriction_or_clauses} of PostgreSQL's {@code orclauses.c}, and as there a part is tested without the terms
+   * on the other relations beside it, so it can raise an error for a row that they would have dropped. A term with a subquery, a
+   * volatile function, or a function of the session gives none.
    */
   static List<Conjunct> partsOfOrs(final List<Conjunct> terms, final Set<String> filterable, final RelationScope scope,
       final Parameters parameters) {
@@ -225,32 +228,45 @@ public final class Pushdown {
       if (term.relations().size() < 2 || !(expression instanceof Expression.BinaryOp op) || op.operator() != Expression.BinaryOperator.OR
           || ReadTwice.callsVolatile(expression) || ReadTwice.mayChange(expression))
         continue;
-      for (final String relation : term.relations())
-        if (filterable.contains(relation)) {
-          final Expression part = partOf(expression, relation, scope, parameters);
-          if (part != null)
-            out.add(new Conjunct(part, Set.of(relation)));
-        }
+      partsOf(expression, scope, parameters).byRelation().forEach((relation, part) -> {
+        if (filterable.contains(relation))
+          out.add(new Conjunct(part, Set.of(relation)));
+      });
     }
     return out;
   }
 
-  /** A condition that reads only {@code relation} and is true whenever {@code expression} is, {@code null} for none. */
-  private static Expression partOf(final Expression expression, final String relation, final RelationScope scope,
-      final Parameters parameters) {
-    final Set<String> read = relations(expression, scope, parameters);
-    if (!read.contains(relation))
-      return null;
-    if (read.size() == 1)
-      return expression;
+  /**
+   * What a condition says about single relations.
+   *
+   * @param read       the relations that the condition reads
+   * @param byRelation for a relation, a condition that reads it alone and is true whenever the whole condition is
+   */
+  private record Parts(Set<String> read, Map<String, Expression> byRelation) {
+  }
+
+  private static Parts partsOf(final Expression expression, final RelationScope scope, final Parameters parameters) {
     if (!(expression instanceof Expression.BinaryOp op)
-        || op.operator() != Expression.BinaryOperator.AND && op.operator() != Expression.BinaryOperator.OR)
-      return null;
-    final Expression left = partOf(op.left(), relation, scope, parameters);
-    final Expression right = partOf(op.right(), relation, scope, parameters);
-    if (left != null && right != null)
-      return new Expression.BinaryOp(op.position(), op.operator(), left, right);
-    return op.operator() == Expression.BinaryOperator.OR ? null : left != null ? left : right;
+        || op.operator() != Expression.BinaryOperator.AND && op.operator() != Expression.BinaryOperator.OR) {
+      final Set<String> read = relations(expression, scope, parameters);
+      return new Parts(read, read.size() == 1 ? Map.of(read.iterator().next(), expression) : Map.of());
+    }
+    final Parts left = partsOf(op.left(), scope, parameters);
+    final Parts right = partsOf(op.right(), scope, parameters);
+    final Set<String> read = new LinkedHashSet<>(left.read());
+    read.addAll(right.read());
+    if (read.size() == 1)
+      return new Parts(read, Map.of(read.iterator().next(), expression));
+    final Map<String, Expression> byRelation = new LinkedHashMap<>();
+    for (final String relation : read) {
+      final Expression first = left.byRelation().get(relation);
+      final Expression second = right.byRelation().get(relation);
+      if (first != null && second != null)
+        byRelation.put(relation, new Expression.BinaryOp(op.position(), op.operator(), first, second));
+      else if (op.operator() == Expression.BinaryOperator.AND && (first != null || second != null))
+        byRelation.put(relation, first != null ? first : second);
+    }
+    return new Parts(read, byRelation);
   }
 
   /**

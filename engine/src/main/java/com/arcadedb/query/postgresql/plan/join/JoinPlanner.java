@@ -447,6 +447,9 @@ public final class JoinPlanner {
       root = new TableReference.Join(from.get(i).position(), root, TableReference.JoinType.INNER, from.get(i),
           new Expression.BooleanLiteral(from.get(i).position(), true));
     final Node tree = analyze(root, null);
+    // the type of a parameter is that of its first place in the text, and the terms are compiled where they are tested
+    if (where != null && parameters.isDescribing())
+      compiler(tree).compileFilter(where, "WHERE");
     final List<Conjunct> incoming = where == null ? List.of() : Pushdown.terms(where, scope(tree), parameters);
     final List<Conjunct> early = new ArrayList<>();
     final List<Conjunct> late = new ArrayList<>();
