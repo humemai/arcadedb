@@ -265,6 +265,7 @@ public interface Evaluable {
     private final boolean     constant;
     private final RowFunction function;
     private final boolean     pure;
+    private final boolean     pureInputs;
 
     public Node(final PgType type, final RowFunction function, final Evaluable... inputs) {
       this(type, type.typeName(), function, inputs);
@@ -280,21 +281,36 @@ public interface Evaluable {
      * that never change.
      */
     static Node pure(final PgType type, final RowFunction function, final Evaluable... inputs) {
-      boolean allPure = true;
-      for (final Evaluable input : inputs)
-        allPure &= input.isPure();
-      return new Node(type, type.typeName(), function, allPure, inputs);
+      return new Node(type, type.typeName(), function, true, inputs);
     }
 
-    private Node(final PgType type, final String typeName, final RowFunction function, final boolean pure, final Evaluable[] inputs) {
-      this.pure = pure;
+    /** This node as {@link #pure} makes it. A node without an input stays as it is: it may be a clock, or a value of the session. */
+    Node asPure() {
+      return pure || !pureInputs ? this : new Node(this);
+    }
+
+    private Node(final Node node) {
+      type = node.type;
+      typeName = node.typeName;
+      function = node.function;
+      constant = node.constant;
+      pureInputs = true;
+      pure = true;
+    }
+
+    private Node(final PgType type, final String typeName, final RowFunction function, final boolean pureFunction, final Evaluable[] inputs) {
       this.type = type;
       this.typeName = typeName;
       this.function = function;
       boolean allConstant = inputs.length > 0;
-      for (final Evaluable input : inputs)
+      boolean allPure = true;
+      for (final Evaluable input : inputs) {
         allConstant &= input.isConstant();
+        allPure &= input.isPure();
+      }
       this.constant = allConstant;
+      this.pureInputs = allPure && inputs.length > 0;
+      this.pure = pureFunction && allPure;
     }
 
     @Override
