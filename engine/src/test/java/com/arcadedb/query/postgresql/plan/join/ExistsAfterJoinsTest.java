@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.postgresql.plan.join;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -98,13 +99,34 @@ class ExistsAfterJoinsTest extends TestHelper {
       "FROM item i LEFT JOIN buyer b ON i.buyer = b.id AND b.land = 1 WHERE i.n > 0",
       // the condition of the other table is an EXISTS too
       "FROM item i, buyer b WHERE i.buyer = b.id AND EXISTS (SELECT 1 FROM land l WHERE l.id = b.land)",
+      // the join tests its condition for each pair, so a row of item can have several buyers
+      "FROM item i, buyer b WHERE b.id = i.buyer + floor(random() * 2)::int AND b.name < 'buyer9'",
+      // a subquery that would run for the rows that the EXISTS drops
+      "FROM item i, buyer b WHERE i.buyer = b.id AND b.land = 1 AND i.n + b.land > (SELECT min(t.n) FROM tag t WHERE t.item = i.id)",
       // name is that of b in its ON clause, and of b or l for the whole FROM clause
       "FROM item i JOIN buyer b ON i.buyer = b.id AND name < 'buyer15' JOIN land l ON l.id = b.land WHERE i.n >= 0" })
   void theTableComesFirst(final String from) {
     final String select = "SELECT i.id, b.name " + from + " AND ";
     assertThat(isTestedWithItsTable(select + ANSWERS)).as(from).isTrue();
+    if (from.contains("random"))
+      return;
     assertThat(rows(select + ANSWERS)).as(from).isNotEmpty()
         .containsExactlyInAnyOrderElementsOf(rows(select + "CASE WHEN " + ANSWERS + " THEN true ELSE false END"));
+  }
+
+  /** Without files the joins could need more memory than there is, for rows that the EXISTS drops. */
+  @Test
+  void theTableComesFirstWhenNoFileCanBeWritten() {
+    final String sql = "SELECT i.id FROM item i, buyer b WHERE i.buyer = b.id AND b.land = 1 AND " + ANSWERS;
+    assertThat(isTestedWithItsTable(sql)).isFalse();
+    database.getConfiguration().setValue(GlobalConfiguration.POSTGRESQL_TEMPORARY_FILE_LIMIT, 0L);
+    try {
+      // another text, as the plan of the first one may be kept
+      assertThat(isTestedWithItsTable(sql + " AND i.id >= 0")).isTrue();
+    } finally {
+      database.getConfiguration().setValue(GlobalConfiguration.POSTGRESQL_TEMPORARY_FILE_LIMIT,
+          GlobalConfiguration.POSTGRESQL_TEMPORARY_FILE_LIMIT.getDefValue());
+    }
   }
 
   @Test

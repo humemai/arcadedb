@@ -438,10 +438,12 @@ public final class JoinPlanner {
   /**
    * Whether an {@code EXISTS} on one table is tested on the rows of the joins and not on those of the table (fork issue #767): the joins
    * are likely to drop rows of the table, as another table has a condition, and they never make two rows of one, as each other table is
-   * joined by a key of it. The other conditions are cheap, so they stay with their table.
+   * joined by a key of it. The other conditions are cheap, so they stay with their table. Not when one of them has a subquery that is no
+   * {@code EXISTS}, which would then run for more rows, nor when no file can be written, as the join can need more memory.
    */
   private boolean isTestedAfterTheJoins(final Node tree, final Conjunct term, final List<Conjunct> incoming) {
-    if (term.relations().size() != 1 || !Pushdown.isExists(term.expression()) || !(tree instanceof JoinNode top) || !isRun(top))
+    if (term.relations().size() != 1 || !Pushdown.isExists(term.expression()) || !(tree instanceof JoinNode top) || !isRun(top)
+        || parameters.temporaryFiles() == null || !parameters.temporaryFiles().enabled())
       return false;
     final List<Node> others = new ArrayList<>();
     final List<Conjunct> terms = new ArrayList<>();
@@ -452,6 +454,8 @@ public final class JoinPlanner {
     for (final Conjunct other : incoming)
       if (other.mentionsAny())
         terms.add(other);
+    if (terms.stream().anyMatch(other -> !Pushdown.isExists(other.expression()) && ReadTwice.hasSubquery(other.expression())))
+      return false;
     final Set<String> joined = new LinkedHashSet<>(term.relations());
     if (!others.removeIf(input -> input.relations().equals(joined)))
       return false;
@@ -821,7 +825,9 @@ public final class JoinPlanner {
       final List<Conjunct> terms) {
     final Set<String> columns = new java.util.HashSet<>();
     for (final Conjunct term : terms) {
-      if (!(term.expression() instanceof Expression.BinaryOp op) || op.operator() != Expression.BinaryOperator.EQUAL)
+      // a term with a volatile function is tested for each pair of rows, and one row can pass it with several others
+      if (!(term.expression() instanceof Expression.BinaryOp op) || op.operator() != Expression.BinaryOperator.EQUAL
+          || ReadTwice.callsVolatile(op))
         continue;
       keyColumn(top, scope, leaf, joined, op.left(), op.right(), columns);
       keyColumn(top, scope, leaf, joined, op.right(), op.left(), columns);
