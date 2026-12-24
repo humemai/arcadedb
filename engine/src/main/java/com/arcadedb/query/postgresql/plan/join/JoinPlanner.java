@@ -41,6 +41,7 @@ import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.postgresql.eval.ReadTwice;
 import com.arcadedb.query.postgresql.eval.SemiJoin;
+import com.arcadedb.query.postgresql.plan.OrFactoring;
 import com.arcadedb.query.postgresql.plan.RelationScope;
 import com.arcadedb.query.postgresql.plan.RelationSource;
 import com.arcadedb.query.postgresql.plan.SetTypes;
@@ -451,6 +452,7 @@ public final class JoinPlanner {
     final List<Conjunct> late = new ArrayList<>();
     for (final Conjunct term : incoming)
       (isTestedAfterTheJoins(tree, term, incoming) ? late : early).add(term);
+    early.addAll(Pushdown.partsOfOrs(early, filterable(tree), scope(tree), parameters));
     final Built built = build(reorder(tree, early), early);
     final List<Expression> remaining = new ArrayList<>();
     for (final Conjunct term : built.remaining())
@@ -563,10 +565,30 @@ public final class JoinPlanner {
     final Expression condition = join.using().isEmpty() ? join.condition() : usingCondition(join, left, right, using);
     new ExpressionCompiler(scope, parameters).compileCondition(condition, join.using().isEmpty() ? "JOIN/ON" : "JOIN/USING");
     final List<Conjunct> on = new ArrayList<>();
-    for (final Conjunct term : Pushdown.terms(condition, scope, parameters))
+    for (final Conjunct term : Pushdown.terms(OrFactoring.factor(condition), scope, parameters))
       if (!(term.expression() instanceof Expression.BooleanLiteral literal && literal.value()))
         on.add(term);
+    // a term of ON filters the tables of an input that is not kept whole
+    final Set<String> filterable = new LinkedHashSet<>();
+    if (join.type() == TableReference.JoinType.INNER || join.type() == TableReference.JoinType.RIGHT)
+      filterable.addAll(filterable(left));
+    if (join.type() == TableReference.JoinType.INNER || join.type() == TableReference.JoinType.LEFT)
+      filterable.addAll(filterable(right));
+    on.addAll(Pushdown.partsOfOrs(on, filterable, scope, parameters));
     return new JoinNode(join.type(), left, right, on, using);
+  }
+
+  /** The relations of a node that a {@code WHERE} term above it can filter: those that no outer join below it fills with {@code NULL}. */
+  private static Set<String> filterable(final Node node) {
+    if (node instanceof Leaf leaf)
+      return leaf.lateral == null ? leaf.relations() : Set.of();
+    final JoinNode join = (JoinNode) node;
+    final Set<String> out = new LinkedHashSet<>();
+    if (join.type == TableReference.JoinType.INNER || join.type == TableReference.JoinType.LEFT)
+      out.addAll(filterable(join.left));
+    if (join.type == TableReference.JoinType.INNER || join.type == TableReference.JoinType.RIGHT)
+      out.addAll(filterable(join.right));
+    return out;
   }
 
   private static boolean listed(final Node node, final RelationSource.Output output) {

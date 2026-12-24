@@ -24,6 +24,7 @@ import com.arcadedb.query.postgresql.ast.TableReference;
 import com.arcadedb.query.postgresql.eval.Evaluable;
 import com.arcadedb.query.postgresql.eval.ExpressionCompiler;
 import com.arcadedb.query.postgresql.eval.Parameters;
+import com.arcadedb.query.postgresql.eval.ReadTwice;
 import com.arcadedb.query.postgresql.plan.RelationScope;
 import com.arcadedb.query.postgresql.plan.SelectPlanner;
 
@@ -207,6 +208,49 @@ public final class Pushdown {
     for (final Expression term : conjuncts(condition))
       out.add(new Conjunct(term, relations(term, scope, parameters)));
     return out;
+  }
+
+  /**
+   * What the {@code OR} terms that read several relations say about each one of {@code filterable} alone: {@code (a.x = 1 AND b.y = 2)
+   * OR (a.x = 3 AND b.y = 4)} can only be true for a row of {@code a} with {@code a.x = 1 OR a.x = 3}. These terms are added to the
+   * others and take the place of none, so they filter an input of a join early and change no answer (fork issue #764). It is
+   * {@code extract_restriction_or_clauses} of PostgreSQL's {@code orclauses.c}. A term with a subquery, a volatile function, or a
+   * function of the session gives none.
+   */
+  static List<Conjunct> partsOfOrs(final List<Conjunct> terms, final Set<String> filterable, final RelationScope scope,
+      final Parameters parameters) {
+    final List<Conjunct> out = new ArrayList<>();
+    for (final Conjunct term : terms) {
+      final Expression expression = term.expression();
+      if (term.relations().size() < 2 || !(expression instanceof Expression.BinaryOp op) || op.operator() != Expression.BinaryOperator.OR
+          || ReadTwice.callsVolatile(expression) || ReadTwice.mayChange(expression))
+        continue;
+      for (final String relation : term.relations())
+        if (filterable.contains(relation)) {
+          final Expression part = partOf(expression, relation, scope, parameters);
+          if (part != null)
+            out.add(new Conjunct(part, Set.of(relation)));
+        }
+    }
+    return out;
+  }
+
+  /** A condition that reads only {@code relation} and is true whenever {@code expression} is, {@code null} for none. */
+  private static Expression partOf(final Expression expression, final String relation, final RelationScope scope,
+      final Parameters parameters) {
+    final Set<String> read = relations(expression, scope, parameters);
+    if (!read.contains(relation))
+      return null;
+    if (read.size() == 1)
+      return expression;
+    if (!(expression instanceof Expression.BinaryOp op)
+        || op.operator() != Expression.BinaryOperator.AND && op.operator() != Expression.BinaryOperator.OR)
+      return null;
+    final Expression left = partOf(op.left(), relation, scope, parameters);
+    final Expression right = partOf(op.right(), relation, scope, parameters);
+    if (left != null && right != null)
+      return new Expression.BinaryOp(op.position(), op.operator(), left, right);
+    return op.operator() == Expression.BinaryOperator.OR ? null : left != null ? left : right;
   }
 
   /**
