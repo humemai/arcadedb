@@ -157,6 +157,8 @@ public final class WritePlanner {
         "every row that it changes is kept in memory until the last one is found; change the rows in parts, with a condition on a "
             + "key, or raise the cap with the JVM property " + BuildMemory.CAP_PROPERTY + " (MiB)");
 
+    private Object[] last;
+
     /** Counts a record that is kept, which gives up the page it was read from, and the values that go with it, if any. */
     void keep(final Document record, final Object[] values) {
       final int content = record instanceof ImmutableDocument stored ? stored.ownContent() : 0;
@@ -168,9 +170,11 @@ public final class WritePlanner {
     /** Counts values that are kept without their record: what a row is set to, or a row of {@code RETURNING}. */
     Object[] keep(final Object[] values) {
       long bytes = BuildMemory.sizeOf(values);
-      for (final Object value : values)
-        if (value == DEFAULT) // one object for all of them
-          bytes -= BuildMemory.sizeOf(DEFAULT);
+      // one object that every row holds: a DEFAULT, a constant, a parameter
+      for (int i = 0; i < values.length; i++)
+        if (values[i] == DEFAULT || last != null && i < last.length && values[i] == last[i])
+          bytes -= BuildMemory.sizeOf(values[i]);
+      last = values;
       memory.chargeBytes(bytes);
       return values;
     }
