@@ -40,6 +40,7 @@ import com.arcadedb.query.postgresql.eval.SubqueryPlanner;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.postgresql.eval.ReadTwice;
+import com.arcadedb.query.postgresql.eval.SemiJoin;
 import com.arcadedb.query.postgresql.plan.RelationScope;
 import com.arcadedb.query.postgresql.plan.RelationSource;
 import com.arcadedb.query.postgresql.plan.SetTypes;
@@ -1054,8 +1055,29 @@ public final class JoinPlanner {
       expressions.add(term.expression());
       relations.addAll(term.relations());
     }
-    return new FilteredSource(source, allOf(conditions), relations.isEmpty() ? node.relations() : relations, expressions,
-        Math.max(1L, estimate(source) / 4));
+    final Collection<String> named = relations.isEmpty() ? node.relations() : relations;
+    final long rows = Math.max(1L, estimate(source) / 4);
+    if (node instanceof Leaf && source instanceof TableSource table && table.access() == TableSource.Access.SCAN) {
+      // The scan tests the terms on plain values. A term after another one, such as a scalar subquery, stays after it, as that one may
+      // guard it. The semi joins run after all other terms anyway.
+      final RelationScope asked = scope(node).unused();
+      final ExpressionCompiler apart = new ExpressionCompiler(asked, parameters);
+      final List<Evaluable> scanned = new ArrayList<>();
+      final List<Evaluable> rest = new ArrayList<>();
+      boolean before = true;
+      for (int i = 0; i < conditions.size(); i++) {
+        final Evaluable condition = conditions.get(i);
+        before &= condition instanceof SemiJoin || condition.isPure();
+        if (before && !(condition instanceof SemiJoin))
+          scanned.add(apart.compileFilter(expressions.get(i), "WHERE"));
+        else
+          rest.add(condition);
+      }
+      if (!scanned.isEmpty())
+        return new FilteredSource(source, allOf(conditions), named, expressions, rows,
+            table.withScanFilter(allOf(scanned), asked.usedColumns()), rest.isEmpty() ? null : allOf(rest));
+    }
+    return new FilteredSource(source, allOf(conditions), named, expressions, rows);
   }
 
   // ---- one join ----

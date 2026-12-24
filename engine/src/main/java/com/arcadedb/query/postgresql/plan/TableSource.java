@@ -258,6 +258,14 @@ public final class TableSource implements RelationSource {
         conditionColumns.stream().toArray(), prefix, range, rowsRead, scans);
   }
 
+  /** {@link #withScanFilter(Evaluable, BitSet, BitSet)} for the columns that the rows of this source hold already. */
+  public TableSource withScanFilter(final Evaluable condition, final BitSet conditionColumns) {
+    final BitSet columns = (BitSet) conditionColumns.clone();
+    for (final int column : rowSet.columns)
+      columns.set(column);
+    return withScanFilter(condition, conditionColumns, columns);
+  }
+
   /**
    * The same source, whose rows hold only the columns that have one of these names (lower case), the others {@code null}: for a
    * table that a join reads, when the statement names no other column (fork issue #90, {@link ColumnNames}).
