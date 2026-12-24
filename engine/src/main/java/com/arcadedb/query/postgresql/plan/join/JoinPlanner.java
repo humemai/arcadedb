@@ -422,11 +422,48 @@ public final class JoinPlanner {
           new Expression.BooleanLiteral(from.get(i).position(), true));
     final Node tree = analyze(root, null);
     final List<Conjunct> incoming = where == null ? List.of() : Pushdown.terms(where, scope(tree), parameters);
-    final Built built = build(reorder(tree, incoming), incoming);
+    final List<Conjunct> early = new ArrayList<>();
+    final List<Conjunct> late = new ArrayList<>();
+    for (final Conjunct term : incoming)
+      (isTestedAfterTheJoins(tree, term, incoming) ? late : early).add(term);
+    final Built built = build(reorder(tree, early), early);
     final List<Expression> remaining = new ArrayList<>();
     for (final Conjunct term : built.remaining())
       remaining.add(term.expression());
+    for (final Conjunct term : late)
+      remaining.add(term.expression());
     return new Result(built.source(), remaining);
+  }
+
+  /**
+   * Whether an {@code EXISTS} on one table is tested on the rows of the joins and not on those of the table (fork issue #767): the joins
+   * are likely to drop rows of the table, as another table has a condition, and they never make two rows of one, as each other table is
+   * joined by a key of it. The other conditions are cheap, so they stay with their table.
+   */
+  private boolean isTestedAfterTheJoins(final Node tree, final Conjunct term, final List<Conjunct> incoming) {
+    if (term.relations().size() != 1 || !Pushdown.isExists(term.expression()) || !(tree instanceof JoinNode top) || !isRun(top))
+      return false;
+    final List<Node> others = new ArrayList<>();
+    final List<Conjunct> terms = new ArrayList<>();
+    flatten(top, others, terms);
+    for (final Conjunct other : incoming)
+      if (other.mentionsAny())
+        terms.add(other);
+    final Set<String> joined = new LinkedHashSet<>(term.relations());
+    if (!others.removeIf(input -> input.relations().equals(joined)))
+      return false;
+    if (others.stream().allMatch(input -> ownTerms(input, terms).isEmpty()))
+      return false;
+    final RelationScope scope = scope(top);
+    while (!others.isEmpty()) {
+      final Node next = others.stream().filter(input -> input instanceof Leaf leaf && leaf.table != null
+          && coversKey(leaf.table.table(), keyColumns(top, scope, leaf, joined, terms))).findFirst().orElse(null);
+      if (next == null)
+        return false;
+      others.remove(next);
+      joined.addAll(next.relations());
+    }
+    return true;
   }
 
   /** The conjunction of conditions as one, for a filter: it is {@code true} when every condition is. */
