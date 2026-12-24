@@ -146,8 +146,9 @@ class PartialGroupsSpillTest extends TestHelper {
     final AtomicInteger next = new AtomicInteger();
     try (final ExecutorService threads = Executors.newFixedThreadPool(8)) {
       final List<Future<?>> runs = new ArrayList<>();
-      for (int w = 0; w < 8; w++) {
-        final PartialGroups.Worker worker = groups.newWorker();
+      // all of them before the first one runs: with fewer than four it would give up
+      final List<PartialGroups.Worker> workers = IntStream.range(0, 8).mapToObj(w -> groups.newWorker()).toList();
+      for (final PartialGroups.Worker worker : workers) {
         runs.add(threads.submit(() -> {
           for (int part; (part = next.getAndIncrement()) < parts; ) {
             worker.nextUnit(part);
