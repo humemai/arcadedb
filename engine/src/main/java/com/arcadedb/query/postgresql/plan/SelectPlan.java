@@ -376,7 +376,7 @@ public final class SelectPlan implements QueryPlan {
     // the groups that a GROUP BY read back from files would not fit its memory, so the answer that keeps them has a limit too
     // and so has one over the rows of a derived table, a WITH query, or a set operation that are in files
     BuildMemory memory = given != null ? given
-        : input instanceof GroupStage.Grouping ? group.answerMemory() : answerOfWrittenRows();
+        : input instanceof GroupsOfFiles ? group.answerMemory() : answerOfWrittenRows();
     // DISTINCT ON takes the first row of each key after the sort, so it needs them all
     final FirstRows first = sorted && distinctOn.length == 0 && wanted <= FirstRows.MOST
         ? new FirstRows((int) wanted, distinct ? null : memory, this::compareKeys) : null;
@@ -554,7 +554,7 @@ public final class SelectPlan implements QueryPlan {
     else if (counted >= 0)
       rows = group.ofRowCount(counted, having);
     else if (group != null && where == null && source instanceof TableSource table && group.mayGroupInParts()) {
-      final PartialGroups parts = group.inParts();
+      final PartialGroups parts = group.inParts(temporaryFiles);
       rows = table.open(parts);
       rows = rows == null ? group.ofParts(parts, having) : group.groups(rows, having, temporaryFiles);
     } else {
@@ -569,7 +569,7 @@ public final class SelectPlan implements QueryPlan {
     if (mayWrite)
       return windows.apply(rows, offsets, temporaryFiles, capBytes);
     // the windows keep every row they are given
-    return windows.apply(charged(rows, rows instanceof GroupStage.Grouping ? group.answerMemory() : null), offsets).iterator();
+    return windows.apply(charged(rows, rows instanceof GroupsOfFiles ? group.answerMemory() : null), offsets).iterator();
   }
 
   /** @param given what the rows are charged to, {@code null} for the memory of an answer once rows were written to files */
@@ -736,16 +736,14 @@ public final class SelectPlan implements QueryPlan {
               && (spec.argument() == null || spec.argument().isPure()) && (spec.filter() == null || spec.filter().isPure()));
     }
 
-    PartialGroups inParts() {
-      return new PartialGroups(keys, specs, capBytes);
+    /** @param files where groups over the cap may be written, {@code null} for nowhere */
+    PartialGroups inParts(final TemporaryFiles files) {
+      return new PartialGroups(keys, specs, capBytes, mayWrite && files != null && files.enabled() ? files : null);
     }
 
     /** {@link #groups} of an input that the workers grouped. */
     Iterator<Object[]> ofParts(final PartialGroups parts, final Evaluable having) {
-      final List<Object[]> rows = parts.rows();
-      if (having != null)
-        rows.removeIf(row -> !Boolean.TRUE.equals(having.eval(row)));
-      return rows.iterator();
+      return parts.rows(having);
     }
 
     /** {@link #groups} of an input of {@code count} rows, when {@link #countsRowsOnly()}. */
@@ -787,7 +785,8 @@ public final class SelectPlan implements QueryPlan {
               + "and LIMIT, or raise the cap with the JVM property " + BuildMemory.CAP_PROPERTY + " (MiB)");
     }
 
-    private BuildMemory newMemory() {
+    /** What the groups of a {@code GROUP BY} are charged to. */
+    static BuildMemory newMemory(final long capBytes) {
       return new BuildMemory(capBytes, "a GROUP BY",
           "a GROUP BY writes to temporary files only when arcadedb.postgresql.temporaryFileLimit is not 0, the data is not "
               + "encrypted, the file can keep the values of its rows, no key calls a volatile function, no key or aggregate has a "
@@ -797,7 +796,7 @@ public final class SelectPlan implements QueryPlan {
     }
 
     /** The groups of one input, and of the files it was split into; as an iterator the group rows that pass {@code HAVING}. */
-    private final class Grouping implements Iterator<Object[]> {
+    private final class Grouping implements GroupsOfFiles {
       private final TemporaryFiles                       files;
       /** What is left to do with files, each answering the group rows that it completes: the next one first. */
       private final ArrayDeque<Supplier<List<Object[]>>> pending = new ArrayDeque<>();
@@ -854,7 +853,7 @@ public final class SelectPlan implements QueryPlan {
         final List<Map<List<Object>, Group>> groups = new ArrayList<>(setCount);
         for (int s = 0; s < setCount; s++)
           groups.add(new LinkedHashMap<>());
-        final BuildMemory memory = newMemory();
+        final BuildMemory memory = newMemory(capBytes);
         final BuildMemory collected = BuildMemory.ofAnswer(capBytes, "an aggregate that collects values, such as array_agg, string_agg, "
             + "or one with DISTINCT,", "the values are kept in memory; narrow the input with a WHERE condition, or raise the cap with the "
             + "JVM property " + BuildMemory.CAP_PROPERTY + " (MiB)");
@@ -1007,7 +1006,7 @@ public final class SelectPlan implements QueryPlan {
                 }
                 sorted.rows = new ArrayList<>();
               }
-          final BuildMemory next = newMemory().whenFull(this::write);
+          final BuildMemory next = newMemory(capBytes).whenFull(this::write);
           next.chargeBytes(capBytes - capBytes / 4);
           memory = next;
         }
@@ -1033,7 +1032,7 @@ public final class SelectPlan implements QueryPlan {
 
       /** Reads the kept rows of the groups of one file back into them, or splits the file again when they are over the cap. */
       private List<Object[]> complete(final List<Group> groups, final Iterator<Object[]> rows, final int splits) {
-        final BuildMemory memory = newMemory();
+        final BuildMemory memory = newMemory(capBytes);
         final OrderedRows ordered = new OrderedRows(groups, splits, memory);
         memory.whenFull(ordered::write);
         final Map<Integer, Group> byNumber = new HashMap<>();
@@ -1086,6 +1085,10 @@ public final class SelectPlan implements QueryPlan {
     }
   }
 
+  /** Group rows of which some come from temporary files, so that they can be more than the cap of the memory holds. */
+  interface GroupsOfFiles extends Iterator<Object[]> {
+  }
+
   /** The state of one aggregate in one group. */
   interface Accumulator {
     /** The aggregates that {@link #merge} is for. */
@@ -1108,6 +1111,21 @@ public final class SelectPlan implements QueryPlan {
 
     /** Adds the rows of another state of the same aggregate, which come after the rows of this one. */
     default void merge(final Accumulator later) {
+      throw new UnsupportedOperationException();
+    }
+
+    /** The number of values of {@link #save}. */
+    default int savedWidth() {
+      return 1;
+    }
+
+    /** Writes the state of an aggregate of {@link #MERGED} into a row that a temporary file can keep. */
+    default void save(final Object[] row, final int at) {
+      throw new UnsupportedOperationException();
+    }
+
+    /** As {@link #merge}, for a state that {@link #save} wrote. */
+    default void mergeSaved(final Object[] row, final int at) {
       throw new UnsupportedOperationException();
     }
 
@@ -1314,6 +1332,16 @@ public final class SelectPlan implements QueryPlan {
     }
 
     @Override
+    public void save(final Object[] row, final int at) {
+      row[at] = count;
+    }
+
+    @Override
+    public void mergeSaved(final Object[] row, final int at) {
+      count += (Long) row[at];
+    }
+
+    @Override
     public Object result() {
       return count;
     }
@@ -1339,9 +1367,22 @@ public final class SelectPlan implements QueryPlan {
 
     @Override
     public void merge(final Accumulator later) {
-      final Object other = ((Sum) later).total;
+      mergeTotal(((Sum) later).total);
+    }
+
+    private void mergeTotal(final Object other) {
       if (other != null)
         addWidened(other);
+    }
+
+    @Override
+    public void save(final Object[] row, final int at) {
+      row[at] = total;
+    }
+
+    @Override
+    public void mergeSaved(final Object[] row, final int at) {
+      mergeTotal(row[at]);
     }
 
     @Override
@@ -1373,6 +1414,23 @@ public final class SelectPlan implements QueryPlan {
       final Average other = (Average) later;
       sum.merge(other.sum);
       count += other.count;
+    }
+
+    @Override
+    public int savedWidth() {
+      return 2;
+    }
+
+    @Override
+    public void save(final Object[] row, final int at) {
+      sum.save(row, at);
+      row[at + 1] = count;
+    }
+
+    @Override
+    public void mergeSaved(final Object[] row, final int at) {
+      sum.mergeSaved(row, at);
+      count += (Long) row[at + 1];
     }
 
     @Override
@@ -1412,6 +1470,16 @@ public final class SelectPlan implements QueryPlan {
     @Override
     public void merge(final Accumulator later) {
       add(((Extreme) later).best);
+    }
+
+    @Override
+    public void save(final Object[] row, final int at) {
+      row[at] = best;
+    }
+
+    @Override
+    public void mergeSaved(final Object[] row, final int at) {
+      add(row[at]);
     }
 
     @Override

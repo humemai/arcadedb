@@ -24,6 +24,7 @@ import com.arcadedb.query.postgresql.plan.SelectPlan.AggregateSpec;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
+import java.util.ArrayList;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -37,17 +38,23 @@ class PartialGroupsTest {
     return new AggregateSpec("max", PgType.TEXT, PgType.TEXT, new Evaluable.Slot(PgType.TEXT, 1), false, null);
   }
 
+  private static List<Object[]> rows(final PartialGroups groups) {
+    final List<Object[]> rows = new ArrayList<>();
+    groups.rows(null).forEachRemaining(rows::add);
+    return rows;
+  }
+
   /** Each part has groups of its own, but the parts that are over are put together while the others are read. */
   @Test
   void theMemoryHoldsTheGroupsAndNotTheGroupsOfEveryPart() {
-    final PartialGroups groups = new PartialGroups(BY_FIRST, List.of(max()), 64 * 1024);
+    final PartialGroups groups = new PartialGroups(BY_FIRST, List.of(max()), 64 * 1024, null);
     final PartialGroups.Worker one = groups.newWorker();
     final PartialGroups.Worker two = groups.newWorker();
     for (int part = 0; part < 1000; part++)
       for (int k = 0; k < 100; k++)
         (part % 2 == 0 ? one : two).add(part, new Object[] { 19 - k % 20, "text " + part });
     assertThat(groups.finish()).isEqualTo(100_000);
-    final List<Object[]> rows = groups.rows();
+    final List<Object[]> rows = rows(groups);
     assertThat(rows).hasSize(20);
     // in the order of their first row
     assertThat(rows.get(0)).containsExactly(19, "text 999");
@@ -57,7 +64,7 @@ class PartialGroupsTest {
   /** The worker of an early part is slow: the groups of the parts after it wait, and count. */
   @Test
   void theWorkersGiveUpOverTheMemory() {
-    final PartialGroups groups = new PartialGroups(BY_FIRST, List.of(max()), 64 * 1024);
+    final PartialGroups groups = new PartialGroups(BY_FIRST, List.of(max()), 64 * 1024, null);
     final PartialGroups.Worker slow = groups.newWorker();
     final PartialGroups.Worker fast = groups.newWorker();
     slow.add(0, new Object[] { 1, "a" });
@@ -73,16 +80,16 @@ class PartialGroupsTest {
   /** The days of a year are few groups, though 1,000 rows are nearly all of another day. A group for each row is too many. */
   @Test
   void theWorkersGiveUpWhenThereAreManyGroups() {
-    final PartialGroups days = new PartialGroups(BY_FIRST, List.of(max()), 64 * 1024 * 1024);
+    final PartialGroups days = new PartialGroups(BY_FIRST, List.of(max()), 64 * 1024 * 1024, null);
     final PartialGroups.Worker worker = days.newWorker();
     for (int i = 0; i < 100_000; i++)
       worker.add(i / 10_000, new Object[] { i % 365, "a" });
     assertThat(days.finish()).isEqualTo(100_000);
-    assertThat(days.rows()).hasSize(365);
+    assertThat(rows(days)).hasSize(365);
 
     // in one large part, and in parts of a few rows each
     for (final int rowsOfPart : new int[] { 100_000, 100 }) {
-      final PartialGroups many = new PartialGroups(BY_FIRST, List.of(max()), 64 * 1024 * 1024);
+      final PartialGroups many = new PartialGroups(BY_FIRST, List.of(max()), 64 * 1024 * 1024, null);
       final PartialGroups.Worker other = many.newWorker();
       assertThatThrownBy(() -> {
         for (int i = 0; i < 100_000; i++)
@@ -94,7 +101,7 @@ class PartialGroupsTest {
   /** The largest value of each part is kept until the parts are put together, without a GROUP BY too. */
   @Test
   void largeValuesCount() {
-    final PartialGroups groups = new PartialGroups(new Evaluable[0], List.of(max()), 1024 * 1024);
+    final PartialGroups groups = new PartialGroups(new Evaluable[0], List.of(max()), 1024 * 1024, null);
     final PartialGroups.Worker slow = groups.newWorker();
     final PartialGroups.Worker fast = groups.newWorker();
     slow.add(0, new Object[] { 1, "a" });
@@ -108,14 +115,14 @@ class PartialGroupsTest {
   @Test
   void theFirstRowDecidesBetweenEqualValues() {
     final AggregateSpec min = new AggregateSpec("min", PgType.NUMERIC, PgType.NUMERIC, new Evaluable.Slot(PgType.NUMERIC, 1), false, null);
-    final PartialGroups groups = new PartialGroups(new Evaluable[] { new Evaluable.Slot(PgType.NUMERIC, 0) }, List.of(min), 1024 * 1024);
+    final PartialGroups groups = new PartialGroups(new Evaluable[] { new Evaluable.Slot(PgType.NUMERIC, 0) }, List.of(min), 1024 * 1024, null);
     final PartialGroups.Worker one = groups.newWorker();
     final PartialGroups.Worker two = groups.newWorker();
     two.add(1, new Object[] { new BigDecimal("1.00"), new BigDecimal("2") });
     two.add(2, new Object[] { new BigDecimal("3"), new BigDecimal("4") });
     one.add(0, new Object[] { new BigDecimal("1.0"), new BigDecimal("2.0") });
     assertThat(groups.finish()).isEqualTo(3);
-    final List<Object[]> rows = groups.rows();
+    final List<Object[]> rows = rows(groups);
     assertThat(rows).hasSize(2);
     assertThat(rows.get(0)[0].toString()).isEqualTo("1.0");
     assertThat(rows.get(0)[1].toString()).isEqualTo("2.0");

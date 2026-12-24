@@ -25,6 +25,7 @@ import com.arcadedb.log.LogManager;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.channels.ClosedByInterruptException;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -39,7 +40,8 @@ import java.util.logging.Level;
  * memory cap writes rows to. A file is in the directory of the database and is opened with "delete on close", which on Linux and
  * macOS removes its name at once, so a crash leaves nothing either. All the bytes the statement writes count against
  * {@code arcadedb.postgresql.temporaryFileLimit}, also those of a file that is closed again. {@link #close()} closes what is
- * still open. A statement that never writes opens nothing. One statement is one thread: nothing here is synchronized.
+ * still open. A statement that never writes opens nothing. Nothing here is synchronized: one
+ * thread at a time uses it, the one of the statement, or while that waits, a worker that holds the lock of its work.
  */
 public final class TemporaryFiles implements AutoCloseable {
   /** The extension of the files, which no component of the engine has. */
@@ -179,6 +181,15 @@ public final class TemporaryFiles implements AutoCloseable {
     return written;
   }
 
+  /**
+   * Work that was given up does not count against the limit: the statement does it again another way. Its files are closed.
+   *
+   * @param before {@link #written()} before that work, while which nothing else wrote
+   */
+  public void forgetWrittenSince(final long before) {
+    written = before;
+  }
+
   @Override
   public void close() {
     while (open != null && !open.isEmpty())
@@ -189,8 +200,9 @@ public final class TemporaryFiles implements AutoCloseable {
     if (isDiskFull(e, path, needed))
       return new PostgreSQLEvaluationException("53100", "could not write a temporary file: no space left on device. Hint: free "
           + "space on the disk of the database, or narrow the query", e);
-    // the path of the database is for the log of the server, not for a client
-    LogManager.instance().log(TemporaryFiles.class, Level.WARNING, "Cannot use the temporary file %s", e, path);
+    // the path of the database is for the log of the server, not for a client; a cancel closes the file, which is no fault of it
+    if (!(e instanceof ClosedByInterruptException))
+      LogManager.instance().log(TemporaryFiles.class, Level.WARNING, "Cannot use the temporary file %s", e, path);
     return new PostgreSQLEvaluationException("58030", "could not use a temporary file in the directory of the database. Hint: the "
         + "log of the server has the cause", e);
   }

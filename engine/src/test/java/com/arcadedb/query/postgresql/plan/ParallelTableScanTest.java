@@ -30,6 +30,7 @@ import com.arcadedb.query.postgresql.eval.Parameters;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.postgresql.eval.TemporaryFiles;
 import com.arcadedb.query.postgresql.parser.StatementParser;
+import com.arcadedb.query.postgresql.plan.join.BuildMemory;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
@@ -265,6 +266,31 @@ class ParallelTableScanTest extends TestHelper {
     // the workers begin, and give up at a row that fails
     assertThat(catchThrowableOfType(PostgreSQLEvaluationException.class, () -> rows("SELECT k, sum(100 / (n - 15000)) FROM one GROUP BY k"))
         .getSqlState()).isEqualTo("22012");
+    assertNoWorkerLeft();
+  }
+
+  /** About 6,700 groups of more than 400 estimated bytes do not fit in 2 MiB, so the workers write some to files (fork issue #766). */
+  @Test
+  void theWorkersWriteGroupsToFiles() {
+    final String before = System.getProperty(BuildMemory.CAP_PROPERTY);
+    System.setProperty(BuildMemory.CAP_PROPERTY, "2");
+    try {
+      final String states = "sum(price), count(*), min(price), max(price), avg(n)";
+      for (final String query : List.of("SELECT n / 3, " + states + " FROM one GROUP BY n / 3",
+          "SELECT n / 3, " + states + " FROM one GROUP BY n / 3 HAVING sum(price) > 20",
+          "SELECT count(*), sum(count), max(sum) FROM (SELECT n / 3, " + states + " FROM one GROUP BY n / 3) d",
+          "SELECT n / 3, " + states + ", count(*) OVER () FROM one GROUP BY n / 3")) {
+        final long groupedBefore = groupedScans();
+        final List<List<Object>> parallel = rows(query);
+        assertThat(groupedScans() - groupedBefore).as("scans grouped by the workers of %s", query).isEqualTo(1);
+        assertThat(parallel).as(query).isNotEmpty().containsExactlyInAnyOrderElementsOf(sequential(query));
+      }
+    } finally {
+      if (before == null)
+        System.clearProperty(BuildMemory.CAP_PROPERTY);
+      else
+        System.setProperty(BuildMemory.CAP_PROPERTY, before);
+    }
     assertNoWorkerLeft();
   }
 
