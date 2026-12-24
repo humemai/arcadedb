@@ -53,8 +53,9 @@ import java.util.concurrent.locks.ReentrantLock;
  * {@code real} or {@code double precision} values: it depends on the parts, as it does in PostgreSQL, but not on which worker was
  * faster. Only when the groups are close to the cap of the memory can the workers give up in one run and not in another.
  *
- * <p>When half of the cap holds the groups that are put together, a group that is not among them goes to a file, chosen by the hash of
- * its key, as a row of the key values and the states of the aggregates (fork issue #766). The other half is for the parts that wait.
+ * <p>When half of the cap holds the groups that are put together, or three quarters of it these and the parts that wait, a group that is
+ * not among them goes to a file, chosen by the hash of its key, as a row of the key values and the states of the aggregates (fork issue
+ * #766). So putting a part together gives its memory back from then on.
  * One worker at a time puts groups together, under a lock, so one thread at a time uses the files. A file holds its groups in the order
  * of the parts too, and {@link #rows} puts them together, one file after the other.
  *
@@ -111,6 +112,7 @@ final class PartialGroups {
   private final AtomicLong      bytes    = new AtomicLong();
   private volatile boolean      givenUp;
   private volatile long         longestWait = LONGEST_WAIT;
+  private volatile long         deadline;
 
   PartialGroups(final Evaluable[] keys, final List<AggregateSpec> specs, final long capBytes, final TemporaryFiles files) {
     this.keys = keys;
@@ -119,6 +121,11 @@ final class PartialGroups {
     this.files = files;
     this.writtenBefore = files == null ? 0 : files.written();
     this.savedWidth = Arrays.stream(newStates()).mapToInt(Accumulator::savedWidth).sum();
+  }
+
+  /** @param deadline when the statement is out of time, in milliseconds since the epoch, 0 for never */
+  void until(final long deadline) {
+    this.deadline = deadline;
   }
 
   /** For a test, whose slow worker may be slower than one that works. */
@@ -185,8 +192,11 @@ final class PartialGroups {
       if (groups == null)
         return;
       // the values that min and max keep: counted when the part is over, as they change from row to row
+      long kept = 0;
       for (final Group group : groups.byKey.values())
-        chargePart(part, groups, keptBytes(group));
+        kept += keptBytes(group);
+      if (kept > 0)
+        chargePart(part, groups, kept);
       finished.put(part, groups);
       groups = null;
     }
@@ -222,20 +232,25 @@ final class PartialGroups {
   }
 
   /**
-   * {@link #charge} for the part that a worker reads. When the memory is full of parts that wait for the first one, the worker waits too,
-   * and the one that reads the first part may go on over the cap, by up to a quarter of it.
+   * {@link #charge} for the part that a worker reads. When three quarters of the memory are full, also of parts that wait for the first
+   * one, the worker waits too. The one that reads the first part goes on, up to a quarter over the cap.
    */
   private void chargePart(final int part, final Groups to, final long more) {
     to.bytes += more;
-    if (bytes.addAndGet(more) <= capBytes)
+    final long now = bytes.addAndGet(more);
+    if (!mayWrite()) {
+      if (now > capBytes)
+        throw giveUp();
       return;
-    if (!mayWrite())
-      throw giveUp();
+    }
+    final long most = capBytes - capBytes / 4;
+    if (now <= most)
+      return;
     long since = System.nanoTime();
     for (int waitedFor = firstPart(); ; LockSupport.parkNanos(100_000)) {
       mergeFinished(true);
       final int first = firstPart();
-      if (bytes.get() <= (part == first ? mostBytes() : capBytes))
+      if (bytes.get() <= (part == first ? mostBytes() : most))
         return;
       if (givenUp)
         throw new GivenUp();
@@ -243,7 +258,8 @@ final class PartialGroups {
         waitedFor = first;
         since = System.nanoTime();
       }
-      if (part == first || Thread.currentThread().isInterrupted() || System.nanoTime() - since > longestWait)
+      if (part == first || Thread.currentThread().isInterrupted() || System.nanoTime() - since > longestWait
+          || deadline > 0 && System.currentTimeMillis() > deadline)
         throw giveUp();
     }
   }
@@ -314,7 +330,7 @@ final class PartialGroups {
         final Group before = all.byKey.get(key);
         if (before == null) {
           final long size = sizeOf(group.values) + keptBytes(group);
-          if (over != null || mayWrite() && all.bytes + size > capBytes / 2) {
+          if (over != null || mayWrite() && (all.bytes + size > capBytes / 2 || bytes.get() + size > capBytes - capBytes / 4)) {
             write(key, group);
             return;
           }
@@ -367,6 +383,7 @@ final class PartialGroups {
       }
       all.byKey.clear();
       finished.clear();
+      workers.clear();
     } finally {
       merging.unlock();
     }

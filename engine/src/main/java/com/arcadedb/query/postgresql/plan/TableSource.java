@@ -1091,6 +1091,7 @@ public final class TableSource implements RelationSource {
       if (Thread.currentThread().isInterrupted())
         throw new CommandExecutionException("Scan of type '" + table.name() + "' interrupted");
     };
+    parts.until(deadline);
     final long rows;
     boolean done = false;
     try {

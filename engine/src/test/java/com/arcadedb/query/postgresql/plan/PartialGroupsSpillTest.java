@@ -60,7 +60,7 @@ class PartialGroupsSpillTest extends TestHelper {
     try (final TemporaryFiles files = new TemporaryFiles(database)) {
       final PartialGroups groups = new PartialGroups(new Evaluable[] { KEY, TEXT }, SPECS, cap, files);
       final PartialGroups.Worker[] workers = { groups.newWorker(), groups.newWorker(), groups.newWorker() };
-      for (int part = 0; part < parts; part++)
+      for (int part = 0; part < parts; part++) {
         for (int i = 0; i < size; i++) {
           final int key = (part * size / 4 + i / 4) % keys;
           // the scale of a key differs between the rows of its group: the answer has that of the first row
@@ -68,6 +68,9 @@ class PartialGroupsSpillTest extends TestHelper {
           workers[part % 3].add(part, new Object[] { key % 97 == 0 ? null : number, key % 5 == 0 ? null : "t" + key,
               i % 7 == 0 ? null : BigDecimal.valueOf(part * i, part % 2) });
         }
+        // on one thread none can wait for another
+        workers[part % 3].nextUnit(part + 3);
+      }
       assertThat(groups.finish()).isEqualTo((long) parts * size);
       final List<String> rows = new ArrayList<>();
       groups.rows(having).forEachRemaining(row -> rows.add(Arrays.toString(row)));
@@ -122,7 +125,7 @@ class PartialGroupsSpillTest extends TestHelper {
       groups.rows(null).forEachRemaining(rows::add);
       assertThat(files.written()).isPositive();
       assertThat(rows).hasSize(2_000);
-      assertThat(rows.get(0)).containsExactly(BigDecimal.ZERO, 5L);
+      assertThat(rows).contains(new Object[] { BigDecimal.ZERO, 5L }, new Object[] { BigDecimal.TEN, 4L });
     }
   }
 
