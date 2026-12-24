@@ -180,6 +180,10 @@ final class MappedScanStep extends AbstractExecutionStep {
 
   @Override
   public ExecutionStep copy(final CommandContext context) {
-    return new MappedScanStep(bucketId, mapperPerUnit, context);
+    final MappedScanStep copy = new MappedScanStep(bucketId, mapperPerUnit, context);
+    copy.positions = positions;
+    copy.nextPosition = nextPosition;
+    copy.toPosition = toPosition;
+    return copy;
   }
 }

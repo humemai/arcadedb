@@ -95,6 +95,8 @@ class ParallelPositionsTest extends TestHelper {
     final Map.Entry<Integer, List<Long>> first = byBucket.entrySet().iterator().next();
     assertThat(plan(List.of(new Positions(first.getKey(), new long[] { first.getValue().getFirst() }, 1)))).isNull();
     assertThat(plan(List.of())).isNull();
+    // also in two buckets
+    assertThat(plan(List.of(new Positions(1, new long[] { 1 }, 1), new Positions(2, new long[] { 1 }, 1)))).isNull();
   }
 
   private List<Positions> positions() {

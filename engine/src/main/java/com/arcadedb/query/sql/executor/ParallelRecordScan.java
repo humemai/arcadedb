@@ -61,6 +61,9 @@ public final class ParallelRecordScan {
     }
   }
 
+  /** With fewer records, or as many, {@link #planPositions} has no work for workers. */
+  private static final int MIN_POSITIONS = 1024;
+
   /** The first {@code count} of {@code positions} are those of some records of one bucket, ascending, each once. */
   public record Positions(int bucketId, long[] positions, int count) {
   }
@@ -115,7 +118,11 @@ public final class ParallelRecordScan {
       final Supplier<RowMapper> mapperPerUnit) {
     if (!ParallelTypeScan.isAllowed(context))
       return null;
-    final int perUnit = ParallelTypeScan.entriesPerUnit(context.getDatabase(), positions.stream().mapToLong(Positions::count).sum());
+    final long count = positions.stream().mapToLong(Positions::count).sum();
+    final int perUnit = ParallelTypeScan.entriesPerUnit(context.getDatabase(), count);
+    // the records of one unit are read sooner than the workers start, also when they are in several buckets
+    if (count <= Math.min(perUnit, MIN_POSITIONS))
+      return null;
     final List<MappedScanStep> units = new ArrayList<>();
     for (final Positions inBucket : positions)
       for (int from = 0; from < inBucket.count; from += Math.min(perUnit, inBucket.count - from))
