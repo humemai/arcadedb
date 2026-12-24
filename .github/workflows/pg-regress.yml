@@ -55,10 +55,12 @@ permissions:
   contents: read
 
 # A newer push to a pull request cancels the run of the older one; every run by hand has a group of its own and is never cancelled
-# (fork issue #430).
+# (fork issue #430). Labels are added right after a pull request is opened, each with a run of its own. The run of the label `run-slow` waits for
+# the one before it instead of cancelling it: a run that is cancelled after it started leaves a check that never turns green (fork issue #743).
+# The run of any other label does nothing, so it stands alone, or it would take the place of the one that waits.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.event.action == 'labeled' && github.event.label.name != 'run-slow' && github.run_id || github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event.action == 'synchronize' }}
 
 jobs:
   # Decides whether a pull request runs the slow job: it changes the harness, or carries the label `run-slow`. A labeled event of another label
