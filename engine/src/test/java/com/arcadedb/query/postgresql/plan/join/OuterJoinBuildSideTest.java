@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.postgresql.plan.join;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.query.postgresql.eval.Parameters;
 import com.arcadedb.query.postgresql.eval.TemporaryFiles;
@@ -53,8 +54,10 @@ class OuterJoinBuildSideTest extends TestHelper {
   }
 
   private String build(final String sql) {
-    return ((JoinSource) ((SelectPlan) new SelectPlanner(database, Parameters.NONE).planQuery(StatementParser.parse(sql))).source())
-        .describe().replaceAll(".*\\(build ([^)]*)\\).*", "$1");
+    try (final TemporaryFiles files = new TemporaryFiles(database)) {
+      return ((JoinSource) ((SelectPlan) new SelectPlanner(database, Parameters.NONE.at(Instant.now(), files)).planQuery(
+          StatementParser.parse(sql))).source()).describe().replaceAll(".*\\(build ([^)]*)\\).*", "$1");
+    }
   }
 
   private List<String> rows(final String sql, final long cap, final boolean writes) {
@@ -100,6 +103,48 @@ class OuterJoinBuildSideTest extends TestHelper {
     // the other way round the preserved side is the large one, which is only probed
     assertThat(build("SELECT 1 FROM big LEFT JOIN few ON few.k = big.k")).isEqualTo("few");
     assertThat(build("SELECT 1 FROM few RIGHT JOIN big ON few.k = big.k")).isEqualTo("few");
+  }
+
+  /**
+   * The small side is over the cap and the large one is not: that one is kept instead. All rows of the small side
+   * have one key, which no split makes smaller.
+   */
+  @Test
+  void aSmallSideOverTheCapIsNotKept() {
+    database.transaction(() -> {
+      database.command("postgresql", "CREATE TABLE wide (id integer, k integer, t text)").close();
+      database.command("postgresql", "INSERT INTO wide SELECT g, CASE WHEN g % 10 = 0 THEN NULL ELSE 7 END, repeat('x', 20000) "
+          + "FROM generate_series(0, 1499) g").close();
+    });
+    for (final String from : new String[] { "wide LEFT JOIN big", "big RIGHT JOIN wide" }) {
+      final String sql = "SELECT count(*), count(big.id), sum(length(wide.t)) FROM " + from + " ON wide.k = big.";
+      assertThat(build(sql + "id")).isEqualTo("wide");
+      assertThat(rows(sql + "id", 40_000_000, true)).containsExactly("[1500, 1350, 30000000]");
+      assertThat(rows(sql + "k", 40_000_000, true)).containsExactly("[1500, 0, 30000000]");
+    }
+  }
+
+  /** Without files the join could not go back to the other side. */
+  @Test
+  void aStatementThatMayNotWriteBuildsTheSideItDoesNotPreserve() {
+    final String sql = "SELECT 1 FROM few LEFT JOIN big ON few.k = big.k";
+    final long limit = database.getConfiguration().getValueAsLong(GlobalConfiguration.POSTGRESQL_TEMPORARY_FILE_LIMIT);
+    database.getConfiguration().setValue(GlobalConfiguration.POSTGRESQL_TEMPORARY_FILE_LIMIT, 0L);
+    try {
+      assertThat(build(sql)).isEqualTo("big");
+    } finally {
+      database.getConfiguration().setValue(GlobalConfiguration.POSTGRESQL_TEMPORARY_FILE_LIMIT, limit);
+    }
+    assertThat(build(sql)).isEqualTo("few");
+  }
+
+  /** What a subquery or another join gives is not counted, and could be far more than the table on the other side. */
+  @Test
+  void onlyATableIsKeptForItsSize() {
+    final String q = "(SELECT * FROM few OFFSET 0) q";
+    assertThat(build("SELECT 1 FROM " + q + " LEFT JOIN big ON q.k = big.k")).isEqualTo("big");
+    assertThat(build("SELECT 1 FROM big RIGHT JOIN " + q + " ON q.k = big.k")).isEqualTo("big");
+    assertThat(build("SELECT 1 FROM few LEFT JOIN big ON few.k = big.k LEFT JOIN big b ON b.k = few.n")).isEqualTo("b");
   }
 
   /** A join above that tells which keys it has: the preserved side alone may leave out the rows that have none of them. */

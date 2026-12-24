@@ -764,10 +764,11 @@ public final class JoinSource implements RelationSource {
    * files is joined alone.
    *
    * <p>The planner picks the build side by the size of the tables, and cannot see how few rows a condition leaves of the other one
-   * (fork issue #758). So an {@code INNER} join reads the other side into memory before it writes a row of it, and keeps that one when
-   * it fits. The rows of the build side that are in memory stay there until this is known, so for that time the join holds at most twice
-   * the cap. While the other side runs joins of its own, that is one cap, as for a build side that fits. The rest of the build side is in files by then: a scan of it that was left in part read would keep its workers from the
-   * scan of the other side.
+   * (fork issue #758). So an {@code INNER} join, and an outer one that builds on the side it preserves, reads the other side into memory
+   * before it writes a row of it, and keeps that one when it fits. The rows of the build side that are in memory stay there until this
+   * is known, so for that time the join holds at most twice the cap. While the other side runs joins of its own, that is one cap, as for
+   * a build side that fits. The rest of the build side is in files by then: a scan of it that was left in part read would keep its
+   * workers from the scan of the other side.
    *
    * @throws PostgreSQLEvaluationException {@code 53200} when the statement may not write
    */
@@ -776,7 +777,7 @@ public final class JoinSource implements RelationSource {
     if (files == null || !files.enabled())
       memory.refuse();
     final Partitioned join = new Partitioned(memory);
-    if (type != TableReference.JoinType.INNER) {
+    if (keepsProbed) {
       join.split(concatenated(kept, over, rest), probed, 0, memory);
       return join;
     }
@@ -790,17 +791,20 @@ public final class JoinSource implements RelationSource {
       join.writeProbe(built, () -> concatenated(drained(table), overToo, input), 0, memory);
       return join;
     }
-    for (final RowFile file : built)
+    final RowFile[] all = Arrays.copyOf(built, PARTITIONS + 1);
+    all[PARTITIONS] = join.keyless;
+    final boolean empty = table.isEmpty() && !keepsBuilt;
+    for (final RowFile file : all)
       if (file != null)
-        if (table.isEmpty())
+        if (empty)
           file.close();
         else
           // an error of the last write is raised before the first row of the answer
           file.finish();
-    if (table.isEmpty())
+    if (empty)
       return Collections.emptyIterator();
-    final Iterator<Object[]> all = concatenated(kept, null, rowsOf(built));
-    return buildLeft ? probeWithLeft(table, all) : probeWithRight(table, all);
+    final Iterator<Object[]> rows = concatenated(kept, null, rowsOf(all));
+    return buildLeft ? probeWithLeft(table, rows) : probeWithRight(table, rows);
   }
 
   /** The rows of the files, one file after the other, each closed when it is read. */

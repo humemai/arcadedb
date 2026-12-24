@@ -40,8 +40,8 @@ import java.util.Set;
  * lower case: a column that no expression of the statement names cannot be read by it. The qualifier of a name is ignored, so the
  * set is a superset of what each table needs.
  * <p>
- * The answer is {@code null} (read every column) when the query has a {@code *} in its own select list, or has a statement or an
- * expression of a kind that this walk does not know: the walk answers for the shapes it lists, and nothing else. A {@code *} in a
+ * The answer is {@code null} (read every column) when the query has a {@code *} in its own select list or a {@code NATURAL} join, or has a
+ * statement or an expression of a kind that this walk does not know: the walk answers for the shapes it lists, and nothing else. A {@code *} in a
  * query inside it, as in {@code EXISTS (SELECT * FROM ...)}, is every column of the {@code FROM} of that query, which has names of its
  * own, so it reads no column of a table here. One with a qualifier, {@code t.*}, can be of a table here.
  */
@@ -102,6 +102,8 @@ final class ColumnNames {
       case TableReference.Table ignored -> true;
       case TableReference.Subquery subquery -> statement(subquery.query(), names);
       case TableReference.Function function -> expression(function.call(), names);
+      // a NATURAL join is on the columns that both sides have, which the statement does not name
+      case TableReference.Join join when join.natural() -> false;
       case TableReference.Join join -> {
         for (final Name using : join.using())
           names.add(using.value().toLowerCase(Locale.ROOT));

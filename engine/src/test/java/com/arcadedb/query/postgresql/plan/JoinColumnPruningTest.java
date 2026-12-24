@@ -146,6 +146,16 @@ class JoinColumnPruningTest extends TestHelper {
         .isEqualTo(persons.stream().filter(q -> q.age() == 32).map(q -> "name=name0").collect(Collectors.toList()));
   }
 
+  /** The columns that a NATURAL join is on are in no expression of the statement. */
+  @Test
+  void aNaturalJoinReadsTheColumnsThatBothSidesHave() {
+    assertThat(run("SELECT count(*) AS n FROM jp p NATURAL JOIN jp q")).containsExactly("n=" + (long) N);
+    assertThat(run("SELECT count(*) AS n FROM (SELECT id FROM jp) p NATURAL JOIN jp q WHERE EXISTS (SELECT * FROM jknows)"))
+        .containsExactly("n=" + (long) N);
+    assertThat(run("SELECT count(*) AS n FROM jp o WHERE EXISTS (SELECT 1 FROM jp p NATURAL JOIN jp q WHERE p.age = o.age)"))
+        .containsExactly("n=" + (long) N);
+  }
+
   @Test
   void theWalkNamesTheColumnsOfEveryClauseAndSaysNothingForAStar() {
     final var names = ColumnNames.of(StatementParser.parse(
