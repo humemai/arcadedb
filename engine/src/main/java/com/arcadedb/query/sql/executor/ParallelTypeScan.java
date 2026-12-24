@@ -859,7 +859,7 @@ final class ParallelTypeScan {
     final long maxBatchBytes = maxBatchBytes();
 
     // THE CALLER IS ONE OF THE WORKERS: IT WOULD ONLY WAIT OTHERWISE, AND ON A SATURATED POOL IT SCANS EVERY UNIT
-    return runAssisted(workers - 1, true, onCaller -> {
+    return runAssisted("Parallel aggregation of type '" + typeName + "'", this, workers - 1, onCaller -> {
       final CommandContext workerContext = workerContext(context);
       final P partial = partialFactory.apply(workerContext);
       while (true) {
@@ -912,10 +912,12 @@ final class ParallelTypeScan {
    * left open the wait could last their whole abandonment timeout (#8594). A failed run cancels the others and is
    * rethrown as it was thrown when it is unchecked.
    *
-   * @param bindDatabase whether a helper binds its thread to the database as the caller
-   * @param onWait       called on the caller's thread about every 50ms while it waits for the helpers
+   * @param what   what runs, the subject of a message
+   * @param bound  the scan to whose database and user a helper binds its thread, {@code null} for work that reads nothing of it
+   * @param onWait called on the caller's thread about every 50ms while it waits for the helpers
    */
-  private <T> List<T> runAssisted(final int helpers, final boolean bindDatabase, final AssistedRun<T> body, final Runnable onWait) {
+  private static <T> List<T> runAssisted(final String what, final ParallelTypeScan bound, final int helpers,
+      final AssistedRun<T> body, final Runnable onWait) {
     final ExecutorService executor = ParallelScanProducerPool.getInstance().getExecutorService();
     // PER HELPER: 0 = QUEUED, 1 = STARTED, 2 = SKIPPED. A HELPER STARTS ONLY BY WINNING 0 -> 1, SO ONE THE CALLER SKIPPED
     // RETURNS AT ONCE WHENEVER THE POOL GETS TO IT
@@ -927,13 +929,13 @@ final class ParallelTypeScan {
         futures.add(executor.submit(() -> {
           if (!states.compareAndSet(helper, 0, 1))
             return null;
-          if (bindDatabase)
-            initWorkerThread();
+          if (bound != null)
+            bound.initWorkerThread();
           try {
             return body.run(false);
           } finally {
-            if (bindDatabase)
-              DatabaseContext.INSTANCE.removeContext(database.getDatabasePath());
+            if (bound != null)
+              DatabaseContext.INSTANCE.removeContext(bound.database.getDatabasePath());
           }
         }));
       }
@@ -973,14 +975,14 @@ final class ParallelTypeScan {
 
     } catch (final InterruptedException e) {
       Thread.currentThread().interrupt();
-      throw new CommandExecutionException("Parallel aggregation of type '" + typeName + "' interrupted", e);
+      throw new CommandExecutionException(what + " interrupted", e);
     } catch (final ExecutionException e) {
       final Throwable cause = e.getCause();
       if (cause instanceof RuntimeException runtime)
         throw runtime;
       if (cause instanceof Error error)
         throw error;
-      throw new CommandExecutionException("Parallel aggregation of type '" + typeName + "' failed", cause);
+      throw new CommandExecutionException(what + " failed", cause);
     } finally {
       // A SKIPPED HELPER STILL QUEUED PINS THE BODY, AND THROUGH IT THE QUERY'S CONTEXT, UNTIL THE POOL GETS TO IT (#8591)
       ParallelScanProducerPool.getInstance().dropQueuedTasks(futures);
@@ -998,6 +1000,11 @@ final class ParallelTypeScan {
    * cores. The caller takes tasks too, so a pool saturated by other queries delays nothing (#8594).
    */
   void run(final List<Runnable> tasks, final boolean inParallel) {
+    run("Parallel aggregation of type '" + typeName + "'", tasks, inParallel);
+  }
+
+  /** {@link #run(List, boolean)} for tasks that belong to no scan of their own; they read nothing of the database. */
+  static void run(final String what, final List<Runnable> tasks, final boolean inParallel) {
     if (!inParallel || tasks.size() < 2) {
       for (final Runnable task : tasks)
         task.run();
@@ -1005,7 +1012,7 @@ final class ParallelTypeScan {
     }
 
     final AtomicInteger nextTask = new AtomicInteger();
-    runAssisted(Math.min(tasks.size(), ParallelScanProducerPool.getInstance().getScanWidth()) - 1, false, onCaller -> {
+    runAssisted(what, null, Math.min(tasks.size(), ParallelScanProducerPool.getInstance().getScanWidth()) - 1, onCaller -> {
       int i;
       while ((i = nextTask.getAndIncrement()) < tasks.size())
         tasks.get(i).run();

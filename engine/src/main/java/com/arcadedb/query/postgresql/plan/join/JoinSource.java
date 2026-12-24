@@ -174,6 +174,8 @@ public final class JoinSource implements RelationSource {
   private final long                      capBytes;
   /** Where a hash join over the cap writes, {@code null} for a statement that may not. */
   private final TemporaryFiles            files;
+  /** Runs tasks on several threads, {@code null} when the statement has only its own. */
+  private final Consumer<List<Runnable>>  workers;
   private final Supplier<String>          header;
   private final Supplier<List<String>>    rightLines;
   private final JoinSupport               support;
@@ -186,7 +188,8 @@ public final class JoinSource implements RelationSource {
       final List<Key> keys, final Evaluable residual, final boolean buildLeft, final IndexProbe probe, final Traversal traversal,
       final long capBytes, final Supplier<String> header, final Supplier<List<String>> rightLines, final JoinSupport support,
       final String warning, final long estimatedRows, final List<Field> hidden, final List<Merge> merges,
-      final TemporaryFiles files, final RowCounter tried) {
+      final TemporaryFiles files, final RowCounter tried, final Consumer<List<Runnable>> workers) {
+    this.workers = workers;
     this.tried = tried;
     this.strategy = strategy;
     this.type = type;
@@ -412,13 +415,19 @@ public final class JoinSource implements RelationSource {
 
   /** A join that builds a side it does not preserve, and looks up each row of the other one. */
   private Iterator<Object[]> hashJoin(final BuildMemory memory, final List<JoinKeys> wanted, final RowSteps steps) {
-    final Map<Object, List<Object[]>> table = new HashMap<>();
+    final BuildRows rows = new BuildRows(buildLeft);
     final Iterator<Object[]> input = (buildLeft ? left : right).open(wantedOf(wanted, buildLeft));
-    final Object[] over = build(input, buildLeft, memory, table);
+    final Object[] over = rows.read(input, memory);
     if (over != null)
-      return RowSteps.over(partitioned(drained(table), over, input, memory, () -> (buildLeft ? right : left).open(wantedOf(wanted, !buildLeft))),
+      return RowSteps.over(partitioned(rows.drained(), over, input, memory, () -> (buildLeft ? right : left).open(wantedOf(wanted, !buildLeft))),
           steps);
-    return openProbed(table.keySet(), wanted, new Probe(table, !buildLeft, steps));
+    final RowsByKey table = rows.byKey();
+    return openProbed(table.keys(), wanted, new Probe(table, !buildLeft, steps));
+  }
+
+  /** For a test: whether several threads make the hash table of many rows. */
+  boolean hasWorkers() {
+    return workers != null;
   }
 
   /** Whether the look-up of a row of one side may run on the workers of a scan. */
@@ -429,11 +438,11 @@ public final class JoinSource implements RelationSource {
 
   /** Looks up a row in the hash table of the other side, which nobody changes any more. */
   private final class Probe extends RowSteps {
-    private final Map<Object, List<Object[]>> table;
-    private final boolean                     probesLeft;
+    private final RowsByKey table;
+    private final boolean   probesLeft;
 
     /** @param probesLeft whether the rows that are looked up are those of the left side */
-    private Probe(final Map<Object, List<Object[]>> table, final boolean probesLeft, final RowSteps next) {
+    private Probe(final RowsByKey table, final boolean probesLeft, final RowSteps next) {
       super(next);
       this.table = table;
       this.probesLeft = probesLeft;
@@ -467,7 +476,7 @@ public final class JoinSource implements RelationSource {
     }
   }
 
-  private Iterator<Object[]> probe(final Map<Object, List<Object[]>> table, final boolean probesLeft, final Iterator<Object[]> probing) {
+  private Iterator<Object[]> probe(final RowsByKey table, final boolean probesLeft, final Iterator<Object[]> probing) {
     return RowSteps.over(probing, new Probe(table, probesLeft, RowSteps.NONE));
   }
 
@@ -556,18 +565,18 @@ public final class JoinSource implements RelationSource {
       return openProbed(table.keySet(), wanted, new TrackingProbe(table, all, steps));
     table.clear();
     return RowSteps.over(new JoinSource(strategy, type, left, right, keys, residual, !buildLeft, probe, traversal, capBytes, header, rightLines,
-        support, warning, estimatedRows, List.of(), merges, files, tried).probeWith(concatenated(drained(all), over, preserved)), steps);
+        support, warning, estimatedRows, List.of(), merges, files, tried, workers).probeWith(concatenated(drained(all), over, preserved)), steps);
   }
 
   /** An outer join that builds the side it does not preserve, for rows of the other side that are read already. */
   private Iterator<Object[]> probeWith(final Iterator<Object[]> preserved) {
     final BuildMemory memory = new BuildMemory(capBytes);
-    final Map<Object, List<Object[]>> table = new HashMap<>();
+    final BuildRows rows = new BuildRows(buildLeft);
     final Iterator<Object[]> input = (buildLeft ? left : right).open();
-    final Object[] over = build(input, buildLeft, memory, table);
+    final Object[] over = rows.read(input, memory);
     if (over != null)
-      return partitioned(drained(table), over, input, memory, () -> preserved);
-    return probe(table, !buildLeft, preserved);
+      return partitioned(rows.drained(), over, input, memory, () -> preserved);
+    return probe(rows.byKey(), !buildLeft, preserved);
   }
 
   /** Reads a build side that the join preserves; the row that does not fit the cap, or {@code null} when all fit. */
@@ -766,22 +775,81 @@ public final class JoinSource implements RelationSource {
 
   // ---- helpers ----
 
-  /**
-   * Reads rows into a hash table by key; a row with a {@code NULL} key can never match, so it is not kept. The row that does
-   * not fit the cap, or {@code null} when all fit.
-   */
-  private Object[] build(final Iterator<Object[]> rows, final boolean leftSide, final BuildMemory memory,
-      final Map<Object, List<Object[]>> table) {
-    while (rows.hasNext()) {
-      final Object[] row = rows.next();
-      final Object key = keyOf(row, leftSide);
-      if (key == null)
-        continue;
-      if (!memory.tryCharge(row, 0))
-        return row;
-      table.computeIfAbsent(key, k -> new ArrayList<>()).add(row);
+  /** The rows of a build side that the join does not preserve. A row with a {@code NULL} key can never match, so it is not kept. */
+  private final class BuildRows {
+    private final boolean        leftSide;
+    /** Where the values of the key are in a row, {@code null} when one of them is computed, or only one thread may look into it. */
+    private final int[]          slots;
+    private final List<Object[]> rows = new ArrayList<>();
+    /** The rows by key when {@link #slots} is {@code null}: computing a key may fail, so that is done as the rows are read. */
+    private Map<Object, List<Object[]>> table;
+
+    private BuildRows(final boolean leftSide) {
+      this.leftSide = leftSide;
+      final int[] positions = keys.stream().mapToInt(key -> leftSide ? key.leftSlot() : key.rightSlot()).toArray();
+      this.slots = IntStream.of(positions).allMatch(slot -> slot >= 0)
+          && keys.stream().allMatch(key -> (leftSide ? key.left() : key.right()).isPureKey()) ? positions : null;
+      this.table = slots == null ? new HashMap<>() : null;
     }
-    return null;
+
+    /** Reads the rows; gives the one that does not fit the cap, or {@code null} when all fit. */
+    private Object[] read(final Iterator<Object[]> input, final BuildMemory memory) {
+      while (input.hasNext()) {
+        final Object[] row = input.next();
+        final Object key = slots == null ? keyOf(row, leftSide) : null;
+        if (slots == null ? key == null : hasNull(row))
+          continue;
+        if (!memory.tryCharge(row, 0))
+          return row;
+        rows.add(row);
+        if (slots == null)
+          RowsByKey.add(table, key, row);
+      }
+      return null;
+    }
+
+    private boolean hasNull(final Object[] row) {
+      for (final int slot : slots)
+        if (row[slot] == null)
+          return true;
+      return false;
+    }
+
+    private boolean isEmpty() {
+      return rows.isEmpty();
+    }
+
+    private RowsByKey byKey() {
+      return slots == null ? RowsByKey.of(table) : RowsByKey.of(rows, position -> keyOf(rows.get(position), leftSide), workers);
+    }
+
+    /** Whether all rows have the key of this one, also when there is none. */
+    private boolean haveKeyOf(final Object[] other) {
+      final Object key = keyOf(other, leftSide);
+      if (slots == null)
+        return table.isEmpty() || table.size() == 1 && table.containsKey(key);
+      return rows.stream().allMatch(row -> key.equals(keyOf(row, leftSide)));
+    }
+
+    /** The rows, each given up as it is read: what is in a file is not kept in memory too. */
+    private Iterator<Object[]> drained() {
+      table = null;
+      return new Iterator<>() {
+        private int next;
+
+        @Override
+        public boolean hasNext() {
+          return next < rows.size();
+        }
+
+        @Override
+        public Object[] next() {
+          if (!hasNext())
+            throw new NoSuchElementException();
+          return rows.set(next++, null);
+        }
+      };
+    }
   }
 
   // ---- the hash join over the cap (fork issue #699) ----
@@ -823,25 +891,25 @@ public final class JoinSource implements RelationSource {
     }
     final RowFile[] built = new RowFile[PARTITIONS];
     join.writeBuild(built, concatenated(Collections.emptyIterator(), over, rest), 0, memory);
-    final Map<Object, List<Object[]>> table = new HashMap<>();
+    final BuildRows rows = new BuildRows(!buildLeft);
     final Iterator<Object[]> input = probed.get();
-    final Object[] overToo = build(input, !buildLeft, new BuildMemory(capBytes), table);
+    final Object[] overToo = rows.read(input, new BuildMemory(capBytes));
     if (overToo != null) {
       join.writeBuild(built, kept, 0, memory);
-      join.writeProbe(built, () -> concatenated(drained(table), overToo, input), 0, memory);
+      join.writeProbe(built, () -> concatenated(rows.drained(), overToo, input), 0, memory);
       return join;
     }
     for (final RowFile file : built)
       if (file != null)
-        if (table.isEmpty())
+        if (rows.isEmpty())
           file.close();
         else
           // an error of the last write is raised before the first row of the answer
           file.finish();
-    if (table.isEmpty())
+    if (rows.isEmpty())
       return Collections.emptyIterator();
     final Iterator<Object[]> all = concatenated(kept, null, rowsOf(built));
-    return probe(table, buildLeft, all);
+    return probe(rows.byKey(), buildLeft, all);
   }
 
   /** The rows of the files, one file after the other, each closed when it is read. */
@@ -858,33 +926,6 @@ public final class JoinSource implements RelationSource {
             rows = file.read();
         }
         return rows.hasNext();
-      }
-
-      @Override
-      public Object[] next() {
-        if (!hasNext())
-          throw new NoSuchElementException();
-        return rows.next();
-      }
-    };
-  }
-
-  /** The rows of a hash table, which gives up each list of rows as it is read: what is in a file is not kept in memory too. */
-  private static Iterator<Object[]> drained(final Map<Object, List<Object[]>> table) {
-    final Iterator<List<Object[]>> lists = table.values().iterator();
-    return new Iterator<>() {
-      private Iterator<Object[]> rows = Collections.emptyIterator();
-
-      @Override
-      public boolean hasNext() {
-        while (!rows.hasNext()) {
-          rows = Collections.emptyIterator();
-          if (!lists.hasNext())
-            return false;
-          rows = lists.next().iterator();
-          lists.remove();
-        }
-        return true;
       }
 
       @Override
@@ -1050,14 +1091,14 @@ public final class JoinSource implements RelationSource {
         table.clear();
         kept = drained(all);
       } else {
-        final Map<Object, List<Object[]>> table = new HashMap<>();
-        over = build(input, buildLeft, memory, table);
+        final BuildRows rows = new BuildRows(buildLeft);
+        over = rows.read(input, memory);
         if (over == null) {
-          current = probe(table, !buildLeft, probing.get());
+          current = probe(rows.byKey(), !buildLeft, probing.get());
           return;
         }
-        oneKey = isOnlyKey(table, over);
-        kept = drained(table);
+        oneKey = rows.haveKeyOf(over);
+        kept = rows.drained();
       }
       // the rows of one key are over the cap, which no split changes
       if (oneKey || pair.splits() == MAX_SPLITS)
@@ -1066,7 +1107,7 @@ public final class JoinSource implements RelationSource {
     }
 
     /** Whether the kept rows and the row that did not fit all have one key, also when that row alone is over the cap. */
-    private boolean isOnlyKey(final Map<Object, ?> table, final Object[] over) {
+    private boolean isOnlyKey(final Map<Object, List<Tracked>> table, final Object[] over) {
       return table.isEmpty() || table.size() == 1 && table.containsKey(keyOf(over, buildLeft));
     }
 
