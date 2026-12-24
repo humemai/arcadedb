@@ -20,8 +20,6 @@ package com.arcadedb.query.postgresql.plan;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
-import com.arcadedb.exception.QueryTerminatedException;
-import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.query.postgresql.PostgreSQLAmbiguousIdentifierException;
 import com.arcadedb.query.postgresql.PostgreSQLCatalogException;
 import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
@@ -90,6 +88,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.function.Function;
 import java.util.function.Supplier;
+import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 /**
@@ -1182,6 +1181,7 @@ public class SelectPlanner {
     final Statement query = written instanceof SelectStatement select ? SelectListUnnest.rewrite(select) : written;
     // the subquery is planned apart from the query around it; the terms taken out as keys are compiled by that query's compiler
     final SelectPlanner apart = insideOnce(new UnreadableScope(outer, outerScope), scans);
+    apart.stopsEarly = stopsEarly;
     if (query instanceof SelectStatement select && !select.from().isEmpty() && select.where() != null
         && !readsInFrom(select.from())) {
       final Evaluable correlated = apart.correlatedExists(select, outer);
@@ -1306,8 +1306,9 @@ public class SelectPlanner {
     for (final Expression term : local)
       rest = rest == null ? term : new Expression.BinaryOp(select.position(), Expression.BinaryOperator.AND, rest, term);
     final int roundReads = reads.roundReads;
-    final QueryPlan plan = planQuery(new SelectStatement(select.position(), false, List.of(), items, select.from(), rest, List.of(),
-        null, List.of(), null, null), false);
+    final SelectStatement keyed = new SelectStatement(select.position(), false, List.of(), items, select.from(), rest, List.of(), null,
+        List.of(), null, null);
+    final QueryPlan plan = planQuery(keyed, false);
     final MaterializedSource.Materialization kept = materialization(plan, "an EXISTS subquery");
     markIfReadingARound(kept, roundReads);
 
@@ -1337,11 +1338,52 @@ public class SelectPlanner {
     final ExistsSemiJoin.Subquery answers = new ExistsSemiJoin.Subquery(kept, pairs.outer(), pairs.outerToCommon(), pairs.innerToCommon(),
         test, outerLeafValues, plan.outputTypes().subList(count, count + innerLeaves.size()),
         tests.stream().noneMatch(ReadTwice::callsVolatile), joinMemoryCap, mayWrite ? parameters.temporaryFiles() : null);
-    if (count > 0)
+    if (count > 0) {
+      answers.narrowedBy(narrowing(keyed, select.where(), innerScope, innerKeys, outer, outerKeys));
       return new ExistsSemiJoin(answers, false);
+    }
     // with no key equality it stays an expression: every row of the subquery is a candidate for every row
     final ExistsSemiJoin expression = new ExistsSemiJoin(answers, false);
     return new Evaluable.Node(PgType.BOOL, expression::eval);
+  }
+
+  /**
+   * How the subquery of an {@code EXISTS} reads only the keys of the rows that come (fork issue #768), {@code null} when it can not: it
+   * reads anything but tables, a second run of it could give other rows, or no key is a column that can be looked up among many. Not under a
+   * {@code LIMIT}, where the rows that come may never be asked for, and not in a statement that writes.
+   *
+   * @param keyed the subquery without the terms that read the query around it
+   * @param where all terms of the subquery
+   */
+  private ExistsSemiJoin.Narrowing narrowing(final SelectStatement keyed, final Expression where, final RelationScope inner,
+      final List<Expression> innerKeys, final ExpressionCompiler outer, final List<Expression> outerKeys) {
+    final List<TableReference.Table> tables = new ArrayList<>();
+    if (stopsEarly || reads.writes || !repeatable(where) || !tablesOf(keyed.from(), tables))
+      return null;
+    // only a column: an expression would be computed for rows that the other terms drop too, and can fail for such a row
+    final int[] asking = IntStream.range(0, outerKeys.size()).filter(i -> innerKeys.get(i) instanceof Expression.ColumnRef
+        && canAsk(inner, innerKeys.get(i), outer, outerKeys.get(i))).toArray();
+    if (asking.length == 0)
+      return null;
+    final List<Expression> ours = Arrays.stream(asking).mapToObj(innerKeys::get).toList();
+    final List<Expression> theirs = Arrays.stream(asking).mapToObj(outerKeys::get).toList();
+    // it is planned while the statement runs: with the WITH queries that are visible here, not those that are defined after it
+    final Map<String, Cte> visible = Map.copyOf(ctes);
+    return new ExistsSemiJoin.Narrowing() {
+      @Override
+      public long rows() {
+        return tables.stream().mapToLong(table -> planTable(table).rows()).sum();
+      }
+
+      @Override
+      public QueryPlan plan(final List<Object[]> rows) {
+        final Asked asked = asked(keyed.where(), inner, ours, outer, theirs, rows);
+        return new SelectPlanner(database, catalog, asked.parameters(), joinMemoryCap, visible, outerScope, reads)
+            .scanningInParallel(scans)
+            .planQuery(new SelectStatement(keyed.position(), false, List.of(), keyed.items(), keyed.from(), asked.where(), List.of(),
+                null, List.of(), null, null), false);
+      }
+    };
   }
 
   /**
@@ -1486,52 +1528,15 @@ public class SelectPlanner {
         if (!(runs == 0 && pass < 0 ? scansForEachKey(outerRow) : due()))
           return rest;
       } catch (final RuntimeException e) {
-        rethrowWhenStopped(e);
+        RowsAhead.rethrowWhenStopped(e);
         // the run for this key raises it, if PostgreSQL raises it
         never = true;
         return rest;
       }
       looked = true;
-      final BuildMemory memory = groupMemory();
-      final List<Object[]> rows = new ArrayList<>();
-      rows.add(outerRow);
-      Object[] over = null;
-      RuntimeException raised = null;
-      try {
-        while (over == null && rest.hasNext()) {
-          final Object[] row = rest.next();
-          if (rows.size() < pass && memory.tryCharge(row, 0))
-            rows.add(row);
-          else
-            over = row;
-        }
-      } catch (final RuntimeException e) {
-        rethrowWhenStopped(e);
-        raised = e;
-      }
-      if (over != null)
-        rows.add(over);
-      else if (raised == null)
-        ahead = rows;
-      // apart from the list, which the groups let go of when they are made: a row that was handed on is free
-      final Deque<Object[]> read = new ArrayDeque<>(rows.subList(1, rows.size()));
-      final RuntimeException error = raised;
-      return new Iterator<>() {
-        @Override
-        public boolean hasNext() {
-          if (!read.isEmpty())
-            return true;
-          // it belongs to the row after those that were read, which a LIMIT may never ask for
-          if (error != null)
-            throw error;
-          return rest.hasNext();
-        }
-
-        @Override
-        public Object[] next() {
-          return hasNext() && !read.isEmpty() ? read.poll() : rest.next();
-        }
-      };
+      final RowsAhead read = RowsAhead.read(outerRow, rest, pass, groupMemory());
+      ahead = read.all();
+      return read.rest();
     }
 
     /** The answer for this row of the outer query from the groups, {@code null} when it has to be run for its key. */
@@ -1564,18 +1569,12 @@ public class SelectPlanner {
         final List<Object[]> found = groups.get(key);
         return found != null ? found : emptyAnswer();
       } catch (final RuntimeException e) {
-        rethrowWhenStopped(e);
+        RowsAhead.rethrowWhenStopped(e);
         // the run for this key raises it, if PostgreSQL raises it
         never = true;
         drop();
         return null;
       }
-    }
-
-    /** A statement that is stopped or out of time ends here. */
-    private static void rethrowWhenStopped(final RuntimeException e) {
-      if (e instanceof TimeoutException || e instanceof QueryTerminatedException || Thread.currentThread().isInterrupted())
-        throw e;
     }
 
     /** Lets go of the groups and of the file they are in. */
@@ -1605,20 +1604,6 @@ public class SelectPlanner {
         rows += source.rows();
       }
       return rows;
-    }
-
-    /** Whether the items are tables of the catalog, or joins of them on repeatable conditions. */
-    private boolean tablesOf(final List<TableReference> from, final List<TableReference.Table> out) {
-      for (final TableReference reference : from)
-        if (reference instanceof TableReference.Table table) {
-          if (table.name().size() == 1 && ctes.containsKey(table.name().get(0).value())
-              || InformationSchema.resolve(table, catalog, database) != null || viewOf(table) != null)
-            return false;
-          out.add(table);
-        } else if (!(reference instanceof TableReference.Join join) || join.condition() != null && !repeatable(join.condition())
-            || !tablesOf(List.of(join.left(), join.right()), out))
-          return false;
-      return true;
     }
 
     private void build() {
@@ -1669,27 +1654,10 @@ public class SelectPlanner {
         return;
       }
 
-      // the rows that come are known: only the keys that they have. The other terms are tested first, as they may guard the key.
-      Parameters bound = parameters;
-      boolean narrowed = false;
-      if (asking != null)
-        for (int i = 0; i < outerKeys.size(); i++) {
-          final Evaluable key = outer.resolveOutput(outer.compile(outerKeys.get(i)));
-          if (!key.type().isInteger() && !key.type().isString() && key.type() != PgType.DATE || outer.recordIdColumn(outerKeys.get(i)) != null
-              || !ExpressionCompiler.looksUp(new ExpressionCompiler(own, parameters).compile(innerKeys.get(i)).type(), key.type()))
-            continue;
-          final Set<Object> values = new HashSet<>();
-          for (final Object[] row : asking)
-            values.add(key.eval(row));
-          values.remove(null);
-          if (values.isEmpty())
-            continue;
-          bound = bound.and(List.copyOf(values));
-          final Expression among = new Expression.Quantified(select.position(), Expression.BinaryOperator.EQUAL, innerKeys.get(i),
-              new Expression.ParameterRef(select.position(), bound.size()), false);
-          rest = rest == null ? among : new Expression.BinaryOp(select.position(), Expression.BinaryOperator.AND, rest, among);
-          narrowed = true;
-        }
+      // the rows that come are known: only the keys that they have
+      final Asked asked = asking == null ? new Asked(rest, parameters)
+          : asked(rest, own, innerKeys, outer, outerKeys, asking);
+      final boolean narrowed = asked.parameters() != parameters;
 
       final int count = innerKeys.size();
       final List<SelectItem> items = new ArrayList<>();
@@ -1698,9 +1666,9 @@ public class SelectPlanner {
       items.addAll(select.items());
       // whatever still reads the outer query (a join condition) is found by planning with the bindings
       final OuterBindings left = discovery.fresh();
-      final SelectPlanner once = new SelectPlanner(database, catalog, bound, joinMemoryCap, ctes, left, reads);
-      final QueryPlan plan = once.scanningInParallel(groupScans).planQuery(new SelectStatement(select.position(), false, List.of(), items, select.from(), rest,
-          innerKeys, null, List.of(), null, null), false);
+      final SelectPlanner once = new SelectPlanner(database, catalog, asked.parameters(), joinMemoryCap, ctes, left, reads);
+      final QueryPlan plan = once.scanningInParallel(groupScans).planQuery(new SelectStatement(select.position(), false, List.of(), items, select.from(),
+          asked.where(), innerKeys, null, List.of(), null, null), false);
       if (!left.isEmpty()) {
         never = true;
         return;
@@ -1786,6 +1754,64 @@ public class SelectPlanner {
             () -> materialization(inside(discovery.fresh()).planQuery(noInput, false), "a correlated subquery").rows()));
       return emptyAnswer;
     }
+  }
+
+  /** Whether the items are tables of the catalog, or joins of them on repeatable conditions. */
+  private boolean tablesOf(final List<TableReference> from, final List<TableReference.Table> out) {
+    for (final TableReference reference : from)
+      if (reference instanceof TableReference.Table table) {
+        if (table.name().size() == 1 && ctes.containsKey(table.name().get(0).value())
+            || InformationSchema.resolve(table, catalog, database) != null || viewOf(table) != null)
+          return false;
+        out.add(table);
+      } else if (!(reference instanceof TableReference.Join join) || join.condition() != null && !repeatable(join.condition())
+          || !tablesOf(List.of(join.left(), join.right()), out))
+        return false;
+    return true;
+  }
+
+  /** The {@code WHERE} clause of a subquery that reads only the keys of some rows, and the parameters with these keys. */
+  private record Asked(Expression where, Parameters parameters) {
+  }
+
+  /**
+   * Adds to the terms of a subquery that its keys are among those of these rows of the query around it. The other terms come first, as
+   * they may guard the key. The parameters stay the same object when there is nothing to add.
+   */
+  private Asked asked(final Expression where, final RelationScope inner, final List<Expression> innerKeys, final ExpressionCompiler outer,
+      final List<Expression> outerKeys, final List<Object[]> rows) {
+    Expression all = where;
+    Parameters bound = parameters;
+    for (int i = 0; i < outerKeys.size(); i++) {
+      final Expression theirs = outerKeys.get(i);
+      final Expression ours = innerKeys.get(i);
+      if (!canAsk(inner, ours, outer, theirs))
+        continue;
+      final Evaluable key = outer.resolveOutput(outer.compile(theirs));
+      final Set<Object> values = new HashSet<>();
+      for (final Object[] row : rows)
+        values.add(key.eval(row));
+      values.remove(null);
+      if (values.isEmpty())
+        continue;
+      bound = bound.and(List.copyOf(values));
+      final Expression among = new Expression.Quantified(ours.position(), Expression.BinaryOperator.EQUAL, ours,
+          new Expression.ParameterRef(ours.position(), bound.size()), false);
+      all = all == null ? among : new Expression.BinaryOp(ours.position(), Expression.BinaryOperator.AND, all, among);
+    }
+    return new Asked(all, bound);
+  }
+
+  /**
+   * Whether a subquery can test that its key is among many values of a column of the query around it, by one lookup. Reading the column
+   * raises nothing, so it can be read early.
+   */
+  private boolean canAsk(final RelationScope inner, final Expression ours, final ExpressionCompiler outer, final Expression theirs) {
+    if (!(theirs instanceof Expression.ColumnRef) || outer.recordIdColumn(theirs) != null)
+      return false;
+    final PgType type = outer.resolveOutput(outer.compile(theirs)).type();
+    return (type.isInteger() || type.isString() || type == PgType.DATE)
+        && ExpressionCompiler.looksUp(new ExpressionCompiler(inner, parameters).compile(ours).type(), type);
   }
 
   /** Whether two equal values of this type have the same key once normalized. */
