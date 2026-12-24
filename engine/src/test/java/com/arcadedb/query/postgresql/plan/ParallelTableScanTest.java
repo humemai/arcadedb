@@ -292,7 +292,8 @@ class ParallelTableScanTest extends TestHelper {
   }
 
   private void sameGroups(final String expression, final boolean onWorkers) {
-    final String query = "SELECT " + expression + " AS e, count(*), min(n) FROM one GROUP BY " + expression;
+    // fewer rows than those after which a worker with many groups gives up, however few workers there are
+    final String query = "SELECT " + expression + " AS e, count(*), min(n) FROM one WHERE n < 8000 GROUP BY " + expression;
     final long before = groupedScans();
     final List<List<Object>> parallel = rows(query);
     assertThat(groupedScans() - before).as("scans grouped by the workers of %s", query).isEqualTo(onWorkers ? 1 : 0);
