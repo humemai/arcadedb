@@ -31,6 +31,7 @@ import com.arcadedb.query.postgresql.eval.Numbers;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.postgresql.eval.TemporaryFiles;
+import com.arcadedb.query.postgresql.plan.JoinKeys;
 import com.arcadedb.query.postgresql.plan.RelationSource;
 import com.arcadedb.query.postgresql.plan.TableSource;
 import com.arcadedb.schema.DocumentType;
@@ -46,8 +47,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
+import java.util.stream.IntStream;
 
 /**
  * The rows of a join of two sources: the columns of the left source followed by those of the right one, and for each pair of
@@ -93,8 +96,15 @@ public final class JoinSource implements RelationSource {
   /**
    * One equality of the {@code ON} condition: {@code left} is an expression over a row of the left input, {@code right} one
    * over a row of the right input, both already cast to {@code type}, the common type of the comparison.
+   *
+   * @param leftSlot  the position in a left row when {@code left} is a column whose values {@link #normalize} takes without the cast,
+   *                  else {@code -1}
+   * @param rightSlot as {@code leftSlot}, for the right input
    */
-  record Key(Evaluable left, Evaluable right, PgType type) {
+  record Key(Evaluable left, Evaluable right, PgType type, int leftSlot, int rightSlot) {
+    Key(final Evaluable left, final Evaluable right, final PgType type) {
+      this(left, right, type, -1, -1);
+    }
   }
 
   /**
@@ -292,11 +302,44 @@ public final class JoinSource implements RelationSource {
 
   @Override
   public Iterator<Object[]> open() {
-    final Iterator<Object[]> rows = openRows();
+    return open(List.of());
+  }
+
+  @Override
+  public Iterator<Object[]> open(final List<JoinKeys> wanted) {
+    final Iterator<Object[]> rows = openRows(wanted);
     return merges.isEmpty() ? rows : withMergedColumns(rows);
   }
 
-  private Iterator<Object[]> openRows() {
+  /**
+   * What of {@code wanted} a side can test before the join: a side that the join only keeps rows of when the row of the answer has them.
+   * Without a row of the other side the join gives {@code NULL} in its place, which is no key.
+   */
+  private List<JoinKeys> wantedOf(final List<JoinKeys> wanted, final boolean leftSide) {
+    if (wanted.isEmpty() || type != TableReference.JoinType.INNER
+        && type != (leftSide ? TableReference.JoinType.LEFT : TableReference.JoinType.RIGHT))
+      return List.of();
+    final int leftWidth = left.columns().size();
+    final List<JoinKeys> found = new ArrayList<>();
+    for (final JoinKeys keysOfAnother : wanted) {
+      final JoinKeys its = leftSide ? keysOfAnother.of(0, leftWidth) : keysOfAnother.of(leftWidth, right.columns().size());
+      if (its != null)
+        found.add(its);
+    }
+    return found;
+  }
+
+  /** The rows of the side that is looked up in the hash table: an {@code INNER} join has no use for one whose key is not in it. */
+  private Iterator<Object[]> openProbed(final Set<Object> table, final List<JoinKeys> wanted) {
+    final boolean leftSide = !buildLeft;
+    final List<JoinKeys> all = new ArrayList<>(wantedOf(wanted, leftSide));
+    final int[] slots = keys.stream().mapToInt(key -> leftSide ? key.leftSlot() : key.rightSlot()).toArray();
+    if (type == TableReference.JoinType.INNER && IntStream.of(slots).allMatch(slot -> slot >= 0))
+      all.add(new JoinKeys(slots, keys.stream().map(Key::type).toArray(PgType[]::new), table, JoinSource::normalize));
+    return (leftSide ? left : right).open(all);
+  }
+
+  private Iterator<Object[]> openRows(final List<JoinKeys> wanted) {
     if (type == TableReference.JoinType.INNER && residual != null && residual.isNeverTrue())
       return Collections.emptyIterator();
     final BuildMemory memory = new BuildMemory(capBytes);
@@ -304,13 +347,13 @@ public final class JoinSource implements RelationSource {
     case HASH:
       if (type == TableReference.JoinType.FULL)
         return fullHashJoin(memory);
-      return buildLeft ? hashJoinBuildingLeft(memory) : hashJoinBuildingRight(memory);
+      return buildLeft ? hashJoinBuildingLeft(memory, wanted) : hashJoinBuildingRight(memory, wanted);
     case INDEX_NESTED_LOOP:
-      return indexNestedLoop();
+      return indexNestedLoop(wanted);
     case TRAVERSE:
-      return traverse();
+      return traverse(wanted);
     default:
-      return nestedLoop(memory);
+      return nestedLoop(memory, wanted);
     }
   }
 
@@ -341,13 +384,13 @@ public final class JoinSource implements RelationSource {
 
   // ---- the strategies ----
 
-  private Iterator<Object[]> hashJoinBuildingRight(final BuildMemory memory) {
+  private Iterator<Object[]> hashJoinBuildingRight(final BuildMemory memory, final List<JoinKeys> wanted) {
     final Map<Object, List<Object[]>> table = new HashMap<>();
-    final Iterator<Object[]> input = right.open();
+    final Iterator<Object[]> input = right.open(wantedOf(wanted, false));
     final Object[] over = build(input, false, memory, table);
     if (over != null)
-      return partitioned(drained(table), over, input, memory, left);
-    return probeWithLeft(table, left.open());
+      return partitioned(drained(table), over, input, memory, () -> left.open(wantedOf(wanted, true)));
+    return probeWithLeft(table, openProbed(table.keySet(), wanted));
   }
 
   private Iterator<Object[]> probeWithLeft(final Map<Object, List<Object[]>> table, final Iterator<Object[]> probing) {
@@ -376,13 +419,13 @@ public final class JoinSource implements RelationSource {
   }
 
   /** An {@code INNER} join that builds on its left input: the right input is the probe side. */
-  private Iterator<Object[]> hashJoinBuildingLeft(final BuildMemory memory) {
+  private Iterator<Object[]> hashJoinBuildingLeft(final BuildMemory memory, final List<JoinKeys> wanted) {
     final Map<Object, List<Object[]>> table = new HashMap<>();
-    final Iterator<Object[]> input = left.open();
+    final Iterator<Object[]> input = left.open(wantedOf(wanted, true));
     final Object[] over = build(input, true, memory, table);
     if (over != null)
-      return partitioned(drained(table), over, input, memory, right);
-    return probeWithRight(table, right.open());
+      return partitioned(drained(table), over, input, memory, () -> right.open(wantedOf(wanted, false)));
+    return probeWithRight(table, openProbed(table.keySet(), wanted));
   }
 
   private Iterator<Object[]> probeWithRight(final Map<Object, List<Object[]>> table, final Iterator<Object[]> probing) {
@@ -410,15 +453,15 @@ public final class JoinSource implements RelationSource {
     };
   }
 
-  private Iterator<Object[]> nestedLoop(final BuildMemory memory) {
+  private Iterator<Object[]> nestedLoop(final BuildMemory memory, final List<JoinKeys> wanted) {
     final List<Object[]> rows = new ArrayList<>();
-    final Iterator<Object[]> input = right.open();
+    final Iterator<Object[]> input = right.open(wantedOf(wanted, false));
     while (input.hasNext()) {
       final Object[] row = input.next();
       memory.charge(row);
       rows.add(row);
     }
-    final Iterator<Object[]> outer = left.open();
+    final Iterator<Object[]> outer = left.open(wantedOf(wanted, true));
     // RIGHT and FULL give the right rows that no left row matched, after the last left row
     final boolean keepsRight = type == TableReference.JoinType.RIGHT || type == TableReference.JoinType.FULL;
     final boolean keepsLeft = type == TableReference.JoinType.LEFT || type == TableReference.JoinType.FULL;
@@ -482,7 +525,7 @@ public final class JoinSource implements RelationSource {
     final RelationSource probed = buildLeft ? right : left;
     if (over != null) {
       table.clear();
-      return partitioned(drained(all), over, input, memory, probed);
+      return partitioned(drained(all), over, input, memory, probed::open);
     }
     return probeTracked(table, all, probed.open());
   }
@@ -540,7 +583,7 @@ public final class JoinSource implements RelationSource {
     };
   }
 
-  private Iterator<Object[]> indexNestedLoop() {
+  private Iterator<Object[]> indexNestedLoop(final List<JoinKeys> wanted) {
     final Object[] holder = new Object[1];
     final Key lookupKey = keys.get(probe.key());
     final Evaluable value = new Evaluable.Node(lookupKey.type(), row -> holder[0]);
@@ -551,7 +594,7 @@ public final class JoinSource implements RelationSource {
     final TableSource lookup = prefix != null ? probe.table().withIndexPrefixLookup(prefix, all) : recordSlot >= 0 ? probe.table()
         : probe.column().kind() == Column.Kind.IDENTITY ? probe.table().withIdLookup(probe.column(), value)
             : probe.table().withIndexLookup(probe.column(), value);
-    final Iterator<Object[]> outer = left.open();
+    final Iterator<Object[]> outer = left.open(wantedOf(wanted, true));
     return new Expanding() {
       @Override
       boolean produce(final ArrayDeque<Object[]> out) {
@@ -596,10 +639,10 @@ public final class JoinSource implements RelationSource {
    * against the whole key and the residual, so the rows are those of the equality join: one row per edge, so two parallel edges
    * give two rows.
    */
-  private Iterator<Object[]> traverse() {
+  private Iterator<Object[]> traverse(final List<JoinKeys> wanted) {
     final Traversal walk = traversal;
     final Key lookupKey = keys.get(walk.key());
-    final Iterator<Object[]> outer = left.open();
+    final Iterator<Object[]> outer = left.open(wantedOf(wanted, true));
     return new Expanding() {
       @Override
       boolean produce(final ArrayDeque<Object[]> out) {
@@ -713,18 +756,18 @@ public final class JoinSource implements RelationSource {
    * @throws PostgreSQLEvaluationException {@code 53200} when the statement may not write
    */
   private Iterator<Object[]> partitioned(final Iterator<Object[]> kept, final Object[] over, final Iterator<Object[]> rest,
-      final BuildMemory memory, final RelationSource probed) {
+      final BuildMemory memory, final Supplier<Iterator<Object[]>> probed) {
     if (files == null || !files.enabled())
       memory.refuse();
     final Partitioned join = new Partitioned(memory);
     if (type != TableReference.JoinType.INNER) {
-      join.split(concatenated(kept, over, rest), probed::open, 0, memory);
+      join.split(concatenated(kept, over, rest), probed, 0, memory);
       return join;
     }
     final RowFile[] built = new RowFile[PARTITIONS];
     join.writeBuild(built, concatenated(Collections.emptyIterator(), over, rest), 0, memory);
     final Map<Object, List<Object[]>> table = new HashMap<>();
-    final Iterator<Object[]> input = probed.open();
+    final Iterator<Object[]> input = probed.get();
     final Object[] overToo = build(input, !buildLeft, new BuildMemory(capBytes), table);
     if (overToo != null) {
       join.writeBuild(built, kept, 0, memory);

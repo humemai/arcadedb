@@ -1377,7 +1377,12 @@ public final class JoinPlanner {
     final Evaluable castRight = rightCompiler.coerce(y, common);
     if (castLeft == null || castRight == null)
       return null;
-    return new Candidate(new JoinSource.Key(castLeft, castRight, common), x, y);
+    return new Candidate(new JoinSource.Key(castLeft, castRight, common, plainSlot(x, castLeft, common), plainSlot(y, castRight, common)), x, y);
+  }
+
+  /** The position of a column whose stored values and those of its cast to the common type make the same hash key, {@code -1} for no such one. */
+  private static int plainSlot(final Evaluable raw, final Evaluable cast, final PgType common) {
+    return raw instanceof Evaluable.Slot slot && (cast == raw || slot.type().isInteger() && common.isInteger()) ? slot.index() : -1;
   }
 
   /** The type the two sides of an equality are compared in, {@code null} for a pair this step does not hash. */

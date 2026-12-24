@@ -104,6 +104,11 @@ public interface RelationSource {
   /** Starts a read: the rows, each time from the beginning. */
   Iterator<Object[]> open();
 
+  /** {@link #open()} for a join that drops each row whose key is not among some keys: a source that can leaves such rows out. */
+  default Iterator<Object[]> open(final List<JoinKeys> wanted) {
+    return open();
+  }
+
   /** One line of the plan: how this source reads its rows. */
   String describe();
 

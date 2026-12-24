@@ -1,0 +1,152 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.query.postgresql.plan.join;
+
+import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.TestHelper;
+import com.arcadedb.query.postgresql.eval.PgType;
+import com.arcadedb.query.postgresql.plan.JoinKeys;
+import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.ResultSet;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Set;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * The scan of one side of a join drops the rows whose key is not in the hash table of the other side (fork issue #773). Table {@code f}
+ * has 12,000 rows, which are read in parallel. A key that is computed, as {@code f.a + 0}, stays with the join, which gives the answer
+ * to compare with.
+ */
+class JoinKeysInTheScanTest extends TestHelper {
+  @Override
+  protected void beginTest() {
+    database.getConfiguration().setValue(GlobalConfiguration.QUERY_PARALLEL_SCAN_PAGES_PER_UNIT, 1);
+    for (final String statement : new String[] {
+        "CREATE TABLE f (id integer, a integer, b bigint, c text, d date, e numeric, g double precision)",
+        "CREATE TABLE p (id integer, a integer, b integer, c text, d date, e numeric, g double precision)",
+        "CREATE TABLE q (id bigint, name text)",
+        "INSERT INTO f SELECT g, nullif(g % 500, 7), g % 300, 'c' || g % 400, date '2024-01-01' + g % 350, (g % 250) / 10.0, "
+            + "(g % 240) / 4.0 FROM generate_series(0, 11999) g",
+        // some keys twice, some without a row in f, some NULL
+        "INSERT INTO p SELECT g, nullif(g % 30, 5) * 20, g % 30 * 11, 'c' || g * 9, date '2024-01-01' + g * 10, g * 1.50, "
+            + "CASE WHEN g = 0 THEN '-0'::float8 ELSE g * 2.5 END FROM generate_series(0, 39) g",
+        "INSERT INTO q SELECT g * 3, 'q' || g FROM generate_series(0, 19) g" })
+      database.transaction(() -> database.command("postgresql", statement).close());
+  }
+
+  private List<String> rows(final String sql) {
+    final List<String> rows = new ArrayList<>();
+    try (final ResultSet resultSet = database.command("postgresql", sql)) {
+      while (resultSet.hasNext()) {
+        final Result row = resultSet.next();
+        rows.add(Arrays.deepToString(row.getPropertyNames().stream().map(name -> row.<Object>getProperty(name)).toArray()));
+      }
+    }
+    return rows;
+  }
+
+  private void same(final String sql, final String reference) {
+    final List<String> expected = rows(reference);
+    assertThat(rows(sql)).as(sql).isNotEmpty().containsExactlyInAnyOrderElementsOf(expected);
+    database.getConfiguration().setValue(GlobalConfiguration.QUERY_PARALLEL_SCAN, false);
+    try {
+      assertThat(rows(sql)).as(sql).containsExactlyInAnyOrderElementsOf(expected);
+    } finally {
+      database.getConfiguration().setValue(GlobalConfiguration.QUERY_PARALLEL_SCAN, true);
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = { "f.a = p.a", "f.b = p.b", "f.c = p.c", "f.d = p.d", "f.e = p.e", "f.g = p.g", "f.a = p.a AND f.b = p.b",
+      "f.a = p.b AND f.id % 2 = 0", "f.a = p.e", "f.b = p.g" })
+  void everyKindOfJoin(final String condition) {
+    // a condition that is no equality of the join is tested by a nested loop
+    final String reference = condition.replace(" = p.", " - 0 = p.").replace("f.c - 0", "f.c || ''").replace("f.d - 0", "f.d + 0");
+    for (final String join : new String[] { "JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN" }) {
+      same("SELECT f.*, p.* FROM f " + join + " p ON " + condition, "SELECT f.*, p.* FROM f " + join + " p ON " + reference);
+      same("SELECT f.*, p.* FROM p " + join + " f ON " + condition, "SELECT f.*, p.* FROM p " + join + " f ON " + reference);
+    }
+  }
+
+  @Test
+  void throughTheJoinsInBetween() {
+    for (final String first : new String[] { "JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN" })
+      for (final String second : new String[] { "JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN" }) {
+        final String rest = " SELECT f.id, p.id, q.name FROM ";
+        same(rest + "(f " + first + " p ON f.a = p.a) " + second + " q ON q.id = f.b", rest + "(f " + first
+            + " p ON f.a + 0 = p.a) " + second + " q ON q.id = f.b + 0");
+        same(rest + "(f " + first + " p ON f.a = p.a) " + second + " q ON q.id = p.id", rest + "(f " + first
+            + " p ON f.a + 0 = p.a) " + second + " q ON q.id = p.id + 0");
+        same(rest + "q " + second + " (p " + first + " f ON f.a = p.a) ON q.id = f.b", rest + "q " + second
+            + " (p " + first + " f ON f.a + 0 = p.a) ON q.id = f.b + 0");
+      }
+  }
+
+  @Test
+  void withOtherConditionsAndAbove() {
+    final String select = "SELECT f.id, p.id FROM f JOIN p ON ";
+    same(select + "f.a = p.a WHERE f.id < 6000 AND p.id < 20", select + "f.a + 0 = p.a WHERE f.id < 6000 AND p.id < 20");
+    same(select + "f.a = p.a WHERE f.c LIKE '%0' AND f.b <> (SELECT min(id) FROM q)",
+        select + "f.a + 0 = p.a WHERE f.c LIKE '%0' AND f.b <> (SELECT min(id) FROM q)");
+    same(select + "f.a = p.a WHERE EXISTS (SELECT 1 FROM q WHERE q.id = f.b)",
+        select + "f.a + 0 = p.a WHERE EXISTS (SELECT 1 FROM q WHERE q.id = f.b)");
+    same("SELECT p.id, count(*), sum(f.b) FROM f JOIN p USING (a) GROUP BY p.id", "SELECT p.id, count(*), sum(f.b) FROM f JOIN p ON f.a + 0 = p.a GROUP BY p.id");
+    assertThat(rows(select + "f.a = p.a LIMIT 5")).hasSize(5);
+    // no row on one side
+    assertThat(rows(select + "f.a = p.a WHERE p.id < 0")).isEmpty();
+    // the same table on both sides, and a join that runs again for each row
+    same("SELECT x.id, y.id FROM f x JOIN f y ON x.a = y.a WHERE y.id < 50", "SELECT x.id, y.id FROM f x JOIN f y ON x.a + 0 = y.a WHERE y.id < 50");
+    same("SELECT q.id, (SELECT count(*) FROM f JOIN p ON f.a = p.a WHERE p.id > q.id) FROM q",
+        "SELECT q.id, (SELECT count(*) FROM f JOIN p ON f.a + 0 = p.a WHERE p.id > q.id) FROM q");
+  }
+
+  @Test
+  void theKeysTestARow() {
+    final JoinKeys one = new JoinKeys(new int[] { 1 }, new PgType[] { PgType.INT8 }, Set.of(3L), JoinSource::normalize);
+    assertThat(one.eval(new Object[] { 5, 3 })).isEqualTo(true);
+    assertThat(one.eval(new Object[] { 3, 5 })).isEqualTo(false);
+    assertThat(one.eval(new Object[] { 3, null })).isEqualTo(false);
+    final JoinKeys two = new JoinKeys(new int[] { 2, 3 }, new PgType[] { PgType.INT8, PgType.TEXT }, Set.of(List.of(3L, "x")),
+        JoinSource::normalize);
+    assertThat(two.eval(new Object[] { 0, 0, 3, "x" })).isEqualTo(true);
+    assertThat(two.eval(new Object[] { 0, 0, 3, null })).isEqualTo(false);
+    // for a side of a join, whose rows have some of the columns
+    assertThat(two.of(2, 2).slots()).containsExactly(0, 1);
+    assertThat(two.of(0, 3)).isNull();
+    assertThat(two.of(3, 2)).isNull();
+  }
+
+  @Test
+  void keysThatDropFewRowsAreNoLongerTested() {
+    final JoinKeys keys = new JoinKeys(new int[] { 0 }, new PgType[] { PgType.INT4 }, Set.of(1L), JoinSource::normalize);
+    for (int i = 0; i < 4096; i++)
+      assertThat(keys.eval(new Object[] { i % 10 == 0 ? 2 : 1 })).isEqualTo(i % 10 != 0);
+    assertThat(keys.eval(new Object[] { 2 })).isEqualTo(true);
+    final JoinKeys good = new JoinKeys(new int[] { 0 }, new PgType[] { PgType.INT4 }, Set.of(1L), JoinSource::normalize);
+    for (int i = 0; i < 9000; i++)
+      assertThat(good.eval(new Object[] { i % 2 })).isEqualTo(i % 2 == 1);
+  }
+}

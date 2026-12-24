@@ -22,6 +22,7 @@ import com.arcadedb.query.postgresql.ast.AstPrinter;
 import com.arcadedb.query.postgresql.ast.Expression;
 import com.arcadedb.query.postgresql.eval.Evaluable;
 import com.arcadedb.query.postgresql.eval.SemiJoin;
+import com.arcadedb.query.postgresql.plan.JoinKeys;
 import com.arcadedb.query.postgresql.plan.RelationSource;
 import com.arcadedb.query.postgresql.plan.TableSource;
 
@@ -142,10 +143,15 @@ public final class FilteredSource implements RelationSource {
 
   @Override
   public Iterator<Object[]> open() {
+    return open(List.of());
+  }
+
+  @Override
+  public Iterator<Object[]> open(final List<JoinKeys> wanted) {
     if (condition.isNeverTrue())
       return Collections.emptyIterator();
     if (scan == null)
-      return SemiJoin.filtered(inner.open(), condition);
-    return rest == null ? scan.open() : SemiJoin.filtered(scan.open(), rest);
+      return SemiJoin.filtered(inner.open(wanted), condition);
+    return rest == null ? scan.open(wanted) : SemiJoin.filtered(scan.open(wanted), rest);
   }
 }

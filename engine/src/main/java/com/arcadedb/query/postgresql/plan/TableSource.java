@@ -78,6 +78,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
@@ -858,7 +859,32 @@ public final class TableSource implements RelationSource {
 
   @Override
   public Iterator<Object[]> open() {
-    return open(null);
+    return open((PartialGroups) null);
+  }
+
+  @Override
+  public Iterator<Object[]> open(final List<JoinKeys> wanted) {
+    if (wanted.isEmpty() || access != Access.SCAN)
+      return open();
+    // the fewest keys first, as they are likely to drop the most
+    final List<JoinKeys> tested = wanted.stream().filter(keys -> IntStream.of(keys.slots())
+        .allMatch(slot -> slot < catalogColumns.size() && isPlainValue(slot))).sorted(Comparator.comparingInt(JoinKeys::size)).toList();
+    if (tested.isEmpty())
+      return open();
+    final BitSet needed = new BitSet();
+    final List<Evaluable> conditions = new ArrayList<>();
+    if (scanFilter != null) {
+      conditions.add(scanFilter);
+      IntStream.of(filterColumns).forEach(needed::set);
+    }
+    for (final JoinKeys keys : tested) {
+      conditions.add(keys);
+      IntStream.of(keys.slots()).forEach(needed::set);
+    }
+    final TableSource narrowed = withScanFilter(Evaluable.All.of(conditions), needed);
+    narrowed.openedBefore = openedBefore;
+    openedBefore = true;
+    return narrowed.open();
   }
 
   /** {@link #open()}, or {@code null} when the workers of a parallel scan put the rows into {@code parts}, which can be {@code null}. */
