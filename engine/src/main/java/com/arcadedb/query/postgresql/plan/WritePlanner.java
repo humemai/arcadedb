@@ -518,7 +518,7 @@ public final class WritePlanner {
           scope = scope.ambiguous("excluded");
         final ExpressionCompiler compiler = new ExpressionCompiler(scope, parameters);
         set = setList(clause.assignments(), table, compiler, false);
-        where = clause.where() == null ? null : compiler.compileCondition(clause.where(), "WHERE");
+        where = clause.where() == null ? null : compiler.compileFilter(clause.where(), "WHERE");
       }
       text = "ON CONFLICT" + (target.isEmpty() ? "" : " (" + String.join(", ", target.stream().map(Column::name).toList()) + ")")
           + (clause.doNothing() ? " DO NOTHING" : " DO UPDATE SET " + set.columns().size() + " column(s)"
@@ -1025,7 +1025,7 @@ public final class WritePlanner {
         parameters);
 
     final Expression whereClause = OrFactoring.factor(update.where());
-    final Evaluable where = whereClause == null ? null : compiler.compileCondition(whereClause, "WHERE");
+    final Evaluable where = whereClause == null ? null : compiler.compileFilter(whereClause, "WHERE");
     if (whereClause != null)
       source = selectPlanner.chooseAccessPath(source, whereClause, compiler);
 
@@ -1169,7 +1169,7 @@ public final class WritePlanner {
         parameters);
 
     final Expression whereClause = OrFactoring.factor(delete.where());
-    final Evaluable where = whereClause == null ? null : compiler.compileCondition(whereClause, "WHERE");
+    final Evaluable where = whereClause == null ? null : compiler.compileFilter(whereClause, "WHERE");
     if (whereClause != null)
       source = selectPlanner.chooseAccessPath(source, whereClause, compiler);
 

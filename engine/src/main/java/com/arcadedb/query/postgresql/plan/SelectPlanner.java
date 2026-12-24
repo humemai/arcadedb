@@ -505,12 +505,12 @@ public class SelectPlanner {
 
     Evaluable where = null;
     if (whereClause != null) {
-      where = compiler.compileCondition(whereClause, "WHERE");
+      where = compiler.compileFilter(whereClause, "WHERE");
       if (joined != null) {
         // the join planner applied the terms it could place below the joins; the others are the filter on top
         final List<Evaluable> above = new ArrayList<>();
         for (final Expression term : joined.remaining())
-          above.add(compiler.compileCondition(term, "WHERE"));
+          above.add(compiler.compileFilter(term, "WHERE"));
         where = above.isEmpty() ? null : JoinPlanner.allOf(above);
       } else if (source instanceof TableSource tableSource)
         source = chooseAccessPath(tableSource, whereClause, compiler);
@@ -580,7 +580,7 @@ public class SelectPlanner {
 
     Evaluable having = null;
     if (select.having() != null)
-      having = outputCompiler.compileCondition(select.having(), "HAVING");
+      having = outputCompiler.compileFilter(select.having(), "HAVING");
 
     // ORDER BY: a key is an output column (by position or name) or an expression over the input row
     final List<SelectPlan.SortKey> sortKeys = new ArrayList<>();
@@ -1246,7 +1246,7 @@ public class SelectPlanner {
       Expression whole = null;
       for (final Expression term : tests)
         whole = whole == null ? term : new Expression.BinaryOp(select.position(), Expression.BinaryOperator.AND, whole, term);
-      test = new ExpressionCompiler(new RelationScope(fields, catalog), parameters).compileCondition(whole, "WHERE");
+      test = new ExpressionCompiler(new RelationScope(fields, catalog), parameters).compileFilter(whole, "WHERE");
     }
     // over the cap an outer row is written and its keys and terms are read later, the keys twice: not of a value that may change
     final boolean mayWrite = Stream.concat(outerKeys.stream(), outerLeaves.stream())
