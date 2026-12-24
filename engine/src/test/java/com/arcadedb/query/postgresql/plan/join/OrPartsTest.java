@@ -136,6 +136,37 @@ class OrPartsTest extends TestHelper {
       assertThat(rows(sql)).as(sql).containsExactlyInAnyOrder("9", "6");
   }
 
+  /** Nor is a condition that reads no table left out beside those that it may guard. */
+  @Test
+  void aConditionOnNoTableStaysInTheBranch() {
+    final String select = "SELECT a.id FROM a, b WHERE a.id = b.id AND ";
+    for (final String guard : new String[] { "(o.n <> 0 AND a.x / o.n = 1 AND b.y = 2)", "((o.n <> 0 AND b.y = 2) AND a.x / o.n = 1)",
+        "(b.y = 2 AND (o.n <> 0 AND a.x / o.n = 1))" })
+      assertThat(rows("SELECT o.n, array(" + select + "(" + guard + " OR (a.x = 0 AND b.y = 1)) ORDER BY 1) AS ids FROM (VALUES (0), (1)) o(n)"))
+          .as(guard).hasSize(2);
+    assertThat(plan(select + "((1 = 1 AND a.x = 1 AND b.y = 2) OR (a.x = 0 AND b.y = 1))")).contains("FILTER pushed to a: ");
+    // it does not make a branch narrow
+    assertThat(plan(select + "((1 = 1 AND a.x > 1 AND b.y = 2) OR (a.x = 0 AND b.y = 1))")).doesNotContain("FILTER pushed to a: ");
+  }
+
+  /** A column of {@code USING} with two types is of both tables. */
+  @Test
+  void aColumnOfUsingWithTwoTypes() {
+    database.command("postgresql", "CREATE TABLE v (k integer, x integer)").close();
+    database.command("postgresql", "CREATE TABLE w (k bigint)").close();
+    database.transaction(() -> {
+      rows("INSERT INTO v SELECT g, g % 4 FROM generate_series(0, 15) g");
+      rows("INSERT INTO w SELECT g FROM generate_series(0, 15) g");
+    });
+    assertThat(rows("SELECT k FROM v JOIN w USING (k) WHERE k = 5")).containsExactly("5");
+    assertThat(rows("SELECT k, c.id FROM v JOIN w USING (k), c WHERE k = c.y AND c.x = 0 AND v.x = 1")).containsExactly("1|4");
+    final String or = "(k = c.y AND v.x = 1) OR (c.id = 9 AND v.x = 2)";
+    final String same = "CASE WHEN " + or + " THEN true ELSE false END";
+    for (final String from : new String[] { "SELECT k, c.id FROM v JOIN w USING (k), c WHERE ",
+        "SELECT k, c.id FROM (v JOIN w USING (k)) JOIN c ON " })
+      assertThat(rows(from + or)).as(from).hasSize(8).containsExactlyInAnyOrderElementsOf(rows(from + same));
+  }
+
   /** The two nations of TPC-H Q7: one table twice, with two names. */
   @Test
   void aTableThatIsReadTwice() {

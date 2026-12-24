@@ -35,6 +35,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Consumer;
 
 /**
  * Where a condition of a join query is evaluated. A condition is a top level {@code AND} term (a conjunct) of a {@code WHERE} or
@@ -258,8 +259,10 @@ public final class Pushdown {
    *
    * @param read       the relations that the condition reads
    * @param byRelation for a relation, a condition that reads it alone and is true whenever the whole condition is
+   * @param free       the same for no relation, as {@code $1 <> 0}, {@code null} for none: it stays beside the others of its branch, as it
+   *                   may guard them
    */
-  private record Parts(Set<String> read, Map<String, Part> byRelation) {
+  private record Parts(Set<String> read, Map<String, Part> byRelation, Part free) {
   }
 
   private static Parts partsOf(final Expression expression, final RelationScope scope, final Parameters parameters) {
@@ -268,7 +271,8 @@ public final class Pushdown {
       final Set<String> read = relations(expression, scope, parameters);
       final boolean narrow = expression instanceof Expression.BinaryOp compared && compared.operator() == Expression.BinaryOperator.EQUAL
           || expression instanceof Expression.InList in && !in.negated();
-      return new Parts(read, read.size() == 1 ? Map.of(read.iterator().next(), new Part(expression, narrow)) : Map.of());
+      return new Parts(read, read.size() == 1 ? Map.of(read.iterator().next(), new Part(expression, narrow)) : Map.of(),
+          read.isEmpty() ? new Part(expression, false) : null);
     }
     final Parts left = partsOf(op.left(), scope, parameters);
     final Parts right = partsOf(op.right(), scope, parameters);
@@ -279,13 +283,21 @@ public final class Pushdown {
     for (final String relation : read) {
       final Part first = left.byRelation().get(relation);
       final Part second = right.byRelation().get(relation);
-      if (first != null && second != null)
-        byRelation.put(relation, new Part(new Expression.BinaryOp(op.position(), op.operator(), first.condition(), second.condition()),
-            and ? first.narrow() || second.narrow() : first.narrow() && second.narrow()));
-      else if (and && (first != null || second != null))
-        byRelation.put(relation, first != null ? first : second);
+      final Part both = !and ? together(op, first, second) : first == null && second == null ? null
+          : together(op, first != null ? first : left.free(), second != null ? second : right.free());
+      if (both != null)
+        byRelation.put(relation, both);
     }
-    return new Parts(read, byRelation);
+    return new Parts(read, byRelation, together(op, left.free(), right.free()));
+  }
+
+  /** Two parts under the {@code AND} or {@code OR} that they come from. When one is missing, an {@code AND} has the other one, and an {@code OR} none. */
+  private static Part together(final Expression.BinaryOp op, final Part first, final Part second) {
+    final boolean and = op.operator() == Expression.BinaryOperator.AND;
+    if (first == null || second == null)
+      return !and ? null : first != null ? first : second;
+    return new Part(new Expression.BinaryOp(op.position(), op.operator(), first.condition(), second.condition()),
+        and ? first.narrow() || second.narrow() : first.narrow() && second.narrow());
   }
 
   /**
@@ -303,6 +315,9 @@ public final class Pushdown {
     if (expression instanceof Expression.ColumnRef reference) {
       if (scope.column(reference) instanceof Evaluable.Slot slot)
         out.add(scope.fields().get(slot.index()).relation());
+      else
+        // a column of USING whose two sides have different types reads both, and a column of a query around this one reads none
+        readBy(scope, asked -> asked.column(reference), out);
       return;
     }
     if (expression instanceof Expression.ScalarSubquery || expression instanceof Expression.InSubquery) {
@@ -334,8 +349,12 @@ public final class Pushdown {
    */
   private static void readByPlanning(final Expression expression, final RelationScope scope, final Parameters parameters,
       final Set<String> out) {
+    readBy(scope, asked -> new ExpressionCompiler(asked, parameters).compile(expression), out);
+  }
+
+  private static void readBy(final RelationScope scope, final Consumer<RelationScope> compiled, final Set<String> out) {
     final RelationScope asked = scope.unused();
-    new ExpressionCompiler(asked, parameters).compile(expression);
+    compiled.accept(asked);
     asked.usedColumns().stream().forEach(column -> out.add(asked.fields().get(column).relation()));
   }
 }
