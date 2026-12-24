@@ -355,6 +355,16 @@ class PostgreSQLAutocommitRetryTest extends PostgreSQLSessionAgainstPostgresTest
         assertThat(answer(connection, "INSERT INTO tag (name, n) VALUES (" + name + ", 1) ON CONFLICT (name) "
             + "DO UPDATE SET n = tag.n + 1 RETURNING n")).isEqualTo("rows [11]");
 
+        // the upsert stands in a WITH, before a write or a query (fork issue #719)
+        for (final String main : new String[] { "UPDATE tag SET code = NULL WHERE name = 'none'", "SELECT n FROM w" }) {
+          final String key = "'w" + simple + main.length() + "'";
+          other[0] = "INSERT INTO tag (name, n) VALUES (" + key + ", 10)";
+          conflicts.set(1);
+          assertThat(answer(connection, "WITH w AS (INSERT INTO tag (name, n) VALUES (" + key + ", 1) ON CONFLICT (name) "
+              + "DO UPDATE SET n = tag.n + 1 RETURNING n) " + main)).isEqualTo(main.startsWith("SELECT") ? "rows [11]" : "count 0");
+          assertThat(answer(connection, "SELECT n FROM tag WHERE name = " + key)).isEqualTo("rows [11]");
+        }
+
         // the counter went on: a run that was lost leaves a gap, and no value is given twice
         assertThat(answer(connection, "INSERT INTO tag (name, n) VALUES ('after" + simple + "', 0)")).isEqualTo("count 1");
         assertThat(answer(connection, "SELECT count(*) FROM tag WHERE name = " + name)).isEqualTo("rows [1]");

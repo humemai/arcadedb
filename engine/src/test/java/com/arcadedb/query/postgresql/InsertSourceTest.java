@@ -209,6 +209,18 @@ class InsertSourceTest {
     softly.assertAll();
   }
 
+  /** Nor does a query that only such a query reads, as in PostgreSQL: the division is not made. */
+  @Test
+  void aQueryOfTheWithThatNothingReadsDoesNotRun() {
+    final SoftAssertions softly = new SoftAssertions();
+    check(softly, "WITH a AS (SELECT 1/0 AS x), b AS (SELECT x FROM a) INSERT INTO t VALUES (1)", "1");
+    check(softly, "WITH a AS (SELECT 1/0 AS x), b AS (SELECT x FROM a), c AS (INSERT INTO t VALUES (2) RETURNING a) SELECT * FROM c", "[2]");
+    check(softly, "WITH a AS (SELECT 1/0 AS x), b AS (SELECT x FROM a) INSERT INTO t SELECT x FROM b", "22012");
+    check(softly, "WITH a AS (SELECT 1/0 AS x), b AS (SELECT x FROM a), c AS (INSERT INTO t SELECT x FROM b RETURNING a) SELECT 1", "22012");
+    check(softly, "SELECT a FROM t ORDER BY a", "[1][2]");
+    softly.assertAll();
+  }
+
   @Test
   void aWithInFrontOfUpdateDeleteAndMerge() {
     run("INSERT INTO t VALUES (1), (2)");

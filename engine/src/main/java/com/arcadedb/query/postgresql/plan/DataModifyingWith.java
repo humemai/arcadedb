@@ -156,7 +156,6 @@ final class DataModifyingWith implements QueryPlan {
     // the tables that the writes change, each with the first write that changes it
     final Map<String, String> changed = new LinkedHashMap<>();
     for (final Part part : parts) {
-      read.addAll(part.ctes());
       if (part.write() != null || part.ctes().stream().anyMatch(fedByWrite::contains))
         fedByWrite.add(part.name());
       if (part.write() != null) {
@@ -173,6 +172,10 @@ final class DataModifyingWith implements QueryPlan {
             throw readsAChange("The WITH query \"" + part.name() + "\", which reads the RETURNING rows of a write,", table,
                 changed.get(table));
     read.addAll(bodyCtes);
+    // from the last to the first: a query reads only names before it, and one that nothing reads does not read them either
+    for (final Part part : parts.reversed())
+      if (part.write() != null || read.contains(part.name()))
+        read.addAll(part.ctes());
     // a write behind the WITH runs after the writes in it, whether or not it reads their rows
     bodyReadsWrite = body instanceof Write || bodyCtes.stream().anyMatch(fedByWrite::contains);
     if (bodyReadsWrite)

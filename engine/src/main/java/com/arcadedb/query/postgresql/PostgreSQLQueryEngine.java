@@ -1077,15 +1077,24 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     if (locked != null)
       return locked;
     final DuplicatedKeyException duplicate = CauseChain.find(error, DuplicatedKeyException.class);
-    if (duplicate != null && withoutWith(parse(query)) instanceof InsertStatement insert && insert.onConflict() != null
-        && answersFor(insert, duplicate))
-      return duplicate;
+    if (duplicate != null)
+      for (final InsertStatement insert : insertsOf(parse(query)))
+        if (insert.onConflict() != null && answersFor(insert, duplicate))
+          return duplicate;
     return null;
   }
 
-  /** The statement, without the {@code WITH} in front of it when it is a write that has one. */
-  private static Statement withoutWith(final Statement statement) {
-    return statement instanceof WithWriteStatement with ? with.write() : statement;
+  /** Every {@code INSERT} that a statement runs: itself, the write behind its {@code WITH}, and the ones in it. */
+  private static List<InsertStatement> insertsOf(final Statement statement) {
+    final List<InsertStatement> inserts = new ArrayList<>();
+    final List<WithStatement.Cte> ctes = statement instanceof WithWriteStatement with ? with.ctes()
+        : statement instanceof WithStatement query ? query.ctes() : List.of();
+    for (final WithStatement.Cte cte : ctes)
+      if (cte.query() instanceof InsertStatement insert)
+        inserts.add(insert);
+    if ((statement instanceof WithWriteStatement with ? with.write() : statement) instanceof InsertStatement insert)
+      inserts.add(insert);
+    return inserts;
   }
 
   /** Whether the unique index that holds the duplicate is one that the {@code ON CONFLICT} clause answers for. */
