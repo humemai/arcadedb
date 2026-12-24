@@ -205,6 +205,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
   private final DatabaseInternal database;
   private final StatementCache   statements;
   private final AtomicLong       parallelScans = new AtomicLong();
+  private final AtomicLong       groupedScans = new AtomicLong();
 
   protected PostgreSQLQueryEngine(final DatabaseInternal database) {
     this.database = database;
@@ -242,6 +243,11 @@ public class PostgreSQLQueryEngine implements QueryEngine {
   /** The parallel scans of tables that statements have started (fork issue #695), for the tests. */
   public long parallelScans() {
     return parallelScans.get();
+  }
+
+  /** Those of {@link #parallelScans()} whose workers grouped the rows, for the tests. */
+  public long groupedScans() {
+    return groupedScans.get();
   }
 
   @Override
@@ -486,7 +492,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     }
     // every answer is complete when this method returns, so nothing reads a temporary file of the statement after it
     // nor a parallel scan of it: what it stopped reading early, by a LIMIT or an error, has its workers ended here (fork issue #695)
-    try (final TemporaryFiles files = new TemporaryFiles(database); final TableScans scans = new TableScans(parallelScans)) {
+    try (final TemporaryFiles files = new TemporaryFiles(database); final TableScans scans = new TableScans(parallelScans, groupedScans)) {
       final Statement statement = parse(query);
       if (state.failed) {
         if (statement instanceof TransactionStatement transaction && transaction.kind() != TransactionStatement.Kind.BEGIN)

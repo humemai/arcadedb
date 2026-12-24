@@ -553,7 +553,11 @@ public final class SelectPlan implements QueryPlan {
       rows = Collections.emptyIterator();
     else if (counted >= 0)
       rows = group.ofRowCount(counted, having);
-    else {
+    else if (group != null && where == null && source instanceof TableSource table && group.mayGroupInParts()) {
+      final PartialGroups parts = group.inParts();
+      rows = table.open(parts);
+      rows = rows == null ? group.ofParts(parts, having) : group.groups(rows, having, temporaryFiles);
+    } else {
       rows = where != null && where.isNeverTrue() ? Collections.emptyIterator() : source.open();
       if (where != null)
         rows = SemiJoin.filtered(rows, where);
@@ -719,6 +723,29 @@ public final class SelectPlan implements QueryPlan {
       return keys.length == 0 && sets == null && determined.length == 0 && !specs.isEmpty() && specs.stream().allMatch(
           spec -> spec.name().equals("count") && spec.filter() == null && !spec.distinct() && spec.orderKeys().length == 0
               && (spec.argument() == null || spec.argument() instanceof Evaluable.Constant constant && constant.value() != null));
+    }
+
+    /**
+     * Whether the workers of a parallel scan can group parts of the input, for {@link PartialGroups} to put together: every key and
+     * every argument gives the same value on every thread, and every aggregate keeps a state that two parts of a group can be made
+     * one of.
+     */
+    boolean mayGroupInParts() {
+      return sets == null && determined.length == 0 && Arrays.stream(keys).allMatch(Evaluable::isPure) && specs.stream().allMatch(
+          spec -> Accumulator.MERGED.contains(spec.name()) && !spec.distinct() && spec.orderKeys().length == 0 && spec.delimiter() == null
+              && (spec.argument() == null || spec.argument().isPure()) && (spec.filter() == null || spec.filter().isPure()));
+    }
+
+    PartialGroups inParts() {
+      return new PartialGroups(keys, specs, capBytes);
+    }
+
+    /** {@link #groups} of an input that the workers grouped. */
+    Iterator<Object[]> ofParts(final PartialGroups parts, final Evaluable having) {
+      final List<Object[]> rows = parts.rows();
+      if (having != null)
+        rows.removeIf(row -> !Boolean.TRUE.equals(having.eval(row)));
+      return rows.iterator();
     }
 
     /** {@link #groups} of an input of {@code count} rows, when {@link #countsRowsOnly()}. */
@@ -1061,6 +1088,9 @@ public final class SelectPlan implements QueryPlan {
 
   /** The state of one aggregate in one group. */
   interface Accumulator {
+    /** The aggregates that {@link #merge} is for. */
+    Set<String> MERGED = Set.of("count", "sum", "avg", "min", "max");
+
     /** @param value the argument for a row, {@code TRUE} for {@code count(*)}; {@code null} is skipped by every aggregate */
     void add(Object value);
 
@@ -1070,6 +1100,11 @@ public final class SelectPlan implements QueryPlan {
     }
 
     Object result();
+
+    /** Adds the rows of another state of the same aggregate, which come after the rows of this one. */
+    default void merge(final Accumulator later) {
+      throw new UnsupportedOperationException();
+    }
 
     /**
      * One input row of the aggregate {@code spec}: its {@code FILTER} first, then its arguments.
@@ -1132,20 +1167,7 @@ public final class SelectPlan implements QueryPlan {
       if (StatisticalAggregates.handles(spec.name()))
         return StatisticalAggregates.create(spec);
       return switch (spec.name()) {
-        case "count" -> new Accumulator() {
-          private long count;
-
-          @Override
-          public void add(final Object value) {
-            if (value != null)
-              ++count;
-          }
-
-          @Override
-          public Object result() {
-            return count;
-          }
-        };
+        case "count" -> new Count();
         case "string_agg" -> new Accumulator() {
           private StringBuilder joined;
 
@@ -1171,45 +1193,8 @@ public final class SelectPlan implements QueryPlan {
             return joined == null ? null : joined.toString();
           }
         };
-        case "sum" -> new Accumulator() {
-          private Object total;
-
-          @Override
-          public void add(final Object value) {
-            if (value == null)
-              return;
-            final Object widened = Numbers.widen(value, spec.resultType());
-            total = total == null ? widened : Numbers.add(spec.resultType(), total, widened);
-          }
-
-          @Override
-          public Object result() {
-            return total;
-          }
-        };
-        case "avg" -> new Accumulator() {
-          private final PgType sumType = spec.resultType() == PgType.FLOAT8 ? PgType.FLOAT8 : PgType.NUMERIC;
-          private Object total;
-          private long   count;
-
-          @Override
-          public void add(final Object value) {
-            if (value == null)
-              return;
-            final Object widened = Numbers.widen(value, sumType);
-            total = total == null ? widened : Numbers.add(sumType, total, widened);
-            ++count;
-          }
-
-          @Override
-          public Object result() {
-            if (count == 0)
-              return null;
-            if (sumType == PgType.FLOAT8)
-              return Numbers.divide(PgType.FLOAT8, total, (double) count);
-            return Numbers.divideNumeric((BigDecimal) total, BigDecimal.valueOf(count));
-          }
-        };
+        case "sum" -> new Sum(spec.resultType());
+        case "avg" -> new Average(spec.resultType());
         // NULL is an element like any other, and no row at all is NULL and not an empty list
         case "array_agg", "jsonb_agg" -> new Accumulator() {
           private final boolean json = spec.name().equals("jsonb_agg");
@@ -1304,29 +1289,129 @@ public final class SelectPlan implements QueryPlan {
             return members == null ? null : new LinkedHashMap<>(members);
           }
         };
-        default -> new Accumulator() {
-          private final boolean wantMax = spec.name().equals("max");
-          private Object best;
-
-          @Override
-          public void add(final Object value) {
-            if (value == null)
-              return;
-            if (best == null) {
-              best = value;
-              return;
-            }
-            final int order = Comparison.compare(spec.argumentType(), value, best);
-            if (wantMax ? order > 0 : order < 0)
-              best = value;
-          }
-
-          @Override
-          public Object result() {
-            return best;
-          }
-        };
+        default -> new Extreme(spec.argumentType(), spec.name().equals("max"));
       };
+    }
+  }
+
+  private static final class Count implements Accumulator {
+    private long count;
+
+    @Override
+    public void add(final Object value) {
+      if (value != null)
+        ++count;
+    }
+
+    @Override
+    public void merge(final Accumulator later) {
+      count += ((Count) later).count;
+    }
+
+    @Override
+    public Object result() {
+      return count;
+    }
+  }
+
+  private static final class Sum implements Accumulator {
+    private final PgType type;
+    private Object       total;
+
+    Sum(final PgType type) {
+      this.type = type;
+    }
+
+    @Override
+    public void add(final Object value) {
+      if (value != null)
+        addWidened(Numbers.widen(value, type));
+    }
+
+    private void addWidened(final Object value) {
+      total = total == null ? value : Numbers.add(type, total, value);
+    }
+
+    @Override
+    public void merge(final Accumulator later) {
+      final Object other = ((Sum) later).total;
+      if (other != null)
+        addWidened(other);
+    }
+
+    @Override
+    public Object result() {
+      return total;
+    }
+  }
+
+  private static final class Average implements Accumulator {
+    private final PgType sumType;
+    private final Sum    sum;
+    private long         count;
+
+    Average(final PgType resultType) {
+      sumType = resultType == PgType.FLOAT8 ? PgType.FLOAT8 : PgType.NUMERIC;
+      sum = new Sum(sumType);
+    }
+
+    @Override
+    public void add(final Object value) {
+      if (value == null)
+        return;
+      sum.add(value);
+      ++count;
+    }
+
+    @Override
+    public void merge(final Accumulator later) {
+      final Average other = (Average) later;
+      sum.merge(other.sum);
+      count += other.count;
+    }
+
+    @Override
+    public Object result() {
+      if (count == 0)
+        return null;
+      if (sumType == PgType.FLOAT8)
+        return Numbers.divide(PgType.FLOAT8, sum.total, (double) count);
+      return Numbers.divideNumeric((BigDecimal) sum.total, BigDecimal.valueOf(count));
+    }
+  }
+
+  /** {@code min} or {@code max}: of values that compare equal, the first. */
+  private static final class Extreme implements Accumulator {
+    private final PgType  type;
+    private final boolean wantMax;
+    private Object        best;
+
+    Extreme(final PgType type, final boolean wantMax) {
+      this.type = type;
+      this.wantMax = wantMax;
+    }
+
+    @Override
+    public void add(final Object value) {
+      if (value == null)
+        return;
+      if (best == null) {
+        best = value;
+        return;
+      }
+      final int order = Comparison.compare(type, value, best);
+      if (wantMax ? order > 0 : order < 0)
+        best = value;
+    }
+
+    @Override
+    public void merge(final Accumulator later) {
+      add(((Extreme) later).best);
+    }
+
+    @Override
+    public Object result() {
+      return best;
     }
   }
 

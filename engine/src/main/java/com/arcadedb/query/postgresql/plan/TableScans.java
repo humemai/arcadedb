@@ -34,10 +34,17 @@ import java.util.concurrent.atomic.AtomicLong;
 public final class TableScans implements AutoCloseable {
   /** Counts every scan that starts, for the engine. */
   private final AtomicLong      started;
+  /** Counts those whose workers grouped the rows. */
+  private final AtomicLong      grouped;
   private       List<Scan>      open;
 
   public TableScans(final AtomicLong started) {
+    this(started, new AtomicLong());
+  }
+
+  public TableScans(final AtomicLong started, final AtomicLong grouped) {
     this.started = started;
+    this.grouped = grouped;
   }
 
   Scan add(final ResultSet rows) {
@@ -47,6 +54,12 @@ public final class TableScans implements AutoCloseable {
     open.add(scan);
     started.incrementAndGet();
     return scan;
+  }
+
+  /** A scan whose workers grouped the rows, and are done. */
+  void addGrouped() {
+    started.incrementAndGet();
+    grouped.incrementAndGet();
   }
 
   /** A point to {@link #releaseSince(int)} from. */

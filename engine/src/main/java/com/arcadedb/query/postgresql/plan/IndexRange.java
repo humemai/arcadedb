@@ -52,7 +52,8 @@ import java.util.Date;
 record IndexRange(Column column, Type type, long low, long high) {
   /**
    * The share of a table up to which its records are read through the index. The records are loaded in the order they are stored, so
-   * a page is read once, but each load still finds its page and its slot, which a scan does not.
+   * a page is read once, but each load still finds its page and its slot, which a scan does not. A parallel scan wins from a smaller
+   * share on, see {@link TableSource#open()}.
    */
   static final double MAX_SHARE = 0.2;
   /** A table with fewer rows is scanned: the scan costs less than the look at the index. */

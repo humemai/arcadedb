@@ -33,6 +33,7 @@ import com.arcadedb.query.postgresql.parser.StatementParser;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -229,6 +230,64 @@ class ParallelTableScanTest extends TestHelper {
       assertThat(sequential(query)).as(query).isNotEmpty().isEqualTo(parallel);
     }
     assertNoWorkerLeft();
+  }
+
+  /** The workers group the rows that they read, and the answer is that of one thread, the order of the groups included (fork issue #757). */
+  @Test
+  void theWorkersGroupTheRows() {
+    for (final Map.Entry<String, Boolean> each : Map.ofEntries(//
+        Map.entry("SELECT sum(price), count(*), count(price), min(day), max(name), avg(price), avg(n), sum(n) FROM one WHERE k < 5", true),
+        Map.entry("SELECT k, sum(price * 2 + 1), count(*) FILTER (WHERE n > 700), min(name) FROM item GROUP BY k", true),
+        Map.entry("SELECT k + 1, price IS NULL, max(day) FROM one GROUP BY k + 1, price IS NULL HAVING k + 1 > 2", true),
+        Map.entry("SELECT price, count(*) FROM one WHERE price < 0.5 GROUP BY price", true),
+        Map.entry("SELECT k FROM one GROUP BY k", true),
+        // no row passes: one group without a GROUP BY, none with it
+        Map.entry("SELECT count(*), sum(n), min(day), avg(price) FROM one WHERE n < 0", true),
+        Map.entry("SELECT coalesce((SELECT min(c) FROM (SELECT count(*) AS c FROM one WHERE n < 0 GROUP BY k) d), -1)", true),
+        // these stay on the thread of the statement
+        Map.entry("SELECT k, count(DISTINCT name) FROM one GROUP BY k", false),
+        Map.entry("SELECT k, string_agg(name, ',' ORDER BY n) FROM one WHERE n < 2000 GROUP BY k", false),
+        Map.entry("SELECT upper(name), count(*) FROM one GROUP BY upper(name)", false),
+        Map.entry("SELECT k, max(tags[1]) FROM one GROUP BY k", false),
+        Map.entry("SELECT k, name, count(*) FROM one GROUP BY ROLLUP (k, name)", false),
+        // the workers begin, and give up: a group for each row, and a row that fails
+        Map.entry("SELECT n, count(*) FROM one GROUP BY n", false)).entrySet()) {
+      final String query = each.getKey();
+      final long scansBefore = parallelScans();
+      final long groupedBefore = groupedScans();
+      final List<List<Object>> parallel = rows(query);
+      assertThat(parallelScans() - scansBefore).as("parallel scans of %s", query).isEqualTo(1);
+      assertThat(groupedScans() - groupedBefore).as("scans grouped by the workers of %s", query).isEqualTo(each.getValue() ? 1 : 0);
+      assertThat(sequential(query)).as(query).isNotEmpty().isEqualTo(parallel);
+    }
+    assertThat(catchThrowableOfType(PostgreSQLEvaluationException.class, () -> rows("SELECT k, sum(100 / (n - 15000)) FROM one GROUP BY k"))
+        .getSqlState()).isEqualTo("22012");
+    assertNoWorkerLeft();
+  }
+
+  /** One thread reads a range through the index: past a small share of the table the workers read all of it sooner (fork issue #757). */
+  @Test
+  void aRangeOfAnIndexIsReadByTheWorkersWhenItIsNotSmall() {
+    database.getSchema().getType("one").createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "day");
+    final double meeting = IndexRange.MAX_SHARE * 2 / (1 + ParallelScanProducerPool.getInstance().getMaxParallelism());
+    // 900 days, each in as many rows
+    final int most = (int) (900 * IndexRange.MAX_SHARE) - 5;
+    for (final int days : new int[] { most, Math.max(1, (int) (900 * meeting) - 1) }) {
+      final String query = "SELECT k, count(*), sum(n) FROM one WHERE day < DATE '2020-01-01' + " + days + " GROUP BY k";
+      final long before = parallelScans();
+      final List<List<Object>> parallel = rows(query);
+      assertThat(parallelScans() - before).as("parallel scans for %d days", days).isEqualTo(days == most ? 1 : 0);
+      assertThat(sequential(query)).as(query).isNotEmpty().isEqualTo(parallel);
+    }
+    // a condition that stays on the thread of the statement leaves it the most of the work: the index is read
+    final long before = parallelScans();
+    assertThat(rows("SELECT count(*) FROM one WHERE day < DATE '2020-01-01' + " + most + " AND upper(name) <> ''")).hasSize(1);
+    assertThat(parallelScans()).isEqualTo(before);
+    assertNoWorkerLeft();
+  }
+
+  private long groupedScans() {
+    return ((PostgreSQLQueryEngine) ((DatabaseInternal) database).getQueryEngine("postgresql")).groupedScans();
   }
 
   /** Handing the records over costs more than reading them when no column of them is wanted (fork issue #740). */
