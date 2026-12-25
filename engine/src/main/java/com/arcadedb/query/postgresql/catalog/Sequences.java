@@ -238,15 +238,32 @@ public final class Sequences {
    * @return what gives the counter back the value it had, for a transaction that does not commit (fork issue #386)
    */
   public static Runnable restart(final Database database, final String key) {
+    return restart(database, key, null);
+  }
+
+  /**
+   * As {@link #restart(Database, String)}, with the next value {@code from}, the first one when it is {@code null}: also
+   * {@code ALTER SEQUENCE ... RESTART} of the sequence of a column (fork issue #857).
+   *
+   * @throws PostgreSQLEvaluationException with SQLSTATE {@code 22023} when {@code from} is below 1 or above the largest of the column
+   */
+  public static Runnable restart(final Database database, final String key, final Long from) {
     final Object[] before = new Object[2];
     committed(database, () -> {
       final MutableDocument counter = counter(database, key).modify();
       before[0] = counter.get(LAST);
       before[1] = counter.get("called");
-      if (counter.getString(NAME) == null)
-        counter.set(LAST, 0L).save();
-      else
-        counter.set(LAST, counter.getLong("start")).set("called", false).save();
+      if (counter.getString(NAME) == null) {
+        final long next = from == null ? 1 : from;
+        final long maximum = counter.getLong(MAXIMUM);
+        if (next < 1)
+          throw new PostgreSQLEvaluationException("22023", "RESTART value (" + next + ") cannot be less than MINVALUE (1)");
+        if (next > maximum)
+          throw new PostgreSQLEvaluationException("22023",
+              "RESTART value (" + next + ") cannot be greater than MAXVALUE (" + maximum + ")");
+        counter.set(LAST, next - 1).save();
+      } else
+        counter.set(LAST, from == null ? counter.getLong("start") : from.longValue()).set("called", false).save();
     });
     return () -> committed(database, () -> {
       final MutableDocument counter = counter(database, key).modify().set(LAST, before[0]);
