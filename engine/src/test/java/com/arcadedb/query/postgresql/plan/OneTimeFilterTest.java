@@ -122,6 +122,18 @@ class OneTimeFilterTest extends TestHelper {
     answers("SELECT e.id, b.y FROM e LEFT JOIN b ON e.id = b.id AND " + FAILS);
   }
 
+  /** A column name inside an {@code EXISTS} that a table of the join has too is the one of its own table (fork issue #838). */
+  @Test
+  void anExistsInAJoinReadsItsOwnColumns() {
+    answers("SELECT a.id FROM a JOIN b ON a.id = b.id WHERE 10 / a.x = 1 AND EXISTS (SELECT 1 FROM b WHERE y = 999)");
+    answers("SELECT a.id FROM a JOIN b ON a.id = b.id WHERE 10 / a.x = 1 AND NOT EXISTS (SELECT 1 FROM b WHERE b.y = 1)");
+    answers("SELECT a.id FROM a JOIN b ON a.id = b.id AND EXISTS (SELECT 1 FROM b WHERE y = 999) WHERE 10 / a.x = 1");
+    answers("SELECT a.id FROM a JOIN b ON a.id = b.id WHERE EXISTS (SELECT 1 FROM b WHERE y = 1 AND id = a.id)", "1");
+    answers("SELECT a.id FROM a LEFT JOIN b ON a.id = b.id WHERE EXISTS (SELECT 1 FROM b c WHERE c.y = b.y)", "1");
+    fails("SELECT a.id FROM a JOIN b ON a.id = b.id WHERE 10 / a.x = 1 AND EXISTS (SELECT 1 FROM b c WHERE c.y = b.y + 998)",
+        "division by zero");
+  }
+
   @Test
   void aTermOfHaving() {
     answers("SELECT x, count(*) FROM a WHERE 10 / x = 1 GROUP BY x HAVING " + FALSE);

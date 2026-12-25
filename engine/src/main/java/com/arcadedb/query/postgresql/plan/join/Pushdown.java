@@ -310,21 +310,9 @@ public final class Pushdown {
       addRead(asked, compared && integer, out);
       return;
     }
-    if (expression instanceof Expression.ScalarSubquery || expression instanceof Expression.InSubquery) {
-      readByPlanning(expression, scope, parameters, out);
-      return;
-    }
-    if (expression instanceof Expression.Exists) {
-      // the references of the subquery that this scope knows are the ones that read the outer query (or are taken for them, which only
-      // keeps the term higher than it could be); the others belong to the subquery and are its own business
-      for (final Expression child : ExpressionCompiler.children(expression)) {
-        try {
-          collect(child, scope, parameters, false, out);
-        } catch (final RuntimeException ignored) {
-          // not a column of this scope
-        }
-      }
-      // those references do not include the ones of a scalar or IN subquery inside it
+    if (expression instanceof Expression.ScalarSubquery || expression instanceof Expression.InSubquery
+        || expression instanceof Expression.Exists) {
+      // only its planning knows which names are its own: a table of it can have a column of the same name (fork issue #838)
       readByPlanning(expression, scope, parameters, out);
       return;
     }
