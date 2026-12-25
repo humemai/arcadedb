@@ -2218,19 +2218,16 @@ public final class ExpressionCompiler {
     return Evaluable.Node.pure(PgType.BOOL, row -> (operand.eval(row) == null) != negated, operand);
   }
 
-  private Evaluable orChain(final List<Evaluable> comparisons) {
-    Evaluable result = comparisons.get(0);
-    for (int i = 1; i < comparisons.size(); i++) {
-      final Evaluable a = result;
-      final Evaluable b = comparisons.get(i);
-      result = Evaluable.Node.pure(PgType.BOOL, row -> {
-        final Boolean x = (Boolean) a.eval(row);
-        if (Boolean.TRUE.equals(x))
-          return x;
-        return Logic.or(x, (Boolean) b.eval(row));
-      }, a, b);
-    }
-    return result;
+  /**
+   * The {@code OR} of the comparisons, as nodes that a negation turns into the terms of an {@code AND}, so that a filter stops at
+   * the first {@code NULL} of a {@code NOT IN}. The tree is balanced, so that a long list is no deep recursion; it is still tested
+   * from the first comparison to the last.
+   */
+  private static Evaluable anyOf(final List<Evaluable> comparisons) {
+    if (comparisons.size() == 1)
+      return comparisons.get(0);
+    final int half = comparisons.size() / 2;
+    return new Evaluable.Or(anyOf(comparisons.subList(0, half)), anyOf(comparisons.subList(half, comparisons.size())));
   }
 
   /**
@@ -2249,7 +2246,6 @@ public final class ExpressionCompiler {
     };
   }
 
-  /** {@code x IN (a, b)} is {@code x = a OR x = b}, with the three-valued logic of those operators. */
   private Subquery planSubquery(final com.arcadedb.query.postgresql.ast.Statement query) {
     final SubqueryPlanner planner = scope.subqueries();
     if (planner == null)
@@ -2478,13 +2474,40 @@ public final class ExpressionCompiler {
     }
   }
 
+  /**
+   * {@code x IN (a, b)} is {@code x = a OR x = b}, with the three-valued logic of those operators. As in PostgreSQL, when two or
+   * more items read no column, those are compared before the other ones, whatever the order in the list.
+   */
   private Evaluable inList(final Expression.InList e) {
     final Evaluable operand = compile(e.operand());
-    final List<Evaluable> comparisons = new ArrayList<>();
-    for (final Expression value : e.values())
-      comparisons.add(comparison(Expression.BinaryOperator.EQUAL, e.operand(), operand, value, compile(value)));
-    final Evaluable any = orChain(comparisons);
+    final List<Evaluable> first = new ArrayList<>();
+    final List<Evaluable> others = new ArrayList<>();
+    final List<Evaluable> written = new ArrayList<>();
+    for (final Expression value : e.values()) {
+      final Evaluable item = compile(value);
+      final Evaluable compared = comparison(Expression.BinaryOperator.EQUAL, e.operand(), operand, value, item);
+      written.add(compared);
+      (readsAColumn(value) ? others : first).add(compared);
+    }
+    if (first.size() > 1) {
+      written.clear();
+      written.addAll(first);
+      written.addAll(others);
+    }
+    final Evaluable any = anyOf(written);
     return e.negated() ? negate(any) : any;
+  }
+
+  /** Whether an expression that this compiler has compiled reads a column. A subquery as a value does when it reads the row around it. */
+  private boolean readsAColumn(final Expression expression) {
+    if (expression instanceof Expression.ScalarSubquery subquery)
+      return readsRow(subquery);
+    if (expression instanceof Expression.ColumnRef || expression instanceof Expression.Exists || expression instanceof Expression.InSubquery)
+      return true;
+    for (final Expression child : children(expression))
+      if (readsAColumn(child))
+        return true;
+    return false;
   }
 
   /**

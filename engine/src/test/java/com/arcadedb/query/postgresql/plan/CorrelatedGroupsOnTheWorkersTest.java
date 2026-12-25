@@ -35,7 +35,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * The groups of a correlated subquery, computed for all keys at once, are made by the workers of a parallel scan (fork issue #805), also
- * though that work has a budget of rows. Table {@code fact} has 60,000 rows, 100 for each key.
+ * though that work has a budget of rows. Table {@code fact} has 60,000 rows, 400 for each key. With few rows for a key in each part of
+ * the scan, the workers would give up when fewer than four of them found a free thread in time.
  */
 class CorrelatedGroupsOnTheWorkersTest extends TestHelper {
   private List<List<Object>> rows(final String query) {
@@ -57,8 +58,8 @@ class CorrelatedGroupsOnTheWorkersTest extends TestHelper {
     database.getConfiguration().setValue(GlobalConfiguration.QUERY_PARALLEL_SCAN_PAGES_PER_UNIT, 1);
     for (final String statement : new String[] { "CREATE TABLE fact (id integer, k integer, m integer, price numeric)",
         "CREATE TABLE dim (id integer, region integer)", "CREATE TABLE few (m integer, n integer)",
-        "INSERT INTO fact SELECT g, CASE WHEN g % 97 = 0 THEN NULL ELSE g % 600 END, g % 90, (g % 1000) / 100.0 FROM generate_series(0, 59999) g",
-        "INSERT INTO dim SELECT CASE WHEN g % 100 = 99 THEN NULL ELSE g END, g % 5 FROM generate_series(300, 699) g",
+        "INSERT INTO fact SELECT g, CASE WHEN g % 97 = 0 THEN NULL ELSE g % 150 END, g % 90, (g % 1000) / 100.0 FROM generate_series(0, 59999) g",
+        "INSERT INTO dim SELECT CASE WHEN g % 100 = 99 THEN NULL ELSE g END, g % 5 FROM generate_series(75, 474) g",
         "INSERT INTO few SELECT g, g % 7 FROM generate_series(0, 89) g" })
       database.transaction(() -> database.command("postgresql", statement).close());
     final PostgreSQLQueryEngine engine = (PostgreSQLQueryEngine) ((DatabaseInternal) database).getQueryEngine("postgresql");

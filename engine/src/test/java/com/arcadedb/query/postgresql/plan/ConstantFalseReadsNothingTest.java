@@ -90,8 +90,10 @@ class ConstantFalseReadsNothingTest extends TestHelper {
     assertThat(readBy("SELECT count(*) FROM g JOIN LATERAL (SELECT i FROM o WHERE o.i = g.k) x ON 1 = 0", "0")).isZero();
     assertThat(readBy("SELECT k, count(*) FROM g GROUP BY k HAVING false")).isZero();
     assertThat(readBy("SELECT sum(v) FROM g HAVING 1 = 0")).isZero();
-    // an outer join keeps its rows
-    readBy("SELECT count(*), count(o.i) FROM g LEFT JOIN o ON false", ROWS + "|0");
+    // an outer join keeps its rows, and reads the preserved side only (fork issue #730)
+    for (final String join : new String[] { "g LEFT JOIN o ON false", "g LEFT JOIN o ON g.k = o.i AND 1 = 0", "o RIGHT JOIN g ON false",
+        "g LEFT JOIN LATERAL (SELECT i FROM o WHERE o.i = g.k) o ON 1 = 0" })
+      assertThat(readBy("SELECT count(*), count(o.i) FROM " + join, ROWS + "|0")).as(join).isEqualTo(ROWS);
   }
 
   @Test
