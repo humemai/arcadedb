@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.postgresql.eval;
 
+import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -42,6 +43,79 @@ public final class Json {
   static Value parse(final String text) {
     ValueInput.parseJson(text);
     return new Value(text);
+  }
+
+  /**
+   * {@code json_extract_path}: the text of the member that the steps lead to, as it is written in the value, {@code null} for no
+   * member (fork issue #852). Of two members with one name the last that has the rest of the path decides, as in PostgreSQL.
+   */
+  static String path(final String text, final List<?> steps) {
+    final int[] found = member(text, space(text, 0), steps, 0);
+    return found == null ? null : text.substring(found[0], found[1]);
+  }
+
+  /** The start and the end of the member of the value at {@code at}, {@code null} for none. */
+  private static int[] member(final String text, final int at, final List<?> steps, final int level) {
+    if (level == steps.size())
+      return new int[] { at, end(text, at) };
+    final char kind = text.charAt(at);
+    if (kind != '{' && kind != '[')
+      return null;
+    final String step = (String) steps.get(level);
+    final Integer index = kind == '[' ? Jsonb.index(step) : null;
+    if (kind == '[' && index == null)
+      return null;
+    final List<Integer> elements = new ArrayList<>();
+    int[] found = null;
+    int i = space(text, at + 1);
+    while (text.charAt(i) != '}' && text.charAt(i) != ']') {
+      if (text.charAt(i) == ',')
+        i = space(text, i + 1);
+      if (kind == '{') {
+        final int name = i;
+        i = end(text, i);
+        final boolean named = step.equals(Jsonb.asText(ValueInput.parseJson(text.substring(name, i))));
+        // past the colon
+        i = space(text, space(text, i) + 1);
+        final int[] inside = named ? member(text, i, steps, level + 1) : null;
+        if (inside != null)
+          found = inside;
+      } else
+        elements.add(i);
+      i = space(text, end(text, i));
+    }
+    if (kind == '{')
+      return found;
+    final long element = index < 0 ? elements.size() + (long) index : index;
+    return element < 0 || element >= elements.size() ? null : member(text, elements.get((int) element), steps, level + 1);
+  }
+
+  private static int space(final String text, final int from) {
+    int i = from;
+    while (i < text.length() && " \t\n\r".indexOf(text.charAt(i)) >= 0)
+      i++;
+    return i;
+  }
+
+  /** The index after the value that starts at {@code from}; the text is known to be JSON. */
+  private static int end(final String text, final int from) {
+    int depth = 0;
+    int i = from;
+    do {
+      final char c = text.charAt(i++);
+      if (c == '"') {
+        while (text.charAt(i) != '"')
+          i += text.charAt(i) == '\\' ? 2 : 1;
+        i++;
+      } else if (c == '{' || c == '[')
+        depth++;
+      else if (c == '}' || c == ']')
+        depth--;
+      else if (depth == 0)
+        while (i < text.length() && ",]} \t\n\r".indexOf(text.charAt(i)) < 0)
+          i++;
+    } while (depth > 0);
+    return i;
   }
 
   /**

@@ -4025,6 +4025,24 @@ public final class ExpressionCompiler {
     case "jsonb_path_match_opr":
     case "jsonb_set":
       return jsonbFunction(name, args);
+    case "json_extract_path":
+    case "json_extract_path_text": {
+      if (args.length < 2)
+        throw PostgreSQLEvaluationException.noFunction(name, types(args));
+      final Evaluable[] a = new Evaluable[args.length];
+      a[0] = require(args[0], PgType.JSON, name, args);
+      for (int i = 1; i < a.length; i++)
+        a[i] = require(args[i], PgType.TEXT, name, args);
+      final boolean asText = name.endsWith("_text");
+      return strictCall(asText ? PgType.TEXT : PgType.JSON, a, v -> {
+        final String found = Json.path(((Json.Value) v[0]).text(), Arrays.asList(v).subList(1, v.length));
+        if (found == null)
+          return null;
+        // a string is its characters and null is NULL; any other member is the text that the value has there
+        return !asText ? new Json.Value(found) : found.charAt(0) == '"' || found.equals("null") ?
+            Jsonb.asText(ValueInput.parseJson(found)) : found;
+      });
+    }
     case "json_build_object":
     case "json_build_array":
       return jsonBuild(name, args);
