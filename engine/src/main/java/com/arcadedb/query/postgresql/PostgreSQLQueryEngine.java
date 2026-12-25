@@ -758,7 +758,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       // the cluster committed it and this node failed to apply it, which drops the callbacks
       if (!ended && failure instanceof TransactionCommittedRemotelyException)
         committed = true;
-      if (!committed && (failure instanceof Error || CauseChain.contains(failure, TransactionOutcomeUnknownException.class))) {
+      if (!committed && failure != null && isUnknownOutcome(failure)) {
         if (witness != null) {
           concluded = true;
           // not at once: the commit may still be on its way, and the fence would stop it
@@ -1367,43 +1367,59 @@ public class PostgreSQLQueryEngine implements QueryEngine {
    * told after that, once the database lock is released, what the call threw, or {@code null}.
    *
    * @param replicated whether a {@code commit()} of high availability ends it
+   * @param commits whether a {@code commit()} ends it, and not a {@code rollback()}
    * @param now asked then, whether the caller can do what is owed, which is left to a later statement otherwise
    *
-   * @return {@code null} when {@code transaction} changed no schema, or when a call around this one ends it
+   * @return {@code null} when nothing is to be told: {@code transaction} and those around it changed no schema, or a call around this
+   * one ends it
    */
   public static Consumer<Throwable> endOf(final TransactionContext transaction, final boolean replicated,
-      final BooleanSupplier now) {
-    keepBesideRows(transaction);
+      final boolean commits, final BooleanSupplier now) {
+    final Consumer<Throwable> rows = commits ? keepBesideRows(transaction) : null;
     if (!(transaction.getAttachment(OWED) instanceof Owed owed) || owed.driven)
-      return null;
+      return rows;
     owed.driven = true;
     owed.replicated = replicated;
     if (owed.outer != null)
       owed.changes.replaceAll(change -> change.withRowsOf(transaction));
     else if (replicated)
       owed.witnessCommit();
-    return failure -> owed.end(failure, now);
+    final Consumer<Throwable> end = failure -> owed.end(failure, now);
+    return rows == null ? end : rows.andThen(end);
   }
 
   /**
    * The rows that a nested level commits are there for good, whatever the transaction around it does. So what an enclosing level
-   * changed of their table has to stay beside them (fork issue #899), as what the level changed itself does.
+   * changed of their table has to stay beside them (fork issue #899), as what the level changed itself does. It stays unless the
+   * level is known not to have committed.
+   *
+   * @return what to tell how the commit of {@code transaction} ended, {@code null} when no enclosing level has anything to keep
    */
-  private static void keepBesideRows(final TransactionContext transaction) {
+  private static Consumer<Throwable> keepBesideRows(final TransactionContext transaction) {
     final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContextIfExists(
         transaction.getDatabase().getDatabasePath());
     if (context == null)
-      return;
+      return null;
+    // what the level wrote can only be asked while it is open
+    final Map<Owed, Map<Change, Change>> kept = new IdentityHashMap<>();
     for (int level = context.getTransactionDepth() - 2; level >= 0; level--)
-      if (context.getTransactionAt(level).getAttachment(OWED) instanceof Owed enclosing) {
-        // what the level wrote can only be asked while it is open, and counts only once it has committed
-        final Map<Change, Change> kept = new IdentityHashMap<>();
+      if (context.getTransactionAt(level).getAttachment(OWED) instanceof Owed enclosing)
         for (final Change change : enclosing.changes)
           if (change.hasRowsOf(transaction))
-            kept.put(change, change.staying());
-        if (!kept.isEmpty())
-          transaction.addAfterCommitCallback(() -> enclosing.changes.replaceAll(change -> kept.getOrDefault(change, change)));
-      }
+            kept.computeIfAbsent(enclosing, owed -> new IdentityHashMap<>()).put(change, change.staying());
+    if (kept.isEmpty())
+      return null;
+    // a callback of another that fails after the commit makes the commit throw as well
+    final boolean[] committed = new boolean[1];
+    transaction.addAfterCommitCallback(() -> committed[0] = true);
+    return failure -> {
+      if (committed[0] || failure == null || failure instanceof TransactionCommittedRemotelyException || isUnknownOutcome(failure))
+        kept.forEach((enclosing, changes) -> enclosing.changes.replaceAll(change -> changes.getOrDefault(change, change)));
+    };
+  }
+
+  private static boolean isUnknownOutcome(final Throwable failure) {
+    return failure instanceof Error || CauseChain.contains(failure, TransactionOutcomeUnknownException.class);
   }
 
   /**
