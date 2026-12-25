@@ -325,6 +325,14 @@ public final class PostgreSQLResultSet extends InternalResultSet {
     return returnsRows;
   }
 
+  /**
+   * Whether the rows are kept in one place until they are taken, and what they hold of the memory is bounded: the answer of a query,
+   * but for one over the memory cap that no file could keep.
+   */
+  public boolean keepsItsRows() {
+    return stored != null && !stored.overMemory();
+  }
+
   /** Marks the answer as a write without {@code RETURNING}, see {@link #returnsRows()}. */
   public PostgreSQLResultSet rowless() {
     this.returnsRows = false;

@@ -59,13 +59,14 @@ final class PostgresLanguageAnswer {
   private final List<PostgreSQLResultSet.Column> columns;
   private final boolean                          rowless;
   private final long                             affected;
+  private final boolean                          query;
   private final ResultSet                        rows;
 
-  private PostgresLanguageAnswer(final List<PostgreSQLResultSet.Column> columns, final boolean rowless, final long affected,
-      final ResultSet rows) {
-    this.columns = columns;
-    this.rowless = rowless;
-    this.affected = affected;
+  private PostgresLanguageAnswer(final PostgreSQLResultSet answer, final ResultSet rows) {
+    this.columns = answer.columns();
+    this.rowless = !answer.returnsRows();
+    this.affected = answer.affectedRows();
+    this.query = answer.keepsItsRows();
     this.rows = rows;
   }
 
@@ -82,7 +83,7 @@ final class PostgresLanguageAnswer {
     final boolean rewritten = columns.stream()
         .anyMatch(column -> "jsonb".equals(column.typeName()) || isArray(column.typeName()));
     if (!rewritten && rowKeys.equals(wireKeys))
-      return new PostgresLanguageAnswer(columns, !answer.returnsRows(), answer.affectedRows(), resultSet);
+      return new PostgresLanguageAnswer(answer, resultSet);
 
     // each row is copied as the wire reads it, when the wire reads it
     final ResultSet copies = new ResultSet() {
@@ -105,7 +106,7 @@ final class PostgresLanguageAnswer {
         resultSet.close();
       }
     };
-    return new PostgresLanguageAnswer(columns, !answer.returnsRows(), answer.affectedRows(), copies);
+    return new PostgresLanguageAnswer(answer, copies);
   }
 
   /**
@@ -196,6 +197,15 @@ final class PostgresLanguageAnswer {
 
   long affected() {
     return affected;
+  }
+
+  /**
+   * True for the answer of a query: it is complete, and keeps its rows itself (in a file over the memory cap, fork issue #698), so the
+   * wire reads {@link #rows()} once, as it sends them. The rows of a write's {@code RETURNING} are read before its commit instead, and
+   * an answer over the memory cap that no file could keep is read into a list, which the row limit of the wire bounds.
+   */
+  boolean isQuery() {
+    return query;
   }
 
   /** The columns as the wire announces them, in order. */
