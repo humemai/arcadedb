@@ -158,6 +158,47 @@ class RowStepsOnWorkersTest {
     }
   }
 
+  /** A row that makes more rows than a worker may hold is given up there, and none of its rows comes twice. */
+  @Test
+  void aRowThatMakesVeryManyIsLeftToTheStatementsThread() {
+    try (final ExecutorService threads = Executors.newFixedThreadPool(4)) {
+      final Repeat steps = new Repeat(5_000, -1, true, RowSteps.NONE);
+      final Iterator<Object[]> rows = RowSteps.over(input(1_100), steps, on(threads, new AtomicInteger()));
+      final int[] next = { 1, 0 };
+      long count = 0;
+      for (; rows.hasNext(); count++) {
+        final Object[] row = rows.next();
+        if ((Integer) row[0] < 0)
+          break;
+        assertThat((Integer) row[0] == next[0] && (Integer) row[1] == next[1]).as("row %d", count).isTrue();
+        if (++next[1] == 5_000) {
+          next[1] = 0;
+          next[0] += next[0] % 3;
+        }
+      }
+      assertThat(count).isEqualTo(733L * 5_000);
+      // the first rows of the three pieces were tried by the workers too: 0 and 1, 512, and 1,024
+      assertThat(steps.taken).hasValue(1_100 + 3);
+    }
+  }
+
+  /** Wide rows are not read ahead by the thousand. */
+  @Test
+  void theRowsReadAheadAreLimitedByTheirBytes() {
+    final String wide = "x".repeat(500_000);
+    final AtomicInteger read = new AtomicInteger();
+    try (final ExecutorService threads = Executors.newFixedThreadPool(4)) {
+      final Iterator<Object[]> input = IntStream.range(0, 5_000).mapToObj(i -> {
+        read.incrementAndGet();
+        return new Object[] { i, wide };
+      }).iterator();
+      final Iterator<Object[]> rows = RowSteps.over(input, new Repeat(1, -1, true, RowSteps.NONE), on(threads, new AtomicInteger()));
+      assertThat(rows.hasNext()).isTrue();
+      assertThat(read.get()).isBetween(10, 20);
+      assertThat(read(rows)).hasSize(5_000 - 1_667 + 1);
+    }
+  }
+
   @Test
   void anErrorComesAfterTheRowsBeforeIt() {
     try (final ExecutorService threads = Executors.newFixedThreadPool(4)) {
