@@ -447,13 +447,10 @@ public final class SequencePlan {
 
   /** A table, a view or an index of this name is no sequence: {@code 42809}, also with {@code IF EXISTS} (fork issue #643). */
   private void notASequence(final Name written, final String name) {
-    // a sequence that an open transaction dropped is not there, though its name is taken
-    if (PostgreSQLQueryEngine.isSequenceNameHeld(database, written.value()))
-      return;
     final boolean relation;
     try {
       relation = catalog.findTable(CreateTablePlan.identifier(written)) != null || Views.find(database, written.value()) != null
-          || AlterTablePlan.relationNamed(database, written.value());
+          || AlterTablePlan.relationThere(database, written.value());
     } catch (final PostgreSQLAmbiguousIdentifierException severalMatch) {
       return;
     }
