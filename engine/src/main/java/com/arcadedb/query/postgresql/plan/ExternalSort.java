@@ -82,9 +82,11 @@ final class ExternalSort implements AutoCloseable {
   }
 
   void add(final Object[] row) {
-    if (wanted == 0 || held.addIfFits(row))
+    // files are written only when the wanted rows do not fit alone: a row can hold a value that no file keeps
+    if (wanted == 0 || held.addOrReplace(row))
       return;
-    if (!held.rows.isEmpty())
+    // with nowhere to write, the rows that are held make what room they can
+    if (files != null && files.enabled() && !held.rows.isEmpty())
       writeRun();
     // refused when not even one row fits
     held.add(row);

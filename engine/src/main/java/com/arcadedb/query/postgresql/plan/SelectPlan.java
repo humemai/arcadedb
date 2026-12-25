@@ -422,6 +422,7 @@ public final class SelectPlan implements QueryPlan {
     final Iterator<Object[]> input = cap > 0 ? inputRows(false) : Collections.emptyIterator();
     // the groups that a GROUP BY read back from files would not fit its memory, so the answer that keeps them has a limit too
     // and so has one over the rows of a derived table, a WITH query, or a set operation that are in files
+    final long usedBefore = given == null ? 0 : given.used();
     BuildMemory memory = given != null ? given
         : input instanceof GroupsOfFiles ? group.answerMemory() : answerOfWrittenRows();
     // DISTINCT ON takes the first row of each key after the sort, so it needs them all
@@ -436,11 +437,8 @@ public final class SelectPlan implements QueryPlan {
         // the first files can be written while the rows are read: by a LATERAL item, or by a subquery of the select list
         if (memory == null) {
           memory = answerOfWrittenRows();
-          if (memory != null && first != null && !distinct) {
-            first.memory = memory;
-            // what is held was not counted so far, and is given back when it is dropped
-            first.rows.forEach(memory::charge);
-          }
+          if (memory != null && first != null && !distinct)
+            first.count(memory);
         }
         if (seen != null && !seen.add(distinctKey(out, outputs.length)))
           continue;
@@ -471,6 +469,13 @@ public final class SelectPlan implements QueryPlan {
     final List<Object[]> answer = new ArrayList<>(Math.max(0, to - from));
     for (int r = from; r < to; r++)
       answer.add(extras.length == 0 ? kept.get(r) : Arrays.copyOf(kept.get(r), outputs.length));
+    // a memory of the caller is shared with what runs next, so only the answer stays charged: not the rows that OFFSET skips, those
+    // that DISTINCT has seen, or the hidden columns of a sort. A memory of this method alone is not charged
+    // again, as it may never have counted the first rows
+    if (given != null && (distinct || extras.length > 0 || answer.size() < rows.size())) {
+      given.releaseTo(usedBefore);
+      answer.forEach(given::charge);
+    }
     return answer;
   }
 
@@ -489,7 +494,8 @@ public final class SelectPlan implements QueryPlan {
 
   /**
    * The first rows in the order of the sort, without keeping the others: when twice the wanted number are held, or the memory is
-   * full, they are sorted and the ones past the wanted number are dropped. The sort is stable and a later row that ties with the last
+   * full, they are sorted and the ones past the wanted number are dropped. When that does not make room, the wanted rows become a
+   * heap with the last of them on top, which each later row that is before it replaces. The sort is stable and a later row that ties with the last
    * wanted one is dropped, so tied rows come in the order of the input, as they do when every row is kept and sorted.
    */
   static final class FirstRows {
@@ -505,6 +511,14 @@ public final class SelectPlan implements QueryPlan {
     private final Comparator<Object[]> order;
     /** The last wanted row at the time of the last sort, {@code null} before it: a row that is not before it is not in the answer. */
     private Object[]             last;
+    /** Whether the rows are still in the order of the last sort. */
+    private boolean              inOrder;
+    /**
+     * While the rows are a heap, the number of each in the input, which orders the rows that tie; {@code null} while they are a
+     * list. The numbers are charged to the memory.
+     */
+    private long[]               numbers;
+    private long                 nextNumber;
 
     FirstRows(final int wanted, final BuildMemory memory, final Comparator<Object[]> order) {
       this.order = order;
@@ -514,17 +528,98 @@ public final class SelectPlan implements QueryPlan {
     }
 
     void add(final Object[] row) {
+      // the wanted rows with this one are over the cap
+      if (!addOrReplace(row))
+        memory.refuse();
+    }
+
+    /**
+     * As {@link #addIfFits}, but all that is past the wanted number is dropped first, however little it is; {@code false}, and the
+     * row not kept, only when the wanted rows with this one do not fit the memory.
+     */
+    boolean addOrReplace(final Object[] row) {
       if (addIfFits(row))
-        return;
-      // over the cap: refused
-      memory.charge(row);
-      rows.add(row);
+        return true;
+      trim();
+      if (drops(row))
+        return true;
+      if (rows.size() < wanted)
+        return addIfFits(row);
+      final Object[] dropped = rows.get(wanted - 1);
+      if (order.compare(row, dropped) >= 0) {
+        last = dropped;
+        return true;
+      }
+      memory.release(dropped);
+      if (!memory.tryCharge(row, (long) Long.BYTES * wanted)) {
+        memory.charge(dropped);
+        return false;
+      }
+      // the sorted rows from the last to the first are a heap
+      Collections.reverse(rows);
+      numbers = new long[wanted];
+      for (int i = 0; i < wanted; i++)
+        numbers[i] = wanted - 1 - i;
+      nextNumber = wanted;
+      replaceTop(row);
+      return true;
+    }
+
+    /** Puts a row, which is before the last wanted one, in the place of that one, on top of the heap. */
+    private void replaceTop(final Object[] row) {
+      rows.set(0, row);
+      numbers[0] = nextNumber++;
+      siftDown(rows.size());
+      last = rows.get(0);
+    }
+
+    /** Moves the top of the heap of the first {@code size} rows down to its place. */
+    private void siftDown(final int size) {
+      int at = 0;
+      for (int child = 1; child < size; child = 2 * at + 1) {
+        if (child + 1 < size && isAfter(child + 1, child))
+          child++;
+        if (!isAfter(child, at))
+          return;
+        swap(at, child);
+        at = child;
+      }
+    }
+
+    private boolean isAfter(final int a, final int b) {
+      final int result = order.compare(rows.get(a), rows.get(b));
+      return result != 0 ? result > 0 : numbers[a] > numbers[b];
+    }
+
+    private void swap(final int a, final int b) {
+      Collections.swap(rows, a, b);
+      final long number = numbers[a];
+      numbers[a] = numbers[b];
+      numbers[b] = number;
+    }
+
+    /** Charges the rows that are held to the memory, from here on also those that come: they were not counted so far. */
+    void count(final BuildMemory counted) {
+      // those past the wanted number first: the wanted ones can fit where twice as many do not
+      trim();
+      memory = counted;
+      rows.forEach(counted::charge);
     }
 
     /** Keeps the row, or drops it when it is not wanted; {@code false}, and not kept, when it does not fit the memory. */
     boolean addIfFits(final Object[] row) {
       if (wanted == 0 || drops(row))
         return true;
+      if (numbers != null) {
+        final Object[] dropped = rows.get(0);
+        memory.release(dropped);
+        if (!memory.tryCharge(row, 0)) {
+          memory.charge(dropped);
+          return false;
+        }
+        replaceTop(row);
+        return true;
+      }
       if (rows.size() >= full) {
         trim();
         if (drops(row))
@@ -541,6 +636,7 @@ public final class SelectPlan implements QueryPlan {
           return false;
       }
       rows.add(row);
+      inOrder = false;
       return true;
     }
 
@@ -557,7 +653,20 @@ public final class SelectPlan implements QueryPlan {
 
     /** Sorts the rows that are held and drops the ones past the wanted number. */
     void trim() {
-      rows.sort(order);
+      if (numbers != null) {
+        // the top of the heap goes behind the rest of it, until the rows are sorted
+        for (int end = rows.size() - 1; end > 0; end--) {
+          swap(0, end);
+          siftDown(end);
+        }
+        memory.chargeBytes(-(long) Long.BYTES * numbers.length);
+        numbers = null;
+        inOrder = true;
+      }
+      if (!inOrder) {
+        rows.sort(order);
+        inOrder = true;
+      }
       if (rows.size() <= wanted)
         return;
       final List<Object[]> dropped = rows.subList(wanted, rows.size());
