@@ -18,7 +18,9 @@
  */
 package com.arcadedb.query.postgresql.plan;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
+import com.arcadedb.query.ParallelScanProducerPool;
 import com.arcadedb.index.ConsistentKeyLookup;
 import com.arcadedb.query.postgresql.eval.Parameters;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
@@ -250,6 +252,8 @@ class InListByIndexTest extends TestHelper {
     assertThat(rows(join)).containsExactly(List.of(20));
     assertThat(plan(join)).contains("INDEX NESTED LOOP").contains("probe l by id");
     // the size of the table says how many keys a lookup has (fork issue #862)
+    // against a scan by one thread, or the table is read from 2,400 keys on, below the fixed number of old
+    database.getConfiguration().setValue(GlobalConfiguration.QUERY_PARALLEL_SCAN, false);
     final String byKeys = "SELECT count(kind) FROM large WHERE id = ANY ($1)";
     for (final int[] keysAndRead : new int[][] { { 10_001, 10_001 }, { 11_999, 11_999 }, { 12_000, 120_000 } }) {
       before = recordsRead();
@@ -281,6 +285,25 @@ class InListByIndexTest extends TestHelper {
     final String both = "SELECT id FROM middle WHERE a = ANY ($1) AND b = ANY ($2)";
     assertThat(plan(both, keys(10), keys(90))).contains("middle[a, b]").contains("for 900 keys");
     assertThat(plan(both, keys(10), keys(100))).contains("middle[a]").contains("for 10 keys");
+  }
+
+  /** A scan that workers read is cheap against the lookups, which one thread does: then a key counts as 50 records (fork issue #862). */
+  @Test
+  void aScanThatWorkersReadIsTakenForFewerKeys() {
+    database.getConfiguration().setValue(GlobalConfiguration.QUERY_PARALLEL_SCAN_PAGES_PER_UNIT, 1);
+    run("CREATE TABLE middle (id integer PRIMARY KEY, a integer)");
+    run("INSERT INTO middle SELECT g, g % 100 FROM generate_series(0, 9999) g");
+    final String sql = "SELECT count(a) FROM middle WHERE id = ANY ($1)";
+    // on one core the scan is read by one thread
+    final int most = ParallelScanProducerPool.getInstance().getScanWidth() > 1 ? 200 : 1_000;
+    assertThat(plan(sql, keys(most - 1))).contains("for " + (most - 1) + " keys");
+    assertThat(plan(sql, keys(most))).contains("SCAN TYPE middle");
+    assertThat(rows(sql, keys(most))).containsExactly(List.of((long) most));
+    // in a transaction and with the setting off the scan is read by one thread
+    database.transaction(() -> assertThat(plan(sql, keys(999))).contains("for 999 keys"));
+    database.getConfiguration().setValue(GlobalConfiguration.QUERY_PARALLEL_SCAN, false);
+    assertThat(plan(sql, keys(999))).contains("for 999 keys");
+    assertThat(plan(sql, keys(1_000))).contains("SCAN TYPE middle");
   }
 
   /** The keys of a lookup are kept in memory: over the cap of the statement the table is read (fork issue #862). */

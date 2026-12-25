@@ -1105,8 +1105,17 @@ public final class TableSource implements RelationSource {
 
   /** Whether this read is a first scan of the records of a type, by a statement that can close the workers. */
   private boolean mayScanInParallel() {
-    return scans != null && !openedBefore && access == Access.SCAN && !(table.documentType() instanceof TimeSeriesType)
+    return !openedBefore && access == Access.SCAN && canScanInParallel();
+  }
+
+  private boolean canScanInParallel() {
+    return scans != null && !(table.documentType() instanceof TimeSeriesType)
         && !(table.kind() == Table.Kind.EDGE && table.edgeScan() == Table.EdgeScan.VERTEX_WALK);
+  }
+
+  /** Whether a scan of this table, planned now, would be read by several workers: the lookup of keys is compared with it then. */
+  boolean scansInParallel() {
+    return canScanInParallel() && workers() > 1;
   }
 
   /**

@@ -1372,9 +1372,13 @@ public class SelectPlanner {
 
   /**
    * What the lookup of a key of a list counts, against a record of a scan: it finds its place in every file of the index and reads its
-   * record there, and a scan reads the records page by page. It is a guess of the size, no measurement.
+   * record there, and a scan reads the records page by page. The second number holds when the scan would be read by several workers,
+   * which the lookups are not. Both are one number for all types of key and sizes of record, although the break-even measured against
+   * the parallel scan on 4 cores goes from 8 rows of the table for each key (keys that no row has) to over 90 (text keys). 50 was the
+   * factor with the smallest largest loss there; one thread gave no reason to change 10 (fork issue #862).
    */
-  private static final int LOOKED_UP_KEY = 10;
+  private static final int LOOKED_UP_KEY             = 10;
+  private static final int LOOKED_UP_KEY_IN_PARALLEL = 50;
 
   /** How many answers of a correlated subquery are kept, by the values of the outer columns it reads. */
   private static final int MAX_REMEMBERED_ANSWERS = 10_000;
@@ -2959,12 +2963,13 @@ public class SelectPlanner {
     // to look through more rows than the table has costs more than its scan
     if (rows.size() > scanned)
       return null;
+    final long most = tooManyKeys(table, scanned);
     final Set<Object> values = new HashSet<>();
     final BuildMemory memory = memoryOfKeys();
     final StatementGuard guard = StatementGuard.current();
     for (final Object[] row : rows) {
       guard.tick();
-      if (row[0] != null && values.add(row[0]) && (isTooManyKeys(values.size(), scanned) || !memory.tryCharge(row, 0)))
+      if (row[0] != null && values.add(row[0]) && (values.size() >= most || !memory.tryCharge(row, 0)))
         return null;
     }
     final PgType column = compiler.compile(in.operand()).type();
@@ -2976,9 +2981,9 @@ public class SelectPlanner {
     }).toList();
   }
 
-  /** Whether so many lookups cost more than to read {@code scanned} records of the table. */
-  private static boolean isTooManyKeys(final long lookups, final long scanned) {
-    return lookups >= Math.ceilDiv(scanned, LOOKED_UP_KEY);
+  /** From how many lookups on they cost more than to read {@code scanned} records of the table. */
+  private static long tooManyKeys(final TableSource table, final long scanned) {
+    return Math.ceilDiv(scanned, table.scansInParallel() ? LOOKED_UP_KEY_IN_PARALLEL : LOOKED_UP_KEY);
   }
 
   /** What the keys of one lookup may take. The share of a hash table entry in the size of a row stands for the record id a key finds. */
@@ -3164,6 +3169,7 @@ public class SelectPlanner {
     final boolean scans = other.access() == TableSource.Access.SCAN;
     final long scanned = scans ? (long) Math.ceil(other.scannedShare() * rows) : rows;
     least = Math.min(least, scans ? scanned : rowsFound(other, least, termOf, compiler));
+    final long tooMany = tooManyKeys(table, scanned);
     for (final TableSource.IndexedProperties index : table.indexedProperties()) {
       final List<Column> columns = new ArrayList<>();
       List<Object[]> keys = List.<Object[]>of(new Object[0]);
@@ -3178,7 +3184,7 @@ public class SelectPlanner {
             : table.indexKeys(column, Collections.singletonList(valueOf.get(property).eval(new Object[0])));
         // too many lookups: those by the columns before this one may be few
         final long lookups = (long) keys.size() * values.size();
-        if (lookups >= least || isTooManyKeys(lookups, scanned))
+        if (lookups >= least || lookups >= tooMany)
           break;
         final List<Object[]> longer = longerKeys(keys, values, memory);
         if (longer == null)
