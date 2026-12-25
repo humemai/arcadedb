@@ -3593,6 +3593,8 @@ public final class ExpressionCompiler {
       final Evaluable[] a = args.length == 2 ? arguments(name, args, text, text) : arguments(name, args, text);
       return strictCall(text, a, v -> Text.similarToRegex((String) v[0], v.length == 2 ? (String) v[1] : "\\"));
     }
+    case "l2_distance", "cosine_distance", "inner_product", "l1_distance":
+      return VectorDistance.function(name, args);
     case "initcap": {
       final Evaluable[] a = arguments(name, args, text);
       return strictCall(text, a, v -> Text.initcap((String) v[0]));

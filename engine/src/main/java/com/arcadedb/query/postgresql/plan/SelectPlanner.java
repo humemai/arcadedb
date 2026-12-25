@@ -3707,7 +3707,7 @@ public class SelectPlanner {
           result = PgType.INT8;
         else if (argumentType == PgType.INT8 || argumentType == PgType.NUMERIC)
           result = PgType.NUMERIC;
-        else if (argumentType.isFloat())
+        else if (argumentType.isFloat() || argumentType == PgType.VECTOR)
           result = argumentType;
         else
           throw PostgreSQLEvaluationException.noFunction(name, argumentType);
@@ -3717,6 +3717,8 @@ public class SelectPlanner {
           result = PgType.NUMERIC;
         else if (argumentType.isFloat())
           result = PgType.FLOAT8;
+        else if (argumentType == PgType.VECTOR)
+          result = PgType.VECTOR;
         else
           throw PostgreSQLEvaluationException.noFunction(name, argumentType);
         break;

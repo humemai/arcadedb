@@ -551,7 +551,7 @@ What these two bring is built in (the `vector` type, its distance operators and 
 | Options | `SCHEMA`, `VERSION`, `CASCADE` | `SCHEMA public` only; the rest is `0A000` |
 | The notice for an extension that is there | `NOTICE: extension "vector" already exists, skipping` | no notice |
 | `pg_extension` | lists the installed extensions | not changed by the statement |
-| What `vector` brings | pgvector 0.8.7: the types `vector`, `halfvec`, `sparsevec`, and `bit` vectors, the operators `<->`, `<#>`, `<=>`, `<+>`, `<~>`, and `<%>`, functions such as `l2_distance` and `vector_dims`, and `hnsw` and `ivfflat` indexes | the type `vector` and `vector(n)`, the operators `<->`, `<#>`, and `<=>`, and `hnsw` indexes with `vector_l2_ops`, `vector_cosine_ops`, and `vector_ip_ops` (see `CREATE INDEX`). `halfvec`, `sparsevec`, `bit` vectors, `<+>`, `<~>`, `<%>`, pgvector's functions (`l2_distance` is `42883`), and `ivfflat` are not there, although `pg_extension` names version `0.8.7`, the number tools read to choose what they use (fork issue [#247](https://github.com/humemai/arcadedb/issues/247), decided) |
+| What `vector` brings | pgvector 0.8.7: the types `vector`, `halfvec`, `sparsevec`, and `bit` vectors, the operators `<->`, `<#>`, `<=>`, `<+>`, `<~>`, and `<%>`, functions such as `l2_distance` and `vector_dims`, and `hnsw` and `ivfflat` indexes | the type `vector` and `vector(n)`, the operators `<->`, `<#>`, and `<=>`, and `hnsw` indexes with `vector_l2_ops`, `vector_cosine_ops`, and `vector_ip_ops` (see `CREATE INDEX`). `halfvec`, `sparsevec`, `bit` vectors, `<+>`, `<~>`, `<%>`, and `ivfflat` are not there, and of pgvector's functions only `l2_distance`, `cosine_distance`, `inner_product`, `l1_distance`, and `avg` and `sum` of a `vector` are (fork issue [#852](https://github.com/humemai/arcadedb/issues/852); `vector_dims` is `42883`), although `pg_extension` names version `0.8.7`, the number tools read to choose what they use (fork issue [#247](https://github.com/humemai/arcadedb/issues/247), decided) |
 
 ## Time series types
 
@@ -614,7 +614,7 @@ A call of a function or operator that PostgreSQL 18 has and `postgresql` lacks i
 
 Limits:
 
-- An extension is not in the list: `l2_distance` of pgvector, which the language lacks, is `42883`.
+- An extension is not in the list: `vector_dims` of pgvector, which the language lacks, is `42883`.
 - The match is simpler than PostgreSQL's. The element type of an array is not compared, and the polymorphic arguments of one call need not agree, so `width_bucket('5'::text, ARRAY[3, 4])` is `0A000` where PostgreSQL answers `42883`.
 - The list says only whether PostgreSQL has a candidate. A call that PostgreSQL refuses as ambiguous (`42725`) or for another reason is `0A000` too (from reading the code, not tested).
 - The language answers for the first call that it cannot make, whatever PostgreSQL finds later. In `SELECT f1(point(3, 4))` that is `point` (`0A000`), while PostgreSQL answers `42883` for `f1`. `regproc('know')` is `0A000` too, while PostgreSQL has the cast and answers `42883` for the name `know`.
