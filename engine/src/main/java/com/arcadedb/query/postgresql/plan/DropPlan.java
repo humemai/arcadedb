@@ -24,6 +24,7 @@ import com.arcadedb.database.Record;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.TypeIndex;
+import com.arcadedb.query.postgresql.PostgreSQLQueryEngine;
 import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
 import com.arcadedb.query.postgresql.StatementGuard;
 import com.arcadedb.query.postgresql.ast.DropStatement;
@@ -370,6 +371,8 @@ public final class DropPlan {
           + ". Hint: Use DROP ... CASCADE to drop the dependent objects too.");
     dropped.putAll(readers);
     for (final Views view : dropped.values()) {
+      // ahead of the drop, so that the name is never free in between
+      PostgreSQLQueryEngine.holdName(database, view.name());
       Views.remove(database, view.name());
       droppedViews.add(view);
     }
@@ -413,6 +416,7 @@ public final class DropPlan {
       }
     }
     for (final EnumTypes type : dropped.values()) {
+      PostgreSQLQueryEngine.holdName(database, type.name());
       EnumTypes.remove(database, type.name());
       droppedTypes.add(type);
     }

@@ -90,34 +90,27 @@ class TakeBackBesideAnotherSessionTest extends TestHelper {
   @Test
   void aViewThatAnotherSessionDefinedStays() {
     sql("CREATE VIEW replaced AS SELECT 1 AS n");
-    sql("CREATE VIEW dropped AS SELECT 1 AS n");
     database.begin();
     sql("CREATE OR REPLACE VIEW replaced AS SELECT 2 AS n");
     sql("CREATE VIEW made AS SELECT 2 AS n");
-    sql("DROP VIEW dropped");
     for (final String view : List.of("replaced", "made"))
       elsewhere("CREATE OR REPLACE VIEW " + view + " AS SELECT 3 AS n");
-    elsewhere("CREATE VIEW dropped AS SELECT 3 AS n");
     database.rollback();
 
-    for (final String view : List.of("replaced", "made", "dropped"))
+    for (final String view : List.of("replaced", "made"))
       assertThat(column("SELECT n FROM " + view, "n")).as(view).containsExactly("3");
   }
 
   @Test
-  void aLabelAndATypeThatAnotherSessionAddedStay() {
+  void aLabelThatAnotherSessionAddedStays() {
     sql("CREATE TYPE mood AS ENUM ('sad', 'ok')");
-    sql("CREATE TYPE gone AS ENUM ('a')");
     database.begin();
     sql("ALTER TYPE mood ADD VALUE 'mine'");
     sql("ALTER TYPE mood RENAME VALUE 'sad' TO 'low'");
-    sql("DROP TYPE gone");
     elsewhere("ALTER TYPE mood ADD VALUE 'theirs'");
-    elsewhere("CREATE TYPE gone AS ENUM ('b')");
     database.rollback();
 
     assertThat(EnumTypes.find(database, "mood").labels()).containsExactly("sad", "ok", "theirs");
-    assertThat(EnumTypes.find(database, "gone").labels()).containsExactly("b");
   }
 
   @Test

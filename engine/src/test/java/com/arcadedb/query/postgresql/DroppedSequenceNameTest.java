@@ -19,7 +19,9 @@
 package com.arcadedb.query.postgresql;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.query.postgresql.catalog.EnumTypes;
 import com.arcadedb.query.postgresql.catalog.Sequences;
+import com.arcadedb.query.postgresql.catalog.Views;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 
@@ -67,6 +69,32 @@ class DroppedSequenceNameTest extends TestHelper {
         "ALTER SEQUENCE q OWNER TO root" })
       assertThat(elsewhere(statement)).as(statement).isEqualTo("42P01");
     database.rollback();
+  }
+
+  /** As the name of a sequence, so that a rollback never leaves a view and a table of one name (fork issue #936). */
+  @Test
+  void anotherSessionCannotTakeTheNameOfADroppedViewOrEnumType() {
+    sql("CREATE VIEW v AS SELECT 1 AS n");
+    sql("CREATE TYPE e AS ENUM ('a')");
+    database.begin();
+    sql("DROP VIEW v");
+    sql("DROP TYPE e");
+
+    for (final String name : new String[] { "v", "e" })
+      for (final String statement : new String[] { "CREATE TABLE %s (id integer)", "CREATE VIEW %s AS SELECT 2",
+          "CREATE OR REPLACE VIEW %s AS SELECT 2", "CREATE TYPE %s AS ENUM ('b')", "CREATE SEQUENCE %s" })
+        assertThat(elsewhere(statement.formatted(name))).as(statement, name).isEqualTo("42P07");
+    assertThat(elsewhere("DROP VIEW v")).isEqualTo("42P01");
+    assertThat(elsewhere("DROP TYPE e")).isEqualTo("42704");
+    assertThat(elsewhere("COMMENT ON TABLE v IS 'x'")).isEqualTo("42P01");
+    database.rollback();
+
+    assertThat(Views.find(database, "v")).isNotNull();
+    assertThat(EnumTypes.find(database, "e")).isNotNull();
+    assertThat(database.getSchema().existsType("v") || database.getSchema().existsType("e")).isFalse();
+    // and nothing is held any more
+    sql("DROP VIEW v");
+    assertThat(elsewhere("CREATE TABLE v (id integer)")).isNull();
   }
 
   @Test

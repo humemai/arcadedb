@@ -81,7 +81,7 @@ public final class SequencePlan {
     final String name = nameOf(statement.name(), statement.position().toString());
     final Sequences.Named before = Sequences.named(database, name);
     // not left out by IF NOT EXISTS: the drop may commit, and then there is no sequence
-    PostgreSQLQueryEngine.requireSequenceNameNotHeld(database, name);
+    PostgreSQLQueryEngine.requireNameNotHeld(database, name);
     if (before != null || taken(statement.name().get(statement.name().size() - 1))) {
       if (statement.ifNotExists())
         return answer("CREATE SEQUENCE " + name + ": relation already exists, nothing to do");
@@ -435,7 +435,7 @@ public final class SequencePlan {
       if (found == null)
         continue;
       // ahead of the drop, so that the name is never free in between
-      PostgreSQLQueryEngine.holdSequenceName(database, name);
+      PostgreSQLQueryEngine.holdName(database, name);
       disown(found.key());
       final String restartMark = Sequences.restartMark(database, found.key());
       Sequences.remove(database, found.key());

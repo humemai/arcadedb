@@ -21,6 +21,7 @@ package com.arcadedb.query.postgresql.plan;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.exception.AlreadyExistsException;
+import com.arcadedb.query.postgresql.PostgreSQLQueryEngine;
 import com.arcadedb.query.postgresql.PostgreSQLAmbiguousIdentifierException;
 import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
 import com.arcadedb.query.postgresql.ast.CreateViewStatement;
@@ -103,6 +104,8 @@ public final class CreateViewPlan {
     if (Sequences.TYPE_NAME.equals(name) || Views.TYPE_NAME.equals(name) || EnumTypes.TYPE_NAME.equals(name))
       throw new PostgreSQLFeatureNotSupportedException("A view named " + name + ", which the language keeps its own data in, is not"
           + " supported by the postgresql language (" + statement.position() + ")", "Give the view another name");
+    // also ahead of OR REPLACE: a dropped view of the name may come back
+    PostgreSQLQueryEngine.requireNameNotHeld(database, name);
     if (EnumTypes.find(database, name) != null)
       throw PostgreSQLEvaluationException.duplicateType(name);
     final Views before = Views.find(database, name);
