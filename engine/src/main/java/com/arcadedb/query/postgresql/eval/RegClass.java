@@ -109,6 +109,12 @@ public final class RegClass {
     return !catalog.isAsMade() && SessionSettings.searchPathLeavesOut(RelationalCatalog.SCHEMA, catalog.databaseName());
   }
 
+  /** The relation that the text names without a schema, {@code null} when it names a schema or is no name. */
+  public static String unqualifiedName(final String written) {
+    final List<Identifier> parts = parse(written);
+    return parts != null && parts.size() == 1 ? parts.get(0).text() : null;
+  }
+
   /** Whether the text is a name that says its schema. */
   public static boolean isQualified(final String written) {
     final List<Identifier> parts = parse(written);

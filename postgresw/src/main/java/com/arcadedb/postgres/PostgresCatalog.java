@@ -25,6 +25,7 @@ import com.arcadedb.postgres.PostgresCatalogSyntax.FromEntry;
 import com.arcadedb.postgres.PostgresCatalogSyntax.Join;
 import com.arcadedb.postgres.PostgresCatalogSyntax.SetOperation;
 import com.arcadedb.postgres.PostgresCatalogSyntax.Statement;
+import com.arcadedb.query.postgresql.eval.ObjectText;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.query.postgresql.plan.CheckClause;
@@ -2750,6 +2751,14 @@ public class PostgresCatalog {
       return relational ? settings.currentSchemas(RelationalCatalog.SCHEMA) : List.of(schema());
     }
 
+    /**
+     * Whether the {@code search_path} of a session of the {@code postgresql} language leaves out the schema of the tables: a name
+     * without it finds no table then, and a table is printed with it (fork issue #840).
+     */
+    boolean searchPathSkips() {
+      return relational && settings.forLanguage.searchPathLeavesOut(RelationalCatalog.SCHEMA, database.getName());
+    }
+
     /** The materialized view whose {@code _RETURN} rule has {@code oid} (issue #10976), or null for an OID that names no rule. */
     String ruleViewNamed(final int oid) {
       for (final DocumentType type : sortedTypes(this))
@@ -5217,7 +5226,8 @@ public class PostgresCatalog {
       if (relation instanceof Number oid)
         name = context.relationNamed(oid.intValue());
       else if (relation instanceof String text)
-        name = text;
+        // a name, or what a cast to regclass printed, which has its schema under a search_path that leaves it out
+        name = regClass(List.of(text), context, false) instanceof Integer oid ? context.relationNamed(oid) : null;
       else
         return null;
       return name == null ? null : context.definitionOf(name);
@@ -5399,7 +5409,7 @@ public class PostgresCatalog {
       }
       final String qualified = written.replace("\"", "").toLowerCase(Locale.ENGLISH);
       final String folded = name.toLowerCase(Locale.ENGLISH);
-      if (qualified.equals(folded) || qualified.equals(context.schema() + "." + folded)) {
+      if (qualified.equals(folded) && !context.searchPathSkips() || qualified.equals(context.schema() + "." + folded)) {
         // a quoted name is itself; one that is not quoted finds a relation in another case too, as the language does
         final boolean quoted = written.indexOf('"') >= 0;
         final DocumentType type = context.typeNamed(name);
@@ -5436,7 +5446,10 @@ public class PostgresCatalog {
         case PG_NAMESPACE_RELATION_OID -> "pg_namespace";
         case PG_TYPE_RELATION_OID -> "pg_type";
         case PG_REWRITE_RELATION_OID -> "pg_rewrite";
-        default -> context.relationNamed(oid);
+        default -> {
+          final String relation = context.relationNamed(oid);
+          yield relation != null && context.searchPathSkips() ? context.schema() + "." + ObjectText.printed(relation) : relation;
+        }
       };
     }
 

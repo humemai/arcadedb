@@ -54,7 +54,8 @@ import java.util.function.Predicate;
 /**
  * Refuses the names without a schema of a statement whose {@code search_path} leaves out the schema of the tables, as PostgreSQL
  * does (fork issue #720): there is no relation of such a name, and no schema to create one in. Only the text of the client is
- * looked at: the query of a view, and a default or a check of a table, name what they named when they were made.
+ * looked at: the query of a view, and a default or a check of a table, name what they named when they were made. A name that the
+ * query of a new view holds in a string is looked up as the view is made (fork issue #840).
  */
 final class UnqualifiedNames {
   private final Predicate<String> relation;
@@ -62,6 +63,8 @@ final class UnqualifiedNames {
   private final Set<String>       ctes = new HashSet<>();
   /** whether the statement is also checked for the leader of a replica, see {@link #requireSchemaInStrings} */
   private boolean                 forOtherNode;
+  /** whether the walk is in the query of a view that is being made */
+  private boolean                 inNewView;
 
   private UnqualifiedNames(final Predicate<String> relation, final Predicate<String> enumType) {
     this.relation = relation;
@@ -163,7 +166,9 @@ final class UnqualifiedNames {
     }
     case CreateViewStatement create -> {
       created(create.name());
+      inNewView = true;
       components(create, null);
+      inNewView = false;
     }
     case CreateSequenceStatement create -> created(create.name());
     case CreateTypeStatement create -> created(create.name());
@@ -203,6 +208,17 @@ final class UnqualifiedNames {
             "type \"" + type.name().get(0) + (type.arrayDimensions() > 0 ? "[]" : "") + "\" does not exist");
       components(type, null);
     }
+    case Expression.FunctionCall call when inNewView && !forOtherNode && !call.args().isEmpty()
+        && NAMING_FUNCTIONS.contains(call.name().getLast().value())
+        // its arguments are texts, which it looks up when it runs
+        && !"pg_get_serial_sequence".equals(call.name().getLast().value()) -> {
+      lookedUp(call.args().getFirst());
+      walk(call.args());
+    }
+    case Expression.Cast cast when inNewView && !forOtherNode && isRegclass(cast) -> {
+      lookedUp(cast.operand());
+      components(cast, null);
+    }
     case Expression.FunctionCall call when forOtherNode && !call.args().isEmpty()
         && NAMING_FUNCTIONS.contains(call.name().getLast().value()) -> {
       namedInStatement(call.args().getFirst());
@@ -214,6 +230,17 @@ final class UnqualifiedNames {
     case Record record -> components(record, null);
     default -> {
     }
+    }
+  }
+
+  /** Refuses a relation that a string names without a schema, which PostgreSQL does not find as it makes the view. */
+  private void lookedUp(final Expression argument) {
+    // digits and "-" are an OID, not a name
+    if (argument instanceof Expression.StringLiteral string && !"-".equals(string.value())
+        && !string.value().chars().allMatch(c -> c >= '0' && c <= '9')) {
+      final String name = RegClass.unqualifiedName(string.value());
+      if (name != null && (!name.startsWith("pg_") || relation.test(name)))
+        throw new PostgreSQLUndefinedTableException(name);
     }
   }
 

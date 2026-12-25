@@ -1,6 +1,7 @@
 package com.arcadedb.query.postgresql;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.AfterEach;
@@ -105,7 +106,9 @@ class EmptySearchPathTest extends TestHelper {
     path = "\"\"";
     final List<String> wrong = new ArrayList<>();
     for (final String statement : List.of("SELECT nextval('s')", "SELECT setval('s', 5)", "SELECT currval('s')",
-        "SELECT pg_get_serial_sequence('t', 'id')", "SELECT 't'::regclass", "SELECT 't_id_seq'::regclass"))
+        "SELECT pg_get_serial_sequence('t', 'id')", "SELECT 't'::regclass", "SELECT 't_id_seq'::regclass",
+        // a view looks its strings up as it is made, so it is not made (fork issue #840)
+        "CREATE VIEW public.late AS SELECT nextval('s') AS n", "CREATE VIEW public.late AS SELECT 't'::regclass AS c"))
       check(wrong, statement, "42P01");
     assertThat(wrong).isEmpty();
     assertThat(value("SELECT to_regclass('t') AS v")).isNull();
@@ -117,6 +120,15 @@ class EmptySearchPathTest extends TestHelper {
     // PostgreSQL prints a relation that the path does not find with its schema
     assertThat(value("SELECT c AS v FROM public.reg")).isEqualTo("public.t");
     run("INSERT INTO public.t (a) VALUES (1)");
+    run("CREATE VIEW public.late AS SELECT nextval('public.s') AS n, 'public.t'::regclass AS c");
+    // pg_get_serial_sequence takes texts, which it looks up as it runs
+    run("CREATE VIEW public.serials AS SELECT pg_get_serial_sequence('t', 'id') AS s");
+    // digits are an OID, not a name
+    run("CREATE VIEW public.numbered AS SELECT '12345'::regclass AS c");
+    // a replica still leaves the leader no name to look up under a path of its own
+    assertThatThrownBy(() -> ((DatabaseInternal) database).getQueryEngine("postgresql")
+        .forwardsToLeader("CREATE VIEW public.other AS SELECT 'public.t'::regclass AS c"))
+        .isInstanceOf(PostgreSQLFeatureNotSupportedException.class);
   }
 
   /** An enum type is of the schema of the tables, a built-in type is not. */

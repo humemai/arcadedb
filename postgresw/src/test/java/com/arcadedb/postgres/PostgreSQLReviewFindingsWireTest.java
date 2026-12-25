@@ -98,6 +98,19 @@ class PostgreSQLReviewFindingsWireTest extends PostgresWireProtocolTestBase {
     return messages.stream().map(WireMessage::type).toList();
   }
 
+  /** Fork issue #840: what a cast to regclass prints is read again, with its schema or without. */
+  @Test
+  void theDefinitionOfAMaterializedViewIsFoundByItsPrintedName() throws Exception {
+    getServerDatabase(0, getDatabaseName()).command("sql", "CREATE DOCUMENT TYPE Source840");
+    getServerDatabase(0, getDatabaseName()).command("sql", "CREATE MATERIALIZED VIEW Mv840 AS SELECT FROM Source840");
+    raw((out, in) -> {
+      query(out, in, "SET search_path TO ''");
+      for (final String argument : List.of("c.oid::regclass", "c.oid::regclass::text"))
+        assertThat(query(out, in, "SELECT pg_catalog.pg_get_viewdef(" + argument
+            + ") FROM pg_catalog.pg_class c WHERE c.relname = 'Mv840'")).as(argument).singleElement().asString().contains("Source840");
+    });
+  }
+
   private static List<String> firstValues(final List<WireMessage> messages) {
     return messages.stream().filter(message -> message.type() == 'D').map(message -> {
       final byte[] body = message.body();
