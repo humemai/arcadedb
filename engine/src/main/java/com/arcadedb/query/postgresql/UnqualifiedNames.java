@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.postgresql;
 
+import com.arcadedb.query.postgresql.ast.AlterOwnerStatement;
 import com.arcadedb.query.postgresql.ast.AlterSequenceStatement;
 import com.arcadedb.query.postgresql.ast.AlterTableStatement;
 import com.arcadedb.query.postgresql.ast.AlterTypeStatement;
@@ -107,7 +108,8 @@ final class UnqualifiedNames {
   static boolean doesNothing(final Statement statement) {
     return statement instanceof DropStatement drop && drop.names().isEmpty()
         || statement instanceof AlterTableStatement alter && alter.skipped()
-        || statement instanceof AlterSequenceStatement sequence && sequence.skipped();
+        || statement instanceof AlterSequenceStatement sequence && sequence.skipped()
+        || statement instanceof AlterOwnerStatement owner && owner.skipped();
   }
 
   private static Statement withoutMissing(final Statement statement) {
@@ -117,7 +119,9 @@ final class UnqualifiedNames {
     if (statement instanceof AlterTableStatement alter && alter.ifExists() && alter.table().size() == 1)
       return new AlterTableStatement(alter.position(), alter.table(), true, alter.actions(), true);
     if (statement instanceof AlterSequenceStatement alter && alter.ifExists() && alter.name().size() == 1)
-      return new AlterSequenceStatement(alter.position(), true, alter.name(), alter.rename(), alter.options(), true);
+      return new AlterSequenceStatement(alter.position(), true, alter.name(), alter.rename(), alter.ownedBy(), alter.options(), true);
+    if (statement instanceof AlterOwnerStatement alter && alter.ifExists() && alter.name().size() == 1)
+      return new AlterOwnerStatement(alter.position(), alter.kind(), true, alter.name(), alter.owner(), true);
     return statement;
   }
 
@@ -175,6 +179,14 @@ final class UnqualifiedNames {
         components(alter, null);
     }
     case AlterSequenceStatement alter -> {
+      if (!alter.ifExists())
+        existing(alter.name());
+      if (!alter.skipped() && alter.ownedBy() != null && alter.ownedBy().size() > 1)
+        existing(alter.ownedBy().subList(0, alter.ownedBy().size() - 1));
+    }
+    case AlterOwnerStatement alter -> {
+      if (alter.kind() == DropStatement.Kind.TYPE && alter.name().size() == 1)
+        throw noObject("type", alter.name());
       if (!alter.ifExists())
         existing(alter.name());
     }

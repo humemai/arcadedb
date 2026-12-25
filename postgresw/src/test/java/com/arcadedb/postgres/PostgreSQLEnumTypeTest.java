@@ -139,7 +139,6 @@ class PostgreSQLEnumTypeTest extends PostgreSQLSideBySideTestBase {
       try (final Connection arcade = arcade("")) {
         refused(arcade, "CREATE TYPE pair AS (a int, b int)", "AS ENUM");
         refused(arcade, "CREATE TYPE shell", "AS ENUM");
-        refused(arcade, "ALTER TYPE x OWNER TO bob", "ADD VALUE");
         refused(arcade, "ALTER TYPE x RENAME TO y", "ADD VALUE");
         assertThat(failures).as(String.join("\n", failures)).isEmpty();
       }

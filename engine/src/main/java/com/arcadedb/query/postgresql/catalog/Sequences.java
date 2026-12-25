@@ -56,13 +56,23 @@ public final class Sequences {
   /** The document type of the counters. The relational view does not show it as a table. */
   public static final String TYPE_NAME = "_postgresql_sequences";
 
+  /**
+   * The custom value of a property that holds the key of the sequence that {@code OWNED BY} gave to its column while no default
+   * reads it (fork issue #828). Once {@code SET DEFAULT nextval(...)} does, the sequence is the counter of the column, as that of
+   * a {@code serial} column, and the default alone says so.
+   */
+  public static final String OWNED_KEY = "postgresql_owned_sequence";
+
   private static final String  KEY       = "key";
   private static final String  LAST      = "last";
   private static final String  MAXIMUM   = "maximum";
   private static final String  NAME      = "name";
+  private static final String  SEQTYPE   = "seqtype";
   private static final String  FUNCTION  = "postgresql_nextval(";
   private static final Pattern DEFAULT   = Pattern.compile("postgresql_nextval\\('([0-9a-f]{32})'\\)");
   private static final int     ATTEMPTS  = 10;
+  /** The largest value of the sequence that became the counter of a column ({@link #toCounter}); the counter of a serial has none. */
+  private static final String  OWN_MAXIMUM = "own_maximum";
 
   /** By database path: held while a counter is read and committed. */
   private static final ConcurrentHashMap<String, ReentrantLock> LOCKS    = new ConcurrentHashMap<>();
@@ -102,20 +112,88 @@ public final class Sequences {
     return key;
   }
 
-  /** The keys of the counters that the defaults of the properties of the type read. */
+  /** The keys of the counters that belong to the columns of the type, which go with it. */
   public static List<String> keysOf(final DocumentType type) {
     final List<String> keys = new ArrayList<>();
-    for (final Property property : type.getProperties()) {
-      final String key = keyOf(property.getDefaultValueDefinition());
-      if (key != null)
-        keys.add(key);
-    }
+    for (final Property property : type.getProperties())
+      keys.addAll(keysOf(property));
     return keys;
+  }
+
+  /** The keys of the counters that belong to the column: that of its default, and that of a sequence it owns. */
+  public static List<String> keysOf(final Property property) {
+    final List<String> keys = new ArrayList<>();
+    final String key = keyOf(property.getDefaultValueDefinition());
+    if (key != null)
+      keys.add(key);
+    if (property.getCustomValue(OWNED_KEY) instanceof String owned)
+      keys.add(owned);
+    return keys;
+  }
+
+  /** The sequence that {@code OWNED BY} gave to the column and no default reads yet, {@code null} when there is none. */
+  public static Named owned(final Database database, final Property property) {
+    return property != null && property.getCustomValue(OWNED_KEY) instanceof String key && exists(database, key)
+        ? Named.of(counter(database, key)) : null;
+  }
+
+  /**
+   * Makes a sequence of its own the counter of a column, the record that {@link #create} makes for a {@code serial} one, which
+   * goes on after the values the sequence has given. Only for a sequence that counts from 1 in steps of 1.
+   *
+   * @return the sequence as it was, for {@link #toNamed}
+   */
+  public static Named toCounter(final Database database, final String key, final String table, final String column,
+      final long maximum) {
+    final Named[] was = new Named[1];
+    committed(database, () -> {
+      final MutableDocument counter = counter(database, key).modify();
+      was[0] = Named.of(counter);
+      Named.FIELDS.forEach(counter::remove);
+      // its type and largest value stay, for a column that is widened and for a default that is dropped
+      counter.set(LAST, was[0].called() ? was[0].last() : was[0].last() - 1).set(MAXIMUM, Math.min(maximum, was[0].maximum()))
+          .set(SEQTYPE, was[0].type()).set(OWN_MAXIMUM, was[0].maximum())
+          .set("table_name", table).set("column_name", column).save();
+    });
+    return was[0];
+  }
+
+  /**
+   * The sequence of its own that {@link #toCounter} made the counter of a column, to give to {@link #toNamed}; {@code null} for the
+   * counter that {@link #create} made.
+   */
+  public static Named converted(final Database database, final String key, final String name) {
+    if (name == null || !exists(database, key))
+      return null;
+    final Document counter = counter(database, key);
+    final String type = counter.getString(SEQTYPE);
+    return type == null ? null : new Named(key, name, type, 1, 1, 1, counter.getLong(OWN_MAXIMUM), false, 1, false);
+  }
+
+  /**
+   * Takes {@link #toCounter} back; a value that was given since is not given again.
+   *
+   * @return the largest value the counter had
+   */
+  public static long toNamed(final Database database, final Named was) {
+    final long[] maximum = new long[1];
+    committed(database, () -> {
+      final MutableDocument counter = counter(database, was.key()).modify();
+      maximum[0] = counter.getLong(MAXIMUM);
+      final long last = counter.getLong(LAST);
+      Named.write(counter, new Named(was.key(), was.name(), was.type(), was.start(), was.increment(), was.minimum(), was.maximum(),
+          was.cycle(), last == 0 ? was.start() : last, last != 0));
+      counter.remove(OWN_MAXIMUM);
+      counter.remove("table_name");
+      counter.remove("column_name");
+      counter.save();
+    });
+    return maximum[0];
   }
 
   /**
    * Sets the largest value that the counter gives, to {@code maximum} when {@code raise} is set and to the smaller of it and the
-   * one the counter has otherwise.
+   * one the counter has otherwise, or that of the sequence that became the counter.
    *
    * @return the largest value the counter had
    */
@@ -124,7 +202,8 @@ public final class Sequences {
     committed(database, () -> {
       final MutableDocument counter = counter(database, key).modify();
       previous[0] = counter.getLong(MAXIMUM);
-      counter.set(MAXIMUM, raise ? maximum : Math.min(maximum, previous[0])).save();
+      final Long own = counter.getLong(OWN_MAXIMUM);
+      counter.set(MAXIMUM, raise ? maximum : Math.min(maximum, own == null ? previous[0] : own)).save();
     });
     return previous[0];
   }
@@ -143,19 +222,27 @@ public final class Sequences {
   }
 
   /**
-   * Sets the last value that the counter gave, committed at once: {@code 0} for {@code RESTART IDENTITY} of {@code TRUNCATE}, and
-   * the value it had when the transaction of that statement does not commit (fork issue #386).
+   * {@code RESTART IDENTITY} of {@code TRUNCATE}, committed at once: the next value is the first one.
    *
-   * @return the last value the counter had given
+   * @return what gives the counter back the value it had, for a transaction that does not commit (fork issue #386)
    */
-  public static long restart(final Database database, final String key, final long last) {
-    final long[] previous = new long[1];
+  public static Runnable restart(final Database database, final String key) {
+    final Object[] before = new Object[2];
     committed(database, () -> {
       final MutableDocument counter = counter(database, key).modify();
-      previous[0] = counter.getLong(LAST);
-      counter.set(LAST, last).save();
+      before[0] = counter.get(LAST);
+      before[1] = counter.get("called");
+      if (counter.getString(NAME) == null)
+        counter.set(LAST, 0L).save();
+      else
+        counter.set(LAST, counter.getLong("start")).set("called", false).save();
     });
-    return previous[0];
+    return () -> committed(database, () -> {
+      final MutableDocument counter = counter(database, key).modify().set(LAST, before[0]);
+      if (before[1] != null)
+        counter.set("called", before[1]);
+      counter.save();
+    });
   }
 
   /**
@@ -225,6 +312,8 @@ public final class Sequences {
    */
   public record Named(String key, String name, String type, long start, long increment, long minimum, long maximum,
                       boolean cycle, long last, boolean called) {
+    /** What the record of a sequence of its own holds and the counter of a column does not. */
+    private static final List<String> FIELDS = List.of(NAME, "seqtype", "start", "increment", "minimum", "cycle", "called");
 
     /** The smallest value of the type of a sequence. */
     public static long lowest(final String type) {

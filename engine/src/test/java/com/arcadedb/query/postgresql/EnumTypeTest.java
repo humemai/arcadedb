@@ -146,6 +146,6 @@ class EnumTypeTest extends TestHelper {
   void theOtherKindsOfCreateTypeAreRefusedWithAWayOut() {
     assertThatThrownBy(() -> command("CREATE TYPE pair AS (a int, b int)")).isInstanceOf(PostgreSQLFeatureNotSupportedException.class)
         .hasMessageContaining("AS ENUM");
-    assertThatThrownBy(() -> command("ALTER TYPE mood OWNER TO bob")).isInstanceOf(PostgreSQLFeatureNotSupportedException.class);
+    assertThatThrownBy(() -> command("ALTER TYPE mood RENAME TO feeling")).isInstanceOf(PostgreSQLFeatureNotSupportedException.class);
   }
 }

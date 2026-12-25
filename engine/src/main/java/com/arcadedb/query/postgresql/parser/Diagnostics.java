@@ -94,7 +94,7 @@ final class Diagnostics {
       Map.entry("unsupportedConstraintOption", "An option of a table constraint (INCLUDE, WITH, DEFERRABLE and the like)"),
       Map.entry("unsupportedDropConcurrently", "DROP INDEX CONCURRENTLY"),
       Map.entry("unsupportedAlterAction",
-          "This action of ALTER TABLE (SET, RESET, OWNER, VALIDATE, ENABLE and the like)"),
+          "This action of ALTER TABLE (SET, RESET, VALIDATE, ENABLE, OWNER TO beside another action and the like)"),
       Map.entry("unsupportedAlterTarget", "ALTER TABLE ALL IN TABLESPACE"),
       Map.entry("unsupportedIndexExpression", "An index on an expression"),
       Map.entry("unsupportedIndexElementOption",
@@ -103,7 +103,7 @@ final class Diagnostics {
       Map.entry("unsupportedParameterNamespace", "An index parameter name with a namespace"),
       Map.entry("unsupportedIndexOption", "This clause of CREATE INDEX (INCLUDE, NULLS NOT DISTINCT or TABLESPACE)"),
       Map.entry("unsupportedSequenceKind", "A temporary or unlogged sequence"),
-      Map.entry("unsupportedSequenceOption", "This option of a sequence (OWNED BY, OWNER TO, SET, LOGGED or UNLOGGED)"),
+      Map.entry("unsupportedSequenceOption", "This option of a sequence (SET, LOGGED, UNLOGGED, or OWNED BY beside another option or in CREATE SEQUENCE)"),
       Map.entry("unsupportedViewKind", "A temporary view"),
       Map.entry("unsupportedViewOption", "A view option (WITH (security_barrier ...) and the like)"),
       Map.entry("unsupportedViewCheckOption", "WITH CHECK OPTION"),
@@ -234,8 +234,8 @@ final class Diagnostics {
       case "unsupportedTableOption", "unsupportedIndexOption", "unsupportedDropConcurrently",
           "unsupportedReferenceOption", "unsupportedParameterNamespace" -> "Leave the clause out";
       case "unsupportedSequenceKind" -> "Create an ordinary sequence: CREATE SEQUENCE name, and drop it when you are done";
-      case "unsupportedSequenceOption" -> "Leave the option out: a sequence is not owned by a column here, and has no owner, schema or"
-          + " logging to set; RENAME TO and the value options (INCREMENT, MINVALUE, MAXVALUE, START, RESTART, CACHE, CYCLE) run";
+      case "unsupportedSequenceOption" -> "Leave the option out: a sequence has no schema or logging to set, and ALTER SEQUENCE name OWNED BY table.column is a"
+          + " statement of its own; RENAME TO and the value options (INCREMENT, MINVALUE, MAXVALUE, START, RESTART, CACHE, CYCLE) run";
       case "unsupportedViewKind" -> "Create an ordinary view: CREATE VIEW name AS SELECT ..., and drop it when you are done";
       case "unsupportedViewOption", "unsupportedViewCheckOption" -> "Leave the option out: a view has no options, and it is read only";
       case "unsupportedExtensionOption" -> "Leave the option out: write CREATE EXTENSION IF NOT EXISTS name";

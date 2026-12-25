@@ -38,6 +38,7 @@ import com.arcadedb.query.postgresql.ast.CreateIndexStatement;
 import com.arcadedb.query.postgresql.ast.AlterTypeStatement;
 import com.arcadedb.query.postgresql.ast.CreateTypeStatement;
 import com.arcadedb.query.postgresql.ast.CreateTableAsStatement;
+import com.arcadedb.query.postgresql.ast.AlterOwnerStatement;
 import com.arcadedb.query.postgresql.ast.AlterSequenceStatement;
 import com.arcadedb.query.postgresql.ast.CreateSequenceStatement;
 import com.arcadedb.query.postgresql.ast.CreateViewStatement;
@@ -88,6 +89,7 @@ import com.arcadedb.query.postgresql.plan.CreateIndexPlan;
 import com.arcadedb.query.postgresql.plan.CreateViewPlan;
 import com.arcadedb.query.postgresql.plan.SequencePlan;
 import com.arcadedb.query.postgresql.plan.EnumTypePlan;
+import com.arcadedb.query.postgresql.plan.AlterOwnerPlan;
 import com.arcadedb.query.postgresql.plan.AlterTablePlan;
 import com.arcadedb.query.postgresql.plan.CreateTableAsPlan;
 import com.arcadedb.query.postgresql.plan.CreateTablePlan;
@@ -353,6 +355,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       case CreateTableAsStatement ignored -> SCHEMA_CHANGE;
       case CreateSequenceStatement ignored -> SCHEMA_CHANGE;
       case AlterSequenceStatement ignored -> SCHEMA_CHANGE;
+      case AlterOwnerStatement ignored -> SCHEMA_CHANGE;
       case CreateTypeStatement ignored -> SCHEMA_CHANGE;
       case AlterTypeStatement ignored -> SCHEMA_CHANGE;
       case AlterTableStatement ignored -> SCHEMA_CHANGE;
@@ -595,7 +598,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
           || statement instanceof CreateViewStatement || statement instanceof CreateTypeStatement
           || statement instanceof AlterTypeStatement || statement instanceof CreateTableAsStatement
           || statement instanceof CreateSequenceStatement || statement instanceof AlterSequenceStatement
-          || statement instanceof AlterTableStatement || statement instanceof DropStatement
+          || statement instanceof AlterOwnerStatement || statement instanceof AlterTableStatement || statement instanceof DropStatement
           || statement instanceof TruncateStatement))
         throw new PostgreSQLEvaluationException("25006", "cannot execute " + statementName(statement)
             + " in a read-only query: run it with command (" + statement.position() + ")");
@@ -653,6 +656,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
           });
         return made;
       }
+      if (statement instanceof AlterOwnerStatement alter)
+        return new AlterOwnerPlan(database, catalog(), alter).execute();
       if (statement instanceof CreateTypeStatement || statement instanceof AlterTypeStatement) {
         // a definition of the schema, which a rollback takes back (fork issue #492)
         final EnumTypePlan plan = new EnumTypePlan(database, catalog());
@@ -1197,6 +1202,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       case CreateTableAsStatement ignored -> "CREATE TABLE AS";
       case CreateSequenceStatement ignored -> "CREATE SEQUENCE";
       case AlterSequenceStatement ignored -> "ALTER SEQUENCE";
+      case AlterOwnerStatement alter -> "ALTER " + alter.kind();
       case CreateTypeStatement ignored -> "CREATE TYPE";
       case AlterTypeStatement ignored -> "ALTER TYPE";
       case AlterTableStatement ignored -> "ALTER TABLE";
@@ -1355,7 +1361,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         || statement instanceof CreateViewStatement || statement instanceof CreateTypeStatement
         || statement instanceof AlterTypeStatement || statement instanceof AlterTableStatement || statement instanceof DropStatement
         || statement instanceof CreateSequenceStatement || statement instanceof AlterSequenceStatement
-        || statement instanceof TruncateStatement || statement instanceof MaintenanceStatement
+        || statement instanceof AlterOwnerStatement || statement instanceof TruncateStatement || statement instanceof MaintenanceStatement
         || statement instanceof DeclareStatement || statement instanceof CloseStatement
         || statement instanceof DiscardSequencesStatement)
       return List.of();

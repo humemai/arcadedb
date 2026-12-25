@@ -58,8 +58,8 @@ public final class TruncatePlan {
   private final Database          database;
   private final RelationalCatalog catalog;
   private final TruncateStatement statement;
-  /** The counters that {@code RESTART IDENTITY} set back, each with the last value it had given. */
-  private final Map<String, Long> restarted = new LinkedHashMap<>();
+  /** The counters that {@code RESTART IDENTITY} set back, each with what gives it its value back. */
+  private final Map<String, Runnable> restarted = new LinkedHashMap<>();
 
   public TruncatePlan(final Database database, final RelationalCatalog catalog, final TruncateStatement statement) {
     this.database = database;
@@ -139,7 +139,7 @@ public final class TruncatePlan {
       for (final String type : tables.keySet())
         for (final String key : Sequences.keysOf(database.getSchema().getType(type)))
           if (!restarted.containsKey(key))
-            restarted.put(key, Sequences.restart(database, key, 0L));
+            restarted.put(key, Sequences.restart(database, key));
     return new PostgreSQLResultSet(List.of(), new PostgreSQLResultSet.Plan(List.of("TRUNCATE TABLE " + String.join(", ",
         shown.values())))).rowless().withAffectedRows(0);
   }
@@ -151,7 +151,7 @@ public final class TruncatePlan {
 
   /** Gives the counters that {@code RESTART IDENTITY} set back the values they had, for a transaction that did not commit. */
   public void restoreCounters() {
-    restarted.forEach((key, last) -> Sequences.restart(database, key, last));
+    restarted.values().forEach(Runnable::run);
   }
 
   /** The table of {@code tables} that a foreign key or an end of a link table of {@code type} refers to, {@code null} for none. */

@@ -2482,8 +2482,11 @@ public class PostgresNetworkExecutor extends Thread {
     // A probe this catalog cannot evaluate is refused like a declined catalog query, not answered with no row: PostgreSQL answers
     // a FROM-less SELECT with exactly one row or an error (issue #10883)
     final PostgresCatalog.Answer probe = PostgresCatalog.resolveProbe(query, database, userName, sessionSettings, catalogParameters);
-    if (probe == PostgresCatalog.DECLINED)
+    if (probe == PostgresCatalog.DECLINED) {
+      if (PostgresQueryLanguages.POSTGRESQL.equals(language) && PostgresCatalog.callsSequenceFunction(query))
+        return null;
       return refuseCatalogQuery(query, parameters, true);
+    }
     if (probe != null)
       return new CatalogAnswer(toResults(probe.rows), probe.columns);
 

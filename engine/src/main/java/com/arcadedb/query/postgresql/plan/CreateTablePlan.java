@@ -182,6 +182,8 @@ public final class CreateTablePlan {
     String                 defaultText;
     /** {@code serial} or identity, {@code null} for any other column */
     Counted                counted;
+    /** the key of the sequence that {@code SET DEFAULT nextval(...)} names, {@code null} for any other default */
+    String                 counter;
 
     Spec(final String name, final SourcePosition position, final Mapped mapped) {
       this.name = name;
@@ -1417,7 +1419,9 @@ public final class CreateTablePlan {
   /** The default of the column that {@code spec} read, on its property; nothing for a column without one. */
   static void setDefault(final Property property, final Spec spec) {
     final Mapped mapped = spec.mapped;
-    if (spec.clock)
+    if (spec.counter != null)
+      property.setDefaultValue(Sequences.defaultDefinition(spec.counter));
+    else if (spec.clock)
       // an expression of the sql language, which reads the clock for each record that another language creates
       property.setDefaultValue(ClockDefault.SCHEMA_DEFAULT);
     else if (spec.randomUuid)

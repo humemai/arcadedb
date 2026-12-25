@@ -1261,6 +1261,23 @@ public class PostgresCatalog {
         "This session probe calls a catalog function, or passes it an argument, that this server does not evaluate");
   }
 
+  /**
+   * Whether the statement calls a function of a sequence by its full name, as {@code pg_dump} writes
+   * {@code SELECT pg_catalog.setval('public.t_id_seq', 3, true)}: the {@code postgresql} language runs it (fork issue #828).
+   */
+  static boolean callsSequenceFunction(final String query) {
+    final List<PostgresCatalogToken> tokens = PostgresCatalogToken.tokenize(query);
+    for (int i = 0; tokens != null && i + 3 < tokens.size(); i++)
+      if (tokens.get(i).isKeyword(PG_CATALOG_SCHEMA) && tokens.get(i + 1).isSymbol(".") && tokens.get(i + 3).isSymbol("("))
+        for (final String function : SEQUENCE_FUNCTIONS)
+          if (tokens.get(i + 2).isKeyword(function))
+            return true;
+    return false;
+  }
+
+  private static final List<String> SEQUENCE_FUNCTIONS = List.of("nextval", "setval", "currval", "lastval",
+      "pg_get_serial_sequence");
+
   /** Whether {@code pg_catalog} or {@code pg_type} is a word of the statement, rather than part of a string literal or a longer name. */
   private static boolean namesCatalogSchema(final List<PostgresCatalogToken> tokens) {
     for (final PostgresCatalogToken token : tokens)
@@ -2761,6 +2778,8 @@ public class PostgresCatalog {
     List<Sequence> sequences() {
       if (sequences == null) {
         final List<Sequence> list = new ArrayList<>();
+        // the table and the number of the column that OWNED BY named, by the key of the sequence (fork issue #828)
+        final Map<Object, int[]> owners = new HashMap<>();
         if (relational)
           for (final DocumentType type : sortedTypes(this)) {
             int attnum = 0;
@@ -2769,13 +2788,20 @@ public class PostgresCatalog {
               final String name = sequenceOf(column.defaultValue());
               if (name != null)
                 list.add(new Sequence(name, sequenceOidOf(name), oidOf(type.getName()), attnum));
+              final Property property = type.getPropertyIfExists(column.name());
+              if (property != null)
+                owners.put(property.getCustomValue(com.arcadedb.query.postgresql.catalog.Sequences.OWNED_KEY),
+                    new int[] { oidOf(type.getName()), attnum });
             }
           }
-        // the sequences that CREATE SEQUENCE made (fork issue #477): in the schema, owned by no column
+        // the sequences that CREATE SEQUENCE made (fork issue #477): in the schema, owned by no column unless
+        // OWNED BY names one
         if (relational)
           for (final com.arcadedb.query.postgresql.catalog.Sequences.Named named
-              : com.arcadedb.query.postgresql.catalog.Sequences.named(database()))
-            list.add(new Sequence(named.name(), sequenceOidOf(named.name()), 0, 0));
+              : com.arcadedb.query.postgresql.catalog.Sequences.named(database())) {
+            final int[] owner = owners.getOrDefault(named.key(), new int[2]);
+            list.add(new Sequence(named.name(), sequenceOidOf(named.name()), owner[0], owner[1]));
+          }
         sequences = list;
       }
       return sequences;

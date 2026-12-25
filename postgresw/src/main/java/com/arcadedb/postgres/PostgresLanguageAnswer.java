@@ -419,6 +419,9 @@ final class PostgresLanguageAnswer {
     // fork issue #491
     if (words.startsWith("CREATE VIEW") || words.startsWith("CREATE OR REPLACE VIEW"))
       return "CREATE VIEW";
+    // fork issue #828
+    if (words.startsWith("ALTER VIEW"))
+      return "ALTER VIEW";
     if (words.startsWith("DROP VIEW"))
       return "DROP VIEW";
     // fork issue #477

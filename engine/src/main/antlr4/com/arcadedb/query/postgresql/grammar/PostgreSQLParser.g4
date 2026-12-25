@@ -65,6 +65,7 @@ stmt
   | createViewStmt SEMI?   # createViewCommand
   | createTypeStmt SEMI?   # createTypeCommand
   | createSequenceStmt SEMI?   # createSequenceCommand
+  | alterOwnerStmt SEMI?   # alterOwnerCommand
   | alterSequenceStmt SEMI?    # alterSequenceCommand
   | alterTypeStmt SEMI?    # alterTypeCommand
   | alterTableStmt SEMI?   # alterTableCommand
@@ -377,6 +378,15 @@ alterTableStmt
   | ALTER TABLE (IF EXISTS)? ONLY? table=qualifiedName actions+=alterTableAction (COMMA actions+=alterTableAction)*
   ;
 
+// a statement of its own (AlterOwnerStmt of gram.y, and AT_ChangeOwner alone), fork issue #828
+alterOwnerStmt
+  : ALTER (kind=TABLE (IF EXISTS)? ONLY? | kind=(VIEW | SEQUENCE) (IF EXISTS)? | kind=TYPE) name=qualifiedName OWNER TO owner=roleSpec
+  ;
+
+roleSpec
+  : colId | CURRENT_ROLE | CURRENT_USER | SESSION_USER
+  ;
+
 // every table of a tablespace
 unsupportedAlterTarget
   : ALL
@@ -500,7 +510,7 @@ createSequenceStmt
   ;
 
 alterSequenceStmt
-  : ALTER SEQUENCE (IF EXISTS)? name=qualifiedName (RENAME TO newName=colId | options+=sequenceOption+)
+  : ALTER SEQUENCE (IF EXISTS)? name=qualifiedName (RENAME TO newName=colId | OWNED BY owner=qualifiedName | options+=sequenceOption+)
   ;
 
 unsupportedSequenceKind

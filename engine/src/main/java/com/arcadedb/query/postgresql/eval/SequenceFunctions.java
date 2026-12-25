@@ -90,6 +90,10 @@ final class SequenceFunctions {
       throw new PostgreSQLUndefinedColumnException(columnName, table.name(),
           table.listedColumns().stream().map(column -> column.name()).toList(), false);
     final RegClass.Sequence sequence = RegClass.sequenceOf(table, columnName);
-    return sequence == null ? null : RelationalCatalog.SCHEMA + "." + RegClass.printed(sequence.name());
+    // one that OWNED BY gave to the column belongs to it before a default reads it (fork issue #828)
+    final Sequences.Named owned = sequence != null ? null
+        : Sequences.owned(catalog.database(), table.documentType().getPolymorphicPropertyIfExists(columnName));
+    final String name = sequence != null ? sequence.name() : owned != null ? owned.name() : null;
+    return name == null ? null : RelationalCatalog.SCHEMA + "." + RegClass.printed(name);
   }
 }
