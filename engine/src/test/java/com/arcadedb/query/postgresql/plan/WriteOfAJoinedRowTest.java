@@ -263,7 +263,12 @@ class WriteOfAJoinedRowTest extends TestHelper {
   /** The take-back waits for the end of the enclosing transaction, so a second run would meet what the first one made. */
   @Test
   void aNestedBlockThatChangedTheSchemaIsNotRunAgain() {
-    final Runnable[][] enclosing = { { () -> rows("BEGIN"), () -> rows("COMMIT") }, { database::begin, database::commit } };
+    // a transaction of Java is refused its commit on top of the change (fork issue #836), a block of BEGIN rolls back
+    final Runnable refused = () -> {
+      assertThatThrownBy(database::commit).hasMessageContaining("nested transaction");
+      database.rollbackAllNested();
+    };
+    final Runnable[][] enclosing = { { () -> rows("BEGIN"), () -> rows("COMMIT") }, { database::begin, refused } };
     for (final Runnable[] outer : enclosing) {
       final AtomicInteger runs = new AtomicInteger();
       onFirstWrite("UPDATE a SET v = v + 1000 WHERE id = ", () -> {

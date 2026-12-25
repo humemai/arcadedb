@@ -1043,7 +1043,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
   @Override
   public void commit() {
-    final Runnable schemaFinish = schemaFinishOfTransaction();
+    final Runnable schemaFinish = schemaFinishOfTransaction(false);
     try {
       commitInReadLock();
     } finally {
@@ -1095,11 +1095,17 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
    *     worker of the asynchronous executor. The last three leave it to a later statement. A worker would wait for a thread that
    *     may be building an index, which waits for this worker, and is refused when it has an index to build itself
    */
-  public Runnable schemaFinishOfTransaction() {
-    final TransactionContext transaction = getTransactionIfExists();
+  public Runnable schemaFinishOfTransaction(final boolean allLevels) {
+    final TransactionContext transaction;
+    if (allLevels) {
+      // all of them end, so what counts is what the outermost one owes, which includes what the ones inside it leave
+      final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContextIfExists(databasePath);
+      transaction = context != null && context.getTransactionDepth() > 0 ? context.getTransactionAt(0) : null;
+    } else
+      transaction = getTransactionIfExists();
     // looked at first: a transaction that changed no schema through the language pays for this lookup only
     final Runnable finish = transaction != null ? PostgreSQLQueryEngine.finishAtEnd(transaction) : null;
-    if (finish == null || getNestedTransactions() != 1 || isLockedByCurrentThread())
+    if (finish == null || !allLevels && getNestedTransactions() != 1 || isLockedByCurrentThread())
       return null;
     final DatabaseAsyncExecutorImpl executor = async;
     return executor != null && executor.isCurrentThreadOneOfMyWorkers() ? null : finish;
@@ -1108,7 +1114,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
   @Override
   public void rollback() {
     stats.txRollbacks.incrementAndGet();
-    final Runnable schemaFinish = schemaFinishOfTransaction();
+    final Runnable schemaFinish = schemaFinishOfTransaction(false);
     try {
       rollbackUncounted();
     } finally {
@@ -1146,7 +1152,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
     stats.txRollbacks.incrementAndGet();
 
-    final Runnable schemaFinish = schemaFinishOfTransaction();
+    final Runnable schemaFinish = schemaFinishOfTransaction(true);
     try {
       rollbackAllNestedInReadLock();
     } finally {
