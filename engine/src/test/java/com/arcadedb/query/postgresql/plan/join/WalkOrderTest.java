@@ -78,6 +78,11 @@ class WalkOrderTest extends TestHelper {
     assertThat(read).as("records read by " + sql).isLessThanOrEqualTo(most);
   }
 
+  /** With 2,000 cities the average is one edge for each of them, and a walk from both ends is short. */
+  private void manyCitiesThatNobodyKnows() {
+    database.transaction(() -> rows("INSERT INTO cities (num) SELECT g FROM generate_series(50, 1999) g"));
+  }
+
   /** The comma lists of the tables in every order. */
   private static List<String> orders(final String... tables) {
     if (tables.length == 1)
@@ -162,8 +167,9 @@ class WalkOrderTest extends TestHelper {
   @Test
   void theNamedVertexFromWhichLessIsReadStarts() {
     graph("");
+    manyCitiesThatNobodyKnows();
     for (final String from : orders("people v", "knows e", "cities c", "near f"))
-      assertReads("SELECT count(*) FROM " + from + JOINED + "f.source_id = c.rid AND v.num = 55 AND c.num = 5", "1", 60);
+      assertReads("SELECT count(*) FROM " + from + JOINED + "f.source_id = c.rid AND v.num = 55 AND c.num = 5", "1", 52);
   }
 
   /** The person has 3,000 edges, and one edge is named too: all edges have one end for a person on the average, so only a count is sure. */
@@ -180,6 +186,44 @@ class WalkOrderTest extends TestHelper {
       assertReads("SELECT sum(c.num) FROM " + from + JOINED + "f.source_id = c.rid AND v.num = 55 AND e.uid = 7", "7", 10);
   }
 
+  /** The index on the kind is not unique and finds 3 edges, while the person has 3,000: the average would be 3 as well. */
+  @Test
+  void aLookupThatFindsAFewEdgesStartsBeforeAVertexWithManyEdges() {
+    graph("");
+    database.command("sql", "CREATE PROPERTY knows.kind STRING");
+    database.command("sql", "CREATE INDEX ON knows (kind) NOTUNIQUE");
+    database.transaction(() -> rows("INSERT INTO knows (source_id, target_id, kind) SELECT v.rid, c.rid, CASE WHEN g < 3 THEN 'x' ELSE 'y' END "
+        + "FROM generate_series(0, 2999) g JOIN people v ON v.num = 55 JOIN cities c ON c.num = g % 50"));
+    for (final String from : orders("people v", "knows e"))
+      assertReads("SELECT count(*) FROM " + from + " WHERE e.source_id = v.rid AND v.num = 55 AND e.kind = 'x'", "3", 10);
+    for (final String from : orders("people v", "knows e", "cities c"))
+      assertReads("SELECT sum(c.num) FROM " + from + JOINED + "v.num = 55 AND e.kind = 'x'", "3", 15);
+  }
+
+  /** A walk reads the edges of each of the people on its own: many of them are joined by a scan of the edges, one is not. */
+  @Test
+  void aLongListOfKeysIsNoStartOfAWalk() {
+    graph("");
+    database.transaction(() -> {
+      rows("INSERT INTO people (num) SELECT g FROM generate_series(2000, 5999) g");
+      rows("INSERT INTO knows (source_id, target_id) SELECT v.rid, c.rid FROM people v JOIN cities c ON c.num = v.num % 50");
+    });
+    final String list = String.join(", ", IntStream.range(0, 3000).mapToObj(String::valueOf).toList());
+    for (final String from : orders("people v", "knows e")) {
+      final String sql = "SELECT count(*) FROM " + from + " WHERE e.source_id = v.rid AND v.num IN (";
+      assertThat(plan(sql + list + ")")).as(from).contains("HASH JOIN").doesNotContain("TRAVERSE");
+      assertThat(rows(sql + list + ")")).containsExactly("5000");
+      assertThat(plan(sql + "1, 2, 3)")).as(from).contains("TRAVERSE");
+      assertReads("SELECT count(*) FROM " + from + " WHERE e.source_id = v.rid AND v.num = 55", "2", 6);
+    }
+  }
+
+  private String plan(final String sql) {
+    try (final ResultSet result = database.query("postgresql", sql)) {
+      return result.getExecutionPlan().orElseThrow().prettyPrint(0, 2);
+    }
+  }
+
   /** 1,000 people are named and one city, which 40 people know. */
   @Test
   void aListOfKeysIsAsManyRowsAsItHasValues() {
@@ -194,6 +238,7 @@ class WalkOrderTest extends TestHelper {
   @Test
   void anExpressionOfTheOuterRowIsTheLookupThatThePlanTakes() {
     graph("");
+    manyCitiesThatNobodyKnows();
     for (final String from : orders("people v", "knows e", "cities c", "near f"))
       for (final String key : new String[] { "5", "q.id - 50", "(q.id - 50)::integer" })
         assertReads("SELECT (SELECT count(*) FROM " + from + JOINED + "f.source_id = c.rid AND v.num = 55 AND c.num = " + key + ") FROM q",

@@ -117,7 +117,7 @@ class JoinOrderTest {
     };
     for (final long edges : new long[] { 2_000, 200_000 }) {
       final List<JoinOrder.Input> inputs = List.of(new JoinOrder.Input(Set.of("v"), 1, 2_000, true), input("e", edges),
-          new JoinOrder.Input(Set.of("c"), 1, 50, true), input("f", 500));
+          new JoinOrder.Input(Set.of("c"), 1, 500, true), input("f", 5_000));
       assertThat(names(inputs, JoinOrder.order(inputs, links, keys)).get(0)).isEqualTo(edges == 2_000 ? "c" : "v");
     }
   }

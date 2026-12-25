@@ -216,6 +216,9 @@ public final class JoinPlanner {
   public record Result(RelationSource source, List<Expression> remaining, List<Evaluable> once, List<Evaluable> constants) {
   }
 
+  private record Narrowed(List<Expression> terms, TableSource source) {
+  }
+
   private record Built(RelationSource source, List<Conjunct> remaining) {
   }
 
@@ -434,6 +437,8 @@ public final class JoinPlanner {
   private RowCounter              tried;
   /** The sources whose rows come from a bound start (fork issue #52), with the term that binds it. */
   private final Map<RelationSource, Expression> boundStarts = new IdentityHashMap<>();
+  /** The access paths that the choice of an order asked for, so that they are not chosen again for the same conditions. */
+  private final Map<Leaf, Narrowed> narrowed = new IdentityHashMap<>();
 
   /**
    * @param capBytes the memory cap of every join, see {@link BuildMemory}
@@ -783,17 +788,15 @@ public final class JoinPlanner {
     int[] order = null;
     // a walk goes on from the left input only, so ( ) around later tables would end it, although the order is the one written
     boolean leftDeep = true;
-    if (movable(inputs, on) && bindAsWritten(on, scope(top))) {
-      // a join of two tables chooses the table to build by itself, but it walks from its left input only
-      final boolean edges = traversalRule && inputs.stream()
-          .anyMatch(input -> input instanceof Leaf leaf && leaf.table != null && leaf.table.table().kind() == Table.Kind.EDGE);
-      if (inputs.size() >= 3 || edges) {
-        final List<Reach> reaches = inputs.stream().map(input -> reach(input, ownTerms(input, terms))).toList();
-        final BitSet starts = edges ? walkStarts(top, inputs, reaches, terms) : new BitSet();
-        if (inputs.size() >= 3 || !starts.isEmpty())
-          order = chooseOrder(top, inputs, reaches, terms, starts);
-        leftDeep = starts.isEmpty() || isLeftDeep(top);
-      }
+    // a join of two tables chooses the table to build by itself, but it walks from its left input only
+    final boolean edges = traversalRule && inputs.stream()
+        .anyMatch(input -> input instanceof Leaf leaf && leaf.table != null && leaf.table.table().kind() == Table.Kind.EDGE);
+    if ((inputs.size() >= 3 || edges) && movable(inputs, on) && bindAsWritten(on, scope(top))) {
+      final List<Reach> reaches = inputs.stream().map(input -> reach(input, ownTerms(input, terms))).toList();
+      final BitSet starts = edges ? walkStarts(top, inputs, reaches, terms) : new BitSet();
+      if (inputs.size() >= 3 || !starts.isEmpty())
+        order = chooseOrder(top, inputs, reaches, terms, starts);
+      leftDeep = starts.isEmpty() || isLeftDeep(top);
     }
     if (order == null || leftDeep && JoinOrder.identity(order)) {
       if (same)
@@ -850,6 +853,7 @@ public final class JoinPlanner {
     if (own.isEmpty() || !(input instanceof Leaf leaf) || leaf.table == null)
       return new Reach(false, -1L, 0L);
     final TableSource source = tables.narrow(leaf.table, own, compiler(leaf));
+    narrowed.put(leaf, new Narrowed(own, source));
     final long rows = source.access() == TableSource.Access.ID ? 1L : source.lookupRows(MAX_COUNTED_ROWS);
     final Expression key = boundKey(leaf, own);
     return new Reach(source.access() != TableSource.Access.SCAN, rows < MAX_COUNTED_ROWS ? rows : -1L,
@@ -1181,7 +1185,9 @@ public final class JoinPlanner {
     final List<Expression> terms = new ArrayList<>();
     for (final Conjunct term : pushed)
       terms.add(term.expression());
-    final RelationSource source = filtered(leaf, tables.narrow(leaf.table, terms, compiler(leaf)), pushed);
+    final Narrowed known = narrowed.get(leaf);
+    final RelationSource source = filtered(leaf, known != null && known.terms().equals(terms) ? known.source()
+        : tables.narrow(leaf.table, terms, compiler(leaf)), pushed);
     if (traversalRule) {
       final Expression key = boundKey(leaf, terms);
       if (key != null)
