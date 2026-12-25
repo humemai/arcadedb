@@ -1379,7 +1379,7 @@ public final class JoinPlanner {
 
     final long leftRows = estimate(left);
     final long rightRows = estimate(right);
-    final JoinSupport support = support(join, candidates);
+    final JoinSupport found = support(join, candidates);
     final boolean inner = join.type == TableReference.JoinType.INNER;
     // an index nested loop and a walk read the right input for each left row: only a join that keeps no unmatched right row
     final boolean probesRight = join.type == TableReference.JoinType.INNER || join.type == TableReference.JoinType.LEFT;
@@ -1417,6 +1417,9 @@ public final class JoinPlanner {
         };
       walkShape |= traversalRule && probesRight && readsFarEnd(join, right, candidates);
     }
+    // support() knows an index of one column; a lookup by the first columns of an index is one too
+    final JoinSupport support = probe != null && !found.supported() ? new JoinSupport(JoinSupport.Kind.INDEX,
+        "the index of " + probe.table().table().name() + " that the join reads it by") : found;
     final Located followed = strategy == JoinSource.Strategy.INDEX_NESTED_LOOP ? edgeEnd(join, candidates.get(probe.key())) : null;
     // an end that refers to a key is followed only when the join reads the record the walk kept: a join on its value is a join
     final boolean farEnd = followed != null && start != null
@@ -1499,7 +1502,7 @@ public final class JoinPlanner {
         join.fields().size());
     final JoinSource source = new JoinSource(strategy, join.type, left, right, keys, residual, buildLeft, probe, traversal, capBytes,
         () -> header.get() + " [" + describe(support) + "]" + reason.get(), rightLines, support,
-        warns(join, support) ? warningOf(join, condition.get()) : null, estimated, hidden, merges,
+        warns(join, support) ? warningOf(join, condition.get(), strategy) : null, estimated, hidden, merges,
         keyMayChange ? null : parameters.temporaryFiles(), tried, tables.workers()).withOutputs(join.outputs())
         .withVolatile(matching.stream().anyMatch(term -> ReadTwice.callsVolatile(term.expression()))
             // a lookup or a walk tests the condition on the right side for each left row
@@ -2020,13 +2023,16 @@ public final class JoinPlanner {
    * the engine writes it to the log once per statement. When edge types with declared endpoints connect the two sides the
    * sentence names them, otherwise it says that none does and that a relationship may be missing.
    */
-  private String warningOf(final JoinNode join, final String condition) {
+  private String warningOf(final JoinNode join, final String condition, final JoinSource.Strategy strategy) {
     final Set<String> leftTables = join.left.tables();
     final Set<String> rightTables = join.right.tables();
     final String left = String.join(", ", leftTables);
     final String right = String.join(", ", rightTables);
     final StringBuilder text = new StringBuilder("The join of ").append(left).append(" and ").append(right).append(" on ")
-        .append(condition).append(" has no edge, LINK or index behind it, so every pair of rows is compared.");
+        .append(condition).append(" has no edge, LINK or index behind it, so ")
+        // only a join without an equality has nothing to find the matching rows by
+        .append(strategy == JoinSource.Strategy.NESTED_LOOP ? "every pair of rows is compared."
+            : "it reads the rows of both sides and matches them by a hash of the key.");
     final List<String> edges = connectingEdgeTypes(leftTables, rightTables);
     if (edges.isEmpty())
       text.append(" No edge type connects ").append(left).append(" and ").append(right)

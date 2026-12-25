@@ -172,6 +172,18 @@ class JoinWarningTest extends TestHelper {
     assertThat(logger.warnings.get(0).split("The join of ", -1)).hasSize(3);
   }
 
+  /** Only a join without an equality compares every pair of rows: a hash join does not (fork issue 923). */
+  @Test
+  void theSentenceSaysWhatTheJoinDoes() {
+    final List<String> hashed = explain(UNSUPPORTED);
+    assertThat(hashed.get(0)).startsWith("HASH JOIN");
+    assertThat(hashed.getLast()).contains("so it reads the rows of both sides and matches them by a hash of the key")
+        .doesNotContain("every pair");
+    final List<String> nested = explain("SELECT p.name, o.oid FROM orders o JOIN person p ON o.pid < p.pid");
+    assertThat(nested.get(0)).startsWith("NESTED LOOP");
+    assertThat(nested.getLast()).contains("so every pair of rows is compared");
+  }
+
   // ---- what logs nothing ----
 
   @Test

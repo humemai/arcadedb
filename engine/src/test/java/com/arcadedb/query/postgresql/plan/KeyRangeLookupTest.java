@@ -141,7 +141,7 @@ class KeyRangeLookupTest extends TestHelper {
     final String plan = plan(STOCK_LEVEL.formatted(""), 1, 1, 301, 281, 1, 50);
     assertThat(plan).contains("INDEX NESTED LOOP INNER ON (s_i_id = ol_i_id) (probe stock by s_w_id, s_i_id)")
         .contains("FETCH FROM INDEX stock[s_w_id, s_i_id] (s_w_id = key, s_i_id = key) for each left row")
-        .contains("ol_o_id in a range");
+        .contains("ol_o_id in a range").doesNotContain("WARNING");
     // with a condition of the join, a left join, and a value of the lookup that no row has
     final String left = "SELECT ol_o_id, ol_number, s_quantity FROM order_line%1$s LEFT JOIN stock%1$s ON s_w_id = $1 AND s_i_id = ol_i_id "
         + "WHERE ol_w_id = 1 AND ol_d_id = 1 AND ol_o_id = 3 ORDER BY 1, 2";
@@ -163,7 +163,9 @@ class KeyRangeLookupTest extends TestHelper {
   /** A left side that is not small reads the looked up side once. */
   @Test
   void aLargeOtherSideReadsTheLookupOnce() {
-    assertThat(plan(STOCK_LEVEL.formatted(""), 1, 1, 301, 1, 1, 50)).contains("HASH JOIN");
+    assertThat(plan(STOCK_LEVEL.formatted(""), 1, 1, 301, 1, 1, 50)).contains("HASH JOIN")
+        // a hash join does not compare every pair of rows, and its warning does not say so
+        .doesNotContain("every pair");
   }
 
   private long recordsRead() {
