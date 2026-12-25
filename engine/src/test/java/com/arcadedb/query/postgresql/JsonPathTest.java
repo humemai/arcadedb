@@ -225,7 +225,8 @@ class JsonPathTest extends TestHelper {
 
   @Test
   void arithmeticAndExpressionSubscriptsAreRefusedWithAHint() {
-    for (final String path : new String[] { "-$", "+$", "-(3 + 1 % $)", "$.a + 1", "$[last ? (@.type() == \"string\")]" }) {
+    for (final String path : new String[] { "1 - $", "-(3 + 1 % $)", "$.a + 1", "-$.a * 2", "$[0 + 1]", "$[last - $]", "$[last - 1 - 1]",
+        "$[last ? (@.type() == \"string\")]" }) {
       final String answer = refusal("SELECT jsonb_path_query('[1,2,3]', '" + path + "')");
       assertThat(answer).as(path).startsWith("0A000 ").contains("is not supported by the postgresql language").contains("Hint: ");
     }
@@ -239,5 +240,162 @@ class JsonPathTest extends TestHelper {
     assertThat(refusal("SELECT '0755'::jsonpath")).startsWith("42601 trailing junk after numeric literal at or near ");
     assertThat(rows("SELECT jsonb_path_query('0.5', '$ ? (@ == 0.5)')")).containsExactly("0.5");
     assertThat(rows("SELECT jsonb_path_exists('[0, 10]', '$[*] ? (@ == 10)')")).containsExactly("true");
+  }
+
+  /** The forms of fork issue #823, alone and together: PostgreSQL 18.7's text and items, or its error, in lax and in strict mode. */
+  @Test
+  void bracketsSubscriptsAndSignsAnswerAsPostgreSQL() {
+    final String object = "{\"a\": 1, \"b\": \"a\"}";
+    final String array = "[1,2,3]";
+    final String mixed = "[0,\"a\",{\"a\":0},[1,2]]";
+    final String[][] cases = {
+        { "($).a", "$.\"a\"", object, "[1]", "[1]" },
+        { "($.a).b", "$.\"a\".\"b\"", object, "[]", "2203A jsonpath member accessor can only be applied to an object" },
+        { "(1).a", "(1).\"a\"", object, "[]", "2203A jsonpath member accessor can only be applied to an object" },
+        { "\"a\".b", "\"a\".\"b\"", object, "[]", "2203A jsonpath member accessor can only be applied to an object" },
+        { "\"a\"[*]", "\"a\"[*]", object, "[\"a\"]", "22039 jsonpath wildcard array accessor can only be applied to an array" },
+        { "$[1.5]", "$[1.5]", array, "[2]", "[2]" },
+        { "$[-1]", "$[-1]", array, "[]", "22033 jsonpath array subscript is out of bounds" },
+        { "$[-0.5]", "$[-0.5]", array, "[1]", "[1]" },
+        { "$[+1]", "$[1]", array, "[2]", "[2]" },
+        { "$[last - 1.5]", "$[last - 1.5]", array, "[1]", "[1]" },
+        { "$[last - -1]", "$[last - -1]", array, "[]", "22033 jsonpath array subscript is out of bounds" },
+        { "$[-last]", "$[-last]", array, "[]", "22033 jsonpath array subscript is out of bounds" },
+        { "$[-2147483649]", "$[-2147483649]", array, "22033 jsonpath array subscript is out of integer range",
+            "22033 jsonpath array subscript is out of integer range" },
+        { "$[$[0]]", "$[$[0]]", array, "[2]", "[2]" },
+        { "$[$[*]]", "$[$[*]]", array, "22033 jsonpath array subscript is not a single numeric value",
+            "22033 jsonpath array subscript is not a single numeric value" },
+        { "$[$[$[0]]]", "$[$[$[0]]]", array, "[3]", "[3]" },
+        { "$[\"a\".b]", "$[\"a\".\"b\"]", array, "22033 jsonpath array subscript is not a single numeric value",
+            "2203A jsonpath member accessor can only be applied to an object" },
+        { "$[last ? (last > 0)]", "$[last?(last > 0)]", array, "[3]", "[3]" },
+        { "$[*] ? ($[@] == 1)", "$[*]?($[@] == 1)", array, "[]", "[]" },
+        { "$[*] ? (@[last] == 1)", "$[*]?(@[last] == 1)", mixed, "[1]", "[]" },
+        { "+1", "1", object, "[1]", "[1]" },
+        { "- 1", "-1", object, "[-1]", "[-1]" },
+        { "-(-1)", "1", object, "[1]", "[1]" },
+        { "(-1).a", "(-1).\"a\"", object, "[]", "2203A jsonpath member accessor can only be applied to an object" },
+        { "-$.a", "(-$.\"a\")", object, "[-1]", "[-1]" },
+        { "-+$.a", "(-(+$.\"a\"))", object, "[-1]", "[-1]" },
+        { "(-$.a).b", "(-$.\"a\").\"b\"", object, "[]", "2203A jsonpath member accessor can only be applied to an object" },
+        { "-$.b", "(-$.\"b\")", object, "2203B operand of unary jsonpath operator - is not a numeric value",
+            "2203B operand of unary jsonpath operator - is not a numeric value" },
+        { "-$", "(-$)", array, "[-1, -2, -3]", "2203B operand of unary jsonpath operator - is not a numeric value" },
+        { "-$", "(-$)", mixed, "2203B operand of unary jsonpath operator - is not a numeric value",
+            "2203B operand of unary jsonpath operator - is not a numeric value" },
+        { "+$[*]", "(+$[*])", mixed, "2203B operand of unary jsonpath operator + is not a numeric value",
+            "2203B operand of unary jsonpath operator + is not a numeric value" },
+        { "(-$[*]) ? (@ < 0)", "(-$[*])?(@ < 0)", array, "[-1, -2, -3]", "[-1, -2, -3]" },
+        { "$[-$[0]]", "$[-$[0]]", mixed, "[0]", "[0]" },
+        { "$[*] ? (-@ == -1)", "$[*]?(-@ == -1)", array, "[1]", "[1]" },
+        { "$ ? (-@.a == -1 || @.b == 2)", "$?(-@.\"a\" == -1 || @.\"b\" == 2)", object, "[{\"a\": 1, \"b\": \"a\"}]",
+            "[{\"a\": 1, \"b\": \"a\"}]" },
+        { "-$.a.b[0,1] ? (@ > -1).c", "(-$.\"a\".\"b\"[0,1]?(@ > -1).\"c\")", object, "[]",
+            "2203A jsonpath member accessor can only be applied to an object" },
+        { "($.a > 0) ? (@ == true)", "($.\"a\" > 0)?(@ == true)", object, "[true]", "[true]" },
+        { "(-$.a == -1).b", "(-$.\"a\" == -1).\"b\"", object, "[]", "2203A jsonpath member accessor can only be applied to an object" },
+        { "($) ? (@.a == 1)", "$?(@.\"a\" == 1)", object, "[{\"a\": 1, \"b\": \"a\"}]", "[{\"a\": 1, \"b\": \"a\"}]" },
+    };
+    for (final String[] c : cases) {
+      assertThat(rows("SELECT '" + c[0] + "'::jsonpath::text")).as(c[0]).containsExactly(c[1]);
+      for (int strict = 0; strict < 2; strict++)
+        // the text of a value reads back as the same path
+        for (final String path : new String[] { c[0], c[1] }) {
+          final String text = (strict == 1 ? "strict " : "") + path;
+          final String call = "SELECT jsonb_path_query_array('" + c[2] + "', '" + text + "')::text AS v";
+          if (c[3 + strict].startsWith("2"))
+            assertThat(refusal(call)).as(text).isEqualTo(c[3 + strict]);
+          else
+            assertThat(rows(call)).as(text).containsExactly(c[3 + strict]);
+        }
+    }
+  }
+
+  /** PostgreSQL's text of these is another path or none ({@code $?(-@."a" < 1)}), so the brackets stay. */
+  @Test
+  void anOperatorBeforeAnAccessorKeepsItsBrackets() {
+    for (final String[] c : new String[][] { { "$ ? ((-@).a < 1)", "$?((-@).\"a\" < 1)" }, { "$[(-$).a]", "$[(-$).\"a\"]" },
+        { "(!($ == 1)).a", "(!($ == 1)).\"a\"" }, { "(exists($)).a", "(exists ($)).\"a\"" } }) {
+      assertThat(rows("SELECT '" + c[0] + "'::jsonpath::text")).containsExactly(c[1]);
+      assertThat(rows("SELECT '" + c[1] + "'::jsonpath::text")).containsExactly(c[1]);
+    }
+    assertThat(rows("SELECT jsonb_path_query_array('{\"a\": 1}', '$ ? ((-@).a < 1)'::jsonpath)::text")).containsExactly("[]");
+  }
+
+  /** What was found before an error counts: a silent call gives it, and {@code exists} in lax mode has its answer. */
+  @Test
+  void theItemsBeforeAnError() {
+    assertThat(rows("SELECT jsonb_path_query_array('[1]', 'strict $[0, -1]', '{}', true)::text")).containsExactly("[1]");
+    assertThat(rows("SELECT jsonb_path_query_array('[1]', '$[0, 1e100]', '{}', true)::text")).containsExactly("[1]");
+    assertThat(rows("SELECT jsonb_path_query_array('[1,\"a\"]', '(-$[*]) ? (@ < 0)', '{}', true)::text")).containsExactly("[-1]");
+    assertThat(rows("SELECT jsonb_path_exists('[1]', '$[0, 1e100]')")).containsExactly("true");
+    assertThat(refusal("SELECT jsonb_path_exists('[1]', 'strict $[0, 1e100]')"))
+        .isEqualTo("22033 jsonpath array subscript is out of integer range");
+    assertThat(rows("SELECT jsonb_path_exists('[\"a\"]', '-$[*]')")).containsExactly("false");
+    assertThat(rows("SELECT jsonb_path_exists('[\"a\",1]', '-$[*]')")).containsExactly("true");
+  }
+
+  @Test
+  void whatPostgreSQLRefusesInTheseFormsIsASyntaxError() {
+    for (final String path : new String[] { "1.a", "1a", "1e1a", "($)a", "()", "+", "-", "$[]", "$[-]", "$[1,]", "last", "$ ? (last > 0)",
+        "$ ? (@ starts with \"a\".b)", "$ ? (@ starts with -1)", "$ ? (@ starts with 1)",
+        "$ ? (@ starts with (\"a\"))", "$ ? (@ starts with (\"a\").b)", "$ ? (@ starts with $x.a)", "!$", "!!($ == 1)", "!-exists($)", "($ == 1) == true", "-($ == 1)", "-exists($)", "$[@]" })
+      assertThat(refusal("SELECT '" + path + "'::jsonpath")).as(path).startsWith("42601 ");
+  }
+
+  /** Reading and running a path take some of the stack for each level, so too many are refused; the length of a chain is no level. */
+  @Test
+  void aDeepPathIsRefusedAndALongOneRuns() {
+    for (final String[] nested : new String[][] { { "-", "$", "" }, { "- ", "$", "" }, { "-(", "$", ")" },
+        { "$[", "0", "]" }, { "$[(0)[", "0", "]]" }, { "(0)[", "0", "]" }, { "$ ? ((0)[", "0", "] == 0)" },
+        { "$ ? (@ == ", "1", ")" }, { "!(", "1 == 1", ")" }, { "$ ? (exists(", "@", "))" } }) {
+      assertThat(refusal("SELECT '" + nested[0].repeat(100_000) + nested[1] + nested[2].repeat(100_000) + "'::jsonpath")).as(nested[0])
+          .startsWith("54001 stack depth limit exceeded: the jsonpath is nested too deeply");
+      final String fine = nested[0].repeat(80) + nested[1] + nested[2].repeat(80);
+      assertThat(rows("SELECT jsonb_path_query_array('0', '" + fine + "') IS NULL")).as(nested[0]).containsExactly("false");
+    }
+    for (final String operator : new String[] { " && ", " || " })
+      assertThat(rows("SELECT jsonb_path_match('1', '1 == 1" + (operator + "1 == 1").repeat(50_000) + "')")).containsExactly("true");
+    assertThat(rows("SELECT '" + "(".repeat(100_000) + "$" + ")".repeat(100_000) + "'::jsonpath::text")).containsExactly("$");
+    // signs, brackets, and accessors of different levels add up
+    final StringBuilder signs = new StringBuilder();
+    for (int level = 1; level < 250; level++)
+      signs.append("-".repeat(250 - level)).append('(');
+    assertThat(refusal("SELECT jsonb_path_query('1', '" + signs + "$" + ")".repeat(249) + "')")).startsWith("54001 ");
+    assertThat(refusal("SELECT jsonb_path_query('1', '" + "(".repeat(5_000) + "-$ == 1" + ").a == 1".repeat(5_000) + "')"))
+        .startsWith("54001 ");
+    assertThat(rows("SELECT jsonb_path_query_array('1', '" + "-".repeat(100_001) + "1')::text")).containsExactly("[-1]");
+  }
+
+  /** The text of a value has a bracket for each condition of a chain and for each sign, and is read again whatever its length. */
+  @Test
+  void theTextOfALongPathIsReadAgain() {
+    database.command("postgresql", "CREATE TABLE paths (id int, path jsonpath)").close();
+    int id = 0;
+    for (final String path : new String[] { "1 == 1" + " && 1 == 1".repeat(3_000), "1 == 2" + " || 1 == 2".repeat(3_000) + " || 1 == 1",
+        "$ ? (@ == 1" + " && @ == 1".repeat(3_000) + ") == 1", "-".repeat(240) + "$ == 1", "$[" + "-".repeat(240) + "0] == 1" }) {
+      final String label = path.substring(0, 12);
+      final int row = id++;
+      assertThat(rows("SELECT jsonb_path_match('1', '" + path + "'::jsonpath)")).as(label).containsExactly("true");
+      database.transaction(() -> database.command("postgresql", "INSERT INTO paths VALUES (" + row + ", '" + path + "')").close());
+      assertThat(rows("SELECT jsonb_path_match('1', path) FROM paths WHERE id = " + row)).as(label).containsExactly("true");
+      final String text = rows("SELECT path FROM paths WHERE id = " + row).get(0);
+      assertThat(rows("SELECT '" + text + "'::jsonpath::text")).as(label).containsExactly(text);
+    }
+  }
+
+  /** An error in an inner subscript that a condition catches leaves {@code last} of the outer one as it was. */
+  @Test
+  void lastIsThatOfItsOwnArrayAfterAnError() {
+    assertThat(rows("SELECT jsonb_path_query('{\"a\": [10,20,30], \"b\": [1]}',"
+        + " 'strict $.a[last ? ($.b[$.x] == 0 || last == 2)]')")).containsExactly("30");
+  }
+
+  @Test
+  void notTakesExistsWithoutBrackets() {
+    assertThat(rows("SELECT '$[*] ? (!exists(@.a) && ! exists (@.b))'::jsonpath::text"))
+        .containsExactly("$[*]?(!(exists (@.\"a\")) && !(exists (@.\"b\")))");
+    assertThat(rows("SELECT jsonb_path_query('[{\"a\": 1}, {}]', '$[*] ? (!exists(@.a))')")).containsExactly("{}");
   }
 }
