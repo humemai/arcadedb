@@ -30,21 +30,22 @@ import java.util.Map;
  * What a property declares, so that it can be made again, under its name or another one: {@code DROP COLUMN} that is taken back
  * and {@code RENAME COLUMN} (fork issue #230).
  */
-record PropertySnapshot(Type type, String ofType, boolean mandatory, boolean notNull, boolean readOnly, Object defaultDefinition,
-    String min, String max, String regexp, Map<String, Object> custom) {
+record PropertySnapshot(Type type, String ofType, boolean mandatory, boolean notNull, boolean readOnly, boolean hidden,
+    boolean external, String compression, Object defaultDefinition, String min, String max, String regexp, Map<String, Object> custom) {
 
   static PropertySnapshot of(final Property property) {
     final Map<String, Object> custom = new LinkedHashMap<>();
     for (final String key : property.getCustomKeys())
       custom.put(key, property.getCustomValue(key));
     return new PropertySnapshot(property.getType(), property.getOfType(), property.isMandatory(), property.isNotNull(),
-        property.isReadonly(), property.getDefaultValueDefinition(), property.getMin(), property.getMax(), property.getRegexp(),
-        custom);
+        property.isReadonly(), property.isHidden(), property.isExternal(), property.getCompression(),
+        property.getDefaultValueDefinition(), property.getMin(), property.getMax(), property.getRegexp(), custom);
   }
 
   /** The same property that a record may lack, which is how it is while the records get their values. */
   PropertySnapshot withoutNotNull() {
-    return new PropertySnapshot(type, ofType, false, false, readOnly, defaultDefinition, min, max, regexp, custom);
+    return new PropertySnapshot(type, ofType, false, false, readOnly, hidden, external, compression, defaultDefinition, min, max,
+        regexp, custom);
   }
 
   /**
@@ -53,15 +54,37 @@ record PropertySnapshot(Type type, String ofType, boolean mandatory, boolean not
    */
   void restore(final DocumentType declaring, final String name) {
     if (declaring instanceof LocalDocumentType local)
-      local.putBack(() -> create(declaring, name));
+      local.putBack(() -> restoreIn(declaring, name));
+    else
+      restoreIn(declaring, name);
+  }
+
+  private void restoreIn(final DocumentType declaring, final String name) {
+    // a first try that failed on the way may have made it already
+    final Property there = declaring.getPropertyIfExists(name);
+    if (there != null && there.getType() == type)
+      declare(there);
     else
       create(declaring, name);
   }
 
+  /** Gives {@code property} the settings of {@code sql} that this language has no word for (fork issue #865). */
+  void storeAlike(final Property property) {
+    if (hidden)
+      property.setHidden(true);
+    if (external)
+      property.setExternal(true);
+    property.setCompression(compression);
+  }
+
   /** Makes the property on the type. */
   void create(final DocumentType declaring, final String name) {
-    final Property property = ofType == null ? declaring.createProperty(name, type) : declaring.createProperty(name, type, ofType);
+    declare(ofType == null ? declaring.createProperty(name, type) : declaring.createProperty(name, type, ofType));
+  }
+
+  private void declare(final Property property) {
     custom.forEach(property::setCustomValue);
+    storeAlike(property);
     if (min != null)
       property.setMin(min);
     if (max != null)

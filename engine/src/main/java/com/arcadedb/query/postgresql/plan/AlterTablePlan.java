@@ -578,6 +578,7 @@ public final class AlterTablePlan {
       spec.notNull = false;
       final Property made = declarations.createProperty(database.getSchema().getType(typeName), spec);
       undo.push(() -> database.getSchema().getType(typeName).dropProperty(property));
+      each.before().storeAlike(made);
       made.setCustomValue(Sequences.OWNED_KEY, each.before().custom().get(Sequences.OWNED_KEY));
       made.setCustomValue(Sequences.IDENTITY_NAME_KEY, each.before().custom().get(Sequences.IDENTITY_NAME_KEY));
       Comments.setColumn(made, Comments.ofProperty(each.before().custom()));
