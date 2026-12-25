@@ -80,7 +80,8 @@ import java.util.function.Predicate;
  * <p>A term mentions the relations of every column it reads, in a subquery too: {@code a.x IN (SELECT d.y FROM d WHERE d.k = b.g)}
  * mentions {@code a} and {@code b}.
  *
- * <p>A term that mentions no relation ({@code WHERE false}) is placed with the left input, which is valid for both join types.
+ * <p>A term that mentions no relation ({@code WHERE false}) is placed with the left input, which is valid for both join types. Of
+ * those, the planner takes the ones that are no constants out before, as they are tested once ({@code OneTimeFilter}).
  * A comma list ({@code FROM a, b}) is a chain of {@code INNER} joins with no {@code ON} term, so the {@code WHERE} terms that
  * mention both sides become its match condition, which is what PostgreSQL does with them.
  */
@@ -391,16 +392,26 @@ public final class Pushdown {
     for (final T term : terms) {
       final Expression expression = expressionOf.apply(term);
       // of two terms of one cost, the one without a subquery can be tested by the threads of a scan
-      cost.put(term, 2 * cost(expression, readsRow) + (ReadTwice.hasSubquery(expression) ? 1 : 0));
+      cost.put(term, 2 * cost(expression, readsRow, SUBQUERY_COST) + (ReadTwice.hasSubquery(expression) ? 1 : 0));
     }
     return terms.stream().sorted(Comparator.comparingInt(cost::get)).toList();
   }
 
+  /**
+   * {@link #inOrderOfCost} for terms that are tested once in a statement without {@code FROM}, which PostgreSQL sorts: a subquery
+   * that runs once is a value by then, also an {@code EXISTS}, and terms of one cost stay as they come.
+   */
+  public static <T> List<T> inOrderOfCostOnce(final List<T> terms, final Function<T, Expression> expressionOf) {
+    return terms.stream().sorted(Comparator.comparingInt(term -> cost(expressionOf.apply(term), subquery -> false, 0))).toList();
+  }
+
   /** The operators, functions, and casts of an expression. A subquery that reads the row costs more than all of them, and one that does not runs once. */
-  private static int cost(final Expression expression, final Predicate<Expression.ScalarSubquery> readsRow) {
+  private static int cost(final Expression expression, final Predicate<Expression.ScalarSubquery> readsRow, final int exists) {
     if (expression instanceof Expression.ScalarSubquery subquery)
       return readsRow.test(subquery) ? SUBQUERY_COST : 0;
-    if (expression instanceof Expression.Exists || expression instanceof Expression.InSubquery)
+    if (expression instanceof Expression.Exists)
+      return exists;
+    if (expression instanceof Expression.InSubquery)
       return SUBQUERY_COST;
     // a constant is computed once
     if (JoinPlanner.fixed(expression))
@@ -418,7 +429,7 @@ public final class Pushdown {
       default -> 0;
     };
     for (final Expression child : ExpressionCompiler.children(expression))
-      cost = Math.min(SUBQUERY_COST, cost + cost(child, readsRow));
+      cost = Math.min(SUBQUERY_COST, cost + cost(child, readsRow, exists));
     return cost;
   }
 

@@ -74,8 +74,11 @@ class OneTableConditionsTest extends TestHelper {
     run("CREATE SEQUENCE s");
     for (final String where : List.of("lower(current_schema()) = 'other' AND 10 / x = 1",
         "10 / x = 1 AND lower(current_schema()) = 'other'",
-        "CAST(current_schema() AS integer) + 1 > 0 AND current_schema() = 'other'", "current_setting('no.such') = 'x' AND 1 = 0"))
+        "current_schema() = 'other' AND CAST(current_schema() AS integer) + 1 > 0", "current_setting('no.such') = 'x' AND 1 = 0"))
       assertThat(column("SELECT id FROM a WHERE " + where)).as(where).isEmpty();
+    // PostgreSQL tests the terms that read no column as they are written, whatever they cost (fork issue #797)
+    assertThatThrownBy(() -> column("SELECT id FROM a WHERE CAST(current_schema() AS integer) + 1 > 0 AND current_schema() = 'other'"))
+        .hasMessageContaining("invalid input syntax");
     // PostgreSQL asks for the setting before it reads a row
     assertThatThrownBy(() -> column("SELECT id FROM a WHERE id < 0 AND current_setting('no.such') = 'x'")).hasMessageContaining("current_setting");
     // currval has no value before nextval ran

@@ -204,8 +204,12 @@ public final class JoinPlanner {
    * @param source    the rows of the joined tables, with the terms that could be placed below the joins already applied
    * @param remaining the {@code WHERE} terms that PostgreSQL's rules keep above the joins, and each {@code EXISTS} that is better tested
    *                  there: the caller applies them to the rows of {@code source}
+   * @param once      the terms of {@code WHERE} and of the {@code ON} of inner joins that read no relation: the caller tests them
+   *                  once, before it reads a row
+   *                  Each is compiled where the statement writes it: a column of a query around can have the name of a later table
+   * @param constants the constants among those clauses, which stay where they are and are tested before {@code once}
    */
-  public record Result(RelationSource source, List<Expression> remaining) {
+  public record Result(RelationSource source, List<Expression> remaining, List<Evaluable> once, List<Evaluable> constants) {
   }
 
   private record Built(RelationSource source, List<Conjunct> remaining) {
@@ -450,8 +454,9 @@ public final class JoinPlanner {
    *
    * @param from  the {@code FROM} items: one join, or several items that are a comma list
    * @param where the {@code WHERE} clause, {@code null} for none
+   * @param gates whether the caller takes the terms that are tested once; else they stay where the statement writes them
    */
-  public Result plan(final List<TableReference> from, final Expression where) {
+  public Result plan(final List<TableReference> from, final Expression where, final boolean gates) {
     TableReference root = from.get(0);
     for (int i = 1; i < from.size(); i++)
       root = new TableReference.Join(from.get(i).position(), root, TableReference.JoinType.INNER, from.get(i),
@@ -460,7 +465,14 @@ public final class JoinPlanner {
     // the type of a parameter is that of its first place in the text, and the terms are compiled where they are tested
     if (where != null && parameters.isDescribing())
       compiler(tree).compileFilter(where, "WHERE");
-    final List<Conjunct> incoming = where == null ? List.of() : Pushdown.terms(where, scope(tree), parameters);
+    final List<Conjunct> incoming = new ArrayList<>(where == null ? List.of() : Pushdown.terms(where, scope(tree), parameters));
+    final List<Evaluable> once = new ArrayList<>();
+    final List<Evaluable> constants = new ArrayList<>();
+    if (gates && !parameters.isDescribing()) {
+      // in PostgreSQL's order: ON from the innermost join out, then WHERE
+      takeTestedOnce(tree, once, constants);
+      takeTestedOnce(tree, incoming, once, constants);
+    }
     final List<Conjunct> early = new ArrayList<>();
     final List<Conjunct> late = new ArrayList<>();
     for (final Conjunct term : incoming)
@@ -472,7 +484,34 @@ public final class JoinPlanner {
     above.addAll(late);
     for (final Conjunct term : Pushdown.inOrderOfCost(above, scope(tree), parameters))
       remaining.add(term.expression());
-    return new Result(built.source(), remaining);
+    return new Result(built.source(), remaining, once, constants);
+  }
+
+  /** Moves the terms that are tested once; constants are placed as they always were, and only listed. */
+  private void takeTestedOnce(final Node node, final List<Conjunct> terms, final List<Evaluable> once,
+      final List<Evaluable> constants) {
+    final ExpressionCompiler compiler = compiler(node);
+    terms.removeIf(term -> {
+      if (term.mentionsAny() || !fixed(term.expression()) && !ReadTwice.mayBeTestedOnce(term.expression()))
+        return false;
+      final Evaluable condition = compiler.compileFilter(term.expression(), "AND");
+      // as in the WHERE of one table: a constant is also an IS NULL, an IN, or a BETWEEN over constants
+      if (condition.isConstant() && condition.isPure() || fixed(term.expression())) {
+        constants.add(condition);
+        return false;
+      }
+      once.add(condition);
+      return true;
+    });
+  }
+
+  /** The same for the {@code ON} terms of the inner joins that no outer join is above. */
+  private void takeTestedOnce(final Node node, final List<Evaluable> once, final List<Evaluable> constants) {
+    if (node instanceof JoinNode join && join.type == TableReference.JoinType.INNER) {
+      takeTestedOnce(join.left, once, constants);
+      takeTestedOnce(join.right, once, constants);
+      takeTestedOnce(join, join.on, once, constants);
+    }
   }
 
   /**
@@ -1141,7 +1180,7 @@ public final class JoinPlanner {
   }
 
   /** Whether an expression is made of literals, parameters, operators, and casts only. */
-  static boolean fixed(final Expression expression) {
+  public static boolean fixed(final Expression expression) {
     return fixed(expression, false);
   }
 
@@ -1151,6 +1190,8 @@ public final class JoinPlanner {
       case Expression.IntegerLiteral e -> true;
       case Expression.DecimalLiteral e -> true;
       case Expression.StringLiteral e -> true;
+      case Expression.BooleanLiteral e -> true;
+      case Expression.NullLiteral e -> true;
       case Expression.ParameterRef e -> true;
       case Expression.UnaryOp e -> fixed(e.operand(), withColumns);
       case Expression.BinaryOp e -> fixed(e.left(), withColumns) && fixed(e.right(), withColumns);
