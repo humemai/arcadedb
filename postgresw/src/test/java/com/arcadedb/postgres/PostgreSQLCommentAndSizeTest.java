@@ -69,6 +69,11 @@ class PostgreSQLCommentAndSizeTest extends PostgreSQLSideBySideTestBase {
           both(postgres, arcade, statement);
         for (final String query : QUERIES)
           sameValues(postgres, arcade, query);
+        // the name of a fork is read for each relation that is there
+        sameError(postgres, arcade, "SELECT pg_relation_size(oid, 'nope') AS s FROM pg_class WHERE relname = 'notes'", "22023");
+        sameError(postgres, arcade, "SELECT pg_relation_size(oid, 'MAIN') AS s FROM pg_class WHERE relname = 'notes'", "22023");
+        sameValues(postgres, arcade, "SELECT pg_relation_size(oid, 'nope') AS s FROM pg_class WHERE relname = 'none'");
+        sameValues(postgres, arcade, "SELECT pg_relation_size(oid, 'init') AS s FROM pg_class WHERE relname = 'notes'");
       }
     }
     assertThat(failures).as(String.join("\n", failures)).isEmpty();

@@ -1135,6 +1135,17 @@ final class AstBuilder {
    * query that already has its own order or limit cannot get a second one, as in PostgreSQL.
    */
   private Statement query(final SelectStmtContext context) {
+    // a window of the query around has no name here
+    final Map<String, Expression.Window> outer = windows;
+    windows = new LinkedHashMap<>();
+    try {
+      return queryWithItsOwnWindows(context);
+    } finally {
+      windows = outer;
+    }
+  }
+
+  private Statement queryWithItsOwnWindows(final SelectStmtContext context) {
     if (context == null)
       throw new IllegalStateException("EXPLAIN without a SELECT should have been refused");
 
@@ -1269,7 +1280,7 @@ final class AstBuilder {
             select.offset() != null && offset != null, start);
         yield new SelectStatement(select.position(), select.distinct(), select.distinctOn(), select.items(), select.from(),
             select.where(), select.groupBy(), select.having(), orderBy.isEmpty() ? select.orderBy() : orderBy,
-            limit == null ? select.limit() : limit, offset == null ? select.offset() : offset);
+            limit == null ? select.limit() : limit, offset == null ? select.offset() : offset, select.windows());
       }
       case SetOperationStatement set -> {
         checkNotYetGiven(!set.orderBy().isEmpty() && !orderBy.isEmpty(), set.limit() != null && limit != null,
@@ -1293,7 +1304,10 @@ final class AstBuilder {
       throw Diagnostics.syntaxError("multiple OFFSET clauses not allowed", start);
   }
 
-  /** The windows of the {@code WINDOW} clause of the query being built, by lower case name, in the order they are written. */
+  /**
+   * The windows of the {@code WINDOW} clause of the query being built, by lower case name, in the order they are written.
+   * {@code null} in the clauses where no window function may be, which PostgreSQL says before it looks for the name.
+   */
   private Map<String, Expression.Window> windows = new LinkedHashMap<>();
 
   /**
@@ -1338,7 +1352,7 @@ final class AstBuilder {
     final String copied = context.existing == null ? "" : context.existing.getText().toLowerCase(Locale.ROOT);
     final String identity = copied + "|" + AstPrinter.printWindow(new Expression.Window(at, partition, order, frame))
         + (context.frameClause() != null && context.frameClause().endBound != null ? "|BETWEEN" : "");
-    if (context.existing != null) {
+    if (context.existing != null && windows != null) {
       final String name = copied;
       final Expression.Window base = windows.get(name);
       if (base == null)
@@ -1398,40 +1412,47 @@ final class AstBuilder {
     if (context.targetList() == null && (quantified || !directlyInExists(context)))
       throw Diagnostics.notSupported("A select list with no item", start);
 
-    final List<Expression> distinctOn = new ArrayList<>();
-    if (quantifier != null)
-      for (final AExprContext key : quantifier.distinctOn)
-        distinctOn.add(expression(key));
-    // SELECT DISTINCT ON (...) is not SELECT DISTINCT: it compares only its keys
-    final boolean distinct = quantified && distinctOn.isEmpty();
-
-    // the windows of the WINDOW clause, which the select list and ORDER BY of this query may name (a query inside has its own)
+    // the windows of the WINDOW clause, which the select list, DISTINCT ON, and ORDER BY of this query may name (a query inside has its own)
     final Map<String, Expression.Window> outerWindows = windows;
     windows = windowMap(context.windowClause());
+    final List<Expression.Window> clause = List.copyOf(windows.values());
     final List<SelectItem> items = new ArrayList<>();
+    final List<Expression> distinctOn = new ArrayList<>();
     try {
+      if (quantifier != null)
+        for (final AExprContext key : quantifier.distinctOn)
+          distinctOn.add(expression(key));
       if (context.targetList() != null)
         for (final TargetElContext item : context.targetList().items)
           items.add(selectItem(item));
     } finally {
       windows = outerWindows;
     }
+    // SELECT DISTINCT ON (...) is not SELECT DISTINCT: it compares only its keys
+    final boolean distinct = quantified && distinctOn.isEmpty();
 
     final List<TableReference> from = new ArrayList<>();
-    if (context.fromClause() != null)
-      for (final TableRefContext table : context.fromClause().items)
-        from.add(tableReference(table));
-
-    final Expression where = context.whereClause() == null ? null : expression(context.whereClause().aExpr());
-
+    final Expression where;
     final List<Expression> groupBy = new ArrayList<>();
-    if (context.groupClause() != null)
-      for (final GroupByItemContext item : context.groupClause().items)
-        groupBy.add(groupItem(item, false));
+    final Expression having;
+    windows = null;
+    try {
+      if (context.fromClause() != null)
+        for (final TableRefContext table : context.fromClause().items)
+          from.add(tableReference(table));
 
-    final Expression having = context.havingClause() == null ? null : expression(context.havingClause().aExpr());
+      where = context.whereClause() == null ? null : expression(context.whereClause().aExpr());
 
-    return new SelectStatement(position(start), distinct, distinctOn, items, from, where, groupBy, having, List.of(), null, null);
+      if (context.groupClause() != null)
+        for (final GroupByItemContext item : context.groupClause().items)
+          groupBy.add(groupItem(item, false));
+
+      having = context.havingClause() == null ? null : expression(context.havingClause().aExpr());
+    } finally {
+      windows = outerWindows;
+    }
+
+    return new SelectStatement(position(start), distinct, distinctOn, items, from, where, groupBy, having, List.of(), null, null, clause);
   }
 
   /** Whether the {@code SELECT} is the first of the query of the statement itself: no subquery, no CTE, no write around it. */
@@ -1933,12 +1954,12 @@ final class AstBuilder {
         window = windowSpec(over.windowSpec());
       else {
         final String name = over.named.getText().toLowerCase(Locale.ROOT);
-        window = windows.get(name);
+        window = windows == null ? new Expression.Window(position(over.getStart()), List.of(), List.of()) : windows.get(name);
         if (window == null)
           throw new PostgreSQLEvaluationException("42704", "window \"" + name + "\" does not exist");
       }
       return new Expression.FunctionCall(call.position(), call.name(), call.args(), call.distinct(), call.star(),
-          windows.isEmpty() ? window : new Expression.Window(window.position(), window.partitionBy(), window.orderBy(), window.frame(),
+          windows == null || windows.isEmpty() ? window : new Expression.Window(window.position(), window.partitionBy(), window.orderBy(), window.frame(),
               window.identity(), List.copyOf(windows.values())), call.orderBy(), call.filter());
     }
     if (context instanceof WithinGroupCallExprContext e) {

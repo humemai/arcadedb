@@ -126,6 +126,15 @@ class CommentTest extends TestHelper {
     assertRefused("COMMENT ON TABLE short IS 'a'", "42809", "\"short\" is not a table");
     assertRefused("COMMENT ON VIEW notes IS 'a'", "42809", "\"notes\" is not a view");
     assertRefused("COMMENT ON INDEX notes IS 'a'", "42809", "\"notes\" is not an index");
+    // the names of an index, the index of a key, and a sequence are taken, by another kind of relation
+    run("CREATE SEQUENCE counter");
+    for (final String name : new String[] { "notes_body_idx", "notes_pkey", "counter" }) {
+      assertRefused("COMMENT ON TABLE " + name + " IS 'a'", "42809", "\"" + name + "\" is not a table");
+      assertRefused("COMMENT ON VIEW " + name + " IS 'a'", "42809", "\"" + name + "\" is not a view");
+      assertRefused("COMMENT ON COLUMN " + name + ".body IS 'a'", "42809", "cannot set comment on relation \"" + name + "\"");
+    }
+    assertRefused("COMMENT ON INDEX counter IS 'a'", "42809", "\"counter\" is not an index");
+    assertRefused("COMMENT ON INDEX short IS 'a'", "42809", "\"short\" is not an index");
     assertRefused("COMMENT ON COLUMN body IS 'a'", "42601", "column name must be qualified");
     assertRefused("COMMENT ON TABLE notes IS 5", "42601", "syntax error");
   }

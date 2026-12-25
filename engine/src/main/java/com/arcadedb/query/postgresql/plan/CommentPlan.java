@@ -75,8 +75,7 @@ public final class CommentPlan {
     case VIEW -> {
       final Views view = Views.find(database, name.text());
       if (view == null)
-        throw catalog.findTable(name) == null ? new PostgreSQLUndefinedTableException(name.text())
-            : new PostgreSQLEvaluationException("42809", "\"" + name.text() + "\" is not a view");
+        throw notOfThisKind(name, "a view");
       final String before = Comments.ofView(database, view.name());
       takeBack = () -> Comments.setView(database, view.name(), before);
       Comments.setView(database, view.name(), comment);
@@ -86,6 +85,9 @@ public final class CommentPlan {
         throw column ? new PostgreSQLFeatureNotSupportedException("A comment on a column of a view is not supported by the postgresql"
             + " language (" + statement.position() + ")", "Comment on the column of the table that the view reads, or on the view")
             : new PostgreSQLEvaluationException("42809", "\"" + name.text() + "\" is not a table");
+      if (catalog.findTable(name) == null && AlterTablePlan.relationNamed(database, name.text()))
+        throw column ? new PostgreSQLEvaluationException("42809", "cannot set comment on relation \"" + name.text() + "\"")
+            : notOfThisKind(name, "a table");
       final Table table = catalog.table(name);
       if (column)
         commentColumn(table, comment);
@@ -137,7 +139,13 @@ public final class CommentPlan {
     if (catalog.tables().stream().anyMatch(table -> ConstraintNames.key(table, name.text()) != null))
       throw new PostgreSQLFeatureNotSupportedException("A comment on the index of a constraint is not supported by the postgresql"
           + " language (" + statement.position() + ")", "Comment on the table, or on an index that CREATE INDEX made");
-    throw catalog.findTable(name) == null ? new PostgreSQLUndefinedTableException(name.text())
-        : new PostgreSQLEvaluationException("42809", "\"" + name.text() + "\" is not an index");
+    throw notOfThisKind(name, "an index");
+  }
+
+  /** A table, a view, an index, and a sequence share their names: {@code 42809} when the name is that of another one. */
+  private RuntimeException notOfThisKind(final Identifier name, final String kind) {
+    return catalog.findTable(name) == null && !AlterTablePlan.relationNamed(database, name.text())
+        ? new PostgreSQLUndefinedTableException(name.text())
+        : new PostgreSQLEvaluationException("42809", "\"" + name.text() + "\" is not " + kind);
   }
 }

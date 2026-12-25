@@ -41,10 +41,22 @@ import java.util.Objects;
  * @param orderBy    the {@code ORDER BY} keys, empty when there is none
  * @param limit      the {@code LIMIT} count, or {@code null} for no {@code LIMIT} clause and for {@code LIMIT ALL}
  * @param offset     the {@code OFFSET} count, or {@code null}
+ * @param windows    the windows of the {@code WINDOW} clause, used or not, so that one no call uses is checked too
  */
 public record SelectStatement(SourcePosition position, boolean distinct, List<Expression> distinctOn, List<SelectItem> items,
                               List<TableReference> from, Expression where, List<Expression> groupBy, Expression having,
-                              List<SortItem> orderBy, Expression limit, Expression offset) implements Statement {
+                              List<SortItem> orderBy, Expression limit, Expression offset, List<Expression.Window> windows) implements Statement {
+  public SelectStatement(final SourcePosition position, final boolean distinct, final List<Expression> distinctOn,
+      final List<SelectItem> items, final List<TableReference> from, final Expression where, final List<Expression> groupBy,
+      final Expression having, final List<SortItem> orderBy, final Expression limit, final Expression offset) {
+    this(position, distinct, distinctOn, items, from, where, groupBy, having, orderBy, limit, offset, List.of());
+  }
+
+  /** The same query with these windows in its {@code WINDOW} clause. */
+  public SelectStatement withWindows(final List<Expression.Window> others) {
+    return new SelectStatement(position, distinct, distinctOn, items, from, where, groupBy, having, orderBy, limit, offset, others);
+  }
+
   public SelectStatement {
     Objects.requireNonNull(position, "position");
     distinctOn = List.copyOf(distinctOn);
@@ -52,5 +64,6 @@ public record SelectStatement(SourcePosition position, boolean distinct, List<Ex
     from = List.copyOf(from);
     groupBy = List.copyOf(groupBy);
     orderBy = List.copyOf(orderBy);
+    windows = List.copyOf(windows);
   }
 }

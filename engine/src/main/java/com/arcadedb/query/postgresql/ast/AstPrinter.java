@@ -314,6 +314,9 @@ public final class AstPrinter {
           .collect(Collectors.joining(", ")));
     if (select.having() != null)
       text.append(" HAVING ").append(print(select.having()));
+    // each call has its window written out, so the names are free
+    for (int i = 0; i < select.windows().size(); i++)
+      text.append(i == 0 ? " WINDOW w" : ", w").append(i + 1).append(" AS (").append(printWindow(select.windows().get(i))).append(')');
     if (!select.orderBy().isEmpty())
       text.append(" ORDER BY ").append(select.orderBy().stream().map(AstPrinter::print).collect(Collectors.joining(", ")));
     if (select.limit() != null)

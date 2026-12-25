@@ -22,6 +22,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.query.postgresql.PostgreSQLAmbiguousIdentifierException;
 import com.arcadedb.query.postgresql.PostgreSQLCatalogException;
+import com.arcadedb.query.postgresql.PostgreSQLErrors;
 import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
 import com.arcadedb.query.postgresql.PostgreSQLReferenceException;
 import com.arcadedb.query.postgresql.PostgreSQLSyntaxException;
@@ -771,6 +772,9 @@ public class SelectPlanner {
         exactReason = "the statement does not read one table";
     }
 
+    for (final Expression.Window window : select.windows())
+      windowScope.check(window);
+
     if (groupingScope != null)
       group = groupingScope.stage(joinMemoryCap);
 
@@ -1339,10 +1343,12 @@ public class SelectPlanner {
 
   private Function<ExpressionCompiler, Evaluable> existsFor(final Statement written, final ExpressionCompiler outer) {
     // an unnest in the select list decides whether there is a row, so the paths below have to see it in FROM
-    final Statement query = written instanceof SelectStatement select ? SelectListUnnest.rewrite(select) : written;
+    final Statement rewritten = written instanceof SelectStatement select ? SelectListUnnest.rewrite(select) : written;
     // the subquery is planned apart from the query around it; the terms taken out as keys are compiled by that query's compiler
     final SelectPlanner apart = insideOnce(new UnreadableScope(outer, outerScope), scans);
     apart.stopsEarly = stopsEarly;
+    final Statement query = rewritten instanceof SelectStatement select && !select.windows().isEmpty()
+        ? select.withWindows(apart.windowsOfExists(select, outer)) : rewritten;
     if (query instanceof SelectStatement select && !select.from().isEmpty() && select.where() != null
         && !readsInFrom(select.from())) {
       final Function<ExpressionCompiler, Evaluable> correlated = apart.correlatedExists(select, outer);
@@ -1352,7 +1358,7 @@ public class SelectPlanner {
     final Statement asked = query instanceof SelectStatement select && select.limit() == null && select.offset() == null
         ? new SelectStatement(select.position(), select.distinct(), select.distinctOn(), existsItems(select, outer), select.from(),
         select.where(), select.groupBy(), select.having(), select.orderBy(),
-        new Expression.IntegerLiteral(select.position(), java.math.BigInteger.ONE), null)
+        new Expression.IntegerLiteral(select.position(), java.math.BigInteger.ONE), null, select.windows())
         : query;
     // a function or a LATERAL subquery that reads the query around, as in EXISTS (SELECT 1 FROM unnest(t.tags) u ...)
     final boolean readsInFrom = query instanceof SelectStatement select && readsInFrom(select.from());
@@ -1447,6 +1453,9 @@ public class SelectPlanner {
     for (final SelectItem item : select.items())
       if (item instanceof SelectItem.Projection projection && ExpressionCompiler.containsAggregate(projection.expression()))
         throw new PostgreSQLFeatureNotSupportedException("A correlated EXISTS with an aggregate is not supported");
+    // an aggregate in a window that no call uses makes one row of the subquery too
+    if (select.windows().stream().flatMap(window -> keysOf(window).stream()).anyMatch(ExpressionCompiler::containsAggregate))
+      throw new PostgreSQLFeatureNotSupportedException("A correlated EXISTS with an aggregate is not supported");
 
     // the residual terms, with each maximal expression of the subquery's side and of the outer side taken out as a column of a
     // combined row: the outer ones first, then the subquery's
@@ -1470,11 +1479,34 @@ public class SelectPlanner {
       rest = rest == null ? term : new Expression.BinaryOp(select.position(), Expression.BinaryOperator.AND, rest, term);
     final int roundReads = reads.roundReads;
     final SelectStatement keyed = new SelectStatement(select.position(), false, List.of(), items, select.from(), rest, List.of(), null,
-        List.of(), null, null);
+        List.of(), null, null, select.windows());
     final QueryPlan plan = planQuery(keyed, false);
     final MaterializedSource.Materialization kept = materialization(plan, "an EXISTS subquery");
     markIfReadingARound(kept, roundReads);
     return around -> semiJoin(select, around, keyed, kept, innerScope, innerKeys, outerKeys, innerLeaves, outerLeaves, tests);
+  }
+
+  /**
+   * The windows of an {@code EXISTS} that read nothing of the query around, which the subquery checks when it is planned alone. Of the
+   * others the names are looked up here in both queries.
+   */
+  private List<Expression.Window> windowsOfExists(final SelectStatement select, final ExpressionCompiler outer) {
+    final RelationSource source = hasJoin(select.from()) ? joinPlanner().plan(select.from(), null, false).source()
+        : planFrom(select.from());
+    final Sides sides = new Sides(new RelationScope(source.columns(), catalog, subqueryPlanner(), source.outputs()), outer);
+    final List<Expression.Window> own = new ArrayList<>();
+    for (final Expression.Window window : select.windows()) {
+      Side side = Side.NONE;
+      for (final Expression key : keysOf(window))
+        side = side.and(sides.of(key));
+      if (side == Side.NONE || side == Side.INNER)
+        own.add(window);
+    }
+    return own;
+  }
+
+  private static List<Expression> keysOf(final Expression.Window window) {
+    return Stream.concat(window.partitionBy().stream(), window.orderBy().stream().map(SortItem::expression)).toList();
   }
 
   /** The test of a correlated {@code EXISTS}, whose own side is planned, for the rows that {@code outer} compiles for. */
@@ -2004,7 +2036,7 @@ public class SelectPlanner {
   public static boolean oneRowOfAggregates(final SelectStatement select) {
     if (select.distinct() || !select.distinctOn().isEmpty() || !select.groupBy().isEmpty() || select.having() != null
         || !select.orderBy().isEmpty() || select.limit() != null || select.offset() != null || select.where() == null
-        || select.from().isEmpty() || SelectListUnnest.rewrite(select) != select || !hasAggregate(select))
+        || select.from().isEmpty() || !select.windows().isEmpty() || SelectListUnnest.rewrite(select) != select || !hasAggregate(select))
       return false;
     for (final SelectItem item : select.items())
       if (!(item instanceof SelectItem.Projection projection) || !repeatable(projection.expression()))
@@ -3114,7 +3146,9 @@ public class SelectPlanner {
     for (final SortItem item : select.orderBy())
       if (ExpressionCompiler.containsAggregate(item.expression()))
         return true;
-    return select.distinctOn().stream().anyMatch(ExpressionCompiler::containsAggregate);
+    // also in a window that no call uses
+    return Stream.concat(select.distinctOn().stream(), select.windows().stream().flatMap(window -> keysOf(window).stream()))
+        .anyMatch(ExpressionCompiler::containsAggregate);
   }
 
   /**
@@ -3834,6 +3868,35 @@ public class SelectPlanner {
 
     boolean isEmpty() {
       return calls.isEmpty();
+    }
+
+    /**
+     * Types a window of the {@code WINDOW} clause that no call uses, for the errors that PostgreSQL has for it. What only the
+     * language refuses does not matter there, as the window is never computed.
+     */
+    void check(final Expression.Window window) {
+      if (calls.stream().anyMatch(call -> Objects.equals(call.over().identity(), window.identity())))
+        return;
+      if (type(window))
+        return;
+      // the rest of it is looked at without the key that only the language refuses
+      for (final Expression key : window.partitionBy())
+        type(new Expression.Window(window.position(), List.of(key), List.of()));
+      for (final SortItem key : window.orderBy())
+        type(new Expression.Window(window.position(), List.of(), List.of(key)));
+    }
+
+    /** {@code false} when only the language refuses the window. */
+    private boolean type(final Expression.Window window) {
+      try {
+        WindowStage.call(new Expression.FunctionCall(window.position(), List.of(new Name(window.position(), "row_number", false)),
+            List.of(), false, false, window, List.of(), null), input, rows, parameters);
+        return true;
+      } catch (final RuntimeException error) {
+        if (!"0A000".equals(PostgreSQLErrors.sqlState(error)))
+          throw error;
+        return false;
+      }
     }
 
     /**

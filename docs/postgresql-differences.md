@@ -621,7 +621,7 @@ The tables of a run of inner joins (a comma list, `INNER JOIN`, `CROSS JOIN`) ar
 
 | | PostgreSQL 18 | `postgresql` |
 | --- | --- | --- |
-| `pg_relation_size('users')`, `pg_table_size` | the main fork; `pg_table_size` adds the free space map, the visibility map, and TOAST | both are the pages of the table's buckets, with the values stored outside the record and the edge lists; the forks `fsm`, `vm`, and `init` are 0 |
+| `pg_relation_size('users')`, `pg_table_size` | the main fork; `pg_table_size` adds the free space map, the visibility map, and TOAST | both are the pages of the table's buckets, with the values stored outside the record and the edge lists; the forks `fsm`, `vm`, and `init` are 0, and any other name is `22023`, as in PostgreSQL |
 | `pg_indexes_size`, `pg_relation_size('an_index')` | the pages of the indexes | the files of the indexes |
 | `pg_database_size(name)` | any database | the files of the database of the session; any other name is `3D000` |
 | `pg_size_pretty(5)` | `42725`, not unique | the same; cast it: `5::bigint` |

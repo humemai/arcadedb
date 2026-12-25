@@ -121,7 +121,7 @@ final class SelectListUnnest {
         new Expression.FunctionCall(position, first.name(), arrays, false, false), new Name(position, RELATION, true), columns,
         false));
     return new SelectStatement(select.position(), select.distinct(), select.distinctOn(), items, from, select.where(),
-        select.groupBy(), select.having(), select.orderBy(), select.limit(), select.offset());
+        select.groupBy(), select.having(), select.orderBy(), select.limit(), select.offset(), select.windows());
   }
 
   /**
@@ -175,7 +175,7 @@ final class SelectListUnnest {
     // the hidden columns come last, so that the places of the select list that ORDER BY and DISTINCT ON write stay what they are
     items.addAll(arguments);
     final SelectStatement query = new SelectStatement(position, false, select.distinctOn(), items, select.from(), select.where(),
-        select.groupBy(), null, select.orderBy(), null, null);
+        select.groupBy(), null, select.orderBy(), null, null, select.windows());
     final SelectStatement expanded = new SelectStatement(position, false, List.of(), outer,
         List.of(new TableReference.Subquery(position, query, source, List.of())), null, List.of(), null, List.of(), select.limit(),
         select.offset());
