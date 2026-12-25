@@ -23,6 +23,7 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.RecordNotFoundException;
+import com.arcadedb.query.postgresql.AdvisoryLocks;
 import com.arcadedb.query.postgresql.catalog.Column;
 import com.arcadedb.utility.IntHashSet;
 
@@ -41,8 +42,11 @@ import java.util.Objects;
  */
 final class LockedRows implements CommitCheck {
   private final DatabaseInternal database;
-  /** The fingerprint of the content of each row when it was locked, {@code null} for one that was not there. */
-  private final Map<RID, Long>   rows = new LinkedHashMap<>();
+  /** Of a row that was locked with {@code FOR KEY SHARE}: another transaction may change it, only not delete it. */
+  private static final Object THERE = new Object();
+
+  /** The fingerprint of the content of each row when it was locked, or {@link #THERE}. */
+  private final Map<RID, Object> rows = new LinkedHashMap<>();
 
   private LockedRows(final DatabaseInternal database) {
     this.database = database;
@@ -58,10 +62,11 @@ final class LockedRows implements CommitCheck {
    *
    * @param content the fingerprint of its content as the transaction reads it once it has the lock, see {@link Column#contentOf}: what
    *                the transaction that held the lock before committed is no change
+   * @param mode    the mode it is locked in
    */
-  void add(final RID row, final Long content) {
-    if (!rows.containsKey(row) && database.getTransaction().getWrittenRecord(row) == null)
-      rows.put(row, content);
+  void add(final RID row, final Long content, final AdvisoryLocks.RowMode mode) {
+    if ((!rows.containsKey(row) || rows.get(row) == THERE) && database.getTransaction().getWrittenRecord(row) == null)
+      rows.put(row, mode == AdvisoryLocks.RowMode.KEY_SHARE ? THERE : content);
   }
 
   @Override
@@ -72,10 +77,12 @@ final class LockedRows implements CommitCheck {
 
   @Override
   public void checkCommitted() {
-    for (final Map.Entry<RID, Long> row : rows.entrySet())
-      if (!Objects.equals(row.getValue(), contentNow(row.getKey())))
+    for (final Map.Entry<RID, Object> row : rows.entrySet()) {
+      final Long now = contentNow(row.getKey());
+      if (row.getValue() == THERE ? now == null : !Objects.equals(row.getValue(), now))
         throw new ConcurrentModificationException("Row " + row.getKey()
             + ", which this transaction locked, was changed by a transaction that takes no row locks. Please retry the operation");
+    }
   }
 
   private Long contentNow(final RID row) {

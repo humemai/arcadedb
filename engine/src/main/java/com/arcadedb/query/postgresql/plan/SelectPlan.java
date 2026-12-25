@@ -285,13 +285,27 @@ public final class SelectPlan implements QueryPlan {
       QueryPlan.super.forEachRow(memory, sink);
       return;
     }
+    final Long limitValue = limitCount();
+    askedFor = limitValue == null ? -1 : limitValue;
+    forEachRow(memory, limitValue, offsetCount(), sink);
+  }
+
+  /** The {@code LIMIT}, {@code null} for none. */
+  Long limitCount() {
+    return count(limit, "LIMIT", "2201W");
+  }
+
+  /** The {@code OFFSET}, 0 for none. */
+  long offsetCount() {
+    final Long count = count(offset, "OFFSET", "2201X");
+    return count == null ? 0L : count;
+  }
+
+  /** The rows of a query that {@link #streams()} with another {@code LIMIT} and {@code OFFSET} than its own. */
+  void forEachRow(final BuildMemory memory, final Long limitValue, final long skip, final Consumer<Object[]> sink) {
     final long filesMark = temporaryFiles == null ? 0 : temporaryFiles.mark();
     final int scansMark = scans == null ? 0 : scans.mark();
     try {
-      final Long limitValue = count(limit, "LIMIT", "2201W");
-      askedFor = limitValue == null ? -1 : limitValue;
-      final Long offsetValue = count(offset, "OFFSET", "2201X");
-      final long skip = offsetValue == null ? 0L : offsetValue;
       final long wanted = limitValue == null || limitValue > Long.MAX_VALUE - skip ? Long.MAX_VALUE : skip + limitValue;
       // a limit of 0 reads nothing, sorted or not: PostgreSQL never runs what is under it, a one-time filter neither
       if (limitValue != null && limitValue == 0)

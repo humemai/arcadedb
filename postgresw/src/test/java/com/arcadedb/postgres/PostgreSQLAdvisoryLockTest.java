@@ -360,17 +360,6 @@ class PostgreSQLAdvisoryLockTest extends PostgresWireProtocolTestBase {
   }
 
   @Test
-  void skipLockedStaysRefusedWithAWayOut() throws Exception {
-    try (final Connection arcade = arcade("extended"); final Statement statement = arcade.createStatement()) {
-      statement.execute("CREATE TABLE job (id integer PRIMARY KEY, state text)");
-      assertThatThrownBy(() -> statement.executeQuery("SELECT id FROM job WHERE state = 'new' LIMIT 1 FOR UPDATE SKIP LOCKED"))
-          .isInstanceOf(SQLException.class)
-          .satisfies(e -> assertThat(((SQLException) e).getSQLState()).isEqualTo("0A000"))
-          .hasMessageContaining("FOR UPDATE alone");
-    }
-  }
-
-  @Test
   void withoutAConnectionOfTheProtocolAnAdvisoryLockIsRefused() {
     assertThatThrownBy(() -> {
       try (final com.arcadedb.query.sql.executor.ResultSet rows = getServerDatabase(0, getDatabaseName()).command("postgresql",

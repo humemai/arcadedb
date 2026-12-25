@@ -104,20 +104,21 @@ What stays different from PostgreSQL:
 
 ### Row locks
 
-Over the PostgreSQL protocol, `SELECT ... FOR UPDATE` of one table locks each row that it returns until the transaction ends, and an `UPDATE` or `DELETE` of one table locks each row that it changes (fork issue [#854](https://github.com/humemai/arcadedb/issues/854)). Another session that locks or changes such a row waits, and then goes on with the committed row, or without it when the row is gone or does not match any more. A plain `SELECT` waits for nobody. `FOR UPDATE` needs the permission to update the table. A program that reads a row, computes, and writes the result back therefore loses no update at `READ COMMITTED`. The locks are in the table of the [advisory locks](#advisory-locks): the same queue, `lock_timeout` (`55P03`), `statement_timeout` (`57014`), and deadlock check (`40P01`). The scenarios are compared with PostgreSQL 18 (`PostgreSQLRowLockAgainstPostgresTest`).
+Over the PostgreSQL protocol, a `SELECT` of one table with `FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE`, or `FOR KEY SHARE` locks each row that it returns until the transaction ends, and an `UPDATE` or `DELETE` of one table locks each row that it changes (fork issue [#854](https://github.com/humemai/arcadedb/issues/854)). Another session that locks or changes such a row waits, and then goes on with the committed row, or without it when the row is gone or does not match any more. A plain `SELECT` waits for nobody. The four modes conflict as in PostgreSQL. `NOWAIT` fails with `55P03` at a held row, and `SKIP LOCKED` leaves it out, so that many workers can each take the next free row of a queue (`ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED`). A locking clause needs the permission to update the table. A program that reads a row, computes, and writes the result back therefore loses no update at `READ COMMITTED`. The locks are in the table of the [advisory locks](#advisory-locks): the same queue, `lock_timeout` (`55P03`), `statement_timeout` (`57014`), and deadlock check (`40P01`). The scenarios are compared with PostgreSQL 18 (`PostgreSQLRowLockAgainstPostgresTest`).
 
 | | PostgreSQL 18 | `postgresql` |
 | --- | --- | --- |
-| `FOR NO KEY UPDATE`, `FOR SHARE`, `FOR KEY SHARE`, `OF`, `NOWAIT`, `SKIP LOCKED` | supported | `0A000` |
-| `FOR UPDATE` of a join, of a view, in a subquery, in a statement with a `WITH`, or of a cursor | supported | `0A000` |
+| `OF` in a locking clause, and `FOR READ ONLY` | supported | `0A000` |
+| A locking clause of a join, of a view, in a subquery, in a statement with a `WITH`, or of a cursor | supported | `0A000` |
 | `UPDATE ... FROM`, `DELETE ... USING`, `MERGE`, and `INSERT ... ON CONFLICT DO UPDATE` | wait for the row | wait for nobody: `40001` when another transaction changed the row first |
 | A second `INSERT` of a key that another transaction has inserted and not committed, and an `INSERT` that refers to a locked row by a foreign key | waits | waits for nobody, and is checked at the commit |
-| Writes that take no row lock: `sql`, openCypher, the engine API, and other servers | (no such writes) | they do not wait. A transaction that locked a row with `FOR UPDATE` and that such a write changed fails at its `COMMIT` with `40001` |
+| Writes that take no row lock: `sql`, openCypher, the engine API, and other servers | (no such writes) | they do not wait. A transaction that locked a row that such a write changed fails at its `COMMIT` with `40001`; after `FOR KEY SHARE` only when the row was deleted |
+| An `UPDATE` that sets a key column to the value it has | locks as `FOR NO KEY UPDATE` | locks as `FOR UPDATE`, so it waits for a `FOR KEY SHARE` too |
 | A row that changed while the statement waited for it | only that row is read again | the whole query runs again, so it can also return other rows that were committed in the meantime, and a volatile function is evaluated again. A write inside a `WITH` is `40001` instead |
 | A session that waited after it wrote to other rows of the same table | goes on | goes on, but `40001` when what it wrote cannot be combined with the committed page: what a transaction wrote is over 16 MB (`arcadedb.txPageSlotMergeMaxBytes`), or another transaction changed the same row without a row lock |
-| The rows that `OFFSET` skips | locked too | not locked |
-| More than 100,000 locked rows in one transaction | allowed | `FOR UPDATE` is `53200`. An `UPDATE` or `DELETE` goes on without locks for the rows past the limit: `40001` when another transaction changed one of them |
-| A follower of a cluster | (a standby is read only) | `FOR UPDATE` is `0A000`, and the hint names the leader. The writes of a follower wait for nobody. A transaction that locked rows on a server that is not the leader any more fails at its `COMMIT` with `40001` |
+| The rows that `OFFSET` skips | locked too | locked only with `SKIP LOCKED` |
+| More than 100,000 locked rows in one transaction | allowed | A `SELECT` with a locking clause is `53200`. An `UPDATE` or `DELETE` goes on without locks for the rows past the limit: `40001` when another transaction changed one of them |
+| A follower of a cluster | (a standby is read only) | A locking clause is `0A000`, and the hint names the leader. The writes of a follower wait for nobody. A transaction that locked rows on a server that is not the leader any more fails at its `COMMIT` with `40001` |
 | Through the engine API (`db.query`) | (no such API) | `0A000`: a lock needs a connection that ends |
 | `pg_locks` | lists the row locks | not listed |
 
@@ -611,7 +612,7 @@ On a replica of a high availability cluster, a write that the replica sends to t
 
 | statement | SQLSTATE | hint |
 | --- | --- | --- |
-| `SELECT n FROM t FOR UPDATE NOWAIT` | `0A000` | Write FOR UPDATE alone, which locks the rows of one table until the transaction ends. A wait for a lock ends at lock_timeout, so SET lock_timeout stands in for NOWAIT |
+| `SELECT n FROM t FOR UPDATE OF t` | `0A000` | Leave OF out: the locking clause then locks the rows of the one table of the SELECT |
 | `JOIN knows k ON k.source_id = p.id` | `42883` | k.source_id holds record ids, which are text such as '#12:3', not the values of p.id: join on p.rid. A cast will not match them |
 | `SELECT v FROM acc LIMIT 1, 2` | `42601`, as PostgreSQL | Use separate LIMIT and OFFSET clauses: LIMIT 1, 2 is LIMIT 2 OFFSET 1 |
 

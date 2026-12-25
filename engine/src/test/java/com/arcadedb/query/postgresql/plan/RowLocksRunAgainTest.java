@@ -103,14 +103,14 @@ class RowLocksRunAgainTest extends TestHelper {
     private boolean running;
 
     @Override
-    public boolean lockRow(final RID row, final AdvisoryLocks.RowMode mode) {
+    public AdvisoryLocks.RowLock lockRow(final RID row, final AdvisoryLocks.RowMode mode, final boolean wait) {
       if (!running) {
         running = true;
         if (++runs < RUNS)
           CompletableFuture.runAsync(
               () -> database.transaction(() -> database.command("sql", "UPDATE " + row + " SET n = n + 1").close())).join();
       }
-      return true;
+      return AdvisoryLocks.RowLock.TAKEN;
     }
 
     @Override

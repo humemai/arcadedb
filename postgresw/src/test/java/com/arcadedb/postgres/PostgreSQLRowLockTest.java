@@ -144,6 +144,80 @@ class PostgreSQLRowLockTest extends PostgresWireProtocolTestBase {
     }
   }
 
+  /** The queue of jobs: every worker takes the first job that no other one has, and no job is done twice or left. */
+  @Test
+  void manyWorkersTakeEachJobOnce() throws Exception {
+    final int workers = 8;
+    final int jobs = 80;
+    final ExecutorService threads = Executors.newFixedThreadPool(workers);
+    try (final Connection setup = open()) {
+      run(setup, "CREATE TABLE job (id int PRIMARY KEY, state text, taken int)");
+      run(setup, "INSERT INTO job SELECT i, 'new', 0 FROM generate_series(1, " + jobs + ") AS i");
+      final List<Future<List<String>>> sessions = new ArrayList<>();
+      for (int w = 0; w < workers; w++)
+        sessions.add(threads.submit(() -> {
+          final List<String> done = new ArrayList<>();
+          try (final Connection c = open()) {
+            // a skipped row is not waited for, so nothing here waits
+            run(c, "SET lock_timeout = '1ms'");
+            while (true) {
+              assertThat(run(c, "BEGIN")).isEqualTo("ok");
+              final String id = run(c, "SELECT id FROM job WHERE state = 'new' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED");
+              if (!id.isEmpty()) {
+                assertThat(run(c, "UPDATE job SET state = 'done', taken = taken + 1 WHERE id = " + id)).as("job " + id).isEqualTo("ok");
+                done.add(id);
+              }
+              assertThat(run(c, "COMMIT")).isEqualTo("ok");
+              if (id.isEmpty())
+                return done;
+            }
+          }
+        }));
+      final List<String> done = new ArrayList<>();
+      for (final Future<List<String>> session : sessions)
+        done.addAll(session.get(120, TimeUnit.SECONDS));
+      assertThat(done).hasSize(jobs).doesNotHaveDuplicates();
+      assertThat(run(setup, "SELECT count(*) FROM job WHERE state = 'done' AND taken = 1")).isEqualTo("" + jobs);
+    } finally {
+      threads.shutdownNow();
+    }
+  }
+
+  @Test
+  void aRowThatIsLockedForItsKeyCanBeChangedButNotItsKey() throws Exception {
+    try (final Connection a = open(); final Connection b = open()) {
+      table(a);
+      run(b, "SET lock_timeout = '200ms'");
+      run(a, "BEGIN");
+      assertThat(run(a, "SELECT n FROM t WHERE id = 1 FOR KEY SHARE")).isEqualTo("1");
+      assertThat(run(b, "UPDATE t SET n = 5 WHERE id = 1")).isEqualTo("ok");
+      assertThat(run(b, "UPDATE t SET id = 9 WHERE id = 1")).isEqualTo("55P03");
+      assertThat(run(b, "DELETE FROM t WHERE id = 1")).isEqualTo("55P03");
+      assertThat(run(b, "SELECT n FROM t WHERE id = 1 FOR UPDATE NOWAIT")).isEqualTo("55P03");
+      assertThat(run(b, "SELECT n FROM t WHERE id = 1 FOR SHARE NOWAIT")).isEqualTo("5");
+      run(a, "UPDATE t SET n = 2 WHERE id = 2");
+      assertThat(run(a, "COMMIT")).as("the change of the row is no conflict").isEqualTo("ok");
+    }
+  }
+
+  /** More rows are held than the query is asked for at first, and the rows that OFFSET leaves out are locked too, as in PostgreSQL. */
+  @Test
+  void limitCountsTheRowsThatAreFree() throws Exception {
+    try (final Connection a = open(); final Connection b = open(); final Connection c = open()) {
+      table(a);
+      run(a, "INSERT INTO t SELECT i, 1 FROM generate_series(4, 100) AS i");
+      run(a, "BEGIN");
+      run(a, "SELECT id FROM t WHERE id <= 90 FOR UPDATE");
+      run(b, "BEGIN");
+      assertThat(run(b, "SELECT id FROM t ORDER BY id LIMIT 2 OFFSET 1 FOR UPDATE SKIP LOCKED")).isEqualTo("92,93");
+      assertThat(run(c, "SELECT id FROM t ORDER BY id LIMIT 3 FOR UPDATE SKIP LOCKED")).isEqualTo("94,95,96");
+      assertThat(run(c, "SELECT id FROM t WHERE id > 88 ORDER BY id OFFSET 5 FOR UPDATE SKIP LOCKED")).isEqualTo("99,100");
+      assertThat(run(c, "SELECT count(*) FROM (SELECT 1) AS x")).isEqualTo("1");
+      assertThat(run(c, "SELECT id FROM t WHERE id < 90 LIMIT 5 FOR UPDATE SKIP LOCKED")).isEmpty();
+      assertThat(run(c, "SELECT id FROM t LIMIT 0 FOR UPDATE SKIP LOCKED")).isEmpty();
+    }
+  }
+
   @Test
   void whatWaitedLooksForItsRowsAgain() throws Exception {
     final ExecutorService thread = Executors.newSingleThreadExecutor();
@@ -285,8 +359,7 @@ class PostgreSQLRowLockTest extends PostgresWireProtocolTestBase {
           "SELECT x.id FROM t AS x JOIN t AS y ON x.id = y.id FOR UPDATE", "SELECT id FROM (SELECT id FROM t FOR UPDATE) AS s",
           "SELECT id FROM (SELECT id FROM t) AS s FOR UPDATE", "WITH s AS (SELECT 1) SELECT id FROM t FOR UPDATE",
           "SELECT oid FROM pg_catalog.pg_class FOR UPDATE", "SELECT i FROM generate_series(1, 2) AS i FOR UPDATE",
-          "SELECT id FROM t FOR UPDATE NOWAIT", "SELECT id FROM t FOR UPDATE SKIP LOCKED", "SELECT id FROM t FOR UPDATE OF t",
-          "SELECT id FROM t FOR SHARE", "SELECT id FROM t FOR NO KEY UPDATE", "SELECT id FROM t FOR KEY SHARE",
+          "SELECT id FROM t FOR UPDATE OF t", "SELECT x.id FROM t AS x, t AS y FOR SHARE SKIP LOCKED",
           "INSERT INTO t SELECT id + 10 FROM t FOR UPDATE", "CREATE TABLE c AS SELECT id FROM t FOR UPDATE",
           "DECLARE c CURSOR WITH HOLD FOR SELECT id FROM t FOR UPDATE"))
         assertThat(run(a, statement)).as(statement).isEqualTo("0A000");

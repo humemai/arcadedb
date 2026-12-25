@@ -73,13 +73,48 @@ class PostgreSQLRowLockAgainstPostgresTest extends PostgreSQLSessionAgainstPostg
           "b:UPDATE t SET n = 1 WHERE id = 3", "a:SELECT n FROM nokey WHERE n = 2 FOR UPDATE", "b:UPDATE nokey SET n = 3 WHERE n = 2",
           "b:UPDATE nokey SET n = 3 WHERE n = 1", "a:SELECT id FROM t WHERE false FOR UPDATE", "a:SELECT id FROM t ORDER BY id DESC FOR UPDATE LIMIT 1",
           "a:COMMIT"),
+      // a row that is held: skipped and not counted, or an error
+      List.of("a:BEGIN", "a:SELECT id FROM t WHERE id <= 2 FOR UPDATE", "b:SELECT id FROM t ORDER BY id FOR UPDATE NOWAIT",
+          "b:SELECT id FROM t WHERE id > 2 ORDER BY id FOR UPDATE NOWAIT", "b:BEGIN", "b:SELECT id FROM t ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED",
+          "a:SELECT id FROM t ORDER BY id FOR NO KEY UPDATE SKIP LOCKED", "b:SELECT id FROM t ORDER BY id LIMIT 1 OFFSET 1 FOR SHARE SKIP LOCKED",
+          "b:SELECT id FROM t WHERE id = 1 FOR KEY SHARE SKIP LOCKED", "b:SELECT id FROM t ORDER BY id FOR UPDATE SKIP LOCKED FOR SHARE NOWAIT", "b:ROLLBACK",
+          "a:COMMIT", "b:SELECT id FROM t ORDER BY id LIMIT 2 FOR SHARE NOWAIT"),
+      // a key share lets the row change, and the change does not make its transaction fail
+      List.of("a:BEGIN", "a:SELECT n FROM t WHERE id = 1 FOR KEY SHARE", "b:UPDATE t SET n = 31 WHERE id = 1", "b:UPDATE t SET id = 71 WHERE id = 1",
+          "b:DELETE FROM t WHERE id = 1", "a:UPDATE t SET n = 32 WHERE id = 2", "a:COMMIT", "b:SELECT id, n FROM t ORDER BY id"),
+      List.of("a:BEGIN ISOLATION LEVEL REPEATABLE READ", "a:SELECT n FROM t WHERE id = 2", "b:UPDATE t SET n = 33 WHERE id = 2",
+          "a:SELECT n FROM t WHERE id = 2 FOR SHARE", "a:ROLLBACK"),
       List.of("a:BEGIN", "a:EXPLAIN SELECT n FROM t WHERE id = 1 FOR UPDATE", "b:SELECT n FROM t WHERE id = 1 FOR UPDATE", "a:COMMIT"),
       // what PostgreSQL refuses too
       List.of("a:SELECT DISTINCT n FROM t FOR UPDATE", "a:SELECT DISTINCT ON (n) n FROM t FOR UPDATE", "a:SELECT n FROM t GROUP BY n FOR UPDATE",
           "a:SELECT count(*) FROM t FOR UPDATE", "a:SELECT 1 FROM t HAVING true FOR UPDATE",
           "a:SELECT row_number() OVER (ORDER BY id) FROM t FOR UPDATE", "a:SELECT unnest(ARRAY[1, 2]) FROM t FOR UPDATE",
           "a:SELECT id FROM t UNION SELECT 1 FOR UPDATE", "a:SELECT nope FROM t FOR UPDATE", "a:SELECT id FROM nope FOR UPDATE",
-          "a:SELECT id FROM t FOR UPDATE LIMIT 1 FOR UPDATE"));
+          "a:SELECT id FROM t FOR UPDATE LIMIT 1 FOR UPDATE", "a:SELECT DISTINCT n FROM t FOR KEY SHARE", "a:SELECT count(*) FROM t FOR SHARE NOWAIT"));
+
+  /** Every mode beside every mode, and beside the writes. */
+  private static List<List<String>> modes() {
+    final List<List<String>> scenarios = new ArrayList<>();
+    final List<String> modes = List.of("FOR UPDATE", "FOR NO KEY UPDATE", "FOR SHARE", "FOR KEY SHARE");
+    final List<String> writes = List.of("UPDATE t SET n = n WHERE id = 3", "UPDATE t SET id = 30, n = n WHERE id = 3", "DELETE FROM t WHERE id = 3");
+    for (final String held : modes) {
+      final List<String> steps = new ArrayList<>(List.of("a:BEGIN", "a:SELECT n FROM t WHERE id = 3 " + held));
+      for (final String asked : modes)
+        steps.add("b:SELECT n FROM t WHERE id = 3 " + asked + " NOWAIT");
+      for (final String write : writes)
+        steps.addAll(List.of("b:BEGIN", "b:" + write, "b:ROLLBACK"));
+      steps.add("a:COMMIT");
+      scenarios.add(steps);
+    }
+    for (final String write : writes) {
+      final List<String> steps = new ArrayList<>(List.of("a:BEGIN", "a:" + write));
+      for (final String asked : modes)
+        steps.add("b:SELECT n FROM t WHERE id = 3 " + asked + " NOWAIT");
+      steps.add("a:ROLLBACK");
+      scenarios.add(steps);
+    }
+    return scenarios;
+  }
 
   @Test
   void everyStepAnswersAsInPostgreSql() throws Exception {
@@ -88,7 +123,7 @@ class PostgreSQLRowLockAgainstPostgresTest extends PostgreSQLSessionAgainstPostg
         final List<String> expected = play(postgres, simple);
         assertThat(play(arcade, simple)).as("simple=" + simple).containsExactlyElementsOf(expected);
         // the scenarios wait where they are meant to
-        assertThat(expected.stream().filter(line -> line.endsWith("55P03")).count()).isEqualTo(11);
+        assertThat(expected.stream().filter(line -> line.endsWith("55P03")).count()).isEqualTo(47);
       });
   }
 
@@ -101,7 +136,9 @@ class PostgreSQLRowLockAgainstPostgresTest extends PostgreSQLSessionAgainstPostg
         assertThat(answer(a, statement)).as(statement).doesNotStartWith("error");
       for (final Connection session : List.of(a, b))
         answer(session, "SET lock_timeout = '100ms'");
-      for (final List<String> scenario : SCENARIOS)
+      final List<List<String>> scenarios = new ArrayList<>(SCENARIOS);
+      scenarios.addAll(modes());
+      for (final List<String> scenario : scenarios)
         for (final String step : scenario) {
           final String answer = answer(step.startsWith("a:") ? a : b, step.substring(2));
           // the plan is each server's own

@@ -35,6 +35,7 @@ import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.ConsistentKeyLookup;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.TypeIndex;
+import com.arcadedb.query.postgresql.AdvisoryLocks.RowMode;
 import com.arcadedb.query.postgresql.PostgreSQLErrors;
 import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
 import com.arcadedb.query.postgresql.PostgreSQLReferenceException;
@@ -1173,7 +1174,7 @@ public final class WritePlanner {
     return new WritePlan(steps, returning.present() ? returning.columns() : List.of(), db -> {
       // find the rows first and compute what each is set to from the row as it is now, so no row sees another's change
       final List<Match> matches = new ArrayList<>();
-      final MatchedRows kept = findAndLock(rows -> {
+      final MatchedRows kept = findAndLock(table, updateMode(table.documentType(), columns), rows -> {
         matches.clear();
         final Iterator<Document> records = where != null && where.isNeverTrue() || filters.once() != null && !filters.once().passes()
             ? Collections.emptyIterator() : found.openRecords();
@@ -1293,14 +1294,33 @@ public final class WritePlanner {
   }
 
   /**
+   * How an {@code UPDATE} locks its rows: one that sets no column of a key lets others read the row with {@code FOR KEY SHARE}, which
+   * asks only that the row and its key stay. PostgreSQL compares the values, so there an {@code UPDATE} that sets a key to what it
+   * is locks as one that does not name it.
+   */
+  private static RowMode updateMode(final DocumentType type, final List<Column> columns) {
+    for (final Column column : columns)
+      if (column.kind() != Column.Kind.PROPERTY)
+        return RowMode.UPDATE;
+    for (final TypeIndex index : type.getAllIndexes(true))
+      if (index.isUnique() && columns.stream().anyMatch(column -> index.getPropertyNames().contains(column.property())))
+        return RowMode.UPDATE;
+    for (final DocumentType child : type.getSubTypes())
+      if (updateMode(child, columns) == RowMode.UPDATE)
+        return RowMode.UPDATE;
+    return RowMode.NO_KEY_UPDATE;
+  }
+
+  /**
    * Finds the rows of a write and locks them, before the first is written (fork issue #854). When one of them changed between its
    * read and its lock, the rows are found again, with the locks kept, as the change can decide whether a row is one of them.
    *
+   * @param mode how the write locks them
    * @param find finds the rows from the start, keeps them in the object it is given, and answers them
    *
    * @return the rows of the last run
    */
-  private MatchedRows findAndLock(final Function<MatchedRows, List<Document>> find) {
+  private MatchedRows findAndLock(final Table table, final RowMode mode, final Function<MatchedRows, List<Document>> find) {
     final RowLocks locks = RowLocks.ofWrite((DatabaseInternal) database);
     if (locks == null) {
       final MatchedRows rows = new MatchedRows();
@@ -1311,7 +1331,7 @@ public final class WritePlanner {
       final MatchedRows rows = new MatchedRows();
       boolean asRead = true;
       for (final Document record : find.apply(rows))
-        asRead &= locks.lock(record.getIdentity(), Column.contentOf(record));
+        asRead &= locks.lock(record.getIdentity(), Column.contentOf(record), mode, table.name()) == RowLocks.Outcome.AS_READ;
       // the writes of a WITH see the rows as they were before the first of them, which is not what a second run would find
       if (!asRead && changes != null)
         throw new ConcurrentModificationException("A row was changed by another transaction while the statement ran. Please retry the"
@@ -1353,7 +1373,7 @@ public final class WritePlanner {
     return new WritePlan(steps, returning.present() ? returning.columns() : List.of(), db -> {
       final List<Document> matched = new ArrayList<>();
       final List<Object[]> returned = new ArrayList<>();
-      findAndLock(rows -> {
+      findAndLock(table, RowMode.UPDATE, rows -> {
         matched.clear();
         returned.clear();
         final Iterator<Document> records = where != null && where.isNeverTrue() || filters.once() != null && !filters.once().passes()

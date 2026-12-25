@@ -21,6 +21,7 @@ package com.arcadedb.postgres;
 import com.arcadedb.database.RID;
 import com.arcadedb.query.RunningQuery;
 import com.arcadedb.query.postgresql.AdvisoryLocks;
+import com.arcadedb.query.postgresql.AdvisoryLocks.RowLock;
 import com.arcadedb.query.postgresql.AdvisoryLocks.RowMode;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.sql.executor.QueryAdmissionGate;
@@ -169,9 +170,9 @@ final class PostgresAdvisoryLocks {
     }
 
     @Override
-    public boolean lockRow(final RID row, final RowMode mode) {
+    public RowLock lockRow(final RID row, final RowMode mode, final boolean wait) {
       // not counted as the locks of the functions are: a statement that is run again keeps the row
-      return acquireRow(this, Key.of(row), mode);
+      return acquireRow(this, Key.of(row), mode, wait);
     }
 
     @Override
@@ -304,21 +305,24 @@ final class PostgresAdvisoryLocks {
     return true;
   }
 
-  private synchronized boolean acquireRow(final Session session, final Key key, final RowMode mode) {
+  private synchronized RowLock acquireRow(final Session session, final Key key, final RowMode mode, final boolean wait) {
     final Map<Session, Hold> held = holders.get(key);
     final Hold own = held != null ? held.get(session) : null;
     if (own != null && own.row.compareTo(mode) >= 0)
-      return true;
+      return RowLock.TAKEN;
+    final boolean conflicts = conflicts(session, key, mode, null);
+    if (conflicts && !wait)
+      return RowLock.BUSY;
     if (own == null && session.rows >= AdvisoryLocks.MAX_ROW_LOCKS)
-      return false;
-    if (conflicts(session, key, mode, null))
+      return RowLock.FULL;
+    if (conflicts)
       await(session, key, mode, "row lock");
     if (own == null) {
       session.keys.add(key);
       session.rows++;
     }
     holders.computeIfAbsent(key, k -> new IdentityHashMap<>(4)).computeIfAbsent(session, s -> new Hold()).row = mode;
-    return true;
+    return RowLock.TAKEN;
   }
 
   /**

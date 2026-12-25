@@ -514,7 +514,7 @@ public class SelectPlanner {
   private QueryPlan planQuery(final Statement statement, final boolean operand) {
     return switch (statement) {
       case SelectStatement select -> plan(select, operand);
-      case LockingSelectStatement locking -> planLocking(locking.query());
+      case LockingSelectStatement locking -> planLocking(locking);
       case SetOperationStatement set -> planSetOperation(set);
       case WithStatement with -> planWith(with, operand);
       default -> throw new IllegalArgumentException("Not a query: " + statement);
@@ -522,10 +522,11 @@ public class SelectPlanner {
   }
 
   /**
-   * {@code SELECT ... FOR UPDATE} of one table (fork issue #854): the query gives the record id and the fingerprint of each row
+   * A {@code SELECT} with a locking clause of one table (fork issue #854): the query gives the record id and the fingerprint of each row
    * too, which {@link LockRowsPlan} locks and compares.
    */
-  private QueryPlan planLocking(final SelectStatement select) {
+  private QueryPlan planLocking(final LockingSelectStatement locking) {
+    final SelectStatement select = locking.query();
     final String refused = select.distinct() || !select.distinctOn().isEmpty() ? "DISTINCT clause"
         : !select.groupBy().isEmpty() ? "GROUP BY clause"
         : select.having() != null ? "HAVING clause"
@@ -534,12 +535,13 @@ public class SelectPlanner {
             || select.orderBy().stream().anyMatch(item -> hasWindow(item.expression())) ? "window functions"
         : SelectListUnnest.rewrite(select) != select ? "set-returning functions in the target list" : null;
     if (refused != null)
-      throw new PostgreSQLFeatureNotSupportedException("FOR UPDATE is not allowed with " + refused + " (" + select.position() + ")");
+      throw new PostgreSQLFeatureNotSupportedException(locking.mode().clause() + " is not allowed with " + refused + " (" + select.position()
+          + ")", "Lock the rows with a SELECT of its own, and read the rest in another statement of the transaction");
     if (select.from().size() == 1 && select.from().get(0) instanceof TableReference.Table table)
       reads.targets.add(table);
     if (select.from().size() != 1 || !(select.from().get(0) instanceof TableReference.Table)
         || !(planFrom(select.from()) instanceof TableSource locked) || locked.table().identityColumn() == null)
-      throw new PostgreSQLFeatureNotSupportedException("FOR UPDATE of anything but the rows of one table is not supported by the"
+      throw new PostgreSQLFeatureNotSupportedException("A locking clause of anything but the rows of one table is not supported by the"
           + " postgresql language (" + select.position() + ")");
     final SourcePosition at = select.position();
     final Name relation = new Name(at, locked.columns().get(0).relation(), true);
@@ -548,7 +550,7 @@ public class SelectPlanner {
       items.add(new SelectItem.Projection(at, new Expression.ColumnRef(at, List.of(relation), new Name(at, column, true)),
           new Name(at, "__lock" + items.size(), true)));
     return new LockRowsPlan(plan(new SelectStatement(at, false, List.of(), items, select.from(), select.where(), List.of(), null,
-        select.orderBy(), select.limit(), select.offset()), false), locked, (DatabaseInternal) database,
+        select.orderBy(), select.limit(), select.offset()), false), locking, locked, (DatabaseInternal) database,
         parameters.temporaryFiles(), joinMemoryCap);
   }
 

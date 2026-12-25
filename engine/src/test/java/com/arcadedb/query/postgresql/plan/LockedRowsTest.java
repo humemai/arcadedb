@@ -23,6 +23,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.ConcurrentModificationException;
+import com.arcadedb.query.postgresql.AdvisoryLocks.RowMode;
 import com.arcadedb.query.postgresql.catalog.Column;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -138,13 +139,36 @@ class LockedRowsTest extends TestHelper {
     assertThat(value(row)).isEqualTo(10);
   }
 
+  /** Another transaction may change such a row while it is locked, and only that it is still there is checked. */
+  @Test
+  void aRowLockedForItsKeyMayChange() {
+    for (final RowMode raised : new RowMode[] { null, RowMode.SHARE }) {
+      database.begin(Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED);
+      lockAgain(RowMode.KEY_SHARE);
+      if (raised != null)
+        lockAgain(raised);
+      inAnotherTransaction(() -> write(row, 10 + database.lookupByRID(row, true).asVertex().getInteger("n")));
+      write(neighbour, 5);
+      if (raised == null)
+        database.commit();
+      else
+        assertThatThrownBy(database::commit).as("a stronger lock that came later").isInstanceOf(ConcurrentModificationException.class);
+    }
+
+    database.begin(Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED);
+    lockAgain(RowMode.KEY_SHARE);
+    inAnotherTransaction(() -> database.lookupByRID(row, true).delete());
+    write(neighbour, 6);
+    assertThatThrownBy(database::commit).isInstanceOf(ConcurrentModificationException.class);
+  }
+
   @Test
   void aMarkTakesBackTheRowsThatCameAfterIt() {
     lock();
     final LockedRows locked = LockedRows.of((DatabaseInternal) database);
     final var mark = locked.mark();
     assertThat(mark.hasGrown()).isFalse();
-    locked.add(neighbour, Column.contentOf(database.lookupByRID(neighbour, true).asDocument()));
+    locked.add(neighbour, Column.contentOf(database.lookupByRID(neighbour, true).asDocument()), RowMode.UPDATE);
     assertThat(mark.hasGrown()).isTrue();
     mark.restore();
     assertThat(mark.hasGrown()).isFalse();
@@ -161,7 +185,11 @@ class LockedRowsTest extends TestHelper {
   }
 
   private void lockAgain() {
-    LockedRows.of((DatabaseInternal) database).add(row, Column.contentOf(database.lookupByRID(row, true).asDocument()));
+    lockAgain(RowMode.UPDATE);
+  }
+
+  private void lockAgain(final RowMode mode) {
+    LockedRows.of((DatabaseInternal) database).add(row, Column.contentOf(database.lookupByRID(row, true).asDocument()), mode);
   }
 
   private void write(final RID rid, final int n) {

@@ -20,6 +20,7 @@ package com.arcadedb.postgres;
 
 import com.arcadedb.database.RID;
 import com.arcadedb.query.postgresql.AdvisoryLocks;
+import com.arcadedb.query.postgresql.AdvisoryLocks.RowLock;
 import com.arcadedb.query.postgresql.AdvisoryLocks.RowMode;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import org.junit.jupiter.api.AfterEach;
@@ -65,11 +66,11 @@ class PostgresRowLockTableTest {
         { true, true, true, true } };
     for (final RowMode held : RowMode.values())
       for (final RowMode wanted : RowMode.values()) {
-        assertThat(holder.lockRow(ROW, held)).isTrue();
+        assertThat(holder.lockRow(ROW, held, true)).isEqualTo(RowLock.TAKEN);
         if (conflicts[wanted.ordinal()][held.ordinal()])
           assertRefused(wanted);
         else
-          assertThat(other.lockRow(ROW, wanted)).as("%s beside %s", wanted, held).isTrue();
+          assertThat(other.lockRow(ROW, wanted, true)).as("%s beside %s", wanted, held).isEqualTo(RowLock.TAKEN);
         holder.endTransaction();
         other.endTransaction();
       }
@@ -77,61 +78,62 @@ class PostgresRowLockTableTest {
 
   @Test
   void aRowKeepsItsStrongestModeUntilTheTransactionEnds() {
-    holder.lockRow(ROW, KEY_SHARE);
-    assertThat(other.lockRow(ROW, NO_KEY_UPDATE)).isTrue();
+    holder.lockRow(ROW, KEY_SHARE, true);
+    assertThat(other.lockRow(ROW, NO_KEY_UPDATE, true)).isEqualTo(RowLock.TAKEN);
     other.endTransaction();
-    holder.lockRow(ROW, UPDATE);
-    holder.lockRow(ROW, SHARE);
+    holder.lockRow(ROW, UPDATE, true);
+    holder.lockRow(ROW, SHARE, true);
     assertRefused(KEY_SHARE);
     // the functions release locks of their own only
     holder.unlockAll();
     assertRefused(KEY_SHARE);
     holder.endTransaction();
-    assertThat(other.lockRow(ROW, UPDATE)).isTrue();
+    assertThat(other.lockRow(ROW, UPDATE, true)).isEqualTo(RowLock.TAKEN);
   }
 
   @Test
   void aRowIsNoAdvisoryLock() {
-    holder.lockRow(ROW, UPDATE);
+    holder.lockRow(ROW, UPDATE, true);
     for (final int space : new int[] { AdvisoryLocks.BIGINT, AdvisoryLocks.TWO_INTEGERS })
       assertThat(other.tryLock(ROW.getPosition(), space, false, true)).isTrue();
-    assertThat(other.lockRow(new RID(4, 7), UPDATE)).isTrue();
-    assertThat(other.lockRow(new RID(3, 8), UPDATE)).isTrue();
+    assertThat(other.lockRow(new RID(4, 7), UPDATE, true)).isEqualTo(RowLock.TAKEN);
+    assertThat(other.lockRow(new RID(3, 8), UPDATE, true)).isEqualTo(RowLock.TAKEN);
     assertRefused(UPDATE);
   }
 
   @Test
   void aStatementThatIsRunAgainKeepsItsRows() {
     holder.startStatement();
-    holder.lockRow(ROW, UPDATE);
+    holder.lockRow(ROW, UPDATE, true);
     holder.runAgain();
-    holder.lockRow(ROW, UPDATE);
+    holder.lockRow(ROW, UPDATE, true);
     holder.endStatement();
     assertRefused(UPDATE);
     holder.endTransaction();
-    assertThat(other.lockRow(ROW, UPDATE)).isTrue();
+    assertThat(other.lockRow(ROW, UPDATE, true)).isEqualTo(RowLock.TAKEN);
   }
 
   @Test
   void aTransactionLocksAFixedNumberOfRows() {
     for (int i = 0; i < AdvisoryLocks.MAX_ROW_LOCKS; i++)
-      assertThat(holder.lockRow(new RID(3, i), SHARE)).isTrue();
-    assertThat(holder.lockRow(new RID(3, AdvisoryLocks.MAX_ROW_LOCKS), SHARE)).isFalse();
+      assertThat(holder.lockRow(new RID(3, i), SHARE, true)).isEqualTo(RowLock.TAKEN);
+    assertThat(holder.lockRow(new RID(3, AdvisoryLocks.MAX_ROW_LOCKS), SHARE, true)).isEqualTo(RowLock.FULL);
     // it did not lock the row, and it still raises the mode of one that it has
-    assertThat(other.lockRow(new RID(3, AdvisoryLocks.MAX_ROW_LOCKS), UPDATE)).isTrue();
-    assertThat(holder.lockRow(ROW, UPDATE)).isTrue();
+    assertThat(other.lockRow(new RID(3, AdvisoryLocks.MAX_ROW_LOCKS), UPDATE, true)).isEqualTo(RowLock.TAKEN);
+    assertThat(holder.lockRow(ROW, UPDATE, true)).isEqualTo(RowLock.TAKEN);
     assertRefused(KEY_SHARE);
+    assertThat(holder.lockRow(new RID(3, AdvisoryLocks.MAX_ROW_LOCKS), UPDATE, false)).as("SKIP LOCKED leaves it out").isEqualTo(RowLock.BUSY);
     // the limit is one of a transaction
     holder.endTransaction();
-    assertThat(holder.lockRow(ROW, UPDATE)).isTrue();
+    assertThat(holder.lockRow(ROW, UPDATE, true)).isEqualTo(RowLock.TAKEN);
   }
 
   @Test
   void twoSessionsThatRaiseOneRowAreADeadlock() throws Exception {
     final PostgresAdvisoryLocks.Session second = table.newSession(() -> 20_000, () -> 0, () -> null);
     try {
-      holder.lockRow(ROW, SHARE);
-      second.lockRow(ROW, SHARE);
+      holder.lockRow(ROW, SHARE, true);
+      second.lockRow(ROW, SHARE, true);
       final CompletableFuture<Boolean> first = CompletableFuture.supplyAsync(() -> raise(holder), OWN_THREAD);
       final CompletableFuture<Boolean> next = CompletableFuture.supplyAsync(() -> raise(second), OWN_THREAD);
       // the one that finds the cycle fails and lets its lock go, so the other one goes on
@@ -144,7 +146,7 @@ class PostgresRowLockTableTest {
   /** Whether the session got the row for itself; if not it was the victim of a deadlock, and its transaction ended. */
   private static boolean raise(final PostgresAdvisoryLocks.Session session) {
     try {
-      return session.lockRow(ROW, UPDATE);
+      return session.lockRow(ROW, UPDATE, true) == RowLock.TAKEN;
     } catch (final PostgreSQLEvaluationException e) {
       assertThat(e.getSqlState()).isEqualTo("40P01");
       session.endTransaction();
@@ -152,8 +154,20 @@ class PostgresRowLockTableTest {
     }
   }
 
+  @Test
+  void aRequestThatDoesNotWaitIsAnsweredAtOnce() throws Exception {
+    holder.lockRow(ROW, SHARE, true);
+    assertThat(other.lockRow(ROW, SHARE, false)).isEqualTo(RowLock.TAKEN);
+    assertThat(other.lockRow(ROW, UPDATE, false)).isEqualTo(RowLock.BUSY);
+    // it left no place in the queue behind, and what it had it still has
+    other.endTransaction();
+    assertThat(holder.lockRow(ROW, UPDATE, false)).isEqualTo(RowLock.TAKEN);
+    assertThat(other.lockRow(ROW, KEY_SHARE, false)).isEqualTo(RowLock.BUSY);
+    assertThat(holder.lockRow(ROW, UPDATE, false)).as("its own").isEqualTo(RowLock.TAKEN);
+  }
+
   private void assertRefused(final RowMode mode) {
-    assertThatThrownBy(() -> other.lockRow(ROW, mode)).as("%s", mode).isInstanceOfSatisfying(PostgreSQLEvaluationException.class,
+    assertThatThrownBy(() -> other.lockRow(ROW, mode, true)).as("%s", mode).isInstanceOfSatisfying(PostgreSQLEvaluationException.class,
         e -> assertThat(e.getSqlState()).isEqualTo("55P03"));
   }
 }

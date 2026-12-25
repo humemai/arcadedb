@@ -47,7 +47,18 @@ public final class AdvisoryLocks {
    * {@code FOR UPDATE}. Each conflicts with every mode that the one before it conflicts with.
    */
   public enum RowMode {
-    KEY_SHARE, SHARE, NO_KEY_UPDATE, UPDATE;
+    KEY_SHARE("FOR KEY SHARE"), SHARE("FOR SHARE"), NO_KEY_UPDATE("FOR NO KEY UPDATE"), UPDATE("FOR UPDATE");
+
+    private final String clause;
+
+    RowMode(final String clause) {
+      this.clause = clause;
+    }
+
+    /** The locking clause that asks for the mode. */
+    public String clause() {
+      return clause;
+    }
 
     /**
      * Whether two transactions cannot hold the two modes of one row together: the table of PostgreSQL, where a key share conflicts
@@ -56,6 +67,31 @@ public final class AdvisoryLocks {
     public boolean conflictsWith(final RowMode other) {
       return ordinal() + other.ordinal() >= UPDATE.ordinal();
     }
+  }
+
+  /** What a locking clause does about a row that another transaction holds. Of two clauses the later one here decides, as in PostgreSQL. */
+  public enum RowWait {
+    WAIT(""), SKIP_LOCKED(" SKIP LOCKED"), NOWAIT(" NOWAIT");
+
+    private final String clause;
+
+    RowWait(final String clause) {
+      this.clause = clause;
+    }
+
+    /** The words that ask for it, with a space before them. */
+    public String clause() {
+      return clause;
+    }
+  }
+
+  /** What became of a request for a row. */
+  public enum RowLock {
+    TAKEN,
+    /** Another transaction holds the row, or waits for it, in a conflicting mode, and the request does not wait. */
+    BUSY,
+    /** The transaction holds {@link #MAX_ROW_LOCKS} other rows already. */
+    FULL
   }
 
   /** The advisory locks of one session. */
@@ -70,11 +106,11 @@ public final class AdvisoryLocks {
     boolean unlock(long key, int space, boolean shared);
 
     /**
-     * Locks a row until the transaction ends, waiting while another session holds it in a conflicting mode.
+     * Locks a row until the transaction ends.
      *
-     * @return {@code false} when the transaction holds {@link #MAX_ROW_LOCKS} other rows already, and this one is not locked
+     * @param wait whether to wait while another session holds it in a conflicting mode
      */
-    boolean lockRow(RID row, RowMode mode);
+    RowLock lockRow(RID row, RowMode mode, boolean wait);
 
     /**
      * A statement that may be run again starts: each run takes over the advisory locks that the one before it took, so the statement

@@ -804,15 +804,19 @@ windowDefinition
   : name=colId AS windowSpec
   ;
 
-// FOR UPDATE alone so far (fork issue #854): every other form is refused by the first word that is not of it
+// The locking clauses (fork issue #854), without the OF that names tables
 lockingClause
-  : FOR UPDATE
+  : FOR lockStrength (NOWAIT | SKIP_KW LOCKED)?
   | FOR unsupportedLockingClause skipRest
-  | FOR UPDATE unsupportedLockingClause skipRest
+  | FOR lockStrength unsupportedLockingClause skipRest
+  ;
+
+lockStrength
+  : UPDATE | NO KEY UPDATE | SHARE | KEY SHARE
   ;
 
 unsupportedLockingClause
-  : NO | SHARE | KEY | READ | OF | NOWAIT | SKIP_KW
+  : READ | OF
   ;
 
 // ---------------------------------------------------------------- select list

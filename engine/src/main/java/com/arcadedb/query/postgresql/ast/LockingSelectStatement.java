@@ -18,15 +18,25 @@
  */
 package com.arcadedb.query.postgresql.ast;
 
+import com.arcadedb.query.postgresql.AdvisoryLocks.RowMode;
+import com.arcadedb.query.postgresql.AdvisoryLocks.RowWait;
+
 import java.util.Objects;
 
 /**
- * {@code SELECT ... FOR UPDATE} (fork issue #854). A statement of its own and not a flag of {@link SelectStatement}: whatever
+ * A {@code SELECT} with a locking clause (fork issue #854). A statement of its own and not a flag of {@link SelectStatement}: whatever
  * rewrites or copies a query would drop a flag without a word, and a lock that is accepted and not taken is a wrong answer.
  */
-public record LockingSelectStatement(SourcePosition position, SelectStatement query) implements Statement {
+public record LockingSelectStatement(SourcePosition position, SelectStatement query, RowMode mode, RowWait held) implements Statement {
   public LockingSelectStatement {
     Objects.requireNonNull(position, "position");
     Objects.requireNonNull(query, "query");
+    Objects.requireNonNull(mode, "mode");
+    Objects.requireNonNull(held, "held");
+  }
+
+  /** The clause as it is written. */
+  public String clause() {
+    return mode.clause() + held.clause();
   }
 }
