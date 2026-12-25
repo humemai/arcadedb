@@ -3457,11 +3457,20 @@ public class SelectPlanner {
     @Override
     public Evaluable column(final Expression.ColumnRef reference) {
       // a column of the query around a correlated subquery is a constant for it, grouped or not
+      // a name that the input does not have, or has twice, is the error of the input, grouped or not, as in PostgreSQL
+      final Evaluable value;
       try {
-        final Evaluable value = inputCompiler.compile(reference);
-        if (value instanceof Evaluable.Constant outer)
-          return outer;
-        columnsRead++;
+        value = inputCompiler.compile(reference);
+      } catch (final PostgreSQLReferenceException notAColumn) {
+        // a whole row is there, and is not grouped
+        if (notAColumn.isWholeRow())
+          throw ungrouped(reference);
+        throw notAColumn;
+      }
+      if (value instanceof Evaluable.Constant outer)
+        return outer;
+      columnsRead++;
+      try {
         if (value instanceof Evaluable.Slot input && localCompiler.compile(reference) instanceof Evaluable.Slot local
             && local.index() == input.index()) {
           for (int i = 0; i < groupEvaluables.size(); i++)
@@ -3472,10 +3481,14 @@ public class SelectPlanner {
           if (determinable.get(input.index()))
             return determined(input);
         }
-      } catch (final PostgreSQLReferenceException notAColumn) {
-        // the error below is the one this scope has always given
+      } catch (final PostgreSQLReferenceException ofAQueryAround) {
+        // the input has it from a query around this one, so it is no key here and no column of a table with a grouped key
       }
-      throw new PostgreSQLEvaluationException("42803", "column \"" + reference.column().value()
+      throw ungrouped(reference);
+    }
+
+    private static PostgreSQLEvaluationException ungrouped(final Expression.ColumnRef reference) {
+      return new PostgreSQLEvaluationException("42803", "column \"" + reference.column().value()
           + "\" must appear in the GROUP BY clause or be used in an aggregate function");
     }
 
@@ -3524,9 +3537,17 @@ public class SelectPlanner {
       final int[] keyOf = new int[call.args().size()];
       for (int a = 0; a < keyOf.length; a++) {
         keyOf[a] = groupAsts.indexOf(call.args().get(a));
-        if (keyOf[a] < 0)
+        if (keyOf[a] < 0) {
+          // a name in it that is no column is that error first, as in PostgreSQL
+          try {
+            inputCompiler.compile(call.args().get(a));
+          } catch (final PostgreSQLReferenceException notAColumn) {
+            if (!notAColumn.isWholeRow())
+              throw notAColumn;
+          }
           throw new PostgreSQLEvaluationException("42803", "arguments to GROUPING must be grouping expressions of the associated"
               + " query level");
+        }
       }
       if (sets == null)
         return new Evaluable.Constant(PgType.INT4, 0);
