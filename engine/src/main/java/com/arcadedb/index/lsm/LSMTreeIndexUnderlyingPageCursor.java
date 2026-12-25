@@ -32,7 +32,11 @@ public class LSMTreeIndexUnderlyingPageCursor extends LSMTreeIndexUnderlyingAbst
   protected final Binary   buffer;
   protected final int      keyStartPosition;
   protected       int      currentEntryIndex;
-  protected       int      valuePosition = -1;
+  /** Where the values of the first entry of {@link #nextKeys} are: they are read when they are asked for. */
+  private         int      valuePosition;
+  /** The same for the other entries of that key, oldest first: the first {@link #moreValues} ones. Null until a key has a second entry. */
+  private         int[]    moreValuePositions;
+  private         int      moreValues;
   protected       Object[] nextKeys;
   protected       RID[]    nextValue;
 
@@ -118,8 +122,9 @@ public class LSMTreeIndexUnderlyingPageCursor extends LSMTreeIndexUnderlyingAbst
         nextKeys[k] = null;
     }
 
+    // A scan compares the key after its range to see that it is over: the values of that key, which can be thousands, are not read
     valuePosition = buffer.position();
-    nextValue = index.readEntryValues(buffer);
+    moreValues = 0;
 
     final int leftmost = readPos;
 
@@ -143,15 +148,11 @@ public class LSMTreeIndexUnderlyingPageCursor extends LSMTreeIndexUnderlyingAbst
       currentEntryIndex = pos;
 
       // SAME KEY, MERGE VALUES
-      valuePosition = buffer.position();
-      final RID[] adjacentValue = index.readEntryValues(buffer);
-
-      if (adjacentValue.length > 0) {
-        final RID[] newArray = Arrays.copyOf(nextValue, nextValue.length + adjacentValue.length);
-        for (int i = nextValue.length; i < newArray.length; ++i)
-          newArray[i] = adjacentValue[i - nextValue.length];
-        nextValue = newArray;
-      }
+      if (moreValuePositions == null)
+        moreValuePositions = new int[8];
+      else if (moreValues == moreValuePositions.length)
+        moreValuePositions = Arrays.copyOf(moreValuePositions, moreValues * 2);
+      moreValuePositions[moreValues++] = buffer.position();
     }
 
     if (!ascendingOrder)
@@ -162,13 +163,35 @@ public class LSMTreeIndexUnderlyingPageCursor extends LSMTreeIndexUnderlyingAbst
 
   public RID[] getValue() {
     if (nextValue == null) {
-      if (valuePosition < 0)
-        getKeys();
+      getKeys();
       buffer.position(valuePosition);
-      nextValue = index.readEntryValues(buffer);
-      valuePosition = -1;
+      final RID[] first = index.readEntryValues(buffer);
+      if (moreValues == 0)
+        nextValue = first;
+      else {
+        final RID[][] parts = new RID[moreValues + 1][];
+        parts[0] = first;
+        for (int i = 0; i < moreValues; ++i) {
+          buffer.position(moreValuePositions[i]);
+          parts[i + 1] = index.readEntryValues(buffer);
+        }
+        nextValue = concatenate(parts);
+      }
     }
     return nextValue;
+  }
+
+  static RID[] concatenate(final RID[][] parts) {
+    int total = 0;
+    for (final RID[] part : parts)
+      total += part.length;
+    final RID[] all = new RID[total];
+    int position = 0;
+    for (final RID[] part : parts) {
+      System.arraycopy(part, 0, all, position, part.length);
+      position += part.length;
+    }
+    return all;
   }
 
   @Override
