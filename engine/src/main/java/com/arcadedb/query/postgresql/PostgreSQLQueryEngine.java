@@ -26,6 +26,7 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.database.async.DatabaseAsyncExecutorImpl;
 import com.arcadedb.exception.CauseChain;
+import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.LockTimeoutException;
@@ -1882,7 +1883,14 @@ public class PostgreSQLQueryEngine implements QueryEngine {
   private Statement parsed(final String query) {
     Statement statement = statements.get(query);
     if (statement == null) {
-      statement = parseText(query);
+      try {
+        statement = parseText(query);
+      } catch (final CommandParsingException e) {
+        // the refusal of the text the caller sent, which a server in production mode answers in full (fork issue #913). Not that of
+        // the planner: it reads the catalog, and what it says can name more than the statement does
+        e.setCompiledStatement(query);
+        throw e;
+      }
       statements.put(query, statement);
     }
     return statement;

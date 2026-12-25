@@ -6500,7 +6500,9 @@ public class PostgresNetworkExecutor extends Thread {
   private String statementErrorMessage(final String action, final Exception error, final String language, final String statement) {
     final boolean syntax = error instanceof CommandParsingException;
     final String prefix = (syntax ? "Syntax error on " : "Error on ") + action + " query: ";
-    if (server.isProductionMode() && ErrorConcealment.isCompileRefusal(error, compiledTextOf(language, statement)))
+    // an error of the postgresql language is shown in every mode already, worded as PostgreSQL words it (see clientMessage)
+    if (server.isProductionMode() && PostgreSQLErrors.sqlState(error) == null
+        && ErrorConcealment.isCompileRefusal(error, compiledTextOf(language, statement)))
       return prefix + ErrorConcealment.describe(ErrorConcealment.reasonOf(error));
     if (!syntax)
       return clientMessage(prefix + error.getMessage(), error);
