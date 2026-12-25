@@ -378,7 +378,8 @@ class WriteOfAJoinedRowTest extends TestHelper {
     // the caller ends the transaction itself: the table is taken back by the next statement, of any session
     database.begin();
     rows("CREATE TABLE made (id integer)");
-    database.rollback();
+    // the transaction alone: Database.rollback() would take the table back itself (fork issue #839)
+    ((DatabaseInternal) database).getTransaction().rollback();
 
     final Thread other = new Thread(() -> rows("SELECT 1"));
     final AtomicBoolean waited = new AtomicBoolean();

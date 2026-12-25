@@ -446,6 +446,8 @@ public class TransactionContext implements Transaction {
    * transaction back and re-begins it.
    */
   private       long                                 commitCount           = 0;
+  // see disownCommitsSince()
+  private       long                                 disownedCommits       = 0;
   // Writes of this context's blocks that another node committed: statements a replica forwarded to the leader (issue #12635). Kept
   // apart from commitCount because the two answer different questions: both make a block unsafe to replay, but only a local commit
   // publishes the writes buffered HERE, which the async worker's shared batch must otherwise keep tracking (see getLocalCommitCount)
@@ -769,7 +771,15 @@ public class TransactionContext implements Transaction {
    * committed for it and the schema changes made under it
    */
   public long getCommitCount() {
-    return commitCount + writesCommittedByAnotherNode + nestedBlockCommits + schemaChanges;
+    return commitCount + writesCommittedByAnotherNode + nestedBlockCommits + schemaChanges - disownedCommits;
+  }
+
+  /**
+   * Takes out of {@link #getCommitCount()} what was added to it since {@code commitCount} was read from it, by the engine's own
+   * clean-up after a transaction that did not commit, such as taking back a schema change: none of it is work of the caller's.
+   */
+  public void disownCommitsSince(final long commitCount) {
+    disownedCommits += getCommitCount() - commitCount;
   }
 
   /**

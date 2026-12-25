@@ -1043,7 +1043,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
   @Override
   public void commit() {
-    final Runnable schemaFinish = schemaFinishOfCommit();
+    final Runnable schemaFinish = schemaFinishOfTransaction();
     try {
       commitInReadLock();
     } finally {
@@ -1086,18 +1086,19 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
   }
 
   /**
-   * For every {@code commit()} of a database, before it commits: what the transaction will owe the schema of the postgresql
-   * language once it has committed, such as the drop of the table that a DROP TABLE set aside (fork issue #831), to be run after
-   * the database lock is released, which the schema changes take.
+   * For every {@code commit()} and {@code rollback()} of a database, before the transaction ends: what it will owe the schema of
+   * the postgresql language once it has, such as the drop of the table that a DROP TABLE set aside after a commit (fork issue
+   * #831), or of the table that a CREATE TABLE made after a rollback (#839), to be run after the database lock is released, which
+   * the schema changes take.
    *
    * @return {@code null} when there is nothing to run: no schema change, a nested transaction, a caller that holds the lock, or a
    *     worker of the asynchronous executor. The last three leave it to a later statement. A worker would wait for a thread that
    *     may be building an index, which waits for this worker, and is refused when it has an index to build itself
    */
-  public Runnable schemaFinishOfCommit() {
+  public Runnable schemaFinishOfTransaction() {
     final TransactionContext transaction = getTransactionIfExists();
-    // looked at first: a commit that changed no schema through the language pays for this lookup only
-    final Runnable finish = transaction != null ? PostgreSQLQueryEngine.finishOfCommit(transaction) : null;
+    // looked at first: a transaction that changed no schema through the language pays for this lookup only
+    final Runnable finish = transaction != null ? PostgreSQLQueryEngine.finishAtEnd(transaction) : null;
     if (finish == null || getNestedTransactions() != 1 || isLockedByCurrentThread())
       return null;
     final DatabaseAsyncExecutorImpl executor = async;
@@ -1107,7 +1108,13 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
   @Override
   public void rollback() {
     stats.txRollbacks.incrementAndGet();
-    rollbackUncounted();
+    final Runnable schemaFinish = schemaFinishOfTransaction();
+    try {
+      rollbackUncounted();
+    } finally {
+      if (schemaFinish != null)
+        schemaFinish.run();
+    }
   }
 
   /**
@@ -1139,6 +1146,16 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
     stats.txRollbacks.incrementAndGet();
 
+    final Runnable schemaFinish = schemaFinishOfTransaction();
+    try {
+      rollbackAllNestedInReadLock();
+    } finally {
+      if (schemaFinish != null)
+        schemaFinish.run();
+    }
+  }
+
+  private void rollbackAllNestedInReadLock() {
     executeInReadLock(() -> {
       final DatabaseContext.DatabaseContextTL current =
           DatabaseContext.INSTANCE.getContext(LocalDatabase.this.getDatabasePath());

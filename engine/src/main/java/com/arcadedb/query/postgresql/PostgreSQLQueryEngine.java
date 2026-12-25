@@ -575,8 +575,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     private final List<Runnable> finish    = new ArrayList<>();
     /** the tables that {@code CREATE TABLE} made in the transaction */
     private final Set<DocumentType> created = Collections.newSetFromMap(new IdentityHashMap<>());
-    /** run by the {@code commit()} of the database, see {@link #finishOfCommit} */
-    private       Runnable          afterCommit;
+    /** run by the {@code commit()} or {@code rollback()} of the database, see {@link #finishAtEnd} */
+    private       Runnable          atEnd;
   }
 
   /** The key under which a transaction holds what it owes. */
@@ -873,23 +873,35 @@ public class PostgreSQLQueryEngine implements QueryEngine {
             ended.add(() -> attempt(change));
       } else
         // the last change first
-        for (int i = owed.back.size() - 1; i >= 0; i--)
-          attempt(owed.back.get(i));
+        for (int i = owed.back.size() - 1; i >= 0; i--) {
+          final Runnable change = owed.back.get(i);
+          if (!attempt(change))
+            // once more: a node that refuses writes for a while, such as one of a high availability cluster, may accept it later
+            ended.add(() -> attempt(change));
+        }
     };
     transaction.addAfterCompletionCallbackIfAbsent(OWED, () -> {
       if (nested && block.open && !committed.get())
         block.failed = true;
       ended.add(entry);
     });
-    owed.afterCommit = () -> {
-      // a commit that failed leaves what it owes to a later statement, as a rollback does
-      if (!committed.get())
+    owed.atEnd = () -> {
+      final boolean done = committed.get();
+      // a commit that failed and left the transaction open: its rollback comes. A high availability commit that rolls back what
+      // it could not replicate defers the callbacks, so nothing is queued yet, and it must not wait for another session there
+      if (!done && (transaction.isActive() || transaction.isDeferringCallbacks()))
         return;
-      if (owed.finish.isEmpty())
-        // nothing to do, such as after CREATE TABLE: no reason to wait for what others do
+      if ((done ? owed.finish : owed.back).isEmpty())
+        // nothing to do, such as after a commit of CREATE TABLE: no reason to wait for what others do
         ended.remove(entry);
-      else
+      else if (done)
         finishOwn(entry);
+      else {
+        // the commits of the take-back are no work of the caller: a retry loop that counted them would not run its block again
+        final long commits = transaction.getCommitCount();
+        finishOwn(entry);
+        transaction.disownCommitsSince(commits);
+      }
     };
     transaction.setAttachment(OWED, owed);
     block.schemaChanges++;
@@ -916,13 +928,14 @@ public class PostgreSQLQueryEngine implements QueryEngine {
   }
 
   /**
-   * For {@code commit()} of the database (fork issue #831): a transaction committed from Java may have no statement after it to
-   * finish its schema changes. Asked before the commit; what it returns is run after it, once the database lock is released.
+   * For {@code commit()} and {@code rollback()} of the database (fork issues #831 and #839): a transaction ended from Java may have
+   * no statement after it to finish its schema changes, or to take them back. Asked before the transaction ends; what it returns is
+   * run after that, once the database lock is released.
    *
    * @return {@code null} when {@code transaction} changed no schema
    */
-  public static Runnable finishOfCommit(final TransactionContext transaction) {
-    return transaction.getAttachment(OWED) instanceof Owed owed ? owed.afterCommit : null;
+  public static Runnable finishAtEnd(final TransactionContext transaction) {
+    return transaction.getAttachment(OWED) instanceof Owed owed ? owed.atEnd : null;
   }
 
   /**
