@@ -3554,11 +3554,8 @@ public final class ExpressionCompiler {
           throw new PostgreSQLUndefinedDatabaseException(written, SessionIdentity.database());
         return RelationSizes.ofDatabase(catalog.database());
       }
-      if (!List.of("main", "fsm", "vm", "init").contains(part))
-        throw new PostgreSQLEvaluationException("22023", "invalid fork name. Hint: Valid fork names are \"main\", \"fsm\", \"vm\", and"
-            + " \"init\".");
       final long size = RegClass.size(catalog, name, written);
-      return "main".equals(part) ? size : 0L;
+      return RelationSizes.isMainFork(part) ? size : 0L;
     });
   }
 

@@ -24,6 +24,7 @@ import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.PaginatedComponent;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
+import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.InternalBucketNaming;
 import com.arcadedb.schema.LocalSchema;
@@ -45,6 +46,18 @@ public final class RelationSizes {
   private static final String[] UNITS = { "kB", "MB", "GB", "TB", "PB" };
 
   private RelationSizes() {
+  }
+
+  /**
+   * Whether the name is that of the part with the rows, the only one that has bytes here.
+   *
+   * @throws PostgreSQLEvaluationException ({@code 22023}) when PostgreSQL has no part of this name
+   */
+  public static boolean isMainFork(final String fork) {
+    if (!List.of("main", "fsm", "vm", "init").contains(fork))
+      throw new PostgreSQLEvaluationException("22023", "invalid fork name. Hint: Valid fork names are \"main\", \"fsm\", \"vm\", and"
+          + " \"init\".");
+    return "main".equals(fork);
   }
 
   /** What {@code function} answers for a table: {@code pg_relation_size} and {@code pg_table_size} are its rows, without its indexes. */

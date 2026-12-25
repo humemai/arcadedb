@@ -5293,16 +5293,21 @@ public class PostgresCatalog {
     private Object relationSize(final String function, final List<Object> arguments) {
       if (!((arguments.get(0) instanceof Number ? arguments.get(0) : regClass(arguments.subList(0, 1), context, true)) instanceof Number oid))
         return null;
-      if (arguments.size() == 2 && !"main".equals(arguments.get(1)))
-        return arguments.get(1) == null ? null : 0L;
+      if (arguments.size() == 2 && arguments.get(1) == null)
+        return null;
       final PostgresCatalogIndexes.Info index = context.indexWithOid(oid.intValue());
+      final String name = context.relationNamed(oid.intValue());
+      // no relation has the OID: NULL, as in PostgreSQL, before it reads the name of the fork
+      if (index == null && name == null)
+        return null;
+      if (arguments.size() == 2 && !RelationSizes.isMainFork(PostgresCatalogExpression.asString(arguments.get(1))))
+        return 0L;
       if (index != null)
         return RelationSizes.ofIndex(context.database(), function,
             index.virtual() ? null : index.type().getPolymorphicIndexByProperties(index.columns()));
-      final String name = context.relationNamed(oid.intValue());
-      final DocumentType type = name == null ? null : context.typeNamed(name);
-      // no relation has the OID: NULL, as in PostgreSQL. A view and a sequence take no file here
-      return type != null ? (Object) RelationSizes.ofTable(context.database(), function, type) : name == null ? null : 0L;
+      final DocumentType type = context.typeNamed(name);
+      // a view and a sequence take no file here
+      return type == null ? 0L : RelationSizes.ofTable(context.database(), function, type);
     }
 
     /**
