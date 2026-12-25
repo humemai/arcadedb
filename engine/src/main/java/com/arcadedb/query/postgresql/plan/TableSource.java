@@ -1113,9 +1113,19 @@ public final class TableSource implements RelationSource {
         && !(table.kind() == Table.Kind.EDGE && table.edgeScan() == Table.EdgeScan.VERTEX_WALK);
   }
 
-  /** Whether a scan of this table, planned now, would be read by several workers: the lookup of keys is compared with it then. */
-  boolean scansInParallel() {
-    return canScanInParallel() && workers() > 1;
+  /**
+   * Whether this path is a scan of the whole table that, planned now, workers would read: a lookup of keys costs more against such a scan.
+   * A range of the table, and a table with read listeners, may be read by one thread.
+   */
+  boolean readByWorkers() {
+    return access == Access.SCAN && range == null && canScanInParallel() && !hasAnyReadListeners() && workers() > 1;
+  }
+
+  private boolean hasAnyReadListeners() {
+    for (final Bucket bucket : table.documentType().getBuckets(!only))
+      if (hasReadListeners(bucket))
+        return true;
+    return false;
   }
 
   /**
@@ -1293,12 +1303,7 @@ public final class TableSource implements RelationSource {
 
   /** Whether a scan of the table has more than one thread. */
   public boolean hasWorkers() {
-    if (!mayScanInParallel())
-      return false;
-    for (final Bucket bucket : table.documentType().getBuckets(!only))
-      if (hasReadListeners(bucket))
-        return false;
-    return workers() > 1;
+    return mayScanInParallel() && !hasAnyReadListeners() && workers() > 1;
   }
 
   /** The records of the sample of {@link #sampledShare}: a condition that keeps 1 in 100 is seen some 20 times. */

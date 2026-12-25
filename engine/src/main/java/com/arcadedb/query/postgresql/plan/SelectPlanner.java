@@ -2943,7 +2943,7 @@ public class SelectPlanner {
       // the next subquery may cost more than the rows that are left
       if (!readsMany(best))
         break;
-      final List<Object> values = fewValues(table, in, compiler);
+      final List<Object> values = fewValues(best, in, compiler);
       if (values == null)
         continue;
       bound = bound.and(values);
@@ -2956,14 +2956,14 @@ public class SelectPlanner {
   }
 
   /** The different values of a subquery but {@code NULL}, which is run here, {@code null} when they are too many to look them up. */
-  private List<Object> fewValues(final TableSource table, final Expression.InSubquery in, final ExpressionCompiler compiler) {
+  private List<Object> fewValues(final TableSource instead, final Expression.InSubquery in, final ExpressionCompiler compiler) {
     final Subquery subquery = planned.get(in.query()).what();
     final List<Object[]> rows = subquery.rows();
-    final long scanned = table.rows();
+    final long scanned = instead.rows();
     // to look through more rows than the table has costs more than its scan
     if (rows.size() > scanned)
       return null;
-    final long most = tooManyKeys(table, scanned);
+    final long most = tooManyKeys(instead, scanned);
     final Set<Object> values = new HashSet<>();
     final BuildMemory memory = memoryOfKeys();
     final StatementGuard guard = StatementGuard.current();
@@ -2981,9 +2981,9 @@ public class SelectPlanner {
     }).toList();
   }
 
-  /** From how many lookups on they cost more than to read {@code scanned} records of the table. */
-  private static long tooManyKeys(final TableSource table, final long scanned) {
-    return Math.ceilDiv(scanned, table.scansInParallel() ? LOOKED_UP_KEY_IN_PARALLEL : LOOKED_UP_KEY);
+  /** From how many lookups on they cost more than to read {@code scanned} records of the table by the path {@code instead}. */
+  private static long tooManyKeys(final TableSource instead, final long scanned) {
+    return Math.ceilDiv(scanned, instead.readByWorkers() ? LOOKED_UP_KEY_IN_PARALLEL : LOOKED_UP_KEY);
   }
 
   /** What the keys of one lookup may take. The share of a hash table entry in the size of a row stands for the record id a key finds. */
@@ -3169,7 +3169,7 @@ public class SelectPlanner {
     final boolean scans = other.access() == TableSource.Access.SCAN;
     final long scanned = scans ? (long) Math.ceil(other.scannedShare() * rows) : rows;
     least = Math.min(least, scans ? scanned : rowsFound(other, least, termOf, compiler));
-    final long tooMany = tooManyKeys(table, scanned);
+    final long tooMany = tooManyKeys(other, scanned);
     for (final TableSource.IndexedProperties index : table.indexedProperties()) {
       final List<Column> columns = new ArrayList<>();
       List<Object[]> keys = List.<Object[]>of(new Object[0]);

@@ -20,6 +20,7 @@ package com.arcadedb.query.postgresql.plan;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
+import com.arcadedb.event.AfterRecordReadListener;
 import com.arcadedb.query.ParallelScanProducerPool;
 import com.arcadedb.index.ConsistentKeyLookup;
 import com.arcadedb.query.postgresql.eval.Parameters;
@@ -304,6 +305,47 @@ class InListByIndexTest extends TestHelper {
     database.getConfiguration().setValue(GlobalConfiguration.QUERY_PARALLEL_SCAN, false);
     assertThat(plan(sql, keys(999))).contains("for 999 keys");
     assertThat(plan(sql, keys(1_000))).contains("SCAN TYPE middle");
+  }
+
+  /** Only a scan of the whole table is read by workers: against another index a key counts as 10 records. */
+  @Test
+  void keysCountAsTenAgainstAnIndexThatFindsManyRows() {
+    createMiddle();
+    run("CREATE TABLE few (id integer)");
+    run("INSERT INTO few SELECT g FROM generate_series(0, 499) g");
+    assertThat(plan("SELECT count(r) FROM middle WHERE grp = 3 AND id = ANY ($1)", keys(500))).contains("for 500 keys");
+    // the values of the subquery and a row for each: the index of grp would read 1,000 rows
+    final long before = recordsRead();
+    assertThat(rows("SELECT count(r) FROM middle WHERE grp = 3 AND id IN (SELECT id FROM few)")).containsExactly(List.of(50L));
+    assertThat(recordsRead() - before).isEqualTo(1_000);
+  }
+
+  /** A range of the table may be read by one thread. */
+  @Test
+  void keysCountAsTenAgainstARange() {
+    createMiddle();
+    assertThat(plan("SELECT count(grp) FROM middle WHERE r BETWEEN 0 AND 1499 AND id = ANY ($1)", keys(80))).contains("for 80 keys");
+  }
+
+  /** A table with a read listener is read by one thread. */
+  @Test
+  void keysCountAsTenWithAReadListener() {
+    createMiddle();
+    final AfterRecordReadListener listener = record -> record;
+    database.getSchema().getType("middle").getEvents().registerListener(listener);
+    try {
+      assertThat(plan("SELECT count(r) FROM middle WHERE id = ANY ($1)", keys(500))).contains("for 500 keys");
+    } finally {
+      database.getSchema().getType("middle").getEvents().unregisterListener(listener);
+    }
+  }
+
+  private void createMiddle() {
+    database.getConfiguration().setValue(GlobalConfiguration.QUERY_PARALLEL_SCAN_PAGES_PER_UNIT, 1);
+    run("CREATE TABLE middle (id integer PRIMARY KEY, grp integer, r integer)");
+    run("INSERT INTO middle SELECT g, g % 10, g FROM generate_series(0, 9999) g");
+    run("CREATE INDEX ON middle (grp)");
+    run("CREATE INDEX ON middle (r)");
   }
 
   /** The keys of a lookup are kept in memory: over the cap of the statement the table is read (fork issue #862). */
