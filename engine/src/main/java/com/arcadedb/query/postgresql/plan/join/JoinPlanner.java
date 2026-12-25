@@ -322,7 +322,7 @@ public final class JoinPlanner {
   }
 
   /** One column of a {@code USING} list: where it is among the outputs of each input, and the type and modifier of the merged column. */
-  private record Using(String name, int leftOutput, int rightOutput, PgType type, String typeName, String modified) {
+  private record Using(String name, int leftOutput, int rightOutput, PgType type, String typeName, TypeModifiers modified) {
   }
 
   private static final class JoinNode extends Node {

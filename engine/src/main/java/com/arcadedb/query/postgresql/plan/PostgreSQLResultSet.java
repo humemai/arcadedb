@@ -55,7 +55,7 @@ public final class PostgreSQLResultSet extends InternalResultSet {
    * which column of which table the column is, for the {@code RowDescription} (fork issue #425): {@code null} and 0 for a column
    * that is any other value. {@code modified} is the type with its modifier ({@link TypeModifiers}), {@code null} without one.
    */
-  public record Column(String name, String typeName, String table, int ordinal, String modified) {
+  public record Column(String name, String typeName, String table, int ordinal, TypeModifiers modified) {
     public Column(final String name, final String typeName) {
       this(name, typeName, null, 0, null);
     }

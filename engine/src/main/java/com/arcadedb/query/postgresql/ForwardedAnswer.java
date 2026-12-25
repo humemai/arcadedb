@@ -65,8 +65,6 @@ public final class ForwardedAnswer {
       final JSONObject description = new JSONObject().put("name", column.name()).put("type", column.typeName());
       if (column.table() != null)
         description.put("table", column.table()).put("ordinal", column.ordinal());
-      if (column.modified() != null)
-        description.put("modified", column.modified());
       header.put(description);
     }
 
@@ -96,7 +94,9 @@ public final class ForwardedAnswer {
     for (int i = 0; i < header.length(); i++) {
       final JSONObject column = header.getJSONObject(i);
       columns.add(new PostgreSQLResultSet.Column(column.getString("name"), column.getString("type"),
-          column.getString("table", null), column.getInt("ordinal", 0), column.getString("modified", null)));
+          column.getString("table", null), column.getInt("ordinal", 0),
+          // the modifier is for planning a query that reads another one, and nothing plans over an answer
+          null));
     }
 
     final List<String> keys = PostgreSQLResultSet.uniqueKeys(columns);

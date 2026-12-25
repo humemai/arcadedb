@@ -670,7 +670,7 @@ public class SelectPlanner {
     final List<Evaluable> outputs = new ArrayList<>();
     final List<String> names = new ArrayList<>();
     final List<Expression> asts = new ArrayList<>();
-    final List<String> modified = new ArrayList<>();
+    final List<TypeModifiers> modified = new ArrayList<>();
     for (final SelectItem item : select.items()) {
       if (item instanceof SelectItem.Star star) {
         final List<Expression.ColumnRef> expanded = scope.expand(star);
@@ -2400,8 +2400,8 @@ public class SelectPlanner {
       final PgType type = anchor.outputTypes().get(i);
       final String typeName = typeNames.get(i);
       final boolean untyped = recursive.outputTypes().get(i) == PgType.UNKNOWN;
-      final String modified = anchor.columns().get(i).modified();
-      final boolean known = modified != null && !modified.equals(TypeModifiers.UNKNOWN);
+      final TypeModifiers modified = anchor.columns().get(i).modified();
+      final boolean known = modified != null && modified != TypeModifiers.UNKNOWN;
       // the two terms are the operands of a UNION, and PostgreSQL refuses the query when their common type is not that of the first
       final CommonType common = untyped ? new CommonType(type, typeName) : commonType(anchor, recursive, i, "UNION");
       final boolean other = common.type() != type || type == PgType.ARRAY && !common.name().equals(typeName);
@@ -2410,8 +2410,8 @@ public class SelectPlanner {
       // a column keeps its modifier only when both terms have it
       if (other || known && (converted || TypeModifiers.common(modified, recursive.columns().get(i).modified()) == null))
         throw new PostgreSQLEvaluationException("42804", "recursive query \"" + name + "\" column " + (i + 1) + " has type "
-            + (known ? modified : shownType(type, typeName)) + " in non-recursive term but type "
-            + (other ? shownType(common.type(), common.name()) : TypeModifiers.without(modified)) + " overall. Hint: Cast the output of the"
+            + (known ? modified.toString() : shownType(type, typeName)) + " in non-recursive term but type "
+            + (other ? shownType(common.type(), common.name()) : modified.without()) + " overall. Hint: Cast the output of the"
             + " non-recursive term to the correct type.");
       if (converted && !TypeModifiers.isNone(modified, type))
         throw new PostgreSQLEvaluationException("42804", "recursive query \"" + name + "\" column " + (i + 1) + " has type "

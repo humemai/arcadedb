@@ -397,7 +397,7 @@ public final class RelationScope implements ExpressionCompiler.Scope {
   }
 
   /** The type of a column with its modifier, as {@link TypeModifiers#of(Expression, RelationScope)} gives it for any expression. */
-  String modifiedType(final Expression.ColumnRef reference) {
+  TypeModifiers modifiedType(final Expression.ColumnRef reference) {
     if (reference.qualifier().isEmpty() && outputs != null && showsHere(reference.column()))
       return output(reference.column()).modified();
     final RelationSource.Field field = fieldOf(reference);
@@ -405,8 +405,8 @@ public final class RelationScope implements ExpressionCompiler.Scope {
   }
 
   /** {@link #modifiedType} of the columns that {@link #expand} gives for {@code *}, which names a merged column by one of its sides. */
-  List<String> modifiedTypes(final SelectItem.Star star, final List<Expression.ColumnRef> expanded) {
-    final List<String> types = new ArrayList<>(expanded.size());
+  List<TypeModifiers> modifiedTypes(final SelectItem.Star star, final List<Expression.ColumnRef> expanded) {
+    final List<TypeModifiers> types = new ArrayList<>(expanded.size());
     if (star.qualifier().isEmpty() && outputs != null) {
       for (final RelationSource.Output output : outputs)
         if (!fields.get(output.index()).hidden())
@@ -423,10 +423,14 @@ public final class RelationScope implements ExpressionCompiler.Scope {
       return null;
     final Name relation = reference.qualifier().isEmpty() ? null : reference.qualifier().get(reference.qualifier().size() - 1);
     final List<RelationSource.Field> found = new ArrayList<>(1);
-    for (final RelationSource.Field field : fields)
-      if ((same(reference.column(), field.name(), 0) || same(reference.column(), field.name(), 1))
-          && (relation == null || sameRelation(relation, field.relation())))
-        found.add(field);
+    // as resolve reads a name: the column of exactly that name, and only without one a column of another case
+    for (int pass = 0; pass < 2 && found.isEmpty(); pass++) {
+      for (final RelationSource.Field field : fields)
+        if (same(reference.column(), field.name(), pass) && (relation == null || sameRelation(relation, field.relation())))
+          found.add(field);
+      if (reference.column().quoted())
+        break;
+    }
     if (found.size() > 1)
       // a column that the catalog does not list gives way to a column that it lists
       found.removeIf(field -> !field.listed());

@@ -21,16 +21,16 @@ package com.arcadedb.query.postgresql.eval;
 import com.arcadedb.serializer.json.JSONObject;
 
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.math.RoundingMode;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Deque;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Consumer;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 /**
  * The SQL/JSON path language of PostgreSQL ({@code jsonpath}), the part that agents and their libraries write (fork issue #390):
@@ -45,7 +45,8 @@ import java.util.regex.Pattern;
  * calls (the operators {@code @?} and {@code @@}, and the argument {@code silent}) as no answer.
  */
 public final class JsonPath {
-  private static final Pattern NUMBER    = Pattern.compile("(?:(?:0|[1-9][0-9]*)(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?");
+  /** The binary digits of the largest {@code numeric}, 131072 decimal digits, and some to spare. */
+  private static final int     MAX_BASED_BITS = 440_000;
   /** The height of the tree of a path, a chain of {@code &&} and {@code ||} counted as one: running it takes some of the stack for each. */
   private static final int     MAX_DEPTH = 250;
 
@@ -495,17 +496,69 @@ public final class JsonPath {
       return node;
     }
 
-    /** The longest number that the text has here, as PostgreSQL scans it: {@code 1.2.e3} is the key {@code e3} of {@code 1.2}. */
+    /**
+     * The longest number that the text has here, as PostgreSQL scans it: {@code 1.2.e3} is the key {@code e3} of {@code 1.2}. An
+     * integer may be written in base 16, 8 or 2 ({@code 0x1F}), and an underscore may stand between two digits ({@code 1_000}).
+     */
     private BigDecimal number() {
-      final Matcher number = NUMBER.matcher(text).region(at, text.length());
-      if (!number.lookingAt())
-        throw syntax();
-      // a number has no leading zero: 00 and 0755 are a number with junk after it (fork issue #564)
-      if (number.end() < text.length() && isKeyChar(text.charAt(number.end())))
+      final int start = at;
+      final int radix = !peek('0') || at + 1 >= text.length() ? 10 : switch (text.charAt(at + 1)) {
+        case 'x', 'X' -> 16;
+        case 'o', 'O' -> 8;
+        case 'b', 'B' -> 2;
+        default -> 10;
+      };
+      final boolean based = radix != 10 && digit(at + 2, radix);
+      if (based) {
+        at += 2;
+        digits(radix);
+      } else {
+        // a number has no leading zero: 00 and 0755 are a number with junk after it (fork issue #564)
+        final boolean whole = peek('0') || digit(at, 10);
+        if (peek('0'))
+          at++;
+        else
+          digits(10);
+        if (peek('.') && (whole || digit(at + 1, 10))) {
+          at++;
+          digits(10);
+        }
+        if (at == start)
+          throw syntax();
+        if (peek('e') || peek('E')) {
+          final int sign = at + 1 < text.length() && (text.charAt(at + 1) == '+' || text.charAt(at + 1) == '-') ? 1 : 0;
+          if (digit(at + 1 + sign, 10)) {
+            at += 1 + sign;
+            digits(10);
+          }
+        }
+      }
+      if (at < text.length() && isKeyChar(text.charAt(at)))
         throw new PostgreSQLEvaluationException("42601", "trailing junk after numeric literal at or near \""
-            + text.substring(at, number.end() + 1) + "\" of jsonpath input");
-      at = number.end();
-      return Numbers.numeric(number.group());
+            + text.substring(start, at + 1) + "\" of jsonpath input");
+      final String number = text.substring(start, at).replace("_", "");
+      if (!based)
+        return Numbers.numeric(number);
+      // reading a base takes time that grows with the square of the length, and a longer one is beyond the range of numeric
+      if ((number.length() - 2L) * Integer.numberOfTrailingZeros(radix) > MAX_BASED_BITS)
+        throw new PostgreSQLEvaluationException("22003", "value overflows numeric format");
+      final BigDecimal value = new BigDecimal(new BigInteger(number.substring(2), radix));
+      Numbers.checkIntegerDigits(value);
+      return value;
+    }
+
+    private boolean digit(final int position, final int radix) {
+      // Character.digit takes the digits of every script, a number of a path only those of ASCII
+      return position < text.length() && text.charAt(position) < 128 && Character.digit(text.charAt(position), radix) >= 0;
+    }
+
+    /** The digits from here on, with the underscores between them; a loop, as a number may be longer than a stack is deep. */
+    private void digits(final int radix) {
+      if (!digit(at, radix))
+        return;
+      at++;
+      while (digit(at, radix) || peek('_') && digit(at + 1, radix))
+        at++;
     }
 
     private String string() {
@@ -893,7 +946,10 @@ public final class JsonPath {
       return out;
     }
 
-    /** Whether the node gives an item. In lax mode PostgreSQL stops at the first one, so it does not meet an error behind it. */
+    /**
+     * Whether the node gives an item. In lax mode PostgreSQL stops at the first one, so it does not meet an error behind it, also not
+     * that of a variable that no later item is compared with.
+     */
     private boolean any(final Node node, final Object current) {
       if (strict)
         return !items(node, current).isEmpty();
@@ -902,7 +958,10 @@ public final class JsonPath {
         return operand(signed.operand(), current).stream().anyMatch(BigDecimal.class::isInstance);
       final List<Object> found = new ArrayList<>();
       try {
-        collect(node, current, found);
+        if (node instanceof Path path)
+          walk(path, current, found, true);
+        else
+          collect(node, current, found);
       } catch (final Failure failure) {
         if (found.isEmpty())
           throw failure;
@@ -932,7 +991,7 @@ public final class JsonPath {
           out.add(signed.sign() == '-' ? number.negate() : number);
         }
       }
-      case Path path -> walk(path, current, out);
+      case Path path -> walk(path, current, out, false);
       default -> {
         final Boolean result = predicate(node, current);
         out.add(result == null ? JSONObject.NULL : result);
@@ -940,16 +999,23 @@ public final class JsonPath {
       }
     }
 
-    /** The items that are still to walk, and the error that comes after them, or {@code null}. */
-    private record Level(Iterator<Object> items, Failure failure) {
+    /**
+     * The items that are still to walk, the error that comes after them or {@code null}, the step they go through next, and whether
+     * lax mode still takes the elements of an array among them.
+     */
+    private record Level(Iterator<Object> items, Failure failure, int step, boolean unwrap) {
     }
 
-    /** Each item through all the steps left before the next item, as {@code executeNextItem} of PostgreSQL. */
-    private void walk(final Path path, final Object current, final List<Object> out) {
+    /**
+     * Each item through all the steps left before the next item, as {@code executeNextItem} of PostgreSQL; with {@code one}, only up
+     * to the first item of the path.
+     */
+    private void walk(final Path path, final Object current, final List<Object> out, final boolean one) {
       final List<Step> steps = path.steps();
-      // the items still to walk, one level for each step taken: a path may have more steps than the stack of the thread holds
+      // the items still to walk, a level for each step taken and each array unwrapped: a path may have more steps than the stack of
+      // the thread holds
       final Deque<Level> levels = new ArrayDeque<>();
-      levels.push(level(items -> collect(path.start(), current, items)));
+      levels.push(level(0, items -> collect(path.start(), current, items)));
       while (!levels.isEmpty()) {
         final Level level = levels.peek();
         if (!level.items().hasNext()) {
@@ -959,15 +1025,25 @@ public final class JsonPath {
           continue;
         }
         final Object each = level.items().next();
-        final int step = levels.size() - 1;
-        if (step == steps.size())
+        final int step = level.step();
+        if (step == steps.size()) {
           out.add(each);
+          if (one)
+            return;
+          continue;
+        }
+        final Object item = Jsonb.view(each);
+        // lax mode takes the elements of an array one by one, each through all the steps left, so that the first answer of an
+        // existence test is found before a later element is looked at
+        if (!strict && level.unwrap() && item instanceof List<?> array && !(steps.get(step) instanceof AnyElement)
+            && !(steps.get(step) instanceof Elements))
+          levels.push(new Level(Collections.<Object>unmodifiableList(array).iterator(), null, step, false));
         else
-          levels.push(level(items -> apply(steps.get(step), Jsonb.view(each), current, items, true)));
+          levels.push(level(step + 1, items -> apply(steps.get(step), item, current, items, one && step == steps.size() - 1)));
       }
     }
 
-    private static Level level(final Consumer<List<Object>> step) {
+    private static Level level(final int next, final Consumer<List<Object>> step) {
       final List<Object> items = new ArrayList<>();
       Failure failure = null;
       try {
@@ -975,15 +1051,11 @@ public final class JsonPath {
       } catch (final Failure e) {
         failure = e;
       }
-      return new Level(items.iterator(), failure);
+      return new Level(items.iterator(), failure, next, true);
     }
 
-    private void apply(final Step step, final Object item, final Object current, final List<Object> out, final boolean unwrap) {
-      if (!strict && unwrap && item instanceof List<?> array && !(step instanceof AnyElement) && !(step instanceof Elements)) {
-        for (final Object element : array)
-          apply(step, Jsonb.view(element), current, out, false);
-        return;
-      }
+    /** With {@code one}, no subscript is read behind the first that gives an item. */
+    private void apply(final Step step, final Object item, final Object current, final List<Object> out, final boolean one) {
       switch (step) {
       case Member member -> {
         if (item instanceof Map<?, ?> object) {
@@ -1028,6 +1100,8 @@ public final class JsonPath {
             out.add(array.get(position));
           else if (strict)
             throw new Failure("22033", "jsonpath array subscript is out of bounds");
+          if (one && !out.isEmpty())
+            break;
         }
       }
       case Filter filter -> {
