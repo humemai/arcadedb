@@ -153,6 +153,8 @@ class TraversalBoundStartTest extends TestHelper {
   void aListOfConstantsBindsTheStart() {
     final String sql = HOP + " WHERE p.pid IN (1, 5)";
     assertAWalk(sql, "p.pid IN (1, 5)");
+    // a NULL in the list names no row, as a parameter that is NULL
+    assertAWalk(HOP + " WHERE p.pid IN (1, NULL)", "p.pid IN (1, NULL)");
     assertThat(multiset(rows(sql))).containsExactlyElementsOf(multiset(List.of(row("Ada", "Acme", 2019), row("Ada", "Acme", 2022))));
   }
 
@@ -231,7 +233,7 @@ class TraversalBoundStartTest extends TestHelper {
   @Test
   void aTermThatIsNotAKeyEqualityDoesNotBind() {
     for (final String where : List.of("p.city = 'Delft'", "p.name = 'Ada'", "p.pid > 1", "p.pid <> 1", "p.pid NOT IN (1, 2)",
-        "p.pid = 1 OR p.pid = 2", "p.pid IN (1, NULL)", "p.pid IN (1, p.age)", "p.pid = p.age", "p.pid + 0 = 1", "p.pid BETWEEN 1 AND 3",
+        "p.pid = 1 OR p.pid = 2", "p.pid IN (1, p.age)", "p.pid = p.age", "p.pid + 0 = 1", "p.pid BETWEEN 1 AND 3",
         "p.pid = (SELECT 1)"))
       assertNotAWalk(HOP + " WHERE " + where);
   }
