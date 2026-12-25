@@ -65,6 +65,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.StringJoiner;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /**
@@ -178,6 +179,14 @@ public final class JoinPlanner {
     /** Whether the query may stop before it has read all rows, because of a {@code LIMIT}. */
     default boolean stopsEarly() {
       return false;
+    }
+
+    /**
+     * Runs tasks that read nothing of the database on several threads, and returns when all are done; {@code null} for a query that has only
+     * one thread.
+     */
+    default Consumer<List<Runnable>> workers() {
+      return null;
     }
 
     /** The table read through the best access path that the terms (single table conditions) offer, as the single-table plan. */
@@ -1352,7 +1361,7 @@ public final class JoinPlanner {
     final JoinSource source = new JoinSource(strategy, join.type, left, right, keys, residual, buildLeft, probe, traversal, capBytes,
         () -> header.get() + " [" + describe(support) + "]" + reason.get(), rightLines, support,
         warns(join, support) ? warningOf(join, condition.get()) : null, estimated, hidden, merges,
-        keyMayChange ? null : parameters.temporaryFiles(), tried).withOutputs(join.outputs())
+        keyMayChange ? null : parameters.temporaryFiles(), tried, tables.workers()).withOutputs(join.outputs())
         .withVolatile(matching.stream().anyMatch(term -> ReadTwice.callsVolatile(term.expression()))
             // a lookup or a walk tests the condition on the right side for each left row
             || (probe != null || traversal != null) && right instanceof FilteredSource filtered && filtered.isVolatile());

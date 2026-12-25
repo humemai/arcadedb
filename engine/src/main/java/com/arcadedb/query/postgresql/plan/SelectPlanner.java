@@ -67,6 +67,7 @@ import com.arcadedb.query.postgresql.plan.join.JoinPlanner;
 import com.arcadedb.query.postgresql.plan.join.JoinWarnings;
 import com.arcadedb.query.postgresql.plan.join.Pushdown;
 import com.arcadedb.query.postgresql.plan.join.RowCounter;
+import com.arcadedb.query.sql.executor.ParallelRecordScan;
 import com.arcadedb.security.SecurityHelper;
 
 import java.util.ArrayDeque;
@@ -87,6 +88,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.IntStream;
@@ -360,6 +362,13 @@ public class SelectPlanner {
       @Override
       public boolean stopsEarly() {
         return stopsEarly;
+      }
+
+      @Override
+      public Consumer<List<Runnable>> workers() {
+        final DatabaseInternal db = (DatabaseInternal) database;
+        return scans == null || !ParallelRecordScan.isAllowed(db) ? null
+            : tasks -> ParallelRecordScan.runTasks(db, "The parallel build of a hash join", tasks);
       }
 
       @Override

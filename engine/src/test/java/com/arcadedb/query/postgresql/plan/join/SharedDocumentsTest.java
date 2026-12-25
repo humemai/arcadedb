@@ -65,6 +65,9 @@ class SharedDocumentsTest extends TestHelper {
 
     final String join = " FROM many m JOIN few f ON m.k = f.id";
     same("SELECT count(g.id)" + join + " LEFT JOIN few g ON g.doc = f.doc", "90000");
+    // both sides have many rows, for which several threads make the hash table of other keys, and all rows have one of three documents
+    final String large = "(SELECT m.id, f.doc" + join + " LIMIT 60000)";
+    same("SELECT count(*) FROM " + large + " a JOIN " + large + " b ON a.id = b.id AND a.doc = b.doc", "60000");
     same("SELECT count(g.id)" + join + " LEFT JOIN few g ON g.id = f.id AND g.doc IS NOT DISTINCT FROM f.doc", "90000");
     same("SELECT count(*) FROM (SELECT f.doc" + join + " GROUP BY f.doc HAVING count(*) = 30000) t", "3");
     same("SELECT count(*) FROM (SELECT f.list" + join + " GROUP BY f.list HAVING count(*) = 30000) t", "3");

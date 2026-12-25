@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.sql.executor;
 
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Record;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.log.LogManager;
@@ -168,6 +169,21 @@ public final class ParallelRecordScan {
    */
   public void run(final List<Runnable> tasks, final boolean inParallel) {
     scan.run(tasks, inParallel);
+  }
+
+  /** Whether a scan that starts now on this thread may have workers, and {@link #runTasks} other threads. */
+  public static boolean isAllowed(final DatabaseInternal database) {
+    return ParallelTypeScan.isAllowed(database);
+  }
+
+  /**
+   * Runs independent CPU-bound tasks that belong to no scan, such as those that make the hash table of a join, as {@link #run} does. They
+   * read nothing of the database. The caller runs all of them when it is not {@link #isAllowed allowed} to use other threads.
+   *
+   * @param what what runs, the subject of the message when it is interrupted
+   */
+  public static void runTasks(final DatabaseInternal database, final String what, final List<Runnable> tasks) {
+    ParallelTypeScan.run(what, tasks, ParallelTypeScan.isAllowed(database));
   }
 
   /** How many workers the scan runs, the caller included. */
