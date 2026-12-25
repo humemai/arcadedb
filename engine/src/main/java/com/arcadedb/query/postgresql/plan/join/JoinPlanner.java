@@ -946,7 +946,10 @@ public final class JoinPlanner {
         sized[i] = new JoinOrder.Input(input.relations(), full, full);
       else if (reach.found() >= 0 || reach.named() > 0) {
         final boolean counted = reach.found() >= 0;
-        sized[i] = new JoinOrder.Input(input.relations(), Math.max(1L, counted ? reach.found() : Math.min(reach.named(), full)), full, counted);
+        // the rows are no more than the keys named, whichever condition the lookup is of
+        final long most = reach.named() > 0 ? Math.min(reach.named(), full) : full;
+        sized[i] = new JoinOrder.Input(input.relations(), Math.max(1L, counted ? Math.min(reach.found(), most) : most), full, counted,
+            counted ? Math.max(1L, reach.found()) : full);
         startsSmall = true;
       }
       readsLarge |= leaf != null && full >= SAMPLED_FROM;
@@ -987,10 +990,18 @@ public final class JoinPlanner {
       }
 
       @Override
-      public boolean mayScanInstead(final int input) {
-        // a scan of lightweight edges is itself a walk, from all vertices
-        return starts.get(input) && reaches.get(input).named() > SHORT_LIST && inputs.stream().noneMatch(other -> other instanceof Leaf leaf
+      public boolean mayScanInstead(final int input, final int first) {
+        // a scan of lightweight edges is itself a walk, from all vertices, so the edges of the first step have to be records; edges of
+        // further steps are walked or scanned as the order says (fork issue #878)
+        return starts.get(input) && reaches.get(input).named() > SHORT_LIST && !(inputs.get(first) instanceof Leaf leaf
             && leaf.table != null && leaf.table.table().edgeScan() == Table.EdgeScan.VERTEX_WALK);
+      }
+
+      @Override
+      public boolean scanMustReadFewer() {
+        // with lightweight edges further on, a walked edge that counts for ten chooses the scan where it reads more records
+        return inputs.stream().anyMatch(other -> other instanceof Leaf leaf && leaf.table != null
+            && leaf.table.table().edgeScan() == Table.EdgeScan.VERTEX_WALK);
       }
 
       @Override
@@ -1209,13 +1220,16 @@ public final class JoinPlanner {
   // ---- the bound start (fork issue #52) ----
 
   /**
-   * The term that binds the rows of a table to the rows of a key, or {@code null} when no term of {@code terms} does:
+   * The term that binds the rows of a table to the rows of a key, the one with the fewest keys, or {@code null} when no term of
+   * {@code terms} does:
    * {@code key = constant} (either side) or {@code key IN (constant, ...)}, where the key is a column that is alone a primary key
    * or a unique key of the table, and a constant is a literal, a parameter, a column of the outer row of a subquery (fork
    * issue #726), or an expression of them.
    */
   private Expression boundKey(final Leaf leaf, final List<Expression> terms) {
     final ExpressionCompiler compiler = compiler(leaf);
+    Expression fewest = null;
+    int keys = Integer.MAX_VALUE;
     for (final Expression term : terms) {
       boolean bound = false;
       if (term instanceof Expression.BinaryOp op && op.operator() == Expression.BinaryOperator.EQUAL)
@@ -1226,10 +1240,14 @@ public final class JoinPlanner {
         for (final Expression value : in.values())
           bound &= isConstant(value, compiler);
       }
-      if (bound)
-        return term;
+      final int named = term instanceof Expression.InList in ? in.values().size() : 1;
+      // the one that names the fewest keys: the others only drop rows of it (fork issue #878)
+      if (bound && named < keys) {
+        fewest = term;
+        keys = named;
+      }
     }
-    return null;
+    return fewest;
   }
 
   /** The text of the term that binds a start, for the plan line: without its outer parentheses, and cut at 80 characters. */

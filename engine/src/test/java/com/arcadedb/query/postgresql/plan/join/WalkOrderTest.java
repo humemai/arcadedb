@@ -43,10 +43,14 @@ class WalkOrderTest extends TestHelper {
   }
 
   private void graph(final String storage, final int cities) {
+    graph(storage, storage, cities);
+  }
+
+  private void graph(final String storage, final String nearStorage, final int cities) {
     for (final String command : new String[] { "CREATE VERTEX TYPE people", "CREATE PROPERTY people.num INTEGER",
         "CREATE INDEX ON people (num) UNIQUE", "CREATE VERTEX TYPE cities", "CREATE PROPERTY cities.num INTEGER",
         "CREATE INDEX ON cities (num) UNIQUE", "CREATE EDGE TYPE knows" + storage, "ALTER TYPE knows CUSTOM source_table = 'people'",
-        "ALTER TYPE knows CUSTOM target_table = 'cities'", "CREATE EDGE TYPE near" + storage,
+        "ALTER TYPE knows CUSTOM target_table = 'cities'", "CREATE EDGE TYPE near" + nearStorage,
         "ALTER TYPE near CUSTOM source_table = 'cities'", "ALTER TYPE near CUSTOM target_table = 'cities'" })
       database.command("sql", command);
     database.transaction(() -> {
@@ -183,12 +187,12 @@ class WalkOrderTest extends TestHelper {
           + "AND v.num = 55 GROUP BY n.name", "1n5", 20);
   }
 
-  /** From the city all is walked, 40 edges to people among it. From the person, the city is looked up and all 50 rows of near are read. */
+  /** From the city, 10 edges to people are walked. From the person, the city is looked up and all 200 rows of near are read. */
   @Test
   void theNamedVertexFromWhichLessIsReadStarts() {
-    graph("");
+    graph("", 200);
     for (final String from : orders("people v", "knows e", "cities c", "near f"))
-      assertReads("SELECT count(*) FROM " + from + JOINED + "f.source_id = c.rid AND v.num = 55 AND c.num = 5", "1", 60);
+      assertReads("SELECT count(*) FROM " + from + JOINED + "f.source_id = c.rid AND v.num = 55 AND c.num = 55", "1", 30);
   }
 
   /** The person has 3,000 edges, and one edge is named too: all edges have one end for a person on the average, so only a count is sure. */
@@ -235,6 +239,48 @@ class WalkOrderTest extends TestHelper {
       assertThat(plan(sql + "1, 2, 3)")).as(from).contains("TRAVERSE");
       assertReads("SELECT count(*) FROM " + from + " WHERE e.source_id = v.rid AND v.num = 55", "2", 6);
     }
+  }
+
+  /**
+   * 6,000 people, and near is lightweight while knows has records (fork issue #878). The walk from 3,000 people reads their edges, a
+   * city for each of them and the edges of that city again, so the scan of knows reads less. From 400 people the walk reads less.
+   */
+  @Test
+  void aLongListOfKeysIsNoStartOfAWalkBesideLightweightEdges() {
+    graph("", " LIGHTWEIGHT", 50);
+    database.transaction(() -> {
+      rows("INSERT INTO people (num) SELECT g FROM generate_series(2000, 5999) g");
+      rows("INSERT INTO knows (source_id, target_id) SELECT v.rid, c.rid FROM people v JOIN cities c ON c.num = v.num % 50 WHERE v.num >= 2000");
+    });
+    for (final String from : orders("people v", "knows e", "cities c", "near f")) {
+      final String sql = "SELECT count(*) FROM " + from + JOINED + "f.source_id = c.rid AND v.num IN (";
+      assertReads(sql + numbers(3000) + ")", "3000", 13_000);
+      assertReads(sql + numbers(400) + ")", "400", 2_900);
+    }
+  }
+
+  /** Five people with 1,200 edges each: the list names 200 keys and the equality one, which is what counts (fork issue #878). */
+  @Test
+  void ofTwoConditionsOnTheKeyTheOneWithFewerKeysIsCounted() {
+    for (final String command : new String[] { "CREATE VERTEX TYPE people", "CREATE PROPERTY people.num INTEGER",
+        "CREATE INDEX ON people (num) UNIQUE", "CREATE VERTEX TYPE cities", "CREATE EDGE TYPE knows",
+        "ALTER TYPE knows CUSTOM source_table = 'people'", "ALTER TYPE knows CUSTOM target_table = 'cities'" })
+      database.command("sql", command);
+    database.command("sql", "CREATE PROPERTY cities.num INTEGER");
+    database.transaction(() -> {
+      rows("INSERT INTO people (num) SELECT g FROM generate_series(0, 4) g");
+      rows("INSERT INTO cities (num) SELECT g FROM generate_series(0, 49) g");
+      rows("INSERT INTO knows (source_id, target_id) SELECT v.rid, c.rid FROM generate_series(0, 5999) g "
+          + "JOIN people v ON v.num = g % 5 JOIN cities c ON c.num = g % 50");
+    });
+    final String list = "v.num IN (" + numbers(200) + ")";
+    for (final String from : orders("people v", "knows e"))
+      for (final String keys : new String[] { list + " AND v.num = 3", "v.num = 3 AND " + list })
+        assertReads("SELECT count(*) FROM " + from + " WHERE e.source_id = v.rid AND " + keys, "1200", 1_300);
+  }
+
+  private static String numbers(final int count) {
+    return String.join(", ", IntStream.range(0, count).mapToObj(String::valueOf).toList());
   }
 
   private String plan(final String sql) {
