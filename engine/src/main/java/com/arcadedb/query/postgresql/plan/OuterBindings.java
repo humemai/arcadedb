@@ -26,10 +26,11 @@ import com.arcadedb.query.postgresql.eval.Evaluable;
 import com.arcadedb.query.postgresql.eval.ExpressionCompiler;
 import com.arcadedb.query.postgresql.eval.PgType;
 
-import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -42,10 +43,16 @@ import java.util.stream.Collectors;
  */
 final class OuterBindings implements ExpressionCompiler.Scope {
   private final ExpressionCompiler            outer;
-  private final Map<String, Evaluable>        reads;
+  private final Map<String, Read>             reads;
+  /** What the planning asked with {@link #shows}, and the answers: which query a name belongs to can depend on them. */
+  private final Map<Name, Boolean>            shown = new HashMap<>();
   private final Object[]                      outerRow;
 
-  private OuterBindings(final ExpressionCompiler outer, final Map<String, Evaluable> reads, final Object[] outerRow) {
+  /** An outer column that the subquery reads, as it was first written, and how to read it from a row of the outer query. */
+  private record Read(Expression.ColumnRef reference, Evaluable reader) {
+  }
+
+  private OuterBindings(final ExpressionCompiler outer, final Map<String, Read> reads, final Object[] outerRow) {
     this.outer = outer;
     this.reads = reads;
     this.outerRow = outerRow;
@@ -62,6 +69,24 @@ final class OuterBindings implements ExpressionCompiler.Scope {
 
   boolean isEmpty() {
     return reads.isEmpty();
+  }
+
+  /**
+   * What these bindings learned, for the same subquery compiled over other rows of the outer query, as those of one input of a join:
+   * the columns that it reads are looked up there, and the subquery is not planned again (fork issue #830). {@code null} when a column
+   * has another type there or another query has it, so that the subquery has to be planned for it.
+   */
+  OuterBindings over(final ExpressionCompiler other) {
+    for (final Map.Entry<Name, Boolean> asked : shown.entrySet())
+      if (other.shows(asked.getKey()) != asked.getValue())
+        return null;
+    final OuterBindings again = discovering(other);
+    for (final Read read : reads.values()) {
+      final Evaluable found = again.reader(read.reference());
+      if (found.type() != read.reader().type() || !Objects.equals(found.typeName(), read.reader().typeName()))
+        return null;
+    }
+    return again;
   }
 
   /** Whether the subquery read this column from the outer query (the first planning saw it resolve there). */
@@ -89,7 +114,7 @@ final class OuterBindings implements ExpressionCompiler.Scope {
 
   /** How to read each outer column that the subquery uses, from a row of the outer query, in the order they were first used. */
   List<Evaluable> readers() {
-    return new ArrayList<>(reads.values());
+    return reads.values().stream().map(Read::reader).toList();
   }
 
   private static String key(final Expression.ColumnRef reference) {
@@ -105,7 +130,10 @@ final class OuterBindings implements ExpressionCompiler.Scope {
 
   @Override
   public boolean shows(final Name column) {
-    return outer.shows(column);
+    final boolean shows = outer.shows(column);
+    if (outerRow == null)
+      shown.put(column, shows);
+    return shows;
   }
 
   @Override
@@ -115,19 +143,24 @@ final class OuterBindings implements ExpressionCompiler.Scope {
 
   @Override
   public Evaluable column(final Expression.ColumnRef reference) {
-    final String key = key(reference);
-    Evaluable read = reads.get(key);
-    if (read == null) {
-      if (outerRow != null)
-        throw new PostgreSQLFeatureNotSupportedException(
-            "A correlated subquery whose plan depends on the values of the outer row is not supported");
-      read = outer.resolveOutput(outer.compile(reference));
-      reads.put(key, read);
-    }
+    final Evaluable read = reader(reference);
     final Object value = outerRow == null ? null : read.eval(outerRow);
     // an array keeps the name of its type, which says what it holds, as unnest of an outer column needs (fork issue #243)
     if (read.type() == PgType.ARRAY)
       return new Evaluable.Node(PgType.ARRAY, read.typeName(), row -> value);
     return new Evaluable.Constant(read.type(), value);
+  }
+
+  private Evaluable reader(final Expression.ColumnRef reference) {
+    final String key = key(reference);
+    Read read = reads.get(key);
+    if (read == null) {
+      if (outerRow != null)
+        throw new PostgreSQLFeatureNotSupportedException(
+            "A correlated subquery whose plan depends on the values of the outer row is not supported");
+      read = new Read(reference, outer.resolveOutput(outer.compile(reference)));
+      reads.put(key, read);
+    }
+    return read.reader();
   }
 }

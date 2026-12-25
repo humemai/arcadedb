@@ -22,8 +22,11 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.query.postgresql.PostgreSQLErrors;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -92,6 +95,70 @@ class JoinSubqueryPushdownTest extends TestHelper {
         "SELECT b.g, (SELECT count(*) FROM a, b WHERE " + where + ") AS n FROM b"))
       assertThatThrownBy(() -> rows(statement, "x")).as(statement)
           .satisfies(e -> assertThat(PostgreSQLErrors.sqlState(e)).as(e.getMessage()).isEqualTo(sqlState));
+  }
+
+  /**
+   * A subquery in a condition of a join is planned a fixed number of times at each level (fork issue #830): these would never end.
+   * {@code @} is the next level, {@code #} its number, and {@code ~} the number of the level around it.
+   */
+  @ParameterizedTest
+  @Timeout(60)
+  @ValueSource(strings = {
+      "SELECT 1 FROM (SELECT 1) a JOIN (SELECT 1) b ON (@) = 1",
+      "SELECT 1 FROM (SELECT 1) a, (SELECT 1) b WHERE (@) = 1",
+      "SELECT 1 FROM (SELECT 1) a LEFT JOIN (SELECT 1) b ON 1 IN (@)",
+      "SELECT 1 FROM a JOIN b ON a.g = b.g AND a.x > (@) WHERE a.x = 2",
+      "SELECT 1 FROM a, b WHERE a.g = b.g AND a.x = 2 AND EXISTS (@)",
+      "SELECT 1 FROM a a# JOIN b b# ON a#.g = b#.g AND EXISTS (@) WHERE a#.x = 2",
+      "SELECT min(a#.x) - 1 FROM a a# JOIN b b# ON a#.g = b#.g AND (@) = 1 WHERE a#.x = a~.x",
+      "SELECT 1 FROM a a#, b b# WHERE a#.g = b#.g AND a#.x = a~.x AND 1 IN (@)",
+      "SELECT 1 FROM a WHERE a.x = 2 AND EXISTS (SELECT 1 FROM b WHERE b.g / 20 IN (@))",
+      "SELECT 1 FROM a a#, b b# WHERE a#.g = b#.g AND EXISTS (SELECT 1 FROM d WHERE d.y = a#.x AND d.k / 20 = (@)) AND a#.x = 2" })
+  void subqueriesInsideEachOtherArePlannedOnce(final String level) {
+    String query = "SELECT 1";
+    for (int i = 40; i > 0; i--)
+      query = level.replace("a#", "a" + i).replace("b#", "b" + i).replace("a~", "a" + (i - 1)).replace("@", query);
+    assertThat(rows("SELECT a0.x FROM a a0 JOIN b b0 ON a0.g = b0.g AND (" + query + ") = 1 WHERE a0.x = 2", "x")).containsExactly("2");
+  }
+
+  /** A correlated {@code EXISTS} in each other. */
+  @Test
+  @Timeout(60)
+  void correlatedExistsInsideEachOtherArePlannedOnce() {
+    String query = "SELECT 1";
+    for (int i = 40; i > 0; i--)
+      query = "SELECT 1 FROM a a" + i + " JOIN b b" + i + " ON a" + i + ".g = b" + i + ".g AND EXISTS (" + query + ") WHERE a" + i
+          + ".x = a" + (i - 1) + ".x";
+    assertThat(rows("SELECT a0.x FROM a a0 JOIN b b0 ON a0.g = b0.g AND EXISTS (" + query + ") ORDER BY 1", "x")).containsExactly("2", "3");
+  }
+
+  /** The outer side of an equality in an {@code EXISTS} has the subquery, which reads the row around it. */
+  @Test
+  @Timeout(60)
+  void subqueriesOfAnExistsInsideEachOtherArePlannedOnce() {
+    String query = "SELECT 1";
+    for (int i = 40; i > 0; i--)
+      query = "SELECT 1 FROM a a" + i + " WHERE a" + i + ".x = a" + (i - 1) + ".x AND EXISTS (SELECT 1 FROM b WHERE b.g = a" + i
+          + ".g * (" + query + "))";
+    assertThat(rows("SELECT a0.x FROM a a0 WHERE (" + query + ") = 1 ORDER BY 1", "x")).containsExactly("2", "3");
+  }
+
+  /** A subquery that is planned once is still read where each compilation of it needs it. */
+  @ParameterizedTest
+  @CsvSource(delimiter = ';', value = {
+      // h is the one of b, a table of the join, and not the one of o around it
+      "SELECT o.h AS v, (SELECT count(*) FROM a JOIN b ON a.g = b.g AND EXISTS (SELECT 1 FROM d WHERE d.k = h) JOIN o p ON true) AS n FROM o; 20/1",
+      // b comes after the condition, so there h is the one of o
+      "SELECT o.h AS v, (SELECT count(*) FROM a JOIN d ON a.x = d.y AND EXISTS (SELECT 1 FROM d e WHERE e.k = h AND e.y = a.x) JOIN b ON true) AS n FROM o; 20/4",
+      "SELECT o.h AS v, (SELECT count(*) FROM a JOIN d ON a.x = d.y AND EXISTS (SELECT 1 FROM d e JOIN d f ON e.k = h AND f.k = h) JOIN b ON true) AS n FROM o; 20/6",
+      "SELECT o.h AS v, (SELECT count(*) FROM a JOIN d ON a.x = d.y AND (SELECT max(e.y) FROM d e WHERE e.k = h) = 2 JOIN b ON true) AS n FROM o; 20/6",
+      "SELECT o.h AS v, (SELECT count(*) FROM a JOIN d ON a.x = d.y AND a.x IN (SELECT e.y FROM d e WHERE e.k = h) JOIN b ON true) AS n FROM o; 20/4",
+      // the merged column of USING is a bigint above the join, and each table has its own type
+      "SELECT l.n AS v, count(*) AS n FROM (SELECT x AS n FROM a) l JOIN (SELECT x::bigint AS n FROM a) r USING (n) "
+          + "WHERE n = (SELECT max(d.y) FROM d WHERE d.y = n) GROUP BY l.n; 1/1 2/1 3/1",
+      "SELECT a.x AS v, b.g AS n FROM a FULL JOIN b ON a.g = b.g WHERE EXISTS (SELECT 1 FROM d WHERE d.k = b.g AND d.y = a.x); 2/20 3/30" })
+  void aSubqueryPlannedOnceReadsTheRightColumns(final String statement, final String expected) {
+    assertThat(rows(statement, "v", "n")).containsExactlyInAnyOrder(expected.split(" "));
   }
 
   private List<String> rows(final String statement, final String... columns) {
