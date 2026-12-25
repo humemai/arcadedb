@@ -18,6 +18,8 @@
  */
 package com.arcadedb.query.postgresql;
 
+import com.arcadedb.database.RID;
+
 /**
  * The advisory locks of the session that runs the statements of this thread (fork issue #382). The lock table belongs to the
  * server of the PostgreSQL protocol, which installs the session of each connection on the connection's thread; the language
@@ -26,12 +28,35 @@ package com.arcadedb.query.postgresql;
  * <p>
  * A key is a {@code bigint} ({@code space} 1) or two {@code integer} values ({@code space} 2, the first in the high 32 bits), which
  * are different locks even when their bits are the same, as in PostgreSQL.
+ * <p>
+ * The table holds the row locks of the language too (fork issue #854), under keys that the functions cannot name.
  */
 public final class AdvisoryLocks {
   /** The key space of a {@code bigint} key. */
   public static final int BIGINT = 1;
   /** The key space of two {@code integer} keys. */
   public static final int TWO_INTEGERS = 2;
+
+  /**
+   * The most rows that one transaction locks. The table is in memory, so a transaction that changes a whole table would fill it.
+   */
+  public static final int MAX_ROW_LOCKS = 100_000;
+
+  /**
+   * How a transaction locks a row, from the weakest: {@code FOR KEY SHARE}, {@code FOR SHARE}, {@code FOR NO KEY UPDATE}, and
+   * {@code FOR UPDATE}. Each conflicts with every mode that the one before it conflicts with.
+   */
+  public enum RowMode {
+    KEY_SHARE, SHARE, NO_KEY_UPDATE, UPDATE;
+
+    /**
+     * Whether two transactions cannot hold the two modes of one row together: the table of PostgreSQL, where a key share conflicts
+     * with an update only, a share with both kinds of update, and an update with everything.
+     */
+    public boolean conflictsWith(final RowMode other) {
+      return ordinal() + other.ordinal() >= UPDATE.ordinal();
+    }
+  }
 
   /** The advisory locks of one session. */
   public interface Session {
@@ -43,6 +68,13 @@ public final class AdvisoryLocks {
 
     /** Releases one session-level hold of the lock: {@code false} when the session holds none in that mode. */
     boolean unlock(long key, int space, boolean shared);
+
+    /**
+     * Locks a row until the transaction ends, waiting while another session holds it in a conflicting mode.
+     *
+     * @return {@code false} when the transaction holds {@link #MAX_ROW_LOCKS} other rows already, and this one is not locked
+     */
+    boolean lockRow(RID row, RowMode mode);
 
     /** Releases every session-level lock of the session; its transaction-level ones stay until the transaction ends. */
     void unlockAll();
