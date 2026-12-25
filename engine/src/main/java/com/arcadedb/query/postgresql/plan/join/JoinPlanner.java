@@ -125,9 +125,10 @@ import java.util.function.Supplier;
  * <li>the left input is a table that a term of the {@code WHERE} clause (or of an {@code ON} clause that the planner moves below
  * the join, see {@link Pushdown}) restricts to the rows of a key: {@code key = constant} or {@code key IN (constant, ...)}, where
  * the key is a column that is a primary key or a unique key of the table alone (the {@code id} of a table, a property with a
- * unique index on it alone), and a constant is a literal, a parameter or an expression of them. {@code NOT IN}, {@code OR},
- * ranges, an equality on a column that is not a key (an index that allows duplicates may return half of the table) and a term
- * that reads another table do not bind. The start is then at most as many vertices as there are constants;</li>
+ * unique index on it alone), and a constant is a literal, a parameter, in a subquery a column of the outer row (fork issue #726),
+ * or an expression of them. {@code NOT IN}, {@code OR}, ranges, an equality on a column that is not a key (an index that allows
+ * duplicates may return half of the table) and a term that reads another table do not bind. The start is then at most as many
+ * vertices as there are constants;</li>
  * <li>or the left input is a join that is itself a walk from a bound start (a traversal, or the read of the far end of its
  * edges), possibly with terms applied on top: the second hop of a chain starts from the vertices the first hop reached, and a
  * chain of hops from one vertex stays a chain of walks.</li>
@@ -757,7 +758,8 @@ public final class JoinPlanner {
   /**
    * Whether the order of the run may change. Not with a function in {@code FROM}, nor a condition that mentions no relation (a
    * constant or a volatile call would be evaluated at another join), nor where a graph rule could be lost: a run with an edge table
-   * and a table that a key bounds is a walk from a bound start (fork issue #52) as written.
+   * and a table that a key bounds is a walk from a bound start (fork issue #52) as written. This holds for a key of literals and
+   * parameters only, not for one with a column of the outer row of a subquery (fork issue #726).
    */
   private boolean movable(final List<Node> inputs, final List<Conjunct> on, final List<Conjunct> terms) {
     for (final Conjunct term : on)
@@ -771,7 +773,7 @@ public final class JoinPlanner {
           return false;
         if (leaf.table != null) {
           edge |= leaf.table.table().kind() == Table.Kind.EDGE;
-          bound |= boundKey(leaf, ownTerms(leaf, terms)) != null;
+          bound |= boundKey(leaf, ownTerms(leaf, terms), false) != null;
         }
       }
     }
@@ -815,7 +817,7 @@ public final class JoinPlanner {
       final Leaf leaf = input instanceof Leaf table && table.table != null ? table : null;
       if (own.isEmpty())
         sized[i] = new JoinOrder.Input(input.relations(), full, full);
-      else if (leaf != null && boundKey(leaf, own) != null) {
+      else if (leaf != null && boundKey(leaf, own, false) != null) {
         sized[i] = new JoinOrder.Input(input.relations(), 1L, full);
         startsSmall = true;
       } else {
@@ -1074,7 +1076,7 @@ public final class JoinPlanner {
       terms.add(term.expression());
     final RelationSource source = filtered(leaf, tables.narrow(leaf.table, terms, compiler(leaf)), pushed);
     if (traversalRule) {
-      final Expression key = boundKey(leaf, terms);
+      final Expression key = boundKey(leaf, terms, true);
       if (key != null)
         boundStarts.put(source, key);
     }
@@ -1088,18 +1090,24 @@ public final class JoinPlanner {
    * {@code key = constant} (either side) or {@code key IN (constant, ...)}, where the key is a column that is alone a primary key
    * or a unique key of the table, and a constant is a literal, a parameter or an expression of them (the same constants the
    * single-table plan takes for an index lookup).
+   *
+   * @param outerRow whether a column of the outer row of a subquery is a constant too. It is where the start of a walk is chosen.
+   *                 The order of a run is not frozen for one (fork issue #726): where {@link #lookupRows} counts the rows of its
+   *                 key, the order that begins with them is weighed against the others. It counts plain equalities only, so not
+   *                 {@code q.id + 1}, {@code q.id::integer}, {@code IN (q.a, q.b)}, or {@code rid = q.col}, whose table is sized
+   *                 by an estimate.
    */
-  private Expression boundKey(final Leaf leaf, final List<Expression> terms) {
+  private Expression boundKey(final Leaf leaf, final List<Expression> terms, final boolean outerRow) {
     final ExpressionCompiler compiler = compiler(leaf);
     for (final Expression term : terms) {
       boolean bound = false;
       if (term instanceof Expression.BinaryOp op && op.operator() == Expression.BinaryOperator.EQUAL)
-        bound = (isKey(leaf, op.left(), compiler) && isConstant(op.right(), compiler))
-            || (isKey(leaf, op.right(), compiler) && isConstant(op.left(), compiler));
+        bound = (isKey(leaf, op.left(), compiler) && isConstant(op.right(), compiler, outerRow))
+            || (isKey(leaf, op.right(), compiler) && isConstant(op.left(), compiler, outerRow));
       else if (term instanceof Expression.InList in && !in.negated() && isKey(leaf, in.operand(), compiler)) {
         bound = true;
         for (final Expression value : in.values())
-          bound &= isConstant(value, compiler);
+          bound &= isConstant(value, compiler, outerRow);
       }
       if (bound)
         return term;
@@ -1123,23 +1131,30 @@ public final class JoinPlanner {
   }
 
   /**
-   * Whether the expression is a constant of the statement: made of literals, parameters, operators and casts only (a subquery or a
-   * function call is never taken for one, so the check plans nothing twice) and constant once compiled.
+   * Whether the expression is a constant of the statement: made of literals, parameters, columns, operators and casts only (a
+   * subquery or a function call is never taken for one, so the check plans nothing twice) and constant once compiled. A column,
+   * taken only with {@code outerRow}, compiles to a constant when it is one of the outer row: a subquery is planned again for each
+   * outer row, with the values of that row.
    */
-  private static boolean isConstant(final Expression expression, final ExpressionCompiler compiler) {
-    return fixed(expression) && compiler.compile(expression).isConstant();
+  private static boolean isConstant(final Expression expression, final ExpressionCompiler compiler, final boolean outerRow) {
+    return fixed(expression, outerRow) && compiler.compile(expression).isConstant();
   }
 
   /** Whether an expression is made of literals, parameters, operators, and casts only. */
   static boolean fixed(final Expression expression) {
+    return fixed(expression, false);
+  }
+
+  private static boolean fixed(final Expression expression, final boolean withColumns) {
     return switch (expression) {
+      case Expression.ColumnRef e -> withColumns;
       case Expression.IntegerLiteral e -> true;
       case Expression.DecimalLiteral e -> true;
       case Expression.StringLiteral e -> true;
       case Expression.ParameterRef e -> true;
-      case Expression.UnaryOp e -> fixed(e.operand());
-      case Expression.BinaryOp e -> fixed(e.left()) && fixed(e.right());
-      case Expression.Cast e -> fixed(e.operand());
+      case Expression.UnaryOp e -> fixed(e.operand(), withColumns);
+      case Expression.BinaryOp e -> fixed(e.left(), withColumns) && fixed(e.right(), withColumns);
+      case Expression.Cast e -> fixed(e.operand(), withColumns);
       default -> false;
     };
   }
