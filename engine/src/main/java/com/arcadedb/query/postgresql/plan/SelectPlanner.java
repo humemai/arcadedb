@@ -136,9 +136,9 @@ public class SelectPlanner {
    * The subqueries that this planner has planned and that read no row of this query: a condition of a join is compiled for the join,
    * to learn what it reads, and where it is tested, and shares one plan (fork issue #830).
    */
-  private final Map<Statement, Subquery> planned = new IdentityHashMap<>();
+  private final Map<Statement, Planned<Subquery>> planned = new IdentityHashMap<>();
   /** The same for {@code EXISTS}, as what gives the test for the rows that a compiler compiles for. */
-  private final Map<Statement, Function<ExpressionCompiler, Evaluable>> plannedExists = new IdentityHashMap<>();
+  private final Map<Statement, Planned<Function<ExpressionCompiler, Evaluable>>> plannedExists = new IdentityHashMap<>();
   /**
    * Closes the parallel scans of the statement; {@code null} for scans that are all sequential, as those of a correlated subquery,
    * which is planned and run again for each row of the query around it (fork issue #695). So a planner that has it plans a query that
@@ -171,6 +171,10 @@ public class SelectPlanner {
     List<MaterializedSource.Materialization>       dependents = new ArrayList<>();
     /** How many times a name of {@link #rounds} was read: a common table expression that raised it reads a round. */
     int                                            roundReads;
+    /** What these reads read, in their order, so that a plan that is used again counts its reads again (fork issue #849). */
+    final List<MaterializedSource.Materialization> readOfRounds = new ArrayList<>();
+    /** How many queries have been planned (for the tests). */
+    private int                                    queries;
     /** For the working rows of each recursive query being planned and its dependents: the count of reads that its own terms made. */
     final Map<MaterializedSource.Materialization, int[]> owners = new IdentityHashMap<>();
     /** The count of the recursive query being planned, {@code null} outside one. */
@@ -186,7 +190,7 @@ public class SelectPlanner {
     /** The shares of a table that its index lookups find, all from samples: {@link #shares} has guesses too. */
     final Map<JoinPlanner.Sampled, Double>               lookupShares = new HashMap<>();
     /** What planning a subquery told, which is so wherever it is compiled again (fork issues #796 and #830). */
-    private final Map<Statement, Learned>                learned    = new IdentityHashMap<>();
+    private final Map<Statement, Planned<Learned>>       learned    = new IdentityHashMap<>();
     /** The keys of {@link #learned} in the order in which they were learned, for {@link SelectPlanner#thrownAway}. */
     private final List<Statement>                        learnedInOrder = new ArrayList<>();
     /** Whether the query being planned counts the pairs of rows of its joins in {@link #rowsRead}, under a limit. */
@@ -199,6 +203,49 @@ public class SelectPlanner {
       tables.clear();
       views.clear();
     }
+
+    /** Counts a read of a name of {@link #rounds}. */
+    void readOfRound(final MaterializedSource.Materialization rows) {
+      roundReads++;
+      final int[] owner = owners.get(rows);
+      if (owner != null)
+        owner[0]++;
+      readOfRounds.add(rows);
+    }
+  }
+
+  /** Where the planning of a part that may be used again began, see {@link Planned}. */
+  private record Mark(int read, int made) {
+  }
+
+  /**
+   * A part of the statement that was planned, and what that told the recursive queries around it: the kept rows of
+   * {@link Reads#rounds} that it read, and those that it made of them.
+   */
+  private record Planned<T>(T what, List<MaterializedSource.Materialization> read, List<MaterializedSource.Materialization> made) {
+  }
+
+  private Mark mark() {
+    return new Mark(reads.readOfRounds.size(), reads.dependents.size());
+  }
+
+  private <T> Planned<T> planned(final T what, final Mark since) {
+    // each once, and without those of a recursive query inside the part, which are no rounds any more
+    final Set<MaterializedSource.Materialization> read = new LinkedHashSet<>(
+        reads.readOfRounds.subList(since.read(), reads.readOfRounds.size()));
+    read.retainAll(reads.rounds);
+    return new Planned<>(what, List.copyOf(read), List.copyOf(reads.dependents.subList(since.made(), reads.dependents.size())));
+  }
+
+  /**
+   * Uses a part again, and counts its reads of a round as planning it would. {@code false} when it can not be used, because it was
+   * planned for rows of a round that are not those of now.
+   */
+  private boolean useAgain(final Planned<?> part) {
+    if (!reads.rounds.containsAll(part.read()) || !reads.rounds.containsAll(part.made()))
+      return false;
+    part.read().forEach(reads::readOfRound);
+    return true;
   }
 
   /** The columns that a subquery reads of the query around it, none for an uncorrelated one, and its plan without their values. */
@@ -262,6 +309,11 @@ public class SelectPlanner {
   public SelectPlanner scanningInParallel(final TableScans statementScans) {
     this.scans = statementScans;
     return this;
+  }
+
+  /** How many queries have been planned for the statement, a subquery once for each time (for the tests). */
+  int queriesPlanned() {
+    return reads.queries;
   }
 
   /** The records that the tables of the statement have made rows of (for the tests). */
@@ -420,12 +472,8 @@ public class SelectPlanner {
           throw new PostgreSQLFeatureNotSupportedException("WITH query \"" + cte.name().value() + "\" does not have a RETURNING clause",
               "Add RETURNING to the write, as in RETURNING id, to read the rows it changed");
         reads.ctes.add(cte.name().value());
-        if (reads.rounds.contains(cte.rows())) {
-          reads.roundReads++;
-          final int[] owner = reads.owners.get(cte.rows());
-          if (owner != null)
-            owner[0]++;
-        }
+        if (reads.rounds.contains(cte.rows()))
+          reads.readOfRound(cte.rows());
         return cteSource(cte, reference.alias() != null ? reference.alias().value() : cte.name().value());
       }
     }
@@ -512,6 +560,7 @@ public class SelectPlanner {
    *                type {@code unknown}, which the set operation resolves together with the other operand
    */
   private QueryPlan planQuery(final Statement statement, final boolean operand) {
+    reads.queries++;
     return switch (statement) {
       case SelectStatement select -> plan(select, operand);
       case LockingSelectStatement locking -> planLocking(locking);
@@ -1022,8 +1071,8 @@ public class SelectPlanner {
   private SubqueryPlanner.CorrelatedRows planCorrelated(final Statement query, final ExpressionCompiler outer,
       final boolean grouping) {
     // to learn it once more at each level of subqueries inside each other would double the work with each level
-    final Learned known = reads.learned.get(query);
-    if (known != null && known.outer().isEmpty())
+    final Planned<Learned> known = reads.learned.get(query);
+    if (known != null && known.what().outer().isEmpty())
       return null;
     // planned again while the statement runs: with the WITH queries that are visible here, not those that are defined after it
     final SelectPlanner later = new SelectPlanner(database, catalog, parameters, joinMemoryCap, Map.copyOf(ctes), outerScope, reads);
@@ -1118,17 +1167,17 @@ public class SelectPlanner {
 
   /** What a subquery reads of the query around it, which {@code outer} compiles for: planned the first time, and looked up again later. */
   private Learned learn(final Statement query, final ExpressionCompiler outer) {
-    final Learned known = reads.learned.get(query);
-    final OuterBindings again = known == null ? null : known.outer().over(outer);
-    if (again != null)
-      return new Learned(again, known.probe());
-    final int roundReads = reads.roundReads;
+    final Planned<Learned> known = reads.learned.get(query);
+    final OuterBindings again = known == null ? null : known.what().outer().over(outer);
+    // an uncorrelated subquery is planned once more to be run, and its reads of a round are counted there
+    if (again != null && (again.isEmpty() || useAgain(known)))
+      return new Learned(again, known.what().probe());
+    final Mark mark = mark();
     final OuterBindings discovery = OuterBindings.discovering(outer);
     final Learned learned = new Learned(discovery, inside(discovery).planQuery(query, false));
     if (!discovery.isEmpty())
       refuseAggregatesOfTheOuterQuery(query, discovery);
-    // the reads of a round are counted by planning, and an uncorrelated subquery is planned once more to be run
-    if ((discovery.isEmpty() || reads.roundReads == roundReads) && reads.learned.put(query, learned) == null)
+    if (reads.learned.put(query, planned(learned, mark)) == null)
       reads.learnedInOrder.add(query);
     return learned;
   }
@@ -1331,9 +1380,10 @@ public class SelectPlanner {
   private static final int MAX_REMEMBERED_ANSWERS = 10_000;
 
   private Subquery planSubquery(final Statement query) {
-    final Subquery known = planned.get(query);
-    if (known != null)
-      return known;
+    final Planned<Subquery> known = planned.get(query);
+    if (known != null && useAgain(known))
+      return known.what();
+    final Mark mark = mark();
     final int roundReads = reads.roundReads;
     final QueryPlan plan = planQuery(query, false);
     final MaterializedSource.Materialization kept = materialization(plan, "a subquery");
@@ -1363,9 +1413,7 @@ public class SelectPlanner {
         kept.onReset(reset);
       }
     };
-    // the reads of a round of a recursive query are counted by planning
-    if (reads.roundReads == roundReads)
-      planned.put(query, subquery);
+    planned.put(query, planned(subquery, mark));
     return subquery;
   }
 
@@ -1392,14 +1440,13 @@ public class SelectPlanner {
    * @throws PostgreSQLFeatureNotSupportedException for any other correlation
    */
   private Evaluable planExists(final Statement written, final ExpressionCompiler outer) {
-    Function<ExpressionCompiler, Evaluable> exists = plannedExists.get(written);
-    if (exists == null) {
-      final int roundReads = reads.roundReads;
-      exists = existsFor(written, outer);
-      if (reads.roundReads == roundReads)
-        plannedExists.put(written, exists);
+    Planned<Function<ExpressionCompiler, Evaluable>> exists = plannedExists.get(written);
+    if (exists == null || !useAgain(exists)) {
+      final Mark mark = mark();
+      exists = planned(existsFor(written, outer), mark);
+      plannedExists.put(written, exists);
     }
-    return exists.apply(outer);
+    return exists.what().apply(outer);
   }
 
   private Function<ExpressionCompiler, Evaluable> existsFor(final Statement written, final ExpressionCompiler outer) {
@@ -2797,7 +2844,7 @@ public class SelectPlanner {
         ", OR FETCH FROM INDEX " + table.table().name() + " (" + asked.stream().map(in -> AstPrinter.print(in.operand()) + " IN subquery")
             .collect(Collectors.joining(", ")) + ") when the subquery gives few values");
     for (final Expression.InSubquery in : asked)
-      planned.get(in.query()).onReset(later::forget);
+      planned.get(in.query()).what().onReset(later::forget);
     return chosen.withLater(later);
   }
 
@@ -2830,7 +2877,9 @@ public class SelectPlanner {
           continue;
         final String property = table.table().columns().get(slot.index()).property();
         if (term instanceof Expression.InSubquery in) {
-          final Subquery subquery = planned.get(in.query());
+          final Planned<Subquery> known = planned.get(in.query());
+          // not one that a recursive query runs again in each round
+          final Subquery subquery = known == null || !known.read().isEmpty() ? null : known.what();
           if (subquery == null || !hasKeysOf(slot.type(), subquery.types().get(0)) || dependsOnItsTime(in.query()))
             continue;
           asked.add(in);
@@ -2898,7 +2947,7 @@ public class SelectPlanner {
 
   /** The different values of a subquery but {@code NULL}, which is run here, {@code null} when they are too many to look them up. */
   private List<Object> fewValues(final TableSource table, final Expression.InSubquery in, final ExpressionCompiler compiler) {
-    final Subquery subquery = planned.get(in.query());
+    final Subquery subquery = planned.get(in.query()).what();
     final List<Object[]> rows = subquery.rows();
     final long scanned = table.rows();
     // to look through more rows than the table has costs more than its scan
