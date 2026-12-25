@@ -25,17 +25,20 @@ import com.arcadedb.query.postgresql.catalog.Sequences;
 import com.arcadedb.query.postgresql.catalog.TablesSetAside;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.event.BeforeRecordDeleteListener;
+import com.arcadedb.exception.NeedRetryException;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * What a transaction owes the schema is done when it has committed from Java, without a statement after it (fork issue #831).
@@ -172,8 +175,11 @@ class OwedAfterTransactionTest extends TestHelper {
   void aCommitDoesNothingOfWhatOtherTransactionsOwe() {
     database.begin();
     rows("CREATE TABLE made (id integer)");
-    // the caller ends it itself: the table is taken back by a later statement
-    database.rollback();
+    // rolled back under the database lock, which the take-back needs: it is left to a later statement
+    ((DatabaseInternal) database).executeInReadLock(() -> {
+      database.rollback();
+      return null;
+    });
 
     database.transaction(() -> database.command("sql", "CREATE DOCUMENT TYPE other").close());
     assertThat(database.getSchema().existsType("made")).isTrue();
@@ -253,5 +259,47 @@ class OwedAfterTransactionTest extends TestHelper {
     }
     assertThat(seen).isTrue();
     assertThat(interrupted).isFalse();
+  }
+  @Test
+  void rollbackTakesBackTheTableThatWasMade() {
+    database.begin();
+    rows("CREATE TABLE made (id integer)");
+    database.rollback();
+    assertThat(database.getSchema().existsType("made")).isFalse();
+  }
+
+  @Test
+  void rollbackGivesTheDroppedTableItsNameBack() {
+    tableWithARow();
+    database.begin();
+    rows("DROP TABLE t");
+    database.rollback();
+    assertThat(database.getSchema().existsType("t")).isTrue();
+    assertThat(hiddenTables()).isZero();
+  }
+
+  @Test
+  void aCommitThatFailsTakesBackWhatItsTransactionChanged() {
+    database.begin();
+    rows("CREATE TABLE made (id integer)");
+    ((DatabaseInternal) database).getTransaction().addBeforeCommitCallbackIfAbsent("test", () -> {
+      throw new IllegalStateException("refused");
+    });
+    assertThatThrownBy(() -> database.commit()).hasMessageContaining("refused");
+    if (database.isTransactionActive())
+      database.rollback();
+    assertThat(database.getSchema().existsType("made")).isFalse();
+  }
+
+  @Test
+  void aTransactionThatMetAConflictAfterASchemaChangeIsRunAgain() {
+    final AtomicInteger runs = new AtomicInteger();
+    database.transaction(() -> {
+      rows("CREATE TABLE made (id integer)");
+      if (runs.incrementAndGet() == 1)
+        throw new NeedRetryException("conflict");
+    });
+    assertThat(runs).hasValue(2);
+    assertThat(database.getSchema().existsType("made")).isTrue();
   }
 }

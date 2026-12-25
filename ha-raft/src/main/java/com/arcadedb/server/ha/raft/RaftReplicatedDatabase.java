@@ -816,11 +816,20 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
    */
   @Override
   public void commit() {
-    final Runnable schemaFinish = proxied.schemaFinishOfCommit();
+    final Runnable schemaFinish = proxied.schemaFinishOfTransaction(false);
+    if (schemaFinish == null) {
+      commitReplicated();
+      return;
+    }
+    final AtomicBoolean committed = new AtomicBoolean();
+    proxied.getTransaction().addAfterCommitCallback(() -> committed.set(true));
     try {
       commitReplicated();
     } finally {
-      if (schemaFinish != null)
+      // of a commit that committed, also one that reports a failure after it did, such as an ALL quorum that was not reached.
+      // Nothing is taken back here after a failed one: its entry may still be applied, when it was sent and no answer came, and
+      // taking back a CREATE TABLE then would drop a table before its rows arrive. A later statement does what is owed
+      if (committed.get())
         schemaFinish.run();
     }
   }
@@ -2801,6 +2810,17 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
    * that commit runs.
    */
   private void rollbackDeferringCallbacks(final boolean allNested) {
+    // run after the deferred callbacks, which queue what is owed (fork issue #839)
+    final Runnable schemaFinish = proxied.schemaFinishOfTransaction(allNested);
+    try {
+      rollbackWithCallbacksAfterwards(allNested);
+    } finally {
+      if (schemaFinish != null)
+        schemaFinish.run();
+    }
+  }
+
+  private void rollbackWithCallbacksAfterwards(final boolean allNested) {
     final List<TransactionContext> deferred = deferCallbacksOfTransactionsToRollBack(allNested);
     if (deferred.isEmpty()) {
       rollbackLevels(allNested);

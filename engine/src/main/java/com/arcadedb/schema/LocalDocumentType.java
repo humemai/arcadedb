@@ -2004,8 +2004,9 @@ public class LocalDocumentType implements DocumentType {
         throw new AlreadyExistsException(AlreadyExistsException.Kind.PROPERTY,
             "Cannot create the property '" + propertyName + "' in type '" + name + "' because it already exists");
 
-      // a name a super type holds is the same conflict as one this type holds (issue #10153)
-      if (getPolymorphicPropertyNames().contains(propertyName))
+      // a name a super type holds is the same conflict as one this type holds (issue #10153). Not while putBack() runs: a type linked
+      // to a super type after both declared the name holds the two, and gets its own declaration back (fork issue #835)
+      if (!puttingBack && getPolymorphicPropertyNames().contains(propertyName))
         throw new AlreadyExistsException(AlreadyExistsException.Kind.PROPERTY,
             "Cannot create the property '" + propertyName + "' in type '" + name + "' because it was already defined in a super type");
 

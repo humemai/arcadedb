@@ -624,6 +624,11 @@ public class DatabaseContext extends ThreadLocal<Map<String, DatabaseContext.Dat
       return temporaryBuffer2;
     }
 
+    /** The transaction of the thread at {@code level}, the outermost one at 0. */
+    public TransactionContext getTransactionAt(final int level) {
+      return transactions.get(level);
+    }
+
     public TransactionContext getLastTransaction() {
       if (transactions.isEmpty())
         return null;

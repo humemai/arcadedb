@@ -21,6 +21,7 @@ package com.arcadedb.query.postgresql;
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.exception.CauseChain;
@@ -575,9 +576,13 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     private final List<Runnable> finish    = new ArrayList<>();
     /** the tables that {@code CREATE TABLE} made in the transaction */
     private final Set<DocumentType> created = Collections.newSetFromMap(new IdentityHashMap<>());
-    /** run by the {@code commit()} of the database, see {@link #finishOfCommit} */
-    private       Runnable          afterCommit;
+    /** run by the {@code commit()} or {@code rollback()} of the database, see {@link #finishAtEnd} */
+    private       Runnable          atEnd;
   }
+
+  /** The keys under which a transaction holds its BEGIN block, and the callback that refuses its commit (fork issue #836). */
+  private static final String BLOCK  = "postgresql:block";
+  private static final String REFUSE = "postgresql:refuse-commit";
 
   /** The key under which a transaction holds what it owes. */
   private static final String OWED = "postgresql:schema";
@@ -605,11 +610,14 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     // a transaction that the caller ended itself left its schema changes to this statement (fork issues #229 and #230)
     settle();
     final Block state = block();
-    if (state.open && !database.isTransactionActive()) {
+    if (state.open && (!database.isTransactionActive() || DatabaseContext.INSTANCE.getContext(database.getDatabasePath())
+        .getTransactionAt(0).getAttachment(BLOCK) != state)) {
       // the transaction ended in another way: the caller committed it, or the database closed it
       state.open = false;
       state.failed = false;
     }
+    // the depth the statement starts at: a COMMIT that fails has ended its level by the time it is caught
+    final int levels = database.isTransactionActive() ? database.getNestedTransactions() : 0;
     // every answer is complete when this method returns, so nothing reads a temporary file of the statement after it
     // nor a parallel scan of it: what it stopped reading early, by a LIMIT or an error, has its workers ended here (fork issue #695)
     try (final TemporaryFiles files = new TemporaryFiles(database); final TableScans scans = new TableScans(parallelScans, groupedScans)) {
@@ -822,7 +830,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       // not for a statement of a nested transaction, which is rolled back by itself, as to a savepoint (fork issue #751). The block
       // is the outermost transaction: BEGIN opens none inside another. A nested one that changed the schema fails the block when
       // it is rolled back, see owed()
-      if (state.open && !state.failed && database.isTransactionActive() && database.getNestedTransactions() == 1)
+      if (state.open && !state.failed && database.isTransactionActive() && levels <= 1)
         state.failed = true;
       throw ReadPermission.answer(database, e);
     }
@@ -855,16 +863,23 @@ public class PostgreSQLQueryEngine implements QueryEngine {
    * conclusion that is neither a commit nor a rollback, and a transaction of a thread that died, leave the changes in place.
    */
   private Owed owed() {
-    final TransactionContext transaction = database.getTransaction();
+    final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContext(database.getDatabasePath());
+    final List<TransactionContext> enclosing = new ArrayList<>();
+    for (int level = 0; level < database.getNestedTransactions() - 1; level++)
+      enclosing.add(context.getTransactionAt(level));
+    return owed(database.getTransaction(), enclosing);
+  }
+
+  /** As {@link #owed()}, for {@code transaction}, which is nested in the {@code enclosing} ones, the outermost first. */
+  private Owed owed(final TransactionContext transaction, final List<TransactionContext> enclosing) {
     if (transaction.getAttachment(OWED) instanceof Owed there)
       return there;
     final Owed owed = new Owed();
     final AtomicBoolean committed = new AtomicBoolean();
     transaction.addAfterCommitCallback(() -> committed.set(true));
     final Block block = block();
-    // a level nested in the block: rolled back for whatever reason, it fails the block, since its changes are only taken back when
-    // the block has ended and nothing may be committed on top of them (fork issue #751)
-    final boolean nested = block.open && database.getNestedTransactions() > 1;
+    // the outermost transaction has one too, so that its end settles what a nested level leaves to it
+    final Owed outer = enclosing.isEmpty() ? null : owed(enclosing.getFirst(), List.of());
     final Runnable entry = () -> {
       if (committed.get()) {
         for (final Runnable change : owed.finish)
@@ -877,23 +892,51 @@ public class PostgreSQLQueryEngine implements QueryEngine {
           attempt(owed.back.get(i));
     };
     transaction.addAfterCompletionCallbackIfAbsent(OWED, () -> {
-      if (nested && block.open && !committed.get())
-        block.failed = true;
+      // a nested level: rolled back for whatever reason, nothing may be committed on top of its changes, which are only taken back
+      // when the outermost transaction has ended. So the enclosing ones are refused their commit, and a BEGIN block fails (fork
+      // issues #751, #836)
+      if (outer != null && !committed.get()) {
+        if (block.open)
+          block.failed = true;
+        enclosing.forEach(this::refuseCommit);
+        outer.back.add(() -> {
+          if (ended.remove(entry))
+            entry.run();
+        });
+      }
       ended.add(entry);
     });
-    owed.afterCommit = () -> {
-      // a commit that failed leaves what it owes to a later statement, as a rollback does
-      if (!committed.get())
+    owed.atEnd = () -> {
+      final boolean done = committed.get();
+      // a commit that failed and left the transaction open: its rollback comes. A high availability commit that rolls back what
+      // it could not replicate defers the callbacks, so nothing is queued yet, and it must not wait for another session there
+      if (!done && (transaction.isActive() || transaction.isDeferringCallbacks()))
         return;
-      if (owed.finish.isEmpty())
-        // nothing to do, such as after CREATE TABLE: no reason to wait for what others do
+      if ((done ? owed.finish : owed.back).isEmpty())
+        // nothing to do, such as after a commit of CREATE TABLE: no reason to wait for what others do
         ended.remove(entry);
-      else
+      else if (done)
         finishOwn(entry);
+      else {
+        // the commits of the take-back are no work of the caller: a retry loop that counted them would not run its block again
+        final long commits = transaction.getCommitCount();
+        finishOwn(entry);
+        transaction.disownCommitsSince(commits);
+      }
     };
     transaction.setAttachment(OWED, owed);
     block.schemaChanges++;
     return owed;
+  }
+
+  private void refuseCommit(final TransactionContext transaction) {
+    if (transaction.isActive())
+      transaction.addBeforeCommitCallbackIfAbsent(REFUSE, () -> {
+        // a commit drops its callbacks before it runs them: a second try is refused as the first was
+        refuseCommit(transaction);
+        throw new PostgreSQLEvaluationException("25P02", "current transaction is aborted: a nested transaction that changed the"
+            + " schema was rolled back, so this one cannot commit");
+      });
   }
 
   /**
@@ -916,13 +959,14 @@ public class PostgreSQLQueryEngine implements QueryEngine {
   }
 
   /**
-   * For {@code commit()} of the database (fork issue #831): a transaction committed from Java may have no statement after it to
-   * finish its schema changes. Asked before the commit; what it returns is run after it, once the database lock is released.
+   * For {@code commit()} and {@code rollback()} of the database (fork issues #831 and #839): a transaction ended from Java may have
+   * no statement after it to finish its schema changes, or to take them back. Asked before the transaction ends; what it returns is
+   * run after that, once the database lock is released.
    *
    * @return {@code null} when {@code transaction} changed no schema
    */
-  public static Runnable finishOfCommit(final TransactionContext transaction) {
-    return transaction.getAttachment(OWED) instanceof Owed owed ? owed.afterCommit : null;
+  public static Runnable finishAtEnd(final TransactionContext transaction) {
+    return transaction.getAttachment(OWED) instanceof Owed owed ? owed.atEnd : null;
   }
 
   /**
@@ -1092,19 +1136,26 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       if (!database.isTransactionActive()) {
         transactions.begin();
         state.open = true;
+        // tells the transaction of the block from a later one of the caller (fork issue #836)
+        database.getTransaction().setAttachment(BLOCK, state);
         // the clock of the transaction is read now
         TransactionClock.now(database);
       }
       state.failed = false;
     }
     case COMMIT -> {
-      state.open = false;
-      state.failed = false;
+      // in a nested level the statement ends that level only: the block goes on
+      if (database.getNestedTransactions() <= 1) {
+        state.open = false;
+        state.failed = false;
+      }
       if (database.isTransactionActive()) {
+        final int levels = database.getNestedTransactions();
         try {
           transactions.commit();
         } catch (final RuntimeException e) {
-          if (database.isTransactionActive()) {
+          // not the level around the one that failed, which the commit may have ended already
+          if (database.isTransactionActive() && database.getNestedTransactions() == levels) {
             try {
               transactions.rollback();
             } catch (final RuntimeException suppressed) {
@@ -1118,8 +1169,10 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       }
     }
     case ROLLBACK -> {
-      state.open = false;
-      state.failed = false;
+      if (database.getNestedTransactions() <= 1) {
+        state.open = false;
+        state.failed = false;
+      }
       if (database.isTransactionActive())
         transactions.rollback();
       settle();

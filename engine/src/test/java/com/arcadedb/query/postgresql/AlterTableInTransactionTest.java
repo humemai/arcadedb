@@ -19,11 +19,13 @@
 package com.arcadedb.query.postgresql;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.schema.Type;
 import com.arcadedb.query.postgresql.catalog.Sequences;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * {@code ALTER TABLE} in a transaction of the Java API (fork issue #230): the schema changes at once, and a transaction that
@@ -102,6 +104,34 @@ class AlterTableInTransactionTest extends TestHelper {
     }
     // the integrity check after the test accepts no row that lacks a mandatory property
     database.getSchema().getType("t").getProperty("m").setMandatory(false);
+  }
+
+  /** A super type that {@code sql} linked may declare a column that the table declares too (fork issue #835). */
+  @Test
+  void aRollbackBringsBackAColumnThatASuperTypeDeclaresToo() {
+    run("CREATE TABLE p (v int)");
+    run("CREATE TABLE c (k int, v int)");
+    database.command("sql", "ALTER TYPE c SUPERTYPE +p").close();
+    run("INSERT INTO c VALUES (1, 2)");
+
+    run("BEGIN");
+    run("ALTER TABLE c DROP COLUMN v");
+    run("ROLLBACK");
+
+    assertThat(database.getSchema().getType("c").getPropertyNames()).contains("v");
+    assertThat(number("SELECT v AS n FROM c")).isEqualTo(2);
+  }
+
+  @Test
+  void aRefusedTypeChangeKeepsAColumnThatASuperTypeDeclaresToo() {
+    run("CREATE TABLE p (v int)");
+    run("CREATE TABLE c (k int, v int)");
+    database.command("sql", "ALTER TYPE c SUPERTYPE +p").close();
+
+    assertThatThrownBy(() -> run("ALTER TABLE c ALTER COLUMN v TYPE bigint")).hasMessageContaining("defined in a super type");
+
+    assertThat(database.getSchema().getType("c").getPropertyNames()).contains("v");
+    assertThat(database.getSchema().getType("c").getProperty("v").getType()).isEqualTo(Type.INTEGER);
   }
 
   private void run(final String statement) {

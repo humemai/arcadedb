@@ -95,7 +95,8 @@ class DropInMessageTest extends TestHelper {
     ((DatabaseInternal) database).getTransaction().setImplicit(true);
     PostgreSQLQueryEngine.statementsFollow(database, true);
     database.command("postgresql", "DROP TABLE t");
-    database.rollback();
+    // the transaction alone: Database.rollback() would give the table back too (fork issue #839)
+    ((DatabaseInternal) database).getTransaction().rollback();
     assertThat(hidden()).hasSize(1);
 
     reopenDatabase();
@@ -133,7 +134,8 @@ class DropInMessageTest extends TestHelper {
     ((DatabaseInternal) database).getTransaction().setImplicit(true);
     PostgreSQLQueryEngine.statementsFollow(database, true);
     database.command("postgresql", "DROP TABLE t");
-    database.rollback();
+    // the transaction alone: Database.rollback() would give the table back too (fork issue #839)
+    ((DatabaseInternal) database).getTransaction().rollback();
     // another session sees the name free as soon as the DROP ran
     database.getSchema().createDocumentType("t");
 
