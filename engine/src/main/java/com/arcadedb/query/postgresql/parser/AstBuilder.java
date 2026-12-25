@@ -441,11 +441,26 @@ final class AstBuilder {
         actions.add(new AlterTableStatement.SetDefault(name(drop.column), null));
       else if (action instanceof SetColumnNotNullActionContext set)
         actions.add(new AlterTableStatement.SetNotNull(name(set.column), true));
+      else if (action instanceof AddIdentityActionContext add)
+        actions.add(addIdentity(add));
       else
         actions.add(new AlterTableStatement.SetNotNull(name(((DropColumnNotNullActionContext) action).column), false));
     }
     return new AlterTableStatement(position(context.getStart()), qualifiedName(context.table, context.table.getStart()),
         context.EXISTS() != null, actions);
+  }
+
+  private AlterTableStatement.AddIdentity addIdentity(final AddIdentityActionContext context) {
+    List<Name> sequence = List.of();
+    for (final IdentityOptionContext option : context.identityOptions)
+      if (option instanceof IdentitySequenceNameContext named) {
+        if (!sequence.isEmpty())
+          throw new PostgreSQLEvaluationException("42601", "conflicting or redundant options");
+        sequence = qualifiedName(named.sequenceName, named.sequenceName.getStart());
+      }
+    requireDefaultOptions(context.identityOptions);
+    return new AlterTableStatement.AddIdentity(name(context.column), context.generatedWhen() instanceof GeneratedAlwaysContext,
+        sequence);
   }
 
   // ------------------------------------------------------------------------------------------------ CREATE VIEW
@@ -650,7 +665,12 @@ final class AstBuilder {
       return new CreateTableStatement.Constraint(position, CreateTableStatement.Kind.DEFAULT, name, List.of(),
           bExpression(value.bExpr()), null);
     if (element instanceof IdentityColumnConstraintContext identity) {
-      identity.identityOptions.forEach(AstBuilder::requireDefaultOption);
+      for (final IdentityOptionContext written : identity.identityOptions)
+        if (written instanceof IdentitySequenceNameContext)
+          throw new PostgreSQLFeatureNotSupportedException("SEQUENCE NAME in a column definition is not supported by the"
+              + " postgresql language (" + position(written.getStart()) + ")",
+              "Leave it out, or add the identity with ALTER TABLE ... ALTER COLUMN ... ADD GENERATED, which takes it");
+      requireDefaultOptions(identity.identityOptions);
       return new CreateTableStatement.Constraint(position,
           identity.generatedWhen() instanceof GeneratedAlwaysContext ? CreateTableStatement.Kind.IDENTITY_ALWAYS
               : CreateTableStatement.Kind.IDENTITY_BY_DEFAULT, name, List.of(), null, null);
@@ -673,17 +693,26 @@ final class AstBuilder {
 
   /**
    * An identity column counts from 1 in steps of 1 and does not start over (fork issue #221): an option of its sequence is taken
-   * when it says that, and refused otherwise.
+   * when it says that, and refused otherwise. {@code SEQUENCE NAME} is read by the caller.
    */
-  private static void requireDefaultOption(final IdentityOptionContext option) {
-    final SignedIntegerContext value = option instanceof StartOptionContext start ? start.signedInteger()
-        : option instanceof IncrementOptionContext increment ? increment.signedInteger()
-        : option instanceof MinValueOptionContext minimum ? minimum.signedInteger()
-        : option instanceof CacheOptionContext cache ? cache.signedInteger() : null;
-    if (value != null && !"1".equals(value.getText()))
-      throw new PostgreSQLFeatureNotSupportedException("An identity option other than the defaults is not supported by the"
-          + " postgresql language (" + position(option.getStart()) + ")",
-          "Leave the options out: the values start at 1 and increase by 1");
+  private static void requireDefaultOptions(final List<IdentityOptionContext> written) {
+    final List<SequenceOptionContext> options = new ArrayList<>();
+    for (final IdentityOptionContext each : written) {
+      if (!(each instanceof IdentitySequenceOptionContext identity))
+        continue;
+      final SequenceOptionContext option = identity.sequenceOption();
+      // the options of CREATE SEQUENCE are the same, but for what it refuses on its own
+      final SequenceOptions o = option instanceof SeqOtherOptionContext ? null : sequenceOptions(List.of(option));
+      if (o == null || o.type() != null || o.start() != null && o.start() != 1 || o.increment() != null && o.increment() != 1
+          || o.minimum() != null && o.minimum() != 1 || o.maximum() != null || o.cache() != null && o.cache() != 1
+          || Boolean.TRUE.equals(o.cycle()) || o.restart())
+        throw new PostgreSQLFeatureNotSupportedException("An identity option other than the defaults is not supported by the"
+            + " postgresql language (" + position(option.getStart()) + ")",
+            "Leave the option out, or write START WITH 1: the values start at 1 and increase by 1, and setval chooses the next one");
+      options.add(option);
+    }
+    // an option written twice
+    sequenceOptions(options);
   }
 
   private CreateTableStatement.Constraint tableConstraint(final TableConstraintContext context) {
@@ -839,6 +868,7 @@ final class AstBuilder {
 
     final List<Name> columns = new ArrayList<>();
     final InsertStatement.Source source;
+    InsertStatement.Overriding overriding = InsertStatement.Overriding.NONE;
     if (context.rest instanceof InsertDefaultValuesContext defaults) {
       source = new InsertStatement.DefaultValues(position(defaults.getStart()));
     } else {
@@ -846,13 +876,13 @@ final class AstBuilder {
       if (rest.columns != null)
         for (final InsertColumnContext column : rest.columns.items)
           columns.add(name(column.colId()));
-      if (rest.source instanceof InsertFromQueryContext query)
-        source = insertSource(query.selectStmt());
-      else
-        throw new IllegalStateException("An INSERT source the parser did not refuse has no tree: " + rest.source.getText());
+      source = insertSource(((InsertFromQueryContext) rest.source).selectStmt());
+      if (rest.overriding != null)
+        overriding = rest.overriding.getType() == PostgreSQLParser.SYSTEM ? InsertStatement.Overriding.SYSTEM_VALUE
+            : InsertStatement.Overriding.USER_VALUE;
     }
-    return new InsertStatement(position(context.getStart()), table, columns, source, onConflict(context.onConflictClause(), nameOf(table)),
-        returning(context.returningClause()));
+    return new InsertStatement(position(context.getStart()), table, columns, overriding, source,
+        onConflict(context.onConflictClause(), nameOf(table)), returning(context.returningClause()));
   }
 
   /**

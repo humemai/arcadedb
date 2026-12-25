@@ -89,7 +89,6 @@ final class Diagnostics {
       Map.entry("unsupportedColumnConstraint",
           "This column option (CHECK, a generated column, COLLATE, storage, a deferrable or unenforced constraint and the like)"),
       Map.entry("unsupportedReferenceOption", "MATCH in a foreign key"),
-      Map.entry("unsupportedIdentityOption", "An identity option other than the defaults"),
       Map.entry("unsupportedTableConstraint", "This table constraint (CHECK, EXCLUDE, NOT NULL, NULLS NOT DISTINCT or USING INDEX)"),
       Map.entry("unsupportedConstraintOption", "An option of a table constraint (INCLUDE, WITH, DEFERRABLE and the like)"),
       Map.entry("unsupportedDropConcurrently", "DROP INDEX CONCURRENTLY"),
@@ -240,13 +239,11 @@ final class Diagnostics {
       case "unsupportedViewOption", "unsupportedViewCheckOption" -> "Leave the option out: a view has no options, and it is read only";
       case "unsupportedExtensionOption" -> "Leave the option out: write CREATE EXTENSION IF NOT EXISTS name";
       case "unsupportedTableElement" -> "Write the columns out";
-      case "unsupportedIdentityOption" -> "Leave the options out: the values start at 1 and increase by 1";
       case "unsupportedIndexExpression" -> "Store the computed value in a column of its own and index that column, or leave the"
           + " index out: a query over the expression then reads every row";
       case "unsupportedIndexElementOption" -> "Name the column with ASC or DESC only, and its operator class for a vector index;"
           + " ORDER BY in the query still sorts as it says";
       case "unsupportedIndexParameter" -> "Give a whole number";
-      case "unsupportedInsertSource" -> "Leave OVERRIDING out: a value written for an identity column is stored";
       default -> hintOfWords(what);
     };
   }

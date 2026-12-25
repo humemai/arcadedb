@@ -112,7 +112,7 @@ public final class AlterTablePlan {
   private static final class State {
     final String             property;
     final CreateTablePlan.Mapped mapped;
-    final String             identity;
+    String                   identity;
     boolean                  notNull;
 
     State(final String property, final CreateTablePlan.Mapped mapped, final String identity, final boolean notNull) {
@@ -229,6 +229,8 @@ public final class AlterTablePlan {
               && constraint.kind() != CreateTableStatement.Kind.NULL && constraint.kind() != CreateTableStatement.Kind.DEFAULT);
       case AlterTableStatement.SetDefault ignored -> false;
       case AlterTableStatement.SetNotNull ignored -> false;
+      // no row changes: the counter is for the rows to come
+      case AlterTableStatement.AddIdentity ignored -> false;
     };
   }
 
@@ -276,6 +278,8 @@ public final class AlterTablePlan {
     final List<CreateTableStatement.Constraint> constraints = new ArrayList<>();
     // the defaults that SET DEFAULT gives to a column of this statement, once its rows have the one of the definition
     final Map<String, CreateTablePlan.Spec> later = new LinkedHashMap<>();
+    // the columns that become identity columns, once the rest of the statement has made them what they are
+    final Map<String, AlterTableStatement.AddIdentity> identities = new LinkedHashMap<>();
     for (final AlterTableStatement.Action action : statement.actions())
       switch (action) {
       case AlterTableStatement.SetType ignored -> {
@@ -304,6 +308,25 @@ public final class AlterTablePlan {
           keepNotNullNames(table, add.column());
       }
       case AlterTableStatement.AddConstraint add -> constraints.add(add.constraint());
+      case AlterTableStatement.AddIdentity add -> {
+        final State column = column(table, add.column(), added, changed);
+        if (!CreateTablePlan.COUNTED_TYPES.containsKey(column.mapped.type()))
+          throw new PostgreSQLEvaluationException("22023", "identity column type must be smallint, integer, or bigint");
+        if (column.identity != null)
+          throw new PostgreSQLEvaluationException("55000",
+              "column \"" + add.column().value() + "\" of relation \"" + table.name() + "\" is already an identity column");
+        final CreateTablePlan.Spec own = added.get(column.property);
+        if (own == null && onlyInherited(type, column.property))
+          throw changesSuperType("ALTER COLUMN ADD GENERATED of");
+        final CreateTablePlan.Spec set = defaults.get(column.property);
+        if (set != null ? set.hasDefault
+            : own != null ? own.hasDefault || own.literal != null || own.counted != null || later.containsKey(column.property)
+            : type.getPropertyIfExists(column.property).getDefaultValueDefinition() != null)
+          throw new PostgreSQLEvaluationException("55000",
+              "column \"" + add.column().value() + "\" of relation \"" + table.name() + "\" already has a default value");
+        column.identity = add.always() ? Column.ALWAYS : Column.BY_DEFAULT;
+        identities.put(column.property, add);
+      }
       case AlterTableStatement.SetDefault set -> {
         final State column = column(table, set.column(), added, changed);
         if (column.identity != null)
@@ -355,6 +378,11 @@ public final class AlterTablePlan {
       }
       }
 
+    for (final AlterTableStatement.AddIdentity add : identities.values())
+      if (!column(table, add.column(), added, changed).notNull)
+        throw new PostgreSQLEvaluationException("55000", "column \"" + add.column().value() + "\" of relation \"" + table.name()
+            + "\" must be declared NOT NULL before identity can be added");
+
     final Set<String> required = new LinkedHashSet<>();
     notNull.forEach((property, value) -> {
       if (value)
@@ -371,6 +399,38 @@ public final class AlterTablePlan {
       default -> 3;
     }));
     change(table, type, definition, added, defaults, notNull, required, constraints, later);
+    identities.forEach((property, add) -> addIdentity(table.name(), type.getName(), column(table, add.column(), added, changed), add));
+  }
+
+  /**
+   * {@code ADD GENERATED ... AS IDENTITY} (fork issue #848): the column gets what {@code CREATE TABLE} gives an identity column, a
+   * counter as its default, the stored name of its sequence, and its generation in the definition of the table.
+   */
+  private void addIdentity(final String table, final String typeName, final State column,
+      final AlterTableStatement.AddIdentity add) {
+    final String name = column.property;
+    final String sequence;
+    if (add.sequence().isEmpty())
+      sequence = CreateTablePlan.sequenceName(database, table, name, Set.of());
+    else {
+      sequence = declarations.tableName(add.sequence(), statement.position());
+      if (relationNamed(database, sequence))
+        throw PostgreSQLEvaluationException.duplicateRelation(holderOf(database, sequence), sequence);
+    }
+    final Supplier<Property> made = () -> database.getSchema().getType(typeName).getPropertyIfExists(name);
+    final String counter = Sequences.create(database, table, name, CreateTablePlan.COUNTED_TYPES.get(column.mapped.type()));
+    undo.push(() -> Sequences.drop(database, List.of(counter)));
+    made.get().setDefaultValue(Sequences.defaultDefinition(counter));
+    undo.push(() -> made.get().setDefaultValue(null));
+    made.get().setCustomValue(Sequences.IDENTITY_NAME_KEY, sequence);
+    undo.push(() -> made.get().setCustomValue(Sequences.IDENTITY_NAME_KEY, null));
+
+    final TableDefinition definition = TableDefinition.of(database.getSchema().getType(typeName));
+    final Map<String, String> identity = new LinkedHashMap<>(definition.identity());
+    identity.put(name, column.identity);
+    setCustomValue(typeName, TableDefinition.CUSTOM_KEY, new TableDefinition(definition.columns(), definition.textColumns(),
+        definition.primaryKey(), definition.uniqueKeys(), definition.defaults(), definition.foreignKeys(),
+        definition.timestamptzColumns(), identity, definition.uuidColumns(), definition.jsonColumns()).toJson());
   }
 
   // ------------------------------------------------------------------------------------------------ the name of the table

@@ -307,22 +307,15 @@ generatedWhen
   | BY DEFAULT   # generatedByDefault
   ;
 
-// the options of the sequence of an identity column; the tree builder takes those that say what holds anyway
+// the options of the sequence of an identity column: those of CREATE SEQUENCE, and SEQUENCE NAME, which pg_dump writes. The tree
+// builder takes what a counter of a column holds
 identityOption
-  : START WITH? signedInteger                       # startOption
-  | INCREMENT BY? signedInteger                     # incrementOption
-  | MINVALUE signedInteger                          # minValueOption
-  | CACHE signedInteger                             # cacheOption
-  | NO (MINVALUE | MAXVALUE | CYCLE)                # noOption
-  | unsupportedIdentityOption skipRest              # otherIdentityOption
+  : SEQUENCE NAME sequenceName=qualifiedName        # identitySequenceName
+  | sequenceOption                                  # identitySequenceOption
   ;
 
 signedInteger
   : (PLUS | MINUS)? ICONST
-  ;
-
-unsupportedIdentityOption
-  : AS | CYCLE | MAXVALUE | OWNED | RESTART | SEQUENCE | LOGGED | UNLOGGED
   ;
 
 references
@@ -408,6 +401,8 @@ alterTableAction
   | ALTER COLUMN? column=colId DROP DEFAULT                                         # dropColumnDefaultAction
   | ALTER COLUMN? column=colId SET NOT NULL                                         # setColumnNotNullAction
   | ALTER COLUMN? column=colId DROP NOT NULL                                        # dropColumnNotNullAction
+  // as pg_dump writes an identity column (fork issue #848)
+  | ALTER COLUMN? column=colId ADD GENERATED generatedWhen AS IDENTITY (LPAREN identityOptions+=identityOption+ RPAREN)?  # addIdentityAction
   | unsupportedAlterAction skipRest                                                 # otherAlterAction
   ;
 
@@ -575,7 +570,7 @@ insertTarget
 
 insertRest
   : DEFAULT VALUES                                    # insertDefaultValues
-  | columns=insertColumnList? source=insertSource     # insertColumnsAndSource
+  | columns=insertColumnList? (OVERRIDING overriding=(SYSTEM | USER) VALUE)? source=insertSource  # insertColumnsAndSource
   ;
 
 insertColumnList
@@ -586,14 +581,9 @@ insertColumn
   : colId unsupportedIndirection?
   ;
 
+// any query (fork issue #719), a bare VALUES list included: the tree builder tells it apart, because DEFAULT is allowed in it
 insertSource
-  : unsupportedInsertSource skipRest   # insertUnsupported
-  // any query (fork issue #719), a bare VALUES list included: the tree builder tells it apart, because DEFAULT is allowed in it
-  | selectStmt                         # insertFromQuery
-  ;
-
-unsupportedInsertSource
-  : OVERRIDING
+  : selectStmt                         # insertFromQuery
   ;
 
 // ON CONFLICT of PostgreSQL. The target items are read as expressions: an item that is not a plain column name (an expression, an

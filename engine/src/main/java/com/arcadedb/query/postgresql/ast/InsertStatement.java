@@ -22,8 +22,8 @@ import java.util.List;
 import java.util.Objects;
 
 /**
- * {@code INSERT INTO table [AS alias] [(column, ...)] source [ON CONFLICT ...] [RETURNING ...]}: {@code InsertStmt} of
- * {@code gram.y} without {@code OVERRIDING}, which is refused with SQLSTATE 0A000. A {@code WITH} in front of it is a
+ * {@code INSERT INTO table [AS alias] [(column, ...)] [OVERRIDING ... VALUE] source [ON CONFLICT ...] [RETURNING ...]}:
+ * {@code InsertStmt} of {@code gram.y}. A {@code WITH} in front of it is a
  * {@link WithWriteStatement}.
  *
  * @param table      the table, with its alias if it has one ({@code only} is always false: {@code INSERT INTO ONLY} is not syntax)
@@ -32,11 +32,12 @@ import java.util.Objects;
  * @param onConflict the {@code ON CONFLICT} clause, {@code null} when there is none
  * @param returning  the {@code RETURNING} list, empty when there is none
  */
-public record InsertStatement(SourcePosition position, TableReference.Table table, List<Name> columns, Source source,
-                              OnConflict onConflict, List<SelectItem> returning) implements WriteStatement {
+public record InsertStatement(SourcePosition position, TableReference.Table table, List<Name> columns, Overriding overriding,
+                              Source source, OnConflict onConflict, List<SelectItem> returning) implements WriteStatement {
   public InsertStatement {
     Objects.requireNonNull(position, "position");
     Objects.requireNonNull(table, "table");
+    Objects.requireNonNull(overriding, "overriding");
     Objects.requireNonNull(source, "source");
     columns = List.copyOf(columns);
     returning = List.copyOf(returning);
@@ -67,6 +68,11 @@ public record InsertStatement(SourcePosition position, TableReference.Table tabl
     public boolean doNothing() {
       return assignments.isEmpty();
     }
+  }
+
+  /** {@code OVERRIDING { SYSTEM | USER } VALUE}: what becomes of a value written for an identity column. */
+  public enum Overriding {
+    NONE, SYSTEM_VALUE, USER_VALUE
   }
 
   /** The rows of an {@code INSERT}. */

@@ -315,7 +315,7 @@ public final class WritePlanner {
     return new WritePlan(List.of("INSERT INTO " + table.name()), List.of(), db -> {
       long written = 0;
       for (final Iterator<Object[]> each = StatementGuard.over(rows.read()); each.hasNext(); written++)
-        newRecord(db, table, targets, converted(each.next(), types, targets)).save();
+        newRecord(db, table, targets, converted(each.next(), types, targets, new boolean[types.length])).save();
       return answer(db, nothing, List.of(), written, List.of());
     });
   }
@@ -403,17 +403,32 @@ public final class WritePlanner {
         throw new PostgreSQLEvaluationException("42601", "INSERT has more target columns than expressions");
     }
 
+    // OVERRIDING USER VALUE: an identity column takes its next value, whatever is written for it
+    final boolean[] ignored = new boolean[targets.size()];
+    if (insert.overriding() == InsertStatement.Overriding.USER_VALUE)
+      for (int i = 0; i < ignored.length; i++)
+        ignored[i] = targets.get(i).identityGeneration() != null;
+
     // what can go into each column, checked before a row is read
     if (valueRows != null)
-      for (final Slot[] row : valueRows)
-        for (int i = 0; i < row.length; i++)
-          checkSlot(targets.get(i), row[i].value(), row[i].type());
+      for (int r = 0; r < valueRows.size(); r++) {
+        final Slot[] row = valueRows.get(r);
+        for (int i = 0; i < row.length; i++) {
+          checkSlot(targets.get(i), row[i].value(), row[i].type(), insert.overriding());
+          if (ignored[i] && row[i].value() != null) {
+            // as PostgreSQL, the type of what is not used is checked, and it is not evaluated
+            checkLiteral(((InsertStatement.Values) insert.source()).rows().get(r).get(i).expression(), targets.get(i));
+            row[i] = new Slot(null, PgType.UNKNOWN);
+          }
+        }
+      }
     if (selectTypes != null)
       for (int i = 0; i < width; i++) {
         final Column target = targets.get(i);
         selectPlan.inferParameter(i, Assignments.typeOf(target),
             target.type().isArray() ? Assignments.arrayName(target) : target.typeName());
-        checkSlot(targets.get(i), new Evaluable.Slot(selectTypes[i], selectPlan.columns().get(i).typeName(), i), selectTypes[i]);
+        checkSlot(targets.get(i), new Evaluable.Slot(selectTypes[i], selectPlan.columns().get(i).typeName(), i), selectTypes[i],
+            insert.overriding());
       }
 
     final Upsert upsert = insert.onConflict() == null ? null : new Upsert(insert.onConflict(), table, shape);
@@ -441,7 +456,7 @@ public final class WritePlanner {
           rows.add(values);
         }
       } else {
-        forEachRow(plannedSelect, parameters, row -> rows.add(kept.keep(converted(row, plannedTypes, targets))));
+        forEachRow(plannedSelect, parameters, row -> rows.add(kept.keep(converted(row, plannedTypes, targets, ignored))));
       }
 
       final List<Object[]> returned = new ArrayList<>();
@@ -529,10 +544,10 @@ public final class WritePlanner {
   }
 
   /** A row of the query of an {@code INSERT} as the columns that it goes into hold it. */
-  private static Object[] converted(final Object[] row, final PgType[] types, final List<Column> targets) {
+  private static Object[] converted(final Object[] row, final PgType[] types, final List<Column> targets, final boolean[] ignored) {
     final Object[] values = new Object[row.length];
     for (int i = 0; i < values.length; i++)
-      values[i] = Assignments.convert(row[i], types[i], targets.get(i));
+      values[i] = ignored[i] ? DEFAULT : Assignments.convert(row[i], types[i], targets.get(i));
     return values;
   }
 
@@ -842,10 +857,14 @@ public final class WritePlanner {
   }
 
   /** The checks of one value against its column that need no row: {@code id}, the types the language does not write yet, the cast. */
-  private static void checkSlot(final Column column, final Evaluable value, final PgType type) {
+  private static void checkSlot(final Column column, final Evaluable value, final PgType type,
+      final InsertStatement.Overriding overriding) {
     if (value == null)
       return;
-    if (column.isGeneratedAlways())
+    // the record id is the engine's: no value of a statement can be stored there, so OVERRIDING SYSTEM VALUE does not open it
+    final boolean overridden = overriding == InsertStatement.Overriding.USER_VALUE
+        || overriding == InsertStatement.Overriding.SYSTEM_VALUE && column.kind() == Column.Kind.PROPERTY;
+    if (column.isGeneratedAlways() && !overridden)
       throw new PostgreSQLEvaluationException("428C9", "cannot insert a non-DEFAULT value into column \"" + column.name()
           + "\". Detail: Column \"" + column.name() + "\" is an identity column defined as GENERATED ALWAYS. Hint: leave the column"
           + " out of the column list or write DEFAULT: " + (column.kind() == Column.Kind.IDENTITY

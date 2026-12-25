@@ -138,6 +138,9 @@ public final class AstPrinter {
           + print(drop.name()) + (drop.cascade() ? " CASCADE" : "");
       case AlterTableStatement.SetDefault set -> "ALTER COLUMN " + print(set.column())
           + (set.value() == null ? " DROP DEFAULT" : " SET DEFAULT (" + print(set.value()) + ")");
+      case AlterTableStatement.AddIdentity add -> "ALTER COLUMN " + print(add.column()) + " ADD GENERATED "
+          + (add.always() ? "ALWAYS" : "BY DEFAULT") + " AS IDENTITY"
+          + (add.sequence().isEmpty() ? "" : " (SEQUENCE NAME " + dotted(add.sequence()) + ")");
       case AlterTableStatement.SetNotNull set -> "ALTER COLUMN " + print(set.column())
           + (set.notNull() ? " SET" : " DROP") + " NOT NULL";
     };
@@ -210,6 +213,8 @@ public final class AstPrinter {
     final StringBuilder text = new StringBuilder("INSERT INTO ").append(print(insert.table()));
     if (!insert.columns().isEmpty())
       text.append(" (").append(insert.columns().stream().map(AstPrinter::print).collect(Collectors.joining(", "))).append(')');
+    if (insert.overriding() != InsertStatement.Overriding.NONE)
+      text.append(" OVERRIDING ").append(insert.overriding().name().replace('_', ' '));
     switch (insert.source()) {
     case InsertStatement.DefaultValues ignored -> text.append(" DEFAULT VALUES");
     case InsertStatement.Values values -> text.append(" VALUES ").append(values.rows().stream()
