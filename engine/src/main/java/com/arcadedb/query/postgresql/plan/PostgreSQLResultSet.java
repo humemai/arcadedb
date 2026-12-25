@@ -19,6 +19,12 @@
 package com.arcadedb.query.postgresql.plan;
 
 import com.arcadedb.database.Database;
+import com.arcadedb.database.ProtocolContext;
+import com.arcadedb.query.postgresql.eval.EnumValue;
+import com.arcadedb.query.postgresql.eval.Json;
+import com.arcadedb.query.postgresql.eval.Jsonb;
+import com.arcadedb.query.postgresql.eval.PaddedText;
+import com.arcadedb.query.postgresql.eval.PgInterval;
 import com.arcadedb.query.postgresql.eval.TemporaryFiles;
 import com.arcadedb.query.postgresql.plan.join.BuildMemory;
 import com.arcadedb.query.postgresql.plan.join.RowSize;
@@ -28,6 +34,7 @@ import com.arcadedb.query.sql.executor.ExecutionStep;
 import com.arcadedb.query.sql.executor.InternalResultSet;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
+import com.arcadedb.serializer.json.JSONObject;
 
 import java.util.ArrayList;
 import java.util.Iterator;
@@ -146,6 +153,7 @@ public final class PostgreSQLResultSet extends InternalResultSet {
   private       boolean      returnsRows  = true;
   private       boolean      forwarded;
   private       int          statementLimit;
+  private       boolean      plainValues;
   /** The rows of a query, {@code null} for an answer whose rows were given to {@link #add}. */
   private       RowStore            stored;
   private       Database            database;
@@ -235,6 +243,13 @@ public final class PostgreSQLResultSet extends InternalResultSet {
         for (int i = 0; i < changed.length; i++)
           if (changed[i])
             ((ResultInternal) row).setProperty(keys.get(i), shown.apply(row.getProperty(keys.get(i))));
+      if (plainValues)
+        for (final String name : row.getPropertyNames()) {
+          final Object value = row.getProperty(name);
+          final Object plain = plain(value);
+          if (plain != value)
+            ((ResultInternal) row).setProperty(name, plain);
+        }
       return row;
     }
     if (!hasNext())
@@ -257,8 +272,40 @@ public final class PostgreSQLResultSet extends InternalResultSet {
     final Object[] values = asShown(stored);
     final ResultInternal row = new ResultInternal(database);
     for (int i = 0; i < keys.size(); i++)
-      row.setProperty(keys.get(i), values[i]);
+      row.setProperty(keys.get(i), plainValues ? plain(values[i]) : values[i]);
     return row;
+  }
+
+  /**
+   * The value as a caller outside the PostgreSQL protocol gets it: the classes the evaluator computes with are no part of the
+   * API. A {@code char(n)} is a string with its spaces, an {@code interval} and a {@code json} value their text, an enum its label,
+   * and a {@code jsonb} string, number, boolean or {@code null} the value itself. What a {@code jsonb} object or array holds, and
+   * the elements of an array, are plain already.
+   */
+  private static Object plain(final Object value) {
+    return switch (value) {
+      case PaddedText padded -> padded.toString();
+      case PgInterval interval -> interval.toText();
+      case Json.Value json -> json.text();
+      case EnumValue label -> label.label();
+      case Jsonb.Scalar scalar -> scalar.value() == JSONObject.NULL ? null : scalar.value();
+      case null, default -> value;
+    };
+  }
+
+  /**
+   * For the answer that the language hands to its caller: gives {@link #plain} values from now on, unless the statement came over
+   * the PostgreSQL protocol, which writes each value by its type.
+   */
+  public PostgreSQLResultSet forCaller() {
+    this.plainValues = !"postgres".equals(ProtocolContext.get());
+    return this;
+  }
+
+  /** Gives the values with their classes again, for a reader that needs the types: it sends them on to another server. */
+  public PostgreSQLResultSet typed() {
+    this.plainValues = false;
+    return this;
   }
 
   /** The values of a row of {@link #block} as {@link #next()} gives them. */

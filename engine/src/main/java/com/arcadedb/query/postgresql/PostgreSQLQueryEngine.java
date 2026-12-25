@@ -531,12 +531,12 @@ public class PostgreSQLQueryEngine implements QueryEngine {
 
   @Override
   public ResultSet query(final String query, final ContextConfiguration configuration, final Map<String, Object> parameters) {
-    return execute(query, Parameters.of(parameters), true);
+    return forCaller(execute(query, Parameters.of(parameters), true));
   }
 
   @Override
   public ResultSet query(final String query, final ContextConfiguration configuration, final Object... parameters) {
-    return execute(query, Parameters.of(parameters), true);
+    return forCaller(execute(query, Parameters.of(parameters), true));
   }
 
   /**
@@ -545,12 +545,16 @@ public class PostgreSQLQueryEngine implements QueryEngine {
    */
   @Override
   public ResultSet command(final String query, final ContextConfiguration configuration, final Map<String, Object> parameters) {
-    return execute(query, Parameters.of(parameters), false);
+    return forCaller(execute(query, Parameters.of(parameters), false));
   }
 
   @Override
   public ResultSet command(final String query, final ContextConfiguration configuration, final Object... parameters) {
-    return execute(query, Parameters.of(parameters), false);
+    return forCaller(execute(query, Parameters.of(parameters), false));
+  }
+
+  private static ResultSet forCaller(final ResultSet answer) {
+    return answer instanceof PostgreSQLResultSet rows ? rows.forCaller() : answer;
   }
 
   /**

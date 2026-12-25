@@ -58,7 +58,7 @@ public final class ForwardedAnswer {
 
   /** The answer as the leader sends it; {@code null} when it has more rows than {@code maxRows}, which bounds it if positive. */
   public static JSONObject toJSON(final PostgreSQLResultSet answer, final int maxRows, final Consumer<Result> held) {
-    final List<PostgreSQLResultSet.Column> columns = answer.columns();
+    final List<PostgreSQLResultSet.Column> columns = answer.typed().columns();
     final List<String> keys = PostgreSQLResultSet.uniqueKeys(columns);
 
     final JSONArray header = new JSONArray();
@@ -113,6 +113,7 @@ public final class ForwardedAnswer {
       result.add(row);
     }
     result.withAffectedRows(answer.getLong("affected")).withStatementLimit(answer.getInt("limit", 0));
+    result.forCaller();
     return answer.getBoolean("returnsRows") ? result : result.rowless();
   }
 
