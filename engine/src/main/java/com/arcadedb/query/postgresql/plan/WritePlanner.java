@@ -1016,7 +1016,7 @@ public final class WritePlanner {
     final String relation = relationOf(update.table(), table);
     // RETURNING reads the columns of the target, as each record is after its change (fork issue #381)
     final TableSource shape = new TableSource(database, table, relation, false);
-    final Returning returning = returningOfTarget(update.returning(), shape, "UPDATE ... FROM");
+    final Returning returning = returningOfTarget(update.returning(), shape, "UPDATE ... FROM", update.table(), update.from());
     final List<SelectItem> items = new ArrayList<>();
     items.add(new SelectItem.Projection(position, new Expression.ColumnRef(position, List.of(new Name(position, relation, true)),
         new Name(position, identity.name(), true)), new Name(position, "__rid", true)));
@@ -1355,7 +1355,7 @@ public final class WritePlanner {
     final var position = delete.position();
     final String relation = relationOf(delete.table(), table);
     final TableSource shape = new TableSource(database, table, relation, false);
-    final Returning returning = returningOfTarget(delete.returning(), shape, "DELETE ... USING");
+    final Returning returning = returningOfTarget(delete.returning(), shape, "DELETE ... USING", delete.table(), delete.using());
     final List<SelectItem> items = List.of(new SelectItem.Projection(position, new Expression.ColumnRef(position,
         List.of(new Name(position, relation, true)), new Name(position, identity.name(), true)), new Name(position, "__rid", true)),
         contentItem(position, relation));
@@ -2042,10 +2042,17 @@ public final class WritePlanner {
   }
 
   /** RETURNING of {@code UPDATE ... FROM} or {@code DELETE ... USING}: the columns of the target only, the rows of the items are gone by then. */
-  private Returning returningOfTarget(final List<SelectItem> items, final TableSource shape, final String form) {
+  private Returning returningOfTarget(final List<SelectItem> items, final TableSource shape, final String form,
+      final TableReference target, final List<TableReference> others) {
     try {
       return returning(items, shape);
     } catch (final PostgreSQLReferenceException e) {
+      // a name that no relation of the statement has is that error, as in PostgreSQL, and no refusal
+      final List<TableReference> from = new ArrayList<>();
+      from.add(target);
+      from.addAll(others);
+      final var position = items.get(0).position();
+      selectPlanner.plan(new SelectStatement(position, false, List.of(), items, from, null, List.of(), null, List.of(), null, null));
       throw new PostgreSQLFeatureNotSupportedException("RETURNING a column of a " + (form.startsWith("UPDATE") ? "FROM" : "USING")
           + " item of " + form + " is not supported by the postgresql language (" + e.getMessage() + ")",
           "Return the columns of the changed table, and join the other table in the query that reads them");

@@ -324,7 +324,9 @@ class SelectPlanTest extends TestHelper {
     assertThat(rows("SELECT name, city FROM person ORDER BY city DESC, name")).containsExactly(row("Ed", "Utrecht"),
         row("Cy", "Leiden"), row("Di", "Leiden"), row("Ada", "Delft"), row("Bo", "Delft"));
     assertThat(state("SELECT name FROM person ORDER BY 2")).isEqualTo("42P10");
-    assertThat(state("SELECT name, name FROM person ORDER BY name")).as("two output columns called name").isEqualTo("42702");
+    assertThat(state("SELECT name, city AS name FROM person ORDER BY name")).as("two output columns called name").isEqualTo("42702");
+    assertThat(column("SELECT name, name FROM person ORDER BY name")).as("one column written twice is one key (fork issue #901)")
+        .containsExactly("Ada", "Bo", "Cy", "Di", "Ed");
   }
 
   @Test
