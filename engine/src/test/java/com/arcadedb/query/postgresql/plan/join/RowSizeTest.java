@@ -80,7 +80,8 @@ class RowSizeTest extends TestHelper {
     values.put(PgType.UUID, List.of(texts("0a1b2c3d-0a1b-0a1b-0a1b-0a1b2c3d4e5f")));
     for (final PgType type : new PgType[] { PgType.TEXT, PgType.VARCHAR, PgType.UNKNOWN, PgType.JSONPATH, PgType.VOID })
       values.put(type, List.of(texts(""), texts("abc"), i -> "x".repeat(3_000), i -> "\u4e2d".repeat(3_000)));
-    values.put(PgType.BPCHAR, List.of(i -> new PaddedText((String) texts("abc").apply(i), 10), i -> new PaddedText("x".repeat(3_000), 3_000)));
+    final IntFunction<Object> padded = texts("abc");
+    values.put(PgType.BPCHAR, List.of(i -> new PaddedText((String) padded.apply(i), 10), i -> new PaddedText("x".repeat(3_000), 3_000)));
     final IntFunction<Object> small = texts("{\"a\": 1}");
     values.put(PgType.JSON, List.of(i -> new Json.Value((String) small.apply(i)), i -> new Json.Value("1".repeat(6_000))));
     final List<IntFunction<Object>> names = IntStream.range(0, 100).mapToObj(member -> texts("name" + member)).toList();
