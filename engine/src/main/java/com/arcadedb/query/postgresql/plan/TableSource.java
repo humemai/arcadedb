@@ -745,6 +745,12 @@ public final class TableSource implements RelationSource {
     return out;
   }
 
+  /** Whether an index of {@link #indexedProperties} has the column first, alone or with others. */
+  public boolean hasIndexStartingWith(final Column column) {
+    return column.kind() == Column.Kind.PROPERTY && column.property() != null
+        && indexedProperties().stream().anyMatch(index -> index.properties().get(0).equals(column.property()));
+  }
+
   /** The plan line of a lookup of this table by several columns, built when it is read. */
   public Supplier<String> lookupLine(final List<Column> columns) {
     final Table named = table;

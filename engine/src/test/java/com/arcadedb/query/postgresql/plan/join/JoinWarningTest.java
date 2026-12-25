@@ -196,6 +196,17 @@ class JoinWarningTest extends TestHelper {
     assertThat(logger.warnings).isEmpty();
   }
 
+  /** The index supports the join by its first column also where the join hashes, both sides being large (fork issue #939). */
+  @Test
+  void aJoinOnTheFirstColumnOfAWiderIndexLogsNothing() {
+    database.getSchema().createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "person", "pid", "age");
+    final List<String> plan = explain("SELECT p.name, o.oid FROM person p JOIN orders o ON o.pid = p.pid");
+    assertThat(plan.get(0)).startsWith("HASH JOIN").contains("an index that starts with person.pid");
+    assertThat(plan).noneMatch(line -> line.startsWith("WARNING"));
+    // not by its second column
+    assertThat(explain("SELECT p.name, o.oid FROM orders o JOIN person p ON o.pid = p.age").getLast()).startsWith("WARNING");
+  }
+
   @Test
   void theEdgeJoinLogsNothingEvenWithoutAnyIndex() {
     rows("SELECT p.name, c.name FROM person p LEFT JOIN works_at w ON w.source_id = p.rid LEFT JOIN company c ON w.target_id = c.rid");
