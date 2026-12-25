@@ -66,9 +66,8 @@ import java.util.function.Function;
  * Each window sorts the rows that the one before it gives, and rows that tie keep the order they come in, as in a stable sort.
  * {@link #inOrder} says which window is the last.
  *
- * <p>The rows are kept in memory. Where the query is read by a derived table, a {@code WITH} query, or a set operation they have a
- * memory cap, and over it they are written to temporary files (fork issue #699) and computed one partition at a time
- * ({@link #apply(Iterator, Offsets[], TemporaryFiles, long)}).
+ * <p>The rows are kept in memory up to a cap, and over it they are written to temporary files (fork issue #699) and computed one
+ * partition at a time ({@link #apply(Iterator, Offsets[], TemporaryFiles, long, boolean)}).
  */
 final class WindowStage {
   private static final Set<String> NON_AGGREGATE_FUNCTIONS = Set.of("row_number", "rank", "dense_rank", "lag", "lead",
@@ -522,25 +521,32 @@ final class WindowStage {
    * The rows of {@link #apply(Iterator, Offsets[])}, in the same order, for an input that can be over the memory cap (fork issue
    * #699). While the input fits, nothing else is done. Else it goes to a file, and for each different window the rows are sorted
    * by its partition and its {@code ORDER BY} ({@link ExternalSort}), get the values of its calls, and go to the sort of the next
-   * window. A window whose calls all need only the rows before the
-   * current one is computed as the rows come ({@link RunningWindow}); any other one keeps one partition at a time in memory
-   * ({@link PartitionWindow}). The files are closed at the end of the query that this stage belongs to.
+   * window. A window whose calls all need only the rows before the current one is computed as the rows come
+   * ({@link RunningWindow}); any other one keeps one partition at a time in memory ({@link PartitionWindow}). The files are closed
+   * at the end of the query that this stage belongs to.
+   *
+   * @param goesOn whether the rows are for the answer of the statement, which goes on in memory where it cannot write
    */
-  Iterator<Object[]> apply(final Iterator<Object[]> rows, final Offsets[] offsets, final TemporaryFiles files, final long capBytes) {
+  Iterator<Object[]> apply(final Iterator<Object[]> rows, final Offsets[] offsets, final TemporaryFiles files, final long capBytes,
+      final boolean goesOn) {
     final int number = width + calls.size();
     Iterator<Object[]> out;
+    // rows that come from files can be more than the memory holds, so then a partition has its limit in the answer too
+    rows.hasNext();
+    final Limits limits = new Limits(files, capBytes, goesOn,
+        goesOn && !(rows instanceof SelectPlan.GroupsOfFiles) && files.capOfWrittenRows() == 0);
     // the keys are computed when the input has ended, as they are in memory
-    try (final RowStore input = new RowStore(files, newMemory(capBytes), false)) {
+    try (final RowStore input = new RowStore(files, limits.newMemory(), false)) {
       while (rows.hasNext())
         input.add(rows.next());
       input.finish();
       if (input.inMemory() != null)
         return apply(input.inMemory(), offsets).iterator();
 
-      out = computed(windows.getFirst(), input.read(), offsets, files, capBytes);
+      out = computed(windows.getFirst(), input.read(), offsets, limits);
     }
     for (final SortedWindow window : windows.subList(1, windows.size()))
-      out = computed(window, out, offsets, files, capBytes);
+      out = computed(window, out, offsets, limits);
     final Iterator<Object[]> computed = out;
     return new Iterator<>() {
       @Override
@@ -556,40 +562,54 @@ final class WindowStage {
     };
   }
 
-  private static ExternalSort newSort(final TemporaryFiles files, final long capBytes, final Comparator<Object[]> order) {
-    return new ExternalSort(files, newMemory(capBytes), order, Long.MAX_VALUE, false);
-  }
-
-  private static BuildMemory newMemory(final long capBytes) {
-    return new BuildMemory(capBytes, "a window function", "a window function writes to temporary files only when "
-        + "arcadedb.postgresql.temporaryFileLimit is not 0, the data is not encrypted, the file can keep the values of its rows, "
-        + "and one row fits; narrow the query with a WHERE condition, or raise the cap with the JVM property "
-        + BuildMemory.CAP_PROPERTY + " (MiB)");
-  }
-
   /**
-   * What the rows of one partition are charged to: the limit of an answer, as they are all needed at one time, and without files
-   * the input of a window has no limit.
+   * What one run of the stage may keep in memory.
+   *
+   * @param goesOn           whether its stores and sorts go on in memory where they cannot write
+   * @param partitionsGoOn   whether a partition, and what a {@code lag} spans, has no limit
    */
-  private static BuildMemory partitionMemory(final long capBytes) {
-    return BuildMemory.ofAnswer(capBytes, "one partition of a window function", "the rows of a partition are kept in memory, "
-        + "unless every function over the window is row_number, rank, dense_rank, lag with a constant offset of 0 or more, or an "
-        + "aggregate with the default frame or ROWS UNBOUNDED PRECEDING, and no key of PARTITION BY is jsonb, jsonpath, "
-        + "bytea, a vector, or an array; "
-        + "use a PARTITION BY with smaller partitions, narrow the query with a WHERE "
-        + "condition, or raise the cap with the JVM property " + BuildMemory.CAP_PROPERTY + " (MiB)");
+  private record Limits(TemporaryFiles files, long capBytes, boolean goesOn, boolean partitionsGoOn) {
+    ExternalSort newSort(final Comparator<Object[]> order) {
+      return new ExternalSort(files, newMemory(), order, Long.MAX_VALUE, false);
+    }
+
+    BuildMemory newMemory() {
+      return new BuildMemory(capBytes, "a window function", "a window function writes to temporary files only when "
+          + "arcadedb.postgresql.temporaryFileLimit is not 0, the data is not encrypted, the file can keep the values of its rows, "
+          + "and one row fits; narrow the query with a WHERE condition, or raise the cap with the JVM property "
+          + BuildMemory.CAP_PROPERTY + " (MiB)").goingOn(goesOn);
+    }
+
+    /**
+     * What the rows of one partition are charged to: the limit of an answer, as they are all needed at one time, and without files
+     * the input of a window has no limit.
+     */
+    BuildMemory partitionMemory() {
+      return BuildMemory.ofAnswer(capBytes, "one partition of a window function", "the rows of a partition are kept in memory, "
+          + "unless every function over the window is row_number, rank, dense_rank, lag with a constant offset of 0 or more, or an "
+          + "aggregate with the default frame or ROWS UNBOUNDED PRECEDING, and no key of PARTITION BY is jsonb, jsonpath, "
+          + "bytea, a vector, or an array; "
+          + "use a PARTITION BY with smaller partitions, narrow the query with a WHERE "
+          + "condition, or raise the cap with the JVM property " + BuildMemory.CAP_PROPERTY + " (MiB)").goingOn(partitionsGoOn);
+    }
+
+    BuildMemory lagMemory() {
+      return BuildMemory.ofAnswer(capBytes, "the offset of a lag function", "the rows that it spans are kept in memory; use a "
+          + "smaller offset, narrow the query with a WHERE condition, or raise the cap with the JVM property "
+          + BuildMemory.CAP_PROPERTY + " (MiB)").goingOn(partitionsGoOn);
+    }
   }
 
   private Iterator<Object[]> computed(final SortedWindow window, final Iterator<Object[]> rows, final Offsets[] offsets,
-      final TemporaryFiles files, final long capBytes) {
-    final ExternalSort sort = newSort(files, capBytes, window);
+      final Limits limits) {
+    final ExternalSort sort = limits.newSort(window);
     for (long i = 0; rows.hasNext(); i++) {
       final Object[] row = window.withKeys(rows.next());
       row[window.at - 1] = i;
       sort.add(row);
     }
-    return window.runs() ? new RunningWindow(window, sort.rows(), files, capBytes)
-        : new PartitionWindow(window, sort.rows(), offsets, capBytes);
+    return window.runs() ? new RunningWindow(window, sort.rows(), limits)
+        : new PartitionWindow(window, sort.rows(), offsets, limits.partitionMemory());
   }
 
   /**
@@ -744,10 +764,11 @@ final class WindowStage {
     private final BuildMemory memory;
     private List<Object[]>    held = new ArrayList<>();
 
-    PartitionWindow(final SortedWindow window, final Iterator<Object[]> sorted, final Offsets[] offsets, final long capBytes) {
+    PartitionWindow(final SortedWindow window, final Iterator<Object[]> sorted, final Offsets[] offsets,
+        final BuildMemory memory) {
       super(window, sorted);
       this.offsets = offsets;
-      this.memory = partitionMemory(capBytes);
+      this.memory = memory;
     }
 
     @Override
@@ -792,8 +813,7 @@ final class WindowStage {
    * fit; {@code lag} keeps as many rows as its offset.
    */
   private final class RunningWindow extends ComputedRows {
-    private final TemporaryFiles files;
-    private final long           capBytes;
+    private final Limits         limits;
     private final BuildMemory    behindMemory;
     /** By the place of the call in the members of the window: the columns of the input of the rows before, for {@code lag}. */
     private final List<ArrayDeque<Object[]>>     behind       = new ArrayList<>();
@@ -810,13 +830,10 @@ final class WindowStage {
     private long                 firstPeer;
     private long                 groups;
 
-    RunningWindow(final SortedWindow window, final Iterator<Object[]> sorted, final TemporaryFiles files, final long capBytes) {
+    RunningWindow(final SortedWindow window, final Iterator<Object[]> sorted, final Limits limits) {
       super(window, sorted);
-      this.files = files;
-      this.capBytes = capBytes;
-      this.behindMemory = BuildMemory.ofAnswer(capBytes, "the offset of a lag function", "the rows that it spans are kept in memory; use a "
-          + "smaller offset, narrow the query with a WHERE condition, or raise the cap with the JVM property "
-          + BuildMemory.CAP_PROPERTY + " (MiB)");
+      this.limits = limits;
+      this.behindMemory = limits.lagMemory();
       this.waits = window.members.stream().anyMatch(k -> waits(calls.get(k)));
       for (int i = 0; i < accumulators.length; i++) {
         behind.add(new ArrayDeque<>());
@@ -881,7 +898,7 @@ final class WindowStage {
       }
       if (waits) {
         if (peers == null)
-          peers = new RowStore(files, newMemory(capBytes), false);
+          peers = new RowStore(limits.files(), limits.newMemory(), false);
         peers.add(row);
       } else
         ready = Collections.singletonList(row).iterator();

@@ -199,7 +199,7 @@ class ParallelTableScanTest extends TestHelper {
         final long before = started.get();
         final QueryPlan plan = new SelectPlanner(database, Parameters.NONE.at(Instant.now(), files)).scanningInParallel(scans)
             .planQuery(StatementParser.parse(query));
-        assertThat(plan.rows(null)).as(query).isNotEmpty();
+        assertThat(plan.rows(new BuildMemory(BuildMemory.FLOOR_CAP_BYTES))).as(query).isNotEmpty();
         assertThat(started.get()).as("parallel scans of %s", query).isEqualTo(before + 1);
         // the statement is not over: nothing closed the scans of it
         assertThat(scans.mark()).as("scans still open after %s", query).isZero();

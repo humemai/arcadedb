@@ -116,13 +116,15 @@ class ExistsSpillTest extends TestHelper {
     final Run expected = run(from + " WHERE (" + condition + ") OR false", LARGE);
     final Run large = run(step, LARGE);
     final Run small = run(step, TINY);
+    // the rows of the answer are in a file too when they do not fit: with one row as the answer, what is left is the file of the step
+    final Run counted = run("SELECT count(*)" + step.substring(step.indexOf(" FROM ")), TINY);
     assertThat(large.written).as(step).isZero();
     assertThat(large.rows).as(step).containsExactlyElementsOf(expected.rows);
     assertThat(small.rows).as(step).containsExactlyInAnyOrderElementsOf(expected.rows);
     if (writes)
-      assertThat(small.written).as("wrote files: %s", step).isPositive();
+      assertThat(counted.written).as("wrote files: %s", step).isPositive();
     else
-      assertThat(small.written).as("wrote no file: %s", step).isZero();
+      assertThat(counted.written).as("wrote no file: %s", step).isZero();
     assertThat(small.openAfter).as(step).isZero();
     assertNoFiles();
     return small;
@@ -254,7 +256,7 @@ class ExistsSpillTest extends TestHelper {
   void oneKeyOverTheCap() {
     final String repeated = "(SELECT g, g % 2 AS two FROM generate_series(1, 20000) g) r";
     assertThat(run("SELECT id FROM o WHERE EXISTS (SELECT 1 FROM " + repeated + " WHERE r.two = o.v)", TINY * 8).rows).isNotEmpty();
-    assertThat(run("SELECT id FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.v = o.v)", TINY).written).isZero();
+    assertThat(run("SELECT count(*) FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.v = o.v)", TINY).written).isZero();
     // with another term, the rows under one key that differ are all kept
     refused("SELECT id FROM o WHERE EXISTS (SELECT 1 FROM generate_series(1, 2000) g WHERE g.g % 1 = o.v AND g.g > o.id)", TINY,
         "53200", "an EXISTS subquery");

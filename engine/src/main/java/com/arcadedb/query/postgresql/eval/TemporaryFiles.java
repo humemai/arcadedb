@@ -40,7 +40,8 @@ import java.util.logging.Level;
  * memory cap writes rows to. A file is in the directory of the database and is opened with "delete on close", which on Linux and
  * macOS removes its name at once, so a crash leaves nothing either. All the bytes the statement writes count against
  * {@code arcadedb.postgresql.temporaryFileLimit}, also those of a file that is closed again. {@link #close()} closes what is
- * still open. A statement that never writes opens nothing.
+ * still open, but for the file of an answer that is read after the statement ({@link TemporaryFile#outliveStatement}). A statement
+ * that never writes opens nothing.
  *
  * <p>One thread at a time uses it, the one of the statement. While that waits for its workers, or works as one of them, they open, write
  * and close files at the same time: only that is synchronized, and each of them has files of its own.
@@ -56,6 +57,8 @@ public final class TemporaryFiles implements AutoCloseable {
   private long                opened;
   private long                written;
   private long                storedCap;
+  /** Whether the directory of the database can be written, {@code null} until it is asked. */
+  private Boolean             writable;
   /** The most that {@link #written} may reach while an {@link #optional} step runs, besides the limit. */
   private long                ceiling       = Long.MAX_VALUE;
   private boolean             inOptional;
@@ -67,9 +70,16 @@ public final class TemporaryFiles implements AutoCloseable {
     this.database = database;
   }
 
-  /** Whether the statement may write at all: the limit is not zero and the data of the database is not encrypted. */
+  /**
+   * Whether the statement may write at all: the limit is not zero, the data of the database is not encrypted, and its directory can
+   * be written, which it cannot be for a database on a read-only file system.
+   */
   public boolean enabled() {
-    return limitMb() != 0 && ((DatabaseInternal) database).getDataEncryption() == null;
+    if (limitMb() == 0 || ((DatabaseInternal) database).getDataEncryption() != null)
+      return false;
+    if (writable == null)
+      writable = Files.isWritable(Path.of(database.getDatabasePath()));
+    return writable;
   }
 
   private long limitMb() {
@@ -243,6 +253,7 @@ public final class TemporaryFiles implements AutoCloseable {
     private final FileChannel channel;
     private final long        number;
     private boolean           kept;
+    private boolean           outlives;
     private long              size;
 
     private TemporaryFile(final Path path, final FileChannel channel, final long number, final boolean kept) {
@@ -259,6 +270,13 @@ public final class TemporaryFiles implements AutoCloseable {
     /** From now on a {@link #releaseSince(long)} closes the file, as one made with {@code create(false)}. */
     public void unkeep() {
       kept = false;
+    }
+
+    /** The file is no longer one of the statement: only its owner closes it, with {@link #close()}. */
+    public void outliveStatement() {
+      synchronized (TemporaryFiles.this) {
+        outlives |= open.remove(this);
+      }
     }
 
     public void append(final byte[] bytes, final int offset, final int length) {
@@ -288,7 +306,8 @@ public final class TemporaryFiles implements AutoCloseable {
     public void close() {
       final boolean wasOpen;
       synchronized (TemporaryFiles.this) {
-        wasOpen = open.remove(this);
+        wasOpen = open.remove(this) || outlives;
+        outlives = false;
       }
       if (wasOpen)
         try {

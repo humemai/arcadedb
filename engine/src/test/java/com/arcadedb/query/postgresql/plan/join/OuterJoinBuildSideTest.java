@@ -88,7 +88,10 @@ class OuterJoinBuildSideTest extends TestHelper {
         // a condition that leaves few rows of the large table makes that one the side to build, as for a small table
         assertThat(build(sql)).as(sql).isEqualTo(on.contains("AND big.n") ? "big" : "few");
         assertThat(rows(sql, LARGE, false)).as(sql).isEqualTo(rows);
-        assertThat(rows(sql, TINY, !on.endsWith("big.n < 0"))).as(sql).isEqualTo(rows);
+        // the answer is over the cap too and goes to a file, so the files of the join are looked at where the answer is one row
+        assertThat(rows(sql, TINY, true)).as(sql).isEqualTo(rows);
+        assertThat(rows("SELECT count(*), count(big.id), sum(big.n) FROM " + from + " ON " + on, TINY, !on.endsWith("big.n < 0"))).as(sql)
+            .isEqualTo(rows("SELECT count(*), count(big.id), sum(big.n) FROM " + from + " ON " + on, LARGE, false));
       }
     }
   }

@@ -3720,14 +3720,16 @@ public enum GlobalConfiguration {
       smaller side does not fit its memory cap writes the rows of both sides, a GROUP BY whose groups do not fit writes the \
       rows of the groups it does not keep, a correlated EXISTS or NOT EXISTS of WHERE with an equality between the two queries \
       whose subquery does not fit writes the rows of both sides, a derived table or a WITH query that does not fit writes its \
-      rows, a set operation writes the rows it cannot keep, and so does a DISTINCT, a DISTINCT ON, an ORDER BY, or a window function inside a \
-      derived table, a WITH query, or a set operation, and the ORDER BY of a set operation with a LIMIT or an OFFSET, to files \
-      in the directory of the database, which are removed when the statement ends. Every byte written counts, \
+      rows, a set operation writes the rows it cannot keep, and so does a DISTINCT, a DISTINCT ON, an ORDER BY, or a window function, \
+      to files in the directory of the database, which are removed when the statement ends. The answer of a query that does not fit is \
+      written to a file too, which is removed when its last row is read or the result is closed. Every byte written counts, \
       also in a file that is removed before the statement ends. The groups of a correlated aggregate subquery that is computed \
       once for all keys are written sorted to a file when they do not fit. All such subqueries of a statement may write half of \
       what is left of the limit when the first one begins; over that, or with no file, the subquery runs once for each key instead. \
-      A statement over the limit answers SQLSTATE 53400. 0 writes no file, and such a statement then answers SQLSTATE 53200; a \
-      database with data encryption writes no file either. A negative value is no limit. Default is 10240""", Long.class, 10_240L),
+      A statement over the limit answers SQLSTATE 53400. 0 writes no file, and such a statement then answers SQLSTATE 53200, but \
+      for the answer of a query and the DISTINCT, ORDER BY, and window functions of that query, which stay in memory; a \
+      database with data encryption, or in a directory that cannot be written, writes no file either. \
+      A negative value is no limit. Default is 10240""", Long.class, 10_240L),
 
   POSTGRESQL_AUTOCOMMIT_RETRIES("arcadedb.postgresql.autocommitRetries", SCOPE.DATABASE, """
       Maximum number of times the PostgreSQL protocol runs an INSERT, UPDATE, or DELETE of the postgresql query language again \

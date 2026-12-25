@@ -26,18 +26,20 @@ import java.util.Iterator;
 import java.util.List;
 
 /**
- * The rows of a derived table, a {@code WITH} query, or an input of a set operation or of a window (fork issue #699): added one
- * at a time, kept in memory while they fit its cap and all in one temporary file from then on, and read from the first one as
- * often as needed, also by two readers at once. Add all rows, {@link #finish()}, then read.
+ * The rows of a derived table, a {@code WITH} query, an input of a set operation or of a window (fork issue #699), or the answer
+ * of a statement (fork issue #698): added one at a time, kept in memory while they fit its cap and all in one temporary file from
+ * then on, and read from the first one as often as needed, also by two readers at once. Add all rows, {@link #finish()}, then
+ * read. With a memory that is {@link BuildMemory#goingOn}, all rows are in memory again when one comes that no file can keep.
  */
 public final class RowStore implements AutoCloseable {
   private final TemporaryFiles files;
   private final BuildMemory    memory;
   private final boolean        kept;
-  private final RowSize        size;
+  private final RowSize        rowSize;
   /** The rows while they fit, {@code null} once they are in the file. */
   private List<Object[]>       rows = new ArrayList<>();
   private RowFile              file;
+  private long                 size;
 
   /** @param files where to write, {@code null} for nowhere */
   public RowStore(final TemporaryFiles files, final BuildMemory memory) {
@@ -55,7 +57,7 @@ public final class RowStore implements AutoCloseable {
   }
 
   private RowStore(final TemporaryFiles files, final BuildMemory memory, final boolean kept, final RowSize size) {
-    this.size = size;
+    this.rowSize = size;
     this.kept = kept;
     this.files = files;
     this.memory = memory;
@@ -63,30 +65,56 @@ public final class RowStore implements AutoCloseable {
 
   /** @throws PostgreSQLEvaluationException {@code 53200} for a row that neither the memory nor a file can keep */
   public void add(final Object[] row) {
+    size++;
     if (file == null) {
-      if (memory.tryChargeBytes(size.of(row))) {
+      if (memory.tryChargeBytes(rowSize.of(row))) {
         rows.add(row);
         return;
       }
-      if (files == null || !files.enabled())
+      if (files == null || !files.enabled() || !writeHeld()) {
         memory.refuse();
-      files.rowsWritten(memory.cap());
-      file = new RowFile(files, JoinSource.bufferSize(memory.cap()), kept);
-      for (final Object[] held : rows)
-        write(held);
-      rows = null;
+        rows.add(row);
+        return;
+      }
     }
-    write(row);
+    if (!file.write(row)) {
+      memory.refuse();
+      rows = new ArrayList<>();
+      file.read().forEachRemaining(rows::add);
+      file = null;
+      rows.add(row);
+    }
   }
 
-  private void write(final Object[] row) {
-    if (!file.write(row))
-      memory.refuse();
+  /** Moves the rows from the memory to a file, or answers {@code false} and leaves them when one of them cannot be written. */
+  private boolean writeHeld() {
+    // set while it is written, so that close() closes it when the limit of the files ends that
+    file = new RowFile(files, JoinSource.bufferSize(memory.cap()), kept);
+    for (final Object[] held : rows)
+      if (!file.write(held)) {
+        file.close();
+        file = null;
+        return false;
+      }
+    files.rowsWritten(memory.cap());
+    rows = null;
+    return true;
   }
 
   public void finish() {
     if (file != null)
       file.finish();
+  }
+
+  /** The number of rows. */
+  public long size() {
+    return size;
+  }
+
+  /** The end of the statement leaves the file open: from now on only {@link #close()} closes it. */
+  public void outliveStatement() {
+    if (file != null)
+      file.outliveStatement();
   }
 
   /** The rows when they are in memory, {@code null} when they are in the file. */

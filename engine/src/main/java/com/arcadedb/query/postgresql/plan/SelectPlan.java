@@ -36,7 +36,6 @@ import com.arcadedb.query.postgresql.eval.Text;
 import com.arcadedb.query.postgresql.plan.join.BuildMemory;
 import com.arcadedb.query.postgresql.plan.join.RowSize;
 import com.arcadedb.query.postgresql.plan.join.SplitFiles;
-import com.arcadedb.query.sql.executor.ResultInternal;
 
 import java.math.BigDecimal;
 import java.nio.ByteBuffer;
@@ -195,16 +194,7 @@ public final class SelectPlan implements QueryPlan {
 
   @Override
   public PostgreSQLResultSet execute(final Database database) {
-    final List<Object[]> rows = rows(null);
-    final List<String> keys = PostgreSQLResultSet.uniqueKeys(columns);
-    final PostgreSQLResultSet result = new PostgreSQLResultSet(columns, new PostgreSQLResultSet.Plan(steps), warnings);
-    for (final Object[] values : rows) {
-      final ResultInternal row = new ResultInternal(database);
-      for (int i = 0; i < outputs.length; i++)
-        row.setProperty(keys.get(i), values[i]);
-      result.add(row);
-    }
-    return result;
+    return PostgreSQLResultSet.stored(this, database, temporaryFiles, capBytes);
   }
 
   /**
@@ -250,8 +240,8 @@ public final class SelectPlan implements QueryPlan {
 
   /**
    * The rows of the answer, each as wide as the select list. The rows that are kept while the statement runs (before the sort, and
-   * the rows of the answer) are charged to the memory, when there is one: the caller that keeps the answer, a derived table or a set
-   * operation, gives its own. A sort with a {@code LIMIT} keeps only the rows that can still be in the answer (fork issue #698).
+   * the rows of the answer) are charged to the memory: the caller that keeps the answer, a derived table or a set operation, gives
+   * its own. A sort with a {@code LIMIT} keeps only the rows that can still be in the answer (fork issue #698).
    */
   @Override
   public List<Object[]> rows(final BuildMemory memory) {
@@ -275,7 +265,7 @@ public final class SelectPlan implements QueryPlan {
     }
   }
 
-  /** A window that may not write keeps its rows in memory, as it does for the statement itself. */
+  /** A window that may not write keeps its rows in memory. */
   @Override
   public boolean streams() {
     return windows == null || temporaryFiles != null && temporaryFiles.enabled();
@@ -297,11 +287,12 @@ public final class SelectPlan implements QueryPlan {
       // a limit of 0 reads nothing, sorted or not: PostgreSQL never runs what is under it, a one-time filter neither
       if (limitValue != null && limitValue == 0)
         return;
+      final boolean goesOn = memory != null && memory.goesOn();
+      final Iterator<Object[]> input = inputRows(true, goesOn);
       if (distinct || !sortKeys.isEmpty()) {
-        distinctAndSorted(inputRows(true), skip, wanted, sink);
+        distinctAndSorted(input, skip, wanted, goesOn, sink);
         return;
       }
-      final Iterator<Object[]> input = inputRows(true);
       long read = 0;
       while (read < wanted && input.hasNext()) {
         final Object[] row = project(input.next());
@@ -317,8 +308,11 @@ public final class SelectPlan implements QueryPlan {
    * Gives the rows of a query with {@code DISTINCT} or {@code ORDER BY} one at a time: {@code DISTINCT} is a {@code UNION} of
    * one operand, and the sort writes sorted runs, so both can write temporary files (fork issue #699). {@code DISTINCT ON} takes
    * the first of the sorted rows of each key as they come.
+   *
+   * @param goesOn whether the rows are the answer of the statement, which goes on in memory where it cannot write
    */
-  private void distinctAndSorted(final Iterator<Object[]> input, final long skip, final long wanted, final Consumer<Object[]> sink) {
+  private void distinctAndSorted(final Iterator<Object[]> input, final long skip, final long wanted, final boolean goesOn,
+      final Consumer<Object[]> sink) {
     final boolean sorted = !sortKeys.isEmpty();
     final boolean on = distinctOn.length > 0;
     final int width = outputs.length + extras.length;
@@ -332,7 +326,7 @@ public final class SelectPlan implements QueryPlan {
         : new ExternalSort(temporaryFiles, new BuildMemory(capBytes, on ? "the sort of DISTINCT ON" : "the sort of ORDER BY",
             "a sort writes to temporary files only when arcadedb.postgresql.temporaryFileLimit is not 0, the data is not encrypted, the file can keep the values "
             + "of its rows, and one row fits; narrow the query with a WHERE condition or a LIMIT, or raise the cap with the JVM "
-            + "property " + BuildMemory.CAP_PROPERTY + " (MiB)"), order, on && wanted > 0 ? Long.MAX_VALUE : wanted)) {
+            + "property " + BuildMemory.CAP_PROPERTY + " (MiB)").goingOn(goesOn), order, on && wanted > 0 ? Long.MAX_VALUE : wanted)) {
       final long[] number = new long[1];
       final Consumer<Object[]> next = sorted ? sort::add : row -> {
         final long read = number[0]++;
@@ -341,7 +335,7 @@ public final class SelectPlan implements QueryPlan {
       };
       if (distinct) {
         final SetOperationPlan.Combination different = new SetOperationPlan.Combination(SetOperationStatement.Kind.UNION, false,
-            outputs.length, sorted, this::distinctMemory, temporaryFiles, capBytes, 0);
+            outputs.length, sorted, () -> distinctMemory().goingOn(goesOn), temporaryFiles, capBytes, 0);
         // without a sort the LIMIT can be reached early: the rest is read, for its errors, but not kept
         while (input.hasNext()) {
           final Object[] row = project(input.next());
@@ -425,7 +419,7 @@ public final class SelectPlan implements QueryPlan {
             + "ORDER BY and LIMIT, or raise the cap with the JVM property " + BuildMemory.CAP_PROPERTY + " (MiB)");
   }
 
-  private List<Object[]> keptRows(final BuildMemory given) {
+  private List<Object[]> keptRows(final BuildMemory memory) {
     final Long limitValue = count(limit, "LIMIT", "2201W");
     final Long offsetValue = count(offset, "OFFSET", "2201X");
     final long skip = offsetValue == null ? 0L : offsetValue;
@@ -435,12 +429,8 @@ public final class SelectPlan implements QueryPlan {
     if (limitValue != null && limitValue == 0)
       return new ArrayList<>();
     final long cap = !sorted && !distinct ? wanted : Long.MAX_VALUE;
-    final Iterator<Object[]> input = inputRows(false);
-    // the groups that a GROUP BY read back from files would not fit its memory, so the answer that keeps them has a limit too
-    // and so has one over the rows of a derived table, a WITH query, or a set operation that are in files
-    final long usedBefore = given == null ? 0 : given.used();
-    BuildMemory memory = given != null ? given
-        : input instanceof GroupsOfFiles ? group.answerMemory() : answerOfWrittenRows();
+    final Iterator<Object[]> input = inputRows(false, false);
+    final long usedBefore = memory.used();
     // DISTINCT ON takes the first row of each key after the sort, so it needs them all
     final FirstRows first = sorted && distinctOn.length == 0 && wanted <= FirstRows.MOST
         ? new FirstRows((int) wanted, distinct ? null : memory, this::compareKeys) : null;
@@ -450,16 +440,10 @@ public final class SelectPlan implements QueryPlan {
       final Set<List<Object>> seen = distinct ? new HashSet<>() : null;
       while (input.hasNext()) {
         final Object[] out = project(input.next());
-        // the first files can be written while the rows are read: by a LATERAL item, or by a subquery of the select list
-        if (memory == null) {
-          memory = answerOfWrittenRows();
-          if (memory != null && first != null && !distinct)
-            first.count(memory);
-        }
         if (seen != null && !seen.add(distinctKey(out, outputs.length)))
           continue;
         // the values of every different row stay in the set of DISTINCT, so a row that the limit drops stays charged there
-        if (memory != null && (first == null || distinct))
+        if (first == null || distinct)
           memory.charge(out);
         if (first != null) {
           first.add(out);
@@ -486,11 +470,10 @@ public final class SelectPlan implements QueryPlan {
     for (int r = from; r < to; r++)
       answer.add(extras.length == 0 ? kept.get(r) : Arrays.copyOf(kept.get(r), outputs.length));
     // a memory of the caller is shared with what runs next, so only the answer stays charged: not the rows that OFFSET skips, those
-    // that DISTINCT has seen, or the hidden columns of a sort. A memory of this method alone is not charged
-    // again, as it may never have counted the first rows
-    if (given != null && (distinct || extras.length > 0 || answer.size() < rows.size())) {
-      given.releaseTo(usedBefore);
-      answer.forEach(given::charge);
+    // that DISTINCT has seen, or the hidden columns of a sort
+    if (distinct || extras.length > 0 || answer.size() < rows.size()) {
+      memory.releaseTo(usedBefore);
+      answer.forEach(memory::charge);
     }
     return answer;
   }
@@ -523,7 +506,7 @@ public final class SelectPlan implements QueryPlan {
     final List<Object[]>         rows = new ArrayList<>();
     private final int            wanted;
     private final int            full;
-    private BuildMemory          memory;
+    private final BuildMemory    memory;
     private final Comparator<Object[]> order;
     /** The last wanted row at the time of the last sort, {@code null} before it: a row that is not before it is not in the answer. */
     private Object[]             last;
@@ -545,8 +528,10 @@ public final class SelectPlan implements QueryPlan {
 
     void add(final Object[] row) {
       // the wanted rows with this one are over the cap
-      if (!addOrReplace(row))
+      if (!addOrReplace(row)) {
         memory.refuse();
+        addOrReplace(row);
+      }
     }
 
     /**
@@ -612,14 +597,6 @@ public final class SelectPlan implements QueryPlan {
       final long number = numbers[a];
       numbers[a] = numbers[b];
       numbers[b] = number;
-    }
-
-    /** Charges the rows that are held to the memory, from here on also those that come: they were not counted so far. */
-    void count(final BuildMemory counted) {
-      // those past the wanted number first: the wanted ones can fit where twice as many do not
-      trim();
-      memory = counted;
-      rows.forEach(counted::charge);
     }
 
     /** Keeps the row, or drops it when it is not wanted; {@code false}, and not kept, when it does not fit the memory. */
@@ -714,8 +691,9 @@ public final class SelectPlan implements QueryPlan {
    * The rows the select list reads: the filtered rows of the source, or the rows of the groups that pass {@code HAVING}.
    *
    * @param mayWrite whether the windows have a memory cap and write temporary files over it
+   * @param goesOn   with {@code mayWrite}, whether they go on in memory where they cannot write
    */
-  private Iterator<Object[]> inputRows(final boolean mayWrite) {
+  private Iterator<Object[]> inputRows(final boolean mayWrite, final boolean goesOn) {
     // PostgreSQL reads the frame offsets of the windows before it reads any input
     final WindowStage.Offsets[] offsets = windows == null ? null : windows.readOffsets();
     // PostgreSQL folds a HAVING that is constantly false into WHERE, so then nothing else is tested
@@ -746,7 +724,7 @@ public final class SelectPlan implements QueryPlan {
     if (windows == null)
       return rows;
     if (mayWrite)
-      return windows.apply(rows, offsets, temporaryFiles, capBytes);
+      return windows.apply(rows, offsets, temporaryFiles, capBytes, goesOn);
     // the windows keep every row they are given
     return windows.apply(charged(rows, rows instanceof GroupsOfFiles ? group.answerMemory() : null), offsets).iterator();
   }

@@ -21,7 +21,6 @@ package com.arcadedb.query.postgresql.plan;
 import com.arcadedb.database.Database;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.plan.join.BuildMemory;
-import com.arcadedb.query.sql.executor.ResultInternal;
 
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -102,21 +101,14 @@ final class RecursiveCtePlan implements QueryPlan {
 
   @Override
   public PostgreSQLResultSet execute(final Database database) {
-    final List<Object[]> rows = rows(null);
-    final List<String> keys = PostgreSQLResultSet.uniqueKeys(columns());
-    final PostgreSQLResultSet result = new PostgreSQLResultSet(columns(), new PostgreSQLResultSet.Plan(steps), warnings());
-    for (final Object[] values : rows) {
-      final ResultInternal row = new ResultInternal(database);
-      for (int i = 0; i < keys.size(); i++)
-        row.setProperty(keys.get(i), values[i]);
-      result.add(row);
-    }
-    return result;
+    // no file: what the recursion keeps under its cap fits the cap of the answer
+    return PostgreSQLResultSet.stored(this, database, null, capBytes);
   }
 
   @Override
   public List<Object[]> rows(final BuildMemory memory) {
-    final BuildMemory used = memory != null ? memory
+    // a recursion that never ends has to stop, also when it is the answer of the statement
+    final BuildMemory used = memory != null && !memory.goesOn() ? memory
         : new BuildMemory(capBytes, "the recursive query " + name, "the rows are kept in memory and do not spill to disk; stop the"
             + " recursion with a condition in the recursive term, use UNION instead of UNION ALL where a row can come twice, or"
             + " raise the cap with the JVM property " + BuildMemory.CAP_PROPERTY + " (MiB)");

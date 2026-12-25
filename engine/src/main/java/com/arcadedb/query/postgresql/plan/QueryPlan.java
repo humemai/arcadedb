@@ -74,8 +74,8 @@ public interface QueryPlan {
   }
 
   /**
-   * The rows of the answer, each as wide as {@link #columns()}. The rows that stay in memory are charged to the memory when it
-   * is not {@code null}, which stops the statement with SQLSTATE {@code 53200} when the cap is over.
+   * The rows of the answer, each as wide as {@link #columns()}. The rows that stay in memory are charged to the memory, which stops
+   * the statement with SQLSTATE {@code 53200} when the cap is over.
    */
   List<Object[]> rows(BuildMemory memory);
 
@@ -90,7 +90,8 @@ public interface QueryPlan {
   /**
    * The rows of {@link #rows}, one at a time. The caller keeps them and limits what it keeps.
    *
-   * @param memory as for {@link #rows}, for a plan that does not stream
+   * @param memory as for {@link #rows}, for a plan that does not stream. One that is {@link BuildMemory#goingOn} says that the rows are
+   *               the answer of the statement: the steps that keep rows for it alone then go on in memory too where they cannot write
    */
   default void forEachRow(final BuildMemory memory, final Consumer<Object[]> sink) {
     rows(memory).forEach(sink);

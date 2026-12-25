@@ -29,7 +29,6 @@ import com.arcadedb.query.postgresql.eval.ValueInput;
 import com.arcadedb.query.postgresql.plan.join.BuildMemory;
 import com.arcadedb.query.postgresql.plan.join.RowStore;
 import com.arcadedb.query.postgresql.plan.join.SplitFiles;
-import com.arcadedb.query.sql.executor.ResultInternal;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -153,16 +152,7 @@ final class SetOperationPlan implements QueryPlan {
 
   @Override
   public PostgreSQLResultSet execute(final Database database) {
-    final List<Object[]> rows = rows(null);
-    final List<String> keys = PostgreSQLResultSet.uniqueKeys(columns);
-    final PostgreSQLResultSet result = new PostgreSQLResultSet(columns, new PostgreSQLResultSet.Plan(steps), warnings());
-    for (final Object[] values : rows) {
-      final ResultInternal row = new ResultInternal(database);
-      for (int i = 0; i < keys.size(); i++)
-        row.setProperty(keys.get(i), values[i]);
-      result.add(row);
-    }
-    return result;
+    return PostgreSQLResultSet.stored(this, database, files, capBytes);
   }
 
   @Override
@@ -180,7 +170,8 @@ final class SetOperationPlan implements QueryPlan {
       sorted(files, new BuildMemory(capBytes, "the sort of a set operation", "a sort writes to temporary files only when "
           + "arcadedb.postgresql.temporaryFileLimit is not 0, the data is not encrypted, the file can keep the values of its rows, "
           + "and one row fits; narrow the operands with a WHERE condition or a LIMIT, or raise the cap with the JVM property "
-          + BuildMemory.CAP_PROPERTY + " (MiB)"), skip, wanted > Long.MAX_VALUE - skip ? Long.MAX_VALUE : skip + wanted, sink);
+          + BuildMemory.CAP_PROPERTY + " (MiB)").goingOn(memory != null && memory.goesOn()), skip,
+          wanted > Long.MAX_VALUE - skip ? Long.MAX_VALUE : skip + wanted, sink);
       return;
     }
     final long[] read = new long[1];
@@ -193,14 +184,9 @@ final class SetOperationPlan implements QueryPlan {
 
   @Override
   public List<Object[]> rows(final BuildMemory memory) {
-    // the operands can be in files, so the answer that is kept in memory has its own limit
-    final BuildMemory answer = memory != null ? memory
-        : BuildMemory.ofAnswer(capBytes, "the answer of a set operation", "the rows of an answer are kept in memory until the last "
-            + "one is ready; return fewer rows with a LIMIT inside the operands or a WHERE condition, or raise the cap with the "
-            + "JVM property " + BuildMemory.CAP_PROPERTY + " (MiB)");
     final List<Object[]> kept = new ArrayList<>();
     final Consumer<Object[]> keep = row -> {
-      answer.charge(row);
+      memory.charge(row);
       kept.add(row);
     };
     if (sortKeys.isEmpty()) {
@@ -212,10 +198,8 @@ final class SetOperationPlan implements QueryPlan {
     final Long offsetValue = count(offset, "OFFSET", "2201X");
     final long skip = offsetValue == null ? 0L : offsetValue;
     final long wanted = limitValue == null || limitValue > Long.MAX_VALUE - skip ? Long.MAX_VALUE : skip + limitValue;
-    // a caller that gives its memory keeps the rows there; without LIMIT and OFFSET every sorted row is in the answer, so files
-    // would not make it fit
-    final boolean mayWrite = memory == null && (limitValue != null || skip > 0);
-    sorted(mayWrite ? files : null, answer, skip, wanted, keep);
+    // the caller keeps the rows in its memory, so files would not make them fit
+    sorted(null, memory, skip, wanted, keep);
     return kept;
   }
 
@@ -406,38 +390,52 @@ final class SetOperationPlan implements QueryPlan {
       if (rightOver != null) {
         // the equal rows of the right operand, if there are any, are in a file
         if (kind != SetOperationStatement.Kind.INTERSECT || rightOver.has(rightOver.fileOf(key)))
-          writeLeft(key, row);
+          writeLeft(key, row, sink);
         return;
       }
       if (kind == SetOperationStatement.Kind.INTERSECT)
         return;
       // UNION and EXCEPT without ALL keep the row, so that it comes once
       if (kind != SetOperationStatement.Kind.EXCEPT || !all) {
-        if (leftOver != null || !memory.tryCharge(row, 0)) {
-          writeLeft(key, row);
+        if ((leftOver != null || !memory.tryCharge(row, 0)) && writeLeft(key, row, sink))
           return;
-        }
         counts.put(key, new long[1]);
       }
       sink.accept(row);
     }
 
-    private void writeLeft(final List<Object> key, final Object[] row) {
+    /** Writes a row to a file, or answers {@code false} when no file can keep it and the {@code DISTINCT} goes on in memory. */
+    private boolean writeLeft(final List<Object> key, final Object[] row, final Consumer<Object[]> sink) {
       if (leftOver == null)
         leftOver = split();
+      if (leftOver == null)
+        return false;
       Object[] kept = row;
       // only a row of the input: one that is read from a file has its number
       if (numbered && splits == 0) {
         kept = Arrays.copyOf(row, row.length + 1);
         kept[row.length] = written++;
       }
-      leftOver.write(key, kept);
+      if (leftOver.tryWrite(key, kept))
+        return true;
+      memory.refuse();
+      // equal rows are in one place, so those that are in files come back, and are given before this one
+      final SplitFiles before = leftOver;
+      leftOver = null;
+      before.finish();
+      for (int i = 0; i < SplitFiles.COUNT; i++)
+        before.read(i).forEachRemaining(earlier -> left(earlier, sink));
+      left(kept, sink);
+      return true;
     }
 
+    /** {@code null} when no file can help and the memory is {@link BuildMemory#goingOn}. */
     private SplitFiles split() {
       // without a row in memory, a split would not make the rest smaller
-      if (files == null || !files.enabled() || counts.isEmpty() || splits == SplitFiles.MAX_SPLITS)
+      if (files == null || !files.enabled() || counts.isEmpty() || splits == SplitFiles.MAX_SPLITS) {
         memory.refuse();
+        return null;
+      }
       files.rowsWritten(capBytes);
       // kept: the query that gives the rows may still be running, and closes its own files when it ends
       return new SplitFiles(files, memory, splits, true);
