@@ -1751,7 +1751,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       case TruncateStatement ignored -> "TRUNCATE TABLE";
       case CommentStatement ignored -> "COMMENT";
       case TransactionStatement transaction -> transaction.kind().name();
-      case LockingSelectStatement locking -> "SELECT " + locking.mode().clause();
+      case LockingSelectStatement locking -> "SELECT " + locking.clauses().get(0).mode().clause();
       default -> throw new IllegalStateException("Not a write: " + statement);
     };
   }

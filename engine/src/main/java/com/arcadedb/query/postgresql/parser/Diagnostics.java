@@ -44,7 +44,7 @@ final class Diagnostics {
   private static final Map<String, String> DESCRIPTIONS = Map.ofEntries(
       Map.entry("unsupportedExplainOption", "EXPLAIN with an option"),
       Map.entry("unsupportedIntoKind", "A temporary or unlogged table"),
-      Map.entry("unsupportedLockingClause", "OF or READ ONLY in a locking clause"),
+      Map.entry("unsupportedLockingClause", "FOR READ ONLY"),
       Map.entry("unsupportedGroupByQuantifier", "GROUP BY ALL and GROUP BY DISTINCT"),
       Map.entry("unsupportedSortUsing", "ORDER BY with USING"),
       Map.entry("unsupportedLimitComma", "LIMIT with two values"),
@@ -194,8 +194,7 @@ final class Diagnostics {
           "Leave " + first + " and what belongs to it out; UNIQUE (columns) and PRIMARY KEY (columns) keep values unique";
       case "unsupportedExplainOption" -> "Write EXPLAIN SELECT ... with no option: it plans the statement and runs nothing";
       case "unsupportedIntoKind" -> "Create an ordinary table, or name the query in a WITH clause";
-      case "unsupportedLockingClause" -> "READ".equals(first) ? "Leave FOR READ ONLY out: it does nothing" :
-          "Leave OF out: the locking clause then locks the rows of the one table of the SELECT";
+      case "unsupportedLockingClause" -> "Leave FOR READ ONLY out: it does nothing";
       case "unsupportedGroupByQuantifier" -> "List the columns after GROUP BY";
       case "unsupportedSortUsing" -> "Write ASC or DESC";
       case "unsupportedWithTies" -> "Write ONLY, or keep the tied rows with rank() OVER (ORDER BY ...) in a WITH query";

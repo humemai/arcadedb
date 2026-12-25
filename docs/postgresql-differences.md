@@ -105,13 +105,13 @@ What stays different from PostgreSQL:
 
 ### Row locks
 
-Over the PostgreSQL protocol, a `SELECT` of one table with `FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE`, or `FOR KEY SHARE` locks each row that it returns until the transaction ends, and an `UPDATE` or `DELETE` of one table locks each row that it changes (fork issue [#854](https://github.com/humemai/arcadedb/issues/854)). Another session that locks or changes such a row waits, and then goes on with the committed row, or without it when the row is gone or does not match any more. A plain `SELECT` waits for nobody. The four modes conflict as in PostgreSQL. `NOWAIT` fails with `55P03` at a held row, and `SKIP LOCKED` leaves it out, so that many workers can each take the next free row of a queue (`ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED`). A locking clause needs the permission to update the table. A program that reads a row, computes, and writes the result back therefore loses no update at `READ COMMITTED`. The locks are in the table of the [advisory locks](#advisory-locks): the same queue, `lock_timeout` (`55P03`), `statement_timeout` (`57014`), and deadlock check (`40P01`). The scenarios are compared with PostgreSQL 18 (`PostgreSQLRowLockAgainstPostgresTest`).
+Over the PostgreSQL protocol, a `SELECT` with `FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE`, or `FOR KEY SHARE` locks each row that it returns until the transaction ends, of every table of its join or of those that `OF` names. An `UPDATE`, a `DELETE`, a `MERGE`, and an `INSERT ... ON CONFLICT DO UPDATE` lock each row that they change (fork issue [#854](https://github.com/humemai/arcadedb/issues/854)). Another session that locks or changes such a row waits, and then goes on with the committed row, or without it when the row is gone or does not match any more. A plain `SELECT` waits for nobody. The four modes conflict as in PostgreSQL. `NOWAIT` fails with `55P03` at a held row, and `SKIP LOCKED` leaves it out, so that many workers can each take the next free row of a queue (`ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED`). A locking clause needs the permission to update the table. A program that reads a row, computes, and writes the result back therefore loses no update at `READ COMMITTED`. The locks are in the table of the [advisory locks](#advisory-locks): the same queue, `lock_timeout` (`55P03`), `statement_timeout` (`57014`), and deadlock check (`40P01`). The scenarios are compared with PostgreSQL 18 (`PostgreSQLRowLockAgainstPostgresTest`).
 
 | | PostgreSQL 18 | `postgresql` |
 | --- | --- | --- |
-| `OF` in a locking clause, and `FOR READ ONLY` | supported | `0A000` |
-| A locking clause of a join, of a view, in a subquery, in a statement with a `WITH`, or of a cursor | supported | `0A000` |
-| `UPDATE ... FROM`, `DELETE ... USING`, `MERGE`, and `INSERT ... ON CONFLICT DO UPDATE` | wait for the row | wait for nobody: `40001` when another transaction changed the row first |
+| `FOR READ ONLY` | does nothing | `0A000` |
+| A locking clause of a table that an outer join may leave out | `0A000`, unless `WHERE` makes the join an inner one | `0A000` |
+| A locking clause of a view, of a subquery in `FROM`, in a subquery, in a statement with a `WITH`, or of a cursor | supported | `0A000` |
 | A second `INSERT` of a key that another transaction has inserted and not committed, and an `INSERT` that refers to a locked row by a foreign key | waits | waits for nobody, and is checked at the commit |
 | Writes that take no row lock: `sql`, openCypher, the engine API, and other servers | (no such writes) | they do not wait. A transaction that locked a row that such a write changed fails at its `COMMIT` with `40001`; after `FOR KEY SHARE` only when the row was deleted |
 | An `UPDATE` that sets a key column to the value it has | locks as `FOR NO KEY UPDATE` | locks as `FOR UPDATE`, so it waits for a `FOR KEY SHARE` too |
@@ -614,7 +614,7 @@ On a replica of a high availability cluster, a write that the replica sends to t
 
 | statement | SQLSTATE | hint |
 | --- | --- | --- |
-| `SELECT n FROM t FOR UPDATE OF t` | `0A000` | Leave OF out: the locking clause then locks the rows of the one table of the SELECT |
+| `SELECT n FROM t FOR READ ONLY` | `0A000` | Leave FOR READ ONLY out: it does nothing |
 | `JOIN knows k ON k.source_id = p.id` | `42883` | k.source_id holds record ids, which are text such as '#12:3', not the values of p.id: join on p.rid. A cast will not match them |
 | `SELECT v FROM acc LIMIT 1, 2` | `42601`, as PostgreSQL | Use separate LIMIT and OFFSET clauses: LIMIT 1, 2 is LIMIT 2 OFFSET 1 |
 

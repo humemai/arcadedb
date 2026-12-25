@@ -784,7 +784,7 @@ join:614	ok	outside	-	explain (costs off)\nselect x.thousand, x.twothousand, cou
 join:653	ok	inside	-	SELECT * FROM t3	src/test/regress/sql/join.sql:653; src/test/regress/expected/join.out:2881	42P01
 join:665	ok	inside	-	select * from t1 left join t2 on (t1.a = t2.a)	src/test/regress/sql/join.sql:665; src/test/regress/expected/join.out:2906	42P01
 join:669	ok	inside	-	select t1.x from t1 join t3 on (t1.a = t3.x)	src/test/regress/sql/join.sql:669; src/test/regress/expected/join.out:2917	42P01
-join:673	ok	outside	-	select t1.*, t2.*, unnamed_join.* from\n  t1 join t2 on (t1.a = t2.a), t3 as unnamed_join\n  for update of unnamed_join	src/test/regress/sql/join.sql:673; src/test/regress/expected/join.out:2923	42P01
+join:673	ok	inside	-	select t1.*, t2.*, unnamed_join.* from\n  t1 join t2 on (t1.a = t2.a), t3 as unnamed_join\n  for update of unnamed_join	src/test/regress/sql/join.sql:673; src/test/regress/expected/join.out:2923	42P01
 join:677	ok	outside	-	select foo.*, unnamed_join.* from\n  t1 join t2 using (a) as foo, t3 as unnamed_join\n  for update of unnamed_join	src/test/regress/sql/join.sql:677; src/test/regress/expected/join.out:2930	42P01
 join:681	ok	outside	-	select foo.*, unnamed_join.* from\n  t1 join t2 using (a) as foo, t3 as unnamed_join\n  for update of foo	src/test/regress/sql/join.sql:681; src/test/regress/expected/join.out:2937	42P01
 join:685	ok	outside	-	select bar.*, unnamed_join.* from\n  (t1 join t2 using (a) as foo) as bar, t3 as unnamed_join\n  for update of foo	src/test/regress/sql/join.sql:685; src/test/regress/expected/join.out:2943	42P01
