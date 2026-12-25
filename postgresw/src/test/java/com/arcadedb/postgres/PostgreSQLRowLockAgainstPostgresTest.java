@@ -36,7 +36,9 @@ class PostgreSQLRowLockAgainstPostgresTest extends PostgreSQLSessionAgainstPostg
       "INSERT INTO t VALUES (1, 1, 'a'), (2, 2, 'b'), (3, 3, 'c'), (4, 4, 'd')",
       "CREATE TABLE nokey (n int)",
       "INSERT INTO nokey VALUES (1), (2)",
-      "CREATE VIEW v AS SELECT id, n FROM t");
+      "CREATE VIEW v AS SELECT id, n FROM t",
+      "CREATE TABLE item (id int PRIMARY KEY, tid int, qty int)",
+      "INSERT INTO item VALUES (10, 1, 5), (20, 2, 5), (21, 2, 5), (90, 9, 5)");
 
   /** The session (a or b) and its statement. Every group ends with no block open. */
   private static final List<List<String>> SCENARIOS = List.of(
@@ -84,6 +86,52 @@ class PostgreSQLRowLockAgainstPostgresTest extends PostgreSQLSessionAgainstPostg
           "b:DELETE FROM t WHERE id = 1", "a:UPDATE t SET n = 32 WHERE id = 2", "a:COMMIT", "b:SELECT id, n FROM t ORDER BY id"),
       List.of("a:BEGIN ISOLATION LEVEL REPEATABLE READ", "a:SELECT n FROM t WHERE id = 2", "b:UPDATE t SET n = 33 WHERE id = 2",
           "a:SELECT n FROM t WHERE id = 2 FOR SHARE", "a:ROLLBACK"),
+      // a join: the rows of every table, or of those that OF names, each in its own mode
+      List.of("a:BEGIN", "a:SELECT t.id, i.id FROM t JOIN item AS i ON i.tid = t.id WHERE t.id = 1 FOR UPDATE",
+          "b:SELECT id FROM t WHERE id = 1 FOR SHARE NOWAIT",
+          "b:SELECT id FROM item WHERE id = 10 FOR SHARE NOWAIT", "b:SELECT id FROM t WHERE id = 2 FOR UPDATE NOWAIT",
+          "b:SELECT i.id FROM t JOIN item AS i ON i.tid = t.id ORDER BY i.id LIMIT 1 FOR UPDATE SKIP LOCKED",
+          "b:SELECT i.id FROM t JOIN item AS i ON i.tid = t.id ORDER BY i.id FOR UPDATE OF t NOWAIT", "a:COMMIT"),
+      List.of("a:BEGIN", "a:SELECT t.id, i.id FROM t, item AS i WHERE i.tid = t.id AND t.id = 2 ORDER BY 2 FOR UPDATE OF i FOR KEY SHARE OF t",
+          "b:SELECT id FROM t WHERE id = 2 FOR NO KEY UPDATE NOWAIT", "b:SELECT id FROM t WHERE id = 2 FOR UPDATE NOWAIT",
+          "b:SELECT id FROM item WHERE tid = 2 FOR KEY SHARE NOWAIT", "a:COMMIT"),
+      List.of("a:BEGIN", "a:SELECT x.id, y.id FROM t AS x, t AS y WHERE x.id = 1 AND y.id = 2 FOR UPDATE OF y",
+          "b:SELECT id FROM t WHERE id = 1 FOR UPDATE NOWAIT",
+          "b:SELECT id FROM t WHERE id = 2 FOR UPDATE NOWAIT", "a:COMMIT"),
+      // the tables of a row are locked in the order of the clauses, and what was locked before a skipped one stays locked
+      List.of("a:BEGIN", "a:SELECT id FROM item WHERE id = 10 FOR UPDATE", "b:BEGIN",
+          "b:SELECT t.id FROM t JOIN item AS i ON i.tid = t.id WHERE t.id = 1 FOR UPDATE OF i, t SKIP LOCKED",
+          "a:SELECT id FROM t WHERE id = 1 FOR UPDATE NOWAIT", "b:COMMIT", "a:COMMIT"),
+      List.of("a:BEGIN", "a:SELECT id FROM item WHERE id = 10 FOR UPDATE", "b:BEGIN",
+          "b:SELECT t.id FROM t JOIN item AS i ON i.tid = t.id WHERE t.id = 1 FOR UPDATE OF t, i SKIP LOCKED",
+          "a:SELECT id FROM t WHERE id = 1 FOR UPDATE NOWAIT", "b:COMMIT", "a:ROLLBACK"),
+      // the side of an outer join that is always there can be locked, and a function has no rows to lock
+      List.of("a:BEGIN", "a:SELECT i.id, t.id FROM item AS i LEFT JOIN t ON i.tid = t.id ORDER BY i.id FOR UPDATE OF i",
+          "b:SELECT id FROM t ORDER BY id FOR UPDATE NOWAIT",
+          "b:SELECT id FROM item WHERE id = 90 FOR UPDATE NOWAIT", "a:COMMIT", "a:SELECT i.id FROM item AS i LEFT JOIN t ON i.tid = t.id FOR UPDATE",
+          "a:SELECT i.id FROM t RIGHT JOIN item AS i ON i.tid = t.id FOR UPDATE OF t",
+          "a:SELECT i.id FROM t FULL JOIN item AS i ON i.tid = t.id FOR SHARE OF i",
+          "a:BEGIN", "a:SELECT id, g FROM t, generate_series(1, 2) AS g WHERE id = 1 ORDER BY g FOR UPDATE",
+          "b:SELECT id FROM t WHERE id = 1 FOR UPDATE NOWAIT",
+          "a:COMMIT", "a:SELECT 1 FOR UPDATE", "a:SELECT g FROM generate_series(1, 2) AS g FOR UPDATE",
+          "a:SELECT g FROM generate_series(1, 2) AS g FOR UPDATE OF g",
+          "a:SELECT id FROM t FOR UPDATE OF nope", "a:SELECT id FROM t AS x FOR UPDATE OF t", "a:SELECT id FROM t FOR UPDATE OF public.t"),
+      // the other writes lock the rows of their target, and only those that they write
+      List.of("a:BEGIN", "a:SELECT id FROM t WHERE id = 1 FOR UPDATE", "b:UPDATE t SET n = 0 FROM item AS i WHERE i.tid = t.id AND i.id = 10",
+          "b:UPDATE t SET n = n FROM item AS i WHERE i.tid = t.id AND i.id = 20", "b:DELETE FROM t USING item AS i WHERE i.tid = t.id AND i.id = 10",
+          "b:MERGE INTO t USING item AS i ON i.tid = t.id AND i.id = 10 WHEN MATCHED THEN UPDATE SET n = 0",
+          "b:MERGE INTO t USING item AS i ON i.tid = t.id AND i.id = 10 WHEN MATCHED THEN DELETE",
+          "b:MERGE INTO t USING item AS i ON i.tid = t.id AND i.id = 10 WHEN MATCHED THEN DO NOTHING",
+          "b:MERGE INTO t USING (SELECT * FROM item WHERE id = 20) AS i ON i.tid = t.id WHEN MATCHED THEN UPDATE SET n = n",
+          "b:INSERT INTO t VALUES (1, 0) ON CONFLICT (id) DO UPDATE SET n = 0",
+          "b:INSERT INTO t VALUES (1, 0) ON CONFLICT (id) DO UPDATE SET n = 0 WHERE false",
+          "b:INSERT INTO t VALUES (1, 0) ON CONFLICT DO NOTHING", "b:INSERT INTO t VALUES (2, 0) ON CONFLICT (id) DO UPDATE SET n = t.n", "a:COMMIT"),
+      List.of("a:BEGIN", "a:UPDATE t SET n = n FROM item AS i WHERE i.tid = t.id AND i.id = 10",
+          "a:INSERT INTO t VALUES (2, 0) ON CONFLICT (id) DO UPDATE SET n = 0 WHERE false",
+          "a:MERGE INTO t USING (SELECT 3 AS id) AS i ON i.id = t.id WHEN MATCHED THEN UPDATE SET n = n", "b:SELECT id FROM t WHERE id = 1 FOR SHARE NOWAIT",
+          "b:SELECT id FROM t WHERE id = 1 FOR KEY SHARE NOWAIT", "b:SELECT id FROM t WHERE id = 2 FOR SHARE NOWAIT",
+          "b:SELECT id FROM t WHERE id = 3 FOR SHARE NOWAIT",
+          "b:SELECT id FROM item WHERE id = 10 FOR UPDATE NOWAIT", "a:ROLLBACK"),
       List.of("a:BEGIN", "a:EXPLAIN SELECT n FROM t WHERE id = 1 FOR UPDATE", "b:SELECT n FROM t WHERE id = 1 FOR UPDATE", "a:COMMIT"),
       // what PostgreSQL refuses too
       List.of("a:SELECT DISTINCT n FROM t FOR UPDATE", "a:SELECT DISTINCT ON (n) n FROM t FOR UPDATE", "a:SELECT n FROM t GROUP BY n FOR UPDATE",
@@ -123,14 +171,14 @@ class PostgreSQLRowLockAgainstPostgresTest extends PostgreSQLSessionAgainstPostg
         final List<String> expected = play(postgres, simple);
         assertThat(play(arcade, simple)).as("simple=" + simple).containsExactlyElementsOf(expected);
         // the scenarios wait where they are meant to
-        assertThat(expected.stream().filter(line -> line.endsWith("55P03")).count()).isEqualTo(47);
+        assertThat(expected.stream().filter(line -> line.endsWith("55P03")).count()).isEqualTo(65);
       });
   }
 
   private static List<String> play(final Side side, final boolean simple) throws Exception {
     final List<String> answers = new ArrayList<>();
     try (final Connection a = side.connect(simple); final Connection b = side.connect(simple)) {
-      for (final String table : List.of("VIEW IF EXISTS v", "TABLE IF EXISTS t", "TABLE IF EXISTS nokey"))
+      for (final String table : List.of("VIEW IF EXISTS v", "TABLE IF EXISTS t", "TABLE IF EXISTS nokey", "TABLE IF EXISTS item"))
         answer(a, "DROP " + table);
       for (final String statement : SETUP)
         assertThat(answer(a, statement)).as(statement).doesNotStartWith("error");

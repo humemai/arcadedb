@@ -22,9 +22,9 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.RID;
 import com.arcadedb.engine.Bucket;
+import com.arcadedb.query.postgresql.AdvisoryLocks.RowMode;
 import com.arcadedb.query.postgresql.AdvisoryLocks.RowWait;
 import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
-import com.arcadedb.query.postgresql.ast.LockingSelectStatement;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.TemporaryFiles;
 import com.arcadedb.query.postgresql.plan.join.BuildMemory;
@@ -47,26 +47,30 @@ import java.util.function.Consumer;
  */
 final class LockRowsPlan implements QueryPlan {
   private final SelectPlan             query;
-  private final LockingSelectStatement clause;
-  private final TableSource            table;
+  private final String                 clauses;
+  private final List<Target>           targets;
   private final DatabaseInternal       database;
   private final TemporaryFiles         files;
   private final long                   capBytes;
   private final int                    width;
 
+  /** A table of {@code FROM} whose rows are locked. */
+  record Target(TableSource table, RowMode mode, RowWait held) {
+  }
+
   /**
-   * @param query the query, with the record id and the fingerprint of the row as its last two outputs
-   * @param table the table whose rows it reads
+   * @param query   the query, with the record id and the fingerprint of the row of each target as its last outputs
+   * @param clauses the locking clauses as they are written
    */
-  LockRowsPlan(final SelectPlan query, final LockingSelectStatement clause, final TableSource table, final DatabaseInternal database,
+  LockRowsPlan(final SelectPlan query, final String clauses, final List<Target> targets, final DatabaseInternal database,
       final TemporaryFiles files, final long capBytes) {
     this.query = query;
-    this.clause = clause;
-    this.table = table;
+    this.clauses = clauses;
+    this.targets = targets;
     this.database = database;
     this.files = files;
     this.capBytes = capBytes;
-    this.width = query.columns().size() - 2;
+    this.width = query.columns().size() - 2 * targets.size();
   }
 
   @Override
@@ -77,7 +81,7 @@ final class LockRowsPlan implements QueryPlan {
   @Override
   public List<String> steps() {
     final List<String> steps = new ArrayList<>(query.steps());
-    steps.add("LOCK ROWS " + clause.clause());
+    steps.add("LOCK ROWS " + clauses);
     return steps;
   }
 
@@ -88,13 +92,14 @@ final class LockRowsPlan implements QueryPlan {
 
   @Override
   public PostgreSQLResultSet execute(final Database db) {
-    final RowLocks locks = RowLocks.asked(database, clause);
+    final RowLocks locks = RowLocks.asked(database);
     // a lock makes the writers wait, so it takes the right to write, as in PostgreSQL
-    for (final Bucket bucket : table.table().documentType().getBuckets(!table.only()))
-      database.checkPermissionsOnFile(bucket.getFileId(), SecurityDatabaseUser.ACCESS.UPDATE_RECORD);
+    for (final Target target : targets)
+      for (final Bucket bucket : target.table().table().documentType().getBuckets(!target.table().only()))
+        database.checkPermissionsOnFile(bucket.getFileId(), SecurityDatabaseUser.ACCESS.UPDATE_RECORD);
     final Long limit = query.limitCount();
     final long offset = query.offsetCount();
-    final boolean skips = clause.held() == RowWait.SKIP_LOCKED;
+    final boolean skips = targets.stream().anyMatch(target -> target.held() == RowWait.SKIP_LOCKED);
     final long wanted = limit == null || limit > Long.MAX_VALUE - offset ? Long.MAX_VALUE : limit == 0 ? 0 : limit + offset;
     // how many rows the next run asks for: a run whose rows were skipped is followed by one that asks for more
     final long[] asked = { wanted };
@@ -167,11 +172,21 @@ final class LockRowsPlan implements QueryPlan {
     }
   }
 
+  /** Locks the row of each target that a row of the query was made of. One that is skipped leaves the row out, with the locks before it kept. */
   private RowLocks.Outcome lock(final RowLocks locks, final Object[] row) {
-    if (row[width] == null)
+    RowLocks.Outcome outcome = RowLocks.Outcome.AS_READ;
+    for (int i = 0; i < targets.size() && outcome != RowLocks.Outcome.SKIPPED; i++) {
+      final RowLocks.Outcome one = lock(locks, targets.get(i), row[width + 2 * i], (Long) row[width + 2 * i + 1]);
+      outcome = one == RowLocks.Outcome.AS_READ ? outcome : one;
+    }
+    return outcome;
+  }
+
+  private static RowLocks.Outcome lock(final RowLocks locks, final Target target, final Object rid, final Long content) {
+    if (rid == null)
       throw new PostgreSQLFeatureNotSupportedException("A locking clause of the edges of a lightweight edge table, which are no records,"
           + " is not supported by the postgresql language", "Lock the rows of the tables that the edge joins");
-    return locks.lock(new RID(row[width].toString()), (Long) row[width + 1], clause.mode(), table.table().name());
+    return locks.lock(new RID(rid.toString()), content, target.mode(), target.held(), target.table().table().name());
   }
 
   /** The rows are the answer of the statement: they go on in memory where no file can keep them. */

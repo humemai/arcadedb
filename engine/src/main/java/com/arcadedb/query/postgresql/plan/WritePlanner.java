@@ -89,6 +89,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.stream.Stream;
 import java.util.Set;
 
 /**
@@ -482,7 +483,7 @@ public final class WritePlanner {
           if (upsert != null) {
             // the link that holds the key of the proposed one (fork issue #429): found by its ends and the other columns
             final MutableEdge proposal = upsert.proposal(db, table, from, to, edges.get(i));
-            final Document conflicting = upsert.find(db, table, proposal);
+            final Document conflicting = upsert.findAndLock(db, table, proposal);
             if (conflicting != null) {
               if (changes != null && !upsert.doNothing())
                 changes.change(conflicting);
@@ -517,7 +518,7 @@ public final class WritePlanner {
         guard.tick();
         final MutableDocument record = newRecord(db, table, targets, values);
         if (upsert != null) {
-          final Document conflicting = upsert.find(db, table, record);
+          final Document conflicting = upsert.findAndLock(db, table, record);
           if (conflicting != null) {
             if (changes != null && !upsert.doNothing())
               changes.change(conflicting);
@@ -586,6 +587,8 @@ public final class WritePlanner {
    */
   private final class Upsert {
     private final List<Column>     target;
+    /** How {@code DO UPDATE} locks its row, {@code null} before the first. */
+    private RowMode                mode;
     private final TableSource      existing;
     private final TableSource      proposed;
     private final SetList          set;
@@ -675,6 +678,21 @@ public final class WritePlanner {
       for (final Map.Entry<String, Object> property : edge.properties().entrySet())
         proposed.set(property.getKey(), property.getValue());
       return proposed;
+    }
+
+    /**
+     * {@link #find}, and locks the row for {@code DO UPDATE}, also when the {@code WHERE} leaves it as it is, as in PostgreSQL. When
+     * another transaction changed it before that, the key is looked up again: the row may be gone, or have another key.
+     */
+    Document findAndLock(final Database db, final Table table, final MutableDocument record) {
+      final RowLocks locks = doNothing() ? null : RowLocks.ofWrite((DatabaseInternal) db);
+      if (locks != null && mode == null)
+        mode = updateMode(table.documentType(), set.columns());
+      while (true) {
+        final Document found = find(db, table, record);
+        if (found == null || locks == null || locks.lock(read(found, mode)))
+          return found;
+      }
     }
 
     /** The row that holds the key of the proposed one, {@code null} when there is none. */
@@ -1097,33 +1115,44 @@ public final class WritePlanner {
       steps.add("RETURNING " + returning.columns().size() + " column(s)");
 
     return new WritePlan(steps, returning.present() ? returning.columns() : List.of(), db -> {
-      final Map<RID, Match> chosen = new LinkedHashMap<>();
-      final MatchedRows kept = new MatchedRows();
-      final List<Object[]> returned = new ArrayList<>();
-      forEachRow(selectPlan, parameters, row -> {
-        if (row[0] == null)
-          return;
-        final RID rid = new RID(row[0].toString());
-        if (chosen.containsKey(rid) || changes != null && changes.insertedBefore(rid))
-          return;
-        if (changes != null)
-          changes.change(rid);
-        final Object[] set = new Object[columns.size()];
-        int slot = 1;
-        for (int i = 0; i < set.length; i++)
-          set[i] = defaults.get(i) ? DEFAULT : Assignments.convert(row[slot++], types[i], columns.get(i));
-        final Document record = asRead(db, rid, row[slot]);
-        kept.keep(record, set);
-        chosen.put(rid, new Match(record, set));
+      final Map<RID, Object[]> chosen = new LinkedHashMap<>();
+      final Map<RID, Long> contents = new HashMap<>();
+      final RowMode mode = updateMode(table.documentType(), columns);
+      final MatchedRows kept = findAndLock(rows -> {
+        chosen.clear();
+        contents.clear();
+        forEachRow(selectPlan, parameters, row -> {
+          if (row[0] == null)
+            return;
+          final RID rid = new RID(row[0].toString());
+          if (chosen.containsKey(rid) || changes != null && changes.insertedBefore(rid))
+            return;
+          if (changes != null)
+            changes.change(rid);
+          final Object[] set = new Object[columns.size()];
+          int slot = 1;
+          for (int i = 0; i < set.length; i++)
+            set[i] = defaults.get(i) ? DEFAULT : Assignments.convert(row[slot++], types[i], columns.get(i));
+          chosen.put(rid, rows.keep(set));
+          contents.put(rid, (Long) row[slot]);
+        });
+        return chosen.keySet().stream().map(rid -> new RowLocks.Read(rid, contents.get(rid), mode));
       });
+      final List<Object[]> returned = new ArrayList<>();
+      final List<Match> matches = new ArrayList<>(chosen.size());
+      for (final Map.Entry<RID, Object[]> row : chosen.entrySet()) {
+        final Document record = asRead(db, row.getKey(), contents.get(row.getKey()));
+        kept.keep(record, null);
+        matches.add(new Match(record, row.getValue()));
+      }
       if (!linkKeys.isEmpty()) {
         final List<LinkKeys.Change> changes = new ArrayList<>();
-        for (final Match match : chosen.values())
+        for (final Match match : matches)
           addKeyChanges(changes, db, table, match.record(), columns, match.values());
         linkKeys.beforeUpdate(db, changes);
       }
       final StatementGuard guard = StatementGuard.current();
-      for (final Match match : chosen.values()) {
+      for (final Match match : matches) {
         guard.tick();
         final MutableDocument record = match.record().modify();
         final Set<String> changed = applySet(db, table, record, columns, match.values());
@@ -1134,7 +1163,7 @@ public final class WritePlanner {
         if (returning.present())
           returned.add(kept.keep(project(returning, shape.rowOf(record))));
       }
-      return answer(db, returning, returned, chosen.size(), steps);
+      return answer(db, returning, returned, matches.size(), steps);
     });
   }
 
@@ -1174,7 +1203,8 @@ public final class WritePlanner {
     return new WritePlan(steps, returning.present() ? returning.columns() : List.of(), db -> {
       // find the rows first and compute what each is set to from the row as it is now, so no row sees another's change
       final List<Match> matches = new ArrayList<>();
-      final MatchedRows kept = findAndLock(table, updateMode(table.documentType(), columns), rows -> {
+      final RowMode mode = updateMode(table.documentType(), columns);
+      final MatchedRows kept = findAndLock(rows -> {
         matches.clear();
         final Iterator<Document> records = where != null && where.isNeverTrue() || filters.once() != null && !filters.once().passes()
             ? Collections.emptyIterator() : found.openRecords();
@@ -1194,7 +1224,7 @@ public final class WritePlanner {
           rows.keep(record, set);
           matches.add(new Match(record, set));
         }
-        return matches.stream().map(Match::record).toList();
+        return matches.stream().map(match -> read(match.record(), mode));
       });
       if (!linkKeys.isEmpty()) {
         // a key that links point at cannot change: checked for all the rows before the first is written
@@ -1315,12 +1345,11 @@ public final class WritePlanner {
    * Finds the rows of a write and locks them, before the first is written (fork issue #854). When one of them changed between its
    * read and its lock, the rows are found again, with the locks kept, as the change can decide whether a row is one of them.
    *
-   * @param mode how the write locks them
-   * @param find finds the rows from the start, keeps them in the object it is given, and answers them
+   * @param find finds the rows from the start, keeps them in the object it is given, and answers what to lock
    *
    * @return the rows of the last run
    */
-  private MatchedRows findAndLock(final Table table, final RowMode mode, final Function<MatchedRows, List<Document>> find) {
+  private MatchedRows findAndLock(final Function<MatchedRows, Stream<RowLocks.Read>> find) {
     final RowLocks locks = RowLocks.ofWrite((DatabaseInternal) database);
     if (locks == null) {
       final MatchedRows rows = new MatchedRows();
@@ -1330,14 +1359,18 @@ public final class WritePlanner {
     return locks.untilLocked(() -> {
       final MatchedRows rows = new MatchedRows();
       boolean asRead = true;
-      for (final Document record : find.apply(rows))
-        asRead &= locks.lock(record.getIdentity(), Column.contentOf(record), mode, table.name()) == RowLocks.Outcome.AS_READ;
+      for (final Iterator<RowLocks.Read> reads = find.apply(rows).iterator(); reads.hasNext(); )
+        asRead &= locks.lock(reads.next());
       // the writes of a WITH see the rows as they were before the first of them, which is not what a second run would find
       if (!asRead && changes != null)
         throw new ConcurrentModificationException("A row was changed by another transaction while the statement ran. Please retry the"
             + " operation");
       return asRead ? rows : null;
     });
+  }
+
+  private static RowLocks.Read read(final Document record, final RowMode mode) {
+    return new RowLocks.Read(record.getIdentity(), Column.contentOf(record), mode);
   }
 
   // ------------------------------------------------------------------------------------------------ DELETE
@@ -1373,7 +1406,7 @@ public final class WritePlanner {
     return new WritePlan(steps, returning.present() ? returning.columns() : List.of(), db -> {
       final List<Document> matched = new ArrayList<>();
       final List<Object[]> returned = new ArrayList<>();
-      findAndLock(table, RowMode.UPDATE, rows -> {
+      findAndLock(rows -> {
         matched.clear();
         returned.clear();
         final Iterator<Document> records = where != null && where.isNeverTrue() || filters.once() != null && !filters.once().passes()
@@ -1392,7 +1425,7 @@ public final class WritePlanner {
           if (returning.present())
             returned.add(rows.keep(project(returning, row)));
         }
-        return matched;
+        return matched.stream().map(record -> read(record, RowMode.UPDATE));
       });
       if (!linkKeys.isEmpty()) {
         // the rules of the ends that refer to a key, checked for all the rows before the first is deleted
@@ -1447,35 +1480,41 @@ public final class WritePlanner {
       steps.add("RETURNING " + returning.columns().size() + " column(s)");
 
     return new WritePlan(steps, returning.present() ? returning.columns() : List.of(), db -> {
-      final Map<RID, Document> matched = new LinkedHashMap<>();
-      final MatchedRows kept = new MatchedRows();
+      final Map<RID, Long> chosen = new LinkedHashMap<>();
+      final MatchedRows kept = findAndLock(rows -> {
+        chosen.clear();
+        forEachRow(selectPlan, parameters, row -> {
+          if (row[0] == null)
+            return;
+          final RID rid = new RID(row[0].toString());
+          if (chosen.containsKey(rid) || changes != null && changes.insertedBefore(rid))
+            return;
+          if (changes != null)
+            changes.change(rid);
+          rows.keep(row);
+          chosen.put(rid, (Long) row[1]);
+        });
+        return chosen.entrySet().stream().map(row -> new RowLocks.Read(row.getKey(), row.getValue(), RowMode.UPDATE));
+      });
+      final List<Document> matched = new ArrayList<>(chosen.size());
       final List<Object[]> returned = new ArrayList<>();
-      forEachRow(selectPlan, parameters, row -> {
-        if (row[0] == null)
-          return;
-        final RID rid = new RID(row[0].toString());
-        if (matched.containsKey(rid))
-          return;
-        final Document record = asRead(db, rid, row[1]);
-        if (changes != null && changes.insertedBefore(record))
-          return;
-        if (changes != null)
-          changes.change(record);
+      for (final Map.Entry<RID, Long> row : chosen.entrySet()) {
+        final Document record = asRead(db, row.getKey(), row.getValue());
         kept.keep(record, null);
-        matched.put(rid, record);
+        matched.add(record);
         if (returning.present())
           returned.add(kept.keep(project(returning, shape.rowOf(record))));
-      });
+      }
       if (!linkKeys.isEmpty()) {
         final Map<RID, Vertex> vertices = new LinkedHashMap<>();
-        for (final Document record : matched.values())
+        for (final Document record : matched)
           if (record instanceof Vertex vertex)
             vertices.put(vertex.getIdentity(), vertex);
         for (final Edge link : linkKeys.beforeDelete(db, vertices))
           link.delete();
       }
       final StatementGuard guard = StatementGuard.current();
-      for (final Document record : matched.values()) {
+      for (final Document record : matched) {
         guard.tick();
         if (record instanceof Edge edge)
           edge.delete();
@@ -1528,6 +1567,8 @@ public final class WritePlanner {
     int[]       slots     = new int[0];
     PgType[]    types     = new PgType[0];
     final Set<Integer> parameterColumns = new HashSet<>();
+    /** How the clause locks a row that it changes or deletes. */
+    RowMode     lock      = RowMode.UPDATE;
 
     Branch(final MergeStatement.When when) {
       this.when = when;
@@ -1774,9 +1815,24 @@ public final class WritePlanner {
 
     return new WritePlan(steps, List.of(), db -> {
       // every row is read before the first change, so the clauses see the table and the source as the statement found them
-      final MatchedRows kept = new MatchedRows();
-      final List<Object[]> joinedRows = readRows(db, readJoined, branches, false, kept);
-      final List<Object[]> orphanRows = readRows(db, readOrphans, branches, true, kept);
+      final List<Object[]> joinedRows = new ArrayList<>();
+      final List<Object[]> orphanRows = new ArrayList<>();
+      final MatchedRows kept = findAndLock(rows -> {
+        for (final Branch branch : branches)
+          if (branch.when.action() instanceof MergeStatement.Update)
+            branch.lock = updateMode(table.documentType(), branch.columns);
+        readRows(readJoined, branches, false, rows, joinedRows);
+        readRows(readOrphans, branches, true, rows, orphanRows);
+        return Stream.concat(joinedRows.stream().filter(row -> row[0] != null).map(row -> read(row, clauseOf(branches, row, false))),
+            orphanRows.stream().filter(row -> row[0] != null).map(row -> read(row, clauseOf(branches, row, true))));
+      });
+      for (final List<Object[]> rows : List.of(joinedRows, orphanRows))
+        for (final Object[] row : rows)
+          if (row[0] != null) {
+            final Document record = asRead(db, new RID(row[0].toString()), row[1]);
+            kept.keep(record, null);
+            row[1] = record;
+          }
       final Set<RID> affected = new HashSet<>();
       long count = 0;
       final StatementGuard guard = StatementGuard.current();
@@ -1861,26 +1917,23 @@ public final class WritePlanner {
     return null;
   }
 
-  /** The rows of a query of {@code MERGE} that a clause writes. The second value of a row of the table becomes its record, see {@link #asRead}. */
-  private List<Object[]> readRows(final Database db, final SelectPlan plan, final List<Branch> branches, final boolean orphans,
-      final MatchedRows kept) {
-    final List<Object[]> rows = new ArrayList<>();
+  /** The rows of a query of {@code MERGE} that a clause writes. The second value of a row of the table is its fingerprint. */
+  private void readRows(final SelectPlan plan, final List<Branch> branches, final boolean orphans, final MatchedRows kept,
+      final List<Object[]> rows) {
+    rows.clear();
     if (plan == null)
-      return rows;
+      return;
     forEachRow(plan, parameters, row -> {
       final Branch taken = clauseOf(branches, row, orphans);
       if (taken == null || taken.when.action() instanceof MergeStatement.DoNothing)
         return;
-      if (row[0] != null) {
-        final Document record = asRead(db, new RID(row[0].toString()), row[1]);
-        row[1] = null;
-        kept.keep(record, row);
-        row[1] = record;
-      } else
-        kept.keep(row);
-      rows.add(row);
+      rows.add(kept.keep(row));
     });
-    return rows;
+  }
+
+  /** What to lock for a row that a clause changes or deletes. */
+  private static RowLocks.Read read(final Object[] row, final Branch taken) {
+    return new RowLocks.Read(new RID(row[0].toString()), (Long) row[1], taken.lock);
   }
 
   /** What the clause that a row takes does to it; the number of records it inserted, changed, or deleted. */

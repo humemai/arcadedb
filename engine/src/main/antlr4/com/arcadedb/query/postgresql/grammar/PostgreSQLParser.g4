@@ -816,11 +816,10 @@ windowDefinition
   : name=colId AS windowSpec
   ;
 
-// The locking clauses (fork issue #854), without the OF that names tables
+// The locking clauses (fork issue #854)
 lockingClause
-  : FOR lockStrength (NOWAIT | SKIP_KW LOCKED)?
+  : FOR lockStrength (OF tables+=qualifiedName (COMMA tables+=qualifiedName)*)? (NOWAIT | SKIP_KW LOCKED)?
   | FOR unsupportedLockingClause skipRest
-  | FOR lockStrength unsupportedLockingClause skipRest
   ;
 
 lockStrength
@@ -828,7 +827,7 @@ lockStrength
   ;
 
 unsupportedLockingClause
-  : READ | OF
+  : READ
   ;
 
 // ---------------------------------------------------------------- select list

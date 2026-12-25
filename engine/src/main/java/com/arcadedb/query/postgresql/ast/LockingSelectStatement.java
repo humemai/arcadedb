@@ -21,22 +21,38 @@ package com.arcadedb.query.postgresql.ast;
 import com.arcadedb.query.postgresql.AdvisoryLocks.RowMode;
 import com.arcadedb.query.postgresql.AdvisoryLocks.RowWait;
 
+import java.util.List;
 import java.util.Objects;
+import java.util.stream.Collectors;
 
 /**
  * A {@code SELECT} with a locking clause (fork issue #854). A statement of its own and not a flag of {@link SelectStatement}: whatever
  * rewrites or copies a query would drop a flag without a word, and a lock that is accepted and not taken is a wrong answer.
  */
-public record LockingSelectStatement(SourcePosition position, SelectStatement query, RowMode mode, RowWait held) implements Statement {
+public record LockingSelectStatement(SourcePosition position, SelectStatement query, List<Clause> clauses) implements Statement {
   public LockingSelectStatement {
     Objects.requireNonNull(position, "position");
     Objects.requireNonNull(query, "query");
-    Objects.requireNonNull(mode, "mode");
-    Objects.requireNonNull(held, "held");
+    clauses = List.copyOf(clauses);
   }
 
-  /** The clause as it is written. */
-  public String clause() {
-    return mode.clause() + held.clause();
+  /**
+   * One locking clause.
+   *
+   * @param tables the names after {@code OF}, empty for a clause of every table of {@code FROM}
+   */
+  public record Clause(RowMode mode, RowWait held, List<Name> tables) {
+    public Clause {
+      Objects.requireNonNull(mode, "mode");
+      Objects.requireNonNull(held, "held");
+      tables = List.copyOf(tables);
+    }
+  }
+
+  /** The clauses as they are written. */
+  public String text() {
+    return clauses.stream().map(clause -> clause.mode().clause() + (clause.tables().isEmpty() ? ""
+        : clause.tables().stream().map(AstPrinter::print).collect(Collectors.joining(", ", " OF ", ""))) + clause.held().clause())
+        .collect(Collectors.joining(" "));
   }
 }

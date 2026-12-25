@@ -571,8 +571,8 @@ public class SelectPlanner {
   }
 
   /**
-   * A {@code SELECT} with a locking clause of one table (fork issue #854): the query gives the record id and the fingerprint of each row
-   * too, which {@link LockRowsPlan} locks and compares.
+   * A {@code SELECT} with locking clauses (fork issue #854): the query gives the record id and the fingerprint of the row of each table
+   * that they lock too, which {@link LockRowsPlan} locks and compares.
    */
   private QueryPlan planLocking(final LockingSelectStatement locking) {
     final SelectStatement select = locking.query();
@@ -584,23 +584,82 @@ public class SelectPlanner {
             || select.orderBy().stream().anyMatch(item -> hasWindow(item.expression())) ? "window functions"
         : SelectListUnnest.rewrite(select) != select ? "set-returning functions in the target list" : null;
     if (refused != null)
-      throw new PostgreSQLFeatureNotSupportedException(locking.mode().clause() + " is not allowed with " + refused + " (" + select.position()
-          + ")", "Lock the rows with a SELECT of its own, and read the rest in another statement of the transaction");
-    if (select.from().size() == 1 && select.from().get(0) instanceof TableReference.Table table)
-      reads.targets.add(table);
-    if (select.from().size() != 1 || !(select.from().get(0) instanceof TableReference.Table)
-        || !(planFrom(select.from()) instanceof TableSource locked) || locked.table().identityColumn() == null)
-      throw new PostgreSQLFeatureNotSupportedException("A locking clause of anything but the rows of one table is not supported by the"
-          + " postgresql language (" + select.position() + ")");
+      throw new PostgreSQLFeatureNotSupportedException(locking.clauses().get(0).mode().clause() + " is not allowed with " + refused + " ("
+          + select.position() + ")", "Lock the rows with a SELECT of its own, and read the rest in another statement of the transaction");
+    final List<Lockable> from = new ArrayList<>();
+    for (final TableReference item : select.from())
+      addLockables(item, false, from);
+    final Map<Lockable, LockRowsPlan.Target> locked = new LinkedHashMap<>();
+    for (final LockingSelectStatement.Clause clause : locking.clauses())
+      for (final Lockable item : lockedBy(clause, from)) {
+        final LockRowsPlan.Target before = locked.get(item);
+        // the strongest of the clauses that name a table, as in PostgreSQL
+        locked.put(item, before == null ? new LockRowsPlan.Target(lockable(item, clause), clause.mode(), clause.held())
+            : new LockRowsPlan.Target(before.table(), before.mode().compareTo(clause.mode()) > 0 ? before.mode() : clause.mode(),
+                before.held().compareTo(clause.held()) > 0 ? before.held() : clause.held()));
+      }
     final SourcePosition at = select.position();
-    final Name relation = new Name(at, locked.columns().get(0).relation(), true);
     final List<SelectItem> items = new ArrayList<>(select.items());
-    for (final String column : List.of(locked.table().identityColumn().name(), Column.CONTENT))
-      items.add(new SelectItem.Projection(at, new Expression.ColumnRef(at, List.of(relation), new Name(at, column, true)),
-          new Name(at, "__lock" + items.size(), true)));
+    for (final LockRowsPlan.Target target : locked.values()) {
+      final Name relation = new Name(at, target.table().columns().get(0).relation(), true);
+      for (final String column : List.of(target.table().table().identityColumn().name(), Column.CONTENT))
+        items.add(new SelectItem.Projection(at, new Expression.ColumnRef(at, List.of(relation), new Name(at, column, true)),
+            new Name(at, "__lock" + items.size(), true)));
+    }
     return new LockRowsPlan(plan(new SelectStatement(at, false, List.of(), items, select.from(), select.where(), List.of(), null,
-        select.orderBy(), select.limit(), select.offset()), false), locking, locked, (DatabaseInternal) database,
+        select.orderBy(), select.limit(), select.offset()), false), locking.text(), List.copyOf(locked.values()), (DatabaseInternal) database,
         parameters.temporaryFiles(), joinMemoryCap);
+  }
+
+  /**
+   * An item of {@code FROM} that a locking clause can name.
+   *
+   * @param name     its alias, or its name without one, {@code null} for an item that has none
+   * @param nullable whether an outer join gives rows without it
+   */
+  private record Lockable(TableReference item, String name, boolean nullable) {
+  }
+
+  private static void addLockables(final TableReference item, final boolean nullable, final List<Lockable> to) {
+    switch (item) {
+      case TableReference.Join join -> {
+        addLockables(join.left(), nullable || join.type() == TableReference.JoinType.RIGHT || join.type() == TableReference.JoinType.FULL, to);
+        addLockables(join.right(), nullable || join.type() == TableReference.JoinType.LEFT || join.type() == TableReference.JoinType.FULL, to);
+      }
+      case TableReference.Table table ->
+          to.add(new Lockable(table, (table.alias() != null ? table.alias() : table.name().get(table.name().size() - 1)).value(), nullable));
+      case TableReference.Subquery subquery -> to.add(new Lockable(subquery, subquery.alias() == null ? null : subquery.alias().value(), nullable));
+      case TableReference.Function function -> to.add(new Lockable(function,
+          (function.alias() != null ? function.alias() : function.call().name().get(function.call().name().size() - 1)).value(), nullable));
+    }
+  }
+
+  /** The items of {@code FROM} that a clause locks: those that it names, or all without the functions, whose rows are nobody's. */
+  private static List<Lockable> lockedBy(final LockingSelectStatement.Clause clause, final List<Lockable> from) {
+    if (clause.tables().isEmpty())
+      return from.stream().filter(item -> !(item.item() instanceof TableReference.Function)).toList();
+    final List<Lockable> named = new ArrayList<>();
+    for (final Name name : clause.tables())
+      named.add(from.stream().filter(item -> name.value().equals(item.name())).findFirst().orElseThrow(
+          () -> new PostgreSQLEvaluationException("42P01", "relation \"" + name.value() + "\" in " + clause.mode().clause()
+              + " clause not found in FROM clause (" + name.position() + ")")));
+    return named;
+  }
+
+  private TableSource lockable(final Lockable item, final LockingSelectStatement.Clause clause) {
+    if (item.item() instanceof TableReference.Function)
+      throw new PostgreSQLFeatureNotSupportedException(clause.mode().clause() + " cannot be applied to a function (" + item.item().position() + ")",
+          "Name only tables after OF");
+    if (item.nullable())
+      throw new PostgreSQLFeatureNotSupportedException(clause.mode().clause() + " cannot be applied to the nullable side of an outer join ("
+          + item.item().position() + ")", "Name the other tables after OF, as in FOR UPDATE OF t");
+    if (item.item() instanceof TableReference.Table table) {
+      reads.targets.add(table);
+      if (planRelation(table) instanceof TableSource source && source.table().identityColumn() != null)
+        return source;
+    }
+    throw new PostgreSQLFeatureNotSupportedException("A locking clause of a view, a system catalog, or a subquery is not supported by the"
+        + " postgresql language (" + item.item().position() + ")");
   }
 
   public SelectPlan plan(final SelectStatement select) {

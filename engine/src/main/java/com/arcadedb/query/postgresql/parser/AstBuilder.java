@@ -1286,18 +1286,22 @@ final class AstBuilder {
       // a lock is only taken for the statement itself: anywhere else the clause is refused, never dropped
       if (with != null || !atTheTopLevel(context) || !(body instanceof SelectStatement select))
         throw Diagnostics.notSupported("A locking clause of anything but a plain SELECT, which is the whole statement,", start);
-      RowMode mode = RowMode.KEY_SHARE;
-      RowWait wait = RowWait.WAIT;
+      final List<LockingSelectStatement.Clause> clauses = new ArrayList<>();
       for (final LockingClauseContext clause : context.lockingClause()) {
-        // the strongest of several clauses, as in PostgreSQL
         final LockStrengthContext strength = clause.lockStrength();
-        final RowMode asked = strength.UPDATE() != null ? strength.NO() != null ? RowMode.NO_KEY_UPDATE : RowMode.UPDATE
+        final RowMode mode = strength.UPDATE() != null ? strength.NO() != null ? RowMode.NO_KEY_UPDATE : RowMode.UPDATE
             : strength.KEY() != null ? RowMode.KEY_SHARE : RowMode.SHARE;
-        final RowWait how = clause.NOWAIT() != null ? RowWait.NOWAIT : clause.LOCKED() != null ? RowWait.SKIP_LOCKED : RowWait.WAIT;
-        mode = asked.compareTo(mode) > 0 ? asked : mode;
-        wait = how.compareTo(wait) > 0 ? how : wait;
+        final RowWait held = clause.NOWAIT() != null ? RowWait.NOWAIT : clause.LOCKED() != null ? RowWait.SKIP_LOCKED : RowWait.WAIT;
+        final List<Name> tables = new ArrayList<>();
+        for (final QualifiedNameContext table : clause.tables) {
+          final List<Name> name = dottedNames(table);
+          if (name.size() > 1)
+            throw Diagnostics.syntaxError(mode.clause() + " must specify unqualified relation names", table.getStart());
+          tables.add(name.get(0));
+        }
+        clauses.add(new LockingSelectStatement.Clause(mode, held, tables));
       }
-      return new LockingSelectStatement(position(context.getStart()), select, mode, wait);
+      return new LockingSelectStatement(position(context.getStart()), select, clauses);
     }
     if (with == null)
       return body;
