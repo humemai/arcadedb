@@ -32,6 +32,7 @@ import com.arcadedb.query.postgresql.ast.DropStatement;
 import com.arcadedb.query.postgresql.ast.Name;
 import com.arcadedb.query.postgresql.ast.SequenceOptions;
 import com.arcadedb.query.postgresql.catalog.Column;
+import com.arcadedb.query.postgresql.catalog.CommitWitnesses;
 import com.arcadedb.query.postgresql.catalog.EnumTypes;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.catalog.Sequences;
@@ -479,7 +480,8 @@ public final class SequencePlan {
       catalog.requireSchema(CreateTablePlan.identifier(written.get(0)));
     }
     final String name = written.get(written.size() - 1).value();
-    if (Sequences.TYPE_NAME.equals(name) || Views.TYPE_NAME.equals(name) || EnumTypes.TYPE_NAME.equals(name))
+    if (Sequences.TYPE_NAME.equals(name) || Views.TYPE_NAME.equals(name) || EnumTypes.TYPE_NAME.equals(name)
+        || CommitWitnesses.TYPE_NAME.equals(name))
       throw new PostgreSQLFeatureNotSupportedException("A sequence named " + name + ", which the language keeps its own data in, is"
           + " not supported by the postgresql language (" + position + ")", "Give the sequence another name");
     return name;

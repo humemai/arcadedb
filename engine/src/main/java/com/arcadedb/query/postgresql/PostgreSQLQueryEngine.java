@@ -242,9 +242,10 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     this.database = database;
     this.statements = new StatementCache(database.getConfiguration().getValueAsInteger(GlobalConfiguration.POSTGRESQL_STATEMENT_CACHE));
     // what a server that stopped left behind (fork issue #899), before the first statement, as what a transaction owes
+    final long openedAt = System.currentTimeMillis();
     if (database.getSchema().existsType(CommitWitnesses.TYPE_NAME))
-      ended.add(new Steps(new ArrayDeque<>(
-          List.of(new Step(null, () -> CommitWitnesses.deleteLeftovers(database.getWrappedDatabaseInstance()))))));
+      ended.add(new Steps(new ArrayDeque<>(List.of(
+          new Step(null, () -> CommitWitnesses.deleteLeftovers(database.getWrappedDatabaseInstance(), openedAt))))));
   }
 
   /** The catalog as it was built, and the number of schema changes of the database that it was built after. */
@@ -761,7 +762,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       if (!committed && failure != null && isUnknownOutcome(failure)) {
         if (witness != null) {
           concluded = true;
-          // not at once: the commit may still be on its way, and the fence would stop it
+          // a later statement asks, not the commit that failed: the cluster may not answer yet
           PostgreSQLQueryEngine.this.ended.add(new Steps(new ArrayDeque<>(List.of(new Step(null, new Unsettled(this))))));
           return;
         }
@@ -813,7 +814,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       final long commits = transaction.getCommitCount();
       try {
         final Database wrapped = database.getWrappedDatabaseInstance();
-        final RID made = CommitWitnesses.pending(wrapped);
+        // one for the transaction, also where an earlier commit of it failed and left it open
+        final RID made = witness != null ? witness : CommitWitnesses.pending(wrapped);
         witness = made;
         transaction.addBeforeCommitCallbackIfAbsent(CommitWitnesses.TYPE_NAME, () -> CommitWitnesses.markCommitted(wrapped, made));
       } catch (final RuntimeException e) {
@@ -856,12 +858,11 @@ public class PostgreSQLQueryEngine implements QueryEngine {
   }
 
   /**
-   * What is left of a transaction whose commit has an unknown outcome: ask the record that tells it, then do what that outcome asks
-   * for, as after a commit or a rollback that told. A retry goes on where the last try failed.
+   * What is left of a transaction whose commit has an unknown outcome: ask the record that tells it. What that outcome asks for is
+   * then owed as after a commit or a rollback that told.
    */
   private final class Unsettled implements Runnable {
-    private final Owed        owed;
-    private       Deque<Step> left;
+    private final Owed owed;
 
     private Unsettled(final Owed owed) {
       this.owed = owed;
@@ -869,14 +870,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
 
     @Override
     public void run() {
-      if (left == null) {
-        owed.committed = CommitWitnesses.hasCommitted(database.getWrappedDatabaseInstance(), owed.witness);
-        left = owed.owedSteps();
-      }
-      while (!left.isEmpty()) {
-        left.peek().work().run();
-        left.poll();
-      }
+      owed.committed = CommitWitnesses.hasCommitted(database.getWrappedDatabaseInstance(), owed.witness);
+      PostgreSQLQueryEngine.this.ended.add(new Steps(owed.owedSteps()));
     }
 
     /** When it is given up: no take-back is left that could need the names. */
@@ -1382,8 +1377,19 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     owed.replicated = replicated;
     if (owed.outer != null)
       owed.changes.replaceAll(change -> change.withRowsOf(transaction));
-    else if (replicated)
-      owed.witnessCommit();
+    else if (replicated) {
+      boolean witnessed = false;
+      try {
+        owed.witnessCommit();
+        witnessed = true;
+      } finally {
+        // an Error: the commit does not run, so nothing will tell how it ended, and the rollback has to do
+        if (!witnessed) {
+          owed.driven = false;
+          owed.replicated = false;
+        }
+      }
+    }
     final Consumer<Throwable> end = failure -> owed.end(failure, now);
     return rows == null ? end : rows.andThen(end);
   }

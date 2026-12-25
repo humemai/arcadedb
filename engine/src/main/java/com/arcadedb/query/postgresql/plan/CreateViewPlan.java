@@ -26,6 +26,7 @@ import com.arcadedb.query.postgresql.PostgreSQLAmbiguousIdentifierException;
 import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
 import com.arcadedb.query.postgresql.ast.CreateViewStatement;
 import com.arcadedb.query.postgresql.ast.Name;
+import com.arcadedb.query.postgresql.catalog.CommitWitnesses;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.catalog.Sequences;
 import com.arcadedb.query.postgresql.catalog.EnumTypes;
@@ -101,7 +102,8 @@ public final class CreateViewPlan {
       catalog.requireSchema(CreateTablePlan.identifier(written.get(0)));
     }
     final String name = written.get(written.size() - 1).value();
-    if (Sequences.TYPE_NAME.equals(name) || Views.TYPE_NAME.equals(name) || EnumTypes.TYPE_NAME.equals(name))
+    if (Sequences.TYPE_NAME.equals(name) || Views.TYPE_NAME.equals(name) || EnumTypes.TYPE_NAME.equals(name)
+        || CommitWitnesses.TYPE_NAME.equals(name))
       throw new PostgreSQLFeatureNotSupportedException("A view named " + name + ", which the language keeps its own data in, is not"
           + " supported by the postgresql language (" + statement.position() + ")", "Give the view another name");
     // also ahead of OR REPLACE: a dropped view of the name may come back

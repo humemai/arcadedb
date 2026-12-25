@@ -18,7 +18,12 @@
  */
 package com.arcadedb.query.postgresql;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseContext;
+import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.ConcurrentModificationException;
@@ -28,6 +33,8 @@ import com.arcadedb.exception.TransactionOutcomeUnknownException;
 import com.arcadedb.query.postgresql.catalog.CommitWitnesses;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Type;
+import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.security.SecurityManager;
 import org.junit.jupiter.api.Test;
 
 import java.util.Locale;
@@ -35,6 +42,10 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 /**
  * A commit of high availability whose reply is lost leaves what it did to the schema to be settled by what it really did (fork issue
@@ -140,18 +151,92 @@ class UnknownCommitOutcomeTest extends TestHelper {
   }
 
   @Test
-  void aRecordThatAStoppedServerLeftIsDeletedAfterADay() {
+  void aRecordThatThisNodeLeftWhenItStoppedIsDeletedAndThoseOfOtherNodesStay() {
     database.getSchema().createDocumentType(WITNESSES);
-    final long now = System.currentTimeMillis();
+    final String node = database.getConfiguration().getValueAsString(GlobalConfiguration.SERVER_NAME);
+    final long before = System.currentTimeMillis() - 1_000;
     database.transaction(() -> {
-      database.newDocument(WITNESSES).set("state", "p").set("madeAt", now - 2 * 86_400_000L).save();
-      database.newDocument(WITNESSES).set("state", "p").set("madeAt", now).save();
+      database.newDocument(WITNESSES).set("state", "p").set("node", node).set("madeAt", before).save();
+      database.newDocument(WITNESSES).set("state", "p").set("node", "another").set("madeAt", before).save();
     });
     reopenDatabase();
 
     sql("SELECT 1");
 
-    assertThat(database.countType(WITNESSES, false)).isEqualTo(1);
+    try (final ResultSet records = database.query("sql", "SELECT node FROM " + WITNESSES)) {
+      assertThat(records.stream().map(row -> row.<String>getProperty("node"))).containsExactly("another");
+    }
+  }
+
+  @Test
+  void aStepThatFailsAfterAnUnknownOutcomeDoesNotHoldUpThoseOfOtherTables() {
+    sql("CREATE TABLE dropped (id integer)");
+    sql("CREATE TABLE altered (id integer)");
+    database.begin();
+    sql("ALTER TABLE altered ADD COLUMN s text");
+    sql("DROP TABLE dropped");
+    sql("INSERT INTO altered VALUES (1, 'x')");
+    assertThatThrownBy(() -> commitReplicated(() -> {
+      database.rollback();
+      throw new TransactionOutcomeUnknownException("the reply is lost");
+    })).isInstanceOf(TransactionOutcomeUnknownException.class);
+    // the dropped table cannot have its name back while another one has it
+    database.getSchema().createDocumentType("dropped");
+
+    sql("SELECT 1");
+
+    assertThat(database.getSchema().getType("altered").existsProperty("s")).isFalse();
+  }
+
+  @Test
+  void aUserWhoMayNotWriteOtherTypesCommitsAllTheSame() {
+    // an embedded database checks permissions only with a security manager
+    final String path = database.getDatabasePath();
+    database.close();
+    try (final DatabaseFactory factory = new DatabaseFactory(path)) {
+      database = factory.setSecurity(mock(SecurityManager.class)).open();
+    }
+    sql("CREATE TABLE t (id integer)");
+    database.begin();
+    sql("ALTER TABLE t ADD COLUMN s text");
+    sql("INSERT INTO t VALUES (1, 'x')");
+    final var context = DatabaseContext.INSTANCE.getContext(database.getDatabasePath());
+    // may write every type but the one of the records, and may not change the schema
+    final SecurityDatabaseUser user = mock(SecurityDatabaseUser.class);
+    final Database db = database;
+    when(user.requestAccessOnFile(anyInt(), any())).thenAnswer(
+        call -> !((DatabaseInternal) db).getSchema().getEmbedded().getFileById(call.getArgument(0)).getName().startsWith(WITNESSES));
+    context.setCurrentUser(user);
+    try {
+      commitReplicated(() -> database.commit());
+    } finally {
+      context.setCurrentUser(null);
+    }
+
+    assertThat(database.countType("t", false)).isEqualTo(1);
+  }
+
+  @Test
+  void aCommitUnderExplicitLocksWritesItsRecord() {
+    sql("CREATE TABLE t (id integer)");
+    database.begin();
+    database.acquireLock().type("t").lock();
+    sql("ALTER TABLE t ADD COLUMN s text");
+    sql("INSERT INTO t VALUES (1, 'x')");
+
+    commitReplicated(() -> database.commit());
+
+    assertThat(database.countType("t", false)).isEqualTo(1);
+  }
+
+  @Test
+  void theNameOfTheRecordsIsReserved() {
+    sql("CREATE TABLE t (id integer)");
+    for (final String statement : new String[] { "CREATE TABLE " + WITNESSES + " (id integer)",
+        "ALTER TABLE t RENAME TO " + WITNESSES, "CREATE VIEW " + WITNESSES + " AS SELECT 1",
+        "CREATE SEQUENCE " + WITNESSES, "CREATE TYPE " + WITNESSES + " AS ENUM ('a')" })
+      assertThatThrownBy(() -> sql(statement)).as(statement).isInstanceOf(RuntimeException.class);
+    assertThat(database.getSchema().existsType(WITNESSES)).isFalse();
   }
 
   @Test
