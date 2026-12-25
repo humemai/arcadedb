@@ -18,19 +18,22 @@
  */
 package com.arcadedb.query.postgresql.catalog;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseContext;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.exception.RecordNotFoundException;
+import com.arcadedb.query.opencypher.procedures.dbms.DbmsInfo;
 import com.arcadedb.schema.Schema;
+import com.arcadedb.security.SecurityDatabaseUser;
 
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
-import java.util.concurrent.TimeUnit;
 
 /**
  * What tells whether a commit of high availability happened, when its reply was lost (fork issue #899). Only a commit that writes and
@@ -40,42 +43,49 @@ import java.util.concurrent.TimeUnit;
  * version of the record's page that is no longer the last one. So either the record says {@code committed}, or the commit can never
  * happen any more. The states are one character each, so that an update leaves the record where it is.
  * <p>
- * The record is deleted once the outcome is settled. One that a server which stopped left behind is deleted when the language is first
- * used after a later open, once it is older than any retry of its owner.
+ * The record is deleted once the outcome is settled. One that a server left behind when it stopped is deleted by the same server, when
+ * the language is first used after the database is open again: what would have asked for it is gone. Only its owner deletes it, since
+ * another node cannot tell whether the owner has asked yet.
+ * <p>
+ * The record is written for the engine, not for the user whose transaction it tells of, so no permission of that user is asked.
  */
 public final class CommitWitnesses {
   public static final String TYPE_NAME = "_postgresql_commits";
 
   private static final String STATE     = "state";
   private static final String MADE_AT   = "madeAt";
+  private static final String NODE      = "node";
   private static final String PENDING   = "p";
   private static final String COMMITTED = "c";
   private static final String ABORTED   = "a";
   private static final Object NEW_TYPE  = new Object();
-  /** Longer than the retries of what a transaction owes go on. */
-  private static final long   LEFTOVER  = TimeUnit.DAYS.toMillis(1);
 
   private CommitWitnesses() {
   }
 
   /** Commits a pending record, in a transaction of its own. */
   public static RID pending(final Database database) {
-    synchronized (NEW_TYPE) {
-      if (!database.getSchema().existsType(TYPE_NAME))
-        database.getSchema().buildDocumentType().withName(TYPE_NAME).withTotalBuckets(1).create();
-    }
     final RID[] made = new RID[1];
-    alone(database, () -> {
-      final MutableDocument record = database.newDocument(TYPE_NAME).set(STATE, PENDING).set(MADE_AT, System.currentTimeMillis());
-      record.save();
-      made[0] = record.getIdentity();
+    asEngine(database, () -> {
+      synchronized (NEW_TYPE) {
+        if (!database.getSchema().existsType(TYPE_NAME))
+          database.getSchema().buildDocumentType().withName(TYPE_NAME).withTotalBuckets(1).create();
+      }
+      alone(database, () -> {
+        final MutableDocument record = database.newDocument(TYPE_NAME).set(STATE, PENDING).set(NODE, node(database))
+            .set(MADE_AT, System.currentTimeMillis());
+        record.save();
+        made[0] = record.getIdentity();
+      });
     });
     return made[0];
   }
 
   /** In the transaction whose commit the record tells of. */
   public static void markCommitted(final Database database, final RID witness) {
-    set(database, witness, COMMITTED);
+    // a transaction under explicit locks has not locked the file of the records
+    ((DatabaseInternal) database).getTransaction().tryExtendExplicitLock(new int[] { witness.getBucketId() });
+    asEngine(database, () -> set(database, witness, COMMITTED));
   }
 
   /**
@@ -85,40 +95,66 @@ public final class CommitWitnesses {
    */
   public static boolean hasCommitted(final Database database, final RID witness) {
     final String[] state = new String[1];
-    alone(database, () -> {
+    asEngine(database, () -> alone(database, () -> {
       state[0] = database.lookupByRID(witness, true).asDocument().getString(STATE);
       if (PENDING.equals(state[0]))
         set(database, witness, ABORTED);
-    });
+    }));
     return COMMITTED.equals(state[0]);
   }
 
   public static void delete(final Database database, final RID witness) {
-    alone(database, () -> {
+    asEngine(database, () -> alone(database, () -> {
       try {
         database.deleteRecord(database.lookupByRID(witness, true));
       } catch (final RecordNotFoundException e) {
-        // deleted as a leftover
+        // a commit of the delete whose reply was lost
       }
-    });
+    }));
   }
 
-  public static void deleteLeftovers(final Database database) {
+  /** Deletes the records that this server made before {@code openedAt}. */
+  public static void deleteLeftovers(final Database database, final long openedAt) {
     final Schema schema = database.getSchema();
     if (!schema.existsType(TYPE_NAME))
       return;
-    final long before = System.currentTimeMillis() - LEFTOVER;
-    final List<RID> old = new ArrayList<>();
-    for (final Iterator<Record> records = database.iterateType(TYPE_NAME, false); records.hasNext(); ) {
-      final Document record = records.next().asDocument();
-      if (record.getLong(MADE_AT) < before)
-        old.add(record.getIdentity());
+    final String node = node(database);
+    final List<RID> left = new ArrayList<>();
+    asEngine(database, () -> {
+      for (final Iterator<Record> records = database.iterateType(TYPE_NAME, false); records.hasNext(); ) {
+        final Document record = records.next().asDocument();
+        if (node.equals(record.getString(NODE)) && record.getLong(MADE_AT) < openedAt)
+          left.add(record.getIdentity());
+      }
+    });
+    left.forEach(witness -> delete(database, witness));
+  }
+
+  /** The name of the server, which the server binds to every database it opens. */
+  private static String node(final Database database) {
+    return ((DatabaseInternal) database).getWrappers().get(DbmsInfo.SERVER_NAME_WRAPPER) instanceof String bound ? bound
+        : database.getConfiguration().getValueAsString(GlobalConfiguration.SERVER_NAME);
+  }
+
+  private static void asEngine(final Database database, final Runnable work) {
+    final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContextIfExists(database.getDatabasePath());
+    final SecurityDatabaseUser user = context == null ? null : context.getCurrentUser();
+    if (user == null) {
+      work.run();
+      return;
     }
-    old.forEach(witness -> delete(database, witness));
+    context.setCurrentUser(null);
+    try {
+      work.run();
+    } finally {
+      context.setCurrentUser(user);
+    }
   }
 
   private static void set(final Database database, final RID witness, final String state) {
-    database.lookupByRID(witness, true).asDocument().modify().set(STATE, state).save();
+    // written at once: save() would leave the write to the commit, which asks the permissions of the user then
+    ((DatabaseInternal) database).updateRecordNoLock(database.lookupByRID(witness, true).asDocument().modify().set(STATE, state),
+        false);
   }
 
   /** In a transaction of its own, nested in the one of the caller when there is one, also where the caller used all it may nest. */

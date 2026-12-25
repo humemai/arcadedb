@@ -33,6 +33,7 @@ import com.arcadedb.query.postgresql.ast.CreateTypeStatement;
 import com.arcadedb.query.postgresql.ast.Name;
 import com.arcadedb.query.postgresql.ast.SourcePosition;
 import com.arcadedb.query.postgresql.catalog.Column;
+import com.arcadedb.query.postgresql.catalog.CommitWitnesses;
 import com.arcadedb.query.postgresql.catalog.EnumTypes;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.catalog.Sequences;
@@ -261,7 +262,8 @@ public final class EnumTypePlan {
       throw new PostgreSQLFeatureNotSupportedException("A name of three parts is not supported by the postgresql language ("
           + position + ")", "Write the name without a schema");
     final String name = written.get(written.size() - 1).value();
-    if (Sequences.TYPE_NAME.equals(name) || Views.TYPE_NAME.equals(name) || EnumTypes.TYPE_NAME.equals(name))
+    if (Sequences.TYPE_NAME.equals(name) || Views.TYPE_NAME.equals(name) || EnumTypes.TYPE_NAME.equals(name)
+        || CommitWitnesses.TYPE_NAME.equals(name))
       throw new PostgreSQLFeatureNotSupportedException("A type named " + name + ", which the language keeps its own data in, is not"
           + " supported by the postgresql language (" + position + ")", "Give the type another name");
     return name;
