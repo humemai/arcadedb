@@ -911,7 +911,7 @@ public final class SelectPlan implements QueryPlan {
     boolean mayGroupInParts() {
       return sets == null && determined.length == 0 && Arrays.stream(keys).allMatch(Evaluable::isPureKey) && specs.stream().allMatch(
           spec -> Accumulator.MERGED.contains(spec.name()) && !spec.distinct() && spec.orderKeys().length == 0 && spec.delimiter() == null
-              && (spec.argument() == null || spec.argument().isPure()) && (spec.filter() == null || spec.filter().isPure()));
+              && spec.resultType() != PgType.VECTOR && (spec.argument() == null || spec.argument().isPure()) && (spec.filter() == null || spec.filter().isPure()));
     }
 
     /** @param files where groups over the cap may be written, {@code null} for nowhere */
@@ -1078,7 +1078,7 @@ public final class SelectPlan implements QueryPlan {
               if ((sets == null ? keys.length : sets[s].length) > 0) {
                 // once a row is in a file, or rows of kept groups are, no group is added: a group is in one place
                 if (over != null || ordered.written != null || !memory.tryCharge(values,
-                    GROUP_BYTES + ACCUMULATOR_BYTES * specs.size() + (dependent == null ? 0 : BuildMemory.sizeOf(dependent)))) {
+                    GROUP_BYTES + ACCUMULATOR_BYTES * specs.size() + vectorBytes(row) + (dependent == null ? 0 : BuildMemory.sizeOf(dependent)))) {
                   if (over == null) {
                     requireFiles(memory);
                     if (!charged && ordered.written == null || splits == SplitFiles.MAX_SPLITS)
@@ -1255,6 +1255,17 @@ public final class SelectPlan implements QueryPlan {
               + " group: the primary key is NULL in these rows, so group by the column too");
     }
 
+    /** What the sums and averages of vectors take in the group that {@code row} begins, which can be most of its memory. */
+    private long vectorBytes(final Object[] row) {
+      long bytes = 0;
+      for (final AggregateSpec spec : specs)
+        if (spec.resultType() == PgType.VECTOR && (spec.name().equals("sum") || spec.name().equals("avg"))
+            && (spec.filter() == null || Boolean.TRUE.equals(spec.filter().eval(row)))
+            && spec.argument().eval(row) instanceof float[] vector)
+          bytes += 16 + 8L * vector.length;
+      return bytes;
+    }
+
     private Accumulator[] newAccumulators(final BuildMemory collected) {
       final Accumulator[] out = new Accumulator[specs.size()];
       for (int i = 0; i < out.length; i++)
@@ -1394,8 +1405,8 @@ public final class SelectPlan implements QueryPlan {
             return joined == null ? null : joined.toString();
           }
         };
-        case "sum" -> new Sum(spec.resultType());
-        case "avg" -> new Average(spec.resultType());
+        case "sum" -> spec.resultType() == PgType.VECTOR ? new VectorTotal(false) : new Sum(spec.resultType());
+        case "avg" -> spec.resultType() == PgType.VECTOR ? new VectorTotal(true) : new Average(spec.resultType());
         // NULL is an element like any other, and no row at all is NULL and not an empty list
         case "array_agg", "jsonb_agg" -> new Accumulator() {
           private final boolean json = spec.name().equals("jsonb_agg");
@@ -1566,6 +1577,49 @@ public final class SelectPlan implements QueryPlan {
     @Override
     public Object result() {
       return total;
+    }
+  }
+
+  /**
+   * {@code sum} and {@code avg} of vectors, as pgvector has them (fork issue #852): the sum adds in {@code float4} and can overflow,
+   * the average adds in {@code float8}. Its state is not merged, so the workers of a parallel scan do not group for it.
+   */
+  private static final class VectorTotal implements Accumulator {
+    private final boolean average;
+    private double[]      total;
+    private long          count;
+
+    VectorTotal(final boolean average) {
+      this.average = average;
+    }
+
+    @Override
+    public void add(final Object value) {
+      if (value == null)
+        return;
+      final float[] vector = (float[]) value;
+      if (total == null)
+        total = new double[vector.length];
+      else if (total.length != vector.length)
+        throw new PostgreSQLEvaluationException("22000", average
+            ? "expected " + total.length + " dimensions, not " + vector.length
+            : "different vector dimensions " + total.length + " and " + vector.length);
+      for (int i = 0; i < total.length; i++) {
+        total[i] = average ? total[i] + vector[i] : (float) total[i] + vector[i];
+        if (Double.isInfinite(total[i]))
+          throw new PostgreSQLEvaluationException("22003", "value out of range: overflow");
+      }
+      ++count;
+    }
+
+    @Override
+    public Object result() {
+      if (total == null)
+        return null;
+      final float[] out = new float[total.length];
+      for (int i = 0; i < out.length; i++)
+        out[i] = (float) (average ? total[i] / count : total[i]);
+      return out;
     }
   }
 

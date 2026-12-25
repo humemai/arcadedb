@@ -47,6 +47,7 @@ import com.arcadedb.query.postgresql.ast.InsertStatement;
 import com.arcadedb.query.postgresql.ast.MaintenanceStatement;
 import com.arcadedb.query.postgresql.ast.MergeStatement;
 import com.arcadedb.query.postgresql.ast.CloseStatement;
+import com.arcadedb.query.postgresql.ast.CommentStatement;
 import com.arcadedb.query.postgresql.ast.DiscardSequencesStatement;
 import com.arcadedb.query.postgresql.ast.DeclareStatement;
 import com.arcadedb.query.postgresql.ast.FetchStatement;
@@ -151,6 +152,8 @@ final class AstBuilder {
       return alterTable(command.alterTableStmt());
     if (stmt instanceof DropCommandContext command)
       return drop(command.dropStmt());
+    if (stmt instanceof CommentCommandContext command)
+      return comment(command.commentStmt());
     if (stmt instanceof TruncateCommandContext command)
       return truncateStatement(command.truncateStmt());
     if (stmt instanceof VacuumCommandContext command)
@@ -171,6 +174,16 @@ final class AstBuilder {
   }
 
   // ------------------------------------------------------------------------------------------------ TRUNCATE, VACUUM, ANALYZE
+
+  private CommentStatement comment(final CommentStmtContext context) {
+    // a column has a part more than a relation, so the plan counts them
+    final List<Name> names = new ArrayList<>();
+    names.add(name(context.object.first));
+    for (final AttrNameContext part : context.object.rest)
+      names.add(name(part));
+    return new CommentStatement(position(context.getStart()), CommentStatement.Kind.valueOf(context.kind.getText().toUpperCase(Locale.ROOT)),
+        names, context.sconst() == null ? null : string(context.sconst()));
+  }
 
   private TruncateStatement truncateStatement(final TruncateStmtContext context) {
     final List<TableReference.Table> tables = new ArrayList<>();
@@ -838,7 +851,7 @@ final class AstBuilder {
       else
         throw new IllegalStateException("An INSERT source the parser did not refuse has no tree: " + rest.source.getText());
     }
-    return new InsertStatement(position(context.getStart()), table, columns, source, onConflict(context.onConflictClause()),
+    return new InsertStatement(position(context.getStart()), table, columns, source, onConflict(context.onConflictClause(), nameOf(table)),
         returning(context.returningClause()));
   }
 
@@ -881,7 +894,7 @@ final class AstBuilder {
     return new InsertStatement.Values(position(context.getStart()), rows);
   }
 
-  private InsertStatement.OnConflict onConflict(final OnConflictClauseContext context) {
+  private InsertStatement.OnConflict onConflict(final OnConflictClauseContext context, final Name table) {
     if (context == null)
       return null;
     final List<Name> target = new ArrayList<>();
@@ -902,7 +915,7 @@ final class AstBuilder {
     final List<UpdateStatement.Assignment> assignments = new ArrayList<>();
     Expression where = null;
     if (context.action instanceof ConflictUpdateContext update) {
-      assignments.addAll(assignments(update.items));
+      assignments.addAll(assignments(update.items, table));
       if (update.condition != null)
         where = expression(update.condition);
       if (target.isEmpty() && constraint == null)
@@ -915,11 +928,15 @@ final class AstBuilder {
    * The assignments of a SET list: {@code a = v} is one, and {@code (a, b) = (x, y)} or {@code (a, b) = ROW(x, y)} is one for each
    * column, in order (fork issue #487). Every value is read from the row as it was, as with separate assignments. A list of values
    * of another length is {@code 42601}, as in PostgreSQL; a single column needs {@code ROW}. The subquery form is refused.
+   *
+   * @param target the name of the table to change in the statement: its alias, or its own name
    */
-  private List<UpdateStatement.Assignment> assignments(final List<SetClauseContext> items) {
+  private List<UpdateStatement.Assignment> assignments(final List<SetClauseContext> items, final Name target) {
     final List<UpdateStatement.Assignment> out = new ArrayList<>();
     for (final SetClauseContext item : items) {
-      if (item instanceof SetSingleContext single)
+      if (item instanceof SetSingleContext single && !single.subscripts.isEmpty())
+        assignSubscript(out, single, target);
+      else if (item instanceof SetSingleContext single)
         out.add(new UpdateStatement.Assignment(position(single.getStart()), name(single.column), writeValue(single.value)));
       else if (item instanceof SetRowContext row) {
         if (row.values.size() == 1 && row.ROW() == null)
@@ -938,9 +955,49 @@ final class AstBuilder {
     return out;
   }
 
+  /**
+   * {@code j['a'][0] = v} is {@code j = "set subscript"(t.j, v, 'a', 0)}, a function that no statement can name (fork issue #852).
+   * Several of them on one column make one assignment, each on the value of the one before it, as in PostgreSQL.
+   */
+  private void assignSubscript(final List<UpdateStatement.Assignment> out, final SetSingleContext single, final Name target) {
+    final SourcePosition at = position(single.getStart());
+    if (single.unsupportedIndirection() != null)
+      throw Diagnostics.notSupported("A field selection or a subscript", single.unsupportedIndirection().getStart());
+    final WriteValue value = writeValue(single.value);
+    if (value.isDefault())
+      throw Diagnostics.notSupported("DEFAULT for a member of a column", single.value.getStart());
+    final Name column = name(single.column);
+    Expression before = new Expression.ColumnRef(at, List.of(target), column);
+    int replaced = -1;
+    for (int i = 0; i < out.size(); i++)
+      if (out.get(i).column().value().equals(column.value()) && !out.get(i).value().isDefault()
+          && out.get(i).value().expression() instanceof Expression.FunctionCall call
+          && call.name().getFirst().value().equals(ExpressionCompiler.SET_SUBSCRIPT)) {
+        before = call;
+        replaced = i;
+      }
+    final List<Expression> arguments = new ArrayList<>(List.of(before, value.expression()));
+    for (final SubscriptContext subscript : single.subscripts) {
+      if (subscript.COLON() != null)
+        throw Diagnostics.notSupported("A slice in an assignment", subscript.getStart());
+      arguments.add(expression(subscript.index));
+    }
+    final UpdateStatement.Assignment assignment = new UpdateStatement.Assignment(at, column, new WriteValue(value.position(),
+        new Expression.FunctionCall(at, List.of(new Name(at, ExpressionCompiler.SET_SUBSCRIPT, true)), arguments, false, false)));
+    if (replaced < 0)
+      out.add(assignment);
+    else
+      out.set(replaced, assignment);
+  }
+
+  /** The name that a statement uses for the table it changes. */
+  private static Name nameOf(final TableReference.Table table) {
+    return table.alias() != null ? table.alias() : table.name().getLast();
+  }
+
   private UpdateStatement update(final UpdateStmtContext context) {
     final List<UpdateStatement.Assignment> assignments = new ArrayList<>();
-    assignments.addAll(assignments(context.items));
+    assignments.addAll(assignments(context.items, nameOf(writeTarget(context.target))));
     final List<TableReference> from = new ArrayList<>();
     for (final TableRefContext table : context.fromItems)
       from.add(tableReference(table));
@@ -989,7 +1046,7 @@ final class AstBuilder {
       final MergeStatement.Action built;
       if (action instanceof MergeUpdateContext update) {
         final List<UpdateStatement.Assignment> assignments = new ArrayList<>();
-        assignments.addAll(assignments(update.items));
+        assignments.addAll(assignments(update.items, nameOf(writeTarget(context.target))));
         built = new MergeStatement.Update(assignments);
       } else if (action instanceof MergeDeleteContext) {
         built = new MergeStatement.Delete();
@@ -1567,6 +1624,10 @@ final class AstBuilder {
     if (context instanceof LikeExprContext e)
       return new Expression.Like(position(e.getStart()), expression(e.aExpr(0)), expression(e.pattern), null,
           has(e, PostgreSQLParser.NOT), e.op.getType() == PostgreSQLParser.ILIKE);
+    if (context instanceof SimilarEscapeExprContext e)
+      return similar(e, e.SIMILAR().getSymbol(), expression(e.aExpr(0)), List.of(bExpression(e.pattern), expression(e.escape)));
+    if (context instanceof SimilarExprContext e)
+      return similar(e, e.SIMILAR().getSymbol(), expression(e.aExpr(0)), List.of(expression(e.pattern)));
     if (context instanceof QuantifiedArrayExprContext e)
       return new Expression.Quantified(position(e.op), comparison(e.op), expression(e.l), expression(e.r),
           e.quantifier.getType() == PostgreSQLParser.ALL);
@@ -1792,6 +1853,15 @@ final class AstBuilder {
       case "?&" -> BinaryOperator.JSON_EXISTS_ALL;
       default -> throw Diagnostics.notSupported("The operator " + token.getText(), token);
     };
+  }
+
+  /** {@code x SIMILAR TO p ESCAPE e} is {@code x ~ similar_to_escape(p, e)}, as PostgreSQL's grammar makes it (fork issue #852). */
+  private static Expression similar(final AExprContext context, final Token operator, final Expression operand,
+      final List<Expression> pattern) {
+    final SourcePosition at = position(operator);
+    return new Expression.BinaryOp(position(context.getStart()),
+        has(context, PostgreSQLParser.NOT) ? BinaryOperator.NOT_REGEX_MATCH : BinaryOperator.REGEX_MATCH, operand,
+        new Expression.FunctionCall(at, List.of(new Name(at, "similar_to_escape", false)), pattern, false, false));
   }
 
   /** {@code base[i]} or the slice {@code base[lower:upper]}. */

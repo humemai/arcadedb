@@ -78,6 +78,41 @@ public final class VectorDistance implements Evaluable {
     return new VectorDistance(operator, l, r);
   }
 
+  /**
+   * The functions {@code l2_distance}, {@code cosine_distance}, {@code inner_product}, and {@code l1_distance} of pgvector (fork issue
+   * #852). Unlike the operators, they are no order that an index answers, in pgvector neither.
+   */
+  static Evaluable function(final String name, final Evaluable[] args) {
+    if (args.length == 2 && args[0].type() == PgType.UNKNOWN && args[1].type() == PgType.UNKNOWN)
+      throw new PostgreSQLEvaluationException("42725", "function " + name + "(unknown, unknown) is not unique. Hint: Could not choose"
+          + " a best candidate function. You might need to add explicit type casts.");
+    final boolean vectors = args.length == 2 && (args[0].type() == PgType.VECTOR || args[1].type() == PgType.VECTOR);
+    final Evaluable left = vectors ? operand(args[0]) : null;
+    final Evaluable right = vectors ? operand(args[1]) : null;
+    if (left == null || right == null)
+      throw PostgreSQLEvaluationException.noFunction(name, args);
+    return new Evaluable.Node(PgType.FLOAT8, row -> {
+      final float[] a = (float[]) left.eval(row);
+      final float[] b = a == null ? null : (float[]) right.eval(row);
+      if (b == null)
+        return null;
+      checkDimensions(a, b);
+      return switch (name) {
+        case "l2_distance" -> l2(a, b);
+        case "cosine_distance" -> cosine(a, b);
+        case "inner_product" -> dot(a, b);
+        default -> l1(a, b);
+      };
+    }, left, right);
+  }
+
+  private static double l1(final float[] a, final float[] b) {
+    double sum = 0;
+    for (int i = 0; i < a.length; i++)
+      sum += Math.abs((double) a[i] - (double) b[i]);
+    return sum;
+  }
+
   /** The operand as a vector, {@code null} when it cannot be one. */
   private static Evaluable operand(final Evaluable operand) {
     final PgType type = operand.type();

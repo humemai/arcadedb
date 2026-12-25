@@ -71,6 +71,7 @@ stmt
   | alterTableStmt SEMI?   # alterTableCommand
   | dropStmt SEMI?         # dropCommand
   | truncateStmt SEMI?     # truncateCommand
+  | commentStmt SEMI?      # commentCommand
   | vacuumStmt SEMI?       # vacuumCommand
   | analyzeStmt SEMI?      # analyzeCommand
   | declareStmt SEMI?      # declareCommand
@@ -107,7 +108,7 @@ unsupportedExplainOption
 // the first words of every other statement of PostgreSQL (WITH, VALUES, TABLE and a parenthesised query start a selectStmt)
 unsupportedStatement
   // ALTER of anything but a table, which alterTableStmt reads
-  : ALTER ~TABLE | CALL | CHECKPOINT | CLUSTER | COMMENT | COPY
+  : ALTER ~TABLE | CALL | CHECKPOINT | CLUSTER | COMMENT ON ~(TABLE | COLUMN | VIEW | INDEX) | COPY
   // CREATE of anything but a table, an index or an extension, which createTableStmt, createIndexStmt and createExtensionStmt
   // read
   | CREATE ~(TABLE | TEMP | TEMPORARY | UNLOGGED | LOCAL | GLOBAL | INDEX | UNIQUE | EXTENSION | VIEW | OR | TYPE | SEQUENCE)
@@ -181,6 +182,11 @@ closeStmt
 // ============================================================================
 // TRUNCATE (TruncateStmt of gram.y), VACUUM and ANALYZE (VacuumStmt and AnalyzeStmt), fork issue #386
 // ============================================================================
+
+// CommentStmt of gram.y for what the language keeps a comment of (fork issue #852)
+commentStmt
+  : COMMENT ON kind=(TABLE | COLUMN | VIEW | INDEX) object=qualifiedName IS (sconst | NULL)
+  ;
 
 truncateStmt
   : TRUNCATE TABLE? tables+=relationExpr (COMMA tables+=relationExpr)* (identity=(RESTART | CONTINUE) IDENTITY)?
@@ -631,7 +637,8 @@ updateTarget
   ;
 
 setClause
-  : column=colId unsupportedIndirection? EQ value=writeValue   # setSingle
+  // j['k'] = v sets a member of a jsonb column (fork issue #852)
+  : column=colId subscripts+=subscript* unsupportedIndirection? EQ value=writeValue   # setSingle
   // (a, b) = (v1, v2) and (a, b) = ROW(v1, v2): one assignment for each column (fork issue #487); the subquery form is refused below
   | LPAREN columns+=colId (COMMA columns+=colId)* RPAREN EQ ROW? LPAREN values+=writeValue (COMMA values+=writeValue)* RPAREN   # setRow
   | unsupportedMultiAssign skipRest                            # setMultiple
@@ -1034,8 +1041,8 @@ aExpr
   | aExpr NOT? op=(LIKE | ILIKE) quant=(ANY | ALL | SOME) LPAREN pattern=aExpr RPAREN   # likeQuantifiedExpr
   | aExpr NOT? op=(LIKE | ILIKE) pattern=bExpr ESCAPE escape=aExpr           # likeEscapeExpr
   | aExpr NOT? op=(LIKE | ILIKE) pattern=aExpr                                # likeExpr
-  | l=aExpr unsupportedPatternOperator pattern=aExpr ESCAPE escape=aExpr    # unsupportedPatternEscapeExpr
-  | l=aExpr unsupportedPatternOperator r=aExpr                                # unsupportedPatternExpr
+  | aExpr NOT? SIMILAR TO pattern=bExpr ESCAPE escape=aExpr                   # similarEscapeExpr
+  | aExpr NOT? SIMILAR TO pattern=aExpr                                       # similarExpr
   | l=aExpr op=(LT | GT | EQ | LE | GE | NE) quantifier=(ANY | SOME | ALL) LPAREN selectStmt RPAREN   # quantifiedSubqueryExpr
   | l=aExpr op=(LT | GT | EQ | LE | GE | NE) quantifier=(ANY | SOME | ALL) LPAREN r=aExpr RPAREN      # quantifiedArrayExpr
   | aExpr unsupportedQuantifiedComparison                                     # unsupportedQuantifiedExpr
@@ -1074,10 +1081,6 @@ unsupportedInSubquery
 
 unsupportedSymmetric
   : SYMMETRIC
-  ;
-
-unsupportedPatternOperator
-  : NOT? SIMILAR TO
   ;
 
 unsupportedQuantifiedComparison

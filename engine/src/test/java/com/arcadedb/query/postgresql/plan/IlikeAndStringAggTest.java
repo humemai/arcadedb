@@ -106,7 +106,6 @@ class IlikeAndStringAggTest extends TestHelper {
   void ilikeOnANonTextOperandIsRefusedAsPostgreSqlDoes() {
     assertState("SELECT pid FROM person WHERE pid ILIKE '1%'", "42883");
     assertState("SELECT pid FROM person WHERE pid NOT ILIKE '1%'", "42883");
-    assertState("SELECT name FROM person WHERE name SIMILAR TO 'A%'", "0A000");
   }
 
   @Test

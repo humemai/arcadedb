@@ -76,7 +76,8 @@ final class FunctionSource implements RelationSource, LateralRows {
           "table \"" + relation + "\" has " + names.size() + " columns available but " + given.size() + " columns specified");
     final List<Field> fields = new ArrayList<>();
     for (int i = 0; i < names.size(); i++)
-      fields.add(new Field(relation, i < given.size() ? given.get(i).value() : names.get(i), types.get(i), typeNames.get(i)));
+      fields.add(new Field(relation, i < given.size() ? given.get(i).value() : names.get(i), types.get(i), typeNames.get(i), false,
+          true, RecordIds.NONE, null, 0, null, names.size() == 1));
     return new FunctionSource(function, reference.ordinality(), fields,
         "FUNCTION SCAN " + name + (relation.equals(name) ? "" : " AS " + relation));
   }

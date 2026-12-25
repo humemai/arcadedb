@@ -28,6 +28,7 @@ import com.arcadedb.query.postgresql.SessionSettings;
 import com.arcadedb.query.postgresql.SessionTimeZone;
 import com.arcadedb.query.postgresql.ast.Expression;
 import com.arcadedb.query.postgresql.PostgreSQLReferenceException;
+import com.arcadedb.query.postgresql.PostgreSQLUndefinedDatabaseException;
 import com.arcadedb.query.postgresql.ast.Name;
 import com.arcadedb.query.postgresql.ast.SelectItem;
 import com.arcadedb.query.postgresql.ast.SelectStatement;
@@ -38,6 +39,7 @@ import com.arcadedb.query.postgresql.ast.TableReference;
 import com.arcadedb.query.postgresql.ast.WithStatement;
 import com.arcadedb.query.postgresql.ast.TypeName;
 import com.arcadedb.query.postgresql.catalog.EnumTypes;
+import com.arcadedb.query.postgresql.catalog.RelationSizes;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.serializer.json.JSONObject;
 
@@ -3280,6 +3282,55 @@ public final class ExpressionCompiler {
     });
   }
 
+  /** The function that the assignment of a member, {@code SET j['k'] = v}, stands for: the column, the value, and the subscripts. */
+  public static final String SET_SUBSCRIPT = "set subscript";
+
+  private Evaluable setSubscript(final Expression.FunctionCall call, final Evaluable[] args) {
+    // a statement can write the name in quotes
+    if (args.length < 3)
+      throw PostgreSQLEvaluationException.noFunction(SET_SUBSCRIPT, args);
+    final Evaluable target = args[0];
+    if (target.type() == PgType.ARRAY)
+      throw new PostgreSQLFeatureNotSupportedException("The assignment of one element of an array is not supported by the postgresql"
+          + " language (" + call.position() + ")", "Write the whole array, as in SET a = ARRAY[1, 2] or SET a = array_replace(a, 1, 2)");
+    if (target.type() != PgType.JSONB)
+      throw new PostgreSQLEvaluationException("42804",
+          "cannot subscript type " + target.type().displayName() + " because it does not support subscripting");
+    final Evaluable value = implicit(args[1], PgType.JSONB);
+    if (value == null) {
+      Expression column = call;
+      while (column instanceof Expression.FunctionCall inner)
+        column = inner.args().getFirst();
+      if (!(column instanceof Expression.ColumnRef))
+        throw PostgreSQLEvaluationException.noFunction(SET_SUBSCRIPT, args);
+      throw new PostgreSQLEvaluationException("42804", "subscripted assignment to \"" + ((Expression.ColumnRef) column).column().value()
+          + "\" requires type jsonb but expression is of type " + args[1].type().displayName()
+          + ". Hint: You will need to rewrite or cast the expression.");
+    }
+    final Evaluable[] steps = new Evaluable[args.length - 2];
+    for (int i = 0; i < steps.length; i++) {
+      final PgType type = args[i + 2].type();
+      steps[i] = type == PgType.INT2 || type == PgType.INT4 ? args[i + 2] : implicit(args[i + 2], PgType.TEXT);
+      if (steps[i] == null || type.isNumber() && steps[i] != args[i + 2])
+        throw new PostgreSQLEvaluationException("42804", "subscript type " + type.displayName()
+            + " is not supported. Hint: jsonb subscript must be coercible to either integer or text.");
+    }
+    final boolean integer = steps[0].type().isInteger();
+    final Evaluable[] inputs = Arrays.copyOf(args, args.length);
+    inputs[1] = value;
+    System.arraycopy(steps, 0, inputs, 2, steps.length);
+    return new Evaluable.Node(PgType.JSONB, row -> {
+      final List<String> path = new ArrayList<>(steps.length);
+      for (final Evaluable step : steps) {
+        final Object at = step.eval(row);
+        if (at == null)
+          throw new PostgreSQLEvaluationException("22004", "jsonb subscript in assignment must not be null");
+        path.add(at.toString());
+      }
+      return Jsonb.wrap(Jsonb.assign(target.eval(row), integer, path, value.eval(row)));
+    }, inputs);
+  }
+
   /** {@link #strictCall} with a type name that says more than the type: an array of text is {@code _text}. */
   private static Evaluable strictCall(final PgType type, final String typeName, final Evaluable[] arguments,
       final Function<Object[], Object> function) {
@@ -3447,6 +3498,41 @@ public final class ExpressionCompiler {
     });
   }
 
+  /** The size of a relation or of the database in bytes, and a size as a text (fork issue #852). */
+  private Evaluable sizeFunction(final String name, final Evaluable[] args) {
+    if ("pg_size_pretty".equals(name)) {
+      // of bigint and of numeric: PostgreSQL does not choose between them for an integer or a literal
+      if (args.length == 1 && (args[0].type() == PgType.UNKNOWN || args[0].type() == PgType.INT2 || args[0].type() == PgType.INT4))
+        throw new PostgreSQLEvaluationException("42725", "function pg_size_pretty(" + args[0].type().displayName() + ") is not unique."
+            + " Hint: Could not choose a best candidate function. You might need to add explicit type casts.");
+      final Evaluable[] a = arguments(name, args, PgType.NUMERIC);
+      return strictCall(PgType.TEXT, a, v -> RelationSizes.pretty((BigDecimal) v[0]));
+    }
+    final RelationalCatalog catalog = scope.catalog();
+    if (catalog == null || catalog.database() == null)
+      throw PostgreSQLEvaluationException.unsupported("The function " + name + " in this place is not supported");
+    final boolean fork = "pg_relation_size".equals(name) && args.length == 2;
+    // a text is a regclass here, as in PostgreSQL
+    final Evaluable[] a = fork ? arguments(name, args, PgType.TEXT, PgType.TEXT) : arguments(name, args, PgType.TEXT);
+    // it reads the files each time, so it is never folded into a constant: no input is declared
+    return new Evaluable.Node(PgType.INT8, row -> {
+      final String written = (String) a[0].eval(row);
+      final String part = fork ? (String) a[1].eval(row) : "main";
+      if (written == null || part == null)
+        return null;
+      if ("pg_database_size".equals(name)) {
+        if (!written.equals(SessionIdentity.database()))
+          throw new PostgreSQLUndefinedDatabaseException(written, SessionIdentity.database());
+        return RelationSizes.ofDatabase(catalog.database());
+      }
+      if (!List.of("main", "fsm", "vm", "init").contains(part))
+        throw new PostgreSQLEvaluationException("22023", "invalid fork name. Hint: Valid fork names are \"main\", \"fsm\", \"vm\", and"
+            + " \"init\".");
+      final long size = RegClass.size(catalog, name, written);
+      return "main".equals(part) ? size : 0L;
+    });
+  }
+
   /** The arguments converted to the given types, one each; a call with other arguments is no function of the language. */
   private static Evaluable[] arguments(final String name, final Evaluable[] arguments, final PgType... types) {
     if (arguments.length != types.length)
@@ -3588,6 +3674,32 @@ public final class ExpressionCompiler {
     case "upper": {
       final Evaluable[] a = arguments(name, args, text);
       return strictCall(text, a, v -> Text.upper((String) v[0]));
+    }
+    case "similar_to_escape": {
+      final Evaluable[] a = args.length == 2 ? arguments(name, args, text, text) : arguments(name, args, text);
+      return strictCall(text, a, v -> Text.similarToRegex((String) v[0], v.length == 2 ? (String) v[1] : "\\"));
+    }
+    case "l2_distance", "cosine_distance", "inner_product", "l1_distance":
+      return VectorDistance.function(name, args);
+    case SET_SUBSCRIPT:
+      return setSubscript(call, args);
+    case "pg_relation_size", "pg_table_size", "pg_indexes_size", "pg_total_relation_size", "pg_database_size", "pg_size_pretty":
+      return sizeFunction(name, args);
+    case "obj_description", "col_description": {
+      // the comment on a relation, or on the column with a number (fork issue #852)
+      final boolean column = name.startsWith("col");
+      final RelationalCatalog catalog = scope.catalog();
+      if (catalog == null || catalog.database() == null || args.length != 2 && (column || args.length != 1)
+          || !"regclass".equals(args[0].typeName()))
+        throw PostgreSQLEvaluationException.noFunction(name, args);
+      final Evaluable second = args.length == 1 ? new Evaluable.Constant(text, "pg_class")
+          : require(args[1], column ? int4 : text, name, args);
+      return new Evaluable.Node(text, row -> {
+        final Object relation = args[0].eval(row);
+        final Object of = second.eval(row);
+        return relation == null || of == null || !column && !"pg_class".equals(of) ? null
+            : RegClass.comment(catalog, (String) relation, column ? ((Number) of).intValue() : null);
+      });
     }
     case "initcap": {
       final Evaluable[] a = arguments(name, args, text);
@@ -4021,6 +4133,24 @@ public final class ExpressionCompiler {
     case "jsonb_path_match_opr":
     case "jsonb_set":
       return jsonbFunction(name, args);
+    case "json_extract_path":
+    case "json_extract_path_text": {
+      if (args.length < 2)
+        throw PostgreSQLEvaluationException.noFunction(name, types(args));
+      final Evaluable[] a = new Evaluable[args.length];
+      a[0] = require(args[0], PgType.JSON, name, args);
+      for (int i = 1; i < a.length; i++)
+        a[i] = require(args[i], PgType.TEXT, name, args);
+      final boolean asText = name.endsWith("_text");
+      return strictCall(asText ? PgType.TEXT : PgType.JSON, a, v -> {
+        final String found = Json.path(((Json.Value) v[0]).text(), Arrays.asList(v).subList(1, v.length));
+        if (found == null)
+          return null;
+        // a string is its characters and null is NULL; any other member is the text that the value has there
+        return !asText ? new Json.Value(found) : found.charAt(0) == '"' || found.equals("null") ?
+            Jsonb.asText(ValueInput.parseJson(found)) : found;
+      });
+    }
     case "json_build_object":
     case "json_build_array":
       return jsonBuild(name, args);

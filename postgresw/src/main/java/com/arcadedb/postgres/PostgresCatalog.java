@@ -30,8 +30,11 @@ import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.query.postgresql.plan.CheckClause;
 import com.arcadedb.query.postgresql.PostgreSQLQueryEngine;
+import com.arcadedb.query.postgresql.PostgreSQLUndefinedDatabaseException;
+import com.arcadedb.query.postgresql.catalog.Comments;
 import com.arcadedb.query.postgresql.catalog.EnumTypes;
 import com.arcadedb.query.postgresql.catalog.Views;
+import com.arcadedb.query.postgresql.catalog.RelationSizes;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.postgresql.catalog.Table;
@@ -54,6 +57,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
+import java.math.BigDecimal;
 import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -1712,7 +1716,8 @@ public class PostgresCatalog {
         return false;
       else {
         modelled = true;
-        joined |= JOINED_RELATIONS.contains(entry.relation);
+        // the comments are rows of their own, which the ON condition of a join tells apart (fork issue #852)
+        joined |= JOINED_RELATIONS.contains(entry.relation) || relational && "pg_description".equals(entry.relation);
       }
     }
     if (!joined)
@@ -2644,6 +2649,33 @@ public class PostgresCatalog {
       return indexedTypes.contains(typeName);
     }
 
+    /** {@code obj_description(oid [, 'pg_class'])} and {@code col_description(oid, number)} (fork issue #852). */
+    Object comment(final String function, final List<Object> arguments) {
+      if (arguments.isEmpty() || arguments.contains(PostgresCatalogExpression.UNKNOWN))
+        return PostgresCatalogExpression.UNKNOWN;
+      if (!(arguments.get(0) instanceof Number oid) || arguments.size() == 2 && arguments.get(1) == null)
+        return null;
+      final PostgresCatalogIndexes.Info index = indexWithOid(oid.intValue());
+      final String name = index == null ? relationNamed(oid.intValue()) : null;
+      final Table table = name == null ? null : tableOf(name);
+      if ("col_description".equals(function)) {
+        if (arguments.size() != 2 || table == null || !(arguments.get(1) instanceof Number number) || number.intValue() < 1
+            || number.intValue() > table.listedColumns().size())
+          return null;
+        return Comments.ofColumn(table, table.listedColumns().get(number.intValue() - 1));
+      }
+      if (arguments.size() == 2 && !"pg_class".equals(arguments.get(1)))
+        return null;
+      if (index != null)
+        return index.hasConstraint() ? null : Comments.ofIndex(index.type(), index.name());
+      if (table != null)
+        return Comments.ofTable(table.documentType());
+      for (final Views view : Views.all(database))
+        if (oidOf(view.name()) == oid.intValue())
+          return Comments.ofView(database, view.name());
+      return null;
+    }
+
     PostgresCatalogIndexes.Info indexWithOid(final int oid) {
       indexes();
       return indexesByOid.get(oid);
@@ -2794,6 +2826,8 @@ public class PostgresCatalog {
           namesByOid.putIfAbsent(oidOf(type.getName()), type.getName());
         for (final Sequence sequence : sequences())
           namesByOid.putIfAbsent(sequence.oid(), sequence.name());
+        for (final Views view : relationalViews(this))
+          namesByOid.putIfAbsent(oidOf(view.name()), view.name());
       }
       return namesByOid.get(oid);
     }
@@ -3348,6 +3382,7 @@ public class PostgresCatalog {
   private static List<Map<String, Object>> buildJoinRows(final String relation, final Context context) {
     return switch (relation) {
       case "pg_range" -> List.of();
+      case "pg_description" -> descriptionRows(context);
       case "pg_enum" -> enumRows(context);
       case "pg_index" -> indexRows(context);
       case "pg_indexes" -> indexListRows(context);
@@ -3362,6 +3397,30 @@ public class PostgresCatalog {
       case "pg_settings" -> settingRows(context);
       default -> familyRows(relation, context);
     };
+  }
+
+  /** {@code pg_description}: the comments on the tables, their columns and indexes, and the views (fork issue #852). */
+  private static List<Map<String, Object>> descriptionRows(final Context context) {
+    final List<Map<String, Object>> rows = new ArrayList<>();
+    for (final Table table : context.tables().values()) {
+      final int oid = oidOf(table.name());
+      describe(rows, oid, 0, Comments.ofTable(table.documentType()));
+      int number = 0;
+      for (final com.arcadedb.query.postgresql.catalog.Column column : table.listedColumns())
+        describe(rows, oid, ++number, Comments.ofColumn(table, column));
+    }
+    if (context.relational)
+      for (final PostgresCatalogIndexes.Info index : context.indexes())
+        if (!index.hasConstraint())
+          describe(rows, index.oid(), 0, Comments.ofIndex(index.type(), index.name()));
+    for (final Views view : relationalViews(context))
+      describe(rows, oidOf(view.name()), 0, Comments.ofView(context.database(), view.name()));
+    return rows;
+  }
+
+  private static void describe(final List<Map<String, Object>> rows, final int oid, final int number, final String comment) {
+    if (comment != null)
+      rows.add(completeMap("pg_description", "objoid", oid, "classoid", PG_CLASS_RELATION_OID, "objsubid", number, "description", comment));
   }
 
   /** {@code pg_tablespace}: the two tablespaces of every PostgreSQL, owned by the bootstrap superuser. */
@@ -5141,15 +5200,30 @@ public class PostgresCatalog {
             PostgresCatalogExpression.UNKNOWN : arguments.get(0) == null ? null :
             PostgresCatalogIndexes.quoteIdentifier(PostgresCatalogExpression.asString(arguments.get(0)));
         case "array_to_string" -> arrayToString(arguments);
-        // Comments, defaults and ACLs have no ArcadeDB equivalent, and NULL is what PostgreSQL answers for an
-        // object that has none.
-        case "obj_description", "col_description", "shobj_description" -> null;
+        // NULL is what PostgreSQL answers for an object with no comment. Only the language keeps comments (fork issue #852).
+        case "shobj_description" -> null;
+        case "obj_description", "col_description" -> context.relational ? context.comment(name, arguments) : null;
         // Nothing is partitioned here, so no relation has a partition key. The size of a relation and the scan count of an index are
         // statistics that this server does not keep per relation: NULL, which says "not known", and not a made-up number (a client
         // that reads a size reads NULL as none: DBeaver asks for both of every table and index, fork issue #141).
         case "pg_get_partkeydef" -> arguments.size() != 1 || arguments.get(0) == PostgresCatalogExpression.UNKNOWN ?
             PostgresCatalogExpression.UNKNOWN : null;
-        case "pg_relation_size", "pg_total_relation_size", "pg_table_size", "pg_indexes_size", "pg_stat_get_numscans" ->
+        // The language answers the bytes of the files (fork issue #852); any other statement still reads NULL
+        case "pg_relation_size", "pg_total_relation_size", "pg_table_size", "pg_indexes_size" ->
+            arguments.isEmpty() || arguments.size() > 2 || arguments.get(0) == PostgresCatalogExpression.UNKNOWN ?
+                PostgresCatalogExpression.UNKNOWN : context.relational ? relationSize(name, arguments) : null;
+        case "pg_database_size" -> {
+          if (!context.relational || arguments.size() != 1 || arguments.get(0) == PostgresCatalogExpression.UNKNOWN)
+            yield PostgresCatalogExpression.UNKNOWN;
+          // a number is the OID of the one row of pg_database
+          if (arguments.get(0) instanceof String asked && !asked.equals(context.catalog()))
+            throw new PostgreSQLUndefinedDatabaseException(asked, context.catalog());
+          yield arguments.get(0) == null ? null : RelationSizes.ofDatabase(context.database());
+        }
+        case "pg_size_pretty" -> !context.relational || arguments.size() != 1
+            || arguments.get(0) != null && !(arguments.get(0) instanceof Number) ? PostgresCatalogExpression.UNKNOWN
+            : arguments.get(0) == null ? null : RelationSizes.pretty(new BigDecimal(arguments.get(0).toString()));
+        case "pg_stat_get_numscans" ->
             arguments.isEmpty() || arguments.size() > 2 || arguments.get(0) == PostgresCatalogExpression.UNKNOWN ?
                 PostgresCatalogExpression.UNKNOWN : null;
         // The query of a materialized view (issue #10691), which psql's \d+ prints under the view's columns
@@ -5211,6 +5285,22 @@ public class PostgresCatalog {
       if (PostgresCatalogExpression.truth(arguments.get(0)) && !schemas.contains(PG_CATALOG_SCHEMA))
         schemas.addFirst(PG_CATALOG_SCHEMA);
       return schemas;
+    }
+
+    /** What a size function answers for the relation with an OID or a name (fork issue #852). */
+    private Object relationSize(final String function, final List<Object> arguments) {
+      if (!((arguments.get(0) instanceof Number ? arguments.get(0) : regClass(arguments.subList(0, 1), context, true)) instanceof Number oid))
+        return null;
+      if (arguments.size() == 2 && !"main".equals(arguments.get(1)))
+        return arguments.get(1) == null ? null : 0L;
+      final PostgresCatalogIndexes.Info index = context.indexWithOid(oid.intValue());
+      if (index != null)
+        return RelationSizes.ofIndex(context.database(), function,
+            index.virtual() ? null : index.type().getPolymorphicIndexByProperties(index.columns()));
+      final String name = context.relationNamed(oid.intValue());
+      final DocumentType type = name == null ? null : context.typeNamed(name);
+      // no relation has the OID: NULL, as in PostgreSQL. A view and a sequence take no file here
+      return type != null ? (Object) RelationSizes.ofTable(context.database(), function, type) : name == null ? null : 0L;
     }
 
     /**
@@ -5421,6 +5511,9 @@ public class PostgresCatalog {
         for (final Sequence sequence : context.sequences())
           if (quoted ? sequence.name().equals(name) : sequence.name().equalsIgnoreCase(name))
             return sequence.oid();
+        for (final Views view : relationalViews(context))
+          if (quoted ? view.name().equals(name) : view.name().equalsIgnoreCase(name))
+            return oidOf(view.name());
       }
       // a relation of PostgreSQL's own catalog that this one gives no OID
       final boolean ofPostgreSQL = qualified.startsWith("information_schema.") ? RELATIONS.containsKey(qualified)

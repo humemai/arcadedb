@@ -255,8 +255,6 @@ final class Diagnostics {
   private static String hintOfWords(final String what) {
     if (what.startsWith("NATURAL"))
       return "Write JOIN ... ON, or JOIN ... USING (columns)";
-    if (what.endsWith("SIMILAR TO"))
-      return "Use LIKE or ILIKE";
     if ("A subquery".equals(what) || "A parenthesised query".equals(what))
       return "Name the query in a WITH clause and read it by that name";
     return switch (what.split(" ")[0]) {

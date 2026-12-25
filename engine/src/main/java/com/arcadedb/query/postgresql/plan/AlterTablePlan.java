@@ -39,6 +39,7 @@ import com.arcadedb.query.postgresql.ast.SelectStatement;
 import com.arcadedb.query.postgresql.ast.SourcePosition;
 import com.arcadedb.query.postgresql.catalog.Column;
 import com.arcadedb.query.postgresql.catalog.ColumnType;
+import com.arcadedb.query.postgresql.catalog.Comments;
 import com.arcadedb.query.postgresql.catalog.DeclaredIndexes;
 import com.arcadedb.query.postgresql.catalog.EdgeEndpoints;
 import com.arcadedb.query.postgresql.catalog.Identifier;
@@ -549,6 +550,7 @@ public final class AlterTablePlan {
       final Property made = declarations.createProperty(database.getSchema().getType(typeName), spec);
       undo.push(() -> database.getSchema().getType(typeName).dropProperty(property));
       made.setCustomValue(Sequences.OWNED_KEY, each.before().custom().get(Sequences.OWNED_KEY));
+      Comments.setColumn(made, Comments.ofProperty(each.before().custom()));
       final String counter = Sequences.keyOf(each.before().defaultDefinition());
       if (counter != null) {
         made.setDefaultValue(each.before().defaultDefinition());

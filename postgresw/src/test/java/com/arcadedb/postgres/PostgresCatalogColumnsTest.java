@@ -779,7 +779,7 @@ class PostgresCatalogColumnsTest {
       notChecked("pg_range.rngcanonical", "a regproc, read as a name");
       notChecked("pg_range.rngsubdiff", "a regproc, read as a name");
       notChecked("pg_index.indclass", "pg_opclass is not modelled: the operator classes have no equivalent here");
-      notChecked("pg_description.classoid", "the catalog of the object described, and pg_description has no row");
+      notChecked("pg_description.classoid", "the catalog of the object described, and no object of this test has a comment");
       notChecked("pg_shdescription.classoid", "the catalog of the object described, and pg_shdescription has no row");
       notChecked("pg_depend.classid",
           "the OID of a system catalog (pg_class, pg_constraint, pg_type, pg_rewrite), which pg_class does not list as a row");
