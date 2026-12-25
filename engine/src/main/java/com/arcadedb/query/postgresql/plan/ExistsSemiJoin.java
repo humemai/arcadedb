@@ -23,6 +23,7 @@ import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.SemiJoin;
 import com.arcadedb.query.postgresql.eval.TemporaryFiles;
 import com.arcadedb.query.postgresql.plan.join.BuildMemory;
+import com.arcadedb.query.postgresql.plan.join.RowSize;
 import com.arcadedb.query.postgresql.plan.join.SplitFiles;
 
 import java.util.ArrayDeque;
@@ -37,6 +38,7 @@ import java.util.NoSuchElementException;
 import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 /**
  * A correlated {@code EXISTS} or {@code NOT EXISTS} with at least one key equality: a row of the query around it passes when a row
@@ -78,6 +80,8 @@ final class ExistsSemiJoin implements SemiJoin {
     private final int                                leaves;
     /** Whether rows whose columns are equal are tested the same way, so that one of them is enough. */
     private final boolean                            exact;
+    /** How the memory of the rows of the subquery is counted. */
+    private final RowSize                            size;
     private final long                               capBytes;
     private final TemporaryFiles                     files;
     /** The rows by key, while they fit in memory; {@code null} before the first read and after a reset. */
@@ -96,6 +100,7 @@ final class ExistsSemiJoin implements SemiJoin {
         final Evaluable[] outerLeaves, final List<PgType> leafTypes, final boolean repeatable, final long capBytes,
         final TemporaryFiles files) {
       this.rows = rows;
+      this.size = RowSize.of(rows.plan().outputTypes());
       this.outerKeys = outerKeys;
       this.outerToCommon = outerToCommon;
       this.innerToCommon = innerToCommon;
@@ -177,7 +182,7 @@ final class ExistsSemiJoin implements SemiJoin {
       Bucket bucket = kept.get(key);
       if (bucket != null && (test == null || exact && bucket.holds(row, innerToCommon.size())))
         return true;
-      if (!memory.tryCharge(row, 0))
+      if (!memory.tryChargeBytes(size.of(row)))
         return false;
       if (bucket == null) {
         bucket = new Bucket();
@@ -331,8 +336,8 @@ final class ExistsSemiJoin implements SemiJoin {
   }
 
   @Override
-  public Iterator<Object[]> filter(final Iterator<Object[]> rows) {
-    return new Step(rows);
+  public Iterator<Object[]> filter(final Iterator<Object[]> rows, final Supplier<List<PgType>> types) {
+    return new Step(rows, types);
   }
 
   /**
@@ -340,6 +345,8 @@ final class ExistsSemiJoin implements SemiJoin {
    * the outer rows to files too, and then tests one pair of files after the other.
    */
   private final class Step implements Iterator<Object[]> {
+    /** The types of the columns of an outer row. */
+    private final Supplier<List<PgType>> types;
     /** The rows that are being tested or written: the outer rows first, then those of a pair that is split again. */
     private Iterator<Object[]> routed;
     /** The files of the subquery and of the rows of {@code routed}, {@code null} while the subquery's rows are in memory. */
@@ -354,7 +361,8 @@ final class ExistsSemiJoin implements SemiJoin {
     private Map<List<Object>, Bucket> matched;
     private Object[]                  next;
 
-    Step(final Iterator<Object[]> rows) {
+    Step(final Iterator<Object[]> rows, final Supplier<List<PgType>> types) {
+      this.types = types;
       routed = rows;
     }
 
@@ -422,7 +430,7 @@ final class ExistsSemiJoin implements SemiJoin {
 
     /** Reads the rows after this one into memory and, when these are all, the rows of the subquery that have a key of theirs. */
     private void readAhead(final Object[] row) {
-      final RowsAhead ahead = RowsAhead.read(row, routed, subquery.narrowing.rows(), subquery.memory());
+      final RowsAhead ahead = RowsAhead.read(row, routed, subquery.narrowing.rows(), subquery.memory(), RowSize.of(types.get()));
       routed = ahead.rest();
       if (ahead.all() == null)
         return;

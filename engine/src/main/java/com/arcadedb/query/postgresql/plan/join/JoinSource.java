@@ -406,6 +406,11 @@ public final class JoinSource implements RelationSource {
     }
 
     @Override
+    protected RowSize sizeOfMade(final RowSize input) {
+      return RowSize.of(types());
+    }
+
+    @Override
     public boolean isPure() {
       return next.isPure() && merges.stream().allMatch(merge -> merge.left().isPure() && merge.right().isPure());
     }
@@ -471,6 +476,11 @@ public final class JoinSource implements RelationSource {
     }
 
     @Override
+    protected RowSize sizeOfMade(final RowSize input) {
+      return sizeOfPair();
+    }
+
+    @Override
     public boolean isPure() {
       return isPureProbe(probesLeft) && next.isPure();
     }
@@ -500,9 +510,10 @@ public final class JoinSource implements RelationSource {
   private Iterator<Object[]> nestedLoop(final BuildMemory memory, final List<JoinKeys> wanted) {
     final List<Object[]> rows = new ArrayList<>();
     final Iterator<Object[]> input = right.open(wantedOf(wanted, false));
+    final RowSize size = sizeOfSide(false);
     while (input.hasNext()) {
       final Object[] row = input.next();
-      memory.charge(row);
+      memory.chargeBytes(size.of(row));
       rows.add(row);
     }
     final Iterator<Object[]> outer = left.open(wantedOf(wanted, true));
@@ -599,9 +610,10 @@ public final class JoinSource implements RelationSource {
   /** Reads a build side that the join preserves; the row that does not fit the cap, or {@code null} when all fit. */
   private Object[] buildTracked(final Iterator<Object[]> input, final BuildMemory memory, final Map<Object, List<Tracked>> table,
       final List<Tracked> all) {
+    final RowSize size = sizeOfSide(buildLeft);
     while (input.hasNext()) {
       final Object[] row = input.next();
-      if (!memory.tryCharge(row, TRACKED_BYTES))
+      if (!memory.tryChargeBytes(size.of(row) + TRACKED_BYTES))
         return row;
       final Tracked tracked = new Tracked(row, all.size());
       all.add(tracked);
@@ -647,6 +659,11 @@ public final class JoinSource implements RelationSource {
         }
       if (!found && keepsProbed)
         out.accept(buildLeft ? padLeft(row) : pad(row));
+    }
+
+    @Override
+    protected RowSize sizeOfMade(final RowSize input) {
+      return sizeOfPair();
     }
 
     @Override
@@ -811,12 +828,13 @@ public final class JoinSource implements RelationSource {
 
     /** Reads the rows; gives the one that does not fit the cap, or {@code null} when all fit. */
     private Object[] read(final Iterator<Object[]> input, final BuildMemory memory) {
+      final RowSize size = sizeOfSide(leftSide);
       while (input.hasNext()) {
         final Object[] row = input.next();
         final Object key = slots == null ? keyOf(row, leftSide) : null;
         if (slots == null ? key == null : hasNull(row))
           continue;
-        if (!memory.tryCharge(row, 0))
+        if (!memory.tryChargeBytes(size.of(row)))
           return row;
         rows.add(row);
         if (slots == null)
@@ -929,7 +947,8 @@ public final class JoinSource implements RelationSource {
           file.finish();
     if (rows.isEmpty())
       return RowSteps.over(Collections.emptyIterator(), steps);
-    return RowSteps.over(concatenated(kept, null, rowsOf(built)), keptCount, new Probe(rows.byKey(), buildLeft, steps), workers);
+    return RowSteps.over(concatenated(kept, null, rowsOf(built)), keptCount, sizeOfSide(buildLeft),
+        new Probe(rows.byKey(), buildLeft, steps), workers);
   }
 
   /** The rows of the files, one file after the other, each closed when it is read. */
@@ -1114,7 +1133,8 @@ public final class JoinSource implements RelationSource {
         final BuildRows rows = new BuildRows(buildLeft);
         over = rows.read(input, memory);
         if (over == null) {
-          current = RowSteps.over(probing.get(), 0, new Probe(rows.byKey(), !buildLeft, RowSteps.NONE), workers);
+          current = RowSteps.over(probing.get(), 0, sizeOfSide(!buildLeft), new Probe(rows.byKey(), !buildLeft, RowSteps.NONE),
+              workers);
           return;
         }
         oneKey = rows.haveKeyOf(over);
@@ -1158,6 +1178,16 @@ public final class JoinSource implements RelationSource {
       out.add(current.next());
       return true;
     }
+  }
+
+  /** How the memory of the rows of one side is counted. */
+  private RowSize sizeOfSide(final boolean leftSide) {
+    return RowSize.of((leftSide ? left : right).types());
+  }
+
+  /** The same for a left row followed by a right row. */
+  private RowSize sizeOfPair() {
+    return RowSize.of(types().subList(0, left.columns().size() + right.columns().size()));
   }
 
   /** The join key of a row as one hash key, {@code null} when any part of it is {@code NULL}. */

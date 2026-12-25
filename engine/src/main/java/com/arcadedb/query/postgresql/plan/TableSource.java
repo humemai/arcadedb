@@ -52,8 +52,8 @@ import com.arcadedb.query.postgresql.eval.Evaluable;
 import com.arcadedb.query.postgresql.eval.PaddedText;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
-import com.arcadedb.query.postgresql.plan.join.BuildMemory;
 import com.arcadedb.query.postgresql.plan.join.RowCounter;
+import com.arcadedb.query.postgresql.plan.join.RowSize;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.ParallelRecordScan;
@@ -1356,6 +1356,8 @@ public final class TableSource implements RelationSource {
     final int[] converted = filtersOnWorkers ? restSet.columns : rowSet.columns;
     final boolean whole = givesWholeRows();
     final Partners tested = filtersOnWorkers || scanFilter == null ? partners : null;
+    final RowSize size = RowSize.of(types);
+    final RowSize sizeAfter = steps == null ? null : steps.sizeAfter(size);
     final Supplier<ParallelRecordScan.RowMapper> mapper = () -> {
       // one for each unit of the scan: none of them is thread safe
       final ColumnSet firstSet = new ColumnSet(first);
@@ -1363,7 +1365,7 @@ public final class TableSource implements RelationSource {
       final ColumnSet firstWithKeys = tested == null ? null : new ColumnSet(properties(tested.first, filtersOnWorkers ? filterSet : null));
       final ColumnSet otherThanKeys = tested == null ? null : new ColumnSet(properties(tested.rest, null));
       final Object[] tried = filtersOnWorkers || tested != null ? new Object[types.length] : null;
-      final AfterSteps after = steps == null ? null : new AfterSteps(steps, dropped);
+      final AfterSteps after = steps == null ? null : new AfterSteps(steps, dropped, sizeAfter);
       final ParallelRecordScan.RowMapper made = (read, workerContext) -> {
         final Document record = (Document) read;
         final Object[] values = new Object[types.length];
@@ -1399,7 +1401,7 @@ public final class TableSource implements RelationSource {
           return new ScannedRow(record, null);
         keepRecordId(values, record);
         if (steps == null)
-          return new ScannedRow(null, values);
+          return new ScannedRow(null, values, size);
         // as above: steps can drop every row
         return isStopped(deadline) ? new ScannedRow(record, null) : after.rowOf(record, values);
       };
@@ -1438,8 +1440,10 @@ public final class TableSource implements RelationSource {
     private final List<Object[]>     made = new ArrayList<>();
     private final Consumer<Object[]> steps;
     private final LongAdder          dropped;
+    private final RowSize            size;
 
-    private AfterSteps(final RowSteps steps, final LongAdder dropped) {
+    private AfterSteps(final RowSteps steps, final LongAdder dropped, final RowSize size) {
+      this.size = size;
       this.dropped = dropped;
       this.steps = steps.into(row -> {
         if (made.size() == MOST)
@@ -1460,7 +1464,7 @@ public final class TableSource implements RelationSource {
         dropped.increment();
         return null;
       }
-      return new ScannedRow(made.toArray(NO_ROWS));
+      return new ScannedRow(made.toArray(NO_ROWS), size);
     }
   }
 
@@ -1617,22 +1621,30 @@ public final class TableSource implements RelationSource {
     private final Document record;
     private final Object[] values;
     private final Object[][] made;
+    /** How the memory of the rows is counted. */
+    private final RowSize    size;
     /** Where the bucket had no record for the worker, and this thread is to look, {@code null} for a row with a record or values. */
     private final RID        missing;
 
     private ScannedRow(final Document record, final Object[] values) {
+      this(record, values, RowSize.ANY);
+    }
+
+    private ScannedRow(final Document record, final Object[] values, final RowSize size) {
       super((Map<String, Object>) null);
       this.element = record;
       this.record = record;
       this.values = values;
+      this.size = size;
       this.made = null;
       this.missing = null;
     }
 
-    private ScannedRow(final Object[][] made) {
+    private ScannedRow(final Object[][] made, final RowSize size) {
       super((Map<String, Object>) null);
       this.record = null;
       this.values = null;
+      this.size = size;
       this.made = made;
       this.missing = null;
     }
@@ -1641,6 +1653,7 @@ public final class TableSource implements RelationSource {
       super((Map<String, Object>) null);
       this.record = null;
       this.values = null;
+      this.size = RowSize.ANY;
       this.made = null;
       this.missing = missing;
     }
@@ -1648,10 +1661,10 @@ public final class TableSource implements RelationSource {
     @Override
     protected long bytesBesidesElement() {
       if (made == null)
-        return values == null ? 0L : BuildMemory.sizeOf(values);
+        return values == null ? 0L : size.of(values);
       long bytes = 0;
       for (final Object[] row : made)
-        bytes += BuildMemory.sizeOf(row);
+        bytes += size.of(row);
       return bytes;
     }
   }

@@ -21,6 +21,7 @@ package com.arcadedb.query.postgresql.eval;
 import java.util.Iterator;
 import java.util.List;
 import java.util.NoSuchElementException;
+import java.util.function.Supplier;
 
 /**
  * A comparison with a correlated subquery that can compute the answers of many rows at once, such as {@code quantity < (SELECT
@@ -51,7 +52,7 @@ record SubqueryComparison(Evaluable comparison, List<SubqueryPlanner.CorrelatedR
   }
 
   @Override
-  public Iterator<Object[]> filter(final Iterator<Object[]> rows) {
+  public Iterator<Object[]> filter(final Iterator<Object[]> rows, final Supplier<List<PgType>> types) {
     return new Iterator<>() {
       private Iterator<Object[]> input = rows;
       private Object[]           next;

@@ -34,6 +34,7 @@ public final class RowStore implements AutoCloseable {
   private final TemporaryFiles files;
   private final BuildMemory    memory;
   private final boolean        kept;
+  private final RowSize        size;
   /** The rows while they fit, {@code null} once they are in the file. */
   private List<Object[]>       rows = new ArrayList<>();
   private RowFile              file;
@@ -43,8 +44,18 @@ public final class RowStore implements AutoCloseable {
     this(files, memory, true);
   }
 
+  /** @param size how the memory of the rows is counted */
+  public RowStore(final TemporaryFiles files, final BuildMemory memory, final RowSize size) {
+    this(files, memory, true, size);
+  }
+
   /** @param kept as for {@link TemporaryFiles#create(boolean)} */
   public RowStore(final TemporaryFiles files, final BuildMemory memory, final boolean kept) {
+    this(files, memory, kept, RowSize.ANY);
+  }
+
+  private RowStore(final TemporaryFiles files, final BuildMemory memory, final boolean kept, final RowSize size) {
+    this.size = size;
     this.kept = kept;
     this.files = files;
     this.memory = memory;
@@ -53,7 +64,7 @@ public final class RowStore implements AutoCloseable {
   /** @throws PostgreSQLEvaluationException {@code 53200} for a row that neither the memory nor a file can keep */
   public void add(final Object[] row) {
     if (file == null) {
-      if (memory.tryCharge(row, 0)) {
+      if (memory.tryChargeBytes(size.of(row))) {
         rows.add(row);
         return;
       }

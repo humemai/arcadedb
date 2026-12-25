@@ -19,7 +19,7 @@
 package com.arcadedb.query.postgresql.plan;
 
 import com.arcadedb.query.postgresql.eval.Evaluable;
-import com.arcadedb.query.postgresql.plan.join.BuildMemory;
+import com.arcadedb.query.postgresql.plan.join.RowSize;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -74,6 +74,23 @@ public abstract class RowSteps {
     return Collections.emptyIterator();
   }
 
+  /**
+   * How the memory of the rows that this step alone makes is counted: {@link RowSize#ANY} is right for every step.
+   *
+   * @param input the same for the rows that the step takes
+   */
+  protected RowSize sizeOfMade(final RowSize input) {
+    return RowSize.ANY;
+  }
+
+  /** {@link #sizeOfMade} for this step and the next ones. */
+  final RowSize sizeAfter(final RowSize input) {
+    RowSize size = input;
+    for (RowSteps step = this; !step.isEmpty(); step = step.next)
+      size = step.sizeOfMade(size);
+    return size;
+  }
+
   /** Whether the steps may run on several threads, see {@link Evaluable#isPure}. */
   public abstract boolean isPure();
 
@@ -122,6 +139,11 @@ public abstract class RowSteps {
       }
 
       @Override
+      protected RowSize sizeOfMade(final RowSize input) {
+        return input;
+      }
+
+      @Override
       public boolean isPure() {
         return condition.isPure() && next.isPure();
       }
@@ -144,11 +166,13 @@ public abstract class RowSteps {
    * would come before the rows of the answer that are due first.
    *
    * @param inMemory how many of the first rows are in memory already, and counted there: their bytes do not matter here
+   * @param size     how the memory of the rows is counted
    * @param workers  runs tasks on several threads and returns when all are done, {@code null} when there is only this thread
    */
-  public static Iterator<Object[]> over(final Iterator<Object[]> rows, final int inMemory, final RowSteps steps,
+  public static Iterator<Object[]> over(final Iterator<Object[]> rows, final int inMemory, final RowSize size, final RowSteps steps,
       final Consumer<List<Runnable>> workers) {
-    return workers == null || steps.isEmpty() || !steps.isPure() ? over(rows, steps) : new MadeByWorkers(rows, inMemory, steps, workers);
+    return workers == null || steps.isEmpty() || !steps.isPure() ? over(rows, steps)
+        : new MadeByWorkers(rows, inMemory, size, steps, workers);
   }
 
   /** The rows that the steps make of one row. */
@@ -219,6 +243,8 @@ public abstract class RowSteps {
     private static final long MOST_BYTES  = 1024L * 1024;
 
     private final Iterator<Object[]>        input;
+    private final RowSize                   size;
+    private final RowSize                   madeSize;
     private final RowSteps                  steps;
     private final Consumer<List<Runnable>>  workers;
     private final ArrayDeque<Chunk>         chunks  = new ArrayDeque<>();
@@ -231,7 +257,10 @@ public abstract class RowSteps {
     private int                             inMemory;
     private boolean                         ended;
 
-    private MadeByWorkers(final Iterator<Object[]> input, final int inMemory, final RowSteps steps, final Consumer<List<Runnable>> workers) {
+    private MadeByWorkers(final Iterator<Object[]> input, final int inMemory, final RowSize size, final RowSteps steps,
+        final Consumer<List<Runnable>> workers) {
+      this.size = size;
+      this.madeSize = steps.sizeAfter(size);
       this.input = input;
       this.inMemory = inMemory;
       this.steps = steps;
@@ -252,15 +281,15 @@ public abstract class RowSteps {
       private int                  done;
       private long                 bytes;
 
-      private void add(final Object[] row) {
-        bytes += BuildMemory.sizeOf(row);
+      private void add(final Object[] row, final RowSize size) {
+        bytes += size.of(row);
         if (made.size() >= 2 * MOST || bytes > 2 * MOST_BYTES)
           throw new TooMany();
         made.add(row);
       }
 
-      private void make(final RowSteps steps) {
-        final Consumer<Object[]> into = steps.into(this::add);
+      private void make(final RowSteps steps, final RowSize size) {
+        final Consumer<Object[]> into = steps.into(row -> add(row, size));
         while (done < rows.size() && made.size() < MOST && bytes < MOST_BYTES) {
           final int before = made.size();
           try {
@@ -309,7 +338,7 @@ public abstract class RowSteps {
           if (inMemory > 0)
             --inMemory;
           else
-            bytes += BuildMemory.sizeOf(row);
+            bytes += size.of(row);
           chunk.rows.add(row);
         }
         chunks.add(chunk);
@@ -317,7 +346,7 @@ public abstract class RowSteps {
       // a few rows are sooner done here
       if (chunks.size() < 2)
         return;
-      workers.accept(chunks.stream().<Runnable>map(chunk -> () -> chunk.make(steps)).toList());
+      workers.accept(chunks.stream().<Runnable>map(chunk -> () -> chunk.make(steps, madeSize)).toList());
       // rows that make many, or wide ones: the workers finish smaller chunks of them
       final int done = chunks.stream().mapToInt(chunk -> chunk.done).sum() / chunks.size();
       if (chunks.stream().anyMatch(chunk -> chunk.done < chunk.rows.size()))

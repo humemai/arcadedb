@@ -21,6 +21,7 @@ package com.arcadedb.query.postgresql.plan;
 import com.arcadedb.exception.QueryTerminatedException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.query.postgresql.plan.join.BuildMemory;
+import com.arcadedb.query.postgresql.plan.join.RowSize;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -43,8 +44,11 @@ record RowsAhead(List<Object[]> all, Iterator<Object[]> rest) {
   /**
    * Reads on until there is no row left, {@code most} rows are read, or {@code memory} is full. An error of a row that was read too
    * early is raised when that row is asked for, which a {@code LIMIT} may never do; a statement that is stopped ends here.
+   *
+   * @param size how the memory of the rows is counted
    */
-  static RowsAhead read(final Object[] first, final Iterator<Object[]> input, final long most, final BuildMemory memory) {
+  static RowsAhead read(final Object[] first, final Iterator<Object[]> input, final long most, final BuildMemory memory,
+      final RowSize size) {
     final List<Object[]> rows = new ArrayList<>();
     rows.add(first);
     Object[] over = null;
@@ -52,7 +56,7 @@ record RowsAhead(List<Object[]> all, Iterator<Object[]> rest) {
     try {
       while (over == null && input.hasNext()) {
         final Object[] row = input.next();
-        if (rows.size() < most && memory.tryCharge(row, KEY_BYTES))
+        if (rows.size() < most && memory.tryChargeBytes(size.of(row) + KEY_BYTES))
           rows.add(row);
         else
           over = row;

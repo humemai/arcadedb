@@ -105,6 +105,11 @@ public interface RelationSource {
   /** The columns of every row, in order. */
   List<Field> columns();
 
+  /** The types of the values of a row. */
+  default List<PgType> types() {
+    return columns().stream().map(Field::type).toList();
+  }
+
   /** The columns that an unqualified name or {@code *} reads, or {@code null} for every column of {@link #columns()} in order. */
   default List<Output> outputs() {
     return null;
