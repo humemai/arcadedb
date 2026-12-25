@@ -123,7 +123,7 @@ final class RecursiveCtePlan implements QueryPlan {
     final Set<List<Object>> seen = all ? null : new HashSet<>();
     final List<Object[]> result = new ArrayList<>();
     List<Object[]> round = new ArrayList<>();
-    for (final Object[] row : anchor.rows(used))
+    for (final Object[] row : rowsOf(anchor, used))
       if (seen == null || seen.add(SelectPlan.distinctKey(row, row.length))) {
         used.charge(row);
         result.add(row);
@@ -135,7 +135,7 @@ final class RecursiveCtePlan implements QueryPlan {
       for (final MaterializedSource.Materialization dependent : dependents)
         dependent.reset();
       final List<Object[]> next = new ArrayList<>();
-      for (final Object[] row : recursive.rows(used))
+      for (final Object[] row : rowsOf(recursive, used))
         if (seen == null || seen.add(SelectPlan.distinctKey(row, row.length))) {
           used.charge(row);
           result.add(row);
@@ -145,5 +145,13 @@ final class RecursiveCtePlan implements QueryPlan {
     }
     working.set(List.of());
     return result;
+  }
+
+  /** The rows of a term, which count while it runs; after it, only those that are kept are charged, by the caller. */
+  private static List<Object[]> rowsOf(final QueryPlan term, final BuildMemory used) {
+    final long before = used.used();
+    final List<Object[]> rows = term.rows(used);
+    used.releaseTo(before);
+    return rows;
   }
 }
