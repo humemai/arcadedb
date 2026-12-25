@@ -1320,7 +1320,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       cursor.moveBackTo(before);
       throw e;
     }
-    return answer.withAffectedRows(answer.countEntries()).outliveStatement();
+    // the cursor has moved past these rows, so none may be cut off at a default row limit, whether FETCH counted them or said ALL
+    return answer.withStatementLimit(answer.countEntries()).withAffectedRows(answer.countEntries()).outliveStatement();
   }
 
   private ResultSet close(final CloseStatement close, final Block state) {

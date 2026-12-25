@@ -73,6 +73,8 @@ final class SetOperationPlan implements QueryPlan {
   private final List<String>                   steps;
   private final long                           capBytes;
   private final TemporaryFiles                 files;
+  /** The {@code LIMIT} of the operation itself in the last run, -1 for none. */
+  private       long                           askedFor = -1;
 
   SetOperationPlan(final SetOperationStatement.Kind kind, final boolean all, final QueryPlan left, final QueryPlan right,
       final List<PgType> types, final List<EnumTypes> enums, final List<PostgreSQLResultSet.Column> columns, final List<SelectPlan.SortKey> sortKeys,
@@ -156,6 +158,16 @@ final class SetOperationPlan implements QueryPlan {
     return PostgreSQLResultSet.stored(this, database, files, capBytes);
   }
 
+  /** The own {@code LIMIT}; a {@code UNION} without one, both of whose inputs have one, asks for the sum, as in openCypher. */
+  @Override
+  public long statementLimit() {
+    if (askedFor >= 0 || kind != SetOperationStatement.Kind.UNION)
+      return askedFor;
+    final long first = left.statementLimit();
+    final long second = right.statementLimit();
+    return first < 0 || second < 0 ? -1 : first > Long.MAX_VALUE - second ? Long.MAX_VALUE : first + second;
+  }
+
   @Override
   public boolean streams() {
     return true;
@@ -164,6 +176,7 @@ final class SetOperationPlan implements QueryPlan {
   @Override
   public void forEachRow(final BuildMemory memory, final Consumer<Object[]> sink) {
     final Long limitValue = count(limit, "LIMIT", "2201W");
+    askedFor = limitValue == null ? -1 : limitValue;
     final Long offsetValue = count(offset, "OFFSET", "2201X");
     final long skip = offsetValue == null ? 0L : offsetValue;
     final long wanted = limitValue == null ? Long.MAX_VALUE : limitValue;
@@ -196,6 +209,7 @@ final class SetOperationPlan implements QueryPlan {
     }
 
     final Long limitValue = count(limit, "LIMIT", "2201W");
+    askedFor = limitValue == null ? -1 : limitValue;
     final Long offsetValue = count(offset, "OFFSET", "2201X");
     final long skip = offsetValue == null ? 0L : offsetValue;
     final long wanted = limitValue == null || limitValue > Long.MAX_VALUE - skip ? Long.MAX_VALUE : skip + limitValue;

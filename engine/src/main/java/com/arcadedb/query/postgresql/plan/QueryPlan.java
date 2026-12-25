@@ -43,6 +43,14 @@ public interface QueryPlan {
   PostgreSQLResultSet execute(Database database);
 
   /**
+   * The {@code LIMIT} of the query itself, not one of a query inside it, as the run that has given the rows evaluated it; -1 when
+   * it has none, or {@code LIMIT ALL} or {@code NULL}.
+   */
+  default long statementLimit() {
+    return -1;
+  }
+
+  /**
    * The type of every column as the evaluator computes with it. A plan that is an operand of a set operation keeps the type
    * {@code unknown} of a column that is only a string literal or {@code NULL}, so that the set operation can resolve it with
    * the other operand, as PostgreSQL does; every other plan has resolved it to {@code text}.

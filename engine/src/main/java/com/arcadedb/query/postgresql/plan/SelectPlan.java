@@ -128,6 +128,8 @@ public final class SelectPlan implements QueryPlan {
   private final List<SortKey>  distinctOnOrder;
   private final Evaluable      limit;
   private final Evaluable      offset;
+  /** The {@code LIMIT} as the last run evaluated it, -1 for none. */
+  private       long           askedFor = -1;
   private final Supplier<List<String>> steps;
   private final List<String>   warnings;
   private final WindowStage    windows;
@@ -266,6 +268,11 @@ public final class SelectPlan implements QueryPlan {
     }
   }
 
+  @Override
+  public long statementLimit() {
+    return askedFor;
+  }
+
   /** A window that may not write keeps its rows in memory. */
   @Override
   public boolean streams() {
@@ -282,6 +289,7 @@ public final class SelectPlan implements QueryPlan {
     final int scansMark = scans == null ? 0 : scans.mark();
     try {
       final Long limitValue = count(limit, "LIMIT", "2201W");
+      askedFor = limitValue == null ? -1 : limitValue;
       final Long offsetValue = count(offset, "OFFSET", "2201X");
       final long skip = offsetValue == null ? 0L : offsetValue;
       final long wanted = limitValue == null || limitValue > Long.MAX_VALUE - skip ? Long.MAX_VALUE : skip + limitValue;
@@ -422,6 +430,7 @@ public final class SelectPlan implements QueryPlan {
 
   private List<Object[]> keptRows(final BuildMemory memory) {
     final Long limitValue = count(limit, "LIMIT", "2201W");
+    askedFor = limitValue == null ? -1 : limitValue;
     final Long offsetValue = count(offset, "OFFSET", "2201X");
     final long skip = offsetValue == null ? 0L : offsetValue;
     final boolean sorted = !sortKeys.isEmpty();

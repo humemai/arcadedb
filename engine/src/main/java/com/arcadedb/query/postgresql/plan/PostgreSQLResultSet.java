@@ -145,6 +145,7 @@ public final class PostgreSQLResultSet extends InternalResultSet {
   private       long         affectedRows = -1;
   private       boolean      returnsRows  = true;
   private       boolean      forwarded;
+  private       int          statementLimit;
   /** The rows of a query, {@code null} for an answer whose rows were given to {@link #add}. */
   private       RowStore            stored;
   private       Database            database;
@@ -170,7 +171,8 @@ public final class PostgreSQLResultSet extends InternalResultSet {
   static PostgreSQLResultSet stored(final QueryPlan plan, final Database database, final TemporaryFiles files, final long capBytes) {
     final RowStore rows = new RowStore(files, ofAnswer(capBytes), RowSize.of(plan.outputTypes()));
     plan.forEachRow(ofAnswer(capBytes), rows::add);
-    return new PostgreSQLResultSet(plan.columns(), new Plan(plan.steps()), plan.warnings()).keep(rows, database);
+    return new PostgreSQLResultSet(plan.columns(), new Plan(plan.steps()), plan.warnings()).keep(rows, database)
+        .withStatementLimit(plan.statementLimit());
   }
 
   /** The answer with the rows that {@code giver} gives, kept as those of a query are: see {@link #outliveStatement()}. */
@@ -346,6 +348,21 @@ public final class PostgreSQLResultSet extends InternalResultSet {
 
   public PostgreSQLResultSet withAffectedRows(final long affected) {
     this.affectedRows = affected;
+    return this;
+  }
+
+  /**
+   * The rows the statement itself asks for at most, its {@code LIMIT}, or the rows a {@code FETCH} moved past; 0 when it says none. The
+   * HTTP endpoints raise their default row limit to it, so that they do not cut what was asked for.
+   */
+  @Override
+  public int getStatementLimit() {
+    return statementLimit;
+  }
+
+  /** @param limit as {@link QueryPlan#statementLimit()} gives it, negative for none */
+  public PostgreSQLResultSet withStatementLimit(final long limit) {
+    this.statementLimit = (int) Math.clamp(limit, 0, Integer.MAX_VALUE);
     return this;
   }
 

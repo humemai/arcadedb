@@ -83,8 +83,9 @@ public final class ForwardedAnswer {
       rows.put(ForwardedParameters.encode(null, values, () -> true));
     }
 
+    // the statement's own limit, for the row limit of the replica; a replica that does not know the member reads past it
     return new JSONObject().put("columns", header).put("rows", rows).put("affected", answer.affectedRows())
-        .put("returnsRows", answer.returnsRows());
+        .put("returnsRows", answer.returnsRows()).put("limit", answer.getStatementLimit());
   }
 
   /** The leader's answer of a statement that was forwarded under {@link #LANGUAGE}. */
@@ -110,7 +111,7 @@ public final class ForwardedAnswer {
         row.setProperty(keys.get(i), SessionTimeZone.shownValue(values.get(Integer.toString(i)), zone));
       result.add(row);
     }
-    result.withAffectedRows(answer.getLong("affected"));
+    result.withAffectedRows(answer.getLong("affected")).withStatementLimit(answer.getInt("limit", 0));
     return answer.getBoolean("returnsRows") ? result : result.rowless();
   }
 
