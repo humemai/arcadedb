@@ -18,6 +18,9 @@
  */
 package com.arcadedb.postgres;
 
+import java.sql.DriverManager;
+import java.util.Properties;
+import org.assertj.core.api.SoftAssertions;
 import org.junit.jupiter.api.Test;
 import org.postgresql.util.PGobject;
 
@@ -74,37 +77,134 @@ class PostgreSQLObjectNameParameterTest extends PostgreSQLSideBySideTestBase {
     }
   }
 
-  /** An enum type and a view follow the search_path and the quoting of a name as a table does (fork issues #867 and #927). */
-  @Test
-  void aRegtypeOfAnEnumOrAViewFollowsThePathAndTheQuotes() throws Exception {
-    try (final Connection arcade = arcade("")) {
-      execute(arcade, "CREATE TYPE mood AS ENUM ('sad')");
-      execute(arcade, "CREATE TABLE t (a int)");
-      execute(arcade, "CREATE VIEW v AS SELECT a FROM t");
-      final String ofEnum = "SELECT typname FROM pg_catalog.pg_type WHERE oid = ";
-      final String ofView = "SELECT relname FROM pg_catalog.pg_class WHERE reltype = ";
-      assertThat(column(arcade, ofEnum + "'MOOD'::regtype")).containsExactly("mood");
-      assertThat(column(arcade, ofEnum + "'\"mood\"'::regtype")).containsExactly("mood");
-      assertThat(column(arcade, ofView + "'V'::regtype")).containsExactly("v");
-      for (final String other : new String[] { "'\"Mood\"'", "'\"V\"'", "'\"Mood\"[]'" })
-        assertUndefined(arcade, ofEnum + other + "::regtype");
-      // in quotes an SQL spelling names no type
-      assertUndefined(arcade, "SELECT '\"integer\"'::regtype");
+  /**
+   * The spellings of a type name (fork issue #927): the name, then what {@code SELECT typname FROM pg_type WHERE oid = name::regtype}
+   * answers with public on the search_path and with an empty one, "" for no row and else a SQLSTATE. The answers are those of
+   * PostgreSQL 18 with pgvector, but for these. No row where pg_type here has none: the array of a type of the schema, the row type
+   * of a view or of pg_class, point, a domain of information_schema. A name that is not quoted finds a type in another case, as the
+   * language does. No row and no error for information_schema.nosuch, and where the parser of the language reads no type name.
+   */
+  private static final String[][] SPELLINGS = {
+      { "\"pg_catalog\".\"point\"", "", "" },
+      { "pg_catalog.\"point\"", "", "" },
+      { "pg_catalog.point", "", "" },
+      { "point", "", "" },
+      { "nosuch", "42704", "42704" },
+      { "nosuch[]", "42704", "42704" },
+      { "Person[]", "", "42704" },
+      { "\"Person\"[]", "", "42704" },
+      { "\"Person\"", "Person", "42704" },
+      { "person", "Person", "42704" },
+      { "mood", "mood", "42704" },
+      { "\"Mood\"", "Mood", "42704" },
+      { "MOOD", "mood", "42704" },
+      { "mood[]", "", "42704" },
+      { "mood[][]", "", "42704" },
+      { "mood []", "", "42704" },
+      { "mood[3]", "", "42704" },
+      { "mood ARRAY", "", "42704" },
+      { "\"mood\"", "mood", "42704" },
+      { "public.mood", "mood", "mood" },
+      { "public.\"Mood\"", "Mood", "Mood" },
+      { "public.mood[]", "", "" },
+      { "nosuchschema.mood", "3F000", "3F000" },
+      { "pg_catalog.v", "42704", "42704" },
+      { "v", "", "42704" },
+      { "public.v", "", "" },
+      { "V", "", "42704" },
+      { "\"V\"", "42704", "42704" },
+      { "public.vector", "vector", "vector" },
+      { "public.vector(3)", "vector", "vector" },
+      { "public.vector[]", "", "" },
+      { "vector(3)", "vector", "42704" },
+      { "pg_catalog.vector", "42704", "42704" },
+      { "information_schema.sql_identifier", "", "" },
+      { "information_schema.yes_or_no", "", "" },
+      { "sql_identifier", "42704", "42704" },
+      { "information_schema.nosuch", "", "" },
+      { "integer ARRAY", "_int4", "_int4" },
+      { "text array[3]", "_text", "_text" },
+      { "text[]", "_text", "_text" },
+      { "\"float\"", "42704", "42704" },
+      { "\"dec\"", "42704", "42704" },
+      { "\"char varying\"", "42704", "42704" },
+      { "\"integer\"", "42704", "42704" },
+      { "\"INT4\"", "42704", "42704" },
+      { "\"int4\"", "int4", "int4" },
+      { "_integer", "42704", "42704" },
+      { "_boolean", "42704", "42704" },
+      { "_int4", "_int4", "_int4" },
+      { "_point", "", "" },
+      { "_int4[]", "42704", "42704" },
+      { "int4[]", "_int4", "_int4" },
+      { "int4[][]", "_int4", "_int4" },
+      { "integer []", "_int4", "_int4" },
+      { "varchar(10)", "varchar", "varchar" },
+      { "character varying(10)[]", "_varchar", "_varchar" },
+      { "numeric(10,2)", "numeric", "numeric" },
+      { "float(53)", "float8", "float8" },
+      { "double precision", "float8", "float8" },
+      { "timestamp(3) with time zone", "timestamptz", "timestamptz" },
+      { "interval day to second", "interval", "interval" },
+      { "\"char\"", "char", "char" },
+      { "char", "bpchar", "bpchar" },
+      { "national character varying", "", "" },
+      { "nchar", "", "" },
+      { "bit varying", "", "" },
+      { "pg_class", "", "" },
+      { "pg_catalog.pg_class", "", "" },
+      { "pg_catalog.integer", "42704", "42704" },
+      { "pg_catalog.int4", "int4", "int4" },
+      { "public.int4", "42704", "42704" },
+      { "public.boolean", "42704", "42704" },
+      { "BOOLEAN", "bool", "bool" },
+      { "int4 int4", "", "" },
+      { "int4)", "", "" },
+      { "(int4", "", "" },
+  };
 
-      execute(arcade, "SET search_path TO ''");
-      for (final String bare : new String[] { "'mood'", "'v'", "'mood[]'", "'\"mood\"'" })
-        assertUndefined(arcade, ofEnum + bare + "::regtype");
-      assertThat(column(arcade, ofEnum + "to_regtype('mood')")).isEmpty();
-      assertThat(column(arcade, ofView + "to_regtype('v')")).isEmpty();
-      assertThat(column(arcade, ofEnum + "'public.mood'::regtype")).containsExactly("mood");
-      assertThat(column(arcade, ofView + "'public.v'::regtype")).containsExactly("v");
-      assertThat(column(arcade, ofEnum + "'public.mood[]'::regtype")).isEmpty();
+  @Test
+  void aRegtypeReadsEverySpellingOfATypeName() throws Exception {
+    try (final Connection arcade = arcade("")) {
+      execute(arcade, "CREATE TYPE mood AS ENUM ('b')");
+      execute(arcade, "CREATE TYPE \"Mood\" AS ENUM ('a')");
+      execute(arcade, "CREATE TABLE \"Person\" (a int)");
+      execute(arcade, "CREATE VIEW v AS SELECT a FROM \"Person\"");
+      final SoftAssertions softly = new SoftAssertions();
+      for (int path = 1; path <= 2; path++) {
+        for (final String[] spelling : SPELLINGS)
+          softly.assertThat(answer(arcade, spelling[0])).as("%s, search_path %d", spelling[0], path).isEqualTo(spelling[path]);
+        execute(arcade, "SET search_path TO ''");
+      }
+      softly.assertAll();
     }
   }
 
-  private static void assertUndefined(final Connection connection, final String sql) {
-    assertThatThrownBy(() -> column(connection, sql)).as(sql).isInstanceOf(SQLException.class)
-        .hasFieldOrPropertyWithValue("SQLState", "42704");
+  /** A connection of the default language is answered as before fork issue #927: a name that no type has is no row, not an error. */
+  @Test
+  void aConnectionOfTheDefaultLanguageHasNoErrorForARegtype() throws Exception {
+    final Properties properties = new Properties();
+    properties.setProperty("user", "root");
+    properties.setProperty("password", DEFAULT_PASSWORD_FOR_TESTS);
+    properties.setProperty("sslmode", "disable");
+    try (final Connection connection = DriverManager.getConnection(getServerPostgresJdbcUrl(), properties)) {
+      execute(connection, "CREATE DOCUMENT TYPE Person");
+      for (final String[] spelling : SPELLINGS)
+        assertThat(answer(connection, spelling[0])).as(spelling[0]).doesNotMatch("[0-9A-Z]{5}");
+      assertThat(answer(connection, "Person")).isEqualTo("Person");
+      assertThat(answer(connection, "int4")).isEqualTo("int4");
+      assertThat(answer(connection, "Person[]")).isEmpty();
+    }
+  }
+
+  private static String answer(final Connection connection, final String typeName) {
+    try {
+      final List<String> names = column(connection,
+          "SELECT typname FROM pg_catalog.pg_type WHERE oid = '" + typeName.replace("'", "''") + "'::regtype");
+      return names.isEmpty() ? "" : String.join(",", names);
+    } catch (final SQLException e) {
+      return e.getSQLState();
+    }
   }
 
   private static void execute(final Connection connection, final String sql) throws SQLException {
