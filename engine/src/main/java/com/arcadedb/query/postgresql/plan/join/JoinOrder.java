@@ -26,7 +26,10 @@ import java.util.Set;
  * The order in which the inputs of a run of {@code INNER} joins are joined (fork issue #682). The inputs are the tables (and the
  * other things that are no part of the run: an outer join as a whole, a derived table), and the order is chosen greedily:
  * <ol>
- * <li>the start is the input with the fewest estimated rows among those that a condition links to another input (a greedy choice of the start by the sum of the estimates was tried and gave a worse Q8, as the estimates are too crude to compare two orders);</li>
+ * <li>a vertex table that a key names and from which edges can be walked starts before all others, and the inputs that the walk
+ * reaches come next, as only a walk without a gap reads the edges of the named vertex alone and not a whole table (fork issue #834).
+ * Of several such starts it is the one from which the fewest records are expected to be read;</li>
+ * <li>else the start is the input with the fewest estimated rows among those that a condition links to another input (a greedy choice of the start by the sum of the estimates was tried and gave a worse Q8, as the estimates are too crude to compare two orders);</li>
  * <li>an input whose conditions are an index lookup that finds few rows (the number is counted, not estimated) starts instead when
  * the order that begins with it is expected to pass fewer rows through its joins: the table that a correlated subquery ties to the
  * outer row, or one that a constant ties to a few rows (fork issue #683);</li>
@@ -58,11 +61,14 @@ final class JoinOrder {
     }
   }
 
-  /** An order, and the sum of the rows expected after its start and after each join. */
-  private record Candidate(int[] order, long rows) {
+  /** An order, the sum of the rows expected after its start and after each join, and what the inputs that no walk reaches hold. */
+  private record Candidate(int[] order, long rows, long apart) {
+    long read() {
+      return plus(rows, apart);
+    }
   }
 
-  /** What the declared keys say about a join. */
+  /** What the declared keys and the edges say about a join. */
   interface Keys {
     /** Whether the equalities between the input and the relations {@code joined} fix a primary key or a unique key of it. */
     boolean unique(int input, Set<String> joined);
@@ -70,6 +76,16 @@ final class JoinOrder {
     /** The position of an input among {@code joined} that the equalities with this input fix a key of, below 0 for none. */
     default int referred(final int input, final Set<String> joined) {
       return -1;
+    }
+
+    /** Whether a walk can start at the input: a key names its rows, and an edge table is joined to it. */
+    default boolean startsWalk(final int input) {
+      return false;
+    }
+
+    /** Whether the input is the next step of a walk that has come to {@code joined}: the edges of a vertex, or the end of an edge. */
+    default boolean walks(final int input, final Set<String> joined) {
+      return false;
     }
   }
 
@@ -83,6 +99,15 @@ final class JoinOrder {
    */
   static int[] order(final List<Input> inputs, final List<Set<String>> links, final Keys keys) {
     final int n = inputs.size();
+    Candidate walk = null;
+    for (int i = 0; i < n; i++)
+      if (keys.startsWalk(i)) {
+        final Candidate other = from(i, inputs, links, keys);
+        if (walk == null || other.read() < walk.read())
+          walk = other;
+      }
+    if (walk != null)
+      return walk.order();
     int start = -1;
     for (int i = 0; i < n; i++) {
       if (!linked(inputs, links, i, null))
@@ -116,13 +141,18 @@ final class JoinOrder {
     taken[start] = true;
     long rows = inputs.get(start).rows();
     long sum = rows;
+    boolean walking = keys.startsWalk(start);
+    long apart = 0;
     for (int step = 1; step < n; step++) {
       int best = -1;
       long bestRows = Long.MAX_VALUE;
-      // linked through a key, linked, and then anything that is left
-      for (int pass = 0; pass < 3 && best < 0; pass++) {
+      // the next step of the walk, linked through a key, linked, and then anything that is left
+      for (int pass = walking ? -1 : 0; pass < 3 && best < 0; pass++) {
+        walking = pass < 0;
         for (int i = 0; i < n; i++) {
           if (taken[i] || (pass < 2 && !linked(inputs, links, i, joined)))
+            continue;
+          if (pass < 0 && !keys.walks(i, joined))
             continue;
           if (pass == 0 && !keys.unique(i, joined) && keys.referred(i, joined) < 0)
             continue;
@@ -133,13 +163,19 @@ final class JoinOrder {
           }
         }
       }
+      if (!walking)
+        apart = plus(apart, inputs.get(best).counted() ? inputs.get(best).rows() : inputs.get(best).fullRows());
       order[step] = best;
       taken[best] = true;
       joined.addAll(inputs.get(best).relations());
       rows = Math.max(1L, bestRows);
-      sum = rows > Long.MAX_VALUE - sum ? Long.MAX_VALUE : sum + rows;
+      sum = plus(sum, rows);
     }
-    return new Candidate(order, sum);
+    return new Candidate(order, sum, apart);
+  }
+
+  private static long plus(final long a, final long b) {
+    return b > Long.MAX_VALUE - a ? Long.MAX_VALUE : a + b;
   }
 
   /** The rows after joining the input to {@code rows} rows of the relations {@code joined}. */

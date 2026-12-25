@@ -215,11 +215,11 @@ class TraversalSmallFixtureTest extends TestHelper {
     assertThat(cypherRows(both)).hasSize(2);
     // the edge between the two ends in the FROM order: walked from the bound start, the far end read for each edge row
     assertSameRowsAsCypher(FIRST + " WHERE p.pid = 1 AND c.cid = 10", both);
-    // both ends before the edge in the FROM order: the left input is a join of two tables, so the join is not a walk
+    // both ends before the edge in the FROM order: the edge is joined next to the end that the walk starts at
     final String endsFirst = "SELECT p.name, c.name, w.since FROM person p CROSS JOIN company c JOIN works_at w "
         + "ON w.source_id = p.rid AND w.target_id = c.rid WHERE p.pid = 1 AND c.cid = 10";
     assertSameRowsAsCypher(endsFirst, both);
-    assertThat(lines(endsFirst)).noneMatch(line -> line.trim().startsWith("TRAVERSE"));
+    assertThat(lines(endsFirst)).anyMatch(line -> line.trim().startsWith("TRAVERSE"));
   }
 
   @Test

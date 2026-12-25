@@ -91,6 +91,38 @@ class JoinOrderTest {
   }
 
   @Test
+  void ofTwoStartsOfAWalkTheOneThatReadsLessIsTaken() {
+    // v and c are named. From c both edge tables e and f are walked, from v only e, as c is then looked up and f is read whole
+    final List<Set<String>> links = List.of(Set.of("v", "e"), Set.of("e", "c"), Set.of("c", "f"));
+    final JoinOrder.Keys keys = new JoinOrder.Keys() {
+      @Override
+      public boolean unique(final int input, final Set<String> joined) {
+        return input == 0 || input == 2;
+      }
+
+      @Override
+      public int referred(final int input, final Set<String> joined) {
+        return input == 1 && joined.contains("v") ? 0 : joined.contains("c") ? 2 : -1;
+      }
+
+      @Override
+      public boolean startsWalk(final int input) {
+        return input == 0 || input == 2;
+      }
+
+      @Override
+      public boolean walks(final int input, final Set<String> joined) {
+        return input == 1 && (joined.contains("v") || joined.contains("c")) || input == 3 && joined.contains("c");
+      }
+    };
+    for (final long edges : new long[] { 2_000, 200_000 }) {
+      final List<JoinOrder.Input> inputs = List.of(new JoinOrder.Input(Set.of("v"), 1, 2_000, true), input("e", edges),
+          new JoinOrder.Input(Set.of("c"), 1, 50, true), input("f", 500));
+      assertThat(names(inputs, JoinOrder.order(inputs, links, keys)).get(0)).isEqualTo(edges == 2_000 ? "c" : "v");
+    }
+  }
+
+  @Test
   void twoTablesThatReferToTheSameRowsMultiply() {
     // 5 of 100 rows of d leave 300 rows of f and 100 of g, but each of these has 60 partners in f
     assertThat(JoinOrder.matches(5, 6000, 100)).isEqualTo(300);

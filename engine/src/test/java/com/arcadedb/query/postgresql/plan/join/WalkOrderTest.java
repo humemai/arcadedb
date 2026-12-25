@@ -1,0 +1,166 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.query.postgresql.plan.join;
+
+import com.arcadedb.TestHelper;
+import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.ResultSet;
+
+import org.junit.jupiter.api.Test;
+
+import java.util.ArrayList;
+import java.util.List;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * A join through an edge table starts at the vertex that a key names, in whatever order the tables are written (fork issues #833 and
+ * #834). What is checked is the number of records read: 2,000 {@code people} have an edge {@code knows} each to one of 50 {@code cities}.
+ */
+class WalkOrderTest extends TestHelper {
+
+  private static final String JOINED = " WHERE e.source_id = v.rid AND c.rid = e.target_id AND ";
+
+  private void graph(final String storage) {
+    for (final String command : new String[] { "CREATE VERTEX TYPE people", "CREATE PROPERTY people.num INTEGER",
+        "CREATE INDEX ON people (num) UNIQUE", "CREATE VERTEX TYPE cities", "CREATE PROPERTY cities.num INTEGER",
+        "CREATE INDEX ON cities (num) UNIQUE", "CREATE EDGE TYPE knows" + storage, "ALTER TYPE knows CUSTOM source_table = 'people'",
+        "ALTER TYPE knows CUSTOM target_table = 'cities'", "CREATE EDGE TYPE near" + storage,
+        "ALTER TYPE near CUSTOM source_table = 'cities'", "ALTER TYPE near CUSTOM target_table = 'cities'" })
+      database.command("sql", command);
+    database.transaction(() -> {
+      rows("INSERT INTO people (num) SELECT g FROM generate_series(0, 1999) g");
+      rows("INSERT INTO cities (num) SELECT g FROM generate_series(0, 49) g");
+      rows("INSERT INTO knows (source_id, target_id) SELECT v.rid, c.rid FROM people v JOIN cities c ON c.num = v.num % 50");
+      rows("INSERT INTO near (source_id, target_id) SELECT a.rid, b.rid FROM cities a JOIN cities b ON b.num = (a.num + 1) % 50");
+    });
+    database.command("postgresql", "CREATE TABLE q (id integer)");
+    database.command("postgresql", "CREATE TABLE names (num integer, name text)");
+    database.transaction(() -> {
+      rows("INSERT INTO q VALUES (55)");
+      rows("INSERT INTO names SELECT g, 'n' || g FROM generate_series(0, 9) g");
+    });
+  }
+
+  private List<String> rows(final String sql) {
+    final List<String> rows = new ArrayList<>();
+    try (final ResultSet result = database.command("postgresql", sql)) {
+      while (result.hasNext()) {
+        final Result row = result.next();
+        rows.add(String.join("|", row.getPropertyNames().stream().map(name -> String.valueOf((Object) row.getProperty(name))).toList()));
+      }
+    }
+    return rows;
+  }
+
+  private void assertReads(final String sql, final String answer, final long most) {
+    final long before = (Long) database.getStats().get("readRecord");
+    final List<String> rows = rows(sql);
+    final long read = (Long) database.getStats().get("readRecord") - before;
+    assertThat(rows).as(sql).containsExactly(answer);
+    assertThat(read).as("records read by " + sql).isLessThanOrEqualTo(most);
+  }
+
+  /** The comma lists of the tables in every order. */
+  private static List<String> orders(final String... tables) {
+    if (tables.length == 1)
+      return List.of(tables[0]);
+    final List<String> orders = new ArrayList<>();
+    for (final String first : tables)
+      for (final String rest : orders(List.of(tables).stream().filter(table -> !table.equals(first)).toArray(String[]::new)))
+        orders.add(first + ", " + rest);
+    return orders;
+  }
+
+  private void assertEveryOrderStartsAtTheNamedVertex() {
+    for (final String from : orders("people v", "knows e"))
+      for (final String key : new String[] { "55", "q.id", "q.id + 0" })
+        assertReads("SELECT (SELECT count(*) FROM " + from + " WHERE e.source_id = v.rid AND v.num = " + key + ") FROM q", "1", 6);
+    for (final String from : orders("people v", "knows e", "cities c"))
+      for (final String key : new String[] { "55", "q.id", "q.id + 0" })
+        assertReads("SELECT (SELECT sum(c.num) FROM " + from + JOINED + "v.num = " + key + ") FROM q", "5", 8);
+  }
+
+  @Test
+  void aWalkOverLightweightEdgesStartsAtTheNamedVertexInEveryOrder() {
+    graph(" LIGHTWEIGHT");
+    assertEveryOrderStartsAtTheNamedVertex();
+  }
+
+  @Test
+  void aWalkOverEdgeRecordsStartsAtTheNamedVertexInEveryOrder() {
+    graph("");
+    assertEveryOrderStartsAtTheNamedVertex();
+    assertReads("SELECT count(*) FROM knows e JOIN people v ON e.source_id = v.rid WHERE v.num = 55", "1", 4);
+  }
+
+  /** The ends of the edges refer to the key of the table, and both are the same table. */
+  @Test
+  void aWalkOverEdgesWhoseEndsAreKeysStartsAtTheNamedVertexInEveryOrder() {
+    for (final String command : new String[] { "CREATE TABLE person (id integer PRIMARY KEY)",
+        "CREATE TABLE follows (source_id integer NOT NULL REFERENCES person (id), target_id integer NOT NULL REFERENCES person (id))" })
+      database.command("postgresql", command);
+    database.transaction(() -> {
+      rows("INSERT INTO person SELECT g FROM generate_series(0, 1999) g");
+      rows("INSERT INTO follows SELECT g, (g + 1) % 2000 FROM generate_series(0, 1999) g");
+    });
+    for (final String from : orders("person a", "follows f", "person b"))
+      assertReads("SELECT b.id FROM " + from + " WHERE f.source_id = a.id AND b.id = f.target_id AND a.id = 55", "56", 10);
+  }
+
+  /** From the end that is written last, against the direction of the edges: 40 people know the city. */
+  @Test
+  void aWalkStartsAtTheNamedVertexOfTheOtherEnd() {
+    graph("");
+    for (final String from : orders("people v", "knows e", "cities c"))
+      assertReads("SELECT sum(v.num) FROM " + from + JOINED + "c.num = 5", "39200", 100);
+  }
+
+  /** With both ends named, the walk starts where it is expected to pass fewer edges. */
+  @Test
+  void ofTwoNamedVerticesTheOneWithFewerEdgesStarts() {
+    graph("");
+    for (final String from : orders("people v", "knows e", "cities c"))
+      assertReads("SELECT count(*) FROM " + from + JOINED + "c.num = 5 AND v.num = 55", "1", 10);
+  }
+
+  /** A table that is no part of the walk comes after it: between two steps it would end the walk, and all edges would be read. */
+  @Test
+  void anotherTableDoesNotInterruptTheWalk() {
+    graph(" LIGHTWEIGHT");
+    for (final String from : orders("people v", "knows e", "cities c", "near f", "names n"))
+      assertReads("SELECT count(*) || n.name FROM " + from + JOINED + "f.source_id = c.rid AND n.num = c.num AND n.name <> 'x' "
+          + "AND v.num = 55 GROUP BY n.name", "1n5", 20);
+  }
+
+  /** From the city all is walked, 40 edges to people among it. From the person, the city is looked up and all 50 rows of near are read. */
+  @Test
+  void theNamedVertexFromWhichLessIsReadStarts() {
+    graph("");
+    for (final String from : orders("people v", "knows e", "cities c", "near f"))
+      assertReads("SELECT count(*) FROM " + from + JOINED + "f.source_id = c.rid AND v.num = 55 AND c.num = 5", "1", 60);
+  }
+
+  @Test
+  void withNoNamedVertexALightweightEdgeTableIsNoTableOfOneRow() {
+    graph(" LIGHTWEIGHT");
+    for (final String from : orders("people v", "knows e", "cities c"))
+      assertReads("SELECT count(*) FROM " + from + JOINED + "c.num >= 0", "2000", 6200);
+  }
+}
