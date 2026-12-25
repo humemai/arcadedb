@@ -26,6 +26,7 @@ import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.engine.WALFile;
+import com.arcadedb.event.AfterRecordReadListener;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.TransactionException;
 import com.arcadedb.index.fulltext.FullTextCorpusDeltas;
@@ -464,6 +465,42 @@ class ReplicatedCommitOutcomeTest {
       assertThatThrownBy(database::commit).isInstanceOf(MajorityCommittedAllFailedException.class);
 
       begun.assertEndedAsACommit();
+    }
+
+    /**
+     * Fork issue #839: a commit that committed and then failed still finishes what the DROP TABLE of the postgresql language owes,
+     * which starts by reading the rows of the table it set aside.
+     */
+    @Test
+    void aMajorityCommittedCommitStillFinishesADroppedTable() {
+      asReplica();
+      broker.fails("replicateTransaction",
+          new MajorityCommittedAllFailedException("ALL quorum not reached after MAJORITY commit at logIndex=9"));
+      // the statements run before the database is replicated: a schema change through Raft needs a cluster
+      proxied.setWrappedDatabaseInstance(proxied);
+      // a first DROP TABLE, so that the commit under test makes no type of its own, which would be replicated by itself
+      proxied.command("postgresql", "CREATE TABLE w (id integer)").close();
+      proxied.transaction(() -> proxied.command("postgresql", "DROP TABLE w").close());
+      proxied.command("postgresql", "CREATE TABLE t (id integer)").close();
+      proxied.command("postgresql", "INSERT INTO t VALUES (1)").close();
+      final Begun begun = beginUpdate();
+      proxied.command("postgresql", "DROP TABLE t").close();
+      proxied.setWrappedDatabaseInstance(database);
+      final AtomicInteger reads = new AtomicInteger();
+      final AfterRecordReadListener look = record -> {
+        if (record.asDocument().getTypeName().startsWith("_postgresql_dropped_"))
+          reads.incrementAndGet();
+        return record;
+      };
+      proxied.getEvents().registerListener(look);
+      try {
+        assertThatThrownBy(database::commit).isInstanceOf(MajorityCommittedAllFailedException.class);
+      } finally {
+        proxied.getEvents().unregisterListener(look);
+      }
+      assertThat(fired.get()).isEqualTo(1);
+      assertThat(proxied.isTransactionActive()).isFalse();
+      assertThat(reads).hasPositiveValue();
     }
 
     /**

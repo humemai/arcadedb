@@ -888,12 +888,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
             ended.add(() -> attempt(change));
       } else
         // the last change first
-        for (int i = owed.back.size() - 1; i >= 0; i--) {
-          final Runnable change = owed.back.get(i);
-          if (!attempt(change))
-            // once more: a node that refuses writes for a while, such as one of a high availability cluster, may accept it later
-            ended.add(() -> attempt(change));
-        }
+        for (int i = owed.back.size() - 1; i >= 0; i--)
+          attempt(owed.back.get(i));
     };
     transaction.addAfterCompletionCallbackIfAbsent(OWED, () -> {
       // a nested level: rolled back for whatever reason, nothing may be committed on top of its changes, which are only taken back

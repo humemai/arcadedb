@@ -1032,6 +1032,20 @@ class HaSchemaDdlReplicationIT extends SharedClusterRaftHATest {
     }, file -> assertThat(file.getJSONObject("types").has(t)).isFalse());
   }
 
+  /** Fork issue #839: CREATE TABLE of the postgresql language, rolled back from Java with no statement after it. */
+  @Test
+  void aCreateTableRolledBackFromJavaIsGoneOnEveryNode() throws Exception {
+    final Database leader = leader();
+    final String t = uniqueName("rolledback");
+
+    leader.begin();
+    leader.command("postgresql", "CREATE TABLE " + t + " (id integer)").close();
+    leader.rollback();
+
+    assertOnEveryNode(schema -> assertThat(schema.existsType(t)).isFalse(),
+        file -> assertThat(file.getJSONObject("types").has(t)).isFalse());
+  }
+
   private Database leader() {
     final int leaderIndex = findLeaderIndex();
     assertThat(leaderIndex).isGreaterThanOrEqualTo(0);

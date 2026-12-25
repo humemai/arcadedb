@@ -25,7 +25,6 @@ import com.arcadedb.query.postgresql.catalog.Sequences;
 import com.arcadedb.query.postgresql.catalog.TablesSetAside;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.event.BeforeRecordDeleteListener;
-import com.arcadedb.event.BeforeRecordUpdateListener;
 import com.arcadedb.exception.NeedRetryException;
 import org.junit.jupiter.api.Test;
 
@@ -302,28 +301,5 @@ class OwedAfterTransactionTest extends TestHelper {
     });
     assertThat(runs).hasValue(2);
     assertThat(database.getSchema().existsType("made")).isTrue();
-  }
-  @Test
-  void aTakeBackThatFailsIsTriedOnceMore() {
-    rows("CREATE TABLE t (id serial, v integer)");
-    rows("INSERT INTO t (v) VALUES (1)");
-    database.begin();
-    rows("TRUNCATE t RESTART IDENTITY");
-    final AtomicInteger refused = new AtomicInteger();
-    final BeforeRecordUpdateListener refuse = record -> {
-      if (Sequences.TYPE_NAME.equals(record.asDocument().getTypeName()) && refused.incrementAndGet() == 1)
-        throw new IllegalStateException("refused");
-      return true;
-    };
-    database.getEvents().registerListener(refuse);
-    try {
-      database.rollback();
-      rows("SELECT 1");
-    } finally {
-      database.getEvents().unregisterListener(refuse);
-    }
-    assertThat(refused).hasPositiveValue();
-    rows("INSERT INTO t (v) VALUES (2)");
-    assertThat(rows("SELECT id FROM t WHERE v = 2")).containsExactly(Map.of("id", 2));
   }
 }
