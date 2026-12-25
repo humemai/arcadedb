@@ -1649,12 +1649,12 @@ unique-without-overlaps	ok	outside	-	CREATE TABLE t (id int, valid_at int4range,
 create-table-as-on-commit	ok	outside	-	CREATE TABLE t (col) ON COMMIT DELETE ROWS AS SELECT 1	fork issue #202	-
 coalesce-in-from	ok	outside	-	SELECT * FROM person, coalesce(row(1)) AS (a int, b int)	fork issue #202	-
 index-parameter-with-namespace	ok	outside	-	CREATE INDEX i ON person (pid) WITH (toast.fillfactor = 2)	fork issue #202	-
-collate-c-order-by	ok	inside	-	SELECT name FROM person ORDER BY name COLLATE "C"	fork issue #924	42P01
-collate-posix-comparison	ok	inside	-	SELECT 1 FROM person WHERE name COLLATE "POSIX" < 'a'	fork issue #924	42P01
-collate-ucs-basic	ok	inside	-	SELECT max(name COLLATE ucs_basic) FROM person	fork issue #924	42P01
-collate-pg-catalog-group-by	ok	inside	-	SELECT count(*) FROM person GROUP BY name COLLATE pg_catalog."C"	fork issue #924	42P01
+collate-c-order-by	ok	inside	-	SELECT name FROM person ORDER BY name COLLATE "C"	fork issue #924	-
+collate-posix-comparison	ok	inside	-	SELECT 1 FROM person WHERE name COLLATE "POSIX" < 'a'	fork issue #924	-
+collate-ucs-basic	ok	inside	-	SELECT max(name COLLATE ucs_basic) FROM person	fork issue #924	-
+collate-pg-catalog-group-by	ok	inside	-	SELECT count(*) FROM person GROUP BY name COLLATE pg_catalog."C"	fork issue #924	-
 collate-column-definition	ok	inside	-	CREATE TABLE t (a text COLLATE "C")	fork issue #924	-
 collate-index-column	ok	inside	-	CREATE INDEX i ON person (name COLLATE "C" DESC)	fork issue #924	-
-collate-default	ok	outside	-	SELECT name FROM person ORDER BY name COLLATE "default"	fork issue #924	42P01
+collate-default	ok	outside	-	SELECT name FROM person ORDER BY name COLLATE "default"	fork issue #924	-
 collate-column-other	ok	outside	-	CREATE TABLE t (a text COLLATE "en_US")	fork issue #924	-
 collate-index-other	ok	outside	-	CREATE INDEX i ON person (name COLLATE "en_US")	fork issue #924	-
