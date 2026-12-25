@@ -21,6 +21,7 @@ package com.arcadedb.query.postgresql;
 import com.arcadedb.database.Database;
 import com.arcadedb.query.postgresql.eval.Jsonb;
 import com.arcadedb.query.postgresql.eval.VectorDistance;
+import com.arcadedb.query.postgresql.plan.PostgreSQLResultSet;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 
@@ -38,7 +39,7 @@ public final class Answers {
 
   public static List<String> rows(final Database database, final String sql, final Object... parameters) {
     final List<String> rows = new ArrayList<>();
-    try (final ResultSet result = database.command("postgresql", sql, parameters)) {
+    try (final ResultSet result = typed(database.command("postgresql", sql, parameters))) {
       while (result.hasNext()) {
         final Result row = result.next();
         final List<String> values = new ArrayList<>();
@@ -48,6 +49,11 @@ public final class Answers {
       }
     }
     return rows;
+  }
+
+  /** The answer with its values as the PostgreSQL protocol gets them, so that a jsonb {@code "a"} is told from a text {@code a}. */
+  public static ResultSet typed(final ResultSet answer) {
+    return answer instanceof PostgreSQLResultSet rows ? rows.typed() : answer;
   }
 
   private static String text(final Object value) {

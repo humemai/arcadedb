@@ -197,7 +197,7 @@ class SchemaPresentationReadableWalkCensusTest {
       Map.entry("query/postgresql/plan/AlterTablePlan#renameTable",
           "the foreign keys and link endpoints that follow a renamed table to its new name: DDL, which moves them on every type "
               + "and presents nothing"),
-      Map.entry("query/postgresql/plan/AlterTablePlan#relationNamed",
+      Map.entry("query/postgresql/plan/AlterTablePlan#relationThere",
           "whether an index or a key of any type holds a name, for the DDL that makes or renames a relation or a constraint: a "
               + "name is taken whoever may read the type that holds it"),
       Map.entry("query/postgresql/plan/AlterTablePlan#columnSequenceNamed",

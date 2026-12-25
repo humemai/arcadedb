@@ -48,7 +48,7 @@ class JsonPathTest extends TestHelper {
   /** Every row, its values as text joined by a space. */
   private List<String> rows(final String statement) {
     final List<String> out = new ArrayList<>();
-    try (final ResultSet rows = database.query("postgresql", statement)) {
+    try (final ResultSet rows = Answers.typed(database.query("postgresql", statement))) {
       while (rows.hasNext()) {
         final Result row = rows.next();
         final List<String> values = new ArrayList<>();

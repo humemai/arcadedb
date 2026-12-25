@@ -37,7 +37,7 @@ class JsonValueTextTest extends TestHelper {
   }
 
   private Object value(final String sql) {
-    try (final ResultSet rows = database.query("postgresql", sql)) {
+    try (final ResultSet rows = Answers.typed(database.query("postgresql", sql))) {
       return rows.next().getProperty("v");
     }
   }
