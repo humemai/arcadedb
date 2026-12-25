@@ -327,6 +327,8 @@ public class PostgresNetworkExecutor extends Thread {
   private       int                         pendingErrorPosition  = 0;
   // The hint of the next error (the H field), null for none (fork issue #241)
   private       String                      pendingErrorHint      = null;
+  /** The routine of PostgreSQL that the next error names, for a driver that reads it. */
+  private       String                      pendingErrorRoutine   = null;
   // What this connection's SET commands and startup packet established, and what SHOW answers (issue #8217). Per
   // connection, as a PostgreSQL SET is session-scoped: nothing a client sets here reaches the schema or another session.
   private final PostgresSessionSettings     sessionSettings       = new PostgresSessionSettings();
@@ -913,6 +915,7 @@ public class PostgresNetworkExecutor extends Thread {
         try {
           // named anew, whatever a Describe of the statement answered: the cursor of a FETCH or the columns of a table may be
           // others by now
+          portal.describedAtSchema = schemaChanges();
           portal.columns = describeLanguageStatement(portal);
         } catch (final RuntimeException e) {
           setExtendedProtocolError();
@@ -956,6 +959,7 @@ public class PostgresNetworkExecutor extends Thread {
         // already ran it) reuses the materialized result instead of running it again: issue #6458's follow-up
         // Execute(s) depend on this same fullResultSet being run exactly once.
         try {
+          portal.describedAtSchema = schemaChanges();
           final boolean ownTransaction = isRetriedOnItsOwn(portal, portalName);
           final boolean noTransaction = ownTransaction || isQueryOnItsOwn(portal, portalName);
           executedSinceSync = true;
@@ -1037,11 +1041,14 @@ public class PostgresNetworkExecutor extends Thread {
       // Describe Statement: send ParameterDescription followed by RowDescription/NoData
       // This tells the client how many parameters the prepared statement expects
       final boolean languagePortal = PostgresQueryLanguages.POSTGRESQL.equals(portal.language);
-      if (languagePortal && portal.isExpectingResult && portal.columns == null && !portal.catalogQuery && !portal.ignoreExecution
-          && !portal.emptyQuery) {
+      if (refuseChangedColumns(portal))
+        return;
+      if (languagePortal && portal.isExpectingResult && !portal.catalogQuery && !portal.ignoreExecution && !portal.emptyQuery
+          && portal.columns == null) {
         // The postgresql language plans the statement and names its columns without running it (fork issue #12). Before the
         // ParameterDescription, so that a statement it refuses is answered with the error alone
         try {
+          portal.describedAtSchema = schemaChanges();
           portal.columns = describeLanguageStatement(portal);
         } catch (final RuntimeException e) {
           setExtendedProtocolError();
@@ -1109,6 +1116,7 @@ public class PostgresNetworkExecutor extends Thread {
     // a copy: the portal keeps adjusting its own map, the statement's layout is a promise that must not move
     statement.columns = new LinkedHashMap<>(portal.columns);
     statement.columnOrigins = portal.columnOrigins;
+    statement.describedAtSchema = portal.describedAtSchema;
     statement.columnsDescribed = true;
   }
 
@@ -1270,7 +1278,8 @@ public class PostgresNetworkExecutor extends Thread {
    * earlier error had the server skip (the flag is set before the skip, so it counts), a Bind sent before the Sync of its Parse
    * for any other reason. The cost is the #9009 layout: an undeclared property read as text where a native type was possible.
    * Text carries every value, so this never fails and never misreads a value, and it is what main answered for every named
-   * statement.</li>
+   * statement. Only a statement of the {@code postgresql} language is refused, as PostgreSQL refuses it, once a change of the
+   * schema has given it other columns ({@link #refuseChangedColumns}).</li>
    * <li>A client that keeps one portal's description is taken for one that describes every portal: it would have to Parse
    * and Sync on its own, describe a portal, then run later portals with no Describe of their own and decode them with that
    * first answer. No driver known to do so: libpq always describes the portal it runs, and the drivers that keep a description
@@ -1319,6 +1328,76 @@ public class PostgresNetworkExecutor extends Thread {
       if (schemaColumns != null)
         portal.columns = schemaColumns;
     }
+  }
+
+  /**
+   * Resolves the columns that the rows of a portal that has just run are encoded under. A layout that a Describe promised is kept,
+   * but not for a {@code FETCH} of the {@code postgresql} language, whose cursor can be another one by now: rows are never encoded
+   * under columns that are not theirs (fork issue #841). Any other statement was refused before it ran if its columns are others.
+   */
+  private void resolveRunColumns(final PostgresPortal portal, final boolean announced) {
+    // a run types a parameter by its value and a Describe by its context, so the columns of a run with parameters are not taken
+    if (!portal.columnsDescribed || portal.languageColumns != null && portal.parameterValues == null)
+      resolvePortalColumns(portal, announced);
+  }
+
+  /**
+   * Refuses a Bind or a repeated Describe of a statement of the {@code postgresql} language, or the first Execute of its portal,
+   * when its columns are no longer those that its Describe announced, with the error of PostgreSQL, on which a driver prepares the
+   * statement again (fork issue #841). It is planned for that once after a change of the schema, and not at all without one. The columns of a {@code FETCH} are
+   * those of its cursor, whatever its Describe said, as in PostgreSQL.
+   *
+   * @return true when the statement was refused, and the error sent
+   */
+  private boolean refuseChangedColumns(final PostgresPortal statement) {
+    if (!statement.columnsDescribed || statement.columns == null || statement.catalogQuery || statement.executed
+        || !PostgresQueryLanguages.POSTGRESQL.equals(statement.language))
+      return false;
+    final long schemaChanges = schemaChanges();
+    if (statement.describedAtSchema == schemaChanges)
+      return false;
+    try {
+      final PostgreSQLQueryEngine engine = (PostgreSQLQueryEngine) database.getQueryEngine(PostgresQueryLanguages.POSTGRESQL);
+      // planned on a copy: the statement keeps the parameter types that it announced
+      final PostgresPortal planned = PostgresPortal.bindFrom(statement);
+      if (engine.isFetch(statement.query) || isAnnouncedAs(statement, describeLanguageStatement(planned))) {
+        // the same columns can have another place in their table by now
+        statement.columnOrigins = planned.columnOrigins;
+        statement.describedAtSchema = schemaChanges;
+        return false;
+      }
+    } catch (final RuntimeException e) {
+      setExtendedProtocolError();
+      writeError(ERROR_SEVERITY.ERROR, clientMessage("Error on describing query: " + e.getMessage(), e), sqlStateFor(e));
+      return true;
+    }
+    setExtendedProtocolError();
+    // pgjdbc prepares again only when the error names this routine of PostgreSQL
+    pendingErrorRoutine = "RevalidateCachedQuery";
+    writeError(ERROR_SEVERITY.ERROR, "cached plan must not change result type", "0A000");
+    return true;
+  }
+
+  /**
+   * Whether the columns are those the statement announced. One that a run announced as text, as it holds a parameter with no type,
+   * may be planned with the type of its context: it is the same column, and text carries every value of it.
+   */
+  private static boolean isAnnouncedAs(final PostgresPortal statement, final Map<String, PostgresType> columns) {
+    if (columns == null || !List.copyOf(statement.columns.keySet()).equals(List.copyOf(columns.keySet())))
+      return false;
+    final boolean parameters = statement.parameterTypes != null && !statement.parameterTypes.isEmpty();
+    for (final Map.Entry<String, PostgresType> column : columns.entrySet()) {
+      final PostgresType announced = statement.columns.get(column.getKey());
+      final boolean ofTable = statement.columnOrigins != null && statement.columnOrigins.containsKey(column.getKey());
+      if (announced != column.getValue() && !(parameters && !ofTable && announced == PostgresType.TEXT))
+        return false;
+    }
+    return true;
+  }
+
+  /** The number of schema changes the database has seen: each one empties the plan cache of {@code sql}, which counts them. */
+  private long schemaChanges() {
+    return ((DatabaseInternal) database).getExecutionPlanCache().getInvalidationEpoch();
   }
 
   private void executeCommand(final long messageBodyLength) {
@@ -1371,6 +1450,8 @@ public class PostgresNetworkExecutor extends Thread {
         refuseMissingPortal(portalName);
         return;
       }
+      if (refuseChangedColumns(portal))
+        return;
 
       if (DEBUG)
         LogManager.instance()
@@ -1465,12 +1546,10 @@ public class PostgresNetworkExecutor extends Thread {
               // columns are still resolved here, since the data rows are encoded from them. portal.columnsDescribed
               // means a real Describe('S') already told the client this exact shape/OIDs - and, for a schemaless
               // type, a client that negotiated binary transfer off that promise cannot have it silently swapped for a
-              // differently-typed one here (issue #6725): keep the promised columns.
-              if (!portal.columnsDescribed) {
-                final long serStart = System.nanoTime();
-                resolvePortalColumns(portal, false);
-                profile.addSerializationNanos(System.nanoTime() - serStart);
-              }
+              // differently-typed one here (issue #6725): resolveRunColumns() keeps the promised columns.
+              final long serStart = System.nanoTime();
+              resolveRunColumns(portal, false);
+              profile.addSerializationNanos(System.nanoTime() - serStart);
             }
           } else {
             try (final QueryAdmissionGate.Ticket ignored = QueryAdmissionGate.getInstance().admit();
@@ -2137,8 +2216,7 @@ public class PostgresNetworkExecutor extends Thread {
     PostgresAutocommitRetry.run((DatabaseInternal) database, portal.query, () -> {
       portal.fullResultSet = browseAndCacheBoundedResultSet(runPortalQuery(portal));
       if (!isRowless(portal)) {
-        if (!portal.columnsDescribed)
-          resolvePortalColumns(portal, describing);
+        resolveRunColumns(portal, describing);
         checkEncodable(portal.fullResultSet, portal.columns, portal.resultFormats, portal.language);
       }
       return portal.fullResultSet;
@@ -4475,8 +4553,9 @@ public class PostgresNetworkExecutor extends Thread {
         return;
       }
 
-      if (refuseLiveNamedPortal(portalName))
+      if (refuseLiveNamedPortal(portalName) || refuseChangedColumns(preparedStatement))
         return;
+      portal.describedAtSchema = preparedStatement.describedAtSchema;
 
       portals.put(portalName, portal);
       if (DEBUG)
@@ -6052,6 +6131,8 @@ public class PostgresNetworkExecutor extends Thread {
       pendingErrorPosition = 0;
       final String hint = pendingErrorHint;
       pendingErrorHint = null;
+      final String routine = pendingErrorRoutine;
+      pendingErrorRoutine = null;
 
       final int length = 4 + //
           1 + errorMessage.getBytes(StandardCharsets.UTF_8).length + 1 +//
@@ -6059,6 +6140,7 @@ public class PostgresNetworkExecutor extends Thread {
           1 + errorCode.getBytes(StandardCharsets.UTF_8).length + 1 +//
           (position != null ? 1 + position.length() + 1 : 0) +//
           (hint != null ? 1 + hint.getBytes(StandardCharsets.UTF_8).length + 1 : 0) +//
+          (routine != null ? 1 + routine.length() + 1 : 0) +//
           1;
 
       channel.writeByte((byte) 'E');
@@ -6081,6 +6163,11 @@ public class PostgresNetworkExecutor extends Thread {
       if (hint != null) {
         channel.writeByte((byte) 'H');
         writeString(hint);
+      }
+
+      if (routine != null) {
+        channel.writeByte((byte) 'R');
+        writeString(routine);
       }
 
       channel.writeByte((byte) 0);

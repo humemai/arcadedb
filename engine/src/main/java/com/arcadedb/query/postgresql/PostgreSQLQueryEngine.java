@@ -274,6 +274,11 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     return analyze(statement).isIdempotent() ? changes(query, statement, new HashSet<>()) : !follower;
   }
 
+  /** Whether the statement is a {@code FETCH}, whose columns are those of the cursor that is open when it runs. */
+  public boolean isFetch(final String query) {
+    return parse(query) instanceof FetchStatement;
+  }
+
   /**
    * Whether the statement, or the query of a view that it reads, changes something. A view is looked up on every call, as it can be
    * replaced while the statement that reads it stays.

@@ -20,6 +20,7 @@ package com.arcadedb.postgres;
 
 import com.arcadedb.GlobalConfiguration;
 import org.junit.jupiter.api.Test;
+import org.postgresql.PGStatement;
 
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
@@ -583,7 +584,7 @@ class PostgreSQLReviewFindingsWireTest extends PostgresWireProtocolTestBase {
       sendSync(out);
       assertThat(fields(readUntilReadyForQuery(in))).containsExactly("a", "b", "d", "random");
       query(out, in, "ALTER TABLE changed ADD COLUMN z int");
-      assertThat(fields(describedAndRun(out, in, "all"))).containsExactly("a", "b", "d", "z", "random");
+      assertRefused(bound(out, in, "all", false));
     });
   }
 
@@ -603,6 +604,218 @@ class PostgreSQLReviewFindingsWireTest extends PostgresWireProtocolTestBase {
       assertThat(field.getInt()).isEqualTo(table);
       assertThat(field.getShort()).isEqualTo((short) 1);
     });
+  }
+
+  @Test
+  void aPreparedFetchSendsTheColumnsOfTheCursorThatIsOpen() throws Exception {
+    raw((out, in) -> {
+      query(out, in, "CREATE TABLE fetched (a int, b int, d int)");
+      query(out, in, "INSERT INTO fetched VALUES (1, 2, 3)");
+      query(out, in, "BEGIN");
+      query(out, in, "DECLARE c CURSOR FOR SELECT a FROM fetched");
+      sendParse(out, "f", "FETCH 1 FROM c");
+      assertThat(fields(described(out, in, "f"))).containsExactly("a");
+      query(out, in, "CLOSE c");
+      query(out, in, "DECLARE c CURSOR FOR SELECT b, d FROM fetched");
+      assertThat(run(out, in, "f", false)).containsExactly("2", "3");
+      // a change of the schema does not make it a statement whose columns changed
+      query(out, in, "CREATE TABLE fetched_beside (a int)");
+      // the same name with another type
+      query(out, in, "CLOSE c");
+      query(out, in, "DECLARE c CURSOR FOR SELECT 'x'::text AS a");
+      assertThat(run(out, in, "f", true)).containsExactly("x");
+      // PostgreSQL 18 describes the statement as it was prepared
+      assertThat(fields(described(out, in, "f"))).containsExactly("a");
+      query(out, in, "COMMIT");
+    });
+  }
+
+  @Test
+  void aPreparedStatementWhoseColumnsChangedIsRefused() throws Exception {
+    raw((out, in) -> {
+      query(out, in, "CREATE TABLE widened (a int, b int)");
+      query(out, in, "INSERT INTO widened VALUES (1, 2)");
+      sendParse(out, "all", "SELECT * FROM widened");
+      sendParse(out, "some", "SELECT *, $1 AS p FROM widened WHERE a = $1");
+      sendParse(out, "written", "INSERT INTO widened (a) VALUES ($1) RETURNING *");
+      sendParse(out, "typed", "SELECT b FROM widened");
+      for (final String statement : List.of("all", "some", "written", "typed"))
+        described(out, in, statement);
+      // described through its portal in the exchange that prepares it, as the JDBC driver does
+      sendParse(out, "ported", "SELECT * FROM widened");
+      describedAndRun(out, in, "ported");
+      sendParse(out, "never", "SELECT * FROM widened");
+      // its run announces the parameter as text, and its plan types it int4
+      sendParse(out, "context", "SELECT $1 AS p, b FROM widened WHERE a = $1");
+      sendBind(out, "", "context", "1");
+      sendDescribe(out, 'P', "");
+      sendExecute(out, "");
+      sendSync(out);
+      assertThat(types(readUntilReadyForQuery(in))).contains('T', 'D').doesNotContain('E');
+
+      // a change of the schema that leaves the columns as they are
+      query(out, in, "CREATE TABLE beside (a int)");
+      assertThat(run(out, in, "all", false)).containsExactly("1", "2");
+      assertThat(run(out, in, "some", false, "1")).containsExactly("1", "2", "1");
+      assertThat(run(out, in, "context", true, "1")).containsExactly("1", "\0\0\0\2");
+
+      query(out, in, "ALTER TABLE widened ADD COLUMN z int DEFAULT 9");
+      assertRefused(bound(out, in, "all", false));
+      assertRefused(bound(out, in, "ported", false));
+      assertRefused(bound(out, in, "some", false, "1"));
+      assertRefused(bound(out, in, "written", false, "5"));
+      assertThat(query(out, in, "SELECT count(*) FROM widened")).containsExactly("1");
+      sendDescribe(out, 'S', "all");
+      sendSync(out);
+      assertRefused(readUntilReadyForQuery(in));
+      // no client has an old description of this one; PostgreSQL 18 refuses it too
+      assertThat(run(out, in, "never", false)).containsExactly("1", "2", "9");
+
+      // the columns are again those that were announced
+      query(out, in, "ALTER TABLE widened DROP COLUMN z");
+      assertThat(run(out, in, "all", false)).containsExactly("1", "2");
+      assertThat(run(out, in, "typed", false)).containsExactly("2");
+      query(out, in, "ALTER TABLE widened ALTER COLUMN b TYPE text");
+      assertRefused(bound(out, in, "typed", false));
+    });
+  }
+
+  @Test
+  void aBoundPortalWhoseColumnsChangedBeforeItRunsIsRefused() throws Exception {
+    raw((out, in) -> {
+      query(out, in, "CREATE TABLE late (a int, b int)");
+      query(out, in, "INSERT INTO late VALUES (1, 2)");
+      sendParse(out, "l", "SELECT b FROM late WHERE a = $1");
+      described(out, in, "l");
+      sendParse(out, "w", "INSERT INTO late VALUES ($1, 3) RETURNING *");
+      described(out, in, "w");
+      for (final String statement : List.of("l", "w")) {
+        query(out, in, "BEGIN");
+        sendBind(out, "p", statement, "1");
+        sendSync(out);
+        assertThat(types(readUntilReadyForQuery(in))).doesNotContain('E');
+        query(out, in, "ALTER TABLE late ALTER COLUMN b TYPE text");
+        sendExecute(out, "p");
+        sendSync(out);
+        assertRefused(readUntilReadyForQuery(in));
+        query(out, in, "ROLLBACK");
+      }
+      assertThat(query(out, in, "SELECT count(*) FROM late")).containsExactly("1");
+    });
+  }
+
+  @Test
+  void aRepeatedDescribeSaysWhereTheColumnsComeFromNow() throws Exception {
+    raw((out, in) -> {
+      query(out, in, "CREATE TABLE placed (a int, b int)");
+      sendParse(out, "old", "SELECT b FROM placed");
+      described(out, in, "old");
+      query(out, in, "ALTER TABLE placed DROP COLUMN a");
+      sendParse(out, "new", "SELECT b FROM placed");
+      final List<WireMessage> now = described(out, in, "new");
+      final List<WireMessage> again = described(out, in, "old");
+      assertThat(rowDescription(again)).isEqualTo(rowDescription(now));
+    });
+  }
+
+  private static byte[] rowDescription(final List<WireMessage> answer) {
+    return answer.stream().filter(message -> message.type() == 'T').findFirst().orElseThrow().body();
+  }
+
+  @Test
+  void theJdbcDriverPreparesAgainWhenTheColumnsChanged() throws Exception {
+    try (final Connection connection = open(); final Statement statement = connection.createStatement()) {
+      statement.execute("CREATE TABLE driven (a int, b int)");
+      statement.execute("INSERT INTO driven VALUES (1, 2)");
+      try (final PreparedStatement all = connection.prepareStatement("SELECT * FROM driven WHERE a = ?")) {
+        all.unwrap(PGStatement.class).setPrepareThreshold(1);
+        all.setInt(1, 1);
+        for (int i = 0; i < 3; i++)
+          assertThat(row(all)).containsExactly("1", "2");
+        statement.execute("ALTER TABLE driven ADD COLUMN z int DEFAULT 9");
+        for (int i = 0; i < 3; i++)
+          assertThat(row(all)).containsExactly("1", "2", "9");
+        statement.execute("ALTER TABLE driven DROP COLUMN b");
+        for (int i = 0; i < 3; i++)
+          assertThat(row(all)).containsExactly("1", "9");
+      }
+    }
+  }
+
+  private static List<String> row(final PreparedStatement statement) throws SQLException {
+    try (final ResultSet rows = statement.executeQuery()) {
+      assertThat(rows.next()).isTrue();
+      final List<String> values = new ArrayList<>();
+      for (int i = 1; i <= rows.getMetaData().getColumnCount(); i++)
+        values.add(rows.getString(i));
+      return values;
+    }
+  }
+
+  private static void assertRefused(final List<WireMessage> answer) {
+    assertThat(types(answer)).containsExactly('E', 'Z');
+    assertThat(new String(answer.getFirst().body(), StandardCharsets.UTF_8)).contains("C0A000\0",
+        "Mcached plan must not change result type\0");
+  }
+
+  @Test
+  void aParameterKeepsTheTypeItsStatementWasDescribedWith() throws Exception {
+    raw((out, in) -> {
+      query(out, in, "CREATE TABLE typed (a int)");
+      query(out, in, "INSERT INTO typed VALUES (5)");
+      sendParse(out, "p", "SELECT $1 AS p, a FROM typed WHERE a = $1");
+      assertThat(fields(described(out, in, "p"))).containsExactly("p", "a");
+      // the four bytes of an int4, which the Describe announced, before and after a change of the schema
+      final String five = "\0\0\0\5";
+      assertThat(run(out, in, "p", true, "5")).containsExactly(five, five);
+      query(out, in, "ALTER TABLE typed ADD COLUMN z int");
+      assertThat(run(out, in, "p", true, "5")).containsExactly(five, five);
+    });
+  }
+
+  private static List<WireMessage> described(final DataOutputStream out, final DataInputStream in, final String statement)
+      throws Exception {
+    sendDescribe(out, 'S', statement);
+    sendSync(out);
+    final List<WireMessage> answer = readUntilReadyForQuery(in);
+    assertThat(types(answer)).as(statement).doesNotContain('E');
+    return answer;
+  }
+
+  /** The answer to a Bind and an Execute of a prepared statement with no Describe, in the text or binary format. */
+  private static List<WireMessage> bound(final DataOutputStream out, final DataInputStream in, final String statement, final boolean binary,
+      final String... parameters) throws Exception {
+    final ByteBuffer bind = ByteBuffer.allocate(256);
+    bind.put((byte) 0).put(statement.getBytes(StandardCharsets.UTF_8)).put((byte) 0).putShort((short) 0)
+        .putShort((short) parameters.length);
+    for (final String parameter : parameters)
+      bind.putInt(parameter.length()).put(parameter.getBytes(StandardCharsets.UTF_8));
+    bind.putShort((short) 1).putShort((short) (binary ? 1 : 0));
+    out.writeByte('B');
+    out.writeInt(4 + bind.position());
+    out.write(bind.array(), 0, bind.position());
+    sendExecute(out, "");
+    sendSync(out);
+    return readUntilReadyForQuery(in);
+  }
+
+  /** The values of the first row of {@link #bound}. */
+  private static List<String> run(final DataOutputStream out, final DataInputStream in, final String statement, final boolean binary,
+      final String... parameters) throws Exception {
+    return firstRow(bound(out, in, statement, binary, parameters));
+  }
+
+  private static List<String> firstRow(final List<WireMessage> answer) {
+    assertThat(types(answer)).contains('D').doesNotContain('E', 'T');
+    final ByteBuffer row = ByteBuffer.wrap(answer.stream().filter(message -> message.type() == 'D').findFirst().orElseThrow().body());
+    final List<String> values = new ArrayList<>();
+    for (int i = row.getShort(); i > 0; i--) {
+      final int length = row.getInt();
+      final byte[] value = new byte[Math.max(length, 0)];
+      row.get(value);
+      values.add(length < 0 ? null : new String(value, StandardCharsets.UTF_8));
+    }
+    return values;
   }
 
   /** Bind, Describe of the portal, and Execute of a prepared statement. */
