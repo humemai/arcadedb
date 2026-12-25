@@ -772,7 +772,12 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     });
     owed.afterCommit = () -> {
       // a commit that failed leaves what it owes to a later statement, as a rollback does
-      if (committed.get())
+      if (!committed.get())
+        return;
+      if (owed.finish.isEmpty())
+        // nothing to do, such as after CREATE TABLE: no reason to wait for what others do
+        ended.remove(entry);
+      else
         finishOwn(entry);
     };
     transaction.setAttachment(OWED, owed);

@@ -1090,14 +1090,18 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
    * language once it has committed, such as the drop of the table that a DROP TABLE set aside (fork issue #831), to be run after
    * the database lock is released, which the schema changes take.
    *
-   * @return {@code null} when there is nothing to run: no schema change, a nested transaction, or a caller that holds the lock,
-   *     which leave it to a later statement
+   * @return {@code null} when there is nothing to run: no schema change, a nested transaction, a caller that holds the lock, or a
+   *     worker of the asynchronous executor. The last three leave it to a later statement. A worker would wait for a thread that
+   *     may be building an index, which waits for this worker, and is refused when it has an index to build itself
    */
   public Runnable schemaFinishOfCommit() {
     final TransactionContext transaction = getTransactionIfExists();
     // looked at first: a commit that changed no schema through the language pays for this lookup only
     final Runnable finish = transaction != null ? PostgreSQLQueryEngine.finishOfCommit(transaction) : null;
-    return finish != null && getNestedTransactions() == 1 && !isLockedByCurrentThread() ? finish : null;
+    if (finish == null || getNestedTransactions() != 1 || isLockedByCurrentThread())
+      return null;
+    final DatabaseAsyncExecutorImpl executor = async;
+    return executor != null && executor.isCurrentThreadOneOfMyWorkers() ? null : finish;
   }
 
   @Override

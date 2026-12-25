@@ -27,9 +27,11 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.event.BeforeRecordDeleteListener;
 import org.junit.jupiter.api.Test;
 
+import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -51,6 +53,29 @@ class OwedAfterTransactionTest extends TestHelper {
   private long hiddenTables() {
     return database.getSchema().getTypes().stream()
         .filter(type -> TablesSetAside.isSetAside(type.getName()) && !TablesSetAside.MARKS.equals(type.getName())).count();
+  }
+
+  private interface Action {
+    void run() throws Exception;
+  }
+
+  /**
+   * Runs {@code action} while this thread holds the lock under which the engine does what ended transactions owe, as a session
+   * does that is building an index again. Taken by reflection: whoever really holds it also holds the database lock at every
+   * point where a test can stop it.
+   */
+  private void whileASettleIsHeldUp(final Action action) throws Exception {
+    rows("SELECT 1");
+    final Field field = PostgreSQLQueryEngine.class.getDeclaredField("settling");
+    field.setAccessible(true);
+    final ReentrantLock settling = (ReentrantLock) field.get(
+        ((DatabaseInternal) database).getQueryEngine(PostgreSQLQueryEngine.ENGINE_NAME));
+    settling.lock();
+    try {
+      action.run();
+    } finally {
+      settling.unlock();
+    }
   }
 
   private void tableWithARow() {
@@ -76,11 +101,34 @@ class OwedAfterTransactionTest extends TestHelper {
   }
 
   @Test
-  void anAsynchronousTransactionDropsTheTableThatItDropped() {
+  void aLaterStatementDropsTheTableThatAnAsynchronousTransactionDropped() {
     tableWithARow();
     database.async().transaction(() -> rows("DROP TABLE t"));
     database.async().waitCompletion();
+    // a worker leaves it: it cannot do all that may be owed, such as building an index again
+    assertThat(hiddenTables()).isOne();
+    rows("SELECT 1");
     assertThat(hiddenTables()).isZero();
+  }
+
+  @Test
+  void aCommitOnAnAsynchronousWorkerDoesNotWaitForASettle() throws Exception {
+    rows("CREATE TABLE u (id integer)");
+    whileASettleIsHeldUp(() -> {
+      database.async().transaction(() -> rows("DROP TABLE u"));
+      assertThat(database.async().waitCompletion(10_000)).isTrue();
+    });
+  }
+
+  @Test
+  void aCommitWithNothingToFinishDoesNotWaitForASettle() throws Exception {
+    whileASettleIsHeldUp(() -> {
+      final Thread other = new Thread(() -> database.transaction(() -> rows("CREATE TABLE v (id integer)")));
+      other.setDaemon(true);
+      other.start();
+      other.join(10_000);
+      assertThat(other.isAlive()).isFalse();
+    });
   }
 
   @Test
