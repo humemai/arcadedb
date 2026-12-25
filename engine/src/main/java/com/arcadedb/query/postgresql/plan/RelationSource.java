@@ -59,9 +59,16 @@ public interface RelationSource {
    * @param table     the table that the column is a column of, {@code null} for a column of anything else (fork issue #425)
    * @param ordinal   the number of the column in the catalog of that table ({@code pg_attribute.attnum}), 0 when it has none
    * @param modified  the type with its modifier ({@link TypeModifiers}), {@code null} for a column without one
+   * @param scalar    whether the relation is a function in {@code FROM} that returns one value and no row: the name of the relation
+   *                  is then that value, as in {@code SELECT elem FROM jsonb_array_elements(x) AS elem} (fork issue #852)
    */
   record Field(String relation, String name, PgType type, String typeName, boolean hidden, boolean listed, RecordIds recordIds,
-               String table, int ordinal, String modified) {
+               String table, int ordinal, String modified, boolean scalar) {
+    public Field(final String relation, final String name, final PgType type, final String typeName, final boolean hidden,
+        final boolean listed, final RecordIds recordIds, final String table, final int ordinal, final String modified) {
+      this(relation, name, type, typeName, hidden, listed, recordIds, table, ordinal, modified, false);
+    }
+
     public Field(final String relation, final String name, final PgType type, final String typeName) {
       this(relation, name, type, typeName, false, true, RecordIds.NONE);
     }

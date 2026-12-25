@@ -265,6 +265,9 @@ public final class RelationScope implements ExpressionCompiler.Scope {
       try {
         return variable(reference);
       } catch (final PostgreSQLReferenceException notHere) {
+        final Expression.ColumnRef value = scalarNamed(reference);
+        if (value != null)
+          return variable(value);
         throw wholeRowOr(reference, notHere);
       }
     if (reference.qualifier().isEmpty() && find(reference.column()) == Found.UNLISTED && outer.shows(reference.column()))
@@ -274,6 +277,10 @@ public final class RelationScope implements ExpressionCompiler.Scope {
     } catch (final PostgreSQLReferenceException notHere) {
       if (!(reference.qualifier().isEmpty() ? "42703" : "42P01").equals(notHere.getSqlState()))
         throw notHere;
+      // a column of a query around this one comes before a relation of this one, which comes before a relation around it
+      final Expression.ColumnRef value = scalarNamed(reference);
+      if (value != null && !outer.shows(reference.column()))
+        return variable(value);
       try {
         return outer.column(reference);
       } catch (final PostgreSQLReferenceException notThereEither) {
@@ -284,6 +291,19 @@ public final class RelationScope implements ExpressionCompiler.Scope {
         throw "42P01".equals(notThereEither.getSqlState()) ? notHere : notThereEither;
       }
     }
+  }
+
+  /**
+   * The value that a name stands for when it is the name of a function in {@code FROM} that returns one value, as the column of that
+   * value, which PostgreSQL reads there instead of a row (fork issue #852); {@code null} for any other name.
+   */
+  private Expression.ColumnRef scalarNamed(final Expression.ColumnRef reference) {
+    if (reference.qualifier().isEmpty())
+      for (final RelationSource.Field field : fields)
+        if (field.scalar() && sameRelation(reference.column(), field.relation()))
+          return new Expression.ColumnRef(reference.position(), List.of(new Name(reference.position(), field.relation(), true)),
+              new Name(reference.position(), field.name(), true));
+    return null;
   }
 
   /** A column of this scope, which a frame offset may not read. */
