@@ -587,7 +587,7 @@ Each function below gives PostgreSQL 18's answers, in a side-by-side test agains
 
 ## `to_regclass` and `regclass`
 
-`to_regclass('public.users')` and `'users'::regclass` find a table, an index that `CREATE INDEX` named, or the sequence of a `serial` column, as PostgreSQL 18 does (`PostgreSQLRegclassTest`, fork issue [#247](https://github.com/humemai/arcadedb/issues/247)). A name that names none is NULL for `to_regclass` and `42P01` for the cast.
+`to_regclass('public.users')` and `'users'::regclass` find a table, a view, an index that `CREATE INDEX` named, or the sequence of a `serial` column, as PostgreSQL 18 does (`PostgreSQLRegclassTest`, fork issue [#247](https://github.com/humemai/arcadedb/issues/247)). A name that names none is NULL for `to_regclass` and `42P01` for the cast.
 
 A statement that joins a view of `information_schema` with a relation of the catalog answers as PostgreSQL 18 does, with the rows of the language's own view: an ORM reads the formatted type and the default of each column with `information_schema.columns info JOIN pg_attribute att ON att.attname = info.column_name AND att.attrelid = (quote_ident(info.table_schema) || '.' || quote_ident(info.table_name))::regclass LEFT OUTER JOIN pg_attrdef ...` (`PostgreSQLInformationSchemaJoinTest`, fork issue [#247](https://github.com/humemai/arcadedb/issues/247)).
 
@@ -599,6 +599,17 @@ The tables of a run of inner joins (a comma list, `INNER JOIN`, `CROSS JOIN`) ar
 | `'x'::name`, `'int4'::regtype` | `name` cut to 63 bytes; `regtype` an OID that prints as the type name | `name` is cut to 63 bytes at a character boundary, and `regtype` is the name that `format_type` writes (`integer`, `character varying`); both are the text value with the type name `name` or `regtype` (OIDs 19 and 2206 on the wire), an unknown type name is `42704`, and a value of another type is `42846` (`name`) or `0A000` (`regtype`). A column declared `name`, `regtype` or `regclass` is still refused (fork issue [#560](https://github.com/humemai/arcadedb/issues/560)) |
 | A relation of PostgreSQL's catalog (`pg_class`, `information_schema.tables`) | found | `0A000` in a statement of the language. A query that reads the catalog (`FROM pg_class`) finds it |
 | `obj_description('users'::regclass)` | the comment | `0A000`: `COMMENT ON` is refused, so there is no comment to read |
+
+## Sizes and comments
+
+| | PostgreSQL 18 | `postgresql` |
+| --- | --- | --- |
+| `pg_relation_size('users')`, `pg_table_size` | the main fork; `pg_table_size` adds the free space map, the visibility map, and TOAST | both are the pages of the table's buckets, with the values stored outside the record and the edge lists; the forks `fsm`, `vm`, and `init` are 0 |
+| `pg_indexes_size`, `pg_relation_size('an_index')` | the pages of the indexes | the files of the indexes |
+| `pg_database_size(name)` | any database | the files of the database of the session; any other name is `3D000` |
+| `pg_size_pretty(5)` | `42725`, not unique | the same; cast it: `5::bigint` |
+
+Tests: `RelationSizeTest` and `PostgreSQLCommentAndSizeTest` (fork issue [#852](https://github.com/humemai/arcadedb/issues/852)).
 
 ## Missing functions and operators
 

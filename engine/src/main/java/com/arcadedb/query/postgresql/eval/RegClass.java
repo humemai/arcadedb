@@ -24,6 +24,7 @@ import com.arcadedb.query.postgresql.SessionSettings;
 import com.arcadedb.query.postgresql.catalog.Column;
 import com.arcadedb.query.postgresql.catalog.DeclaredIndexes;
 import com.arcadedb.query.postgresql.catalog.Identifier;
+import com.arcadedb.query.postgresql.catalog.RelationSizes;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.catalog.Sequences;
 import com.arcadedb.query.postgresql.catalog.Table;
@@ -32,6 +33,7 @@ import com.arcadedb.query.postgresql.catalog.Views;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -99,6 +101,20 @@ public final class RegClass {
       throw new PostgreSQLUndefinedTableException(name.toString());
     }
     return null;
+  }
+
+  /** What a size function answers for the relation that {@code written} names (fork issue #852); a sequence and a view take no file. */
+  static long size(final RelationalCatalog catalog, final String function, final String written) {
+    final String printed = lookup(catalog, written, true);
+    for (final Table table : catalog.tables()) {
+      if (printed(table.name()).equals(printed))
+        return RelationSizes.ofTable(catalog.database(), function, table.documentType());
+      for (final Map.Entry<String, DeclaredIndexes.Index> index : DeclaredIndexes.of(table.documentType()).entrySet())
+        if (printed(index.getKey()).equals(printed))
+          return RelationSizes.ofIndex(catalog.database(), function, index.getValue().engine()
+              ? table.documentType().getPolymorphicIndexByProperties(index.getValue().columns().toArray(new String[0])) : null);
+    }
+    return 0;
   }
 
   /**
@@ -184,7 +200,7 @@ public final class RegClass {
     return out;
   }
 
-  /** The name of the table, index, or sequence that {@code relation} names, or null. */
+  /** The name of the table, index, sequence, or view that {@code relation} names, or null. */
   private static String find(final RelationalCatalog catalog, final Identifier relation) {
     final Table table = catalog.findTable(relation);
     if (table != null)
@@ -200,6 +216,9 @@ public final class RegClass {
     for (final Sequences.Named named : Sequences.named(catalog.database()))
       if (matches(named.name(), relation))
         return named.name();
+    for (final Views view : Views.all(catalog.database()))
+      if (matches(view.name(), relation))
+        return view.name();
     return null;
   }
 
