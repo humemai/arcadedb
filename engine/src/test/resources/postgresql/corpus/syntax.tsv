@@ -1658,3 +1658,7 @@ collate-index-column	ok	inside	-	CREATE INDEX i ON person (name COLLATE "C" DESC
 collate-default	ok	outside	-	SELECT name FROM person ORDER BY name COLLATE "default"	fork issue #924	-
 collate-column-other	ok	outside	-	CREATE TABLE t (a text COLLATE "en_US")	fork issue #924	-
 collate-index-other	ok	outside	-	CREATE INDEX i ON person (name COLLATE "en_US")	fork issue #924	-
+for-update-in-update	ok	inside	-	UPDATE job SET state = 'taken' WHERE id = (SELECT id FROM job WHERE state = 'new' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING *	fork issue #854	42P01
+for-update-in-delete	ok	inside	-	DELETE FROM job WHERE id IN (SELECT id FROM job ORDER BY id LIMIT 5 FOR UPDATE SKIP LOCKED)	fork issue #854	42P01
+for-update-in-with	ok	inside	-	WITH next AS (SELECT id FROM job ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) UPDATE job SET state = 'taken' FROM next WHERE job.id = next.id RETURNING job.id	fork issue #854	42P01
+for-update-in-select-subquery	ok	outside	-	SELECT id FROM job WHERE id = (SELECT id FROM job ORDER BY id LIMIT 1 FOR UPDATE)	fork issue #854	42P01

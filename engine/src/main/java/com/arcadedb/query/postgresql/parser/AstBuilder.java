@@ -110,7 +110,27 @@ final class AstBuilder {
   /** The name after {@code INTO} of the query that was read, {@code null} when it has none. */
   private List<Name> into;
 
+  /** The queries with a locking clause that were built. */
+  private final List<LockingSelectStatement> locking = new ArrayList<>();
+
   Statement build(final RootContext root) {
+    final Statement statement = statement(root);
+    if (!locking.isEmpty()) {
+      // anywhere else a query can run for each row, or not at all: the clause is refused there, never dropped
+      final List<Statement> places = LockingSelectStatement.placesIn(statement);
+      for (final LockingSelectStatement query : locking)
+        if (places.stream().noneMatch(place -> place == query))
+          throw lockingClauseHere(query.position());
+    }
+    return statement;
+  }
+
+  private static PostgreSQLFeatureNotSupportedException lockingClauseHere(final SourcePosition position) {
+    return new PostgreSQLFeatureNotSupportedException("A locking clause in this place is not supported by the postgresql language ("
+        + position + ")");
+  }
+
+  private Statement statement(final RootContext root) {
     final StmtContext stmt = root.stmt();
     if (stmt instanceof SelectCommandContext command) {
       final Statement query = query(command.selectStmt());
@@ -1282,10 +1302,9 @@ final class AstBuilder {
     final Statement body = withOrderAndLimit(queryExpression(context.queryExpr()), orderBy, limit, offset, context.getStart());
     final WithClauseContext with = context.withClause();
     if (!context.lockingClause().isEmpty()) {
-      final Token start = context.lockingClause(0).getStart();
-      // a lock is only taken for the statement itself: anywhere else the clause is refused, never dropped
-      if (with != null || !atTheTopLevel(context) || !(body instanceof SelectStatement select))
-        throw Diagnostics.notSupported("A locking clause of anything but a plain SELECT, which is the whole statement,", start);
+      final SourcePosition start = position(context.lockingClause(0).getStart());
+      if (with != null || !(body instanceof SelectStatement select))
+        throw lockingClauseHere(start);
       final List<LockingSelectStatement.Clause> clauses = new ArrayList<>();
       for (final LockingClauseContext clause : context.lockingClause()) {
         final LockStrengthContext strength = clause.lockStrength();
@@ -1301,7 +1320,8 @@ final class AstBuilder {
         }
         clauses.add(new LockingSelectStatement.Clause(mode, held, tables));
       }
-      return new LockingSelectStatement(position(context.getStart()), select, clauses);
+      locking.add(new LockingSelectStatement(start, select, clauses));
+      return locking.getLast();
     }
     if (with == null)
       return body;
@@ -1406,6 +1426,7 @@ final class AstBuilder {
       }
       case WithStatement with -> new WithStatement(with.position(), with.ctes(),
           withOrderAndLimit(with.body(), orderBy, limit, offset, start), with.recursive());
+      case LockingSelectStatement query -> throw lockingClauseHere(query.position());
       default -> throw new IllegalStateException("Not a query: " + body);
     };
   }

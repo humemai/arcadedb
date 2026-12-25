@@ -1204,6 +1204,7 @@ public final class WritePlanner {
       // find the rows first and compute what each is set to from the row as it is now, so no row sees another's change
       final List<Match> matches = new ArrayList<>();
       final RowMode mode = updateMode(table.documentType(), columns);
+      lockSubqueries(where);
       final MatchedRows kept = findAndLock(rows -> {
         matches.clear();
         final Iterator<Document> records = where != null && where.isNeverTrue() || filters.once() != null && !filters.once().passes()
@@ -1369,6 +1370,15 @@ public final class WritePlanner {
     });
   }
 
+  /**
+   * Not when the {@code WHERE} is a constant false: PostgreSQL then runs no part of it. The other terms that are tested once are not asked
+   * here, as one can take an advisory lock and would take it twice. The rows stay when the write looks again.
+   */
+  private void lockSubqueries(final Evaluable where) {
+    if (where == null || !where.isNeverTrue())
+      selectPlanner.lockSubqueries();
+  }
+
   private static RowLocks.Read read(final Document record, final RowMode mode) {
     return new RowLocks.Read(record.getIdentity(), Column.contentOf(record), mode);
   }
@@ -1406,6 +1416,7 @@ public final class WritePlanner {
     return new WritePlan(steps, returning.present() ? returning.columns() : List.of(), db -> {
       final List<Document> matched = new ArrayList<>();
       final List<Object[]> returned = new ArrayList<>();
+      lockSubqueries(where);
       findAndLock(rows -> {
         matched.clear();
         returned.clear();

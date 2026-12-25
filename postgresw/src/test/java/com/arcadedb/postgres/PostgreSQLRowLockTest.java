@@ -251,6 +251,91 @@ class PostgreSQLRowLockTest extends PostgresWireProtocolTestBase {
     }
   }
 
+  /** The queue in one statement, with each form of it: no job is done twice or left, and no statement fails. */
+  @Test
+  void manyWorkersTakeEachJobOnceInOneStatement() throws Exception {
+    final int workers = 8;
+    final int jobs = 80;
+    final String free = "SELECT id FROM job WHERE state = 'new' ORDER BY id LIMIT ";
+    final String take = "UPDATE job SET state = 'done', taken = taken + 1 ";
+    final ExecutorService threads = Executors.newFixedThreadPool(workers);
+    try (final Connection setup = open()) {
+      run(setup, "CREATE TABLE job (id int PRIMARY KEY, state text, taken int)");
+      for (final String statement : List.of(take + "WHERE id = (" + free + "1 FOR UPDATE SKIP LOCKED) RETURNING id",
+          take + "WHERE id IN (" + free + "3 FOR UPDATE SKIP LOCKED) RETURNING id",
+          "WITH next AS (" + free + "1 FOR UPDATE SKIP LOCKED) " + take + "FROM next WHERE job.id = next.id RETURNING job.id")) {
+        run(setup, "DELETE FROM job");
+        run(setup, "INSERT INTO job SELECT i, 'new', 0 FROM generate_series(1, " + jobs + ") AS i");
+        final List<Future<List<String>>> sessions = new ArrayList<>();
+        for (int w = 0; w < workers; w++)
+          sessions.add(threads.submit(() -> {
+            final List<String> done = new ArrayList<>();
+            try (final Connection c = open()) {
+              // in a block, where the server does not run a statement again after a 40001
+              while (true) {
+                assertThat(run(c, "BEGIN")).isEqualTo("ok");
+                final String ids = run(c, statement);
+                assertThat(run(c, "COMMIT")).as(statement).isEqualTo("ok");
+                if (ids.isEmpty())
+                  return done;
+                done.addAll(List.of(ids.split(",")));
+              }
+            }
+          }));
+        final List<String> done = new ArrayList<>();
+        for (final Future<List<String>> session : sessions)
+          done.addAll(session.get(120, TimeUnit.SECONDS));
+        assertThat(done).as(statement).hasSize(jobs).doesNotHaveDuplicates();
+        assertThat(run(setup, "SELECT count(*) FROM job WHERE state = 'done' AND taken = 1")).as(statement).isEqualTo("" + jobs);
+      }
+    } finally {
+      threads.shutdownNow();
+    }
+  }
+
+  @Test
+  void aSubqueryThatLocksDoesNotRunWhenAParameterIsFalse() throws Exception {
+    try (final Connection a = open(); final Connection b = open()) {
+      table(a);
+      run(a, "BEGIN");
+      try (final PreparedStatement update = a.prepareStatement(
+          "UPDATE t SET n = 5 WHERE ?::boolean AND id = (SELECT id FROM t ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED)")) {
+        update.setBoolean(1, false);
+        assertThat(update.executeUpdate()).isZero();
+        assertThat(run(b, "SELECT id FROM t ORDER BY id FOR UPDATE SKIP LOCKED")).isEqualTo("1,2,3");
+        update.setBoolean(1, true);
+        assertThat(update.executeUpdate()).isEqualTo(1);
+        assertThat(run(b, "SELECT id FROM t ORDER BY id FOR UPDATE SKIP LOCKED")).isEqualTo("2,3");
+      }
+      run(a, "COMMIT");
+    }
+  }
+
+  /** The write waits for its row and looks for its rows again: the subquery keeps the row that it took, and takes no other one. */
+  @Test
+  void aSubqueryThatLocksRunsOnceWhenTheWriteLooksAgain() throws Exception {
+    final ExecutorService thread = Executors.newSingleThreadExecutor();
+    try (final Connection a = open(); final Connection b = open(); final Connection c = open()) {
+      table(a);
+      run(a, "CREATE TABLE item (id int PRIMARY KEY, tid int)");
+      run(a, "INSERT INTO item VALUES (10, 1), (20, 1), (30, 1)");
+      run(a, "CREATE SEQUENCE runs");
+      run(a, "BEGIN");
+      assertThat(run(a, "UPDATE t SET n = 10 WHERE id = 1")).isEqualTo("ok");
+      run(b, "BEGIN");
+      final Future<String> waiting = waits(thread, b,
+          "UPDATE t SET n = n + 1 WHERE id = (SELECT tid FROM item WHERE nextval('runs') > 0 ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED)");
+      assertThat(run(a, "COMMIT")).isEqualTo("ok");
+      assertThat(waiting.get(60, TimeUnit.SECONDS)).isEqualTo("ok");
+      assertThat(run(c, "SELECT id FROM item ORDER BY id FOR UPDATE SKIP LOCKED")).isEqualTo("20,30");
+      assertThat(run(c, "SELECT nextval('runs')")).as("the subquery read the three items once").isEqualTo("4");
+      assertThat(run(b, "COMMIT")).isEqualTo("ok");
+      assertThat(run(c, "SELECT n FROM t WHERE id = 1")).isEqualTo("11");
+    } finally {
+      thread.shutdownNow();
+    }
+  }
+
   @Test
   void aRowThatIsLockedForItsKeyCanBeChangedButNotItsKey() throws Exception {
     try (final Connection a = open(); final Connection b = open()) {
@@ -423,22 +508,47 @@ class PostgreSQLRowLockTest extends PostgresWireProtocolTestBase {
     try (final Connection a = open()) {
       table(a);
       run(a, "CREATE VIEW v AS SELECT id FROM t");
+      run(a, "CREATE TABLE other (id int PRIMARY KEY)");
       for (final String statement : List.of("SELECT id FROM v FOR UPDATE",
           "SELECT x.id FROM t AS x LEFT JOIN t AS y ON x.id = y.id FOR UPDATE", "SELECT id FROM (SELECT id FROM t FOR UPDATE) AS s",
           "SELECT id FROM (SELECT id FROM t) AS s FOR UPDATE", "WITH s AS (SELECT 1) SELECT id FROM t FOR UPDATE",
           "SELECT oid FROM pg_catalog.pg_class FOR UPDATE", "SELECT i FROM generate_series(1, 2) AS i FOR UPDATE OF i",
           "SELECT t.id FROM t, (SELECT id FROM t) AS s FOR SHARE SKIP LOCKED",
           "INSERT INTO t SELECT id + 10 FROM t FOR UPDATE", "CREATE TABLE c AS SELECT id FROM t FOR UPDATE",
-          "DECLARE c CURSOR WITH HOLD FOR SELECT id FROM t FOR UPDATE"))
+          "DECLARE c CURSOR WITH HOLD FOR SELECT id FROM t FOR UPDATE",
+          // a subquery that can run for each row, or not at all
+          "UPDATE t SET n = 1 WHERE id = (SELECT x.id FROM t AS x WHERE x.n = t.n LIMIT 1 FOR UPDATE)",
+          "UPDATE t SET n = 1 WHERE id IN (SELECT x.id FROM t AS x WHERE x.n = t.n FOR UPDATE)",
+          "UPDATE t SET n = 1 WHERE id NOT IN (SELECT id FROM t FOR UPDATE)", "UPDATE t SET n = 1 WHERE id > (SELECT id FROM t LIMIT 1 FOR UPDATE)",
+          "UPDATE t SET n = 1 WHERE n = 2 OR id = (SELECT id FROM t LIMIT 1 FOR UPDATE)", "DELETE FROM t WHERE EXISTS (SELECT 1 FROM t FOR UPDATE)",
+          "UPDATE t SET n = (SELECT id FROM t LIMIT 1 FOR UPDATE)", "DELETE FROM t WHERE id = (SELECT id FROM t FOR UPDATE) + 1",
+          "DELETE FROM t WHERE id IN (SELECT id FROM t FOR UPDATE UNION SELECT 1)", "DELETE FROM t WHERE id IN ((SELECT id FROM t FOR UPDATE) LIMIT 1)",
+          "UPDATE t SET n = 1 FROM v WHERE t.id = v.id AND t.id = (SELECT id FROM t LIMIT 1 FOR UPDATE)",
+          "SELECT id FROM t WHERE id = (SELECT id FROM t LIMIT 1 FOR UPDATE)", "SELECT (SELECT id FROM t LIMIT 1 FOR UPDATE)",
+          "CREATE VIEW w AS SELECT id FROM t FOR UPDATE", "CREATE VIEW w AS WITH s AS (SELECT id FROM t FOR UPDATE) SELECT id FROM s",
+          "WITH RECURSIVE s AS (SELECT id FROM t FOR UPDATE) SELECT id FROM s",
+          "WITH s AS (WITH r AS (SELECT id FROM t FOR UPDATE) SELECT id FROM r) SELECT id FROM s",
+          "WITH s AS (SELECT id FROM t WHERE id = (SELECT id FROM t LIMIT 1 FOR UPDATE)) SELECT id FROM s",
+          "WITH s AS (UPDATE t SET n = 1 WHERE id = (SELECT id FROM t LIMIT 1 FOR UPDATE) RETURNING id) SELECT id FROM s",
+          "WITH s AS (INSERT INTO t VALUES (9, 9) RETURNING id), r AS (SELECT o.id FROM other AS o JOIN s ON s.id = o.id FOR UPDATE OF o)"
+              + " SELECT id FROM r", "SELECT id FROM (WITH s AS (SELECT id FROM t FOR UPDATE) SELECT id FROM s) AS x"))
         assertThat(run(a, statement)).as(statement).isEqualTo("0A000");
     }
     try (final Connection a = open()) {
       run(a, "BEGIN READ ONLY");
       assertThat(run(a, LOCK)).as("in a read-only transaction").isEqualTo("25006");
     }
+    try (final Connection a = open()) {
+      run(a, "BEGIN READ ONLY");
+      assertThat(run(a, "EXPLAIN " + LOCK)).as("an EXPLAIN locks nothing").contains("LOCK ROWS FOR UPDATE");
+      assertThat(run(a, "WITH s AS (" + LOCK + ") SELECT n FROM s")).as("in a read-only transaction").isEqualTo("25006");
+    }
     // the lock table belongs to the connections of the protocol
     final Database database = getServerDatabase(0, getDatabaseName());
     assertThatThrownBy(() -> database.query("postgresql", LOCK)).isInstanceOf(PostgreSQLFeatureNotSupportedException.class)
+        .hasMessageContaining("only a connection over the PostgreSQL protocol has");
+    assertThatThrownBy(() -> database.command("postgresql", "UPDATE t SET n = 5 WHERE n = (" + LOCK + ")"))
+        .isInstanceOf(PostgreSQLFeatureNotSupportedException.class)
         .hasMessageContaining("only a connection over the PostgreSQL protocol has");
   }
 
