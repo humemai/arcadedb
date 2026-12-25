@@ -1254,6 +1254,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
    */
   public static Consumer<Throwable> endOf(final TransactionContext transaction, final boolean replicated,
       final BooleanSupplier now) {
+    keepBesideRows(transaction);
     if (!(transaction.getAttachment(OWED) instanceof Owed owed) || owed.driven)
       return null;
     owed.driven = true;
@@ -1261,6 +1262,29 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     if (owed.outer != null)
       owed.changes.replaceAll(change -> change.withRowsOf(transaction));
     return failure -> owed.end(failure, now);
+  }
+
+  /**
+   * The rows that a nested level commits are there for good, whatever the transaction around it does. So what an enclosing level
+   * changed of their table has to stay beside them (fork issue #899), as what the level changed itself does.
+   */
+  private static void keepBesideRows(final TransactionContext transaction) {
+    final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContextIfExists(
+        transaction.getDatabase().getDatabasePath());
+    if (context == null)
+      return;
+    for (int level = context.getTransactionDepth() - 2; level >= 0; level--)
+      if (context.getTransactionAt(level).getAttachment(OWED) instanceof Owed enclosing) {
+        // what the level wrote can only be asked while it is open, and counts only once it has committed
+        final Map<Change, Change> kept = new IdentityHashMap<>();
+        for (final Change change : enclosing.changes) {
+          final Change marked = change.withRowsOf(transaction);
+          if (marked != change && marked.withRows())
+            kept.put(change, marked.ofCommittedLevel());
+        }
+        if (!kept.isEmpty())
+          transaction.addAfterCommitCallback(() -> enclosing.changes.replaceAll(change -> kept.getOrDefault(change, change)));
+      }
   }
 
   /**
