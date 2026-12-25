@@ -234,6 +234,47 @@ class PostgreSQLAdvisoryLockTest extends PostgresWireProtocolTestBase {
         a("SELECT pg_advisory_unlock(43)"), b("SELECT pg_advisory_lock(43)"), a("SELECT pg_try_advisory_lock(43)")));
   }
 
+  /** The error lets the transaction locks go, not the {@code ROLLBACK} that follows it, and keeps the session locks (fork issue #871). */
+  @Test
+  void aFailedBlockLetsItsTransactionLocksGo() throws Exception {
+    for (final String mode : List.of("simple", "extended"))
+      same(mode, List.of(a("BEGIN"), a("SELECT pg_advisory_xact_lock(46)"), a("SELECT pg_advisory_lock(47)"),
+          waits('B', "SELECT pg_advisory_lock(46)"), a("SELECT 1 / 0"), await('B'), b("SELECT pg_try_advisory_lock(47)"),
+          a("SELECT 1"), a("ROLLBACK"), b("SELECT pg_try_advisory_lock(47)"), a("SELECT pg_try_advisory_lock(46)"),
+          a("SELECT pg_advisory_unlock(47)"), b("SELECT pg_try_advisory_lock(47)")));
+  }
+
+  /** Sessions that wait for a lock leave the slots of the server to the one that holds it (fork issue #871). */
+  @Test
+  void theHolderRunsWhileMoreSessionsWaitThanThereAreSlots() throws Exception {
+    final Object slots = GlobalConfiguration.QUERY_MAX_CONCURRENT.getValue();
+    final Object patience = GlobalConfiguration.QUERY_QUEUE_TIMEOUT.getValue();
+    final ExecutorService threads = Executors.newFixedThreadPool(3);
+    final List<Connection> waiting = new ArrayList<>();
+    try (final Connection holder = arcade("extended")) {
+      assertThat(outcome(holder, "SELECT pg_advisory_lock(48)")).isNotEqualTo("40P01");
+      GlobalConfiguration.QUERY_MAX_CONCURRENT.setValue(2);
+      GlobalConfiguration.QUERY_QUEUE_TIMEOUT.setValue(2000L);
+      final List<Future<String>> answers = new ArrayList<>();
+      for (int i = 0; i < 3; i++) {
+        final Connection connection = arcade("extended");
+        waiting.add(connection);
+        answers.add(threads.submit(() -> outcome(connection, "SELECT pg_advisory_lock_shared(48)")));
+      }
+      Thread.sleep(1500);
+      assertThat(outcome(holder, "SELECT 1")).isEqualTo("[[1]]");
+      assertThat(outcome(holder, "SELECT pg_advisory_unlock(48)")).isEqualTo("[[t]]");
+      for (final Future<String> answer : answers)
+        assertThat(answer.get(60, TimeUnit.SECONDS)).isEqualTo("[[]]");
+    } finally {
+      GlobalConfiguration.QUERY_MAX_CONCURRENT.setValue(slots);
+      GlobalConfiguration.QUERY_QUEUE_TIMEOUT.setValue(patience);
+      for (final Connection connection : waiting)
+        connection.close();
+      threads.shutdownNow();
+    }
+  }
+
   /** {@code DISCARD ALL} releases the session's advisory locks, as {@code pg_advisory_unlock_all()} (fork issue #649). */
   @Test
   void discardAllReleasesTheSessionLocks() throws Exception {

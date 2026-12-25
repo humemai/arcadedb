@@ -6932,8 +6932,12 @@ public class PostgresNetworkExecutor extends Thread {
   }
 
   private void setErrorInTx() {
-    if (explicitTransactionStarted)
+    if (explicitTransactionStarted) {
       errorInTransaction = true;
+      // a failed block can only roll back: PostgreSQL lets its transaction-level locks go now, not at the ROLLBACK (fork issue #871)
+      if (advisoryLocks != null)
+        advisoryLocks.endTransaction();
+    }
   }
 
   /**
