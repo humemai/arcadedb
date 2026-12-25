@@ -25,6 +25,7 @@ import com.arcadedb.query.postgresql.plan.SelectPlan.Accumulator;
 import com.arcadedb.query.postgresql.plan.SelectPlan.AggregateSpec;
 import com.arcadedb.query.postgresql.plan.SelectPlan.GroupStage;
 import com.arcadedb.query.postgresql.plan.join.BuildMemory;
+import com.arcadedb.query.postgresql.plan.join.RowSize;
 import com.arcadedb.query.postgresql.plan.join.SplitFiles;
 import com.arcadedb.query.sql.executor.ParallelRecordScan;
 
@@ -135,6 +136,7 @@ final class PartialGroups {
 
   private final Evaluable[]     keys;
   private final AggregateSpec[] specs;
+  private final RowSize         keySize;
   private final long            capBytes;
   /** The number of values that the states of a group are in a file. */
   private final int             savedWidth;
@@ -161,6 +163,7 @@ final class PartialGroups {
 
   PartialGroups(final Evaluable[] keys, final List<AggregateSpec> specs, final long capBytes, final TemporaryFiles files) {
     this.keys = keys;
+    this.keySize = RowSize.ofValues(keys);
     this.specs = specs.toArray(new AggregateSpec[0]);
     this.capBytes = capBytes;
     this.files = files;
@@ -390,7 +393,7 @@ final class PartialGroups {
   }
 
   private long sizeOf(final Object[] values) {
-    return BuildMemory.sizeOf(values) + GROUP_BYTES + STATE_BYTES * specs.length;
+    return keySize.of(values) + GROUP_BYTES + STATE_BYTES * specs.length;
   }
 
   private static long keptBytes(final Group group) {

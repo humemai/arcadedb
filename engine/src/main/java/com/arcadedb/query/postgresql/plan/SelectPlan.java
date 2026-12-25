@@ -34,6 +34,7 @@ import com.arcadedb.query.postgresql.eval.SemiJoin;
 import com.arcadedb.query.postgresql.eval.TemporaryFiles;
 import com.arcadedb.query.postgresql.eval.Text;
 import com.arcadedb.query.postgresql.plan.join.BuildMemory;
+import com.arcadedb.query.postgresql.plan.join.RowSize;
 import com.arcadedb.query.postgresql.plan.join.SplitFiles;
 import com.arcadedb.query.sql.executor.ResultInternal;
 
@@ -736,7 +737,7 @@ public final class SelectPlan implements QueryPlan {
       else if (where.isPure())
         rows = source.open(List.of(), RowSteps.where(where, grouped));
       else
-        rows = SemiJoin.filtered(source.open(), where);
+        rows = SemiJoin.filtered(source.open(), where, source::types);
       if (rows == null)
         rows = group.ofParts(parts, having);
       else if (group != null)
@@ -858,6 +859,7 @@ public final class SelectPlan implements QueryPlan {
     private static final long ACCUMULATOR_BYTES = 64;
 
     private final Evaluable[]          keys;
+    private final RowSize              keySize;
     private final List<AggregateSpec>  specs;
     /** The columns that the keys determine through a primary key: a group row holds them after the aggregates. */
     private final Evaluable[]          determined;
@@ -874,6 +876,7 @@ public final class SelectPlan implements QueryPlan {
         final int[][] sets, final boolean mayWrite) {
       this.sets = sets;
       this.keys = keys;
+      this.keySize = RowSize.ofValues(keys);
       this.specs = List.copyOf(specs);
       this.determined = determined;
       this.capBytes = capBytes;
@@ -1077,8 +1080,8 @@ public final class SelectPlan implements QueryPlan {
               // without a GROUP BY, or in an empty grouping set, there is one group whatever the input: nothing grows with it
               if ((sets == null ? keys.length : sets[s].length) > 0) {
                 // once a row is in a file, or rows of kept groups are, no group is added: a group is in one place
-                if (over != null || ordered.written != null || !memory.tryCharge(values,
-                    GROUP_BYTES + ACCUMULATOR_BYTES * specs.size() + vectorBytes(row) + (dependent == null ? 0 : BuildMemory.sizeOf(dependent)))) {
+                if (over != null || ordered.written != null || !memory.tryChargeBytes(keySize.of(values)
+                    + GROUP_BYTES + ACCUMULATOR_BYTES * specs.size() + vectorBytes(row) + (dependent == null ? 0 : BuildMemory.sizeOf(dependent)))) {
                   if (over == null) {
                     requireFiles(memory);
                     if (!charged && ordered.written == null || splits == SplitFiles.MAX_SPLITS)

@@ -172,6 +172,6 @@ public final class FilteredSource implements RelationSource {
     final Evaluable tested = scan == null ? condition : rest;
     if (tested.isPure())
       return read.open(below, RowSteps.where(tested, steps));
-    return RowSteps.over(SemiJoin.filtered(read.open(below), tested), steps);
+    return RowSteps.over(SemiJoin.filtered(read.open(below), tested, this::types), steps);
   }
 }

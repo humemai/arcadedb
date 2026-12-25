@@ -20,6 +20,7 @@ package com.arcadedb.query.postgresql.plan;
 
 import com.arcadedb.query.postgresql.eval.Evaluable;
 import com.arcadedb.query.postgresql.eval.PgType;
+import com.arcadedb.query.postgresql.plan.join.RowSize;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -122,7 +123,7 @@ class RowStepsOnWorkersTest {
         for (final int times : new int[] { 1, 3, 40 }) {
           final Repeat steps = new Repeat(times, -1, true, RowSteps.where(new Even(), RowSteps.NONE));
           final AtomicInteger rounds = new AtomicInteger();
-          final List<List<Object>> many = read(RowSteps.over(input(size), 0, steps, on(threads, rounds)));
+          final List<List<Object>> many = read(RowSteps.over(input(size), 0, RowSize.ANY, steps, on(threads, rounds)));
           final String as = size + " rows, each " + times + " times";
           assertThat(many.equals(read(RowSteps.over(input(size), steps.again())))).as(as).isTrue();
           // a batch of one piece is left to this thread
@@ -159,7 +160,7 @@ class RowStepsOnWorkersTest {
   void theWorkersStopWhenTheyMadeMany() {
     try (final ExecutorService threads = Executors.newFixedThreadPool(4)) {
       final Repeat steps = new Repeat(1_000, -1, true, RowSteps.NONE);
-      final Iterator<Object[]> rows = RowSteps.over(input(BATCH), 0, steps, on(threads, new AtomicInteger()));
+      final Iterator<Object[]> rows = RowSteps.over(input(BATCH), 0, RowSize.ANY, steps, on(threads, new AtomicInteger()));
       assertThat(rows.hasNext()).isTrue();
       // 2,048 rows for each of the 32 pieces, of which a row gives 1,000 or none
       assertThat(steps.taken.get()).isBetween(32 * 3, 32 * 5);
@@ -171,7 +172,7 @@ class RowStepsOnWorkersTest {
   void aRowThatMakesVeryManyIsLeftToTheStatementsThread() {
     try (final ExecutorService threads = Executors.newFixedThreadPool(4)) {
       final Repeat steps = new Repeat(5_000, -1, true, RowSteps.NONE);
-      final Iterator<Object[]> rows = RowSteps.over(input(1_100), 0, steps, on(threads, new AtomicInteger()));
+      final Iterator<Object[]> rows = RowSteps.over(input(1_100), 0, RowSize.ANY, steps, on(threads, new AtomicInteger()));
       final int[] next = { 1, 0 };
       long count = 0;
       for (; rows.hasNext(); count++) {
@@ -201,7 +202,7 @@ class RowStepsOnWorkersTest {
         read.incrementAndGet();
         return new Object[] { i, wide };
       }).iterator();
-      final Iterator<Object[]> rows = RowSteps.over(input, 1_000, new Repeat(1, -1, true, RowSteps.NONE), on(threads, rounds));
+      final Iterator<Object[]> rows = RowSteps.over(input, 1_000, RowSize.ANY, new Repeat(1, -1, true, RowSteps.NONE), on(threads, rounds));
       assertThat(rows.hasNext()).isTrue();
       // those in memory already are not counted
       assertThat(read.get()).isBetween(1_010, 1_020);
@@ -219,7 +220,7 @@ class RowStepsOnWorkersTest {
     try (final ExecutorService threads = Executors.newFixedThreadPool(4)) {
       final int failing = BATCH + 1_000;
       assertThat(failing % 3).isNotZero();
-      final Iterator<Object[]> rows = RowSteps.over(input(3 * BATCH), 0, new Repeat(2, failing, true, RowSteps.NONE), on(threads, new AtomicInteger()));
+      final Iterator<Object[]> rows = RowSteps.over(input(3 * BATCH), 0, RowSize.ANY, new Repeat(2, failing, true, RowSteps.NONE), on(threads, new AtomicInteger()));
       final List<Integer> numbers = new ArrayList<>();
       assertThatThrownBy(() -> rows.forEachRemaining(row -> numbers.add((Integer) row[0]))).isInstanceOf(IllegalArgumentException.class)
           .hasMessage("row " + failing);
@@ -231,7 +232,7 @@ class RowStepsOnWorkersTest {
   @Test
   void stepsOfTheStatementsThreadStayThere() {
     final Repeat steps = new Repeat(1, -1, false, RowSteps.NONE);
-    final List<List<Object>> rows = read(RowSteps.over(input(2 * BATCH), 0, steps, tasks -> {
+    final List<List<Object>> rows = read(RowSteps.over(input(2 * BATCH), 0, RowSize.ANY, steps, tasks -> {
       throw new IllegalStateException("on other threads");
     }));
     assertThat(rows).hasSize(2 * BATCH - (2 * BATCH + 2) / 3 + 1);

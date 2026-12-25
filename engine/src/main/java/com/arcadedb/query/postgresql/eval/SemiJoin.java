@@ -28,7 +28,7 @@ import java.util.function.Supplier;
 /**
  * A condition that can also be applied to a stream of rows as a whole: a correlated {@code EXISTS} or {@code NOT EXISTS} with a key
  * equality, which is a semi join or an anti join (fork issue #716). As an expression ({@link #eval}) it keeps what it probes in
- * memory. As a step over the rows ({@link #filter(Iterator)}) it writes temporary files when that does not fit.
+ * memory. As a step over the rows ({@link #filter}) it writes temporary files when that does not fit.
  *
  * <p>Where a {@code WHERE} condition filters a stream of rows, {@link #filtered} applies the terms of it that are semi joins, the
  * ones that {@code AND} joins to the others, as steps after the other terms.
@@ -38,8 +38,12 @@ public interface SemiJoin extends Evaluable {
   /** The same join, the other way round: what {@code NOT} makes of it. */
   SemiJoin negated();
 
-  /** The rows that pass. */
-  Iterator<Object[]> filter(Iterator<Object[]> rows);
+  /**
+   * The rows that pass.
+   *
+   * @param types gives the types of the columns of a row, for a step that keeps rows and counts their memory
+   */
+  Iterator<Object[]> filter(Iterator<Object[]> rows, Supplier<List<PgType>> types);
 
   /** The line of the step in a plan, {@code null} for none. */
   String planLine();
@@ -99,12 +103,12 @@ public interface SemiJoin extends Evaluable {
     };
   }
 
-  /** The rows for which the condition is true. */
-  static Iterator<Object[]> filtered(final Iterator<Object[]> rows, final Evaluable condition) {
+  /** The rows for which the condition is true, with {@code types} as for {@link #filter}. */
+  static Iterator<Object[]> filtered(final Iterator<Object[]> rows, final Evaluable condition, final Supplier<List<PgType>> types) {
     final Parts parts = Parts.of(condition);
     Iterator<Object[]> passed = parts.plain() == null ? rows : matching(rows, parts.plain());
     for (final SemiJoin join : parts.joins())
-      passed = join.filter(passed);
+      passed = join.filter(passed, types);
     return passed;
   }
 

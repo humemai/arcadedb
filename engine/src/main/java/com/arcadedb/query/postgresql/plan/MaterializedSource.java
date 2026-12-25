@@ -20,6 +20,7 @@ package com.arcadedb.query.postgresql.plan;
 
 import com.arcadedb.query.postgresql.eval.TemporaryFiles;
 import com.arcadedb.query.postgresql.plan.join.BuildMemory;
+import com.arcadedb.query.postgresql.plan.join.RowSize;
 import com.arcadedb.query.postgresql.plan.join.RowStore;
 
 import java.util.ArrayList;
@@ -117,7 +118,7 @@ final class MaterializedSource implements RelationSource {
         final RowStore made = new RowStore(files, new BuildMemory(capBytes, holder, "the rows go to temporary files only when "
             + "arcadedb.postgresql.temporaryFileLimit is not 0, the data is not encrypted, and the file can keep the values of "
             + "the rows; narrow the query with a WHERE condition or a LIMIT, or raise the cap with the JVM property "
-            + BuildMemory.CAP_PROPERTY + " (MiB)"));
+            + BuildMemory.CAP_PROPERTY + " (MiB)"), RowSize.of(plan.outputTypes()));
         plan.forEachRow(null, made::add);
         made.finish();
         store = made;

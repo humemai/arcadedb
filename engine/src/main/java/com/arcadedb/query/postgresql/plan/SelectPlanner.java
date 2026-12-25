@@ -67,6 +67,7 @@ import com.arcadedb.query.postgresql.plan.join.JoinPlanner;
 import com.arcadedb.query.postgresql.plan.join.JoinWarnings;
 import com.arcadedb.query.postgresql.plan.join.Pushdown;
 import com.arcadedb.query.postgresql.plan.join.RowCounter;
+import com.arcadedb.query.postgresql.plan.join.RowSize;
 import com.arcadedb.query.sql.executor.ParallelRecordScan;
 import com.arcadedb.security.SecurityHelper;
 
@@ -1703,7 +1704,7 @@ public class SelectPlanner {
         return rest;
       }
       looked = true;
-      final RowsAhead read = RowsAhead.read(outerRow, rest, pass, groupMemory());
+      final RowsAhead read = RowsAhead.read(outerRow, rest, pass, groupMemory(), RowSize.ANY);
       ahead = read.all();
       return read.rest();
     }

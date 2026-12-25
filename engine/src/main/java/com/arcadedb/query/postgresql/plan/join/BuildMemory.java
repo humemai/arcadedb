@@ -18,8 +18,13 @@
  */
 package com.arcadedb.query.postgresql.plan.join;
 
+import com.arcadedb.database.BaseRecord;
+import com.arcadedb.database.EmbeddedDocument;
+import com.arcadedb.database.MutableDocument;
 import com.arcadedb.query.postgresql.eval.Json;
 import com.arcadedb.query.postgresql.eval.Jsonb;
+import com.arcadedb.query.postgresql.eval.PaddedText;
+import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 
 import java.lang.reflect.Array;
@@ -59,7 +64,8 @@ import java.util.Map;
  *
  * <p>The estimate is the size of the Java objects of one row: the array, the reference of each value, and the object behind it
  * (a string by its length, a number by its class), plus a fixed share for the hash table entry. It is an estimate, kept on the
- * safe side, not a measurement.
+ * safe side, not a measurement. A step that knows the types of its columns counts with a {@link RowSize}, which gives the same number and
+ * does not look at a value whose type has one size.
  */
 public final class BuildMemory {
   /** The least that the default cap is, whatever the heap: 64 MiB of estimated row bytes. */
@@ -75,6 +81,12 @@ public final class BuildMemory {
   public static final String CAP_PROPERTY = "arcadedb.postgresql.joinMemoryMb";
 
   private static final long ROW_OVERHEAD = 16 + 64;
+
+  /** For {@link #sizeOfEach}: the values of the type have several sizes. */
+  static final int LOOK = -1;
+
+  /** The most digits of a {@code numeric} that is counted as one of the usual size. */
+  private static final int USUAL_DIGITS = 18;
 
   private final long   cap;
   private final String holder;
@@ -178,7 +190,12 @@ public final class BuildMemory {
    * that can do something other than stop.
    */
   public boolean tryCharge(final Object[] row, final long extra) {
-    final long total = used + sizeOf(row) + extra;
+    return tryChargeBytes(sizeOf(row) + extra);
+  }
+
+  /** {@link #tryCharge} for a step that knows how many bytes it is about. */
+  public boolean tryChargeBytes(final long bytes) {
+    final long total = used + bytes;
     if (total > cap)
       return false;
     used = total;
@@ -221,10 +238,29 @@ public final class BuildMemory {
 
   /** The estimated size in bytes of one row, with the share of the hash table entry that holds it. */
   public static long sizeOf(final Object[] row) {
-    long bytes = ROW_OVERHEAD + 8L * row.length;
+    long bytes = sizeOfEmpty(row.length);
     for (final Object value : row)
       bytes += sizeOf(value);
     return bytes;
+  }
+
+  /** The estimated size in bytes of a row of so many {@code NULL} values. */
+  static long sizeOfEmpty(final int width) {
+    return ROW_OVERHEAD + 8L * width;
+  }
+
+  /** What {@link #sizeOf(Object)} says of every value of the type, {@link #LOOK} when that depends on the value. */
+  static int sizeOfEach(final PgType type) {
+    return switch (type) {
+      case BOOL, INT2, INT4, FLOAT4 -> 16;
+      case INT8, FLOAT8, DATE -> 24;
+      case TIMESTAMP -> 48;
+      case TIMESTAMPTZ -> 64;
+      // a text of 36 characters
+      case UUID -> 40 + 2 * 36;
+      case TIME, INTERVAL -> 256;
+      case UNKNOWN, NUMERIC, TEXT, VARCHAR, BPCHAR, JSONB, BYTEA, ARRAY, VECTOR, JSON, JSONPATH, VOID, ENUM -> LOOK;
+    };
   }
 
   /** The estimated size in bytes of one value: a list, a map, and an array count what they hold. */
@@ -233,12 +269,16 @@ public final class BuildMemory {
       return 0;
     if (value instanceof String text)
       return 40 + 2L * text.length();
+    if (value instanceof PaddedText padded)
+      return 24 + sizeOf(padded.text());
     if (value instanceof Integer || value instanceof Short || value instanceof Boolean || value instanceof Float)
       return 16;
     if (value instanceof Long || value instanceof Double || value instanceof LocalDate)
       return 24;
-    if (value instanceof BigDecimal)
-      return 72;
+    if (value instanceof BigDecimal decimal) {
+      final int digits = decimal.precision();
+      return digits <= USUAL_DIGITS ? 72 : 104 + digits / 2;
+    }
     if (value instanceof LocalDateTime)
       return 48;
     if (value instanceof OffsetDateTime)
@@ -272,6 +312,13 @@ public final class BuildMemory {
     // an array of numbers is read as a list of them
     if (value.getClass().isArray())
       return 40 + 80L * Array.getLength(value);
+    if (value instanceof EmbeddedDocument document) {
+      // what it was read from, and the values that this transaction gave it
+      final int read = document instanceof BaseRecord record ? record.getLoadedSize() : 0;
+      final boolean given = read == 0 || document instanceof MutableDocument mutable && mutable.isDirty();
+      return 256 + read + (given ? sizeOf(document.toMap(false)) : 0);
+    }
+    // the vertex of a walk over edges is one object for all rows of the vertex, so it is not counted with each of them
     return 256;
   }
 }
