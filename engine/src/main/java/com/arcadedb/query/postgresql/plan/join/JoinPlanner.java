@@ -41,6 +41,7 @@ import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.postgresql.eval.ReadTwice;
 import com.arcadedb.query.postgresql.plan.OrFactoring;
+import com.arcadedb.query.postgresql.plan.ReadPermission;
 import com.arcadedb.query.postgresql.plan.RelationScope;
 import com.arcadedb.query.postgresql.plan.RelationSource;
 import com.arcadedb.query.postgresql.plan.ScanTerms;
@@ -68,6 +69,7 @@ import java.util.Set;
 import java.util.StringJoiner;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
+import java.util.stream.IntStream;
 
 /**
  * Plans the {@code FROM} clause of a statement that joins: {@code a [INNER] JOIN b ON ...}, {@code a LEFT [OUTER] JOIN b ON ...},
@@ -780,10 +782,15 @@ public final class JoinPlanner {
         terms.add(term);
     int[] order = null;
     if (movable(inputs, on) && bindAsWritten(on, scope(top))) {
-      final BitSet starts = walkStarts(top, inputs, terms);
-      // a join of two tables chooses the table to build or to walk from by itself, but it walks from its left input only
-      if (inputs.size() >= 3 || !starts.isEmpty())
-        order = chooseOrder(top, inputs, terms, starts);
+      // a join of two tables chooses the table to build by itself, but it walks from its left input only
+      final boolean edges = traversalRule && inputs.stream()
+          .anyMatch(input -> input instanceof Leaf leaf && leaf.table != null && leaf.table.table().kind() == Table.Kind.EDGE);
+      if (inputs.size() >= 3 || edges) {
+        final List<Reach> reaches = inputs.stream().map(input -> reach(input, ownTerms(input, terms))).toList();
+        final BitSet starts = edges ? walkStarts(top, inputs, reaches, terms) : new BitSet();
+        if (inputs.size() >= 3 || !starts.isEmpty())
+          order = chooseOrder(top, inputs, reaches, terms, starts);
+      }
     }
     if (order == null || JoinOrder.identity(order)) {
       if (same)
@@ -817,17 +824,41 @@ public final class JoinPlanner {
     return true;
   }
 
-  /** The inputs from which a walk can start: tables whose rows a key names, joined to an edge table that is walked from them. */
-  private BitSet walkStarts(final JoinNode top, final List<Node> inputs, final List<Conjunct> terms) {
+  /**
+   * How the own conditions of an input reach its rows, found once for a run.
+   *
+   * @param lookup whether they are a lookup of its table by an index or by the record id: the access path that {@link #leafSource} takes
+   * @param found  the rows of that lookup, {@code -1} when there is none or it finds {@link #MAX_COUNTED_ROWS} rows or more
+   * @param named  the most rows that a key names (see {@link #boundKey}), 0 when none does. A list of them is no lookup
+   */
+  private record Reach(boolean lookup, long found, long named) {
+  }
+
+  /**
+   * In a correlated subquery the columns of the outer row are constants, so a table that the outer row ties to a few rows has a lookup
+   * here too (fork issue #683). No subquery in a condition is planned for this.
+   */
+  private Reach reach(final Node input, final List<Expression> own) {
+    if (own.isEmpty() || !(input instanceof Leaf leaf) || leaf.table == null)
+      return new Reach(false, -1L, 0L);
+    final TableSource source = tables.narrow(leaf.table, own, compiler(leaf));
+    final long rows = source.access() == TableSource.Access.ID ? 1L : source.lookupRows(MAX_COUNTED_ROWS);
+    final Expression key = boundKey(leaf, own);
+    return new Reach(source.access() != TableSource.Access.SCAN, rows < MAX_COUNTED_ROWS ? rows : -1L,
+        key == null ? 0L : key instanceof Expression.InList list ? list.values().size() : 1L);
+  }
+
+  /** The inputs from which a walk can start: tables whose rows a key names, with an input that is the next step from there. */
+  private BitSet walkStarts(final JoinNode top, final List<Node> inputs, final List<Reach> reaches, final List<Conjunct> terms) {
     final BitSet starts = new BitSet();
-    if (!traversalRule)
-      return starts;
     final RelationScope scope = scope(top);
-    for (int i = 0; i < inputs.size(); i++)
-      if (inputs.get(i) instanceof Leaf leaf && leaf.table != null && leaf.table.table().kind() == Table.Kind.VERTEX
-          && inputs.stream().anyMatch(other -> walks(top, scope, other, leaf.relations(), terms))
-          && boundKey(leaf, ownTerms(leaf, terms), true) != null)
+    for (int i = 0; i < inputs.size(); i++) {
+      final Node input = inputs.get(i);
+      // from an edge whose ends refer to keys the vertices are joined by value
+      if (reaches.get(i).named() > 0 && ((Leaf) input).table.table().columns().stream().allMatch(column -> column.endKey() == null)
+          && IntStream.range(0, inputs.size()).anyMatch(next -> walks(top, scope, inputs.get(next), reaches.get(next), input.relations(), terms)))
         starts.set(i);
+    }
     return starts;
   }
 
@@ -835,7 +866,7 @@ public final class JoinPlanner {
    * Whether a condition makes the input the next step of a walk from a bound start that has come to {@code joined}: an edge table by
    * an end that is a vertex there, or the vertex table at the end of an edge there. {@link #joinSource} plans these joins as steps.
    */
-  private boolean walks(final JoinNode top, final RelationScope scope, final Node input, final Set<String> joined,
+  private boolean walks(final JoinNode top, final RelationScope scope, final Node input, final Reach reach, final Set<String> joined,
       final List<Conjunct> terms) {
     if (!(input instanceof Leaf leaf) || leaf.table == null)
       return false;
@@ -848,9 +879,8 @@ public final class JoinPlanner {
         final Located own = left.table() == leaf.table ? left : right;
         final Located other = own == left ? right : left;
         if (own.table() == leaf.table && joined.contains(other.table().relation()) && (isWalkedFrom(leaf.table, own.column(), other)
-            || isEnd(other) && isFarEnd(other.column(), own.column(), leaf.table.table())
             // a table with a lookup of its own is read by that and not by the edge, which ends the walk
-            && lookup(leaf, ownTerms(leaf, terms)) == null))
+            || !reach.lookup() && isEnd(other) && isFarEnd(other.column(), own.column(), leaf.table.table())))
           return true;
       }
     return false;
@@ -886,7 +916,8 @@ public final class JoinPlanner {
     return own;
   }
 
-  private int[] chooseOrder(final JoinNode top, final List<Node> inputs, final List<Conjunct> terms, final BitSet starts) {
+  private int[] chooseOrder(final JoinNode top, final List<Node> inputs, final List<Reach> reaches,
+      final List<Conjunct> terms, final BitSet starts) {
     final JoinOrder.Input[] sized = new JoinOrder.Input[inputs.size()];
     // whether a large table is read without a small start: then a sample of a small one, too, costs little beside the statement
     boolean readsLarge = false;
@@ -894,22 +925,14 @@ public final class JoinPlanner {
     for (int i = 0; i < sized.length; i++) {
       final Node input = inputs.get(i);
       final long full = rowsOf(input);
-      final List<Expression> own = ownTerms(input, terms);
       final Leaf leaf = input instanceof Leaf table && table.table != null ? table : null;
-      if (own.isEmpty())
+      final Reach reach = reaches.get(i);
+      if (ownTerms(input, terms).isEmpty())
         sized[i] = new JoinOrder.Input(input.relations(), full, full);
-      else if (starts.get(i)) {
-        sized[i] = new JoinOrder.Input(input.relations(), 1L, full, lookup(leaf, own) != null);
+      else if (reach.found() >= 0 || reach.named() > 0) {
+        final boolean counted = reach.found() >= 0;
+        sized[i] = new JoinOrder.Input(input.relations(), Math.max(1L, counted ? reach.found() : Math.min(reach.named(), full)), full, counted);
         startsSmall = true;
-      } else if (leaf != null && boundKey(leaf, own, false) != null) {
-        sized[i] = new JoinOrder.Input(input.relations(), 1L, full);
-        startsSmall = true;
-      } else {
-        final long found = leaf != null ? lookupRows(leaf, own) : -1L;
-        if (found >= 0) {
-          sized[i] = new JoinOrder.Input(input.relations(), Math.max(1L, found), full, true);
-          startsSmall = true;
-        }
       }
       readsLarge |= leaf != null && full >= SAMPLED_FROM;
     }
@@ -947,7 +970,7 @@ public final class JoinPlanner {
 
       @Override
       public boolean walks(final int input, final Set<String> joined) {
-        return JoinPlanner.this.walks(top, scope, inputs.get(input), joined, terms);
+        return JoinPlanner.this.walks(top, scope, inputs.get(input), reaches.get(input), joined, terms);
       }
 
       private boolean tiesKey(final Node node, final Set<String> others) {
@@ -955,33 +978,6 @@ public final class JoinPlanner {
             && coversKey(leaf.table.table(), keyColumns(top, scope, leaf, others, terms));
       }
     });
-  }
-
-  /**
-   * The rows that a lookup of the table by the constants of its own conditions finds in an index, {@code -1} when no index serves
-   * them or the lookup finds {@link #MAX_COUNTED_ROWS} rows or more (fork issue #683). In a correlated subquery the columns of the
-   * outer row are such constants, so a table that the outer row ties to a few rows starts the join.
-   */
-  private long lookupRows(final Leaf leaf, final List<Expression> own) {
-    final TableSource lookup = lookup(leaf, own);
-    final long rows = lookup == null ? -1L : lookup.lookupRows(MAX_COUNTED_ROWS);
-    return rows < MAX_COUNTED_ROWS ? rows : -1L;
-  }
-
-  /**
-   * The lookup of the table by the constants of its own conditions, {@code null} when it is scanned. Only plain equalities are asked,
-   * so that no subquery in a condition is planned for this.
-   */
-  private TableSource lookup(final Leaf leaf, final List<Expression> own) {
-    final List<Expression> equalities = new ArrayList<>();
-    for (final Expression term : own)
-      if (term instanceof Expression.BinaryOp op && op.operator() == Expression.BinaryOperator.EQUAL && plain(op.left())
-          && plain(op.right()))
-        equalities.add(term);
-    if (equalities.isEmpty())
-      return null;
-    final TableSource lookup = tables.narrow(leaf.table, equalities, compiler(leaf));
-    return lookup.access() == TableSource.Access.SCAN ? null : lookup;
   }
 
   private static long kept(final long rows, final double share) {
@@ -1027,10 +1023,6 @@ public final class JoinPlanner {
     if (sampled < 0)
       return GUESSED_SHARE;
     return plain.size() == own.size() ? sampled : sampled * GUESSED_SHARE;
-  }
-
-  private static boolean plain(final Expression expression) {
-    return expression instanceof Expression.ColumnRef || fixed(expression);
   }
 
   /** The estimated rows of an input before its conditions: the type count of a table, a constant for anything else. */
@@ -1180,7 +1172,7 @@ public final class JoinPlanner {
       terms.add(term.expression());
     final RelationSource source = filtered(leaf, tables.narrow(leaf.table, terms, compiler(leaf)), pushed);
     if (traversalRule) {
-      final Expression key = boundKey(leaf, terms, true);
+      final Expression key = boundKey(leaf, terms);
       if (key != null)
         boundStarts.put(source, key);
     }
@@ -1192,25 +1184,20 @@ public final class JoinPlanner {
   /**
    * The term that binds the rows of a table to the rows of a key, or {@code null} when no term of {@code terms} does:
    * {@code key = constant} (either side) or {@code key IN (constant, ...)}, where the key is a column that is alone a primary key
-   * or a unique key of the table, and a constant is a literal, a parameter or an expression of them (the same constants the
-   * single-table plan takes for an index lookup).
-   *
-   * @param outerRow whether a column of the outer row of a subquery is a constant too. It is where the start of a walk is chosen.
-   *                 Any other table with such a key is sized by {@link #lookupRows}, so that the order that begins with it is weighed
-   *                 against the others. That counts plain equalities only, so not {@code q.id + 1}, {@code q.id::integer},
-   *                 {@code IN (q.a, q.b)}, or {@code rid = q.col}, whose table is sized by an estimate.
+   * or a unique key of the table, and a constant is a literal, a parameter, a column of the outer row of a subquery (fork
+   * issue #726), or an expression of them.
    */
-  private Expression boundKey(final Leaf leaf, final List<Expression> terms, final boolean outerRow) {
+  private Expression boundKey(final Leaf leaf, final List<Expression> terms) {
     final ExpressionCompiler compiler = compiler(leaf);
     for (final Expression term : terms) {
       boolean bound = false;
       if (term instanceof Expression.BinaryOp op && op.operator() == Expression.BinaryOperator.EQUAL)
-        bound = (isKey(leaf, op.left(), compiler) && isConstant(op.right(), compiler, outerRow))
-            || (isKey(leaf, op.right(), compiler) && isConstant(op.left(), compiler, outerRow));
+        bound = (isKey(leaf, op.left(), compiler) && isConstant(op.right(), compiler))
+            || (isKey(leaf, op.right(), compiler) && isConstant(op.left(), compiler));
       else if (term instanceof Expression.InList in && !in.negated() && isKey(leaf, in.operand(), compiler)) {
         bound = true;
         for (final Expression value : in.values())
-          bound &= isConstant(value, compiler, outerRow);
+          bound &= isConstant(value, compiler);
       }
       if (bound)
         return term;
@@ -1235,12 +1222,11 @@ public final class JoinPlanner {
 
   /**
    * Whether the expression is a constant of the statement: made of literals, parameters, columns, operators and casts only (a
-   * subquery or a function call is never taken for one, so the check plans nothing twice) and constant once compiled. A column,
-   * taken only with {@code outerRow}, compiles to a constant when it is one of the outer row: a subquery is planned again for each
-   * outer row, with the values of that row.
+   * subquery or a function call is never taken for one, so the check plans nothing twice) and constant once compiled. A column
+   * compiles to a constant when it is one of the outer row: a subquery is planned again for each outer row, with the values of that row.
    */
-  private static boolean isConstant(final Expression expression, final ExpressionCompiler compiler, final boolean outerRow) {
-    return fixed(expression, outerRow) && compiler.compile(expression).isConstant();
+  private static boolean isConstant(final Expression expression, final ExpressionCompiler compiler) {
+    return fixed(expression, true) && compiler.compile(expression).isConstant();
   }
 
   /** Whether an expression is made of literals, parameters, operators, and casts only. */
@@ -2013,7 +1999,9 @@ public final class JoinPlanner {
       return records;
     long vertices = 0;
     for (final String name : table.table().walkFromTables())
-      vertices += database.countType(name, true);
+      // the statement may not read the vertices itself, and is not refused for the count of a table that it does not name
+      if (ReadPermission.granted(database, name))
+        vertices += database.countType(name, true);
     return Math.max(records, vertices);
   }
 

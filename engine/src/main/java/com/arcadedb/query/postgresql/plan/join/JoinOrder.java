@@ -21,14 +21,15 @@ package com.arcadedb.query.postgresql.plan.join;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.stream.IntStream;
 
 /**
  * The order in which the inputs of a run of {@code INNER} joins are joined (fork issue #682). The inputs are the tables (and the
  * other things that are no part of the run: an outer join as a whole, a derived table), and the order is chosen greedily:
  * <ol>
- * <li>a vertex table that a key names and from which edges can be walked starts before all others, and the inputs that the walk
- * reaches come next, as only a walk without a gap reads the edges of the named vertex alone and not a whole table (fork issue #834).
- * Of several such starts it is the one from which the fewest records are expected to be read;</li>
+ * <li>when a walk can start at an input that a key names, the start is that input or one that an index lookup reads, whichever is
+ * expected to read the fewest records (fork issue #834). The inputs that the walk reaches come next, as only a walk without a gap
+ * reads the edges of the named vertex alone and not a whole table;</li>
  * <li>else the start is the input with the fewest estimated rows among those that a condition links to another input (a greedy choice of the start by the sum of the estimates was tried and gave a worse Q8, as the estimates are too crude to compare two orders);</li>
  * <li>an input whose conditions are an index lookup that finds few rows (the number is counted, not estimated) starts instead when
  * the order that begins with it is expected to pass fewer rows through its joins: the table that a correlated subquery ties to the
@@ -54,17 +55,28 @@ final class JoinOrder {
    * @param rows      the estimated rows after its own conditions
    * @param fullRows  the rows it holds without them, for the share its conditions keep
    * @param counted   whether {@code rows} was counted in an index and is no estimate
+   * @param read      the records read to get its rows apart from the other inputs: those a lookup finds, else all it holds
    */
-  record Input(Set<String> relations, long rows, long fullRows, boolean counted) {
+  record Input(Set<String> relations, long rows, long fullRows, boolean counted, long read) {
+    Input(final Set<String> relations, final long rows, final long fullRows, final boolean counted) {
+      this(relations, rows, fullRows, counted, counted ? rows : fullRows);
+    }
+
     Input(final Set<String> relations, final long rows, final long fullRows) {
       this(relations, rows, fullRows, false);
     }
   }
 
-  /** An order, the sum of the rows expected after its start and after each join, and what the inputs that no walk reaches hold. */
-  private record Candidate(int[] order, long rows, long apart) {
-    long read() {
-      return plus(rows, apart);
+  /**
+   * An order.
+   *
+   * @param rows  the sum of the rows expected after its start and after each join
+   * @param read  the records expected to be read
+   * @param walks how often {@code read} has the edges of a vertex, which are known as an average only: one vertex can have very many
+   */
+  private record Candidate(int[] order, long rows, long read, int walks) {
+    boolean readsLessThan(final Candidate other) {
+      return other == null || read < other.read || read == other.read && walks < other.walks;
     }
   }
 
@@ -78,7 +90,7 @@ final class JoinOrder {
       return -1;
     }
 
-    /** Whether a walk can start at the input: a key names its rows, and an edge table is joined to it. */
+    /** Whether a walk can start at the input: a key names its rows, and another input is the next step of a walk from there. */
     default boolean startsWalk(final int input) {
       return false;
     }
@@ -99,15 +111,16 @@ final class JoinOrder {
    */
   static int[] order(final List<Input> inputs, final List<Set<String>> links, final Keys keys) {
     final int n = inputs.size();
-    Candidate walk = null;
-    for (int i = 0; i < n; i++)
-      if (keys.startsWalk(i)) {
-        final Candidate other = from(i, inputs, links, keys);
-        if (walk == null || other.read() < walk.read())
-          walk = other;
-      }
-    if (walk != null)
-      return walk.order();
+    if (IntStream.range(0, n).anyMatch(keys::startsWalk)) {
+      Candidate least = null;
+      for (int i = 0; i < n; i++)
+        if (keys.startsWalk(i) || inputs.get(i).read() < inputs.get(i).fullRows() && linked(inputs, links, i, null)) {
+          final Candidate other = from(i, inputs, links, keys);
+          if (other.readsLessThan(least))
+            least = other;
+        }
+      return least.order();
+    }
     int start = -1;
     for (int i = 0; i < n; i++) {
       if (!linked(inputs, links, i, null))
@@ -142,7 +155,8 @@ final class JoinOrder {
     long rows = inputs.get(start).rows();
     long sum = rows;
     boolean walking = keys.startsWalk(start);
-    long apart = 0;
+    long read = inputs.get(start).read();
+    int walks = 0;
     for (int step = 1; step < n; step++) {
       int best = -1;
       long bestRows = Long.MAX_VALUE;
@@ -163,15 +177,24 @@ final class JoinOrder {
           }
         }
       }
-      if (!walking)
-        apart = plus(apart, inputs.get(best).counted() ? inputs.get(best).rows() : inputs.get(best).fullRows());
+      final Input next = inputs.get(best);
+      final int referred = keys.referred(best, joined);
+      if (keys.unique(best, joined))
+        // one record for each row, by the edge or by an index
+        read = plus(read, walking ? rows : Math.min(rows, next.read()));
+      else if (walking && referred >= 0) {
+        // all edges of the vertices, before the conditions on them
+        read = plus(read, matches(rows, next.fullRows(), inputs.get(referred).fullRows()));
+        ++walks;
+      } else
+        read = plus(read, next.read());
       order[step] = best;
       taken[best] = true;
       joined.addAll(inputs.get(best).relations());
       rows = Math.max(1L, bestRows);
       sum = plus(sum, rows);
     }
-    return new Candidate(order, sum, apart);
+    return new Candidate(order, sum, read, walks);
   }
 
   private static long plus(final long a, final long b) {

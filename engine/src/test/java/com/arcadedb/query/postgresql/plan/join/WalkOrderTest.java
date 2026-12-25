@@ -26,6 +26,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.stream.IntStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -155,6 +156,40 @@ class WalkOrderTest extends TestHelper {
     graph("");
     for (final String from : orders("people v", "knows e", "cities c", "near f"))
       assertReads("SELECT count(*) FROM " + from + JOINED + "f.source_id = c.rid AND v.num = 55 AND c.num = 5", "1", 60);
+  }
+
+  /** The person has 3,000 edges, and one edge is named too: all edges have one end for a person on the average, so only a count is sure. */
+  @Test
+  void anEdgeThatAKeyNamesStartsBeforeAVertexWithManyEdges() {
+    graph("");
+    database.command("sql", "CREATE PROPERTY knows.uid INTEGER");
+    database.command("sql", "CREATE INDEX ON knows (uid) UNIQUE");
+    database.transaction(() -> rows("INSERT INTO knows (source_id, target_id, uid) SELECT v.rid, c.rid, g FROM generate_series(0, 2999) g "
+        + "JOIN people v ON v.num = 55 JOIN cities c ON c.num = g % 50"));
+    for (final String from : orders("people v", "knows e"))
+      assertReads("SELECT count(*) FROM " + from + " WHERE e.source_id = v.rid AND v.num = 55 AND e.uid = 7", "1", 4);
+    for (final String from : orders("people v", "knows e", "cities c", "near f"))
+      assertReads("SELECT sum(c.num) FROM " + from + JOINED + "f.source_id = c.rid AND v.num = 55 AND e.uid = 7", "7", 10);
+  }
+
+  /** 1,000 people are named and one city, which 40 people know. */
+  @Test
+  void aListOfKeysIsAsManyRowsAsItHasValues() {
+    graph("");
+    final String list = String.join(", ", IntStream.range(0, 1000).mapToObj(String::valueOf).toList());
+    for (final String from : orders("people v", "knows e", "cities c"))
+      // the list is not looked up in the index, so the people are read, but not their edges
+      assertReads("SELECT count(*) FROM " + from + JOINED + "c.num = 5 AND v.num IN (" + list + ")", "20", 2_100);
+  }
+
+  /** The city has a lookup of its own, which ends a walk that comes from the person: from the city all edges are walked. */
+  @Test
+  void anExpressionOfTheOuterRowIsTheLookupThatThePlanTakes() {
+    graph("");
+    for (final String from : orders("people v", "knows e", "cities c", "near f"))
+      for (final String key : new String[] { "5", "q.id - 50", "(q.id - 50)::integer" })
+        assertReads("SELECT (SELECT count(*) FROM " + from + JOINED + "f.source_id = c.rid AND v.num = 55 AND c.num = " + key + ") FROM q",
+            "1", 52);
   }
 
   @Test

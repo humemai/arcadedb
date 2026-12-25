@@ -38,7 +38,7 @@ public final class ReadPermission {
   }
 
   /** Whether the user may read the rows of the type of this name and of its subtypes; true when there is no such type. */
-  static boolean granted(final Database database, final String typeName) {
+  public static boolean granted(final Database database, final String typeName) {
     return !database.getSchema().existsType(typeName)
         || SecurityHelper.canReadTable((DatabaseInternal) database, database.getSchema().getType(typeName), true);
   }

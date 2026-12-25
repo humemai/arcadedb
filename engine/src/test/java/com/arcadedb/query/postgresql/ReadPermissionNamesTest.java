@@ -129,6 +129,25 @@ class ReadPermissionNamesTest {
     softly.assertAll();
   }
 
+  /** The vertices that a scan of lightweight edges walks are counted for the plan, but not for a user who may not read them (fork issue #833). */
+  @Test
+  void aJoinThatDoesNotReadTheOtherEndOfAnEdgeNeedsNoPermissionForIt() {
+    for (final String command : List.of("CREATE VERTEX TYPE SecretPeople", "CREATE VERTEX TYPE town", "CREATE PROPERTY town.num INTEGER",
+        "CREATE INDEX ON town (num) UNIQUE", "CREATE EDGE TYPE lives LIGHTWEIGHT", "ALTER TYPE lives CUSTOM source_table = 'SecretPeople'",
+        "ALTER TYPE lives CUSTOM target_table = 'town'"))
+      database.command("sql", command).close();
+    database.transaction(() -> database.newVertex("SecretPeople").save().newEdge("lives", database.newVertex("town").set("num", 5).save()));
+    bind();
+
+    final SoftAssertions softly = new SoftAssertions();
+    for (final String from : List.of("town c, lives e", "lives e, town c", "town c, lives e, own o", "lives e, own o, town c"))
+      softly.assertThat(answer("SELECT count(*) FROM " + from + " WHERE e.target_id = c.rid AND c.num = 5")).as(from)
+          .isEqualTo("not refused");
+    // a scan of the edges does read them
+    softly.assertThat(answer("SELECT count(*) FROM lives e JOIN town c ON e.target_id = c.rid")).startsWith("SecurityException");
+    softly.assertAll();
+  }
+
   @Test
   void anInsertThatIsRightNeedsNoPermissionToRead() {
     bind();
