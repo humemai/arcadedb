@@ -179,6 +179,13 @@ public class RWLockContext {
     return !enableLocking || stripes[0].isWriteLockedByCurrentThread();
   }
 
+  /** Whether the calling thread holds the lock, shared or exclusive. {@code false} while locking is disabled: nothing waits then. */
+  public boolean isLockedByCurrentThread() {
+    // the only shared lock a thread can hold is that of its own stripe
+    final ReentrantReadWriteLock own = stripes[(int) Thread.currentThread().threadId() & stripeMask];
+    return enableLocking && (own.getReadHoldCount() > 0 || own.isWriteLockedByCurrentThread());
+  }
+
   protected void setLockingEnabled(final boolean enabled) {
     this.enableLocking = enabled;
   }

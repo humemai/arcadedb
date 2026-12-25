@@ -793,6 +793,11 @@ public final class AlterTablePlan {
     });
   }
 
+  /** Whether the statement changed the schema, so that something has to be taken back or finished. */
+  public boolean changedSchema() {
+    return !undo.isEmpty() || !replacedCounters.isEmpty();
+  }
+
   /** Whether there are changes of the schema left to take back, as a failed statement may leave them to its caller. */
   public boolean takeBackPending() {
     return !undo.isEmpty();
@@ -1828,7 +1833,8 @@ public final class AlterTablePlan {
   private void setCustomValue(final String typeName, final String key, final Object value) {
     final DocumentType type = database.getSchema().getType(typeName);
     final Object before = type.getCustomValue(key);
-    if (before == null && value == null)
+    // what stays as it is leaves nothing to take back
+    if (Objects.equals(before, value))
       return;
     type.setCustomValue(key, value);
     undo.push(() -> database.getSchema().getType(typeName).setCustomValue(key, before));
