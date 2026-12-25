@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.postgresql.plan;
 
+import com.arcadedb.index.Index;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
 import com.arcadedb.schema.IndexMetadata;
@@ -44,8 +45,13 @@ record IndexSnapshot(String name, List<String> properties, Schema.INDEX_TYPE typ
     return new IndexSnapshot(name, renamed, type, unique, pageSize, nullStrategy, metadata);
   }
 
-  /** Builds the index on the type. */
+  /** Builds the index on the type again, to take back a change: nothing stops that. */
   void create(final Schema schema, final String typeName) {
+    create(schema, typeName, null);
+  }
+
+  /** @param perRecord told of each record that is read, {@code null} for nobody */
+  void create(final Schema schema, final String typeName, final Index.BuildIndexCallback perRecord) {
     final String[] columns = properties.toArray(new String[0]);
     // the builder of the type of the index is the one that knows its settings
     final TypeIndexBuilder builder = schema.buildTypeIndex(typeName, columns).withType(type);
@@ -54,6 +60,7 @@ record IndexSnapshot(String name, List<String> properties, Schema.INDEX_TYPE typ
     builder.withNullStrategy(nullStrategy);
     if (metadata != null)
       builder.withMetadata(metadata.copy(typeName, columns, -1));
+    builder.withCallback(perRecord);
     builder.create();
   }
 

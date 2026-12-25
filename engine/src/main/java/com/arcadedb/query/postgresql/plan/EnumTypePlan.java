@@ -26,6 +26,7 @@ import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.query.postgresql.PostgreSQLAmbiguousIdentifierException;
 import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
+import com.arcadedb.query.postgresql.StatementGuard;
 import com.arcadedb.query.postgresql.ast.AlterTypeStatement;
 import com.arcadedb.query.postgresql.ast.CreateTypeStatement;
 import com.arcadedb.query.postgresql.ast.Name;
@@ -144,7 +145,7 @@ public final class EnumTypePlan {
       if (renamedFrom != null)
         renameRows(name, renamedFrom, renamedTo);
     } catch (final RuntimeException e) {
-      takeBack();
+      StatementGuard.unstopped(this::takeBack);
       throw e;
     }
     return answer("ALTER TYPE " + name);
@@ -204,7 +205,7 @@ public final class EnumTypePlan {
     }
     final Map<RID, MutableDocument> rows = new LinkedHashMap<>();
     for (final String table : tables) {
-      final Iterator<Record> all = database.iterateType(table, true);
+      final Iterator<Record> all = StatementGuard.over(database.iterateType(table, true));
       while (all.hasNext()) {
         if (!(all.next() instanceof Document document) || rows.containsKey(document.getIdentity()))
           continue;
@@ -222,7 +223,7 @@ public final class EnumTypePlan {
       }
     }
     // a transaction of its own, which joins the one of a transaction block
-    database.transaction(() -> rows.values().forEach(MutableDocument::save));
+    database.transaction(() -> StatementGuard.over(rows.values().iterator()).forEachRemaining(MutableDocument::save));
   }
 
   private String typeName(final List<Name> written, final SourcePosition position) {

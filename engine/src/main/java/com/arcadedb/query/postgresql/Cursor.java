@@ -150,9 +150,13 @@ final class Cursor implements AutoCloseable {
       return current(reader);
     final long from = Math.min(at, size);
     final long passed = Math.min(count, size - from);
-    if (reader != null)
-      for (long row = from + 1; row <= from + passed; row++)
+    if (reader != null) {
+      final StatementGuard guard = StatementGuard.current();
+      for (long row = from + 1; row <= from + passed; row++) {
+        guard.tick();
         reader.accept(row(row));
+      }
+    }
     // a fetch that wanted more than there was ends after the last row
     at = passed < count ? size + 1 : from + passed;
     return passed;
@@ -165,9 +169,13 @@ final class Cursor implements AutoCloseable {
       return current(reader);
     final long from = Math.min(at, size + 1);
     final long passed = Math.min(count, Math.max(0, from - 1));
-    if (reader != null)
-      for (long row = from - 1; row >= from - passed; row--)
+    if (reader != null) {
+      final StatementGuard guard = StatementGuard.current();
+      for (long row = from - 1; row >= from - passed; row--) {
+        guard.tick();
         reader.accept(row(row));
+      }
+    }
     // a fetch that wanted more than there was ends before the first row
     at = passed < count ? 0 : from - passed;
     return passed;

@@ -1126,8 +1126,8 @@ public enum GlobalConfiguration {
       taken once, when execution starts, and is shared by everything the statement does - a CALL subquery, a \
       correlated COUNT { }, a UNION branch and a CALL algo.* procedure all run against the same instant rather than \
       each starting a fresh budget. It is checked inside the scan, expansion and filter loops, so a statement that \
-      produces no row for minutes is bounded too, not only one that streams rows. Covers SQL and openCypher, \
-      including SELECT/UPDATE/DELETE/MATCH/TRAVERSE and the openCypher algo.* procedures. A per-statement SQL \
+      produces no row for minutes is bounded too, not only one that streams rows. Covers SQL, openCypher, and \
+      the postgresql language, including SELECT/UPDATE/DELETE/MATCH/TRAVERSE and the openCypher algo.* procedures. A per-statement SQL \
       TIMEOUT clause is enforced alongside it and the earlier of the two wins, so a statement may ask for less \
       time than this setting allows but not for more. A Gremlin traversal is checked on every pass of a repeat() loop, \
       whatever the loop does. The other polyglot scripting \

@@ -25,6 +25,7 @@ import com.arcadedb.database.Record;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.vector.LSMVectorIndex;
+import com.arcadedb.query.postgresql.StatementGuard;
 import com.arcadedb.query.postgresql.ast.Expression;
 import com.arcadedb.query.postgresql.catalog.Column;
 import com.arcadedb.query.postgresql.catalog.ColumnType;
@@ -173,7 +174,7 @@ public final class VectorSearchSource implements RelationSource {
     final List<Pair<RID, Float>> candidates = new ArrayList<>();
     try {
       for (final LSMVectorIndex index : indexes)
-        candidates.addAll(index.findNeighborsFromVector(query, k));
+        candidates.addAll(index.findNeighborsFromVector(query, k, -1, null, StatementGuard.current().work()));
     } catch (final IllegalArgumentException e) {
       // a query vector the metric cannot score (the zero vector under COSINE): the exact distance of the operator is NaN for it
       return table.open();

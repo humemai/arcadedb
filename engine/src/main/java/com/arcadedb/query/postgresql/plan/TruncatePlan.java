@@ -24,6 +24,7 @@ import com.arcadedb.database.Document;
 import com.arcadedb.database.Record;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
+import com.arcadedb.query.postgresql.StatementGuard;
 import com.arcadedb.query.postgresql.ast.Name;
 import com.arcadedb.query.postgresql.ast.TableReference;
 import com.arcadedb.query.postgresql.ast.TruncateStatement;
@@ -114,8 +115,10 @@ public final class TruncatePlan {
           if (database.getSchema().getType(each.getKey()) instanceof EdgeType != links)
             continue;
           final List<Record> rows = new ArrayList<>();
-          database.iterateType(each.getKey(), each.getValue()).forEachRemaining(rows::add);
+          StatementGuard.over(database.iterateType(each.getKey(), each.getValue())).forEachRemaining(rows::add);
+          final StatementGuard guard = StatementGuard.current();
           for (final Record row : rows) {
+            guard.tick();
             final Document document = row.asDocument(true);
             if (document instanceof Edge edge)
               edge.delete();
@@ -124,6 +127,8 @@ public final class TruncatePlan {
           }
         }
       ((DatabaseInternal) database).getTransaction().checkForeignKeys();
+      // the last moment to stop it: a short write may not have been asked before
+      StatementGuard.current().check();
       if (own)
         transactions.commit();
     } catch (final RuntimeException e) {
@@ -136,10 +141,13 @@ public final class TruncatePlan {
       throw WriteErrors.translate(e, database);
     }
     if (statement.restartIdentity())
-      for (final String type : tables.keySet())
-        for (final String key : Sequences.keysOf(database.getSchema().getType(type)))
-          if (!restarted.containsKey(key))
-            restarted.put(key, Sequences.restart(database, key));
+      // the tables are empty, so nothing may stop what is left
+      StatementGuard.unstopped(() -> {
+        for (final String type : tables.keySet())
+          for (final String key : Sequences.keysOf(database.getSchema().getType(type)))
+            if (!restarted.containsKey(key))
+              restarted.put(key, Sequences.restart(database, key));
+      });
     return new PostgreSQLResultSet(List.of(), new PostgreSQLResultSet.Plan(List.of("TRUNCATE TABLE " + String.join(", ",
         shown.values())))).rowless().withAffectedRows(0);
   }

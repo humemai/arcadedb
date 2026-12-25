@@ -145,7 +145,7 @@ final class PostgresSessionSettings {
   // PostgreSQL's parameters by lower-cased name: canonical spelling and pg_settings context (issue #8573)
   private static final Map<String, String[]> KNOWN_PARAMETERS = loadKnownParameters();
   private static final String  DEFAULT_DATE_ORDER  = "MDY";
-  private static final Pattern DURATION            = Pattern.compile("(\\d+(?:\\.\\d+)?)\\s*(us|ms|s|min|h|d)?", Pattern.CASE_INSENSITIVE);
+  private static final Pattern DURATION            = Pattern.compile("([+-]?\\d+(?:\\.\\d+)?)\\s*(\\D.*)?");
   private static final Pattern DATESTYLE_SEPARATOR = Pattern.compile("[,\\s]+");
   /** The most characters of one client text a log record shows, the mark of a cut included. */
   static final int MAX_LOGGED_TEXT = 256;
@@ -181,10 +181,17 @@ final class PostgresSessionSettings {
    */
   static final class SettingException extends RuntimeException {
     final String sqlState;
+    /** {@code null} for none. */
+    final String hint;
 
     SettingException(final String message, final String sqlState) {
+      this(message, sqlState, null);
+    }
+
+    SettingException(final String message, final String sqlState, final String hint) {
       super(message);
       this.sqlState = sqlState;
+      this.hint = hint;
     }
   }
 
@@ -954,7 +961,8 @@ final class PostgresSessionSettings {
   /**
    * A PostgreSQL duration parameter value in milliseconds: a number with an optional unit ({@code us}, {@code ms},
    * {@code s}, {@code min}, {@code h}, {@code d}), milliseconds when it has none, as {@code statement_timeout} reads it.
-   * A positive value below one millisecond rounds up to one, so it never reads as "no timeout".
+   * It rounds as PostgreSQL does, but for a positive value below one millisecond: that is one, so it never reads as "no timeout". A unit
+   * may have capital letters, which PostgreSQL refuses.
    */
   static long parseDurationMillis(final String key, final String value) {
     final Matcher matcher = DURATION.matcher(value.trim());
@@ -962,17 +970,23 @@ final class PostgresSessionSettings {
       throw new SettingException("invalid value for parameter \"" + key + "\": \"" + value + "\"", SQLSTATE_INVALID_VALUE);
     final double amount = Double.parseDouble(matcher.group(1));
     final String unit = matcher.group(2);
-    final double millis = switch (unit == null ? "ms" : unit.toLowerCase(Locale.ENGLISH)) {
+    final double millis = Math.rint(switch (unit == null ? "ms" : unit.toLowerCase(Locale.ENGLISH)) {
+      case "ms" -> amount;
       case "us" -> amount / 1000;
       case "s" -> amount * 1000;
       case "min" -> amount * 60_000;
       case "h" -> amount * 3_600_000;
       case "d" -> amount * 86_400_000;
-      default -> amount;
-    };
-    if (millis <= 0)
-      return 0L;
-    return millis >= Long.MAX_VALUE ? Long.MAX_VALUE : Math.max(1L, (long) millis);
+      default -> throw new SettingException("invalid value for parameter \"" + key + "\": \"" + value + "\"", SQLSTATE_INVALID_VALUE,
+          "Valid units for this parameter are \"us\", \"ms\", \"s\", \"min\", \"h\", and \"d\".");
+    });
+    if (Math.abs(millis) > Integer.MAX_VALUE)
+      throw new SettingException("invalid value for parameter \"" + key + "\": \"" + value + "\"", SQLSTATE_INVALID_VALUE,
+          "Value exceeds integer range.");
+    if (millis < 0)
+      throw new SettingException((long) millis + " ms is outside the valid range for parameter \"" + key + "\" (0 ms .. "
+          + Integer.MAX_VALUE + " ms)", SQLSTATE_INVALID_VALUE);
+    return amount > 0 ? Math.max(1L, (long) millis) : 0L;
   }
 
   /** A duration in milliseconds as PostgreSQL shows it: {@code 0}, or the largest of d, h, min, s and ms that divides it. */

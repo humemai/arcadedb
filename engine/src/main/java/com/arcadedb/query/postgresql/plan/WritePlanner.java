@@ -38,6 +38,7 @@ import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.postgresql.PostgreSQLErrors;
 import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
 import com.arcadedb.query.postgresql.PostgreSQLReferenceException;
+import com.arcadedb.query.postgresql.StatementGuard;
 import com.arcadedb.query.postgresql.ast.DeleteStatement;
 import com.arcadedb.query.postgresql.ast.Expression;
 import com.arcadedb.query.postgresql.ast.InsertStatement;
@@ -313,7 +314,7 @@ public final class WritePlanner {
     final Returning nothing = returning(List.of(), new TableSource(database, table, table.name(), false));
     return new WritePlan(List.of("INSERT INTO " + table.name()), List.of(), db -> {
       long written = 0;
-      for (final Iterator<Object[]> each = rows.read(); each.hasNext(); written++)
+      for (final Iterator<Object[]> each = StatementGuard.over(rows.read()); each.hasNext(); written++)
         newRecord(db, table, targets, converted(each.next(), types, targets)).save();
       return answer(db, nothing, List.of(), written, List.of());
     });
@@ -427,6 +428,7 @@ public final class WritePlanner {
     final QueryPlan plannedSelect = selectPlan;
     final PgType[] plannedTypes = selectTypes;
     return new WritePlan(steps, returning.present() ? returning.columns() : List.of(), db -> {
+      final StatementGuard guard = StatementGuard.current();
       // the rows are all found before the first is written, so INSERT INTO t SELECT ... FROM t sees the table as it was
       final List<Object[]> rows = new ArrayList<>();
       final MatchedRows kept = new MatchedRows();
@@ -451,11 +453,14 @@ public final class WritePlanner {
           edges.add(readEdge(db, table, targets, values));
         // their ids alone: the vertices, with all they hold, are not kept
         final List<RID[]> ends = new ArrayList<>(edges.size());
-        for (final NewEdge edge : edges)
+        for (final NewEdge edge : edges) {
+          guard.tick();
           ends.add(new RID[] { endpoint(db, table, Column.Kind.SOURCE, edge.source()).getIdentity(),
               endpoint(db, table, Column.Kind.TARGET, edge.target()).getIdentity() });
+        }
         long made = 0;
         for (int i = 0; i < edges.size(); i++) {
+          guard.tick();
           final Vertex from = asRead(db, ends.get(i)[0], null).asVertex();
           final Vertex to = asRead(db, ends.get(i)[1], null).asVertex();
           if (upsert != null) {
@@ -493,6 +498,7 @@ public final class WritePlanner {
         return answer(db, returning, returned, made, steps);
       }
       for (final Object[] values : rows) {
+        guard.tick();
         final MutableDocument record = newRecord(db, table, targets, values);
         if (upsert != null) {
           final Document conflicting = upsert.find(db, table, record);
@@ -1096,7 +1102,9 @@ public final class WritePlanner {
           addKeyChanges(changes, db, table, match.record(), columns, match.values());
         linkKeys.beforeUpdate(db, changes);
       }
+      final StatementGuard guard = StatementGuard.current();
       for (final Match match : chosen.values()) {
+        guard.tick();
         final MutableDocument record = match.record().modify();
         final Set<String> changed = applySet(db, table, record, columns, match.values());
         requireValues(table, record);
@@ -1183,7 +1191,9 @@ public final class WritePlanner {
           moved.add(endsAfter(db, table, (Edge) match.record(), columns, match.values()));
 
       final List<Object[]> returned = new ArrayList<>();
+      final StatementGuard guard = StatementGuard.current();
       for (int i = 0; i < matches.size(); i++) {
+        guard.tick();
         final Match match = matches.get(i);
         if (movesEnds && moved.get(i) != null) {
           final Edge edge = replaceEdge(db, table, (Edge) match.record(), moved.get(i), columns, match.values());
@@ -1319,7 +1329,9 @@ public final class WritePlanner {
         for (final Edge link : linkKeys.beforeDelete(db, vertices))
           link.delete();
       }
+      final StatementGuard guard = StatementGuard.current();
       for (final Document record : matched) {
+        guard.tick();
         if (record instanceof Edge edge)
           edge.delete();
         else
@@ -1388,7 +1400,9 @@ public final class WritePlanner {
         for (final Edge link : linkKeys.beforeDelete(db, vertices))
           link.delete();
       }
+      final StatementGuard guard = StatementGuard.current();
       for (final Document record : matched.values()) {
+        guard.tick();
         if (record instanceof Edge edge)
           edge.delete();
         else
@@ -1691,10 +1705,15 @@ public final class WritePlanner {
       final List<Object[]> orphanRows = readRows(db, readOrphans, branches, true, kept);
       final Set<RID> affected = new HashSet<>();
       long count = 0;
-      for (final Object[] row : joinedRows)
+      final StatementGuard guard = StatementGuard.current();
+      for (final Object[] row : joinedRows) {
+        guard.tick();
         count += mergeRow(db, table, clauseOf(branches, row, false), row, affected);
-      for (final Object[] row : orphanRows)
+      }
+      for (final Object[] row : orphanRows) {
+        guard.tick();
         count += mergeRow(db, table, clauseOf(branches, row, true), row, affected);
+      }
       return answer(db, noReturning, List.of(), count, steps);
     });
   }

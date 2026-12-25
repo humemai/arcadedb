@@ -666,6 +666,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     }
     // the depth the statement starts at: a COMMIT that fails has ended its level by the time it is caught
     final int levels = database.isTransactionActive() ? database.getNestedTransactions() : 0;
+    // after settle(): what an ended transaction left to do is none of the statement, and is done whatever its time is
+    final StatementGuard outer = StatementGuard.begin(database);
     // every answer is complete when this method returns, so nothing reads a temporary file of the statement after it, but for the one
     // that holds the rows of the answer and is its own from then on (fork issue #698), nor a parallel scan of it: what it stopped reading
     // early, by a LIMIT or an error, has its workers ended here (fork issue #695)
@@ -708,7 +710,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         } catch (final RuntimeException e) {
           // the rows could not be written, and the table was made before them (fork issue #750)
           if (plan.created() != null && !database.isTransactionActive())
-            dropIfEmpty(plan.created());
+            StatementGuard.unstopped(() -> dropIfEmpty(plan.created()));
           throw e;
         } finally {
           if (plan.created() != null && database.isTransactionActive())
@@ -877,14 +879,20 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       // a join that no edge, link or index supports: one warning in the log for each distinct statement (fork issue #9)
       if (!plan.warnings().isEmpty() && database.getConfiguration().getValueAsBoolean(GlobalConfiguration.POSTGRESQL_JOIN_WARNING))
         JoinWarnings.shared().warn(database.getName(), AstPrinter.fingerprint(statement), plan.warnings());
-      return inSessionZone(plan.execute(database)).outliveStatement();
+      final PostgreSQLResultSet answer = inSessionZone(plan.execute(database));
+      // the end of a query that was too short to be asked before, but one that writes has committed
+      if (!(statement instanceof WithStatement with && with.modifiesData()))
+        StatementGuard.current().check();
+      return answer.outliveStatement();
     } catch (final RuntimeException e) {
       // not for a statement of a nested transaction, which is rolled back by itself, as to a savepoint (fork issue #751). The block
       // is the outermost transaction: BEGIN opens none inside another. A nested one that changed the schema fails the block when
       // it is rolled back, see owed()
       if (state.open && !state.failed && database.isTransactionActive() && levels <= 1)
         state.failed = true;
-      throw ReadPermission.answer(database, e);
+      throw ReadPermission.answer(database, StatementGuard.current().translate(e));
+    } finally {
+      StatementGuard.end(outer);
     }
   }
 
@@ -991,7 +999,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
 
   private boolean attempt(final Runnable change) {
     try {
-      change.run();
+      StatementGuard.unstopped(change);
       return true;
     } catch (final RuntimeException e) {
       LogManager.instance().log(this, Level.WARNING, "Cannot complete a schema change of a transaction that ended", e);

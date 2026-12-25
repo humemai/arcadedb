@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.postgresql.plan;
 
+import com.arcadedb.query.postgresql.StatementGuard;
 import com.arcadedb.query.postgresql.eval.Evaluable;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.SemiJoin;
@@ -265,7 +266,9 @@ final class ExistsSemiJoin implements SemiJoin {
       final Object[] combined = new Object[outerLeaves.length + leaves];
       for (int i = 0; i < outerLeaves.length; i++)
         combined[i] = outerLeaves[i].eval(row);
+      final StatementGuard guard = StatementGuard.current();
       for (final Object[] candidate : candidates.rows) {
+        guard.tick();
         System.arraycopy(candidate, innerToCommon.size(), combined, outerLeaves.length, leaves);
         if (Boolean.TRUE.equals(test.eval(combined)))
           return true;

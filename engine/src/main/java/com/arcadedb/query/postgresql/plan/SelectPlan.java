@@ -19,6 +19,7 @@
 package com.arcadedb.query.postgresql.plan;
 
 import com.arcadedb.database.Database;
+import com.arcadedb.query.postgresql.StatementGuard;
 import com.arcadedb.query.postgresql.ast.SetOperationStatement;
 import com.arcadedb.query.postgresql.eval.Casts;
 import com.arcadedb.query.postgresql.eval.Comparison;
@@ -433,7 +434,7 @@ public final class SelectPlan implements QueryPlan {
     final long usedBefore = memory.used();
     // DISTINCT ON takes the first row of each key after the sort, so it needs them all
     final FirstRows first = sorted && distinctOn.length == 0 && wanted <= FirstRows.MOST
-        ? new FirstRows((int) wanted, distinct ? null : memory, this::compareKeys) : null;
+        ? new FirstRows((int) wanted, distinct ? null : memory, StatementGuard.over(this::compareKeys)) : null;
 
     final List<Object[]> rows = first == null ? new ArrayList<>() : first.rows;
     if (cap > 0) {
@@ -458,7 +459,7 @@ public final class SelectPlan implements QueryPlan {
     if (first != null)
       first.trim();
     else if (sorted)
-      rows.sort(this::compareKeys);
+      rows.sort(StatementGuard.over(this::compareKeys));
 
     final List<Object[]> kept = distinctOn.length == 0 ? rows : new ArrayList<>();
     if (distinctOn.length > 0)
@@ -1749,7 +1750,7 @@ public final class SelectPlan implements QueryPlan {
       final Comparator<Object> arguments = spec.distinct() ? Comparison.ordering(spec.argumentType(), false, null) : null;
       final Comparator<Object> delimiters = spec.distinct() && spec.delimiter() != null
           ? Comparison.ordering(PgType.TEXT, false, null) : null;
-      sorted.sort((a, b) -> {
+      sorted.sort(StatementGuard.over((a, b) -> {
         for (int i = 0; i < spec.orderings().size(); i++) {
           final int order = spec.orderings().get(i).compare(a[2 + i], b[2 + i]);
           if (order != 0)
@@ -1759,7 +1760,7 @@ public final class SelectPlan implements QueryPlan {
           return 0;
         final int order = arguments.compare(a[0], b[0]);
         return order != 0 || delimiters == null ? order : delimiters.compare(a[1], b[1]);
-      });
+      }));
       final Accumulator accumulator = Accumulator.plain(spec);
       final Set<List<Object>> seen = spec.distinct() ? new HashSet<>() : null;
       for (final Object[] row : sorted)
@@ -1802,14 +1803,14 @@ public final class SelectPlan implements QueryPlan {
     public Object result() {
       if (rows.isEmpty())
         return null;
-      rows.sort((a, b) -> {
+      rows.sort(StatementGuard.over((a, b) -> {
         final int order = Text.compare(a[0], b[0]);
         if (order != 0)
           return order;
         if (a[1] == null)
           return b[1] == null ? 0 : 1;
         return b[1] == null ? -1 : Text.compare(a[1], b[1]);
-      });
+      }));
       final StringBuilder joined = new StringBuilder();
       for (int i = 0; i < rows.size(); i++) {
         if (i > 0 && rows.get(i)[1] != null)

@@ -22,6 +22,7 @@ import com.arcadedb.database.RID;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.TypeIndex;
+import com.arcadedb.query.postgresql.StatementGuard;
 import com.arcadedb.query.postgresql.ast.Expression;
 import com.arcadedb.query.postgresql.catalog.Column;
 import com.arcadedb.query.postgresql.eval.Evaluable;
@@ -230,7 +231,7 @@ record IndexRange(Column column, Type type, long low, long high) {
     if (isEmpty())
       return List.of();
     try (final IndexCursor cursor = open(index)) {
-      final Entries entries = entries(cursor, most, new AtomicLong());
+      final Entries entries = entries(cursor, most, new AtomicLong(), StatementGuard.current());
       return entries == null ? null : byBucket(entries.ids, entries.count);
     } catch (final IndexException e) {
       return null;
@@ -255,10 +256,11 @@ record IndexRange(Column column, Type type, long low, long high) {
           if (Arrays.equals(state, index.getReadState())) {
             final Entries[] found = new Entries[parts.size()];
             final AtomicLong counted = new AtomicLong();
+            final StatementGuard guard = StatementGuard.current();
             runner.accept(cursors.tasks(part -> {
               try (final IndexCursor cursor = cursors.take(part)) {
                 if (cursor != null)
-                  found[part] = entries(cursor, most, counted);
+                  found[part] = entries(cursor, most, counted, guard);
               }
             }));
             return merged(found);
@@ -370,16 +372,18 @@ record IndexRange(Column column, Type type, long low, long high) {
    * The entries of a cursor as numbers, sorted: the bucket, then the position in it.
    *
    * @param counted the entries of all cursors
+   * @param guard   of the statement, whose thread this may not be
    *
    * @return {@code null} when all cursors have more than {@code most}, or for an entry that is no record of a bucket
    */
-  private static Entries entries(final IndexCursor cursor, final long most, final AtomicLong counted) {
+  private static Entries entries(final IndexCursor cursor, final long most, final AtomicLong counted, final StatementGuard guard) {
     long[] found = new long[1024];
     int count = 0;
     int alone = 0;
     while (cursor.hasNext()) {
       final RID rid = cursor.next().getIdentity();
       if (++alone == COUNTED_ALONE) {
+        guard.check();
         if (counted.addAndGet(alone) > most)
           return null;
         alone = 0;

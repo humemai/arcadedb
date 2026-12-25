@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.postgresql.plan;
 
+import com.arcadedb.query.postgresql.StatementGuard;
 import com.arcadedb.query.postgresql.eval.TemporaryFiles;
 import com.arcadedb.query.postgresql.plan.join.BuildMemory;
 import com.arcadedb.query.postgresql.plan.join.RowFile;
@@ -76,7 +77,7 @@ final class ExternalSort implements AutoCloseable {
     this.kept = kept;
     this.files = files;
     this.memory = memory;
-    this.order = order;
+    this.order = StatementGuard.over(order);
     this.wanted = wanted;
     this.usedBefore = memory.used();
     this.held = newHeld();

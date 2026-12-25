@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.postgresql.plan.join;
 
+import com.arcadedb.query.postgresql.StatementGuard;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.postgresql.eval.TemporaryFiles;
 
@@ -123,6 +124,6 @@ public final class SplitFiles {
    * can read different files.
    */
   public Iterator<Object[]> readAgain(final int number) {
-    return parts[number] == null ? Collections.emptyIterator() : parts[number].read(false);
+    return parts[number] == null ? Collections.emptyIterator() : StatementGuard.over(parts[number].read(false));
   }
 }

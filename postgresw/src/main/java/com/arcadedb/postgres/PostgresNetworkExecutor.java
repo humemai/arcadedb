@@ -64,6 +64,7 @@ import com.arcadedb.query.postgresql.PostgreSQLQueryEngine;
 import com.arcadedb.query.postgresql.SessionSettings;
 import com.arcadedb.query.postgresql.SessionState;
 import com.arcadedb.query.postgresql.SessionTimeZone;
+import com.arcadedb.query.postgresql.StatementGuard;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.eval.JsonbText;
 import com.arcadedb.query.postgresql.eval.ObjectText;
@@ -1472,6 +1473,7 @@ public class PostgresNetworkExecutor extends Thread {
       final boolean ownTransaction = isRetriedOnItsOwn(portal, null);
       final boolean queryOnItsOwn = isQueryOnItsOwn(portal, null);
       executedSinceSync = true;
+      final long started = System.nanoTime();
       // Not "apply, then decide": applyTransactionControl() clears the marker it acted on, so a guard inside
       // beginImplicitTransactionBlock() reading portal.transactionControl afterwards would never see one.
       if (!applyTransactionControl(portal) && !ownTransaction && !queryOnItsOwn) {
@@ -1571,7 +1573,7 @@ public class PostgresNetworkExecutor extends Thread {
         }
 
         if (portal.streamed) {
-          executeFromCursor(portal, limit, profile);
+          executeFromCursor(portal, limit, profile, started);
           return;
         }
 
@@ -2141,7 +2143,7 @@ public class PostgresNetworkExecutor extends Thread {
         writeRowDescription(columns, null, languageAnswer != null ? languageAnswer.wireOrigins() : null);
         if (storedAnswer)
           rowCount = writeDataRows(languageAnswer.rows(), 0, columns, null, query.language,
-              statement != null ? statement.entry : null);
+              statement != null ? statement.entry : null, statement != null ? statement.entry.getElapsedMillis() : 0);
         else
           writeDataRows(cachedResultSet, columns, null, query.language);
       }
@@ -3858,7 +3860,7 @@ public class PostgresNetworkExecutor extends Thread {
     if (resultSet.isEmpty())
       return;
 
-    writeDataRows(resultSet.iterator(), 0, columns, resultFormats, language, null);
+    writeDataRows(resultSet.iterator(), 0, columns, resultFormats, language, null, 0);
 
     if (DEBUG)
       LogManager.instance().log(this, Level.INFO, "PSQL:-> %d row(s) data written (thread=%s)", resultSet.size(),
@@ -3873,16 +3875,24 @@ public class PostgresNetworkExecutor extends Thread {
    *                  checked here too, so a cancel or a termination - one that came while the client was between two fetches
    *                  included - stops the rows as well as the work
    *
+   * @param ranBefore the milliseconds of its {@code statement_timeout} that a query of the postgresql language has used already: as in
+   *                  PostgreSQL, sending its rows counts, in each Execute from the start again (fork issue #875). Read with a statement
+   *                  only
+   *
    * @return the number of rows written
    */
   private long writeDataRows(final Iterator<Result> rows, final int limit, final Map<String, PostgresType> columns,
-      final List<Integer> resultFormats, final String language, final RunningQuery statement) throws IOException {
+      final List<Integer> resultFormats, final String language, final RunningQuery statement, final long ranBefore) throws IOException {
+    final StatementGuard guard = statement != null && PostgresQueryLanguages.POSTGRESQL.equals(language) ?
+        StatementGuard.of((DatabaseInternal) database, ranBefore) : null;
     final Binary bufferData = new Binary();
     final Binary bufferValues = new Binary();
     final PostgresObjectIds objectIds = objectIds();
     long sent = 0;
     while ((limit <= 0 || sent < limit) && rows.hasNext()) {
-      if (statement != null)
+      if (guard != null)
+        guard.checkAnswer();
+      else if (statement != null)
         statement.checkNotTerminated("the fetch");
       final Result row = rows.next();
       if (row == null)
@@ -5551,8 +5561,10 @@ public class PostgresNetworkExecutor extends Thread {
     final long statementTimeout = sessionSettings.statementTimeoutMillis();
     if (statementTimeout <= 0)
       return;
+    // the database's own, when that is the earlier one, is left to be read from there: its error names it (fork issue #875)
     final long databaseTimeout = database.getConfiguration().getValueAsLong(GlobalConfiguration.COMMAND_TIMEOUT);
-    CommandTimeoutOverride.set(databaseTimeout > 0 ? Math.min(databaseTimeout, statementTimeout) : statementTimeout);
+    if (databaseTimeout <= 0 || statementTimeout <= databaseTimeout)
+      CommandTimeoutOverride.set(statementTimeout);
   }
 
   /**
@@ -6195,7 +6207,7 @@ public class PostgresNetworkExecutor extends Thread {
       pendingErrorHint = PostgreSQLErrors.hint(cause);
       return withLeaderRedirect(PostgreSQLErrors.message(cause), cause);
     }
-    pendingErrorHint = null;
+    pendingErrorHint = cause instanceof PostgresSessionSettings.SettingException setting ? setting.hint : null;
     return withLeaderRedirect(concealableMessage(message, cause), cause);
   }
 
@@ -7851,9 +7863,12 @@ public class PostgresNetworkExecutor extends Thread {
    * the client waits between two fetches, where PostgreSQL's {@code statement_timeout} restarts with each Execute.
    * <p>
    * The answer of a query of the postgresql language was complete before its first row (see {@link #runPortalForItsRows}): a
-   * fetch from it runs nothing in the engine, and needs no admission.
+   * fetch from it runs nothing in the engine, and needs no admission. Its {@code statement_timeout} does restart with each Execute.
+   *
+   * @param started when the Execute began, by {@link System#nanoTime()}
    */
-  private void executeFromCursor(final PostgresPortal portal, final int limit, final QueryProfile profile) throws IOException {
+  private void executeFromCursor(final PostgresPortal portal, final int limit, final QueryProfile profile, final long started)
+      throws IOException {
     final ResultSet cursor = portal.cursor;
     if (cursor == null) {
       // Drained by an earlier Execute: no row is sent twice, exactly as for a drained materialized portal
@@ -7869,7 +7884,11 @@ public class PostgresNetworkExecutor extends Thread {
     try (final QueryAdmissionGate.Ticket ignored = portal.languageColumns != null ? null : QueryAdmissionGate.getInstance().admit();
         final RunningQuery.Binding ignoredBinding = statement.bind()) {
       runningStatement = statement;
-      sent = writeDataRows(cursor, limit, portal.columns, portal.resultFormats, portal.language, statement);
+      // cleared when the Execute ends; for the other languages the time of the cursor runs since it was opened
+      if (portal.languageColumns != null)
+        publishStatementTimeout();
+      sent = writeDataRows(cursor, limit, portal.columns, portal.resultFormats, portal.language, statement,
+          TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
       more = cursor.hasNext();
     } catch (final RuntimeException | IOException e) {
       // The rows already written stand, the ErrorResponse follows them, and the portal has nothing more to give
