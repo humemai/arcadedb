@@ -227,6 +227,8 @@ class MissingObjectRefusalCensusTest {
       Map.entry("query/postgresql/PostgreSQLUndefinedTableException#<init>", SQLSTATE),
       Map.entry("query/postgresql/plan/WritePlanner$Upsert#<init>", SQLSTATE),
       Map.entry("query/postgresql/PostgreSQLQueryEngine#close", SQLSTATE),
+      Map.entry("query/postgresql/UnqualifiedNames#noObject", SQLSTATE),
+      Map.entry("query/postgresql/UnqualifiedNames#walk", SQLSTATE),
       Map.entry("query/postgresql/parser/AstBuilder#primary", "a window name that no WINDOW clause of the statement defines: the "
           + "statement's own error (42704), not a stored object"),
       Map.entry("query/postgresql/parser/AstBuilder#sequenceOptions", SQLSTATE),
