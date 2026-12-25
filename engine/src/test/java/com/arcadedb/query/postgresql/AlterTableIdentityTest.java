@@ -98,6 +98,26 @@ class AlterTableIdentityTest extends TestHelper {
   }
 
   @Test
+  void aPrimaryKeyOfTheStatementIsNotNullEnough() {
+    run("CREATE TABLE t (id int, a int)");
+    run("ALTER TABLE t ADD PRIMARY KEY (id), ALTER id ADD GENERATED ALWAYS AS IDENTITY");
+    assertThat(rows("INSERT INTO t (a) VALUES (1) RETURNING id")).containsExactly("1");
+    run("CREATE TABLE u (a int)");
+    run("ALTER TABLE u ADD COLUMN q int PRIMARY KEY, ALTER q ADD GENERATED ALWAYS AS IDENTITY");
+    assertThat(rows("INSERT INTO u (a) VALUES (1) RETURNING q")).containsExactly("1");
+  }
+
+  @Test
+  void aRefusedNameTakesTheRowsOfTheStatementBack() {
+    run("CREATE TABLE t (id int NOT NULL, a int)");
+    run("INSERT INTO t VALUES (1, 1)");
+    check("ALTER TABLE t ADD COLUMN z int DEFAULT 5, ALTER id ADD GENERATED ALWAYS AS IDENTITY (SEQUENCE NAME t)", "42P07");
+    // no record kept a value of the column that was taken back
+    run("ALTER TABLE t ADD COLUMN z int");
+    assertThat(rows("SELECT count(*) FROM t WHERE z IS NULL")).containsExactly("1");
+  }
+
+  @Test
   void whatPostgreSqlRefuses() {
     run("CREATE TABLE a (id int GENERATED ALWAYS AS IDENTITY)");
     run("CREATE TABLE e (i int, j int NOT NULL, k text NOT NULL, d int NOT NULL DEFAULT 1, s serial)");

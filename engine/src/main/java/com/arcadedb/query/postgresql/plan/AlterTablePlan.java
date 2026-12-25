@@ -89,9 +89,10 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.logging.Level;
-import java.util.function.Predicate;
+import java.util.stream.Collectors;
 
 /**
  * {@code ALTER TABLE} (fork issue #230) on a table that {@code CREATE TABLE} made: {@code ADD COLUMN} with its {@code NOT NULL}
@@ -229,8 +230,8 @@ public final class AlterTablePlan {
               && constraint.kind() != CreateTableStatement.Kind.NULL && constraint.kind() != CreateTableStatement.Kind.DEFAULT);
       case AlterTableStatement.SetDefault ignored -> false;
       case AlterTableStatement.SetNotNull ignored -> false;
-      // no row changes: the counter is for the rows to come
-      case AlterTableStatement.AddIdentity ignored -> false;
+      // its name is checked last, and a refusal then takes back the rows that another action of the statement wrote
+      case AlterTableStatement.AddIdentity ignored -> true;
     };
   }
 
@@ -318,9 +319,9 @@ public final class AlterTablePlan {
         final CreateTablePlan.Spec own = added.get(column.property);
         if (own == null && onlyInherited(type, column.property))
           throw changesSuperType("ALTER COLUMN ADD GENERATED of");
-        final CreateTablePlan.Spec set = defaults.get(column.property);
+        final CreateTablePlan.Spec set = own == null ? defaults.get(column.property) : later.get(column.property);
         if (set != null ? set.hasDefault
-            : own != null ? own.hasDefault || own.literal != null || own.counted != null || later.containsKey(column.property)
+            : own != null ? own.literal != null || own.counted != null
             : type.getPropertyIfExists(column.property).getDefaultValueDefinition() != null)
           throw new PostgreSQLEvaluationException("55000",
               "column \"" + add.column().value() + "\" of relation \"" + table.name() + "\" already has a default value");
@@ -378,8 +379,11 @@ public final class AlterTablePlan {
       }
       }
 
+    // as in PostgreSQL, a primary key of the same statement makes its columns NOT NULL first
+    final Set<String> keyed = constraints.stream().filter(each -> each.kind() == CreateTableStatement.Kind.PRIMARY_KEY)
+        .flatMap(each -> each.columns().stream()).map(Name::value).collect(Collectors.toSet());
     for (final AlterTableStatement.AddIdentity add : identities.values())
-      if (!column(table, add.column(), added, changed).notNull)
+      if (!column(table, add.column(), added, changed).notNull && !keyed.contains(add.column().value()))
         throw new PostgreSQLEvaluationException("55000", "column \"" + add.column().value() + "\" of relation \"" + table.name()
             + "\" must be declared NOT NULL before identity can be added");
 
@@ -1119,7 +1123,7 @@ public final class AlterTablePlan {
 
   /** {@code view v depends on column c of table t; view w depends on ...} */
   private static String viewsDepend(final List<String> views, final String on) {
-    return views.stream().map(view -> "view " + view + " depends on " + on).collect(java.util.stream.Collectors.joining("; "));
+    return views.stream().map(view -> "view " + view + " depends on " + on).collect(Collectors.joining("; "));
   }
 
   /** The column that a drop, a rename or a type change names, which has to be a column that the type alone declares. */
