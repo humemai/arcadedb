@@ -381,18 +381,18 @@ class PostgreSQLJsonbTest extends PostgreSQLSideBySideTestBase {
     }
   }
 
-  /** Over HTTP a jsonb scalar of an answer of this language is a string that holds its JSON text; sql answers the value. */
+  /** Over HTTP a jsonb scalar of an answer of this language is its plain JSON value, as in sql (fork issue #931). */
   @Test
-  void overHttpAJsonbScalarOfTheLanguageIsItsText() throws Exception {
+  void overHttpAJsonbScalarOfTheLanguageIsItsValue() throws Exception {
     try (final Connection arcade = arcade("")) {
       run(arcade, "CREATE TABLE h (id int PRIMARY KEY, v jsonb)");
       run(arcade, "INSERT INTO h VALUES (1, '[1, \"a\"]'), (2, '\"a\"'), (3, '5'), (4, 'null'), (5, NULL)");
     }
     final JSONArray postgresql = overHttp("postgresql", "SELECT v FROM h ORDER BY id");
     assertThat(postgresql.getJSONObject(0).getJSONArray("v").toString()).isEqualTo("[1,\"a\"]");
-    assertThat(postgresql.getJSONObject(1).get("v")).isEqualTo("\"a\"");
-    assertThat(postgresql.getJSONObject(2).get("v")).isEqualTo("5");
-    assertThat(postgresql.getJSONObject(3).get("v")).isEqualTo("null");
+    assertThat(postgresql.getJSONObject(1).get("v")).isEqualTo("a");
+    assertThat(postgresql.getJSONObject(2).getInt("v")).isEqualTo(5);
+    assertThat(postgresql.getJSONObject(3).isNull("v")).isTrue();
     assertThat(postgresql.getJSONObject(4).isNull("v")).isTrue();
 
     final JSONArray sql = overHttp("sql", "SELECT v FROM h ORDER BY id");
