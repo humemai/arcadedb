@@ -20,6 +20,7 @@ package com.arcadedb.server.ha.raft;
 
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.query.postgresql.PostgreSQLQueryEngine;
 import com.arcadedb.server.ServerDatabase;
 import com.arcadedb.server.ha.raft.ArcadeStateMachine.InstallApplyGate;
 import io.micrometer.core.instrument.Metrics;
@@ -87,6 +88,7 @@ final class IdleDatabaseClose {
    *   <li>a commit, a schema change or a compaction of this node is between its proposal and its apply, or the leader has given
    *   page versions to an entry not applied yet;</li>
    *   <li>an operation of the leader excludes the entries of other nodes from it;</li>
+   *   <li>a commit of the postgresql language whose outcome is unknown has not been settled, and what it owes the schema is in memory;</li>
    *   <li>a schema change was delivered in part, or a configuration or a compaction is in memory and could not be written;</li>
    *   <li>its copy is quarantined, being replaced or waiting to be: a resync and the checks that lift those marks look at the open
    *   databases, and a closed copy the leader does not hold is locked out of a follower (issue #8589).</li>
@@ -101,6 +103,9 @@ final class IdleDatabaseClose {
       return true;
     if (local.getFileManager().getRecordedChanges() != null
         || local.getWrappedDatabaseInstance() instanceof RaftReplicatedDatabase replicated && replicated.isSchemaSessionInFlight())
+      return true;
+
+    if (PostgreSQLQueryEngine.holdsUnsettled(local))
       return true;
 
     if (sm.schemaEntries.hasUnpublishedChange(databaseName)

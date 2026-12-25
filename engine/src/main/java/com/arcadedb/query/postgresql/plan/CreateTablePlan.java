@@ -243,7 +243,7 @@ public final class CreateTablePlan {
     final String table = tableName(statement.table(), statement.position());
     if (Sequences.TYPE_NAME.equals(table) || Views.TYPE_NAME.equals(table) || EnumTypes.TYPE_NAME.equals(table)
         || CommitWitnesses.TYPE_NAME.equals(table))
-      throw unsupported("A table named " + table + ", which holds the counters of serial and identity columns,",
+      throw unsupported("A table named " + table + ", in which the postgresql language keeps data of its own,",
           statement.position());
     if (com.arcadedb.query.postgresql.catalog.TablesSetAside.isSetAside(table))
       throw new PostgreSQLFeatureNotSupportedException("A table named " + table + ", a name that the tables set aside by a DROP TABLE"
