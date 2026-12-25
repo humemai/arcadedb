@@ -19,6 +19,7 @@
 package com.arcadedb.query.postgresql.plan;
 
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Type;
 
@@ -44,6 +45,17 @@ record PropertySnapshot(Type type, String ofType, boolean mandatory, boolean not
   /** The same property that a record may lack, which is how it is while the records get their values. */
   PropertySnapshot withoutNotNull() {
     return new PropertySnapshot(type, ofType, false, false, readOnly, defaultDefinition, min, max, regexp, custom);
+  }
+
+  /**
+   * Makes again the property that was taken from the type. A database that holds two type modifiers for one name, from before the
+   * engine refused that (fork issue #642), gets it back as it was, with every attribute.
+   */
+  void restore(final DocumentType declaring, final String name) {
+    if (declaring instanceof LocalDocumentType local)
+      local.putBack(() -> create(declaring, name));
+    else
+      create(declaring, name);
   }
 
   /** Makes the property on the type. */
