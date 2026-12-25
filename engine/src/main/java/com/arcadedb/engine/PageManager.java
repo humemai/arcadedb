@@ -3435,7 +3435,7 @@ public class PageManager extends LockContext {
     final long newTotalRAM = totalReadCacheRAM.get();
     if (isFarOverCap(newTotalRAM, maxRAM))
       LogManager.instance()
-          .log(this, Level.WARNING, "Pages are loaded faster than the page cache frees them (current=%s > max=%s threadId=%d)", null,
+          .log(this, Level.WARNING, "Page cache is still far over its cap after a pass that freed pages (current=%s > max=%s threadId=%d)", null,
               FileUtils.getSizeAsString(newTotalRAM), FileUtils.getSizeAsString(maxRAM), Thread.currentThread().threadId());
   }
 
