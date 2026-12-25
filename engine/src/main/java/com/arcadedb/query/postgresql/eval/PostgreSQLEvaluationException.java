@@ -247,6 +247,12 @@ public class PostgreSQLEvaluationException extends StatementErrorException imple
     return taken("42P07", new AlreadyExistsException(holder, "relation \"" + name + "\" already exists"));
   }
 
+  /** {@code 42P07} for the name of a sequence that a transaction has dropped and not yet committed (fork issue #918). */
+  public static PostgreSQLEvaluationException heldSequenceName(final String name) {
+    return taken("42P07", new AlreadyExistsException(AlreadyExistsException.Kind.TYPE, "relation \"" + name + "\" already exists:"
+        + " a transaction that has not ended dropped it, and the name is free when that one commits"));
+  }
+
   /** {@code 42710}: {@code type "x" already exists} (fork issue #492): a table, a view, and an enum type share one name space. */
   public static PostgreSQLEvaluationException duplicateType(final String name) {
     return taken("42710", new AlreadyExistsException(AlreadyExistsException.Kind.TYPE, "type \"" + name + "\" already exists. Hint: A"

@@ -1215,8 +1215,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
    */
   public static void requireSequenceNameNotHeld(final Database database, final String name) {
     if (isSequenceNameHeld(database, name))
-      throw new PostgreSQLEvaluationException("42P07", "relation \"" + name + "\" already exists: a transaction that has not ended"
-          + " dropped it, and the name is free when that one commits");
+      throw PostgreSQLEvaluationException.heldSequenceName(name);
   }
 
   /** Notes how to take back a change of the current transaction. */
