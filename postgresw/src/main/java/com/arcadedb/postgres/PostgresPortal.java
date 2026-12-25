@@ -81,6 +81,11 @@ public class PostgresPortal {
    */
   public boolean                   columnsDescribed     = false;
   /**
+   * How many schema changes the database had seen when {@link #columns} were named for a statement of the {@code postgresql}
+   * language: with another count the statement may have other columns by now (fork issue #841).
+   */
+  public long                      describedAtSchema    = -1;
+  /**
    * True when a {@code Describe('S')} of this statement answered {@code NoData}: a promise that its portals return no
    * result set, which {@code executeCommand()} must keep, because a DataRow is only legal after a RowDescription and
    * Execute never sends one (issue #8379). Set on the prepared-statement template; a bound portal reads it through
@@ -269,6 +274,7 @@ public class PostgresPortal {
     portal.columns = template.columns;
     portal.columnOrigins = template.columnOrigins;
     portal.columnsDescribed = template.columnsDescribed;
+    portal.describedAtSchema = template.describedAtSchema;
     portal.statement = template;
     portal.queryTargetType = template.queryTargetType;
     portal.queryTargetTypeResolved = template.queryTargetTypeResolved;
