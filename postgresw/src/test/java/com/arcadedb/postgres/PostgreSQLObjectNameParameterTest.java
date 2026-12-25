@@ -31,6 +31,8 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.LinkedHashMap;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -72,7 +74,7 @@ class PostgreSQLObjectNameParameterTest extends PostgreSQLSideBySideTestBase {
       assertThat(column(arcade, "SELECT relname FROM pg_catalog.pg_class WHERE reltype = 'v'::regtype")).containsExactly("v");
       // types of PostgreSQL that this server has no rows for are no error
       for (final String known : new String[] { "'point'", "'money[]'", "'bit varying(3)'", "'-'", "'mood[]'", "'t[]'", "'v[]'",
-          "'pg_class'", "'nchar varying'" })
+          "'pg_class'" })
         assertThat(column(arcade, byType + known + "::regtype")).as(known).isEmpty();
     }
   }
@@ -148,8 +150,8 @@ class PostgreSQLObjectNameParameterTest extends PostgreSQLSideBySideTestBase {
       { "interval day to second", "interval", "interval" },
       { "\"char\"", "char", "char" },
       { "char", "bpchar", "bpchar" },
-      { "national character varying", "", "" },
-      { "nchar", "", "" },
+      { "national character varying", "varchar", "varchar" },
+      { "nchar", "bpchar", "bpchar" },
       { "bit varying", "", "" },
       { "pg_class", "", "" },
       { "pg_catalog.pg_class", "", "" },
@@ -161,6 +163,20 @@ class PostgreSQLObjectNameParameterTest extends PostgreSQLSideBySideTestBase {
       { "int4 int4", "", "" },
       { "int4)", "", "" },
       { "(int4", "", "" },
+      { "bit", "bit", "bit" },
+      { "bit[]", "_bit", "_bit" },
+      { "bit(3)", "bit", "bit" },
+      { "\"bit\"", "bit", "bit" },
+      { "_bit", "_bit", "_bit" },
+      { "float(99999999999)", "", "" },
+      { "int4) --", "", "" },
+      { "int4); --", "", "" },
+      { "int4) LIMIT 1 --", "", "" },
+      { "int4;", "", "" },
+      { "int4 --", "int4", "int4" },
+      { "int4 /* x */", "int4", "int4" },
+      { "nchar varying", "varchar", "varchar" },
+      { "national char", "bpchar", "bpchar" },
   };
 
   @Test
@@ -176,6 +192,31 @@ class PostgreSQLObjectNameParameterTest extends PostgreSQLSideBySideTestBase {
           softly.assertThat(answer(arcade, spelling[0])).as("%s, search_path %d", spelling[0], path).isEqualTo(spelling[path]);
         execute(arcade, "SET search_path TO ''");
       }
+      softly.assertAll();
+    }
+  }
+
+  /** Every name that a type of the protocol is found by resolves, as a scalar and as an array (fork issue #927). */
+  @Test
+  void everyNameOfATypeOfTheProtocolResolves() throws Exception {
+    final Map<String, PostgresType> names = new LinkedHashMap<>();
+    for (final PostgresType type : PostgresType.values())
+      names.put(type.typeName, type);
+    for (final String spelling : new String[] { "smallint", "integer", "int", "bigint", "real", "double precision", "boolean",
+        "character varying", "character", "decimal", "timestamp without time zone", "timestamp with time zone",
+        "time without time zone", "time with time zone" })
+      names.put(spelling, PostgresType.byName(spelling));
+    try (final Connection arcade = arcade("")) {
+      final SoftAssertions softly = new SoftAssertions();
+      names.forEach((name, type) -> {
+        // in quotes "char" is the type of one byte, and unquoted it is character(1), as in PostgreSQL
+        final String written = type == PostgresType.CHAR ? "\"char\"" : name;
+        softly.assertThat(answer(arcade, written)).as(written).isEqualTo(type.typeName);
+        final PostgresType array = PostgresType.byCode(type.arrayCode);
+        if (!type.isArrayType())
+          softly.assertThat(answer(arcade, written + "[]")).as(written + "[]").isEqualTo(array == null ? "" : array.typeName);
+      });
+      softly.assertThat(answer(arcade, "char")).isEqualTo("bpchar");
       softly.assertAll();
     }
   }

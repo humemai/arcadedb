@@ -51,6 +51,11 @@ root
   : stmt EOF
   ;
 
+// a type name and nothing after it, for a text that names a type: 'int4[]'::regtype
+typeNameOnly
+  : typename EOF
+  ;
+
 stmt
   : selectStmt SEMI?       # selectCommand
   | insertStmt SEMI?       # insertCommand

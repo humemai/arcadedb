@@ -2547,7 +2547,7 @@ final class AstBuilder {
 
   // ------------------------------------------------------------------------------------------------------ types
 
-  private TypeName typeName(final TypenameContext context) {
+  TypeName typeName(final TypenameContext context) {
     final TypeName type = simpleType(context.simpleTypename());
     if (context.arrayBounds() == null)
       return type;
@@ -2573,6 +2573,12 @@ final class AstBuilder {
       return datetimeType(e.datetimeType());
     if (context instanceof JsonTypeNameContext)
       return jsonType(context.getStart());
+    // only StatementParser.parseTypeName comes here with one: a statement that has one is refused
+    if (context instanceof BitTypeNameContext e) {
+      final boolean varying = has(e.unsupportedBitType(), PostgreSQLParser.VARYING);
+      final String name = has(e.unsupportedBitType(), PostgreSQLParser.BIT) ? varying ? "varbit" : "bit" : varying ? "varchar" : "bpchar";
+      return new TypeName(position(context.getStart()), List.of(name), List.of(), null, 0);
+    }
     if (context instanceof IntervalTypeNameContext e) {
       final IntervalTypeContext interval = e.intervalType();
       final String fields = interval.intervalFields() == null ? null : intervalFields(interval.intervalFields());
@@ -2608,7 +2614,11 @@ final class AstBuilder {
       if (precision == null) {
         name = "float8";
       } else {
-        final int bits = Integer.parseInt(precision.getText());
+        // PostgreSQL's scanner reads no larger number as the integer this has to be
+        final BigInteger written = ((Expression.IntegerLiteral) integer(precision.getSymbol(), false)).value();
+        if (written.bitLength() > 31)
+          throw Diagnostics.syntaxError(precision.getSymbol());
+        final int bits = written.intValue();
         if (bits < 1)
           throw Diagnostics.syntaxError("precision for type float must be at least 1 bit", precision.getSymbol());
         if (bits > 53)

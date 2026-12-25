@@ -634,4 +634,20 @@ class StatementParserTest {
   void aConstructOutsideTheSubsetIsRefusedWhateverFollowsIt(final String text) {
     assertThatThrownBy(() -> StatementParser.parse(text)).as(text).isInstanceOf(PostgreSQLFeatureNotSupportedException.class);
   }
+
+  @Test
+  void aTypeNameIsReadWithNothingAfterIt() {
+    assertThat(StatementParser.parseTypeName("int4 [3]").arrayDimensions()).isEqualTo(1);
+    assertThat(StatementParser.parseTypeName("public.\"Mood\"").name()).containsExactly("public", "Mood");
+    // refused in a statement, read as a name
+    assertThat(StatementParser.parseTypeName("BIT(3)").name()).containsExactly("bit");
+    for (final String text : new String[] { "int4) --", "int4;", "int4 int4", "SETOF int4", "float(99999999999)", "'x", "" })
+      assertThat(StatementParser.parseTypeName(text)).as(text).isNull();
+  }
+
+  /** PostgreSQL 18 answers 42601 for a precision that its scanner reads as no integer (fork issue #927). */
+  @Test
+  void aPrecisionBeyondAnIntegerIsASyntaxError() {
+    assertThatThrownBy(() -> StatementParser.parse("SELECT CAST(1 AS float(99999999999))")).isInstanceOf(PostgreSQLSyntaxException.class);
+  }
 }
