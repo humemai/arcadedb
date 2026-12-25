@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# make-kit.sh <build output of build.sh> <kit folder>: the kit a host runs. DEPS_CP as for build.sh. Test and script-language jars stay out.
+set -euo pipefail
+M="$(cd "$(dirname "$0")/.." && pwd)"; B="${1:?build output}"; K="${2:?kit folder}"
+[ ! -e "$K" ] || { echo "$K exists" >&2; exit 2; }
+mkdir -p "$K/lib"
+tr ':' '\n' <<< "${DEPS_CP:?}" | grep -E '/(slf4j-api|disruptor|lz4-java|lucene-[a-z0-9-]+|s2-geometry-library-java|spatial4j|jts-core|gson|error_prone_annotations|jvector|commons-math3|agrona|snakeyaml|antlr4-runtime)-[0-9][^/]*\.jar$' |
+    while read -r f; do cp "$f" "$K/lib/"; done
+cp "$B/arcadedb-engine.jar" "$B/arcadedb-vector-diskann.jar" "$B/libarcadedb_diskann.so" "$K/lib/"
+cp "$M/kit/run_ab.sh" "$M/NOTICE" "$M/LICENSE-DiskANN.txt" "$M/NOTICE-DiskANN.txt" "$K/"
+echo "engine: $(cat "$B/engine.rev"), DiskANN b5030451cabbba0bd66cc3f7155a0d99051317ce, x86-64-v3" > "$K/lib/BUILD"

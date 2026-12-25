@@ -1,0 +1,26 @@
+[package]
+name = "arcadedb-diskann"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.98"
+license = "Apache-2.0"
+publish = false
+description = "DiskANN3 graph behind a C interface, for ArcadeDB's vector index (prototype)"
+
+[workspace]
+
+[lib]
+name = "arcadedb_diskann"
+crate-type = ["cdylib"]
+
+# `diskann` is pinned and unmodified; `diskann-inmem` is not a dependency.
+[dependencies]
+crc32fast = "1.5.0"
+diskann = { git = "https://github.com/microsoft/DiskANN", rev = "b5030451cabbba0bd66cc3f7155a0d99051317ce" }
+diskann-quantization = { git = "https://github.com/microsoft/DiskANN", rev = "b5030451cabbba0bd66cc3f7155a0d99051317ce", default-features = false }
+diskann-utils = { git = "https://github.com/microsoft/DiskANN", rev = "b5030451cabbba0bd66cc3f7155a0d99051317ce", default-features = false }
+diskann-vector = { git = "https://github.com/microsoft/DiskANN", rev = "b5030451cabbba0bd66cc3f7155a0d99051317ce" }
+parking_lot = "0.12"
+
+[profile.release]
+debug = "line-tables-only"

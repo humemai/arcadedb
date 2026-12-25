@@ -1,0 +1,5 @@
+# The newest stable release when the pilot started (2026-11-30). Dependabot proposes the next ones.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]

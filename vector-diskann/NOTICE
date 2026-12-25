@@ -1,0 +1,9 @@
+vector-diskann (prototype)
+
+The native library links DiskANN (https://github.com/microsoft/DiskANN), unmodified, at commit b5030451cabbba0bd66cc3f7155a0d99051317ce:
+the crates diskann, diskann-quantization, diskann-utils, diskann-vector. MIT license, LICENSE-DiskANN.txt and NOTICE-DiskANN.txt here.
+
+native/src/graph.rs follows the shape of the accessors of diskann-inmem of DiskANN (Copyright (c) Microsoft Corporation, MIT license).
+
+native/src/store.rs, graph.rs and persist.rs are copied or adapted from humemai/tiervec (Apache License 2.0),
+research/752-core-bakeoff/adapters/diskann3-store at commit 18444784.

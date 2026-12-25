@@ -1,0 +1,498 @@
+//! DiskANN3 as a graph that ArcadeDB's vector index can sit on, behind a small C interface that Java calls through FFM.
+//!
+//! The graph holds 8-bit codes and links in memory and knows rows by the caller's `u64` id only. The vectors stay with the caller, who reads them
+//! again to rank a search's answer exactly.
+//!
+//! Every export returns a code (`DG_OK` or a negative one) and runs inside `catch_unwind`. After a panic the handle answers `DG_E_INTERNAL` to
+//! everything but `dg_close`: a `parking_lot` lock does not mark the state it guarded, so nothing of it is trusted again.
+//!
+//! Threads: none are started here. Inserts run beside inserts and beside searches; delete, remap, walk, and save run alone among writes;
+//! searches never wait for a writer's lock. `dg_close` must run alone.
+
+mod graph;
+mod persist;
+mod store;
+
+#[cfg(test)]
+mod tests;
+
+use diskann::graph::search::Knn;
+use diskann_quantization::num::Positive;
+use diskann_quantization::scalar::train::ScalarQuantizationParameters;
+use diskann_utils::views::rowmajor;
+use diskann_vector::distance::Metric;
+use graph::{Coder, Graph, Insertion, code_bytes, freeze_start};
+use persist::{LoadError, MAX_TAG, Settings};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ffi::{CStr, c_char, c_int};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use store::Store;
+
+pub const DG_ABI_VERSION: u32 = 1;
+pub const DG_OK: c_int = 0;
+pub const DG_E_ARG: c_int = -1;
+pub const DG_E_NOT_FOUND: c_int = -2;
+pub const DG_E_EXISTS: c_int = -3;
+pub const DG_E_IO: c_int = -6;
+pub const DG_E_FULL: c_int = -7;
+pub const DG_E_INTERNAL: c_int = -8;
+
+pub const DG_METRIC_L2: c_int = 0;
+pub const DG_METRIC_COSINE: c_int = 1;
+
+type R<T> = Result<T, (c_int, String)>;
+
+fn arg<T>(m: impl Into<String>) -> R<T> {
+    Err((DG_E_ARG, m.into()))
+}
+
+fn internal(m: impl std::fmt::Display) -> (c_int, String) {
+    (DG_E_INTERNAL, m.to_string())
+}
+
+thread_local! {
+    static LAST_ERROR: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The one place where results and panics become codes.
+fn guard(poisoned: Option<&AtomicBool>, f: impl FnOnce() -> R<()>) -> c_int {
+    if poisoned.is_some_and(|p| p.load(Ordering::SeqCst)) {
+        return fail(
+            DG_E_INTERNAL,
+            "an earlier call panicked: only dg_close works on this graph",
+        );
+    }
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(Ok(())) => DG_OK,
+        Ok(Err((code, message))) => fail(code, &message),
+        Err(panic) => {
+            if let Some(p) = poisoned {
+                p.store(true, Ordering::SeqCst);
+            }
+            let what = panic
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| panic.downcast_ref::<String>().map(String::as_str));
+            fail(
+                DG_E_INTERNAL,
+                &format!("panic: {}", what.unwrap_or("unknown")),
+            )
+        }
+    }
+}
+
+fn fail(code: c_int, message: &str) -> c_int {
+    LAST_ERROR.with_borrow_mut(|e| {
+        e.clear();
+        e.extend(message.bytes().filter(|&b| b != 0));
+        e.push(0);
+    });
+    code
+}
+
+pub struct Handle {
+    graph: Graph,
+    settings: Settings,
+    poisoned: AtomicBool,
+}
+
+impl Handle {
+    fn prepared<'a>(&self, v: &'a [f32]) -> R<std::borrow::Cow<'a, [f32]>> {
+        prepared(self.graph.coder.cosine, v)
+    }
+}
+
+/// Unit length for cosine; every component finite.
+fn prepared(cosine: bool, v: &[f32]) -> R<std::borrow::Cow<'_, [f32]>> {
+    if v.iter().any(|x| !x.is_finite()) {
+        return arg("a vector component is not finite");
+    }
+    if !cosine {
+        return Ok(v.into());
+    }
+    let norm = v.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt();
+    if norm == 0.0 {
+        return arg("a zero vector has no cosine");
+    }
+    Ok(v.iter()
+        .map(|x| (f64::from(*x) / norm) as f32)
+        .collect::<Vec<_>>()
+        .into())
+}
+
+fn graph_config(s: Settings, cosine: bool) -> R<diskann::graph::Config> {
+    use diskann::graph::config::{Builder, MaxDegree};
+    if s.max_degree > 4096 || s.degree == 0 || s.degree > s.max_degree || s.l_build == 0 {
+        return arg("degree, max_degree, or l_build out of range");
+    }
+    let metric = if cosine {
+        Metric::CosineNormalized
+    } else {
+        Metric::L2
+    };
+    let mut b = Builder::new(
+        s.degree,
+        MaxDegree::new(s.max_degree),
+        s.l_build,
+        metric.into(),
+    );
+    b.alpha(s.alpha);
+    b.build()
+        .map_err(|e| (DG_E_ARG, format!("graph config: {e}")))
+}
+
+fn assemble(
+    store: Store,
+    coder: Coder,
+    settings: Settings,
+    ids: HashMap<u64, u32>,
+) -> R<Box<Handle>> {
+    let config = graph_config(settings, coder.cosine)?;
+    Ok(Box::new(Handle {
+        graph: Graph {
+            store,
+            coder,
+            config,
+            ids: parking_lot::Mutex::new(ids),
+            writes: parking_lot::RwLock::new(()),
+        },
+        settings,
+        poisoned: AtomicBool::new(false),
+    }))
+}
+
+/// Trains the quantizer on the sample and puts the start point at the mean of the sample.
+///
+/// The mean, not the row nearest to it: the start point keeps its code for the life of the graph, so a real row there would stay after that row
+/// is deleted.
+fn create(dim: usize, cosine: bool, settings: Settings, sample: &[f32]) -> R<Box<Handle>> {
+    let rows = sample.len() / dim;
+    let mut unit = Vec::with_capacity(sample.len());
+    for row in sample.chunks_exact(dim) {
+        unit.extend_from_slice(&prepared(cosine, row)?);
+    }
+    let view = rowmajor::Ref::try_from_data(&unit, rows, dim)
+        .map_err(|e| (DG_E_ARG, format!("sample: {e}")))?;
+    let std = Positive::<f64>::new(3.0).map_err(internal)?;
+    let quantizer = ScalarQuantizationParameters::new(std).train(view);
+    let mut mean = vec![0.0f64; dim];
+    for row in unit.chunks_exact(dim) {
+        for (m, &x) in mean.iter_mut().zip(row) {
+            *m += f64::from(x);
+        }
+    }
+    let mut start: Vec<f32> = mean.iter().map(|&m| (m / rows as f64) as f32).collect();
+    if cosine {
+        // rows that cancel out have no direction: any one does
+        if start.iter().all(|&x| x == 0.0) {
+            start[0] = 1.0;
+        }
+        start = prepared(true, &start)?.into_owned();
+    }
+    let store = Store::new(code_bytes(dim), settings.max_degree).map_err(|e| (DG_E_ARG, e))?;
+    let handle = assemble(
+        store,
+        Coder::new(quantizer, cosine),
+        settings,
+        HashMap::new(),
+    )?;
+    freeze_start(&handle.graph, &start).map_err(internal)?;
+    Ok(handle)
+}
+
+/// # Safety
+/// `p` is null or points to `n` values that live for the call.
+unsafe fn slice<'a, T>(p: *const T, n: usize) -> R<&'a [T]> {
+    if p.is_null() {
+        return if n == 0 { Ok(&[]) } else { arg("null pointer") };
+    }
+    // SAFETY: by the contract above
+    Ok(unsafe { std::slice::from_raw_parts(p, n) })
+}
+
+/// # Safety
+/// `p` is null or a NUL-terminated string that lives for the call.
+unsafe fn path<'a>(p: *const c_char) -> R<&'a Path> {
+    if p.is_null() {
+        return arg("null path");
+    }
+    // SAFETY: by the contract above
+    let s = unsafe { CStr::from_ptr(p) };
+    s.to_str()
+        .map(Path::new)
+        .or_else(|_| arg("a path that is not UTF-8"))
+}
+
+/// # Safety
+/// `h` is null or a handle from `dg_create` or `dg_load` that is not closed.
+unsafe fn with(h: *const Handle, f: impl FnOnce(&Handle) -> R<()>) -> c_int {
+    // SAFETY: by the contract above
+    let h = unsafe { h.as_ref() };
+    guard(h.map(|h| &h.poisoned), || match h {
+        Some(h) => f(h),
+        None => arg("null graph"),
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn dg_abi_version() -> u32 {
+    DG_ABI_VERSION
+}
+
+/// The text of the last error on the calling thread; valid until the next failing call on it.
+#[unsafe(no_mangle)]
+pub extern "C" fn dg_last_error() -> *const c_char {
+    catch_unwind(|| {
+        LAST_ERROR.with_borrow(|e| {
+            if e.is_empty() {
+                c"".as_ptr()
+            } else {
+                e.as_ptr().cast()
+            }
+        })
+    })
+    .unwrap_or(c"".as_ptr())
+}
+
+/// An empty graph. `sample` is `rows` vectors of `dim` floats that train the 8-bit codes and place the start point.
+///
+/// # Safety
+/// `sample` holds `rows * dim` floats; `out` is a place for one pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dg_create(
+    dim: u32,
+    metric: c_int,
+    degree: u32,
+    max_degree: u32,
+    l_build: u32,
+    alpha: f32,
+    sample: *const f32,
+    rows: u64,
+    out: *mut *mut Handle,
+) -> c_int {
+    guard(None, || {
+        let dim = dim as usize;
+        if dim == 0 || dim > 1 << 16 || rows == 0 || rows > 1 << 24 || out.is_null() {
+            return arg("dg_create: dim, rows, or out out of range");
+        }
+        if !(metric == DG_METRIC_L2 || metric == DG_METRIC_COSINE) || !alpha.is_finite() {
+            return arg("dg_create: unknown metric or alpha");
+        }
+        let settings = Settings {
+            degree: degree as usize,
+            max_degree: max_degree as usize,
+            l_build: l_build as usize,
+            alpha,
+        };
+        // SAFETY: by this function's contract
+        let sample = unsafe { slice(sample, rows as usize * dim) }?;
+        let handle = create(dim, metric == DG_METRIC_COSINE, settings, sample)?;
+        // SAFETY: not null, and a place for a pointer by this function's contract
+        unsafe { out.write(Box::into_raw(handle)) };
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `h` is a live handle and `vector` holds the graph's dimension of floats.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dg_insert(h: *const Handle, id: u64, vector: *const f32) -> c_int {
+    // SAFETY: by this function's contract
+    unsafe {
+        with(h, |h| {
+            let v = slice(vector, h.graph.coder.dim())?;
+            match h.graph.insert(id, &h.prepared(v)?).map_err(internal)? {
+                Insertion::Done => Ok(()),
+                Insertion::Exists => Err((DG_E_EXISTS, format!("id {id} is in the graph"))),
+                Insertion::Full => Err((DG_E_FULL, "no memory for more slots".into())),
+            }
+        })
+    }
+}
+
+/// # Safety
+/// `h` is a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dg_delete(h: *const Handle, id: u64) -> c_int {
+    // SAFETY: by this function's contract
+    unsafe {
+        with(h, |h| match h.graph.delete(id).map_err(internal)? {
+            true => Ok(()),
+            false => Err((DG_E_NOT_FOUND, format!("id {id} is not in the graph"))),
+        })
+    }
+}
+
+/// The nearest rows by their codes, nearest first: at most `k`, and `*n` of them.
+///
+/// # Safety
+/// `h` is a live handle; `query` holds the dimension of floats; `ids` and `distances` have room for `k`; `n` is a place for one number.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dg_search(
+    h: *const Handle,
+    query: *const f32,
+    k: u32,
+    effort: u32,
+    ids: *mut u64,
+    distances: *mut f32,
+    n: *mut u32,
+) -> c_int {
+    // SAFETY: by this function's contract
+    unsafe {
+        with(h, |h| {
+            if k == 0 || ids.is_null() || distances.is_null() || n.is_null() {
+                return arg("dg_search: k or an output is missing");
+            }
+            let q = slice(query, h.graph.coder.dim())?;
+            let q = h.prepared(q)?;
+            // no answer is longer than the graph, so larger numbers only allocate
+            let slots = h.graph.store.slots();
+            let (k_in, effort) = ((k as usize).min(slots), (effort as usize).min(slots));
+            let knn = Knn::new(effort.max(k_in), Some(1))
+                .map_err(|e| (DG_E_ARG, format!("search: {e}")))?;
+            let ids = std::slice::from_raw_parts_mut(ids, k as usize);
+            let distances = std::slice::from_raw_parts_mut(distances, k as usize);
+            let found = h
+                .graph
+                .search(&q, knn, &mut ids[..k_in], &mut distances[..k_in])
+                .map_err(internal)?;
+            n.write(found as u32);
+            Ok(())
+        })
+    }
+}
+
+/// # Safety
+/// `h` is a live handle; `old` and `new` hold `count` ids each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dg_remap(
+    h: *const Handle,
+    count: u64,
+    old: *const u64,
+    new: *const u64,
+) -> c_int {
+    // SAFETY: by this function's contract
+    unsafe {
+        with(h, |h| {
+            let old = slice(old, count as usize)?;
+            let new = slice(new, count as usize)?;
+            h.graph.remap(old, new).map_err(|m| (DG_E_ARG, m))
+        })
+    }
+}
+
+/// The live rows, and those of them that no path from the start point reaches.
+///
+/// # Safety
+/// `h` is a live handle; `live` and `unreached` are places for one number each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dg_walk(h: *const Handle, live: *mut u64, unreached: *mut u64) -> c_int {
+    // SAFETY: by this function's contract
+    unsafe {
+        with(h, |h| {
+            if live.is_null() || unreached.is_null() {
+                return arg("dg_walk: an output is missing");
+            }
+            let (l, u) = h.graph.walk();
+            live.write(l as u64);
+            unreached.write(u as u64);
+            Ok(())
+        })
+    }
+}
+
+/// Live rows, and the bytes of codes, links, states, and ids of the slots in use (the id map is not counted).
+///
+/// # Safety
+/// `h` is a live handle; `live` and `bytes` are places for one number each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dg_stats(h: *const Handle, live: *mut u64, bytes: *mut u64) -> c_int {
+    // SAFETY: by this function's contract
+    unsafe {
+        with(h, |h| {
+            if live.is_null() || bytes.is_null() {
+                return arg("dg_stats: an output is missing");
+            }
+            live.write(h.graph.ids.lock().len() as u64);
+            bytes.write(h.graph.store.bytes_used() as u64);
+            Ok(())
+        })
+    }
+}
+
+/// Writes the graph to `file` (temporary name, sync, rename), with the caller's `tag` in it.
+///
+/// # Safety
+/// `h` is a live handle; `file` is a NUL-terminated path; `tag` holds `tag_len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dg_save(
+    h: *const Handle,
+    file: *const c_char,
+    tag: *const u8,
+    tag_len: u32,
+) -> c_int {
+    // SAFETY: by this function's contract
+    unsafe {
+        with(h, |h| {
+            let file = path(file)?;
+            let tag = slice(tag, tag_len as usize)?;
+            if tag.len() > MAX_TAG {
+                return arg("dg_save: the tag is too long");
+            }
+            persist::save(&h.graph, h.settings, tag, file)
+                .map_err(|e| (DG_E_IO, format!("{}: {e}", file.display())))
+        })
+    }
+}
+
+/// The graph that `dg_save` wrote. A damaged file is `DG_E_IO`; a file of another dimension, metric, or tag is `DG_E_ARG`.
+///
+/// # Safety
+/// `file` is a NUL-terminated path; `tag` holds `tag_len` bytes; `out` is a place for one pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dg_load(
+    file: *const c_char,
+    dim: u32,
+    metric: c_int,
+    tag: *const u8,
+    tag_len: u32,
+    out: *mut *mut Handle,
+) -> c_int {
+    guard(None, || {
+        // SAFETY: by this function's contract
+        let (file, tag) = unsafe { (path(file)?, slice(tag, tag_len as usize)?) };
+        if out.is_null() || dim == 0 || !(metric == DG_METRIC_L2 || metric == DG_METRIC_COSINE) {
+            return arg("dg_load: dim, metric, or out out of range");
+        }
+        let loaded =
+            persist::load(file, dim as usize, metric == DG_METRIC_COSINE).map_err(|e| match e {
+                LoadError::Io(e) => (DG_E_IO, format!("{}: {e}", file.display())),
+                LoadError::Other(m) => (DG_E_ARG, m),
+            })?;
+        if loaded.tag != tag {
+            return arg("dg_load: the file belongs to another tag");
+        }
+        let handle = assemble(loaded.store, loaded.coder, loaded.settings, loaded.ids)?;
+        // SAFETY: not null, and a place for a pointer by this function's contract
+        unsafe { out.write(Box::into_raw(handle)) };
+        Ok(())
+    })
+}
+
+/// Frees the graph. Null is fine.
+///
+/// # Safety
+/// `h` is null or a handle that is not closed, and no other call runs on it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dg_close(h: *mut Handle) -> c_int {
+    guard(None, || {
+        if !h.is_null() {
+            // SAFETY: from `Box::into_raw`, once, by this function's contract
+            drop(unsafe { Box::from_raw(h) });
+        }
+        Ok(())
+    })
+}

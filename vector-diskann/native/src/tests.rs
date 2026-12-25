@@ -1,0 +1,333 @@
+//! Through the C interface, as Java calls it.
+
+use super::*;
+use std::collections::HashSet;
+use std::ffi::CString;
+
+const DIM: usize = 48;
+
+/// Rows around 20 centres, from a fixed seed (xorshift): near enough to real embeddings for a graph to be tested on.
+fn rows(n: usize, seed: u64) -> Vec<Vec<f32>> {
+    let mut s = seed | 1;
+    let mut next = move || {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        (s >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+    };
+    let centres: Vec<Vec<f32>> = (0..20)
+        .map(|_| (0..DIM).map(|_| next()).collect())
+        .collect();
+    (0..n)
+        .map(|i| centres[i % 20].iter().map(|&c| c + 0.6 * next()).collect())
+        .collect()
+}
+
+struct G(*mut Handle);
+
+impl Drop for G {
+    fn drop(&mut self) {
+        // SAFETY: the handle of this test, closed once
+        unsafe { dg_close(self.0) };
+    }
+}
+
+// SAFETY: the interface is made for calls from many threads
+unsafe impl Sync for G {}
+
+impl G {
+    fn new(data: &[Vec<f32>], metric: c_int) -> Self {
+        let sample: Vec<f32> = data.iter().flatten().copied().collect();
+        let mut h = std::ptr::null_mut();
+        // SAFETY: the sample holds rows * DIM floats
+        let code = unsafe {
+            dg_create(
+                DIM as u32,
+                metric,
+                28,
+                32,
+                100,
+                1.2,
+                sample.as_ptr(),
+                data.len() as u64,
+                &mut h,
+            )
+        };
+        assert_eq!(code, DG_OK);
+        Self(h)
+    }
+
+    fn insert(&self, id: u64, v: &[f32]) -> c_int {
+        // SAFETY: a live handle and a vector of DIM floats
+        unsafe { dg_insert(self.0, id, v.as_ptr()) }
+    }
+
+    fn delete(&self, id: u64) -> c_int {
+        // SAFETY: a live handle
+        unsafe { dg_delete(self.0, id) }
+    }
+
+    fn search(&self, q: &[f32], k: usize, effort: u32) -> Vec<u64> {
+        let (mut ids, mut d, mut n) = (vec![0u64; k], vec![0f32; k], 0u32);
+        // SAFETY: a live handle, a query of DIM floats, outputs of k entries
+        let code = unsafe {
+            dg_search(
+                self.0,
+                q.as_ptr(),
+                k as u32,
+                effort,
+                ids.as_mut_ptr(),
+                d.as_mut_ptr(),
+                &mut n,
+            )
+        };
+        assert_eq!(code, DG_OK);
+        ids.truncate(n as usize);
+        ids
+    }
+
+    fn walk(&self) -> (u64, u64) {
+        let (mut live, mut unreached) = (0, 0);
+        // SAFETY: a live handle and two places
+        assert_eq!(unsafe { dg_walk(self.0, &mut live, &mut unreached) }, DG_OK);
+        (live, unreached)
+    }
+
+    fn save(&self, path: &Path, tag: &[u8]) -> c_int {
+        let p = CString::new(path.to_str().unwrap()).unwrap();
+        // SAFETY: a live handle, a C string, a tag with its length
+        unsafe { dg_save(self.0, p.as_ptr(), tag.as_ptr(), tag.len() as u32) }
+    }
+}
+
+fn load(path: &Path, tag: &[u8]) -> Result<G, c_int> {
+    let p = CString::new(path.to_str().unwrap()).unwrap();
+    let mut h = std::ptr::null_mut();
+    // SAFETY: a C string, a tag with its length, a place for the handle
+    let code = unsafe {
+        dg_load(
+            p.as_ptr(),
+            DIM as u32,
+            DG_METRIC_COSINE,
+            tag.as_ptr(),
+            tag.len() as u32,
+            &mut h,
+        )
+    };
+    if code == DG_OK { Ok(G(h)) } else { Err(code) }
+}
+
+fn cosine(a: &[f32], b: &[f32]) -> f32 {
+    let dot: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+    let norm = |v: &[f32]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    1.0 - dot / (norm(a) * norm(b))
+}
+
+/// recall@10 against all rows of `live`, compared on the floats.
+fn recall(g: &G, data: &[Vec<f32>], live: &HashSet<u64>, queries: &[Vec<f32>]) -> f64 {
+    let mut hit = 0;
+    for q in queries {
+        let mut all: Vec<(f32, u64)> = live
+            .iter()
+            .map(|&i| (cosine(q, &data[i as usize]), i))
+            .collect();
+        all.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let truth: HashSet<u64> = all[..10].iter().map(|x| x.1).collect();
+        let found = g.search(q, 30, 100);
+        assert!(
+            found.iter().all(|i| live.contains(i)),
+            "a removed or unknown id came back"
+        );
+        let mut best: Vec<(f32, u64)> = found
+            .iter()
+            .map(|&i| (cosine(q, &data[i as usize]), i))
+            .collect();
+        best.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        hit += best
+            .iter()
+            .take(10)
+            .filter(|x| truth.contains(&x.1))
+            .count();
+    }
+    hit as f64 / (10 * queries.len()) as f64
+}
+
+fn built(data: &[Vec<f32>]) -> (G, HashSet<u64>) {
+    let g = G::new(data, DG_METRIC_COSINE);
+    for (i, v) in data.iter().enumerate() {
+        assert_eq!(g.insert(i as u64, v), DG_OK);
+    }
+    (g, (0..data.len() as u64).collect())
+}
+
+fn scratch(name: &str) -> std::path::PathBuf {
+    let d = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/target-test-tmp"));
+    std::fs::create_dir_all(d).unwrap();
+    d.join(format!("{name}.{}", std::process::id()))
+}
+
+#[test]
+fn insert_search_delete_and_their_errors() {
+    let data = rows(2000, 7);
+    let (g, mut live) = built(&data);
+    let queries = rows(50, 11);
+    assert!(recall(&g, &data, &live, &queries) >= 0.95);
+    assert_eq!(g.insert(5, &data[5]), DG_E_EXISTS);
+    for id in (0..2000).step_by(3) {
+        assert_eq!(g.delete(id), DG_OK);
+        live.remove(&id);
+    }
+    assert_eq!(g.delete(0), DG_E_NOT_FOUND);
+    assert!(recall(&g, &data, &live, &queries) >= 0.95);
+    assert_eq!(g.insert(9000, &[0.0; DIM]), DG_E_ARG);
+    assert_eq!(g.insert(9001, &[f32::NAN; DIM]), DG_E_ARG);
+    // SAFETY: null is one of the accepted values
+    assert_eq!(unsafe { dg_delete(std::ptr::null(), 1) }, DG_E_ARG);
+}
+
+/// The row nearest to the mean is the one a medoid start point would be a copy of.
+#[test]
+fn deleting_the_row_nearest_the_mean_leaves_nothing_of_it_and_keeps_recall() {
+    let data = rows(2000, 3);
+    let (g, mut live) = built(&data);
+    let unit: Vec<Vec<f32>> = data
+        .iter()
+        .map(|v| prepared(true, v).unwrap().into_owned())
+        .collect();
+    let mean: Vec<f32> = (0..DIM)
+        .map(|j| unit.iter().map(|v| v[j]).sum::<f32>() / 2000.0)
+        .collect();
+    let l2 = |v: &[f32]| {
+        v.iter()
+            .zip(&mean)
+            .map(|(a, b)| (a - b) * (a - b))
+            .sum::<f32>()
+    };
+    let nearest = (0..2000)
+        .min_by(|&a, &b| l2(&unit[a]).total_cmp(&l2(&unit[b])))
+        .unwrap();
+    let mut code = vec![0u8; code_bytes(DIM)];
+    // SAFETY: a live handle that only this thread uses
+    unsafe { &*g.0 }
+        .graph
+        .coder
+        .encode(&mut code, &unit[nearest])
+        .unwrap();
+    let holds = |path: &Path| {
+        std::fs::read(path)
+            .unwrap()
+            .windows(code.len())
+            .any(|w| w == code)
+    };
+    let path = scratch("nearest");
+    assert_eq!(g.save(&path, b""), DG_OK);
+    assert!(
+        holds(&path),
+        "the row's code is in the file while the row lives"
+    );
+
+    assert_eq!(g.delete(nearest as u64), DG_OK);
+    live.remove(&(nearest as u64));
+    assert_eq!(g.save(&path, b""), DG_OK);
+    assert!(!holds(&path), "the deleted row's code is still in the file");
+    assert!(recall(&g, &data, &live, &rows(50, 5)) >= 0.95);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn walk_counts_a_row_that_was_cut_off() {
+    let data = rows(500, 13);
+    let (g, _) = built(&data);
+    assert_eq!(g.walk(), (500, 0));
+    // cut every link into one row
+    // SAFETY: a live handle that only this thread uses
+    let h = unsafe { &*g.0 };
+    let victim = h.graph.ids.lock()[&42];
+    let mut list = Vec::new();
+    for slot in 0..h.graph.store.slots() as u32 {
+        h.graph.store.links(slot, &mut list);
+        if list.contains(&victim) {
+            list.retain(|&x| x != victim);
+            h.graph.store.write_links(slot, &list, true);
+        }
+    }
+    assert_eq!(g.walk(), (500, 1));
+    assert!(
+        !g.search(&data[42], 10, 500).contains(&42),
+        "a search cannot show it"
+    );
+}
+
+#[test]
+fn a_saved_graph_loads_and_answers_the_same_and_a_damaged_file_is_refused() {
+    let data = rows(1500, 17);
+    let (g, _) = built(&data);
+    for id in 0..200 {
+        assert_eq!(g.delete(id), DG_OK);
+    }
+    let path = scratch("saved");
+    assert_eq!(g.save(&path, b"file-7"), DG_OK);
+    let again = load(&path, b"file-7").unwrap();
+    for q in rows(20, 19) {
+        assert_eq!(g.search(&q, 10, 64), again.search(&q, 10, 64));
+    }
+    assert_eq!(again.insert(7000, &data[1]), DG_OK);
+    assert_eq!(again.walk(), (1301, 0));
+    assert_eq!(load(&path, b"file-8").err(), Some(DG_E_ARG));
+    let mut bytes = std::fs::read(&path).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 1;
+    std::fs::write(&path, bytes).unwrap();
+    assert_eq!(load(&path, b"file-7").err(), Some(DG_E_IO));
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn remap_renames_rows_all_or_nothing() {
+    let data = rows(300, 23);
+    let (g, _) = built(&data);
+    let remap = |old: &[u64], new: &[u64]| {
+        // SAFETY: a live handle and two arrays of the given length
+        unsafe { dg_remap(g.0, old.len() as u64, old.as_ptr(), new.as_ptr()) }
+    };
+    assert_eq!(remap(&[1, 9999], &[500, 501]), DG_E_ARG);
+    assert_eq!(remap(&[1, 2], &[500, 3]), DG_E_ARG);
+    assert_eq!(g.search(&data[1], 1, 64), vec![1]);
+    // the new ids of a compaction overlap the old ones
+    assert_eq!(remap(&[1, 2], &[7, 7]), DG_E_ARG);
+    assert_eq!(remap(&[1, 2], &[2, 1]), DG_OK);
+    assert_eq!(g.search(&data[1], 1, 64), vec![2]);
+    assert_eq!(g.search(&data[2], 1, 64), vec![1]);
+}
+
+#[test]
+fn inserts_beside_inserts_and_searches() {
+    let data = rows(3000, 29);
+    let g = G::new(&data, DG_METRIC_COSINE);
+    std::thread::scope(|s| {
+        for t in 0..4 {
+            let (g, data) = (&g, &data);
+            s.spawn(move || {
+                for i in (t..3000).step_by(4) {
+                    assert_eq!(g.insert(i as u64, &data[i]), DG_OK);
+                    g.search(&data[i], 10, 32);
+                }
+            });
+        }
+    });
+    let live = (0..3000).collect();
+    assert!(recall(&g, &data, &live, &rows(30, 31)) >= 0.95);
+}
+
+#[test]
+fn a_panic_is_an_error_and_poisons_the_graph() {
+    let data = rows(100, 37);
+    let (g, _) = built(&data);
+    // SAFETY: a live handle
+    let h = unsafe { &*g.0 };
+    assert_eq!(
+        guard(Some(&h.poisoned), || panic!("on purpose")),
+        DG_E_INTERNAL
+    );
+    assert_eq!(g.insert(500, &data[0]), DG_E_INTERNAL);
+}
