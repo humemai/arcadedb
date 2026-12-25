@@ -72,7 +72,8 @@ final class LateralSource implements RelationSource {
 
   @Override
   public Iterator<Object[]> open() {
-    if (!keepsLeft && (condition != null && condition.isNeverTrue() || filter != null && filter.isNeverTrue()))
+    final boolean nothingMatches = condition != null && condition.isNeverTrue() || filter != null && filter.isNeverTrue();
+    if (nothingMatches && !keepsLeft)
       return Collections.emptyIterator();
     final Iterator<Object[]> outer = left.open();
     final int width = columns.size() - right.columns().size();
@@ -89,7 +90,7 @@ final class LateralSource implements RelationSource {
             if (!outer.hasNext())
               return false;
             current = outer.next();
-            inner = items.rows(current);
+            inner = nothingMatches ? Collections.emptyIterator() : items.rows(current);
             matched = false;
           }
           while (next == null && inner.hasNext()) {

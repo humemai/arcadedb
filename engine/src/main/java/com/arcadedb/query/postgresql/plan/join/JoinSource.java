@@ -361,8 +361,13 @@ public final class JoinSource implements RelationSource {
   }
 
   private Iterator<Object[]> openRows(final List<JoinKeys> wanted, final RowSteps steps) {
-    if (type == TableReference.JoinType.INNER && residual != null && residual.isNeverTrue())
-      return RowSteps.over(Collections.emptyIterator(), steps);
+    if (residual != null && residual.isNeverTrue()) {
+      // no pair matches, so the side that the join does not preserve is not read, as in PostgreSQL
+      if (type == TableReference.JoinType.INNER)
+        return RowSteps.over(Collections.emptyIterator(), steps);
+      if (type != TableReference.JoinType.FULL)
+        return RowSteps.over(preservedOnly(type == TableReference.JoinType.LEFT, wanted), steps);
+    }
     final BuildMemory memory = new BuildMemory(capBytes);
     switch (strategy) {
     case HASH:
@@ -474,6 +479,22 @@ public final class JoinSource implements RelationSource {
     public RowSteps again() {
       return new Probe(table, probesLeft, next.again());
     }
+  }
+
+  /** The rows of the preserved side of an outer join that matches nothing, each padded for the other side. */
+  private Iterator<Object[]> preservedOnly(final boolean keepsLeft, final List<JoinKeys> wanted) {
+    final Iterator<Object[]> input = (keepsLeft ? left : right).open(wantedOf(wanted, keepsLeft));
+    return new Iterator<>() {
+      @Override
+      public boolean hasNext() {
+        return input.hasNext();
+      }
+
+      @Override
+      public Object[] next() {
+        return keepsLeft ? pad(input.next()) : padLeft(input.next());
+      }
+    };
   }
 
   private Iterator<Object[]> nestedLoop(final BuildMemory memory, final List<JoinKeys> wanted) {

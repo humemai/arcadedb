@@ -28,6 +28,7 @@ import org.junit.jupiter.api.Test;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -105,6 +106,33 @@ class NullTermStopsFilterTest extends TestHelper {
         "SELECT NOT (k > 5 OR 1 / z > 0) FROM l WHERE k IS NULL", "SELECT qty FROM l WHERE k IS NULL AND NOT (k > 5 AND 1 / z > 0)",
         "SELECT qty FROM l WHERE k IS NULL AND qty NOT BETWEEN k AND 10 / z" })
       assertDivisionByZero(sql);
+  }
+
+  /** {@code NOT IN} a list that reads a column is one comparison after the other, and {@code IN} stops at the first true one. */
+  @Test
+  void theItemsOfAListAreComparedOneByOne() {
+    for (final String condition : new String[] { "qty NOT IN (k, 10 / z)", "NOT (qty IN (k, 10 / z))", "qty NOT IN (10 / z, NULL, 1)",
+        "qty NOT IN (NULL, 10 / z)", "(qty, k) NOT IN ((3, 1), (10 / z, 1))" })
+      assertThat(rows("SELECT qty FROM l WHERE k IS NULL AND " + condition)).as(condition).isEmpty();
+    // two or more items that read no column are compared before the others
+    assertThat(rows("SELECT qty FROM l WHERE k IS NULL AND qty IN (10 / z, 3, 4)")).containsExactly("3");
+    assertThat(rows("SELECT qty FROM l WHERE k IS NULL AND qty NOT IN (10 / z, 3, 4)")).isEmpty();
+    assertThat(rows("SELECT qty FROM l WHERE k IS NULL AND qty NOT IN (10 / z, NULL, (SELECT 1))")).isEmpty();
+    assertThatThrownBy(() -> rows("SELECT qty FROM l WHERE k IS NULL AND qty NOT IN (k, (SELECT qty FROM l), 1)")).hasStackTraceContaining(
+        "more than one row");
+    // where NULL is an answer of its own, the next item is compared
+    for (final String sql : new String[] { "SELECT qty NOT IN (k, 10 / z) FROM l WHERE k IS NULL",
+        "SELECT qty FROM l WHERE k IS NULL AND qty IN (k, 10 / z)", "SELECT qty FROM l WHERE k IS NULL AND qty IN (10 / z, 3)",
+        "SELECT CASE WHEN qty NOT IN (k, 10 / z) THEN 1 ELSE 2 END FROM l WHERE k IS NULL" })
+      assertDivisionByZero(sql);
+  }
+
+  /** A long list is no deep recursion. */
+  @Test
+  void aLongList() {
+    final String items = IntStream.range(0, 20_000).mapToObj(i -> "z + " + (i + 100)).collect(Collectors.joining(", "));
+    assertThat(rows("SELECT count(*) FROM l WHERE qty NOT IN (" + items + ")")).containsExactly("3");
+    assertThat(rows("SELECT count(*) FROM l WHERE qty IN (" + items + ", qty)")).containsExactly("3");
   }
 
   /** A constant that decides an {@code AND} or an {@code OR} is folded before the query runs, wherever it is written. */
