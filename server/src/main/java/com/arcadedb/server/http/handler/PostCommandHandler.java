@@ -28,6 +28,7 @@ import com.arcadedb.query.ResultRowCapScope;
 import com.arcadedb.query.facet.FacetResults;
 import com.arcadedb.query.opencypher.query.OpenCypherQueryEngine;
 import com.arcadedb.query.postgresql.ForwardedAnswer;
+import com.arcadedb.query.postgresql.ForwardedSession;
 import com.arcadedb.query.postgresql.plan.PostgreSQLResultSet;
 import com.arcadedb.query.postgresql.PostgreSQLJsonResultSet;
 import com.arcadedb.query.postgresql.PostgreSQLQueryEngine;
@@ -273,6 +274,7 @@ public class PostCommandHandler extends AbstractQueryHandler {
     final QueryProfile profile = new QueryProfile();
     QueryProfile.pushCurrent(profile);
     // The heap the buffered answer takes, charged to the budget the queries share: given back here, or when the answer has been sent
+    boolean forwardedSession = false;
     try (final ResponseHeap heap = new ResponseHeap("HTTP response")) {
 
     // Issue #3864 follow-up: use the optimized toMap so JSON numeric arrays (e.g. vector
@@ -402,6 +404,12 @@ public class PostCommandHandler extends AbstractQueryHandler {
     } else {
 
       final boolean detailedProfile = "detailed".equalsIgnoreCase(profileExecution);
+
+      // A statement that a replica forwards runs under the settings of the session there, and only this one
+      if (typedAnswer && requestMap.get(ForwardedSession.FIELD) instanceof Map<?, ?> settings) {
+        forwardedSession = true;
+        ForwardedSession.set(settings, user != null ? user.getName() : null);
+      }
 
       final long engineStart = System.nanoTime();
       // The statement run as the whole request, and the body it came in: a follower that forwards exactly this statement
@@ -539,6 +547,8 @@ public class PostCommandHandler extends AbstractQueryHandler {
     }
 
     } finally {
+      if (forwardedSession)
+        ForwardedSession.clear();
       QueryProfile.popCurrent();
     }
   }

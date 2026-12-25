@@ -273,4 +273,32 @@ class RecursiveUnionTermsTest extends TestHelper {
     assertThat(assertTimeoutPreemptively(Duration.ofSeconds(60),
         () -> rows("SELECT " + "COALESCE(".repeat(60) + "cost" + ", 0)".repeat(60) + " FROM prices"))).containsExactly("2.50");
   }
+
+  /** Fork issue #861: {@code price} is its own column beside {@code "Price"}, with its own modifier. */
+  @Test
+  void aColumnBesideOneOfAnotherCaseKeepsItsModifier() {
+    database.command("postgresql", "CREATE TABLE prices (price numeric(5,2), \"Price\" numeric(7,3))").close();
+    database.command("postgresql", "INSERT INTO prices VALUES (1, 1)").close();
+    for (final String[] column : new String[][] { { "price", "numeric(5,2)" }, { "PRICE", "numeric(5,2)" },
+        { "\"Price\"", "numeric(7,3)" } })
+      assertThatThrownBy(() -> rows("WITH RECURSIVE r(x, n) AS (SELECT " + column[0]
+          + ", 1 FROM prices UNION ALL SELECT x * 2, n + 1 FROM r WHERE n < 2) SELECT x FROM r")).as(column[0])
+          .hasMessageStartingWith("recursive query \"r\" column 1 has type " + column[1]
+              + " in non-recursive term but type numeric overall");
+    assertThat(rows("WITH RECURSIVE r(x, n) AS (SELECT price, 1 FROM prices UNION ALL SELECT x, n + 1 FROM r WHERE n < 2)"
+        + " SELECT n FROM r ORDER BY n")).containsExactly("1", "2");
+  }
+
+  /** The message names the type as {@code format_type} writes it, of an array and of a type with words behind the modifier. */
+  @Test
+  void theModifierIsWrittenAsPostgreSQLWritesIt() {
+    database.command("postgresql", "CREATE TABLE costs (cost numeric(5,2))").close();
+    for (final String[] type : new String[][] { { "NULL::timestamp(0)", "NULL::timestamp",
+        "timestamp(0) without time zone", "timestamp without time zone" },
+        { "ARRAY[cost]", "ARRAY[cost * 2]", "numeric(5,2)[]", "numeric[]" } })
+      assertThatThrownBy(() -> rows("WITH RECURSIVE r(x, n) AS (SELECT " + type[0] + ", 1 FROM costs UNION ALL SELECT " + type[1]
+          + ", n + 1 FROM r, costs WHERE n < 2) SELECT x FROM r")).as(type[0])
+          .hasMessageStartingWith("recursive query \"r\" column 1 has type " + type[2] + " in non-recursive term but type "
+              + type[3] + " overall");
+  }
 }

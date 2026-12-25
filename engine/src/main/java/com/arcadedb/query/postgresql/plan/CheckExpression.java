@@ -184,12 +184,12 @@ public final class CheckExpression {
 
   /** The columns that a check of the type {@code declaring} reads in the records of {@code type}, by name. */
   static Function<String, Column> declared(final DocumentType declaring, final DocumentType type) {
-    final TableDefinition definition = TableDefinition.of(declaring);
     return name -> {
       final Property property = type.getPolymorphicPropertyIfExists(name);
       if (property == null)
         return null;
       ColumnType columnType = ColumnType.of(property.getType(), property.getOfType());
+      final TableDefinition definition = TableDefinition.ofColumn(declaring, name);
       if (definition != null) {
         if (columnType == ColumnType.VARCHAR && definition.textColumns().contains(name))
           columnType = ColumnType.TEXT;

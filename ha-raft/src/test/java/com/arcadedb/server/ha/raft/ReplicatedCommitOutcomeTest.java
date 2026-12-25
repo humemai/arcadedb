@@ -28,10 +28,13 @@ import com.arcadedb.database.TransactionContext;
 import com.arcadedb.engine.WALFile;
 import com.arcadedb.event.AfterRecordReadListener;
 import com.arcadedb.exception.ConcurrentModificationException;
+import com.arcadedb.exception.TransactionCommittedRemotelyException;
 import com.arcadedb.exception.TransactionException;
 import com.arcadedb.index.fulltext.FullTextCorpusDeltas;
 import com.arcadedb.index.fulltext.FullTextCorpusDeltas.CorpusDelta;
 import com.arcadedb.index.fulltext.LSMTreeFullTextIndex;
+import com.arcadedb.query.postgresql.catalog.TablesSetAside;
+import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.FullTextIndexMetadata;
 import com.arcadedb.schema.Type;
 import com.arcadedb.server.ha.raft.ratis.RatisRefusedEntryErrorFilter;
@@ -501,6 +504,94 @@ class ReplicatedCommitOutcomeTest {
       assertThat(fired.get()).isEqualTo(1);
       assertThat(proxied.isTransactionActive()).isFalse();
       assertThat(reads).hasPositiveValue();
+    }
+
+    /** Fork issue #864: the rows of a commit whose outcome is unknown may still arrive, so its table stays. */
+    @Test
+    void aTableOfACommitWithAnUnknownOutcomeIsNotTakenBack() {
+      asReplica();
+      statementsBeforeReplication("CREATE TABLE made (id integer)", "INSERT INTO made VALUES (1)");
+      endsWith(new ReplicationDispatchedTimeoutException("dispatched, no answer"));
+
+      assertThatThrownBy(database::commit).isInstanceOf(ReplicationDispatchedTimeoutException.class);
+      proxied.command("postgresql", "SELECT 1").close();
+      assertThat(proxied.getSchema().existsType("made")).isTrue();
+    }
+
+    /** Fork issue #864: nor is a dropped table given back, or dropped, whose drop may still be committed. */
+    @Test
+    void aTableThatACommitWithAnUnknownOutcomeDroppedStaysHidden() {
+      asReplica();
+      proxied.setWrappedDatabaseInstance(proxied);
+      proxied.command("postgresql", "CREATE TABLE t (id integer)").close();
+      statementsBeforeReplication("DROP TABLE t");
+      endsWith(new ReplicationDispatchedTimeoutException("dispatched, no answer"));
+
+      assertThatThrownBy(database::commit).isInstanceOf(ReplicationDispatchedTimeoutException.class);
+      proxied.command("postgresql", "SELECT 1").close();
+      assertThat(proxied.getSchema().existsType("t")).isFalse();
+      assertThat(hiddenTables()).isOne();
+    }
+
+    /** Fork issue #864: a commit that was refused for certain takes its changes back before it returns, as off high availability. */
+    @Test
+    void aRefusedCommitTakesBackItsSchemaChangesAtOnce() {
+      asReplica();
+      proxied.setWrappedDatabaseInstance(proxied);
+      proxied.command("postgresql", "CREATE TABLE t (id integer)").close();
+      statementsBeforeReplication("CREATE TABLE made (id integer)", "DROP TABLE t");
+      endsWith(new ConcurrentModificationException("Concurrent modification on page 3/0"));
+
+      assertThatThrownBy(database::commit).isInstanceOf(ConcurrentModificationException.class);
+      assertThat(proxied.getSchema().existsType("made")).isFalse();
+      assertThat(proxied.getSchema().existsType("t")).isTrue();
+      assertThat(hiddenTables()).isZero();
+    }
+
+    /** Fork issue #864: a commit that the cluster made and this node could not apply is finished as any other one. */
+    @Test
+    void aCommitThatFailedOnThisNodeAloneStillFinishesADroppedTable() {
+      asLeader();
+      raftServer.noStateMachine();
+      acknowledgeAt(7L);
+      proxied.setWrappedDatabaseInstance(proxied);
+      proxied.command("postgresql", "CREATE TABLE t (id integer)").close();
+      statementsBeforeReplication("DROP TABLE t");
+      RaftReplicatedDatabase.TEST_PHASE2_COMMIT_FAULT = name -> {
+        proxied.setWrappedDatabaseInstance(proxied);
+        throw new IllegalStateException("the pages could not be published");
+      };
+      try {
+        assertThatThrownBy(database::commit).isInstanceOf(TransactionCommittedRemotelyException.class);
+      } finally {
+        RaftReplicatedDatabase.TEST_PHASE2_COMMIT_FAULT = null;
+      }
+      assertThat(proxied.getSchema().existsType("t")).isFalse();
+      assertThat(hiddenTables()).isZero();
+    }
+
+    /** Runs the statements in the transaction that the test commits, before the database is replicated: see the test above. */
+    private void statementsBeforeReplication(final String... statements) {
+      proxied.setWrappedDatabaseInstance(proxied);
+      proxied.command("postgresql", "CREATE TABLE w (id integer)").close();
+      proxied.transaction(() -> proxied.command("postgresql", "DROP TABLE w").close());
+      beginUpdate();
+      for (final String statement : statements)
+        proxied.command("postgresql", statement).close();
+      proxied.setWrappedDatabaseInstance(database);
+    }
+
+    /** The entry of the commit fails with {@code failure}, and the schema can be changed again from then on. */
+    private void endsWith(final RuntimeException failure) {
+      broker.on("replicateTransaction", args -> {
+        proxied.setWrappedDatabaseInstance(proxied);
+        throw failure;
+      });
+    }
+
+    private long hiddenTables() {
+      return proxied.getSchema().getTypes().stream().map(DocumentType::getName)
+          .filter(name -> TablesSetAside.isSetAside(name) && !TablesSetAside.MARKS.equals(name)).count();
     }
 
     /**

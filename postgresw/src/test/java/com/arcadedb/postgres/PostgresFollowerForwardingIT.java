@@ -121,6 +121,55 @@ class PostgresFollowerForwardingIT extends BaseRaftHATest {
   }
 
   /**
+   * Fork issue #854: only the leader locks rows. A follower refuses {@code FOR UPDATE} and names the leader, its plain writes run as
+   * before, and a transaction that locked a row on a server that stops being the leader cannot commit what it computed from it.
+   */
+  @Test
+  @Timeout(180)
+  void onlyTheLeaderLocksRows() throws Exception {
+    final int leader = requireLeaderIndex();
+    final Database leaderDb = getServerDatabase(leader, getDatabaseName());
+    leaderDb.command("postgresql", "CREATE TABLE stock854 (id int PRIMARY KEY, n int)");
+    leaderDb.command("postgresql", "INSERT INTO stock854 VALUES (1, 1), (2, 1)");
+    waitForAllServers();
+    final int follower = firstFollowerOf(leader);
+    final String lock = "SELECT n FROM stock854 WHERE id = 1 FOR UPDATE";
+
+    try (final Connection onLeader = connect(leader, "extended", "postgresql"); final Statement first = onLeader.createStatement()) {
+      onLeader.setAutoCommit(false);
+      try (final java.sql.ResultSet rows = first.executeQuery(lock)) {
+        assertThat(rows.next()).isTrue();
+      }
+      for (final String queryMode : new String[] { "simple", "extended" })
+        try (final Connection onFollower = connect(follower, queryMode, "postgresql"); final Statement second = onFollower.createStatement()) {
+          final Throwable refused = catchThrowable(() -> second.executeQuery(lock));
+          assertThat(refused).as(queryMode).isInstanceOf(SQLException.class)
+              .hasMessageContaining("only the leader of the cluster locks rows")
+              .hasMessageContaining("server '" + getServer(follower).getHA().getLeaderForRefusal() + "'");
+          assertThat(((SQLException) refused).getSQLState()).as(queryMode).isEqualTo("0A000");
+          onFollower.setAutoCommit(false);
+          assertThat(second.executeUpdate("UPDATE stock854 SET n = n + 1 WHERE id = 2")).as(queryMode).isEqualTo(1);
+          onFollower.commit();
+        }
+
+      getServer(leader).getHA().stepDown();
+      await().atMost(60, TimeUnit.SECONDS).until(() -> !getServer(leader).getHA().isLeader());
+      final Throwable lost = catchThrowable(() -> {
+        first.executeUpdate("UPDATE stock854 SET n = 5 WHERE id = 1");
+        onLeader.commit();
+      });
+      assertThat(lost).isInstanceOf(SQLException.class);
+      assertThat(((SQLException) lost).getSQLState()).as(lost.getMessage()).isEqualTo("40001");
+      onLeader.rollback();
+    }
+    waitForAllServers();
+    try (final ResultSet rows = getServerDatabase(requireLeaderIndex(), getDatabaseName()).query("sql", "SELECT n FROM stock854 ORDER BY id")) {
+      assertThat(rows.next().<Integer>getProperty("n")).isEqualTo(1);
+      assertThat(rows.next().<Integer>getProperty("n")).isEqualTo(3);
+    }
+  }
+
+  /**
    * Fork issue #316: a follower does not send a schema change of a {@code postgresql} transaction block to the leader, where it
    * would commit at once and a {@code ROLLBACK} would not reach it. Outside a block the leader runs it, as before.
    */
@@ -215,8 +264,8 @@ class PostgresFollowerForwardingIT extends BaseRaftHATest {
   }
 
   /**
-   * Fork issue #720: the leader reads the text of a follower's statement without the {@code search_path} of its session, so what
-   * {@code IF EXISTS} skips on the follower is not sent there, where it would be found.
+   * Fork issues #720 and #868: what {@code IF EXISTS} skips under the {@code search_path} of a session on a follower is found
+   * by no server, as the leader has that path for the statements that are sent to it.
    */
   @Test
   @Timeout(180)
@@ -236,25 +285,21 @@ class PostgresFollowerForwardingIT extends BaseRaftHATest {
             "DROP SEQUENCE IF EXISTS seq720", "ALTER SEQUENCE IF EXISTS seq720 RESTART WITH 50",
             "DROP TABLE IF EXISTS kept720; SELECT 1"))
           statement.execute(skipped);
-        final Throwable refused = catchThrowable(() -> statement.execute("DROP TABLE IF EXISTS kept720, public.other720"));
-        assertThat(refused).as(queryMode).isInstanceOf(SQLException.class);
-        assertThat(((SQLException) refused).getSQLState()).as(refused.getMessage()).isEqualTo("0A000");
       }
 
     assertNotesOnEveryServer("kept720", "1 a", "2 b");
-    for (int i = 0; i < getServerCount(); i++)
-      assertThat(getServerDatabase(i, getDatabaseName()).getSchema().existsType("other720")).as("server %d", i).isTrue();
     try (final ResultSet next = leaderDb.command("postgresql", "SELECT nextval('seq720') AS n")) {
       assertThat(next.next().<Number>getProperty("n").longValue()).isEqualTo(1);
     }
 
-    // what is named with its schema goes to the leader as before
-    try (final Connection connection = connect(firstFollowerOf(leader), "simple", "postgresql");
+    // of a statement with a part left, the leader does that part and skips the other one
+    try (final Connection connection = connect(firstFollowerOf(leader), "extended", "postgresql");
         final Statement statement = connection.createStatement()) {
       statement.execute("SET search_path TO ''");
-      statement.execute("DROP TABLE IF EXISTS public.other720");
+      statement.execute("DROP TABLE IF EXISTS kept720, public.other720");
     }
     waitForAllServers();
+    assertNotesOnEveryServer("kept720", "1 a", "2 b");
     for (int i = 0; i < getServerCount(); i++)
       assertThat(getServerDatabase(i, getDatabaseName()).getSchema().existsType("other720")).as("server %d", i).isFalse();
   }

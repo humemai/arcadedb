@@ -247,7 +247,7 @@ class JsonPathCanonicalTest extends TestHelper {
       accepted++;
       assertThat(printed).as(pair[0]).isEqualTo(pair[1]);
     }
-    assertThat(accepted).isEqualTo(134);
+    assertThat(accepted).isEqualTo(146);
   }
 
   @Test

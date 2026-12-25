@@ -211,6 +211,9 @@ class SchemaPresentationReadableWalkCensusTest {
       Map.entry("query/postgresql/plan/SequencePlan#disown",
           "the column that owns a sequence until OWNED BY gives it to another one: DDL, which changes the owner whoever may read "
               + "its type, and answers nothing of it"),
+      Map.entry("query/postgresql/plan/SequencePlan#isOwned",
+          "whether another column has a sequence whose owner a rollback would put back: answers a yes/no to the take-back, whoever "
+              + "may read the type, and nothing of it is answered"),
       Map.entry("query/postgresql/plan/SequencePlan#unmake",
           "the columns that another session gave a sequence whose CREATE SEQUENCE is taken back: they let go of it whoever may "
               + "read their type, and nothing of it is answered"),

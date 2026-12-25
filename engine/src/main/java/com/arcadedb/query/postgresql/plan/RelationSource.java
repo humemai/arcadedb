@@ -63,9 +63,9 @@ public interface RelationSource {
    *                  is then that value, as in {@code SELECT elem FROM jsonb_array_elements(x) AS elem} (fork issue #852)
    */
   record Field(String relation, String name, PgType type, String typeName, boolean hidden, boolean listed, RecordIds recordIds,
-               String table, int ordinal, String modified, boolean scalar) {
+               String table, int ordinal, TypeModifiers modified, boolean scalar) {
     public Field(final String relation, final String name, final PgType type, final String typeName, final boolean hidden,
-        final boolean listed, final RecordIds recordIds, final String table, final int ordinal, final String modified) {
+        final boolean listed, final RecordIds recordIds, final String table, final int ordinal, final TypeModifiers modified) {
       this(relation, name, type, typeName, hidden, listed, recordIds, table, ordinal, modified, false);
     }
 
@@ -99,7 +99,7 @@ public interface RelationSource {
    * @param typeName the name of the type as the client sees it
    * @param modified the type with its modifier ({@link TypeModifiers}): a merged column has one when both columns have the same
    */
-  record Output(String name, int index, PgType type, String typeName, String modified) {
+  record Output(String name, int index, PgType type, String typeName, TypeModifiers modified) {
   }
 
   /** The columns of every row, in order. */

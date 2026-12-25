@@ -25,43 +25,74 @@ import com.arcadedb.schema.Type;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Supplier;
 
 /**
  * What a property declares, so that it can be made again, under its name or another one: {@code DROP COLUMN} that is taken back
  * and {@code RENAME COLUMN} (fork issue #230).
  */
-record PropertySnapshot(Type type, String ofType, boolean mandatory, boolean notNull, boolean readOnly, Object defaultDefinition,
-    String min, String max, String regexp, Map<String, Object> custom) {
+record PropertySnapshot(Type type, String ofType, boolean mandatory, boolean notNull, boolean readOnly, boolean hidden,
+    boolean external, String compression, Object defaultDefinition, String min, String max, String regexp, Map<String, Object> custom) {
 
   static PropertySnapshot of(final Property property) {
     final Map<String, Object> custom = new LinkedHashMap<>();
     for (final String key : property.getCustomKeys())
       custom.put(key, property.getCustomValue(key));
     return new PropertySnapshot(property.getType(), property.getOfType(), property.isMandatory(), property.isNotNull(),
-        property.isReadonly(), property.getDefaultValueDefinition(), property.getMin(), property.getMax(), property.getRegexp(),
-        custom);
+        property.isReadonly(), property.isHidden(), property.isExternal(), property.getCompression(),
+        property.getDefaultValueDefinition(), property.getMin(), property.getMax(), property.getRegexp(), custom);
   }
 
   /** The same property that a record may lack, which is how it is while the records get their values. */
   PropertySnapshot withoutNotNull() {
-    return new PropertySnapshot(type, ofType, false, false, readOnly, defaultDefinition, min, max, regexp, custom);
+    return new PropertySnapshot(type, ofType, false, false, readOnly, hidden, external, compression, defaultDefinition, min, max,
+        regexp, custom);
   }
 
   /**
-   * Makes again the property that was taken from the type. A database that holds two type modifiers for one name, from before the
-   * engine refused that (fork issue #642), gets it back as it was, with every attribute.
+   * What makes again the property that was taken from the type, and may be run again after a failure. A database that holds two type
+   * modifiers for one name, from before the engine refused that (fork issue #642), gets it back as it was, with every attribute.
    */
-  void restore(final DocumentType declaring, final String name) {
-    if (declaring instanceof LocalDocumentType local)
-      local.putBack(() -> create(declaring, name));
-    else
-      create(declaring, name);
+  Runnable restore(final Supplier<DocumentType> from, final String name) {
+    // whether a try that failed on the way has made the property: one that somebody else made is refused as any second one
+    final AtomicBoolean made = new AtomicBoolean();
+    return () -> {
+      final DocumentType declaring = from.get();
+      final Runnable restore = () -> {
+        final Property there = made.get() ? declaring.getPropertyIfExists(name) : null;
+        final Property property = there != null ? there : make(declaring, name);
+        made.set(true);
+        declare(property);
+      };
+      if (declaring instanceof LocalDocumentType local)
+        local.putBack(restore);
+      else
+        restore.run();
+    };
+  }
+
+  /** Gives {@code property} the settings of {@code sql} that this language has no word for (fork issue #865). */
+  void storeAlike(final Property property) {
+    if (hidden)
+      property.setHidden(true);
+    if (external)
+      property.setExternal(true);
+    property.setCompression(compression);
   }
 
   /** Makes the property on the type. */
   void create(final DocumentType declaring, final String name) {
-    final Property property = ofType == null ? declaring.createProperty(name, type) : declaring.createProperty(name, type, ofType);
+    declare(make(declaring, name));
+  }
+
+  private Property make(final DocumentType declaring, final String name) {
+    return ofType == null ? declaring.createProperty(name, type) : declaring.createProperty(name, type, ofType);
+  }
+
+  private void declare(final Property property) {
     custom.forEach(property::setCustomValue);
+    storeAlike(property);
     if (min != null)
       property.setMin(min);
     if (max != null)

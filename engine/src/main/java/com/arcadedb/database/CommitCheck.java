@@ -18,6 +18,7 @@
  */
 package com.arcadedb.database;
 
+import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.utility.IntHashSet;
 
 /**
@@ -35,12 +36,15 @@ public interface CommitCheck {
    * Called under the file locks of the commit, inside a read-committed transaction of its own, which reads the pages as they are
    * committed.
    *
-   * @throws com.arcadedb.exception.ConcurrentModificationException when a concurrent transaction broke the rule
+   * @throws ConcurrentModificationException when a concurrent transaction broke the rule
    */
   void checkCommitted();
 
-  /** The message of the refusal of a commit that starts on a high-availability replica, where the check is not safe. */
-  String replicaRefusal();
+  /**
+   * The refusal of a commit that starts on a high-availability replica, where the check is not safe: a
+   * {@link ConcurrentModificationException} when the transaction can only have begun on the leader.
+   */
+  RuntimeException replicaRefusal();
 
   /**
    * What the check holds now, as a statement of the transaction begins. A statement that is taken back (see

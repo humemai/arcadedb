@@ -19,7 +19,7 @@
 package com.arcadedb.query.postgresql.plan.join;
 
 /**
- * The answer to one question about a join: does something in the database make it cheap, or does it compare every pair of rows?
+ * The answer to one question about a join: does something in the database make it cheap?
  * It is the decision of question 22 of the prototype decisions, as a value with its reason, so that the warning of fork issue
  * #9 can print the reason without asking again. The join planner computes it for every join ({@code JoinPlanner#support}); it is
  * only shown in the plan today.

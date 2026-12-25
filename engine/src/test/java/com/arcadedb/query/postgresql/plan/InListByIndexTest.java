@@ -18,8 +18,15 @@
  */
 package com.arcadedb.query.postgresql.plan;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
+import com.arcadedb.event.AfterRecordReadListener;
+import com.arcadedb.query.ParallelScanProducerPool;
+import com.arcadedb.index.ConsistentKeyLookup;
+import com.arcadedb.query.postgresql.eval.Parameters;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
+import com.arcadedb.query.postgresql.parser.StatementParser;
+import com.arcadedb.query.postgresql.plan.join.BuildMemory;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Tag;
@@ -27,7 +34,9 @@ import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Iterator;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
@@ -180,6 +189,22 @@ class InListByIndexTest extends TestHelper {
     readsAll("u IN ('00000000-0000-0000-0000-000000000005', '00000000-0000-0000-0000-000000000006')");
   }
 
+  /** The spaces at the end of a {@code char(n)} mean nothing, but beside a {@code text}. */
+  @Test
+  void theSpacesAtTheEndOfACharacterValue() {
+    for (final String table : List.of("padded", "unindexed")) {
+      run("CREATE TABLE " + table + " (code char(8), x integer)");
+      run("INSERT INTO " + table + " SELECT 'd' || g, g FROM generate_series(0, 1999) g");
+    }
+    run("CREATE INDEX ON padded (code)");
+    for (final String list : List.of("'d5  '", "'d5  ', 'd6'", "'d5  '::varchar, 'd6 '::varchar", "'d5  '::text, 'd6'::text", "'d5  '::char(5), 'd6'")) {
+      final long before = recordsRead();
+      final List<List<Object>> rows = rows("SELECT x FROM padded WHERE code IN (" + list + ")");
+      assertThat(recordsRead() - before).as(list).isEqualTo(rows.size());
+      assertThat(rows).as(list).isNotEmpty().isEqualTo(rows("SELECT x FROM unindexed WHERE code IN (" + list + ")"));
+    }
+  }
+
   @Test
   void aListInAnIndexOfSeveralColumns() {
     // 20 rows of each grp, of which 2 or 3 have a given sub
@@ -227,9 +252,17 @@ class InListByIndexTest extends TestHelper {
     final String join = "SELECT l.id FROM p JOIN large l ON l.id = p.x WHERE p.id = 20 AND l.kind IN (3, 4)";
     assertThat(rows(join)).containsExactly(List.of(20));
     assertThat(plan(join)).contains("INDEX NESTED LOOP").contains("probe l by id");
-    // no lookup has more than 10,000 keys
-    assertThat(plan("SELECT kind FROM large WHERE id = ANY ($1)", keys(10_000))).contains("for 10000 keys");
-    assertThat(plan("SELECT kind FROM large WHERE id = ANY ($1)", keys(10_001))).contains("SCAN TYPE large");
+    // the size of the table says how many keys a lookup has (fork issue #862)
+    // against a scan by one thread, or the table is read from 2,400 keys on, below the fixed number of old
+    database.getConfiguration().setValue(GlobalConfiguration.QUERY_PARALLEL_SCAN, false);
+    final String byKeys = "SELECT count(kind) FROM large WHERE id = ANY ($1)";
+    for (final int[] keysAndRead : new int[][] { { 10_001, 10_001 }, { 11_999, 11_999 }, { 12_000, 120_000 } }) {
+      before = recordsRead();
+      assertThat(rows(byKeys, keys(keysAndRead[0]))).containsExactly(List.of((long) keysAndRead[0]));
+      assertThat(recordsRead() - before).as("records read for %d keys", keysAndRead[0]).isEqualTo(keysAndRead[1]);
+    }
+    assertThat(plan(byKeys, keys(10_001))).contains("for 10001 keys");
+    assertThat(plan(byKeys, keys(12_000))).contains("SCAN TYPE large");
   }
 
   /** The lookup of a key counts as much as 10 records of a scan, whether a row has the key or not. */
@@ -253,6 +286,109 @@ class InListByIndexTest extends TestHelper {
     final String both = "SELECT id FROM middle WHERE a = ANY ($1) AND b = ANY ($2)";
     assertThat(plan(both, keys(10), keys(90))).contains("middle[a, b]").contains("for 900 keys");
     assertThat(plan(both, keys(10), keys(100))).contains("middle[a]").contains("for 10 keys");
+  }
+
+  /** A scan that workers read is cheap against the lookups, which one thread does: then a key counts as 50 records (fork issue #862). */
+  @Test
+  void aScanThatWorkersReadIsTakenForFewerKeys() {
+    database.getConfiguration().setValue(GlobalConfiguration.QUERY_PARALLEL_SCAN_PAGES_PER_UNIT, 1);
+    run("CREATE TABLE middle (id integer PRIMARY KEY, a integer)");
+    run("INSERT INTO middle SELECT g, g % 100 FROM generate_series(0, 9999) g");
+    final String sql = "SELECT count(a) FROM middle WHERE id = ANY ($1)";
+    // on one core the scan is read by one thread
+    final int most = ParallelScanProducerPool.getInstance().getScanWidth() > 1 ? 200 : 1_000;
+    assertThat(plan(sql, keys(most - 1))).contains("for " + (most - 1) + " keys");
+    assertThat(plan(sql, keys(most))).contains("SCAN TYPE middle");
+    assertThat(rows(sql, keys(most))).containsExactly(List.of((long) most));
+    // in a transaction and with the setting off the scan is read by one thread
+    database.transaction(() -> assertThat(plan(sql, keys(999))).contains("for 999 keys"));
+    database.getConfiguration().setValue(GlobalConfiguration.QUERY_PARALLEL_SCAN, false);
+    assertThat(plan(sql, keys(999))).contains("for 999 keys");
+    assertThat(plan(sql, keys(1_000))).contains("SCAN TYPE middle");
+  }
+
+  /** Only a scan of the whole table is read by workers: against another index a key counts as 10 records. */
+  @Test
+  void keysCountAsTenAgainstAnIndexThatFindsManyRows() {
+    createMiddle();
+    run("CREATE TABLE few (id integer)");
+    run("INSERT INTO few SELECT g FROM generate_series(0, 499) g");
+    assertThat(plan("SELECT count(r) FROM middle WHERE grp = 3 AND id = ANY ($1)", keys(500))).contains("for 500 keys");
+    // the values of the subquery and a row for each: the index of grp would read 1,000 rows
+    final long before = recordsRead();
+    assertThat(rows("SELECT count(r) FROM middle WHERE grp = 3 AND id IN (SELECT id FROM few)")).containsExactly(List.of(50L));
+    assertThat(recordsRead() - before).isEqualTo(1_000);
+  }
+
+  /** A range of the table may be read by one thread. */
+  @Test
+  void keysCountAsTenAgainstARange() {
+    createMiddle();
+    assertThat(plan("SELECT count(grp) FROM middle WHERE r BETWEEN 0 AND 1499 AND id = ANY ($1)", keys(80))).contains("for 80 keys");
+  }
+
+  /** A table with a read listener is read by one thread. */
+  @Test
+  void keysCountAsTenWithAReadListener() {
+    createMiddle();
+    final AfterRecordReadListener listener = record -> record;
+    database.getSchema().getType("middle").getEvents().registerListener(listener);
+    try {
+      assertThat(plan("SELECT count(r) FROM middle WHERE id = ANY ($1)", keys(500))).contains("for 500 keys");
+    } finally {
+      database.getSchema().getType("middle").getEvents().unregisterListener(listener);
+    }
+  }
+
+  private void createMiddle() {
+    database.getConfiguration().setValue(GlobalConfiguration.QUERY_PARALLEL_SCAN_PAGES_PER_UNIT, 1);
+    run("CREATE TABLE middle (id integer PRIMARY KEY, grp integer, r integer)");
+    run("INSERT INTO middle SELECT g, g % 10, g FROM generate_series(0, 9999) g");
+    run("CREATE INDEX ON middle (grp)");
+    run("CREATE INDEX ON middle (r)");
+  }
+
+  /** The keys of a lookup are kept in memory: over the cap of the statement the table is read (fork issue #862). */
+  @Test
+  void aListOfMoreKeysThanTheMemoryHolds() {
+    run("CREATE TABLE middle (id integer PRIMARY KEY, a integer, b integer)");
+    run("INSERT INTO middle SELECT g, g % 100, g / 100 FROM generate_series(0, 9999) g");
+    run("CREATE INDEX ON middle (a, b)");
+    final long key = BuildMemory.sizeOf(new Object[] { 1 });
+    final String some = "SELECT id FROM middle WHERE id IN (" + keys(500).stream().map(String::valueOf).collect(Collectors.joining(", ")) + ")";
+    assertThat(planWithin(500 * key, some)).contains("for 500 keys");
+    assertThat(planWithin(499 * key, some)).contains("SCAN TYPE middle");
+    // of two lists the keys of the first one are left
+    final String both = "SELECT id FROM middle WHERE a IN (1, 2, 3) AND b IN (1, 2, 3, 4, 5)";
+    assertThat(planWithin(100 * key, both)).contains("middle[a, b]").contains("for 15 keys");
+    assertThat(planWithin(10 * key, both)).contains("middle[a]").contains("for 3 keys");
+  }
+
+  private String planWithin(final long cap, final String sql) {
+    return String.join("\n", new SelectPlanner(database, Parameters.NONE, cap).planQuery(StatementParser.parse(sql)).steps());
+  }
+
+  /** A commit that shows its pages while no key was read yet costs another look at the index, not a scan (fork issue #862). */
+  @Test
+  void theLookupStartsAgainWhenNothingWasReadYet() {
+    final long[] state = { 7 };
+    final AtomicInteger looks = new AtomicInteger();
+    // a commit goes on for longer than the wait, the next one starts after it, and then there is none
+    final Iterator<Long> ends = List.of(1L, 2L, 4L).iterator();
+    final Iterator<Long> sequences = List.of(3L, 4L).iterator();
+    assertThat(TableSource.stateBetweenCommits(ends::next, sequences::next, () -> {
+      looks.incrementAndGet();
+      return state;
+    })).isSameAs(state);
+    assertThat(looks).hasValue(2);
+    // a commit after the other, without an end
+    looks.set(0);
+    assertThat(TableSource.stateBetweenCommits(() -> 2L * looks.incrementAndGet() + 1, () -> 0L, () -> state)).isNull();
+    assertThat(looks).hasValue(ConsistentKeyLookup.MAX_ATTEMPTS);
+    // an index without a state is asked once
+    looks.set(0);
+    assertThat(TableSource.stateBetweenCommits(() -> 2L * looks.incrementAndGet(), () -> 0L, () -> null)).isNull();
+    assertThat(looks).hasValue(1);
   }
 
   /** An index of {@code sql} over the items of a list has no entry for a row whose list is empty or {@code NULL}. */

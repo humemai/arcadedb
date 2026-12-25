@@ -24,7 +24,7 @@ import java.util.Set;
  * {@code format(formatstr [, arg ...])} of PostgreSQL 18, and the quoting of {@code quote_ident} and {@code quote_literal} that its
  * {@code %I} and {@code %L} use (fork issue #242).
  */
-final class Format {
+public final class Format {
   /** The keywords of PostgreSQL 18 that are not unreserved, which {@code quote_ident} quotes ({@code pg_get_keywords()}). */
   private static final Set<String> QUOTED_KEYWORDS = Set.of(("all analyse analyze and any array as asc asymmetric authorization between"
       + " bigint binary bit boolean both case cast char character check coalesce collate collation column concurrently constraint"
@@ -158,7 +158,7 @@ final class Format {
   }
 
   /** {@code quote_ident}: the name as it is when it reads back as itself without quotes, else in double quotes. */
-  static String quoteIdent(final String name) {
+  public static String quoteIdent(final String name) {
     boolean safe = !name.isEmpty() && (name.charAt(0) >= 'a' && name.charAt(0) <= 'z' || name.charAt(0) == '_');
     for (int i = 1; safe && i < name.length(); i++) {
       final char c = name.charAt(i);

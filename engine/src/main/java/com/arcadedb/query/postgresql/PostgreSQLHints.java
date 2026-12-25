@@ -58,6 +58,8 @@ public final class PostgreSQLHints {
     rule("ON CONFLICT ON CONSTRAINT", "Name the columns of the key instead, as in ON CONFLICT (column)");
     rule("An index predicate in the target", "Leave the WHERE of the ON CONFLICT target out");
     rule("An expression in the target", "Name the columns of a unique index");
+    rule("A locking clause", "Lock the rows of one table with a SELECT of its own, as in SELECT ... FROM t WHERE ... FOR UPDATE, and read the"
+        + " rest in another statement of the transaction");
     rule("A multiple-column assignment", "Assign one column at a time");
     rule("RETURNING of MERGE", "Read the rows with a SELECT before or after the MERGE, or use INSERT ... ON CONFLICT ... RETURNING");
     rule("A cross-database", "Leave the database name out: a connection reads one database");
@@ -89,6 +91,8 @@ public final class PostgreSQLHints {
     rule("of the edge table", "Use a plain UPDATE of the ends, which moves the edge, or delete the row and insert it again");
     rule("UPDATE ... FROM on the edge table", "Delete the rows and insert them again");
     rule("RETURNING with UPDATE ... FROM", "Leave RETURNING out and SELECT the rows after the UPDATE");
+    // fork issue #924
+    rule("COLLATE", "Leave COLLATE out: text compares as in the C collation");
     rule("UPDATE ... FROM needs the record id column", "Run one UPDATE for each row, with the values as parameters");
     rule("DELETE ... USING needs the record id column", "Delete with WHERE id IN (SELECT ...) on the key of the table");
     rule("is lightweight: its edges have no record", "Write it in the sql or openCypher language");

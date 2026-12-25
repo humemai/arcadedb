@@ -39,6 +39,7 @@ import com.arcadedb.schema.ForeignKey;
 import com.arcadedb.security.SecurityHelper;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -152,14 +153,12 @@ public final class TruncatePlan {
         shown.values())))).rowless().withAffectedRows(0);
   }
 
-  /** Whether {@code RESTART IDENTITY} set a counter back. */
-  public boolean restarted() {
-    return !restarted.isEmpty();
-  }
-
-  /** Gives the counters that {@code RESTART IDENTITY} set back the values they had, for a transaction that did not commit. */
-  public void restoreCounters() {
-    restarted.values().forEach(Runnable::run);
+  /**
+   * For a transaction that did not commit: each gives a counter that {@code RESTART IDENTITY} set back the value it had, unless
+   * others have used the counter since.
+   */
+  public Collection<Runnable> restoreCounters() {
+    return restarted.values();
   }
 
   /** The table of {@code tables} that a foreign key or an end of a link table of {@code type} refers to, {@code null} for none. */

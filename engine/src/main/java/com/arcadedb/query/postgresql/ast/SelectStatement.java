@@ -28,8 +28,8 @@ import java.util.Objects;
  * {@code FROM}, {@code WHERE}, {@code GROUP BY}, {@code HAVING}, the select list, {@code DISTINCT}, {@code ORDER BY},
  * {@code DISTINCT ON}, {@code OFFSET}, {@code LIMIT}. {@code FETCH FIRST n ROWS ONLY} is the {@code LIMIT}. Not in the subset,
  * and refused with SQLSTATE 0A000: {@code WITH RECURSIVE}, {@code TABLE}, {@code SELECT INTO}, {@code WINDOW},
- * {@code GROUPING SETS}, {@code ROLLUP} and {@code CUBE}, {@code FETCH FIRST ... WITH TIES}, and the locking clause
- * ({@code FOR UPDATE}).
+ * {@code GROUPING SETS}, {@code ROLLUP} and {@code CUBE}, and {@code FETCH FIRST ... WITH TIES}. A query with a locking
+ * clause is a {@link LockingSelectStatement}.
  *
  * @param distinct   true for {@code SELECT DISTINCT}; {@code SELECT ALL}, {@code SELECT DISTINCT ON} and nothing are false
  * @param distinctOn the keys of {@code DISTINCT ON (...)}, empty when there is none

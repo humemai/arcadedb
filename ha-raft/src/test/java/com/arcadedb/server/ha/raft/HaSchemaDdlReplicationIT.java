@@ -23,6 +23,8 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.LocalDatabase;
+import com.arcadedb.exception.CauseChain;
+import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.index.Index;
@@ -43,6 +45,8 @@ import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ClusterCapabilityNotReadyException;
 import com.arcadedb.server.ServerControlPlane;
 import com.arcadedb.utility.FileUtils;
+import org.apache.ratis.thirdparty.com.google.protobuf.ByteString;
+import org.awaitility.Awaitility;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
@@ -52,6 +56,7 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.time.Duration;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.util.ArrayList;
@@ -1044,6 +1049,66 @@ class HaSchemaDdlReplicationIT extends SharedClusterRaftHATest {
 
     assertOnEveryNode(schema -> assertThat(schema.existsType(t)).isFalse(),
         file -> assertThat(file.getJSONObject("types").has(t)).isFalse());
+  }
+
+  /** Fork issue #864: a commit that the cluster refuses takes back its schema changes on every node, with no statement after it. */
+  @Test
+  void aRefusedCommitTakesBackItsSchemaChangesOnEveryNode() throws Exception {
+    final Database leader = leader();
+    final String made = uniqueName("refused");
+    final String dropped = uniqueName("kept");
+    leader.command("postgresql", "CREATE TABLE " + dropped + " (id integer)").close();
+    leader.command("postgresql", "INSERT INTO " + dropped + " VALUES (7)").close();
+
+    leader.begin();
+    leader.command("postgresql", "CREATE TABLE " + made + " (id integer)").close();
+    leader.command("postgresql", "INSERT INTO " + made + " VALUES (1)").close();
+    leader.command("postgresql", "DROP TABLE " + dropped).close();
+    final AtomicBoolean refused = new AtomicBoolean();
+    RaftReplicatedDatabase.TEST_PRE_DISPATCH_HOOK = name -> {
+      if (refused.compareAndSet(false, true))
+        throw new ConcurrentModificationException("refused");
+    };
+    try {
+      assertThatThrownBy(leader::commit).isInstanceOf(ConcurrentModificationException.class);
+    } finally {
+      RaftReplicatedDatabase.TEST_PRE_DISPATCH_HOOK = null;
+    }
+
+    assertOnEveryNode(schema -> {
+      assertThat(schema.existsType(made)).isFalse();
+      assertThat(schema.existsType(dropped)).isTrue();
+    }, file -> assertThat(file.getJSONObject("types").has(made)).isFalse());
+    for (int i = 0; i < getServerCount(); i++)
+      assertThat(getServerDatabase(i, getDatabaseName()).countType(dropped, false)).isOne();
+  }
+
+  /** Fork issue #864: the rows of a COMMIT that got no answer arrive in their table on every node. */
+  @Test
+  void theRowsOfACommitWithoutAnAnswerFindTheirTable() throws Exception {
+    final Database leader = leader();
+    final String made = uniqueName("unanswered");
+    leader.command("postgresql", "BEGIN").close();
+    leader.command("postgresql", "CREATE TABLE " + made + " (id integer)").close();
+    leader.command("postgresql", "INSERT INTO " + made + " VALUES (1)").close();
+    final AtomicBoolean fired = new AtomicBoolean();
+    RaftGroupCommitter.TEST_FORCE_DISPATCHED_TIMEOUT = entry ->
+        RaftLogEntryCodec.decode(ByteString.copyFrom(entry)).type() == RaftLogEntryType.TX_ENTRY && fired.compareAndSet(false, true);
+    try {
+      leader.command("postgresql", "COMMIT").close();
+    } catch (final RuntimeException e) {
+      // the entry can also have been applied before the wait was given up: the commit then completes
+      assertThat(CauseChain.contains(e, ReplicationDispatchedTimeoutException.class)).isTrue();
+    } finally {
+      RaftGroupCommitter.TEST_FORCE_DISPATCHED_TIMEOUT = null;
+    }
+    assertThat(fired).isTrue();
+    leader.command("postgresql", "SELECT 1").close();
+
+    Awaitility.await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> {
+      for (int i = 0; i < getServerCount(); i++)
+        assertThat(getServerDatabase(i, getDatabaseName()).countType(made, false)).isOne();
+    });
   }
 
   private Database leader() {

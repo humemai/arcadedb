@@ -95,6 +95,7 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Consumer;
+import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
@@ -178,6 +179,8 @@ public final class TableSource implements RelationSource {
   private final RowCounter     rowsRead;
   /** Where a parallel scan of this table is closed with its statement, {@code null} for a source that always reads sequentially. */
   private final TableScans     scans;
+  /** Gives a lookup that is known only when the table is read, {@code null} for none. */
+  private final LaterLookup    later;
   /** Whether {@link #open()} already chose how to read: only its first read may start workers, not one for each outer row. */
   private boolean              openedBefore;
   /** The columns of each join whose keys the last read tested, for the tests. */
@@ -189,14 +192,16 @@ public final class TableSource implements RelationSource {
 
   /** @param rowsRead counts the records that this source and those made from it read into rows */
   TableSource(final Database database, final Table table, final String relation, final boolean only, final RowCounter rowsRead) {
-    this(database, table, relation, only, Access.SCAN, null, null, null, null, null, null, null, rowsRead, null);
+    this(database, table, relation, only, Access.SCAN, null, null, null, null, null, null, null, rowsRead, null, null);
   }
 
   private TableSource(final Database database, final Table table, final String relation, final boolean only, final Access access,
       final Column keyColumn, final Evaluable key, final int[] readColumns, final Evaluable scanFilter, final int[] filterColumns,
-      final List<Column> prefix, final IndexRange range, final RowCounter rowsRead, final TableScans scans) {
+      final List<Column> prefix, final IndexRange range, final RowCounter rowsRead, final TableScans scans,
+      final LaterLookup later) {
     this.rowsRead = rowsRead;
     this.scans = scans;
+    this.later = later;
     this.prefix = prefix;
     this.range = range;
     this.database = database;
@@ -261,7 +266,8 @@ public final class TableSource implements RelationSource {
    * column (fork issue #85). Only a scan is changed; the planner calls it when it knows every position its expressions read.
    */
   public TableSource withReadColumns(final BitSet columns) {
-    return new TableSource(database, table, relation, only, access, keyColumn, key, columns.stream().toArray(), null, null, prefix, range, rowsRead, scans);
+    return new TableSource(database, table, relation, only, access, keyColumn, key, columns.stream().toArray(), null, null,
+        prefix, range, rowsRead, scans, later);
   }
 
   /**
@@ -271,7 +277,7 @@ public final class TableSource implements RelationSource {
    */
   public TableSource withScanFilter(final Evaluable condition, final BitSet conditionColumns, final BitSet columns) {
     return new TableSource(database, table, relation, only, access, keyColumn, key, columns.stream().toArray(), condition,
-        conditionColumns.stream().toArray(), prefix, range, rowsRead, scans);
+        conditionColumns.stream().toArray(), prefix, range, rowsRead, scans, later);
   }
 
   /** {@link #withScanFilter(Evaluable, BitSet, BitSet)} for the columns that the rows of this source hold already. */
@@ -291,13 +297,14 @@ public final class TableSource implements RelationSource {
     for (int i = 0; i < catalogColumns.size(); i++)
       if (names.contains(catalogColumns.get(i).name().toLowerCase(Locale.ROOT)))
         columns.set(i);
-    return new TableSource(database, table, relation, only, access, keyColumn, key, columns.stream().toArray(), null, null, prefix, range, rowsRead, scans);
+    return new TableSource(database, table, relation, only, access, keyColumn, key, columns.stream().toArray(), null, null,
+        prefix, range, rowsRead, scans, later);
   }
 
   /** The same source, whose first scan may read in parallel: {@code statementScans} closes it when the statement ends. */
   TableSource withScans(final TableScans statementScans) {
     return new TableSource(database, table, relation, only, access, keyColumn, key, readColumns, scanFilter, filterColumns, prefix, range,
-        rowsRead, statementScans);
+        rowsRead, statementScans, later);
   }
 
   /** The condition the scan applies, or {@code null} (for the tests). */
@@ -395,7 +402,7 @@ public final class TableSource implements RelationSource {
   }
 
   /** The columns that an index lookup finds its rows by. */
-  List<Column> keyColumns() {
+  public List<Column> keyColumns() {
     return prefix != null ? prefix : List.of(keyColumn);
   }
 
@@ -409,7 +416,7 @@ public final class TableSource implements RelationSource {
 
   /** The same table read through the index on the property of {@code column}, for the rows where it equals {@code key}. */
   public TableSource withIndexLookup(final Column column, final Evaluable key) {
-    return new TableSource(database, table, relation, only, Access.INDEX, column, key, readColumns, null, null, null, null, rowsRead, scans);
+    return new TableSource(database, table, relation, only, Access.INDEX, column, key, readColumns, null, null, null, null, rowsRead, scans, null);
   }
 
   /**
@@ -417,7 +424,28 @@ public final class TableSource implements RelationSource {
    * rows where they equal the values {@code key} gives as an array, in the order of the columns (fork issue #682).
    */
   public TableSource withIndexPrefixLookup(final List<Column> columns, final Evaluable key) {
-    return new TableSource(database, table, relation, only, Access.INDEX, columns.get(0), key, readColumns, null, null, columns, null, rowsRead, scans);
+    return new TableSource(database, table, relation, only, Access.INDEX, columns.get(0), key, readColumns, null, null, columns, null, rowsRead, scans, null);
+  }
+
+  /** This lookup by the first columns of an index, for the rows that have a value of {@code next} in its range: the column after them. */
+  TableSource withKeyRange(final IndexRange next) {
+    return new TableSource(database, table, relation, only, access, keyColumn, key, readColumns, null, null, prefix, next, rowsRead, scans, null);
+  }
+
+  /** Whether this lookup reads a range of the column after its keys. */
+  boolean hasKeyRange() {
+    return access == Access.INDEX && range != null;
+  }
+
+  /**
+   * The values that this lookup by equalities has, one for each of {@link #keyColumns}, computed when they are asked for;
+   * {@code null} when this is no lookup of one key in an index, or when it reads a range too: a lookup by the keys alone can find
+   * far more rows than this source does.
+   */
+  public Evaluable keyValues() {
+    if (access != Access.INDEX || range != null || key instanceof Evaluable.Constant constant && constant.value() instanceof List<?>)
+      return null;
+    return prefix != null ? key : new Evaluable.Node(key.type(), row -> new Object[] { key.eval(row) });
   }
 
   /**
@@ -444,7 +472,21 @@ public final class TableSource implements RelationSource {
    * issue #686). It stays a scan for the planner: a join may still read the table by a key instead.
    */
   TableSource withRange(final IndexRange range) {
-    return new TableSource(database, table, relation, only, access, keyColumn, key, readColumns, scanFilter, filterColumns, prefix, range, rowsRead, scans);
+    return new TableSource(database, table, relation, only, access, keyColumn, key, readColumns, scanFilter, filterColumns,
+        prefix, range, rowsRead, scans, later);
+  }
+
+  /** The same source, which is read by {@code later} instead when that has a lookup (fork issue #856). For the planner it stays what it is. */
+  TableSource withLater(final LaterLookup later) {
+    return new TableSource(database, table, relation, only, access, keyColumn, key, readColumns, scanFilter, filterColumns, prefix, range,
+        rowsRead, scans, later);
+  }
+
+  /** What is read: this source, or the lookup that the values of a subquery gave, for the same columns and with the same condition. */
+  private TableSource decided() {
+    final TableSource lookup = later == null ? null : later.get();
+    return lookup == null ? this : new TableSource(database, table, relation, only, lookup.access, lookup.keyColumn, lookup.key, readColumns,
+        scanFilter, filterColumns, lookup.prefix, lookup.range, rowsRead, scans, null);
   }
 
   /** The whole range of a column that a scan can narrow, or {@code null}: the column has an index of its own and a type with ranges. */
@@ -452,9 +494,15 @@ public final class TableSource implements RelationSource {
     if (access != Access.SCAN || column.kind() != Column.Kind.PROPERTY || column.property() == null
         || !only && !table.subTables().isEmpty() || table.documentType() instanceof TimeSeriesType)
       return null;
+    return rangeIndex(column) != null ? allOf(column) : null;
+  }
+
+  /** All values of a column whose type has ranges, {@code null} for any other column. */
+  IndexRange allOf(final Column column) {
+    if (column.kind() != Column.Kind.PROPERTY || column.property() == null)
+      return null;
     final Property property = table.documentType().getPropertyIfExists(column.property());
-    return property != null && IndexRange.has(property.getType()) && rangeIndex(column) != null
-        ? IndexRange.all(column, property.getType()) : null;
+    return property != null && IndexRange.has(property.getType()) ? IndexRange.all(column, property.getType()) : null;
   }
 
   private TypeIndex rangeIndex(final Column column) {
@@ -719,16 +767,18 @@ public final class TableSource implements RelationSource {
       return -1;
     final Object[] single = prefix != null ? null : singleKey(type);
     long rows = 0;
+    final StatementGuard guard = StatementGuard.current();
     try {
       for (final Object[] indexKeys : prefix != null ? prefixKeys(type) : single == null ? List.<Object[]>of() : List.<Object[]>of(single)) {
         if (rows >= cap)
           break;
+        guard.tick();
         // both reads stop at the cap: the first is streamed, the second takes it as its limit
-        try (final IndexCursor cursor = prefix != null ? index.rangeForQuery(true, indexKeys, true, indexKeys, true)
-            : index.get(indexKeys, cap)) {
+        try (final IndexCursor cursor = prefix != null
+            ? index.rangeForQuery(true, bound(indexKeys, true), true, bound(indexKeys, false), true) : index.get(indexKeys, cap)) {
           while (rows < cap && cursor.hasNext()) {
-            cursor.next();
-            ++rows;
+            if (cursor.next() != null)
+              ++rows;
           }
         }
       }
@@ -759,9 +809,10 @@ public final class TableSource implements RelationSource {
       if (candidate.getType() != Schema.INDEX_TYPE.LSM_TREE)
         continue;
       final List<String> names = candidate.getPropertyNames();
-      boolean starts = names.size() >= prefix.size();
+      boolean starts = names.size() >= prefix.size() + (range == null ? 0 : 1);
       for (int i = 0; starts && i < prefix.size(); i++)
         starts = names.get(i).equals(prefix.get(i).property());
+      starts = starts && (range == null || names.get(prefix.size()).equals(range.column().property()));
       if (starts && candidate.prefixReachesEveryRecord(prefix.size()) && (index == null || names.size() < index.getPropertyNames().size()))
         index = candidate;
     }
@@ -806,6 +857,9 @@ public final class TableSource implements RelationSource {
     if (keys.isEmpty())
       return Collections.emptyIterator();
     // the entries and their records are read from one commit, as in readByIndex
+    if (range != null)
+      return range.isEmpty() ? Collections.emptyIterator()
+          : documents(ConsistentKeyLookup.betweenForQuery(database, index, bound(keys.get(0), true), bound(keys.get(0), false)));
     if (keys.size() == 1)
       return documents(ConsistentKeyLookup.prefixForQuery(database, index, keys.get(0)));
     // a whole key of a unique index is found at once, without a cursor over a range
@@ -825,16 +879,24 @@ public final class TableSource implements RelationSource {
     return documents(once);
   }
 
+  /** The first or the last key of the entries that start with {@code keys} and are in the range of the lookup, if it has one. */
+  private Object[] bound(final Object[] keys, final boolean low) {
+    if (range == null)
+      return keys;
+    final Object[] bound = Arrays.copyOf(keys, keys.length + 1);
+    bound[keys.length] = range.bound(low);
+    return bound;
+  }
+
   /**
    * The entries of more keys than are read from one commit, {@code null} when the index changed meanwhile: a row whose key changes from
    * one of them to another would be missed. The table is then read, as another pass over many keys would likely meet a change again.
    */
   private List<Identifiable> entriesOfMany(final TypeIndex index, final List<Object[]> keys, final boolean whole) {
     final PageManager pages = ((DatabaseInternal) database).getPageManager();
-    // a commit shows its pages one after the other: the state is of no use while one of them does
-    final long before = pages.awaitPublicationEnd(ConsistentKeyLookup.PUBLICATION_WAIT_NANOS);
-    final long[] state = index.getReadState();
-    if (state == null || (before & 1) != 0 || pages.getPublicationSequence() != before)
+    final long[] state = stateBetweenCommits(() -> pages.awaitPublicationEnd(ConsistentKeyLookup.PUBLICATION_WAIT_NANOS),
+        pages::getPublicationSequence, index::getReadState);
+    if (state == null)
       return null;
     final List<Identifiable> found = new ArrayList<>();
     for (final Object[] indexKeys : keys) {
@@ -844,6 +906,26 @@ public final class TableSource implements RelationSource {
     return Arrays.equals(state, index.getReadState()) ? found : null;
   }
 
+  /**
+   * The state of an index while no commit shows its pages, which it does one after the other. No key was read yet, so a commit that comes
+   * in between costs another look and not a scan (fork issue #862). {@code null} when commits leave no such moment in
+   * {@link ConsistentKeyLookup#MAX_ATTEMPTS} looks, or when the index has no state.
+   *
+   * @param awaitEnd waits for the end of a commit and answers the publication sequence, which is odd while there still is one
+   */
+  static long[] stateBetweenCommits(final LongSupplier awaitEnd, final LongSupplier sequence, final Supplier<long[]> readState) {
+    for (int attempt = 0; attempt < ConsistentKeyLookup.MAX_ATTEMPTS; attempt++) {
+      StatementGuard.current().tick();
+      final long before = awaitEnd.getAsLong();
+      if ((before & 1) != 0)
+        continue;
+      final long[] state = readState.get();
+      if (state == null || sequence.getAsLong() == before)
+        return state;
+    }
+    return null;
+  }
+
   /** The entries of a cursor, which is read to its end and closed: the index counts an open cursor as a reader of its pages. */
   private static List<Identifiable> entries(final IndexCursor cursor) {
     final List<Identifiable> found = new ArrayList<>();
@@ -851,7 +933,9 @@ public final class TableSource implements RelationSource {
     try (cursor) {
       while (cursor.hasNext()) {
         guard.tick();
-        found.add(cursor.next());
+        final Identifiable entry = cursor.next();
+        if (entry != null)
+          found.add(entry);
       }
     }
     return found;
@@ -897,7 +981,7 @@ public final class TableSource implements RelationSource {
 
   /** The same table read as one record, the one whose id is {@code key}. */
   public TableSource withIdLookup(final Column column, final Evaluable key) {
-    return new TableSource(database, table, relation, only, Access.ID, column, key, readColumns, null, null, null, null, rowsRead, scans);
+    return new TableSource(database, table, relation, only, Access.ID, column, key, readColumns, null, null, null, null, rowsRead, scans, null);
   }
 
   /**
@@ -924,7 +1008,7 @@ public final class TableSource implements RelationSource {
 
   @Override
   public String describe() {
-    return prefix != null ? prefixLine().get() : range != null ? range.line(table.name(), relation) : describe(database, table, relation, only, access, keyColumn);
+    return planLines().get().get(0);
   }
 
   @Override
@@ -934,12 +1018,21 @@ public final class TableSource implements RelationSource {
     final String as = relation;
     final Supplier<String> line = prefix != null ? prefixLine()
         : narrowed != null ? () -> narrowed.line(name, as) : line(access, keyColumn);
-    return () -> List.of(line.get());
+    // in the same line, which a join replaces when it reads the table by its key
+    final String other = later == null ? "" : later.line();
+    return () -> List.of(line.get() + other);
   }
 
   /** The plan line of this lookup by several columns or for several keys. */
   private Supplier<String> prefixLine() {
     final Supplier<String> line = lookupLine(prefix);
+    if (range != null) {
+      final String ranged = range.column().name();
+      return () -> {
+        final String of = line.get();
+        return of.substring(0, of.length() - 1) + ", " + ranged + " in a range)";
+      };
+    }
     if (!(key instanceof Evaluable.Constant constant) || !(constant.value() instanceof List<?> keys))
       return line;
     final int count = keys.size();
@@ -1007,6 +1100,12 @@ public final class TableSource implements RelationSource {
     testedKeys = partners == null ? List.of() : partners.keys.stream().map(JoinKeys::slots).toList();
     if (scanFilter != null && scanFilter.isNeverTrue())
       return RowSteps.leftOf(steps);
+    final TableSource decided = decided();
+    if (decided != this) {
+      // a join drops the rows without a partner itself
+      testedKeys = List.of();
+      return decided.open((Partners) null, steps);
+    }
     Iterator<Document> records = null;
     RowSteps left = steps;
     if (mayScanInParallel()) {
@@ -1055,8 +1154,27 @@ public final class TableSource implements RelationSource {
 
   /** Whether this read is a first scan of the records of a type, by a statement that can close the workers. */
   private boolean mayScanInParallel() {
-    return scans != null && !openedBefore && access == Access.SCAN && !(table.documentType() instanceof TimeSeriesType)
+    return !openedBefore && access == Access.SCAN && canScanInParallel();
+  }
+
+  private boolean canScanInParallel() {
+    return scans != null && !(table.documentType() instanceof TimeSeriesType)
         && !(table.kind() == Table.Kind.EDGE && table.edgeScan() == Table.EdgeScan.VERTEX_WALK);
+  }
+
+  /**
+   * Whether this path is a scan of the whole table that, planned now, workers would read: a lookup of keys costs more against such a scan.
+   * A range of the table, and a table with read listeners, may be read by one thread.
+   */
+  boolean readByWorkers() {
+    return access == Access.SCAN && range == null && canScanInParallel() && !hasAnyReadListeners() && workers() > 1;
+  }
+
+  private boolean hasAnyReadListeners() {
+    for (final Bucket bucket : table.documentType().getBuckets(!only))
+      if (hasReadListeners(bucket))
+        return true;
+    return false;
   }
 
   /**
@@ -1234,12 +1352,7 @@ public final class TableSource implements RelationSource {
 
   /** Whether a scan of the table has more than one thread. */
   public boolean hasWorkers() {
-    if (!mayScanInParallel())
-      return false;
-    for (final Bucket bucket : table.documentType().getBuckets(!only))
-      if (hasReadListeners(bucket))
-        return false;
-    return workers() > 1;
+    return mayScanInParallel() && !hasAnyReadListeners() && workers() > 1;
   }
 
   /** The records of the sample of {@link #sampledShare}: a condition that keeps 1 in 100 is seen some 20 times. */
@@ -1736,6 +1849,9 @@ public final class TableSource implements RelationSource {
   }
 
   private Iterator<Document> records(final boolean kept) {
+    final TableSource decided = decided();
+    if (decided != this)
+      return decided.records(kept);
     return StatementGuard.over(switch (access) {
       case ID -> readById();
       case INDEX -> readByIndex(kept);
@@ -2017,6 +2133,16 @@ public final class TableSource implements RelationSource {
       private Document         next;
 
       private boolean advance() {
+        try {
+          return walkOn();
+        } catch (final SecurityException e) {
+          // the engine refuses a read of the vertices, whose table the statement need not mention: the refusal names the table of
+          // the statement, as PostgreSQL does (fork issue #870). Without the engine's as its cause, whose text a surface would repeat
+          throw new SecurityException("permission denied for table " + table.name());
+        }
+      }
+
+      private boolean walkOn() {
         while (true) {
           if (edges.hasNext()) {
             final Edge edge = edges.next();

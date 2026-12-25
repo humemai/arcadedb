@@ -293,6 +293,33 @@ public final class RelationScope implements ExpressionCompiler.Scope {
     }
   }
 
+  /** The precedence of {@link #column}, without recording a read. */
+  @Override
+  public Object columnIdentity(final Expression.ColumnRef reference) {
+    if (outer != null && reference.qualifier().isEmpty() && find(reference.column()) == Found.UNLISTED && outer.shows(reference.column()))
+      return outer.columnIdentity(reference);
+    try {
+      final int position = position(reference);
+      // a merged column of USING that is read in another type than its side has is not that side
+      if (reference.qualifier().isEmpty() && outputs != null && output(reference.column()).type() != fields.get(position).type())
+        return new Identity(this, -1 - position);
+      return new Identity(this, position);
+    } catch (final PostgreSQLReferenceException notHere) {
+      if (!(reference.qualifier().isEmpty() ? "42703" : "42P01").equals(notHere.getSqlState()))
+        return null;
+      final Expression.ColumnRef value = scalarNamed(reference);
+      if (value != null && (outer == null || !outer.shows(reference.column())))
+        return columnIdentity(value);
+      return outer == null ? null : outer.columnIdentity(reference);
+    } catch (final PostgreSQLEvaluationException | PostgreSQLCatalogException notAColumn) {
+      return null;
+    }
+  }
+
+  /** A column of the rows of one scope. */
+  private record Identity(RelationScope scope, int position) {
+  }
+
   /**
    * The value that a name stands for when it is the name of a function in {@code FROM} that returns one value, as the column of that
    * value, which PostgreSQL reads there instead of a row (fork issue #852); {@code null} for any other name.
@@ -397,7 +424,7 @@ public final class RelationScope implements ExpressionCompiler.Scope {
   }
 
   /** The type of a column with its modifier, as {@link TypeModifiers#of(Expression, RelationScope)} gives it for any expression. */
-  String modifiedType(final Expression.ColumnRef reference) {
+  TypeModifiers modifiedType(final Expression.ColumnRef reference) {
     if (reference.qualifier().isEmpty() && outputs != null && showsHere(reference.column()))
       return output(reference.column()).modified();
     final RelationSource.Field field = fieldOf(reference);
@@ -405,8 +432,8 @@ public final class RelationScope implements ExpressionCompiler.Scope {
   }
 
   /** {@link #modifiedType} of the columns that {@link #expand} gives for {@code *}, which names a merged column by one of its sides. */
-  List<String> modifiedTypes(final SelectItem.Star star, final List<Expression.ColumnRef> expanded) {
-    final List<String> types = new ArrayList<>(expanded.size());
+  List<TypeModifiers> modifiedTypes(final SelectItem.Star star, final List<Expression.ColumnRef> expanded) {
+    final List<TypeModifiers> types = new ArrayList<>(expanded.size());
     if (star.qualifier().isEmpty() && outputs != null) {
       for (final RelationSource.Output output : outputs)
         if (!fields.get(output.index()).hidden())
@@ -423,10 +450,14 @@ public final class RelationScope implements ExpressionCompiler.Scope {
       return null;
     final Name relation = reference.qualifier().isEmpty() ? null : reference.qualifier().get(reference.qualifier().size() - 1);
     final List<RelationSource.Field> found = new ArrayList<>(1);
-    for (final RelationSource.Field field : fields)
-      if ((same(reference.column(), field.name(), 0) || same(reference.column(), field.name(), 1))
-          && (relation == null || sameRelation(relation, field.relation())))
-        found.add(field);
+    // as resolve reads a name: the column of exactly that name, and only without one a column of another case
+    for (int pass = 0; pass < 2 && found.isEmpty(); pass++) {
+      for (final RelationSource.Field field : fields)
+        if (same(reference.column(), field.name(), pass) && (relation == null || sameRelation(relation, field.relation())))
+          found.add(field);
+      if (reference.column().quoted())
+        break;
+    }
     if (found.size() > 1)
       // a column that the catalog does not list gives way to a column that it lists
       found.removeIf(field -> !field.listed());
@@ -437,14 +468,24 @@ public final class RelationScope implements ExpressionCompiler.Scope {
     return field.relation().isEmpty() ? field.name() : field.relation() + "." + field.name();
   }
 
-  private Evaluable own(final Expression.ColumnRef reference) {
+  /** The position in the rows of the column of this query that a reference reads. */
+  private int position(final Expression.ColumnRef reference) {
+    final Name relation = relationOf(reference);
+    return relation == null && outputs != null ? output(reference.column()).index() : resolve(relation, reference.column());
+  }
+
+  /** The relation that a reference names, {@code null} for an unqualified one. */
+  private Name relationOf(final Expression.ColumnRef reference) {
     final List<Name> qualifier = reference.qualifier();
-    Name relation = null;
     if (qualifier.size() == 2) {
       requireSchema(qualifier.get(0));
-      relation = qualifier.get(1);
-    } else if (qualifier.size() == 1)
-      relation = qualifier.get(0);
+      return qualifier.get(1);
+    }
+    return qualifier.size() == 1 ? qualifier.get(0) : null;
+  }
+
+  private Evaluable own(final Expression.ColumnRef reference) {
+    final Name relation = relationOf(reference);
     if (relation == null && outputs != null) {
       final RelationSource.Output output = output(reference.column());
       final RelationSource.Field source = fields.get(output.index());

@@ -37,7 +37,8 @@ public record AlterTableStatement(SourcePosition position, List<Name> table, boo
 
   /** One change of a table. */
   public sealed interface Action
-      permits AddColumn, AddConstraint, DropColumn, DropConstraint, RenameColumn, RenameConstraint, RenameTable, SetDefault, SetNotNull, SetType {
+      permits AddColumn, AddConstraint, DropColumn, DropConstraint, RenameColumn, RenameConstraint, RenameTable, SetDefault, SetNotNull, SetType,
+      AddIdentity {
   }
 
   /** {@code RENAME TO name}, which is a statement of its own: the only action of one. */
@@ -78,6 +79,13 @@ public record AlterTableStatement(SourcePosition position, List<Name> table, boo
 
   /** {@code ALTER [COLUMN] c SET NOT NULL}, or {@code DROP NOT NULL}. */
   public record SetNotNull(Name column, boolean notNull) implements Action {
+  }
+
+  /**
+   * {@code ALTER [COLUMN] c ADD GENERATED { ALWAYS | BY DEFAULT } AS IDENTITY}, with the name after {@code SEQUENCE NAME}, empty
+   * without one (fork issue #848).
+   */
+  public record AddIdentity(Name column, boolean always, List<Name> sequence) implements Action {
   }
 
   public AlterTableStatement(final SourcePosition position, final List<Name> table, final boolean ifExists,

@@ -20,6 +20,7 @@ package com.arcadedb.database;
 
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.NeedRetryException;
+import com.arcadedb.query.postgresql.eval.PostgreSQLSerializationException;
 
 import java.util.HashSet;
 import java.util.Set;
@@ -72,9 +73,18 @@ public final class TransactionRetryPolicy {
     return new TransactionRetryPolicy(false);
   }
 
+  /**
+   * The failure that decides about a retry: the conflict itself when a statement of the {@code postgresql} language met it and
+   * reports it as its own (fork issue #751), {@code e} otherwise.
+   */
+  public static Throwable conflictOf(final Throwable e) {
+    return e instanceof PostgreSQLSerializationException statement ? statement.getConflict() : e;
+  }
+
   /** Whether {@code e} belongs to the family a transaction retry loop retries. */
   public static boolean isRetryable(final Throwable e) {
-    return e instanceof NeedRetryException || e instanceof DuplicatedKeyException;
+    final Throwable conflict = conflictOf(e);
+    return conflict instanceof NeedRetryException || conflict instanceof DuplicatedKeyException;
   }
 
   /**
@@ -83,9 +93,10 @@ public final class TransactionRetryPolicy {
    * is retried unless an earlier failure of the loop was already a retry on the very same index and key.
    */
   public boolean mayRetry(final Throwable e) {
-    if (e instanceof NeedRetryException retryable)
+    final Throwable conflict = conflictOf(e);
+    if (conflict instanceof NeedRetryException retryable)
       return !onThisNode || retryable.isRetryableOnThisNode();
-    if (e instanceof final DuplicatedKeyException duplicate) {
+    if (conflict instanceof final DuplicatedKeyException duplicate) {
       if (retriedDuplicates == null)
         retriedDuplicates = new HashSet<>();
       return retriedDuplicates.add(duplicate.getIndexName() + '|' + duplicate.getKeys());

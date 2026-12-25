@@ -20,6 +20,7 @@ package com.arcadedb.query.postgresql.plan;
 
 import com.arcadedb.query.postgresql.catalog.Column;
 import com.arcadedb.query.postgresql.catalog.Table;
+import com.arcadedb.query.postgresql.catalog.TableDefinition;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.serializer.json.JSONObject;
 
@@ -63,12 +64,23 @@ public final class NotNullConstraints {
       final String property = column.property();
       final boolean own = property == null || type == null || type.existsProperty(property);
       // an inherited column has the constraint of the table that declares it, under the name that table gave it
-      final DocumentType declared = own ? type : declaringType(type, property);
+      final DocumentType declared = own ? type : TableDefinition.declaringType(type, property);
       final String declaring = own ? table.name() : declared.getName();
       final String given = declared != null ? givenName(declared, column.name()) : null;
       out.add(new NotNull(given != null ? given : declaring + "_" + column.name() + "_not_null", column.name(), declaring, own,
           own ? 0 : inheritedCount(type, property)));
     }
+    return out;
+  }
+
+  /** The names of the {@code NOT NULL} constraints that the type declares. */
+  static List<String> declaredNames(final DocumentType type) {
+    final List<String> out = new ArrayList<>();
+    for (final String property : type.getPropertyNames())
+      if (type.getPropertyIfExists(property).isNotNull()) {
+        final String given = givenName(type, property);
+        out.add(given != null ? given : type.getName() + "_" + property + "_not_null");
+      }
     return out;
   }
 
@@ -94,16 +106,5 @@ public final class NotNullConstraints {
       if (parent.getPolymorphicPropertyIfExists(property) != null)
         ++count;
     return Math.max(count, 1);
-  }
-
-  /** The nearest type, depth first, that declares the property; the type itself when none does. */
-  private static DocumentType declaringType(final DocumentType type, final String property) {
-    for (final DocumentType parent : type.getSuperTypes()) {
-      if (parent.existsProperty(property))
-        return parent;
-      if (parent.getPolymorphicPropertyIfExists(property) != null)
-        return declaringType(parent, property);
-    }
-    return type;
   }
 }

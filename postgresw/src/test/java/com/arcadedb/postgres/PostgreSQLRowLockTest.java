@@ -1,0 +1,402 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.postgres;
+
+import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.database.Database;
+import com.arcadedb.query.postgresql.AdvisoryLocks;
+import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
+import com.arcadedb.serializer.json.JSONArray;
+import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.server.security.ServerSecurity;
+import org.junit.jupiter.api.Test;
+
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/**
+ * {@code SELECT ... FOR UPDATE} of the {@code postgresql} language (fork issue #854): the lock lasts until the transaction ends, a
+ * plain {@code UPDATE} and {@code DELETE} wait for it, and what waited reads the committed row. The answers are those of
+ * PostgreSQL 18. No assertion depends on how long a statement waits: whether it waits at all is asked with {@code lock_timeout}.
+ */
+class PostgreSQLRowLockTest extends PostgresWireProtocolTestBase {
+  private static final String LOCK = "SELECT n FROM t WHERE id = 1 FOR UPDATE";
+
+  @Override
+  public void setTestConfiguration() {
+    super.setTestConfiguration();
+    GlobalConfiguration.POSTGRES_LANGUAGES.setValue("sqlscript,cypher,opencypher,postgresql");
+  }
+
+  @Override
+  protected void populateDatabase() {
+  }
+
+  @Test
+  void otherSessionsCannotLockOrWriteALockedRow() throws Exception {
+    try (final Connection a = open(); final Connection b = open()) {
+      table(a);
+      run(a, "BEGIN");
+      assertThat(run(a, LOCK)).isEqualTo("1");
+      run(b, "SET lock_timeout = '200ms'");
+      assertThat(run(b, LOCK)).isEqualTo("55P03");
+      assertThat(run(b, "UPDATE t SET n = 5 WHERE id = 1")).isEqualTo("55P03");
+      assertThat(run(b, "DELETE FROM t WHERE id = 1")).isEqualTo("55P03");
+      assertThat(run(b, "UPDATE t SET n = 5 WHERE id = 2")).as("another row of the page").isEqualTo("ok");
+      assertThat(run(b, "SELECT n FROM t WHERE id = 1")).as("a read takes no lock").isEqualTo("1");
+      run(a, "COMMIT");
+      assertThat(run(b, LOCK)).isEqualTo("1");
+    }
+  }
+
+  @Test
+  void whatWaitedReadsTheCommittedRowOnAPageItHadWrittenTo() throws Exception {
+    final ExecutorService thread = Executors.newSingleThreadExecutor();
+    try (final Connection a = open(); final Connection b = open()) {
+      table(a);
+      run(b, "BEGIN");
+      run(b, "UPDATE t SET n = 5 WHERE id = 2");
+      // an insert is on its page at once, so from here on this session reads the page as it is now: enough of them for every bucket
+      assertThat(run(b, "INSERT INTO t SELECT i, i FROM generate_series(101, 164) AS i")).isEqualTo("ok");
+      run(a, "BEGIN");
+      run(a, LOCK);
+      final Future<String> waiting = thread.submit(() -> run(b, LOCK));
+      run(a, "UPDATE t SET n = 11 WHERE id = 1");
+      run(a, "COMMIT");
+      assertThat(waiting.get(60, TimeUnit.SECONDS)).isEqualTo("11");
+      assertThat(run(b, "UPDATE t SET n = n + 1 WHERE id = 1")).isEqualTo("ok");
+      assertThat(run(b, "COMMIT")).isEqualTo("ok");
+      assertThat(run(a, "SELECT n FROM t WHERE id < 4 ORDER BY id")).isEqualTo("12,5,1");
+      assertThat(run(a, "SELECT count(*) FROM t")).isEqualTo("67");
+    } finally {
+      thread.shutdownNow();
+    }
+  }
+
+  @Test
+  void anAbortedBlockLetsItsLocksGo() throws Exception {
+    try (final Connection a = open(); final Connection b = open()) {
+      table(a);
+      run(a, "BEGIN");
+      run(a, LOCK);
+      assertThat(run(a, "SELECT 1 / 0")).isEqualTo("22012");
+      run(b, "SET lock_timeout = '200ms'");
+      assertThat(run(b, LOCK)).isEqualTo("1");
+    }
+  }
+
+  /** More sessions than query slots: a waiting statement gives its slot back, or the holder could not go on. */
+  @Test
+  void noAdditionIsLostAndNoneFails() throws Exception {
+    final int before = GlobalConfiguration.QUERY_MAX_CONCURRENT.getValueAsInteger();
+    GlobalConfiguration.QUERY_MAX_CONCURRENT.setValue(2);
+    final ExecutorService threads = Executors.newFixedThreadPool(8);
+    try (final Connection setup = open()) {
+      table(setup);
+      final List<Future<?>> sessions = new ArrayList<>();
+      for (int s = 0; s < 8; s++)
+        sessions.add(threads.submit(() -> {
+          try (final Connection c = open()) {
+            for (int i = 0; i < 10; i++) {
+              assertThat(run(c, "BEGIN")).isEqualTo("ok");
+              final int n = Integer.parseInt(run(c, LOCK));
+              assertThat(run(c, "UPDATE t SET n = " + (n + 1) + " WHERE id = 1")).isEqualTo("ok");
+              assertThat(run(c, "COMMIT")).isEqualTo("ok");
+            }
+          }
+          return null;
+        }));
+      for (final Future<?> session : sessions)
+        session.get(120, TimeUnit.SECONDS);
+      assertThat(run(setup, "SELECT n FROM t WHERE id = 1")).isEqualTo("81");
+    } finally {
+      threads.shutdownNow();
+      GlobalConfiguration.QUERY_MAX_CONCURRENT.setValue(before);
+    }
+  }
+
+  /** The queue of jobs: every worker takes the first job that no other one has, and no job is done twice or left. */
+  @Test
+  void manyWorkersTakeEachJobOnce() throws Exception {
+    final int workers = 8;
+    final int jobs = 80;
+    final ExecutorService threads = Executors.newFixedThreadPool(workers);
+    try (final Connection setup = open()) {
+      run(setup, "CREATE TABLE job (id int PRIMARY KEY, state text, taken int)");
+      run(setup, "INSERT INTO job SELECT i, 'new', 0 FROM generate_series(1, " + jobs + ") AS i");
+      final List<Future<List<String>>> sessions = new ArrayList<>();
+      for (int w = 0; w < workers; w++)
+        sessions.add(threads.submit(() -> {
+          final List<String> done = new ArrayList<>();
+          try (final Connection c = open()) {
+            // a skipped row is not waited for, so nothing here waits
+            run(c, "SET lock_timeout = '1ms'");
+            while (true) {
+              assertThat(run(c, "BEGIN")).isEqualTo("ok");
+              final String id = run(c, "SELECT id FROM job WHERE state = 'new' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED");
+              if (!id.isEmpty()) {
+                assertThat(run(c, "UPDATE job SET state = 'done', taken = taken + 1 WHERE id = " + id)).as("job " + id).isEqualTo("ok");
+                done.add(id);
+              }
+              assertThat(run(c, "COMMIT")).isEqualTo("ok");
+              if (id.isEmpty())
+                return done;
+            }
+          }
+        }));
+      final List<String> done = new ArrayList<>();
+      for (final Future<List<String>> session : sessions)
+        done.addAll(session.get(120, TimeUnit.SECONDS));
+      assertThat(done).hasSize(jobs).doesNotHaveDuplicates();
+      assertThat(run(setup, "SELECT count(*) FROM job WHERE state = 'done' AND taken = 1")).isEqualTo("" + jobs);
+    } finally {
+      threads.shutdownNow();
+    }
+  }
+
+  @Test
+  void aRowThatIsLockedForItsKeyCanBeChangedButNotItsKey() throws Exception {
+    try (final Connection a = open(); final Connection b = open()) {
+      table(a);
+      run(b, "SET lock_timeout = '200ms'");
+      run(a, "BEGIN");
+      assertThat(run(a, "SELECT n FROM t WHERE id = 1 FOR KEY SHARE")).isEqualTo("1");
+      assertThat(run(b, "UPDATE t SET n = 5 WHERE id = 1")).isEqualTo("ok");
+      assertThat(run(b, "UPDATE t SET id = 9 WHERE id = 1")).isEqualTo("55P03");
+      assertThat(run(b, "DELETE FROM t WHERE id = 1")).isEqualTo("55P03");
+      assertThat(run(b, "SELECT n FROM t WHERE id = 1 FOR UPDATE NOWAIT")).isEqualTo("55P03");
+      assertThat(run(b, "SELECT n FROM t WHERE id = 1 FOR SHARE NOWAIT")).isEqualTo("5");
+      run(a, "UPDATE t SET n = 2 WHERE id = 2");
+      assertThat(run(a, "COMMIT")).as("the change of the row is no conflict").isEqualTo("ok");
+    }
+  }
+
+  /** More rows are held than the query is asked for at first, and the rows that OFFSET leaves out are locked too, as in PostgreSQL. */
+  @Test
+  void limitCountsTheRowsThatAreFree() throws Exception {
+    try (final Connection a = open(); final Connection b = open(); final Connection c = open()) {
+      table(a);
+      run(a, "INSERT INTO t SELECT i, 1 FROM generate_series(4, 100) AS i");
+      run(a, "BEGIN");
+      run(a, "SELECT id FROM t WHERE id <= 90 FOR UPDATE");
+      run(b, "BEGIN");
+      assertThat(run(b, "SELECT id FROM t ORDER BY id LIMIT 2 OFFSET 1 FOR UPDATE SKIP LOCKED")).isEqualTo("92,93");
+      assertThat(run(c, "SELECT id FROM t ORDER BY id LIMIT 3 FOR UPDATE SKIP LOCKED")).isEqualTo("94,95,96");
+      assertThat(run(c, "SELECT id FROM t WHERE id > 88 ORDER BY id OFFSET 5 FOR UPDATE SKIP LOCKED")).isEqualTo("99,100");
+      assertThat(run(c, "SELECT count(*) FROM (SELECT 1) AS x")).isEqualTo("1");
+      assertThat(run(c, "SELECT id FROM t WHERE id < 90 LIMIT 5 FOR UPDATE SKIP LOCKED")).isEmpty();
+      assertThat(run(c, "SELECT id FROM t LIMIT 0 FOR UPDATE SKIP LOCKED")).isEmpty();
+    }
+  }
+
+  @Test
+  void whatWaitedLooksForItsRowsAgain() throws Exception {
+    final ExecutorService thread = Executors.newSingleThreadExecutor();
+    try (final Connection a = open(); final Connection b = open()) {
+      table(a);
+      run(a, "UPDATE t SET n = id");
+      // the first row leaves the condition, the order, and the table while the other session waits for it, or before it asks
+      for (final String[] change : new String[][] { //
+          { "UPDATE t SET n = 100 WHERE id = 1", "SELECT id FROM t ORDER BY n LIMIT 1 FOR UPDATE", "2" }, //
+          { "UPDATE t SET n = 102 WHERE id = 2", "SELECT id FROM t WHERE n < 50 FOR UPDATE", "3" }, //
+          { "DELETE FROM t WHERE id = 3", "SELECT id FROM t WHERE id = 3 FOR UPDATE", "" }, //
+          { "UPDATE t SET n = 1 WHERE id = 1", "UPDATE t SET n = n + 1 WHERE n = 100 RETURNING id", "" }, //
+          { "UPDATE t SET n = 3 WHERE id = 2", "DELETE FROM t WHERE n = 102 RETURNING id", "" } }) {
+        run(a, "BEGIN");
+        run(a, "SELECT id FROM t ORDER BY id FOR UPDATE");
+        final Future<String> waiting = thread.submit(() -> run(b, change[1]));
+        assertThat(run(a, change[0])).isEqualTo("ok");
+        assertThat(run(a, "COMMIT")).isEqualTo("ok");
+        assertThat(waiting.get(60, TimeUnit.SECONDS)).as(change[1]).isEqualTo(change[2]);
+      }
+      assertThat(run(a, "SELECT id FROM t ORDER BY id")).isEqualTo("1,2");
+    } finally {
+      thread.shutdownNow();
+    }
+  }
+
+  @Test
+  void aWriterThatTakesNoLockMakesTheCommitFail() throws Exception {
+    try (final Connection a = open(); final Connection b = open()) {
+      table(a);
+      run(a, "BEGIN");
+      assertThat(run(a, LOCK)).isEqualTo("1");
+      assertThat(run(b, "{sql}UPDATE t SET n = 9 WHERE id = 1")).isEqualTo("ok");
+      run(a, "UPDATE t SET n = 2 WHERE id = 1");
+      assertThat(run(a, "COMMIT")).isEqualTo("40001");
+      assertThat(run(a, "SELECT n FROM t WHERE id = 1")).isEqualTo("9");
+    }
+  }
+
+  @Test
+  void twoSessionsThatWaitForEachOtherAreADeadlock() throws Exception {
+    final ExecutorService thread = Executors.newSingleThreadExecutor();
+    try (final Connection a = open(); final Connection b = open()) {
+      table(a);
+      // only so that a lock that is not taken fails the test and does not hang it: the deadlock is found long before
+      run(a, "SET lock_timeout = '60s'");
+      run(b, "SET lock_timeout = '60s'");
+      run(a, "BEGIN");
+      run(b, "BEGIN");
+      run(a, "SELECT n FROM t WHERE id = 1 FOR UPDATE");
+      run(b, "UPDATE t SET n = 5 WHERE id = 2");
+      final Future<String> first = thread.submit(() -> run(a, "SELECT n FROM t WHERE id = 2 FOR UPDATE"));
+      final String second = run(b, "SELECT n FROM t WHERE id = 1 FOR UPDATE");
+      // one of them fails and lets its locks go, so the other goes on: b had written nothing that was committed
+      assertThat(List.of(first.get(120, TimeUnit.SECONDS), second)).containsExactlyInAnyOrder("40P01", "1");
+      run(a, "ROLLBACK");
+      run(b, "ROLLBACK");
+    } finally {
+      thread.shutdownNow();
+    }
+  }
+
+  /** Past the limit a write takes no lock, so it does not wait for the session that holds one: that session's commit fails. */
+  @Test
+  void aBulkWriteGoesOnPastTheLimit() throws Exception {
+    try (final Connection a = open(); final Connection b = open()) {
+      run(a, "CREATE TABLE bulk (id int PRIMARY KEY, n int)");
+      run(a, "INSERT INTO bulk SELECT i, 0 FROM generate_series(1, " + (AdvisoryLocks.MAX_ROW_LOCKS + 1) + ") AS i");
+      final String last = "WHERE id = " + (AdvisoryLocks.MAX_ROW_LOCKS + 1);
+      run(b, "BEGIN");
+      assertThat(run(b, "SELECT n FROM bulk " + last + " FOR UPDATE")).isEqualTo("0");
+
+      run(a, "SET lock_timeout = '200ms'");
+      run(a, "BEGIN");
+      assertThat(run(a, "UPDATE bulk SET n = 1 WHERE id <= " + AdvisoryLocks.MAX_ROW_LOCKS)).isEqualTo("ok");
+      assertThat(run(a, "UPDATE bulk SET n = 1 " + last)).isEqualTo("ok");
+      assertThat(run(a, "COMMIT")).isEqualTo("ok");
+
+      assertThat(run(b, "UPDATE bulk SET n = 5 " + last)).isEqualTo("ok");
+      assertThat(run(b, "COMMIT")).isEqualTo("40001");
+      assertThat(run(b, "SELECT n FROM bulk " + last)).isEqualTo("1");
+
+      assertThat(run(b, "SELECT id FROM bulk FOR UPDATE")).isEqualTo("53200");
+      assertThat(run(a, "UPDATE bulk SET n = 2 " + last)).as("the statement that failed holds no lock").isEqualTo("ok");
+    }
+  }
+
+  @Test
+  void theColumnsAreDescribedWithoutALock() throws Exception {
+    try (final Connection a = open(); final Connection b = open()) {
+      table(a);
+      run(a, "BEGIN");
+      run(b, "SET lock_timeout = '200ms'");
+      try (final PreparedStatement lock = a.prepareStatement("SELECT n, id FROM t WHERE id = ? FOR UPDATE")) {
+        assertThat(lock.getMetaData().getColumnCount()).isEqualTo(2);
+        assertThat(lock.getParameterMetaData().getParameterCount()).isEqualTo(1);
+        assertThat(run(b, LOCK)).isEqualTo("1");
+        for (int id = 1; id <= 2; id++) {
+          lock.setInt(1, id);
+          try (final ResultSet rows = lock.executeQuery()) {
+            assertThat(rows.next()).isTrue();
+            assertThat(rows.getInt("id")).isEqualTo(id);
+          }
+        }
+      }
+      assertThat(run(b, LOCK)).isEqualTo("55P03");
+      run(a, "ROLLBACK");
+    }
+  }
+
+  /** A lock makes the writers wait, so a user who may only read the table takes none. */
+  @Test
+  void aLockTakesTheRightToWrite() throws Exception {
+    final ServerSecurity security = getServer(0).getSecurity();
+    security.saveGroup(getDatabaseName(), "readers854", new JSONObject().put("access", new JSONArray()).put("resultSetLimit", -1)
+        .put("readTimeout", -1).put("types", new JSONObject().put("*", new JSONObject().put("access", new JSONArray().put("readRecord")))));
+    security.createUser(new JSONObject().put("name", "reader854").put("password", security.encodePassword("readerPassword854"))
+        .put("databases", new JSONObject().put(getDatabaseName(), new JSONArray().put("readers854"))));
+    try (final Connection a = open()) {
+      table(a);
+      try (final Connection reader = DriverManager.getConnection(getServerPostgresJdbcUrl() + "?options=-c%20arcadedb.language%3Dpostgresql",
+          "reader854", "readerPassword854")) {
+        run(reader, "BEGIN");
+        assertThat(run(reader, "SELECT n FROM t WHERE id = 1")).isEqualTo("1");
+        assertThat(run(reader, LOCK)).isEqualTo("42501");
+      }
+    } finally {
+      security.dropUser("reader854");
+      security.deleteGroup(getDatabaseName(), "readers854");
+    }
+  }
+
+  @Test
+  void whatCannotBeLockedIsRefused() throws Exception {
+    try (final Connection a = open()) {
+      table(a);
+      run(a, "CREATE VIEW v AS SELECT id FROM t");
+      for (final String statement : List.of("SELECT 1 FOR UPDATE", "SELECT x.id FROM t AS x, t AS y FOR UPDATE", "SELECT id FROM v FOR UPDATE",
+          "SELECT x.id FROM t AS x JOIN t AS y ON x.id = y.id FOR UPDATE", "SELECT id FROM (SELECT id FROM t FOR UPDATE) AS s",
+          "SELECT id FROM (SELECT id FROM t) AS s FOR UPDATE", "WITH s AS (SELECT 1) SELECT id FROM t FOR UPDATE",
+          "SELECT oid FROM pg_catalog.pg_class FOR UPDATE", "SELECT i FROM generate_series(1, 2) AS i FOR UPDATE",
+          "SELECT id FROM t FOR UPDATE OF t", "SELECT x.id FROM t AS x, t AS y FOR SHARE SKIP LOCKED",
+          "INSERT INTO t SELECT id + 10 FROM t FOR UPDATE", "CREATE TABLE c AS SELECT id FROM t FOR UPDATE",
+          "DECLARE c CURSOR WITH HOLD FOR SELECT id FROM t FOR UPDATE"))
+        assertThat(run(a, statement)).as(statement).isEqualTo("0A000");
+    }
+    try (final Connection a = open()) {
+      run(a, "BEGIN READ ONLY");
+      assertThat(run(a, LOCK)).as("in a read-only transaction").isEqualTo("25006");
+    }
+    // the lock table belongs to the connections of the protocol
+    final Database database = getServerDatabase(0, getDatabaseName());
+    assertThatThrownBy(() -> database.query("postgresql", LOCK)).isInstanceOf(PostgreSQLFeatureNotSupportedException.class)
+        .hasMessageContaining("only a connection over the PostgreSQL protocol has");
+  }
+
+  private static void table(final Connection c) {
+    assertThat(run(c, "CREATE TABLE t (id int PRIMARY KEY, n int)")).isEqualTo("ok");
+    assertThat(run(c, "INSERT INTO t VALUES (1, 1), (2, 1), (3, 1)")).isEqualTo("ok");
+  }
+
+  private Connection open() throws SQLException {
+    return DriverManager.getConnection(getServerPostgresJdbcUrl() + "?options=-c%20arcadedb.language%3Dpostgresql", "root",
+        DEFAULT_PASSWORD_FOR_TESTS);
+  }
+
+  /** The first column of the rows, {@code ok}, or the SQLSTATE. */
+  private static String run(final Connection c, final String sql) {
+    try (final Statement statement = c.createStatement()) {
+      if (!statement.execute(sql))
+        return "ok";
+      final List<String> values = new ArrayList<>();
+      try (final ResultSet rows = statement.getResultSet()) {
+        while (rows.next())
+          values.add(rows.getString(1));
+      }
+      return String.join(",", values);
+    } catch (final SQLException e) {
+      return e.getSQLState();
+    }
+  }
+}

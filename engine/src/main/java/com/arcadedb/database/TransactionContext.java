@@ -4238,6 +4238,45 @@ public class TransactionContext implements Transaction {
     return slotRebaseByPage.containsKey(key);
   }
 
+  /**
+   * Brings the transaction's image of the page of {@code rid}, a record this transaction locked and did not write, up to the
+   * committed page, with the transaction's own writes to it kept (fork issue #854). Under {@code READ_COMMITTED} the image is as
+   * old as the first write to the page, so a record another transaction changed meanwhile would be read as it was.
+   *
+   * @throws ConcurrentModificationException when the transaction reads a snapshot, or its writes to the page cannot be replayed
+   */
+  public void refreshPage(final LocalBucket bucket, final RID rid) {
+    final PageId pageId = new PageId(database, bucket.getFileId(), (int) (rid.getPosition() / bucket.getMaxRecordsInPage()));
+    final MutablePage own = modifiedPages.get(pageId);
+    final boolean written = own != null && own.getModifiedRange()[1] > 0;
+    if (own == null || isolationLevel == Database.TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ
+        || written && !(hasReplayableSlotWrites(pageId) && own.isFullyCoveredBy(MutablePage.COVERAGE_SLOT_MERGE)))
+      throw new ConcurrentModificationException("Record " + rid + " was changed by a concurrent transaction. Please retry the operation");
+    try {
+      final MutablePage current;
+      if (written)
+        current = rebaseSlots(own);
+      else {
+        modifiedPages.remove(pageId);
+        current = getPageToModify(pageId, bucket.getPageSize(), false);
+      }
+      // the updates that wait for the commit are not on the page yet: each has to start from the record it was computed from
+      if (updatedRecords != null)
+        for (final Record queued : updatedRecords.values())
+          if (queued.getIdentity().getBucketId() == rid.getBucketId()
+              && queued.getIdentity().getPosition() / bucket.getMaxRecordsInPage() == pageId.getPageNumber())
+            checkRecordIsStillTheOneRead(bucket, queued.getIdentity(), current, queued);
+    } catch (final IOException e) {
+      setRollbackOnly("a page could not be read again");
+      throw new TransactionException("Error on reading page " + pageId + " again", e);
+    } catch (final ConcurrentModificationException e) {
+      setRollbackOnly("a page of the transaction could not be brought up to date");
+      throw e;
+    }
+    if (statement != null)
+      statement.markUnrestorable("a page of the transaction was read again");
+  }
+
   private boolean isRebasableSlotPage(final MutablePage page) {
     // #5596: same coverage proof as the edge-append merge - the page is re-derived from the tracked slot writes
     // alone, so any byte written outside a slot-merge declaration disqualifies it.
@@ -5372,7 +5411,7 @@ public class TransactionContext implements Transaction {
         for (final CommitCheck check : commitChecks.values()) {
           if (!isLeader)
             // as for the foreign keys: the check is only safe where the commits are ordered
-            throw new TransactionException(check.replicaRefusal());
+            throw check.replicaRefusal();
           check.filesToLock(checkedFiles);
         }
       } catch (final RuntimeException e) {

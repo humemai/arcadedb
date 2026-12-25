@@ -21,8 +21,10 @@ package com.arcadedb.query.postgresql.plan;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.exception.AlreadyExistsException;
+import com.arcadedb.log.LogManager;
 import com.arcadedb.query.postgresql.PostgreSQLAmbiguousIdentifierException;
 import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
+import com.arcadedb.query.postgresql.PostgreSQLQueryEngine;
 import com.arcadedb.query.postgresql.PostgreSQLUndefinedTableException;
 import com.arcadedb.query.postgresql.ast.AlterSequenceStatement;
 import com.arcadedb.query.postgresql.ast.CreateSequenceStatement;
@@ -46,6 +48,8 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.logging.Level;
 
 /**
  * {@code CREATE SEQUENCE}, {@code ALTER SEQUENCE} and {@code DROP SEQUENCE} (fork issue #477): a sequence of its own is a record of
@@ -65,7 +69,7 @@ public final class SequencePlan {
     this.catalog = catalog;
   }
 
-  /** Runs these, in order, to take back what the statement did. */
+  /** What takes the statement back, the last one first. Other sessions may have used the sequence since, which stays. */
   public List<Runnable> takeBack() {
     return takeBack;
   }
@@ -74,6 +78,8 @@ public final class SequencePlan {
     ((DatabaseInternal) database).checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
     final String name = nameOf(statement.name(), statement.position().toString());
     final Sequences.Named before = Sequences.named(database, name);
+    // not left out by IF NOT EXISTS: the drop may commit, and then there is no sequence
+    PostgreSQLQueryEngine.requireSequenceNameNotHeld(database, name);
     if (before != null || taken(statement.name().get(statement.name().size() - 1))) {
       if (statement.ifNotExists())
         return answer("CREATE SEQUENCE " + name + ": relation already exists, nothing to do");
@@ -148,13 +154,36 @@ public final class SequencePlan {
       return made[0] = altered(current, statement);
     });
     final boolean restarted = statement.rename() == null && statement.options().restart();
-    takeBack.add(() -> Sequences.update(database, before.key(), current -> {
-      // a value taken after the statement is never given again: only an untouched or restarted counter goes back
-      final boolean back = restarted || current.last() == made[0].last() && current.called() == made[0].called();
-      final Sequences.Named old = was[0];
-      return new Sequences.Named(old.key(), old.name(), old.type(), old.start(), old.increment(), old.minimum(), old.maximum(),
-          old.cycle(), back ? old.last() : current.last(), back ? old.called() : current.called());
-    }));
+    final Name written = statement.name().get(statement.name().size() - 1);
+    takeBack.add(() -> {
+      // another session has dropped it: there is nothing to put back
+      if (!Sequences.exists(database, before.key()))
+        return;
+      // only a rename gives the name back, and only while it is free
+      final boolean renamedBack = statement.rename() != null && isStillFree(written);
+      Sequences.update(database, before.key(), current -> {
+        final Sequences.Named old = was[0];
+        // a value taken after the statement is never given again (fork issue #897): only an untouched counter goes back, or a
+        // restarted one that has given no value the old one has still to give
+        final boolean back = restarted && !current.isPast(old)
+            || current.last() == made[0].last() && current.called() == made[0].called();
+        // each option goes back only while it is as the statement made it: what another session set since stays (fork issue #899)
+        final Sequences.Named mine = made[0];
+        final String type = restored(current.type(), mine.type(), old.type());
+        final long start = restored(current.start(), mine.start(), old.start());
+        final long minimum = restored(current.minimum(), mine.minimum(), old.minimum());
+        final long maximum = restored(current.maximum(), mine.maximum(), old.maximum());
+        // the type, the bounds, and the start have to fit together: where the ones that would go back do not fit what another session
+        // set, all four stay
+        final boolean fit = minimum < maximum && minimum <= start && start <= maximum && minimum >= Sequences.Named.lowest(type)
+            && maximum <= Sequences.Named.highest(type);
+        return new Sequences.Named(old.key(), renamedBack ? restored(current.name(), mine.name(), old.name()) : current.name(),
+            fit ? type : current.type(), fit ? start : current.start(),
+            restored(current.increment(), mine.increment(), old.increment()), fit ? minimum : current.minimum(),
+            fit ? maximum : current.maximum(), restored(current.cycle(), mine.cycle(), old.cycle()),
+            back ? old.last() : current.last(), back ? old.called() : current.called());
+      });
+    });
     return answer("ALTER SEQUENCE " + name);
   }
 
@@ -182,17 +211,45 @@ public final class SequencePlan {
     final Column column = columnOf(sequence);
     final String type = table.documentType().getName();
     final String property = column.property();
+    final Name written = statement.name().get(statement.name().size() - 1);
     // a serial column says the name in its default, an identity column beside it
     if (column.isSerial()) {
       setDefaultText(type, property, CreateTablePlan.nextvalOf(renamed));
-      takeBack.add(() -> setDefaultText(type, property, CreateTablePlan.nextvalOf(name)));
+      takeBack.add(() -> {
+        final TableDefinition now = TableDefinition.of(database.getSchema().getType(type));
+        if (CreateTablePlan.nextvalOf(renamed).equals(now.defaults().get(property)) && isStillFree(written))
+          setDefaultText(type, property, CreateTablePlan.nextvalOf(name));
+      });
     } else {
       final Property counted = database.getSchema().getType(type).getProperty(property);
       final Object before = counted.getCustomValue(Sequences.IDENTITY_NAME_KEY);
       counted.setCustomValue(Sequences.IDENTITY_NAME_KEY, renamed);
-      takeBack.add(() -> database.getSchema().getType(type).getProperty(property).setCustomValue(Sequences.IDENTITY_NAME_KEY, before));
+      takeBack.add(() -> {
+        final Property now = database.getSchema().getType(type).getProperty(property);
+        if (renamed.equals(now.getCustomValue(Sequences.IDENTITY_NAME_KEY)) && isStillFree(written))
+          now.setCustomValue(Sequences.IDENTITY_NAME_KEY, before);
+      });
     }
     return answer("ALTER SEQUENCE " + name);
+  }
+
+  /** What a rollback leaves: {@code old} while the value is still the one the statement made, else what it is now. */
+  private static <T> T restored(final T current, final T made, final T old) {
+    return Objects.equals(current, made) ? old : current;
+  }
+
+  /**
+   * Whether the name that the rollback of {@code RENAME TO} would give back is still free. Another session sees the rename at once and
+   * may have taken the name since: the sequence then keeps its new name, as two must not have one (fork issue #897).
+   */
+  private boolean isStillFree(final Name old) {
+    // a catalog of its own: that of the statement is older than the rename
+    if (Sequences.named(database, old.value()) == null && !new SequencePlan(database, RelationalCatalog.of(database)).taken(old))
+      return true;
+    LogManager.instance().log(this, Level.WARNING,
+        "A rolled back ALTER SEQUENCE ... RENAME TO does not give back the name %s, which is taken since: the sequence keeps its new one",
+        old.value());
+    return false;
   }
 
   /** Writes one default text into the definition as it is now: what another session changed beside it since stays. */
@@ -279,7 +336,23 @@ public final class SequencePlan {
 
   private void setOwned(final String type, final String property, final String before, final String key) {
     database.getSchema().getType(type).getProperty(property).setCustomValue(Sequences.OWNED_KEY, key);
-    takeBack.add(() -> database.getSchema().getType(type).getProperty(property).setCustomValue(Sequences.OWNED_KEY, before));
+    takeBack.add(() -> {
+      // another session has dropped the column or its table
+      if (!database.getSchema().existsType(type) || !database.getSchema().getType(type).existsProperty(property))
+        return;
+      final Property now = database.getSchema().getType(type).getProperty(property);
+      // neither over an owner set since, nor a second owner for a sequence that another column has by now
+      if (Objects.equals(now.getCustomValue(Sequences.OWNED_KEY), key) && (before == null || !isOwned(before)))
+        now.setCustomValue(Sequences.OWNED_KEY, before);
+    });
+  }
+
+  private boolean isOwned(final String key) {
+    for (final DocumentType type : database.getSchema().getTypes())
+      for (final Property property : type.getProperties())
+        if (key.equals(property.getCustomValue(Sequences.OWNED_KEY)))
+          return true;
+    return false;
   }
 
   /** What {@code ALTER SEQUENCE} makes of a sequence. */
@@ -352,6 +425,8 @@ public final class SequencePlan {
       final Sequences.Named found = Sequences.named(database, name);
       if (found == null)
         continue;
+      // ahead of the drop, so that the name is never free in between
+      PostgreSQLQueryEngine.holdSequenceName(database, name);
       disown(found.key());
       Sequences.remove(database, found.key());
       takeBack.add(() -> Sequences.put(database, found));
@@ -362,6 +437,9 @@ public final class SequencePlan {
 
   /** A table, a view or an index of this name is no sequence: {@code 42809}, also with {@code IF EXISTS} (fork issue #643). */
   private void notASequence(final Name written, final String name) {
+    // a sequence that an open transaction dropped is not there, though its name is taken
+    if (PostgreSQLQueryEngine.isSequenceNameHeld(database, written.value()))
+      return;
     final boolean relation;
     try {
       relation = catalog.findTable(CreateTablePlan.identifier(written)) != null || Views.find(database, written.value()) != null

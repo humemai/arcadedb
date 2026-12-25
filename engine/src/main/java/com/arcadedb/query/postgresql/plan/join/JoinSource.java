@@ -128,11 +128,14 @@ public final class JoinSource implements RelationSource {
    *                   end refers to (fork issue #213): the right row is read from that record, and {@code -1} for a lookup by the
    *                   value
    * @param columns the columns of an index that the lookup reads by its first properties (fork issue #682), {@code null} for the one {@code column}
-   * @param keys    the positions in the key list of the equalities that supply their values, in the order of {@code columns}
+   * @param keys    the positions in the key list of the equalities that supply their values, in the order of {@code columns}; a
+   *                   negative one, {@code -1 - i}, is the value {@code i} of {@code fixed}
+   * @param fixed   the values that the terms on the right table alone give some of the {@code columns}, {@code null} for none
    */
-  record IndexProbe(TableSource table, Column column, int key, Evaluable filter, int recordSlot, List<Column> columns, int[] keys) {
+  record IndexProbe(TableSource table, Column column, int key, Evaluable filter, int recordSlot, List<Column> columns, int[] keys,
+      Evaluable fixed) {
     IndexProbe(final TableSource table, final Column column, final int key, final Evaluable filter, final int recordSlot) {
-      this(table, column, key, filter, recordSlot, null, null);
+      this(table, column, key, filter, recordSlot, null, null, null);
     }
   }
 
@@ -712,6 +715,9 @@ public final class JoinSource implements RelationSource {
             : probe.table().withIndexLookup(probe.column(), value);
     final Iterator<Object[]> outer = left.open(wantedOf(wanted, true));
     return new Expanding() {
+      /** The values of {@link IndexProbe#fixed}, computed for the first left row that looks one up, as a scan would. */
+      private Object[] constants;
+
       @Override
       boolean produce(final ArrayDeque<Object[]> out) {
         if (!outer.hasNext())
@@ -722,7 +728,14 @@ public final class JoinSource implements RelationSource {
         Object lookupValue = key == null ? null : lookupKey.left().eval(l);
         if (lookupValue != null && prefix != null) {
           for (int i = 0; i < values.length && lookupValue != null; i++) {
-            lookupValue = keys.get(probe.keys()[i]).left().eval(l);
+            final int from = probe.keys()[i];
+            if (from >= 0)
+              lookupValue = keys.get(from).left().eval(l);
+            else {
+              if (constants == null)
+                constants = (Object[]) probe.fixed().eval(new Object[0]);
+              lookupValue = constants[-1 - from];
+            }
             values[i] = lookupValue;
           }
         }

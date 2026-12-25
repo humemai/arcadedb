@@ -226,7 +226,6 @@ class WriteStatementParserTest {
             "An index predicate in the target of ON CONFLICT is not supported", "a > 0" },
         new String[] { "INSERT INTO t VALUES (1) ON CONFLICT (a) DO UPDATE SET (a, b) = (SELECT 1, 2)", "A multiple-column assignment is not supported",
             "(a, b)" },
-        new String[] { "INSERT INTO t OVERRIDING SYSTEM VALUE VALUES (1)", "OVERRIDING is not supported", "OVERRIDING" },
         new String[] { "INSERT INTO t (a.b) VALUES (1)", "A field selection or a subscript is not supported", ".b" },
         new String[] { "UPDATE t SET (a, b) = (SELECT 1, 2)", "A multiple-column assignment is not supported", "(a, b)" },
         new String[] { "UPDATE t SET a = 1 WHERE CURRENT OF c", "WHERE CURRENT OF is not supported", "CURRENT" },

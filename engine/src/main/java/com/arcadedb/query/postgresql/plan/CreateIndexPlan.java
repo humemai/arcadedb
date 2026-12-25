@@ -24,6 +24,7 @@ import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
+import com.arcadedb.query.postgresql.PostgreSQLQueryEngine;
 import com.arcadedb.query.postgresql.StatementGuard;
 import com.arcadedb.query.postgresql.ast.CreateIndexStatement;
 import com.arcadedb.query.postgresql.ast.Name;
@@ -160,6 +161,8 @@ public final class CreateIndexPlan {
 
   private PostgreSQLResultSet create(final Table table, final Consumer<DocumentType> permitted) {
     final String given = statement.name() == null ? null : statement.name().value();
+    if (given != null)
+      PostgreSQLQueryEngine.requireSequenceNameNotHeld(database, given);
     if (given != null && AlterTablePlan.relationNamed(database, given)) {
       if (statement.ifNotExists())
         return answer("CREATE INDEX " + given + ": the relation exists, nothing to do");
@@ -183,6 +186,10 @@ public final class CreateIndexPlan {
         throw new PostgreSQLEvaluationException("42703", "column \"" + element.column().value() + "\" does not exist");
       if (names.contains(column.name()))
         throw unsupported("An index that names a column twice", element.position());
+      if (element.collation() != null && column.type() != ColumnType.TEXT && column.type() != ColumnType.VARCHAR
+          && column.type() != ColumnType.BPCHAR && column.type() != ColumnType.TEXT_ARRAY)
+        throw new PostgreSQLEvaluationException("42804",
+            "collations are not supported by type " + PgType.of(column.type()).displayName());
       columns.add(column);
       names.add(column.name());
     }

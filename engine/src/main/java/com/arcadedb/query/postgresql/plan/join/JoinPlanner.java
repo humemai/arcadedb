@@ -322,7 +322,7 @@ public final class JoinPlanner {
   }
 
   /** One column of a {@code USING} list: where it is among the outputs of each input, and the type and modifier of the merged column. */
-  private record Using(String name, int leftOutput, int rightOutput, PgType type, String typeName, String modified) {
+  private record Using(String name, int leftOutput, int rightOutput, PgType type, String typeName, TypeModifiers modified) {
   }
 
   private static final class JoinNode extends Node {
@@ -946,7 +946,10 @@ public final class JoinPlanner {
         sized[i] = new JoinOrder.Input(input.relations(), full, full);
       else if (reach.found() >= 0 || reach.named() > 0) {
         final boolean counted = reach.found() >= 0;
-        sized[i] = new JoinOrder.Input(input.relations(), Math.max(1L, counted ? reach.found() : Math.min(reach.named(), full)), full, counted);
+        // the rows are no more than the keys named, whichever condition the lookup is of
+        final long most = reach.named() > 0 ? Math.min(reach.named(), full) : full;
+        sized[i] = new JoinOrder.Input(input.relations(), Math.max(1L, counted ? Math.min(reach.found(), most) : most), full, counted,
+            counted ? Math.max(1L, reach.found()) : full);
         startsSmall = true;
       }
       readsLarge |= leaf != null && full >= SAMPLED_FROM;
@@ -987,10 +990,18 @@ public final class JoinPlanner {
       }
 
       @Override
-      public boolean mayScanInstead(final int input) {
-        // a scan of lightweight edges is itself a walk, from all vertices
-        return starts.get(input) && reaches.get(input).named() > SHORT_LIST && inputs.stream().noneMatch(other -> other instanceof Leaf leaf
+      public boolean mayScanInstead(final int input, final int first) {
+        // a scan of lightweight edges is itself a walk, from all vertices, so the edges of the first step have to be records; edges of
+        // further steps are walked or scanned as the order says (fork issue #878)
+        return starts.get(input) && reaches.get(input).named() > SHORT_LIST && !(inputs.get(first) instanceof Leaf leaf
             && leaf.table != null && leaf.table.table().edgeScan() == Table.EdgeScan.VERTEX_WALK);
+      }
+
+      @Override
+      public boolean scanMustReadFewer() {
+        // with lightweight edges further on, a walked edge that counts for ten chooses the scan where it reads more records
+        return inputs.stream().anyMatch(other -> other instanceof Leaf leaf && leaf.table != null
+            && leaf.table.table().edgeScan() == Table.EdgeScan.VERTEX_WALK);
       }
 
       @Override
@@ -1209,13 +1220,16 @@ public final class JoinPlanner {
   // ---- the bound start (fork issue #52) ----
 
   /**
-   * The term that binds the rows of a table to the rows of a key, or {@code null} when no term of {@code terms} does:
+   * The term that binds the rows of a table to the rows of a key, the one with the fewest keys, or {@code null} when no term of
+   * {@code terms} does:
    * {@code key = constant} (either side) or {@code key IN (constant, ...)}, where the key is a column that is alone a primary key
    * or a unique key of the table, and a constant is a literal, a parameter, a column of the outer row of a subquery (fork
    * issue #726), or an expression of them.
    */
   private Expression boundKey(final Leaf leaf, final List<Expression> terms) {
     final ExpressionCompiler compiler = compiler(leaf);
+    Expression fewest = null;
+    int keys = Integer.MAX_VALUE;
     for (final Expression term : terms) {
       boolean bound = false;
       if (term instanceof Expression.BinaryOp op && op.operator() == Expression.BinaryOperator.EQUAL)
@@ -1226,10 +1240,14 @@ public final class JoinPlanner {
         for (final Expression value : in.values())
           bound &= isConstant(value, compiler);
       }
-      if (bound)
-        return term;
+      final int named = term instanceof Expression.InList in ? in.values().size() : 1;
+      // the one that names the fewest keys: the others only drop rows of it (fork issue #878)
+      if (bound && named < keys) {
+        fewest = term;
+        keys = named;
+      }
     }
-    return null;
+    return fewest;
   }
 
   /** The text of the term that binds a start, for the plan line: without its outer parentheses, and cut at 80 characters. */
@@ -1361,7 +1379,7 @@ public final class JoinPlanner {
 
     final long leftRows = estimate(left);
     final long rightRows = estimate(right);
-    final JoinSupport support = support(join, candidates);
+    final JoinSupport found = support(join, candidates);
     final boolean inner = join.type == TableReference.JoinType.INNER;
     // an index nested loop and a walk read the right input for each left row: only a join that keeps no unmatched right row
     final boolean probesRight = join.type == TableReference.JoinType.INNER || join.type == TableReference.JoinType.LEFT;
@@ -1399,6 +1417,9 @@ public final class JoinPlanner {
         };
       walkShape |= traversalRule && probesRight && readsFarEnd(join, right, candidates);
     }
+    // support() knows an index of one column; a lookup by the first columns of an index is one too
+    final JoinSupport support = probe != null && !found.supported() ? new JoinSupport(JoinSupport.Kind.INDEX,
+        "the index of " + probe.table().table().name() + " that the join reads it by") : found;
     final Located followed = strategy == JoinSource.Strategy.INDEX_NESTED_LOOP ? edgeEnd(join, candidates.get(probe.key())) : null;
     // an end that refers to a key is followed only when the join reads the record the walk kept: a join on its value is a join
     final boolean farEnd = followed != null && start != null
@@ -1481,7 +1502,7 @@ public final class JoinPlanner {
         join.fields().size());
     final JoinSource source = new JoinSource(strategy, join.type, left, right, keys, residual, buildLeft, probe, traversal, capBytes,
         () -> header.get() + " [" + describe(support) + "]" + reason.get(), rightLines, support,
-        warns(join, support) ? warningOf(join, condition.get()) : null, estimated, hidden, merges,
+        warns(join, support) ? warningOf(join, condition.get(), strategy) : null, estimated, hidden, merges,
         keyMayChange ? null : parameters.temporaryFiles(), tried, tables.workers()).withOutputs(join.outputs())
         .withVolatile(matching.stream().anyMatch(term -> ReadTwice.callsVolatile(term.expression()))
             // a lookup or a walk tests the condition on the right side for each left row
@@ -1627,7 +1648,9 @@ public final class JoinPlanner {
    * without a pushed condition, which is then checked on every row the lookup returns), a key is a column of it that the
    * single-table plan can look up (a property with an index of its own, or {@code id}), the types of the key are two integers or
    * two strings, and the left input is not larger than the right table, or than an eighth of it for an inner join when
-   * several threads would scan a large one to its end.
+   * several threads would scan a large one to its end. A right input that its own terms already look up in an index is read for
+   * each left row too, when an index has the columns of that lookup and a join key ({@code s_w_id = 1 AND s_i_id = ol_i_id} on an
+   * index on {@code (s_w_id, s_i_id)}), and the left input is at most an eighth of the rows that the lookup finds.
    */
   private JoinSource.IndexProbe indexProbe(final JoinNode join, final RelationSource left, final RelationSource right,
       final List<Candidate> candidates, final long leftRows, final boolean startBound) {
@@ -1637,14 +1660,19 @@ public final class JoinPlanner {
       base = filteredRight.inner();
       filter = filteredRight.condition();
     }
-    if (!(base instanceof TableSource table) || table.access() != TableSource.Access.SCAN)
+    if (!(base instanceof TableSource table))
+      return null;
+    // the lookup that the terms of the right input alone give it: each probe has its columns, so it reads a part of what that reads
+    final Evaluable fixed = table.access() == TableSource.Access.INDEX && filter != null ? table.keyValues() : null;
+    if (table.access() != TableSource.Access.SCAN && fixed == null)
       return null;
     // A lookup reads one record at a random place: the threads that scan a large table read many in that time. A LIMIT may need only a
     // few lookups, and no table to be read to its end before the first row. An outer join would keep the large table in memory
     final long tableRows = Math.max(1L, tableRows(table));
     final boolean scansFast = join.type == TableReference.JoinType.INNER && tableRows >= SAMPLED_FROM && !tables.stopsEarly()
         && table.hasWorkers();
-    final boolean smaller = leftRows <= (scansFast ? tableRows / 8 : tableRows);
+    final long rightRows = fixed == null ? tableRows : estimate(table);
+    final boolean smaller = fixed != null ? leftRows <= rightRows / 8 : leftRows <= (scansFast ? tableRows / 8 : tableRows);
     final Map<String, Integer> keyOf = new java.util.LinkedHashMap<>();
     final Map<String, Column> columnOf = new java.util.HashMap<>();
     for (int i = 0; i < candidates.size(); i++) {
@@ -1654,7 +1682,7 @@ public final class JoinPlanner {
       final Column column = table.table().columns().get(slot.index());
       final Located end = edgeEnd(join, candidate);
       // an end that refers to a key (fork issue #213): the walk that produced the edge rows kept the record at that end
-      if (traversalRule && startBound && end != null && refersTo(end.column(), column, table.table())
+      if (fixed == null && traversalRule && startBound && end != null && refersTo(end.column(), column, table.table())
           && walkOf(left, end.table().relation()) != null) {
         final int endSlot = ((Evaluable.Slot) candidate.rawLeft()).index();
         final int recordSlot = endSlot - end.table().table().columns().indexOf(end.column()) + end.table().endRecordSlot(end.column());
@@ -1672,14 +1700,23 @@ public final class JoinPlanner {
           || (columnType.isText() && keyType.isText() && PgType.sameTextKeys(columnType, keyType));
       if (!fits)
         continue;
-      if (column.kind() == Column.Kind.IDENTITY && columnType.isString())
+      if (column.kind() == Column.Kind.IDENTITY && columnType.isString() && fixed == null)
         return new JoinSource.IndexProbe(table, column, i, filter, -1);
       if (column.kind() == Column.Kind.PROPERTY && column.property() != null && !keyOf.containsKey(column.property())) {
         keyOf.put(column.property(), i);
         columnOf.put(column.property(), column);
       }
     }
-    return widest(table, filter, keyOf, columnOf, leftRows <= tableRows / 8);
+    if (fixed == null)
+      return widest(table, filter, keyOf, columnOf, leftRows <= tableRows / 8);
+    final List<Column> looked = table.keyColumns();
+    for (int i = 0; i < looked.size(); i++)
+      // a join key on the same column would take the place of the value, and the probe would no longer read a part of the lookup
+      if (keyOf.put(looked.get(i).property(), -1 - i) != null)
+        return null;
+      else
+        columnOf.put(looked.get(i).property(), looked.get(i));
+    return widest(table, filter, keyOf, columnOf, leftRows <= rightRows / 8, fixed, looked);
   }
 
   /**
@@ -1690,6 +1727,15 @@ public final class JoinPlanner {
    */
   private static JoinSource.IndexProbe widest(final TableSource table, final Evaluable filter, final Map<String, Integer> keyOf,
       final Map<String, Column> columnOf, final boolean prefixes) {
+    return widest(table, filter, keyOf, columnOf, prefixes, null, List.of());
+  }
+
+  /**
+   * {@link #widest} where {@code fixed} gives the values of the columns {@code looked}, which have a negative position in
+   * {@code keyOf}: the index has all of them, and at least one column of a join key.
+   */
+  private static JoinSource.IndexProbe widest(final TableSource table, final Evaluable filter, final Map<String, Integer> keyOf,
+      final Map<String, Column> columnOf, final boolean prefixes, final Evaluable fixed, final List<Column> looked) {
     List<String> best = null;
     boolean bestUnique = false;
     int bestCovered = 0;
@@ -1700,6 +1746,12 @@ public final class JoinPlanner {
         covered++;
       if (covered == 0 || (covered < properties.size() && !prefixes))
         continue;
+      if (fixed != null) {
+        final List<String> read = properties.subList(0, covered);
+        if (!looked.stream().allMatch(column -> read.contains(column.property()))
+            || read.stream().allMatch(property -> keyOf.get(property) < 0))
+          continue;
+      }
       final boolean better = best == null || covered > bestCovered || (covered == bestCovered && (index.unique() != bestUnique
           ? index.unique() : properties.size() < best.size()
               || (properties.size() == best.size() && keyOf.get(properties.get(0)) < keyOf.get(best.get(0)))));
@@ -1719,7 +1771,11 @@ public final class JoinPlanner {
     }
     if (bestCovered == 1 && best.size() == 1)
       return new JoinSource.IndexProbe(table, columns.get(0), keys[0], filter, -1);
-    return new JoinSource.IndexProbe(table, columns.get(0), keys[0], filter, -1, List.copyOf(columns), keys);
+    // the first column that a join key gives the value of names the probe: in the plan, and for the walk rules
+    int named = 0;
+    while (keys[named] < 0)
+      named++;
+    return new JoinSource.IndexProbe(table, columns.get(named), keys[named], filter, -1, List.copyOf(columns), keys, fixed);
   }
 
   /**
@@ -1967,13 +2023,16 @@ public final class JoinPlanner {
    * the engine writes it to the log once per statement. When edge types with declared endpoints connect the two sides the
    * sentence names them, otherwise it says that none does and that a relationship may be missing.
    */
-  private String warningOf(final JoinNode join, final String condition) {
+  private String warningOf(final JoinNode join, final String condition, final JoinSource.Strategy strategy) {
     final Set<String> leftTables = join.left.tables();
     final Set<String> rightTables = join.right.tables();
     final String left = String.join(", ", leftTables);
     final String right = String.join(", ", rightTables);
     final StringBuilder text = new StringBuilder("The join of ").append(left).append(" and ").append(right).append(" on ")
-        .append(condition).append(" has no edge, LINK or index behind it, so every pair of rows is compared.");
+        .append(condition).append(" has no edge, LINK or index behind it, so ")
+        // only a join without an equality has nothing to find the matching rows by
+        .append(strategy == JoinSource.Strategy.NESTED_LOOP ? "every pair of rows is compared."
+            : "it reads the rows of both sides and matches them by a hash of the key.");
     final List<String> edges = connectingEdgeTypes(leftTables, rightTables);
     if (edges.isEmpty())
       text.append(" No edge type connects ").append(left).append(" and ").append(right)

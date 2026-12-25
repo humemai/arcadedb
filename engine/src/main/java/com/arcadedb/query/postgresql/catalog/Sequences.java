@@ -235,7 +235,9 @@ public final class Sequences {
   /**
    * {@code RESTART IDENTITY} of {@code TRUNCATE}, committed at once: the next value is the first one.
    *
-   * @return what gives the counter back the value it had, for a transaction that does not commit (fork issue #386)
+   * @return what gives the counter back the value it had, for a transaction that does not commit (fork issue #386). Other statements
+   * may have taken values since, in other sessions too: none of those is given again, so the counter stays where it is once it has
+   * given a value past the old one (fork issues #864 and #897)
    */
   public static Runnable restart(final Database database, final String key) {
     return restart(database, key, null);
@@ -248,7 +250,7 @@ public final class Sequences {
    * @throws PostgreSQLEvaluationException with SQLSTATE {@code 22023} when {@code from} is below 1 or above the largest of the column
    */
   public static Runnable restart(final Database database, final String key, final Long from) {
-    final Object[] before = new Object[2];
+    final Object[] before = new Object[3];
     committed(database, () -> {
       final MutableDocument counter = counter(database, key).modify();
       before[0] = counter.get(LAST);
@@ -261,12 +263,19 @@ public final class Sequences {
         if (next > maximum)
           throw new PostgreSQLEvaluationException("22023",
               "RESTART value (" + next + ") cannot be greater than MAXVALUE (" + maximum + ")");
+        before[2] = next - 1;
         counter.set(LAST, next - 1).save();
       } else
         counter.set(LAST, from == null ? counter.getLong("start") : from.longValue()).set("called", false).save();
     });
     return () -> committed(database, () -> {
-      final MutableDocument counter = counter(database, key).modify().set(LAST, before[0]);
+      final MutableDocument counter = counter(database, key).modify();
+      final long last = ((Number) before[0]).longValue();
+      // the counter of a column that is as the restart left it has given nothing, however high it was set
+      if (counter.getString(NAME) == null ? counter.getLong(LAST) > last && !counter.getLong(LAST).equals(before[2])
+          : Named.of(counter).isPast(last, Boolean.TRUE.equals(before[1])))
+        return;
+      counter.set(LAST, last);
       if (before[1] != null)
         counter.set("called", before[1]);
       counter.save();
@@ -359,6 +368,16 @@ public final class Sequences {
         case "integer" -> Integer.MAX_VALUE;
         default -> Long.MAX_VALUE;
       };
+    }
+
+    /** Whether the sequence has given a value that {@code old} has still to give. */
+    public boolean isPast(final Named old) {
+      return isPast(old.last(), old.called());
+    }
+
+    /** @param given whether {@code value} itself was given, and is not the next one */
+    boolean isPast(final long value, final boolean given) {
+      return called && (increment > 0 ? last > value : last < value) || called && !given && last == value;
     }
 
     static Named of(final Document document) {

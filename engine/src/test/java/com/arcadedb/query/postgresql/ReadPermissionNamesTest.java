@@ -155,6 +155,27 @@ class ReadPermissionNamesTest {
     softly.assertAll();
   }
 
+  /**
+   * A scan of lightweight edges walks the vertices at their sources, a table that the statement need not mention. A refusal there
+   * names the table of the statement, as PostgreSQL names a table that the user may not read (fork issue #870).
+   */
+  @Test
+  void aRefusedWalkForAScanOfLightweightEdgesNamesTheTableOfTheStatement() {
+    for (final String command : List.of("CREATE VERTEX TYPE SecretPeople", "CREATE VERTEX TYPE town", "CREATE EDGE TYPE lives LIGHTWEIGHT",
+        "ALTER TYPE lives CUSTOM source_table = 'SecretPeople'", "ALTER TYPE lives CUSTOM target_table = 'town'"))
+      database.command("sql", command).close();
+    database.transaction(() -> database.newVertex("SecretPeople").save().newEdge("lives", database.newVertex("town").save()));
+    bind();
+
+    final SoftAssertions softly = new SoftAssertions();
+    for (final String statement : List.of("SELECT count(*) FROM lives", "SELECT * FROM lives", "SELECT source_id FROM lives ORDER BY 1",
+        "SELECT count(*) FROM lives e JOIN town c ON e.target_id = c.rid",
+        "SELECT c.rid, e.source_id FROM town c JOIN lives e ON e.target_id = c.rid", "UPDATE lives SET target_id = target_id",
+        "DELETE FROM lives"))
+      softly.assertThat(answer(statement)).as(statement).isEqualTo("SecurityException: permission denied for table lives");
+    softly.assertAll();
+  }
+
   @Test
   void anInsertThatIsRightNeedsNoPermissionToRead() {
     bind();

@@ -20,6 +20,7 @@ package com.arcadedb.query.postgresql.plan;
 
 import com.arcadedb.query.postgresql.ast.Expression;
 import com.arcadedb.query.postgresql.ast.Name;
+import com.arcadedb.query.postgresql.ast.LockingSelectStatement;
 import com.arcadedb.query.postgresql.ast.SelectItem;
 import com.arcadedb.query.postgresql.ast.SelectStatement;
 import com.arcadedb.query.postgresql.ast.SetOperationStatement;
@@ -58,6 +59,7 @@ final class ColumnNames {
   private static boolean statement(final Statement statement, final Set<String> names) {
     return switch (statement) {
       case SelectStatement select -> select(select, names, true);
+      case LockingSelectStatement locking -> select(locking.query(), names, true);
       case SetOperationStatement set -> statement(set.left(), names) && statement(set.right(), names) && sorts(set.orderBy(), names)
           && expression(set.limit(), names) && expression(set.offset(), names);
       case WithStatement with -> with(with, names);

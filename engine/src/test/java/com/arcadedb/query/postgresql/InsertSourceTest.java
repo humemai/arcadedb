@@ -132,7 +132,6 @@ class InsertSourceTest {
     // PostgreSQL answers 42601: the write is not a query, and FROM takes queries
     check(softly, "SELECT * FROM (WITH w AS (SELECT 1) INSERT INTO t SELECT 1) x", "0A000");
     // outside the subset
-    check(softly, "INSERT INTO t OVERRIDING SYSTEM VALUE VALUES (1)", "0A000");
     check(softly, "INSERT INTO t TABLE u", "0A000");
     check(softly, "INSERT INTO t SELECT 1 UNION SELECT 2 FOR UPDATE", "0A000");
     check(softly, "WITH x AS (WITH y AS (SELECT 9 v) INSERT INTO u SELECT v FROM y RETURNING a) SELECT * FROM x", "0A000");

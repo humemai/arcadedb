@@ -57,6 +57,7 @@ public final class AstPrinter {
       case ExplainStatement explain -> "EXPLAIN " + print(explain.select());
       case ExplainWriteStatement explain -> "EXPLAIN " + print(explain.statement());
       case SelectStatement select -> print(select);
+      case LockingSelectStatement locking -> print(locking.query()) + " " + locking.clause();
       case SetOperationStatement setOperation -> print(setOperation);
       case WithStatement with -> print(with);
       case WithWriteStatement with -> printWith(with.ctes(), with.recursive()).append(' ').append(print(with.write())).toString();
@@ -138,6 +139,9 @@ public final class AstPrinter {
           + print(drop.name()) + (drop.cascade() ? " CASCADE" : "");
       case AlterTableStatement.SetDefault set -> "ALTER COLUMN " + print(set.column())
           + (set.value() == null ? " DROP DEFAULT" : " SET DEFAULT (" + print(set.value()) + ")");
+      case AlterTableStatement.AddIdentity add -> "ALTER COLUMN " + print(add.column()) + " ADD GENERATED "
+          + (add.always() ? "ALWAYS" : "BY DEFAULT") + " AS IDENTITY"
+          + (add.sequence().isEmpty() ? "" : " (SEQUENCE NAME " + dotted(add.sequence()) + ")");
       case AlterTableStatement.SetNotNull set -> "ALTER COLUMN " + print(set.column())
           + (set.notNull() ? " SET" : " DROP") + " NOT NULL";
     };
@@ -152,7 +156,8 @@ public final class AstPrinter {
     if (create.method() != null)
       text.append(" USING ").append(print(create.method()));
     text.append(create.elements().stream()
-        .map(element -> print(element.column()) + (element.operatorClass() == null ? "" : " " + print(element.operatorClass()))
+        .map(element -> print(element.column()) + (element.collation() == null ? "" : " " + element.collation().symbol())
+            + (element.operatorClass() == null ? "" : " " + print(element.operatorClass()))
             + (element.order() == CreateIndexStatement.Order.DEFAULT ? "" : " " + element.order().name()))
         .collect(Collectors.joining(", ", " (", ")")));
     if (!create.parameters().isEmpty())
@@ -210,6 +215,8 @@ public final class AstPrinter {
     final StringBuilder text = new StringBuilder("INSERT INTO ").append(print(insert.table()));
     if (!insert.columns().isEmpty())
       text.append(" (").append(insert.columns().stream().map(AstPrinter::print).collect(Collectors.joining(", "))).append(')');
+    if (insert.overriding() != InsertStatement.Overriding.NONE)
+      text.append(" OVERRIDING ").append(insert.overriding().name().replace('_', ' '));
     switch (insert.source()) {
     case InsertStatement.DefaultValues ignored -> text.append(" DEFAULT VALUES");
     case InsertStatement.Values values -> text.append(" VALUES ").append(values.rows().stream()
@@ -487,7 +494,8 @@ public final class AstPrinter {
         final String qualifier = column.qualifier().stream().map(AstPrinter::print).collect(Collectors.joining("."));
         yield (qualifier.isEmpty() ? "" : qualifier + ".") + print(column.column());
       }
-      case Expression.UnaryOp unary -> "(" + unary.operator().symbol() + " " + print(unary.operand()) + ")";
+      case Expression.UnaryOp unary -> "(" + (unary.operator().isCollation() ? print(unary.operand()) + " " + unary.operator().symbol()
+          : unary.operator().symbol() + " " + print(unary.operand())) + ")";
       case Expression.BinaryOp binary ->
           "(" + print(binary.left()) + " " + binary.operator().symbol() + " " + print(binary.right()) + ")";
       case Expression.Subscript subscript -> print(subscript.base()) + "[" + (subscript.slice() ?

@@ -648,7 +648,8 @@ public class PostgresNetworkExecutor extends Thread {
       // session settings end theirs, and the finally below releases what is left when the connection ends
       // A wait ends when the session's lock_timeout or the statement's timeout passes (fork issue #422)
       advisoryLocks = PostgresAdvisoryLocks.of(server.getServerName(), databaseName)
-          .newSession(sessionSettings::lockTimeoutMillis, () -> CommandTimeoutOverride.effectiveTimeout((DatabaseInternal) database));
+          .newSession(sessionSettings::lockTimeoutMillis, () -> CommandTimeoutOverride.effectiveTimeout((DatabaseInternal) database),
+              () -> server.getHA() != null ? server.getHA().getLeaderForRefusal() : null);
       AdvisoryLocks.set(advisoryLocks);
       sessionSettings.onTransactionEnd(advisoryLocks::endTransaction);
 
@@ -4177,7 +4178,8 @@ public class PostgresNetworkExecutor extends Thread {
 
   /** The OIDs behind names, read from the catalog of this session when a value needs one. */
   private PostgresObjectIds objectIds() {
-    return new PostgresObjectIds(query -> prepareCatalogQuery(PostgresQueryLanguages.POSTGRESQL, query).rows());
+    return new PostgresObjectIds(query -> prepareCatalogQuery(PostgresQueryLanguages.POSTGRESQL, query).rows(),
+        () -> sessionSettings.forLanguage.searchPathLeavesOut(RelationalCatalog.SCHEMA, database.getName()));
   }
 
   /** The body of one DataRow: the number of columns, then each value in the format the client asked for. */
@@ -6500,7 +6502,9 @@ public class PostgresNetworkExecutor extends Thread {
   private String statementErrorMessage(final String action, final Exception error, final String language, final String statement) {
     final boolean syntax = error instanceof CommandParsingException;
     final String prefix = (syntax ? "Syntax error on " : "Error on ") + action + " query: ";
-    if (server.isProductionMode() && ErrorConcealment.isCompileRefusal(error, compiledTextOf(language, statement)))
+    // an error of the postgresql language is shown in every mode already, worded as PostgreSQL words it (see clientMessage)
+    if (server.isProductionMode() && PostgreSQLErrors.sqlState(error) == null
+        && ErrorConcealment.isCompileRefusal(error, compiledTextOf(language, statement)))
       return prefix + ErrorConcealment.describe(ErrorConcealment.reasonOf(error));
     if (!syntax)
       return clientMessage(prefix + error.getMessage(), error);
@@ -6958,12 +6962,21 @@ public class PostgresNetworkExecutor extends Thread {
    * nothing has stays digits, 0 is {@code -}, and a name is refused when nothing has it, as the input function of the type does.
    */
   private ObjectText objectText(final PostgresType type, final String sent, final PostgresObjectIds objectIds) {
+    // a relation is printed with its schema when the search_path of the session leaves that out (fork issue #926)
+    boolean leftOut = false;
+    if (type == PostgresType.REGCLASS) {
+      applySessionToLanguage(PostgresQueryLanguages.POSTGRESQL);
+      leftOut = SessionSettings.searchPathLeavesOut(RelationalCatalog.SCHEMA, database.getName());
+    }
     if (!sent.isEmpty() && sent.chars().allMatch(c -> c >= '0' && c <= '9')) {
       if (!PostgresObjectIds.isNumber(sent) || Long.parseLong(sent) > 0xFFFF_FFFFL)
         throw new PostgreSQLEvaluationException("22003", "value \"" + sent + "\" is out of range for type oid");
-      return new ObjectText(objectIds.name(type, Long.parseLong(sent)), type.typeName);
+      final long oid = Long.parseLong(sent);
+      final String name = objectIds.name(type, oid);
+      return new ObjectText(leftOut && objectIds.isRelation(oid) ? RelationalCatalog.SCHEMA + "." + name : name, type.typeName);
     }
-    if (objectIds.prints(type, sent))
+    // under such a path a bare name names nothing: only the cast of the language knows that
+    if ((!leftOut || "-".equals(sent)) && objectIds.prints(type, sent))
       return new ObjectText(sent, type.typeName);
     // any other spelling is read as a cast of the language reads it
     applySessionToLanguage(PostgresQueryLanguages.POSTGRESQL);
@@ -8020,7 +8033,7 @@ public class PostgresNetworkExecutor extends Thread {
   }
 
   /**
-   * Refuses a statement that can write inside a block that {@code BEGIN READ ONLY} opened, with PostgreSQL's SQLSTATE (fork
+   * Refuses a statement that can write, or that locks rows, inside a block that {@code BEGIN READ ONLY} opened, with PostgreSQL's SQLSTATE (fork
    * issue #236). The engine of the statement's language says whether it writes.
    *
    * @throws PostgresSessionSettings.SettingException {@code 25006} read_only_sql_transaction
@@ -8028,10 +8041,13 @@ public class PostgresNetworkExecutor extends Thread {
   private void checkReadOnlyBlock(final String language, final String text) {
     if (!sessionSettings.transactionReadOnly)
       return;
-    final QueryEngine.AnalyzedQuery analyzed = database.getQueryEngine(language).analyze(toEngineText(language, text));
-    if (!analyzed.isIdempotent() && !analyzed.isTransactionControl())
+    final QueryEngine engine = database.getQueryEngine(language);
+    final String engineText = toEngineText(language, text);
+    final QueryEngine.AnalyzedQuery analyzed = engine.analyze(engineText);
+    if (!analyzed.isIdempotent() && !analyzed.isTransactionControl()
+        || engine instanceof PostgreSQLQueryEngine postgresql && postgresql.locksRows(engineText))
       throw new PostgresSessionSettings.SettingException(
-          "cannot execute a statement that writes in a read-only transaction: send ROLLBACK, then BEGIN without READ ONLY", "25006");
+          "cannot execute a statement that writes or locks rows in a read-only transaction: send ROLLBACK, then BEGIN without READ ONLY", "25006");
   }
 
   /**

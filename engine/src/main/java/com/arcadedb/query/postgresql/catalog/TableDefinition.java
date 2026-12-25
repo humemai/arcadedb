@@ -94,6 +94,23 @@ public record TableDefinition(List<String> columns, Set<String> textColumns, Tab
     }
   }
 
+  /** The nearest type, depth first, that declares the property; the type itself when it does, or when none does. */
+  public static DocumentType declaringType(final DocumentType type, final String property) {
+    if (!type.existsProperty(property))
+      for (final DocumentType parent : type.getSuperTypes())
+        if (parent.getPolymorphicPropertyIfExists(property) != null)
+          return declaringType(parent, property);
+    return type;
+  }
+
+  /**
+   * The definition that says what the column of the property was declared as: the one of the type that declares the property, which
+   * for an inherited column is a super type. {@code null} when that type has none.
+   */
+  public static TableDefinition ofColumn(final DocumentType type, final String property) {
+    return of(declaringType(type, property));
+  }
+
   /** The text kept in the custom value of the type. */
   public String toJson() {
     final JSONObject json = new JSONObject();

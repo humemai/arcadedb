@@ -44,7 +44,7 @@ final class Diagnostics {
   private static final Map<String, String> DESCRIPTIONS = Map.ofEntries(
       Map.entry("unsupportedExplainOption", "EXPLAIN with an option"),
       Map.entry("unsupportedIntoKind", "A temporary or unlogged table"),
-      Map.entry("unsupportedLockingClause", "A locking clause (FOR UPDATE and the others)"),
+      Map.entry("unsupportedLockingClause", "OF or READ ONLY in a locking clause"),
       Map.entry("unsupportedGroupByQuantifier", "GROUP BY ALL and GROUP BY DISTINCT"),
       Map.entry("unsupportedSortUsing", "ORDER BY with USING"),
       Map.entry("unsupportedLimitComma", "LIMIT with two values"),
@@ -69,7 +69,6 @@ final class Diagnostics {
       Map.entry("unsupportedSimilarEscape", "SUBSTRING with SIMILAR"),
       Map.entry("unsupportedBitString", "A bit string constant"),
       Map.entry("unsupportedSetof", "SETOF"),
-      Map.entry("unsupportedCollate", "COLLATE"),
       Map.entry("unsupportedAtTimeZone", "AT LOCAL"),
       Map.entry("unsupportedStarArg", "A whole-row reference such as t.*"),
       Map.entry("unsupportedUnicodeIdent", "A Unicode escape identifier"),
@@ -87,9 +86,8 @@ final class Diagnostics {
       Map.entry("unsupportedExecute", "CREATE TABLE ... AS EXECUTE"),
       Map.entry("unsupportedTableElement", "LIKE in CREATE TABLE"),
       Map.entry("unsupportedColumnConstraint",
-          "This column option (CHECK, a generated column, COLLATE, storage, a deferrable or unenforced constraint and the like)"),
+          "This column option (CHECK, a generated column, storage, a deferrable or unenforced constraint and the like)"),
       Map.entry("unsupportedReferenceOption", "MATCH in a foreign key"),
-      Map.entry("unsupportedIdentityOption", "An identity option other than the defaults"),
       Map.entry("unsupportedTableConstraint", "This table constraint (CHECK, EXCLUDE, NOT NULL, NULLS NOT DISTINCT or USING INDEX)"),
       Map.entry("unsupportedConstraintOption", "An option of a table constraint (INCLUDE, WITH, DEFERRABLE and the like)"),
       Map.entry("unsupportedDropConcurrently", "DROP INDEX CONCURRENTLY"),
@@ -98,7 +96,7 @@ final class Diagnostics {
       Map.entry("unsupportedAlterTarget", "ALTER TABLE ALL IN TABLESPACE"),
       Map.entry("unsupportedIndexExpression", "An index on an expression"),
       Map.entry("unsupportedIndexElementOption",
-          "This option of an index column (COLLATE, NULLS FIRST or LAST, a qualified operator class or its parameters)"),
+          "This option of an index column (NULLS FIRST or LAST, a qualified operator class or its parameters)"),
       Map.entry("unsupportedIndexParameter", "An index parameter that is not a whole number"),
       Map.entry("unsupportedParameterNamespace", "An index parameter name with a namespace"),
       Map.entry("unsupportedIndexOption", "This clause of CREATE INDEX (INCLUDE, NULLS NOT DISTINCT or TABLESPACE)"),
@@ -196,9 +194,8 @@ final class Diagnostics {
           "Leave " + first + " and what belongs to it out; UNIQUE (columns) and PRIMARY KEY (columns) keep values unique";
       case "unsupportedExplainOption" -> "Write EXPLAIN SELECT ... with no option: it plans the statement and runs nothing";
       case "unsupportedIntoKind" -> "Create an ordinary table, or name the query in a WITH clause";
-      case "unsupportedLockingClause" -> "Leave the clause out: no row is locked. Of two transactions that change one row the later"
-          + " commit fails with SQLSTATE 40001, run it again. To make writers wait for each other, take an advisory lock first,"
-          + " as in SELECT pg_advisory_xact_lock(key)";
+      case "unsupportedLockingClause" -> "READ".equals(first) ? "Leave FOR READ ONLY out: it does nothing" :
+          "Leave OF out: the locking clause then locks the rows of the one table of the SELECT";
       case "unsupportedGroupByQuantifier" -> "List the columns after GROUP BY";
       case "unsupportedSortUsing" -> "Write ASC or DESC";
       case "unsupportedWithTies" -> "Write ONLY, or keep the tied rows with rank() OVER (ORDER BY ...) in a WITH query";
@@ -218,7 +215,6 @@ final class Diagnostics {
       case "unsupportedVariadic" -> "Pass the values one by one";
       case "unsupportedSimilarEscape" -> "Use substring(value FROM start FOR length), or match with LIKE";
       case "unsupportedUnicodeIdent" -> "Write the characters themselves";
-      case "unsupportedCollate" -> "Leave COLLATE out: text compares as in the C collation";
       case "unsupportedAtTimeZone" -> "Write AT TIME ZONE with the name of the zone, as in AT TIME ZONE 'UTC'";
       case "unsupportedStarArg" -> "Name the columns one by one";
       case "unsupportedMultiAssign" -> "Assign one column at a time";
@@ -240,13 +236,11 @@ final class Diagnostics {
       case "unsupportedViewOption", "unsupportedViewCheckOption" -> "Leave the option out: a view has no options, and it is read only";
       case "unsupportedExtensionOption" -> "Leave the option out: write CREATE EXTENSION IF NOT EXISTS name";
       case "unsupportedTableElement" -> "Write the columns out";
-      case "unsupportedIdentityOption" -> "Leave the options out: the values start at 1 and increase by 1";
       case "unsupportedIndexExpression" -> "Store the computed value in a column of its own and index that column, or leave the"
           + " index out: a query over the expression then reads every row";
       case "unsupportedIndexElementOption" -> "Name the column with ASC or DESC only, and its operator class for a vector index;"
           + " ORDER BY in the query still sorts as it says";
       case "unsupportedIndexParameter" -> "Give a whole number";
-      case "unsupportedInsertSource" -> "Leave OVERRIDING out: a value written for an identity column is stored";
       default -> hintOfWords(what);
     };
   }

@@ -377,6 +377,8 @@ class ForwardedWriteRequestPropagationTest {
       when(proxied.getQueryEngineManager()).thenReturn(engines);
       when(engines.getEngine(eq("sql"), any())).thenReturn(engine);
       when(engine.analyze(anyString())).thenAnswer(inv -> analyzed(((String) inv.getArgument(0)).startsWith("SELECT")));
+      // the default of the interface, which a mock does not have
+      when(engine.forwardsToLeader(anyString())).thenReturn(true);
 
       final RaftReplicatedDatabase db = database(leader, false, "test-token", proxied);
       // The local execution of the read-only command issues one write through the same database.

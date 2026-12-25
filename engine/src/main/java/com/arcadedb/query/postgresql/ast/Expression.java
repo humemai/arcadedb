@@ -114,11 +114,17 @@ public sealed interface Expression extends Node {
     }
   }
 
-  /** The unary operators of {@code a_expr}: {@code NOT a_expr}, {@code '+' a_expr} and {@code '-' a_expr}. */
+  /** The unary operators of {@code a_expr}: {@code NOT a_expr}, {@code '+' a_expr}, {@code '-' a_expr} and {@code a_expr COLLATE name}. */
   enum UnaryOperator {
     NOT("NOT"), PLUS("+"), MINUS("-"),
     /** {@code ~a}: the bitwise complement of an integer (fork issue #498). */
-    BIT_NOT("~");
+    BIT_NOT("~"),
+    /**
+     * {@code a COLLATE "C"}, and the other names of the order that text has here anyway (fork issue 924). The value is that of
+     * the operand. The node stays in the tree, because it is not the bare column or number that {@code ORDER BY} reads as a name or
+     * a place of the select list, and because two of them on the sides of one operator are an error.
+     */
+    COLLATE_C("COLLATE \"C\""), COLLATE_POSIX("COLLATE \"POSIX\""), COLLATE_UCS_BASIC("COLLATE ucs_basic");
 
     private final String symbol;
 
@@ -129,6 +135,25 @@ public sealed interface Expression extends Node {
     /** The operator as it is written. */
     public String symbol() {
       return symbol;
+    }
+
+    public boolean isCollation() {
+      return this == COLLATE_C || this == COLLATE_POSIX || this == COLLATE_UCS_BASIC;
+    }
+
+    /**
+     * The operator for the name of a {@code COLLATE} clause, {@code null} for a collation that this language does not order by: the
+     * name of {@code "C"}, {@code "POSIX"} or {@code ucs_basic}, with or without {@code pg_catalog}.
+     */
+    public static UnaryOperator collation(final List<Name> name) {
+      if (name.size() > 2 || name.size() == 2 && !"pg_catalog".equals(name.get(0).value()))
+        return null;
+      return switch (name.get(name.size() - 1).value()) {
+        case "C" -> COLLATE_C;
+        case "POSIX" -> COLLATE_POSIX;
+        case "ucs_basic" -> COLLATE_UCS_BASIC;
+        default -> null;
+      };
     }
   }
 

@@ -67,6 +67,9 @@ public final class CreateViewPlan {
 
   /** Takes back the view, for a transaction that is rolled back. */
   public void takeBack() {
+    // another session may have replaced or dropped the view since: what it did stays (fork issue #899)
+    if (!made.equals(Views.find(database, made.name())))
+      return;
     if (replaced != null)
       Views.put(database, replaced);
     else {

@@ -79,9 +79,10 @@ final class JoinOrder {
    * An order.
    *
    * @param rows the sum of the rows expected after its start and after each join
-   * @param cost the records expected to be read, an edge of a walk counted {@link #WALKED_EDGE} times
+   * @param cost    the records expected to be read, an edge of a walk counted {@link #WALKED_EDGE} times
+   * @param records the same with each edge counted once, and each record that a walk reads again
    */
-  private record Candidate(int[] order, long rows, long cost) {
+  private record Candidate(int[] order, long rows, long cost, long records) {
   }
 
   /** What the declared keys and the edges say about a join. */
@@ -99,8 +100,13 @@ final class JoinOrder {
       return false;
     }
 
-    /** Whether a scan of the edges can be better than the walk that starts at the input. */
-    default boolean mayScanInstead(final int input) {
+    /** Whether a scan of the edges can be better than the walk that starts at the input and goes to {@code first}. */
+    default boolean mayScanInstead(final int input, final int first) {
+      return false;
+    }
+
+    /** Whether that scan is taken only when it is expected to read fewer records than the walk, too (fork issue #878). */
+    default boolean scanMustReadFewer() {
       return false;
     }
 
@@ -129,9 +135,9 @@ final class JoinOrder {
             least = other;
         }
       // the plan walks from a start that a key names, so the order without a walk starts at another input
-      final int other = keys.mayScanInstead(least.order()[0]) ? smallest(inputs, links, i -> !keys.startsWalk(i)) : -1;
+      final int other = keys.mayScanInstead(least.order()[0], least.order()[1]) ? smallest(inputs, links, i -> !keys.startsWalk(i)) : -1;
       final Candidate scan = other < 0 ? least : from(other, inputs, links, keys);
-      return (scan.cost() < least.cost() ? scan : least).order();
+      return (scan.cost() < least.cost() && (!keys.scanMustReadFewer() || scan.records() < least.records()) ? scan : least).order();
     }
     final int start = smallest(inputs, links, i -> true);
     if (start < 0) {
@@ -171,6 +177,7 @@ final class JoinOrder {
     long sum = rows;
     boolean walking = keys.startsWalk(start);
     long cost = inputs.get(start).read();
+    long records = cost;
     for (int step = 1; step < n; step++) {
       int best = -1;
       long bestRows = Long.MAX_VALUE;
@@ -193,21 +200,27 @@ final class JoinOrder {
       }
       final Input next = inputs.get(best);
       final int referred = keys.referred(best, joined);
+      final long read;
+      long weight = 1;
       if (keys.unique(best, joined))
         // one record for each row, by the edge or by an index, but an input with a lookup of its own is read by that
-        cost = plus(cost, walking || next.read() == next.fullRows() ? Math.min(rows, next.fullRows()) : next.read());
-      else if (walking && referred >= 0)
+        read = walking || next.read() == next.fullRows() ? Math.min(rows, next.fullRows()) : next.read();
+      else if (walking && referred >= 0) {
         // all edges of the vertices, before the conditions on them
-        cost = plus(cost, matches(matches(rows, next.fullRows(), inputs.get(referred).fullRows()), WALKED_EDGE, 1));
-      else
-        cost = plus(cost, next.read());
+        read = matches(rows, next.fullRows(), inputs.get(referred).fullRows());
+        weight = WALKED_EDGE;
+      } else
+        read = next.read();
+      // a walk reads the record at its end once for each row, although the rows may share it
+      records = plus(records, walking && keys.unique(best, joined) ? rows : read);
+      cost = plus(cost, matches(read, weight, 1));
       order[step] = best;
       taken[best] = true;
       joined.addAll(inputs.get(best).relations());
       rows = Math.max(1L, bestRows);
       sum = plus(sum, rows);
     }
-    return new Candidate(order, sum, cost);
+    return new Candidate(order, sum, cost, records);
   }
 
   private static long plus(final long a, final long b) {

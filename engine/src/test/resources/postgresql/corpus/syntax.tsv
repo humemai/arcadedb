@@ -87,7 +87,7 @@ ilike	ok	inside	-	SELECT name FROM person WHERE name ILIKE 'a%'	written for the 
 is-distinct-from	ok	inside	-	SELECT 1 IS DISTINCT FROM 2	written for the parser	-
 any-array	ok	inside	-	SELECT 1 = ANY (ARRAY[1, 2])	written for the parser	-
 lateral	ok	inside	-	SELECT * FROM person p, LATERAL (SELECT 1) s	written for the parser	-
-for-update	ok	outside	-	SELECT * FROM person FOR UPDATE	written for the parser	-
+for-update	ok	inside	-	SELECT * FROM person FOR UPDATE	written for the parser	-
 select-into	ok	inside	-	SELECT 1 INTO t	written for the parser	-
 select:8	ok	inside	-	SELECT * FROM onek\n   WHERE onek.unique1 < 10\n   ORDER BY onek.unique1	src/test/regress/sql/select.sql:8; src/test/regress/expected/select.out:7	42P01
 select:15	ok	outside	-	SELECT onek.unique1, onek.stringu1 FROM onek\n   WHERE onek.unique1 < 20\n   ORDER BY unique1 using >	src/test/regress/sql/select.sql:15; src/test/regress/expected/select.out:27	42P01
@@ -125,7 +125,7 @@ select:207	ok	inside	-	select * from onek2 where unique2 = 11 and stringu1 < 'B'
 select:208	ok	outside	-	explain (costs off)\nselect unique2 from onek2 where unique2 = 11 and stringu1 < 'B'	src/test/regress/sql/select.sql:208; src/test/regress/expected/select.out:800	42P01
 select:210	ok	inside	-	select unique2 from onek2 where unique2 = 11 and stringu1 < 'B'	src/test/regress/sql/select.sql:210; src/test/regress/expected/select.out:808	42P01
 select:212	ok	outside	-	explain (costs off)\nselect unique2 from onek2 where unique2 = 11 and stringu1 < 'B' for update	src/test/regress/sql/select.sql:212; src/test/regress/expected/select.out:815	42P01
-select:214	ok	outside	-	select unique2 from onek2 where unique2 = 11 and stringu1 < 'B' for update	src/test/regress/sql/select.sql:214; src/test/regress/expected/select.out:825	42P01
+select:214	ok	inside	-	select unique2 from onek2 where unique2 = 11 and stringu1 < 'B' for update	src/test/regress/sql/select.sql:214; src/test/regress/expected/select.out:825	42P01
 select:216	ok	outside	-	explain (costs off)\nselect unique2 from onek2 where unique2 = 11 and stringu1 < 'C'	src/test/regress/sql/select.sql:216; src/test/regress/expected/select.out:832	42P01
 select:218	ok	inside	-	select unique2 from onek2 where unique2 = 11 and stringu1 < 'C'	src/test/regress/sql/select.sql:218; src/test/regress/expected/select.out:840	42P01
 select:226	ok	outside	-	explain (costs off)\nselect unique1, unique2 from onek2\n  where (unique2 = 11 or unique1 = 0) and stringu1 < 'B'	src/test/regress/sql/select.sql:226; src/test/regress/expected/select.out:866	42P01
@@ -1468,7 +1468,7 @@ out-with	ok	inside	-	WITH t AS (SELECT 1) SELECT * FROM t	s3	-
 out-intersect	ok	inside	-	SELECT 1 INTERSECT SELECT 1	s3	-
 out-window	ok	inside	-	SELECT row_number() OVER (ORDER BY pid) FROM person	s3	-
 out-distinct-on	ok	inside	-	SELECT DISTINCT ON (city) city, name FROM person ORDER BY city, pid	s3	-
-out-for-update	ok	outside	-	SELECT name FROM person FOR UPDATE	s3	-
+out-for-update	ok	inside	-	SELECT name FROM person FOR UPDATE	s3	-
 out-tablesample	ok	outside	-	SELECT * FROM person TABLESAMPLE SYSTEM (10)	s3	-
 out-rollup	ok	inside	-	SELECT city, count(*) FROM person GROUP BY ROLLUP (city)	s3	-
 out-similar-to	ok	inside	-	SELECT name FROM person WHERE name SIMILAR TO 'A%'	s3	-
@@ -1528,7 +1528,7 @@ w1-explain-update	ok	inside	-	EXPLAIN UPDATE person SET age = 1 WHERE pid = 1	w1
 w1-explain-delete	ok	inside	-	EXPLAIN DELETE FROM person	w1 (fork issue #29)	-
 w1-explain-insert	ok	inside	-	EXPLAIN INSERT INTO company (cid) VALUES (1)	w1 (fork issue #29)	-
 w1-out-on-conflict	ok	inside	-	INSERT INTO company (cid) VALUES (1) ON CONFLICT DO NOTHING	w1 (fork issue #29)	-
-w1-out-overriding	ok	outside	-	INSERT INTO company OVERRIDING SYSTEM VALUE VALUES (1)	w1 (fork issue #29)	-
+w1-out-overriding	ok	inside	-	INSERT INTO company OVERRIDING SYSTEM VALUE VALUES (1)	w1 (fork issue #29)	-
 w1-out-insert-with	ok	inside	-	INSERT INTO company WITH x AS (SELECT 1) SELECT * FROM x	w1 (fork issue #29)	-
 w1-out-insert-parenthesised	ok	inside	-	INSERT INTO company (SELECT 1, 'x')	w1 (fork issue #29)	22P02
 w1-out-update-from	ok	inside	-	UPDATE person SET age = 1 FROM company WHERE person.pid = company.cid	w1 (fork issue #29)	-
@@ -1649,3 +1649,12 @@ unique-without-overlaps	ok	outside	-	CREATE TABLE t (id int, valid_at int4range,
 create-table-as-on-commit	ok	outside	-	CREATE TABLE t (col) ON COMMIT DELETE ROWS AS SELECT 1	fork issue #202	-
 coalesce-in-from	ok	outside	-	SELECT * FROM person, coalesce(row(1)) AS (a int, b int)	fork issue #202	-
 index-parameter-with-namespace	ok	outside	-	CREATE INDEX i ON person (pid) WITH (toast.fillfactor = 2)	fork issue #202	-
+collate-c-order-by	ok	inside	-	SELECT name FROM person ORDER BY name COLLATE "C"	fork issue #924	-
+collate-posix-comparison	ok	inside	-	SELECT 1 FROM person WHERE name COLLATE "POSIX" < 'a'	fork issue #924	-
+collate-ucs-basic	ok	inside	-	SELECT max(name COLLATE ucs_basic) FROM person	fork issue #924	-
+collate-pg-catalog-group-by	ok	inside	-	SELECT count(*) FROM person GROUP BY name COLLATE pg_catalog."C"	fork issue #924	-
+collate-column-definition	ok	inside	-	CREATE TABLE t (a text COLLATE "C")	fork issue #924	-
+collate-index-column	ok	inside	-	CREATE INDEX i ON person (name COLLATE "C" DESC)	fork issue #924	-
+collate-default	ok	outside	-	SELECT name FROM person ORDER BY name COLLATE "default"	fork issue #924	-
+collate-column-other	ok	outside	-	CREATE TABLE t (a text COLLATE "en_US")	fork issue #924	-
+collate-index-other	ok	outside	-	CREATE INDEX i ON person (name COLLATE "en_US")	fork issue #924	-

@@ -398,4 +398,47 @@ class JsonPathTest extends TestHelper {
         .containsExactly("$[*]?(!(exists (@.\"a\")) && !(exists (@.\"b\")))");
     assertThat(rows("SELECT jsonb_path_query('[{\"a\": 1}, {}]', '$[*] ? (!exists(@.a))')")).containsExactly("{}");
   }
+
+  /** Fork issue #861: in lax mode an existence test stops at the first item, before a variable that only a later one is compared with. */
+  @Test
+  void existsStopsAtTheFirstItem() {
+    final String filter = " ? (@ == 1 || @ == $x)";
+    for (final String path : new String[] { "$[*]" + filter, "$" + filter })
+      assertThat(rows("SELECT jsonb_path_exists('[1,2]', '" + path + "')")).as(path).containsExactly("true");
+    assertThat(rows("SELECT jsonb_path_exists('{\"a\": [1,2]}', '$.a" + filter + "')")).containsExactly("true");
+    assertThat(rows("SELECT '[1,2]'::jsonb @? '$[*]" + filter + "'")).containsExactly("true");
+    // also with steps behind the one that unwraps an array, and between subscripts
+    assertThat(rows("SELECT jsonb_path_exists('[{\"a\":1},{\"a\":2}]', '$ ? (@.a == 1 || @.a == $x).a')"))
+        .containsExactly("true");
+    assertThat(rows("SELECT jsonb_path_exists('[1,2]', '$[0, $x]')")).containsExactly("true");
+    assertThat(rows("SELECT jsonb_path_query_array('[{\"a\":[1,2]},{\"a\":3}]', '$.a ? (@ > 1)')::text")).containsExactly("[2, 3]");
+    // the steps behind a subscript run before the next subscript is read (fork issue #905)
+    assertThat(rows("SELECT jsonb_path_exists('[[1],2]', '$[0, $x][*]')")).containsExactly("true");
+    assertThat(rows("SELECT jsonb_path_exists('[{\"a\":1}]', 'lax $[0, $x].a')")).containsExactly("true");
+    assertThat(refusal("SELECT jsonb_path_exists('[[],2]', '$[0, $x][*]')")).startsWith("42704 ");
+    assertThat(refusal("SELECT jsonb_path_query_array('[[1],2]', '$[0, $x][*]')")).startsWith("42704 ");
+    assertThat(refusal("SELECT jsonb_path_exists('[[1],2]', 'strict $[0, $x][*]')")).startsWith("42704 ");
+    // the first item needs the variable, strict mode looks at every item, and a query gives every item
+    assertThat(refusal("SELECT jsonb_path_exists('[2,1]', '$[*]" + filter + "')")).startsWith("42704 ");
+    assertThat(refusal("SELECT jsonb_path_exists('[2,1]', '$" + filter + "')")).startsWith("42704 ");
+    assertThat(refusal("SELECT jsonb_path_exists('[1,2]', 'strict $[*]" + filter + "')")).startsWith("42704 ");
+    assertThat(refusal("SELECT jsonb_path_query_first('[1,2]', '$[*]" + filter + "')")).startsWith("42704 ");
+  }
+
+  /** Fork issue #861: the integers of other bases and the underscores between digits, as PostgreSQL 18 reads them. */
+  @Test
+  void numbersOfOtherBasesAndWithUnderscores() {
+    final String[][] read = { { "0x10", "16" }, { "0X1F", "31" }, { "0x1_F", "31" }, { "0o17", "15" }, { "0b1", "1" }, { "-0x10", "-16" },
+        { "1_000", "1000" }, { "1_000.5", "1000.5" }, { "1.0_1", "1.01" }, { ".1_0", "0.10" }, { "1e1_0", "10000000000" },
+        { "$[0x1]", "$[1]" }, { "$ ? (@ > 0x1A)", "$?(@ > 26)" } };
+    for (final String[] number : read)
+      assertThat(rows("SELECT '" + number[0] + "'::jsonpath::text")).as(number[0]).containsExactly(number[1]);
+    for (final String junk : new String[] { "1__000", "_1", "1_", "0_1", "0x_1", "01", "00", "0x", "0b2", "0x1g", "0x1.8", "1a",
+        "1._0", "1_.0" })
+      assertThat(refusal("SELECT '" + junk + "'::jsonpath")).as(junk).startsWith("42601 ");
+    // a long number is read without a stack as deep as it is long
+    assertThat(rows("SELECT length('1" + "_1".repeat(100_000) + "'::jsonpath::text)")).containsExactly("100001");
+    for (final String tooLong : new String[] { "0x" + "F".repeat(600_000), "0x" + "F".repeat(120_000), "0b" + "1".repeat(500_000) })
+      assertThat(refusal("SELECT '" + tooLong + "'::jsonpath")).startsWith("22003 ");
+  }
 }

@@ -18,6 +18,8 @@
  */
 package com.arcadedb.query.postgresql.parser;
 
+import com.arcadedb.query.postgresql.AdvisoryLocks.RowMode;
+import com.arcadedb.query.postgresql.AdvisoryLocks.RowWait;
 import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
 import com.arcadedb.query.postgresql.PostgreSQLInvalidEscapeException;
 import com.arcadedb.query.postgresql.PostgreSQLSyntaxException;
@@ -44,6 +46,7 @@ import com.arcadedb.query.postgresql.ast.Expression.BinaryOperator;
 import com.arcadedb.query.postgresql.ast.Expression.SpecialFunctionKind;
 import com.arcadedb.query.postgresql.ast.Expression.UnaryOperator;
 import com.arcadedb.query.postgresql.ast.InsertStatement;
+import com.arcadedb.query.postgresql.ast.LockingSelectStatement;
 import com.arcadedb.query.postgresql.ast.MaintenanceStatement;
 import com.arcadedb.query.postgresql.ast.MergeStatement;
 import com.arcadedb.query.postgresql.ast.CloseStatement;
@@ -71,6 +74,8 @@ import com.arcadedb.query.postgresql.eval.ExpressionCompiler;
 import com.arcadedb.query.postgresql.eval.Numbers;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.postgresql.eval.TableFunction;
+import com.arcadedb.query.postgresql.grammar.PostgreSQLParser.CollateColumnConstraintContext;
+import com.arcadedb.query.postgresql.grammar.PostgreSQLParser.CollateExprContext;
 import com.arcadedb.query.postgresql.grammar.PostgreSQLParser;
 import com.arcadedb.query.postgresql.grammar.PostgreSQLParser.*;
 import org.antlr.v4.runtime.ParserRuleContext;
@@ -380,6 +385,9 @@ final class AstBuilder {
 
   // ------------------------------------------------------------------------------------------------ CREATE EXTENSION
 
+  /** The type names of a column that has a collation, see {@link #columnConstraints}. */
+  private static final Set<String> COLLATABLE_TYPES = Set.of("text", "varchar", "bpchar");
+
   /** The extensions of which the language has what a schema script asks for: the vector type and operators, and uuids. */
   private static final Set<String> BUILT_IN_EXTENSIONS = Set.of("vector", "pgcrypto");
 
@@ -428,11 +436,9 @@ final class AstBuilder {
         actions.add(new AlterTableStatement.DropConstraint(name(drop.constraint), drop.EXISTS() != null,
             drop.behavior != null && drop.behavior.getType() == PostgreSQLParser.CASCADE));
       else if (action instanceof AddColumnActionContext add) {
-        final List<CreateTableStatement.Constraint> own = new ArrayList<>();
-        for (final ColumnOptionContext option : add.constraints)
-          own.add(columnConstraint(option));
-        actions.add(new AlterTableStatement.AddColumn(add.EXISTS() != null,
-            new CreateTableStatement.Column(position(add.column.getStart()), name(add.column), typeName(add.typename()), own)));
+        final TypeName type = typeName(add.typename());
+        actions.add(new AlterTableStatement.AddColumn(add.EXISTS() != null, new CreateTableStatement.Column(position(add.column.getStart()),
+            name(add.column), type, columnConstraints(add.constraints, type))));
       } else if (action instanceof AddConstraintActionContext add)
         actions.add(new AlterTableStatement.AddConstraint(tableConstraint(add.tableConstraint())));
       else if (action instanceof SetColumnDefaultActionContext set)
@@ -441,11 +447,26 @@ final class AstBuilder {
         actions.add(new AlterTableStatement.SetDefault(name(drop.column), null));
       else if (action instanceof SetColumnNotNullActionContext set)
         actions.add(new AlterTableStatement.SetNotNull(name(set.column), true));
+      else if (action instanceof AddIdentityActionContext add)
+        actions.add(addIdentity(add));
       else
         actions.add(new AlterTableStatement.SetNotNull(name(((DropColumnNotNullActionContext) action).column), false));
     }
     return new AlterTableStatement(position(context.getStart()), qualifiedName(context.table, context.table.getStart()),
         context.EXISTS() != null, actions);
+  }
+
+  private AlterTableStatement.AddIdentity addIdentity(final AddIdentityActionContext context) {
+    List<Name> sequence = List.of();
+    for (final IdentityOptionContext option : context.identityOptions)
+      if (option instanceof IdentitySequenceNameContext named) {
+        if (!sequence.isEmpty())
+          throw new PostgreSQLEvaluationException("42601", "conflicting or redundant options");
+        sequence = qualifiedName(named.sequenceName, named.sequenceName.getStart());
+      }
+    requireDefaultOptions(context.identityOptions);
+    return new AlterTableStatement.AddIdentity(name(context.column), context.generatedWhen() instanceof GeneratedAlwaysContext,
+        sequence);
   }
 
   // ------------------------------------------------------------------------------------------------ CREATE VIEW
@@ -617,9 +638,7 @@ final class AstBuilder {
     final List<CreateTableStatement.Constraint> constraints = new ArrayList<>();
     for (final TableElementContext element : body.items) {
       if (element instanceof ColumnElementContext column) {
-        final List<CreateTableStatement.Constraint> own = new ArrayList<>();
-        for (final ColumnOptionContext option : column.constraints)
-          own.add(columnConstraint(option));
+        final List<CreateTableStatement.Constraint> own = columnConstraints(column.constraints, typeName(column.typename()));
         // AdjustNotNullInheritance: the not-null constraints of one column are one constraint, which has one name
         String notNullName = null;
         for (final CreateTableStatement.Constraint constraint : own) {
@@ -639,6 +658,45 @@ final class AstBuilder {
         context.EXISTS() != null, columns, constraints);
   }
 
+  /**
+   * The constraints of a column. A {@code COLLATE} clause is one of them in the grammar and leaves nothing: the collations that are
+   * taken order as a column without one does (fork issue 924). It takes a column of text, as in PostgreSQL.
+   */
+  private List<CreateTableStatement.Constraint> columnConstraints(final List<ColumnOptionContext> options, final TypeName type) {
+    final List<CreateTableStatement.Constraint> constraints = new ArrayList<>();
+    boolean collated = false;
+    for (final ColumnOptionContext option : options) {
+      if (!(option.columnConstraintElem() instanceof CollateColumnConstraintContext collate)) {
+        constraints.add(columnConstraint(option));
+        continue;
+      }
+      // only a constraint has a name, and PostgreSQL reads the name and then no COLLATE
+      if (option.constraintName != null)
+        throw Diagnostics.syntaxError(collate.COLLATE().getSymbol());
+      collation(collate.qualifiedName());
+      if (collated)
+        throw Diagnostics.syntaxError("multiple COLLATE clauses not allowed", option.getStart());
+      collated = true;
+      final String name = type.name().get(type.name().size() - 1);
+      if (!COLLATABLE_TYPES.contains(name))
+        throw new PostgreSQLEvaluationException("42804", "collations are not supported by type " + name);
+    }
+    return constraints;
+  }
+
+  private Expression.UnaryOperator collation(final QualifiedNameContext written) {
+    final List<Name> parts = new ArrayList<>();
+    parts.add(name(written.first));
+    for (final AttrNameContext part : written.rest)
+      parts.add(name(part));
+    final Expression.UnaryOperator collation = Expression.UnaryOperator.collation(parts);
+    if (collation == null)
+      throw new PostgreSQLFeatureNotSupportedException(
+          "COLLATE with another collation than \"C\", \"POSIX\" or ucs_basic is not supported by the postgresql language ("
+              + position(written.getStart()) + ")", "Leave COLLATE out: text compares as in the C collation");
+    return collation;
+  }
+
   private CreateTableStatement.Constraint columnConstraint(final ColumnOptionContext option) {
     final Name name = option.constraintName == null ? null : name(option.constraintName);
     final ColumnConstraintElemContext element = option.columnConstraintElem();
@@ -650,7 +708,12 @@ final class AstBuilder {
       return new CreateTableStatement.Constraint(position, CreateTableStatement.Kind.DEFAULT, name, List.of(),
           bExpression(value.bExpr()), null);
     if (element instanceof IdentityColumnConstraintContext identity) {
-      identity.identityOptions.forEach(AstBuilder::requireDefaultOption);
+      for (final IdentityOptionContext written : identity.identityOptions)
+        if (written instanceof IdentitySequenceNameContext)
+          throw new PostgreSQLFeatureNotSupportedException("SEQUENCE NAME in a column definition is not supported by the"
+              + " postgresql language (" + position(written.getStart()) + ")",
+              "Leave it out, or add the identity with ALTER TABLE ... ALTER COLUMN ... ADD GENERATED, which takes it");
+      requireDefaultOptions(identity.identityOptions);
       return new CreateTableStatement.Constraint(position,
           identity.generatedWhen() instanceof GeneratedAlwaysContext ? CreateTableStatement.Kind.IDENTITY_ALWAYS
               : CreateTableStatement.Kind.IDENTITY_BY_DEFAULT, name, List.of(), null, null);
@@ -673,17 +736,26 @@ final class AstBuilder {
 
   /**
    * An identity column counts from 1 in steps of 1 and does not start over (fork issue #221): an option of its sequence is taken
-   * when it says that, and refused otherwise.
+   * when it says that, and refused otherwise. {@code SEQUENCE NAME} is read by the caller.
    */
-  private static void requireDefaultOption(final IdentityOptionContext option) {
-    final SignedIntegerContext value = option instanceof StartOptionContext start ? start.signedInteger()
-        : option instanceof IncrementOptionContext increment ? increment.signedInteger()
-        : option instanceof MinValueOptionContext minimum ? minimum.signedInteger()
-        : option instanceof CacheOptionContext cache ? cache.signedInteger() : null;
-    if (value != null && !"1".equals(value.getText()))
-      throw new PostgreSQLFeatureNotSupportedException("An identity option other than the defaults is not supported by the"
-          + " postgresql language (" + position(option.getStart()) + ")",
-          "Leave the options out: the values start at 1 and increase by 1");
+  private static void requireDefaultOptions(final List<IdentityOptionContext> written) {
+    final List<SequenceOptionContext> options = new ArrayList<>();
+    for (final IdentityOptionContext each : written) {
+      if (!(each instanceof IdentitySequenceOptionContext identity))
+        continue;
+      final SequenceOptionContext option = identity.sequenceOption();
+      // the options of CREATE SEQUENCE are the same, but for what it refuses on its own
+      final SequenceOptions o = option instanceof SeqOtherOptionContext ? null : sequenceOptions(List.of(option));
+      if (o == null || o.type() != null || o.start() != null && o.start() != 1 || o.increment() != null && o.increment() != 1
+          || o.minimum() != null && o.minimum() != 1 || o.maximum() != null || o.cache() != null && o.cache() != 1
+          || Boolean.TRUE.equals(o.cycle()) || o.restart())
+        throw new PostgreSQLFeatureNotSupportedException("An identity option other than the defaults is not supported by the"
+            + " postgresql language (" + position(option.getStart()) + ")",
+            "Leave the option out, or write START WITH 1: the values start at 1 and increase by 1, and setval chooses the next one");
+      options.add(option);
+    }
+    // an option written twice
+    sequenceOptions(options);
   }
 
   private CreateTableStatement.Constraint tableConstraint(final TableConstraintContext context) {
@@ -762,7 +834,7 @@ final class AstBuilder {
       final CreateIndexStatement.Order order = element.order == null ? CreateIndexStatement.Order.DEFAULT
           : element.order.getType() == PostgreSQLParser.DESC ? CreateIndexStatement.Order.DESC : CreateIndexStatement.Order.ASC;
       elements.add(new CreateIndexStatement.Element(position(element.getStart()), name(element.column),
-          element.operatorClass == null ? null : name(element.operatorClass), order));
+          element.collation == null ? null : collation(element.collation), element.operatorClass == null ? null : name(element.operatorClass), order));
     }
     final List<CreateIndexStatement.Parameter> parameters = new ArrayList<>();
     for (final IndexParameterContext parameter : context.parameters) {
@@ -839,6 +911,7 @@ final class AstBuilder {
 
     final List<Name> columns = new ArrayList<>();
     final InsertStatement.Source source;
+    InsertStatement.Overriding overriding = InsertStatement.Overriding.NONE;
     if (context.rest instanceof InsertDefaultValuesContext defaults) {
       source = new InsertStatement.DefaultValues(position(defaults.getStart()));
     } else {
@@ -846,13 +919,13 @@ final class AstBuilder {
       if (rest.columns != null)
         for (final InsertColumnContext column : rest.columns.items)
           columns.add(name(column.colId()));
-      if (rest.source instanceof InsertFromQueryContext query)
-        source = insertSource(query.selectStmt());
-      else
-        throw new IllegalStateException("An INSERT source the parser did not refuse has no tree: " + rest.source.getText());
+      source = insertSource(((InsertFromQueryContext) rest.source).selectStmt());
+      if (rest.overriding != null)
+        overriding = rest.overriding.getType() == PostgreSQLParser.SYSTEM ? InsertStatement.Overriding.SYSTEM_VALUE
+            : InsertStatement.Overriding.USER_VALUE;
     }
-    return new InsertStatement(position(context.getStart()), table, columns, source, onConflict(context.onConflictClause(), nameOf(table)),
-        returning(context.returningClause()));
+    return new InsertStatement(position(context.getStart()), table, columns, overriding, source,
+        onConflict(context.onConflictClause(), nameOf(table)), returning(context.returningClause()));
   }
 
   /**
@@ -865,7 +938,7 @@ final class AstBuilder {
     boolean bare = true;
     while (true) {
       bare &= select.withClause() == null && select.sortClause() == null && select.selectLimit() == null
-          && select.unsupportedLockingClause().isEmpty();
+          && select.lockingClause().isEmpty();
       if (!(select.queryExpr() instanceof PrimaryQueryContext primary))
         break;
       if (primary.queryPrimary() instanceof ParenQueryContext paren)
@@ -1188,6 +1261,24 @@ final class AstBuilder {
 
     final Statement body = withOrderAndLimit(queryExpression(context.queryExpr()), orderBy, limit, offset, context.getStart());
     final WithClauseContext with = context.withClause();
+    if (!context.lockingClause().isEmpty()) {
+      final Token start = context.lockingClause(0).getStart();
+      // a lock is only taken for the statement itself: anywhere else the clause is refused, never dropped
+      if (with != null || !atTheTopLevel(context) || !(body instanceof SelectStatement select))
+        throw Diagnostics.notSupported("A locking clause of anything but a plain SELECT, which is the whole statement,", start);
+      RowMode mode = RowMode.KEY_SHARE;
+      RowWait wait = RowWait.WAIT;
+      for (final LockingClauseContext clause : context.lockingClause()) {
+        // the strongest of several clauses, as in PostgreSQL
+        final LockStrengthContext strength = clause.lockStrength();
+        final RowMode asked = strength.UPDATE() != null ? strength.NO() != null ? RowMode.NO_KEY_UPDATE : RowMode.UPDATE
+            : strength.KEY() != null ? RowMode.KEY_SHARE : RowMode.SHARE;
+        final RowWait how = clause.NOWAIT() != null ? RowWait.NOWAIT : clause.LOCKED() != null ? RowWait.SKIP_LOCKED : RowWait.WAIT;
+        mode = asked.compareTo(mode) > 0 ? asked : mode;
+        wait = how.compareTo(wait) > 0 ? how : wait;
+      }
+      return new LockingSelectStatement(position(context.getStart()), select, mode, wait);
+    }
     if (with == null)
       return body;
     return new WithStatement(position(with.getStart()), commonTableExpressions(with, atTheTopLevel(context)), body,
@@ -1596,6 +1687,10 @@ final class AstBuilder {
       return unary(e.op, expression(e.aExpr()));
     if (context instanceof BitNotExprContext e)
       return new Expression.UnaryOp(position(e.getStart()), Expression.UnaryOperator.BIT_NOT, expression(e.aExpr()));
+    if (context instanceof CollateExprContext e) {
+      final Expression operand = expression(e.aExpr());
+      return new Expression.UnaryOp(position(e.COLLATE().getSymbol()), collation(e.qualifiedName()), operand);
+    }
     if (context instanceof PowerExprContext e)
       return binary(BinaryOperator.POWER, e.CARET().getSymbol(), expression(e.l), expression(e.r));
     if (context instanceof MultiplicativeExprContext e)

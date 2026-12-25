@@ -35,6 +35,7 @@ import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.ConsistentKeyLookup;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.TypeIndex;
+import com.arcadedb.query.postgresql.AdvisoryLocks.RowMode;
 import com.arcadedb.query.postgresql.PostgreSQLErrors;
 import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
 import com.arcadedb.query.postgresql.PostgreSQLReferenceException;
@@ -315,7 +316,7 @@ public final class WritePlanner {
     return new WritePlan(List.of("INSERT INTO " + table.name()), List.of(), db -> {
       long written = 0;
       for (final Iterator<Object[]> each = StatementGuard.over(rows.read()); each.hasNext(); written++)
-        newRecord(db, table, targets, converted(each.next(), types, targets)).save();
+        newRecord(db, table, targets, converted(each.next(), types, targets, new boolean[types.length])).save();
       return answer(db, nothing, List.of(), written, List.of());
     });
   }
@@ -403,17 +404,32 @@ public final class WritePlanner {
         throw new PostgreSQLEvaluationException("42601", "INSERT has more target columns than expressions");
     }
 
+    // OVERRIDING USER VALUE: an identity column takes its next value, whatever is written for it
+    final boolean[] ignored = new boolean[targets.size()];
+    if (insert.overriding() == InsertStatement.Overriding.USER_VALUE)
+      for (int i = 0; i < ignored.length; i++)
+        ignored[i] = targets.get(i).identityGeneration() != null;
+
     // what can go into each column, checked before a row is read
     if (valueRows != null)
-      for (final Slot[] row : valueRows)
-        for (int i = 0; i < row.length; i++)
-          checkSlot(targets.get(i), row[i].value(), row[i].type());
+      for (int r = 0; r < valueRows.size(); r++) {
+        final Slot[] row = valueRows.get(r);
+        for (int i = 0; i < row.length; i++) {
+          checkSlot(targets.get(i), row[i].value(), row[i].type(), insert.overriding());
+          if (ignored[i] && row[i].value() != null) {
+            // as PostgreSQL, the type of what is not used is checked, and it is not evaluated
+            checkLiteral(((InsertStatement.Values) insert.source()).rows().get(r).get(i).expression(), targets.get(i));
+            row[i] = new Slot(null, PgType.UNKNOWN);
+          }
+        }
+      }
     if (selectTypes != null)
       for (int i = 0; i < width; i++) {
         final Column target = targets.get(i);
         selectPlan.inferParameter(i, Assignments.typeOf(target),
             target.type().isArray() ? Assignments.arrayName(target) : target.typeName());
-        checkSlot(targets.get(i), new Evaluable.Slot(selectTypes[i], selectPlan.columns().get(i).typeName(), i), selectTypes[i]);
+        checkSlot(targets.get(i), new Evaluable.Slot(selectTypes[i], selectPlan.columns().get(i).typeName(), i), selectTypes[i],
+            insert.overriding());
       }
 
     final Upsert upsert = insert.onConflict() == null ? null : new Upsert(insert.onConflict(), table, shape);
@@ -441,7 +457,7 @@ public final class WritePlanner {
           rows.add(values);
         }
       } else {
-        forEachRow(plannedSelect, parameters, row -> rows.add(kept.keep(converted(row, plannedTypes, targets))));
+        forEachRow(plannedSelect, parameters, row -> rows.add(kept.keep(converted(row, plannedTypes, targets, ignored))));
       }
 
       final List<Object[]> returned = new ArrayList<>();
@@ -529,10 +545,10 @@ public final class WritePlanner {
   }
 
   /** A row of the query of an {@code INSERT} as the columns that it goes into hold it. */
-  private static Object[] converted(final Object[] row, final PgType[] types, final List<Column> targets) {
+  private static Object[] converted(final Object[] row, final PgType[] types, final List<Column> targets, final boolean[] ignored) {
     final Object[] values = new Object[row.length];
     for (int i = 0; i < values.length; i++)
-      values[i] = Assignments.convert(row[i], types[i], targets.get(i));
+      values[i] = ignored[i] ? DEFAULT : Assignments.convert(row[i], types[i], targets.get(i));
     return values;
   }
 
@@ -842,15 +858,19 @@ public final class WritePlanner {
   }
 
   /** The checks of one value against its column that need no row: {@code id}, the types the language does not write yet, the cast. */
-  private static void checkSlot(final Column column, final Evaluable value, final PgType type) {
+  private static void checkSlot(final Column column, final Evaluable value, final PgType type,
+      final InsertStatement.Overriding overriding) {
     if (value == null)
       return;
-    if (column.isGeneratedAlways())
+    // the record id is the engine's: no value of a statement can be stored there, so OVERRIDING SYSTEM VALUE does not open it
+    final boolean overridden = overriding == InsertStatement.Overriding.USER_VALUE
+        || overriding == InsertStatement.Overriding.SYSTEM_VALUE && column.kind() == Column.Kind.PROPERTY;
+    if (column.isGeneratedAlways() && !overridden)
       throw new PostgreSQLEvaluationException("428C9", "cannot insert a non-DEFAULT value into column \"" + column.name()
           + "\". Detail: Column \"" + column.name() + "\" is an identity column defined as GENERATED ALWAYS. Hint: leave the column"
           + " out of the column list or write DEFAULT: " + (column.kind() == Column.Kind.IDENTITY
           ? "the engine gives the record id of the new row"
-          : "the next number is given. To write values of your own, declare it GENERATED BY DEFAULT AS IDENTITY"));
+          : "the next number is given. To write values of your own, add OVERRIDING SYSTEM VALUE"));
     Assignments.inferParameter(value, column);
     if (value instanceof Evaluable.Constant constant && constant.value() == null)
       return;
@@ -1016,7 +1036,7 @@ public final class WritePlanner {
     final String relation = relationOf(update.table(), table);
     // RETURNING reads the columns of the target, as each record is after its change (fork issue #381)
     final TableSource shape = new TableSource(database, table, relation, false);
-    final Returning returning = returningOfTarget(update.returning(), shape, "UPDATE ... FROM");
+    final Returning returning = returningOfTarget(update.returning(), shape, "UPDATE ... FROM", update.table(), update.from());
     final List<SelectItem> items = new ArrayList<>();
     items.add(new SelectItem.Projection(position, new Expression.ColumnRef(position, List.of(new Name(position, relation, true)),
         new Name(position, identity.name(), true)), new Name(position, "__rid", true)));
@@ -1154,25 +1174,28 @@ public final class WritePlanner {
     return new WritePlan(steps, returning.present() ? returning.columns() : List.of(), db -> {
       // find the rows first and compute what each is set to from the row as it is now, so no row sees another's change
       final List<Match> matches = new ArrayList<>();
-      final MatchedRows kept = new MatchedRows();
-      final Iterator<Document> records = where != null && where.isNeverTrue() || filters.once() != null && !filters.once().passes()
-          ? Collections.emptyIterator() : found.openRecords();
-      while (records.hasNext()) {
-        final Document record = records.next();
-        // a row that another write of the same WITH inserted is not in the rows as they were (fork issue #381)
-        if (changes != null && changes.insertedBefore(record))
-          continue;
-        final Object[] row = found.rowOf(record);
-        if (where != null && !Boolean.TRUE.equals(where.eval(row)))
-          continue;
-        if (changes != null)
-          changes.change(record);
-        final Object[] set = new Object[columns.size()];
-        for (int i = 0; i < set.length; i++)
-          set[i] = values.get(i) == null ? DEFAULT : Assignments.convert(values.get(i).eval(row), types.get(i), columns.get(i));
-        kept.keep(record, set);
-        matches.add(new Match(record, set));
-      }
+      final MatchedRows kept = findAndLock(table, updateMode(table.documentType(), columns), rows -> {
+        matches.clear();
+        final Iterator<Document> records = where != null && where.isNeverTrue() || filters.once() != null && !filters.once().passes()
+            ? Collections.emptyIterator() : found.openRecords();
+        while (records.hasNext()) {
+          final Document record = records.next();
+          // a row that another write of the same WITH inserted is not in the rows as they were (fork issue #381)
+          if (changes != null && changes.insertedBefore(record))
+            continue;
+          final Object[] row = found.rowOf(record);
+          if (where != null && !Boolean.TRUE.equals(where.eval(row)))
+            continue;
+          if (changes != null)
+            changes.change(record);
+          final Object[] set = new Object[columns.size()];
+          for (int i = 0; i < set.length; i++)
+            set[i] = values.get(i) == null ? DEFAULT : Assignments.convert(values.get(i).eval(row), types.get(i), columns.get(i));
+          rows.keep(record, set);
+          matches.add(new Match(record, set));
+        }
+        return matches.stream().map(Match::record).toList();
+      });
       if (!linkKeys.isEmpty()) {
         // a key that links point at cannot change: checked for all the rows before the first is written
         final List<LinkKeys.Change> changes = new ArrayList<>();
@@ -1270,6 +1293,53 @@ public final class WritePlanner {
     }
   }
 
+  /**
+   * How an {@code UPDATE} locks its rows: one that sets no column of a key lets others read the row with {@code FOR KEY SHARE}, which
+   * asks only that the row and its key stay. PostgreSQL compares the values, so there an {@code UPDATE} that sets a key to what it
+   * is locks as one that does not name it.
+   */
+  private static RowMode updateMode(final DocumentType type, final List<Column> columns) {
+    for (final Column column : columns)
+      if (column.kind() != Column.Kind.PROPERTY)
+        return RowMode.UPDATE;
+    for (final TypeIndex index : type.getAllIndexes(true))
+      if (index.isUnique() && columns.stream().anyMatch(column -> index.getPropertyNames().contains(column.property())))
+        return RowMode.UPDATE;
+    for (final DocumentType child : type.getSubTypes())
+      if (updateMode(child, columns) == RowMode.UPDATE)
+        return RowMode.UPDATE;
+    return RowMode.NO_KEY_UPDATE;
+  }
+
+  /**
+   * Finds the rows of a write and locks them, before the first is written (fork issue #854). When one of them changed between its
+   * read and its lock, the rows are found again, with the locks kept, as the change can decide whether a row is one of them.
+   *
+   * @param mode how the write locks them
+   * @param find finds the rows from the start, keeps them in the object it is given, and answers them
+   *
+   * @return the rows of the last run
+   */
+  private MatchedRows findAndLock(final Table table, final RowMode mode, final Function<MatchedRows, List<Document>> find) {
+    final RowLocks locks = RowLocks.ofWrite((DatabaseInternal) database);
+    if (locks == null) {
+      final MatchedRows rows = new MatchedRows();
+      find.apply(rows);
+      return rows;
+    }
+    return locks.untilLocked(() -> {
+      final MatchedRows rows = new MatchedRows();
+      boolean asRead = true;
+      for (final Document record : find.apply(rows))
+        asRead &= locks.lock(record.getIdentity(), Column.contentOf(record), mode, table.name()) == RowLocks.Outcome.AS_READ;
+      // the writes of a WITH see the rows as they were before the first of them, which is not what a second run would find
+      if (!asRead && changes != null)
+        throw new ConcurrentModificationException("A row was changed by another transaction while the statement ran. Please retry the"
+            + " operation");
+      return asRead ? rows : null;
+    });
+  }
+
   // ------------------------------------------------------------------------------------------------ DELETE
 
   private WritePlan delete(final DeleteStatement delete) {
@@ -1302,24 +1372,28 @@ public final class WritePlanner {
 
     return new WritePlan(steps, returning.present() ? returning.columns() : List.of(), db -> {
       final List<Document> matched = new ArrayList<>();
-      final MatchedRows kept = new MatchedRows();
       final List<Object[]> returned = new ArrayList<>();
-      final Iterator<Document> records = where != null && where.isNeverTrue() || filters.once() != null && !filters.once().passes()
-          ? Collections.emptyIterator() : found.openRecords();
-      while (records.hasNext()) {
-        final Document record = records.next();
-        if (changes != null && changes.insertedBefore(record))
-          continue;
-        final Object[] row = found.rowOf(record);
-        if (where != null && !Boolean.TRUE.equals(where.eval(row)))
-          continue;
-        if (changes != null)
-          changes.change(record);
-        kept.keep(record, null);
-        matched.add(record);
-        if (returning.present())
-          returned.add(kept.keep(project(returning, row)));
-      }
+      findAndLock(table, RowMode.UPDATE, rows -> {
+        matched.clear();
+        returned.clear();
+        final Iterator<Document> records = where != null && where.isNeverTrue() || filters.once() != null && !filters.once().passes()
+            ? Collections.emptyIterator() : found.openRecords();
+        while (records.hasNext()) {
+          final Document record = records.next();
+          if (changes != null && changes.insertedBefore(record))
+            continue;
+          final Object[] row = found.rowOf(record);
+          if (where != null && !Boolean.TRUE.equals(where.eval(row)))
+            continue;
+          if (changes != null)
+            changes.change(record);
+          rows.keep(record, null);
+          matched.add(record);
+          if (returning.present())
+            returned.add(rows.keep(project(returning, row)));
+        }
+        return matched;
+      });
       if (!linkKeys.isEmpty()) {
         // the rules of the ends that refer to a key, checked for all the rows before the first is deleted
         final Map<RID, Vertex> vertices = new LinkedHashMap<>();
@@ -1355,7 +1429,7 @@ public final class WritePlanner {
     final var position = delete.position();
     final String relation = relationOf(delete.table(), table);
     final TableSource shape = new TableSource(database, table, relation, false);
-    final Returning returning = returningOfTarget(delete.returning(), shape, "DELETE ... USING");
+    final Returning returning = returningOfTarget(delete.returning(), shape, "DELETE ... USING", delete.table(), delete.using());
     final List<SelectItem> items = List.of(new SelectItem.Projection(position, new Expression.ColumnRef(position,
         List.of(new Name(position, relation, true)), new Name(position, identity.name(), true)), new Name(position, "__rid", true)),
         contentItem(position, relation));
@@ -2042,10 +2116,17 @@ public final class WritePlanner {
   }
 
   /** RETURNING of {@code UPDATE ... FROM} or {@code DELETE ... USING}: the columns of the target only, the rows of the items are gone by then. */
-  private Returning returningOfTarget(final List<SelectItem> items, final TableSource shape, final String form) {
+  private Returning returningOfTarget(final List<SelectItem> items, final TableSource shape, final String form,
+      final TableReference target, final List<TableReference> others) {
     try {
       return returning(items, shape);
     } catch (final PostgreSQLReferenceException e) {
+      // a name that no relation of the statement has is that error, as in PostgreSQL, and no refusal
+      final List<TableReference> from = new ArrayList<>();
+      from.add(target);
+      from.addAll(others);
+      final var position = items.get(0).position();
+      selectPlanner.plan(new SelectStatement(position, false, List.of(), items, from, null, List.of(), null, List.of(), null, null));
       throw new PostgreSQLFeatureNotSupportedException("RETURNING a column of a " + (form.startsWith("UPDATE") ? "FROM" : "USING")
           + " item of " + form + " is not supported by the postgresql language (" + e.getMessage() + ")",
           "Return the columns of the changed table, and join the other table in the query that reads them");

@@ -44,7 +44,8 @@ import java.util.stream.Collectors;
  * <p>
  * A statement with rows is forwarded under the language {@link #LANGUAGE}, which asks the leader for them with the types of the
  * columns and each value with its class, as {@link ForwardedParameters} writes it. A leader that does not know the name refuses the
- * statement before it runs. A statement without rows keeps the name {@code postgresql}, as its answer is one count.
+ * statement before it runs. The same name goes with the settings of a session ({@link ForwardedSession}), for a statement
+ * without rows too.
  */
 public final class ForwardedAnswer {
   /** The language of a forwarded statement whose answer is wanted with its types. */
@@ -65,8 +66,6 @@ public final class ForwardedAnswer {
       final JSONObject description = new JSONObject().put("name", column.name()).put("type", column.typeName());
       if (column.table() != null)
         description.put("table", column.table()).put("ordinal", column.ordinal());
-      if (column.modified() != null)
-        description.put("modified", column.modified());
       header.put(description);
     }
 
@@ -83,8 +82,9 @@ public final class ForwardedAnswer {
       rows.put(ForwardedParameters.encode(null, values, () -> true));
     }
 
+    // the statement's own limit, for the row limit of the replica; a replica that does not know the member reads past it
     return new JSONObject().put("columns", header).put("rows", rows).put("affected", answer.affectedRows())
-        .put("returnsRows", answer.returnsRows());
+        .put("returnsRows", answer.returnsRows()).put("limit", answer.getStatementLimit());
   }
 
   /** The leader's answer of a statement that was forwarded under {@link #LANGUAGE}. */
@@ -95,7 +95,9 @@ public final class ForwardedAnswer {
     for (int i = 0; i < header.length(); i++) {
       final JSONObject column = header.getJSONObject(i);
       columns.add(new PostgreSQLResultSet.Column(column.getString("name"), column.getString("type"),
-          column.getString("table", null), column.getInt("ordinal", 0), column.getString("modified", null)));
+          column.getString("table", null), column.getInt("ordinal", 0),
+          // the modifier is for planning a query that reads another one, and nothing plans over an answer
+          null));
     }
 
     final List<String> keys = PostgreSQLResultSet.uniqueKeys(columns);
@@ -106,11 +108,11 @@ public final class ForwardedAnswer {
       final Map<String, Object> values = ForwardedParameters.decode(rows.getString(r));
       final ResultInternal row = new ResultInternal();
       for (int i = 0; i < keys.size(); i++)
-        // an instant in the zone of this session, as a statement that runs here answers it: the leader ran it without that session
+        // an instant in the zone of this session, as a statement that runs here answers it: the leader sends the instant, not its text
         row.setProperty(keys.get(i), SessionTimeZone.shownValue(values.get(Integer.toString(i)), zone));
       result.add(row);
     }
-    result.withAffectedRows(answer.getLong("affected"));
+    result.withAffectedRows(answer.getLong("affected")).withStatementLimit(answer.getInt("limit", 0));
     return answer.getBoolean("returnsRows") ? result : result.rowless();
   }
 

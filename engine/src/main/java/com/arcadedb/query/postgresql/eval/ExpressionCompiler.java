@@ -30,6 +30,7 @@ import com.arcadedb.query.postgresql.ast.Expression;
 import com.arcadedb.query.postgresql.PostgreSQLReferenceException;
 import com.arcadedb.query.postgresql.PostgreSQLUndefinedDatabaseException;
 import com.arcadedb.query.postgresql.ast.Name;
+import com.arcadedb.query.postgresql.ast.Node;
 import com.arcadedb.query.postgresql.ast.SelectItem;
 import com.arcadedb.query.postgresql.ast.SelectStatement;
 import com.arcadedb.query.postgresql.ast.SetOperationStatement;
@@ -97,6 +98,14 @@ public final class ExpressionCompiler {
      * @throws RuntimeException the exception of an unknown or ambiguous column, which has its own SQLSTATE
      */
     Evaluable column(Expression.ColumnRef reference);
+
+    /**
+     * The column that a reference reads, in this query or in one around it, as a value that is equal for two references to one
+     * column, without reading it (fork issue #905); {@code null} when it is no column or the scope cannot tell.
+     */
+    default Object columnIdentity(final Expression.ColumnRef reference) {
+      return null;
+    }
 
     /**
      * The columns of a relation of this query, or of one around it, in their order: what a whole row of it holds (fork issue
@@ -178,6 +187,11 @@ public final class ExpressionCompiler {
     this.parameters = parameters;
   }
 
+  /** A compiler for the same rows with these parameters. */
+  public ExpressionCompiler with(final Parameters others) {
+    return new ExpressionCompiler(scope, others);
+  }
+
   // ---- entry points ----
 
   /** Whether this subquery, which this compiler has compiled, reads the row around it, so that it runs for more than one row. */
@@ -188,6 +202,11 @@ public final class ExpressionCompiler {
   /** {@link Scope#shows} of the scope of this compiler. */
   public boolean shows(final Name column) {
     return scope.shows(column);
+  }
+
+  /** {@link Scope#columnIdentity} of the scope of this compiler. */
+  public Object columnIdentity(final Expression.ColumnRef reference) {
+    return scope.columnIdentity(reference);
   }
 
   /** {@link Scope#showsHere} of the scope of this compiler. */
@@ -403,6 +422,10 @@ public final class ExpressionCompiler {
 
   /** The longest {@code varchar(n)} PostgreSQL declares. */
   private static final int MAX_VARCHAR_LENGTH = 10_485_760;
+
+  /** The functions that read letters by their kind, beside those whose name starts with {@code regexp_}. */
+  private static final Set<String> READ_BY_LETTERS = Set.of("upper", "lower", "initcap", "casefold", "substring",
+      "similar_to_escape");
 
   /** Aggregates of PostgreSQL that the language does not have: refused with {@code 0A000}, not reported as unknown functions. */
   private static final java.util.Set<String> UNSUPPORTED_AGGREGATES = java.util.Set.of("mode", "percentile_cont",
@@ -776,6 +799,15 @@ public final class ExpressionCompiler {
         return value == null ? null : Numbers.negate(type, value);
       }, operand);
     }
+    case COLLATE_C, COLLATE_POSIX, COLLATE_UCS_BASIC: {
+      // the value and the order are those of the operand: text has this order anyway (fork issue 924)
+      final PgType type = operand.type();
+      if (type == PgType.ARRAY)
+        throw PostgreSQLEvaluationException.unsupported("COLLATE on an array is not supported");
+      if (type != PgType.UNKNOWN && !type.isText())
+        throw new PostgreSQLEvaluationException("42804", "collations are not supported by type " + type.displayName());
+      return operand;
+    }
     case BIT_NOT: {
       final PgType type = operand.type();
       if (!type.isInteger())
@@ -834,6 +866,12 @@ public final class ExpressionCompiler {
 
   private Evaluable binary(final Expression.BinaryOp e) {
     final Expression.BinaryOperator operator = e.operator();
+    if (e.left() instanceof Expression.UnaryOp left && left.operator().isCollation() && e.right() instanceof Expression.UnaryOp right
+        && right.operator().isCollation() && left.operator() != right.operator())
+      throw new PostgreSQLEvaluationException("42P21", "collation mismatch between explicit collations");
+    if (operator == Expression.BinaryOperator.REGEX_MATCH || operator == Expression.BinaryOperator.REGEX_IMATCH
+        || operator == Expression.BinaryOperator.NOT_REGEX_MATCH || operator == Expression.BinaryOperator.NOT_REGEX_IMATCH)
+      refuseCollatedLetters("The operator " + operator.symbol(), e);
     switch (operator) {
     case AND:
     case OR: {
@@ -2827,7 +2865,19 @@ public final class ExpressionCompiler {
     }, operand, patterns);
   }
 
+  /**
+   * Refuses {@code COLLATE} inside what reads letters by their kind: PostgreSQL then folds and classes the ASCII letters only, and
+   * this language reads all letters (fork issue 924).
+   */
+  private static void refuseCollatedLetters(final String what, final Object read) {
+    if (Node.any(read, node -> node instanceof Expression.UnaryOp unary && unary.operator().isCollation()))
+      throw PostgreSQLEvaluationException.unsupported(what + " with COLLATE is not supported: under this collation PostgreSQL reads"
+          + " the ASCII letters only, and this language reads all letters");
+  }
+
   private Evaluable like(final Expression.Like e) {
+    if (e.ignoreCase())
+      refuseCollatedLetters("ILIKE", e);
     final String operator = (e.negated() ? "!~~" : "~~") + (e.ignoreCase() ? "*" : "");
     if (e.array())
       return likeArray(e, operator);
@@ -3594,6 +3644,8 @@ public final class ExpressionCompiler {
       throw PostgreSQLEvaluationException.unsupported("The function " + call.name().get(0).value() + "." + call.name().get(1).value()
           + " is not supported");
     final String name = call.name().get(call.name().size() - 1).value().toLowerCase(Locale.ROOT);
+    if (READ_BY_LETTERS.contains(name) || name.startsWith("regexp_"))
+      refuseCollatedLetters("The function " + name, call.args());
     if (isAggregate(call))
       throw new PostgreSQLEvaluationException("42803", "aggregate functions are not allowed in this context");
     if (UNSUPPORTED_AGGREGATES.contains(name))

@@ -137,6 +137,11 @@ final class OuterBindings implements ExpressionCompiler.Scope {
   }
 
   @Override
+  public Object columnIdentity(final Expression.ColumnRef reference) {
+    return outer.columnIdentity(reference);
+  }
+
+  @Override
   public String recordIdColumn(final Expression expression) {
     return outer.recordIdColumn(expression);
   }

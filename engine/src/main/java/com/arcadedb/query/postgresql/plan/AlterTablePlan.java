@@ -29,6 +29,7 @@ import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
+import com.arcadedb.query.postgresql.PostgreSQLQueryEngine;
 import com.arcadedb.query.postgresql.PostgreSQLUndefinedTableException;
 import com.arcadedb.query.postgresql.StatementGuard;
 import com.arcadedb.query.postgresql.ast.AlterTableStatement;
@@ -54,6 +55,7 @@ import com.arcadedb.query.postgresql.eval.Casts;
 import com.arcadedb.query.postgresql.eval.Evaluable;
 import com.arcadedb.query.postgresql.eval.ExpressionCompiler;
 import com.arcadedb.query.postgresql.eval.Parameters;
+import com.arcadedb.query.postgresql.eval.Format;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.postgresql.eval.RegClass;
@@ -79,6 +81,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.Deque;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -88,9 +91,10 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.logging.Level;
-import java.util.function.Predicate;
+import java.util.stream.Collectors;
 
 /**
  * {@code ALTER TABLE} (fork issue #230) on a table that {@code CREATE TABLE} made: {@code ADD COLUMN} with its {@code NOT NULL}
@@ -111,7 +115,7 @@ public final class AlterTablePlan {
   private static final class State {
     final String             property;
     final CreateTablePlan.Mapped mapped;
-    final String             identity;
+    String                   identity;
     boolean                  notNull;
 
     State(final String property, final CreateTablePlan.Mapped mapped, final String identity, final boolean notNull) {
@@ -139,6 +143,7 @@ public final class AlterTablePlan {
   /** whether the statement has changed rows, and whether it has dropped an index that the take-back builds again */
   private boolean                   rowsWritten;
   private boolean                   indexDropped;
+  private DocumentType              table;
 
   /** @param parameters the parameters at the time of the statement, which a default of the clock reads */
   public AlterTablePlan(final Database database, final RelationalCatalog catalog, final AlterTableStatement statement,
@@ -172,6 +177,7 @@ public final class AlterTablePlan {
   private PostgreSQLResultSet change(final Table table) {
     if (TableDefinition.of(table.documentType()) == null)
       throw madeAnotherWay(table);
+    this.table = table.documentType();
 
     boolean done = false;
     try {
@@ -188,7 +194,12 @@ public final class AlterTablePlan {
       // inside a transaction that goes on, the rows are still as this statement left them, and an index that it dropped would be
       // built over them: the caller then takes the schema back once that transaction has ended
       if (!done && !(rowsWritten && indexDropped && database.isTransactionActive()))
-        takeBack();
+        try {
+          takeBack();
+        } catch (final RuntimeException e) {
+          // the caller sees why the statement failed, and tries again what is left: see takeBackPending()
+          LogManager.instance().log(this, Level.WARNING, "Cannot take back a change of ALTER TABLE", e);
+        }
     }
     return answer("ALTER TABLE " + table.name());
   }
@@ -221,6 +232,8 @@ public final class AlterTablePlan {
               && constraint.kind() != CreateTableStatement.Kind.NULL && constraint.kind() != CreateTableStatement.Kind.DEFAULT);
       case AlterTableStatement.SetDefault ignored -> false;
       case AlterTableStatement.SetNotNull ignored -> false;
+      // its name is checked last, and a refusal then takes back the rows that another action of the statement wrote
+      case AlterTableStatement.AddIdentity ignored -> true;
     };
   }
 
@@ -268,6 +281,8 @@ public final class AlterTablePlan {
     final List<CreateTableStatement.Constraint> constraints = new ArrayList<>();
     // the defaults that SET DEFAULT gives to a column of this statement, once its rows have the one of the definition
     final Map<String, CreateTablePlan.Spec> later = new LinkedHashMap<>();
+    // the columns that become identity columns, once the rest of the statement has made them what they are
+    final Map<String, AlterTableStatement.AddIdentity> identities = new LinkedHashMap<>();
     for (final AlterTableStatement.Action action : statement.actions())
       switch (action) {
       case AlterTableStatement.SetType ignored -> {
@@ -296,14 +311,31 @@ public final class AlterTablePlan {
           keepNotNullNames(table, add.column());
       }
       case AlterTableStatement.AddConstraint add -> constraints.add(add.constraint());
+      case AlterTableStatement.AddIdentity add -> {
+        final State column = column(table, add.column(), added, changed);
+        if (!CreateTablePlan.COUNTED_TYPES.containsKey(column.mapped.type()))
+          throw new PostgreSQLEvaluationException("22023", "identity column type must be smallint, integer, or bigint");
+        if (column.identity != null)
+          throw new PostgreSQLEvaluationException("55000",
+              "column \"" + add.column().value() + "\" of relation \"" + table.name() + "\" is already an identity column");
+        final CreateTablePlan.Spec own = added.get(column.property);
+        if (own == null && onlyInherited(type, column.property))
+          throw changesSuperType("ALTER COLUMN ADD GENERATED of");
+        final CreateTablePlan.Spec set = own == null ? defaults.get(column.property) : later.get(column.property);
+        if (set != null ? set.hasDefault
+            : own != null ? own.literal != null || own.counted != null
+            : type.getPropertyIfExists(column.property).getDefaultValueDefinition() != null)
+          throw new PostgreSQLEvaluationException("55000",
+              "column \"" + add.column().value() + "\" of relation \"" + table.name() + "\" already has a default value");
+        column.identity = add.always() ? Column.ALWAYS : Column.BY_DEFAULT;
+        identities.put(column.property, add);
+      }
       case AlterTableStatement.SetDefault set -> {
         final State column = column(table, set.column(), added, changed);
         if (column.identity != null)
           throw identityColumn(table, set.column());
         final boolean inherited = !added.containsKey(column.property) && onlyInherited(type, column.property);
-        // an inherited column is read as the table that declares it has it: what only its definition holds, such as text, is there
-        final CreateTablePlan.Spec spec = new CreateTablePlan.Spec(column.property, statement.position(), !inherited ? column.mapped
-            : column(current(declaring(type, column.property).getName()), set.column(), added, new LinkedHashMap<>()).mapped);
+        final CreateTablePlan.Spec spec = new CreateTablePlan.Spec(column.property, statement.position(), column.mapped);
         spec.literal = set.value() instanceof Expression.NullLiteral ? null : set.value();
         // before nextval is read, which would say what to do about a sequence that the column of this table does not own
         if (inherited && spec.literal != null && Sequences.keyOf(
@@ -333,9 +365,12 @@ public final class AlterTablePlan {
           }
         }
         if (!added.containsKey(column.property) && onlyInherited(type, column.property)) {
-          // the super type has what the statement asks for, so there is nothing to change. A column that may be null stays so
-          if (set.notNull() && !requiresValue(type.getPolymorphicPropertyIfExists(column.property)))
-            throw changesSuperType("ALTER COLUMN SET NOT NULL of");
+          // the engine keeps one declaration of an inherited column, so a NOT NULL of this table alone would be lost when the super
+          // type drops its own, also where the column is NOT NULL now (fork issue #894). DROP has nothing to change here
+          if (set.notNull())
+            throw refused("ALTER COLUMN SET NOT NULL of an inherited column, a NOT NULL of this table alone,", statement.position(),
+                "For this table alone, ADD CHECK (" + Format.quoteIdent(set.column().value()) + " IS NOT NULL) to it; for every table under it, set"
+                    + " NOT NULL on the table that declares the column");
           break;
         }
         if (!set.notNull())
@@ -348,6 +383,14 @@ public final class AlterTablePlan {
           own.notNull = set.notNull();
       }
       }
+
+    // as in PostgreSQL, a primary key of the same statement makes its columns NOT NULL first
+    final Set<String> keyed = constraints.stream().filter(each -> each.kind() == CreateTableStatement.Kind.PRIMARY_KEY)
+        .flatMap(each -> each.columns().stream()).map(Name::value).collect(Collectors.toSet());
+    for (final AlterTableStatement.AddIdentity add : identities.values())
+      if (!column(table, add.column(), added, changed).notNull && !keyed.contains(add.column().value()))
+        throw new PostgreSQLEvaluationException("55000", "column \"" + add.column().value() + "\" of relation \"" + table.name()
+            + "\" must be declared NOT NULL before identity can be added");
 
     final Set<String> required = new LinkedHashSet<>();
     notNull.forEach((property, value) -> {
@@ -365,6 +408,38 @@ public final class AlterTablePlan {
       default -> 3;
     }));
     change(table, type, definition, added, defaults, notNull, required, constraints, later);
+    identities.forEach((property, add) -> addIdentity(table.name(), type.getName(), column(table, add.column(), added, changed), add));
+  }
+
+  /**
+   * {@code ADD GENERATED ... AS IDENTITY} (fork issue #848): the column gets what {@code CREATE TABLE} gives an identity column, a
+   * counter as its default, the stored name of its sequence, and its generation in the definition of the table.
+   */
+  private void addIdentity(final String table, final String typeName, final State column,
+      final AlterTableStatement.AddIdentity add) {
+    final String name = column.property;
+    final String sequence;
+    if (add.sequence().isEmpty())
+      sequence = CreateTablePlan.sequenceName(database, table, name, Set.of());
+    else {
+      sequence = declarations.tableName(add.sequence(), statement.position());
+      if (relationNamed(database, sequence))
+        throw PostgreSQLEvaluationException.duplicateRelation(holderOf(database, sequence), sequence);
+    }
+    final Supplier<Property> made = () -> database.getSchema().getType(typeName).getPropertyIfExists(name);
+    final String counter = Sequences.create(database, table, name, CreateTablePlan.COUNTED_TYPES.get(column.mapped.type()));
+    undo.push(() -> Sequences.drop(database, List.of(counter)));
+    made.get().setDefaultValue(Sequences.defaultDefinition(counter));
+    undo.push(() -> made.get().setDefaultValue(null));
+    made.get().setCustomValue(Sequences.IDENTITY_NAME_KEY, sequence);
+    undo.push(() -> made.get().setCustomValue(Sequences.IDENTITY_NAME_KEY, null));
+
+    final TableDefinition definition = TableDefinition.of(database.getSchema().getType(typeName));
+    final Map<String, String> identity = new LinkedHashMap<>(definition.identity());
+    identity.put(name, column.identity);
+    setCustomValue(typeName, TableDefinition.CUSTOM_KEY, new TableDefinition(definition.columns(), definition.textColumns(),
+        definition.primaryKey(), definition.uniqueKeys(), definition.defaults(), definition.foreignKeys(),
+        definition.timestamptzColumns(), identity, definition.uuidColumns(), definition.jsonColumns()).toJson());
   }
 
   // ------------------------------------------------------------------------------------------------ the name of the table
@@ -573,11 +648,12 @@ public final class AlterTablePlan {
     for (final Retyped each : retyped) {
       final String property = each.property();
       database.getSchema().getType(typeName).dropProperty(property);
-      undo.push(() -> each.before().restore(database.getSchema().getType(typeName), property));
+      undo.push(each.before().restore(() -> database.getSchema().getType(typeName), property));
       final CreateTablePlan.Spec spec = specs.get(property);
       spec.notNull = false;
       final Property made = declarations.createProperty(database.getSchema().getType(typeName), spec);
       undo.push(() -> database.getSchema().getType(typeName).dropProperty(property));
+      each.before().storeAlike(made);
       made.setCustomValue(Sequences.OWNED_KEY, each.before().custom().get(Sequences.OWNED_KEY));
       made.setCustomValue(Sequences.IDENTITY_NAME_KEY, each.before().custom().get(Sequences.IDENTITY_NAME_KEY));
       Comments.setColumn(made, Comments.ofProperty(each.before().custom()));
@@ -898,6 +974,16 @@ public final class AlterTablePlan {
     return !undo.isEmpty() || !replacedCounters.isEmpty();
   }
 
+  /** Whether the statement changed rows, which are committed with the transaction it runs in. */
+  public boolean rowsWritten() {
+    return rowsWritten;
+  }
+
+  /** The table that the statement changed, {@code null} for none. */
+  public DocumentType table() {
+    return table;
+  }
+
   /** Whether there are changes of the schema left to take back, as a failed statement may leave them to its caller. */
   public boolean takeBackPending() {
     return !undo.isEmpty();
@@ -905,20 +991,18 @@ public final class AlterTablePlan {
 
   /**
    * Takes back what the statement changed in the schema, the last change first: after a failure of the statement itself, or when
-   * its transaction did not commit, which is also when another statement may have changed the same since. What cannot be taken
-   * back is logged and the rest still is.
+   * its transaction did not commit, which is also when another statement may have changed the same since. A change that cannot be
+   * taken back is kept for another call, with the ones before it, which it may build on.
    */
   public void takeBack() {
     StatementGuard.unstopped(this::undoAll);
   }
 
   private void undoAll() {
-    while (!undo.isEmpty())
-      try {
-        undo.pop().run();
-      } catch (final RuntimeException e) {
-        LogManager.instance().log(this, Level.WARNING, "Cannot take back a change of ALTER TABLE", e);
-      }
+    while (!undo.isEmpty()) {
+      undo.peek().run();
+      undo.remove();
+    }
   }
 
   /** Once the change is final, because it was made outside a transaction or its transaction committed. */
@@ -1044,7 +1128,7 @@ public final class AlterTablePlan {
 
   /** {@code view v depends on column c of table t; view w depends on ...} */
   private static String viewsDepend(final List<String> views, final String on) {
-    return views.stream().map(view -> "view " + view + " depends on " + on).collect(java.util.stream.Collectors.joining("; "));
+    return views.stream().map(view -> "view " + view + " depends on " + on).collect(Collectors.joining("; "));
   }
 
   /** The column that a drop, a rename or a type change names, which has to be a column that the type alone declares. */
@@ -1082,7 +1166,7 @@ public final class AlterTablePlan {
     final Property inherited = type.getPolymorphicPropertyIfExists(spec.name);
     if (spec.literal == null)
       return !inherited.hasDefaultFillingInAValue();
-    final TableDefinition definition = TableDefinition.of(declaring(type, spec.name));
+    final TableDefinition definition = TableDefinition.ofColumn(type, spec.name);
     if (!inherited.hasDefaultFillingInAValue() || definition == null || spec.defaultText == null
         || !spec.defaultText.equals(definition.defaults().get(spec.name)))
       return false;
@@ -1137,20 +1221,13 @@ public final class AlterTablePlan {
         continue;
       final Property own = type.getPropertyIfExists(property);
       final boolean declaredHere = own != null && own.isNotNull();
-      final DocumentType declaring = declaring(parent, property);
+      final DocumentType declaring = TableDefinition.declaringType(parent, property);
       // a user who may not read the super type is not told its name, which the name of its constraint holds
       final String constraint = !declaredHere && !ReadPermission.granted(database, declaring.getName()) ? "" :
           " \"" + notNullName(declaredHere ? type : declaring, declaredHere ? table.name() : declaring.getName(), property) + "\"";
       throw new PostgreSQLEvaluationException("42P16",
           "cannot drop inherited constraint" + constraint + " of relation \"" + table.name() + "\"");
     }
-  }
-
-  /** The type that declares the property that {@code type} has: itself, or one above it. */
-  private static DocumentType declaring(final DocumentType type, final String property) {
-    return type.getPropertyIfExists(property) != null ? type :
-        type.getSuperTypes().stream().filter(parent -> parent.getPolymorphicPropertyIfExists(property) != null).findFirst()
-            .map(parent -> declaring(parent, property)).orElse(type);
   }
 
   /** The name of the {@code NOT NULL} of a column: the one that is kept, or the one PostgreSQL gives it. */
@@ -1236,7 +1313,7 @@ public final class AlterTablePlan {
     final PropertySnapshot snapshot = PropertySnapshot.of(type.getPropertyIfExists(property));
     replacedCounters.addAll(Sequences.keysOf(type.getPropertyIfExists(property)));
     type.dropProperty(property);
-    undo.push(() -> snapshot.restore(database.getSchema().getType(typeName), property));
+    undo.push(snapshot.restore(() -> database.getSchema().getType(typeName), property));
 
     for (final Iterator<Record> records = StatementGuard.over(database.iterateType(typeName, true)); records.hasNext(); ) {
       final Document record = records.next().asDocument(true);
@@ -1309,7 +1386,7 @@ public final class AlterTablePlan {
       }
     }
     database.getSchema().getType(typeName).dropProperty(from);
-    undo.push(() -> snapshot.withoutNotNull().restore(database.getSchema().getType(typeName), from));
+    undo.push(snapshot.withoutNotNull().restore(() -> database.getSchema().getType(typeName), from));
     if (snapshot.mandatory() || snapshot.notNull()) {
       final Property made = database.getSchema().getType(typeName).getPropertyIfExists(to);
       made.setMandatory(snapshot.mandatory());
@@ -1534,6 +1611,9 @@ public final class AlterTablePlan {
     final DocumentType type = table.documentType();
     final TableDefinition definition = TableDefinition.of(type);
     final String name = drop.name().value();
+    if (isInheritedConstraint(table, name))
+      throw new PostgreSQLEvaluationException("42P16",
+          "cannot drop inherited constraint \"" + name + "\" of relation \"" + table.name() + "\"");
     if (definition.foreignKeys().containsValue(name))
       throw refused("DROP CONSTRAINT of a foreign key of a link table, whose rows cannot stay without their ends,",
           statement.position(), "Drop the link table: DROP TABLE " + table.name());
@@ -1598,6 +1678,8 @@ public final class AlterTablePlan {
     final TableDefinition definition = TableDefinition.of(type);
     final String from = rename.from().value();
     final String to = rename.to().value();
+    if (isInheritedConstraint(table, from))
+      throw new PostgreSQLEvaluationException("42P16", "cannot rename inherited constraint \"" + from + "\"");
 
     final Table.Key primary = definition.primaryKey() != null && definition.primaryKey().name().equals(from)
         ? definition.primaryKey() : null;
@@ -1905,7 +1987,11 @@ public final class AlterTablePlan {
     });
     final Object value = type.getCustomValue(CheckConstraint.CUSTOM_KEY);
     final List<CheckConstraint> checks = new ArrayList<>(value == null ? List.of() : CheckConstraint.fromJson(value.toString()));
-    final String name = constraintName(table, constraint, table.name()
+    // as PostgreSQL, a check with the name and the expression of an inherited one is merged with it: the table gets its own copy
+    final String written = constraint.name() == null ? null : constraint.name().value();
+    final boolean merged = written != null && CheckClause.same(type, constraint.text(), inheritedConstraints(type).get(written))
+        && !ownConstraintNames(type, Set.of()).contains(written);
+    final String name = merged ? written : constraintName(table, constraint, table.name()
         + (compiled.columnNames().size() == 1 ? "_" + compiled.columnNames().get(0) : "") + "_check");
     checks.add(new CheckConstraint(name, constraint.text()));
     setCustomValue(typeName, CheckConstraint.CUSTOM_KEY, CheckConstraint.toJson(checks));
@@ -2005,8 +2091,76 @@ public final class AlterTablePlan {
     return constraintNames(type, Set.of());
   }
 
-  /** The names of the constraints of the table, without the default names of the {@code NOT NULL} of {@code released} columns. */
+  /** The names of the constraints of the table, its own and the inherited ones, which are in one namespace. */
   private static Set<String> constraintNames(final DocumentType type, final Set<String> released) {
+    final Set<String> names = ownConstraintNames(type, released);
+    names.addAll(inheritedConstraints(type).keySet());
+    names.addAll(inheritedNotNulls(type));
+    return names;
+  }
+
+  /** The check constraints and foreign keys of the types above the type, by name: the expression of a check, null of a key. */
+  private static Map<String, String> inheritedConstraints(final DocumentType type) {
+    final Map<String, String> found = new HashMap<>();
+    for (final DocumentType parent : type.getSuperTypes()) {
+      // the nearest type that declares a name is asked for it
+      checks(parent).forEach(check -> found.putIfAbsent(check.name(), check.expression()));
+      foreignKeys(parent).forEach(key -> found.putIfAbsent(key.name(), null));
+      inheritedConstraints(parent).forEach(found::putIfAbsent);
+    }
+    return found;
+  }
+
+  /** The names of the {@code NOT NULL} constraints of the types above the type. */
+  private static Set<String> inheritedNotNulls(final DocumentType type) {
+    final Set<String> found = new HashSet<>();
+    for (final DocumentType parent : type.getSuperTypes()) {
+      found.addAll(NotNullConstraints.declaredNames(parent));
+      found.addAll(inheritedNotNulls(parent));
+    }
+    return found;
+  }
+
+  /**
+   * Whether {@code name} is a check, a foreign key or a key that the table has from a table above it, which is not dropped or
+   * renamed here. A foreign key and a key are not inherited in PostgreSQL, but the engine enforces them here.
+   * A constraint that the table declares itself under the name is its own, unless it is a check merged with the inherited one.
+   */
+  private static boolean isInheritedConstraint(final Table table, final String name) {
+    final DocumentType type = table.documentType();
+    if (type.getSuperTypes().isEmpty())
+      return false;
+    final Map<String, String> above = inheritedConstraints(type);
+    if (above.containsKey(name))
+      return !ownConstraintNames(type, Set.of()).contains(name)
+          || checks(type).stream().anyMatch(own -> own.name().equals(name) && CheckClause.same(type, own.expression(), above.get(name)));
+    return !ownConstraintNames(type, Set.of()).contains(name) && isInheritedKey(table, type, name);
+  }
+
+  /**
+   * Whether {@code name} is a key whose index a super type passes down: by the name the catalog lists it under in this table, or
+   * the one of the table that declares it, which the error of a duplicate holds.
+   */
+  private static boolean isInheritedKey(final Table table, final DocumentType type, final String name) {
+    final List<Table.Key> keys = new ArrayList<>(table.uniqueKeys());
+    final List<DocumentType> above = new ArrayList<>(type.getSuperTypes());
+    for (int i = 0; i < above.size(); i++) {
+      final TableDefinition definition = TableDefinition.of(above.get(i));
+      if (definition != null) {
+        keys.addAll(definition.uniqueKeys());
+        if (definition.primaryKey() != null)
+          keys.add(definition.primaryKey());
+      }
+      above.addAll(above.get(i).getSuperTypes());
+    }
+    return keys.stream().filter(key -> key.name().equals(name)).anyMatch(key -> {
+      final TypeIndex index = CreateIndexPlan.treeIndexOf(type, key.columns().toArray(new String[0]));
+      return index != null && index.isUnique() && !index.getTypeName().equals(type.getName());
+    });
+  }
+
+  /** The names of the constraints of the table, without the default names of the {@code NOT NULL} of {@code released} columns. */
+  private static Set<String> ownConstraintNames(final DocumentType type, final Set<String> released) {
     final Set<String> names = new HashSet<>();
     final TableDefinition definition = TableDefinition.of(type);
     if (definition != null) {
@@ -2037,7 +2191,8 @@ public final class AlterTablePlan {
 
   /** As {@link #relationNamed(Database, String)}, without the sequences of the columns of the table that are being added. */
   static boolean relationNamed(final Database database, final String name, final String table, final Set<String> added) {
-    if (database.getSchema().existsType(name) || Views.find(database, name) != null || Sequences.named(database, name) != null)
+    if (database.getSchema().existsType(name) || Views.find(database, name) != null || Sequences.named(database, name) != null
+        || PostgreSQLQueryEngine.isSequenceNameHeld(database, name))
       return true;
     for (final DocumentType type : database.getSchema().getTypes()) {
       // a table that a DROP TABLE set aside until its message ends holds no name (fork issue #339)

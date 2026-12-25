@@ -18,8 +18,11 @@
  */
 package com.arcadedb.postgres;
 
+import com.arcadedb.database.RID;
 import com.arcadedb.query.RunningQuery;
 import com.arcadedb.query.postgresql.AdvisoryLocks;
+import com.arcadedb.query.postgresql.AdvisoryLocks.RowLock;
+import com.arcadedb.query.postgresql.AdvisoryLocks.RowMode;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.sql.executor.QueryAdmissionGate;
 
@@ -36,6 +39,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.LongSupplier;
+import java.util.function.Supplier;
 
 /**
  * The advisory lock table of one database of one server (fork issue #382), as PostgreSQL 18 keeps it:
@@ -59,6 +63,10 @@ import java.util.function.LongSupplier;
  * the statement ends. An unlock of a failed run is counted for the unlock of the next run, as the lock it released cannot be
  * taken back: another session may hold it by then.
  * <p>
+ * The rows that a transaction locks (fork issue #854) are keys of the same table, so that one queue, one set of timeouts, and one
+ * deadlock check serve both. A shared advisory lock conflicts as {@link RowMode#SHARE} does, an exclusive one as
+ * {@link RowMode#UPDATE}.
+ * <p>
  * The table is the server's: sessions of another server of a cluster do not see it.
  */
 final class PostgresAdvisoryLocks {
@@ -69,6 +77,10 @@ final class PostgresAdvisoryLocks {
   private static final Map<String, PostgresAdvisoryLocks> TABLES = new ConcurrentHashMap<>();
 
   private record Key(int space, long value) {
+    /** The key of a row. The key spaces of the functions are positive, so none of them can name it. */
+    static Key of(final RID row) {
+      return new Key(-1 - row.getBucketId(), row.getPosition());
+    }
   }
 
   /** What one session holds of one key: how many times, in each mode and at each level. */
@@ -77,17 +89,20 @@ final class PostgresAdvisoryLocks {
     int sessionShared;
     int transactionExclusive;
     int transactionShared;
+    /** The strongest mode of a row that the transaction locked, {@code null} for an advisory lock. */
+    RowMode row;
 
-    boolean exclusive() {
-      return sessionExclusive + transactionExclusive > 0;
+    /** The strongest mode held. */
+    RowMode mode() {
+      return row != null ? row : modeOf(sessionExclusive + transactionExclusive == 0);
     }
 
     boolean empty() {
-      return sessionExclusive + sessionShared + transactionExclusive + transactionShared == 0;
+      return row == null && sessionExclusive + sessionShared + transactionExclusive + transactionShared == 0;
     }
   }
 
-  private record Waiter(Session session, Key key, boolean shared) {
+  private record Waiter(Session session, Key key, RowMode mode) {
   }
 
   /** One hold that a run of a statement took or released. */
@@ -100,6 +115,11 @@ final class PostgresAdvisoryLocks {
   private PostgresAdvisoryLocks() {
   }
 
+  /** The mode that an advisory lock conflicts as. */
+  private static RowMode modeOf(final boolean shared) {
+    return shared ? RowMode.SHARE : RowMode.UPDATE;
+  }
+
   /** The table of a database of a server. */
   static PostgresAdvisoryLocks of(final String server, final String database) {
     return TABLES.computeIfAbsent(server + '\u0000' + database, name -> new PostgresAdvisoryLocks());
@@ -107,10 +127,10 @@ final class PostgresAdvisoryLocks {
 
   /**
    * A session of a new connection, whose waits end when {@code lockTimeout} or {@code statementTimeout} (milliseconds, {@code 0}
-   * for none) passes.
+   * for none) passes. {@code leader} names the leader of the cluster, see {@link AdvisoryLocks.Session#leader()}.
    */
-  Session newSession(final LongSupplier lockTimeout, final LongSupplier statementTimeout) {
-    return new Session(lockTimeout, statementTimeout);
+  Session newSession(final LongSupplier lockTimeout, final LongSupplier statementTimeout, final Supplier<String> leader) {
+    return new Session(lockTimeout, statementTimeout, leader);
   }
 
   /** The advisory locks of one connection. */
@@ -119,7 +139,10 @@ final class PostgresAdvisoryLocks {
     private final Set<Key>     keys = new HashSet<>();
     private final LongSupplier lockTimeout;
     private final LongSupplier statementTimeout;
+    private final Supplier<String> leader;
     private       Waiter       waiting;
+    /** How many of the keys are rows. */
+    private       int          rows;
     /** The warnings not sent yet, {@code null} when there is none. */
     private       List<String> warnings;
     // A statement that may be run again (null otherwise): what this run took and released, what the failed runs before it took
@@ -130,9 +153,10 @@ final class PostgresAdvisoryLocks {
     private       List<Taken>  credits;
     private       int          warningsBeforeRun;
 
-    private Session(final LongSupplier lockTimeout, final LongSupplier statementTimeout) {
+    private Session(final LongSupplier lockTimeout, final LongSupplier statementTimeout, final Supplier<String> leader) {
       this.lockTimeout = lockTimeout;
       this.statementTimeout = statementTimeout;
+      this.leader = leader;
     }
 
     @Override
@@ -143,6 +167,17 @@ final class PostgresAdvisoryLocks {
       acquire(this, taken.key(), shared, transaction, true);
       if (granted != null)
         granted.add(taken);
+    }
+
+    @Override
+    public RowLock lockRow(final RID row, final RowMode mode, final boolean wait) {
+      // not counted as the locks of the functions are: a statement that is run again keeps the row
+      return acquireRow(this, Key.of(row), mode, wait);
+    }
+
+    @Override
+    public String leader() {
+      return leader.get();
     }
 
     @Override
@@ -211,17 +246,20 @@ final class PostgresAdvisoryLocks {
       return taken;
     }
 
-    /** A statement that may be run again after a write conflict starts. */
-    void startStatement() {
+    @Override
+    public boolean startStatement() {
+      if (granted != null)
+        return false;
       granted = new ArrayList<>(2);
       released = new ArrayList<>(2);
       kept = new ArrayList<>(2);
       credits = new ArrayList<>(2);
       warningsBeforeRun = warnings == null ? 0 : warnings.size();
+      return true;
     }
 
-    /** The run of the statement failed and it is run again: what the run took stays held for the next one. */
-    void runAgain() {
+    @Override
+    public void runAgain() {
       // a hold that the run took and released again is not held
       for (final Iterator<Taken> it = released.iterator(); it.hasNext(); )
         if (granted.remove(it.next()))
@@ -235,8 +273,8 @@ final class PostgresAdvisoryLocks {
         warnings.subList(warningsBeforeRun, warnings.size()).clear();
     }
 
-    /** The statement ended: what a failed run took and the last run did not take again is released. */
-    void endStatement() {
+    @Override
+    public void endStatement() {
       final List<Taken> left = kept;
       granted = released = kept = credits = null;
       if (left != null)
@@ -257,35 +295,61 @@ final class PostgresAdvisoryLocks {
 
   private synchronized boolean acquire(final Session session, final Key key, final boolean shared, final boolean transaction,
       final boolean wait) {
-    if (!conflicts(session, key, shared, null)) {
-      grant(session, key, shared, transaction);
-      return true;
+    final RowMode mode = modeOf(shared);
+    if (conflicts(session, key, mode, null)) {
+      if (!wait)
+        return false;
+      await(session, key, mode, transaction ? "pg_advisory_xact_lock" : "pg_advisory_lock");
     }
-    if (!wait)
-      return false;
+    grant(session, key, shared, transaction);
+    return true;
+  }
 
+  private synchronized RowLock acquireRow(final Session session, final Key key, final RowMode mode, final boolean wait) {
+    final Map<Session, Hold> held = holders.get(key);
+    final Hold own = held != null ? held.get(session) : null;
+    if (own != null && own.row.compareTo(mode) >= 0)
+      return RowLock.TAKEN;
+    final boolean conflicts = conflicts(session, key, mode, null);
+    if (conflicts && !wait)
+      return RowLock.BUSY;
+    if (own == null && session.rows >= AdvisoryLocks.MAX_ROW_LOCKS)
+      return RowLock.FULL;
+    if (conflicts)
+      await(session, key, mode, "row lock");
+    if (own == null) {
+      session.keys.add(key);
+      session.rows++;
+    }
+    holders.computeIfAbsent(key, k -> new IdentityHashMap<>(4)).computeIfAbsent(session, s -> new Hold()).row = mode;
+    return RowLock.TAKEN;
+  }
+
+  /**
+   * Waits until nothing conflicts with the request, which the caller then grants under the same monitor.
+   *
+   * @param what what a cancelled statement says that it was doing
+   */
+  private void await(final Session session, final Key key, final RowMode mode, final String what) {
     // read the timeouts before the waiter is queued: a value that cannot be read must not leave a waiter behind
     // lock_timeout counts from the start of the wait, statement_timeout from the start of the statement
     final long lockTimeout = session.lockTimeout.getAsLong();
     final long statementTimeout = session.statementTimeout.getAsLong();
-    final Waiter waiter = new Waiter(session, key, shared);
+    // the holder needs a slot for its next statement, which it does not get when the waiting ones have them all (fork issue #871)
+    QueryAdmissionGate.getInstance().releaseCurrentSlot();
+    final Waiter waiter = new Waiter(session, key, mode);
     queues.computeIfAbsent(key, k -> new ArrayList<>()).add(waiter);
     session.waiting = waiter;
     final RunningQuery statement = RunningQuery.current();
-    final String function = transaction ? "pg_advisory_xact_lock" : "pg_advisory_lock";
     final long ranBefore = statement != null ? statement.getElapsedMillis() : 0;
-    // the holder needs a slot for its next statement, which it does not get when the waiting ones have them all (fork issue #871)
-    QueryAdmissionGate.getInstance().releaseCurrentSlot();
     try {
       final long start = System.nanoTime();
       boolean checked = false;
       while (true) {
         if (statement != null)
-          statement.checkNotTerminated(function);
-        if (!conflicts(session, key, shared, waiter)) {
-          grant(session, key, shared, transaction);
-          return true;
-        }
+          statement.checkNotTerminated(what);
+        if (!conflicts(session, key, mode, waiter))
+          return;
         final long waited = (System.nanoTime() - start) / 1_000_000;
         final long lockLeft = lockTimeout > 0 ? lockTimeout - waited : Long.MAX_VALUE;
         final long statementLeft = statementTimeout > 0 ? statementTimeout - ranBefore - waited : Long.MAX_VALUE;
@@ -324,11 +388,11 @@ final class PostgresAdvisoryLocks {
    * when the session holds nothing of the key yet. {@code self} is the request's own place in the queue, {@code null} before it
    * has one.
    */
-  private boolean conflicts(final Session session, final Key key, final boolean shared, final Waiter self) {
-    return !blockers(session, key, shared, self).isEmpty();
+  private boolean conflicts(final Session session, final Key key, final RowMode mode, final Waiter self) {
+    return !blockers(session, key, mode, self).isEmpty();
   }
 
-  private List<Session> blockers(final Session session, final Key key, final boolean shared, final Waiter self) {
+  private List<Session> blockers(final Session session, final Key key, final RowMode mode, final Waiter self) {
     final List<Session> blocking = new ArrayList<>(2);
     boolean holdsIt = false;
     final Map<Session, Hold> held = holders.get(key);
@@ -336,7 +400,7 @@ final class PostgresAdvisoryLocks {
       for (final Map.Entry<Session, Hold> entry : held.entrySet()) {
         if (entry.getKey() == session)
           holdsIt = true;
-        else if (!shared || entry.getValue().exclusive())
+        else if (mode.conflictsWith(entry.getValue().mode()))
           blocking.add(entry.getKey());
       }
     if (!holdsIt) {
@@ -345,7 +409,7 @@ final class PostgresAdvisoryLocks {
         for (final Waiter earlier : queue) {
           if (earlier == self)
             break;
-          if (earlier.session() != session && (!shared || !earlier.shared()))
+          if (earlier.session() != session && mode.conflictsWith(earlier.mode()))
             blocking.add(earlier.session());
         }
     }
@@ -361,7 +425,7 @@ final class PostgresAdvisoryLocks {
       final Waiter waiter = next.pop().waiting;
       if (waiter == null)
         continue;
-      for (final Session blocker : blockers(waiter.session(), waiter.key(), waiter.shared(), waiter)) {
+      for (final Session blocker : blockers(waiter.session(), waiter.key(), waiter.mode(), waiter)) {
         if (blocker == start)
           return true;
         if (seen.add(blocker))
@@ -437,6 +501,10 @@ final class PostgresAdvisoryLocks {
       if (transactionLevel) {
         hold.transactionExclusive = 0;
         hold.transactionShared = 0;
+        if (hold.row != null) {
+          hold.row = null;
+          session.rows--;
+        }
       }
       if (hold.empty()) {
         held.remove(session);

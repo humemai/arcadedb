@@ -66,7 +66,9 @@ import static com.arcadedb.utility.SubclassMocks.mock;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -622,6 +624,11 @@ class RaftReplicatedDatabaseTest {
       when(proxied.getTransactionManager()).thenReturn(mock(TransactionManager.class));
       when(proxied.getSchema()).thenReturn(mock(Schema.class, RETURNS_DEEP_STUBS));
       when(proxied.executeInReadLock(any())).thenAnswer(inv -> ((Callable<?>) inv.getArgument(0)).call());
+      // the end of a transaction runs inside the step that settles its schema changes (fork issue #864)
+      doAnswer(inv -> {
+        ((Runnable) inv.getArgument(2)).run();
+        return null;
+      }).when(proxied).endTransactionAndItsSchemaChanges(any(), anyBoolean(), any());
 
       // The race this issue is about: RaftHAServer.stop() has already cleared the broker, but this
       // RaftReplicatedDatabase's own (final) reference to the RaftHAServer instance is still non-null, so

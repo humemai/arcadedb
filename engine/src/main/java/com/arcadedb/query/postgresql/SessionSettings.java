@@ -23,6 +23,7 @@ import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.function.Function;
 
@@ -50,6 +51,9 @@ public final class SessionSettings {
    */
   public interface Session extends Function<String, String> {
     boolean searchPathLeavesOut(String schema, String alias);
+
+    /** Every setting of the session by its name in lower case, which goes with a statement that a replica forwards. */
+    Map<String, String> all();
   }
 
   private SessionSettings() {
@@ -66,6 +70,11 @@ public final class SessionSettings {
   /** How the statements of this thread apply {@code set_config} from now on (fork issue #547). */
   public static void setter(final Setter setter) {
     SETTER.set(setter);
+  }
+
+  /** Every setting of the session of this thread; {@code null} without one. */
+  static Map<String, String> all() {
+    return SESSION.get() instanceof Session session ? session.all() : null;
   }
 
   /** No session. */

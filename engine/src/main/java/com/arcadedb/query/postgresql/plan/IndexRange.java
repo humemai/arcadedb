@@ -165,17 +165,27 @@ record IndexRange(Column column, Type type, long low, long high) {
     return low == lowest(type) && high == highest(type);
   }
 
-  private boolean isEmpty() {
+  boolean isEmpty() {
     return low > high;
   }
 
   private Object[] key(final long value) {
-    return new Object[] { switch (type) {
+    return new Object[] { stored(value) };
+  }
+
+  /** The lowest or the highest value of the range as an index on the column holds it. The range is not empty. */
+  Object bound(final boolean lowest) {
+    return stored(lowest ? low : high);
+  }
+
+  private Object stored(final long value) {
+    // no chain of ?: here: it would make one number type of them all
+    return switch (type) {
       case DATE -> LocalDate.ofEpochDay(value);
       case INTEGER -> (int) value;
       case SHORT -> (short) value;
       default -> value;
-    } };
+    };
   }
 
   /**

@@ -293,12 +293,14 @@ columnConstraintElem
   | CHECK LPAREN aExpr RPAREN               # checkColumnConstraint
   // an identity column, fork issue #221
   | GENERATED generatedWhen AS IDENTITY (LPAREN identityOptions+=identityOption+ RPAREN)?   # identityColumnConstraint
+  // a collation that orders as this language does (fork issue 924)
+  | COLLATE qualifiedName                   # collateColumnConstraint
   | unsupportedColumnConstraint skipRest    # otherColumnConstraint
   ;
 
 // GENERATED ALWAYS AS (expression) is a generated column, which the language does not run
 unsupportedColumnConstraint
-  : GENERATED ALWAYS AS LPAREN | COLLATE | STORAGE | COMPRESSION | OPTIONS | DEFERRABLE | INITIALLY | ENFORCED | NO
+  : GENERATED ALWAYS AS LPAREN | STORAGE | COMPRESSION | OPTIONS | DEFERRABLE | INITIALLY | ENFORCED | NO
   | NULLS | WITH | USING | NOT DEFERRABLE | NOT ENFORCED
   ;
 
@@ -307,22 +309,15 @@ generatedWhen
   | BY DEFAULT   # generatedByDefault
   ;
 
-// the options of the sequence of an identity column; the tree builder takes those that say what holds anyway
+// the options of the sequence of an identity column: those of CREATE SEQUENCE, and SEQUENCE NAME, which pg_dump writes. The tree
+// builder takes what a counter of a column holds
 identityOption
-  : START WITH? signedInteger                       # startOption
-  | INCREMENT BY? signedInteger                     # incrementOption
-  | MINVALUE signedInteger                          # minValueOption
-  | CACHE signedInteger                             # cacheOption
-  | NO (MINVALUE | MAXVALUE | CYCLE)                # noOption
-  | unsupportedIdentityOption skipRest              # otherIdentityOption
+  : SEQUENCE NAME sequenceName=qualifiedName        # identitySequenceName
+  | sequenceOption                                  # identitySequenceOption
   ;
 
 signedInteger
   : (PLUS | MINUS)? ICONST
-  ;
-
-unsupportedIdentityOption
-  : AS | CYCLE | MAXVALUE | OWNED | RESTART | SEQUENCE | LOGGED | UNLOGGED
   ;
 
 references
@@ -408,6 +403,8 @@ alterTableAction
   | ALTER COLUMN? column=colId DROP DEFAULT                                         # dropColumnDefaultAction
   | ALTER COLUMN? column=colId SET NOT NULL                                         # setColumnNotNullAction
   | ALTER COLUMN? column=colId DROP NOT NULL                                        # dropColumnNotNullAction
+  // as pg_dump writes an identity column (fork issue #848)
+  | ALTER COLUMN? column=colId ADD GENERATED generatedWhen AS IDENTITY (LPAREN identityOptions+=identityOption+ RPAREN)?  # addIdentityAction
   | unsupportedAlterAction skipRest                                                 # otherAlterAction
   ;
 
@@ -447,7 +444,8 @@ createIndexStmt
 
 indexElement
   : unsupportedIndexExpression skipRest                                                                 # expressionElement
-  | column=colId operatorClass=colId? order=(ASC | DESC)? (unsupportedIndexElementOption skipRest)?    # columnIndexElement
+  | column=colId (COLLATE collation=qualifiedName)? operatorClass=colId? order=(ASC | DESC)?
+    (unsupportedIndexElementOption skipRest)?                                                           # columnIndexElement
   ;
 
 // an expression in parentheses, or a function call
@@ -457,7 +455,7 @@ unsupportedIndexExpression
   ;
 
 unsupportedIndexElementOption
-  : COLLATE | NULLS | DOT | LPAREN
+  : NULLS | DOT | LPAREN
   ;
 
 indexParameter
@@ -575,7 +573,7 @@ insertTarget
 
 insertRest
   : DEFAULT VALUES                                    # insertDefaultValues
-  | columns=insertColumnList? source=insertSource     # insertColumnsAndSource
+  | columns=insertColumnList? (OVERRIDING overriding=(SYSTEM | USER) VALUE)? source=insertSource  # insertColumnsAndSource
   ;
 
 insertColumnList
@@ -586,14 +584,9 @@ insertColumn
   : colId unsupportedIndirection?
   ;
 
+// any query (fork issue #719), a bare VALUES list included: the tree builder tells it apart, because DEFAULT is allowed in it
 insertSource
-  : unsupportedInsertSource skipRest   # insertUnsupported
-  // any query (fork issue #719), a bare VALUES list included: the tree builder tells it apart, because DEFAULT is allowed in it
-  | selectStmt                         # insertFromQuery
-  ;
-
-unsupportedInsertSource
-  : OVERRIDING
+  : selectStmt                         # insertFromQuery
   ;
 
 // ON CONFLICT of PostgreSQL. The target items are read as expressions: an item that is not a plain column name (an expression, an
@@ -718,7 +711,7 @@ unsupportedTransactionStmt
 // ============================================================================
 
 selectStmt
-  : withClause? queryExpr sortClause? (unsupportedLockingClause skipRest)? selectLimit? (unsupportedLockingClause skipRest)?
+  : withClause? queryExpr sortClause? (lockingClause+ selectLimit? | selectLimit lockingClause*)?
   ;
 
 // WITH RECURSIVE (fork issue #498): a query of the form non_recursive_term UNION [ALL] recursive_term may read its own name
@@ -814,8 +807,19 @@ windowDefinition
   : name=colId AS windowSpec
   ;
 
+// The locking clauses (fork issue #854), without the OF that names tables
+lockingClause
+  : FOR lockStrength (NOWAIT | SKIP_KW LOCKED)?
+  | FOR unsupportedLockingClause skipRest
+  | FOR lockStrength unsupportedLockingClause skipRest
+  ;
+
+lockStrength
+  : UPDATE | NO KEY UPDATE | SHARE | KEY SHARE
+  ;
+
 unsupportedLockingClause
-  : FOR
+  : READ | OF
   ;
 
 // ---------------------------------------------------------------- select list
@@ -1024,7 +1028,7 @@ aExpr
   : cExpr                                                                     # primaryExpr
   | aExpr TYPECAST typename                                                   # typecastExpr
   | op=(PLUS | MINUS) aExpr                                                   # unaryExpr
-  | aExpr unsupportedCollate                                                  # unsupportedCollateExpr
+  | aExpr COLLATE qualifiedName                                               # collateExpr
   | aExpr unsupportedAtTimeZone                                               # unsupportedAtTimeZoneExpr
   | l=aExpr AT TIME ZONE r=aExpr                                               # atTimeZoneExpr
   | l=aExpr CARET r=aExpr                                                     # powerExpr
@@ -1437,10 +1441,6 @@ colLabel
 bareColLabel
   : identTok
   | bareLabelKeyword
-  ;
-
-unsupportedCollate
-  : COLLATE colId (DOT colLabel)*
   ;
 
 unsupportedAtTimeZone

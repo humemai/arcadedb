@@ -111,6 +111,57 @@ class NestedSchemaChangeTest extends TestHelper {
   }
 
   @Test
+  void aColumnStaysBesideTheRowsThatANestedLevelCommittedWithIt() {
+    for (final int depth : new int[] { 1, 2 }) {
+      final String table = "rows" + depth;
+      sql("CREATE TABLE " + table + " (id integer)");
+      database.begin();
+      sql("ALTER TABLE " + table + " ADD COLUMN s text");
+      for (int i = 0; i < depth; i++)
+        database.begin();
+      sql("INSERT INTO " + table + " VALUES (1, 'x')");
+      for (int i = 0; i < depth; i++)
+        database.commit();
+      database.rollback();
+
+      assertThat(database.getSchema().getType(table).existsProperty("s")).as("depth " + depth).isTrue();
+      assertThat(database.countType(table, false)).isEqualTo(1);
+    }
+  }
+
+  @Test
+  void aColumnThatWasFilledInTheRowsStaysBesideThoseOfANestedLevel() {
+    sql("CREATE TABLE filled (id integer)");
+    sql("INSERT INTO filled VALUES (0)");
+    database.begin();
+    sql("ALTER TABLE filled ADD COLUMN s text DEFAULT 'd'");
+    database.begin();
+    sql("INSERT INTO filled VALUES (1, 'x')");
+    database.commit();
+    database.rollback();
+
+    assertThat(database.getSchema().getType("filled").existsProperty("s")).isTrue();
+    assertThat(database.countType("filled", false)).isEqualTo(2);
+  }
+
+  @Test
+  void aColumnGoesWhenTheNestedLevelCommittedNoRowOfItsTable() {
+    sql("CREATE TABLE altered (id integer)");
+    sql("CREATE TABLE other (id integer)");
+    database.begin();
+    sql("ALTER TABLE altered ADD COLUMN s text");
+    database.begin();
+    sql("INSERT INTO other VALUES (1)");
+    database.commit();
+    database.begin();
+    sql("INSERT INTO altered VALUES (1, 'x')");
+    database.rollback();
+    database.rollback();
+
+    assertThat(database.getSchema().getType("altered").existsProperty("s")).isFalse();
+  }
+
+  @Test
   void rollbackOfAllLevelsTakesBackWhatTheyChanged() {
     database.begin();
     sql("CREATE TABLE outer_made (id integer)");
