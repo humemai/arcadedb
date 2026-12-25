@@ -107,6 +107,27 @@ class InListByIndexTest extends TestHelper {
     reads(2, "id IN (5, 6) OR id IN (6, 5)");
     reads(2, "id IN (5, 6) AND id IN (5, 7)");
     reads(1, "id IN (5, 6) AND id = 6");
+    reads(2, "id = ANY ($1) AND id IN (5, 6)", IntStream.range(0, 1000).boxed().toList());
+  }
+
+  /** An index that {@code sql} made without regard to case has one entry for two of the values. */
+  @Test
+  void eachRowComesOnceFromAnIndexThatIgnoresCase() {
+    run("CREATE TABLE ci (name text, x integer)");
+    run("INSERT INTO ci SELECT 'n' || g, g FROM generate_series(0, 99) g");
+    database.command("sql", "CREATE INDEX ON ci (name COLLATE CI) NOTUNIQUE").close();
+    final long before = recordsRead();
+    assertThat(rows("UPDATE ci SET x = x + 1 WHERE name IN ('n5', 'N5', 'n6') RETURNING x")).containsExactlyInAnyOrder(List.of(6), List.of(7));
+    assertThat(recordsRead() - before).isLessThan(20);
+  }
+
+  /** A {@code HASH} index is read for one value, as for an equality. */
+  @Test
+  void aListOfOneValueReadsAHashIndex() {
+    database.command("sql", "CREATE INDEX ON p (x) UNIQUE_HASH").close();
+    reads(1, "x = 5");
+    reads(1, "x IN (5)");
+    readsAll("x IN (5, 6)");
   }
 
   @Test

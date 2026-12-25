@@ -2664,7 +2664,8 @@ public class SelectPlanner {
         if (list == null)
           continue;
         if (list.keys().size() != 1) {
-          listOf.putIfAbsent(list.column().property(), list);
+          // of two lists for one column the shorter one
+          listOf.merge(list.column().property(), list, (one, two) -> two.keys().size() < one.keys().size() ? two : one);
           continue;
         }
         // a list of one value is an equality
@@ -2719,8 +2720,6 @@ public class SelectPlanner {
     final Set<String> indexed = new HashSet<>();
     for (final TableSource.IndexedProperties index : table.indexedProperties())
       indexed.addAll(index.properties());
-    if (indexed.isEmpty())
-      return null;
     try {
       final List<Object> values = new ArrayList<>();
       final Evaluable.Slot slot = listed(table, term, compiler, indexed, values);
@@ -2779,7 +2778,8 @@ public class SelectPlanner {
         || slot.index() >= table.table().columns().size())
       return null;
     final Column column = table.table().columns().get(slot.index());
-    return column.kind() == Column.Kind.PROPERTY && column.property() != null && indexed.contains(column.property()) ? slot : null;
+    return column.kind() == Column.Kind.PROPERTY && column.property() != null
+        && (indexed.contains(column.property()) || table.hasIndexOn(column)) ? slot : null;
   }
 
   /**
@@ -2811,7 +2811,8 @@ public class SelectPlanner {
         final List<Object> values = list != null ? list.keys()
             : table.indexKeys(column, Collections.singletonList(valueOf.get(property).eval(new Object[0])));
         // too many lookups: those by the columns before this one may be few
-        if ((long) keys.size() * values.size() >= least)
+        final long lookups = (long) keys.size() * values.size();
+        if (lookups >= least || lookups > MOST_COMPARED_ROWS && keys.size() > 1 && values.size() > 1)
           break;
         columns.add(column);
         listed |= list != null;

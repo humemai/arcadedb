@@ -67,6 +67,7 @@ import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.TimeSeriesType;
 import com.arcadedb.schema.Type;
 import com.arcadedb.database.MutableDocument;
+import com.arcadedb.engine.PageManager;
 import com.arcadedb.engine.timeseries.TimeSeriesEngine;
 import com.arcadedb.engine.timeseries.TimeSeriesGateway;
 import com.arcadedb.security.SecurityDatabaseUser;
@@ -804,22 +805,33 @@ public final class TableSource implements RelationSource {
     // the entries and their records are read from one commit, as in readByIndex
     if (keys.size() == 1)
       return documents(ConsistentKeyLookup.prefixForQuery(database, index, keys.get(0)));
-    final IndexCursor held = ConsistentKeyLookup.prefixesForQuery(database, index, keys);
+    final IndexCursor held = keys.size() > ConsistentKeyLookup.MAX_ENTRIES ? null
+        : ConsistentKeyLookup.prefixesForQuery(database, index, keys);
     final List<Identifiable> found = held != null ? entries(held) : entriesOfMany(index, keys);
     if (found == null)
       return scan(kept);
     // in the order a scan has: a page is read once for all its records
     found.sort(Comparator.comparing(Identifiable::getIdentity));
-    return documents(found);
+    // an index that ignores case has the same entry for two of the keys
+    final List<Identifiable> once = new ArrayList<>(found.size());
+    for (final Identifiable entry : found)
+      if (once.isEmpty() || !once.get(once.size() - 1).getIdentity().equals(entry.getIdentity()))
+        once.add(entry);
+    return documents(once);
   }
 
   /**
    * The entries of more keys than are read from one commit. They are taken only when the index did not change meanwhile: a row whose
-   * key changes from one of them to another would be missed or found twice otherwise. {@code null} when it changes each time.
+   * key changes from one of them to another would be missed otherwise. {@code null} when it changes each time.
    */
-  private static List<Identifiable> entriesOfMany(final TypeIndex index, final List<Object[]> keys) {
+  private List<Identifiable> entriesOfMany(final TypeIndex index, final List<Object[]> keys) {
+    final PageManager pages = ((DatabaseInternal) database).getPageManager();
     for (int attempt = 0; attempt < MOST_READS_OF_KEYS; attempt++) {
+      // a commit shows its pages one after the other: the state is of no use while one of them does
+      final long before = pages.awaitPublicationEnd(ConsistentKeyLookup.PUBLICATION_WAIT_NANOS);
       final long[] state = index.getReadState();
+      if ((before & 1) != 0 || pages.getPublicationSequence() != before)
+        continue;
       final List<Identifiable> found = new ArrayList<>();
       for (final Object[] indexKeys : keys)
         found.addAll(entries(index.prefixForQuery(indexKeys)));
