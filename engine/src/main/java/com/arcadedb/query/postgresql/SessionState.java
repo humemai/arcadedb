@@ -100,6 +100,12 @@ public final class SessionState {
     CURRENT.set(session);
   }
 
+  /** Whether the session this thread serves has run a statement of the language, in this request or in an earlier one. */
+  public static boolean ran() {
+    final SessionState session = CURRENT.get();
+    return session != null && !session.blocks.isEmpty();
+  }
+
   /** The transaction block of this session in the database of {@code engine}. */
   PostgreSQLQueryEngine.Block blockOf(final PostgreSQLQueryEngine engine) {
     return blocks.computeIfAbsent(engine, each -> new PostgreSQLQueryEngine.Block());

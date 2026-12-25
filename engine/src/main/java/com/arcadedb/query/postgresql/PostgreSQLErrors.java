@@ -18,6 +18,8 @@
  */
 package com.arcadedb.query.postgresql;
 
+import com.arcadedb.exception.ConcurrentModificationException;
+import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 
 import java.util.regex.Matcher;
@@ -43,6 +45,20 @@ public final class PostgreSQLErrors {
   public static String sqlState(final Throwable error) {
     final Throwable found = languageError(error);
     return found == null ? null : ownSqlState(found);
+  }
+
+  /**
+   * The SQLSTATE of a conflict the engine reports, at a statement or at COMMIT, with an error that is of no language. A server
+   * tells it to a session that has run this language, whose client retries on the state.
+   *
+   * @return {@code 23505} for a duplicated key, {@code 40001} for a concurrent modification, else {@code null}
+   */
+  public static String conflictSqlState(final Throwable error) {
+    return switch (error) {
+      case DuplicatedKeyException ignored -> "23505";
+      case ConcurrentModificationException ignored -> "40001";
+      default -> null;
+    };
   }
 
   /**

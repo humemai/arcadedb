@@ -373,6 +373,9 @@ public abstract class DatabaseAbstractHandler extends AbstractServerHttpHandler 
           }
         }
       } finally {
+        // Read before the thread lets the session go: the error mapping runs after this block
+        if (SessionState.ran())
+          exchange.putAttachment(POSTGRESQL_SESSION, Boolean.TRUE);
         SessionState.leave();
         try {
           // LAST: THE SLOT COVERS THE WHOLE REQUEST, ITS COMMIT AND ITS CLEANUP INCLUDED
