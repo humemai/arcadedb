@@ -107,6 +107,8 @@ import com.arcadedb.query.QueryEngineManager;
 import com.arcadedb.query.opencypher.optimizer.statistics.GraphStatisticsCache;
 import com.arcadedb.query.opencypher.query.CypherPlanCache;
 import com.arcadedb.query.opencypher.query.CypherStatementCache;
+import com.arcadedb.query.postgresql.PostgreSQLQueryEngine;
+import com.arcadedb.query.postgresql.eval.PostgreSQLSerializationException;
 import com.arcadedb.query.select.Select;
 import com.arcadedb.query.sql.SQLQueryEngine;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -3101,6 +3103,8 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       // transaction this attempt's block actually runs in. See the guard in the catch below (#7916).
       TransactionContext txAtStart = null;
       long commitCountAtStart = 0;
+      // only a nested transaction asks for it, a call that joins the caller's never does
+      final int schemaChangesAtStart = callerLevels > 0 && !joinCurrentTx ? PostgreSQLQueryEngine.schemaChangesOfSession(wrappedDatabaseInstance) : 0;
 
       try {
         if (joinCurrentTx && callerLevels > 0)
@@ -3122,7 +3126,10 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         // OK
         return createdNewTx;
 
-      } catch (final NeedRetryException | DuplicatedKeyException e) {
+      } catch (final NeedRetryException | DuplicatedKeyException | PostgreSQLSerializationException e) {
+        // A statement of the postgresql language that met a conflict itself: the conflict decides (fork issue #751)
+        final ArcadeDBException conflict = e instanceof PostgreSQLSerializationException statement ? statement.getConflict() : e;
+
         // #661: when we joined a transaction owned by the caller (createdNewTx == false) we must NOT retry
         // here. Retrying would roll back the caller's outer transaction - discarding work the caller did
         // before this call and resetting the RID of any records it created to null (surfacing later as
@@ -3135,7 +3142,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
           // The caller may be no retry loop of ours, but its own code or a client: a block that committed part of its work
           // does not reach it as a retryable conflict either (#13251)
           if (TransactionContext.isPartiallyCommitted(txAtStart, commitCountAtStart))
-            throw TransactionContext.notReplayable(e, "Transaction block", txAtStart, commitCountAtStart);
+            throw TransactionContext.notReplayable(conflict, "Transaction block", txAtStart, commitCountAtStart);
           throw e;
         }
 
@@ -3147,7 +3154,8 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
         // Decided before the error callback runs, so the callback is told the failure the caller is (#13251)
         final boolean partiallyCommitted = TransactionContext.isPartiallyCommitted(txAtStart, commitCountAtStart);
-        final ArcadeDBException failure = partiallyCommitted ? TransactionContext.notReplayable(e, "Transaction block", txAtStart, commitCountAtStart) : e;
+        final ArcadeDBException failure = partiallyCommitted ? TransactionContext.notReplayable(conflict, "Transaction block", txAtStart, commitCountAtStart) : e;
+        takeBackSchemaChanges(callerLevels);
 
         if (error != null)
           error.call(failure);
@@ -3174,7 +3182,11 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         // attempts (#5061: a transient duplicate from an in-flight sibling transaction is unreachable - checkUniqueIndexKeys
         // reads committed pages plus THIS transaction's own overlay). Both rules live in TransactionRetryPolicy, shared by
         // every retry loop (#10759)
-        if (!retryPolicy.mayRetry(e))
+        if (!retryPolicy.mayRetry(conflict))
+          throw e;
+
+        // Nested in another transaction, the schema changes of this attempt stay until that one ends: a second run would meet them
+        if (callerLevels > 0 && PostgreSQLQueryEngine.schemaChangesOfSession(wrappedDatabaseInstance) != schemaChangesAtStart)
           throw e;
 
         if (retry < attempts - 1)
@@ -3187,6 +3199,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         // open) are rolled back: rolling back the caller's would discard work done before this call, and the caller
         // would only find out at its next write ("Transaction not begun").
         rollbackLevelsAbove(callerLevels);
+        takeBackSchemaChanges(callerLevels);
 
         if (error != null)
           error.call(e);
@@ -3222,6 +3235,16 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         break;
       }
     }
+  }
+
+  /**
+   * Takes back what the postgresql statements of a rolled-back block changed in the schema now: the next transaction can begin
+   * before the next statement, which would leave it to a later one, after the changes of that transaction (fork issue #751). Its
+   * commits count on the transaction context, so it follows the check for a block that committed part of its work.
+   */
+  private void takeBackSchemaChanges(final int callerLevels) {
+    if (callerLevels == 0)
+      PostgreSQLQueryEngine.afterRollback(wrappedDatabaseInstance);
   }
 
   @Override

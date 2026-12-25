@@ -25,6 +25,7 @@ import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.ForeignKeyException;
 import com.arcadedb.exception.ValidationException;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
+import com.arcadedb.query.postgresql.eval.PostgreSQLSerializationException;
 
 /**
  * The errors of the engine that a write can meet, as the SQLSTATE a PostgreSQL client expects. An exception of this language
@@ -60,9 +61,9 @@ public final class WriteErrors {
           "duplicate key value violates unique constraint \"" + ConstraintNames.of(database, duplicate.getIndexName()) + "\": key "
               + duplicate.getKeys()
               + " already exists", duplicate);
-    if (error instanceof ConcurrentModificationException)
-      return new PostgreSQLEvaluationException("40001", "could not serialize access due to concurrent update: " + error.getMessage(),
-          error);
+    if (error instanceof ConcurrentModificationException conflict)
+      return new PostgreSQLSerializationException("could not serialize access due to concurrent update: " + error.getMessage(),
+          conflict);
     // fork issue #227: so does a check constraint
     if (error instanceof CheckConstraintException check)
       return new PostgreSQLEvaluationException(check.getSqlState(), check.getMessage(), check);

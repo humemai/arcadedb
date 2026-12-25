@@ -20,6 +20,7 @@ package com.arcadedb.query.postgresql.plan;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.database.RecordEvents;
@@ -31,18 +32,26 @@ import com.arcadedb.query.postgresql.catalog.Column;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.Schema;
+import com.arcadedb.utility.RWLockContext;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
@@ -101,6 +110,20 @@ class WriteOfAJoinedRowTest extends TestHelper {
 
   /** Runs the write; when it changes its first row, another transaction changes a row of another page. Returns the id of that row. */
   private int conflict(final String sql, final String change) {
+    return onFirstWrite(change, () -> assertThatThrownBy(() -> {
+      database.begin(Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED);
+      try {
+        rows(sql);
+        database.commit();
+      } finally {
+        if (database.isTransactionActive())
+          database.rollback();
+      }
+    }, sql).hasStackTraceContaining(ConcurrentModificationException.class.getSimpleName()));
+  }
+
+  /** Runs {@code writes}; at the first record they change, another transaction changes a row of another page. Returns its id. */
+  private int onFirstWrite(final String change, final Runnable writes) {
     final List<Integer> ids = rows("SELECT id FROM a ORDER BY id").stream().map(Integer::valueOf).toList();
     final AtomicBoolean once = new AtomicBoolean(true);
     final int[] other = new int[1];
@@ -117,16 +140,7 @@ class WriteOfAJoinedRowTest extends TestHelper {
     events.registerListener(update);
     events.registerListener(delete);
     try {
-      assertThatThrownBy(() -> {
-        database.begin(Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED);
-        try {
-          rows(sql);
-          database.commit();
-        } finally {
-          if (database.isTransactionActive())
-            database.rollback();
-        }
-      }, sql).hasStackTraceContaining(ConcurrentModificationException.class.getSimpleName());
+      writes.run();
     } finally {
       events.unregisterListener(update);
       events.unregisterListener(delete);
@@ -147,7 +161,7 @@ class WriteOfAJoinedRowTest extends TestHelper {
             : "MERGE INTO a USING d ON a.id = d.id AND d.id = 7 WHEN MATCHED THEN UPDATE SET v = a.v + d.more";
         running.add(pool.submit(() -> {
           for (int write = 0; write < writes; write++)
-            untilNoConflict(sql);
+            database.transaction(() -> rows(sql), false, 10_000);
         }));
       }
       for (final Future<?> session : running)
@@ -158,16 +172,238 @@ class WriteOfAJoinedRowTest extends TestHelper {
     assertThat(rows("SELECT v FROM a WHERE id = 7")).containsExactly(String.valueOf(sessions * writes));
   }
 
-  /** As a client does after 40001. */
-  private void untilNoConflict(final String sql) {
-    while (true)
+  @Test
+  void transactionRunsItsBlockAgainWhenAStatementMeetsTheConflict() {
+    final AtomicInteger runs = new AtomicInteger();
+    final int other = onFirstWrite("UPDATE a SET v = 1000 WHERE id = ", () -> database.transaction(() -> {
+      runs.incrementAndGet();
+      rows(WRITES[0]);
+    }));
+    assertThat(runs).hasValue(2);
+    assertThat(rows("SELECT v FROM a WHERE id = " + other)).containsExactly("1001");
+    assertThat(rows("SELECT sum(v) FROM a")).containsExactly(String.valueOf(1000 + ROWS));
+  }
+
+  @Test
+  void theLastAttemptAnswers40001() {
+    onFirstWrite("UPDATE a SET v = 1000 WHERE id = ",
+        () -> assertThatThrownBy(() -> database.transaction(() -> rows(WRITES[0]), false, 1))
+            .isInstanceOfSatisfying(PostgreSQLEvaluationException.class, e -> assertThat(e.getSqlState()).isEqualTo("40001")));
+  }
+
+  /** The schema of the engine is not transactional, so a run that is run again first takes its changes back. */
+  @Test
+  void theSchemaChangesOfARunAreTakenBackBeforeAStatementConflictRunsTheBlockAgain() {
+    assertSchemaChangesSurviveASecondRun(change -> {
+      final AtomicBoolean once = new AtomicBoolean(true);
+      final BeforeRecordUpdateListener listener = record -> {
+        if (once.getAndSet(false))
+          changeInAnotherThread("UPDATE a SET v = 1000 WHERE id = " + (ROWS - 1));
+        return true;
+      };
+      database.getSchema().getType("a").getEvents().registerListener(listener);
       try {
-        database.transaction(() -> rows(sql), false, 10_000);
-        return;
-      } catch (final PostgreSQLEvaluationException e) {
-        if (!"40001".equals(e.getSqlState()))
-          throw e;
+        database.transaction(() -> {
+          rows(change);
+          rows(WRITES[0]);
+        });
+      } finally {
+        database.getSchema().getType("a").getEvents().unregisterListener(listener);
       }
+    });
+  }
+
+  @Test
+  void theSchemaChangesOfARunAreTakenBackBeforeACommitConflictRunsTheBlockAgain() {
+    assertSchemaChangesSurviveASecondRun(change -> {
+      final AtomicBoolean once = new AtomicBoolean(true);
+      database.transaction(() -> {
+        rows(change);
+        rows("UPDATE a SET v = v + 1 WHERE id = 0");
+        if (once.getAndSet(false))
+          changeInAnotherThread("UPDATE a SET v = 1000 WHERE id = 0");
+      });
+    });
+  }
+
+  private void assertSchemaChangesSurviveASecondRun(final Consumer<String> blockWith) {
+    rows("CREATE TABLE gone (id integer)");
+    rows("CREATE TABLE altered (id integer)");
+
+    blockWith.accept("DROP TABLE IF EXISTS gone");
+    blockWith.accept("CREATE TABLE made (id integer)");
+    blockWith.accept("CREATE TABLE IF NOT EXISTS kept (id integer)");
+    blockWith.accept("ALTER TABLE altered ADD COLUMN s text");
+    // what an earlier run left to do would be done by the next statement
+    rows("SELECT 1");
+
+    final Schema schema = database.getSchema();
+    assertThat(schema.existsType("gone")).isFalse();
+    assertThat(schema.existsType("made")).isTrue();
+    assertThat(schema.existsType("kept")).isTrue();
+    assertThat(schema.getType("altered").existsProperty("s")).isTrue();
+  }
+
+  /** As after ROLLBACK TO SAVEPOINT in PostgreSQL, the enclosing block is as it was before the nested one. */
+  @Test
+  void aNestedBlockOfABlockOfTheLanguageIsRunAgainToo() {
+    final AtomicInteger runs = new AtomicInteger();
+    onFirstWrite("UPDATE a SET v = 1000 WHERE id = ", () -> {
+      rows("BEGIN");
+      database.transaction(() -> {
+        runs.incrementAndGet();
+        rows(WRITES[0]);
+      }, false);
+      rows("COMMIT");
+    });
+    assertThat(runs).hasValue(2);
+    assertThat(rows("SELECT sum(v) FROM a")).containsExactly(String.valueOf(1000 + ROWS));
+  }
+
+  /** The take-back waits for the end of the enclosing transaction, so a second run would meet what the first one made. */
+  @Test
+  void aNestedBlockThatChangedTheSchemaIsNotRunAgain() {
+    final Runnable[][] enclosing = { { () -> rows("BEGIN"), () -> rows("COMMIT") }, { database::begin, database::commit } };
+    for (final Runnable[] outer : enclosing) {
+      final AtomicInteger runs = new AtomicInteger();
+      onFirstWrite("UPDATE a SET v = v + 1000 WHERE id = ", () -> {
+        outer[0].run();
+        assertThatThrownBy(() -> database.transaction(() -> {
+          runs.incrementAndGet();
+          rows("CREATE TABLE made (id integer)");
+          rows(WRITES[0]);
+        }, false)).isInstanceOfSatisfying(PostgreSQLEvaluationException.class, e -> assertThat(e.getSqlState()).isEqualTo("40001"));
+        outer[1].run();
+      });
+      assertThat(runs).hasValue(1);
+
+      // the same for a conflict that the commit of the nested block finds
+      outer[0].run();
+      assertThatThrownBy(() -> database.transaction(() -> {
+        runs.incrementAndGet();
+        rows("CREATE TABLE made2 (id integer)");
+        rows("UPDATE a SET v = v + 1 WHERE id = 0");
+        changeInAnotherThread("UPDATE a SET v = v + 1000 WHERE id = 0");
+      }, false)).isInstanceOf(ConcurrentModificationException.class);
+      outer[1].run();
+      assertThat(runs).hasValue(2);
+
+      rows("SELECT 1");
+      assertThat(database.getSchema().existsType("made")).isFalse();
+      assertThat(database.getSchema().existsType("made2")).isFalse();
+    }
+  }
+
+  /** What a nested level changed in the schema waits for the end of the block, which therefore cannot go on to commit on it. */
+  @Test
+  void aNestedBlockThatChangedTheSchemaFailsTheBlockWhenItFails() {
+    rows("CREATE TABLE t (id integer)");
+    for (final String change : new String[] { "ALTER TABLE t ADD COLUMN s text", "DROP TABLE t" }) {
+      rows("BEGIN");
+      assertThatThrownBy(() -> database.transaction(() -> {
+        rows(change);
+        rows("SELECT 1/0");
+      }, false)).as(change).isInstanceOf(PostgreSQLEvaluationException.class);
+      assertThatThrownBy(() -> rows("SELECT 1")).as(change)
+          .isInstanceOfSatisfying(PostgreSQLEvaluationException.class, e -> assertThat(e.getSqlState()).isEqualTo("25P02"));
+      rows("COMMIT");
+      rows("SELECT 1");
+      assertThat(database.getSchema().existsType("t")).as(change).isTrue();
+      assertThat(database.getSchema().getType("t").existsProperty("s")).as(change).isFalse();
+    }
+  }
+
+  /**
+   * A nested level that changed the schema and is rolled back, for whatever reason, fails the block: its changes are taken back
+   * when the block has ended, so nothing may be committed on top of them.
+   */
+  @Test
+  void theRollbackOfANestedLevelThatChangedTheSchemaFailsTheBlock() {
+    rows("CREATE TABLE t (id integer)");
+    final Map<String, Runnable> ends = Map.of(
+        "a statement of a level below it that owes nothing", () -> database.transaction(() -> rows("SELECT 1/0"), false),
+        "an exception of the application", () -> {
+          throw new IllegalStateException("the application gives up");
+        },
+        "a conflict at its commit", () -> {
+          rows("UPDATE a SET v = v + 1 WHERE id = 0");
+          changeInAnotherThread("UPDATE a SET v = v + 1000 WHERE id = 0");
+        });
+    ends.forEach((how, end) -> {
+      rows("BEGIN");
+      assertThatThrownBy(() -> database.transaction(() -> {
+        rows("ALTER TABLE t ADD COLUMN s text");
+        end.run();
+      }, false)).as(how).isInstanceOf(RuntimeException.class);
+      assertThatThrownBy(() -> rows("INSERT INTO t (id, s) VALUES (1, 'lost')")).as(how)
+          .isInstanceOfSatisfying(PostgreSQLEvaluationException.class, e -> assertThat(e.getSqlState()).isEqualTo("25P02"));
+      rows("COMMIT");
+      assertThat(rows("SELECT count(*) FROM t")).as(how).containsExactly("0");
+      assertThat(database.getSchema().getType("t").existsProperty("s")).as(how).isFalse();
+    });
+  }
+
+  /** A statement that changes nothing of the schema leaves nothing to take back, so the block goes on. */
+  @Test
+  void aNestedLevelWhoseSchemaStatementsChangedNothingLeavesTheBlockUsable() {
+    rows("CREATE TABLE t (id integer, s text)");
+    rows("CREATE SEQUENCE q");
+    rows("CREATE TYPE mood AS ENUM ('ok')");
+    for (final String sql : new String[] { "ALTER TABLE t ADD COLUMN IF NOT EXISTS s text", "CREATE SEQUENCE IF NOT EXISTS q",
+        "CREATE TABLE IF NOT EXISTS t (id integer)", "ALTER TYPE mood ADD VALUE IF NOT EXISTS 'ok'", "DROP TABLE IF EXISTS gone",
+        "DROP VIEW IF EXISTS gone", "DROP TYPE IF EXISTS gone", "DROP SEQUENCE IF EXISTS gone" }) {
+      rows("BEGIN");
+      assertThatThrownBy(() -> database.transaction(() -> {
+        rows(sql);
+        throw new IllegalStateException("the application gives up");
+      }, false)).as(sql).isInstanceOf(IllegalStateException.class);
+      assertThatCode(() -> rows("SELECT 1")).as(sql).doesNotThrowAnyException();
+      rows("COMMIT");
+    }
+  }
+
+  @Test
+  void aNestedBlockWithoutSchemaChangesLeavesTheBlockUsableWhenItFails() {
+    rows("BEGIN");
+    assertThatThrownBy(() -> database.transaction(() -> rows("SELECT 1/0"), false))
+        .isInstanceOf(PostgreSQLEvaluationException.class);
+    assertThat(rows("SELECT 1")).containsExactly("1");
+    rows("COMMIT");
+  }
+
+  /** What is owed waits for the database lock, so a thread that holds that lock never waits for a session that does what is owed. */
+  @Test
+  @Timeout(120)
+  void aStatementUnderTheDatabaseLockDoesNotWaitForASessionThatTakesBack() throws Exception {
+    // the caller ends the transaction itself: the table is taken back by the next statement, of any session
+    database.begin();
+    rows("CREATE TABLE made (id integer)");
+    database.rollback();
+
+    final Thread other = new Thread(() -> rows("SELECT 1"));
+    final AtomicBoolean waited = new AtomicBoolean();
+    final Thread holder = new Thread(() -> ((DatabaseInternal) database).executeInReadLock(() -> {
+      other.start();
+      // until the other session is in the take-back, which waits for the lock that this thread holds
+      while (other.isAlive() && !waitsForTheWriteLock(other))
+        Thread.sleep(10);
+      waited.set(other.isAlive());
+      return rows("SELECT 1");
+    }));
+    other.setDaemon(true);
+    holder.setDaemon(true);
+    holder.start();
+    holder.join(30_000);
+    assertThat(holder.isAlive()).as("deadlock").isFalse();
+    other.join(30_000);
+    assertThat(other.isAlive()).isFalse();
+    assertThat(waited).isTrue();
+    assertThat(database.getSchema().existsType("made")).isFalse();
+  }
+
+  private static boolean waitsForTheWriteLock(final Thread thread) {
+    return thread.getState() == Thread.State.WAITING && Arrays.stream(thread.getStackTrace())
+        .anyMatch(frame -> frame.getClassName().equals(RWLockContext.class.getName()) && frame.getMethodName().equals("writeLock"));
   }
 
   /** A listener may answer a scan and a lookup with a record of its own making, which is not a change of the transaction. */

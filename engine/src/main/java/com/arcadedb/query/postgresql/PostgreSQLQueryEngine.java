@@ -104,6 +104,7 @@ import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.utility.CollectionUtils;
+import com.arcadedb.utility.RWLockContext;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -120,6 +121,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.logging.Level;
 
 /**
@@ -436,11 +438,15 @@ public class PostgreSQLQueryEngine implements QueryEngine {
    * The transaction block of one session ({@link SessionState}) of this database. {@code BEGIN} opens it, and an error inside it
    * fails it: every statement after that is {@code 25P02} until {@code ROLLBACK} or {@code COMMIT}, and {@code COMMIT} of a failed
    * block is a rollback, as in PostgreSQL. A block exists only when this language opened the transaction: a transaction that the caller opened with
-   * {@code Database.begin()} is the caller's, and a failed statement in it is taken back by the database and leaves it usable.
+   * {@code Database.begin()} is the caller's, and a failed statement in it is taken back by the database and leaves it usable. So is a
+   * transaction nested in a block: a failed statement in it does not fail the block. The rollback of a nested one that changed the
+   * schema does.
    */
   static final class Block {
     private boolean open;
     private boolean failed;
+    /** how many transactions of this session changed the schema in a way that their rollback has to take back */
+    private int     schemaChanges;
     /** the cursors of {@code DECLARE ... WITH HOLD}, which outlive the transaction that made them (fork issue #392) */
     private final Map<String, Cursor> held = new HashMap<>();
   }
@@ -467,6 +473,9 @@ public class PostgreSQLQueryEngine implements QueryEngine {
 
   /** What is owed by transactions that have ended, until the next statement outside a transaction. */
   private final ConcurrentLinkedDeque<Runnable> ended = new ConcurrentLinkedDeque<>();
+
+  /** Held while {@link #ended} is worked off, so that no session goes on while another still does what it owed (fork issue #751). */
+  private final ReentrantLock settling = new ReentrantLock();
 
   /** The engine keeps what ended transactions owe, so one instance serves the database. */
   @Override
@@ -557,7 +566,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         final SequencePlan plan = new SequencePlan(database, catalog());
         final PostgreSQLResultSet made = statement instanceof CreateSequenceStatement create ? plan.create(create)
             : statement instanceof AlterSequenceStatement alter ? plan.alter(alter) : plan.drop((DropStatement) statement);
-        if (database.isTransactionActive())
+        if (database.isTransactionActive() && !plan.takeBack().isEmpty())
           owed().back.add(() -> {
             for (int i = plan.takeBack().size() - 1; i >= 0; i--)
               plan.takeBack().get(i).run();
@@ -569,7 +578,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         final EnumTypePlan plan = new EnumTypePlan(database, catalog());
         final PostgreSQLResultSet made = statement instanceof CreateTypeStatement create ? plan.create(create)
             : plan.alter((AlterTypeStatement) statement);
-        if (database.isTransactionActive())
+        if (database.isTransactionActive() && plan.after() != null)
           owed().back.add(plan::takeBack);
         return made;
       }
@@ -599,12 +608,12 @@ public class PostgreSQLQueryEngine implements QueryEngine {
           }
           throw e;
         }
-        if (database.isTransactionActive()) {
+        if (database.isTransactionActive() && plan.changedSchema()) {
           // the rows are of the transaction; the schema is taken back by a rollback, and finished by a commit (fork issue #230)
           final Owed owed = owed();
           owed.back.add(plan::takeBack);
           owed.finish.add(plan::finish);
-        } else
+        } else if (!database.isTransactionActive())
           plan.finish();
         return changed;
       }
@@ -612,7 +621,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         // only definitions go, so a rollback can bring them back: DROP VIEW runs in a transaction block (fork issue #491)
         final DropPlan plan = new DropPlan(database, catalog(), drop, false, false);
         final PostgreSQLResultSet dropped = plan.execute();
-        if (database.isTransactionActive())
+        if (database.isTransactionActive() && !plan.droppedViews().isEmpty())
           owed().back.add(() -> plan.droppedViews().forEach(view -> Views.put(database, view)));
         return dropped;
       }
@@ -620,7 +629,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         // only definitions go, so a rollback can bring them back (fork issue #492)
         final DropPlan plan = new DropPlan(database, catalog(), drop, false, false);
         final PostgreSQLResultSet dropped = plan.execute();
-        if (database.isTransactionActive())
+        if (database.isTransactionActive() && !plan.droppedTypes().isEmpty())
           owed().back.add(() -> plan.droppedTypes().forEach(type -> EnumTypes.put(database, type)));
         return dropped;
       }
@@ -697,7 +706,10 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         JoinWarnings.shared().warn(database.getName(), AstPrinter.fingerprint(statement), plan.warnings());
       return inSessionZone(plan.execute(database));
     } catch (final RuntimeException e) {
-      if (state.open && !state.failed && database.isTransactionActive())
+      // not for a statement of a nested transaction, which is rolled back by itself, as to a savepoint (fork issue #751). The block
+      // is the outermost transaction: BEGIN opens none inside another. A nested one that changed the schema fails the block when
+      // it is rolled back, see owed()
+      if (state.open && !state.failed && database.isTransactionActive() && database.getNestedTransactions() == 1)
         state.failed = true;
       throw ReadPermission.answer(database, e);
     }
@@ -736,16 +748,34 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     final Owed owed = new Owed();
     final AtomicBoolean committed = new AtomicBoolean();
     transaction.addAfterCommitCallback(() -> committed.set(true));
-    transaction.addAfterCompletionCallbackIfAbsent(OWED, () -> ended.add(() -> {
-      if (committed.get())
-        owed.finish.forEach(this::attempt);
-      else
-        // the last change first
-        for (int i = owed.back.size() - 1; i >= 0; i--)
-          attempt(owed.back.get(i));
-    }));
+    final Block block = block();
+    // a level nested in the block: rolled back for whatever reason, it fails the block, since its changes are only taken back when
+    // the block has ended and nothing may be committed on top of them (fork issue #751)
+    final boolean nested = block.open && database.getNestedTransactions() > 1;
+    transaction.addAfterCompletionCallbackIfAbsent(OWED, () -> {
+      if (nested && block.open && !committed.get())
+        block.failed = true;
+      ended.add(() -> {
+        if (committed.get())
+          owed.finish.forEach(this::attempt);
+        else
+          // the last change first
+          for (int i = owed.back.size() - 1; i >= 0; i--)
+            attempt(owed.back.get(i));
+      });
+    });
     transaction.setAttachment(OWED, owed);
+    block.schemaChanges++;
     return owed;
+  }
+
+  /**
+   * A count that grows with every transaction of this session that changes the schema. A block nested in another transaction is
+   * not run again when it grew: its changes are only taken back when the enclosing transaction has ended (fork issue #751).
+   */
+  public static int schemaChangesOfSession(final Database database) {
+    return database instanceof DatabaseInternal internal
+        && internal.getQueryEngine(ENGINE_NAME) instanceof PostgreSQLQueryEngine engine ? engine.block().schemaChanges : 0;
   }
 
   private void attempt(final Runnable change) {
@@ -814,11 +844,23 @@ public class PostgreSQLQueryEngine implements QueryEngine {
 
   /** Does what ended transactions owe the schema, that of the transaction that ended last first. */
   private void settle() {
-    if (ended.isEmpty() || database.isTransactionActive())
+    // empty is read first: a thread that took the last entry holds the lock until it has run it
+    if (database.isTransactionActive() || ended.isEmpty() && !settling.isLocked())
       return;
-    Runnable next;
-    while ((next = ended.pollLast()) != null)
-      next.run();
+    // What is owed changes the schema, which waits for the database lock: a thread that holds that lock must not wait here for one
+    // that waits for it. With the shared lock alone it could not change the schema either, so a later statement does it
+    final RWLockContext lock = database.getEmbedded() instanceof RWLockContext context ? context : null;
+    if (lock == null || !lock.isLockedByCurrentThread())
+      settling.lock();
+    else if (!lock.isWriteLockedByCurrentThread() || !settling.tryLock())
+      return;
+    try {
+      Runnable next;
+      while ((next = ended.pollLast()) != null)
+        next.run();
+    } finally {
+      settling.unlock();
+    }
   }
 
   private void dropIfEmpty(final DocumentType table) {
