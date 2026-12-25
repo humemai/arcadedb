@@ -130,6 +130,21 @@ class NestedSchemaChangeTest extends TestHelper {
   }
 
   @Test
+  void aColumnThatWasFilledInTheRowsStaysBesideThoseOfANestedLevel() {
+    sql("CREATE TABLE filled (id integer)");
+    sql("INSERT INTO filled VALUES (0)");
+    database.begin();
+    sql("ALTER TABLE filled ADD COLUMN s text DEFAULT 'd'");
+    database.begin();
+    sql("INSERT INTO filled VALUES (1, 'x')");
+    database.commit();
+    database.rollback();
+
+    assertThat(database.getSchema().getType("filled").existsProperty("s")).isTrue();
+    assertThat(database.countType("filled", false)).isEqualTo(2);
+  }
+
+  @Test
   void aColumnGoesWhenTheNestedLevelCommittedNoRowOfItsTable() {
     sql("CREATE TABLE altered (id integer)");
     sql("CREATE TABLE other (id integer)");

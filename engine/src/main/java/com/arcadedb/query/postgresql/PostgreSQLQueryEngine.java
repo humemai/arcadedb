@@ -640,16 +640,26 @@ public class PostgreSQLQueryEngine implements QueryEngine {
 
     /** Asked while {@code transaction} is open: rows that it wrote to the table count too, as they may need what was changed. */
     Change withRowsOf(final TransactionContext transaction) {
-      if (withRows || !alters)
-        return this;
+      return withRows || !alters ? this : new Change(back, finish, table, true, hasRowsOf(transaction));
+    }
+
+    /** Whether it is an {@code ALTER TABLE} of a table that the open {@code transaction} wrote rows to. */
+    boolean hasRowsOf(final TransactionContext transaction) {
+      if (!alters)
+        return false;
       final IntHashSet buckets = new IntHashSet();
       table.getBucketIds(true).forEach(buckets::add);
-      return new Change(back, finish, table, true, transaction.hasChangesInFiles(buckets));
+      return transaction.hasChangesInFiles(buckets);
     }
 
     /** The change of a nested level that has committed. Its rows are committed for good, whatever the outer transaction does. */
     Change ofCommittedLevel() {
-      return withRows ? new Change(finish, finish, table, alters, true) : this;
+      return withRows ? staying() : this;
+    }
+
+    /** The change once it is final, however the transaction ends. */
+    Change staying() {
+      return new Change(finish, finish, table, alters, true);
     }
   }
 
@@ -1277,11 +1287,9 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       if (context.getTransactionAt(level).getAttachment(OWED) instanceof Owed enclosing) {
         // what the level wrote can only be asked while it is open, and counts only once it has committed
         final Map<Change, Change> kept = new IdentityHashMap<>();
-        for (final Change change : enclosing.changes) {
-          final Change marked = change.withRowsOf(transaction);
-          if (marked != change && marked.withRows())
-            kept.put(change, marked.ofCommittedLevel());
-        }
+        for (final Change change : enclosing.changes)
+          if (change.hasRowsOf(transaction))
+            kept.put(change, change.staying());
         if (!kept.isEmpty())
           transaction.addAfterCommitCallback(() -> enclosing.changes.replaceAll(change -> kept.getOrDefault(change, change)));
       }
