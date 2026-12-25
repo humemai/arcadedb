@@ -52,6 +52,7 @@ import java.util.Properties;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Lock;
+import java.util.function.Supplier;
 
 import static com.arcadedb.postgres.PostgresWireMessages.readUntilReadyForQuery;
 import static com.arcadedb.postgres.PostgresWireMessages.sendSimpleQuery;
@@ -372,7 +373,7 @@ class PostgresFollowerWriteIT extends BaseRaftHATest {
       gate.lock();
       try {
         getServerDatabase(leader, getDatabaseName()).command("postgresql", "CREATE TABLE behind (a int)");
-        written = CompletableFuture.supplyAsync(() -> {
+        written = onItsOwnThread(() -> {
           try {
             return statement.executeUpdate("INSERT INTO behind VALUES (1)");
           } catch (final SQLException e) {
@@ -409,7 +410,7 @@ class PostgresFollowerWriteIT extends BaseRaftHATest {
       gate.lock();
       try {
         getServerDatabase(leader, getDatabaseName()).command("postgresql", "ALTER TABLE growing ADD COLUMN c int DEFAULT 7");
-        written = CompletableFuture.supplyAsync(() -> {
+        written = onItsOwnThread(() -> {
           try {
             return rows(statement, "INSERT INTO growing (a) VALUES (1) RETURNING *");
           } catch (final SQLException e) {
@@ -532,6 +533,14 @@ class PostgresFollowerWriteIT extends BaseRaftHATest {
       }
     }
     return rows;
+  }
+
+  /**
+   * A statement that waits for the server, on a thread of its own. The common pool has one thread on a host with two cores, and the
+   * cluster in this JVM completes its requests to the leader there: held by the test, none of them is answered.
+   */
+  private static <T> CompletableFuture<T> onItsOwnThread(final Supplier<T> statement) {
+    return CompletableFuture.supplyAsync(statement, command -> new Thread(command, "test-statement").start());
   }
 
   /** A message of the extended protocol: up to two strings and then bytes. */
