@@ -123,8 +123,6 @@ public final class TableSource implements RelationSource {
   private static final Object NO_MATCH = new Object();
   private static final Object[] NO_ROW  = new Object[0];
   private static final Object[][] NO_ROWS = new Object[0][];
-  /** How often the entries of many keys are read while other transactions change the index, before the table is read instead. */
-  private static final int        MOST_READS_OF_KEYS = 3;
   /**
    * A set of columns whose dictionary ids are all under this finds them in a table indexed by id; with a higher id the few wanted
    * ids are matched in a sorted array, so what a short query allocates does not grow with the names of the database (fork issue #697).
@@ -749,7 +747,10 @@ public final class TableSource implements RelationSource {
         || index.getType() == Schema.INDEX_TYPE.HASH) ? index : null;
   }
 
-  /** The narrowest index that starts with the columns of the lookup, {@code null} when there is none any more. */
+  /**
+   * The narrowest index that starts with the columns of the lookup, {@code null} when there is none any more. Not one that {@code sql}
+   * made over the items of a list after them: a row whose list is empty or {@code NULL} has no entry there.
+   */
   private TypeIndex prefixIndex(final DocumentType type) {
     TypeIndex index = null;
     for (final TypeIndex candidate : type.getAllIndexes(false)) {
@@ -759,7 +760,7 @@ public final class TableSource implements RelationSource {
       boolean starts = names.size() >= prefix.size();
       for (int i = 0; starts && i < prefix.size(); i++)
         starts = names.get(i).equals(prefix.get(i).property());
-      if (starts && (index == null || names.size() < index.getPropertyNames().size()))
+      if (starts && candidate.prefixReachesEveryRecord(prefix.size()) && (index == null || names.size() < index.getPropertyNames().size()))
         index = candidate;
     }
     return index;
@@ -805,9 +806,11 @@ public final class TableSource implements RelationSource {
     // the entries and their records are read from one commit, as in readByIndex
     if (keys.size() == 1)
       return documents(ConsistentKeyLookup.prefixForQuery(database, index, keys.get(0)));
+    // a whole key of a unique index is found at once, without a cursor over a range
+    final boolean whole = index.isUnique() && index.getPropertyNames().size() == prefix.size();
     final IndexCursor held = keys.size() > ConsistentKeyLookup.MAX_ENTRIES ? null
-        : ConsistentKeyLookup.prefixesForQuery(database, index, keys);
-    final List<Identifiable> found = held != null ? entries(held) : entriesOfMany(index, keys);
+        : whole ? ConsistentKeyLookup.lookupCursorForQuery(database, index, keys) : ConsistentKeyLookup.prefixesForQuery(database, index, keys);
+    final List<Identifiable> found = held != null ? entries(held) : entriesOfMany(index, keys, whole);
     if (found == null)
       return scan(kept);
     // in the order a scan has: a page is read once for all its records
@@ -821,24 +824,20 @@ public final class TableSource implements RelationSource {
   }
 
   /**
-   * The entries of more keys than are read from one commit. They are taken only when the index did not change meanwhile: a row whose
-   * key changes from one of them to another would be missed otherwise. {@code null} when it changes each time.
+   * The entries of more keys than are read from one commit, {@code null} when the index changed meanwhile: a row whose key changes from
+   * one of them to another would be missed. The table is then read, as another pass over many keys would likely meet a change again.
    */
-  private List<Identifiable> entriesOfMany(final TypeIndex index, final List<Object[]> keys) {
+  private List<Identifiable> entriesOfMany(final TypeIndex index, final List<Object[]> keys, final boolean whole) {
     final PageManager pages = ((DatabaseInternal) database).getPageManager();
-    for (int attempt = 0; attempt < MOST_READS_OF_KEYS; attempt++) {
-      // a commit shows its pages one after the other: the state is of no use while one of them does
-      final long before = pages.awaitPublicationEnd(ConsistentKeyLookup.PUBLICATION_WAIT_NANOS);
-      final long[] state = index.getReadState();
-      if ((before & 1) != 0 || pages.getPublicationSequence() != before)
-        continue;
-      final List<Identifiable> found = new ArrayList<>();
-      for (final Object[] indexKeys : keys)
-        found.addAll(entries(index.prefixForQuery(indexKeys)));
-      if (state != null && Arrays.equals(state, index.getReadState()))
-        return found;
-    }
-    return null;
+    // a commit shows its pages one after the other: the state is of no use while one of them does
+    final long before = pages.awaitPublicationEnd(ConsistentKeyLookup.PUBLICATION_WAIT_NANOS);
+    final long[] state = index.getReadState();
+    if (state == null || (before & 1) != 0 || pages.getPublicationSequence() != before)
+      return null;
+    final List<Identifiable> found = new ArrayList<>();
+    for (final Object[] indexKeys : keys)
+      found.addAll(entries(whole ? index.getForQuery(indexKeys) : index.prefixForQuery(indexKeys)));
+    return Arrays.equals(state, index.getReadState()) ? found : null;
   }
 
   /** The entries of a cursor, which is read to its end and closed: the index counts an open cursor as a reader of its pages. */

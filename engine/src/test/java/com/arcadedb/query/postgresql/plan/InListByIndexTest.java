@@ -22,6 +22,7 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -82,7 +83,7 @@ class InListByIndexTest extends TestHelper {
     reads(2, "(id IN (5, 6)) AND x > 0");
     reads(2, "id IN (5, 6) AND x = 6");
     reads(2, "id IN (2 + 3, '6'::integer, abs(-5))");
-    reads(300, "id = ANY (ARRAY(SELECT 1))".replace("ARRAY(SELECT 1)", "'{" + IntStream.range(100, 400).mapToObj(String::valueOf).collect(Collectors.joining(",")) + "}'"));
+    reads(150, "id = ANY ('{" + IntStream.range(100, 250).mapToObj(String::valueOf).collect(Collectors.joining(",")) + "}')");
   }
 
   @Test
@@ -207,6 +208,7 @@ class InListByIndexTest extends TestHelper {
 
   /** Rows are counted in the index up to some thousand, and estimated by a sample of the table beyond. */
   @Test
+  @Tag("slow")
   void aListOfManyRowsOfALargeTable() {
     run("CREATE TABLE large (id integer PRIMARY KEY, kind integer)");
     run("INSERT INTO large SELECT g, g % 16 FROM generate_series(0, 119999) g");
@@ -225,6 +227,53 @@ class InListByIndexTest extends TestHelper {
     final String join = "SELECT l.id FROM p JOIN large l ON l.id = p.x WHERE p.id = 20 AND l.kind IN (3, 4)";
     assertThat(rows(join)).containsExactly(List.of(20));
     assertThat(plan(join)).contains("INDEX NESTED LOOP").contains("probe l by id");
+    // no lookup has more than 10,000 keys
+    assertThat(plan("SELECT kind FROM large WHERE id = ANY ($1)", keys(10_000))).contains("for 10000 keys");
+    assertThat(plan("SELECT kind FROM large WHERE id = ANY ($1)", keys(10_001))).contains("SCAN TYPE large");
+  }
+
+  /** The lookup of a key counts as much as 10 records of a scan, whether a row has the key or not. */
+  @Test
+  void aListOfManyKeysReadsTheTable() {
+    run("CREATE TABLE middle (id integer PRIMARY KEY, a integer, b integer)");
+    run("INSERT INTO middle SELECT g, g % 100, g / 100 FROM generate_series(0, 9999) g");
+    run("CREATE INDEX ON middle (a, b)");
+    final String sql = "SELECT count(*) FROM middle WHERE id = ANY ($1)";
+    for (final int[] keysAndRead : new int[][] { { 999, 999 }, { 1_000, 10_000 } }) {
+      final long before = recordsRead();
+      assertThat(rows(sql, keys(keysAndRead[0]))).containsExactly(List.of((long) keysAndRead[0]));
+      assertThat(recordsRead() - before).as("records read for %d keys", keysAndRead[0]).isEqualTo(keysAndRead[1]);
+    }
+    assertThat(plan(sql, keys(999))).contains("for 999 keys");
+    // none of these is there, and to find that out for 1,000 keys costs more than the scan
+    final List<Integer> missing = IntStream.range(20_000, 21_000).boxed().toList();
+    assertThat(plan(sql, missing)).contains("SCAN TYPE middle");
+    assertThat(plan(sql, missing.subList(0, 999))).contains("for 999 keys");
+    // the keys of two lists are multiplied: 10 times 90 of both, and else those of the first one
+    final String both = "SELECT id FROM middle WHERE a = ANY ($1) AND b = ANY ($2)";
+    assertThat(plan(both, keys(10), keys(90))).contains("middle[a, b]").contains("for 900 keys");
+    assertThat(plan(both, keys(10), keys(100))).contains("middle[a]").contains("for 10 keys");
+  }
+
+  /** An index of {@code sql} over the items of a list has no entry for a row whose list is empty or {@code NULL}. */
+  @Test
+  void anIndexOverItemsIsNotReadByItsOtherColumn() {
+    for (final String table : List.of("items", "bare")) {
+      run("CREATE TABLE " + table + " (id integer, grp integer, sub integer, x integer, tags text[])");
+      run("INSERT INTO " + table + " SELECT g, g % 100, g % 7, 0, CASE g % 3 WHEN 0 THEN ARRAY['a', 'b'] WHEN 1 THEN '{}'::text[] END "
+          + "FROM generate_series(0, 1999) g");
+    }
+    run("CREATE INDEX ON items (grp, sub, x)");
+    database.command("sql", "CREATE INDEX ON items (grp, tags BY ITEM) NOTUNIQUE").close();
+    for (final String where : List.of("grp = 3", "grp IN (3, 4)")) {
+      assertThat(plan("SELECT id FROM items WHERE " + where)).contains("FETCH FROM INDEX items[grp]");
+      for (final String sql : List.of("SELECT id FROM %s WHERE ", "UPDATE %s SET x = x + 1 WHERE ", "DELETE FROM %s WHERE ")) {
+        final String end = sql.startsWith("SELECT") ? "" : " RETURNING id, x";
+        assertThat(rows(sql.formatted("items") + where + end)).as(sql + where).isNotEmpty()
+            .containsExactlyInAnyOrderElementsOf(rows(sql.formatted("bare") + where + end));
+      }
+    }
+    assertThat(rows("SELECT id, x FROM items ORDER BY id")).isEqualTo(rows("SELECT id, x FROM bare ORDER BY id")).hasSize(1_960);
   }
 
   @Test
@@ -334,8 +383,12 @@ class InListByIndexTest extends TestHelper {
     database.command("postgresql", sql).close();
   }
 
-  private String plan(final String sql) {
-    return rows("EXPLAIN " + sql).toString();
+  private static List<Integer> keys(final int count) {
+    return IntStream.range(0, count).boxed().toList();
+  }
+
+  private String plan(final String sql, final Object... parameters) {
+    return rows("EXPLAIN " + sql, parameters).toString();
   }
 
   private List<List<Object>> rows(final String sql, final Object... parameters) {

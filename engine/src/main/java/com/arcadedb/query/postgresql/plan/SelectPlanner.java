@@ -1250,6 +1250,15 @@ public class SelectPlanner {
   /** Up to so many rows of two lookups are counted to take the smaller one. */
   private static final int MOST_COMPARED_ROWS = 1000;
 
+  /**
+   * What the lookup of a key of a list counts, against a record of a scan: it finds its place in every file of the index and reads its
+   * record there, and a scan reads the records page by page. It is a guess of the size, no measurement.
+   */
+  private static final int LOOKED_UP_KEY = 10;
+
+  /** The most keys that one lookup of a list has. */
+  private static final int MOST_LOOKED_UP_KEYS = 10_000;
+
   /** How many answers of a correlated subquery are kept, by the values of the outer columns it reads. */
   private static final int MAX_REMEMBERED_ANSWERS = 10_000;
 
@@ -2784,7 +2793,8 @@ public class SelectPlanner {
 
   /**
    * The lookup of several keys in an index that starts with columns of the lists and of the equalities (fork issue #846), when it reads
-   * less than {@code other} does, and not more of the table than a range may ({@link IndexRange#MAX_SHARE}). In a join it has to
+   * less than {@code other} does, and not more of the table than a range may ({@link IndexRange#MAX_SHARE}). Each key has its price, so a list of many keys
+   * is left to the scan. In a join it has to
    * find few rows: the join planner reads a table through its join key only when the table is not read by a lookup.
    */
   private TableSource bestListLookup(final TableSource table, final TableSource other, final Map<String, Column> columnOf,
@@ -2797,8 +2807,9 @@ public class SelectPlanner {
     final long most = (long) (rows * IndexRange.MAX_SHARE);
     TableSource best = other;
     long least = joined ? Math.min(most, MOST_COMPARED_ROWS) + 1 : most + 1;
-    least = Math.min(least, other.access() == TableSource.Access.SCAN ? (long) Math.ceil(other.scannedShare() * rows)
-        : rowsFound(other, least, termOf, compiler));
+    final boolean scans = other.access() == TableSource.Access.SCAN;
+    final long scanned = scans ? (long) Math.ceil(other.scannedShare() * rows) : rows;
+    least = Math.min(least, scans ? scanned : rowsFound(other, least, termOf, compiler));
     for (final TableSource.IndexedProperties index : table.indexedProperties()) {
       final List<Column> columns = new ArrayList<>();
       List<Object[]> keys = List.<Object[]>of(new Object[0]);
@@ -2812,7 +2823,7 @@ public class SelectPlanner {
             : table.indexKeys(column, Collections.singletonList(valueOf.get(property).eval(new Object[0])));
         // too many lookups: those by the columns before this one may be few
         final long lookups = (long) keys.size() * values.size();
-        if (lookups >= least || lookups > MOST_COMPARED_ROWS && keys.size() > 1 && values.size() > 1)
+        if (lookups >= least || lookups > MOST_LOOKED_UP_KEYS || lookups * LOOKED_UP_KEY >= scanned)
           break;
         columns.add(column);
         listed |= list != null;
