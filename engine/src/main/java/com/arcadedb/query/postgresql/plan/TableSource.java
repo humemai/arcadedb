@@ -1386,6 +1386,7 @@ public final class TableSource implements RelationSource {
         throw new CommandExecutionException("Scan of type '" + table.name() + "' interrupted");
     };
     parts.until(deadline);
+    parts.answerWith(tasks -> ParallelRecordScan.runTasks((DatabaseInternal) database, "The parallel work on groups", tasks));
     final long rows;
     boolean done = false;
     try {

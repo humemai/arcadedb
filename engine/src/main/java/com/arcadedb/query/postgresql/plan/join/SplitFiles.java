@@ -112,4 +112,12 @@ public final class SplitFiles {
   public Iterator<Object[]> read(final int number) {
     return parts[number] == null ? Collections.emptyIterator() : parts[number].read();
   }
+
+  /**
+   * The rows of a file, as often as needed: the file stays until {@link #discard} or {@link #read}. After {@link #finish}, several threads
+   * can read different files.
+   */
+  public Iterator<Object[]> readAgain(final int number) {
+    return parts[number] == null ? Collections.emptyIterator() : parts[number].read(false);
+  }
 }
