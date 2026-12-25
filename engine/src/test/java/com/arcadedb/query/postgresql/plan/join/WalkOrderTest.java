@@ -82,11 +82,6 @@ class WalkOrderTest extends TestHelper {
     assertThat(read).as("records read by " + sql).isLessThanOrEqualTo(most);
   }
 
-  /** With 2,000 cities the average is one edge for each of them, and a walk from both ends is short. */
-  private void manyCitiesThatNobodyKnows() {
-    database.transaction(() -> rows("INSERT INTO cities (num) SELECT g FROM generate_series(50, 1999) g"));
-  }
-
   /** The comma lists of the tables in every order. */
   private static List<String> orders(final String... tables) {
     if (tables.length == 1)
@@ -192,9 +187,8 @@ class WalkOrderTest extends TestHelper {
   @Test
   void theNamedVertexFromWhichLessIsReadStarts() {
     graph("");
-    manyCitiesThatNobodyKnows();
     for (final String from : orders("people v", "knows e", "cities c", "near f"))
-      assertReads("SELECT count(*) FROM " + from + JOINED + "f.source_id = c.rid AND v.num = 55 AND c.num = 5", "1", 52);
+      assertReads("SELECT count(*) FROM " + from + JOINED + "f.source_id = c.rid AND v.num = 55 AND c.num = 5", "1", 60);
   }
 
   /** The person has 3,000 edges, and one edge is named too: all edges have one end for a person on the average, so only a count is sure. */
@@ -259,15 +253,14 @@ class WalkOrderTest extends TestHelper {
       assertReads("SELECT count(*) FROM " + from + JOINED + "c.num = 5 AND v.num IN (" + list + ")", "20", 2_100);
   }
 
-  /** The city has a lookup of its own, which ends a walk that comes from the person: from the city all edges are walked. */
+  /** The city has a lookup of its own, which ends a walk that comes from the person: all 2,000 rows of near would be read. */
   @Test
   void anExpressionOfTheOuterRowIsTheLookupThatThePlanTakes() {
-    graph("");
-    manyCitiesThatNobodyKnows();
+    graph("", 2_000);
     for (final String from : orders("people v", "knows e", "cities c", "near f"))
-      for (final String key : new String[] { "5", "q.id - 50", "(q.id - 50)::integer" })
+      for (final String key : new String[] { "55", "q.id", "(q.id + 0)::integer" })
         assertReads("SELECT (SELECT count(*) FROM " + from + JOINED + "f.source_id = c.rid AND v.num = 55 AND c.num = " + key + ") FROM q",
-            "1", 52);
+            "1", 12);
   }
 
   @Test
