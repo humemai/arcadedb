@@ -199,6 +199,14 @@ class PageManagerDisposalThrottleTest {
   }
 
   @Test
+  void aPassWarnsOnlyWhenItDidNotFreeEnough() {
+    assertThat(PageManager.didNotFreeEnough(990, 1000, 10, 500)).as("the cache is under its cap").isFalse();
+    assertThat(PageManager.didNotFreeEnough(1050, 1000, 500, 500)).as("readers loaded some pages during the pass").isFalse();
+    assertThat(PageManager.didNotFreeEnough(1050, 1000, 499, 500)).as("the pass found too little to free").isTrue();
+    assertThat(PageManager.didNotFreeEnough(1200, 1000, 500, 500)).as("pages come in faster than the passes free them").isTrue();
+  }
+
+  @Test
   void aboveTheCapEvictionFiresAgainOnceTheThrottleWindowPassed() {
     open(4);
     final long before = evictionRuns();

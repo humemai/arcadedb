@@ -3409,8 +3409,21 @@ public class PageManager extends LockContext {
       } finally {
         readerEvicts.set(false);
       }
-    else if (totalRAM - maxRAM > maxRAM / READERS_WAIT_OVER_CAP_BY)
+    else if (isFarOverCap(totalRAM, maxRAM))
       evictIfStillDue();
+  }
+
+  /** More than one part in {@link #READERS_WAIT_OVER_CAP_BY} over the cap: more than what readers load while one pass runs. */
+  private static boolean isFarOverCap(final long totalRAM, final long maxRAM) {
+    return totalRAM - maxRAM > maxRAM / READERS_WAIT_OVER_CAP_BY;
+  }
+
+  /**
+   * If a pass that left the cache at {@code newTotalRAM} is worth a warning. Pages that readers load during the pass can leave the cache
+   * a little over its cap, and the next pass frees these: that is no reason for one.
+   */
+  static boolean didNotFreeEnough(final long newTotalRAM, final long maxRAM, final long freedRAM, final long ramToFree) {
+    return newTotalRAM > maxRAM && (freedRAM < ramToFree || isFarOverCap(newTotalRAM, maxRAM));
   }
 
   /**
@@ -3488,8 +3501,7 @@ public class PageManager extends LockContext {
           .log(this, Level.FINE, "Freed %s RAM (current=%s max=%s threadId=%d)", null, FileUtils.getSizeAsString(freedRAM),
               FileUtils.getSizeAsString(newTotalRAM), FileUtils.getSizeAsString(maxRAM), Thread.currentThread().threadId());
 
-    // READERS THAT LOAD PAGES DURING THE PASS CAN LEAVE THE CACHE OVER ITS CAP TOO: THE NEXT PASS FREES THESE
-    if (newTotalRAM > maxRAM && freedRAM < ramToFree)
+    if (didNotFreeEnough(newTotalRAM, maxRAM, freedRAM, ramToFree))
       LogManager.instance().log(this, Level.WARNING, "Cannot free pages in RAM (current=%s > max=%s threadId=%d)", null,
           FileUtils.getSizeAsString(newTotalRAM), FileUtils.getSizeAsString(maxRAM), Thread.currentThread().threadId());
 
