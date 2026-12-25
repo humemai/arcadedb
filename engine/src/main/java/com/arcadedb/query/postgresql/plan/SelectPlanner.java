@@ -609,7 +609,7 @@ public class SelectPlanner {
             new Name(at, "__lock" + items.size(), true)));
     }
     return new LockRowsPlan(plan(new SelectStatement(at, false, List.of(), items, select.from(), select.where(), List.of(), null,
-        select.orderBy(), select.limit(), select.offset()), false), locking.text(), List.copyOf(locked.values()), (DatabaseInternal) database,
+        select.orderBy(), select.limit(), select.offset()), false), locking.text(), List.copyOf(locked.values()), from.size() > 1, (DatabaseInternal) database,
         parameters.temporaryFiles(), joinMemoryCap);
   }
 
