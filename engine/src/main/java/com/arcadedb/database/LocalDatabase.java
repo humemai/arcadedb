@@ -3184,8 +3184,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         return createdNewTx;
 
       } catch (final NeedRetryException | DuplicatedKeyException | PostgreSQLSerializationException e) {
-        // A statement of the postgresql language that met a conflict itself: the conflict decides (fork issue #751)
-        final ArcadeDBException conflict = e instanceof PostgreSQLSerializationException statement ? statement.getConflict() : e;
+        final ArcadeDBException conflict = (ArcadeDBException) TransactionRetryPolicy.conflictOf(e);
 
         // #661: when we joined a transaction owned by the caller (createdNewTx == false) we must NOT retry
         // here. Retrying would roll back the caller's outer transaction - discarding work the caller did

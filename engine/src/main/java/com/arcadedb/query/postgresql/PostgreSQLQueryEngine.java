@@ -24,6 +24,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.TransactionContext;
+import com.arcadedb.database.async.DatabaseAsyncExecutorImpl;
 import com.arcadedb.exception.CauseChain;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.DuplicatedKeyException;
@@ -825,6 +826,9 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     }
   }
 
+  /** How long a worker of the asynchronous executor waits for another thread to finish what is owed. */
+  private static final int WORKER_WAIT_SECONDS = 5;
+
   /** The keys under which a transaction holds its BEGIN block, and the callback that refuses its commit (fork issue #836). */
   private static final String BLOCK  = "postgresql:block";
   private static final String REFUSE = "postgresql:refuse-commit";
@@ -1265,9 +1269,13 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     // What is owed changes the schema, which waits for the database lock: a thread that holds that lock must not wait here for one
     // that waits for it. With the shared lock alone it could not change the schema either, so a later statement does it
     final RWLockContext lock = database.getEmbedded() instanceof RWLockContext context ? context : null;
-    if (lock == null || !lock.isLockedByCurrentThread())
+    if (lock != null && lock.isLockedByCurrentThread()) {
+      if (!lock.isWriteLockedByCurrentThread() || !settling.tryLock())
+        return;
+    } else if (!(Thread.currentThread() instanceof DatabaseAsyncExecutorImpl.AsyncThread))
       settling.lock();
-    else if (!lock.isWriteLockedByCurrentThread() || !settling.tryLock())
+    else if (!lockForWorker())
+      // the thread that holds it does what is owed
       return;
     try {
       final List<Steps> later = new ArrayList<>();
@@ -1283,6 +1291,19 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       }
     } finally {
       settling.unlock();
+    }
+  }
+
+  /**
+   * {@link #settling} for a worker of the asynchronous executor, which must not wait for ever: the thread that holds it may be
+   * building an index, which waits for the workers (fork issue #824).
+   */
+  private boolean lockForWorker() {
+    try {
+      return settling.tryLock(WORKER_WAIT_SECONDS, TimeUnit.SECONDS);
+    } catch (final InterruptedException e) {
+      Thread.currentThread().interrupt();
+      return false;
     }
   }
 
