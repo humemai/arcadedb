@@ -2001,6 +2001,12 @@ public final class JoinPlanner {
       return new JoinSupport(JoinSupport.Kind.INDEX, pair + ", the index on " + leftTable.name() + "." + leftColumn.name());
     if (right.table().hasIndexOn(rightColumn))
       return new JoinSupport(JoinSupport.Kind.INDEX, pair + ", the index on " + rightTable.name() + "." + rightColumn.name());
+    // an index on more columns supports the join by its first one, also where hashing is cheaper (fork issue #939)
+    if (left.table().hasIndexStartingWith(leftColumn))
+      return new JoinSupport(JoinSupport.Kind.INDEX, pair + ", an index that starts with " + leftTable.name() + "." + leftColumn.name());
+    if (right.table().hasIndexStartingWith(rightColumn))
+      return new JoinSupport(JoinSupport.Kind.INDEX,
+          pair + ", an index that starts with " + rightTable.name() + "." + rightColumn.name());
     return null;
   }
 
