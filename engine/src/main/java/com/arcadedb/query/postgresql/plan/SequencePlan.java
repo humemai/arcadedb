@@ -37,6 +37,7 @@ import com.arcadedb.query.postgresql.catalog.Table;
 import com.arcadedb.query.postgresql.catalog.TableDefinition;
 import com.arcadedb.query.postgresql.catalog.Views;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
+import com.arcadedb.query.postgresql.eval.RegClass;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Property;
 import com.arcadedb.security.SecurityDatabaseUser;
@@ -104,7 +105,7 @@ public final class SequencePlan {
     if (statement.skipped())
       return answer("ALTER SEQUENCE " + name + ": no such sequence, nothing to do");
     final Sequences.Named before = Sequences.named(database, name);
-    if (statement.ownedBy() != null && (before != null || isSerialSequence(name)))
+    if (statement.ownedBy() != null && (before != null || isColumnSequence(name)))
       return own(statement, name, before);
     if (before == null) {
       notASequence(statement.name().get(statement.name().size() - 1), name);
@@ -260,7 +261,7 @@ public final class SequencePlan {
       final String name = nameOf(written, statement.position().toString());
       if (Sequences.named(database, name) != null)
         continue;
-      if (isSerialSequence(name))
+      if (isColumnSequence(name))
         throw new PostgreSQLEvaluationException("2BP01", "cannot drop sequence " + name
             + " because other objects depend on it. Hint: it belongs to a serial or identity column: drop the column or the table");
       notASequence(written.get(written.size() - 1), name);
@@ -293,9 +294,9 @@ public final class SequencePlan {
       throw new PostgreSQLEvaluationException("42809", "\"" + name + "\" is not a sequence");
   }
 
-  private boolean isSerialSequence(final String name) {
-    return catalog.tables().stream().anyMatch(table -> table.listedColumns().stream().anyMatch(column ->
-        readsSequence(column, name)));
+  /** Whether a {@code serial} or identity column has a sequence of this name. */
+  private boolean isColumnSequence(final String name) {
+    return RegClass.columnSequence(catalog, name) != null;
   }
 
   private static boolean readsSequence(final Column column, final String name) {
@@ -325,7 +326,7 @@ public final class SequencePlan {
     try {
       return catalog.findTable(CreateTablePlan.identifier(name)) != null || database.getSchema().existsType(name.value())
           || Views.find(database, name.value()) != null || EnumTypes.find(database, name.value()) != null
-          || isSerialSequence(name.value()) || AlterTablePlan.relationNamed(database, name.value());
+          || isColumnSequence(name.value()) || AlterTablePlan.relationNamed(database, name.value());
     } catch (final PostgreSQLAmbiguousIdentifierException severalMatch) {
       return true;
     }

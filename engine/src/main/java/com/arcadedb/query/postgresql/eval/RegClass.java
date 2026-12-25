@@ -204,6 +204,15 @@ public final class RegClass {
         || Sequences.named(catalog.database()).stream().anyMatch(each -> matches(each.name(), relation));
   }
 
+  /** The sequence of this name that belongs to a {@code serial} or identity column, {@code null} when there is none. */
+  public static Sequence columnSequence(final RelationalCatalog catalog, final String name) {
+    for (final Table table : catalog.tables())
+      for (final Sequence sequence : sequencesOf(table))
+        if (sequence.name().equals(name))
+          return sequence;
+    return null;
+  }
+
   /** The sequence of the column of the table, {@code null} for a column that has none. */
   static Sequence sequenceOf(final Table table, final String column) {
     for (final Sequence sequence : sequencesOf(table))
@@ -220,7 +229,8 @@ public final class RegClass {
       final String key = Sequences.keyOf(table.documentType().getProperty(column.property()).getDefaultValueDefinition());
       if (key == null)
         continue;
-      final String name = column.isSerial() ? sequenceOf(column.defaultText()) : table.name() + "_" + column.name() + "_seq";
+      final String name = column.isSerial() ? sequenceOf(column.defaultText())
+          : Sequences.identityName(table.documentType().getProperty(column.property()), table.name(), column.name());
       if (name != null)
         out.add(new Sequence(name, key, table.name(), column.name()));
     }

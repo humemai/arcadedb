@@ -63,6 +63,12 @@ public final class Sequences {
    */
   public static final String OWNED_KEY = "postgresql_owned_sequence";
 
+  /**
+   * The custom value of a property that holds the name of the sequence of its identity column, numbered when the name was taken (fork
+   * issue #822). A serial column says the name in its default.
+   */
+  public static final String IDENTITY_NAME_KEY = "postgresql_identity_sequence";
+
   private static final String  KEY       = "key";
   private static final String  LAST      = "last";
   private static final String  MAXIMUM   = "maximum";
@@ -80,6 +86,11 @@ public final class Sequences {
   private static final Object                                   NEW_TYPE = new Object();
 
   private Sequences() {
+  }
+
+  /** The name of the sequence of an identity column; one that was made before the name was stored is called after table and column. */
+  public static String identityName(final Property property, final String table, final String column) {
+    return property != null && property.getCustomValue(IDENTITY_NAME_KEY) instanceof String name ? name : table + "_" + column + "_seq";
   }
 
   /** The default of a property that the counter {@code key} fills. */

@@ -414,6 +414,10 @@ public final class AlterTablePlan {
     if (!checks.equals(renamedChecks))
       setCustomValue(from, CheckConstraint.CUSTOM_KEY, null);
 
+    final TableDefinition definition = TableDefinition.of(type);
+    if (definition != null)
+      definition.identity().keySet().forEach(property -> keepSequenceName(from, table.name(), property));
+
     type.rename(to);
     undo.push(() -> database.getSchema().getType(to).rename(from));
 
@@ -568,6 +572,7 @@ public final class AlterTablePlan {
       final Property made = declarations.createProperty(database.getSchema().getType(typeName), spec);
       undo.push(() -> database.getSchema().getType(typeName).dropProperty(property));
       made.setCustomValue(Sequences.OWNED_KEY, each.before().custom().get(Sequences.OWNED_KEY));
+      made.setCustomValue(Sequences.IDENTITY_NAME_KEY, each.before().custom().get(Sequences.IDENTITY_NAME_KEY));
       Comments.setColumn(made, Comments.ofProperty(each.before().custom()));
       final String counter = Sequences.keyOf(each.before().defaultDefinition());
       if (counter != null) {
@@ -943,6 +948,9 @@ public final class AlterTablePlan {
         counters.put(spec.name, counter);
         undo.push(() -> Sequences.drop(database, List.of(counter)));
         property.setDefaultValue(Sequences.defaultDefinition(counter));
+        if (spec.counted != CreateTablePlan.Counted.SERIAL)
+          property.setCustomValue(Sequences.IDENTITY_NAME_KEY,
+              CreateTablePlan.sequenceName(database, table.name(), spec.name, added.keySet()));
       }
     }
     for (final CreateTablePlan.Spec spec : defaults.values()) {
@@ -1234,6 +1242,8 @@ public final class AlterTablePlan {
     for (final IndexSnapshot index : indexes)
       drop(typeName, index);
 
+    if (definition.identity().containsKey(from))
+      keepSequenceName(typeName, table.name(), from);
     final PropertySnapshot snapshot = PropertySnapshot.of(type.getPropertyIfExists(from));
     snapshot.withoutNotNull().create(type, to);
     undo.push(() -> database.getSchema().getType(typeName).dropProperty(to));
@@ -2000,7 +2010,8 @@ public final class AlterTablePlan {
           && !(type.getName().equals(table) && added.contains(column));
       if (definition.defaults().entrySet().stream().anyMatch(e -> e.getValue().equals(nextval) && holds.test(e.getKey()))
           || definition.identity().keySet().stream()
-          .anyMatch(column -> name.equals(type.getName() + "_" + column + "_seq") && holds.test(column)))
+          .anyMatch(column -> holds.test(column)
+              && name.equals(Sequences.identityName(type.getPropertyIfExists(column), type.getName(), column))))
         return true;
     }
     return false;
@@ -2010,6 +2021,20 @@ public final class AlterTablePlan {
   static AlreadyExistsException.Kind holderOf(final Database database, final String name) {
     return database.getSchema().existsType(name) || Views.find(database, name) != null || Sequences.named(database, name) != null
         || columnSequenceNamed(database, name, null, Set.of()) || !relationNamed(database, name) ? AlreadyExistsException.Kind.TYPE : AlreadyExistsException.Kind.INDEX;
+  }
+
+  /**
+   * Stores the name of the sequence of an identity column that was made before it was stored, ahead of a rename of the table or the
+   * column: it keeps the name, as in PostgreSQL, and cannot come to the name that another sequence has (fork issue #822).
+   */
+  private void keepSequenceName(final String typeName, final String table, final String column) {
+    final Property property = database.getSchema().getType(typeName).getPropertyIfExists(column);
+    if (property == null || property.getCustomValue(Sequences.IDENTITY_NAME_KEY) != null)
+      return;
+    property.setCustomValue(Sequences.IDENTITY_NAME_KEY, Sequences.identityName(property, table, column));
+    // runs after the rename is taken back, so the table has its old name again
+    undo.push(() -> database.getSchema().getType(typeName).getPropertyIfExists(column)
+        .setCustomValue(Sequences.IDENTITY_NAME_KEY, null));
   }
 
   /** Changes a custom value of the type, and keeps how to take that back. */
