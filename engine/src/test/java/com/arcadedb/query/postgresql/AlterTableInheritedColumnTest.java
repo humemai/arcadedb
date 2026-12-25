@@ -112,6 +112,7 @@ class AlterTableInheritedColumnTest extends TestHelper {
       "k int NOT NULL; ALTER COLUMN k SET NOT NULL",
       "k int NOT NULL; ADD PRIMARY KEY (k)",
       "k int; ALTER COLUMN k DROP NOT NULL",
+      "k int; ALTER COLUMN k DROP DEFAULT",
       // a key and a check of the child alone
       "k int; ADD UNIQUE (k)",
       "k int; ADD CHECK (k > 0)" })
@@ -121,6 +122,28 @@ class AlterTableInheritedColumnTest extends TestHelper {
 
     run("ALTER TABLE c " + action);
     assertThat(parent()).isEqualTo(before);
+  }
+
+  @Test
+  void aNotNullThatSqlSetInPartOnTheParentIsNotEnough() {
+    link("k int, x int", "w int");
+    database.command("sql", "ALTER PROPERTY p.k NOTNULL true").close();
+    // the row lacks k, which NOTNULL alone accepts; the language would write a null
+    database.transaction(() -> database.command("sql", "INSERT INTO c SET w = 1").close());
+
+    assertThat(PostgreSQLErrors.sqlState(failure("ALTER TABLE c ALTER COLUMN k SET NOT NULL"))).isEqualTo("0A000");
+  }
+
+  @Test
+  void theNotNullOfAGrandparentKeepsItsName() {
+    run("CREATE TABLE g (k int CONSTRAINT nn NOT NULL)");
+    run("CREATE TABLE p (x int)");
+    run("CREATE TABLE c (w int)");
+    database.command("sql", "ALTER TYPE p SUPERTYPE +g").close();
+    database.command("sql", "ALTER TYPE c SUPERTYPE +p").close();
+
+    assertThat(failure("ALTER TABLE c ALTER COLUMN k DROP NOT NULL"))
+        .hasMessageContaining("cannot drop inherited constraint \"nn\" of relation \"c\"");
   }
 
   @Test

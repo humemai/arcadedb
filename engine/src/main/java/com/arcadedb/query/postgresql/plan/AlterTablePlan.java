@@ -298,8 +298,13 @@ public final class AlterTablePlan {
         final State column = column(table, set.column(), added, changed);
         if (column.identity != null)
           throw identityColumn(table, set.column());
-        if (!added.containsKey(column.property) && onlyInherited(type, column.property))
+        if (!added.containsKey(column.property) && onlyInherited(type, column.property)) {
+          // nothing to drop: the super type has no default
+          if ((set.value() == null || set.value() instanceof Expression.NullLiteral)
+              && !type.getPolymorphicPropertyIfExists(column.property).hasDefaultFillingInAValue())
+            break;
           throw changesSuperType("ALTER COLUMN SET or DROP DEFAULT of");
+        }
         final CreateTablePlan.Spec spec = new CreateTablePlan.Spec(column.property, statement.position(), column.mapped);
         spec.literal = set.value() instanceof Expression.NullLiteral ? null : set.value();
         if (spec.literal != null && !readNextval(table, spec))
@@ -320,7 +325,7 @@ public final class AlterTablePlan {
         }
         if (!added.containsKey(column.property) && onlyInherited(type, column.property)) {
           // the super type has what the statement asks for, so there is nothing to change. A column that may be null stays so
-          if (set.notNull() && !type.getPolymorphicPropertyIfExists(column.property).isNotNull())
+          if (set.notNull() && !requiresValue(type.getPolymorphicPropertyIfExists(column.property)))
             throw changesSuperType("ALTER COLUMN SET NOT NULL of");
           break;
         }
@@ -1045,6 +1050,11 @@ public final class AlterTablePlan {
     return type.getPropertyIfExists(property) == null && inherited(type, property);
   }
 
+  /** Whether every row needs a value, as {@code NOT NULL} of this language asks; {@code sql} may set one half of it alone. */
+  private static boolean requiresValue(final Property property) {
+    return property.isMandatory() && property.isNotNull();
+  }
+
   /** PostgreSQL changes the child table alone there, which the engine cannot (fork issue #883). */
   private PostgreSQLFeatureNotSupportedException changesSuperType(final String change) {
     return refused(change + " an inherited column, which would change the table it is inherited from,", statement.position(),
@@ -1063,12 +1073,20 @@ public final class AlterTablePlan {
         continue;
       final Property own = type.getPropertyIfExists(property);
       final boolean declaredHere = own != null && own.isNotNull();
+      final DocumentType declaring = declaring(parent, property);
       // a user who may not read the super type is not told its name, which the name of its constraint holds
-      final String constraint = !declaredHere && !ReadPermission.granted(database, parent.getName()) ? "" :
-          " \"" + notNullName(declaredHere ? type : parent, declaredHere ? table.name() : parent.getName(), property) + "\"";
+      final String constraint = !declaredHere && !ReadPermission.granted(database, declaring.getName()) ? "" :
+          " \"" + notNullName(declaredHere ? type : declaring, declaredHere ? table.name() : declaring.getName(), property) + "\"";
       throw new PostgreSQLEvaluationException("42P16",
           "cannot drop inherited constraint" + constraint + " of relation \"" + table.name() + "\"");
     }
+  }
+
+  /** The type that declares the property that {@code type} has: itself, or one above it. */
+  private static DocumentType declaring(final DocumentType type, final String property) {
+    return type.getPropertyIfExists(property) != null ? type :
+        type.getSuperTypes().stream().filter(parent -> parent.getPolymorphicPropertyIfExists(property) != null).findFirst()
+            .map(parent -> declaring(parent, property)).orElse(type);
   }
 
   /** The name of the {@code NOT NULL} of a column: the one that is kept, or the one PostgreSQL gives it. */
@@ -1721,7 +1739,7 @@ public final class AlterTablePlan {
     if (primary)
       for (final String property : properties) {
         final Property declared = type.getPolymorphicPropertyIfExists(property);
-        if (onlyInherited(type, property) && !(declared.isMandatory() && declared.isNotNull()))
+        if (onlyInherited(type, property) && !requiresValue(declared))
           throw changesSuperType("A primary key over");
       }
     uniqueIndex(type, name, properties);
