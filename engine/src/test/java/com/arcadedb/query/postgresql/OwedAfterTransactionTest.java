@@ -24,10 +24,12 @@ import com.arcadedb.event.AfterRecordReadListener;
 import com.arcadedb.query.postgresql.catalog.Sequences;
 import com.arcadedb.query.postgresql.catalog.TablesSetAside;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.event.BeforeRecordDeleteListener;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -132,26 +134,50 @@ class OwedAfterTransactionTest extends TestHelper {
   }
 
   @Test
-  void aStatementOfAnotherSessionDoesNotTakeWhatACommitFinishes() {
+  void aStatementOfAnotherSessionDoesNotRunBeforeWhatACommitFinishes() throws Exception {
     tableWithARow();
-    final Thread other = new Thread(() -> rows("SELECT 1"));
+    final AtomicLong seen = new AtomicLong(-1);
+    final Thread other = new Thread(() -> {
+      rows("SELECT 1");
+      seen.set(hiddenTables());
+    });
     other.setDaemon(true);
-    final AtomicBoolean blocked = new AtomicBoolean(true);
     database.transaction(() -> {
       rows("DROP TABLE t");
       // runs after what the engine registered, while this commit still holds the database lock
       ((DatabaseInternal) database).getTransaction().addAfterCompletionCallbackIfAbsent("test", () -> {
         other.start();
-        try {
-          other.join(10_000);
-        } catch (final InterruptedException e) {
-          throw new IllegalStateException(e);
-        }
-        blocked.set(other.isAlive());
+        // until the other statement is done, or waits for a lock
+        final long deadline = System.nanoTime() + 10_000_000_000L;
+        while (other.isAlive() && other.getState() != Thread.State.WAITING && other.getState() != Thread.State.TIMED_WAITING
+            && System.nanoTime() < deadline)
+          Thread.onSpinWait();
       });
     });
-    assertThat(blocked).isFalse();
+    other.join(10_000);
+    assertThat(seen).hasValue(0);
+  }
+
+  @Test
+  void aDropThatFailsAtTheCountersIsFinishedByALaterStatement() {
+    rows("CREATE TABLE t (id serial)");
+    rows("INSERT INTO t DEFAULT VALUES");
+    final AtomicInteger refused = new AtomicInteger();
+    final BeforeRecordDeleteListener refuse = record -> {
+      if (Sequences.TYPE_NAME.equals(record.asDocument().getTypeName()) && refused.incrementAndGet() == 1)
+        throw new IllegalStateException("refused");
+      return true;
+    };
+    database.getEvents().registerListener(refuse);
+    try {
+      database.transaction(() -> rows("DROP TABLE t"));
+      rows("SELECT 1");
+    } finally {
+      database.getEvents().unregisterListener(refuse);
+    }
+    assertThat(refused).hasPositiveValue();
     assertThat(hiddenTables()).isZero();
+    assertThat(database.countType(Sequences.TYPE_NAME, false)).isZero();
   }
 
   @Test

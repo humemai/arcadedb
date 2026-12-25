@@ -816,7 +816,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
    */
   @Override
   public void commit() {
-    final Runnable schemaFinish = proxied.claimSchemaFinish();
+    final Runnable schemaFinish = proxied.schemaFinishOfCommit();
     try {
       commitReplicated();
     } finally {

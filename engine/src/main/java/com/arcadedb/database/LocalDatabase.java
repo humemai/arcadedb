@@ -1043,7 +1043,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
   @Override
   public void commit() {
-    final Runnable schemaFinish = claimSchemaFinish();
+    final Runnable schemaFinish = schemaFinishOfCommit();
     try {
       commitInReadLock();
     } finally {
@@ -1093,11 +1093,11 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
    * @return {@code null} when there is nothing to run: no schema change, a nested transaction, or a caller that holds the lock,
    *     which leave it to a later statement
    */
-  public Runnable claimSchemaFinish() {
-    if (isLockedByCurrentThread())
-      return null;
+  public Runnable schemaFinishOfCommit() {
     final TransactionContext transaction = getTransactionIfExists();
-    return transaction != null && getNestedTransactions() == 1 ? PostgreSQLQueryEngine.claimAtCommit(transaction) : null;
+    // looked at first: a commit that changed no schema through the language pays for this lookup only
+    final Runnable finish = transaction != null ? PostgreSQLQueryEngine.finishOfCommit(transaction) : null;
+    return finish != null && getNestedTransactions() == 1 && !isLockedByCurrentThread() ? finish : null;
   }
 
   @Override

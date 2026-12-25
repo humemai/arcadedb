@@ -131,8 +131,11 @@ public final class TablesSetAside {
    */
   public static void drop(final Database database, final String hidden) {
     final Schema schema = database.getSchema();
-    if (!schema.existsType(hidden))
+    if (!schema.existsType(hidden)) {
+      // a drop that failed after the type was gone
+      unmark(database, Set.of(hidden));
       return;
+    }
     final List<String> counters = Sequences.keysOf(schema.getType(hidden));
     database.transaction(() -> {
       for (final Iterator<Record> records = database.iterateType(hidden, false); records.hasNext(); ) {
@@ -141,8 +144,9 @@ public final class TablesSetAside {
           database.deleteRecord(record.asDocument(true));
       }
     }, false);
-    schema.dropType(hidden);
+    // before the type, which tells a drop that is tried again which they are
     Sequences.drop(database, counters);
+    schema.dropType(hidden);
     unmark(database, Set.of(hidden));
   }
 
