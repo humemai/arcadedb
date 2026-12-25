@@ -31,6 +31,7 @@ import com.arcadedb.database.MutableEmbeddedDocument;
 import com.arcadedb.database.Record;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.TransactionContext;
+import com.arcadedb.database.async.AsyncQuiesce;
 import com.arcadedb.graph.MutableEdge;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
@@ -390,6 +391,19 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
     };
   }
 
+  /**
+   * Links a type to a super type it had when it was exported. A database written before fork issue #642 can hold two type
+   * modifiers for one property in a hierarchy; it opens, so its export has to import.
+   */
+  private void linkExportedSuperType(final DatabaseInternal database, final DocumentType type, final String parent) {
+    if (type instanceof LocalDocumentType local)
+      try (final AsyncQuiesce paused = database.quiesceAsync()) {
+        local.putBack(() -> local.addSuperType(parent));
+      }
+    else
+      type.addSuperType(parent);
+  }
+
   private void loadSchema(DatabaseInternal database,
       ImporterContext context,
       ImporterSettings settings,
@@ -538,7 +552,7 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
               .toList()
               .stream()
               .map(Object::toString)
-              .forEach(docType::addSuperType);
+              .forEach(parent -> linkExportedSuperType(database, docType, parent));
         });
 
     // Add indexes
