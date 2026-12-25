@@ -19,6 +19,7 @@
 package com.arcadedb.query.postgresql.plan;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.query.postgresql.Answers;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
@@ -46,7 +47,7 @@ class SelectListSetFunctionTest extends TestHelper {
 
   private List<List<String>> rows(final String sql) {
     final List<List<String>> rows = new ArrayList<>();
-    try (final ResultSet resultSet = database.command("postgresql", sql)) {
+    try (final ResultSet resultSet = Answers.typed(database.command("postgresql", sql))) {
       while (resultSet.hasNext()) {
         final Result row = resultSet.next();
         final List<String> cells = new ArrayList<>();
