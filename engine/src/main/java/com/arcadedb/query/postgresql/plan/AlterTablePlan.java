@@ -1757,6 +1757,22 @@ public final class AlterTablePlan {
   }
 
   /**
+   * PostgreSQL leaves the columns of a dropped primary key {@code NOT NULL} in the table. For an inherited column the engine has only
+   * the declaration of the super type, which may drop it once the key is gone, so the table needs a check of its own first (fork
+   * issue #925).
+   */
+  private void requireNotNullWithoutKey(final Table table, final Table.Key key) {
+    final DocumentType type = table.documentType();
+    final List<CheckConstraint> own = checks(type);
+    for (final String column : key.columns()) {
+      final String notNull = Format.quoteIdent(column) + " IS NOT NULL";
+      if (onlyInherited(type, column) && own.stream().noneMatch(check -> CheckClause.same(type, notNull, check.expression())))
+        throw refused("DROP CONSTRAINT of a primary key over an inherited column, which would leave the table without a NOT NULL"
+            + " of its own,", statement.position(), "First ADD CHECK (" + notNull + ") to the table");
+    }
+  }
+
+  /**
    * Drops a primary key or a unique constraint with its index. The index stays when another key or a unique index of
    * {@code CREATE INDEX} is over the same columns, and a plain one takes its place when {@code CREATE INDEX} or a foreign key of
    * the table needs an index there.
@@ -1778,6 +1794,8 @@ public final class AlterTablePlan {
             + ". Hint: Drop the view first: DROP VIEW " + String.join(", ", grouping));
       }
     }
+    if (primary)
+      requireNotNullWithoutKey(table, key);
     final List<Table.Key> unique = definition.uniqueKeys().stream().filter(each -> !each.name().equals(key.name())).toList();
     final List<Table.Key> others = new ArrayList<>(unique);
     if (!primary && definition.primaryKey() != null)

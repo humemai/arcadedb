@@ -157,6 +157,22 @@ class AlterTableInheritedColumnTest extends TestHelper {
         .contains("ADD CHECK (\"Order Id\" IS NOT NULL)");
   }
 
+  /** The NOT NULL that the key gave would be lost with the key and the NOT NULL of the parent (fork issue #925). */
+  @Test
+  void aKeyOverAnInheritedColumnIsDroppedOnlyWithACheckInItsPlace() {
+    link("k int NOT NULL", "w int");
+    run("ALTER TABLE c ADD PRIMARY KEY (k)");
+
+    final Throwable failure = failure("ALTER TABLE c DROP CONSTRAINT c_pkey");
+    assertThat(PostgreSQLErrors.sqlState(failure)).isEqualTo("0A000");
+    assertThat(PostgreSQLErrors.hint(failure)).contains("ADD CHECK (k IS NOT NULL)");
+
+    run("ALTER TABLE c ADD CHECK (k IS NOT NULL)");
+    run("ALTER TABLE c DROP CONSTRAINT c_pkey");
+    run("ALTER TABLE p ALTER COLUMN k DROP NOT NULL");
+    assertThat(PostgreSQLErrors.sqlState(failure("INSERT INTO c (w) VALUES (1)"))).isEqualTo("23514");
+  }
+
   @Test
   void theNotNullOfAGrandparentKeepsItsName() {
     run("CREATE TABLE g (k int CONSTRAINT nn NOT NULL)");
