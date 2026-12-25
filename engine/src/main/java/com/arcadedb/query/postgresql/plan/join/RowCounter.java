@@ -52,6 +52,11 @@ public final class RowCounter {
     return limit != Long.MAX_VALUE;
   }
 
+  /** Whether {@code more} rows can be counted without going over the limit. */
+  public boolean leaves(final long more) {
+    return more <= limit - rows;
+  }
+
   public void add(final long more) {
     rows += more;
   }

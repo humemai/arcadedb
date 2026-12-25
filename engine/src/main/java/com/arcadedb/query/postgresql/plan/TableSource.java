@@ -1118,7 +1118,8 @@ public final class TableSource implements RelationSource {
 
   /** Whether the workers of a parallel scan can make whole rows, for the steps after the scan and for a grouping. */
   private boolean mayTakeSteps() {
-    if (rowsRead.isLimited() || !givesWholeRows())
+    // the rows of the workers are counted when they are made: under a limit, only when it leaves room for all of them
+    if (!givesWholeRows() || rowsRead.isLimited() && !rowsRead.leaves(rows()))
       return false;
     for (final Bucket bucket : table.documentType().getBuckets(!only))
       if (hasReadListeners(bucket))
