@@ -20,6 +20,8 @@ package com.arcadedb.query.postgresql;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.Property;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
@@ -30,8 +32,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
 
 /**
- * ALTER TABLE of a column that a super type declares (fork issue #863). Every SQLSTATE and message is the one of a PostgreSQL 18
- * server, which refuses the change in a table that inherits the column, also when the table declares it itself.
+ * ALTER TABLE of a column that a super type declares (fork issues #863 and #883). Every SQLSTATE 42P16 and its message is the one
+ * of a PostgreSQL 18 server, for a table that inherits the column, also when the table declares it itself.
  */
 class AlterTableInheritedColumnTest extends TestHelper {
 
@@ -69,6 +71,105 @@ class AlterTableInheritedColumnTest extends TestHelper {
 
     run("ALTER TABLE c " + action);
     assertThat(rows(query)).containsExactly(row);
+  }
+
+  @ParameterizedTest
+  @CsvSource(delimiter = ';', value = {
+      // PostgreSQL changes the child alone, which the engine cannot: refused (fork issue #883)
+      "k int DEFAULT 5; ALTER COLUMN k SET DEFAULT 9",
+      "k int DEFAULT 5; ALTER COLUMN k DROP DEFAULT",
+      "k serial; ALTER COLUMN k DROP DEFAULT",
+      "k int; ALTER COLUMN k SET NOT NULL",
+      "k int; ADD PRIMARY KEY (k)",
+      "k int; ADD COLUMN z int, ADD PRIMARY KEY (k)" })
+  void aChangeThatWouldReachTheParentIsRefused(final String parentColumn, final String action) {
+    link(parentColumn + ", x int", "w int");
+    final String before = parent();
+
+    assertThat(PostgreSQLErrors.sqlState(failure("ALTER TABLE c " + action))).isEqualTo("0A000");
+    assertThat(parent()).isEqualTo(before);
+  }
+
+  @ParameterizedTest
+  @CsvSource(delimiter = ';', value = {
+      // the column of the parent only, whose constraint is named, and one that both declare, which has the name of the child's
+      "w int; ALTER COLUMN k DROP NOT NULL; p_k_not_null",
+      "w int, k int NOT NULL; ALTER COLUMN k DROP NOT NULL; c_k_not_null",
+      "w int, k int NOT NULL; DROP CONSTRAINT c_k_not_null; c_k_not_null" })
+  void aNotNullOfTheParentIsNotDropped(final String childColumns, final String action, final String constraint) {
+    link("k int NOT NULL, x int", childColumns);
+
+    final Throwable failure = failure("ALTER TABLE c " + action);
+    assertThat(failure).hasMessageContaining("cannot drop inherited constraint \"" + constraint + "\" of relation \"c\"");
+    assertThat(PostgreSQLErrors.sqlState(failure)).isEqualTo("42P16");
+    assertThat(PostgreSQLErrors.sqlState(failure("INSERT INTO p (k) VALUES (NULL)"))).isEqualTo("23502");
+    assertThat(PostgreSQLErrors.sqlState(failure("INSERT INTO c (k) VALUES (NULL)"))).isEqualTo("23502");
+  }
+
+  @ParameterizedTest
+  @CsvSource(delimiter = ';', value = {
+      // the parent has what these ask for, or nothing to drop
+      "k int NOT NULL; ALTER COLUMN k SET NOT NULL",
+      "k int NOT NULL; ADD PRIMARY KEY (k)",
+      "k int; ALTER COLUMN k DROP NOT NULL",
+      "k int; ALTER COLUMN k DROP DEFAULT",
+      // a key and a check of the child alone
+      "k int; ADD UNIQUE (k)",
+      "k int; ADD CHECK (k > 0)" })
+  void aChangeThatLeavesTheParentAloneIsMade(final String parentColumn, final String action) {
+    link(parentColumn + ", x int", "w int");
+    final String before = parent();
+
+    run("ALTER TABLE c " + action);
+    assertThat(parent()).isEqualTo(before);
+  }
+
+  @Test
+  void aNotNullThatSqlSetInPartOnTheParentIsNotEnough() {
+    link("k int, x int", "w int");
+    database.command("sql", "ALTER PROPERTY p.k NOTNULL true").close();
+    // the row lacks k, which NOTNULL alone accepts; the language would write a null
+    database.transaction(() -> database.command("sql", "INSERT INTO c SET w = 1").close());
+
+    assertThat(PostgreSQLErrors.sqlState(failure("ALTER TABLE c ALTER COLUMN k SET NOT NULL"))).isEqualTo("0A000");
+  }
+
+  @Test
+  void theNotNullOfAGrandparentKeepsItsName() {
+    run("CREATE TABLE g (k int CONSTRAINT nn NOT NULL)");
+    run("CREATE TABLE p (x int)");
+    run("CREATE TABLE c (w int)");
+    database.command("sql", "ALTER TYPE p SUPERTYPE +g").close();
+    database.command("sql", "ALTER TYPE c SUPERTYPE +p").close();
+
+    assertThat(failure("ALTER TABLE c ALTER COLUMN k DROP NOT NULL"))
+        .hasMessageContaining("cannot drop inherited constraint \"nn\" of relation \"c\"");
+  }
+
+  @Test
+  void aColumnThatBothDeclareTakesADefaultOfTheChildAlone() {
+    link("k int DEFAULT 5, x int", "w int, k int DEFAULT 5");
+    final String before = parent();
+
+    run("ALTER TABLE c ALTER COLUMN k SET DEFAULT 9, ALTER COLUMN k SET NOT NULL");
+    run("INSERT INTO c (x) VALUES (1)");
+    assertThat(rows("SELECT k FROM c")).containsExactly("9");
+    assertThat(parent()).isEqualTo(before);
+  }
+
+  private void link(final String parentColumns, final String childColumns) {
+    run("CREATE TABLE p (" + parentColumns + ")");
+    run("CREATE TABLE c (" + childColumns + ")");
+    database.command("sql", "ALTER TYPE c SUPERTYPE +p").close();
+  }
+
+  /** How the parent declares its column. */
+  private String parent() {
+    final Property property = database.getSchema().getType("p").getPropertyIfExists("k");
+    // the default as the catalog reads it: getDefaultValue() evaluates it, which takes a number of a serial column
+    return property.isNotNull() + " " + property.isMandatory() + " " + property.getCustomKeys()
+        + " " + rows("SELECT column_default, is_nullable FROM information_schema.columns WHERE table_name = 'p'"
+        + " AND column_name = 'k'");
   }
 
   private void run(final String statement) {

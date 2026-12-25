@@ -298,6 +298,13 @@ public final class AlterTablePlan {
         final State column = column(table, set.column(), added, changed);
         if (column.identity != null)
           throw identityColumn(table, set.column());
+        if (!added.containsKey(column.property) && onlyInherited(type, column.property)) {
+          // nothing to drop: the super type has no default
+          if ((set.value() == null || set.value() instanceof Expression.NullLiteral)
+              && !type.getPolymorphicPropertyIfExists(column.property).hasDefaultFillingInAValue())
+            break;
+          throw changesSuperType("ALTER COLUMN SET or DROP DEFAULT of");
+        }
         final CreateTablePlan.Spec spec = new CreateTablePlan.Spec(column.property, statement.position(), column.mapped);
         spec.literal = set.value() instanceof Expression.NullLiteral ? null : set.value();
         if (spec.literal != null && !readNextval(table, spec))
@@ -313,6 +320,16 @@ public final class AlterTablePlan {
                 "column \"" + set.column().value() + "\" is in a primary key");
           if (column.identity != null)
             throw identityColumn(table, set.column());
+          if (!added.containsKey(column.property))
+            requireNoInheritedNotNull(table, column.property);
+        }
+        if (!added.containsKey(column.property) && onlyInherited(type, column.property)) {
+          // the super type has what the statement asks for, so there is nothing to change. A column that may be null stays so
+          if (set.notNull() && !requiresValue(type.getPolymorphicPropertyIfExists(column.property)))
+            throw changesSuperType("ALTER COLUMN SET NOT NULL of");
+          break;
+        }
+        if (!set.notNull()) {
           forgetNotNullNames(typeName, column.property);
         }
         column.notNull = set.notNull();
@@ -1014,14 +1031,68 @@ public final class AlterTablePlan {
     if (column == null)
       throw new PostgreSQLEvaluationException("42703", missing);
     // also when the type declares it too: its values are the ones of the super type's column, which stays (fork issue #863)
-    if (column.kind() == Column.Kind.PROPERTY && table.documentType().getSuperTypes().stream()
-        .anyMatch(parent -> parent.getPolymorphicPropertyIfExists(column.property()) != null))
+    if (column.kind() == Column.Kind.PROPERTY && inherited(table.documentType(), column.property()))
       throw new PostgreSQLEvaluationException("42P16", "cannot " + change + " inherited column \"" + column.name() + "\"");
     if (column.kind() != Column.Kind.PROPERTY || table.documentType().getPropertyIfExists(column.property()) == null
         || !table.documentType().getSubTypes().isEmpty())
       throw refused("DROP or RENAME of the column " + column.name() + ", which the engine fills or another type shares,",
           statement.position(), "Leave the column in place");
     return column;
+  }
+
+  /** Whether a super type of {@code type} declares the property, whether {@code type} declares it too or not. */
+  private static boolean inherited(final DocumentType type, final String property) {
+    return type.getSuperTypes().stream().anyMatch(parent -> parent.getPolymorphicPropertyIfExists(property) != null);
+  }
+
+  /** Whether a change of the column would be written to the declaration of a super type, for the type has none of its own. */
+  private static boolean onlyInherited(final DocumentType type, final String property) {
+    return type.getPropertyIfExists(property) == null && inherited(type, property);
+  }
+
+  /** Whether every row needs a value, as {@code NOT NULL} of this language asks; {@code sql} may set one half of it alone. */
+  private static boolean requiresValue(final Property property) {
+    return property.isMandatory() && property.isNotNull();
+  }
+
+  /** PostgreSQL changes the child table alone there, which the engine cannot (fork issue #883). */
+  private PostgreSQLFeatureNotSupportedException changesSuperType(final String change) {
+    return refused(change + " an inherited column, which would change the table it is inherited from,", statement.position(),
+        "Change the table that declares the column, which changes every table under it");
+  }
+
+  /**
+   * As PostgreSQL: a {@code NOT NULL} that a super type declares is not dropped in a table under it (fork issue #883). The error
+   * names the constraint of the table when the table declares one too, else the one of the super type.
+   */
+  private void requireNoInheritedNotNull(final Table table, final String property) {
+    final DocumentType type = table.documentType();
+    for (final DocumentType parent : type.getSuperTypes()) {
+      final Property inherited = parent.getPolymorphicPropertyIfExists(property);
+      if (inherited == null || !inherited.isNotNull())
+        continue;
+      final Property own = type.getPropertyIfExists(property);
+      final boolean declaredHere = own != null && own.isNotNull();
+      final DocumentType declaring = declaring(parent, property);
+      // a user who may not read the super type is not told its name, which the name of its constraint holds
+      final String constraint = !declaredHere && !ReadPermission.granted(database, declaring.getName()) ? "" :
+          " \"" + notNullName(declaredHere ? type : declaring, declaredHere ? table.name() : declaring.getName(), property) + "\"";
+      throw new PostgreSQLEvaluationException("42P16",
+          "cannot drop inherited constraint" + constraint + " of relation \"" + table.name() + "\"");
+    }
+  }
+
+  /** The type that declares the property that {@code type} has: itself, or one above it. */
+  private static DocumentType declaring(final DocumentType type, final String property) {
+    return type.getPropertyIfExists(property) != null ? type :
+        type.getSuperTypes().stream().filter(parent -> parent.getPolymorphicPropertyIfExists(property) != null).findFirst()
+            .map(parent -> declaring(parent, property)).orElse(type);
+  }
+
+  /** The name of the {@code NOT NULL} of a column: the one that is kept, or the one PostgreSQL gives it. */
+  private static String notNullName(final DocumentType type, final String table, final String property) {
+    return notNullColumns(type).toMap().entrySet().stream().filter(each -> property.equals(each.getValue())).map(Map.Entry::getKey)
+        .findFirst().orElse(table + "_" + property + "_not_null");
   }
 
   /**
@@ -1432,6 +1503,7 @@ public final class AlterTablePlan {
       if (column != null && column.identityGeneration() != null)
         throw new PostgreSQLEvaluationException("42601",
             "column \"" + notNullColumn + "\" of relation \"" + table.name() + "\" is an identity column");
+      requireNoInheritedNotNull(table, notNullColumn);
       forgetNotNullNames(typeName, notNullColumn);
       setNotNull(typeName, notNullColumn, false);
       return;
@@ -1664,6 +1736,12 @@ public final class AlterTablePlan {
             throw containsNull(table, property);
       }
     }
+    if (primary)
+      for (final String property : properties) {
+        final Property declared = type.getPolymorphicPropertyIfExists(property);
+        if (onlyInherited(type, property) && !requiresValue(declared))
+          throw changesSuperType("A primary key over");
+      }
     uniqueIndex(type, name, properties);
     // the index refuses a committed key that is there twice, and this one that the transaction wrote
     final Set<List<Object>> seen = new HashSet<>();
@@ -1681,6 +1759,9 @@ public final class AlterTablePlan {
     }
     if (primary)
       for (final String property : properties) {
+        // NOT NULL already, checked above: the declaration of the super type is not written
+        if (onlyInherited(type, property))
+          continue;
         final Property declared = type.getPolymorphicPropertyIfExists(property);
         final boolean wasMandatory = declared.isMandatory();
         final boolean wasNotNull = declared.isNotNull();
