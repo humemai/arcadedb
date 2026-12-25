@@ -54,6 +54,7 @@ import com.arcadedb.query.postgresql.eval.ExpressionCompiler;
 import com.arcadedb.query.postgresql.eval.Parameters;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
+import com.arcadedb.query.postgresql.eval.RegClass;
 import com.arcadedb.query.postgresql.parser.StatementParser;
 import com.arcadedb.schema.CheckConstraint;
 import com.arcadedb.schema.DocumentType;
@@ -298,7 +299,7 @@ public final class AlterTablePlan {
           throw identityColumn(table, set.column());
         final CreateTablePlan.Spec spec = new CreateTablePlan.Spec(column.property, statement.position(), column.mapped);
         spec.literal = set.value() instanceof Expression.NullLiteral ? null : set.value();
-        if (spec.literal != null)
+        if (spec.literal != null && !readNextval(table, spec))
           declarations.readDefault(spec);
         // for a column of this statement PostgreSQL fills the rows with the default of the definition, not with this one
         (added.containsKey(column.property) ? later : defaults).put(column.property, spec);
@@ -547,6 +548,7 @@ public final class AlterTablePlan {
       spec.notNull = false;
       final Property made = declarations.createProperty(database.getSchema().getType(typeName), spec);
       undo.push(() -> database.getSchema().getType(typeName).dropProperty(property));
+      made.setCustomValue(Sequences.OWNED_KEY, each.before().custom().get(Sequences.OWNED_KEY));
       final String counter = Sequences.keyOf(each.before().defaultDefinition());
       if (counter != null) {
         made.setDefaultValue(each.before().defaultDefinition());
@@ -749,6 +751,47 @@ public final class AlterTablePlan {
     added.put(name, spec);
   }
 
+  /**
+   * {@code nextval('s')} as a default (fork issue #828), which only the column that owns the sequence takes: the sequence becomes
+   * the counter of the column, as that of a {@code serial} one, so it has to count as that one does.
+   *
+   * @return whether the default is of this form
+   */
+  private boolean readNextval(final Table table, final CreateTablePlan.Spec spec) {
+    if (!(spec.literal instanceof Expression.FunctionCall call) || !"nextval".equals(call.name().getLast().value())
+        || call.name().size() > 1 && !"pg_catalog".equals(call.name().getFirst().value()) || call.args().size() != 1)
+      return false;
+    Expression argument = call.args().getFirst();
+    if (argument instanceof Expression.Cast cast && "regclass".equals(cast.type().name().getLast()) && cast.type().arrayDimensions() == 0)
+      argument = cast.operand();
+    if (!(argument instanceof Expression.StringLiteral written))
+      return false;
+    final RegClass.Sequence sequence = RegClass.sequence(catalog, written.value());
+    final Property property = table.documentType().getPropertyIfExists(spec.name);
+    if (property == null || !Sequences.keysOf(property).contains(sequence.key())) {
+      final String owned = " OWNED BY " + RegClass.printed(table.name()) + "." + RegClass.printed(spec.name);
+      throw refused("A DEFAULT that reads the sequence " + sequence.name() + ", which the column " + spec.name + " does not own,",
+          statement.position(), property != null && !Sequences.keysOf(property).isEmpty()
+              ? "The column has a sequence already: drop its default first, and then that sequence if it is still there"
+              : sequence.table() != null ? "Another column uses it. Make a sequence with CREATE SEQUENCE, and give it to this column"
+                  + " first, with ALTER SEQUENCE ..." + owned
+              : (property == null ? "Add the column in a statement of its own, and then run this: " : "Run this first: ")
+                  + "ALTER SEQUENCE " + RegClass.printed(sequence.name()) + owned);
+    }
+    if (!CreateTablePlan.COUNTED_TYPES.containsKey(spec.mapped.type()))
+      throw refused("A DEFAULT that reads a sequence on a column that is not smallint, integer, or bigint", statement.position(),
+          "Change the type of the column first");
+    final Sequences.Named named = Sequences.owned(database, property);
+    if (named != null && (named.start() != 1 || named.increment() != 1 || named.minimum() != 1 || named.cycle()))
+      throw refused("A DEFAULT that reads a sequence with another START, INCREMENT, or MINVALUE than 1, or with CYCLE,",
+          statement.position(), "Change the sequence first: ALTER SEQUENCE " + RegClass.printed(sequence.name())
+              + " START 1 INCREMENT 1 MINVALUE 1 NO CYCLE, and choose the next value with setval");
+    spec.counter = sequence.key();
+    spec.hasDefault = true;
+    spec.defaultText = CreateTablePlan.nextvalOf(sequence.name());
+    return true;
+  }
+
   /** The column that an action names: one that the statement adds, else one of the table. */
   private State column(final Table table, final Name name, final Map<String, CreateTablePlan.Spec> added,
       final Map<String, State> changed) {
@@ -843,6 +886,9 @@ public final class AlterTablePlan {
   /** Once the change is final, because it was made outside a transaction or its transaction committed. */
   public void finish() {
     undo.clear();
+    // a sequence of a dropped column that OWNED BY gave to another one in the same transaction stays
+    for (final DocumentType type : database.getSchema().getTypes())
+      replacedCounters.removeAll(Sequences.keysOf(type));
     Sequences.drop(database, replacedCounters);
     replacedCounters.clear();
   }
@@ -877,10 +923,28 @@ public final class AlterTablePlan {
       final Property property = type.getPolymorphicPropertyIfExists(spec.name);
       final Object before = property.getDefaultValueDefinition();
       final String counter = Sequences.keyOf(before);
+      if (spec.counter != null) {
+        // the default that the column has already
+        if (spec.counter.equals(counter))
+          continue;
+        final Sequences.Named was = Sequences.toCounter(database, spec.counter, table.name(), spec.name,
+            CreateTablePlan.COUNTED_TYPES.get(spec.mapped.type()));
+        undo.push(() -> Sequences.toNamed(database, was));
+        property.setCustomValue(Sequences.OWNED_KEY, null);
+        undo.push(() -> now.get().getPropertyIfExists(spec.name).setCustomValue(Sequences.OWNED_KEY, was.key()));
+      }
       property.setDefaultValue(null);
       undo.push(() -> now.get().getPolymorphicPropertyIfExists(spec.name).setDefaultValue(before));
       CreateTablePlan.setDefault(property, spec);
-      if (counter != null)
+      final Sequences.Named own = counter == null ? null
+          : Sequences.converted(database, counter, RegClass.sequenceOf(definition.defaults().getOrDefault(spec.name, "")));
+      if (own != null) {
+        // as in PostgreSQL, a sequence that the user made stays without the default, and still goes with the column
+        final long maximum = Sequences.toNamed(database, own);
+        undo.push(() -> Sequences.toCounter(database, counter, table.name(), spec.name, maximum));
+        property.setCustomValue(Sequences.OWNED_KEY, counter);
+        undo.push(() -> now.get().getPropertyIfExists(spec.name).setCustomValue(Sequences.OWNED_KEY, null));
+      } else if (counter != null)
         replacedCounters.add(counter);
     }
 
@@ -1028,9 +1092,7 @@ public final class AlterTablePlan {
     forgetNotNullNames(typeName, property);
 
     final PropertySnapshot snapshot = PropertySnapshot.of(type.getPropertyIfExists(property));
-    final String counter = Sequences.keyOf(snapshot.defaultDefinition());
-    if (counter != null)
-      replacedCounters.add(counter);
+    replacedCounters.addAll(Sequences.keysOf(type.getPropertyIfExists(property)));
     type.dropProperty(property);
     undo.push(() -> snapshot.restore(database.getSchema().getType(typeName), property));
 

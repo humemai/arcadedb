@@ -128,7 +128,7 @@ public final class RegClass {
    * @param table  the table of the column
    * @param column the column
    */
-  record Sequence(String name, String key, String table, String column) {
+  public record Sequence(String name, String key, String table, String column) {
   }
 
   /**
@@ -137,7 +137,7 @@ public final class RegClass {
    * @throws PostgreSQLUndefinedTableException ({@code 42P01}) when no relation has the name, and a {@code 42809} error when the
    *                                           relation is no sequence
    */
-  static Sequence sequence(final RelationalCatalog catalog, final String written) {
+  public static Sequence sequence(final RelationalCatalog catalog, final String written) {
     final String printed = bareName(catalog, written, true);
     for (final Table table : catalog.tables())
       for (final Sequence sequence : sequencesOf(table))
@@ -147,6 +147,12 @@ public final class RegClass {
       if (printed(named.name()).equals(printed))
         return new Sequence(named.name(), named.key(), null, null);
     throw new PostgreSQLEvaluationException("42809", "cannot open relation \"" + printed + "\"");
+  }
+
+  /** Whether the schema of the tables has a sequence of this name, one of a {@code serial} or identity column or one of its own. */
+  public static boolean isSequence(final RelationalCatalog catalog, final Identifier relation) {
+    return catalog.tables().stream().flatMap(table -> sequencesOf(table).stream()).anyMatch(each -> matches(each.name(), relation))
+        || Sequences.named(catalog.database()).stream().anyMatch(each -> matches(each.name(), relation));
   }
 
   /** The sequence of the column of the table, {@code null} for a column that has none. */
@@ -195,8 +201,8 @@ public final class RegClass {
     return relation.quoted() ? name.equals(relation.text()) : name.equalsIgnoreCase(relation.text());
   }
 
-  /** The name of the sequence a {@code serial} default reads, without quotes. */
-  private static String sequenceOf(final String defaultText) {
+  /** The name of the sequence a {@code serial} default reads, without quotes; {@code null} for any other default. */
+  public static String sequenceOf(final String defaultText) {
     final Matcher matcher = SERIAL_DEFAULT.matcher(defaultText);
     if (!matcher.matches())
       return null;
@@ -206,7 +212,7 @@ public final class RegClass {
   }
 
   /** A name as a {@code regclass} prints it: quoted unless it is lower case letters, digits, and underscores. */
-  static String printed(final String name) {
+  public static String printed(final String name) {
     return name.matches("[a-z_][a-z0-9_$]*") ? name : "\"" + name.replace("\"", "\"\"") + "\"";
   }
 

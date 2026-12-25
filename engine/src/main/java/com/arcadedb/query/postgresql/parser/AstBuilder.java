@@ -31,6 +31,7 @@ import com.arcadedb.query.postgresql.ast.DeleteStatement;
 import com.arcadedb.query.postgresql.ast.AlterTypeStatement;
 import com.arcadedb.query.postgresql.ast.CreateTypeStatement;
 import com.arcadedb.query.postgresql.ast.CreateSequenceStatement;
+import com.arcadedb.query.postgresql.ast.AlterOwnerStatement;
 import com.arcadedb.query.postgresql.ast.AlterSequenceStatement;
 import com.arcadedb.query.postgresql.ast.SequenceOptions;
 import com.arcadedb.query.postgresql.ast.CreateViewStatement;
@@ -140,6 +141,8 @@ final class AstBuilder {
       return createType(command.createTypeStmt());
     if (stmt instanceof CreateSequenceCommandContext command)
       return createSequence(command.createSequenceStmt());
+    if (stmt instanceof AlterOwnerCommandContext command)
+      return alterOwner(command.alterOwnerStmt());
     if (stmt instanceof AlterSequenceCommandContext command)
       return alterSequence(command.alterSequenceStmt());
     if (stmt instanceof AlterTypeCommandContext command)
@@ -475,7 +478,12 @@ final class AstBuilder {
   private AlterSequenceStatement alterSequence(final AlterSequenceStmtContext context) {
     return new AlterSequenceStatement(position(context.getStart()), context.EXISTS() != null,
         qualifiedName(context.name, context.name.getStart()), context.newName == null ? null : name(context.newName),
-        sequenceOptions(context.options));
+        context.owner == null ? null : dottedNames(context.owner), sequenceOptions(context.options));
+  }
+
+  private AlterOwnerStatement alterOwner(final AlterOwnerStmtContext context) {
+    return new AlterOwnerStatement(position(context.getStart()), DropStatement.Kind.valueOf(context.kind.getText().toUpperCase(Locale.ROOT)),
+        context.EXISTS() != null, qualifiedName(context.name, context.name.getStart()), name(context.owner), false);
   }
 
   private static long integer(final SignedIntegerContext context) {
@@ -1046,14 +1054,19 @@ final class AstBuilder {
 
   /** {@code qualified_name} of a table: one part or schema and name; a name with three parts is a cross-database reference. */
   private List<Name> qualifiedName(final QualifiedNameContext context, final Token start) {
-    final List<Name> parts = new ArrayList<>();
-    parts.add(name(context.first));
-    for (final AttrNameContext part : context.rest)
-      parts.add(name(part));
+    final List<Name> parts = dottedNames(context);
     if (parts.size() == 3)
       throw Diagnostics.notSupported("A cross-database table name", start);
     if (parts.size() > 3)
       throw Diagnostics.syntaxError("improper qualified name (too many dotted names)", start);
+    return parts;
+  }
+
+  private List<Name> dottedNames(final QualifiedNameContext context) {
+    final List<Name> parts = new ArrayList<>();
+    parts.add(name(context.first));
+    for (final AttrNameContext part : context.rest)
+      parts.add(name(part));
     return parts;
   }
 

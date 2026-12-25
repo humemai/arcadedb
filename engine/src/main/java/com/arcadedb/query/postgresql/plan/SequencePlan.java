@@ -29,11 +29,16 @@ import com.arcadedb.query.postgresql.ast.CreateSequenceStatement;
 import com.arcadedb.query.postgresql.ast.DropStatement;
 import com.arcadedb.query.postgresql.ast.Name;
 import com.arcadedb.query.postgresql.ast.SequenceOptions;
+import com.arcadedb.query.postgresql.catalog.Column;
 import com.arcadedb.query.postgresql.catalog.EnumTypes;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.catalog.Sequences;
+import com.arcadedb.query.postgresql.catalog.Table;
+import com.arcadedb.query.postgresql.catalog.TableDefinition;
 import com.arcadedb.query.postgresql.catalog.Views;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
+import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.Property;
 import com.arcadedb.security.SecurityDatabaseUser;
 
 import java.util.ArrayList;
@@ -99,6 +104,8 @@ public final class SequencePlan {
     if (statement.skipped())
       return answer("ALTER SEQUENCE " + name + ": no such sequence, nothing to do");
     final Sequences.Named before = Sequences.named(database, name);
+    if (statement.ownedBy() != null && (before != null || isSerialSequence(name)))
+      return own(statement, name, before);
     if (before == null) {
       notASequence(statement.name().get(statement.name().size() - 1), name);
       if (statement.ifExists())
@@ -126,6 +133,74 @@ public final class SequencePlan {
           old.cycle(), back ? old.last() : current.last(), back ? old.called() : current.called());
     }));
     return answer("ALTER SEQUENCE " + name);
+  }
+
+  /**
+   * {@code OWNED BY} (fork issue #828): the sequence goes with the column, or with its table. The property keeps the key until
+   * {@code SET DEFAULT nextval(...)} makes the sequence the counter of the column ({@link Sequences#OWNED_KEY}).
+   *
+   * @param named the sequence, {@code null} for one that is the counter of a column
+   */
+  private PostgreSQLResultSet own(final AlterSequenceStatement statement, final String name, final Sequences.Named named) {
+    final List<Name> written = statement.ownedBy();
+    if (written.size() == 1) {
+      if ("none".equals(written.getFirst().value()))
+        throw refused("OWNED BY NONE", statement, "Drop the sequence and make it again, for one that no column owns");
+      throw new PostgreSQLEvaluationException("42601",
+          "invalid OWNED BY option. Hint: Specify OWNED BY table.column or OWNED BY NONE.");
+    }
+    final List<Name> relation = written.subList(0, written.size() - 1);
+    if (relation.size() > 2)
+      throw refused("A name of four parts", statement, "Write OWNED BY table.column");
+    final String tableName = new CreateTablePlan(database, catalog, null).tableName(relation, statement.position());
+    if (Views.find(database, tableName) != null)
+      throw new PostgreSQLEvaluationException("42809", "sequence cannot be owned by relation \"" + tableName + "\"");
+    final Table table = catalog.findTable(CreateTablePlan.identifier(relation.getLast()));
+    if (table == null)
+      throw missing(tableName, relation.getLast());
+    return ReadPermission.withoutDescribing(database, table.name(), relation.getLast().value(), "",
+        () -> own(statement, name, named, table));
+  }
+
+  private PostgreSQLResultSet own(final AlterSequenceStatement statement, final String name, final Sequences.Named named,
+      final Table table) {
+    final Name written = statement.ownedBy().getLast();
+    final Column column = table.findColumn(CreateTablePlan.identifier(written));
+    if (column == null)
+      throw new PostgreSQLEvaluationException("42703",
+          "column \"" + written.value() + "\" of relation \"" + table.name() + "\" does not exist");
+    final DocumentType type = table.documentType();
+    if (TableDefinition.of(type) == null || column.kind() != Column.Kind.PROPERTY || type.getPropertyIfExists(column.property()) == null)
+      throw refused("OWNED BY a column that CREATE TABLE of this language did not make", statement,
+          "Leave the statement out, and drop the sequence yourself");
+    if (named == null) {
+      if (!readsSequence(column, name))
+        throw refused("OWNED BY another column than the one whose default reads the sequence", statement,
+            "Make a sequence of its own for each column");
+      return answer("ALTER SEQUENCE " + name + ": the column owns it already, nothing to do");
+    }
+    final List<String> owned = Sequences.keysOf(type.getPropertyIfExists(column.property()));
+    if (owned.contains(named.key()))
+      return answer("ALTER SEQUENCE " + name + ": the column owns it already, nothing to do");
+    if (!owned.isEmpty() || column.identityGeneration() != null)
+      throw refused("OWNED BY a column that has a sequence already", statement,
+          "Drop the default of the column first, and then the sequence if it is still there");
+    disown(named.key());
+    setOwned(type.getName(), column.property(), null, named.key());
+    return answer("ALTER SEQUENCE " + name);
+  }
+
+  /** Takes the sequence from the column that owns it, if there is one. */
+  private void disown(final String key) {
+    for (final DocumentType type : database.getSchema().getTypes())
+      for (final Property property : type.getProperties())
+        if (key.equals(property.getCustomValue(Sequences.OWNED_KEY)))
+          setOwned(type.getName(), property.getName(), key, null);
+  }
+
+  private void setOwned(final String type, final String property, final String before, final String key) {
+    database.getSchema().getType(type).getProperty(property).setCustomValue(Sequences.OWNED_KEY, key);
+    takeBack.add(() -> database.getSchema().getType(type).getProperty(property).setCustomValue(Sequences.OWNED_KEY, before));
   }
 
   /** What {@code ALTER SEQUENCE} makes of a sequence. */
@@ -180,25 +255,25 @@ public final class SequencePlan {
 
   public PostgreSQLResultSet drop(final DropStatement statement) {
     ((DatabaseInternal) database).checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
-    // a table among the names is refused before any sequence is dropped, as one statement does all or nothing
+    // every name is checked before any sequence is dropped, as one statement does all or nothing
     for (final List<Name> written : statement.names()) {
       final String name = nameOf(written, statement.position().toString());
-      if (Sequences.named(database, name) == null)
-        notASequence(written.get(written.size() - 1), name);
+      if (Sequences.named(database, name) != null)
+        continue;
+      if (isSerialSequence(name))
+        throw new PostgreSQLEvaluationException("2BP01", "cannot drop sequence " + name
+            + " because other objects depend on it. Hint: it belongs to a serial or identity column: drop the column or the table");
+      notASequence(written.get(written.size() - 1), name);
+      if (!statement.ifExists())
+        throw missing(name, written.get(written.size() - 1));
     }
     final List<String> dropped = new ArrayList<>();
     for (final List<Name> written : statement.names()) {
       final String name = nameOf(written, statement.position().toString());
       final Sequences.Named found = Sequences.named(database, name);
-      if (found == null) {
-        if (isSerialSequence(name))
-          throw new PostgreSQLEvaluationException("2BP01", "cannot drop sequence " + name
-              + " because other objects depend on it. Hint: it belongs to a serial or identity column: drop the column or the table");
-        notASequence(written.get(written.size() - 1), name);
-        if (statement.ifExists())
-          continue;
-        throw missing(name, written.get(written.size() - 1));
-      }
+      if (found == null)
+        continue;
+      disown(found.key());
       Sequences.remove(database, found.key());
       takeBack.add(() -> Sequences.put(database, found));
       dropped.add(name);
@@ -220,7 +295,11 @@ public final class SequencePlan {
 
   private boolean isSerialSequence(final String name) {
     return catalog.tables().stream().anyMatch(table -> table.listedColumns().stream().anyMatch(column ->
-        column.isSerial() && column.defaultText() != null && column.defaultText().startsWith("nextval('" + name + "'")));
+        readsSequence(column, name)));
+  }
+
+  private static boolean readsSequence(final Column column, final String name) {
+    return CreateTablePlan.nextvalOf(name).equals(column.defaultText());
   }
 
   private String nameOf(final List<Name> written, final String position) {
@@ -280,6 +359,12 @@ public final class SequencePlan {
 
   private static PostgreSQLEvaluationException invalid(final String message) {
     return new PostgreSQLEvaluationException("22023", message);
+  }
+
+  private static PostgreSQLFeatureNotSupportedException refused(final String what, final AlterSequenceStatement statement,
+      final String hint) {
+    return new PostgreSQLFeatureNotSupportedException(
+        what + " is not supported by the postgresql language (" + statement.position() + ")", hint);
   }
 
   private static RuntimeException missing(final String name, final Name written) {

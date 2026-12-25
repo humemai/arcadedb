@@ -66,6 +66,13 @@ class PostgreSQLSerialSequenceTest extends PostgreSQLSideBySideTestBase {
         for (final String query : SEQUENCES)
           sameValues(postgres, arcade, query);
 
+        // a sequence that OWNED BY ties to a column no default of which reads it (fork issue #828)
+        both(postgres, arcade, "CREATE SEQUENCE own");
+        both(postgres, arcade, "ALTER SEQUENCE own OWNED BY plain_t.id");
+        sameValues(postgres, arcade, alembic("own"));
+        for (final String query : SEQUENCES)
+          sameValues(postgres, arcade, query);
+
         // the sequences go with their table
         both(postgres, arcade, "DROP TABLE tags_t");
         sameValues(postgres, arcade, SEQUENCES.get(0));

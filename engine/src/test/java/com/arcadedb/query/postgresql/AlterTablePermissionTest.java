@@ -54,6 +54,7 @@ class AlterTablePermissionTest {
     run("CREATE TABLE parent (id int PRIMARY KEY, code text UNIQUE, v text)");
     run("CREATE TABLE secret_child (code text REFERENCES parent (code))");
     run("CREATE TABLE secret_link (source_id int NOT NULL REFERENCES parent (id), target_id int NOT NULL REFERENCES parent (id))");
+    run("CREATE SEQUENCE s");
   }
 
   @AfterEach
@@ -90,7 +91,13 @@ class AlterTablePermissionTest {
         "ALTER TABLE parent RENAME COLUMN v TO w", //
         "ALTER TABLE parent ADD COLUMN w int", //
         "ALTER TABLE parent ALTER COLUMN v SET NOT NULL", //
-        "ALTER TABLE parent ADD CONSTRAINT v_key UNIQUE (v)")) {
+        "ALTER TABLE parent ADD CONSTRAINT v_key UNIQUE (v)", //
+        "ALTER SEQUENCE s OWNED BY parent.id", //
+        "ALTER SEQUENCE s OWNED BY secret_child.nothing", //
+        "ALTER TABLE parent ALTER COLUMN id SET DEFAULT nextval('s')", //
+        // this one changes nothing, and would say whether the object is there
+        "ALTER TABLE parent OWNER TO writer", //
+        "ALTER TABLE nothing OWNER TO writer")) {
       final Throwable refusal = catchThrowable(() -> run(statement));
       // one string, so that a failure shows what the user was answered, also when the statement was not refused
       softly.assertThat(refusal == null ? "not refused" : refusal.getClass().getSimpleName() + ": " + refusal.getMessage())

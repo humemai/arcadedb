@@ -171,6 +171,7 @@ class AstTest {
       case CreateTypeStatement s -> "create type";
       case CreateSequenceStatement s -> "create sequence";
       case AlterSequenceStatement s -> "alter sequence";
+      case AlterOwnerStatement s -> "alter owner";
       case AlterTypeStatement s -> "alter type";
       case AlterTableStatement s -> "alter table";
       case DropStatement s -> "drop";

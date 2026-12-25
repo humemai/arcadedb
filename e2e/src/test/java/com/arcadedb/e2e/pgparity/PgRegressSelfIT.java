@@ -45,7 +45,7 @@ class PgRegressSelfIT {
   private static final String FILE       = "self_test";
   private static final int    STATEMENTS = 27;
   private static final String RULES      = "self_test_rules";
-  private static final int    RULE_STATEMENTS = 170;
+  private static final int    RULE_STATEMENTS = 175;
   private static final String SETUP = "self_test_setup";
 
   private static RegressServer first;
@@ -331,8 +331,10 @@ class PgRegressSelfIT {
     assertBlocked(line(result, "DROP TABLE pinned"), "open cursor");
     // a temporary table that the language refused hides a table of the same name on PostgreSQL only: the DROP takes the other one
     assertBlocked(startingWith(result, "DROP TABLE shadowed"), "shadowed");
-    // a sequence that the language was refused to give to a column stays after the DROP TABLE that took it on PostgreSQL (fork issue #673)
+    // a sequence that the language refused to give to a column, because the column has one already, stays after the DROP TABLE that took it on PostgreSQL
+    // (fork issue #673); one that it gave to a column goes with the table on both sides (fork issue #828)
     assertBlocked(line(result, "owned_gone"), "owned_seq");
+    assertThat(line(result, "given_gone").verdict()).as(RegressReport.line(line(result, "given_gone"))).isEqualTo(RegressJudge.Verdict.PASSED);
     // a table of the language whose default PostgreSQL changed, and the language did not: the copy has the new one (fork issue #673)
     assertBlocked(line(result, "kept_default_text"), "kept_default");
     // a typed table is not copied: PostgreSQL refuses to change its columns (42809), the copy would allow it
