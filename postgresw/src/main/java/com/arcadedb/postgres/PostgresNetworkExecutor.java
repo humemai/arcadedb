@@ -405,6 +405,11 @@ public class PostgresNetworkExecutor extends Thread {
    */
   private boolean  simpleQueryBlockContinues  = false;
   /**
+   * True once a statement ran in the block a {@code BEGIN} opened: from then on its isolation level cannot change (fork issue
+   * #873). It says nothing outside such a block.
+   */
+  private boolean  blockRanStatement          = false;
+  /**
    * True once a portal of the current extended-protocol run was run, until its Sync: a write that comes after one is not the
    * only statement of the run's implicit transaction, and is not run again after a conflict (fork issue #239).
    */
@@ -1153,6 +1158,7 @@ public class PostgresNetworkExecutor extends Thread {
     if (!portal.catalogQuery) {
       applySessionToLanguage(portal.language);
       checkReadOnlyBlock(portal.language, portal.query);
+      blockRanStatement = true;
     }
     if (portal.catalogQuery) {
       // Deferred from parseCommand because the query's filters are bound parameters (issue #6412).
@@ -1861,15 +1867,28 @@ public class PostgresNetworkExecutor extends Thread {
    * write committed on its own, out of reach of the error that failed the message (#11483 review). The pipeline keeps the
    * exemption because nearly all JDBC reads arrive there; a message of several statements is rare enough that a transaction
    * around a read in it costs nothing that matters.
+   * <p>
+   * A query or a write of the {@code postgresql} language that is the whole message gets a transaction too where the isolation is
+   * above read committed (fork issue #873): without one it would run at the level of the database, and a query would read its pages
+   * at more than one moment, as {@link #isQueryOnItsOwn} says.
+   *
+   * @param ownTransaction whether {@link #runAsItsOwnTransaction} begins the transaction of the statement
    */
-  private void beginSimpleQueryBlock() {
+  private void beginSimpleQueryBlock(final Query query, final boolean ownTransaction) {
     // A simple query interleaved into a pipeline's implicit block joins it, writes of the pipeline included (issue #13222)
     if (database.isTransactionActive())
       endImplicitOnceItHoldsEarlierWrites();
-    if (!simpleQueryBlockContinues)
+    if (!simpleQueryBlockContinues) {
+      if (!ownTransaction && !database.isTransactionActive() && PostgresQueryLanguages.POSTGRESQL.equals(query.language)
+          && sessionSettings.defaultIsolationLevel() != Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED
+          && (isLanguageQuery(query.query) || !isHAFollower() && PostgresAutocommitRetry.isWrite((DatabaseInternal) database, query.query))) {
+        database.begin(sessionSettings.defaultIsolationLevel());
+        ((DatabaseInternal) database).getTransaction().setImplicit(true);
+      }
       return;
+    }
     if (!database.isTransactionActive())
-      database.begin();
+      database.begin(sessionSettings.defaultIsolationLevel());
     // The message ends this transaction itself, with its last statement or its first error: an HA replica runs the writes
     // in it instead of forwarding each one to the leader, where it would commit out of reach of the rollback (issue #10040)
     ((DatabaseInternal) database).getTransaction().setClientManaged(true);
@@ -1951,7 +1970,7 @@ public class PostgresNetworkExecutor extends Thread {
         refuseCopyInLanguage(query.language);
         final PostgresCopyStatement copy = PostgresCopyStatement.parse(query.query);
         final Statement inner = "sql".equalsIgnoreCase(query.language) ? parseStatement(copy.getQuery()) : null;
-        beginSimpleQueryBlock();
+        beginSimpleQueryBlock(query, false);
         final int rows = copyOut(copy, query.language, NO_PARAMETERS, inner, profile);
         // Unlike the ordinary path below, the CopyData/CopyDone are already sent when this commits, so a failed
         // commit is reported after them - the same order as PostgreSQL, whose finish_xact_command() follows DoCopy()
@@ -2056,7 +2075,8 @@ public class PostgresNetworkExecutor extends Thread {
             checkReadOnlyBlock(query.language, query.query);
             // a write that is the whole message is a transaction of its own, run again after a conflict (fork issue #239)
             final boolean ownTransaction = !multiStatementQuery && mayRunAsItsOwnTransaction(query.language, query.query);
-            beginSimpleQueryBlock();
+            beginSimpleQueryBlock(query, ownTransaction);
+            blockRanStatement = true;
             if (statement == null) {
               admission = QueryAdmissionGate.getInstance().admit();
               statement = startStatement(query.language, query.query);
@@ -2187,7 +2207,7 @@ public class PostgresNetworkExecutor extends Thread {
    * write has to be seen or rolled back with it, and {@code now()} has no second statement to agree with. What ends at the Sync,
    * a transaction-level advisory lock or a local setting, ends there with no transaction of the database too.
    * <p>
-   * The block is kept where one could matter: for a database whose isolation is above read committed, which gives the reads of one
+   * The block is kept where one could matter: for a session whose isolation is above read committed, which gives the reads of one
    * statement one image of the pages, and for a database with triggers, which may write as a record is read.
    *
    * @param described the name of the portal when a Describe is about to run it, {@code null} at an Execute
@@ -2196,14 +2216,22 @@ public class PostgresNetworkExecutor extends Thread {
     if (executedSinceSync || portal.executed || portal.ignoreExecution || portal.catalogQuery || portal.emptyQuery
         || portal.copyStatement != null || portal.transactionControl != null || explicitTransactionStarted
         || !PostgresQueryLanguages.POSTGRESQL.equals(portal.language) || database.isTransactionActive()
-        || ((DatabaseInternal) database).getTransactionIsolationLevel() != Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED
+        || sessionSettings.defaultIsolationLevel() != Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED
         || database.getSchema().getTriggers().length > 0)
       return false;
     try {
-      return ((PostgreSQLQueryEngine) ((DatabaseInternal) database).getQueryEngine(PostgresQueryLanguages.POSTGRESQL)).isQuery(
-          portal.query) && PostgresAutocommitRetry.onlySyncFollows(channel.getDataInput(), described);
+      return isLanguageQuery(portal.query) && PostgresAutocommitRetry.onlySyncFollows(channel.getDataInput(), described);
     } catch (final IOException | RuntimeException e) {
-      // a statement that is refused, or a next message that cannot be read, is answered as it was
+      // a next message that cannot be read is answered as it was
+      return false;
+    }
+  }
+
+  /** Whether a statement of the {@code postgresql} language is a query. One that is refused is not: it is answered when it runs. */
+  private boolean isLanguageQuery(final String query) {
+    try {
+      return ((PostgreSQLQueryEngine) ((DatabaseInternal) database).getQueryEngine(PostgresQueryLanguages.POSTGRESQL)).isQuery(query);
+    } catch (final RuntimeException refused) {
       return false;
     }
   }
@@ -2213,7 +2241,7 @@ public class PostgresNetworkExecutor extends Thread {
    * lost to a conflict has told the client nothing: a row of RETURNING reaches it once.
    */
   private void runPortalAsItsOwnTransaction(final PostgresPortal portal, final boolean describing) {
-    PostgresAutocommitRetry.run((DatabaseInternal) database, portal.query, () -> {
+    PostgresAutocommitRetry.run((DatabaseInternal) database, sessionSettings.defaultIsolationLevel(), portal.query, () -> {
       portal.fullResultSet = browseAndCacheBoundedResultSet(runPortalQuery(portal));
       if (!isRowless(portal)) {
         resolveRunColumns(portal, describing);
@@ -2225,7 +2253,7 @@ public class PostgresNetworkExecutor extends Thread {
 
   /** The simple query counterpart of {@link #runPortalAsItsOwnTransaction}. */
   private SimpleAnswer runAsItsOwnTransaction(final Query query) {
-    return PostgresAutocommitRetry.run((DatabaseInternal) database, query.query, () -> {
+    return PostgresAutocommitRetry.run((DatabaseInternal) database, sessionSettings.defaultIsolationLevel(), query.query, () -> {
       final PostgresLanguageAnswer answer = PostgresLanguageAnswer.of(
           database.command(query.language, toEngineText(query.language, query.query), server.getConfiguration()), database);
       final List<Result> rows = browseAndCacheBoundedResultSet(answer.rows());
@@ -4022,6 +4050,7 @@ public class PostgresNetworkExecutor extends Thread {
 
   private int copyOutAdmitted(final PostgresCopyStatement copy, final String language, final Object[] parameters,
       final Statement parsed, final QueryProfile profile) throws IOException {
+    blockRanStatement = true;
     final String queryText = copy.getQuery();
     final long engineStart = System.nanoTime();
 
@@ -5536,7 +5565,39 @@ public class PostgresNetworkExecutor extends Thread {
    */
   private Database.TRANSACTION_ISOLATION_LEVEL currentIsolationLevel() {
     final TransactionContext tx = ((DatabaseInternal) database).getTransactionIfExists();
-    return tx != null && tx.isActive() ? tx.getIsolationLevel() : database.getTransactionIsolationLevel();
+    return tx != null && tx.isActive() ? tx.getIsolationLevel() : sessionSettings.defaultIsolationLevel();
+  }
+
+  /**
+   * Gives the open block another isolation level, as {@code SET TRANSACTION ISOLATION LEVEL} asks (fork issue #873). A level is
+   * chosen as a transaction begins, so the one of the block, which has done nothing yet, is replaced by another.
+   *
+   * @throws PostgresSessionSettings.SettingException {@code 25001} once a statement ran in the block, as in PostgreSQL, and
+   *                                                   {@code 0A000} where no block is open
+   */
+  private void setBlockIsolation(final Database.TRANSACTION_ISOLATION_LEVEL level) {
+    if (!explicitTransactionStarted || !database.isTransactionActive())
+      throw PostgresSessionSettings.outsideABlock();
+    if (blockRanStatement || !((DatabaseInternal) database).getTransaction().hasChangedNothing())
+      throw new PostgresSessionSettings.SettingException("SET TRANSACTION ISOLATION LEVEL must be called before any query",
+          PostgresSessionSettings.SQLSTATE_ACTIVE_TRANSACTION);
+    database.rollback();
+    beginBlock(level);
+    declareClientsBlock();
+  }
+
+  /** Begins the transaction of a block that the client opens and ends. */
+  private void beginBlock(final Database.TRANSACTION_ISOLATION_LEVEL level) {
+    database.begin(level);
+    blockRanStatement = false;
+  }
+
+  /** Declares the open transaction the client's own, which ends it with its COMMIT or ROLLBACK. */
+  private void declareClientsBlock() {
+    // An HA replica runs the writes of the block in it (issue #10040)
+    ((DatabaseInternal) database).getTransaction().setClientManaged(true);
+    // the clock of now() and CURRENT_TIMESTAMP is read as the transaction begins (fork issue #222)
+    TransactionClock.now((DatabaseInternal) database);
   }
 
   /**
@@ -5618,6 +5679,7 @@ public class PostgresNetworkExecutor extends Thread {
       sessionSettings.setSessionUser(dbUser.getName());
       sessionSettings.setCurrentSchema(database.getName());
       sessionSettings.setIsolationLevels(this::currentIsolationLevel, database::getTransactionIsolationLevel);
+      sessionSettings.onBlockIsolation(this::setBlockIsolation);
       // The user and the database are known now: what the startup packet asked for about them is decided, as PostgreSQL does
       // after the login
       sessionSettings.checkStartupRequests();
@@ -7092,7 +7154,7 @@ public class PostgresNetworkExecutor extends Thread {
     if (portal.sqlStatement != null && portal.sqlStatement.isDDL() && isHAFollower())
       return;
     if (!database.isTransactionActive()) {
-      database.begin();
+      database.begin(sessionSettings.defaultIsolationLevel());
       // Opened by this server, not by a client BEGIN: an implicit transaction, where CALL { ... } IN TRANSACTIONS runs
       // (issue #11588). A BEGIN that joins it later declares it the client's, which ends that
       ((DatabaseInternal) database).getTransaction().setImplicit(true);
@@ -7358,16 +7420,9 @@ public class PostgresNetworkExecutor extends Thread {
     switch (transactionControl) {
     case BEGIN -> {
       explicitTransactionStarted = true;
-      if (!database.isTransactionActive()) {
-        if (isolationLevel != null)
-          database.begin(isolationLevel);
-        else
-          database.begin();
-      }
-      // The client ends this transaction with its own COMMIT/ROLLBACK: an HA replica runs its writes in it (issue #10040)
-      ((DatabaseInternal) database).getTransaction().setClientManaged(true);
-      // the clock of now() and CURRENT_TIMESTAMP is read as the transaction begins (fork issue #222)
-      TransactionClock.now((DatabaseInternal) database);
+      if (!database.isTransactionActive())
+        beginBlock(isolationLevel != null ? isolationLevel : sessionSettings.defaultIsolationLevel());
+      declareClientsBlock();
     }
     case COMMIT -> {
       try {

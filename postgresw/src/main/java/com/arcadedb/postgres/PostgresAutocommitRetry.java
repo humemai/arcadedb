@@ -20,6 +20,7 @@ package com.arcadedb.postgres;
 
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.TransactionContext;
@@ -69,6 +70,11 @@ final class PostgresAutocommitRetry {
     if (database.getConfiguration().getValueAsInteger(GlobalConfiguration.POSTGRESQL_AUTOCOMMIT_RETRIES) <= 0
         || database.getSchema().getTriggers().length > 0)
       return false;
+    return isWrite(database, query);
+  }
+
+  /** Whether a statement of the {@code postgresql} language changes rows, and neither the schema nor the transaction. */
+  static boolean isWrite(final DatabaseInternal database, final String query) {
     try {
       final QueryEngine.AnalyzedQuery analyzed = database.getQueryEngine(PostgresQueryLanguages.POSTGRESQL).analyze(query);
       return !analyzed.isIdempotent() && !analyzed.isTransactionControl() && !analyzed.isDDL();
@@ -82,15 +88,18 @@ final class PostgresAutocommitRetry {
    * Runs {@code attempt} in a transaction and commits it, and again in a new one for as long as it fails on a conflict.
    * The thread has no transaction when this is called, and none when it returns or throws.
    *
-   * @param query   the statement that {@code attempt} runs
-   * @param attempt one run of the statement, which holds its answer and sends nothing
+   * @param database  the database of the statement
+   * @param isolation the isolation level of the transaction
+   * @param query     the statement that {@code attempt} runs
+   * @param attempt   one run of the statement, which holds its answer and sends nothing
    *
    * @return what the run that was committed answered
    *
    * @throws RuntimeException the error of the last run, as the language reports it: {@code 40001} for a conflict
    * @throws TimeoutException when the statement timeout passed between two runs
    */
-  static <T> T run(final DatabaseInternal database, final String query, final Supplier<T> attempt) {
+  static <T> T run(final DatabaseInternal database, final Database.TRANSACTION_ISOLATION_LEVEL isolation, final String query,
+      final Supplier<T> attempt) {
     final ContextConfiguration configuration = database.getConfiguration();
     final int retries = configuration.getValueAsInteger(GlobalConfiguration.POSTGRESQL_AUTOCOMMIT_RETRIES);
     final int delayBase = configuration.getValueAsInteger(GlobalConfiguration.TX_RETRY_DELAY_BASE);
@@ -103,18 +112,18 @@ final class PostgresAutocommitRetry {
     if (locks != null)
       locks.startStatement();
     try {
-      return runAgainOnConflict(database, query, attempt, locks, retries, delayBase, delayCap, policy, start);
+      return runAgainOnConflict(database, isolation, query, attempt, locks, retries, delayBase, delayCap, policy, start);
     } finally {
       if (locks != null)
         locks.endStatement();
     }
   }
 
-  private static <T> T runAgainOnConflict(final DatabaseInternal database, final String query, final Supplier<T> attempt,
-      final PostgresAdvisoryLocks.Session locks, final int retries, final int delayBase, final int delayCap,
+  private static <T> T runAgainOnConflict(final DatabaseInternal database, final Database.TRANSACTION_ISOLATION_LEVEL isolation,
+      final String query, final Supplier<T> attempt, final PostgresAdvisoryLocks.Session locks, final int retries, final int delayBase, final int delayCap,
       final TransactionRetryPolicy policy, final long start) {
     for (int retry = 0; ; retry++) {
-      database.begin();
+      database.begin(isolation);
       final TransactionContext transaction = database.getTransaction();
       // opened by this server and not by a client's BEGIN
       transaction.setImplicit(true);
