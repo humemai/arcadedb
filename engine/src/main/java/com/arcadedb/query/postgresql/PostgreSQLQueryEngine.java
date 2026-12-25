@@ -611,9 +611,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
    * Something that is left to do for the schema.
    *
    * @param table the only table that it is about, {@code null} when it may be about more
-   * @param work  told whether other transactions, or a nested one that has committed, may have used the schema since it was changed
    */
-  private record Step(DocumentType table, Consumer<Boolean> work) {
+  private record Step(DocumentType table, Runnable work) {
     /** Whether {@code other}, which failed, has to be done first. */
     boolean waitsFor(final Step other) {
       return table == null || other.table == null || table == other.table;
@@ -628,14 +627,14 @@ public class PostgreSQLQueryEngine implements QueryEngine {
    * @param alters   whether it is an {@code ALTER TABLE}
    * @param withRows whether rows changed with it, so that the schema has to stay beside them once they are committed
    */
-  private record Change(Consumer<Boolean> back, Consumer<Boolean> finish, DocumentType table, boolean alters, boolean withRows) {
+  private record Change(Runnable back, Runnable finish, DocumentType table, boolean alters, boolean withRows) {
     static Change takenBackBy(final DocumentType table, final Runnable back) {
-      return new Change(late -> back.run(), null, table, false, false);
+      return new Change(back, null, table, false, false);
     }
 
     /** A step that is the same however the transaction ends. */
     static Change anyway(final DocumentType table, final Runnable step) {
-      return new Change(late -> step.run(), late -> step.run(), table, false, false);
+      return new Change(step, step, table, false, false);
     }
 
     /** Asked while {@code transaction} is open: rows that it wrote to the table count too, as they may need what was changed. */
@@ -649,8 +648,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
 
     /** The change of a nested level that has committed. Its rows are committed for good, whatever the outer transaction does. */
     Change ofCommittedLevel() {
-      return withRows ? new Change(finish, finish, table, alters, true)
-          : new Change(late -> back.accept(true), finish, table, alters, false);
+      return withRows ? new Change(finish, finish, table, alters, true) : this;
     }
   }
 
@@ -751,7 +749,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       }
       final Deque<Step> left = new ArrayDeque<>();
       for (final Change change : changes) {
-        final Consumer<Boolean> work = committed ? change.finish() : change.back();
+        final Runnable work = committed ? change.finish() : change.back();
         if (work != null)
           if (committed)
             left.addLast(new Step(change.table(), work));
@@ -780,7 +778,6 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     private final Deque<Step> left;
     private       int         failures;
     private       long        pausedAt;
-    private       boolean     late;
 
     private Steps(final Deque<Step> steps) {
       this.left = steps;
@@ -792,9 +789,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
 
     /** Answers whether there is something left to try again. */
     private boolean run() {
-      final boolean again = late;
       final boolean due = isDue();
-      late = true;
       final List<Step> failed = new ArrayList<>();
       RuntimeException failure = null;
       for (final Iterator<Step> steps = left.iterator(); steps.hasNext(); ) {
@@ -802,7 +797,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         if (failed.stream().anyMatch(step::waitsFor))
           continue;
         try {
-          StatementGuard.unstopped(() -> step.work().accept(again));
+          StatementGuard.unstopped(step.work());
           steps.remove();
           // the next one has all its tries
           failures = 0;
@@ -978,7 +973,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         }
         if (database.isTransactionActive() && plan.changedSchema())
           // the rows are of the transaction; the schema is taken back by a rollback, and finished by a commit (fork issue #230)
-          owed().changes.add(new Change(late -> plan.takeBack(), late -> plan.finish(), plan.table(), true, plan.rowsWritten()));
+          owed().changes.add(new Change(plan::takeBack, plan::finish, plan.table(), true, plan.rowsWritten()));
         else if (!database.isTransactionActive())
           plan.finish();
         return changed;
@@ -1031,8 +1026,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         }
         plan.setAside().forEach((hidden, name) -> {
           final Owed owed = owed();
-          owed.changes.add(new Change(late -> TablesSetAside.putBack(database, hidden, name),
-              late -> TablesSetAside.drop(database, hidden), database.getSchema().getType(hidden), false, false));
+          owed.changes.add(new Change(() -> TablesSetAside.putBack(database, hidden, name),
+              () -> TablesSetAside.drop(database, hidden), database.getSchema().getType(hidden), false, false));
           Owed outermost = owed;
           while (outermost.outer != null)
             outermost = outermost.outer;
@@ -1348,7 +1343,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
 
   /** Does {@code step}, for which no transaction is open, now or before a later statement. */
   private void complete(final Runnable step) {
-    final Steps steps = new Steps(new ArrayDeque<>(List.of(new Step(null, late -> step.run()))));
+    final Steps steps = new Steps(new ArrayDeque<>(List.of(new Step(null, step))));
     if (steps.run())
       ended.add(steps);
   }

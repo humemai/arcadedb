@@ -37,7 +37,6 @@ import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantLock;
-import java.util.function.Consumer;
 import java.util.function.UnaryOperator;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -236,10 +235,11 @@ public final class Sequences {
   /**
    * {@code RESTART IDENTITY} of {@code TRUNCATE}, committed at once: the next value is the first one.
    *
-   * @return what gives the counter back the value it had, for a transaction that does not commit (fork issue #386). When it is run
-   * again after a failure, other statements may have taken values since: none of those is given again (fork issue #864)
+   * @return what gives the counter back the value it had, for a transaction that does not commit (fork issue #386). Other statements
+   * may have taken values since, in other sessions too: none of those is given again, so the counter stays where it is once it has
+   * given a value past the old one (fork issues #864 and #897)
    */
-  public static Consumer<Boolean> restart(final Database database, final String key) {
+  public static Runnable restart(final Database database, final String key) {
     return restart(database, key, null);
   }
 
@@ -249,7 +249,7 @@ public final class Sequences {
    *
    * @throws PostgreSQLEvaluationException with SQLSTATE {@code 22023} when {@code from} is below 1 or above the largest of the column
    */
-  public static Consumer<Boolean> restart(final Database database, final String key, final Long from) {
+  public static Runnable restart(final Database database, final String key, final Long from) {
     final Object[] before = new Object[3];
     committed(database, () -> {
       final MutableDocument counter = counter(database, key).modify();
@@ -268,12 +268,12 @@ public final class Sequences {
       } else
         counter.set(LAST, from == null ? counter.getLong("start") : from.longValue()).set("called", false).save();
     });
-    return late -> committed(database, () -> {
+    return () -> committed(database, () -> {
       final MutableDocument counter = counter(database, key).modify();
       final long last = ((Number) before[0]).longValue();
       // the counter of a column that is as the restart left it has given nothing, however high it was set
-      if (late && (counter.getString(NAME) == null ? counter.getLong(LAST) > last && !counter.getLong(LAST).equals(before[2])
-          : Named.of(counter).isPast(last, Boolean.TRUE.equals(before[1]))))
+      if (counter.getString(NAME) == null ? counter.getLong(LAST) > last && !counter.getLong(LAST).equals(before[2])
+          : Named.of(counter).isPast(last, Boolean.TRUE.equals(before[1])))
         return;
       counter.set(LAST, last);
       if (before[1] != null)
