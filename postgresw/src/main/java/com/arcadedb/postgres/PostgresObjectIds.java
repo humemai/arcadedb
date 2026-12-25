@@ -25,6 +25,7 @@ import com.arcadedb.query.sql.executor.Result;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 
 /**
@@ -34,6 +35,7 @@ import java.util.function.Function;
  */
 final class PostgresObjectIds {
   private final Function<String, List<Result>> catalog;
+  private final BooleanSupplier                searchPathSkips;
   private       Objects                        relations;
   private       Objects                        types;
 
@@ -44,9 +46,13 @@ final class PostgresObjectIds {
   private record Objects(Map<String, Long> byName, Map<Long, Row> byOid) {
   }
 
-  /** @param catalog the rows of a query of the emulated catalog */
-  PostgresObjectIds(final Function<String, List<Result>> catalog) {
+  /**
+   * @param catalog         the rows of a query of the emulated catalog
+   * @param searchPathSkips whether the {@code search_path} of the session leaves out the schema of the tables
+   */
+  PostgresObjectIds(final Function<String, List<Result>> catalog, final BooleanSupplier searchPathSkips) {
     this.catalog = catalog;
+    this.searchPathSkips = searchPathSkips;
   }
 
   static boolean is(final PostgresType type) {
@@ -108,9 +114,15 @@ final class PostgresObjectIds {
     final PostgresType builtIn = type == PostgresType.REGTYPE && row.builtIn() ? PostgresType.byName(row.name()) : null;
     if (builtIn != null)
       return builtIn.sqlName();
-    // as PostgreSQL prints a type that a built-in one of the same name hides (fork issue #844)
+    // a row type named like an SQL spelling, as boolean, is quoted, or it would read back as the built-in type (fork issue #867)
+    final String printed = type == PostgresType.REGTYPE ? PostgresCatalogIndexes.quoteIdentifier(row.name())
+        : ObjectText.printed(row.name());
+    // as PostgreSQL prints a type that a built-in one of the same name hides (fork issue #844), and one of a schema that the
+    // search_path leaves out (fork issue #867)
     final Long found = type == PostgresType.REGTYPE ? objects(type).byName().get(row.name()) : null;
-    return found != null && found != oid && objects(type).byOid().get(found).builtIn() ? "public." + ObjectText.printed(row.name()) : ObjectText.printed(row.name());
+    final boolean qualified = found != null && found != oid && objects(type).byOid().get(found).builtIn()
+        || type == PostgresType.REGTYPE && !row.builtIn() && searchPathSkips.getAsBoolean();
+    return qualified ? "public." + printed : printed;
   }
 
   /** Whether {@code text} is already what PostgreSQL prints for an object. */

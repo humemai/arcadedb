@@ -5183,7 +5183,8 @@ public class PostgresCatalog {
         // argument type means.
         case "regclass" -> regClass(arguments, context, true);
         case "to_regclass" -> regClass(arguments, context, false);
-        case "regtype", "to_regtype" -> regType(arguments, context);
+        case "regtype" -> regType(arguments, context, true);
+        case "to_regtype" -> regType(arguments, context, false);
         case "regproc" -> regProc(arguments);
         // The expressions this catalog stores are a column default, whose text pg_attrdef.adbin holds (issue #10228), and a
         // check constraint of the postgresql language (pg_constraint.conbin, fork issue #297), and the condition of a partial
@@ -5558,8 +5559,12 @@ public class PostgresCatalog {
      * {@code regtype}: the same two directions as {@link #regClass}, over the types this protocol can
      * produce. {@code atttypid::regtype} is how a client prints a column's type; {@code 'int4'::regtype} is
      * how it names one to filter by.
+     * <p>
+     * A statement of the {@code postgresql} language reads the name of a row type as PostgreSQL does (fork issue #867): the schema
+     * of the tables and quotes leave out the SQL spellings of the built-in types, and a name without the schema finds no row type
+     * that the {@code search_path} leaves out, which the cast ({@code required}) refuses with {@code 42704}.
      */
-    private static Object regType(final List<Object> arguments, final Context context) {
+    private static Object regType(final List<Object> arguments, final Context context, final boolean required) {
       if (arguments.size() != 1)
         return PostgresCatalogExpression.UNKNOWN;
 
@@ -5579,12 +5584,24 @@ public class PostgresCatalog {
         }
 
       final String name = unqualify(written);
-      final PostgresType type = PostgresType.byName(name);
-      if (type != null)
+      final boolean quoted = written.indexOf('"') >= 0;
+      final boolean ofTables = context.relational
+          && written.replace("\"", "").toLowerCase(Locale.ENGLISH).equals(context.schema() + "." + name.toLowerCase(Locale.ENGLISH));
+      // pgvector's type is in that schema in PostgreSQL
+      final PostgresType type = ofTables && !"vector".equalsIgnoreCase(name) ? null : PostgresType.byName(name);
+      if (type != null && (!context.relational || !quoted || type.typeName.equals(name)))
         return type.code;
       // the row type of a relation is a type of the same name (issue #10873)
       final DocumentType relation = context.typeNamed(name);
-      return relation == null ? null : rowTypeOidOf(relation.getName());
+      if (relation == null || context.relational && quoted && !relation.getName().equals(name))
+        return null;
+      if (!ofTables && context.searchPathSkips()) {
+        if (required)
+          throw new PostgreSQLEvaluationException("42704",
+              "type \"" + (quoted ? name : name.toLowerCase(Locale.ENGLISH)) + "\" does not exist");
+        return null;
+      }
+      return rowTypeOidOf(relation.getName());
     }
 
     /**
@@ -5611,7 +5628,10 @@ public class PostgresCatalog {
     /** The name of a relation's row type as {@code format_type} and {@code regtype} print it, or null for an OID that is none. */
     private static String rowTypeName(final int oid, final Context context) {
       final String relation = context.rowTypeNamed(oid);
-      return relation == null ? null : PostgresCatalogIndexes.quoteIdentifier(relation);
+      if (relation == null)
+        return null;
+      final String printed = PostgresCatalogIndexes.quoteIdentifier(relation);
+      return context.searchPathSkips() ? context.schema() + "." + printed : printed;
     }
 
     /**

@@ -575,6 +575,70 @@ class PostgreSQLReviewFindingsWireTest extends PostgresWireProtocolTestBase {
     return rows.get(0).body();
   }
 
+  /** Fork issue #867: the answers are those of PostgreSQL 18. */
+  @Test
+  void aRowTypeIsReadUnderTheSearchPathAsARelationIs() throws Exception {
+    raw((out, in) -> {
+      query(out, in, "CREATE TABLE plain (a int)");
+      query(out, in, "CREATE TABLE \"boolean\" (a int)");
+      final String rowTypeOf = "SELECT reltype FROM pg_catalog.pg_class WHERE relname = ";
+      final int plain = Integer.parseInt(query(out, in, rowTypeOf + "'plain'").get(0));
+      final int bool = Integer.parseInt(query(out, in, rowTypeOf + "'boolean'").get(0));
+      final String named = "SELECT oid FROM pg_catalog.pg_type WHERE oid = ";
+
+      // the schema of the tables and quotes leave out the SQL spellings of the built-in types
+      assertThat(query(out, in, named + "'public.boolean'::regtype")).containsExactly(Integer.toString(bool));
+      assertThat(query(out, in, named + "'\"boolean\"'::regtype")).containsExactly(Integer.toString(bool));
+      assertThat(query(out, in, named + "'boolean'::regtype")).containsExactly("16");
+      assertThat(query(out, in, named + "to_regtype('\"PLAIN\"')")).isEmpty();
+      // pgvector's type is in public
+      assertThat(query(out, in, "SELECT typname FROM pg_catalog.pg_type WHERE oid = to_regtype('public.vector')")).containsExactly("vector");
+      assertThat(sentBack(out, in, bool)).isEqualTo(bool);
+      sendParseWithTypes(out, "", "SELECT $1", 2206);
+      sendBindWithFormats(out, "", "", new int[0], Integer.toString(bool));
+      sendExecute(out, "");
+      sendSync(out);
+      assertThat(firstValues(readUntilReadyForQuery(in))).containsExactly("\"boolean\"");
+
+      query(out, in, "SET search_path TO ''");
+      for (final String name : List.of("plain", "\"boolean\"")) {
+        sendSimpleQuery(out, named + "'" + name + "'::regtype");
+        assertThat(errorBody(readUntilReadyForQuery(in))).contains("C42704\0",
+            "type \"" + name.replace("\"", "") + "\" does not exist");
+      }
+      assertThat(query(out, in, named + "to_regtype('plain')")).isEmpty();
+      assertThat(query(out, in, named + "'public.plain'::regtype")).containsExactly(Integer.toString(plain));
+      assertThat(query(out, in, named + "'int4'::regtype")).containsExactly("23");
+      for (final Object[] table : new Object[][] { { "plain", "public.plain" }, { "boolean", "public.\"boolean\"" } }) {
+        final String of = " FROM pg_catalog.pg_class c WHERE c.relname = '" + table[0] + "'";
+        assertThat(query(out, in, "SELECT c.reltype::regtype::text" + of)).containsExactly((String) table[1]);
+        assertThat(query(out, in, "SELECT pg_catalog.format_type(c.reltype, NULL)" + of)).containsExactly((String) table[1]);
+      }
+
+      // and so for a parameter
+      assertThat(sentBack(out, in, plain)).isEqualTo(plain);
+      assertThat(sentBack(out, in, bool)).isEqualTo(bool);
+      sendParseWithTypes(out, "", "SELECT $1", 2206);
+      sendBindWithFormats(out, "", "", new int[0], "public.plain");
+      sendExecute(out, "");
+      sendSync(out);
+      assertThat(firstValues(readUntilReadyForQuery(in))).containsExactly("public.plain");
+      sendParseWithTypes(out, "", "SELECT $1", 2206);
+      sendBindWithFormats(out, "", "", new int[0], "plain");
+      sendSync(out);
+      assertThat(errorBody(readUntilReadyForQuery(in))).contains("C42704\0");
+    });
+  }
+
+  /** The OID that comes back for a binary regtype parameter, read in the binary format. */
+  private static int sentBack(final DataOutputStream out, final DataInputStream in, final int oid) throws Exception {
+    sendParseWithTypes(out, "", "SELECT $1", 2206);
+    sendBinaryBind(out, oid);
+    sendExecute(out, "");
+    sendSync(out);
+    return secondInt(readUntilReadyForQuery(in));
+  }
+
   @Test
   void aDescribeOfAPortalRunsNoFunctionThatChangesSomething() throws Exception {
     raw((out, in) -> {

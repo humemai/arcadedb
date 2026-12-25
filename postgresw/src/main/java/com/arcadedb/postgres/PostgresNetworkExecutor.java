@@ -4177,7 +4177,8 @@ public class PostgresNetworkExecutor extends Thread {
 
   /** The OIDs behind names, read from the catalog of this session when a value needs one. */
   private PostgresObjectIds objectIds() {
-    return new PostgresObjectIds(query -> prepareCatalogQuery(PostgresQueryLanguages.POSTGRESQL, query).rows());
+    return new PostgresObjectIds(query -> prepareCatalogQuery(PostgresQueryLanguages.POSTGRESQL, query).rows(),
+        () -> sessionSettings.forLanguage.searchPathLeavesOut(RelationalCatalog.SCHEMA, database.getName()));
   }
 
   /** The body of one DataRow: the number of columns, then each value in the format the client asked for. */
