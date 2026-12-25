@@ -61,7 +61,7 @@ jobs:
 
       # -am: the module is built from this tree, not resolved from ~/.m2 (CLAUDE.md, "Testing a subset of modules needs -am").
       # The includes pattern selects the test classes of any directory named postgresql, the *IT.java exclusion of the
-      # surefire configuration still applies. A new test of the prototype goes in such a directory and runs here.
+      # surefire configuration still applies. A new engine test of the prototype goes in such a directory and runs here.
       - name: Run the engine tests of the postgresql packages
         run: ./mvnw test --batch-mode --errors --show-version -pl engine -am "-Dsurefire.includes=**/postgresql/**/*Test.java"
 
@@ -91,9 +91,9 @@ jobs:
         run: bash .github/scripts/pg_maven_report.sh
 
   # The wire module depends on the engine, so a test that compares the two (the column types of the language against the
-  # PostgresType mapping of the wire) lives in postgresw, in a package named postgresql. -am builds the modules it needs from this
-  # tree. The test phase is enough: the tests selected here use no TinkerPop class, which is what the shaded gremlin jar of a
-  # package-phase build would bring (CLAUDE.md, "Any reactor invocation containing gremlin").
+  # PostgresType mapping of the wire) lives in postgresw. -am builds the modules it needs from this tree. The engine tests of the
+  # postgresql packages run in the job above: the patterns below match none of them, as they would take four minutes more here
+  # (fork issue #810). So a test class of postgresw belongs in a directory named postgres, not postgresql.
   wire-tests:
     name: Wire module unit tests
     runs-on: ubuntu-latest
@@ -104,14 +104,21 @@ jobs:
       - name: Set up JDK 21 and Maven
         uses: ./.github/actions/pg-maven-setup
 
-      # The second pattern is every unit test of the wire module (fork issue #282), whose package is com.arcadedb.postgres. The wire
-      # tests of the language (fork issue #12) are among them: they extend PostgresWireProtocolTestBase, which is package private, so
-      # they are named PostgreSQL*Test there. They start an in-process server, which discovers the Gremlin plugin on its class path,
-      # and that plugin needs the TinkerPop classes of the shaded gremlin jar: so this step is a package-phase build (the earlier
-      # note about the test phase held for tests that start no server). They connect with the JDBC driver of PostgreSQL, and psql
-      # and psycopg run in containers.
-      - name: Run the unit tests of the wire module and of the postgresql packages
-        run: ./mvnw package --batch-mode --errors --show-version -pl postgresw -am "-Dsurefire.includes=**/postgresql/**/*Test.java,**/postgres/**/*Test.java"
+      # The first pattern is every unit test of the wire module (fork issue #282), whose package is com.arcadedb.postgres, the second
+      # is the HTTP handlers of the server for the language. The wire tests of the language (fork issue #12) are among the first: they
+      # extend PostgresWireProtocolTestBase, which is package private, so they are named PostgreSQL*Test there. They start an
+      # in-process server, which discovers the Gremlin plugin on its class path, and that plugin needs the TinkerPop classes of the
+      # shaded gremlin jar: so this step is a package-phase build. They connect with the JDBC driver of PostgreSQL, and psql and
+      # psycopg run in containers.
+      - name: Every test of the language outside the engine matches a pattern of this job
+        run: |
+          if find . -path ./engine -prune -o -path '*/src/test/*/postgresql/*Test.java' ! -path '*/handler/postgresql/*' -print | grep .; then
+            echo "No job runs the tests above: move them to a directory named postgres" >&2
+            exit 1
+          fi
+
+      - name: Run the unit tests of the wire module and of the HTTP handlers
+        run: ./mvnw package --batch-mode --errors --show-version -pl postgresw -am "-Dsurefire.includes=**/postgres/**/*Test.java,**/handler/postgresql/**/*Test.java"
 
       # What the psql corpus (fork issue #12, W3) got from real PostgreSQL 18 and from this server, one file per case. A new case has its
       # expected output here: review it and commit it to postgresw/src/test/resources/pgwire/expected.
