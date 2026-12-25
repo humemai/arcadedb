@@ -251,6 +251,16 @@ public final class ConsistentKeyLookup {
   }
 
   /**
+   * {@link #prefixForQuery} for several prefixes, none of which another one starts with: their entries read against one committed state,
+   * in the order of the prefixes. {@code null} when there are more than {@link #MAX_ENTRIES} of them, or for a database with no page
+   * manager to sample: the caller then reads each prefix on its own.
+   */
+  public static IndexCursor prefixesForQuery(final Database database, final TypeIndex index, final List<Object[]> prefixes) {
+    final List<IndexCursorEntry> entries = database instanceof DatabaseInternal internal ? lookup(internal, index, prefixes, true, true) : null;
+    return entries == null ? null : new TempIndexCursor(entries);
+  }
+
+  /**
    * Runs {@code read} until it ran between two samples of the publication sequence that are equal and even, so it saw one committed
    * state; after {@link #MAX_ATTEMPTS} attempts, once more through {@link #readAgainstOneCommit}, whose rules {@code read} follows.
    * The loop of {@link #lookup}, without its unpinning of the pages a REPEATABLE_READ transaction holds.

@@ -385,7 +385,7 @@ public class SelectPlanner {
 
       @Override
       public TableSource narrow(final TableSource table, final List<Expression> terms, final ExpressionCompiler compiler) {
-        return chooseAccessPath(table, terms, compiler);
+        return chooseAccessPath(table, terms, compiler, true);
       }
     };
   }
@@ -1249,6 +1249,15 @@ public class SelectPlanner {
 
   /** Up to so many rows of two lookups are counted to take the smaller one. */
   private static final int MOST_COMPARED_ROWS = 1000;
+
+  /**
+   * What the lookup of a key of a list counts, against a record of a scan: it finds its place in every file of the index and reads its
+   * record there, and a scan reads the records page by page. It is a guess of the size, no measurement.
+   */
+  private static final int LOOKED_UP_KEY = 10;
+
+  /** The most keys that one lookup of a list has. */
+  private static final int MOST_LOOKED_UP_KEYS = 10_000;
 
   /** How many answers of a correlated subquery are kept, by the values of the outer columns it reads. */
   private static final int MAX_REMEMBERED_ANSWERS = 10_000;
@@ -2634,22 +2643,44 @@ public class SelectPlanner {
 
   /** The access path of the table for a {@code WHERE} clause; the write planner uses it for {@code UPDATE} and {@code DELETE}. */
   TableSource chooseAccessPath(final TableSource table, final Expression where, final ExpressionCompiler compiler) {
-    return chooseAccessPath(table, conjuncts(where), compiler);
+    return chooseAccessPath(table, conjuncts(where), compiler, false);
   }
 
-  /** The access path for a list of {@code AND} terms; the join planner calls it with the terms it pushed to one table. */
-  private TableSource chooseAccessPath(final TableSource table, final List<Expression> terms, final ExpressionCompiler compiler) {
+  /**
+   * The access path for a list of {@code AND} terms.
+   *
+   * @param joined whether the join planner calls it, with the terms it pushed to one table
+   */
+  private TableSource chooseAccessPath(final TableSource table, final List<Expression> terms, final ExpressionCompiler compiler,
+      final boolean joined) {
     TableSource best = table;
     final Map<String, Column> columnOf = new HashMap<>();
     final Map<String, Evaluable> valueOf = new HashMap<>();
     // the equality on each property, for a sample
     final Map<String, Expression> termOf = new HashMap<>();
+    final Map<String, Listed> listOf = new HashMap<>();
     for (final Expression conjunct : terms) {
       // the value of a subquery is not known before the query runs, and to compile it here would plan it once more
-      if (!(conjunct instanceof Expression.BinaryOp op) || op.operator() != Expression.BinaryOperator.EQUAL || ReadTwice.hasSubquery(conjunct))
+      if (ReadTwice.hasSubquery(conjunct))
         continue;
-      final Evaluable left = compiler.compile(op.left());
-      final Evaluable right = compiler.compile(op.right());
+      final Evaluable left;
+      final Evaluable right;
+      if (conjunct instanceof Expression.BinaryOp op && op.operator() == Expression.BinaryOperator.EQUAL) {
+        left = compiler.compile(op.left());
+        right = compiler.compile(op.right());
+      } else {
+        final Listed list = keyList(table, conjunct, compiler);
+        if (list == null)
+          continue;
+        if (list.keys().size() != 1) {
+          // of two lists for one column the shorter one
+          listOf.merge(list.column().property(), list, (one, two) -> two.keys().size() < one.keys().size() ? two : one);
+          continue;
+        }
+        // a list of one value is an equality
+        left = list.slot();
+        right = new Evaluable.Constant(list.slot().type(), list.keys().get(0));
+      }
       TableSource candidate = accessFor(table, left, right);
       if (candidate == null)
         candidate = accessFor(table, right, left);
@@ -2666,7 +2697,172 @@ public class SelectPlanner {
         termOf.putIfAbsent(keyed.property(), conjunct);
     }
     final TableSource lookup = bestLookup(table, best, columnOf, valueOf, termOf, compiler);
-    return lookup.access() == TableSource.Access.SCAN ? narrowed(table, terms, compiler) : lookup;
+    final TableSource chosen = lookup.access() == TableSource.Access.SCAN ? narrowed(table, terms, compiler) : lookup;
+    if (listOf.isEmpty())
+      return chosen;
+    try {
+      return bestListLookup(table, chosen, columnOf, valueOf, listOf, termOf, compiler, joined);
+    } catch (final PostgreSQLEvaluationException e) {
+      // the value of an equality is an error, which the statement raises only when it comes to it
+      return chosen;
+    }
+  }
+
+  /** The values that a term leaves to an indexed column, as the index holds them, each one once. */
+  private record Listed(Evaluable.Slot slot, Column column, List<Object> keys, Expression term) {
+  }
+
+  /**
+   * The values that a term leaves to an indexed column (fork issue #846): {@code a IN (5, 6)}, {@code a = ANY (ARRAY[5, 6])}, and
+   * {@code a = 5 OR a = 6}. {@code null} when the term is none of them, or a value cannot be looked up or is not known yet.
+   */
+  private Listed keyList(final TableSource table, final Expression term, final ExpressionCompiler compiler) {
+    final boolean lists = switch (term) {
+      case Expression.BinaryOp op -> op.operator() == Expression.BinaryOperator.OR;
+      case Expression.InList in -> !in.negated();
+      case Expression.Quantified quantified -> !quantified.all() && quantified.operator() == Expression.BinaryOperator.EQUAL;
+      default -> false;
+    };
+    // the values are computed once here, and a statement that is only described has none for its parameters
+    if (!lists || parameters.isDescribing() || ReadTwice.mayChange(term) || ReadTwice.callsVolatile(term))
+      return null;
+    final Set<String> indexed = new HashSet<>();
+    for (final TableSource.IndexedProperties index : table.indexedProperties())
+      indexed.addAll(index.properties());
+    try {
+      final List<Object> values = new ArrayList<>();
+      final Evaluable.Slot slot = listed(table, term, compiler, indexed, values);
+      if (slot == null)
+        return null;
+      final Column column = table.table().columns().get(slot.index());
+      return new Listed(slot, column, table.indexKeys(column, values), term);
+    } catch (final PostgreSQLEvaluationException e) {
+      // a value that is an error, such as 1 / 0: the filter raises it when PostgreSQL does
+      return null;
+    }
+  }
+
+  /** Adds the values that the term compares an indexed column with, and answers the column, {@code null} when it is no such term. */
+  private static Evaluable.Slot listed(final TableSource table, final Expression term, final ExpressionCompiler compiler,
+      final Set<String> indexed, final List<Object> values) {
+    final Evaluable.Slot slot;
+    final List<Evaluable> items;
+    switch (term) {
+    case Expression.BinaryOp op when op.operator() == Expression.BinaryOperator.OR -> {
+      final Evaluable.Slot left = listed(table, op.left(), compiler, indexed, values);
+      return left != null && left.equals(listed(table, op.right(), compiler, indexed, values)) ? left : null;
+    }
+    case Expression.BinaryOp op when op.operator() == Expression.BinaryOperator.EQUAL -> {
+      final Evaluable.Slot left = indexedColumn(table, op.left(), compiler, indexed);
+      slot = left != null ? left : indexedColumn(table, op.right(), compiler, indexed);
+      items = slot == null ? null : List.of(compiler.compile(left != null ? op.right() : op.left()));
+    }
+    case Expression.InList in when !in.negated() -> {
+      slot = indexedColumn(table, in.operand(), compiler, indexed);
+      items = slot == null ? null : in.values().stream().map(compiler::compile).toList();
+    }
+    case Expression.Quantified in when !in.all() && in.operator() == Expression.BinaryOperator.EQUAL -> {
+      slot = indexedColumn(table, in.operand(), compiler, indexed);
+      items = slot == null ? null : compiler.constantElements(in.array(), slot.type());
+    }
+    default -> {
+      return null;
+    }
+    }
+    if (items == null)
+      return null;
+    for (final Evaluable item : items) {
+      final Object value = item.isConstant() ? item.eval(new Object[0]) : null;
+      // a NULL equals no value
+      if (!item.isConstant() || value != null && !fitsKey(slot.type(), item))
+        return null;
+      values.add(value);
+    }
+    return slot;
+  }
+
+  private static Evaluable.Slot indexedColumn(final TableSource table, final Expression expression, final ExpressionCompiler compiler,
+      final Set<String> indexed) {
+    if (!(expression instanceof Expression.ColumnRef) || !(compiler.compile(expression) instanceof Evaluable.Slot slot)
+        || slot.index() >= table.table().columns().size())
+      return null;
+    final Column column = table.table().columns().get(slot.index());
+    return column.kind() == Column.Kind.PROPERTY && column.property() != null
+        && (indexed.contains(column.property()) || table.hasIndexOn(column)) ? slot : null;
+  }
+
+  /**
+   * The lookup of several keys in an index that starts with columns of the lists and of the equalities (fork issue #846), when it reads
+   * less than {@code other} does, and not more of the table than a range may ({@link IndexRange#MAX_SHARE}). Each key has its price, so a list of many keys
+   * is left to the scan. In a join it has to
+   * find few rows: the join planner reads a table through its join key only when the table is not read by a lookup.
+   */
+  private TableSource bestListLookup(final TableSource table, final TableSource other, final Map<String, Column> columnOf,
+      final Map<String, Evaluable> valueOf, final Map<String, Listed> listOf, final Map<String, Expression> termOf,
+      final ExpressionCompiler compiler, final boolean joined) {
+    if (other.isUniqueLookup())
+      return other;
+    listOf.forEach((property, list) -> termOf.putIfAbsent(property, list.term()));
+    final long rows = table.rows();
+    final long most = (long) (rows * IndexRange.MAX_SHARE);
+    TableSource best = other;
+    long least = joined ? Math.min(most, MOST_COMPARED_ROWS) + 1 : most + 1;
+    final boolean scans = other.access() == TableSource.Access.SCAN;
+    final long scanned = scans ? (long) Math.ceil(other.scannedShare() * rows) : rows;
+    least = Math.min(least, scans ? scanned : rowsFound(other, least, termOf, compiler));
+    for (final TableSource.IndexedProperties index : table.indexedProperties()) {
+      final List<Column> columns = new ArrayList<>();
+      List<Object[]> keys = List.<Object[]>of(new Object[0]);
+      boolean listed = false;
+      for (final String property : index.properties()) {
+        final Listed list = columnOf.containsKey(property) ? null : listOf.get(property);
+        if (list == null && !columnOf.containsKey(property))
+          break;
+        final Column column = list != null ? list.column() : columnOf.get(property);
+        final List<Object> values = list != null ? list.keys()
+            : table.indexKeys(column, Collections.singletonList(valueOf.get(property).eval(new Object[0])));
+        // too many lookups: those by the columns before this one may be few
+        final long lookups = (long) keys.size() * values.size();
+        if (lookups >= least || lookups > MOST_LOOKED_UP_KEYS || lookups * LOOKED_UP_KEY >= scanned)
+          break;
+        columns.add(column);
+        listed |= list != null;
+        final List<Object[]> longer = new ArrayList<>(keys.size() * values.size());
+        for (final Object[] key : keys)
+          for (final Object value : values) {
+            final Object[] with = Arrays.copyOf(key, key.length + 1);
+            with[key.length] = value;
+            longer.add(with);
+          }
+        keys = longer;
+      }
+      if (!listed)
+        continue;
+      final TableSource candidate = table.withKeys(columns, keys);
+      // a key of a unique index has one row at most, so nothing is counted
+      final long found = index.unique() && columns.size() == index.properties().size() ? keys.size()
+          : Math.max(keys.size(), rowsFound(candidate, least, termOf, compiler));
+      if (found < least) {
+        best = candidate;
+        least = found;
+      }
+    }
+    return best;
+  }
+
+  /**
+   * The rows that a lookup finds: counted in the index, and estimated by a sample of the table when they are many. {@code enough} or more
+   * when there are as many as that, or when nothing tells.
+   */
+  private long rowsFound(final TableSource lookup, final long enough, final Map<String, Expression> termOf,
+      final ExpressionCompiler compiler) {
+    // a sample reads all records of its pages, so to count some thousand entries costs less
+    final int counted = (int) Math.min(enough, TableSource.CHOICE_SAMPLED_FROM);
+    final long found = lookup.lookupRows(counted);
+    if (found >= 0 && (found < counted || counted == enough))
+      return found;
+    final double share = found < 0 ? -1 : sampledShare(lookup, termOf, compiler);
+    return share < 0 ? enough : Math.max(found, (long) (share * lookup.rows()));
   }
 
   /**

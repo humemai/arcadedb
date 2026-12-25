@@ -67,6 +67,7 @@ import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.TimeSeriesType;
 import com.arcadedb.schema.Type;
 import com.arcadedb.database.MutableDocument;
+import com.arcadedb.engine.PageManager;
 import com.arcadedb.engine.timeseries.TimeSeriesEngine;
 import com.arcadedb.engine.timeseries.TimeSeriesGateway;
 import com.arcadedb.security.SecurityDatabaseUser;
@@ -83,6 +84,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -104,8 +106,8 @@ import java.util.stream.IntStream;
  * vertices of {@link Table#walkFromTables()}. A scan with an {@link IndexRange} reads the records that the index has in the
  * range, when they are few, in the order of the scan.</li>
  * <li>{@link Access#INDEX}: the records an index returns for one key, for {@code WHERE col = $1} or a literal, on a property
- * with an index of its own on exactly that property. The table must not have subtypes unless it is read {@code ONLY}, because
- * the index of a type covers its own buckets.</li>
+ * with an index of its own on exactly that property, or for several keys, for {@code WHERE col IN (5, 6)}. The table must not have
+ * subtypes unless it is read {@code ONLY}, because the index of a type covers its own buckets.</li>
  * <li>{@link Access#ID}: one record by its record id, for {@code WHERE id = '#12:3'}. The record is read only if it belongs to
  * the table.</li>
  * </ul>
@@ -147,7 +149,10 @@ public final class TableSource implements RelationSource {
   private final Access         access;
   private final Column         keyColumn;
   private final Evaluable      key;
-  /** The columns of an index that a lookup reads by their first properties, in index order; {@code key} then gives their values as an array. {@code null} for one column. */
+  /**
+   * The columns of an index that a lookup reads by their first properties, in index order; {@code key} then gives their values as an
+   * array, or a list of such arrays, as the index holds them, for {@link #withKeys}. {@code null} for one column.
+   */
   private final List<Column>   prefix;
   /** The part of an indexed column that a scan has to read, {@code null} for the whole table (fork issue #686). */
   private final IndexRange     range;
@@ -414,6 +419,25 @@ public final class TableSource implements RelationSource {
   }
 
   /**
+   * The same table read through an index whose first properties are those of {@code columns}, for the rows where they equal one of
+   * {@code keys}, which are different and hold values of {@link #indexKeys} in the order of the columns (fork issue #846).
+   */
+  TableSource withKeys(final List<Column> columns, final List<Object[]> keys) {
+    return withIndexPrefixLookup(columns, new Evaluable.Constant(PgType.UNKNOWN, keys));
+  }
+
+  /** The values as an index on the property of the column holds them, each one once, without those that no record can have. */
+  List<Object> indexKeys(final Column column, final List<Object> values) {
+    final Type type = table.documentType().getProperty(column.property()).getType();
+    final Set<Object> keys = new LinkedHashSet<>();
+    for (final Object value : values)
+      if (value != null)
+        keys.add(toIndexKey(value, type));
+    keys.remove(NO_MATCH);
+    return List.copyOf(keys);
+  }
+
+  /**
    * The same scan, which reads only the records of the range when the index says they are few, and the whole table otherwise (fork
    * issue #686). It stays a scan for the planner: a join may still read the table by a key instead.
    */
@@ -459,6 +483,11 @@ public final class TableSource implements RelationSource {
   /** The rows of the table, for the choice of a range. */
   long rows() {
     return database.countType(table.name(), !only);
+  }
+
+  /** The share of the table that this scan reads, as the index of its range has it. */
+  double scannedShare() {
+    return range == null ? 1 : share(range);
   }
 
   /** The share of the table that a range of {@link #rangeOf} reads, as its index has it. */
@@ -686,16 +715,20 @@ public final class TableSource implements RelationSource {
     final TypeIndex index = prefix != null ? prefixIndex(type) : keyIndex(type, keyColumn.property());
     if (index == null)
       return -1;
-    final Object[] indexKeys = prefix != null ? prefixKeys(type) : singleKey(type);
-    if (indexKeys == null)
-      return 0;
-    // both reads stop at the cap: the first is streamed, the second takes it as its limit
-    try (final IndexCursor cursor = prefix != null ? index.rangeForQuery(true, indexKeys, true, indexKeys, true)
-        : index.get(indexKeys, cap)) {
-      long rows = 0;
-      while (rows < cap && cursor.hasNext()) {
-        cursor.next();
-        ++rows;
+    final Object[] single = prefix != null ? null : singleKey(type);
+    long rows = 0;
+    try {
+      for (final Object[] indexKeys : prefix != null ? prefixKeys(type) : single == null ? List.<Object[]>of() : List.<Object[]>of(single)) {
+        if (rows >= cap)
+          break;
+        // both reads stop at the cap: the first is streamed, the second takes it as its limit
+        try (final IndexCursor cursor = prefix != null ? index.rangeForQuery(true, indexKeys, true, indexKeys, true)
+            : index.get(indexKeys, cap)) {
+          while (rows < cap && cursor.hasNext()) {
+            cursor.next();
+            ++rows;
+          }
+        }
       }
       return rows;
     } catch (final IndexException e) {
@@ -714,7 +747,10 @@ public final class TableSource implements RelationSource {
         || index.getType() == Schema.INDEX_TYPE.HASH) ? index : null;
   }
 
-  /** The narrowest index that starts with the columns of the lookup, {@code null} when there is none any more. */
+  /**
+   * The narrowest index that starts with the columns of the lookup, {@code null} when there is none any more. Not one that {@code sql}
+   * made over the items of a list after them: a row whose list is empty or {@code NULL} has no entry there.
+   */
   private TypeIndex prefixIndex(final DocumentType type) {
     TypeIndex index = null;
     for (final TypeIndex candidate : type.getAllIndexes(false)) {
@@ -724,29 +760,33 @@ public final class TableSource implements RelationSource {
       boolean starts = names.size() >= prefix.size();
       for (int i = 0; starts && i < prefix.size(); i++)
         starts = names.get(i).equals(prefix.get(i).property());
-      if (starts && (index == null || names.size() < index.getPropertyNames().size()))
+      if (starts && candidate.prefixReachesEveryRecord(prefix.size()) && (index == null || names.size() < index.getPropertyNames().size()))
         index = candidate;
     }
     return index;
   }
 
-  /** The values of the lookup as the index holds them, {@code null} when no record can have one of them. */
-  private Object[] prefixKeys(final DocumentType type) {
-    final Object[] values = (Object[]) key.eval(NO_ROW);
-    if (values == null)
-      return null;
+  /** The keys of the lookup as the index holds them, none when no record can have one of the values. */
+  @SuppressWarnings("unchecked")
+  private List<Object[]> prefixKeys(final DocumentType type) {
+    final Object value = key.eval(NO_ROW);
+    if (value == null)
+      return List.of();
+    if (value instanceof List<?> keys)
+      return (List<Object[]>) keys;
+    final Object[] values = (Object[]) value;
     final Object[] indexKeys = new Object[prefix.size()];
     for (int i = 0; i < indexKeys.length; i++) {
       if (values[i] == null)
-        return null;
+        return List.of();
       indexKeys[i] = toIndexKey(values[i], type.getProperty(prefix.get(i).property()).getType());
       if (indexKeys[i] == NO_MATCH)
-        return null;
+        return List.of();
     }
-    return indexKeys;
+    return List.<Object[]>of(indexKeys);
   }
 
-  /** {@link #prefixKeys} of a lookup by one column. */
+  /** The value of a lookup by one column as the index holds it, {@code null} when no record can have it. */
   private Object[] singleKey(final DocumentType type) {
     final Object value = key.eval(NO_ROW);
     if (value == null)
@@ -760,25 +800,67 @@ public final class TableSource implements RelationSource {
     final TypeIndex index = prefixIndex(type);
     if (index == null)
       return scan(kept);
-    final Object[] indexKeys = prefixKeys(type);
-    if (indexKeys == null)
+    final List<Object[]> keys = prefixKeys(type);
+    if (keys.isEmpty())
       return Collections.emptyIterator();
     // the entries and their records are read from one commit, as in readByIndex
-    return documents(ConsistentKeyLookup.prefixForQuery(database, index, indexKeys));
+    if (keys.size() == 1)
+      return documents(ConsistentKeyLookup.prefixForQuery(database, index, keys.get(0)));
+    // a whole key of a unique index is found at once, without a cursor over a range
+    final boolean whole = index.isUnique() && index.getPropertyNames().size() == prefix.size();
+    final IndexCursor held = keys.size() > ConsistentKeyLookup.MAX_ENTRIES ? null
+        : whole ? ConsistentKeyLookup.lookupCursorForQuery(database, index, keys) : ConsistentKeyLookup.prefixesForQuery(database, index, keys);
+    final List<Identifiable> found = held != null ? entries(held) : entriesOfMany(index, keys, whole);
+    if (found == null)
+      return scan(kept);
+    // in the order a scan has: a page is read once for all its records
+    found.sort(Comparator.comparing(Identifiable::getIdentity));
+    // an index that ignores case has the same entry for two of the keys
+    final List<Identifiable> once = new ArrayList<>(found.size());
+    for (final Identifiable entry : found)
+      if (once.isEmpty() || !once.get(once.size() - 1).getIdentity().equals(entry.getIdentity()))
+        once.add(entry);
+    return documents(once);
   }
 
   /**
-   * The records of the entries that are rows of this table. A lookup of few entries has its records loaded, from one commit
-   * ({@link ConsistentKeyLookup}); of a larger one only the record ids are held, and each record is loaded when its row is asked for,
-   * so a {@code LIMIT} loads no more than it returns. The cursor is read to its end and closed here: an iterator has no close, and the
-   * index counts an open cursor as a reader of its pages.
+   * The entries of more keys than are read from one commit, {@code null} when the index changed meanwhile: a row whose key changes from
+   * one of them to another would be missed. The table is then read, as another pass over many keys would likely meet a change again.
    */
-  private Iterator<Document> documents(final IndexCursor cursor) {
+  private List<Identifiable> entriesOfMany(final TypeIndex index, final List<Object[]> keys, final boolean whole) {
+    final PageManager pages = ((DatabaseInternal) database).getPageManager();
+    // a commit shows its pages one after the other: the state is of no use while one of them does
+    final long before = pages.awaitPublicationEnd(ConsistentKeyLookup.PUBLICATION_WAIT_NANOS);
+    final long[] state = index.getReadState();
+    if (state == null || (before & 1) != 0 || pages.getPublicationSequence() != before)
+      return null;
+    final List<Identifiable> found = new ArrayList<>();
+    for (final Object[] indexKeys : keys)
+      found.addAll(entries(whole ? index.getForQuery(indexKeys) : index.prefixForQuery(indexKeys)));
+    return Arrays.equals(state, index.getReadState()) ? found : null;
+  }
+
+  /** The entries of a cursor, which is read to its end and closed: the index counts an open cursor as a reader of its pages. */
+  private static List<Identifiable> entries(final IndexCursor cursor) {
     final List<Identifiable> found = new ArrayList<>();
     try (cursor) {
       while (cursor.hasNext())
         found.add(cursor.next());
     }
+    return found;
+  }
+
+  /**
+   * The records of the entries that are rows of this table. A lookup of few entries has its records loaded, from one commit
+   * ({@link ConsistentKeyLookup}); of a larger one only the record ids are held, and each record is loaded when its row is asked for,
+   * so a {@code LIMIT} loads no more than it returns.
+   */
+  private Iterator<Document> documents(final IndexCursor cursor) {
+    // an iterator has no close, so the cursor is read to its end here
+    return documents(entries(cursor));
+  }
+
+  private Iterator<Document> documents(final List<Identifiable> found) {
     final Iterator<Identifiable> entries = found.iterator();
     return new Iterator<>() {
       private Document next;
@@ -835,7 +917,7 @@ public final class TableSource implements RelationSource {
 
   @Override
   public String describe() {
-    return prefix != null ? lookupLine(prefix).get() : range != null ? range.line(table.name(), relation) : describe(database, table, relation, only, access, keyColumn);
+    return prefix != null ? prefixLine().get() : range != null ? range.line(table.name(), relation) : describe(database, table, relation, only, access, keyColumn);
   }
 
   @Override
@@ -843,9 +925,18 @@ public final class TableSource implements RelationSource {
     final IndexRange narrowed = range;
     final String name = table.name();
     final String as = relation;
-    final Supplier<String> line = prefix != null ? lookupLine(prefix)
+    final Supplier<String> line = prefix != null ? prefixLine()
         : narrowed != null ? () -> narrowed.line(name, as) : line(access, keyColumn);
     return () -> List.of(line.get());
+  }
+
+  /** The plan line of this lookup by several columns or for several keys. */
+  private Supplier<String> prefixLine() {
+    final Supplier<String> line = lookupLine(prefix);
+    if (!(key instanceof Evaluable.Constant constant) || !(constant.value() instanceof List<?> keys))
+      return line;
+    final int count = keys.size();
+    return () -> line.get() + " for " + count + (count == 1 ? " key" : " keys");
   }
 
   /** The plan line of a lookup of this table by {@code column}, built when it is read. */
