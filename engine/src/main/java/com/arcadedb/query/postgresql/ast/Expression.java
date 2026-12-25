@@ -469,9 +469,16 @@ public sealed interface Expression extends Node {
    *                    peer of the row, and is the whole partition without an {@code ORDER BY}
    * @param identity    the same for the windows of one query that PostgreSQL merges into one, {@code null} for a window that
    *                    the parser did not build
+   * @param clause      the windows of the {@code WINDOW} clause of the query, used or not, in the order they are written: they say
+   *                    with the calls which window PostgreSQL computes last
    */
-  record Window(SourcePosition position, List<Expression> partitionBy, List<SortItem> orderBy, Frame frame, String identity)
-      implements Node {
+  record Window(SourcePosition position, List<Expression> partitionBy, List<SortItem> orderBy, Frame frame, String identity,
+                List<Window> clause) implements Node {
+    public Window(final SourcePosition position, final List<Expression> partitionBy, final List<SortItem> orderBy,
+        final Frame frame, final String identity) {
+      this(position, partitionBy, orderBy, frame, identity, List.of());
+    }
+
     /** A window with the default frame. */
     public Window(final SourcePosition position, final List<Expression> partitionBy, final List<SortItem> orderBy) {
       this(position, partitionBy, orderBy, (Frame) null);
@@ -492,9 +499,10 @@ public sealed interface Expression extends Node {
       Objects.requireNonNull(position, "position");
       partitionBy = List.copyOf(partitionBy);
       orderBy = List.copyOf(orderBy);
+      clause = List.copyOf(clause);
     }
 
-    /** The clauses alone: {@link #identity} says how the window was written, which its print does not keep. */
+    /** The clauses alone: {@link #identity} and {@link #clause} say how the window was written, which its print does not keep. */
     @Override
     public boolean equals(final Object other) {
       return other instanceof Window window && position.equals(window.position) && partitionBy.equals(window.partitionBy)
