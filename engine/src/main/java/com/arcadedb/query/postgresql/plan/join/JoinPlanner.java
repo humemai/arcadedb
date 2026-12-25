@@ -46,6 +46,7 @@ import com.arcadedb.query.postgresql.plan.RelationSource;
 import com.arcadedb.query.postgresql.plan.ScanTerms;
 import com.arcadedb.query.postgresql.plan.SetTypes;
 import com.arcadedb.query.postgresql.plan.TableSource;
+import com.arcadedb.query.postgresql.plan.TypeModifiers;
 import com.arcadedb.query.postgresql.plan.join.Pushdown.Conjunct;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
@@ -243,7 +244,7 @@ public final class JoinPlanner {
       final List<RelationSource.Output> out = new ArrayList<>(fields.size());
       for (int i = 0; i < fields.size(); i++) {
         final RelationSource.Field field = fields.get(i);
-        out.add(new RelationSource.Output(field.name(), i, field.type(), field.typeName()));
+        out.add(new RelationSource.Output(field.name(), i, field.type(), field.typeName(), field.modified()));
       }
       return out;
     }
@@ -311,8 +312,8 @@ public final class JoinPlanner {
     }
   }
 
-  /** One column of a {@code USING} list: where it is among the outputs of each input, and the type of the merged column. */
-  private record Using(String name, int leftOutput, int rightOutput, PgType type, String typeName) {
+  /** One column of a {@code USING} list: where it is among the outputs of each input, and the type and modifier of the merged column. */
+  private record Using(String name, int leftOutput, int rightOutput, PgType type, String typeName, String modified) {
   }
 
   private static final class JoinNode extends Node {
@@ -349,7 +350,8 @@ public final class JoinPlanner {
       // appends it to its rows, after the columns of the two inputs, in a field that no relation name reaches
       if (type == TableReference.JoinType.FULL)
         for (final Using column : using)
-          all.add(new RelationSource.Field("", column.name(), column.type(), column.typeName()));
+          all.add(new RelationSource.Field("", column.name(), column.type(), column.typeName(), false, true,
+              RelationSource.RecordIds.NONE, null, 0, column.modified()));
       this.fields = List.copyOf(all);
       final Set<String> names = new LinkedHashSet<>(left.relations());
       names.addAll(right.relations());
@@ -397,7 +399,7 @@ public final class JoinPlanner {
         final int slot = type == TableReference.JoinType.FULL ? appended++
             : type == TableReference.JoinType.RIGHT ? rightOutputs.get(column.rightOutput).index() + leftColumns
             : leftOutputs.get(column.leftOutput).index();
-        out.add(new RelationSource.Output(column.name, slot, column.type, column.typeName));
+        out.add(new RelationSource.Output(column.name, slot, column.type, column.typeName, column.modified));
       }
       for (int i = 0; i < leftOutputs.size(); i++)
         if (!usedLeft.contains(i))
@@ -405,7 +407,7 @@ public final class JoinPlanner {
       for (int i = 0; i < rightOutputs.size(); i++)
         if (!usedRight.contains(i)) {
           final RelationSource.Output o = rightOutputs.get(i);
-          out.add(new RelationSource.Output(o.name(), o.index() + leftColumns, o.type(), o.typeName()));
+          out.add(new RelationSource.Output(o.name(), o.index() + leftColumns, o.type(), o.typeName(), o.modified()));
         }
       return out;
     }
@@ -683,7 +685,8 @@ public final class JoinPlanner {
       final PgType type = SetTypes.resolve(leftColumn.type(), rightColumn.type(), "JOIN/USING");
       final String typeName = leftColumn.type() == type ? leftColumn.typeName()
           : rightColumn.type() == type ? rightColumn.typeName() : type.typeName();
-      using.add(new Using(name.value(), leftOutput, rightOutput, type, typeName));
+      using.add(new Using(name.value(), leftOutput, rightOutput, type, typeName,
+          leftColumn.type() == rightColumn.type() ? TypeModifiers.common(leftColumn.modified(), rightColumn.modified()) : null));
       final Expression equal = new Expression.BinaryOp(name.position(), Expression.BinaryOperator.EQUAL,
           columnOf(left, leftColumn, name), columnOf(right, rightColumn, name));
       condition = condition == null ? equal
@@ -1032,7 +1035,8 @@ public final class JoinPlanner {
     final List<RelationSource.Output> written = new ArrayList<>();
     for (int position = 0; position < inputs.size(); position++)
       for (final RelationSource.Output output : inputs.get(position).outputs())
-        written.add(new RelationSource.Output(output.name(), offsets[position] + output.index(), output.type(), output.typeName()));
+        written.add(new RelationSource.Output(output.name(), offsets[position] + output.index(), output.type(), output.typeName(),
+            output.modified()));
     final List<Conjunct> rest = new ArrayList<>(on);
     final Set<String> joined = new LinkedHashSet<>(inputs.get(order[0]).relations());
     Node current = inputs.get(order[0]);

@@ -131,7 +131,7 @@ final class DataModifyingWith implements QueryPlan {
     }
 
     @Override
-    public void inferParameter(final int index, final PgType type) {
+    public void inferParameter(final int index, final PgType type, final String typeName) {
     }
 
     @Override
@@ -263,8 +263,8 @@ final class DataModifyingWith implements QueryPlan {
   }
 
   @Override
-  public void inferParameter(final int index, final PgType type) {
-    body.inferParameter(index, type);
+  public void inferParameter(final int index, final PgType type, final String typeName) {
+    body.inferParameter(index, type, typeName);
   }
 
   @Override

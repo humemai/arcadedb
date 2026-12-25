@@ -409,7 +409,9 @@ public final class WritePlanner {
           checkSlot(targets.get(i), row[i].value(), row[i].type());
     if (selectTypes != null)
       for (int i = 0; i < width; i++) {
-        selectPlan.inferParameter(i, Assignments.typeOf(targets.get(i)));
+        final Column target = targets.get(i);
+        selectPlan.inferParameter(i, Assignments.typeOf(target),
+            target.type().isArray() ? Assignments.arrayName(target) : target.typeName());
         checkSlot(targets.get(i), new Evaluable.Slot(selectTypes[i], selectPlan.columns().get(i).typeName(), i), selectTypes[i]);
       }
 
@@ -2014,8 +2016,8 @@ public final class WritePlanner {
     final List<PostgreSQLResultSet.Column> columns = new ArrayList<>();
     for (int i = 0; i < outputs.size(); i++) {
       final RelationSource.Field origin = scope.tableColumnOf(asts.get(i));
-      columns.add(origin == null ? new PostgreSQLResultSet.Column(names.get(i), outputs.get(i).typeName())
-          : new PostgreSQLResultSet.Column(names.get(i), outputs.get(i).typeName(), origin.table(), origin.ordinal()));
+      columns.add(new PostgreSQLResultSet.Column(names.get(i), outputs.get(i).typeName(), origin == null ? null : origin.table(),
+          origin == null ? 0 : origin.ordinal(), TypeModifiers.of(asts.get(i), scope)));
     }
     return new Returning(columns, outputs, xmaxSlot);
   }

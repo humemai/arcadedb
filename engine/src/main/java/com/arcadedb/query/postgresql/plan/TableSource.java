@@ -219,7 +219,7 @@ public final class TableSource implements RelationSource {
       if (column.isListed())
         ++listed;
       described.add(new RelationSource.Field(relation, column.name(), types[i], typeName, column.isHidden(), column.isListed(),
-          recordIds, table.name(), column.isListed() ? listed : 0));
+          recordIds, table.name(), column.isListed() ? listed : 0, TypeModifiers.of(types[i], column.modifier())));
     }
     // the slots after the columns, which no statement can name: they hold records for the walks of the join planner
     for (int i = count; i < width; i++) {

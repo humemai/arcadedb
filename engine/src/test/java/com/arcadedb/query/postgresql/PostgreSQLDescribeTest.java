@@ -214,4 +214,15 @@ class PostgreSQLDescribeTest extends TestHelper {
     assertThat(parameters("UPDATE both_sizes SET id = 2" + where)).containsExactly(PgType.INT2);
     assertThat(parameters("SELECT 1 FROM both_sizes" + where)).containsExactly(PgType.INT2);
   }
+
+  /** A parameter beside an array column is described with the name that says what the array holds (fork issue #826). */
+  @Test
+  void aParameterBesideAnArrayColumnHasItsElementType() {
+    database.command("postgresql", "CREATE TABLE boxes (id int, sizes int[])").close();
+    for (final String statement : new String[] {
+        "WITH RECURSIVE r(x, n) AS (SELECT sizes, 1 FROM boxes UNION ALL SELECT $1, n + 1 FROM r WHERE n < 2) SELECT x FROM r",
+        "SELECT sizes FROM boxes UNION ALL SELECT $1", "SELECT $1 UNION ALL SELECT sizes FROM boxes",
+        "INSERT INTO boxes (sizes) SELECT $1 FROM boxes" })
+      assertThat(engine().describeStatement(statement).parameterTypeNames()).as(statement).containsExactly("_int4");
+  }
 }
