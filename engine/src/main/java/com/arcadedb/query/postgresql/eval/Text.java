@@ -398,6 +398,67 @@ public final class Text {
     }
   }
 
+  /**
+   * {@code similar_to_escape(pattern, escape)}: the regular expression of a pattern of {@code SIMILAR TO}, as PostgreSQL 18 writes it
+   * (fork issue #852). It matches the whole text, {@code %} is any text, {@code _} any character, and a character that only a regular
+   * expression gives a meaning ({@code .}, {@code ^}, {@code $}, a backslash) stands for itself.
+   *
+   * @param escape one character, or empty for none
+   */
+  static String similarToRegex(final String pattern, final String escape) {
+    if (escape.codePointCount(0, escape.length()) > 1)
+      throw new PostgreSQLEvaluationException("22025",
+          "invalid escape string. Hint: Escape string must be empty or one character.");
+    final int escaping = escape.isEmpty() ? -1 : escape.codePointAt(0);
+    final StringBuilder out = new StringBuilder("^(?:");
+    int depth = 0;
+    // where a bracket expression is: 1 at its start, 2 after its ^, 3 later; a ] ends it only later
+    int inBracket = 0;
+    int separators = 0;
+    boolean escaped = false;
+    for (int i = 0; i < pattern.length(); ) {
+      final int c = pattern.codePointAt(i);
+      i += Character.charCount(c);
+      if (escaped) {
+        escaped = false;
+        // the two escaped quotes that enclose the part that SUBSTRING gives; SIMILAR TO passes over them
+        if (c == '"' && depth == 0) {
+          if (++separators > 2)
+            throw new PostgreSQLEvaluationException("2200C",
+                "SQL regular expression may not contain more than two escape-double-quote separators");
+          out.append(separators == 1 ? "){1,1}?(" : "){1,1}(?:");
+        } else {
+          out.append('\\').appendCodePoint(c);
+          inBracket = 3;
+        }
+      } else if (c == escaping)
+        escaped = true;
+      else if (depth > 0) {
+        if (c == '\\')
+          out.append('\\');
+        out.appendCodePoint(c);
+        if (c == ']' && inBracket > 2)
+          depth--;
+        else if (c == '[')
+          depth++;
+        inBracket = c == '^' ? inBracket + 1 : 3;
+      } else
+        switch (c) {
+        case '[' -> {
+          out.append('[');
+          depth = 1;
+          inBracket = 1;
+        }
+        case '%' -> out.append(".*");
+        case '_' -> out.append('.');
+        case '(' -> out.append("(?:");
+        case '\\', '.', '^', '$' -> out.append('\\').append((char) c);
+        default -> out.appendCodePoint(c);
+        }
+    }
+    return out.append(")$").toString();
+  }
+
   /** An escape of the character that follows a backslash, the same in both, or refused. */
   private static String escape(final char next) {
     if (SAME_ESCAPES.indexOf(next) >= 0 || next >= '1' && next <= '9' || !Character.isLetterOrDigit(next))

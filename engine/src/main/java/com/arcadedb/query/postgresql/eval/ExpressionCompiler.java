@@ -3589,6 +3589,10 @@ public final class ExpressionCompiler {
       final Evaluable[] a = arguments(name, args, text);
       return strictCall(text, a, v -> Text.upper((String) v[0]));
     }
+    case "similar_to_escape": {
+      final Evaluable[] a = args.length == 2 ? arguments(name, args, text, text) : arguments(name, args, text);
+      return strictCall(text, a, v -> Text.similarToRegex((String) v[0], v.length == 2 ? (String) v[1] : "\\"));
+    }
     case "initcap": {
       final Evaluable[] a = arguments(name, args, text);
       return strictCall(text, a, v -> Text.initcap((String) v[0]));

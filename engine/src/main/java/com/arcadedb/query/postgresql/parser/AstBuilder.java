@@ -1567,6 +1567,10 @@ final class AstBuilder {
     if (context instanceof LikeExprContext e)
       return new Expression.Like(position(e.getStart()), expression(e.aExpr(0)), expression(e.pattern), null,
           has(e, PostgreSQLParser.NOT), e.op.getType() == PostgreSQLParser.ILIKE);
+    if (context instanceof SimilarEscapeExprContext e)
+      return similar(e, e.SIMILAR().getSymbol(), expression(e.aExpr(0)), List.of(bExpression(e.pattern), expression(e.escape)));
+    if (context instanceof SimilarExprContext e)
+      return similar(e, e.SIMILAR().getSymbol(), expression(e.aExpr(0)), List.of(expression(e.pattern)));
     if (context instanceof QuantifiedArrayExprContext e)
       return new Expression.Quantified(position(e.op), comparison(e.op), expression(e.l), expression(e.r),
           e.quantifier.getType() == PostgreSQLParser.ALL);
@@ -1792,6 +1796,15 @@ final class AstBuilder {
       case "?&" -> BinaryOperator.JSON_EXISTS_ALL;
       default -> throw Diagnostics.notSupported("The operator " + token.getText(), token);
     };
+  }
+
+  /** {@code x SIMILAR TO p ESCAPE e} is {@code x ~ similar_to_escape(p, e)}, as PostgreSQL's grammar makes it (fork issue #852). */
+  private static Expression similar(final AExprContext context, final Token operator, final Expression operand,
+      final List<Expression> pattern) {
+    final SourcePosition at = position(operator);
+    return new Expression.BinaryOp(position(context.getStart()),
+        has(context, PostgreSQLParser.NOT) ? BinaryOperator.NOT_REGEX_MATCH : BinaryOperator.REGEX_MATCH, operand,
+        new Expression.FunctionCall(at, List.of(new Name(at, "similar_to_escape", false)), pattern, false, false));
   }
 
   /** {@code base[i]} or the slice {@code base[lower:upper]}. */

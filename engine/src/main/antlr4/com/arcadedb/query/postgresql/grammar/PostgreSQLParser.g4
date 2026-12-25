@@ -1034,8 +1034,8 @@ aExpr
   | aExpr NOT? op=(LIKE | ILIKE) quant=(ANY | ALL | SOME) LPAREN pattern=aExpr RPAREN   # likeQuantifiedExpr
   | aExpr NOT? op=(LIKE | ILIKE) pattern=bExpr ESCAPE escape=aExpr           # likeEscapeExpr
   | aExpr NOT? op=(LIKE | ILIKE) pattern=aExpr                                # likeExpr
-  | l=aExpr unsupportedPatternOperator pattern=aExpr ESCAPE escape=aExpr    # unsupportedPatternEscapeExpr
-  | l=aExpr unsupportedPatternOperator r=aExpr                                # unsupportedPatternExpr
+  | aExpr NOT? SIMILAR TO pattern=bExpr ESCAPE escape=aExpr                   # similarEscapeExpr
+  | aExpr NOT? SIMILAR TO pattern=aExpr                                       # similarExpr
   | l=aExpr op=(LT | GT | EQ | LE | GE | NE) quantifier=(ANY | SOME | ALL) LPAREN selectStmt RPAREN   # quantifiedSubqueryExpr
   | l=aExpr op=(LT | GT | EQ | LE | GE | NE) quantifier=(ANY | SOME | ALL) LPAREN r=aExpr RPAREN      # quantifiedArrayExpr
   | aExpr unsupportedQuantifiedComparison                                     # unsupportedQuantifiedExpr
@@ -1074,10 +1074,6 @@ unsupportedInSubquery
 
 unsupportedSymmetric
   : SYMMETRIC
-  ;
-
-unsupportedPatternOperator
-  : NOT? SIMILAR TO
   ;
 
 unsupportedQuantifiedComparison

@@ -330,14 +330,14 @@ strings:176	ok	outside	-	SELECT SUBSTRING('abcdefg' SIMILAR 'a%g' ESCAPE '#') AS
 strings:180	ok	inside	-	SELECT SUBSTRING('abcdefg' FROM 'c.e') AS "cde"	src/test/regress/sql/strings.sql:180; src/test/regress/expected/strings.out:548	-
 strings:183	ok	inside	-	SELECT SUBSTRING('abcdefg' FROM 'b(.*)f') AS "cde"	src/test/regress/sql/strings.sql:183; src/test/regress/expected/strings.out:555	-
 strings:185	ok	inside	-	SELECT SUBSTRING('foo' FROM 'foo(bar)?') IS NULL AS t	src/test/regress/sql/strings.sql:185; src/test/regress/expected/strings.out:562	-
-strings:188	ok	outside	-	SELECT 'abcdefg' SIMILAR TO '_bcd%' AS true	src/test/regress/sql/strings.sql:188; src/test/regress/expected/strings.out:569	-
-strings:189	ok	outside	-	SELECT 'abcdefg' SIMILAR TO 'bcd%' AS false	src/test/regress/sql/strings.sql:189; src/test/regress/expected/strings.out:575	-
-strings:190	ok	outside	-	SELECT 'abcdefg' SIMILAR TO '_bcd#%' ESCAPE '#' AS false	src/test/regress/sql/strings.sql:190; src/test/regress/expected/strings.out:581	-
-strings:191	ok	outside	-	SELECT 'abcd%' SIMILAR TO '_bcd#%' ESCAPE '#' AS true	src/test/regress/sql/strings.sql:191; src/test/regress/expected/strings.out:587	-
-strings:193	ok	outside	-	SELECT 'abcdefg' SIMILAR TO '_bcd\\%' AS false	src/test/regress/sql/strings.sql:193; src/test/regress/expected/strings.out:594	-
-strings:195	ok	outside	-	SELECT 'abcd\\efg' SIMILAR TO '_bcd\\%' ESCAPE '' AS true	src/test/regress/sql/strings.sql:195; src/test/regress/expected/strings.out:601	-
-strings:197	ok	outside	-	SELECT 'abcdefg' SIMILAR TO '_bcd%' ESCAPE NULL AS null	src/test/regress/sql/strings.sql:197; src/test/regress/expected/strings.out:608	-
-strings:198	ok	outside	-	SELECT 'abcdefg' SIMILAR TO '_bcd#%' ESCAPE '##' AS error	src/test/regress/sql/strings.sql:198; src/test/regress/expected/strings.out:614	-
+strings:188	ok	inside	-	SELECT 'abcdefg' SIMILAR TO '_bcd%' AS true	src/test/regress/sql/strings.sql:188; src/test/regress/expected/strings.out:569	-
+strings:189	ok	inside	-	SELECT 'abcdefg' SIMILAR TO 'bcd%' AS false	src/test/regress/sql/strings.sql:189; src/test/regress/expected/strings.out:575	-
+strings:190	ok	inside	-	SELECT 'abcdefg' SIMILAR TO '_bcd#%' ESCAPE '#' AS false	src/test/regress/sql/strings.sql:190; src/test/regress/expected/strings.out:581	-
+strings:191	ok	inside	-	SELECT 'abcd%' SIMILAR TO '_bcd#%' ESCAPE '#' AS true	src/test/regress/sql/strings.sql:191; src/test/regress/expected/strings.out:587	-
+strings:193	ok	inside	-	SELECT 'abcdefg' SIMILAR TO '_bcd\\%' AS false	src/test/regress/sql/strings.sql:193; src/test/regress/expected/strings.out:594	-
+strings:195	ok	inside	-	SELECT 'abcd\\efg' SIMILAR TO '_bcd\\%' ESCAPE '' AS true	src/test/regress/sql/strings.sql:195; src/test/regress/expected/strings.out:601	-
+strings:197	ok	inside	-	SELECT 'abcdefg' SIMILAR TO '_bcd%' ESCAPE NULL AS null	src/test/regress/sql/strings.sql:197; src/test/regress/expected/strings.out:608	-
+strings:198	ok	inside	-	SELECT 'abcdefg' SIMILAR TO '_bcd#%' ESCAPE '##' AS error	src/test/regress/sql/strings.sql:198; src/test/regress/expected/strings.out:614	-
 strings:203	ok	outside	-	EXPLAIN (COSTS OFF) SELECT * FROM TEXT_TBL WHERE f1 SIMILAR TO '_[_[:alpha:]_]_'	src/test/regress/sql/strings.sql:203; src/test/regress/expected/strings.out:620	42P01
 strings:205	ok	outside	-	EXPLAIN (COSTS OFF) SELECT * FROM TEXT_TBL WHERE f1 SIMILAR TO '%[%[:alnum:]%]%'	src/test/regress/sql/strings.sql:205; src/test/regress/expected/strings.out:628	42P01
 strings:207	ok	outside	-	EXPLAIN (COSTS OFF) SELECT * FROM TEXT_TBL WHERE f1 SIMILAR TO '.[.[:alnum:].].'	src/test/regress/sql/strings.sql:207; src/test/regress/expected/strings.out:636	42P01
@@ -1471,7 +1471,7 @@ out-distinct-on	ok	inside	-	SELECT DISTINCT ON (city) city, name FROM person ORD
 out-for-update	ok	outside	-	SELECT name FROM person FOR UPDATE	s3	-
 out-tablesample	ok	outside	-	SELECT * FROM person TABLESAMPLE SYSTEM (10)	s3	-
 out-rollup	ok	inside	-	SELECT city, count(*) FROM person GROUP BY ROLLUP (city)	s3	-
-out-similar-to	ok	outside	-	SELECT name FROM person WHERE name SIMILAR TO 'A%'	s3	-
+out-similar-to	ok	inside	-	SELECT name FROM person WHERE name SIMILAR TO 'A%'	s3	-
 out-is-true	ok	outside	-	SELECT true IS TRUE	s3	-
 out-array-constructor	ok	inside	-	SELECT ARRAY[1, 2]	s3	-
 out-json-arrow	ok	inside	-	SELECT '{"a": 1}'::jsonb -> 'a'	s3	-
@@ -1628,7 +1628,7 @@ over-rows-between-unbounded-preceding-and-current-row	ok	inside	-	SELECT sum(pid
 over-rows-between-unbounded-following	ok	inside	-	SELECT sum(pid) OVER (ORDER BY pid ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM person	written for the parser	-
 not-ilike	ok	inside	-	SELECT name FROM person WHERE name NOT ILIKE 'a%'	written for the parser	-
 ilike-escape	ok	inside	-	SELECT name FROM person WHERE name ILIKE 'a!%' ESCAPE '!'	written for the parser	-
-not-similar-to	ok	outside	-	SELECT name FROM person WHERE name NOT SIMILAR TO 'a%'	written for the parser	-
+not-similar-to	ok	inside	-	SELECT name FROM person WHERE name NOT SIMILAR TO 'a%'	written for the parser	-
 string-agg	ok	inside	-	SELECT string_agg(name, ',') FROM person	written for the parser	-
 string-agg-distinct	ok	inside	-	SELECT string_agg(DISTINCT city, ',') FROM person	written for the parser	-
 string-agg-order-by-inside	ok	inside	-	SELECT string_agg(name, ',' ORDER BY name) FROM person	written for the parser	-
