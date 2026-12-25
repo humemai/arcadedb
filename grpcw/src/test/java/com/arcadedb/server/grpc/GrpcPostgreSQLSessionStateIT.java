@@ -19,6 +19,8 @@
 package com.arcadedb.server.grpc;
 
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.query.postgresql.eval.TemporaryFiles;
+import com.arcadedb.query.postgresql.plan.join.BuildMemory;
 import io.grpc.ManagedChannel;
 import io.grpc.ManagedChannelBuilder;
 import io.grpc.Metadata;
@@ -28,10 +30,16 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.awaitility.Awaitility.await;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * Over gRPC a call outside a transaction starts with nothing of PostgreSQL's session state, and the calls of one transaction
@@ -91,6 +99,43 @@ class GrpcPostgreSQLSessionStateIT extends BaseGrpcServerTest {
 
     final String third = begin();
     assertThatThrownBy(() -> query(third, CURRVAL)).hasMessageContaining(NOTHING);
+  }
+
+  /** The rows of a large cursor are in a file, which is gone with the transaction, even for a cursor {@code WITH HOLD}. */
+  @Test
+  void theFilesOfItsCursorsEndWithTheTransaction() throws IOException {
+    final Path descriptors = Path.of("/proc/self/fd");
+    assumeTrue(Files.isDirectory(descriptors));
+    final String cap = System.getProperty(BuildMemory.CAP_PROPERTY);
+    System.setProperty(BuildMemory.CAP_PROPERTY, "1");
+    try {
+      final String id = begin();
+      command(id, "DECLARE c CURSOR WITH HOLD FOR SELECT repeat('w', 100000) || i AS t FROM generate_series(1, 100) AS i");
+      assertThat(openFiles(descriptors)).isEqualTo(1);
+      stub.commitTransaction(CommitTransactionRequest.newBuilder().setTransaction(tx(id)).build());
+      // looked at as soon as the thread of the transaction is gone: later the garbage collector closes the file too
+      await().pollInterval(5, TimeUnit.MILLISECONDS).atMost(30, TimeUnit.SECONDS).until(
+          () -> Thread.getAllStackTraces().keySet().stream().noneMatch(thread -> thread.getName().equals("arcadedb-tx-" + id)));
+      assertThat(openFiles(descriptors)).isZero();
+    } finally {
+      if (cap == null)
+        System.clearProperty(BuildMemory.CAP_PROPERTY);
+      else
+        System.setProperty(BuildMemory.CAP_PROPERTY, cap);
+    }
+  }
+
+  private static long openFiles(final Path descriptors) throws IOException {
+    try (final Stream<Path> links = Files.list(descriptors)) {
+      return links.filter(link -> {
+        try {
+          return Files.readSymbolicLink(link).toString().contains(TemporaryFiles.EXTENSION);
+        } catch (final IOException e) {
+          // a descriptor that was closed since it was listed
+          return false;
+        }
+      }).count();
+    }
   }
 
   private String begin() {

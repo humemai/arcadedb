@@ -1994,7 +1994,7 @@ public class TransactionContext implements Transaction {
       else
         LogManager.instance().log(this, Level.INFO,
             "Dropping %d after-completion callback(s) of a transaction rolled back by another thread than the one that carries it: "
-                + "the continuous aggregates they would have refreshed catch up at their next refresh",
+                + "the work they stand for is not done (a continuous aggregate catches up at its next refresh)",
             null, completion.size());
     }
   }

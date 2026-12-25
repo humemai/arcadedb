@@ -22,6 +22,7 @@ import com.arcadedb.database.TransactionContext;
 import com.arcadedb.exception.LockTimeoutException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.QuerySession;
+import com.arcadedb.query.postgresql.PostgreSQLQueryEngine;
 import com.arcadedb.query.postgresql.SessionState;
 import com.arcadedb.server.security.ServerSecurityUser;
 
@@ -272,7 +273,12 @@ public class HttpSession implements QuerySession {
   private boolean rollbackIfActive() {
     try {
       if (transaction != null && transaction.isActive()) {
+        // Whoever holds the lock carries the transaction, the idle sweep and an administrator's thread too: the work it owes
+        // whichever way it ends runs here (issue #12805)
+        transaction.transferToCurrentThread();
         transaction.rollback();
+        // the database does not see this rollback, so the postgresql language is told to take back its schema changes
+        PostgreSQLQueryEngine.afterRollback(transaction.getDatabase());
         return true;
       }
     } catch (Exception e) {
