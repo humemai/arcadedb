@@ -55,6 +55,8 @@ public enum ColumnType {
   /** A {@code DATETIME} property that the {@link TableDefinition} declares as {@code timestamptz}: an instant in UTC. */
   TIMESTAMPTZ("timestamptz"),
   VARCHAR("varchar"),
+  /** A {@code STRING} property with the modifier of a {@code char(n)}: its text without the spaces at the end (fork issue #872). */
+  BPCHAR("bpchar"),
   TEXT("text"),
   /** A {@code STRING} property that the {@link TableDefinition} declares as {@code uuid}: the 36 characters, in lower case. */
   UUID("uuid"),

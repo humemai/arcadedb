@@ -102,12 +102,14 @@ public final class CreateTablePlan {
   /** The types a key can be over. */
   private static final Set<ColumnType> KEY_TYPES = Set.of(ColumnType.BOOL, ColumnType.INT2, ColumnType.INT4, ColumnType.INT8,
       ColumnType.NUMERIC, ColumnType.FLOAT4, ColumnType.FLOAT8, ColumnType.TEXT, ColumnType.VARCHAR, ColumnType.DATE,
-      ColumnType.TIMESTAMP, ColumnType.TIMESTAMPTZ, ColumnType.UUID, ColumnType.ENUM, ColumnType.TIME);
+      ColumnType.TIMESTAMP, ColumnType.TIMESTAMPTZ, ColumnType.UUID, ColumnType.ENUM, ColumnType.TIME,
+      ColumnType.BPCHAR);
 
   /** The types a column with a default can have, and every array type. */
   private static final Set<ColumnType> DEFAULT_TYPES = Set.of(ColumnType.BOOL, ColumnType.INT2, ColumnType.INT4, ColumnType.INT8,
       ColumnType.NUMERIC, ColumnType.FLOAT4, ColumnType.FLOAT8, ColumnType.TEXT, ColumnType.VARCHAR, ColumnType.JSONB,
-      ColumnType.UUID, ColumnType.DATE, ColumnType.TIMESTAMP, ColumnType.TIMESTAMPTZ, ColumnType.TIME, ColumnType.INTERVAL);
+      ColumnType.UUID, ColumnType.DATE, ColumnType.TIMESTAMP, ColumnType.TIMESTAMPTZ, ColumnType.TIME, ColumnType.INTERVAL,
+      ColumnType.BPCHAR);
 
   /** The milliseconds of a day, which turn the day of a {@code date} default into what a {@code DATE} property reads. */
   private static final long MS_IN_A_DAY = 86_400_000L;
@@ -147,7 +149,7 @@ public final class CreateTablePlan {
 
   /**
    * The type of a column, in the engine and in the view; {@code dimensions} is 0 unless the column is a {@code vector(n)}, and
-   * {@code modifier} is {@code null} unless it is a {@code varchar(n)} or a {@code numeric(p,s)}.
+   * {@code modifier} is {@code null} unless it is a {@code varchar(n)}, a {@code char(n)}, or a {@code numeric(p,s)}.
    */
   record Mapped(ColumnType type, Type engine, String ofType, int dimensions, TypeModifier modifier, EnumTypes enumType) {
     Mapped(final ColumnType type, final Type engine, final String ofType, final int dimensions) {
@@ -891,9 +893,10 @@ public final class CreateTablePlan {
         final Mapped plain = scalarType(name);
         return new Mapped(plain.type(), plain.engine(), null, 0, modifier);
       }
+      // fork issue #872: a char(n), whose modifier says that it is one
       if (!array && "bpchar".equals(name))
-        throw new PostgreSQLFeatureNotSupportedException("A column of type char(n), which pads its values with spaces, is not"
-            + " supported by the postgresql language (" + type.position() + ")", "Write varchar(n), which keeps the same limit");
+        return new Mapped(ColumnType.BPCHAR, Type.STRING, null, 0,
+            TypeModifier.blankPadded(ExpressionCompiler.typeModifiers(type, PgType.BPCHAR)[0]));
       // the other modifier that writes keep: the dimensions of a vector
       if (array || !"vector".equals(name) || type.modifiers().size() != 1
           || !(type.modifiers().get(0) instanceof Expression.IntegerLiteral size))
@@ -1092,7 +1095,8 @@ public final class CreateTablePlan {
     } catch (final ValidationException e) {
       throw new PostgreSQLFeatureNotSupportedException("A DEFAULT that does not fit its column is not supported by the"
           + " postgresql language (" + position + "): " + e.getMessage(),
-          "Write a DEFAULT that fits " + PgType.of(spec.mapped.type()).displayName() + "(" + modifier.declaration() + ")");
+          "Write a DEFAULT that fits " + PgType.of(spec.mapped.type()).displayName() + "("
+              + (modifier.isNumeric() ? modifier.declaration() : modifier.size()) + ")");
     }
   }
 

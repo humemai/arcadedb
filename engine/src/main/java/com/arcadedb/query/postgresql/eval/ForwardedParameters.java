@@ -126,6 +126,7 @@ public final class ForwardedParameters {
       case Jsonb.Scalar scalar -> tagged("jsonb", Jsonb.write(scalar));
       case UnknownText unknown -> tagged("unknown", unknown.text());
       case VarcharText varchar -> tagged("varchar", varchar.text());
+      case PaddedText padded -> tagged("bpchar", padded.toString());
       // to a leader that does not read the kind of its own: it reports text, and a cast refuses the "-" or the number of no object
       case ObjectText object -> tagged("string", object.name());
       case JsonbText jsonb -> tagged("jsonbText", jsonb.text());
@@ -197,6 +198,7 @@ public final class ForwardedParameters {
       case "jsonb" -> ValueInput.parseJson(value.getString(1));
       case "unknown" -> new UnknownText(value.getString(1));
       case "varchar" -> new VarcharText(value.getString(1));
+      case "bpchar" -> PaddedText.of(value.getString(1), 0);
       case "jsonbText" -> new JsonbText(value.getString(1));
       case "json" -> new Json.Value(value.getString(1));
       case "interval" -> {

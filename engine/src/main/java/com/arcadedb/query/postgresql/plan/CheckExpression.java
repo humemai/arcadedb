@@ -43,6 +43,7 @@ import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.postgresql.parser.StatementParser;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Property;
+import com.arcadedb.schema.TypeModifier;
 
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -203,6 +204,10 @@ public final class CheckExpression {
         else if (columnType == ColumnType.TIMESTAMP && definition.timestamptzColumns().contains(name))
           columnType = ColumnType.TIMESTAMPTZ;
       }
+      // fork issue #872: a char(n) is shown with its spaces, up to the length that the modifier says
+      final TypeModifier modifier = columnType == ColumnType.VARCHAR ? TypeModifier.of(property) : null;
+      if (modifier != null && modifier.blank())
+        return Column.declaration(name, ColumnType.BPCHAR).withModifier(modifier);
       return Column.declaration(name, columnType);
     };
   }

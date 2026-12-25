@@ -298,7 +298,7 @@ class CreateTableTest extends TestHelper {
 
   @ParameterizedTest
   @ValueSource(strings = { "CREATE TEMP TABLE t (a int)", "CREATE UNLOGGED TABLE t (a int)", "CREATE TABLE t ()",
-      "CREATE TABLE t (a serial[])", "CREATE TABLE t (a timetz)", "CREATE TABLE t (a char(3))",
+      "CREATE TABLE t (a serial[])", "CREATE TABLE t (a timetz)", "CREATE TABLE t (a char(3)[])",
       "CREATE TABLE t (a varchar(5)[])", "CREATE TABLE t (a numeric(10, 2)[])", "CREATE TABLE t (a int[][])",
       "CREATE TABLE t (a varchar(2) DEFAULT 'abc')", "CREATE TABLE t (a numeric(3, 1) DEFAULT 1234)",
       "CREATE TABLE t (a timestamptz[])", "CREATE TABLE t (a date[][])", "CREATE TABLE t (a date[] UNIQUE)",

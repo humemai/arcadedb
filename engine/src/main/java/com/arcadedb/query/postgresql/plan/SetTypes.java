@@ -45,7 +45,7 @@ public final class SetTypes {
       return left;
     if (left.isNumber() && right.isNumber())
       return rank(right) > rank(left) ? right : left;
-    if (left.isString() && right.isString())
+    if (left.isText() && right.isText())
       return left;
     if (left.isDateTime() && right.isDateTime())
       return PgType.commonDateTime(left, right);
@@ -74,6 +74,8 @@ public final class SetTypes {
     if (from.isNumber() && to.isNumber())
       return Numbers.widen(value, to);
     if (from.isDateTime() && to.isDateTime())
+      return Casts.cast(value, from, to, null);
+    if (from == PgType.BPCHAR || to == PgType.BPCHAR)
       return Casts.cast(value, from, to, null);
     return value;
   }

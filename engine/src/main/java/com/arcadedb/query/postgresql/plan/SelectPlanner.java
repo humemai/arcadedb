@@ -2936,7 +2936,7 @@ public class SelectPlanner {
     if (column.kind() != Column.Kind.PROPERTY || column.property() == null)
       return null;
     if (columnOf.putIfAbsent(column.property(), column) == null)
-      valueOf.put(column.property(), keySide);
+      valueOf.put(column.property(), asKey(slot.type(), keySide));
     return column;
   }
 
@@ -3043,7 +3043,7 @@ public class SelectPlanner {
     if (column.kind() == Column.Kind.IDENTITY && columnType.isString())
       return table.withIdLookup(column, keySide);
     if (table.hasIndexOn(column))
-      return table.withIndexLookup(column, keySide);
+      return table.withIndexLookup(column, asKey(columnType, keySide));
     return null;
   }
 
@@ -3052,7 +3052,17 @@ public class SelectPlanner {
     final PgType keyType = keySide.type();
     final boolean unknownText = keyType == PgType.UNKNOWN && keySide.eval(new Object[0]) instanceof String;
     return (columnType.isInteger() && keyType.isInteger()) || (columnType.isString() && (keyType.isString() || unknownText))
-        || columnType == PgType.ENUM && (keyType == PgType.ENUM || unknownText);
+        || columnType == PgType.ENUM && (keyType == PgType.ENUM || unknownText)
+        || columnType == PgType.BPCHAR && (keyType.isText() || unknownText) || keyType == PgType.BPCHAR && PgType.sameTextKeys(columnType, keyType);
+  }
+
+  /**
+   * The constant as the index holds the values of the column: beside a {@code character(n)} a constant is one too, without the
+   * spaces at its end, unless it is a {@code text}, which is compared as it is (fork issue #872).
+   */
+  private static Evaluable asKey(final PgType columnType, final Evaluable constant) {
+    return columnType == PgType.BPCHAR && constant.type() != PgType.TEXT
+        ? ExpressionCompiler.constantAs(constant, PgType.BPCHAR) : constant;
   }
 
   // ---- grouping ----

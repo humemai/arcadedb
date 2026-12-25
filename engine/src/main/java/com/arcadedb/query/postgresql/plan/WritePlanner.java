@@ -832,7 +832,7 @@ public final class WritePlanner {
 
   /** The types of a bound value that the column decides: text, and the Java values of the types that have no Java class of their own. */
   private static boolean takesColumnType(final PgType type) {
-    return type.isString() || type.isOpaque() || type == PgType.VECTOR;
+    return type.isText() || type.isOpaque() || type == PgType.VECTOR;
   }
 
   /** The checks of one value against its column that need no row: {@code id}, the types the language does not write yet, the cast. */

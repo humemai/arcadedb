@@ -380,8 +380,8 @@ final class PostgresLanguageAnswer {
     if ("regclass".equals(typeName) || "regtype".equals(typeName))
       return PostgresType.byName(typeName).code;
     return switch (type) {
-      case BOOL, INT2, INT4, INT8, NUMERIC, FLOAT4, FLOAT8, TEXT, VARCHAR, DATE, TIME, TIMESTAMP, TIMESTAMPTZ, JSONB, JSON, BYTEA,
-          UUID, INTERVAL ->
+      case BOOL, INT2, INT4, INT8, NUMERIC, FLOAT4, FLOAT8, TEXT, VARCHAR, BPCHAR, DATE, TIME, TIMESTAMP, TIMESTAMPTZ, JSONB, JSON,
+          BYTEA, UUID, INTERVAL ->
           PostgresType.byName(type.typeName()).code;
       case VECTOR -> wireType(type.typeName()).code;
       case ARRAY -> typeName.startsWith("_") ? wireType(typeName).code : 0L;

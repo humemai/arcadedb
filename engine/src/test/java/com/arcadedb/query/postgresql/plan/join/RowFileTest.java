@@ -25,6 +25,7 @@ import com.arcadedb.query.postgresql.eval.EnumValue;
 import com.arcadedb.query.postgresql.eval.Json;
 import com.arcadedb.query.postgresql.eval.Jsonb;
 import com.arcadedb.query.postgresql.eval.JsonbText;
+import com.arcadedb.query.postgresql.eval.PaddedText;
 import com.arcadedb.query.postgresql.eval.PgInfinity;
 import com.arcadedb.query.postgresql.eval.PgInterval;
 import com.arcadedb.query.postgresql.eval.TemporaryFiles;
@@ -70,6 +71,7 @@ class RowFileTest extends TestHelper {
         OffsetDateTime.MIN, OffsetDateTime.MAX, OffsetDateTime.of(2026, 1, 2, 3, 4, 5, 6000, ZoneOffset.ofHoursMinutesSeconds(5, 30, 15)),
         PgInfinity.DATE_POSITIVE, PgInfinity.DATE_NEGATIVE, PgInfinity.TIMESTAMP_POSITIVE, PgInfinity.TIMESTAMP_NEGATIVE,
         PgInfinity.INSTANT_POSITIVE, PgInfinity.INSTANT_NEGATIVE, new PgInterval(-1, 2, Long.MAX_VALUE), new EnumValue("mood", "ok", 2),
+        new PaddedText("ab", 4),
         new byte[] { 0, -1, 127 }, new float[] { -0.0f, Float.NaN, 1.5f }, new double[] { -0.0, Double.NaN }, new short[] { -1, 2 },
         new int[] {}, new long[] { Long.MAX_VALUE }, new ArrayList<>(Arrays.asList(1, null, new ArrayList<>(List.of("a")))),
         new ArrayList<>(), List.of(), List.of(1), List.of(1, 2), List.of(1, 2, 3), Stream.of(1, null).toList(),
