@@ -19,15 +19,21 @@
 package com.arcadedb.server.http.handler.postgresql;
 
 import com.arcadedb.database.Database;
+import com.arcadedb.query.postgresql.eval.TemporaryFiles;
+import com.arcadedb.query.postgresql.plan.join.BuildMemory;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.BaseGraphServerTest;
+import com.arcadedb.server.http.HttpSession;
 import com.arcadedb.utility.FileUtils;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URI;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashSet;
@@ -39,8 +45,11 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * What a session of PostgreSQL keeps between its statements belongs to the HTTP session, whichever thread of the server serves the
@@ -105,6 +114,64 @@ class PostgreSQLHttpSessionStateTest extends BaseGraphServerTest {
       assertThat(value(null, "FETCH 1 FROM c")).contains("cursor \\\"c\\\" does not exist");
     }
     assertThat(value(other, "FETCH 1 FROM c")).contains("cursor \\\"c\\\" does not exist");
+  }
+
+  /** The rows of a large cursor are in a file, which is gone with the session however that ends (fork issue #698). */
+  @Test
+  void theFilesOfItsCursorsEndWithTheSession() throws Exception {
+    final Path descriptors = Path.of("/proc/self/fd");
+    assumeTrue(Files.isDirectory(descriptors));
+    final String declare = "DECLARE c CURSOR WITH HOLD FOR SELECT repeat('w', 100000) || i AS t FROM generate_series(1, 100) AS i";
+    final String cap = System.getProperty(BuildMemory.CAP_PROPERTY);
+    System.setProperty(BuildMemory.CAP_PROPERTY, "1");
+    try {
+      for (final String end : new String[] { "commit", "rollback" }) {
+        final String session = begin();
+        value(session, declare);
+        assertThat(value(session, "FETCH LAST FROM c")).endsWith("w100");
+        assertThat(openFiles(descriptors)).isEqualTo(1);
+        final HttpURLConnection connection = open(end, session);
+        assertThat(connection.getResponseCode()).as(end).isEqualTo(204);
+        connection.disconnect();
+        await().atMost(30, TimeUnit.SECONDS).untilAsserted(() -> assertThat(openFiles(descriptors)).as(end).isZero());
+      }
+      // the server ends the session from another thread
+      for (final boolean bounded : new boolean[] { false, true }) {
+        final String session = begin();
+        value(session, declare);
+        value(session, "COMMIT");
+        value(session, declare.replace(" c ", " d "));
+        assertThat(openFiles(descriptors)).isEqualTo(2);
+        final HttpSession ended = getServer(0).getHttpServer().getSessionManager()
+            .getSessionById(getServer(0).getSecurity().getUser("root"), session);
+        if (bounded)
+          assertThat(ended.cancel(30_000)).isTrue();
+        else
+          ended.close();
+        assertThat(openFiles(descriptors)).isZero();
+      }
+      // a request without a session leaves nothing
+      value(null, declare);
+      await().atMost(30, TimeUnit.SECONDS).untilAsserted(() -> assertThat(openFiles(descriptors)).isZero());
+    } finally {
+      if (cap == null)
+        System.clearProperty(BuildMemory.CAP_PROPERTY);
+      else
+        System.setProperty(BuildMemory.CAP_PROPERTY, cap);
+    }
+  }
+
+  private static long openFiles(final Path descriptors) throws IOException {
+    try (final Stream<Path> links = Files.list(descriptors)) {
+      return links.filter(link -> {
+        try {
+          return Files.readSymbolicLink(link).toString().contains(TemporaryFiles.EXTENSION);
+        } catch (final IOException e) {
+          // a descriptor that was closed since it was listed
+          return false;
+        }
+      }).count();
+    }
   }
 
   /** The value of the column {@code t} of the one row, or the text of the error. */

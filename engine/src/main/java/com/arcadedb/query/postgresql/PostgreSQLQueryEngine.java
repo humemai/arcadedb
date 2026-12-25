@@ -129,6 +129,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -563,6 +564,49 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     private int     schemaChanges;
     /** the cursors of {@code DECLARE ... WITH HOLD}, which outlive the transaction that made them (fork issue #392) */
     private final Map<String, Cursor> held = new HashMap<>();
+    /** the session has ended: a transaction that goes on without it leaves no cursor behind */
+    private boolean ended;
+  }
+
+  /**
+   * Every cursor of every session: each may own a file (fork issue #698), which is gone at the latest when the database closes. Weak,
+   * as nobody tells the end of a session that is a thread of an application: its cursors go with it.
+   */
+  private final Set<Cursor> cursors = Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
+
+  private void end(final Cursor cursor) {
+    cursors.remove(cursor);
+    cursor.close();
+  }
+
+  private void endHeld(final Block state) {
+    state.held.values().forEach(this::end);
+    state.held.clear();
+  }
+
+  /**
+   * The session of {@code state} has ended. A transaction that is still open, as that of an asynchronous batch, ends its own cursors.
+   *
+   * @param all whether no transaction of the session is open either
+   */
+  void sessionEnded(final Block state, final boolean all) {
+    state.ended = true;
+    endHeld(state);
+    if (all)
+      for (final Cursor cursor : openCursors())
+        if (cursor.session() == state)
+          end(cursor);
+  }
+
+  private List<Cursor> openCursors() {
+    synchronized (cursors) {
+      return new ArrayList<>(cursors);
+    }
+  }
+
+  @Override
+  public void close() {
+    openCursors().forEach(this::end);
   }
 
   private Block block() {
@@ -812,7 +856,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       if (statement instanceof DeclareStatement declare)
         return declare(declare, state, timed);
       if (statement instanceof FetchStatement fetch)
-        return fetch(fetch, state);
+        return fetch(fetch, state, files);
       if (statement instanceof CloseStatement close)
         return close(close, state);
       if (statement instanceof DiscardSequencesStatement) {
@@ -1014,7 +1058,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
   /** {@code DISCARD ALL} closes every cursor of the session, those that hold too (fork issue #392). */
   public static void discardCursors(final Database database) {
     if (database instanceof DatabaseInternal internal && internal.getQueryEngine(ENGINE_NAME) instanceof PostgreSQLQueryEngine engine)
-      engine.block().held.clear();
+      engine.endHeld(engine.block());
   }
 
   /**
@@ -1194,6 +1238,12 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       return null;
     final Map<String, Cursor> made = new LinkedHashMap<>();
     transaction.setAttachment(CURSORS, made);
+    // after what a commit runs, so a cursor that holds is among the held ones by then
+    transaction.addAfterCompletionCallbackIfAbsent(CURSORS, () -> {
+      for (final Cursor cursor : made.values())
+        if (cursor.session().held.get(cursor.name()) != cursor)
+          end(cursor);
+    });
     return made;
   }
 
@@ -1218,48 +1268,62 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     if (cursorNamed(name, state) != null)
       throw new PostgreSQLEvaluationException("42P03", "cursor \"" + name + "\" already exists");
     final QueryPlan plan = new SelectPlanner(database, catalog(), timed).planQuery(declare.query());
-    final Cursor cursor = Cursor.of(name, inSessionZone(plan.execute(database)), Boolean.FALSE.equals(declare.scroll()));
+    final Cursor cursor = new Cursor(state, name, inSessionZone(plan.execute(database)).outliveStatement(),
+        Boolean.FALSE.equals(declare.scroll()));
+    cursors.add(cursor);
     if (block) {
-      cursorsOfTransaction(true).put(name, cursor);
+      final Map<String, Cursor> own = cursorsOfTransaction(true);
+      own.put(name, cursor);
       if (declare.hold())
-        // a cursor that holds is kept past the commit, and is gone with a transaction that does not commit
-        database.getTransaction().addAfterCommitCallback(() -> state.held.put(name, cursor));
+        // a cursor that holds is kept past the commit unless it was closed, and is gone with a transaction that does not commit
+        database.getTransaction().addAfterCommitCallback(() -> {
+          if (own.get(name) == cursor && !state.ended)
+            state.held.put(name, cursor);
+        });
     } else
       state.held.put(name, cursor);
     return new PostgreSQLResultSet(List.of(), new PostgreSQLResultSet.Plan(List.of("DECLARE " + name))).rowless().withAffectedRows(0);
   }
 
   /** {@code FETCH} answers the rows that the cursor passes; {@code MOVE} passes them and answers none. */
-  private ResultSet fetch(final FetchStatement fetch, final Block state) {
+  private ResultSet fetch(final FetchStatement fetch, final Block state, final TemporaryFiles files) {
     final String name = fetch.name().value();
     final Cursor cursor = cursorNamed(name, state);
     if (cursor == null)
       throw new PostgreSQLEvaluationException("34000", "cursor \"" + name + "\" does not exist");
-    final List<Object[]> rows = cursor.move(fetch).rows();
-    final List<String> steps = List.of((fetch.move() ? "MOVE " : "FETCH ") + name);
-    if (fetch.move())
-      return new PostgreSQLResultSet(List.of(), new PostgreSQLResultSet.Plan(steps)).rowless().withAffectedRows(rows.size());
-    final PostgreSQLResultSet answer = new PostgreSQLResultSet(cursor.columns(), new PostgreSQLResultSet.Plan(steps));
-    final List<String> keys = PostgreSQLResultSet.uniqueKeys(cursor.columns());
-    for (final Object[] values : rows) {
-      final ResultInternal row = new ResultInternal(database);
-      for (int i = 0; i < keys.size(); i++)
-        row.setProperty(keys.get(i), values[i]);
-      answer.add(row);
+    final PostgreSQLResultSet.Plan plan = new PostgreSQLResultSet.Plan(List.of((fetch.move() ? "MOVE " : "FETCH ") + name));
+    // the rows are copied, as PostgreSQL does: they can be read after the cursor moved on or was closed
+    final long before = cursor.position();
+    final PostgreSQLResultSet answer;
+    try {
+      if (fetch.move())
+        return new PostgreSQLResultSet(List.of(), plan).rowless().withAffectedRows(cursor.move(fetch, null));
+      answer = PostgreSQLResultSet.stored(cursor.columns(), plan, rows -> cursor.move(fetch, rows), database, files);
+    } catch (final RuntimeException e) {
+      // the move is refused, or the copy could not be written: no row was answered
+      cursor.moveBackTo(before);
+      throw e;
     }
-    return answer.withAffectedRows(rows.size());
+    return answer.withAffectedRows(answer.countEntries()).outliveStatement();
   }
 
   private ResultSet close(final CloseStatement close, final Block state) {
     final Map<String, Cursor> own = cursorsOfTransaction(false);
     if (close.name() == null) {
-      if (own != null)
+      if (own != null) {
+        own.values().forEach(this::end);
         own.clear();
-      state.held.clear();
+      }
+      endHeld(state);
     } else {
       final String name = close.name().value();
-      final boolean closed = (own != null && own.remove(name) != null) | state.held.remove(name) != null;
-      if (!closed)
+      final Cursor closed = cursorNamed(name, state);
+      if (own != null)
+        own.remove(name);
+      state.held.remove(name);
+      if (closed != null)
+        end(closed);
+      else
         throw new PostgreSQLEvaluationException("34000", "cursor \"" + name + "\" does not exist");
     }
     return new PostgreSQLResultSet(List.of(), new PostgreSQLResultSet.Plan(List.of("CLOSE"))).rowless().withAffectedRows(0);

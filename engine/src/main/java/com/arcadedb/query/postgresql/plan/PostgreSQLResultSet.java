@@ -33,6 +33,7 @@ import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 import java.util.NoSuchElementException;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 
@@ -168,13 +169,24 @@ public final class PostgreSQLResultSet extends InternalResultSet {
   static PostgreSQLResultSet stored(final QueryPlan plan, final Database database, final TemporaryFiles files, final long capBytes) {
     final RowStore rows = new RowStore(files, ofAnswer(capBytes), RowSize.of(plan.outputTypes()));
     plan.forEachRow(ofAnswer(capBytes), rows::add);
+    return new PostgreSQLResultSet(plan.columns(), new Plan(plan.steps()), plan.warnings()).keep(rows, database);
+  }
+
+  /** The answer with the rows that {@code giver} gives, kept as those of a query are: see {@link #outliveStatement()}. */
+  public static PostgreSQLResultSet stored(final List<Column> columns, final Plan plan, final Consumer<Consumer<Object[]>> giver,
+      final Database database, final TemporaryFiles files) {
+    final RowStore rows = new RowStore(files, ofAnswer(BuildMemory.configuredCapBytes()));
+    giver.accept(rows::add);
+    return new PostgreSQLResultSet(columns, plan).keep(rows, database);
+  }
+
+  private PostgreSQLResultSet keep(final RowStore rows, final Database database) {
     rows.finish();
-    final PostgreSQLResultSet answer = new PostgreSQLResultSet(plan.columns(), new Plan(plan.steps()), plan.warnings());
-    answer.stored = rows;
-    answer.database = database;
-    answer.keys = uniqueKeys(answer.columns);
-    answer.rest = rows.read();
-    return answer;
+    this.stored = rows;
+    this.database = database;
+    this.keys = uniqueKeys(columns);
+    this.rest = rows.read();
+    return this;
   }
 
   private static BuildMemory ofAnswer(final long capBytes) {
@@ -233,11 +245,31 @@ public final class PostgreSQLResultSet extends InternalResultSet {
     return resultOf(values);
   }
 
-  private ResultInternal resultOf(final Object[] values) {
+  private ResultInternal resultOf(final Object[] stored) {
+    final Object[] values = asShown(stored);
     final ResultInternal row = new ResultInternal(database);
     for (int i = 0; i < keys.size(); i++)
-      row.setProperty(keys.get(i), changed != null && changed[i] ? shown.apply(values[i]) : values[i]);
+      row.setProperty(keys.get(i), values[i]);
     return row;
+  }
+
+  /** The values of a row of {@link #block} as {@link #next()} gives them. */
+  public Object[] asShown(final Object[] values) {
+    if (changed == null)
+      return values;
+    final Object[] row = values.clone();
+    for (int i = 0; i < changed.length; i++)
+      if (changed[i])
+        row[i] = shown.apply(row[i]);
+    return row;
+  }
+
+  /**
+   * The rows around the row {@code number}, counted from 0, for a cursor, which moves in the answer of a query instead of taking its
+   * rows: only {@link #close()} closes the file then.
+   */
+  public RowStore.Block block(final long number) {
+    return stored.block(number);
   }
 
   @Override

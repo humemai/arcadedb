@@ -142,6 +142,27 @@ class PostgreSQLStoredAnswerWireTest extends PostgresWireProtocolTestBase {
     await().atMost(Duration.ofSeconds(30)).until(() -> openFiles() <= 0);
   }
 
+  /** A cursor of {@code DECLARE} moves in its file, and what it fetches is no second copy that the cap of the wire bounds. */
+  @Test
+  void aDeclaredCursor() throws Exception {
+    for (final String mode : new String[] { "simple", "extended" }) {
+      final Connection connection = connect(mode);
+      connection.setAutoCommit(false);
+      final Statement statement = connection.createStatement();
+      statement.execute("{postgresql} DECLARE c SCROLL CURSOR WITH HOLD FOR " + QUERY);
+      assertOpenFiles(1);
+      assertRows(statement.executeQuery("{postgresql} FETCH ALL FROM c"), ROWS);
+      assertThat(statement.executeUpdate("{postgresql} MOVE BACKWARD ALL FROM c")).as(mode).isEqualTo(ROWS);
+      connection.commit();
+      assertOpenFiles(1);
+      assertRows(statement.executeQuery("{postgresql} FETCH 2 FROM c"), 2);
+      connection.commit();
+      // the cursor holds until the connection ends
+      connection.close();
+      await().atMost(Duration.ofSeconds(30)).until(() -> openFiles() <= 0);
+    }
+  }
+
   /** What the wire writes in another form than the row has it: {@code jsonb}, an array, two columns of one name. */
   @Test
   void valuesInTheirWireForm() throws Exception {

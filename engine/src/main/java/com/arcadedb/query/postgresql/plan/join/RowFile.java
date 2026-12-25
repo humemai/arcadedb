@@ -165,6 +165,11 @@ public final class RowFile implements AutoCloseable {
     }
   }
 
+  /** The offset at which the next row starts, for {@link #readBetween}, with nothing written for it. */
+  long position() {
+    return file == null ? 0 : file.size() + (out == null ? 0 : out.used);
+  }
+
   /** Writes what is buffered and answers the offset at which the next row starts, for {@link #readBetween}. */
   public long offset() {
     if (out != null)
