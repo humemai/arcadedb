@@ -25,7 +25,7 @@ import com.arcadedb.log.LogManager;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
-import java.nio.channels.ClosedChannelException;
+import java.nio.channels.AsynchronousCloseException;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -219,7 +219,7 @@ public final class TemporaryFiles implements AutoCloseable {
       return new PostgreSQLEvaluationException("53100", "could not write a temporary file: no space left on device. Hint: free "
           + "space on the disk of the database, or narrow the query", e);
     // the path of the database is for the log of the server, not for a client; a cancel closes the file, which is no fault of it
-    LogManager.instance().log(TemporaryFiles.class, e instanceof ClosedChannelException ? Level.FINE : Level.WARNING,
+    LogManager.instance().log(TemporaryFiles.class, e instanceof AsynchronousCloseException ? Level.FINE : Level.WARNING,
         "Cannot use the temporary file %s", e, path);
     return new PostgreSQLEvaluationException("58030", "could not use a temporary file in the directory of the database. Hint: the "
         + "log of the server has the cause", e);

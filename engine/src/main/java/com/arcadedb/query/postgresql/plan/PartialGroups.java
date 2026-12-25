@@ -708,6 +708,8 @@ final class PartialGroups {
     private final ArrayDeque<File> pending = new ArrayDeque<>();
     /** What the groups of the last file held that was read alone, 0 before the first one. */
     private long                   lastBytes;
+    /** How often the rows of that file had been split. */
+    private int                    lastSplits;
     private Iterator<Object[]>     current;
 
     RowsOfFiles(final Iterator<Object[]> first, final Evaluable having) {
@@ -755,8 +757,9 @@ final class PartialGroups {
       // the answers of files that workers read before are in memory until they are taken
       if (runner == null || lastBytes == 0 || having != null && !having.isPure() || pending.stream().anyMatch(file -> file.answer != null))
         return;
-      // the files are cut by a hash, so most are about as large as the one before
-      final List<File> next = pending.stream().takeWhile(file -> !file.tried).limit(capBytes / (lastBytes + lastBytes / 4)).toList();
+      // the files of one split are cut by a hash, so most are about as large as the one before
+      final List<File> next = pending.stream().takeWhile(file -> !file.tried && file.splits == lastSplits)
+          .limit(capBytes / (lastBytes + lastBytes / 4)).toList();
       if (next.size() < 2)
         return;
       final List<Runnable> tasks = new ArrayList<>(next.size());
@@ -793,27 +796,34 @@ final class PartialGroups {
       return memory;
     }
 
-    /** Adds a row of a file to its group, or answers {@code false} when the memory has no room for a new one. */
+    /**
+     * Adds a row of a file to its group, or answers {@code false} when the memory has no room for a new one. A value that {@code min} or
+     * {@code max} keeps can get longer: that is charged too.
+     */
     private boolean add(final List<Object> key, final Object[] row, final Map<List<Object>, Group> groups, final BuildMemory memory) {
-      Group group = groups.get(key);
-      if (group == null) {
-        if (!memory.tryCharge(row, GROUP_BYTES + STATE_BYTES * specs.length))
-          return false;
-        group = newGroup(Arrays.copyOf(row, keys.length));
-        groups.put(key, group);
-      }
+      final Group before = groups.get(key);
+      if (before == null && !memory.tryCharge(row, GROUP_BYTES + STATE_BYTES * specs.length))
+        return false;
+      final Group group = before == null ? newGroup(Arrays.copyOf(row, keys.length)) : before;
+      final long held = before == null ? 0 : keptBytes(before);
       int at = keys.length;
       for (final Accumulator state : group.states) {
         state.mergeSaved(row, at);
         at += state.savedWidth();
       }
+      if (before == null)
+        groups.put(key, group);
+      else
+        memory.chargeBytes(keptBytes(group) - held);
       return true;
     }
 
     /** Puts the groups of a file together. Those that do not fit are split into files again. */
     private List<Object[]> read(final File file) {
       final int splits = file.splits + 1;
-      final BuildMemory memory = memoryFor(file, capBytes);
+      // over the cap no new group is made, and those that are there may still grow
+      final BuildMemory memory = memoryFor(file, capBytes).whenFull(() -> {
+      });
       final Map<List<Object>, Group> groups = new LinkedHashMap<>();
       SplitFiles rest = null;
       for (final Iterator<Object[]> rows = file.split.read(file.number); rows.hasNext(); ) {
@@ -831,6 +841,7 @@ final class PartialGroups {
         rest.write(key, row);
       }
       lastBytes = memory.used();
+      lastSplits = file.splits;
       if (rest != null) {
         rest.finish();
         queue(rest, splits);

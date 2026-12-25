@@ -42,8 +42,9 @@ import java.util.stream.IntStream;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Several threads test {@code HAVING} and read the files of groups that did not fit in memory (fork issue #808). Which groups are in files differs from run to run,
- * so an answer is compared with the groups that are to come, and its order with that of the files.
+ * Several threads test {@code HAVING} and read the files of groups that did not fit in memory (fork issue #808). Which
+ * groups are in files differs from run to run, so an answer is compared with the groups that are to come, and its order with that of the
+ * files.
  */
 class GroupFilesReadByManyTest extends TestHelper {
   private static final Evaluable           KEY   = new Evaluable.Slot(PgType.INT4, 0);
@@ -167,6 +168,36 @@ class GroupFilesReadByManyTest extends TestHelper {
     assertThat(answer.after()).noneMatch(row -> fileOf(answer.key(row)) == 9);
     for (int row = answer.rowsOfFiles() + 1; row < answer.rows().size(); row++)
       assertThat(fileOf(answer.key(row))).isGreaterThanOrEqualTo(fileOf(answer.key(row - 1)));
+  }
+
+  /** The largest text of each key comes last and is long, so a file needs far more memory at its end than its first rows tell. */
+  @Test
+  void theTextsThatMaxKeepsAreCounted() throws Exception {
+    final Evaluable text = new Evaluable.Slot(PgType.TEXT, 1);
+    final List<AggregateSpec> max = List.of(new AggregateSpec("max", PgType.TEXT, PgType.TEXT, text, false, null));
+    // the memory is full before the first key whose text gets longer
+    final int keys = 10_000;
+    final int growing = 5_000;
+    final List<Integer> batches = new ArrayList<>();
+    try (final TemporaryFiles files = new TemporaryFiles(database)) {
+      final PartialGroups groups = new PartialGroups(new Evaluable[] { KEY }, max, 2_000_000, files);
+      groups.answerWith(tasks -> {
+        batches.add(tasks.size());
+        tasks.forEach(Runnable::run);
+      });
+      final PartialGroups.Worker worker = groups.newWorker();
+      for (int i = 0; i < 3; i++)
+        groups.newWorker().nextUnit(Integer.MAX_VALUE);
+      for (int i = 0; i < 2 * keys; i++)
+        worker.add(i / 100, new Object[] { i % keys, i < keys || i % keys < growing ? "a" : "b".repeat(2_000) });
+      groups.finish();
+      final Map<Integer, Integer> lengths = new HashMap<>();
+      groups.rows(null).forEachRemaining(row -> lengths.put((Integer) row[0], ((String) row[1]).length()));
+      assertThat(lengths).hasSize(keys).allSatisfy((key, length) -> assertThat(length).isEqualTo(key < growing ? 1 : 2_000));
+      assertThat(files.openFiles()).isZero();
+    }
+    // a file has about 160 texts of 4,000 bytes: two or three such files fit, and not the 25 or so that short texts would let through
+    assertThat(batches).isNotEmpty().allMatch(size -> size <= 4);
   }
 
   @Test
