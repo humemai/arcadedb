@@ -49,6 +49,7 @@ import com.arcadedb.query.postgresql.ast.DropStatement;
 import com.arcadedb.query.postgresql.ast.Expression;
 import com.arcadedb.query.postgresql.ast.MaintenanceStatement;
 import com.arcadedb.query.postgresql.ast.CloseStatement;
+import com.arcadedb.query.postgresql.ast.CommentStatement;
 import com.arcadedb.query.postgresql.ast.DiscardSequencesStatement;
 import com.arcadedb.query.postgresql.ast.DeclareStatement;
 import com.arcadedb.query.postgresql.ast.FetchStatement;
@@ -86,6 +87,7 @@ import com.arcadedb.query.postgresql.eval.TransactionClock;
 import com.arcadedb.query.postgresql.parser.StatementHints;
 import com.arcadedb.query.postgresql.parser.StatementParser;
 import com.arcadedb.query.postgresql.plan.ConstraintNames;
+import com.arcadedb.query.postgresql.plan.CommentPlan;
 import com.arcadedb.query.postgresql.plan.CreateIndexPlan;
 import com.arcadedb.query.postgresql.plan.CreateViewPlan;
 import com.arcadedb.query.postgresql.plan.SequencePlan;
@@ -379,6 +381,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       case TruncateStatement ignored -> DELETE;
       case TransactionStatement ignored -> TRANSACTION;
       case CreateTableStatement ignored -> SCHEMA_CHANGE;
+      case CommentStatement ignored -> SCHEMA_CHANGE;
       case CreateIndexStatement ignored -> SCHEMA_CHANGE;
       case CreateViewStatement ignored -> SCHEMA_CHANGE;
       case CreateTableAsStatement ignored -> SCHEMA_CHANGE;
@@ -635,7 +638,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
           || statement instanceof AlterTypeStatement || statement instanceof CreateTableAsStatement
           || statement instanceof CreateSequenceStatement || statement instanceof AlterSequenceStatement
           || statement instanceof AlterOwnerStatement || statement instanceof AlterTableStatement || statement instanceof DropStatement
-          || statement instanceof TruncateStatement))
+          || statement instanceof TruncateStatement || statement instanceof CommentStatement))
         throw new PostgreSQLEvaluationException("25006", "cannot execute " + statementName(statement)
             + " in a read-only query: run it with command (" + statement.position() + ")");
       if (statement instanceof TransactionStatement transaction)
@@ -671,12 +674,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         final PostgreSQLResultSet made = plan.execute();
         // a view is a definition of the schema, which a rollback takes back: the one that was replaced comes back (fork issue #491)
         if (database.isTransactionActive())
-          owed().back.add(() -> {
-            if (plan.replaced() != null)
-              Views.put(database, plan.replaced());
-            else
-              Views.remove(database, plan.made().name());
-          });
+          owed().back.add(plan::takeBack);
         return made;
       }
       if (statement instanceof CreateSequenceStatement || statement instanceof AlterSequenceStatement
@@ -783,6 +781,14 @@ public class PostgreSQLQueryEngine implements QueryEngine {
           });
         }
         return dropped;
+      }
+      if (statement instanceof CommentStatement comment) {
+        // a value of the schema, which a rollback takes back (fork issue #852)
+        final CommentPlan plan = new CommentPlan(database, catalog(), comment);
+        final PostgreSQLResultSet kept = plan.execute();
+        if (database.isTransactionActive())
+          owed().back.add(plan::takeBack);
+        return kept;
       }
       if (statement instanceof TruncateStatement truncate) {
         final TruncatePlan plan = new TruncatePlan(database, catalog(), truncate);
@@ -1289,6 +1295,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       case AlterTableStatement ignored -> "ALTER TABLE";
       case DropStatement drop -> "DROP " + drop.kind();
       case TruncateStatement ignored -> "TRUNCATE TABLE";
+      case CommentStatement ignored -> "COMMENT";
       case TransactionStatement transaction -> transaction.kind().name();
       default -> throw new IllegalStateException("Not a write: " + statement);
     };
@@ -1442,7 +1449,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         || statement instanceof CreateViewStatement || statement instanceof CreateTypeStatement
         || statement instanceof AlterTypeStatement || statement instanceof AlterTableStatement || statement instanceof DropStatement
         || statement instanceof CreateSequenceStatement || statement instanceof AlterSequenceStatement
-        || statement instanceof AlterOwnerStatement || statement instanceof TruncateStatement || statement instanceof MaintenanceStatement
+        || statement instanceof AlterOwnerStatement || statement instanceof TruncateStatement || statement instanceof CommentStatement
+        || statement instanceof MaintenanceStatement
         || statement instanceof DeclareStatement || statement instanceof CloseStatement
         || statement instanceof DiscardSequencesStatement)
       return List.of();

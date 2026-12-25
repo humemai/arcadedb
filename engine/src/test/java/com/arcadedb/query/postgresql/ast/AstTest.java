@@ -176,6 +176,7 @@ class AstTest {
       case AlterTableStatement s -> "alter table";
       case DropStatement s -> "drop";
       case TruncateStatement s -> "truncate";
+      case CommentStatement s -> "comment";
       case MaintenanceStatement s -> "maintenance";
       case DeclareStatement s -> "declare";
       case FetchStatement s -> "fetch";

@@ -47,6 +47,7 @@ import com.arcadedb.query.postgresql.ast.InsertStatement;
 import com.arcadedb.query.postgresql.ast.MaintenanceStatement;
 import com.arcadedb.query.postgresql.ast.MergeStatement;
 import com.arcadedb.query.postgresql.ast.CloseStatement;
+import com.arcadedb.query.postgresql.ast.CommentStatement;
 import com.arcadedb.query.postgresql.ast.DiscardSequencesStatement;
 import com.arcadedb.query.postgresql.ast.DeclareStatement;
 import com.arcadedb.query.postgresql.ast.FetchStatement;
@@ -151,6 +152,8 @@ final class AstBuilder {
       return alterTable(command.alterTableStmt());
     if (stmt instanceof DropCommandContext command)
       return drop(command.dropStmt());
+    if (stmt instanceof CommentCommandContext command)
+      return comment(command.commentStmt());
     if (stmt instanceof TruncateCommandContext command)
       return truncateStatement(command.truncateStmt());
     if (stmt instanceof VacuumCommandContext command)
@@ -171,6 +174,16 @@ final class AstBuilder {
   }
 
   // ------------------------------------------------------------------------------------------------ TRUNCATE, VACUUM, ANALYZE
+
+  private CommentStatement comment(final CommentStmtContext context) {
+    // a column has a part more than a relation, so the plan counts them
+    final List<Name> names = new ArrayList<>();
+    names.add(name(context.object.first));
+    for (final AttrNameContext part : context.object.rest)
+      names.add(name(part));
+    return new CommentStatement(position(context.getStart()), CommentStatement.Kind.valueOf(context.kind.getText().toUpperCase(Locale.ROOT)),
+        names, context.sconst() == null ? null : string(context.sconst()));
+  }
 
   private TruncateStatement truncateStatement(final TruncateStmtContext context) {
     final List<TableReference.Table> tables = new ArrayList<>();

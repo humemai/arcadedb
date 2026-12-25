@@ -71,6 +71,7 @@ stmt
   | alterTableStmt SEMI?   # alterTableCommand
   | dropStmt SEMI?         # dropCommand
   | truncateStmt SEMI?     # truncateCommand
+  | commentStmt SEMI?      # commentCommand
   | vacuumStmt SEMI?       # vacuumCommand
   | analyzeStmt SEMI?      # analyzeCommand
   | declareStmt SEMI?      # declareCommand
@@ -107,7 +108,7 @@ unsupportedExplainOption
 // the first words of every other statement of PostgreSQL (WITH, VALUES, TABLE and a parenthesised query start a selectStmt)
 unsupportedStatement
   // ALTER of anything but a table, which alterTableStmt reads
-  : ALTER ~TABLE | CALL | CHECKPOINT | CLUSTER | COMMENT | COPY
+  : ALTER ~TABLE | CALL | CHECKPOINT | CLUSTER | COMMENT ON ~(TABLE | COLUMN | VIEW | INDEX) | COPY
   // CREATE of anything but a table, an index or an extension, which createTableStmt, createIndexStmt and createExtensionStmt
   // read
   | CREATE ~(TABLE | TEMP | TEMPORARY | UNLOGGED | LOCAL | GLOBAL | INDEX | UNIQUE | EXTENSION | VIEW | OR | TYPE | SEQUENCE)
@@ -181,6 +182,11 @@ closeStmt
 // ============================================================================
 // TRUNCATE (TruncateStmt of gram.y), VACUUM and ANALYZE (VacuumStmt and AnalyzeStmt), fork issue #386
 // ============================================================================
+
+// CommentStmt of gram.y for what the language keeps a comment of (fork issue #852)
+commentStmt
+  : COMMENT ON kind=(TABLE | COLUMN | VIEW | INDEX) object=qualifiedName IS (sconst | NULL)
+  ;
 
 truncateStmt
   : TRUNCATE TABLE? tables+=relationExpr (COMMA tables+=relationExpr)* (identity=(RESTART | CONTINUE) IDENTITY)?

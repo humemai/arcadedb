@@ -29,6 +29,7 @@ import com.arcadedb.query.postgresql.ast.Name;
 import com.arcadedb.query.postgresql.ast.SourcePosition;
 import com.arcadedb.query.postgresql.catalog.Column;
 import com.arcadedb.query.postgresql.catalog.ColumnType;
+import com.arcadedb.query.postgresql.catalog.Comments;
 import com.arcadedb.query.postgresql.catalog.DeclaredIndexes;
 import com.arcadedb.query.postgresql.catalog.TablesSetAside;
 import com.arcadedb.query.postgresql.catalog.Identifier;
@@ -99,6 +100,8 @@ public final class CreateIndexPlan {
   /** What {@link #takeBack} undoes: the table, the name recorded on it, and the properties of the index of the engine built. */
   private DocumentType changed;
   private String       recorded;
+  /** The comment of a dropped index of the same name, which comes back with that index. */
+  private String       commentBefore;
   private String[]     built;
 
   public CreateIndexPlan(final Database database, final RelationalCatalog catalog, final CreateIndexStatement statement) {
@@ -125,6 +128,7 @@ public final class CreateIndexPlan {
       if (!schema.existsType(table) || schema.getType(table) != changed)
         return null;
       DeclaredIndexes.remove(changed, List.of(recorded));
+      Comments.setIndex(changed, recorded, commentBefore);
       if (built != null && DeclaredIndexes.of(changed).values().stream()
           .noneMatch(index -> index.engine() && index.columns().equals(List.of(built)))) {
         final TypeIndex index = treeIndexOf(changed, built);
@@ -200,6 +204,8 @@ public final class CreateIndexPlan {
     final boolean engine = vector ? vectorIndex(table, columns.get(0)) : gin ? ginIndex(columns) : treeIndex(table, columns);
     final String name = given != null ? given : freeName(table.name(), names);
     final DocumentType type = database.getSchema().getType(table.name());
+    commentBefore = Comments.ofIndex(type, name);
+    Comments.setIndex(type, name, null);
     DeclaredIndexes.add(type, name,
         new DeclaredIndexes.Index(engine ? columns.stream().map(Column::property).toList() : names, statement.unique(), engine,
             vector ? null : options(), statement.predicateText(), gin ? DeclaredIndexes.Index.GIN : null));

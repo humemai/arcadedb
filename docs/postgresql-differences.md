@@ -445,7 +445,7 @@ A view is a plain view: a stored query that reads like a table, and no copy of i
 | `ALTER TABLE`, `TRUNCATE`, `CREATE INDEX` on a view | `42809` | the same |
 | The other languages | a view is a relation | `sql`, openCypher, and the Java API do not see a view: it is no type, so `SELECT FROM paid_orders` in `sql` is an error, and a record cannot be written to it. They see the hidden type `_postgresql_views` in the schema, with no record |
 | A view that reads itself, a name that a table has | `42P16`, `42P07` | the same |
-| `ALTER VIEW`, `COMMENT ON VIEW`, `GRANT` on a view | allowed | `0A000`, except [`OWNER TO`](#alter-table), which is ignored |
+| `ALTER VIEW`, `COMMENT ON COLUMN` of a view, `GRANT` on a view | allowed | `0A000`, except [`OWNER TO`](#alter-table), which is ignored |
 | The notice of `IF EXISTS` | `NOTICE: view "v" does not exist, skipping` | no notice |
 
 ## `CREATE TYPE ... AS ENUM`
@@ -598,7 +598,7 @@ The tables of a run of inner joins (a comma list, `INNER JOIN`, `CROSS JOIN`) ar
 | The value | an OID that prints as the name | the name as PostgreSQL prints it, and the type of the result column is `text`: the language has no OIDs, so `::oid` of it and a `regclass` of a number are `0A000` |
 | `'x'::name`, `'int4'::regtype` | `name` cut to 63 bytes; `regtype` an OID that prints as the type name | `name` is cut to 63 bytes at a character boundary, and `regtype` is the name that `format_type` writes (`integer`, `character varying`); both are the text value with the type name `name` or `regtype` (OIDs 19 and 2206 on the wire), an unknown type name is `42704`, and a value of another type is `42846` (`name`) or `0A000` (`regtype`). A column declared `name`, `regtype` or `regclass` is still refused (fork issue [#560](https://github.com/humemai/arcadedb/issues/560)) |
 | A relation of PostgreSQL's catalog (`pg_class`, `information_schema.tables`) | found | `0A000` in a statement of the language. A query that reads the catalog (`FROM pg_class`) finds it |
-| `obj_description('users'::regclass)` | the comment | `0A000`: `COMMENT ON` is refused, so there is no comment to read |
+| `obj_description('users'::regclass)` | the comment | the comment that `COMMENT ON` gave (`CommentTest`, fork issue [#852](https://github.com/humemai/arcadedb/issues/852)) |
 
 ## Sizes and comments
 
@@ -608,6 +608,7 @@ The tables of a run of inner joins (a comma list, `INNER JOIN`, `CROSS JOIN`) ar
 | `pg_indexes_size`, `pg_relation_size('an_index')` | the pages of the indexes | the files of the indexes |
 | `pg_database_size(name)` | any database | the files of the database of the session; any other name is `3D000` |
 | `pg_size_pretty(5)` | `42725`, not unique | the same; cast it: `5::bigint` |
+| `COMMENT ON` | every kind of object | a table, a column, a view, and an index that `CREATE INDEX` named; `0A000` for any other |
 
 Tests: `RelationSizeTest` and `PostgreSQLCommentAndSizeTest` (fork issue [#852](https://github.com/humemai/arcadedb/issues/852)).
 

@@ -3685,6 +3685,22 @@ public final class ExpressionCompiler {
       return setSubscript(call, args);
     case "pg_relation_size", "pg_table_size", "pg_indexes_size", "pg_total_relation_size", "pg_database_size", "pg_size_pretty":
       return sizeFunction(name, args);
+    case "obj_description", "col_description": {
+      // the comment on a relation, or on the column with a number (fork issue #852)
+      final boolean column = name.startsWith("col");
+      final RelationalCatalog catalog = scope.catalog();
+      if (catalog == null || catalog.database() == null || args.length != 2 && (column || args.length != 1)
+          || !"regclass".equals(args[0].typeName()))
+        throw PostgreSQLEvaluationException.noFunction(name, args);
+      final Evaluable second = args.length == 1 ? new Evaluable.Constant(text, "pg_class")
+          : require(args[1], column ? int4 : text, name, args);
+      return new Evaluable.Node(text, row -> {
+        final Object relation = args[0].eval(row);
+        final Object of = second.eval(row);
+        return relation == null || of == null || !column && !"pg_class".equals(of) ? null
+            : RegClass.comment(catalog, (String) relation, column ? ((Number) of).intValue() : null);
+      });
+    }
     case "initcap": {
       final Evaluable[] a = arguments(name, args, text);
       return strictCall(text, a, v -> Text.initcap((String) v[0]));

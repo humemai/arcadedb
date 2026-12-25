@@ -22,6 +22,7 @@ import com.arcadedb.query.postgresql.PostgreSQLUndefinedSchemaException;
 import com.arcadedb.query.postgresql.PostgreSQLUndefinedTableException;
 import com.arcadedb.query.postgresql.SessionSettings;
 import com.arcadedb.query.postgresql.catalog.Column;
+import com.arcadedb.query.postgresql.catalog.Comments;
 import com.arcadedb.query.postgresql.catalog.DeclaredIndexes;
 import com.arcadedb.query.postgresql.catalog.Identifier;
 import com.arcadedb.query.postgresql.catalog.RelationSizes;
@@ -100,6 +101,32 @@ public final class RegClass {
         name.append(name.isEmpty() ? "" : ".").append(part.text());
       throw new PostgreSQLUndefinedTableException(name.toString());
     }
+    return null;
+  }
+
+  /**
+   * The comment on the relation that {@code written} names, or on its column with that number (fork issue #852), {@code null} for none.
+   *
+   * @param column the number of the column from 1, {@code null} for the relation itself
+   */
+  static String comment(final RelationalCatalog catalog, final String written, final Integer column) {
+    final String printed = lookup(catalog, written, true);
+    for (final Table table : catalog.tables()) {
+      if (printed(table.name()).equals(printed)) {
+        if (column == null)
+          return Comments.ofTable(table.documentType());
+        final List<Column> columns = table.listedColumns();
+        return column < 1 || column > columns.size() ? null : Comments.ofColumn(table, columns.get(column - 1));
+      }
+      if (column == null)
+        for (final String index : DeclaredIndexes.of(table.documentType()).keySet())
+          if (printed(index).equals(printed))
+            return Comments.ofIndex(table.documentType(), index);
+    }
+    if (column == null)
+      for (final Views view : Views.all(catalog.database()))
+        if (printed(view.name()).equals(printed))
+          return Comments.ofView(catalog.database(), view.name());
     return null;
   }
 

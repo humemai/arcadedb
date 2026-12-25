@@ -28,6 +28,7 @@ import com.arcadedb.query.postgresql.ast.Name;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.catalog.Sequences;
 import com.arcadedb.query.postgresql.catalog.EnumTypes;
+import com.arcadedb.query.postgresql.catalog.Comments;
 import com.arcadedb.query.postgresql.catalog.Views;
 import com.arcadedb.query.postgresql.eval.Parameters;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
@@ -53,6 +54,8 @@ public final class CreateViewPlan {
   private final CreateViewStatement statement;
   /** the definition that this statement replaced, {@code null} when it made a new view */
   private       Views               replaced;
+  /** the comment of a dropped view of the same name, which comes back with that view */
+  private       String              commentBefore;
   /** the view that this statement made or replaced */
   private       Views               made;
 
@@ -60,6 +63,16 @@ public final class CreateViewPlan {
     this.database = database;
     this.catalog = catalog;
     this.statement = statement;
+  }
+
+  /** Takes back the view, for a transaction that is rolled back. */
+  public void takeBack() {
+    if (replaced != null)
+      Views.put(database, replaced);
+    else {
+      Views.remove(database, made.name());
+      Comments.setView(database, made.name(), commentBefore);
+    }
   }
 
   /** The view that the statement made, {@code null} before it ran. */
@@ -149,6 +162,10 @@ public final class CreateViewPlan {
     replaced = before;
     made = new Views(name, statement.queryText(), names, types, read);
     Views.put(database, made);
+    if (before == null) {
+      commentBefore = Comments.ofView(database, name);
+      Comments.setView(database, name, null);
+    }
     return new PostgreSQLResultSet(List.of(), new PostgreSQLResultSet.Plan(List.of("CREATE VIEW " + name))).rowless()
         .withAffectedRows(0);
   }

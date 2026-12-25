@@ -437,6 +437,9 @@ final class PostgresLanguageAnswer {
     // fork issue #386
     if (words.startsWith("TRUNCATE"))
       return "TRUNCATE TABLE";
+    // fork issue #852
+    if (words.startsWith("COMMENT "))
+      return "COMMENT";
     // fork issue #392
     if (words.startsWith("DECLARE "))
       return "DECLARE CURSOR";
