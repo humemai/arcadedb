@@ -43,6 +43,7 @@ import com.arcadedb.index.ConsistentKeyLookup;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.TypeIndex;
+import com.arcadedb.query.postgresql.StatementGuard;
 import com.arcadedb.query.postgresql.catalog.Column;
 import com.arcadedb.query.postgresql.catalog.EndKey;
 import com.arcadedb.query.postgresql.catalog.Table;
@@ -836,17 +837,22 @@ public final class TableSource implements RelationSource {
     if (state == null || (before & 1) != 0 || pages.getPublicationSequence() != before)
       return null;
     final List<Identifiable> found = new ArrayList<>();
-    for (final Object[] indexKeys : keys)
+    for (final Object[] indexKeys : keys) {
+      StatementGuard.current().tick();
       found.addAll(entries(whole ? index.getForQuery(indexKeys) : index.prefixForQuery(indexKeys)));
+    }
     return Arrays.equals(state, index.getReadState()) ? found : null;
   }
 
   /** The entries of a cursor, which is read to its end and closed: the index counts an open cursor as a reader of its pages. */
   private static List<Identifiable> entries(final IndexCursor cursor) {
     final List<Identifiable> found = new ArrayList<>();
+    final StatementGuard guard = StatementGuard.current();
     try (cursor) {
-      while (cursor.hasNext())
+      while (cursor.hasNext()) {
+        guard.tick();
         found.add(cursor.next());
+      }
     }
     return found;
   }
@@ -1028,9 +1034,8 @@ public final class TableSource implements RelationSource {
         records = found == null ? typeRecords() : recordsOf(found, false);
       }
     }
-    if (records == null)
-      records = readRecords();
-    final Iterator<Document> read = records;
+    // readRecords() has the guard of the statement already
+    final Iterator<Document> read = records == null ? readRecords() : StatementGuard.over(records);
     if (scanFilter != null || partners != null)
       return RowSteps.over(filtered(read, partners), left);
     return RowSteps.over(new Iterator<>() {
@@ -1332,6 +1337,7 @@ public final class TableSource implements RelationSource {
   private BasicCommandContext newContext() {
     final BasicCommandContext context = new BasicCommandContext();
     context.setDatabase((DatabaseInternal) database);
+    StatementGuard.current().limit(context);
     return context;
   }
 
@@ -1480,7 +1486,9 @@ public final class TableSource implements RelationSource {
     final ParallelRecordScan scan = planParallelScan(found, context, deadline, partners, null, null);
     if (scan == null)
       return false;
+    final StatementGuard guard = StatementGuard.current();
     final Runnable check = () -> {
+      guard.check();
       if (deadline > 0 && System.currentTimeMillis() > deadline)
         throw new TimeoutException("Timeout on iteration");
       if (Thread.currentThread().isInterrupted())
@@ -1728,14 +1736,11 @@ public final class TableSource implements RelationSource {
   }
 
   private Iterator<Document> records(final boolean kept) {
-    switch (access) {
-    case ID:
-      return readById();
-    case INDEX:
-      return readByIndex(kept);
-    default:
-      return scan(kept);
-    }
+    return StatementGuard.over(switch (access) {
+      case ID -> readById();
+      case INDEX -> readByIndex(kept);
+      default -> scan(kept);
+    });
   }
 
   // ---- reading ----

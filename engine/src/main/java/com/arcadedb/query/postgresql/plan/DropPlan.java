@@ -25,6 +25,7 @@ import com.arcadedb.exception.SchemaException;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
+import com.arcadedb.query.postgresql.StatementGuard;
 import com.arcadedb.query.postgresql.ast.DropStatement;
 import com.arcadedb.query.postgresql.ast.Name;
 import com.arcadedb.query.postgresql.catalog.DeclaredIndexes;
@@ -204,10 +205,13 @@ public final class DropPlan {
       throw WriteErrors.translate(e, database);
     } finally {
       if (!done)
-        while (!undo.isEmpty())
-          undo.pop().run();
+        StatementGuard.unstopped(() -> {
+          while (!undo.isEmpty())
+            undo.pop().run();
+        });
     }
-    Sequences.drop(database, counters);
+    // the tables are gone, so nothing may stop what is left
+    StatementGuard.unstopped(() -> Sequences.drop(database, counters));
     return answer("DROP TABLE " + String.join(", ", dropped.keySet()));
   }
 
@@ -226,7 +230,7 @@ public final class DropPlan {
       for (final Map.Entry<String, DocumentType> each : dropped.entrySet())
         setAside.put(TablesSetAside.setAside(database, each.getValue()), each.getKey());
     } catch (final RuntimeException e) {
-      setAside.forEach((hidden, name) -> TablesSetAside.putBack(database, hidden, name));
+      StatementGuard.unstopped(() -> setAside.forEach((hidden, name) -> TablesSetAside.putBack(database, hidden, name)));
       setAside.clear();
       throw WriteErrors.translate(e, database);
     }
@@ -304,11 +308,11 @@ public final class DropPlan {
   private void deleteRows(final Iterable<DocumentType> types) {
     for (final DocumentType type : types)
       if (type instanceof EdgeType)
-        for (final Iterator<Record> records = database.iterateType(type.getName(), false); records.hasNext(); )
+        for (final Iterator<Record> records = StatementGuard.over(database.iterateType(type.getName(), false)); records.hasNext(); )
           database.deleteRecord(records.next().asDocument(true));
     for (final DocumentType type : types)
       if (!(type instanceof EdgeType))
-        for (final Iterator<Record> records = database.iterateType(type.getName(), false); records.hasNext(); ) {
+        for (final Iterator<Record> records = StatementGuard.over(database.iterateType(type.getName(), false)); records.hasNext(); ) {
           final Record record = records.next();
           if (record.asDocument(true) instanceof Vertex vertex
               && vertex.getEdges(Vertex.DIRECTION.BOTH).iterator().hasNext())
@@ -503,8 +507,10 @@ public final class DropPlan {
       done = true;
     } finally {
       if (!done)
-        while (!undo.isEmpty())
-          undo.pop().run();
+        StatementGuard.unstopped(() -> {
+          while (!undo.isEmpty())
+            undo.pop().run();
+        });
     }
     return answer("DROP INDEX " + String.join(", ", found.stream().map(Found::name).toList()));
   }

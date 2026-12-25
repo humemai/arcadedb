@@ -34,6 +34,7 @@ import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.ConsistentKeyLookup;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.TypeIndex;
+import com.arcadedb.query.postgresql.StatementGuard;
 import com.arcadedb.query.postgresql.catalog.Column;
 import com.arcadedb.query.postgresql.catalog.EndKey;
 import com.arcadedb.query.postgresql.catalog.Identifier;
@@ -496,15 +497,19 @@ final class LinkKeys {
   private static void forEachLink(final Database db, final Reference reference, final Map<RID, Vertex> rows,
       final BiConsumer<Vertex, Edge> action) {
     final String[] types = typeNames(reference.links().documentType(), new ArrayList<>()).toArray(new String[0]);
+    final StatementGuard guard = StatementGuard.current();
     if (isInTheRecord(db, reference)) {
       final Vertex.DIRECTION direction = reference.end() == Column.Kind.SOURCE ? Vertex.DIRECTION.OUT : Vertex.DIRECTION.IN;
       for (final Vertex vertex : rows.values())
-        for (final Edge link : vertex.getEdges(direction, types))
+        for (final Edge link : vertex.getEdges(direction, types)) {
+          guard.tick();
           action.accept(vertex, link);
+        }
       return;
     }
     // the target end of a one-way type: read the links of the table, those without a record from the records they start at
     final BiConsumer<Edge, Map<RID, Vertex>> match = (link, targets) -> {
+      guard.tick();
       final Vertex target = targets.get(link.getIn());
       if (target != null)
         action.accept(target, link);

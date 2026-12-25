@@ -30,6 +30,7 @@ import com.arcadedb.index.TypeIndex;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
 import com.arcadedb.query.postgresql.PostgreSQLUndefinedTableException;
+import com.arcadedb.query.postgresql.StatementGuard;
 import com.arcadedb.query.postgresql.ast.AlterTableStatement;
 import com.arcadedb.query.postgresql.ast.CreateTableStatement;
 import com.arcadedb.query.postgresql.ast.Expression;
@@ -579,7 +580,9 @@ public final class AlterTablePlan {
       }
     }
 
+    final StatementGuard guard = StatementGuard.current();
     for (final Map.Entry<RID, Object[]> each : values.entrySet()) {
+      guard.tick();
       final MutableDocument changed = database.lookupByRID(each.getKey(), true).asDocument(true).modify();
       for (int i = 0; i < retyped.size(); i++)
         if (each.getValue()[i] == null)
@@ -634,7 +637,7 @@ public final class AlterTablePlan {
     for (final IndexSnapshot index : indexes.values()) {
       undo.push(() -> index.dropFrom(database.getSchema(), typeName));
       try {
-        index.create(database.getSchema(), typeName);
+        index.create(database.getSchema(), typeName, StatementGuard.current().perRecord());
       } catch (final RuntimeException e) {
         for (Throwable cause = e; cause != null; cause = cause.getCause())
           if (cause instanceof DuplicatedKeyException)
@@ -647,7 +650,7 @@ public final class AlterTablePlan {
       final DocumentType then = database.getSchema().getType(typeName);
       for (final CheckConstraint check : reading) {
         final CheckExpression compiled = CheckExpression.of(then, then, check.expression());
-        for (final Iterator<Record> records = database.iterateType(typeName, true); records.hasNext(); )
+        for (final Iterator<Record> records = StatementGuard.over(database.iterateType(typeName, true)); records.hasNext(); )
           if (compiled.isViolatedBy(records.next().asDocument(true)))
             throw new PostgreSQLEvaluationException("23514",
                 "check constraint \"" + check.name() + "\" of relation \"" + table.name() + "\" is violated by some row");
@@ -859,7 +862,7 @@ public final class AlterTablePlan {
     if (added.isEmpty() && required.isEmpty())
       return;
     database.transaction(() -> {
-      for (final Iterator<Record> records = database.iterateType(type.getName(), true); records.hasNext(); ) {
+      for (final Iterator<Record> records = StatementGuard.over(database.iterateType(type.getName(), true)); records.hasNext(); ) {
         final Document record = records.next().asDocument(true);
         for (final CreateTablePlan.Spec spec : added.values()) {
           if (record.has(spec.name))
@@ -894,6 +897,10 @@ public final class AlterTablePlan {
    * back is logged and the rest still is.
    */
   public void takeBack() {
+    StatementGuard.unstopped(this::undoAll);
+  }
+
+  private void undoAll() {
     while (!undo.isEmpty())
       try {
         undo.pop().run();
@@ -908,7 +915,7 @@ public final class AlterTablePlan {
     // a sequence of a dropped column that OWNED BY gave to another one in the same transaction stays
     for (final DocumentType type : database.getSchema().getTypes())
       replacedCounters.removeAll(Sequences.keysOf(type));
-    Sequences.drop(database, replacedCounters);
+    StatementGuard.unstopped(() -> Sequences.drop(database, replacedCounters));
     replacedCounters.clear();
   }
 
@@ -1173,7 +1180,7 @@ public final class AlterTablePlan {
     type.dropProperty(property);
     undo.push(() -> snapshot.restore(database.getSchema().getType(typeName), property));
 
-    for (final Iterator<Record> records = database.iterateType(typeName, true); records.hasNext(); ) {
+    for (final Iterator<Record> records = StatementGuard.over(database.iterateType(typeName, true)); records.hasNext(); ) {
       final Document record = records.next().asDocument(true);
       if (record.has(property)) {
         final MutableDocument changed = record.modify();
@@ -1203,7 +1210,7 @@ public final class AlterTablePlan {
       throw PostgreSQLEvaluationException.duplicateColumn(to, table.name());
     if (to.equals(from))
       throw PostgreSQLEvaluationException.duplicateColumn(to, table.name());
-    for (final Iterator<Record> records = database.iterateType(typeName, true); records.hasNext(); )
+    for (final Iterator<Record> records = StatementGuard.over(database.iterateType(typeName, true)); records.hasNext(); )
       if (records.next().asDocument(true).has(to))
         throw refused("RENAME COLUMN to " + to + ", where a record already holds a property of that name that the table does"
             + " not declare,", statement.position(),
@@ -1231,7 +1238,7 @@ public final class AlterTablePlan {
     snapshot.withoutNotNull().create(type, to);
     undo.push(() -> database.getSchema().getType(typeName).dropProperty(to));
     setNotNull(typeName, from, false);
-    for (final Iterator<Record> records = database.iterateType(typeName, true); records.hasNext(); ) {
+    for (final Iterator<Record> records = StatementGuard.over(database.iterateType(typeName, true)); records.hasNext(); ) {
       final Document record = records.next().asDocument(true);
       if (record.has(from)) {
         final MutableDocument changed = record.modify();
@@ -1264,7 +1271,7 @@ public final class AlterTablePlan {
     for (final IndexSnapshot index : indexes) {
       final IndexSnapshot next = index.renamed(from, to);
       undo.push(() -> next.dropFrom(database.getSchema(), typeName));
-      next.create(database.getSchema(), typeName);
+      next.create(database.getSchema(), typeName, StatementGuard.current().perRecord());
     }
     if (!declared.isEmpty()) {
       // the condition of a partial index follows the new name too (fork issue #380)
@@ -1670,9 +1677,13 @@ public final class AlterTablePlan {
     if (declared.values().stream().anyMatch(each -> each.engine() && each.columns().equals(key.columns()))
         || foreignKeys(database.getSchema().getType(typeName)).stream()
         .anyMatch(foreign -> Set.copyOf(foreign.columns()).equals(columns))) {
-      database.getSchema().getType(typeName).createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, properties);
-      undo.push(() -> database.getSchema()
-          .dropIndex(database.getSchema().getType(typeName).getPolymorphicIndexByProperties(properties).getName()));
+      // pushed before the index is made: a build that is stopped can leave a part of it
+      undo.push(() -> {
+        final TypeIndex made = CreateIndexPlan.treeIndexOf(database.getSchema().getType(typeName), properties);
+        if (made != null)
+          database.getSchema().dropIndex(made.getName());
+      });
+      CreateIndexPlan.treeIndex(database, typeName, false, properties);
     }
   }
 
@@ -1729,7 +1740,7 @@ public final class AlterTablePlan {
     final String typeName = type.getName();
 
     if (primary) {
-      for (final Iterator<Record> records = database.iterateType(typeName, true); records.hasNext(); ) {
+      for (final Iterator<Record> records = StatementGuard.over(database.iterateType(typeName, true)); records.hasNext(); ) {
         final Document record = records.next().asDocument(true);
         for (final String property : properties)
           if (record.get(property) == null)
@@ -1745,7 +1756,7 @@ public final class AlterTablePlan {
     uniqueIndex(type, name, properties);
     // the index refuses a committed key that is there twice, and this one that the transaction wrote
     final Set<List<Object>> seen = new HashSet<>();
-    for (final Iterator<Record> records = database.iterateType(typeName, true); records.hasNext(); ) {
+    for (final Iterator<Record> records = StatementGuard.over(database.iterateType(typeName, true)); records.hasNext(); ) {
       final Document record = records.next().asDocument(true);
       final List<Object> key = new ArrayList<>(properties.size());
       for (final String property : properties) {
@@ -1808,7 +1819,7 @@ public final class AlterTablePlan {
         database.getSchema().dropIndex(made.getName());
     });
     try {
-      type.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, true, columns);
+      CreateIndexPlan.treeIndex(database, typeName, true, columns);
     } catch (final RuntimeException e) {
       for (Throwable cause = e; cause != null; cause = cause.getCause())
         if (cause instanceof DuplicatedKeyException)
@@ -1832,7 +1843,7 @@ public final class AlterTablePlan {
         + (compiled.columnNames().size() == 1 ? "_" + compiled.columnNames().get(0) : "") + "_check");
     checks.add(new CheckConstraint(name, constraint.text()));
     setCustomValue(typeName, CheckConstraint.CUSTOM_KEY, CheckConstraint.toJson(checks));
-    for (final Iterator<Record> records = database.iterateType(typeName, true); records.hasNext(); )
+    for (final Iterator<Record> records = StatementGuard.over(database.iterateType(typeName, true)); records.hasNext(); )
       if (compiled.isViolatedBy(records.next().asDocument(true)))
         throw new PostgreSQLEvaluationException("23514",
             "check constraint \"" + name + "\" of relation \"" + table.name() + "\" is violated by some row");
@@ -1877,7 +1888,7 @@ public final class AlterTablePlan {
             && index.getPropertyNames().containsAll(key.referencedColumns()))
         .findFirst().orElseThrow();
     final String[] order = unique.getPropertyNames().toArray(new String[0]);
-    for (final Iterator<Record> records = database.iterateType(typeName, true); records.hasNext(); ) {
+    for (final Iterator<Record> records = StatementGuard.over(database.iterateType(typeName, true)); records.hasNext(); ) {
       final Document record = records.next().asDocument(true);
       final Object[] values = new Object[order.length];
       boolean complete = true;
@@ -2024,7 +2035,7 @@ public final class AlterTablePlan {
         .toList();
     try {
       database.transaction(() -> {
-        for (final Iterator<Record> records = database.iterateType(type.getName(), true); records.hasNext(); ) {
+        for (final Iterator<Record> records = StatementGuard.over(database.iterateType(type.getName(), true)); records.hasNext(); ) {
           final Document record = records.next().asDocument(true);
           for (final String property : required)
             if (!added.containsKey(property) && record.get(property) == null)

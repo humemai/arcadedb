@@ -21,6 +21,7 @@ package com.arcadedb.query.postgresql.plan;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
+import com.arcadedb.query.postgresql.StatementGuard;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.plan.join.BuildMemory;
 import com.arcadedb.query.sql.executor.Result;
@@ -215,6 +216,8 @@ final class DataModifyingWith implements QueryPlan {
         internal.getTransaction().checkForeignKeys();
       if (answer == null)
         answer = body.execute(database);
+      // the last moment to stop it: a short write may not have been asked before
+      StatementGuard.current().check();
       if (own)
         transactions.commit();
       return answer;

@@ -19,6 +19,7 @@
 package com.arcadedb.query.postgresql.plan;
 
 import com.arcadedb.database.Database;
+import com.arcadedb.query.postgresql.StatementGuard;
 import com.arcadedb.query.postgresql.ast.SetOperationStatement;
 import com.arcadedb.query.postgresql.catalog.EnumTypes;
 import com.arcadedb.query.postgresql.eval.Evaluable;
@@ -230,7 +231,7 @@ final class SetOperationPlan implements QueryPlan {
       first.finish();
       final Combination combination = combination();
       feed(right, rightTypes, false, combination::right);
-      first.read().forEachRemaining(row -> combination.left(row, sink));
+      StatementGuard.over(first.read()).forEachRemaining(row -> combination.left(row, sink));
       combination.finish(sink);
     }
   }

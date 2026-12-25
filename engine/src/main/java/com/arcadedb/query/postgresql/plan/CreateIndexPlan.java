@@ -24,6 +24,7 @@ import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
+import com.arcadedb.query.postgresql.StatementGuard;
 import com.arcadedb.query.postgresql.ast.CreateIndexStatement;
 import com.arcadedb.query.postgresql.ast.Name;
 import com.arcadedb.query.postgresql.ast.SourcePosition;
@@ -340,12 +341,12 @@ public final class CreateIndexPlan {
       return true;
     }
     try {
-      type.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, statement.unique(), properties);
+      treeIndex(database, type.getName(), statement.unique(), properties);
     } catch (final RuntimeException e) {
       // an index that could not be built over the rows is not left behind
       final TypeIndex left = treeIndexOf(type, properties);
       if (left != null)
-        database.getSchema().dropIndex(left.getName());
+        StatementGuard.unstopped(() -> database.getSchema().dropIndex(left.getName()));
       for (Throwable cause = e; cause != null; cause = cause.getCause())
         if (cause instanceof DuplicatedKeyException)
           throw new PostgreSQLEvaluationException("23505",
@@ -354,6 +355,12 @@ public final class CreateIndexPlan {
     }
     built = properties;
     return true;
+  }
+
+  /** Makes the index, which stops with the statement: whoever calls it drops what is left of one that fails. */
+  static void treeIndex(final Database database, final String typeName, final boolean unique, final String[] properties) {
+    database.getSchema().buildTypeIndex(typeName, properties).withType(Schema.INDEX_TYPE.LSM_TREE).withUnique(unique)
+        .withCallback(StatementGuard.current().perRecord()).create();
   }
 
   /** The index over the values of the properties, or {@code null}: a {@code FULL_TEXT} one holds words, and the two stand side by side. */
@@ -407,6 +414,7 @@ public final class CreateIndexPlan {
         builder.withMaxConnections((int) (2 * parameters.get("m")));
       if (parameters.containsKey("ef_construction"))
         builder.withBeamWidth(parameters.get("ef_construction").intValue());
+      builder.withCallback(StatementGuard.current().perRecord());
       builder.create();
     });
     built = new String[] { column.property() };

@@ -114,6 +114,22 @@ To make two writers wait for each other, take an advisory lock first: `SELECT pg
 | A write run again after a write conflict, whose run before released a lock | runs once | the lock stays released, also when the run again does not release it: another session may hold it by then |
 | `pg_locks` | lists the advisory locks | not listed |
 
+## Timeouts and cancel
+
+`statement_timeout` and a cancel (`Ctrl-C` in `psql`, `Statement.cancel()` in JDBC, `pg_cancel_backend`) stop a statement at the places where PostgreSQL 18 is stopped, with its errors: `57014`, `canceling statement due to statement timeout` or `canceling statement due to user request` (`PostgreSQLStatementTimeoutTest`, `StatementTimeoutTest`, fork issue [#875](https://github.com/humemai/arcadedb/issues/875)). This holds for queries, writes, `CREATE TABLE AS`, `CREATE INDEX`, `ALTER TABLE`, `TRUNCATE`, `DROP TABLE`, and a wait for an advisory lock. What the statement did is taken back, and a transaction block is aborted until its `ROLLBACK`.
+
+The setting works as in PostgreSQL with `SET`, `SET LOCAL`, `RESET`, `set_config`, and the startup option `-c statement_timeout=5s`. Each statement of a message and each `Execute` has a time of its own.
+
+| | PostgreSQL 18 | `postgresql` |
+| --- | --- | --- |
+| Over HTTP, and through the engine API (`db.command`) | (no such API) | there is no `SET`: the setting `arcadedb.command.timeout` of the database gives the time, and the message names it. Over the PostgreSQL protocol it counts too, when it is the shorter one |
+| Sending the rows to a client that reads slowly | counts | counts, but not in a simple message of several statements, nor for a portal that a `Describe` has run |
+| When the statement stops | at once in most places | after some more rows. One call of a function (a regular expression over a very long text) and a commit that has begun run to their end |
+| `Describe` of a portal | runs nothing | can run the query, in the time of one statement; the `Execute` after it has its own |
+| A value below half a millisecond, as `'400us'` | `0`, which turns the timeout off | `1ms` |
+| A unit in capital letters, as `'5 S'` | `22023` | taken |
+| A value in hexadecimal or with an exponent, as `'0x10'` or `'1e3'` | taken | `22023` |
+
 ## MERGE
 
 `MERGE` runs as PostgreSQL 18 runs it, with these differences (`PostgreSQLMergeTest`, fork issue [#391](https://github.com/humemai/arcadedb/issues/391)).

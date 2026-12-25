@@ -23,6 +23,7 @@ import com.arcadedb.database.RID;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.query.postgresql.StatementGuard;
 import com.arcadedb.query.postgresql.ast.TableReference;
 import com.arcadedb.query.postgresql.catalog.Column;
 import com.arcadedb.query.postgresql.eval.Evaluable;
@@ -446,10 +447,15 @@ public final class JoinSource implements RelationSource {
         .allMatch(key -> (leftSide ? key.left() : key.right()).isPureKey());
   }
 
+  /** One row can have very many partners: after so many of them, a power of two less one, the guard of the statement is asked. */
+  private static final int CHECKED = 255;
+
   /** Looks up a row in the hash table of the other side, which nobody changes any more. */
   private final class Probe extends RowSteps {
     private final RowsByKey table;
     private final boolean   probesLeft;
+    /** Of the thread of the statement, which makes the step: a worker has none of its own. */
+    private final StatementGuard guard = StatementGuard.current();
 
     /** @param probesLeft whether the rows that are looked up are those of the left side */
     private Probe(final RowsByKey table, final boolean probesLeft, final RowSteps next) {
@@ -464,7 +470,10 @@ public final class JoinSource implements RelationSource {
       final Object key = keyOf(row, probesLeft);
       final List<Object[]> bucket = key == null ? null : table.get(key);
       if (bucket != null)
-        for (final Object[] other : bucket) {
+        for (int i = 0; i < bucket.size(); i++) {
+          if ((i & CHECKED) == CHECKED)
+            guard.check();
+          final Object[] other = bucket.get(i);
           final Object[] joined = probesLeft ? concat(row, other) : concat(other, row);
           if (accepts(joined)) {
             matched = true;
@@ -521,6 +530,7 @@ public final class JoinSource implements RelationSource {
     final boolean keepsRight = type == TableReference.JoinType.RIGHT || type == TableReference.JoinType.FULL;
     final boolean keepsLeft = type == TableReference.JoinType.LEFT || type == TableReference.JoinType.FULL;
     final boolean[] matchedRight = new boolean[keepsRight ? rows.size() : 0];
+    final StatementGuard guard = StatementGuard.current();
     return new Expanding() {
       private boolean flushed;
 
@@ -539,6 +549,7 @@ public final class JoinSource implements RelationSource {
         final Object[] l = outer.next();
         boolean matched = false;
         for (int i = 0; i < rows.size(); i++) {
+          guard.tick();
           final Object[] row = concat(l, rows.get(i));
           if (accepts(row)) {
             out.add(row);
@@ -635,6 +646,8 @@ public final class JoinSource implements RelationSource {
     private final List<Tracked>              all;
     /** By the number of a row of the build side. Threads only ever set a flag, and the one that reads them does it when they are done. */
     private final boolean[]                  matched;
+    /** As that of {@link Probe}. */
+    private final StatementGuard             guard = StatementGuard.current();
 
     private TrackingProbe(final Map<Object, List<Tracked>> table, final List<Tracked> all, final RowSteps next) {
       super(next);
@@ -649,7 +662,10 @@ public final class JoinSource implements RelationSource {
       final Object key = keyOf(row, !buildLeft);
       final List<Tracked> bucket = key == null ? null : table.get(key);
       if (bucket != null)
-        for (final Tracked other : bucket) {
+        for (int i = 0; i < bucket.size(); i++) {
+          if ((i & CHECKED) == CHECKED)
+            guard.check();
+          final Tracked other = bucket.get(i);
           final Object[] joined = buildLeft ? concat(other.row, row) : concat(row, other.row);
           if (accepts(joined)) {
             matched[other.number] = true;
@@ -741,6 +757,7 @@ public final class JoinSource implements RelationSource {
    */
   private Iterator<Object[]> traverse(final List<JoinKeys> wanted) {
     final Traversal walk = traversal;
+    final StatementGuard guard = StatementGuard.current();
     final Key lookupKey = keys.get(walk.key());
     final Iterator<Object[]> outer = left.open(wantedOf(wanted, true));
     return new Expanding() {
@@ -757,6 +774,7 @@ public final class JoinSource implements RelationSource {
         if (vertex != null) {
           final Iterator<Edge> edges = vertex.getEdges(walk.direction(), walk.edgeTypes()).iterator();
           while (edges.hasNext()) {
+            guard.tick();
             final Edge edge = edges.next();
             edgesRead.incrementAndGet();
             final Object[] r = edgeRow(walk, edge, vertex);

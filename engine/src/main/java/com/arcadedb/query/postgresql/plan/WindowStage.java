@@ -19,6 +19,7 @@
 package com.arcadedb.query.postgresql.plan;
 
 import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
+import com.arcadedb.query.postgresql.StatementGuard;
 import com.arcadedb.query.postgresql.ast.Expression;
 import com.arcadedb.query.postgresql.ast.SortItem;
 import com.arcadedb.query.postgresql.eval.Casts;
@@ -543,7 +544,7 @@ final class WindowStage {
       if (input.inMemory() != null)
         return apply(input.inMemory(), offsets).iterator();
 
-      out = computed(windows.getFirst(), input.read(), offsets, limits);
+      out = computed(windows.getFirst(), StatementGuard.over(input.read()), offsets, limits);
     }
     for (final SortedWindow window : windows.subList(1, windows.size()))
       out = computed(window, out, offsets, limits);
@@ -992,8 +993,8 @@ final class WindowStage {
     final List<Partition> sorted = new ArrayList<>(partitions.values());
     if (first.orderKeys().length > 0)
       for (final Partition partition : sorted)
-        partition.members().sort((a, b) -> compareOrder(first, orderValues[a], orderValues[b]));
-    sorted.sort((a, b) -> {
+        partition.members().sort(StatementGuard.over((a, b) -> compareOrder(first, orderValues[a], orderValues[b])));
+    sorted.sort(StatementGuard.over((a, b) -> {
       int order = window.comparePartitionKeys(a.key(), b.key(), 0);
       if (order == 0)
         order = Integer.compare(a.hash(), b.hash());
@@ -1001,7 +1002,7 @@ final class WindowStage {
       if (order == 0)
         order = compareOrder(first, orderValues[a.firstRow()], orderValues[b.firstRow()]);
       return order != 0 ? order : Integer.compare(a.firstRow(), b.firstRow());
-    });
+    }));
     final List<Object[]> out = new ArrayList<>(n);
     for (final Partition partition : sorted) {
       final Integer[] rows = partition.members().toArray(new Integer[0]);
@@ -1029,6 +1030,7 @@ final class WindowStage {
   private static void computePartition(final Call call, final Offsets offsets, final Integer[] rows, final Object[][] orderValues,
       final List<Object[]> input, final List<Object[]> out, final int slot) {
     final int m = rows.length;
+    final StatementGuard guard = StatementGuard.current();
 
     // the peer groups: the first and the last position of the group of each position, and the number of the group
     final int[] first = new int[m];
@@ -1134,23 +1136,29 @@ final class WindowStage {
           if (wanted <= 0)
             throw new PostgreSQLEvaluationException("22016", "argument of nth_value must be greater than zero");
           long seen = 0;
-          for (int q = range[0]; q <= range[1]; q++)
+          for (int q = range[0]; q <= range[1]; q++) {
+            guard.tick();
             if (!excluded(frame, p, q, first, last) && ++seen == wanted) {
               value = call.argument().eval(input.get(rows[q]));
               break;
             }
+          }
         } else if (call.name().equals("first_value")) {
-          for (int q = range[0]; q <= range[1]; q++)
+          for (int q = range[0]; q <= range[1]; q++) {
+            guard.tick();
             if (!excluded(frame, p, q, first, last)) {
               value = call.argument().eval(input.get(rows[q]));
               break;
             }
+          }
         } else
-          for (int q = range[1]; q >= range[0]; q--)
+          for (int q = range[1]; q >= range[0]; q--) {
+            guard.tick();
             if (!excluded(frame, p, q, first, last)) {
               value = call.argument().eval(input.get(rows[q]));
               break;
             }
+          }
         out.get(rows[p])[slot] = value;
       }
       break;
@@ -1162,8 +1170,10 @@ final class WindowStage {
         int p = 0;
         while (p < m) {
           final int end = frameEnd[p];
-          for (int q = p; q <= end; q++)
+          for (int q = p; q <= end; q++) {
+            guard.tick();
             accumulator.addRow(call.aggregate(), input.get(rows[q]), null);
+          }
           final Object result = accumulator.result();
           for (int q = p; q <= end; q++)
             out.get(rows[q])[slot] = result;
@@ -1174,9 +1184,11 @@ final class WindowStage {
         for (int p = 0; p < m; p++) {
           final int[] range = frameOf(frame, offsets, p, m, first, last, group, bounds, keys);
           final SelectPlan.Accumulator accumulator = SelectPlan.Accumulator.create(call.aggregate(), null);
-          for (int q = range[0]; q <= range[1]; q++)
+          for (int q = range[0]; q <= range[1]; q++) {
+            guard.tick();
             if (!excluded(frame, p, q, first, last))
               accumulator.addRow(call.aggregate(), input.get(rows[q]), null);
+          }
           out.get(rows[p])[slot] = accumulator.result();
         }
       break;

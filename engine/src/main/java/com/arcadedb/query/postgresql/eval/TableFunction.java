@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.postgresql.eval;
 
+import com.arcadedb.query.postgresql.StatementGuard;
 import com.arcadedb.query.postgresql.ast.Expression;
 
 import java.math.BigDecimal;
@@ -74,7 +75,7 @@ public final class TableFunction {
 
   /** The rows for one row of what the arguments read; a {@code NULL} argument gives no row. */
   public Iterator<Object[]> rows(final Object[] input) {
-    return rows.of(input);
+    return StatementGuard.over(rows.of(input));
   }
 
   /** The name of a call that is unqualified or in {@code pg_catalog}, in lower case, {@code null} for any other. */

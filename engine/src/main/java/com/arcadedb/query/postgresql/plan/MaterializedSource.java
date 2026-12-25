@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.postgresql.plan;
 
+import com.arcadedb.query.postgresql.StatementGuard;
 import com.arcadedb.query.postgresql.eval.TemporaryFiles;
 import com.arcadedb.query.postgresql.plan.join.BuildMemory;
 import com.arcadedb.query.postgresql.plan.join.RowSize;
@@ -113,7 +114,7 @@ final class MaterializedSource implements RelationSource {
     /** The rows from the first one, for a reference in {@code FROM}; the query runs on the first call. */
     synchronized Iterator<Object[]> read() {
       if (rows != null || !plan.streams())
-        return rows().iterator();
+        return StatementGuard.over(rows().iterator());
       if (store == null) {
         final RowStore made = new RowStore(files, new BuildMemory(capBytes, holder, "the rows go to temporary files only when "
             + "arcadedb.postgresql.temporaryFileLimit is not 0, the data is not encrypted, and the file can keep the values of "
@@ -123,7 +124,7 @@ final class MaterializedSource implements RelationSource {
         made.finish();
         store = made;
       }
-      return store.read();
+      return StatementGuard.over(store.read());
     }
   }
 

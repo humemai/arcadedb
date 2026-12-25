@@ -20,6 +20,7 @@ package com.arcadedb.query.postgresql.plan;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.query.postgresql.StatementGuard;
 
 import java.util.List;
 
@@ -79,6 +80,8 @@ public final class WritePlan {
       // as PostgreSQL does at the end of a statement: the referential actions, and the foreign keys checked (fork issue #228)
       if (database instanceof DatabaseInternal internal)
         internal.getTransaction().checkForeignKeys();
+      // the last moment to stop it: a short write may not have been asked before
+      StatementGuard.current().check();
       if (own)
         transactions.commit();
       return result;

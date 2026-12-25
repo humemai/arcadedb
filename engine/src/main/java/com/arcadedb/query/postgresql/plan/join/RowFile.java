@@ -21,6 +21,7 @@ package com.arcadedb.query.postgresql.plan.join;
 import com.arcadedb.database.BasicDatabase;
 import com.arcadedb.database.DatabaseRID;
 import com.arcadedb.database.RID;
+import com.arcadedb.query.postgresql.StatementGuard;
 import com.arcadedb.query.postgresql.eval.EnumValue;
 import com.arcadedb.query.postgresql.eval.Json;
 import com.arcadedb.query.postgresql.eval.Jsonb;
@@ -198,12 +199,12 @@ public final class RowFile implements AutoCloseable {
 
   /** The rows, once, in the order they were written. The file is closed when the last one is read. */
   public Iterator<Object[]> read() {
-    return read(true);
+    return StatementGuard.over(read(true));
   }
 
   /**
    * The rows from the first one, in the order they were written. Each call reads on its own, also while another is read, when
-   * none closes the file.
+   * none closes the file. The time of the statement does not end it: the rows of an answer are read after their statement.
    *
    * @param closing whether the file is closed when the last row is read
    */

@@ -26,6 +26,7 @@ import com.arcadedb.query.postgresql.PostgreSQLAmbiguousIdentifierException;
 import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
 import com.arcadedb.query.postgresql.PostgreSQLUndefinedColumnException;
 import com.arcadedb.query.postgresql.PostgreSQLUndefinedTableException;
+import com.arcadedb.query.postgresql.StatementGuard;
 import com.arcadedb.query.postgresql.ast.CreateTableStatement;
 import com.arcadedb.query.postgresql.ast.Expression;
 import com.arcadedb.query.postgresql.ast.Name;
@@ -474,7 +475,7 @@ public final class CreateTablePlan {
           .findFirst().orElseThrow(() -> noUniqueKey(key.referencedType())).getPropertyNames();
       final List<String> properties = key.columnsInKeyOrder(keyOrder);
       if (type.getAllIndexes(false).stream().noneMatch(index -> index.getPropertyNames().equals(properties)))
-        type.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, properties.toArray(new String[0]));
+        CreateIndexPlan.treeIndex(database, type.getName(), false, properties.toArray(new String[0]));
     }
     final Object declared = type.getCustomValue(com.arcadedb.schema.ForeignKey.CUSTOM_KEY);
     final List<com.arcadedb.schema.ForeignKey> all = new ArrayList<>(
@@ -1344,10 +1345,11 @@ public final class CreateTablePlan {
       created = type;
     } finally {
       // the schema is not transactional: a table that could not be made whole is taken back
-      if (!made) {
-        schema.dropType(table);
-        Sequences.drop(database, counters);
-      }
+      if (!made)
+        StatementGuard.unstopped(() -> {
+          schema.dropType(table);
+          Sequences.drop(database, counters);
+        });
     }
   }
 
