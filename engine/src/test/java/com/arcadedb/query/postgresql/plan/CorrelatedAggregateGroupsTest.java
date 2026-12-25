@@ -396,22 +396,146 @@ class CorrelatedAggregateGroupsTest extends TestHelper {
     watch.assertGaveUpWithin(60_000, "a pass over the tables from the product of the two");
   }
 
-  @Test
-  void aTableThatIsReadByWalkingVerticesKeepsOneRunForEachKey() {
-    for (final String command : new String[] { "CREATE VERTEX TYPE lp", "CREATE PROPERTY lp.num INTEGER",
-        "CREATE INDEX ON lp (num) UNIQUE", "CREATE VERTEX TYPE lc", "CREATE EDGE TYPE lknows LIGHTWEIGHT",
-        "ALTER TYPE lknows CUSTOM source_table = 'lp'", "ALTER TYPE lknows CUSTOM target_table = 'lc'" })
+  /** 2,000 vertices of {@code people}, each with one edge of {@code edge} to a vertex of its own, and the keys 1 to 20 in {@code q}. */
+  private void graph(final String edge) {
+    for (final String command : new String[] { "CREATE VERTEX TYPE people", "CREATE PROPERTY people.num INTEGER", "CREATE PROPERTY people.town INTEGER",
+        "CREATE INDEX ON people (num) UNIQUE", "CREATE VERTEX TYPE cities", "CREATE PROPERTY cities.num INTEGER",
+        "CREATE INDEX ON cities (num) UNIQUE", "CREATE EDGE TYPE " + edge, "ALTER TYPE knows CUSTOM source_table = 'people'",
+        "ALTER TYPE knows CUSTOM target_table = 'cities'" })
       database.command("sql", command);
     database.transaction(() -> {
       for (int i = 0; i < 2000; i++)
-        database.newVertex("lp").set("num", i).save().newEdge("lknows", database.newVertex("lc").save());
+        database.newVertex("people").set("num", i, "town", i % 100).save().newEdge("knows", database.newVertex("cities").set("num", i).save());
     });
     database.command("postgresql", "CREATE TABLE q (id integer)");
     database.transaction(() -> rows("INSERT INTO q SELECT g FROM generate_series(1, 20) g"));
-    final String sql = "SELECT q.id, (SELECT count(*) FROM lp v JOIN lknows e ON e.source_id = v.rid WHERE v.num = q.id) FROM q";
-    assertThat(rows(sql)).hasSize(20).allMatch(row -> row.endsWith("|1"));
-    // each run for a key walks the edges itself, until fork issue #726; the groups would walk them once, past what the count of the tables says
+  }
+
+  /** The join that starts at the person with the given number, so it has one row. */
+  private static String fromThePerson(final String number) {
+    return "SELECT count(*) FROM people v JOIN knows e ON e.source_id = v.rid WHERE v.num = " + number;
+  }
+
+  /**
+   * The column of the outer row is a constant of the subquery, so the join starts at its vertex as it does with a literal (fork
+   * issue #726) and does not read all 2,000 vertices for each of the 20 keys.
+   */
+  private void assertEachKeyStartsAtItsVertex() {
+    final List<String> ones = new ArrayList<>();
+    for (int i = 1; i <= 20; i++)
+      ones.add(i + "|1");
+    final long oneKey = recordsRead(fromThePerson("5"));
+    assertThat(oneKey).isLessThan(10L);
+    for (final String number : new String[] { "q.id", "q.id + 1" }) {
+      final String sql = "SELECT q.id, (" + fromThePerson(number) + ") FROM q";
+      assertThat(rows(sql)).containsExactlyInAnyOrderElementsOf(ones);
+      assertThat(recordsRead(sql)).isLessThan(20 * (oneKey + 2));
+    }
+    final String lateral = "SELECT q.id, s.n FROM q, LATERAL (" + fromThePerson("q.id") + ") AS s(n)";
+    assertThat(rows(lateral)).containsExactlyInAnyOrderElementsOf(ones);
+    assertThat(recordsRead(lateral)).isLessThan(20 * (oneKey + 2));
+    // a list is not looked up in the index, with literals neither, so the people are read for each key, but only one of them is walked
+    final String list = "SELECT q.id, (SELECT count(*) FROM people v JOIN knows e ON e.source_id = v.rid WHERE v.num IN (q.id)) FROM q";
+    assertThat(rows(list)).containsExactlyInAnyOrderElementsOf(ones);
+    assertThat(recordsRead(list)).isLessThan(20 * 2_500L);
+    // on to the far end of the edge
+    final String far = "SELECT q.id, (SELECT sum(c.num) FROM people v JOIN knows e ON e.source_id = v.rid JOIN cities c ON "
+        + "c.rid = e.target_id WHERE v.num = q.id) FROM q";
+    assertThat(rows(far)).contains("1|1", "20|20").hasSize(20);
+    assertThat(recordsRead(far)).isLessThan(200L);
+  }
+
+  @Test
+  void aSubqueryOverLightweightEdgesStartsAtTheVertexOfTheOuterRow() {
+    graph("knows LIGHTWEIGHT");
+    assertEachKeyStartsAtItsVertex();
+    // a lightweight edge is walked from its source only: from the other end the vertices of the source are walked, as with a literal
+    assertThat(rows("SELECT q.id, (SELECT count(*) FROM cities c JOIN knows e ON e.target_id = c.rid WHERE c.num = q.id) FROM q"))
+        .hasSize(20).allMatch(row -> row.endsWith("|1"));
+  }
+
+  @Test
+  void aSubqueryOverEdgeRecordsStartsAtTheVertexOfTheOuterRow() {
+    graph("knows");
+    assertEachKeyStartsAtItsVertex();
+    final String in = "SELECT q.id, (SELECT count(*) FROM cities c JOIN knows e ON e.target_id = c.rid WHERE c.num = q.id) FROM q";
+    assertThat(rows(in)).hasSize(20).allMatch(row -> row.endsWith("|1"));
+    assertThat(recordsRead(in)).isLessThan(200L);
+  }
+
+  /**
+   * The order of the run is chosen by the count of the lookup, as with no walk, and not left as written, which would pair the person
+   * with all cities before it comes to an edge.
+   */
+  @Test
+  void theOuterRowDoesNotFreezeTheWrittenOrderOfARun() {
+    graph("knows LIGHTWEIGHT");
+    assertEachKeyWalksFromItsPerson("people v, cities c, knows e");
+  }
+
+  /** Edge records are counted, so the run also leaves the person when it is written last. */
+  @Test
+  void theOuterRowStartsARunAtTheTableWrittenLast() {
+    graph("knows");
+    assertEachKeyWalksFromItsPerson("cities c, knows e, people v");
+  }
+
+  private void assertEachKeyWalksFromItsPerson(final String from) {
+    final String sql = "SELECT q.id, (SELECT sum(c.num) FROM " + from + " WHERE e.source_id = v.rid AND c.rid = e.target_id AND "
+        + "v.num = q.id) FROM q";
+    assertThat(rows(sql)).contains("1|1", "20|20").hasSize(20);
+    assertThat(recordsRead(sql)).isLessThan(200L);
+  }
+
+  /** The customer of the outer row has one record, as the only row of the settings does: the count of its lookup makes it a start. */
+  @Test
+  void theCountOfAKeyOfTheOuterRowStillMakesItsTableAStart() {
+    for (final String statement : new String[] { "CREATE TABLE settings (id integer PRIMARY KEY, v integer)",
+        "CREATE TABLE customers (id integer PRIMARY KEY, name text)",
+        "CREATE TABLE orders (id integer PRIMARY KEY, sid integer, cid integer)", "CREATE INDEX ON orders (cid)",
+        "CREATE TABLE q (cid integer)" })
+      database.command("postgresql", statement);
+    database.transaction(() -> {
+      rows("INSERT INTO settings VALUES (1, 1)");
+      rows("INSERT INTO customers SELECT g, 'c' FROM generate_series(1, 500) g");
+      rows("INSERT INTO orders SELECT g, 1, g % 500 + 1 FROM generate_series(1, 5000) g");
+      rows("INSERT INTO q SELECT g FROM generate_series(1, 20) g");
+    });
+    final String sql = "SELECT q.cid, (SELECT count(*) FROM settings s, orders o, customers c WHERE o.sid = s.id AND o.cid = c.id "
+        + "AND c.id = q.cid) FROM q";
+    assertThat(rows(sql)).contains("1|10", "20|10").hasSize(20);
+    assertThat(recordsRead(sql)).isLessThan(1_000L);
+  }
+
+  /** A column that is no key binds no start: each key walks the edges itself, and the groups would not walk them once for all. */
+  @Test
+  void aTableThatIsReadByWalkingVerticesKeepsOneRunForEachKey() {
+    graph("knows LIGHTWEIGHT");
+    final String sql = "SELECT q.id, (SELECT count(*) FROM people v JOIN knows e ON e.source_id = v.rid WHERE v.town = q.id) FROM q";
+    assertThat(rows(sql)).hasSize(20).allMatch(row -> row.endsWith("|20"));
     assertThat(recordsRead(sql)).isGreaterThanOrEqualTo(20 * 2_000L);
+  }
+
+  @Test
+  void anOuterValueWithNoVertexReadsNothingOfTheEdges() {
+    graph("knows LIGHTWEIGHT");
+    database.command("postgresql", "CREATE TABLE r (id integer)");
+    database.transaction(() -> rows("INSERT INTO r VALUES (NULL), (99999), (-1)"));
+    final String sql = "SELECT r.id, (" + fromThePerson("r.id") + ") FROM r";
+    assertThat(rows(sql)).containsExactlyInAnyOrder("null|0", "99999|0", "-1|0");
+    assertThat(recordsRead(sql)).isLessThan(20L);
+  }
+
+  /** The value is compared in the common type of the two, as a literal of its type is. */
+  @Test
+  void anOuterValueOfAnotherType() {
+    graph("knows LIGHTWEIGHT");
+    database.command("postgresql", "CREATE TABLE r (b bigint, n numeric, t text)");
+    database.transaction(() -> rows("INSERT INTO r VALUES (5, 5.0, '5'), (3000000000, 5.5, 'x')"));
+    assertThat(rows("SELECT r.b, (" + fromThePerson("r.b") + ") FROM r")).containsExactlyInAnyOrder("5|1", "3000000000|0");
+    assertThat(rows("SELECT r.n, (" + fromThePerson("r.n") + ") FROM r")).containsExactlyInAnyOrder("5.0|1", "5.5|0");
+    assertThatThrownBy(() -> rows("SELECT (" + fromThePerson("r.t") + ") FROM r"))
+        .hasMessageContaining("operator does not exist: integer = text");
   }
 
   /** A subquery is planned again while the statement runs, and still reads the table, not the WITH query of its name after it. */
