@@ -144,6 +144,7 @@ class PostgreSQLCharacterTest extends PostgreSQLSessionAgainstPostgresTestBase {
       "WITH RECURSIVE r(n, c) AS (SELECT 1, 'ab'::char(4) UNION ALL SELECT n + 1, 'cd' FROM r WHERE n < 3) SELECT n, c FROM r ORDER BY 1, 2",
       "WITH RECURSIVE r(n, c) AS (SELECT 1, 'ab'::char(4) UNION ALL SELECT n + 1, 'cd'::text FROM r WHERE n < 3) SELECT n, c FROM r ORDER BY 1, 2",
       "WITH RECURSIVE r(n, c) AS (SELECT 1, 'ab'::char(4) UNION ALL SELECT n + 1, 'cd'::varchar(4) FROM r WHERE n < 3) SELECT n, c FROM r ORDER BY 1, 2",
+      "WITH RECURSIVE r(n, c) AS (SELECT 1, 'ab'::text UNION ALL SELECT n + 1, 'cd'::char(4) FROM r WHERE n < 3) SELECT n, c || '|' FROM r ORDER BY 1, 2",
       "WITH RECURSIVE r(n, c) AS (SELECT id, c FROM rc UNION ALL SELECT n + 1, NULL FROM r WHERE n < 3) SELECT n, c FROM r ORDER BY 1, 2",
       "WITH RECURSIVE r(n, c) AS (SELECT id, c FROM rc UNION ALL SELECT n + 1, r.c FROM r WHERE n < 3) SELECT n, c FROM r ORDER BY 1, 2",
       "WITH RECURSIVE r(n, c) AS (SELECT id, c FROM rc UNION ALL SELECT n + 1, rc.c FROM r JOIN rc ON rc.id = r.n WHERE n < 3) SELECT n, c FROM r ORDER BY 1, 2",

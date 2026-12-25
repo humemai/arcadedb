@@ -295,17 +295,22 @@ final class SetOperationPlan implements QueryPlan {
 
   /** A value of an operand as a value of column {@code i} of the result. */
   private Object convert(final Object value, final PgType from, final String fromName, final int i) {
-    final PgType type = types.get(i);
+    return convert(value, from, fromName, types.get(i), columns.get(i).typeName(), enums.get(i));
+  }
+
+  /** A value of the type {@code from} as one of {@code type}, which the terms of a recursive query need too. */
+  static Object convert(final Object value, final PgType from, final String fromName, final PgType type, final String typeName,
+      final EnumTypes enumType) {
     // an untyped literal or parameter beside an enum is a label of it
-    if (value instanceof String label && type == PgType.ENUM && enums.get(i) != null)
-      return read(label, type, enums.get(i));
+    if (value instanceof String label && type == PgType.ENUM && enumType != null)
+      return read(label, type, enumType);
     if (value == null || type != PgType.ARRAY)
       return SetTypes.convert(value, from, type);
-    final PgType element = ValueInput.elementType(columns.get(i).typeName());
+    final PgType element = ValueInput.elementType(typeName);
     // a literal beside an array is an array of the same elements
     if (from == PgType.UNKNOWN)
       return ValueInput.parseArray((String) value, element);
-    return element == null || fromName.equals(columns.get(i).typeName()) ? value : ValueInput.toArray(value, element);
+    return element == null || fromName.equals(typeName) ? value : ValueInput.toArray(value, element);
   }
 
   /**

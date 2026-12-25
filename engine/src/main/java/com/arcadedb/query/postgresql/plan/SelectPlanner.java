@@ -92,6 +92,7 @@ import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
+import java.util.function.UnaryOperator;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
@@ -2362,16 +2363,28 @@ public class SelectPlanner {
       return null;
     if (recursive.columns().size() != anchor.columns().size())
       throw new PostgreSQLEvaluationException("42601", "each UNION query must have the same number of columns");
+    final List<UnaryOperator<Object>> conversions = new ArrayList<>();
     for (int i = 0; i < names.size(); i++) {
       final PgType type = anchor.outputTypes().get(i);
+      final String typeName = typeNames.get(i);
       final boolean untyped = recursive.outputTypes().get(i) == PgType.UNKNOWN;
       final String modified = anchor.columns().get(i).modified();
-      // a column keeps its modifier only when both terms have it, and PostgreSQL refuses the query when it does not
-      if (modified != null && !modified.equals(TypeModifiers.UNKNOWN) && (untyped || recursive.outputTypes().get(i) == type)
-          && TypeModifiers.common(modified, recursive.columns().get(i).modified()) == null)
-        throw new PostgreSQLEvaluationException("42804", "recursive query \"" + name + "\" column " + (i + 1) + " has type " + modified
-            + " in non-recursive term but type " + TypeModifiers.without(modified) + " overall. Hint: Cast the output of the"
+      final boolean known = modified != null && !modified.equals(TypeModifiers.UNKNOWN);
+      // the two terms are the operands of a UNION, and PostgreSQL refuses the query when their common type is not that of the first
+      final CommonType common = untyped ? new CommonType(type, typeName) : commonType(anchor, recursive, i, "UNION");
+      final boolean other = common.type() != type || type == PgType.ARRAY && !common.name().equals(typeName);
+      final boolean converted = !untyped && !other && (recursive.outputTypes().get(i) != type
+          || type == PgType.ARRAY && !recursive.columns().get(i).typeName().equals(typeName));
+      // a column keeps its modifier only when both terms have it
+      if (other || known && (converted || TypeModifiers.common(modified, recursive.columns().get(i).modified()) == null))
+        throw new PostgreSQLEvaluationException("42804", "recursive query \"" + name + "\" column " + (i + 1) + " has type "
+            + (known ? modified : shownType(type, typeName)) + " in non-recursive term but type "
+            + (other ? shownType(common.type(), common.name()) : TypeModifiers.without(modified)) + " overall. Hint: Cast the output of the"
             + " non-recursive term to the correct type.");
+      if (converted && !TypeModifiers.isNone(modified, type))
+        throw new PostgreSQLEvaluationException("42804", "recursive query \"" + name + "\" column " + (i + 1) + " has type "
+            + shownType(type, typeName) + " with a modifier that is not known here in non-recursive term but type "
+            + shownType(type, typeName) + " overall. Hint: Cast the output of the non-recursive term to the correct type.");
       // a literal, a NULL or a parameter of the recursive term is read in the type of the column, as in PostgreSQL
       if (untyped && TypeModifiers.isNone(modified, type)) {
         final String literal = recursive.literal(i);
@@ -2381,13 +2394,14 @@ public class SelectPlanner {
             : SetOperationPlan.read(literal, type, type == PgType.ENUM ? EnumTypes.find(database, typeNames.get(i)) : null));
       }
       final PgType produced = recursive.outputTypes().get(i);
-      if (produced != type)
+      if (produced == PgType.UNKNOWN)
         throw new PostgreSQLEvaluationException("42804", "recursive query \"" + name + "\" column " + (i + 1) + " has type "
-            + type.displayName() + " in non-recursive term but type "
-            + (produced == PgType.UNKNOWN ? PgType.TEXT : produced).displayName() + " overall. Hint: Cast the output of the"
+            + type.displayName() + " in non-recursive term but type text overall. Hint: Cast the output of the"
             + " non-recursive term to the correct type.");
+      final String producedName = recursive.columns().get(i).typeName();
+      conversions.add(converted ? value -> SetOperationPlan.convert(value, produced, producedName, type, typeName, null) : null);
     }
-    final RecursiveCtePlan plan = new RecursiveCtePlan(name, set.all(), anchor, recursive, working, dependents, joinMemoryCap);
+    final RecursiveCtePlan plan = new RecursiveCtePlan(name, set.all(), anchor, recursive, conversions, working, dependents, joinMemoryCap);
     final MaterializedSource.Materialization kept = materialization(plan, "a common table expression");
     // inside the recursive term of another recursive query, the rows of this one change with the round of that one
     markIfReadingARound(kept, roundReads);
@@ -2443,6 +2457,33 @@ public class SelectPlanner {
     return new MaterializedSource(kept, fields, "SCAN SUBQUERY " + relation, reads.scope == null);
   }
 
+  /** The type that two operands of a set operation have together in one column, with the name that tells arrays and enums apart. */
+  private record CommonType(PgType type, String name) {
+  }
+
+  /** A type as PostgreSQL prints it, an array with that of its elements. */
+  private static String shownType(final PgType type, final String typeName) {
+    final PgType element = type == PgType.ARRAY ? ValueInput.elementType(typeName) : null;
+    return element != null ? element.displayName() + "[]" : type == PgType.ENUM ? typeName : type.displayName();
+  }
+
+  private static CommonType commonType(final QueryPlan left, final QueryPlan right, final int i, final String operation) {
+    final PgType leftType = left.outputTypes().get(i);
+    final PgType rightType = right.outputTypes().get(i);
+    final PgType type = SetTypes.resolve(leftType, rightType, operation);
+    final String leftName = left.columns().get(i).typeName();
+    final String rightName = right.columns().get(i).typeName();
+    // a parameter known to be an enum and not of which one has the bare name, and takes the type of the other side
+    final boolean leftUnnamed = leftType == PgType.ENUM && leftName.equals(PgType.ENUM.typeName());
+    final boolean rightUnnamed = rightType == PgType.ENUM && rightName.equals(PgType.ENUM.typeName());
+    if (leftType == PgType.ENUM && rightType == PgType.ENUM && !leftUnnamed && !rightUnnamed && !leftName.equals(rightName))
+      throw new PostgreSQLEvaluationException("42846", operation + " could not convert type " + rightName + " to " + leftName);
+    final PgType widerElement = leftType == PgType.ARRAY && rightType == PgType.ARRAY ? arrayElement(leftName, rightName, operation)
+        : null;
+    return new CommonType(type, widerElement != null ? "_" + widerElement.typeName()
+        : leftType == type && !leftUnnamed ? leftName : rightType == type ? rightName : type.typeName());
+  }
+
   /**
    * {@code UNION}, {@code INTERSECT} and {@code EXCEPT}: both operands are planned first, then each result column gets the type
    * PostgreSQL resolves for its two inputs ({@link SetTypes}). {@code ORDER BY} of the whole names an output column, by name or
@@ -2462,21 +2503,12 @@ public class SelectPlanner {
     for (int i = 0; i < left.columns().size(); i++) {
       final PgType leftType = left.outputTypes().get(i);
       final PgType rightType = right.outputTypes().get(i);
-      final PgType type = SetTypes.resolve(leftType, rightType, operation);
-      final String leftName = left.columns().get(i).typeName();
-      final String rightName = right.columns().get(i).typeName();
-      // a parameter known to be an enum and not of which one has the bare name, and takes the type of the other side
-      final boolean leftUnnamed = leftType == PgType.ENUM && leftName.equals(PgType.ENUM.typeName());
-      final boolean rightUnnamed = rightType == PgType.ENUM && rightName.equals(PgType.ENUM.typeName());
-      if (leftType == PgType.ENUM && rightType == PgType.ENUM && !leftUnnamed && !rightUnnamed && !leftName.equals(rightName))
-        throw new PostgreSQLEvaluationException("42846", operation + " could not convert type " + rightName + " to " + leftName);
-      final PgType widerElement = leftType == PgType.ARRAY && rightType == PgType.ARRAY ? arrayElement(leftName, rightName, operation)
-          : null;
+      final CommonType common = commonType(left, right, i, operation);
+      final PgType type = common.type();
       // every set operation but UNION ALL looks for equal rows
       if (set.kind() != SetOperationStatement.Kind.UNION || !set.all())
         Comparison.requireEquality(type);
-      final String typeName = widerElement != null ? "_" + widerElement.typeName()
-          : leftType == type && !leftUnnamed ? leftName : rightType == type ? rightName : type.typeName();
+      final String typeName = common.name();
       left.inferParameter(i, type, typeName);
       right.inferParameter(i, type, typeName);
       enums.add(type == PgType.ENUM ? EnumTypes.find(database, typeName) : null);

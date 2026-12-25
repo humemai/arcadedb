@@ -25,7 +25,9 @@ import com.arcadedb.query.postgresql.plan.join.BuildMemory;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
+import java.util.function.UnaryOperator;
 
 /**
  * A recursive common table expression, {@code WITH RECURSIVE name AS (non_recursive_term UNION [ALL] recursive_term)} (fork issue
@@ -40,18 +42,23 @@ final class RecursiveCtePlan implements QueryPlan {
   private final boolean                        all;
   private final QueryPlan                      anchor;
   private final QueryPlan                      recursive;
+  /** For each column how a value of the recursive term becomes one of the first term's type, {@code null} when it has it. */
+  private final List<UnaryOperator<Object>>    conversions;
+  private final boolean                        converts;
   private final MaterializedSource.Materialization working;
   private final List<MaterializedSource.Materialization> dependents;
   private final long                           capBytes;
   private final List<String>                   steps;
 
   RecursiveCtePlan(final String name, final boolean all, final QueryPlan anchor, final QueryPlan recursive,
-      final MaterializedSource.Materialization working, final List<MaterializedSource.Materialization> dependents,
-      final long capBytes) {
+      final List<UnaryOperator<Object>> conversions, final MaterializedSource.Materialization working,
+      final List<MaterializedSource.Materialization> dependents, final long capBytes) {
     this.name = name;
     this.all = all;
     this.anchor = anchor;
     this.recursive = recursive;
+    this.conversions = conversions;
+    this.converts = conversions.stream().anyMatch(Objects::nonNull);
     this.working = working;
     this.dependents = List.copyOf(dependents);
     this.capBytes = capBytes;
@@ -127,16 +134,27 @@ final class RecursiveCtePlan implements QueryPlan {
       for (final MaterializedSource.Materialization dependent : dependents)
         dependent.reset();
       final List<Object[]> next = new ArrayList<>();
-      for (final Object[] row : rowsOf(recursive, used))
+      for (final Object[] made : rowsOf(recursive, used)) {
+        final Object[] row = converts ? converted(made) : made;
         if (seen == null || seen.add(SelectPlan.distinctKey(row, row.length))) {
           used.charge(row);
           result.add(row);
           next.add(row);
         }
+      }
       round = next;
     }
     working.set(List.of());
     return result;
+  }
+
+  /** A row of the recursive term in the types of the first one. The row given can be one that a common table expression keeps. */
+  private Object[] converted(final Object[] made) {
+    final Object[] row = made.clone();
+    for (int i = 0; i < row.length; i++)
+      if (conversions.get(i) != null)
+        row[i] = conversions.get(i).apply(row[i]);
+    return row;
   }
 
   /** The rows of a term, which count while it runs; after it, only those that are kept are charged, by the caller. */
