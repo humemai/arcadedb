@@ -195,6 +195,8 @@ public class SelectPlanner {
     private final List<Statement>                        learnedInOrder = new ArrayList<>();
     /** Whether the query being planned counts the pairs of rows of its joins in {@link #rowsRead}, under a limit. */
     boolean                                              bounded;
+    /** The rows of the subqueries with a locking clause (fork issue #854): one run for the statement, wherever it is planned from. */
+    final Map<Statement, MaterializedSource.Materialization> locking = new IdentityHashMap<>();
     /** Whether the statement writes: a subquery of it then never keeps an answer for keys that nothing asked for yet. */
     boolean                                              writes;
 
@@ -1151,6 +1153,9 @@ public class SelectPlanner {
     final QueryPlan probe = learned.probe();
     if (discovery.isEmpty())
       return null;
+    if (query instanceof LockingSelectStatement)
+      throw new PostgreSQLFeatureNotSupportedException("A locking clause of a subquery that reads a column of the query around it is not"
+          + " supported by the postgresql language (" + query.position() + ")");
     final List<Evaluable> readers = discovery.readers();
     final List<PgType> types = probe.outputTypes();
     final List<String> typeNames = new ArrayList<>();
@@ -1445,6 +1450,14 @@ public class SelectPlanner {
   /** How many answers of a correlated subquery are kept, by the values of the outer columns it reads. */
   private static final int MAX_REMEMBERED_ANSWERS = 10_000;
 
+  /**
+   * Runs the subqueries that lock their rows, before the statement reads anything: a lock can be waited for, and a scan that waits
+   * holds what the other transaction may need. PostgreSQL runs them too when the table has no row to compare with.
+   */
+  void lockSubqueries() {
+    reads.locking.values().forEach(MaterializedSource.Materialization::rows);
+  }
+
   private Subquery planSubquery(final Statement query) {
     final Planned<Subquery> known = planned.get(query);
     if (known != null && useAgain(known))
@@ -1452,7 +1465,8 @@ public class SelectPlanner {
     final Mark mark = mark();
     final int roundReads = reads.roundReads;
     final QueryPlan plan = planQuery(query, false);
-    final MaterializedSource.Materialization kept = materialization(plan, "a subquery");
+    final MaterializedSource.Materialization kept = query instanceof LockingSelectStatement
+        ? reads.locking.computeIfAbsent(query, locking -> materialization(plan, "a subquery")) : materialization(plan, "a subquery");
     markIfReadingARound(kept, roundReads);
     final List<PgType> types = plan.outputTypes();
     final List<String> typeNames = new ArrayList<>();
@@ -2402,7 +2416,7 @@ public class SelectPlanner {
 
   /** {@code WITH}: each name is planned in order, and the ones after it can read it; the body reads all of them. */
   private QueryPlan planWith(final WithStatement with, final boolean operand) {
-    if (with.modifiesData())
+    if (with.modifiesData() || with.ctes().stream().anyMatch(cte -> cte.query() instanceof LockingSelectStatement))
       return planDataModifyingWith(with.ctes(), with.recursive(), with.body(), null);
     return withNames(with).planQuery(with.body(), operand);
   }

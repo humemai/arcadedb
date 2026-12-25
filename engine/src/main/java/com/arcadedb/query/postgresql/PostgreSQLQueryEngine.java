@@ -302,9 +302,15 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     return statement instanceof WriteStatement write ? write.returning().isEmpty() : isCommand(statement);
   }
 
-  /** Whether the statement is a query that locks its rows: {@link #analyze} calls it a read, and a read-only transaction refuses it. */
+  /** Whether a query of the statement locks its rows: {@link #analyze} can call it a read, and a read-only transaction refuses it. */
   public boolean locksRows(final String query) {
-    return parse(query) instanceof LockingSelectStatement;
+    return locksRows(parse(query));
+  }
+
+  private static boolean locksRows(final Statement statement) {
+    // an EXPLAIN only plans its statement
+    return !(statement instanceof ExplainStatement || statement instanceof ExplainWriteStatement)
+        && LockingSelectStatement.placesIn(statement).stream().anyMatch(LockingSelectStatement.class::isInstance);
   }
 
   /** Whether the statement is a {@code FETCH}, whose columns are those of the cursor that is open when it runs. */
@@ -334,7 +340,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       return new StatementCache.Effects(false, Set.of());
     final Set<String> tables = new HashSet<>();
     final boolean changes = callsChangingFunction(statement, tables) || statement instanceof DeclareStatement
-        || statement instanceof FetchStatement || statement instanceof CloseStatement || statement instanceof LockingSelectStatement
+        || statement instanceof FetchStatement || statement instanceof CloseStatement || locksRows(statement)
         || statement instanceof DiscardSequencesStatement || statement instanceof MaintenanceStatement;
     return new StatementCache.Effects(changes, tables);
   }

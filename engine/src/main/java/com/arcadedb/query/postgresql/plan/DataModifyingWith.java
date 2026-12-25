@@ -47,6 +47,8 @@ import java.util.Set;
  * </ol>
  * A write behind the {@code WITH} is the main query of this list and the last of the writes: it runs after them, before the foreign
  * keys are checked.
+ * A {@code WITH} whose queries lock rows (fork issue #854) runs like this without a write too: the locks are taken once, and before
+ * anything else is read.
  * A part that runs after a write and reads the table it changes is refused before anything runs; a later write skips the rows that
  * an earlier one inserted, and a row that two writes change is {@code 21000} ({@link StatementChanges}).
  */
@@ -167,6 +169,10 @@ final class DataModifyingWith implements QueryPlan {
       }
     }
     for (final Part part : parts)
+      if (part.write() == null && fedByWrite.contains(part.name()) && part.rows().plan() instanceof LockRowsPlan)
+        throw new PostgreSQLFeatureNotSupportedException("A locking clause of the WITH query \"" + part.name() + "\", which reads the"
+            + " RETURNING rows of a write, is not supported by the postgresql language");
+    for (final Part part : parts)
       if (part.write() == null && fedByWrite.contains(part.name()))
         for (final String table : part.tables())
           if (changed.containsKey(table))
@@ -195,7 +201,8 @@ final class DataModifyingWith implements QueryPlan {
 
   @Override
   public PostgreSQLResultSet execute(final Database database) {
-    final boolean own = !database.isTransactionActive();
+    // a WITH that only locks rows (fork issue #854) needs no transaction, as a SELECT with a locking clause
+    final boolean own = !database.isTransactionActive() && (body instanceof Write || !fedByWrite.isEmpty());
     // as for a write of its own: the wrapper of the database begins and commits, so that a cluster sees the commit
     final Database transactions = database instanceof DatabaseInternal internal ? internal.getWrappedDatabaseInstance() : database;
     if (own)
