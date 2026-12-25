@@ -40,8 +40,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * The scan of a table of a join tests the conditions on that table (fork issue #771). Table {@code i} has 12,000 rows, which are read
- * in parallel, and {@code b} has 100. Behind {@code random() >= 0} a condition stays with the thread of the statement, which gives the
- * answer to compare with.
+ * in parallel, and {@code b} has 100. In an {@code OR} with {@code random() < 0} a condition stays as a whole with the thread of the
+ * statement, which gives the answer to compare with.
  */
 class JoinFiltersInTheScanTest extends TestHelper {
   @Override
@@ -75,8 +75,12 @@ class JoinFiltersInTheScanTest extends TestHelper {
     return (FilteredSource) (join.left() instanceof FilteredSource ? join.left() : join.right());
   }
 
+  private static String onOneThread(final String condition) {
+    return "((" + condition + ") OR random() < 0)";
+  }
+
   private void same(final String select, final String condition) {
-    final List<String> expected = rows(select + "random() >= 0 AND " + condition);
+    final List<String> expected = rows(select + onOneThread(condition));
     assertThat(rows(select + condition)).as(condition).isNotEmpty().containsExactlyInAnyOrderElementsOf(expected);
     database.getConfiguration().setValue(GlobalConfiguration.QUERY_PARALLEL_SCAN, false);
     try {
@@ -99,7 +103,8 @@ class JoinFiltersInTheScanTest extends TestHelper {
     same("SELECT b.name, i.* FROM i JOIN b ON b.id = i.b WHERE ", condition);
     // the condition of an outer join drops rows of its table only
     assertThat(rows("SELECT b.id, i.id FROM b LEFT JOIN i ON b.id = i.b AND " + condition)).containsExactlyInAnyOrderElementsOf(
-        rows("SELECT b.id, i.id FROM b LEFT JOIN i ON b.id = i.b AND random() >= 0 AND " + condition));
+        rows("SELECT b.id, i.id FROM b LEFT JOIN i ON b.id = i.b AND " + onOneThread(condition)));
+    assertThat(filtered(onOneThread(condition)).scan()).isNull();
   }
 
   @Test
@@ -148,7 +153,7 @@ class JoinFiltersInTheScanTest extends TestHelper {
   @Test
   void aJoinThatRunsForEachRow() {
     assertThat(rows("SELECT o.id, (SELECT count(*) FROM i JOIN b ON b.id = i.b WHERE i.n = o.id) FROM b o WHERE o.id < 14 ORDER BY 1"))
-        .isEqualTo(rows("SELECT o.id, (SELECT count(*) FROM i JOIN b ON b.id = i.b WHERE random() >= 0 AND i.n = o.id) FROM b o WHERE o.id < 14 "
+        .isEqualTo(rows("SELECT o.id, (SELECT count(*) FROM i JOIN b ON b.id = i.b WHERE ((i.n = o.id) OR random() < 0)) FROM b o WHERE o.id < 14 "
             + "ORDER BY 1"));
   }
 }

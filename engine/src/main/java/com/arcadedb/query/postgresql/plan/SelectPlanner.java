@@ -586,8 +586,14 @@ public class SelectPlanner {
     final ExpressionCompiler compiler = new ExpressionCompiler(scope, parameters);
 
     Evaluable where = null;
+    TermsOfOneTable whereTerms = null;
     if (whereClause != null) {
-      where = joined != null ? compiler.compileFilter(whereClause, "WHERE") : filterOfOneTable(whereClause, compiler);
+      if (joined != null)
+        where = compiler.compileFilter(whereClause, "WHERE");
+      else {
+        whereTerms = termsOfOneTable(whereClause, compiler);
+        where = whereTerms.filter();
+      }
       if (joined != null && !where.isNeverTrue()) {
         // the join planner applied the terms it could place below the joins; the others are the filter on top
         final List<Evaluable> above = new ArrayList<>();
@@ -736,6 +742,8 @@ public class SelectPlanner {
     // A scan of one table reads only the columns that the compiled expressions read, and applies the WHERE clause to a row that holds
     // only its own columns, reading the rest for the records that pass (fork issue #85). The plan lines above are those of the
     // statement, whatever the scan does. Not for a join, a subquery (either way), a window function or a source that is not a scan.
+    // For the three others that read one table by a scan, the rows hold the columns that the statement names, and the scan tests the
+    // terms before the first one that has to stay on this thread (fork issue #814).
     Evaluable filter = where;
     if (joined == null && !readsAQueryAround() && windows == null && !scope.askedForSubquery() && source instanceof TableSource scan
         && scan.access() == TableSource.Access.SCAN) {
@@ -744,6 +752,16 @@ public class SelectPlanner {
         filter = null;
       } else
         source = scan.withReadColumns(scope.usedColumns());
+    } else if (whereTerms != null && !where.isNeverTrue() && source instanceof TableSource scan
+        && scan.access() == TableSource.Access.SCAN) {
+      final RelationScope asked = scope.unused();
+      final ExpressionCompiler apart = new ExpressionCompiler(asked, parameters);
+      final List<Expression> terms = whereTerms.terms();
+      final ScanTerms split = ScanTerms.of(whereTerms.conditions(), i -> apart.compileFilter(terms.get(i), "WHERE"));
+      if (split.scanned() != null && !split.scanned().isConstant()) {
+        source = scan.withScanFilter(split.scanned(), asked.usedColumns());
+        filter = split.rest();
+      }
     }
 
     return new SelectPlan(source, filter, group, having, outputs.toArray(new Evaluable[0]), extras.toArray(new Evaluable[0]), columns,
@@ -2419,12 +2437,23 @@ public class SelectPlanner {
    * They are compiled as they are written, so of two mistakes the first is reported.
    */
   Evaluable filterOfOneTable(final Expression where, final ExpressionCompiler compiler) {
+    return termsOfOneTable(where, compiler).filter();
+  }
+
+  /** The terms of a {@code WHERE} in the order in which they are tested, as written and compiled. */
+  private record TermsOfOneTable(List<Expression> terms, List<Evaluable> conditions) {
+    Evaluable filter() {
+      return conditions.size() == 1 ? conditions.get(0) : Evaluable.All.of(conditions);
+    }
+  }
+
+  private TermsOfOneTable termsOfOneTable(final Expression where, final ExpressionCompiler compiler) {
     final List<Expression> terms = conjuncts(where);
     if (terms.size() < 2 || parameters.isDescribing())
-      return compiler.compileFilter(where, "WHERE");
+      return new TermsOfOneTable(List.of(where), List.of(compiler.compileFilter(where, "WHERE")));
     final Map<Expression, Evaluable> conditions = new IdentityHashMap<>();
     // what PostgreSQL computes before it reads a row comes first, constants before what it computes when the query starts
-    final List<Evaluable> ordered = new ArrayList<>();
+    final List<Expression> ordered = new ArrayList<>();
     final List<Expression> once = new ArrayList<>();
     final List<Expression> others = new ArrayList<>();
     for (final Expression term : terms) {
@@ -2433,14 +2462,13 @@ public class SelectPlanner {
       if (!ReadTwice.isTestedOnce(term))
         others.add(term);
       else if (condition.isConstant() && condition.isPure())
-        ordered.add(condition);
+        ordered.add(term);
       else
         once.add(term);
     }
     for (final List<Expression> part : List.of(once, others))
-      for (final Expression term : Pushdown.inOrderOfCost(part, Function.identity(), compiler::readsRow))
-        ordered.add(conditions.get(term));
-    return Evaluable.All.of(ordered);
+      ordered.addAll(Pushdown.inOrderOfCost(part, Function.identity(), compiler::readsRow));
+    return new TermsOfOneTable(ordered, ordered.stream().map(conditions::get).toList());
   }
 
   /** The access path of the table for a {@code WHERE} clause; the write planner uses it for {@code UPDATE} and {@code DELETE}. */
