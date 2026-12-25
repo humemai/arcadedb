@@ -578,6 +578,7 @@ class StatementParserTest {
       "SELECT a FROM t, s AS \"S\" FOR UPDATE OF t, \"S\" SKIP LOCKED FOR SHARE OF t",
       "WITH s AS (SELECT a FROM t FOR UPDATE) SELECT a FROM s", "WITH s AS (SELECT a FROM t FOR UPDATE) DELETE FROM t USING s WHERE t.a = s.a",
       "UPDATE t SET b = 1 WHERE c AND a = (SELECT a FROM t LIMIT 1 FOR UPDATE SKIP LOCKED)", "DELETE FROM t WHERE a IN (SELECT a FROM t FOR SHARE)",
+      "UPDATE t SET b = 1 WHERE c AND a = ANY (ARRAY(SELECT a FROM t LIMIT 2 FOR UPDATE SKIP LOCKED)::int[])",
       "EXPLAIN SELECT 1" })
   void printingATreeAndParsingThePrintGivesAnEqualTree(final String text) {
     final Statement tree = StatementParser.parse(text);
