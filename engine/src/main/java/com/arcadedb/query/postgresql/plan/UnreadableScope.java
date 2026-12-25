@@ -61,8 +61,8 @@ final class UnreadableScope implements ExpressionCompiler.Scope {
 
   @Override
   public Object columnIdentity(final Expression.ColumnRef reference) {
-    // a column of the query around is refused when it is compiled, so only one further out has to be told apart
-    return beyond == null ? null : beyond.columnIdentity(reference);
+    // a column of the query around has no identity: it has to be compiled, which refuses it, and is never taken for one further out
+    return beyond == null || reference.qualifier().isEmpty() && around.showsHere(reference.column()) ? null : beyond.columnIdentity(reference);
   }
 
   @Override

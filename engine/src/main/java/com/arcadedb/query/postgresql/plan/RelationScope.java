@@ -299,7 +299,11 @@ public final class RelationScope implements ExpressionCompiler.Scope {
     if (outer != null && reference.qualifier().isEmpty() && find(reference.column()) == Found.UNLISTED && outer.shows(reference.column()))
       return outer.columnIdentity(reference);
     try {
-      return new Identity(this, position(reference));
+      final int position = position(reference);
+      // a merged column of USING that is read in another type than its side has is not that side
+      if (reference.qualifier().isEmpty() && outputs != null && output(reference.column()).type() != fields.get(position).type())
+        return new Identity(this, -1 - position);
+      return new Identity(this, position);
     } catch (final PostgreSQLReferenceException notHere) {
       if (!(reference.qualifier().isEmpty() ? "42703" : "42P01").equals(notHere.getSqlState()))
         return null;

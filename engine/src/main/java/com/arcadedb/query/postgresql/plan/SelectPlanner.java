@@ -848,8 +848,8 @@ public class SelectPlanner {
       windowScope.check(window);
 
     // HAVING, or grouping sets, without a key and without an aggregate: PostgreSQL answers from no row at all, and neither reads the
-    // input nor tests WHERE (is_degenerate_grouping of planner.c), nor a condition of a join, which this join may hold inside it
-    if ((where != null || joined != null) && groupingScope != null && (select.having() != null || groupBy.sets() != null) && groupBy.keys().isEmpty()
+    // input nor tests WHERE (is_degenerate_grouping of planner.c), nor what a join, a view or a derived table of FROM does inside
+    if (groupingScope != null && (select.having() != null || groupBy.sets() != null) && groupBy.keys().isEmpty()
         && groupingScope.specs.isEmpty()) {
       // PostgreSQL has resolved every column and computed the constant terms by then, so those errors stay, in that order
       groupingScope.refuseNotGrouped();

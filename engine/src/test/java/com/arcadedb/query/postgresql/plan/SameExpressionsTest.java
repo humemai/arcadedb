@@ -113,6 +113,9 @@ class SameExpressionsTest extends TestHelper {
       database.command("postgresql", sql).close();
     assertRows("SELECT *, id FROM i4 JOIN i8 USING (id) ORDER BY id", "1,1");
     assertRows("SELECT id, count(*) FROM i4 JOIN i8 USING (id) GROUP BY \"id\"", "1,1");
+    // read as bigint, it is not the int column of the left side (fork issue #905)
+    assertRefused("SELECT i4.id FROM i4 JOIN i8 USING (id) GROUP BY id", "42803");
+    assertRefused("SELECT id FROM i4 JOIN i8 USING (id) GROUP BY i4.id", "42803");
   }
 
   /** The plan that only tries whether a name is one of the subquery's own tables leaves no error behind. */
@@ -176,6 +179,8 @@ class SameExpressionsTest extends TestHelper {
     assertRows("SELECT 1 AS one FROM h LEFT JOIN s ON h.a = s.id WHERE 1 / h.a = 1 HAVING 1 > 2");
     assertRefused("SELECT count(*) FROM h JOIN s ON h.a = s.id WHERE 1 / h.a = 1 HAVING true", "22012");
     assertRefused("SELECT 1 FROM h JOIN s ON h.a = s.id WHERE 1 / 0 = 1 HAVING true", "22012");
+    database.command("postgresql", "INSERT INTO h VALUES (0)").close();
+    assertRows("SELECT 1 AS one FROM (SELECT a FROM h WHERE 1 / a = 1) q HAVING true", "1");
   }
 
   /** The rows in their order; without expected rows only that the statement runs, or for one with HAVING that it has none. */
