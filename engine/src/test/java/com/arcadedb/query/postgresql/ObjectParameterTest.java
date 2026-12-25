@@ -49,6 +49,16 @@ class ObjectParameterTest extends TestHelper {
     }
   }
 
+  /** Fork issue #844: every reference to a parameter is described with the type that one of them gave it. */
+  @Test
+  void everyReferenceToAParameterIsOfItsType() {
+    final PostgreSQLQueryEngine engine = (PostgreSQLQueryEngine) ((DatabaseInternal) database).getQueryEngine("postgresql");
+    for (final String type : List.of("regclass", "regtype"))
+      for (final String query : List.of("SELECT $1::" + type + ", $1", "SELECT $1, $1::" + type))
+        assertThat(engine.describeStatement(query).columns()).as(query).extracting(PostgreSQLResultSet.Column::typeName)
+            .containsExactly(type, type);
+  }
+
   private String typeOf(final String query, final Object value) {
     try (final var result = database.command("postgresql", query, value)) {
       return ((PostgreSQLResultSet) result).columns().get(0).typeName();

@@ -431,6 +431,92 @@ class PostgreSQLReviewFindingsWireTest extends PostgresWireProtocolTestBase {
     });
   }
 
+  /** Fork issue #844: the answers are those of PostgreSQL 18. */
+  @Test
+  void aNumberSentAsTextAndARowTypeOfABuiltInNameAreReadAsTheirType() throws Exception {
+    raw((out, in) -> {
+      query(out, in, "CREATE TABLE numbered (a int)");
+      query(out, in, "CREATE TABLE date (a int)");
+      final String table = query(out, in, "SELECT oid FROM pg_catalog.pg_class WHERE relname = 'numbered'").get(0);
+      // no declared type and no Describe of the statement
+      sendParse(out, "", "SELECT CAST($1 AS regclass)");
+      sendBindWithFormats(out, "", "", new int[0], table);
+      sendExecute(out, "");
+      sendSync(out);
+      assertThat(firstValues(readUntilReadyForQuery(in))).containsExactly("numbered");
+
+      final int rowType = Integer.parseInt(query(out, in, "SELECT reltype FROM pg_catalog.pg_class WHERE relname = 'date'").get(0));
+      sendParseWithTypes(out, "", "SELECT $1", 2206);
+      sendBinaryBind(out, rowType);
+      sendExecute(out, "");
+      sendSync(out);
+      assertThat(secondInt(readUntilReadyForQuery(in))).isEqualTo(rowType);
+      sendParseWithTypes(out, "", "SELECT $1::text", 2206);
+      sendBinaryBind(out, rowType);
+      sendExecute(out, "");
+      sendSync(out);
+      assertThat(new String(onlyRow(readUntilReadyForQuery(in)), StandardCharsets.UTF_8)).endsWith("public.date");
+    });
+  }
+
+  /** Fork issue #844: a Bind that the protocol discards reads no parameter, so one failed pipeline has one error. */
+  @Test
+  void aDiscardedBindOfAnObjectParameterAnswersNothing() throws Exception {
+    raw((out, in) -> {
+      query(out, in, "CREATE TABLE gone (a int)");
+      sendParse(out, "undeclared", "SELECT $1::regclass FROM gone");
+      sendParseWithTypes(out, "declared", "SELECT $1", 2205);
+      sendSync(out);
+      readUntilReadyForQuery(in);
+      query(out, in, "DROP TABLE gone");
+      for (final String statement : List.of("undeclared", "declared")) {
+        final String sent = "undeclared".equals(statement) ? "123" : "nothing";
+        sendParse(out, "", "SELEC 1");
+        sendBindWithFormats(out, "", statement, new int[0], sent);
+        sendSync(out);
+        final List<WireMessage> answer = readUntilReadyForQuery(in);
+        assertThat(answer.stream().filter(message -> message.type() == 'E')).as(statement + " " + types(answer)).hasSize(1);
+      }
+    });
+  }
+
+  /** Fork issue #844: a name is read the same before and after a number on one prepared statement. */
+  @Test
+  void aNameSentAsTextForAnUndeclaredObjectParameterIsReadAsOne() throws Exception {
+    raw((out, in) -> {
+      query(out, in, "CREATE TABLE named (a int)");
+      sendParse(out, "both", "SELECT $1, $1::regclass");
+      sendBindWithFormats(out, "", "both", new int[0], "PUBLIC.NAMED");
+      sendExecute(out, "");
+      sendSync(out);
+      // the two values of the row, with the length of the second between them
+      assertThat(firstValues(readUntilReadyForQuery(in))).singleElement().asString().matches("named\\W+named");
+    });
+  }
+
+  /** Fork issue #844: a statement refused under one search_path is asked again under the next. */
+  @Test
+  void aRefusedStatementIsNotTakenToCastNothing() throws Exception {
+    raw((out, in) -> {
+      query(out, in, "CREATE TABLE later (a int)");
+      query(out, in, "INSERT INTO later VALUES (1)");
+      final String table = query(out, in, "SELECT oid FROM pg_catalog.pg_class WHERE relname = 'later'").get(0);
+      sendParse(out, "asked", "SELECT $1::regclass FROM later");
+      sendSync(out);
+      readUntilReadyForQuery(in);
+      query(out, in, "SET search_path TO ''");
+      sendBindWithFormats(out, "", "asked", new int[0], table);
+      sendExecute(out, "");
+      sendSync(out);
+      readUntilReadyForQuery(in);
+      query(out, in, "RESET search_path");
+      sendBindWithFormats(out, "", "asked", new int[0], table);
+      sendExecute(out, "");
+      sendSync(out);
+      assertThat(firstValues(readUntilReadyForQuery(in))).containsExactly("later");
+    });
+  }
+
   private static String errorBody(final List<WireMessage> messages) {
     return messages.stream().filter(message -> message.type() == 'E').map(message -> new String(message.body(), StandardCharsets.UTF_8))
         .findFirst().orElse("no error: " + types(messages));

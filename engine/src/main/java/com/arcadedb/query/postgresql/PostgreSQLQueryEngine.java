@@ -128,6 +128,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Predicate;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.logging.Level;
 
@@ -309,23 +310,50 @@ public class PostgreSQLQueryEngine implements QueryEngine {
   }
 
   /** Whether the tree calls a function that changes something; the names of the tables it reads are added on the way. */
-  private static boolean callsChangingFunction(final Object node, final Set<String> tables) {
+  private static boolean callsChangingFunction(final Object tree, final Set<String> tables) {
+    return anyNode(tree, node -> {
+      if (node instanceof TableReference.Table table)
+        tables.add(table.name().get(table.name().size() - 1).value());
+      return node instanceof Expression.FunctionCall call
+          && ReadTwice.changesSomething(call.name().get(call.name().size() - 1).value());
+    });
+  }
+
+  /**
+   * Whether the statement casts something to {@code regclass} or {@code regtype}, so a parameter of it can be of one of them;
+   * {@code null} when it is refused as the session is now, which another {@code search_path} can change.
+   */
+  public Boolean castsToObjectType(final String query) {
+    final Statement statement;
+    try {
+      statement = parse(query);
+    } catch (final RuntimeException refused) {
+      // the statement says why it is refused when it is described or run
+      return null;
+    }
+    return anyNode(statement, node -> {
+      if (!(node instanceof Expression.Cast cast))
+        return false;
+      final String type = cast.type().name().getLast();
+      return "regclass".equalsIgnoreCase(type) || "regtype".equalsIgnoreCase(type);
+    });
+  }
+
+  /** Whether the test is true for a node of the tree, asked in the order of its records until one says so. */
+  private static boolean anyNode(final Object node, final Predicate<Record> test) {
     if (node instanceof List<?> list) {
       for (final Object element : list)
-        if (callsChangingFunction(element, tables))
+        if (anyNode(element, test))
           return true;
       return false;
     }
     if (!(node instanceof Record record))
       return false;
-    if (node instanceof Expression.FunctionCall call
-        && ReadTwice.changesSomething(call.name().get(call.name().size() - 1).value()))
+    if (test.test(record))
       return true;
-    if (node instanceof TableReference.Table table)
-      tables.add(table.name().get(table.name().size() - 1).value());
     for (final RecordComponent component : record.getClass().getRecordComponents())
       try {
-        if (callsChangingFunction(component.getAccessor().invoke(record), tables))
+        if (anyNode(component.getAccessor().invoke(record), test))
           return true;
       } catch (final ReflectiveOperationException e) {
         throw new IllegalStateException("cannot read " + component.getName() + " of " + record.getClass().getName(), e);
@@ -1339,7 +1367,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     if (!types.equals(parameterTypes == null ? List.of() : Arrays.asList(parameterTypes)))
       // an expression can use a parameter before the one that types it: with every type known from the start the columns are
       // those of a run with values of these types
-      columns = plannedColumns(statement, Parameters.describing(types.toArray(new PgType[0]), arrayNames));
+      columns = plannedColumns(statement, Parameters.describing(types.toArray(new PgType[0]), parameters.typeNamesToKeep()));
     if (statement instanceof ExplainStatement || statement instanceof ExplainWriteStatement)
       columns = List.of(new PostgreSQLResultSet.Column(PLAN_COLUMN, "text"));
     // the names come from the first plan: in the second one every type is declared, so nothing infers it again

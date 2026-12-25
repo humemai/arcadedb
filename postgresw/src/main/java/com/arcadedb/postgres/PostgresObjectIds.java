@@ -69,18 +69,27 @@ final class PostgresObjectIds {
       name = name.substring(0, name.length() - 2);
       prefix = "_";
     }
-    if (name.startsWith("public."))
+    final boolean qualified = name.startsWith("public.");
+    if (qualified)
       name = name.substring("public.".length());
     final boolean quoted = name.length() > 1 && name.startsWith("\"") && name.endsWith("\"") && !"\"char\"".equals(name);
     if (quoted)
       name = name.substring(1, name.length() - 1).replace("\"\"", "\"");
-    if (type == PostgresType.REGTYPE && !quoted)
+    if (type == PostgresType.REGTYPE && !quoted && !qualified)
       for (final PostgresType each : PostgresType.values())
         if (!each.isArrayType() && each.sqlName().equals(name)) {
           name = each.typeName;
           break;
         }
-    final Long oid = objects(type).byName().get(prefix + name);
+    // a type of the schema of the tables that a built-in type of its name hides
+    if (qualified && type == PostgresType.REGTYPE)
+      for (final Map.Entry<Long, Row> entry : objects(type).byOid().entrySet())
+        if (!entry.getValue().builtIn() && entry.getValue().name().equals(prefix + name))
+          return entry.getKey();
+    Long oid = objects(type).byName().get(prefix + name);
+    // a built-in type is of pg_catalog, so the schema of the tables does not have it
+    if (qualified && type == PostgresType.REGTYPE && oid != null && objects(type).byOid().get(oid).builtIn())
+      oid = null;
     if (oid == null)
       throw new PostgreSQLEvaluationException("0A000", "no OID is known for the " + type.typeName + " " + written
           + ": read it in the text format");
@@ -97,7 +106,11 @@ final class PostgresObjectIds {
     if (row.element() != 0)
       return name(type, row.element()) + "[]";
     final PostgresType builtIn = type == PostgresType.REGTYPE && row.builtIn() ? PostgresType.byName(row.name()) : null;
-    return builtIn != null ? builtIn.sqlName() : ObjectText.printed(row.name());
+    if (builtIn != null)
+      return builtIn.sqlName();
+    // as PostgreSQL prints a type that a built-in one of the same name hides (fork issue #844)
+    final Long found = type == PostgresType.REGTYPE ? objects(type).byName().get(row.name()) : null;
+    return found != null && found != oid && objects(type).byOid().get(found).builtIn() ? "public." + ObjectText.printed(row.name()) : ObjectText.printed(row.name());
   }
 
   /** Whether {@code text} is already what PostgreSQL prints for an object. */

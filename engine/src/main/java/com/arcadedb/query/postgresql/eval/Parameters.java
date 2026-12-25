@@ -47,8 +47,6 @@ public final class Parameters {
    * of an array, or {@code regclass} and {@code regtype} of a {@code text}.
    */
   private final Map<Integer, String> arrayNames;
-  /** Described statements only: the name of the array type that each parameter was declared with, {@code null} for none. */
-  private List<String>               declaredArrayNames = List.of();
   /** Described statements only: the highest number the planned statement refers to. */
   private int                        highestReference;
   /** The time of the transaction of the statement, {@code null} when nobody told it. */
@@ -113,7 +111,6 @@ public final class Parameters {
    */
   public static Parameters describing(final PgType[] types, final List<String> arrayNames) {
     final Parameters parameters = describing(types);
-    parameters.declaredArrayNames = new ArrayList<>(arrayNames);
     for (int i = 0; i < arrayNames.size(); i++)
       if (arrayNames.get(i) != null)
         parameters.arrayNames.put(i + 1, arrayNames.get(i));
@@ -172,7 +169,8 @@ public final class Parameters {
     if (type == PgType.UNKNOWN)
       return new Evaluable.Constant(type, null, new Untyped(this, index));
     final boolean named = type == PgType.ARRAY || type == PgType.TEXT;
-    final String arrayName = named && index <= declaredArrayNames.size() ? declaredArrayNames.get(index - 1) : null;
+    // the declared name, or the one a context gave at another reference to the parameter
+    final String arrayName = named ? arrayNames.get(index) : null;
     return new Evaluable.Constant(type, null, null, arrayName);
   }
 
@@ -190,6 +188,17 @@ public final class Parameters {
       highestReference = Math.max(highestReference, index);
       new Untyped(this, index).inferArray(typeName);
     }
+  }
+
+  /**
+   * After the planning of a described statement, what {@link #describing(PgType[], List)} takes as the names to plan it again: of
+   * each parameter the name that its {@link PgType} does not say, {@code null} for none.
+   */
+  public List<String> typeNamesToKeep() {
+    final List<String> names = new ArrayList<>();
+    for (int i = 1; i <= describedTypes().size(); i++)
+      names.add(arrayNames.get(i));
+    return names;
   }
 
   /**
