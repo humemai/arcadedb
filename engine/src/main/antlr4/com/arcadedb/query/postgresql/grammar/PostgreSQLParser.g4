@@ -631,7 +631,8 @@ updateTarget
   ;
 
 setClause
-  : column=colId unsupportedIndirection? EQ value=writeValue   # setSingle
+  // j['k'] = v sets a member of a jsonb column (fork issue #852)
+  : column=colId subscripts+=subscript* unsupportedIndirection? EQ value=writeValue   # setSingle
   // (a, b) = (v1, v2) and (a, b) = ROW(v1, v2): one assignment for each column (fork issue #487); the subquery form is refused below
   | LPAREN columns+=colId (COMMA columns+=colId)* RPAREN EQ ROW? LPAREN values+=writeValue (COMMA values+=writeValue)* RPAREN   # setRow
   | unsupportedMultiAssign skipRest                            # setMultiple

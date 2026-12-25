@@ -3280,6 +3280,55 @@ public final class ExpressionCompiler {
     });
   }
 
+  /** The function that the assignment of a member, {@code SET j['k'] = v}, stands for: the column, the value, and the subscripts. */
+  public static final String SET_SUBSCRIPT = "set subscript";
+
+  private Evaluable setSubscript(final Expression.FunctionCall call, final Evaluable[] args) {
+    // a statement can write the name in quotes
+    if (args.length < 3)
+      throw PostgreSQLEvaluationException.noFunction(SET_SUBSCRIPT, args);
+    final Evaluable target = args[0];
+    if (target.type() == PgType.ARRAY)
+      throw new PostgreSQLFeatureNotSupportedException("The assignment of one element of an array is not supported by the postgresql"
+          + " language (" + call.position() + ")", "Write the whole array, as in SET a = ARRAY[1, 2] or SET a = array_replace(a, 1, 2)");
+    if (target.type() != PgType.JSONB)
+      throw new PostgreSQLEvaluationException("42804",
+          "cannot subscript type " + target.type().displayName() + " because it does not support subscripting");
+    final Evaluable value = implicit(args[1], PgType.JSONB);
+    if (value == null) {
+      Expression column = call;
+      while (column instanceof Expression.FunctionCall inner)
+        column = inner.args().getFirst();
+      if (!(column instanceof Expression.ColumnRef))
+        throw PostgreSQLEvaluationException.noFunction(SET_SUBSCRIPT, args);
+      throw new PostgreSQLEvaluationException("42804", "subscripted assignment to \"" + ((Expression.ColumnRef) column).column().value()
+          + "\" requires type jsonb but expression is of type " + args[1].type().displayName()
+          + ". Hint: You will need to rewrite or cast the expression.");
+    }
+    final Evaluable[] steps = new Evaluable[args.length - 2];
+    for (int i = 0; i < steps.length; i++) {
+      final PgType type = args[i + 2].type();
+      steps[i] = type == PgType.INT2 || type == PgType.INT4 ? args[i + 2] : implicit(args[i + 2], PgType.TEXT);
+      if (steps[i] == null || type.isNumber() && steps[i] != args[i + 2])
+        throw new PostgreSQLEvaluationException("42804", "subscript type " + type.displayName()
+            + " is not supported. Hint: jsonb subscript must be coercible to either integer or text.");
+    }
+    final boolean integer = steps[0].type().isInteger();
+    final Evaluable[] inputs = Arrays.copyOf(args, args.length);
+    inputs[1] = value;
+    System.arraycopy(steps, 0, inputs, 2, steps.length);
+    return new Evaluable.Node(PgType.JSONB, row -> {
+      final List<String> path = new ArrayList<>(steps.length);
+      for (final Evaluable step : steps) {
+        final Object at = step.eval(row);
+        if (at == null)
+          throw new PostgreSQLEvaluationException("22004", "jsonb subscript in assignment must not be null");
+        path.add(at.toString());
+      }
+      return Jsonb.wrap(Jsonb.assign(target.eval(row), integer, path, value.eval(row)));
+    }, inputs);
+  }
+
   /** {@link #strictCall} with a type name that says more than the type: an array of text is {@code _text}. */
   private static Evaluable strictCall(final PgType type, final String typeName, final Evaluable[] arguments,
       final Function<Object[], Object> function) {
@@ -3595,6 +3644,8 @@ public final class ExpressionCompiler {
     }
     case "l2_distance", "cosine_distance", "inner_product", "l1_distance":
       return VectorDistance.function(name, args);
+    case SET_SUBSCRIPT:
+      return setSubscript(call, args);
     case "initcap": {
       final Evaluable[] a = arguments(name, args, text);
       return strictCall(text, a, v -> Text.initcap((String) v[0]));

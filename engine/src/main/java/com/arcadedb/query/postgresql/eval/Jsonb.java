@@ -47,6 +47,11 @@ public final class Jsonb {
   /** The deepest nesting that is written or compared. */
   private static final int MAX_DEPTH = 1000;
 
+  /** What {@link #assign} finds where there is no member yet. */
+  private static final Object MISSING = new Object();
+  /** The most null elements that an assignment puts before its own. */
+  private static final int    MAX_GAP = 1_000_000;
+
   private Jsonb() {
   }
 
@@ -571,6 +576,47 @@ public final class Jsonb {
       out.remove((int) at);
     else
       out.set((int) at, replacement);
+    return out;
+  }
+
+  /**
+   * {@code j['a'][0] = value} of an {@code UPDATE} (fork issue #852): a copy of {@code target} with the member set. What the path
+   * does not find is made, an array for a step that is an integer and an object for any other, and the elements that an array lacks
+   * before the new one are {@code null}.
+   *
+   * @param target the value of the column; for a NULL the first step says what is made, an array when it was written as an integer
+   */
+  static Object assign(final Object target, final boolean integer, final List<?> steps, final Object value) {
+    final Object json = target != null ? view(target) : integer ? List.of() : Map.of();
+    return assign(json, steps, 0, value == null ? null : member(view(value)));
+  }
+
+  private static Object assign(final Object json, final List<?> steps, final int level, final Object value) {
+    checkDepth(level);
+    if (level == steps.size())
+      return value;
+    final String step = (String) steps.get(level);
+    final Integer index = index(step);
+    if (json instanceof Map<?, ?> || json == MISSING && index == null) {
+      final Map<Object, Object> out = json == MISSING ? new LinkedHashMap<>() : new LinkedHashMap<>((Map<?, ?>) json);
+      out.put(step, assign(out.containsKey(step) ? view(out.get(step)) : MISSING, steps, level + 1, value));
+      return out;
+    }
+    if (json != MISSING && !(json instanceof List<?>))
+      throw invalidParameter("cannot replace existing key. Detail: The path assumes key is a composite object, but it is a scalar value.");
+    if (index == null)
+      throw new PostgreSQLEvaluationException("22P02",
+          "path element at position " + (level + 1) + " is not an integer: \"" + step + "\"");
+    final List<Object> out = json == MISSING ? new ArrayList<>() : new ArrayList<>((List<?>) json);
+    final int at = index >= 0 ? index : json == MISSING ? 0 : out.size() + index;
+    if (at < 0)
+      throw invalidParameter("path element at position " + (level + 1) + " is out of range: " + index);
+    if (at - out.size() > MAX_GAP)
+      throw new PostgreSQLEvaluationException("54000", "a jsonb array cannot get more than " + MAX_GAP + " elements at once");
+    final Object element = assign(at < out.size() ? view(out.get(at)) : MISSING, steps, level + 1, value);
+    while (out.size() <= at)
+      out.add(null);
+    out.set(at, element);
     return out;
   }
 
