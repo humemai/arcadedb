@@ -37,6 +37,7 @@ import com.arcadedb.schema.Property;
 import com.arcadedb.security.SecurityDatabaseUser;
 
 import java.util.List;
+import java.util.Objects;
 import java.util.function.Consumer;
 
 /** {@code COMMENT ON} (fork issue #852): keeps the text in the schema ({@link Comments}). An empty text removes it, as in PostgreSQL. */
@@ -77,7 +78,10 @@ public final class CommentPlan {
       if (view == null)
         throw notOfThisKind(name, "a view");
       final String before = Comments.ofView(database, view.name());
-      takeBack = () -> Comments.setView(database, view.name(), before);
+      takeBack = () -> {
+        if (Objects.equals(Comments.ofView(database, view.name()), comment))
+          Comments.setView(database, view.name(), before);
+      };
       Comments.setView(database, view.name(), comment);
     }
     default -> {
@@ -94,7 +98,10 @@ public final class CommentPlan {
       else {
         final DocumentType type = table.documentType();
         final String before = Comments.ofTable(type);
-        takeBack = () -> withType(type.getName(), now -> Comments.setTable(now, before));
+        takeBack = () -> withType(type.getName(), now -> {
+          if (Objects.equals(Comments.ofTable(now), comment))
+            Comments.setTable(now, before);
+        });
         Comments.setTable(type, comment);
       }
     }
@@ -103,7 +110,10 @@ public final class CommentPlan {
         .withAffectedRows(0);
   }
 
-  /** The type as it is when the comment is taken back: a statement after this one can have made it or its property again. */
+  /**
+   * The type as it is when the comment is taken back: a statement after this one can have made it or its property again. Each
+   * take-back writes only over its own comment, not over one that another session wrote since (fork issue #899).
+   */
   private void withType(final String name, final Consumer<DocumentType> change) {
     if (database.getSchema().existsType(name))
       change.accept(database.getSchema().getType(name));
@@ -120,7 +130,7 @@ public final class CommentPlan {
     final String type = table.documentType().getName();
     takeBack = () -> withType(type, now -> {
       final Property found = now.getPolymorphicPropertyIfExists(column.property());
-      if (found != null)
+      if (found != null && Objects.equals(found.getCustomValue(Comments.KEY), comment))
         Comments.setColumn(found, before);
     });
     Comments.setColumn(property, comment);
@@ -132,7 +142,10 @@ public final class CommentPlan {
         if (name.quoted() ? index.equals(name.text()) : index.equalsIgnoreCase(name.text())) {
           final String before = Comments.ofIndex(table.documentType(), index);
           final String type = table.documentType().getName();
-          takeBack = () -> withType(type, now -> Comments.setIndex(now, index, before));
+          takeBack = () -> withType(type, now -> {
+            if (Objects.equals(Comments.ofIndex(now, index), comment))
+              Comments.setIndex(now, index, before);
+          });
           Comments.setIndex(table.documentType(), index, comment);
           return;
         }

@@ -47,6 +47,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.logging.Level;
 
 /**
@@ -152,7 +153,10 @@ public final class SequencePlan {
     final boolean restarted = statement.rename() == null && statement.options().restart();
     final Name written = statement.name().get(statement.name().size() - 1);
     takeBack.add(() -> {
-      // only a rename gives the name back, and only while it is free and no later rename took its place
+      // another session has dropped it: there is nothing to put back
+      if (!Sequences.exists(database, before.key()))
+        return;
+      // only a rename gives the name back, and only while it is free
       final boolean renamedBack = statement.rename() != null && isStillFree(written);
       Sequences.update(database, before.key(), current -> {
         final Sequences.Named old = was[0];
@@ -160,8 +164,20 @@ public final class SequencePlan {
         // restarted one that has given no value the old one has still to give
         final boolean back = restarted && !current.isPast(old)
             || current.last() == made[0].last() && current.called() == made[0].called();
-        final String kept = renamedBack && current.name().equals(made[0].name()) ? old.name() : current.name();
-        return new Sequences.Named(old.key(), kept, old.type(), old.start(), old.increment(), old.minimum(), old.maximum(), old.cycle(),
+        // each option goes back only while it is as the statement made it: what another session set since stays (fork issue #899)
+        final Sequences.Named mine = made[0];
+        final String type = restored(current.type(), mine.type(), old.type());
+        final long start = restored(current.start(), mine.start(), old.start());
+        final long minimum = restored(current.minimum(), mine.minimum(), old.minimum());
+        final long maximum = restored(current.maximum(), mine.maximum(), old.maximum());
+        // the type, the bounds, and the start have to fit together: where the ones that would go back do not fit what another session
+        // set, all four stay
+        final boolean fit = minimum < maximum && minimum <= start && start <= maximum && minimum >= Sequences.Named.lowest(type)
+            && maximum <= Sequences.Named.highest(type);
+        return new Sequences.Named(old.key(), renamedBack ? restored(current.name(), mine.name(), old.name()) : current.name(),
+            fit ? type : current.type(), fit ? start : current.start(),
+            restored(current.increment(), mine.increment(), old.increment()), fit ? minimum : current.minimum(),
+            fit ? maximum : current.maximum(), restored(current.cycle(), mine.cycle(), old.cycle()),
             back ? old.last() : current.last(), back ? old.called() : current.called());
       });
     });
@@ -212,6 +228,11 @@ public final class SequencePlan {
       });
     }
     return answer("ALTER SEQUENCE " + name);
+  }
+
+  /** What a rollback leaves: {@code old} while the value is still the one the statement made, else what it is now. */
+  private static <T> T restored(final T current, final T made, final T old) {
+    return Objects.equals(current, made) ? old : current;
   }
 
   /**
@@ -312,7 +333,23 @@ public final class SequencePlan {
 
   private void setOwned(final String type, final String property, final String before, final String key) {
     database.getSchema().getType(type).getProperty(property).setCustomValue(Sequences.OWNED_KEY, key);
-    takeBack.add(() -> database.getSchema().getType(type).getProperty(property).setCustomValue(Sequences.OWNED_KEY, before));
+    takeBack.add(() -> {
+      // another session has dropped the column or its table
+      if (!database.getSchema().existsType(type) || !database.getSchema().getType(type).existsProperty(property))
+        return;
+      final Property now = database.getSchema().getType(type).getProperty(property);
+      // neither over an owner set since, nor a second owner for a sequence that another column has by now
+      if (Objects.equals(now.getCustomValue(Sequences.OWNED_KEY), key) && (before == null || !isOwned(before)))
+        now.setCustomValue(Sequences.OWNED_KEY, before);
+    });
+  }
+
+  private boolean isOwned(final String key) {
+    for (final DocumentType type : database.getSchema().getTypes())
+      for (final Property property : type.getProperties())
+        if (key.equals(property.getCustomValue(Sequences.OWNED_KEY)))
+          return true;
+    return false;
   }
 
   /** What {@code ALTER SEQUENCE} makes of a sequence. */

@@ -983,7 +983,11 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         final DropPlan plan = new DropPlan(database, catalog(), drop, false, false);
         final PostgreSQLResultSet dropped = plan.execute();
         if (database.isTransactionActive() && !plan.droppedViews().isEmpty())
-          takenBackBy(() -> plan.droppedViews().forEach(view -> Views.put(database, view)));
+          takenBackBy(() -> plan.droppedViews().forEach(view -> {
+            // not over one of that name that another session made since (fork issue #899)
+            if (Views.find(database, view.name()) == null)
+              Views.put(database, view);
+          }));
         return dropped;
       }
       if (statement instanceof DropStatement drop && drop.kind() == DropStatement.Kind.TYPE) {
@@ -991,7 +995,10 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         final DropPlan plan = new DropPlan(database, catalog(), drop, false, false);
         final PostgreSQLResultSet dropped = plan.execute();
         if (database.isTransactionActive() && !plan.droppedTypes().isEmpty())
-          takenBackBy(() -> plan.droppedTypes().forEach(type -> EnumTypes.put(database, type)));
+          takenBackBy(() -> plan.droppedTypes().forEach(type -> {
+            if (EnumTypes.find(database, type.name()) == null)
+              EnumTypes.put(database, type);
+          }));
         return dropped;
       }
       if (statement instanceof DropStatement drop) {

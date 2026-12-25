@@ -151,16 +151,36 @@ public final class EnumTypePlan {
     return answer("ALTER TYPE " + name);
   }
 
-  /** Puts the schema back as it was before the statement. */
+  /**
+   * Takes the statement back from the type as it is now: the labels that another session added or renamed since stay, and so does a
+   * type that it changed after this statement made it (fork issue #899).
+   */
   public void takeBack() {
     if (after == null)
       return;
-    if (before == null)
-      EnumTypes.remove(database, after.name());
-    else {
-      EnumTypes.put(database, before);
-      apply(before, renamedTo, renamedFrom);
+    final EnumTypes now = EnumTypes.find(database, after.name());
+    if (now == null)
+      return;
+    if (before == null) {
+      if (now.equals(after))
+        EnumTypes.remove(database, after.name());
+      return;
     }
+    final List<String> labels = new ArrayList<>(now.labels());
+    boolean renameBack = false;
+    if (renamedTo == null)
+      labels.removeIf(label -> after.labels().contains(label) && !before.labels().contains(label));
+    else if (labels.contains(renamedFrom))
+      return;
+    else if (labels.contains(renamedTo)) {
+      renameBack = true;
+      labels.set(labels.indexOf(renamedTo), renamedFrom);
+    } else
+      // renamed once more since: the rows roll back to the old label all the same, so the type has to have it
+      labels.add(Math.min(before.labels().indexOf(renamedFrom), labels.size()), renamedFrom);
+    final EnumTypes restored = new EnumTypes(now.name(), labels);
+    EnumTypes.put(database, restored);
+    apply(restored, renameBack ? renamedTo : null, renamedFrom);
   }
 
   /** Makes the columns of the type hold to {@code type}, a default that names the label {@code from} naming {@code to}. */

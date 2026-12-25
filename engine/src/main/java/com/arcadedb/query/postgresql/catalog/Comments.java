@@ -31,7 +31,8 @@ import java.util.Map;
  * goes with a renamed table or column, and with a dropped one.
  */
 public final class Comments {
-  private static final String KEY = "postgresql_comment";
+  /** The custom value that holds a comment. */
+  public static final String KEY = "postgresql_comment";
 
   private Comments() {
   }
