@@ -130,7 +130,7 @@ class RowStepsOnWorkersTest {
             assertThat(rounds).as(as).hasValue(size <= 512 ? 0 : size <= BATCH + 1 ? 1 : 4);
           else if (size > BATCH + 1)
             // each worker finishes few rows of its first piece, so the next pieces are smaller, and the workers finish most of them
-            assertThat(steps.takenHere.get()).as(as).isLessThan(size / 2);
+            assertThat(steps.takenHere.get()).as(as).isLessThan(BATCH + BATCH / 8);
           assertThat(steps.taken).as(as).hasValue(size);
           assertThat(steps.threads.contains(Thread.currentThread())).as(as).isEqualTo(size > 0 && (size <= 512 || times == 40 || size == BATCH + 1));
         }

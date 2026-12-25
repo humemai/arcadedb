@@ -247,7 +247,7 @@ public abstract class RowSteps {
 
     /** Some rows of the input, and what a worker made of the first {@code done} ones. */
     private static final class Chunk {
-      private final List<Object[]> rows = new ArrayList<>(CHUNK);
+      private final List<Object[]> rows = new ArrayList<>();
       private final List<Object[]> made = new ArrayList<>();
       private int                  done;
       private long                 bytes;
@@ -320,7 +320,10 @@ public abstract class RowSteps {
       workers.accept(chunks.stream().<Runnable>map(chunk -> () -> chunk.make(steps)).toList());
       // rows that make many, or wide ones: the workers finish smaller chunks of them
       final int done = chunks.stream().mapToInt(chunk -> chunk.done).sum() / chunks.size();
-      chunkRows = chunks.stream().allMatch(chunk -> chunk.done == chunk.rows.size()) ? Math.min(CHUNK, 2 * chunkRows) : Math.max(LEAST, done);
+      if (chunks.stream().anyMatch(chunk -> chunk.done < chunk.rows.size()))
+        chunkRows = Math.max(LEAST, done);
+      else if (chunks.stream().allMatch(chunk -> chunk.made.size() < MOST / 2 && chunk.bytes < MOST_BYTES / 2))
+        chunkRows = Math.min(CHUNK, 2 * chunkRows);
     }
 
     @Override
