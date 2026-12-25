@@ -1645,7 +1645,9 @@ public final class JoinPlanner {
    * without a pushed condition, which is then checked on every row the lookup returns), a key is a column of it that the
    * single-table plan can look up (a property with an index of its own, or {@code id}), the types of the key are two integers or
    * two strings, and the left input is not larger than the right table, or than an eighth of it for an inner join when
-   * several threads would scan a large one to its end.
+   * several threads would scan a large one to its end. A right input that its own terms already look up in an index is read for
+   * each left row too, when an index has the columns of that lookup and a join key ({@code s_w_id = 1 AND s_i_id = ol_i_id} on an
+   * index on {@code (s_w_id, s_i_id)}), and the left input is at most an eighth of the rows that the lookup finds.
    */
   private JoinSource.IndexProbe indexProbe(final JoinNode join, final RelationSource left, final RelationSource right,
       final List<Candidate> candidates, final long leftRows, final boolean startBound) {
@@ -1655,14 +1657,19 @@ public final class JoinPlanner {
       base = filteredRight.inner();
       filter = filteredRight.condition();
     }
-    if (!(base instanceof TableSource table) || table.access() != TableSource.Access.SCAN)
+    if (!(base instanceof TableSource table))
+      return null;
+    // the lookup that the terms of the right input alone give it: each probe has its columns, so it reads a part of what that reads
+    final Evaluable fixed = table.access() == TableSource.Access.INDEX && filter != null ? table.keyValues() : null;
+    if (table.access() != TableSource.Access.SCAN && fixed == null)
       return null;
     // A lookup reads one record at a random place: the threads that scan a large table read many in that time. A LIMIT may need only a
     // few lookups, and no table to be read to its end before the first row. An outer join would keep the large table in memory
     final long tableRows = Math.max(1L, tableRows(table));
     final boolean scansFast = join.type == TableReference.JoinType.INNER && tableRows >= SAMPLED_FROM && !tables.stopsEarly()
         && table.hasWorkers();
-    final boolean smaller = leftRows <= (scansFast ? tableRows / 8 : tableRows);
+    final long rightRows = fixed == null ? tableRows : estimate(table);
+    final boolean smaller = fixed != null ? leftRows <= rightRows / 8 : leftRows <= (scansFast ? tableRows / 8 : tableRows);
     final Map<String, Integer> keyOf = new java.util.LinkedHashMap<>();
     final Map<String, Column> columnOf = new java.util.HashMap<>();
     for (int i = 0; i < candidates.size(); i++) {
@@ -1672,7 +1679,7 @@ public final class JoinPlanner {
       final Column column = table.table().columns().get(slot.index());
       final Located end = edgeEnd(join, candidate);
       // an end that refers to a key (fork issue #213): the walk that produced the edge rows kept the record at that end
-      if (traversalRule && startBound && end != null && refersTo(end.column(), column, table.table())
+      if (fixed == null && traversalRule && startBound && end != null && refersTo(end.column(), column, table.table())
           && walkOf(left, end.table().relation()) != null) {
         final int endSlot = ((Evaluable.Slot) candidate.rawLeft()).index();
         final int recordSlot = endSlot - end.table().table().columns().indexOf(end.column()) + end.table().endRecordSlot(end.column());
@@ -1690,14 +1697,23 @@ public final class JoinPlanner {
           || (columnType.isText() && keyType.isText() && PgType.sameTextKeys(columnType, keyType));
       if (!fits)
         continue;
-      if (column.kind() == Column.Kind.IDENTITY && columnType.isString())
+      if (column.kind() == Column.Kind.IDENTITY && columnType.isString() && fixed == null)
         return new JoinSource.IndexProbe(table, column, i, filter, -1);
       if (column.kind() == Column.Kind.PROPERTY && column.property() != null && !keyOf.containsKey(column.property())) {
         keyOf.put(column.property(), i);
         columnOf.put(column.property(), column);
       }
     }
-    return widest(table, filter, keyOf, columnOf, leftRows <= tableRows / 8);
+    if (fixed == null)
+      return widest(table, filter, keyOf, columnOf, leftRows <= tableRows / 8);
+    final List<Column> looked = table.keyColumns();
+    for (int i = 0; i < looked.size(); i++)
+      // a join key on the same column would take the place of the value, and the probe would no longer read a part of the lookup
+      if (keyOf.put(looked.get(i).property(), -1 - i) != null)
+        return null;
+      else
+        columnOf.put(looked.get(i).property(), looked.get(i));
+    return widest(table, filter, keyOf, columnOf, leftRows <= rightRows / 8, fixed, looked);
   }
 
   /**
@@ -1708,6 +1724,15 @@ public final class JoinPlanner {
    */
   private static JoinSource.IndexProbe widest(final TableSource table, final Evaluable filter, final Map<String, Integer> keyOf,
       final Map<String, Column> columnOf, final boolean prefixes) {
+    return widest(table, filter, keyOf, columnOf, prefixes, null, List.of());
+  }
+
+  /**
+   * {@link #widest} where {@code fixed} gives the values of the columns {@code looked}, which have a negative position in
+   * {@code keyOf}: the index has all of them, and at least one column of a join key.
+   */
+  private static JoinSource.IndexProbe widest(final TableSource table, final Evaluable filter, final Map<String, Integer> keyOf,
+      final Map<String, Column> columnOf, final boolean prefixes, final Evaluable fixed, final List<Column> looked) {
     List<String> best = null;
     boolean bestUnique = false;
     int bestCovered = 0;
@@ -1718,6 +1743,12 @@ public final class JoinPlanner {
         covered++;
       if (covered == 0 || (covered < properties.size() && !prefixes))
         continue;
+      if (fixed != null) {
+        final List<String> read = properties.subList(0, covered);
+        if (!looked.stream().allMatch(column -> read.contains(column.property()))
+            || read.stream().allMatch(property -> keyOf.get(property) < 0))
+          continue;
+      }
       final boolean better = best == null || covered > bestCovered || (covered == bestCovered && (index.unique() != bestUnique
           ? index.unique() : properties.size() < best.size()
               || (properties.size() == best.size() && keyOf.get(properties.get(0)) < keyOf.get(best.get(0)))));
@@ -1737,7 +1768,11 @@ public final class JoinPlanner {
     }
     if (bestCovered == 1 && best.size() == 1)
       return new JoinSource.IndexProbe(table, columns.get(0), keys[0], filter, -1);
-    return new JoinSource.IndexProbe(table, columns.get(0), keys[0], filter, -1, List.copyOf(columns), keys);
+    // the first column that a join key gives the value of names the probe: in the plan, and for the walk rules
+    int named = 0;
+    while (keys[named] < 0)
+      named++;
+    return new JoinSource.IndexProbe(table, columns.get(named), keys[named], filter, -1, List.copyOf(columns), keys, fixed);
   }
 
   /**

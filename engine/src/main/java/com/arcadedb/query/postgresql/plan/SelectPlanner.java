@@ -3055,7 +3055,8 @@ public class SelectPlanner {
       if (keyed != null)
         termOf.putIfAbsent(keyed.property(), conjunct);
     }
-    final TableSource lookup = bestLookup(table, best, columnOf, valueOf, termOf, compiler);
+    final TableSource lookup = ranged(table, bestLookup(table, best, columnOf, valueOf, termOf, compiler), terms, columnOf, valueOf,
+        termOf, compiler);
     final TableSource chosen = lookup.access() == TableSource.Access.SCAN ? narrowed(table, terms, compiler) : lookup;
     if (listOf.isEmpty())
       return chosen;
@@ -3214,7 +3215,8 @@ public class SelectPlanner {
   private long rowsFound(final TableSource lookup, final long enough, final Map<String, Expression> termOf,
       final ExpressionCompiler compiler) {
     // a sample reads all records of its pages, so to count some thousand entries costs less
-    final int counted = (int) Math.min(enough, TableSource.CHOICE_SAMPLED_FROM);
+    // the sample is of the keys alone, so the entries of a lookup with a range are all counted in the index
+    final int counted = (int) Math.min(enough, lookup.hasKeyRange() ? Integer.MAX_VALUE : TableSource.CHOICE_SAMPLED_FROM);
     final long found = lookup.lookupRows(counted);
     if (found >= 0 && (found < counted || counted == enough))
       return found;
@@ -3228,25 +3230,7 @@ public class SelectPlanner {
    * leaves the least is read. The table itself when no column helps.
    */
   private static TableSource narrowed(final TableSource table, final List<Expression> terms, final ExpressionCompiler compiler) {
-    final Map<String, IndexRange> rangeOf = new LinkedHashMap<>();
-    for (final Expression term : terms)
-      if (term instanceof Expression.BinaryOp op) {
-        final Expression.BinaryOperator flipped = switch (op.operator()) {
-          case LESS -> Expression.BinaryOperator.GREATER;
-          case LESS_OR_EQUAL -> Expression.BinaryOperator.GREATER_OR_EQUAL;
-          case GREATER -> Expression.BinaryOperator.LESS;
-          case GREATER_OR_EQUAL -> Expression.BinaryOperator.LESS_OR_EQUAL;
-          default -> null;
-        };
-        if (flipped == null)
-          continue;
-        bound(table, op.left(), op.operator(), op.right(), compiler, rangeOf);
-        bound(table, op.right(), flipped, op.left(), compiler, rangeOf);
-      } else if (term instanceof Expression.Between between && !between.negated()) {
-        bound(table, between.operand(), Expression.BinaryOperator.GREATER_OR_EQUAL, between.low(), compiler, rangeOf);
-        bound(table, between.operand(), Expression.BinaryOperator.LESS_OR_EQUAL, between.high(), compiler, rangeOf);
-      }
-    rangeOf.values().removeIf(IndexRange::isAll);
+    final Map<String, IndexRange> rangeOf = ranges(table, terms, compiler, table::rangeOf);
     if (rangeOf.isEmpty() || table.rows() < IndexRange.MIN_ROWS)
       return table;
     IndexRange best = null;
@@ -3262,16 +3246,76 @@ public class SelectPlanner {
   }
 
   /**
+   * The lookup {@code chosen}, or one that reads a part of its rows: an index that starts with its columns, and others that have an
+   * equality, has a column next that the terms leave a range of values, {@code a = 1 AND b >= 5 AND b < 9} on an index on
+   * {@code (a, b, c)}. The entries of that range are some of those of the equalities, so it is never more to read. Of several the one
+   * that finds the fewest rows is taken.
+   */
+  private TableSource ranged(final TableSource table, final TableSource chosen, final List<Expression> terms,
+      final Map<String, Column> columnOf, final Map<String, Evaluable> valueOf, final Map<String, Expression> termOf,
+      final ExpressionCompiler compiler) {
+    if (chosen.access() != TableSource.Access.INDEX || chosen.isUniqueLookup())
+      return chosen;
+    final Map<String, IndexRange> rangeOf = ranges(table, terms, compiler, table::allOf);
+    if (rangeOf.isEmpty())
+      return chosen;
+    final Set<String> keyed = chosen.keyColumns().stream().map(Column::property).collect(Collectors.toSet());
+    TableSource best = chosen;
+    for (final TableSource.IndexedProperties index : table.indexedProperties()) {
+      final List<String> properties = index.properties();
+      int leading = 0;
+      while (leading < properties.size() && columnOf.containsKey(properties.get(leading)))
+        leading++;
+      if (leading == 0 || leading == properties.size() || !properties.subList(0, leading).containsAll(keyed))
+        continue;
+      final String next = properties.get(leading);
+      final IndexRange range = rangeOf.values().stream().filter(of -> of.column().property().equals(next)).findFirst().orElse(null);
+      if (range == null)
+        continue;
+      final TableSource candidate = lookupBy(table, properties.subList(0, leading), columnOf, valueOf).withKeyRange(range);
+      if (best == chosen || findsFewer(candidate, best, termOf, compiler))
+        best = candidate;
+    }
+    return best;
+  }
+
+  /** The ranges that the comparisons leave to the columns that {@code whole} gives the range of all values for. */
+  private static Map<String, IndexRange> ranges(final TableSource table, final List<Expression> terms, final ExpressionCompiler compiler,
+      final Function<Column, IndexRange> whole) {
+    final Map<String, IndexRange> rangeOf = new LinkedHashMap<>();
+    for (final Expression term : terms)
+      if (term instanceof Expression.BinaryOp op) {
+        final Expression.BinaryOperator flipped = switch (op.operator()) {
+          case LESS -> Expression.BinaryOperator.GREATER;
+          case LESS_OR_EQUAL -> Expression.BinaryOperator.GREATER_OR_EQUAL;
+          case GREATER -> Expression.BinaryOperator.LESS;
+          case GREATER_OR_EQUAL -> Expression.BinaryOperator.LESS_OR_EQUAL;
+          default -> null;
+        };
+        if (flipped == null)
+          continue;
+        bound(table, op.left(), op.operator(), op.right(), compiler, rangeOf, whole);
+        bound(table, op.right(), flipped, op.left(), compiler, rangeOf, whole);
+      } else if (term instanceof Expression.Between between && !between.negated()) {
+        bound(table, between.operand(), Expression.BinaryOperator.GREATER_OR_EQUAL, between.low(), compiler, rangeOf, whole);
+        bound(table, between.operand(), Expression.BinaryOperator.LESS_OR_EQUAL, between.high(), compiler, rangeOf, whole);
+      }
+    rangeOf.values().removeIf(IndexRange::isAll);
+    return rangeOf;
+  }
+
+  /**
    * Narrows the range of the column by {@code column operator value}, when the column has one and the value is a constant. The value is
    * compiled only for such a column, and not when it has a subquery, whose value is not known yet.
    */
   private static void bound(final TableSource table, final Expression columnSide, final Expression.BinaryOperator operator,
-      final Expression valueSide, final ExpressionCompiler compiler, final Map<String, IndexRange> rangeOf) {
+      final Expression valueSide, final ExpressionCompiler compiler, final Map<String, IndexRange> rangeOf,
+      final Function<Column, IndexRange> whole) {
     if (!(columnSide instanceof Expression.ColumnRef) || ReadTwice.hasSubquery(valueSide) || !(compiler.compile(columnSide) instanceof Evaluable.Slot slot)
         || slot.index() >= table.table().columns().size())
       return;
     final Column column = table.table().columns().get(slot.index());
-    final IndexRange before = rangeOf.containsKey(column.name()) ? rangeOf.get(column.name()) : table.rangeOf(column);
+    final IndexRange before = rangeOf.containsKey(column.name()) ? rangeOf.get(column.name()) : whole.apply(column);
     if (before == null)
       return;
     final Evaluable value = compiler.compile(valueSide);

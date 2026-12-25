@@ -402,7 +402,7 @@ public final class TableSource implements RelationSource {
   }
 
   /** The columns that an index lookup finds its rows by. */
-  List<Column> keyColumns() {
+  public List<Column> keyColumns() {
     return prefix != null ? prefix : List.of(keyColumn);
   }
 
@@ -425,6 +425,27 @@ public final class TableSource implements RelationSource {
    */
   public TableSource withIndexPrefixLookup(final List<Column> columns, final Evaluable key) {
     return new TableSource(database, table, relation, only, Access.INDEX, columns.get(0), key, readColumns, null, null, columns, null, rowsRead, scans, null);
+  }
+
+  /** This lookup by the first columns of an index, for the rows that have a value of {@code next} in its range: the column after them. */
+  TableSource withKeyRange(final IndexRange next) {
+    return new TableSource(database, table, relation, only, access, keyColumn, key, readColumns, null, null, prefix, next, rowsRead, scans, null);
+  }
+
+  /** Whether this lookup reads a range of the column after its keys. */
+  boolean hasKeyRange() {
+    return access == Access.INDEX && range != null;
+  }
+
+  /**
+   * The values that this lookup by equalities has, one for each of {@link #keyColumns}, computed when they are asked for;
+   * {@code null} when this is no lookup of one key in an index, or when it reads a range too: a lookup by the keys alone can find
+   * far more rows than this source does.
+   */
+  public Evaluable keyValues() {
+    if (access != Access.INDEX || range != null || key instanceof Evaluable.Constant constant && constant.value() instanceof List<?>)
+      return null;
+    return prefix != null ? key : new Evaluable.Node(key.type(), row -> new Object[] { key.eval(row) });
   }
 
   /**
@@ -465,7 +486,7 @@ public final class TableSource implements RelationSource {
   private TableSource decided() {
     final TableSource lookup = later == null ? null : later.get();
     return lookup == null ? this : new TableSource(database, table, relation, only, lookup.access, lookup.keyColumn, lookup.key, readColumns,
-        scanFilter, filterColumns, lookup.prefix, null, rowsRead, scans, null);
+        scanFilter, filterColumns, lookup.prefix, lookup.range, rowsRead, scans, null);
   }
 
   /** The whole range of a column that a scan can narrow, or {@code null}: the column has an index of its own and a type with ranges. */
@@ -473,9 +494,15 @@ public final class TableSource implements RelationSource {
     if (access != Access.SCAN || column.kind() != Column.Kind.PROPERTY || column.property() == null
         || !only && !table.subTables().isEmpty() || table.documentType() instanceof TimeSeriesType)
       return null;
+    return rangeIndex(column) != null ? allOf(column) : null;
+  }
+
+  /** All values of a column whose type has ranges, {@code null} for any other column. */
+  IndexRange allOf(final Column column) {
+    if (column.kind() != Column.Kind.PROPERTY || column.property() == null)
+      return null;
     final Property property = table.documentType().getPropertyIfExists(column.property());
-    return property != null && IndexRange.has(property.getType()) && rangeIndex(column) != null
-        ? IndexRange.all(column, property.getType()) : null;
+    return property != null && IndexRange.has(property.getType()) ? IndexRange.all(column, property.getType()) : null;
   }
 
   private TypeIndex rangeIndex(final Column column) {
@@ -747,11 +774,11 @@ public final class TableSource implements RelationSource {
           break;
         guard.tick();
         // both reads stop at the cap: the first is streamed, the second takes it as its limit
-        try (final IndexCursor cursor = prefix != null ? index.rangeForQuery(true, indexKeys, true, indexKeys, true)
-            : index.get(indexKeys, cap)) {
+        try (final IndexCursor cursor = prefix != null
+            ? index.rangeForQuery(true, bound(indexKeys, true), true, bound(indexKeys, false), true) : index.get(indexKeys, cap)) {
           while (rows < cap && cursor.hasNext()) {
-            cursor.next();
-            ++rows;
+            if (cursor.next() != null)
+              ++rows;
           }
         }
       }
@@ -782,9 +809,10 @@ public final class TableSource implements RelationSource {
       if (candidate.getType() != Schema.INDEX_TYPE.LSM_TREE)
         continue;
       final List<String> names = candidate.getPropertyNames();
-      boolean starts = names.size() >= prefix.size();
+      boolean starts = names.size() >= prefix.size() + (range == null ? 0 : 1);
       for (int i = 0; starts && i < prefix.size(); i++)
         starts = names.get(i).equals(prefix.get(i).property());
+      starts = starts && (range == null || names.get(prefix.size()).equals(range.column().property()));
       if (starts && candidate.prefixReachesEveryRecord(prefix.size()) && (index == null || names.size() < index.getPropertyNames().size()))
         index = candidate;
     }
@@ -829,6 +857,9 @@ public final class TableSource implements RelationSource {
     if (keys.isEmpty())
       return Collections.emptyIterator();
     // the entries and their records are read from one commit, as in readByIndex
+    if (range != null)
+      return range.isEmpty() ? Collections.emptyIterator()
+          : documents(ConsistentKeyLookup.betweenForQuery(database, index, bound(keys.get(0), true), bound(keys.get(0), false)));
     if (keys.size() == 1)
       return documents(ConsistentKeyLookup.prefixForQuery(database, index, keys.get(0)));
     // a whole key of a unique index is found at once, without a cursor over a range
@@ -846,6 +877,15 @@ public final class TableSource implements RelationSource {
       if (once.isEmpty() || !once.get(once.size() - 1).getIdentity().equals(entry.getIdentity()))
         once.add(entry);
     return documents(once);
+  }
+
+  /** The first or the last key of the entries that start with {@code keys} and are in the range of the lookup, if it has one. */
+  private Object[] bound(final Object[] keys, final boolean low) {
+    if (range == null)
+      return keys;
+    final Object[] bound = Arrays.copyOf(keys, keys.length + 1);
+    bound[keys.length] = range.bound(low);
+    return bound;
   }
 
   /**
@@ -893,7 +933,9 @@ public final class TableSource implements RelationSource {
     try (cursor) {
       while (cursor.hasNext()) {
         guard.tick();
-        found.add(cursor.next());
+        final Identifiable entry = cursor.next();
+        if (entry != null)
+          found.add(entry);
       }
     }
     return found;
@@ -984,6 +1026,13 @@ public final class TableSource implements RelationSource {
   /** The plan line of this lookup by several columns or for several keys. */
   private Supplier<String> prefixLine() {
     final Supplier<String> line = lookupLine(prefix);
+    if (range != null) {
+      final String ranged = range.column().name();
+      return () -> {
+        final String of = line.get();
+        return of.substring(0, of.length() - 1) + ", " + ranged + " in a range)";
+      };
+    }
     if (!(key instanceof Evaluable.Constant constant) || !(constant.value() instanceof List<?> keys))
       return line;
     final int count = keys.size();
