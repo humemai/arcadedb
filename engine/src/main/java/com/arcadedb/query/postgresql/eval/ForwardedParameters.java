@@ -135,6 +135,7 @@ public final class ForwardedParameters {
       case String string -> tagged("string", string);
       case Character character -> tagged("character", character.toString());
       case Boolean bool -> tagged("boolean", bool.toString());
+      case EnumValue label -> tagged("enum", label.type()).put(label.label()).put(label.position());
       case Byte number -> tagged("byte", number.toString());
       case Short number -> tagged("short", number.toString());
       case Integer number -> tagged("integer", number.toString());
@@ -195,6 +196,7 @@ public final class ForwardedParameters {
     final String kind = value.getString(0);
     return switch (kind) {
       case "null" -> null;
+      case "enum" -> new EnumValue(value.getString(1), value.getString(2), value.getInt(3));
       case "jsonb" -> ValueInput.parseJson(value.getString(1));
       case "unknown" -> new UnknownText(value.getString(1));
       case "varchar" -> new VarcharText(value.getString(1));

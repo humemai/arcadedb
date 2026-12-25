@@ -144,6 +144,7 @@ public final class PostgreSQLResultSet extends InternalResultSet {
   private final List<String> warnings;
   private       long         affectedRows = -1;
   private       boolean      returnsRows  = true;
+  private       boolean      forwarded;
   /** The rows of a query, {@code null} for an answer whose rows were given to {@link #add}. */
   private       RowStore            stored;
   private       Database            database;
@@ -368,6 +369,16 @@ public final class PostgreSQLResultSet extends InternalResultSet {
   /** Marks the answer as a write without {@code RETURNING}, see {@link #returnsRows()}. */
   public PostgreSQLResultSet rowless() {
     this.returnsRows = false;
+    return this;
+  }
+
+  /** True for the answer that a replica rebuilt from what the leader ran for it (fork issue #868). */
+  public boolean isForwarded() {
+    return forwarded;
+  }
+
+  public PostgreSQLResultSet forwarded() {
+    this.forwarded = true;
     return this;
   }
 

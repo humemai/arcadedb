@@ -43,6 +43,8 @@ public class PostgresPortal {
   public List<PostgreSQLResultSet.Column> languageColumns;
   /** Where each of those columns comes from, by its key in {@link #columns}: table OID and column number (fork issue #425). */
   public Map<String, int[]>        columnOrigins;
+  // the columns of the postgresql language that a Describe planned, null when none did
+  public List<PostgreSQLResultSet.Column> plannedColumns;
   // of a prepared statement: whether it casts to regclass or regtype, null until asked
   public Boolean                   castsToObjectType;
   public boolean                   languageRowless      = false;
@@ -278,6 +280,7 @@ public class PostgresPortal {
     portal.fullResultSet = readOnly(template.fullResultSet);
     portal.columns = template.columns;
     portal.columnOrigins = template.columnOrigins;
+    portal.plannedColumns = template.plannedColumns;
     portal.columnsDescribed = template.columnsDescribed;
     portal.describedAtSchema = template.describedAtSchema;
     portal.statement = template;

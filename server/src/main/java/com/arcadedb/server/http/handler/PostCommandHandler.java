@@ -27,6 +27,8 @@ import com.arcadedb.log.LogManager;
 import com.arcadedb.query.ResultRowCapScope;
 import com.arcadedb.query.facet.FacetResults;
 import com.arcadedb.query.opencypher.query.OpenCypherQueryEngine;
+import com.arcadedb.query.postgresql.ForwardedAnswer;
+import com.arcadedb.query.postgresql.plan.PostgreSQLResultSet;
 import com.arcadedb.query.postgresql.PostgreSQLJsonResultSet;
 import com.arcadedb.query.postgresql.PostgreSQLQueryEngine;
 import com.arcadedb.query.postgresql.eval.ForwardedParameters;
@@ -287,7 +289,10 @@ public class PostCommandHandler extends AbstractQueryHandler {
     if (requestMap.get("command") == null)
       throw new RequestRefusedBeforeExecutionException("command missing");
 
-    final String language = requireStringField(requestMap, "language");
+    final String requestedLanguage = requireStringField(requestMap, "language");
+    // A follower that wants the answer of a postgresql statement with its types (fork issue #868)
+    final boolean typedAnswer = ForwardedAnswer.LANGUAGE.equals(requestedLanguage);
+    final String language = typedAnswer ? PostgreSQLQueryEngine.ENGINE_NAME : requestedLanguage;
     // Do NOT HTML-decode the command: the command is already transported losslessly as a JSON string,
     // and a command can legitimately carry HTML entities (e.g. &quot;, &amp;) inside its data. Decoding
     // them here corrupts the payload (e.g. breaks the embedded JSON of an INSERT ... CONTENT { ... }).
@@ -407,7 +412,9 @@ public class PostCommandHandler extends AbstractQueryHandler {
       // rows the caller reads, which changes nothing about the plan (issue #12016)
       try (final ResultRowCapScope ignored = ResultRowCapScope.open(rowCapped ? truncationProbeLimit(responseCap) : 0)) {
         // A postgresql answer is written with the word for an infinity, as PostgreSQL writes it in JSON (fork issue #671)
-        qResult = PostgreSQLJsonResultSet.forJson(language, executeCommand(database, language, command, paramMap));
+        qResult = executeCommand(database, language, command, paramMap);
+        if (!typedAnswer)
+          qResult = PostgreSQLJsonResultSet.forJson(language, qResult);
       }
 
       // The leader answered this request's own body: that answer, not what this node would render again from the rows
@@ -424,6 +431,18 @@ public class PostCommandHandler extends AbstractQueryHandler {
       try {
         final JSONObject response = new JSONObject();
         response.put("user", user != null ? user.getName() : null);
+
+        if (typedAnswer && qResult instanceof PostgreSQLResultSet answer) {
+          // bounded by the hard ceiling alone: the follower's client states no limit that could cut the answer
+          final JSONObject typed = ForwardedAnswer.toJSON(answer, maxResultRows, heap::add);
+          if (typed == null)
+            throw resultSetTooLarge(maxResultRows);
+          response.put(ForwardedAnswer.FIELD, typed);
+          Metrics.counter("http.command").increment();
+          recordProfilerMetrics("http.command", profile);
+          recordServerProfile(database.getName(), language, command, profile, qResult);
+          return new ExecutionResponse(200, response.toString()).holding(heap, exchange);
+        }
 
         // How many rows the response may carry, in decreasing order of explicitness: the request 'limit', the
         // LIMIT the command carries (read back from the execution plan, and ignored when the command states none: what
