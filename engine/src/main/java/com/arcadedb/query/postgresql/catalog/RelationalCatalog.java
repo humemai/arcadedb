@@ -796,7 +796,8 @@ public final class RelationalCatalog {
 
   /**
    * The properties that are columns: the declared ones, the supertypes' first, then the type's own, each group by name. A name
-   * that the type declares too has the type's own declaration, which is the one the engine enforces (fork issue #883). The {@code @out} and {@code @in} properties that a {@code UNIQUE} edge type declares for its index are metadata, not columns.
+   * that the type declares too has the type's own declaration, which is the one the engine enforces (fork issue #883). The
+   * {@code @out} and {@code @in} properties that a {@code UNIQUE} edge type declares for its index are metadata, not columns.
    */
   private static Map<String, Property> declaredProperties(final DocumentType type) {
     final Map<String, Property> properties = new LinkedHashMap<>();

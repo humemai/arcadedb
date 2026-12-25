@@ -218,6 +218,42 @@ class AlterTableInheritedColumnTest extends TestHelper {
     assertThat(rows("SELECT * FROM c")).containsExactly("1");
   }
 
+  @Test
+  void aKeyWhoseIndexSqlDroppedHoldsNothing() {
+    link("k int NOT NULL", "w int");
+    run("ALTER TABLE c ADD PRIMARY KEY (k)");
+    database.command("sql", "DROP INDEX `c[k]`").close();
+
+    run("ALTER TABLE p ALTER COLUMN k DROP NOT NULL");
+    run("INSERT INTO c (w) VALUES (1)");
+  }
+
+  @Test
+  void aDefaultThatSqlChangedOnTheParentIsNotTakenForTheOldOne() {
+    link("k int DEFAULT 5", "w int");
+    database.command("sql", "ALTER PROPERTY p.k DEFAULT 9").close();
+
+    assertThat(PostgreSQLErrors.sqlState(failure("ALTER TABLE c ALTER COLUMN k SET DEFAULT 5"))).isEqualTo("0A000");
+  }
+
+  @Test
+  void theDefaultOfAnInheritedEnumColumnIsReadAsItsLabel() {
+    run("CREATE TYPE mood AS ENUM ('sad', 'ok')");
+    link("m mood DEFAULT 'sad'", "w int");
+
+    run("ALTER TABLE c ALTER COLUMN m SET DEFAULT 'sad'");
+    assertThat(PostgreSQLErrors.sqlState(failure("ALTER TABLE c ALTER COLUMN m SET DEFAULT 'ok'"))).isEqualTo("0A000");
+  }
+
+  @Test
+  void anOwnCheckWithTheNameOfAnInheritedNotNullIsRenamed() {
+    link("k int CONSTRAINT nn NOT NULL", "w int");
+    run("ALTER TABLE c ADD CONSTRAINT nn CHECK (w > 0)");
+
+    run("ALTER TABLE c RENAME CONSTRAINT nn TO x");
+    assertThat(notNullsOf("c")).containsExactlyInAnyOrder("nn", "x");
+  }
+
   private List<String> notNullsOf(final String table) {
     return rows("SELECT constraint_name FROM information_schema.table_constraints WHERE table_name = '" + table + "'");
   }

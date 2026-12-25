@@ -64,6 +64,7 @@ import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.ForeignKey;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.Type;
 import com.arcadedb.schema.TypeModifier;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.security.SecurityHelper;
@@ -304,10 +305,14 @@ public final class AlterTablePlan {
         final CreateTablePlan.Spec spec = new CreateTablePlan.Spec(column.property, statement.position(), !inherited ? column.mapped
             : column(current(declaring(type, column.property).getName()), set.column(), added, new LinkedHashMap<>()).mapped);
         spec.literal = set.value() instanceof Expression.NullLiteral ? null : set.value();
+        // before nextval is read, which would say what to do about a sequence that the column of this table does not own
+        if (inherited && spec.literal != null && Sequences.keyOf(
+            type.getPolymorphicPropertyIfExists(column.property).getDefaultValueDefinition()) != null)
+          throw changesSuperType("ALTER COLUMN SET or DROP DEFAULT of");
         if (spec.literal != null && !readNextval(table, spec))
           declarations.readDefault(spec);
         if (inherited) {
-          if (!inheritsAlready(type, spec))
+          if (!inheritsAlready(database, type, spec))
             throw changesSuperType("ALTER COLUMN SET or DROP DEFAULT of");
           break;
         }
@@ -839,7 +844,7 @@ public final class AlterTablePlan {
           "Leave the statement out");
     final Property property = table.documentType().getPolymorphicPropertyIfExists(column.property());
     return changed.computeIfAbsent(column.property(), key -> new State(key,
-        new CreateTablePlan.Mapped(column.type(), property.getType(), property.getOfType(), 0, column.modifier()),
+        new CreateTablePlan.Mapped(column.type(), property.getType(), property.getOfType(), 0, column.modifier(), column.enumType()),
         column.identityGeneration(), !column.nullable()));
   }
 
@@ -1073,13 +1078,24 @@ public final class AlterTablePlan {
   }
 
   /** Whether the inherited declaration has the default that the statement asks for, so that there is nothing to change. */
-  private static boolean inheritsAlready(final DocumentType type, final CreateTablePlan.Spec spec) {
-    final boolean filled = type.getPolymorphicPropertyIfExists(spec.name).hasDefaultFillingInAValue();
+  private static boolean inheritsAlready(final Database database, final DocumentType type, final CreateTablePlan.Spec spec) {
+    final Property inherited = type.getPolymorphicPropertyIfExists(spec.name);
     if (spec.literal == null)
-      return !filled;
+      return !inherited.hasDefaultFillingInAValue();
     final TableDefinition definition = TableDefinition.of(declaring(type, spec.name));
-    return filled && definition != null && spec.defaultText != null
-        && spec.defaultText.equals(definition.defaults().get(spec.name));
+    if (!inherited.hasDefaultFillingInAValue() || definition == null || spec.defaultText == null
+        || !spec.defaultText.equals(definition.defaults().get(spec.name)))
+      return false;
+    // sql changes the default and not the definition, so the value is compared too: a string, a number or a boolean, which
+    // CreateTablePlan.setDefault writes as compared here. Any other default is taken for another one
+    final Class<?> stored = inherited.getType().getDefaultJavaType();
+    return switch (spec.defaultValue) {
+      case String text -> ContainerDefaults.sqlLiteral(text).equals(inherited.getDefaultValueDefinition());
+      case Number number -> Type.convert(database, number, stored)
+          .equals(Type.convert(database, inherited.getDefaultValueDefinition(), stored));
+      case Boolean flag -> flag.equals(inherited.getDefaultValueDefinition());
+      case null, default -> false;
+    };
   }
 
   /** Whether {@code name} is the {@code NOT NULL} of a column that the table only inherits, as the catalog lists it. */
@@ -1091,12 +1107,13 @@ public final class AlterTablePlan {
    * As PostgreSQL: {@code NOT NULL} is not dropped while the primary key of a table under it is over the column, which the engine
    * keeps {@code NOT NULL} by the declaration that goes.
    */
-  private static void requireNoKeyBelow(final DocumentType type, final String property) {
+  private void requireNoKeyBelow(final DocumentType type, final String property) {
     for (final DocumentType subType : type.getSubTypes()) {
       if (subType.getPropertyIfExists(property) != null)
         continue;
-      final TableDefinition definition = TableDefinition.of(subType);
-      if (definition != null && definition.primaryKey() != null && definition.primaryKey().columns().contains(property))
+      // the key as the catalog has it: none once sql dropped its index
+      final Table below = current(subType.getName());
+      if (below != null && below.primaryKey() != null && below.primaryKey().columns().contains(property))
         throw new PostgreSQLEvaluationException("42P16", "column \"" + property + "\" is in a primary key");
       requireNoKeyBelow(subType, property);
     }
@@ -1589,7 +1606,7 @@ public final class AlterTablePlan {
     final boolean foreign = foreignKeys(type).stream().anyMatch(key -> key.name().equals(from));
     final boolean check = checks(type).stream().anyMatch(each -> each.name().equals(from));
     final String notNullColumn = primary != null || unique || link || foreign || check ? null : notNullColumnOf(table, type, from);
-    if (notNullColumn == null && isInheritedNotNull(table, from))
+    if (primary == null && !unique && !link && !foreign && !check && notNullColumn == null && isInheritedNotNull(table, from))
       throw new PostgreSQLEvaluationException("42P16", "cannot rename inherited constraint \"" + from + "\"");
     if (primary == null && !unique && !link && !foreign && !check && notNullColumn == null && !keptNotNullNames(type).contains(from))
       throw new PostgreSQLEvaluationException("42704",
