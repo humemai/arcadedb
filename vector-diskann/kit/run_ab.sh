@@ -82,6 +82,8 @@ PCT=$(awk -v d=$((T1 - T0)) -v s=$ELAPSED 'BEGIN { printf "%.1f", d / (s * 10) }
   echo
   echo "**The DiskANN3 arm is not yet inside the index's write path.** The ArcadeDB index under it, with its vector locations, delta buffer, and caches, is opened but does no graph work, and the DiskANN3 graph takes no writes here: its memory figures are a lower limit, and this is not a full comparison. It has no stream arm."
   echo
+  echo "The DiskANN3 graph starts its searches at the zero vector (cosine); with the mean of the rows as the start point about 4% of the rows could not be reached."
+  echo
   echo "Memory: \`peak_outside_heap_bytes\` is peak anonymous memory less the fixed, pre-touched heap ($HEAP). \`cgroup_peak_bytes\` is the arm's own scope, with the file pages that arm read first. \`live_heap_after_gc_bytes\` is the heap in use after a collection. Latencies are in microseconds."
   echo
   cat "$O/host.txt"

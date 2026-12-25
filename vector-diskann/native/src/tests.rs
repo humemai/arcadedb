@@ -343,3 +343,26 @@ fn an_id_past_the_signed_range_is_refused() {
     let code = unsafe { dg_remap(g.0, 1, old.as_ptr(), new.as_ptr()) };
     assert_eq!(code, DG_E_ARG);
 }
+
+/// Embeddings often share a direction (their mean has a length near 1). A start point at that mean is close to every row, so pruning drops
+/// real links in favour of it, and rows become unreachable.
+#[test]
+fn rows_around_a_common_direction_stay_reachable() {
+    let mut s = 5u64;
+    let mut next = move || {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        (s >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+    };
+    let data: Vec<Vec<f32>> = (0..4000)
+        .map(|_| (0..DIM).map(|_| 0.47 + next()).collect())
+        .collect();
+    let (g, _) = built(&data);
+    let (live, unreached) = g.walk();
+    assert_eq!(live, 4000);
+    assert!(
+        unreached <= 20,
+        "{unreached} of {live} rows cannot be reached"
+    );
+}

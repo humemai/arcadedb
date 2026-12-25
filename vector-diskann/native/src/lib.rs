@@ -165,10 +165,12 @@ fn assemble(
     }))
 }
 
-/// Trains the quantizer on the sample and puts the start point at the mean of the sample.
+/// Trains the quantizer on the sample and makes the start point, a vector that is no row: a row there would keep its code for the life of the
+/// graph, after that row is deleted.
 ///
-/// The mean, not the row nearest to it: the start point keeps its code for the life of the graph, so a real row there would stay after that row
-/// is deleted.
+/// Cosine: the zero vector, at distance 1 from every row. Not the mean of the sample: embeddings often share a direction, their mean is then
+/// close to every row, pruning drops real links in favour of it, and rows become unreachable (measured on 768d text embeddings: about 4% of
+/// rows with the mean, under 0.1% with zero). L2: the mean of the sample (not measured on real data).
 fn create(dim: usize, cosine: bool, settings: Settings, sample: &[f32]) -> R<Box<Handle>> {
     let rows = sample.len() / dim;
     let mut unit = Vec::with_capacity(sample.len());
@@ -179,19 +181,17 @@ fn create(dim: usize, cosine: bool, settings: Settings, sample: &[f32]) -> R<Box
         .map_err(|e| (DG_E_ARG, format!("sample: {e}")))?;
     let std = Positive::<f64>::new(3.0).map_err(internal)?;
     let quantizer = ScalarQuantizationParameters::new(std).train(view);
-    let mut mean = vec![0.0f64; dim];
-    for row in unit.chunks_exact(dim) {
-        for (m, &x) in mean.iter_mut().zip(row) {
-            *m += f64::from(x);
+    let mut start = vec![0.0f32; dim];
+    if !cosine {
+        let mut sum = vec![0.0f64; dim];
+        for row in unit.chunks_exact(dim) {
+            for (m, &x) in sum.iter_mut().zip(row) {
+                *m += f64::from(x);
+            }
         }
-    }
-    let mut start: Vec<f32> = mean.iter().map(|&m| (m / rows as f64) as f32).collect();
-    if cosine {
-        // rows that cancel out have no direction: any one does
-        if start.iter().all(|&x| x == 0.0) {
-            start[0] = 1.0;
+        for (s, m) in start.iter_mut().zip(sum) {
+            *s = (m / rows as f64) as f32;
         }
-        start = prepared(true, &start)?.into_owned();
     }
     let store = Store::new(code_bytes(dim), settings.max_degree).map_err(|e| (DG_E_ARG, e))?;
     let handle = assemble(
