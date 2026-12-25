@@ -180,6 +180,13 @@ class PostgreSQLAsyncpgTest extends PostgresWireProtocolTestBase {
               deleted = await conn.execute("DELETE FROM person WHERE pid = $1", 92)
               return [inserted, updated, read, nulled, city, deleted]
 
+          async def objects():
+              # asyncpg reads and sends both types in the text format, as their names
+              read = await conn.fetchrow("SELECT 'person'::regclass, 'int4'::regtype")
+              statement = await conn.prepare("SELECT $1::regclass, $2::regtype")
+              sent = await statement.fetchrow("person", "int4")
+              return [list(read.values()), [p.name for p in statement.get_parameters()], list(sent.values())]
+
           async def compare():
               pg = await asyncpg.connect(host="host.testcontainers.internal", port=@PGPORT@, user="root", password="@PGPASSWORD@",
                                          database="@DATABASE@", ssl=False)
@@ -225,6 +232,7 @@ class PostgreSQLAsyncpgTest extends PostgresWireProtocolTestBase {
           await show("join", join)
           await show("describe", describe)
           await show("param", parameter)
+          await show("objects", objects)
           await show("written", written)
           await show("compared", compare)
           await show("constraints", constraints)
@@ -276,7 +284,7 @@ class PostgreSQLAsyncpgTest extends PostgresWireProtocolTestBase {
           "tables|[[\"company\"], [\"orders\"], [\"person\"], [\"works_at\"]]",
           "crud|[\"INSERT 0 1\", \"UPDATE 1\", [[\"As\", 2]], \"DELETE 1\"]", "error|[\"42703\"]", "still usable|5",
           // asyncpg binds a prepared parameter by the type the server announces: the one the language inferred (fork issue #67)
-          "param|[[\"Bo\"]]",
+          "param|[[\"Bo\"]]", "objects|[[\"person\", \"integer\"], [\"regclass\", \"regtype\"], [\"person\", \"integer\"]]",
           "written|[\"INSERT 0 1\", \"UPDATE 1\", [[\"Pa\", 8, \"Delft\"]], \"UPDATE 1\", null, \"DELETE 1\"]",
           "compared|29");
       assertThat(out.stream().filter(line -> line.startsWith("differs|")).toList()).as("the same answers as PostgreSQL 18").isEmpty();

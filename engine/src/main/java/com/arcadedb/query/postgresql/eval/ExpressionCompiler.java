@@ -576,6 +576,8 @@ public final class ExpressionCompiler {
       return new Evaluable.Constant(PgType.UNKNOWN, unknown.text());
     if (value instanceof VarcharText varchar)
       return new Evaluable.Constant(PgType.VARCHAR, varchar.text());
+    if (value instanceof ObjectText object)
+      return new Evaluable.Constant(PgType.TEXT, object.name(), null, object.typeName());
     final PgType type = PgType.ofJavaValue(value);
     if (type == null)
       throw PostgreSQLEvaluationException.unsupported("The postgresql language has no type for the value of parameter $"
@@ -2882,12 +2884,16 @@ public final class ExpressionCompiler {
 
   private Evaluable cast(final Expression.Cast e) {
     final TypeName name = e.type();
-    if (isRegclass(name))
-      return regclass("regclass", compile(e.operand()), true);
+    if (isRegclass(name)) {
+      final Evaluable operand = objectOperand(compile(e.operand()), "regclass");
+      return isOf(operand, "regclass") ? operand : regclass("regclass", operand, true);
+    }
     if (isCatalogType(name, "name"))
       return nameCast(compile(e.operand()));
-    if (isCatalogType(name, "regtype"))
-      return regtypeCast(compile(e.operand()));
+    if (isCatalogType(name, "regtype")) {
+      final Evaluable operand = objectOperand(compile(e.operand()), "regtype");
+      return isOf(operand, "regtype") ? operand : regtypeCast(operand);
+    }
     final EnumTypes enumType = enumTypeOf(name);
     if (enumType != null)
       return enumCast(e, enumType);
@@ -3280,6 +3286,18 @@ public final class ExpressionCompiler {
       }
       return function.apply(values);
     }, arguments);
+  }
+
+  /** A parameter that nothing has typed yet and that is cast to {@code regclass} or {@code regtype} is of that type. */
+  private static Evaluable objectOperand(final Evaluable operand, final String typeName) {
+    if (operand instanceof Evaluable.Constant constant && constant.parameter() != null)
+      constant.parameter().inferObject(typeName);
+    return operand;
+  }
+
+  /** A parameter of this type already holds what PostgreSQL prints, which its cast to the type keeps as it is. */
+  private static boolean isOf(final Evaluable operand, final String typeName) {
+    return operand instanceof Evaluable.Constant constant && typeName.equals(constant.arrayName());
   }
 
   /** Whether a type name is {@code regclass}, bare or in {@code pg_catalog}, and no array of it. */

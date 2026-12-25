@@ -262,6 +262,220 @@ class PostgreSQLReviewFindingsWireTest extends PostgresWireProtocolTestBase {
   }
 
   @Test
+  void aRegclassAndARegtypeAreTheirOidInTheBinaryFormat() throws Exception {
+    raw((out, in) -> {
+      query(out, in, "CREATE TABLE numbered (a int)");
+      final int table = Integer.parseInt(query(out, in, "SELECT oid FROM pg_catalog.pg_class WHERE relname = 'numbered'").get(0));
+      final int type = Integer.parseInt(query(out, in, "SELECT oid FROM pg_catalog.pg_type WHERE typname = 'int4'").get(0));
+
+      sendParse(out, "", "SELECT 'numbered'::regclass, 'int4'::regtype");
+      sendBinaryBind(out, null);
+      sendExecute(out, "");
+      sendSync(out);
+      final ByteBuffer row = ByteBuffer.wrap(onlyRow(readUntilReadyForQuery(in)));
+      assertThat(row.getShort()).isEqualTo((short) 2);
+      assertThat(List.of(row.getInt(), row.getInt(), row.getInt(), row.getInt())).containsExactly(4, table, 4, type);
+
+      // a parameter of each type, its OID in the binary format, and in the text format its name or its OID
+      for (final Object[] parameter : new Object[][] { { 2205, table, "numbered", "regclass" }, { 2206, type, "integer", "regtype" } }) {
+        final int declared = (int) parameter[0];
+        final int oid = (int) parameter[1];
+        final String name = (String) parameter[2];
+        for (final String sql : List.of("SELECT $1", "SELECT $1::" + parameter[3])) {
+          // PostgreSQL 18 answers the OID, 0 and the OID of no object among them
+          for (final int sent : new int[] { oid, 0, 4_000_000 }) {
+            sendParseWithTypes(out, "", sql, declared);
+            sendBinaryBind(out, sent);
+            sendExecute(out, "");
+            sendSync(out);
+            assertThat(secondInt(readUntilReadyForQuery(in))).as(sql).isEqualTo(sent);
+          }
+          for (final String sent : List.of(name, Integer.toString(oid))) {
+            sendParseWithTypes(out, "", sql, declared);
+            sendBindWithFormats(out, "", "", new int[0], sent);
+            sendExecute(out, "");
+            sendSync(out);
+            assertThat(firstValues(readUntilReadyForQuery(in))).as(sql).containsExactly(name);
+          }
+        }
+        // the OID 0 prints as a dash, and the text of a parameter that is read as this type stays of it
+        sendParseWithTypes(out, "", "SELECT $1::text", declared);
+        sendBinaryBind(out, 0);
+        sendExecute(out, "");
+        sendSync(out);
+        final List<WireMessage> dash = readUntilReadyForQuery(in);
+        assertThat(onlyRow(dash)).as(types(dash).toString()).endsWith((byte) '-');
+
+        // a parameter with no declared type is announced as PostgreSQL announces it, and read in both formats
+        sendParse(out, "announced_" + declared, "SELECT $1::" + parameter[3]);
+        sendDescribe(out, 'S', "announced_" + declared);
+        sendSync(out);
+        final byte[] described = readUntilReadyForQuery(in).stream().filter(message -> message.type() == 't').findFirst().orElseThrow()
+            .body();
+        assertThat(ByteBuffer.wrap(described).getInt(2)).isEqualTo(declared);
+        sendBindWithFormats(out, "", "announced_" + declared, new int[0], Integer.toString(oid));
+        sendExecute(out, "");
+        sendSync(out);
+        assertThat(firstValues(readUntilReadyForQuery(in))).containsExactly(name);
+      }
+    });
+  }
+
+  @Test
+  void aRegclassParameterIsReadByItsTypeWhateverTheTextOfTheStatement() throws Exception {
+    raw((out, in) -> {
+      query(out, in, "CREATE TABLE \"order\" (a int)");
+      query(out, in, "CREATE TABLE text (a int)");
+      query(out, in, "CREATE TABLE \"Date\" (a int)");
+      final int table = Integer.parseInt(query(out, in, "SELECT oid FROM pg_catalog.pg_class WHERE relname = 'order'").get(0));
+
+      // announced, and sent as the number in the text format
+      sendParse(out, "cast", "SELECT CAST($1 AS regclass)");
+      sendDescribe(out, 'S', "cast");
+      sendSync(out);
+      readUntilReadyForQuery(in);
+      sendBindWithFormats(out, "", "cast", new int[0], Integer.toString(table));
+      sendExecute(out, "");
+      sendSync(out);
+      assertThat(firstValues(readUntilReadyForQuery(in))).containsExactly("order");
+
+      // the parameter and the cast of one table are equal
+      sendParseWithTypes(out, "", "SELECT $1 = 'order'::regclass", 2205);
+      sendBinaryBind(out, table);
+      sendExecute(out, "");
+      sendSync(out);
+      final byte[] equal = onlyRow(readUntilReadyForQuery(in));
+      assertThat(equal[equal.length - 1]).isEqualTo((byte) 1);
+
+      // a query of the catalog takes the number
+      sendParseWithTypes(out, "", "SELECT relname FROM pg_catalog.pg_class WHERE oid = $1", 2205);
+      sendBindWithFormats(out, "", "", new int[0], Integer.toString(table));
+      sendExecute(out, "");
+      sendSync(out);
+      assertThat(firstValues(readUntilReadyForQuery(in))).containsExactly("order");
+
+      // a built-in type wins over a table of its name, whose row type keeps its own name
+      sendParse(out, "", "SELECT 'text'::regtype");
+      sendBinaryBind(out, null);
+      sendExecute(out, "");
+      sendSync(out);
+      assertThat(secondInt(readUntilReadyForQuery(in))).isEqualTo(25);
+      final int rowType = Integer.parseInt(query(out, in, "SELECT reltype FROM pg_catalog.pg_class WHERE relname = 'Date'").get(0));
+      sendParseWithTypes(out, "", "SELECT $1::text", 2206);
+      sendBinaryBind(out, rowType);
+      sendExecute(out, "");
+      sendSync(out);
+      assertThat(new String(onlyRow(readUntilReadyForQuery(in)), StandardCharsets.UTF_8)).endsWith("\"Date\"");
+    });
+  }
+
+  @Test
+  void aDeclaredRegclassOrRegtypeParameterIsReadAsItsInputFunctionReadsIt() throws Exception {
+    raw((out, in) -> {
+      query(out, in, "CREATE TABLE numbered (a int)");
+      final int table = Integer.parseInt(query(out, in, "SELECT oid FROM pg_catalog.pg_class WHERE relname = 'numbered'").get(0));
+
+      // any spelling of a name is the object
+      for (final Object[] spelled : new Object[][] { { 2205, "NUMBERED", "numbered" }, { 2206, "int4", "integer" } }) {
+        sendParseWithTypes(out, "", "SELECT $1::text", (int) spelled[0]);
+        sendBindWithFormats(out, "", "", new int[0], (String) spelled[1]);
+        sendExecute(out, "");
+        sendSync(out);
+        assertThat(firstValues(readUntilReadyForQuery(in))).containsExactly((String) spelled[2]);
+      }
+      sendParseWithTypes(out, "", "SELECT $1", 2205);
+      sendBindWithTextAndBinaryResult(out, "NUMBERED");
+      sendExecute(out, "");
+      sendSync(out);
+      assertThat(secondInt(readUntilReadyForQuery(in))).isEqualTo(table);
+
+      // a printed name of two words or more is kept by the cast to its type (1083 is time without time zone)
+      sendParseWithTypes(out, "", "SELECT $1::regtype", 2206);
+      sendBinaryBind(out, 1083);
+      sendExecute(out, "");
+      sendSync(out);
+      assertThat(secondInt(readUntilReadyForQuery(in))).isEqualTo(1083);
+
+      sendParse(out, "", "SELECT pg_typeof('x')");
+      sendBinaryBind(out, null);
+      sendExecute(out, "");
+      sendSync(out);
+      assertThat(secondInt(readUntilReadyForQuery(in))).isEqualTo(705);
+
+      // the codes of PostgreSQL 18
+      for (final Object[] refused : new Object[][] { { 2205, "nothing", "42P01" }, { 2206, "nothing", "42704" },
+          { 2205, "9999999999", "22003" } }) {
+        sendParseWithTypes(out, "", "SELECT $1", (int) refused[0]);
+        sendBindWithFormats(out, "", "", new int[0], (String) refused[1]);
+        sendSync(out);
+        assertThat(errorBody(readUntilReadyForQuery(in))).as((String) refused[1]).contains("C" + refused[2] + "\0");
+      }
+      sendParseWithTypes(out, "", "SELECT $1", 2205);
+      sendShortBinaryBind(out);
+      sendSync(out);
+      assertThat(errorBody(readUntilReadyForQuery(in))).contains("C22P03\0");
+    });
+  }
+
+  private static String errorBody(final List<WireMessage> messages) {
+    return messages.stream().filter(message -> message.type() == 'E').map(message -> new String(message.body(), StandardCharsets.UTF_8))
+        .findFirst().orElse("no error: " + types(messages));
+  }
+
+  private static void sendBindWithTextAndBinaryResult(final DataOutputStream out, final String parameter) throws Exception {
+    final byte[] value = parameter.getBytes(StandardCharsets.UTF_8);
+    out.writeByte('B');
+    out.writeInt(4 + 2 + 2 + 2 + 4 + value.length + 4);
+    out.writeShort(0);
+    out.writeShort(0);
+    out.writeShort(1);
+    out.writeInt(value.length);
+    out.write(value);
+    out.writeShort(1);
+    out.writeShort(1);
+  }
+
+  private static void sendShortBinaryBind(final DataOutputStream out) throws Exception {
+    out.writeByte('B');
+    out.writeInt(4 + 2 + 4 + 2 + 4 + 2 + 2);
+    out.writeShort(0);
+    out.writeShort(1);
+    out.writeShort(1);
+    out.writeShort(1);
+    out.writeInt(2);
+    out.writeShort(7);
+    out.writeShort(0);
+  }
+
+  /** The value of the only row, which is one column of 4 bytes. */
+  private static int secondInt(final List<WireMessage> messages) {
+    final ByteBuffer row = ByteBuffer.wrap(onlyRow(messages));
+    assertThat(row.getShort()).isEqualTo((short) 1);
+    assertThat(row.getInt()).isEqualTo(4);
+    return row.getInt();
+  }
+
+  /** Bind of the unnamed statement, with every result in the binary format, and one 4-byte binary parameter or none. */
+  private static void sendBinaryBind(final DataOutputStream out, final Integer parameter) throws Exception {
+    final ByteBuffer body = ByteBuffer.allocate(64);
+    body.put((byte) 0).put((byte) 0);
+    if (parameter == null)
+      body.putShort((short) 0).putShort((short) 0);
+    else
+      body.putShort((short) 1).putShort((short) 1).putShort((short) 1).putInt(4).putInt(parameter);
+    body.putShort((short) 1).putShort((short) 1);
+    out.writeByte('B');
+    out.writeInt(4 + body.position());
+    out.write(body.array(), 0, body.position());
+  }
+
+  private static byte[] onlyRow(final List<WireMessage> messages) {
+    final List<WireMessage> rows = messages.stream().filter(message -> message.type() == 'D').toList();
+    assertThat(rows).as(types(messages).toString()).hasSize(1);
+    return rows.get(0).body();
+  }
+
+  @Test
   void aDescribeOfAPortalRunsNoFunctionThatChangesSomething() throws Exception {
     raw((out, in) -> {
       query(out, in, "CREATE SEQUENCE taken");

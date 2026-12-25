@@ -65,6 +65,8 @@ import com.arcadedb.query.postgresql.SessionSettings;
 import com.arcadedb.query.postgresql.SessionTimeZone;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.eval.JsonbText;
+import com.arcadedb.query.postgresql.eval.ObjectText;
+import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.postgresql.eval.PgInterval;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.TransactionClock;
@@ -3727,8 +3729,9 @@ public class PostgresNetworkExecutor extends Thread {
     final Binary bufferData = new Binary();
     final Binary bufferValues = new Binary();
 
+    final PostgresObjectIds objectIds = objectIds();
     for (final Result row : resultSet)
-      writeDataRow(row, columns, resultFormats, language, bufferData, bufferValues);
+      writeDataRow(row, columns, resultFormats, language, objectIds, bufferData, bufferValues);
 
     if (DEBUG)
       LogManager.instance().log(this, Level.INFO, "PSQL:-> %d row(s) data written (thread=%s)", resultSet.size(),
@@ -3740,8 +3743,9 @@ public class PostgresNetworkExecutor extends Thread {
    * writes its rows one by one as it pulls them (issue #6659).
    */
   private void writeDataRow(final Result row, final Map<String, PostgresType> columns, final List<Integer> resultFormats,
-      final String language, final Binary bufferData, final Binary bufferValues) throws IOException {
-    encodeValues(row, columns, resultFormats, language, bufferValues);
+      final String language, final PostgresObjectIds objectIds, final Binary bufferData, final Binary bufferValues)
+      throws IOException {
+    encodeValues(row, columns, resultFormats, language, objectIds, bufferValues);
 
     bufferValues.flip();
     final int dataRowLength = 4 + bufferValues.getByteBuffer().limit();
@@ -3763,9 +3767,14 @@ public class PostgresNetworkExecutor extends Thread {
     bufferValues.clear();
   }
 
+  /** The OIDs behind names, read from the catalog of this session when a value needs one. */
+  private PostgresObjectIds objectIds() {
+    return new PostgresObjectIds(query -> prepareCatalogQuery(PostgresQueryLanguages.POSTGRESQL, query).rows());
+  }
+
   /** The body of one DataRow: the number of columns, then each value in the format the client asked for. */
   private static void encodeValues(final Result row, final Map<String, PostgresType> columns, final List<Integer> resultFormats,
-      final String language, final Binary bufferValues) {
+      final String language, final PostgresObjectIds objectIds, final Binary bufferValues) {
     bufferValues.putShort((short) columns.size()); // Int16 The number of column values that follow (possibly zero).
 
     // the postgresql language hands over a json value as its text, every other language as the value itself
@@ -3778,9 +3787,13 @@ public class PostgresNetworkExecutor extends Thread {
       final Object stored = columnValue(row, propertyName, properties);
       final Object value = recordValues ? columnType.ofRecordValue(stored) : stored;
 
-      if (resolveResultFormat(resultFormats, colIndex++) == 1)
-        columnType.serializeAsBinary(columnType, bufferValues, value);
-      else
+      if (resolveResultFormat(resultFormats, colIndex++) == 1) {
+        // a regclass and a regtype are the number of the object there, not its name (fork issue #722)
+        if (value != null && PostgresObjectIds.is(columnType))
+          PostgresType.OID.serializeAsBinary(PostgresType.OID, bufferValues, objectIds.oid(columnType, value.toString()));
+        else
+          columnType.serializeAsBinary(columnType, bufferValues, value);
+      } else
         columnType.serializeAsText(columnType, bufferValues,
             recordValues ? value : PostgresLanguageAnswer.textValue(columnType, value));
     }
@@ -3790,11 +3803,12 @@ public class PostgresNetworkExecutor extends Thread {
    * Encodes every row once and keeps nothing, before the commit of a write whose rows are sent after it: a value that
    * cannot be sent has to fail the statement while its write can still be taken back, as it does in PostgreSQL.
    */
-  private static void checkEncodable(final List<Result> rows, final Map<String, PostgresType> columns,
+  private void checkEncodable(final List<Result> rows, final Map<String, PostgresType> columns,
       final List<Integer> resultFormats, final String language) {
     final Binary bufferValues = new Binary();
+    final PostgresObjectIds objectIds = objectIds();
     for (final Result row : rows) {
-      encodeValues(row, columns, resultFormats, language, bufferValues);
+      encodeValues(row, columns, resultFormats, language, objectIds, bufferValues);
       bufferValues.clear();
     }
   }
@@ -4270,6 +4284,7 @@ public class PostgresNetworkExecutor extends Thread {
 
       if (paramValuesCount > 0) {
         portal.parameterValues = new ArrayList<>(paramValuesCount);
+        PostgresObjectIds objectIds = null;
         for (int i = 0; i < paramValuesCount; i++) {
           if (DEBUG)
             LogManager.instance().log(this, Level.INFO, "PSQL: bind reading param %d size (thread=%s)", i, Thread.currentThread().threadId());
@@ -4356,13 +4371,26 @@ public class PostgresNetworkExecutor extends Thread {
               && PostgresQueryLanguages.POSTGRESQL.equals(portal.language);
           final int skipped = formatCode == 0 ? 0 : 1;
           try {
-            portal.parameterValues.add(textForTheLanguage ? new String(paramValue, DatabaseFactory.getDefaultCharset())
+            // a regclass and a regtype arrive as the number of the object in the binary format (fork issue #722)
+            portal.parameterValues.add(PostgresLanguageAnswer.objectTypeName(typeCode) != null
+                ? objectNumber(formatCode, paramValue)
+                : textForTheLanguage ? new String(paramValue, DatabaseFactory.getDefaultCharset())
                 : intervalForTheLanguage ? PostgresLanguageAnswer.binaryInterval(paramValue)
                 : jsonForTheLanguage ? com.arcadedb.query.postgresql.eval.Casts.parse(
                     new String(paramValue, DatabaseFactory.getDefaultCharset()), com.arcadedb.query.postgresql.eval.PgType.JSON)
                 : jsonbForTheLanguage
                     ? new JsonbText(new String(paramValue, skipped, paramValue.length - skipped, DatabaseFactory.getDefaultCharset()))
                     : PostgresType.deserialize(typeCode, formatCode, paramValue));
+            // the language reads them as PostgreSQL prints them; a query of the catalog takes what was sent
+            final PostgresType objectType = portal.parameterTypes != null && i < portal.parameterTypes.size()
+                && !portal.catalogQuery && !errorInTransaction && PostgresQueryLanguages.POSTGRESQL.equals(portal.language)
+                ? objectTypeOf(portal, i) : null;
+            if (objectType != null) {
+              if (objectIds == null)
+                objectIds = objectIds();
+              final int last = portal.parameterValues.size() - 1;
+              portal.parameterValues.set(last, objectText(objectType, (String) portal.parameterValues.get(last), objectIds));
+            }
           } catch (final PostgresType.UnsupportedTypeException e) {
             // the row type of a relation is named in pg_type, so the refusal names it too (issue #13978)
             throw e.withRowType(PostgresCatalog.rowTypeNameOf(database, typeCode));
@@ -6359,6 +6387,43 @@ public class PostgresNetworkExecutor extends Thread {
     writeMessage("no data", null, 'n', 4);
   }
 
+  /** {@code regclass} or {@code regtype} when parameter {@code index} is declared, or was announced, as one; else null. */
+  private static PostgresType objectTypeOf(final PostgresPortal portal, final int index) {
+    long type = portal.parameterTypes.get(index);
+    if (type == 0L && portal.statement != null)
+      type = inferredParameterType(portal.statement, index);
+    return type == PostgresType.REGCLASS.code ? PostgresType.REGCLASS : type == PostgresType.REGTYPE.code ? PostgresType.REGTYPE : null;
+  }
+
+  /** The text of a parameter of the type {@code regclass} or {@code regtype} as sent: its OID, when the format is binary. */
+  private static String objectNumber(final int formatCode, final byte[] value) {
+    if (formatCode == 0)
+      return new String(value, DatabaseFactory.getDefaultCharset());
+    if (value.length != 4)
+      throw PostgresType.MalformedValueException.binary("A binary regclass or regtype is 4 bytes, not " + value.length);
+    return Integer.toUnsignedString(ByteBuffer.wrap(value).getInt());
+  }
+
+  /**
+   * A {@code regclass} or {@code regtype} parameter as PostgreSQL prints it, from the number or the name that was sent: a number that
+   * nothing has stays digits, 0 is {@code -}, and a name is refused when nothing has it, as the input function of the type does.
+   */
+  private ObjectText objectText(final PostgresType type, final String sent, final PostgresObjectIds objectIds) {
+    if (!sent.isEmpty() && sent.chars().allMatch(c -> c >= '0' && c <= '9')) {
+      if (!PostgresObjectIds.isNumber(sent) || Long.parseLong(sent) > 0xFFFF_FFFFL)
+        throw new PostgreSQLEvaluationException("22003", "value \"" + sent + "\" is out of range for type oid");
+      return new ObjectText(objectIds.name(type, Long.parseLong(sent)), type.typeName);
+    }
+    if (objectIds.prints(type, sent))
+      return new ObjectText(sent, type.typeName);
+    // any other spelling is read as a cast of the language reads it
+    applySessionToLanguage(PostgresQueryLanguages.POSTGRESQL);
+    try (final ResultSet read = database.query(PostgresQueryLanguages.POSTGRESQL, "SELECT $1::" + type.typeName + " AS printed",
+        new UnknownText(sent))) {
+      return new ObjectText(read.next().getProperty("printed").toString(), type.typeName);
+    }
+  }
+
   /**
    * The type a value of the parameter at {@code index} is read with at Bind: the one the client declared in Parse. A binary value of a
    * parameter it declared none for, in a statement of the postgresql language, is in the format of the type the language inferred
@@ -6635,7 +6700,8 @@ public class PostgresNetworkExecutor extends Thread {
     final String[] arrayNames = new String[count];
     for (int i = 0; i < count; i++) {
       types[i] = PostgresLanguageAnswer.parameterType(portal.parameterTypes.get(i));
-      arrayNames[i] = PostgresLanguageAnswer.parameterArrayName(portal.parameterTypes.get(i));
+      final String objectType = PostgresLanguageAnswer.objectTypeName(portal.parameterTypes.get(i));
+      arrayNames[i] = objectType != null ? objectType : PostgresLanguageAnswer.parameterArrayName(portal.parameterTypes.get(i));
     }
     final PostgreSQLQueryEngine engine = (PostgreSQLQueryEngine) database.getQueryEngine(PostgresQueryLanguages.POSTGRESQL);
     // a constant of the statement can be an instant, which is made as it is planned (fork issue #223), or current_setting (#247)
@@ -7566,6 +7632,7 @@ public class PostgresNetworkExecutor extends Thread {
       runningStatement = statement;
       final Binary bufferData = new Binary();
       final Binary bufferValues = new Binary();
+      final PostgresObjectIds objectIds = objectIds();
       while ((limit <= 0 || sent < limit) && cursor.hasNext()) {
         // The engine checks a termination where it does work, and a cursor past a blocking step (an ORDER BY sorts on the
         // first fetch) only hands out rows it already holds: checked here too, so a cancel or a termination - one that
@@ -7574,7 +7641,7 @@ public class PostgresNetworkExecutor extends Thread {
         final Result row = cursor.next();
         if (row == null)
           continue;
-        writeDataRow(row, portal.columns, portal.resultFormats, portal.language, bufferData, bufferValues);
+        writeDataRow(row, portal.columns, portal.resultFormats, portal.language, objectIds, bufferData, bufferValues);
         ++sent;
       }
       more = cursor.hasNext();

@@ -281,6 +281,8 @@ final class PostgresLanguageAnswer {
    * declared none (0) or one the language has no type for: the language takes it from the expression it is in.
    */
   static PgType parameterType(final long oid) {
+    if (objectTypeName(oid) != null)
+      return PgType.TEXT;
     if (parameterArrayName(oid) != null)
       return PgType.ARRAY;
     final PostgresType type = oid == 0 ? null : PostgresType.byCode((int) oid);
@@ -301,6 +303,12 @@ final class PostgresLanguageAnswer {
     final PostgresType element = PostgresType.byCode(type.elementCode);
     final PgType pgType = element == null ? null : PgType.byName(List.of(element.typeName));
     return ValueInput.isElementType(pgType) ? "_" + pgType.typeName() : null;
+  }
+
+  /** {@code regclass} or {@code regtype} for their OID, else {@code null}. */
+  static String objectTypeName(final long oid) {
+    return oid == PostgresType.REGCLASS.code ? PostgresType.REGCLASS.typeName
+        : oid == PostgresType.REGTYPE.code ? PostgresType.REGTYPE.typeName : null;
   }
 
   /** Whether {@code oid} is the type {@code timestamptz} or {@code timestamptz[]}. */
@@ -369,6 +377,8 @@ final class PostgresLanguageAnswer {
    * @param typeName the name of the type, which for an array carries the element type ({@code _text})
    */
   static long parameterOid(final PgType type, final String typeName) {
+    if ("regclass".equals(typeName) || "regtype".equals(typeName))
+      return PostgresType.byName(typeName).code;
     return switch (type) {
       case BOOL, INT2, INT4, INT8, NUMERIC, FLOAT4, FLOAT8, TEXT, VARCHAR, DATE, TIME, TIMESTAMP, TIMESTAMPTZ, JSONB, JSON, BYTEA,
           UUID, INTERVAL ->
