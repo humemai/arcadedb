@@ -368,7 +368,7 @@ public class SelectPlanner {
       public Consumer<List<Runnable>> workers() {
         final DatabaseInternal db = (DatabaseInternal) database;
         return scans == null || !ParallelRecordScan.isAllowed(db) ? null
-            : tasks -> ParallelRecordScan.runTasks(db, "The parallel build of a hash join", tasks);
+            : tasks -> ParallelRecordScan.runTasks(db, "The parallel work of a hash join", tasks);
       }
 
       @Override
