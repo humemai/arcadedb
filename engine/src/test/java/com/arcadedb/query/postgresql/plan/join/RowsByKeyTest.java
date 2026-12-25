@@ -136,10 +136,10 @@ class RowsByKeyTest extends TestHelper {
     // of 20,000 rows both, so either side of a join is enough for the workers
     for (final String name : new String[] { "a", "b" }) {
       database.transaction(() -> database.command("postgresql", "CREATE TABLE " + name
-          + " (id integer, k integer, l bigint, n numeric, s text)").close());
+          + " (id integer, k integer, l bigint, n numeric, s text, w text)").close());
       database.transaction(() -> database.command("postgresql", "INSERT INTO " + name
           + " SELECT g, CASE WHEN g % 97 = 0 THEN NULL ELSE g % 7000 END, g % 9, CASE WHEN g % 2 = 0 THEN g + 0.50 ELSE g + 0.5 END, "
-          + "CASE WHEN g % 89 = 0 THEN NULL ELSE 's' || g % 9000 END FROM generate_series(" + ("a".equals(name) ? 0 : 2_000) + ", "
+          + "CASE WHEN g % 89 = 0 THEN NULL ELSE 's' || g % 9000 END, CASE WHEN g < 6000 THEN repeat('w', 500) END FROM generate_series(" + ("a".equals(name) ? 0 : 2_000) + ", "
           + ("a".equals(name) ? 19_999 : 21_999) + ") g").close());
     }
   }
@@ -178,7 +178,9 @@ class RowsByKeyTest extends TestHelper {
         "SELECT a.id, b.id FROM a JOIN b ON upper(a.s) = upper(b.s) AND a.k = b.k", //
         "SELECT a.id, b.id FROM a LEFT JOIN b ON a.k = b.k AND a.id > b.id", //
         "SELECT a.id, b.id FROM a RIGHT JOIN b ON a.s = b.s", //
-        "SELECT a.id, b.id FROM a FULL JOIN b ON a.id = b.id" })
+        "SELECT a.id, b.id FROM a FULL JOIN b ON a.id = b.id", //
+        // few wide rows that are over the cap of 3,000,000 bytes: they are looked up in the many narrow rows of the other side
+        "SELECT b.id, b.k * 2 + a.id, length(a.w) FROM a JOIN b ON a.k = b.k WHERE a.id < 6000" })
       for (final long cap : new long[] { 1L << 30, 3_000_000, 1_000_000 }) {
         final Answer many = run(query, cap);
         database.getConfiguration().setValue(GlobalConfiguration.QUERY_PARALLEL_SCAN, false);

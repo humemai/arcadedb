@@ -21,8 +21,10 @@ package com.arcadedb.query.postgresql.plan;
 import com.arcadedb.query.postgresql.eval.Evaluable;
 
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Iterator;
+import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.function.Consumer;
 
@@ -135,6 +137,17 @@ public abstract class RowSteps {
     return over(rows, steps, true);
   }
 
+  /**
+   * {@link #over(Iterator, RowSteps)} for rows that are read already, or come from a file, when several threads may take them through the
+   * steps: some thousand rows are read ahead. Not for rows that are computed as they are read, as an error would come before the rows of
+   * the answer that are due first.
+   *
+   * @param workers runs tasks on several threads and returns when all are done, {@code null} when there is only this thread
+   */
+  public static Iterator<Object[]> over(final Iterator<Object[]> rows, final RowSteps steps, final Consumer<List<Runnable>> workers) {
+    return workers == null || steps.isEmpty() || !steps.isPure() ? over(rows, steps) : new MadeByWorkers(rows, steps, workers);
+  }
+
   /** The rows that the steps make of one row. */
   static Iterator<Object[]> of(final Object[] row, final RowSteps steps) {
     return over(Collections.singletonList(row).iterator(), steps, false);
@@ -180,6 +193,95 @@ public abstract class RowSteps {
       if (!hasNext())
         throw new NoSuchElementException();
       return made.isEmpty() ? left.next() : made.poll();
+    }
+  }
+
+  /** The rows that the steps make, some thousand rows of the input at a time. They come in the order of the input. */
+  private static final class MadeByWorkers implements Iterator<Object[]> {
+    /** The rows that a worker takes at once, and how many times that are read ahead. */
+    private static final int CHUNK  = 512;
+    private static final int CHUNKS = 32;
+    /** A worker that made this many rows of a chunk stops: the thread of the statement makes the others as they are asked for. */
+    private static final int MOST   = 4 * CHUNK;
+
+    private final Iterator<Object[]>        input;
+    private final RowSteps                  steps;
+    private final Consumer<List<Runnable>>  workers;
+    private final ArrayDeque<Chunk>         chunks  = new ArrayDeque<>();
+    private Iterator<Object[]>              current = Collections.emptyIterator();
+    /** The rows after those of {@link #current} that no worker took through the steps, {@code null} for none. */
+    private Iterator<Object[]>              rest;
+    private boolean                         ended;
+
+    private MadeByWorkers(final Iterator<Object[]> input, final RowSteps steps, final Consumer<List<Runnable>> workers) {
+      this.input = input;
+      this.steps = steps;
+      this.workers = workers;
+    }
+
+    /** Some rows of the input, and what a worker made of the first {@code done} ones. */
+    private static final class Chunk {
+      private final List<Object[]> rows = new ArrayList<>(CHUNK);
+      private final List<Object[]> made = new ArrayList<>();
+      private int                  done;
+
+      private void make(final RowSteps steps) {
+        final Consumer<Object[]> into = steps.into(made::add);
+        while (done < rows.size() && made.size() < MOST) {
+          final int before = made.size();
+          try {
+            into.accept(rows.get(done));
+          } catch (final RuntimeException e) {
+            // the thread of the statement meets the row again, and raises the error if it gets there
+            made.subList(before, made.size()).clear();
+            return;
+          }
+          ++done;
+        }
+      }
+    }
+
+    @Override
+    public boolean hasNext() {
+      while (!current.hasNext()) {
+        if (rest != null) {
+          current = over(rest, steps, false);
+          rest = null;
+          continue;
+        }
+        if (ended)
+          return false;
+        if (chunks.isEmpty())
+          readAhead();
+        final Chunk chunk = chunks.poll();
+        if (chunk == null) {
+          ended = true;
+          current = leftOf(steps);
+        } else {
+          current = chunk.made.iterator();
+          rest = chunk.rows.listIterator(chunk.done);
+        }
+      }
+      return true;
+    }
+
+    private void readAhead() {
+      while (chunks.size() < CHUNKS && input.hasNext()) {
+        final Chunk chunk = new Chunk();
+        while (chunk.rows.size() < CHUNK && input.hasNext())
+          chunk.rows.add(input.next());
+        chunks.add(chunk);
+      }
+      // a few rows are sooner done here
+      if (chunks.size() > 1)
+        workers.accept(chunks.stream().<Runnable>map(chunk -> () -> chunk.make(steps)).toList());
+    }
+
+    @Override
+    public Object[] next() {
+      if (!hasNext())
+        throw new NoSuchElementException();
+      return current.next();
     }
   }
 

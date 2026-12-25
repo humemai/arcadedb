@@ -419,8 +419,7 @@ public final class JoinSource implements RelationSource {
     final Iterator<Object[]> input = (buildLeft ? left : right).open(wantedOf(wanted, buildLeft));
     final Object[] over = rows.read(input, memory);
     if (over != null)
-      return RowSteps.over(partitioned(rows.drained(), over, input, memory, () -> (buildLeft ? right : left).open(wantedOf(wanted, !buildLeft))),
-          steps);
+      return partitioned(rows.drained(), over, input, memory, () -> (buildLeft ? right : left).open(wantedOf(wanted, !buildLeft)), steps);
     final RowsByKey table = rows.byKey();
     return openProbed(table.keys(), wanted, new Probe(table, !buildLeft, steps));
   }
@@ -474,10 +473,6 @@ public final class JoinSource implements RelationSource {
     public RowSteps again() {
       return new Probe(table, probesLeft, next.again());
     }
-  }
-
-  private Iterator<Object[]> probe(final RowsByKey table, final boolean probesLeft, final Iterator<Object[]> probing) {
-    return RowSteps.over(probing, new Probe(table, probesLeft, RowSteps.NONE));
   }
 
   private Iterator<Object[]> nestedLoop(final BuildMemory memory, final List<JoinKeys> wanted) {
@@ -546,7 +541,7 @@ public final class JoinSource implements RelationSource {
     final RelationSource probed = buildLeft ? right : left;
     if (over != null) {
       table.clear();
-      return partitioned(drained(all), over, input, memory, probed::open);
+      return partitioned(drained(all), over, input, memory, probed::open, RowSteps.NONE);
     }
     return probeTracked(table, all, probed.open());
   }
@@ -575,8 +570,8 @@ public final class JoinSource implements RelationSource {
     final Iterator<Object[]> input = (buildLeft ? left : right).open();
     final Object[] over = rows.read(input, memory);
     if (over != null)
-      return partitioned(rows.drained(), over, input, memory, () -> preserved);
-    return probe(rows.byKey(), !buildLeft, preserved);
+      return partitioned(rows.drained(), over, input, memory, () -> preserved, RowSteps.NONE);
+    return RowSteps.over(preserved, new Probe(rows.byKey(), !buildLeft, RowSteps.NONE));
   }
 
   /** Reads a build side that the join preserves; the row that does not fit the cap, or {@code null} when all fit. */
@@ -881,13 +876,13 @@ public final class JoinSource implements RelationSource {
    * @throws PostgreSQLEvaluationException {@code 53200} when the statement may not write
    */
   private Iterator<Object[]> partitioned(final Iterator<Object[]> kept, final Object[] over, final Iterator<Object[]> rest,
-      final BuildMemory memory, final Supplier<Iterator<Object[]>> probed) {
+      final BuildMemory memory, final Supplier<Iterator<Object[]>> probed, final RowSteps steps) {
     if (files == null || !files.enabled())
       memory.refuse();
     final Partitioned join = new Partitioned(memory);
     if (type != TableReference.JoinType.INNER) {
       join.split(concatenated(kept, over, rest), probed, 0, memory);
-      return join;
+      return RowSteps.over(join, steps);
     }
     final RowFile[] built = new RowFile[PARTITIONS];
     join.writeBuild(built, concatenated(Collections.emptyIterator(), over, rest), 0, memory);
@@ -897,7 +892,7 @@ public final class JoinSource implements RelationSource {
     if (overToo != null) {
       join.writeBuild(built, kept, 0, memory);
       join.writeProbe(built, () -> concatenated(rows.drained(), overToo, input), 0, memory);
-      return join;
+      return RowSteps.over(join, steps);
     }
     for (final RowFile file : built)
       if (file != null)
@@ -907,9 +902,8 @@ public final class JoinSource implements RelationSource {
           // an error of the last write is raised before the first row of the answer
           file.finish();
     if (rows.isEmpty())
-      return Collections.emptyIterator();
-    final Iterator<Object[]> all = concatenated(kept, null, rowsOf(built));
-    return probe(rows.byKey(), buildLeft, all);
+      return RowSteps.over(Collections.emptyIterator(), steps);
+    return RowSteps.over(concatenated(kept, null, rowsOf(built)), new Probe(rows.byKey(), buildLeft, steps), workers);
   }
 
   /** The rows of the files, one file after the other, each closed when it is read. */
@@ -1094,7 +1088,7 @@ public final class JoinSource implements RelationSource {
         final BuildRows rows = new BuildRows(buildLeft);
         over = rows.read(input, memory);
         if (over == null) {
-          current = probe(rows.byKey(), !buildLeft, probing.get());
+          current = RowSteps.over(probing.get(), new Probe(rows.byKey(), !buildLeft, RowSteps.NONE), workers);
           return;
         }
         oneKey = rows.haveKeyOf(over);
