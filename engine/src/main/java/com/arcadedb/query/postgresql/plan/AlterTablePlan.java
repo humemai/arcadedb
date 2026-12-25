@@ -79,6 +79,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.Deque;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -308,9 +309,7 @@ public final class AlterTablePlan {
         if (column.identity != null)
           throw identityColumn(table, set.column());
         final boolean inherited = !added.containsKey(column.property) && onlyInherited(type, column.property);
-        // an inherited column is read as the table that declares it has it: what only its definition holds, such as text, is there
-        final CreateTablePlan.Spec spec = new CreateTablePlan.Spec(column.property, statement.position(), !inherited ? column.mapped
-            : column(current(declaring(type, column.property).getName()), set.column(), added, new LinkedHashMap<>()).mapped);
+        final CreateTablePlan.Spec spec = new CreateTablePlan.Spec(column.property, statement.position(), column.mapped);
         spec.literal = set.value() instanceof Expression.NullLiteral ? null : set.value();
         // before nextval is read, which would say what to do about a sequence that the column of this table does not own
         if (inherited && spec.literal != null && Sequences.keyOf(
@@ -1098,7 +1097,7 @@ public final class AlterTablePlan {
     final Property inherited = type.getPolymorphicPropertyIfExists(spec.name);
     if (spec.literal == null)
       return !inherited.hasDefaultFillingInAValue();
-    final TableDefinition definition = TableDefinition.of(declaring(type, spec.name));
+    final TableDefinition definition = TableDefinition.ofColumn(type, spec.name);
     if (!inherited.hasDefaultFillingInAValue() || definition == null || spec.defaultText == null
         || !spec.defaultText.equals(definition.defaults().get(spec.name)))
       return false;
@@ -1153,20 +1152,13 @@ public final class AlterTablePlan {
         continue;
       final Property own = type.getPropertyIfExists(property);
       final boolean declaredHere = own != null && own.isNotNull();
-      final DocumentType declaring = declaring(parent, property);
+      final DocumentType declaring = TableDefinition.declaringType(parent, property);
       // a user who may not read the super type is not told its name, which the name of its constraint holds
       final String constraint = !declaredHere && !ReadPermission.granted(database, declaring.getName()) ? "" :
           " \"" + notNullName(declaredHere ? type : declaring, declaredHere ? table.name() : declaring.getName(), property) + "\"";
       throw new PostgreSQLEvaluationException("42P16",
           "cannot drop inherited constraint" + constraint + " of relation \"" + table.name() + "\"");
     }
-  }
-
-  /** The type that declares the property that {@code type} has: itself, or one above it. */
-  private static DocumentType declaring(final DocumentType type, final String property) {
-    return type.getPropertyIfExists(property) != null ? type :
-        type.getSuperTypes().stream().filter(parent -> parent.getPolymorphicPropertyIfExists(property) != null).findFirst()
-            .map(parent -> declaring(parent, property)).orElse(type);
   }
 
   /** The name of the {@code NOT NULL} of a column: the one that is kept, or the one PostgreSQL gives it. */
@@ -1550,6 +1542,9 @@ public final class AlterTablePlan {
     final DocumentType type = table.documentType();
     final TableDefinition definition = TableDefinition.of(type);
     final String name = drop.name().value();
+    if (isInheritedConstraint(table, name))
+      throw new PostgreSQLEvaluationException("42P16",
+          "cannot drop inherited constraint \"" + name + "\" of relation \"" + table.name() + "\"");
     if (definition.foreignKeys().containsValue(name))
       throw refused("DROP CONSTRAINT of a foreign key of a link table, whose rows cannot stay without their ends,",
           statement.position(), "Drop the link table: DROP TABLE " + table.name());
@@ -1614,6 +1609,8 @@ public final class AlterTablePlan {
     final TableDefinition definition = TableDefinition.of(type);
     final String from = rename.from().value();
     final String to = rename.to().value();
+    if (isInheritedConstraint(table, from))
+      throw new PostgreSQLEvaluationException("42P16", "cannot rename inherited constraint \"" + from + "\"");
 
     final Table.Key primary = definition.primaryKey() != null && definition.primaryKey().name().equals(from)
         ? definition.primaryKey() : null;
@@ -1921,7 +1918,11 @@ public final class AlterTablePlan {
     });
     final Object value = type.getCustomValue(CheckConstraint.CUSTOM_KEY);
     final List<CheckConstraint> checks = new ArrayList<>(value == null ? List.of() : CheckConstraint.fromJson(value.toString()));
-    final String name = constraintName(table, constraint, table.name()
+    // as PostgreSQL, a check with the name and the expression of an inherited one is merged with it: the table gets its own copy
+    final String written = constraint.name() == null ? null : constraint.name().value();
+    final boolean merged = written != null && constraint.text().equals(inheritedConstraints(type).get(written))
+        && !ownConstraintNames(type, Set.of()).contains(written);
+    final String name = merged ? written : constraintName(table, constraint, table.name()
         + (compiled.columnNames().size() == 1 ? "_" + compiled.columnNames().get(0) : "") + "_check");
     checks.add(new CheckConstraint(name, constraint.text()));
     setCustomValue(typeName, CheckConstraint.CUSTOM_KEY, CheckConstraint.toJson(checks));
@@ -2021,8 +2022,74 @@ public final class AlterTablePlan {
     return constraintNames(type, Set.of());
   }
 
-  /** The names of the constraints of the table, without the default names of the {@code NOT NULL} of {@code released} columns. */
+  /** The names of the constraints of the table, its own and the inherited ones, which are in one namespace. */
   private static Set<String> constraintNames(final DocumentType type, final Set<String> released) {
+    final Set<String> names = ownConstraintNames(type, released);
+    names.addAll(inheritedConstraints(type).keySet());
+    names.addAll(inheritedNotNulls(type));
+    return names;
+  }
+
+  /** The check constraints and foreign keys of the types above the type, by name: the expression of a check, null of a key. */
+  private static Map<String, String> inheritedConstraints(final DocumentType type) {
+    final Map<String, String> found = new HashMap<>();
+    for (final DocumentType parent : type.getSuperTypes()) {
+      checks(parent).forEach(check -> found.put(check.name(), check.expression()));
+      foreignKeys(parent).forEach(key -> found.put(key.name(), null));
+      found.putAll(inheritedConstraints(parent));
+    }
+    return found;
+  }
+
+  /** The names of the {@code NOT NULL} constraints of the types above the type. */
+  private static Set<String> inheritedNotNulls(final DocumentType type) {
+    final Set<String> found = new HashSet<>();
+    for (final DocumentType parent : type.getSuperTypes()) {
+      found.addAll(NotNullConstraints.declaredNames(parent));
+      found.addAll(inheritedNotNulls(parent));
+    }
+    return found;
+  }
+
+  /**
+   * Whether {@code name} is a check, a foreign key or a key that the table has from a table above it, which is not dropped or
+   * renamed here. A foreign key and a key are not inherited in PostgreSQL, but the engine enforces them here.
+   * A constraint that the table declares itself under the name is its own, unless it is a check merged with the inherited one.
+   */
+  private static boolean isInheritedConstraint(final Table table, final String name) {
+    final DocumentType type = table.documentType();
+    if (type.getSuperTypes().isEmpty())
+      return false;
+    final Map<String, String> above = inheritedConstraints(type);
+    if (above.containsKey(name))
+      return !ownConstraintNames(type, Set.of()).contains(name) || checks(type).contains(new CheckConstraint(name, above.get(name)));
+    return !ownConstraintNames(type, Set.of()).contains(name) && isInheritedKey(table, type, name);
+  }
+
+  /**
+   * Whether {@code name} is a key whose index a super type passes down: by the name the catalog lists it under in this table, or
+   * the one of the table that declares it, which the error of a duplicate holds.
+   */
+  private static boolean isInheritedKey(final Table table, final DocumentType type, final String name) {
+    final List<Table.Key> keys = new ArrayList<>(table.uniqueKeys());
+    final List<DocumentType> above = new ArrayList<>(type.getSuperTypes());
+    for (int i = 0; i < above.size(); i++) {
+      final TableDefinition definition = TableDefinition.of(above.get(i));
+      if (definition != null) {
+        keys.addAll(definition.uniqueKeys());
+        if (definition.primaryKey() != null)
+          keys.add(definition.primaryKey());
+      }
+      above.addAll(above.get(i).getSuperTypes());
+    }
+    return keys.stream().filter(key -> key.name().equals(name)).anyMatch(key -> {
+      final TypeIndex index = CreateIndexPlan.treeIndexOf(type, key.columns().toArray(new String[0]));
+      return index != null && index.isUnique() && !index.getTypeName().equals(type.getName());
+    });
+  }
+
+  /** The names of the constraints of the table, without the default names of the {@code NOT NULL} of {@code released} columns. */
+  private static Set<String> ownConstraintNames(final DocumentType type, final Set<String> released) {
     final Set<String> names = new HashSet<>();
     final TableDefinition definition = TableDefinition.of(type);
     if (definition != null) {

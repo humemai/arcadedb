@@ -114,7 +114,9 @@ public final class CheckClause {
           } catch (final RuntimeException broken) {
             // a constraint that cannot be checked is listed without its columns: the writes of its type say why
           }
-          out.add(new Declared(check.name(), declaring, check.expression(), read));
+          // a check that a table under the declaring one declares again is one constraint, listed once
+          if (out.stream().noneMatch(each -> each.name().equals(check.name()) && each.expression().equals(check.expression())))
+            out.add(new Declared(check.name(), declaring, check.expression(), read));
         }
       } catch (final RuntimeException unreadable) {
         // someone changed the value by hand: the writes of the type say so

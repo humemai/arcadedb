@@ -521,16 +521,18 @@ public final class RelationalCatalog {
       used.add(shown);
       shownByProperty.put(property.getName(), shown);
 
+      // what only the definition holds, such as text, is in the one of the table that declares the column
+      final TableDefinition declared = TableDefinition.ofColumn(type, property.getName());
       final boolean link = property.getType() == Type.LINK;
       ColumnType columnType = ColumnType.of(property.getType(), property.getOfType());
       // the timestamp of a time series type is stored as milliseconds in a LONG property and shown as a timestamp (fork issue #36)
       if (type instanceof TimeSeriesType series && property.getName().equals(series.getTimestampColumn()))
         columnType = ColumnType.TIMESTAMP;
-      if (columnType == ColumnType.VARCHAR && definition != null && definition.textColumns().contains(property.getName()))
+      if (columnType == ColumnType.VARCHAR && declared != null && declared.textColumns().contains(property.getName()))
         columnType = ColumnType.TEXT;
-      if (columnType == ColumnType.VARCHAR && definition != null && definition.uuidColumns().contains(property.getName()))
+      if (columnType == ColumnType.VARCHAR && declared != null && declared.uuidColumns().contains(property.getName()))
         columnType = ColumnType.UUID;
-      if (columnType == ColumnType.VARCHAR && definition != null && definition.jsonColumns().contains(property.getName()))
+      if (columnType == ColumnType.VARCHAR && declared != null && declared.jsonColumns().contains(property.getName()))
         columnType = ColumnType.JSON;
       if (columnType == ColumnType.VARCHAR && property.getCustomValue(Column.JSONPATH_KEY) != null)
         columnType = ColumnType.JSONPATH;
@@ -538,7 +540,7 @@ public final class RelationalCatalog {
         columnType = ColumnType.TIME;
       if (columnType == ColumnType.VARCHAR && property.getCustomValue(Column.INTERVAL_KEY) != null)
         columnType = ColumnType.INTERVAL;
-      if (columnType == ColumnType.TIMESTAMP && definition != null && definition.timestamptzColumns().contains(property.getName()))
+      if (columnType == ColumnType.TIMESTAMP && declared != null && declared.timestamptzColumns().contains(property.getName()))
         columnType = ColumnType.TIMESTAMPTZ;
       // fork issues #226 and #872: the length of a varchar(n) or a char(n), the precision and scale of a numeric(p,s)
       final TypeModifier modifier = columnType == ColumnType.VARCHAR || columnType == ColumnType.NUMERIC ? TypeModifier.of(property) : null;
@@ -551,14 +553,15 @@ public final class RelationalCatalog {
         column = column.withEnum(enums.get(property.getCustomValue(Column.ENUM_KEY).toString()));
       if (modifier != null)
         column = column.withModifier(modifier);
-      if (definition != null) {
+      if (declared != null) {
         // a default that a later statement dropped is not shown. The definition is asked, because reading the default of a
         // serial or identity column takes its next value (fork issue #221)
         final boolean counted = Sequences.keyOf(property.getDefaultValueDefinition()) != null;
-        final String text = definition.defaults().get(property.getName());
+        final String text = declared.defaults().get(property.getName());
         if (property.hasDefaultFillingInAValue() && (counted || text == null || !text.startsWith(SEQUENCE_CALL)))
           column = column.withDefaultText(text);
-        final String generation = definition.identity().get(property.getName());
+        // as PostgreSQL, a table does not inherit that a column is an identity column
+        final String generation = definition == null ? null : definition.identity().get(property.getName());
         if (generation != null && counted)
           column = column.withIdentity(generation);
       }

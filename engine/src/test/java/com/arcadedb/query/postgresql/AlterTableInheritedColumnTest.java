@@ -247,11 +247,101 @@ class AlterTableInheritedColumnTest extends TestHelper {
 
   @Test
   void anOwnCheckWithTheNameOfAnInheritedNotNullIsRenamed() {
-    link("k int CONSTRAINT nn NOT NULL", "w int");
-    run("ALTER TABLE c ADD CONSTRAINT nn CHECK (w > 0)");
+    link("k int CONSTRAINT nn NOT NULL", "w int CONSTRAINT nn CHECK (w > 0)");
 
     run("ALTER TABLE c RENAME CONSTRAINT nn TO x");
     assertThat(notNullsOf("c")).containsExactlyInAnyOrder("nn", "x");
+  }
+
+  /** PostgreSQL inherits the check alone; the engine enforces the foreign key and the unique key of the parent too. */
+  @ParameterizedTest
+  @CsvSource(delimiter = ';', value = { "id_pos", "r_fk", "k_u", "c_k_key" })
+  void aConstraintThatTheTableHasFromItsParentIsNeitherDroppedNorRenamed(final String name) {
+    linkConstraints();
+    run("CREATE TABLE g (z int)");
+    database.command("sql", "ALTER TYPE g SUPERTYPE +c").close();
+
+    for (final String table : List.of("c", "g")) {
+      // the catalog lists the unique key under the name of the table that asks, so c_k_key is a name of c alone
+      if (table.equals("g") && name.equals("c_k_key"))
+        continue;
+      for (final String action : List.of("DROP CONSTRAINT " + name, "DROP CONSTRAINT IF EXISTS " + name)) {
+        final Throwable failure = failure("ALTER TABLE " + table + " " + action);
+        assertThat(failure).hasMessageContaining("cannot drop inherited constraint \"" + name + "\" of relation \"" + table + "\"");
+        assertThat(PostgreSQLErrors.sqlState(failure)).isEqualTo("42P16");
+      }
+      final Throwable failure = failure("ALTER TABLE " + table + " RENAME CONSTRAINT " + name + " TO other");
+      assertThat(failure).hasMessageContaining("cannot rename inherited constraint \"" + name + "\"");
+      assertThat(PostgreSQLErrors.sqlState(failure)).isEqualTo("42P16");
+    }
+  }
+
+  @ParameterizedTest
+  @CsvSource(delimiter = ';', value = {
+      "n_nn; ADD CONSTRAINT n_nn CHECK (w > 0)",
+      "n_nn; ADD CONSTRAINT n_nn UNIQUE (w)",
+      "n_nn; ADD COLUMN q int CONSTRAINT n_nn NOT NULL",
+      "id_pos; ADD CONSTRAINT id_pos CHECK (w > 0)",
+      "id_pos; ADD CONSTRAINT id_pos UNIQUE (w)",
+      "r_fk; ADD CONSTRAINT r_fk CHECK (w > 0)",
+      "n_nn; RENAME CONSTRAINT x TO n_nn" })
+  void theNameOfAnInheritedConstraintIsTaken(final String name, final String action) {
+    linkConstraints();
+    // the last case renames a constraint of the child to the name
+    if (action.startsWith("RENAME"))
+      run("ALTER TABLE c ADD CONSTRAINT x CHECK (w > 0)");
+
+    final Throwable failure = failure("ALTER TABLE c " + action);
+    assertThat(failure).hasMessageContaining("constraint \"" + name + "\" for relation \"c\" already exists");
+    assertThat(PostgreSQLErrors.sqlState(failure)).isEqualTo("42710");
+  }
+
+  /** As PostgreSQL, which merges the two: the table has the check itself too, listed once, and still inherits it. */
+  @Test
+  void aCheckWithTheNameAndExpressionOfAnInheritedOneIsMerged() {
+    linkConstraints();
+
+    run("ALTER TABLE c ADD CONSTRAINT id_pos CHECK (id > 0)");
+
+    assertThat(notNullsOf("c")).containsOnlyOnce("id_pos");
+    assertThat(failure("ALTER TABLE c DROP CONSTRAINT id_pos")).hasMessageContaining("cannot drop inherited constraint");
+  }
+
+  /** What only the definition of the parent holds is read for the column of the child, by the catalog and by writes. */
+  @Test
+  void anInheritedColumnHasTheTypeAndTheDefaultThatItsTableDeclares() {
+    run("CREATE TABLE p (id int, t text DEFAULT 'x', u uuid, j json, z timestamptz, i int GENERATED ALWAYS AS IDENTITY)");
+    run("CREATE TABLE c (w int)");
+    run("CREATE TABLE g (v int)");
+    database.command("sql", "ALTER TYPE c SUPERTYPE +p").close();
+    database.command("sql", "ALTER TYPE g SUPERTYPE +c").close();
+
+    for (final String table : List.of("c", "g"))
+      assertThat(rows("SELECT column_name, data_type, column_default, is_identity FROM information_schema.columns"
+          + " WHERE table_name = '" + table + "' AND column_name IN ('t', 'u', 'j', 'z', 'i') ORDER BY 1"))
+          .containsExactly("i|integer|null|NO", "j|json|null|NO", "t|text|'x'::text|NO", "u|uuid|null|NO",
+              "z|timestamp with time zone|null|NO");
+
+    run("INSERT INTO g (id, u, z) VALUES (1, 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11', '2026-01-01 12:00:00+02')");
+    assertThat(rows("SELECT pg_typeof(t), pg_typeof(u), pg_typeof(j), pg_typeof(z) FROM g"))
+        .containsExactly("text|uuid|json|timestamp with time zone");
+    // the parent reads what the child stored
+    assertThat(rows("SELECT u, CAST(z AS text) FROM p")).containsExactly("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11|2026-01-01 10:00:00+00");
+    assertThat(rows("SELECT id FROM g WHERE z = '2026-01-01 05:00:00-05' AND u = '{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}'"))
+        .containsExactly("1");
+    assertThat(PostgreSQLErrors.sqlState(failure("INSERT INTO c (j) VALUES ('{bad')"))).isEqualTo("22P02");
+    run("UPDATE c SET z = '2026-06-01 00:00:00-05'");
+    assertThat(rows("SELECT CAST(z AS text) FROM p")).containsExactly("2026-06-01 05:00:00+00");
+    // a check of the child reads the column as declared too
+    run("ALTER TABLE c ADD CONSTRAINT c_u CHECK (u <> 'B0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11')");
+    assertThat(PostgreSQLErrors.sqlState(failure("INSERT INTO c (u) VALUES ('b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11')")))
+        .isEqualTo("23514");
+  }
+
+  private void linkConstraints() {
+    run("CREATE TABLE r (id int PRIMARY KEY)");
+    link("id int CONSTRAINT id_pos CHECK (id > 0), r int CONSTRAINT r_fk REFERENCES r, n int CONSTRAINT n_nn NOT NULL,"
+        + " k int CONSTRAINT k_u UNIQUE", "w int");
   }
 
   private List<String> notNullsOf(final String table) {
