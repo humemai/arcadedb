@@ -46,6 +46,11 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -121,6 +126,55 @@ class RowFileTest extends TestHelper {
           same(row, rows.next());
         assertThat(rows.hasNext()).isFalse();
       }
+    }
+  }
+
+  /** The workers of a scan each write files of their own: the limit of the statement counts the bytes of all of them. */
+  @Test
+  void manyThreadsWriteFilesOfTheirOwn() throws Exception {
+    final int count = 8;
+    try (final TemporaryFiles files = new TemporaryFiles(database); final ExecutorService threads = Executors.newFixedThreadPool(count)) {
+      final CyclicBarrier start = new CyclicBarrier(count);
+      final List<Future<List<RowFile>>> runs = new ArrayList<>();
+      for (int t = 0; t < count; t++) {
+        final int thread = t;
+        runs.add(threads.submit(() -> {
+          final List<RowFile> written = new ArrayList<>();
+          start.await(1, TimeUnit.MINUTES);
+          for (int f = 0; f < 30; f++) {
+            final RowFile file = new RowFile(files, 64);
+            for (int i = 0; i < 1_000; i++)
+              file.write(new Object[] { thread, f, i });
+            file.finish();
+            if (f % 3 == 0)
+              file.close();
+            else
+              written.add(file);
+          }
+          return written;
+        }));
+      }
+      long bytes = 0;
+      int open = 0;
+      for (int t = 0; t < count; t++)
+        for (final RowFile file : runs.get(t).get(1, TimeUnit.MINUTES)) {
+          bytes += file.offset();
+          ++open;
+        }
+      assertThat(open).isEqualTo(count * 20);
+      assertThat(files.openFiles()).isEqualTo(open);
+      // all files are of one size
+      assertThat(files.written()).isEqualTo(bytes / open * count * 30);
+      for (int t = 0; t < count; t++)
+        for (final RowFile file : runs.get(t).get()) {
+          int i = 0;
+          for (final Iterator<Object[]> rows = file.read(); rows.hasNext(); i++) {
+            final Object[] row = rows.next();
+            assertThat(row[0].equals(t) && row[2].equals(i)).isTrue();
+          }
+          assertThat(i).isEqualTo(1_000);
+        }
+      assertThat(files.openFiles()).isZero();
     }
   }
 
