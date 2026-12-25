@@ -139,6 +139,7 @@ public final class AlterTablePlan {
   /** whether the statement has changed rows, and whether it has dropped an index that the take-back builds again */
   private boolean                   rowsWritten;
   private boolean                   indexDropped;
+  private DocumentType              table;
 
   /** @param parameters the parameters at the time of the statement, which a default of the clock reads */
   public AlterTablePlan(final Database database, final RelationalCatalog catalog, final AlterTableStatement statement,
@@ -172,6 +173,7 @@ public final class AlterTablePlan {
   private PostgreSQLResultSet change(final Table table) {
     if (TableDefinition.of(table.documentType()) == null)
       throw madeAnotherWay(table);
+    this.table = table.documentType();
 
     boolean done = false;
     try {
@@ -188,7 +190,12 @@ public final class AlterTablePlan {
       // inside a transaction that goes on, the rows are still as this statement left them, and an index that it dropped would be
       // built over them: the caller then takes the schema back once that transaction has ended
       if (!done && !(rowsWritten && indexDropped && database.isTransactionActive()))
-        takeBack();
+        try {
+          takeBack();
+        } catch (final RuntimeException e) {
+          // the caller sees why the statement failed, and tries again what is left: see takeBackPending()
+          LogManager.instance().log(this, Level.WARNING, "Cannot take back a change of ALTER TABLE", e);
+        }
     }
     return answer("ALTER TABLE " + table.name());
   }
@@ -573,7 +580,7 @@ public final class AlterTablePlan {
     for (final Retyped each : retyped) {
       final String property = each.property();
       database.getSchema().getType(typeName).dropProperty(property);
-      undo.push(() -> each.before().restore(database.getSchema().getType(typeName), property));
+      undo.push(each.before().restore(() -> database.getSchema().getType(typeName), property));
       final CreateTablePlan.Spec spec = specs.get(property);
       spec.notNull = false;
       final Property made = declarations.createProperty(database.getSchema().getType(typeName), spec);
@@ -899,6 +906,16 @@ public final class AlterTablePlan {
     return !undo.isEmpty() || !replacedCounters.isEmpty();
   }
 
+  /** Whether the statement changed rows, which are committed with the transaction it runs in. */
+  public boolean rowsWritten() {
+    return rowsWritten;
+  }
+
+  /** The table that the statement changed, {@code null} for none. */
+  public DocumentType table() {
+    return table;
+  }
+
   /** Whether there are changes of the schema left to take back, as a failed statement may leave them to its caller. */
   public boolean takeBackPending() {
     return !undo.isEmpty();
@@ -906,20 +923,18 @@ public final class AlterTablePlan {
 
   /**
    * Takes back what the statement changed in the schema, the last change first: after a failure of the statement itself, or when
-   * its transaction did not commit, which is also when another statement may have changed the same since. What cannot be taken
-   * back is logged and the rest still is.
+   * its transaction did not commit, which is also when another statement may have changed the same since. A change that cannot be
+   * taken back is kept for another call, with the ones before it, which it may build on.
    */
   public void takeBack() {
     StatementGuard.unstopped(this::undoAll);
   }
 
   private void undoAll() {
-    while (!undo.isEmpty())
-      try {
-        undo.pop().run();
-      } catch (final RuntimeException e) {
-        LogManager.instance().log(this, Level.WARNING, "Cannot take back a change of ALTER TABLE", e);
-      }
+    while (!undo.isEmpty()) {
+      undo.peek().run();
+      undo.remove();
+    }
   }
 
   /** Once the change is final, because it was made outside a transaction or its transaction committed. */
@@ -1237,7 +1252,7 @@ public final class AlterTablePlan {
     final PropertySnapshot snapshot = PropertySnapshot.of(type.getPropertyIfExists(property));
     replacedCounters.addAll(Sequences.keysOf(type.getPropertyIfExists(property)));
     type.dropProperty(property);
-    undo.push(() -> snapshot.restore(database.getSchema().getType(typeName), property));
+    undo.push(snapshot.restore(() -> database.getSchema().getType(typeName), property));
 
     for (final Iterator<Record> records = StatementGuard.over(database.iterateType(typeName, true)); records.hasNext(); ) {
       final Document record = records.next().asDocument(true);
@@ -1310,7 +1325,7 @@ public final class AlterTablePlan {
       }
     }
     database.getSchema().getType(typeName).dropProperty(from);
-    undo.push(() -> snapshot.withoutNotNull().restore(database.getSchema().getType(typeName), from));
+    undo.push(snapshot.withoutNotNull().restore(() -> database.getSchema().getType(typeName), from));
     if (snapshot.mandatory() || snapshot.notNull()) {
       final Property made = database.getSchema().getType(typeName).getPropertyIfExists(to);
       made.setMandatory(snapshot.mandatory());

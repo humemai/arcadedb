@@ -46,6 +46,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
 
 /**
  * {@code CREATE SEQUENCE}, {@code ALTER SEQUENCE} and {@code DROP SEQUENCE} (fork issue #477): a sequence of its own is a record of
@@ -58,15 +59,15 @@ public final class SequencePlan {
   private final Database          database;
   private final RelationalCatalog catalog;
   /** what takes the statement back, empty before it ran */
-  private final List<Runnable>    takeBack = new ArrayList<>();
+  private final List<Consumer<Boolean>> takeBack = new ArrayList<>();
 
   public SequencePlan(final Database database, final RelationalCatalog catalog) {
     this.database = database;
     this.catalog = catalog;
   }
 
-  /** Runs these, in order, to take back what the statement did. */
-  public List<Runnable> takeBack() {
+  /** What takes the statement back, the last one first. Each is told whether others may have used the sequence since. */
+  public List<Consumer<Boolean>> takeBack() {
     return takeBack;
   }
 
@@ -97,7 +98,7 @@ public final class SequencePlan {
     final Sequences.Named made = new Sequences.Named(Sequences.newKey(), name, type, start, increment, minimum, maximum,
         Boolean.TRUE.equals(o.cycle()), start, false);
     Sequences.put(database, made);
-    takeBack.add(() -> unmake(made.key()));
+    takeBack.add(late -> unmake(made.key()));
     return answer("CREATE SEQUENCE " + name);
   }
 
@@ -148,10 +149,12 @@ public final class SequencePlan {
       return made[0] = altered(current, statement);
     });
     final boolean restarted = statement.rename() == null && statement.options().restart();
-    takeBack.add(() -> Sequences.update(database, before.key(), current -> {
-      // a value taken after the statement is never given again: only an untouched or restarted counter goes back
-      final boolean back = restarted || current.last() == made[0].last() && current.called() == made[0].called();
+    takeBack.add(late -> Sequences.update(database, before.key(), current -> {
       final Sequences.Named old = was[0];
+      // a value taken after the statement is never given again: only an untouched or restarted counter goes back, the latter not when
+      // others may have taken values from it since
+      final boolean back = restarted && !(late && current.isPast(old))
+          || current.last() == made[0].last() && current.called() == made[0].called();
       return new Sequences.Named(old.key(), old.name(), old.type(), old.start(), old.increment(), old.minimum(), old.maximum(),
           old.cycle(), back ? old.last() : current.last(), back ? old.called() : current.called());
     }));
@@ -185,12 +188,13 @@ public final class SequencePlan {
     // a serial column says the name in its default, an identity column beside it
     if (column.isSerial()) {
       setDefaultText(type, property, CreateTablePlan.nextvalOf(renamed));
-      takeBack.add(() -> setDefaultText(type, property, CreateTablePlan.nextvalOf(name)));
+      takeBack.add(late -> setDefaultText(type, property, CreateTablePlan.nextvalOf(name)));
     } else {
       final Property counted = database.getSchema().getType(type).getProperty(property);
       final Object before = counted.getCustomValue(Sequences.IDENTITY_NAME_KEY);
       counted.setCustomValue(Sequences.IDENTITY_NAME_KEY, renamed);
-      takeBack.add(() -> database.getSchema().getType(type).getProperty(property).setCustomValue(Sequences.IDENTITY_NAME_KEY, before));
+      takeBack.add(late -> database.getSchema().getType(type).getProperty(property)
+          .setCustomValue(Sequences.IDENTITY_NAME_KEY, before));
     }
     return answer("ALTER SEQUENCE " + name);
   }
@@ -279,7 +283,7 @@ public final class SequencePlan {
 
   private void setOwned(final String type, final String property, final String before, final String key) {
     database.getSchema().getType(type).getProperty(property).setCustomValue(Sequences.OWNED_KEY, key);
-    takeBack.add(() -> database.getSchema().getType(type).getProperty(property).setCustomValue(Sequences.OWNED_KEY, before));
+    takeBack.add(late -> database.getSchema().getType(type).getProperty(property).setCustomValue(Sequences.OWNED_KEY, before));
   }
 
   /** What {@code ALTER SEQUENCE} makes of a sequence. */
@@ -354,7 +358,7 @@ public final class SequencePlan {
         continue;
       disown(found.key());
       Sequences.remove(database, found.key());
-      takeBack.add(() -> Sequences.put(database, found));
+      takeBack.add(late -> Sequences.put(database, found));
       dropped.add(name);
     }
     return answer(dropped.isEmpty() ? "DROP SEQUENCE: no such sequence, nothing to do" : "DROP SEQUENCE " + String.join(", ", dropped));

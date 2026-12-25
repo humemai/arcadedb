@@ -25,6 +25,8 @@ import com.arcadedb.schema.Type;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Supplier;
 
 /**
  * What a property declares, so that it can be made again, under its name or another one: {@code DROP COLUMN} that is taken back
@@ -49,23 +51,25 @@ record PropertySnapshot(Type type, String ofType, boolean mandatory, boolean not
   }
 
   /**
-   * Makes again the property that was taken from the type. A database that holds two type modifiers for one name, from before the
-   * engine refused that (fork issue #642), gets it back as it was, with every attribute.
+   * What makes again the property that was taken from the type, and may be run again after a failure. A database that holds two type
+   * modifiers for one name, from before the engine refused that (fork issue #642), gets it back as it was, with every attribute.
    */
-  void restore(final DocumentType declaring, final String name) {
-    if (declaring instanceof LocalDocumentType local)
-      local.putBack(() -> restoreIn(declaring, name));
-    else
-      restoreIn(declaring, name);
-  }
-
-  private void restoreIn(final DocumentType declaring, final String name) {
-    // a first try that failed on the way may have made it already
-    final Property there = declaring.getPropertyIfExists(name);
-    if (there != null && there.getType() == type)
-      declare(there);
-    else
-      create(declaring, name);
+  Runnable restore(final Supplier<DocumentType> from, final String name) {
+    // whether a try that failed on the way has made the property: one that somebody else made is refused as any second one
+    final AtomicBoolean made = new AtomicBoolean();
+    return () -> {
+      final DocumentType declaring = from.get();
+      final Runnable restore = () -> {
+        final Property there = made.get() ? declaring.getPropertyIfExists(name) : null;
+        final Property property = there != null ? there : make(declaring, name);
+        made.set(true);
+        declare(property);
+      };
+      if (declaring instanceof LocalDocumentType local)
+        local.putBack(restore);
+      else
+        restore.run();
+    };
   }
 
   /** Gives {@code property} the settings of {@code sql} that this language has no word for (fork issue #865). */
@@ -79,7 +83,11 @@ record PropertySnapshot(Type type, String ofType, boolean mandatory, boolean not
 
   /** Makes the property on the type. */
   void create(final DocumentType declaring, final String name) {
-    declare(ofType == null ? declaring.createProperty(name, type) : declaring.createProperty(name, type, ofType));
+    declare(make(declaring, name));
+  }
+
+  private Property make(final DocumentType declaring, final String name) {
+    return ofType == null ? declaring.createProperty(name, type) : declaring.createProperty(name, type, ofType);
   }
 
   private void declare(final Property property) {

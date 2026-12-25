@@ -28,6 +28,8 @@ import com.arcadedb.exception.CauseChain;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.LockTimeoutException;
+import com.arcadedb.exception.TransactionCommittedRemotelyException;
+import com.arcadedb.exception.TransactionOutcomeUnknownException;
 import com.arcadedb.exception.WALVersionGapException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.OperationType;
@@ -114,16 +116,20 @@ import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.utility.CollectionUtils;
 import com.arcadedb.utility.RWLockContext;
+import com.arcadedb.utility.IntHashSet;
 
 import java.lang.reflect.RecordComponent;
 import java.time.ZoneId;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -131,8 +137,10 @@ import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentLinkedDeque;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.logging.Level;
@@ -622,18 +630,222 @@ public class PostgreSQLQueryEngine implements QueryEngine {
   }
 
   /**
-   * What a transaction owes the schema (fork issues #229 and #230). The schema of the engine is not transactional: what a
-   * statement changed is there at once, so it is taken back when the transaction does not commit, and finished when it does.
+   * Something that is left to do for the schema.
+   *
+   * @param table the only table that it is about, {@code null} when it may be about more
+   * @param work  told whether other transactions, or a nested one that has committed, may have used the schema since it was changed
    */
-  private static final class Owed {
-    /** how to take each change back, in the order the changes were made */
-    private final List<Runnable> back      = new ArrayList<>();
-    /** what is left to do for the changes once the transaction has committed */
-    private final List<Runnable> finish    = new ArrayList<>();
+  private record Step(DocumentType table, Consumer<Boolean> work) {
+    /** Whether {@code other}, which failed, has to be done first. */
+    boolean waitsFor(final Step other) {
+      return table == null || other.table == null || table == other.table;
+    }
+  }
+
+  /**
+   * One change of the schema that a transaction made: how to take it back, and what is left to do once it is final, {@code null} for
+   * nothing.
+   *
+   * @param table    the only table that the change is about, {@code null} when it may be about more
+   * @param alters   whether it is an {@code ALTER TABLE}
+   * @param withRows whether rows changed with it, so that the schema has to stay beside them once they are committed
+   */
+  private record Change(Consumer<Boolean> back, Consumer<Boolean> finish, DocumentType table, boolean alters, boolean withRows) {
+    static Change takenBackBy(final DocumentType table, final Runnable back) {
+      return new Change(late -> back.run(), null, table, false, false);
+    }
+
+    /** A step that is the same however the transaction ends. */
+    static Change anyway(final DocumentType table, final Runnable step) {
+      return new Change(late -> step.run(), late -> step.run(), table, false, false);
+    }
+
+    /** Asked while {@code transaction} is open: rows that it wrote to the table count too, as they may need what was changed. */
+    Change withRowsOf(final TransactionContext transaction) {
+      if (withRows || !alters)
+        return this;
+      final IntHashSet buckets = new IntHashSet();
+      table.getBucketIds(true).forEach(buckets::add);
+      return new Change(back, finish, table, true, transaction.hasChangesInFiles(buckets));
+    }
+
+    /** The change of a nested level that has committed. Its rows are committed for good, whatever the outer transaction does. */
+    Change ofCommittedLevel() {
+      return withRows ? new Change(finish, finish, table, alters, true)
+          : new Change(late -> back.accept(true), finish, table, alters, false);
+    }
+  }
+
+  /**
+   * What a transaction owes the schema (fork issues #229 and #230). The schema of the engine is not transactional: what a
+   * statement changed is there at once, so it is taken back when the transaction does not commit, and finished when it does. A
+   * nested level leaves its changes to the one around it, however it ends, so that the outermost transaction decides (fork issues
+   * #864 and #865).
+   */
+  private final class Owed {
+    private final TransactionContext transaction;
+    /** what the transaction around this one owes, {@code null} for the outermost one */
+    private final Owed               outer;
+    private final Block              block   = block();
+    /** in the order the changes were made */
+    private final List<Change>       changes = new ArrayList<>();
     /** the tables that {@code CREATE TABLE} made in the transaction */
-    private final Set<DocumentType> created = Collections.newSetFromMap(new IdentityHashMap<>());
-    /** run by the {@code commit()} or {@code rollback()} of the database, see {@link #finishAtEnd} */
-    private       Runnable          atEnd;
+    private final Set<DocumentType>  created = Collections.newSetFromMap(new IdentityHashMap<>());
+    private       boolean            committed;
+    /** whether the transaction has told that it committed or rolled back */
+    private       boolean            ended;
+    /** whether a {@code commit()} or {@code rollback()} of the database is ending it */
+    private       boolean            driven;
+    /** whether that is a {@code commit()} of high availability, which tells only by what it throws whether it is known to have failed */
+    private       boolean            replicated;
+    private       boolean            concluded;
+    /** what is left to do, {@code null} for nothing */
+    private       Steps              steps;
+
+    private Owed(final TransactionContext transaction, final Owed outer) {
+      this.transaction = transaction;
+      this.outer = outer;
+      transaction.addAfterCommitCallback(() -> committed = true);
+      transaction.addAfterCompletionCallbackIfAbsent(OWED, () -> {
+        ended = true;
+        // queued while the database is still locked, so that no statement of another session comes before it
+        if (committed || !replicated)
+          conclude();
+      });
+    }
+
+    /**
+     * After the {@code commit()} or {@code rollback()} of the database that ended the transaction.
+     *
+     * @param failure what it threw, {@code null} for nothing
+     */
+    private void end(final Throwable failure, final BooleanSupplier now) {
+      driven = false;
+      replicated = false;
+      if (!concluded) {
+        if (transaction.isActive() && !(failure instanceof TransactionCommittedRemotelyException))
+          // a commit that failed and left the transaction open: its rollback comes
+          return;
+        decide(failure);
+      }
+      if (steps == null || !now.getAsBoolean())
+        return;
+      // the commits of the take-back are no work of the caller: a retry loop that counted them would not run its block again
+      final long commits = transaction.getCommitCount();
+      finishOwn(steps);
+      if (!committed)
+        transaction.disownCommitsSince(commits);
+    }
+
+    /** What to do after a commit that has not told that it committed. */
+    private void decide(final Throwable failure) {
+      // the cluster committed it and this node failed to apply it, which drops the callbacks
+      if (!ended && failure instanceof TransactionCommittedRemotelyException)
+        committed = true;
+      if (!committed && (failure instanceof Error || CauseChain.contains(failure, TransactionOutcomeUnknownException.class))) {
+        // the rows may still arrive in a table that CREATE TABLE made, and the drop of a table may be committed
+        if (!changes.isEmpty())
+          LogManager.instance().log(PostgreSQLQueryEngine.this, Level.SEVERE, "It is not known whether a transaction that changed the"
+              + " schema was committed: the schema stays as the transaction left it, and a table that it dropped is kept under a hidden"
+              + " name", failure);
+        return;
+      }
+      // neither: the commit is in the log of a database that has to be opened again
+      if (committed || ended)
+        conclude();
+    }
+
+    /** Leaves the changes to the transaction around this one, or queues what is to do for them. */
+    private void conclude() {
+      concluded = true;
+      if (outer != null) {
+        // rolled back for whatever reason, nothing may be committed on top of its changes, which are only taken back when the
+        // outermost transaction has ended. So the enclosing ones are refused their commit, and a BEGIN block fails (fork issues #751,
+        // #836)
+        if (!committed && !changes.isEmpty()) {
+          if (block.open)
+            block.failed = true;
+          for (Owed level = outer; level != null; level = level.outer)
+            refuseCommit(level.transaction);
+        }
+        changes.forEach(change -> outer.changes.add(committed ? change.ofCommittedLevel() : change));
+        return;
+      }
+      final Deque<Step> left = new ArrayDeque<>();
+      for (final Change change : changes) {
+        final Consumer<Boolean> work = committed ? change.finish() : change.back();
+        if (work != null)
+          if (committed)
+            left.addLast(new Step(change.table(), work));
+          else
+            // the last change first
+            left.addFirst(new Step(change.table(), work));
+      }
+      // nothing to do, such as after a commit of CREATE TABLE: no reason to wait for what others do
+      if (!left.isEmpty()) {
+        steps = new Steps(left);
+        PostgreSQLQueryEngine.this.ended.add(steps);
+      }
+    }
+  }
+
+  /** How often a step is tried: the pauses double from a second on, so this is more than an hour. */
+  private static final int TRIES = 14;
+
+  /**
+   * What a transaction that ended has left to do. A step that fails, for example because the node refuses writes for a moment, is
+   * tried again before a later statement (fork issue #864): before the next one first, and then after pauses that double, since a
+   * step can take long to fail. The steps after it wait for it, since each takes back what was there before the one ahead of it, but
+   * for those of another table.
+   */
+  private final class Steps {
+    private final Deque<Step> left;
+    private       int         failures;
+    private       long        pausedAt;
+    private       boolean     late;
+
+    private Steps(final Deque<Step> steps) {
+      this.left = steps;
+    }
+
+    private boolean isDue() {
+      return failures < 2 || System.nanoTime() - pausedAt >= TimeUnit.SECONDS.toNanos(1L << failures - 2);
+    }
+
+    /** Answers whether there is something left to try again. */
+    private boolean run() {
+      final boolean again = late;
+      final boolean due = isDue();
+      late = true;
+      final List<Step> failed = new ArrayList<>();
+      RuntimeException failure = null;
+      for (final Iterator<Step> steps = left.iterator(); steps.hasNext(); ) {
+        final Step step = steps.next();
+        if (failed.stream().anyMatch(step::waitsFor))
+          continue;
+        try {
+          StatementGuard.unstopped(() -> step.work().accept(again));
+          steps.remove();
+          // the next one has all its tries
+          failures = 0;
+        } catch (final RuntimeException e) {
+          failed.add(step);
+          failure = e;
+        }
+      }
+      // one that is run early, for a statement that changes the schema, has no try less for it
+      if (failure == null || !due)
+        return failure != null;
+      if (failures == 0)
+        LogManager.instance().log(PostgreSQLQueryEngine.this, Level.WARNING,
+            "Cannot complete a schema change of a transaction that ended: it is tried again before a later statement", failure);
+      else if (failures == TRIES - 1)
+        LogManager.instance().log(PostgreSQLQueryEngine.this, Level.SEVERE,
+            "Cannot complete a schema change of a transaction that ended: given up after %d tries, %d steps are left", failure, TRIES,
+            left.size());
+      pausedAt = System.nanoTime();
+      return ++failures < TRIES;
+    }
   }
 
   /** The keys under which a transaction holds its BEGIN block, and the callback that refuses its commit (fork issue #836). */
@@ -644,7 +856,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
   private static final String OWED = "postgresql:schema";
 
   /** What is owed by transactions that have ended, until the next statement outside a transaction. */
-  private final ConcurrentLinkedDeque<Runnable> ended = new ConcurrentLinkedDeque<>();
+  private final ConcurrentLinkedDeque<Steps> ended = new ConcurrentLinkedDeque<>();
 
   /** Held while {@link #ended} is worked off, so that no session goes on while another still does what it owed (fork issue #751). */
   private final ReentrantLock settling = new ReentrantLock();
@@ -664,7 +876,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     // what current_user and current_database() answer for the statements of this thread from now on (fork issue #242)
     SessionIdentity.set(database.getName(), database.getCurrentUserName());
     // a transaction that the caller ended itself left its schema changes to this statement (fork issues #229 and #230)
-    settle();
+    settle(false);
     final Block state = block();
     if (state.open && (!database.isTransactionActive() || DatabaseContext.INSTANCE.getContext(database.getDatabasePath())
         .getTransactionAt(0).getAttachment(BLOCK) != state)) {
@@ -681,6 +893,9 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     // early, by a LIMIT or an error, has its workers ended here (fork issue #695)
     try (final TemporaryFiles files = new TemporaryFiles(database); final TableScans scans = new TableScans(parallelScans, groupedScans)) {
       final Statement statement = parse(query);
+      if (changesSchema(statement))
+        // what is still owed goes first, paused or not: later it would put an older definition over the one made here
+        settle(true);
       if (state.failed) {
         if (statement instanceof TransactionStatement transaction && transaction.kind() != TransactionStatement.Kind.BEGIN)
           return transaction(TransactionStatement.Kind.ROLLBACK, state);
@@ -718,7 +933,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         } catch (final RuntimeException e) {
           // the rows could not be written, and the table was made before them (fork issue #750)
           if (plan.created() != null && !database.isTransactionActive())
-            StatementGuard.unstopped(() -> dropIfEmpty(plan.created()));
+            complete(dropIfEmpty(plan.created()));
           throw e;
         } finally {
           if (plan.created() != null && database.isTransactionActive())
@@ -730,7 +945,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         final PostgreSQLResultSet made = plan.execute();
         // a view is a definition of the schema, which a rollback takes back: the one that was replaced comes back (fork issue #491)
         if (database.isTransactionActive())
-          owed().back.add(plan::takeBack);
+          takenBackBy(plan::takeBack);
         return made;
       }
       if (statement instanceof CreateSequenceStatement || statement instanceof AlterSequenceStatement
@@ -740,10 +955,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         final PostgreSQLResultSet made = statement instanceof CreateSequenceStatement create ? plan.create(create)
             : statement instanceof AlterSequenceStatement alter ? plan.alter(alter) : plan.drop((DropStatement) statement);
         if (database.isTransactionActive() && !plan.takeBack().isEmpty())
-          owed().back.add(() -> {
-            for (int i = plan.takeBack().size() - 1; i >= 0; i--)
-              plan.takeBack().get(i).run();
-          });
+          // one by one, so that one that is done is not done again with the next
+          plan.takeBack().forEach(back -> owed().changes.add(new Change(back, null, null, false, false)));
         return made;
       }
       if (statement instanceof AlterOwnerStatement alter)
@@ -754,7 +967,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         final PostgreSQLResultSet made = statement instanceof CreateTypeStatement create ? plan.create(create)
             : plan.alter((AlterTypeStatement) statement);
         if (database.isTransactionActive() && plan.after() != null)
-          owed().back.add(plan::takeBack);
+          takenBackBy(plan::takeBack);
         return made;
       }
       if (statement instanceof CreateIndexStatement create) {
@@ -765,7 +978,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         // a transaction that a server opened around the statement can still be ended by a later one of the same run (fork issue
         // #293): the index of a table that was there before is taken back then, and that of a table it made goes with the table
         if (plan.changed() != null && database.isTransactionActive() && !createdByTransaction(plan.changed()))
-          owed().back.add(plan::takeBack);
+          takenBackBy(plan::takeBack);
         return made;
       }
       if (statement instanceof AlterTableStatement alter) {
@@ -776,19 +989,16 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         } catch (final RuntimeException e) {
           // the plan leaves its take-back to the end of a transaction that goes on when it would build an index over rows that the
           // failed statement changed: it then happens after a rollback, and after a commit of the caller too
-          if (plan.takeBackPending() && database.isTransactionActive()) {
-            final Owed owed = owed();
-            owed.back.add(plan::takeBack);
-            owed.finish.add(plan::takeBack);
-          }
+          if (plan.takeBackPending() && database.isTransactionActive())
+            owed().changes.add(Change.anyway(plan.table(), plan::takeBack));
+          else if (plan.takeBackPending())
+            complete(plan::takeBack);
           throw e;
         }
-        if (database.isTransactionActive() && plan.changedSchema()) {
+        if (database.isTransactionActive() && plan.changedSchema())
           // the rows are of the transaction; the schema is taken back by a rollback, and finished by a commit (fork issue #230)
-          final Owed owed = owed();
-          owed.back.add(plan::takeBack);
-          owed.finish.add(plan::finish);
-        } else if (!database.isTransactionActive())
+          owed().changes.add(new Change(late -> plan.takeBack(), late -> plan.finish(), plan.table(), true, plan.rowsWritten()));
+        else if (!database.isTransactionActive())
           plan.finish();
         return changed;
       }
@@ -797,7 +1007,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         final DropPlan plan = new DropPlan(database, catalog(), drop, false, false);
         final PostgreSQLResultSet dropped = plan.execute();
         if (database.isTransactionActive() && !plan.droppedViews().isEmpty())
-          owed().back.add(() -> plan.droppedViews().forEach(view -> Views.put(database, view)));
+          takenBackBy(() -> plan.droppedViews().forEach(view -> Views.put(database, view)));
         return dropped;
       }
       if (statement instanceof DropStatement drop && drop.kind() == DropStatement.Kind.TYPE) {
@@ -805,7 +1015,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         final DropPlan plan = new DropPlan(database, catalog(), drop, false, false);
         final PostgreSQLResultSet dropped = plan.execute();
         if (database.isTransactionActive() && !plan.droppedTypes().isEmpty())
-          owed().back.add(() -> plan.droppedTypes().forEach(type -> EnumTypes.put(database, type)));
+          takenBackBy(() -> plan.droppedTypes().forEach(type -> EnumTypes.put(database, type)));
         return dropped;
       }
       if (statement instanceof DropStatement drop) {
@@ -828,14 +1038,25 @@ public class PostgreSQLQueryEngine implements QueryEngine {
               + " by the postgresql language, because a rollback would not bring back what it drops (" + drop.position() + ")");
         // nor DROP INDEX when the server says that statements follow it, whose failure rolls that transaction back (fork issue #335)
         final DropPlan plan = new DropPlan(database, catalog(), drop, followed, aside);
-        final PostgreSQLResultSet dropped = plan.execute();
-        if (!plan.setAside().isEmpty()) {
-          final Owed owed = owed();
-          plan.setAside().forEach((hidden, name) -> {
-            owed.back.add(() -> TablesSetAside.putBack(database, hidden, name));
-            owed.finish.add(() -> TablesSetAside.drop(database, hidden));
-          });
+        final PostgreSQLResultSet dropped;
+        try {
+          dropped = plan.execute();
+        } catch (final RuntimeException e) {
+          // the statement failed, and could not give these their names back
+          plan.setAside().forEach((hidden, name) ->
+              owed().changes.add(Change.anyway(database.getSchema().getType(hidden),
+                  () -> TablesSetAside.putBack(database, hidden, name))));
+          throw e;
         }
+        plan.setAside().forEach((hidden, name) -> {
+          final Owed owed = owed();
+          owed.changes.add(new Change(late -> TablesSetAside.putBack(database, hidden, name),
+              late -> TablesSetAside.drop(database, hidden), database.getSchema().getType(hidden), false, false));
+          Owed outermost = owed;
+          while (outermost.outer != null)
+            outermost = outermost.outer;
+          TablesSetAside.markAtCommit(database, outermost.transaction, hidden);
+        });
         return dropped;
       }
       if (statement instanceof CommentStatement comment) {
@@ -843,15 +1064,16 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         final CommentPlan plan = new CommentPlan(database, catalog(), comment);
         final PostgreSQLResultSet kept = plan.execute();
         if (database.isTransactionActive())
-          owed().back.add(plan::takeBack);
+          takenBackBy(plan::takeBack);
         return kept;
       }
       if (statement instanceof TruncateStatement truncate) {
         final TruncatePlan plan = new TruncatePlan(database, catalog(), truncate);
         final PostgreSQLResultSet emptied = plan.execute();
         // the counters are of no transaction: one that does not commit gives them their values back (fork issue #386)
-        if (plan.restarted() && database.isTransactionActive())
-          owed().back.add(plan::restoreCounters);
+        // back, unless the rows are gone for good with a nested level (fork issue #864)
+        if (database.isTransactionActive())
+          plan.restoreCounters().forEach(back -> owed().changes.add(new Change(back, null, null, false, true)));
         return emptied;
       }
       if (statement instanceof MaintenanceStatement maintenance) {
@@ -921,69 +1143,27 @@ public class PostgreSQLQueryEngine implements QueryEngine {
    */
   private Owed owed() {
     final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContext(database.getDatabasePath());
-    final List<TransactionContext> enclosing = new ArrayList<>();
-    for (int level = 0; level < database.getNestedTransactions() - 1; level++)
-      enclosing.add(context.getTransactionAt(level));
-    return owed(database.getTransaction(), enclosing);
+    Owed owed = null;
+    // every level has one, so that each hands on what the levels inside it leave
+    for (int level = 0; level < context.getTransactionDepth(); level++) {
+      final TransactionContext transaction = context.getTransactionAt(level);
+      if (!transaction.isActive())
+        // one that has ended and runs its callbacks, in which the ones above it began
+        continue;
+      if (transaction.getAttachment(OWED) instanceof Owed there) {
+        owed = there;
+        continue;
+      }
+      owed = new Owed(transaction, owed);
+      transaction.setAttachment(OWED, owed);
+      owed.block.schemaChanges++;
+    }
+    return owed;
   }
 
-  /** As {@link #owed()}, for {@code transaction}, which is nested in the {@code enclosing} ones, the outermost first. */
-  private Owed owed(final TransactionContext transaction, final List<TransactionContext> enclosing) {
-    if (transaction.getAttachment(OWED) instanceof Owed there)
-      return there;
-    final Owed owed = new Owed();
-    final AtomicBoolean committed = new AtomicBoolean();
-    transaction.addAfterCommitCallback(() -> committed.set(true));
-    final Block block = block();
-    // the outermost transaction has one too, so that its end settles what a nested level leaves to it
-    final Owed outer = enclosing.isEmpty() ? null : owed(enclosing.getFirst(), List.of());
-    final Runnable entry = () -> {
-      if (committed.get()) {
-        for (final Runnable change : owed.finish)
-          if (!attempt(change))
-            // once more
-            ended.add(() -> attempt(change));
-      } else
-        // the last change first
-        for (int i = owed.back.size() - 1; i >= 0; i--)
-          attempt(owed.back.get(i));
-    };
-    transaction.addAfterCompletionCallbackIfAbsent(OWED, () -> {
-      // a nested level: rolled back for whatever reason, nothing may be committed on top of its changes, which are only taken back
-      // when the outermost transaction has ended. So the enclosing ones are refused their commit, and a BEGIN block fails (fork
-      // issues #751, #836)
-      if (outer != null && !committed.get()) {
-        if (block.open)
-          block.failed = true;
-        enclosing.forEach(this::refuseCommit);
-        outer.back.add(() -> {
-          if (ended.remove(entry))
-            entry.run();
-        });
-      }
-      ended.add(entry);
-    });
-    owed.atEnd = () -> {
-      final boolean done = committed.get();
-      // a commit that failed and left the transaction open: its rollback comes. A high availability commit that rolls back what
-      // it could not replicate defers the callbacks, so nothing is queued yet, and it must not wait for another session there
-      if (!done && (transaction.isActive() || transaction.isDeferringCallbacks()))
-        return;
-      if ((done ? owed.finish : owed.back).isEmpty())
-        // nothing to do, such as after a commit of CREATE TABLE: no reason to wait for what others do
-        ended.remove(entry);
-      else if (done)
-        finishOwn(entry);
-      else {
-        // the commits of the take-back are no work of the caller: a retry loop that counted them would not run its block again
-        final long commits = transaction.getCommitCount();
-        finishOwn(entry);
-        transaction.disownCommitsSince(commits);
-      }
-    };
-    transaction.setAttachment(OWED, owed);
-    block.schemaChanges++;
-    return owed;
+  /** Notes how to take back a change of the current transaction. */
+  private void takenBackBy(final Runnable back) {
+    owed().changes.add(Change.takenBackBy(null, back));
   }
 
   private void refuseCommit(final TransactionContext transaction) {
@@ -1005,38 +1185,38 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         && internal.getQueryEngine(ENGINE_NAME) instanceof PostgreSQLQueryEngine engine ? engine.block().schemaChanges : 0;
   }
 
-  private boolean attempt(final Runnable change) {
-    try {
-      StatementGuard.unstopped(change);
-      return true;
-    } catch (final RuntimeException e) {
-      LogManager.instance().log(this, Level.WARNING, "Cannot complete a schema change of a transaction that ended", e);
-      return false;
-    }
-  }
-
   /**
    * For {@code commit()} and {@code rollback()} of the database (fork issues #831 and #839): a transaction ended from Java may have
    * no statement after it to finish its schema changes, or to take them back. Asked before the transaction ends; what it returns is
-   * run after that, once the database lock is released.
+   * told after that, once the database lock is released, what the call threw, or {@code null}.
    *
-   * @return {@code null} when {@code transaction} changed no schema
+   * @param replicated whether a {@code commit()} of high availability ends it
+   * @param now asked then, whether the caller can do what is owed, which is left to a later statement otherwise
+   *
+   * @return {@code null} when {@code transaction} changed no schema, or when a call around this one ends it
    */
-  public static Runnable finishAtEnd(final TransactionContext transaction) {
-    return transaction.getAttachment(OWED) instanceof Owed owed ? owed.atEnd : null;
+  public static Consumer<Throwable> endOf(final TransactionContext transaction, final boolean replicated,
+      final BooleanSupplier now) {
+    if (!(transaction.getAttachment(OWED) instanceof Owed owed) || owed.driven)
+      return null;
+    owed.driven = true;
+    owed.replicated = replicated;
+    if (owed.outer != null)
+      owed.changes.replaceAll(change -> change.withRowsOf(transaction));
+    return failure -> owed.end(failure, now);
   }
 
   /**
    * Runs {@code entry}, unless another thread has, and nothing that other transactions owe. That thread holds {@link #settling}
    * until it has run it, so either way it is done on return. The caller holds no database lock.
    */
-  private void finishOwn(final Runnable entry) {
+  private void finishOwn(final Steps entry) {
     // as for the save of the schema at the end of a transaction: a commit cancelled late leaves the thread interrupted
     final boolean interrupted = Thread.interrupted();
     settling.lock();
     try {
       if (ended.remove(entry))
-        entry.run();
+        runOrKeep(entry, ended::add);
     } finally {
       settling.unlock();
       if (interrupted)
@@ -1051,7 +1231,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
   private void dropIfRolledBack(final DocumentType table) {
     final Owed owed = owed();
     owed.created.add(table);
-    owed.back.add(() -> dropIfEmpty(table));
+    owed.changes.add(Change.takenBackBy(table, dropIfEmpty(table)));
   }
 
   /**
@@ -1093,7 +1273,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     try {
       if (database instanceof DatabaseInternal internal
           && internal.getQueryEngine(ENGINE_NAME) instanceof PostgreSQLQueryEngine engine)
-        engine.settle();
+        engine.settle(false);
     } catch (final RuntimeException e) {
       LogManager.instance().log(PostgreSQLQueryEngine.class, Level.WARNING,
           "Cannot take back or finish the schema changes of a transaction that ended", e);
@@ -1101,7 +1281,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
   }
 
   /** Does what ended transactions owe the schema, that of the transaction that ended last first. */
-  private void settle() {
+  private void settle(final boolean early) {
     // empty is read first: a thread that took the last entry holds the lock until it has run it
     if (database.isTransactionActive() || ended.isEmpty() && !settling.isLocked())
       return;
@@ -1113,30 +1293,66 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     else if (!lock.isWriteLockedByCurrentThread() || !settling.tryLock())
       return;
     try {
-      Runnable next;
-      while ((next = ended.pollLast()) != null)
-        next.run();
+      final List<Steps> later = new ArrayList<>();
+      try {
+        Steps next;
+        while ((next = ended.pollLast()) != null)
+          if (early || next.isDue())
+            runOrKeep(next, later::add);
+          else
+            later.add(next);
+      } finally {
+        later.forEach(ended::addFirst);
+      }
     } finally {
       settling.unlock();
     }
   }
 
-  private void dropIfEmpty(final DocumentType table) {
-    final String name = table.getName();
+  /** Runs {@code steps}, which go to {@code keep} when something is left of them, after an {@link Error} too. */
+  private static void runOrKeep(final Steps steps, final Consumer<Steps> keep) {
+    boolean left = true;
     try {
+      left = steps.run();
+    } finally {
+      if (left)
+        keep.accept(steps);
+    }
+  }
+
+  private static boolean changesSchema(final Statement statement) {
+    return statement instanceof CreateTableStatement || statement instanceof CreateTableAsStatement
+        || statement instanceof CreateViewStatement || statement instanceof CreateSequenceStatement
+        || statement instanceof AlterSequenceStatement || statement instanceof CreateTypeStatement
+        || statement instanceof AlterTypeStatement || statement instanceof CreateIndexStatement
+        || statement instanceof AlterTableStatement || statement instanceof AlterOwnerStatement
+        || statement instanceof DropStatement || statement instanceof TruncateStatement || statement instanceof CommentStatement;
+  }
+
+  private Runnable dropIfEmpty(final DocumentType table) {
+    // kept for a second try, which finds no table any more to ask
+    final List<String> counters = new ArrayList<>();
+    return () -> {
       // no commit comes between the look and the drop: a table that another session has written by now stays
-      final List<String> counters = database.executeInWriteLock(() -> {
+      database.executeInWriteLock(() -> {
         final Schema schema = database.getSchema();
-        if (!schema.existsType(name) || schema.getType(name) != table || database.countType(name, false) > 0)
-          return List.of();
-        final List<String> keys = Sequences.keysOf(table);
-        schema.dropType(name);
-        return keys;
+        final String name = table.getName();
+        if (schema.existsType(name) && schema.getType(name) == table && database.countType(name, false) == 0) {
+          final List<String> keys = Sequences.keysOf(table);
+          schema.dropType(name);
+          counters.addAll(keys);
+        }
+        return null;
       });
       Sequences.drop(database, counters);
-    } catch (final RuntimeException e) {
-      LogManager.instance().log(this, Level.WARNING, "Cannot drop the table %s that a rolled back transaction made", e, name);
-    }
+    };
+  }
+
+  /** Does {@code step}, for which no transaction is open, now or before a later statement. */
+  private void complete(final Runnable step) {
+    final Steps steps = new Steps(new ArrayDeque<>(List.of(new Step(null, late -> step.run()))));
+    if (steps.run())
+      ended.add(steps);
   }
 
   /**
@@ -1219,10 +1435,10 @@ public class PostgreSQLQueryEngine implements QueryEngine {
               e.addSuppressed(suppressed);
             }
           }
-          settle();
+          settle(false);
           throw WriteErrors.translate(e, database);
         }
-        settle();
+        settle(false);
       }
     }
     case ROLLBACK -> {
@@ -1232,7 +1448,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       }
       if (database.isTransactionActive())
         transactions.rollback();
-      settle();
+      settle(false);
     }
     }
     return new PostgreSQLResultSet(List.of(), new PostgreSQLResultSet.Plan(List.of(kind.name()))).withAffectedRows(0);

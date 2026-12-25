@@ -39,10 +39,12 @@ import com.arcadedb.schema.ForeignKey;
 import com.arcadedb.security.SecurityHelper;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Consumer;
 
 /**
  * {@code TRUNCATE} (fork issue #386) deletes every row of the tables in the transaction of the statement, so a rollback brings
@@ -60,7 +62,7 @@ public final class TruncatePlan {
   private final RelationalCatalog catalog;
   private final TruncateStatement statement;
   /** The counters that {@code RESTART IDENTITY} set back, each with what gives it its value back. */
-  private final Map<String, Runnable> restarted = new LinkedHashMap<>();
+  private final Map<String, Consumer<Boolean>> restarted = new LinkedHashMap<>();
 
   public TruncatePlan(final Database database, final RelationalCatalog catalog, final TruncateStatement statement) {
     this.database = database;
@@ -152,14 +154,12 @@ public final class TruncatePlan {
         shown.values())))).rowless().withAffectedRows(0);
   }
 
-  /** Whether {@code RESTART IDENTITY} set a counter back. */
-  public boolean restarted() {
-    return !restarted.isEmpty();
-  }
-
-  /** Gives the counters that {@code RESTART IDENTITY} set back the values they had, for a transaction that did not commit. */
-  public void restoreCounters() {
-    restarted.values().forEach(Runnable::run);
+  /**
+   * For a transaction that did not commit: each gives a counter that {@code RESTART IDENTITY} set back the value it had, and is told
+   * whether others may have used the counter since.
+   */
+  public Collection<Consumer<Boolean>> restoreCounters() {
+    return restarted.values();
   }
 
   /** The table of {@code tables} that a foreign key or an end of a link table of {@code type} refers to, {@code null} for none. */

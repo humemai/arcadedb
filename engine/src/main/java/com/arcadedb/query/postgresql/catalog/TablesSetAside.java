@@ -19,8 +19,9 @@
 package com.arcadedb.query.postgresql.catalog;
 
 import com.arcadedb.database.Database;
-import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Record;
+import com.arcadedb.database.TransactionContext;
+import com.arcadedb.exception.SchemaException;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.DocumentType;
@@ -63,20 +64,23 @@ public final class TablesSetAside {
     return typeName.startsWith(PREFIX);
   }
 
-  /**
-   * Renames the table to a hidden name, with its buckets and indexes, and gives that name. The marker is written by the commit of
-   * the transaction that the caller has open, so that it is there after the message committed and not after a stop before that.
-   */
+  /** Renames the table to a hidden name, with its buckets and indexes, and gives that name, for {@link #markAtCommit}. */
   public static String setAside(final Database database, final DocumentType type) {
     final String hidden = PREFIX + UUID.randomUUID().toString().replace("-", "");
     makeMarks(database);
     type.setCustomValue(NAME_KEY, type.getName());
     type.rename(hidden);
+    return hidden;
+  }
+
+  /**
+   * Has the commit of {@code transaction}, the outermost one, write the marker of the table, so that it is there after the message
+   * committed and not after a stop before that, nor after the commit of a nested level alone (fork issue #864).
+   */
+  public static void markAtCommit(final Database database, final TransactionContext transaction, final String hidden) {
     // written when the commit starts, so that it is of the transaction that commits and yet no write of the statements: a run of
     // messages that holds one stops being an implicit block once an earlier statement wrote into it
-    ((DatabaseInternal) database).getTransaction().addBeforeCommitCallbackIfAbsent(MARKS + hidden,
-        () -> database.newDocument(MARKS).set(HIDDEN, hidden).save());
-    return hidden;
+    transaction.addBeforeCommitCallbackIfAbsent(MARKS + hidden, () -> database.newDocument(MARKS).set(HIDDEN, hidden).save());
   }
 
   private static void makeMarks(final Database database) {
@@ -108,18 +112,18 @@ public final class TablesSetAside {
     }, false);
   }
 
-  /** Gives a table set aside its name back. */
+  /**
+   * Gives a table set aside its name back.
+   *
+   * @throws SchemaException when another table has the name by now: the old one stays hidden, with its rows, until that one is gone
+   */
   public static void putBack(final Database database, final String hidden, final String name) {
     final Schema schema = database.getSchema();
     if (!schema.existsType(hidden))
       return;
-    if (schema.existsType(name)) {
-      // another session made a table of the name meanwhile: the old one stays hidden, with its rows
-      LogManager.instance().log(TablesSetAside.class, Level.SEVERE,
-          "The table %s that a failed message dropped cannot get its name back, which another table has: it stays as %s", name,
-          hidden);
-      return;
-    }
+    if (schema.existsType(name))
+      throw new SchemaException("The table " + name + " that a failed message dropped cannot get its name back, which another table"
+          + " has: it stays as " + hidden);
     final DocumentType type = schema.getType(hidden);
     type.rename(name);
     schema.getType(name).setCustomValue(NAME_KEY, null);

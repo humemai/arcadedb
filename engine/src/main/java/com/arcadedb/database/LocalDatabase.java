@@ -1048,13 +1048,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
   @Override
   public void commit() {
-    final Runnable schemaFinish = schemaFinishOfTransaction(false);
-    try {
-      commitInReadLock();
-    } finally {
-      if (schemaFinish != null)
-        schemaFinish.run();
-    }
+    endTransactionAndItsSchemaChanges(getTransactionIfExists(), false, this::commitInReadLock);
   }
 
   private void commitInReadLock() {
@@ -1091,41 +1085,51 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
   }
 
   /**
-   * For every {@code commit()} and {@code rollback()} of a database, before the transaction ends: what it will owe the schema of
-   * the postgresql language once it has, such as the drop of the table that a DROP TABLE set aside after a commit (fork issue
-   * #831), or of the table that a CREATE TABLE made after a rollback (#839), to be run after the database lock is released, which
-   * the schema changes take.
+   * For every {@code commit()} and {@code rollback()} of a database: runs {@code end}, which ends the transaction, and then what the
+   * transaction owes the schema of the postgresql language, such as the drop of the table that a DROP TABLE set aside after a commit
+   * (fork issue #831), or of the table that a CREATE TABLE made after a rollback (#839). That is run after the database lock is
+   * released, which the schema changes take.
+   * <p>
+   * It is left to a later statement for a caller that holds the lock, and for a worker of the asynchronous executor: a worker would
+   * wait for a thread that may be building an index, which waits for this worker, and is refused when it has an index to build itself.
    *
-   * @return {@code null} when there is nothing to run: no schema change, a nested transaction, a caller that holds the lock, or a
-   *     worker of the asynchronous executor. The last three leave it to a later statement. A worker would wait for a thread that
-   *     may be building an index, which waits for this worker, and is refused when it has an index to build itself
+   * @param transaction the transaction that {@code end} ends, the outermost one of several, {@code null} for none
+   * @param replicated  whether {@code end} is a commit of high availability, whose outcome may stay unknown
    */
-  public Runnable schemaFinishOfTransaction(final boolean allLevels) {
-    final TransactionContext transaction;
-    if (allLevels) {
-      // all of them end, so what counts is what the outermost one owes, which includes what the ones inside it leave
-      final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContextIfExists(databasePath);
-      transaction = context != null && context.getTransactionDepth() > 0 ? context.getTransactionAt(0) : null;
-    } else
-      transaction = getTransactionIfExists();
+  public void endTransactionAndItsSchemaChanges(final TransactionContext transaction, final boolean replicated, final Runnable end) {
     // looked at first: a transaction that changed no schema through the language pays for this lookup only
-    final Runnable finish = transaction != null ? PostgreSQLQueryEngine.finishAtEnd(transaction) : null;
-    if (finish == null || !allLevels && getNestedTransactions() != 1 || isLockedByCurrentThread())
-      return null;
+    final Consumer<Throwable> schemaEnd = transaction == null ? null
+        : PostgreSQLQueryEngine.endOf(transaction, replicated, this::isSchemaChangeAllowedHere);
+    if (schemaEnd == null) {
+      end.run();
+      return;
+    }
+    Throwable failure = null;
+    try {
+      end.run();
+    } catch (final Throwable e) {
+      failure = e;
+      throw e;
+    } finally {
+      schemaEnd.accept(failure);
+    }
+  }
+
+  /** The transaction that every other one of this thread is nested in, {@code null} when there is none. */
+  public TransactionContext getOutermostTransactionIfExists() {
+    final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContextIfExists(databasePath);
+    return context != null && context.getTransactionDepth() > 0 ? context.getTransactionAt(0) : null;
+  }
+
+  private boolean isSchemaChangeAllowedHere() {
     final DatabaseAsyncExecutorImpl executor = async;
-    return executor != null && executor.isCurrentThreadOneOfMyWorkers() ? null : finish;
+    return !isLockedByCurrentThread() && (executor == null || !executor.isCurrentThreadOneOfMyWorkers());
   }
 
   @Override
   public void rollback() {
     stats.txRollbacks.incrementAndGet();
-    final Runnable schemaFinish = schemaFinishOfTransaction(false);
-    try {
-      rollbackUncounted();
-    } finally {
-      if (schemaFinish != null)
-        schemaFinish.run();
-    }
+    endTransactionAndItsSchemaChanges(getTransactionIfExists(), false, this::rollbackUncounted);
   }
 
   /**
@@ -1157,13 +1161,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
     stats.txRollbacks.incrementAndGet();
 
-    final Runnable schemaFinish = schemaFinishOfTransaction(true);
-    try {
-      rollbackAllNestedInReadLock();
-    } finally {
-      if (schemaFinish != null)
-        schemaFinish.run();
-    }
+    endTransactionAndItsSchemaChanges(getOutermostTransactionIfExists(), false, this::rollbackAllNestedInReadLock);
   }
 
   private void rollbackAllNestedInReadLock() {

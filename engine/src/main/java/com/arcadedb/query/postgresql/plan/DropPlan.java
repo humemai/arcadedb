@@ -112,7 +112,10 @@ public final class DropPlan {
   /** The views that the statement dropped, for a transaction block that is rolled back to make them again. */
   private final List<Views> droppedViews = new ArrayList<>();
 
-  /** The tables that the statement set aside, hidden name to name, in the order it named them. */
+  /**
+   * The tables that the statement set aside, hidden name to name, in the order it named them; after a failure of the statement the
+   * ones that are still hidden, for the caller to put back.
+   */
   public Map<String, String> setAside() {
     return setAside;
   }
@@ -230,8 +233,16 @@ public final class DropPlan {
       for (final Map.Entry<String, DocumentType> each : dropped.entrySet())
         setAside.put(TablesSetAside.setAside(database, each.getValue()), each.getKey());
     } catch (final RuntimeException e) {
-      StatementGuard.unstopped(() -> setAside.forEach((hidden, name) -> TablesSetAside.putBack(database, hidden, name)));
-      setAside.clear();
+      // what cannot get its name back now is left to the caller, see setAside()
+      StatementGuard.unstopped(() -> setAside.entrySet().removeIf(each -> {
+        try {
+          TablesSetAside.putBack(database, each.getKey(), each.getValue());
+          return true;
+        } catch (final RuntimeException failure) {
+          e.addSuppressed(failure);
+          return false;
+        }
+      }));
       throw WriteErrors.translate(e, database);
     }
     return answer("DROP TABLE " + String.join(", ", dropped.keySet()));
