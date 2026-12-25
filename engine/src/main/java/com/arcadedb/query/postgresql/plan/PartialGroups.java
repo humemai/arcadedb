@@ -60,8 +60,8 @@ import java.util.function.Consumer;
  * <p>When half of the cap holds the groups that are put together, or three quarters of it these and the parts that wait, a group that is
  * not among them goes to a file, chosen by the hash of its key, as a row of the key values and the states of the aggregates (fork issue
  * #766). So putting a part together gives its memory back from then on.
- * A file holds its groups in the order of the parts too, and {@link #rows} puts them together, one file after the other. Which groups are
- * in files, and so the order of all, depends on which worker was faster.
+ * A file holds its groups in the order of the parts too, and {@link #rows} puts them together, one file after the other, or as many at the
+ * same time as fit in memory. Which groups are in files, and so the order of all, depends on which worker was faster.
  *
  * <p>The groups that are put together are cut by their keys in {@link Slice}s, which go to one file each. One worker at a time adds to a
  * slice, under its lock, and several work on different slices, so many groups are put together by many threads.
@@ -96,6 +96,8 @@ final class PartialGroups {
   /** The rows of a part of {@link #addLast}, and the number of the first such part: no scan has so many. */
   private static final int  LAST_ROWS      = 10_000;
   private static final int  LAST_PARTS     = 1 << 30;
+  /** With fewer groups in memory, {@code HAVING} is tested on them sooner than the workers start. */
+  private static final int  GROUPS_FOR_WORKERS = 4096;
   /** The estimated bytes of a group besides its key values: the key list and the hash table entry. */
   private static final long GROUP_BYTES    = 128;
   private static final long STATE_BYTES    = 64;
@@ -154,6 +156,8 @@ final class PartialGroups {
   private volatile boolean      givenUp;
   private volatile long         longestWait = LONGEST_WAIT;
   private volatile long         deadline;
+  /** Runs tasks that do not depend on each other for {@link #rows}, {@code null} for one thread. */
+  private Consumer<List<Runnable>> runner;
 
   PartialGroups(final Evaluable[] keys, final List<AggregateSpec> specs, final long capBytes, final TemporaryFiles files) {
     this.keys = keys;
@@ -170,6 +174,14 @@ final class PartialGroups {
    */
   void until(final long deadline) {
     this.deadline = deadline;
+  }
+
+  /**
+   * @param runner runs tasks that do not depend on each other, on as many threads as it likes. They test {@code HAVING} and read groups from
+   *               files, from {@link #rows} on until the last row of it is taken
+   */
+  void answerWith(final Consumer<List<Runnable>> runner) {
+    this.runner = runner;
   }
 
   private boolean isStopped() {
@@ -577,10 +589,28 @@ final class PartialGroups {
   Iterator<Object[]> rows(final Evaluable having) {
     if (keys.length == 0 && slices[0].byKey.isEmpty())
       slices[0].byKey.put(List.of(), newGroup(new Object[0]));
+    if (runner != null && having != null && having.isPure()
+        && Arrays.stream(slices).mapToInt(slice -> slice.byKey.size()).sum() >= GROUPS_FOR_WORKERS)
+      runner.accept(Arrays.stream(slices).<Runnable>map(slice -> () -> dropGroups(slice, having)).toList());
     // all of them now: an error in having comes before the first row of the answer
     final List<Object[]> first = new ArrayList<>();
     new RowsInOrder(having).forEachRemaining(first::add);
     return over == null ? first.iterator() : new RowsOfFiles(first.iterator(), having);
+  }
+
+  /** On a worker: drops the groups of a slice that do not pass {@code having}. */
+  private void dropGroups(final Slice slice, final Evaluable having) {
+    int tested = 0;
+    try {
+      for (final Iterator<Group> groups = slice.byKey.values().iterator(); groups.hasNext(); ) {
+        if ((tested++ & CHECKED_ROWS - 1) == 0 && isStopped())
+          return;
+        if (answerOf(groups.next(), having) == null)
+          groups.remove();
+      }
+    } catch (final RuntimeException e) {
+      // this group and those after it stay, and the thread of the statement raises the error in its turn
+    }
   }
 
   /** The rows of the groups in memory, in the order of the first row of each. */
@@ -650,14 +680,36 @@ final class PartialGroups {
     return out;
   }
 
-  /** The group rows when some groups are in files: first those that were in memory, then those of one file after the other. */
+  /**
+   * The group rows when some groups are in files: first those that were in memory, then those of one file after the other. The first file is
+   * read alone, and its groups tell how many of the next files fit in memory at the same time: workers read these. A file that a worker could
+   * not read, as it has more groups than the one before or a row fails, is read again alone when its turn comes. Only then can it be split
+   * again, and only then is an error raised. While it is read, the answers of the files after it are held too, so the memory can be twice the
+   * cap for that time.
+   */
   private final class RowsOfFiles implements SelectPlan.GroupsOfFiles {
     /** One file of a split, which was the {@code splits}th of its rows. */
-    private record File(SplitFiles split, int number, int splits) {
+    private static final class File {
+      private final SplitFiles split;
+      private final int        number;
+      private final int        splits;
+      /** Whether a worker had the file, and its answer when that worked. */
+      private boolean          tried;
+      private List<Object[]>   answer;
+
+      private File(final SplitFiles split, final int number, final int splits) {
+        this.split = split;
+        this.number = number;
+        this.splits = splits;
+      }
     }
 
     private final Evaluable        having;
     private final ArrayDeque<File> pending = new ArrayDeque<>();
+    /** What the groups of the last file held that was read alone, 0 before the first one. */
+    private long                   lastBytes;
+    /** How often the rows of that file had been split. */
+    private int                    lastSplits;
     private Iterator<Object[]>     current;
 
     RowsOfFiles(final Iterator<Object[]> first, final Evaluable having) {
@@ -676,12 +728,19 @@ final class PartialGroups {
     @Override
     public boolean hasNext() {
       while (!current.hasNext()) {
-        final File file = pending.poll();
-        if (file == null)
-          return false;
         // the rows that are read out are not held while the next file is read
         current = Collections.emptyIterator();
-        current = read(file).iterator();
+        if (pending.isEmpty())
+          return false;
+        readAhead();
+        final File file = pending.removeFirst();
+        if (file.answer == null)
+          current = read(file).iterator();
+        else {
+          current = file.answer.iterator();
+          // not by the worker: after a cancel one may still run while the statement closes its files
+          file.split.discard(file.number);
+        }
       }
       return true;
     }
@@ -693,37 +752,96 @@ final class PartialGroups {
       return current.next();
     }
 
+    /** Lets workers read the next files that none had yet, as many as fit in memory together. */
+    private void readAhead() {
+      // the answers of files that workers read before are in memory until they are taken
+      if (runner == null || lastBytes == 0 || having != null && !having.isPure() || pending.stream().anyMatch(file -> file.answer != null))
+        return;
+      // the files of one split are cut by a hash, so most are about as large as the one before
+      final List<File> next = pending.stream().takeWhile(file -> !file.tried && file.splits == lastSplits)
+          .limit(capBytes / (lastBytes + lastBytes / 4)).toList();
+      if (next.size() < 2)
+        return;
+      final List<Runnable> tasks = new ArrayList<>(next.size());
+      for (final File file : next) {
+        file.tried = true;
+        tasks.add(() -> tryRead(file, capBytes / next.size()));
+      }
+      runner.accept(tasks);
+    }
+
+    /** On a worker: puts the groups of a file together if they fit in {@code most} bytes. */
+    private void tryRead(final File file, final long most) {
+      int read = 0;
+      try {
+        final BuildMemory memory = memoryFor(file, most);
+        final Map<List<Object>, Group> groups = new LinkedHashMap<>();
+        for (final Iterator<Object[]> rows = file.split.readAgain(file.number); rows.hasNext(); ) {
+          if ((read++ & CHECKED_ROWS - 1) == 0 && isStopped())
+            return;
+          final Object[] row = rows.next();
+          if (!add(SelectPlan.distinctKey(row, keys.length), row, groups, memory))
+            return;
+        }
+        file.answer = answersOf(groups, having);
+      } catch (final RuntimeException e) {
+        // the thread of the statement meets it again, if it gets there
+        file.answer = null;
+      }
+    }
+
+    private BuildMemory memoryFor(final File file, final long most) {
+      final BuildMemory memory = GroupStage.newMemory(most);
+      memory.chargeBytes(file.split.bufferSize());
+      return memory;
+    }
+
+    /**
+     * Adds a row of a file to its group, or answers {@code false} when the memory has no room for a new one. A value that {@code min} or
+     * {@code max} keeps can get longer: that is charged too.
+     */
+    private boolean add(final List<Object> key, final Object[] row, final Map<List<Object>, Group> groups, final BuildMemory memory) {
+      final Group before = groups.get(key);
+      if (before == null && !memory.tryCharge(row, GROUP_BYTES + STATE_BYTES * specs.length))
+        return false;
+      final Group group = before == null ? newGroup(Arrays.copyOf(row, keys.length)) : before;
+      final long held = before == null ? 0 : keptBytes(before);
+      int at = keys.length;
+      for (final Accumulator state : group.states) {
+        state.mergeSaved(row, at);
+        at += state.savedWidth();
+      }
+      if (before == null)
+        groups.put(key, group);
+      else
+        memory.chargeBytes(keptBytes(group) - held);
+      return true;
+    }
+
     /** Puts the groups of a file together. Those that do not fit are split into files again. */
     private List<Object[]> read(final File file) {
       final int splits = file.splits + 1;
-      final BuildMemory memory = GroupStage.newMemory(capBytes);
-      memory.chargeBytes(file.split.bufferSize());
+      // over the cap no new group is made, and those that are there may still grow
+      final BuildMemory memory = memoryFor(file, capBytes).whenFull(() -> {
+      });
       final Map<List<Object>, Group> groups = new LinkedHashMap<>();
       SplitFiles rest = null;
       for (final Iterator<Object[]> rows = file.split.read(file.number); rows.hasNext(); ) {
         final Object[] row = rows.next();
         final List<Object> key = SelectPlan.distinctKey(row, keys.length);
-        Group group = groups.get(key);
-        if (group == null) {
-          if (rest != null || !memory.tryCharge(row, GROUP_BYTES + STATE_BYTES * specs.length)) {
-            if (rest == null) {
-              // no group fits, or the hashes do not tell the keys apart: a split would not make the rest smaller
-              if (groups.isEmpty() || file.splits == SplitFiles.MAX_SPLITS)
-                memory.refuse();
-              rest = new SplitFiles(files, memory, splits);
-            }
-            rest.write(key, row);
-            continue;
-          }
-          group = newGroup(Arrays.copyOf(row, keys.length));
-          groups.put(key, group);
+        // once a group did not fit, no new one is made: the groups in memory come before those of the files
+        if ((rest == null || groups.containsKey(key)) && add(key, row, groups, memory))
+          continue;
+        if (rest == null) {
+          // no group fits, or the hashes do not tell the keys apart: a split would not make the rest smaller
+          if (groups.isEmpty() || file.splits == SplitFiles.MAX_SPLITS)
+            memory.refuse();
+          rest = new SplitFiles(files, memory, splits);
         }
-        int at = keys.length;
-        for (final Accumulator state : group.states) {
-          state.mergeSaved(row, at);
-          at += state.savedWidth();
-        }
+        rest.write(key, row);
       }
+      lastBytes = memory.used();
+      lastSplits = file.splits;
       if (rest != null) {
         rest.finish();
         queue(rest, splits);
