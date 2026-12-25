@@ -1528,7 +1528,7 @@ w1-explain-update	ok	inside	-	EXPLAIN UPDATE person SET age = 1 WHERE pid = 1	w1
 w1-explain-delete	ok	inside	-	EXPLAIN DELETE FROM person	w1 (fork issue #29)	-
 w1-explain-insert	ok	inside	-	EXPLAIN INSERT INTO company (cid) VALUES (1)	w1 (fork issue #29)	-
 w1-out-on-conflict	ok	inside	-	INSERT INTO company (cid) VALUES (1) ON CONFLICT DO NOTHING	w1 (fork issue #29)	-
-w1-out-overriding	ok	outside	-	INSERT INTO company OVERRIDING SYSTEM VALUE VALUES (1)	w1 (fork issue #29)	-
+w1-out-overriding	ok	inside	-	INSERT INTO company OVERRIDING SYSTEM VALUE VALUES (1)	w1 (fork issue #29)	-
 w1-out-insert-with	ok	inside	-	INSERT INTO company WITH x AS (SELECT 1) SELECT * FROM x	w1 (fork issue #29)	-
 w1-out-insert-parenthesised	ok	inside	-	INSERT INTO company (SELECT 1, 'x')	w1 (fork issue #29)	22P02
 w1-out-update-from	ok	inside	-	UPDATE person SET age = 1 FROM company WHERE person.pid = company.cid	w1 (fork issue #29)	-
