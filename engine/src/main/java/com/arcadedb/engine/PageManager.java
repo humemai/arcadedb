@@ -3488,7 +3488,8 @@ public class PageManager extends LockContext {
           .log(this, Level.FINE, "Freed %s RAM (current=%s max=%s threadId=%d)", null, FileUtils.getSizeAsString(freedRAM),
               FileUtils.getSizeAsString(newTotalRAM), FileUtils.getSizeAsString(maxRAM), Thread.currentThread().threadId());
 
-    if (newTotalRAM > maxRAM)
+    // READERS THAT LOAD PAGES DURING THE PASS CAN LEAVE THE CACHE OVER ITS CAP TOO: THE NEXT PASS FREES THESE
+    if (newTotalRAM > maxRAM && freedRAM < ramToFree)
       LogManager.instance().log(this, Level.WARNING, "Cannot free pages in RAM (current=%s > max=%s threadId=%d)", null,
           FileUtils.getSizeAsString(newTotalRAM), FileUtils.getSizeAsString(maxRAM), Thread.currentThread().threadId());
 
