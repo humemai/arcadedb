@@ -1010,15 +1010,26 @@ final class ParallelTypeScan {
         task.run();
       return;
     }
+    run(what, null, tasks);
+  }
 
+  private static void run(final String what, final ParallelTypeScan bound, final List<Runnable> tasks) {
     final AtomicInteger nextTask = new AtomicInteger();
-    runAssisted(what, null, Math.min(tasks.size(), ParallelScanProducerPool.getInstance().getScanWidth()) - 1, onCaller -> {
+    runAssisted(what, bound, Math.min(tasks.size(), ParallelScanProducerPool.getInstance().getScanWidth()) - 1, onCaller -> {
       int i;
       while ((i = nextTask.getAndIncrement()) < tasks.size())
         tasks.get(i).run();
       return null;
     }, () -> {
     });
+  }
+
+  /** {@link #run(String, List, boolean)} for tasks that read the database: a helper is bound to it as the caller, as the workers of a scan are. */
+  static void runReads(final DatabaseInternal database, final String what, final List<Runnable> tasks) {
+    if (tasks.size() < 2 || !isAllowed(database))
+      run(what, tasks, false);
+    else
+      run(what, new ParallelTypeScan(database, what, List.of()), tasks);
   }
 
   // ---------------------------------------------------------------------------------------------------------------

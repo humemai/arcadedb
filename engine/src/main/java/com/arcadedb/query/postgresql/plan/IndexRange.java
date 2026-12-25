@@ -38,6 +38,8 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Date;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 
 /**
  * The part of an indexed column that the terms of a {@code WHERE} clause leave: {@code d >= DATE '1995-09-01' AND d < DATE
@@ -68,6 +70,13 @@ record IndexRange(Column column, Type type, long low, long high) {
 
   /** A table with fewer rows is scanned: the scan costs less than the look at the index. */
   static final long   MIN_ROWS  = 1000;
+
+  /** The entries from which on several threads read them, each one a part of the range. */
+  static final long   MIN_SPLIT = 10_000;
+  /** The parts for each thread: the entries are not spread evenly over the values, so a thread that is done early takes another part. */
+  private static final int PARTS_PER_THREAD = 4;
+  /** The entries that a thread counts on its own before it adds them to the count of all. */
+  private static final int COUNTED_ALONE    = 1024;
 
   private static final int  POSITION_BITS = 44;
   private static final long MAX_BUCKET    = 1L << 63 - POSITION_BITS;
@@ -211,25 +220,113 @@ record IndexRange(Column column, Type type, long low, long high) {
    * @return {@code null} when there are more than {@code most}, or when the index cannot be read now: the table is then scanned
    */
   List<Positions> records(final TypeIndex index, final long most) {
+    return records(index, most, List.of(this), tasks -> tasks.forEach(Runnable::run));
+  }
+
+  /**
+   * The same, read by several threads when the range is large.
+   *
+   * @param rows    of the table
+   * @param threads that {@code runner} runs its tasks on at most
+   */
+  List<Positions> records(final TypeIndex index, final long most, final long rows, final int threads, final Consumer<List<Runnable>> runner) {
+    try {
+      return records(index, most, parts(index, rows, threads), runner);
+    } catch (final IndexException e) {
+      return null;
+    }
+  }
+
+  /** This range in parts of as many values each, which together have the same values: a key is in one of them. */
+  List<IndexRange> parts(final TypeIndex index, final long rows, final int threads) {
+    final Long first = threads < 2 || isEmpty() ? null : end(index, true);
+    final Long last = first == null ? null : end(index, false);
+    if (last == null || first == UNREADABLE || last == UNREADABLE)
+      return List.of(this);
+    // the parts at the ends reach as far as the range, for the infinities and for what is written while this runs
+    final long from = Math.max(low, first);
+    final long to = Math.min(high, last);
+    final double values = (double) to - from + 1;
+    if (values < 2 || values / ((double) last - first + 1) * rows < MIN_SPLIT)
+      return List.of(this);
+    final int count = (int) Math.min(values, (long) threads * PARTS_PER_THREAD);
+    final List<IndexRange> parts = new ArrayList<>(count);
+    long next = low;
+    for (int i = 1; i < count; i++) {
+      final long end = from + (long) (values / count * i) - 1;
+      parts.add(new IndexRange(column, type, next, end));
+      next = end + 1;
+    }
+    parts.add(new IndexRange(column, type, next, high));
+    return parts;
+  }
+
+  private static List<Positions> records(final TypeIndex index, final long most, final List<IndexRange> parts,
+      final Consumer<List<Runnable>> runner) {
+    final long[][] found = new long[parts.size()][];
+    final AtomicLong counted = new AtomicLong();
+    final List<Runnable> tasks = new ArrayList<>(found.length);
+    for (int i = 0; i < found.length; i++) {
+      final int part = i;
+      tasks.add(() -> found[part] = parts.get(part).entries(index, most, counted));
+    }
+    try {
+      runner.accept(tasks);
+    } catch (final IndexException e) {
+      return null;
+    }
+    int count = 0;
+    for (final long[] entries : found) {
+      if (entries == null)
+        return null;
+      count += entries.length;
+    }
+    if (found.length == 1)
+      return byBucket(found[0], count);
+    final long[] all = new long[count];
+    int next = 0;
+    for (final long[] entries : found) {
+      System.arraycopy(entries, 0, all, next, entries.length);
+      next += entries.length;
+    }
+    // it merges the sorted parts
+    Arrays.sort(all);
+    return byBucket(all, count);
+  }
+
+  /**
+   * The entries of the range as numbers, sorted: the bucket, then the position in it.
+   *
+   * @param counted the entries of all parts
+   *
+   * @return {@code null} when all parts have more than {@code most}, or for an entry that is no record of a bucket
+   */
+  private long[] entries(final TypeIndex index, final long most, final AtomicLong counted) {
     if (isEmpty())
-      return List.of();
+      return new long[0];
     long[] found = new long[1024];
     int count = 0;
+    int alone = 0;
     try (final IndexCursor cursor = index.rangeForQuery(true, key(low), true, key(high), true)) {
       while (cursor.hasNext()) {
         final RID rid = cursor.next().getIdentity();
-        if (count >= most || rid.getBucketId() < 0 || rid.getBucketId() >= MAX_BUCKET || rid.getPosition() < 0
+        if (++alone == COUNTED_ALONE) {
+          if (counted.addAndGet(alone) > most)
+            return null;
+          alone = 0;
+        }
+        if (rid.getBucketId() < 0 || rid.getBucketId() >= MAX_BUCKET || rid.getPosition() < 0
             || rid.getPosition() >>> POSITION_BITS != 0)
           return null;
         if (count == found.length)
           found = Arrays.copyOf(found, count * 2);
         found[count++] = (long) rid.getBucketId() << POSITION_BITS | rid.getPosition();
       }
-    } catch (final IndexException e) {
-      return null;
     }
+    if (counted.addAndGet(alone) > most)
+      return null;
     Arrays.sort(found, 0, count);
-    return byBucket(found, count);
+    return count == found.length ? found : Arrays.copyOf(found, count);
   }
 
   /** The positions of the records, bucket by bucket: {@code ids} are the first {@code count}, in storage order. */

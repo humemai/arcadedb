@@ -186,6 +186,14 @@ public final class ParallelRecordScan {
     ParallelTypeScan.run(what, tasks, ParallelTypeScan.isAllowed(database));
   }
 
+  /**
+   * {@link #runTasks} for tasks that read the database: each thread reads it with the permissions of the caller, and outside of a
+   * transaction. A task leaves what it opened closed.
+   */
+  public static void runReads(final DatabaseInternal database, final String what, final List<Runnable> tasks) {
+    ParallelTypeScan.runReads(database, what, tasks);
+  }
+
   /** How many workers the scan runs, the caller included. */
   public int getWorkerCount() {
     return scan.getWorkerCount();
