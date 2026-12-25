@@ -39,7 +39,10 @@ import java.util.Arrays;
 import java.util.Date;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.function.Consumer;
+import java.util.function.IntConsumer;
+import java.util.stream.IntStream;
 
 /**
  * The part of an indexed column that the terms of a {@code WHERE} clause leave: {@code d >= DATE '1995-09-01' AND d < DATE
@@ -61,8 +64,9 @@ record IndexRange(Column column, Type type, long low, long high) {
    */
   static final double MAX_SHARE = 0.2;
   /**
-   * The largest share of a table that its {@code workers} read through the index. They share the load of the records, but one thread reads
-   * the entries, so the share falls with their number.
+   * The largest share of a table that its {@code workers} read through the index. It falls with their number: it was measured when they
+   * shared the load of the records, but one thread read the entries. A large range has its entries read by several threads now (fork issue
+   * #815), so a larger share may pay.
    */
   static double maxShare(final int workers) {
     return MAX_SHARE * 2 * 5 / (4 + workers);
@@ -71,8 +75,8 @@ record IndexRange(Column column, Type type, long low, long high) {
   /** A table with fewer rows is scanned: the scan costs less than the look at the index. */
   static final long   MIN_ROWS  = 1000;
 
-  /** The entries from which on several threads read them, each one a part of the range. */
-  static final long   MIN_SPLIT = 10_000;
+  /** The entries that a part of a range has at least, if they are spread evenly: opening a cursor costs more than reading a few. */
+  static final long   MIN_PART  = 5_000;
   /** The parts for each thread: the entries are not spread evenly over the values, so a thread that is done early takes another part. */
   private static final int PARTS_PER_THREAD = 4;
   /** The entries that a thread counts on its own before it adds them to the count of all. */
@@ -207,10 +211,13 @@ record IndexRange(Column column, Type type, long low, long high) {
         return null;
       cursor.next();
       final Object value = cursor.getKeys()[0];
-      // arcadedb.dateImplementation decides the class of a date
-      return value instanceof Number number ? number.longValue()
-          : value instanceof LocalDate date ? date.toEpochDay()
-          : value instanceof Date date ? Math.floorDiv(date.getTime(), DateUtils.MS_IN_A_DAY) : UNREADABLE;
+      // arcadedb.dateImplementation decides the class of a date. No chain of ?: here: it is a long, which makes a new object of UNREADABLE
+      return switch (value) {
+        case Number number -> number.longValue();
+        case LocalDate date -> date.toEpochDay();
+        case Date date -> Math.floorDiv(date.getTime(), DateUtils.MS_IN_A_DAY);
+        case null, default -> UNREADABLE;
+      };
     }
   }
 
@@ -220,20 +227,84 @@ record IndexRange(Column column, Type type, long low, long high) {
    * @return {@code null} when there are more than {@code most}, or when the index cannot be read now: the table is then scanned
    */
   List<Positions> records(final TypeIndex index, final long most) {
-    return records(index, most, List.of(this), tasks -> tasks.forEach(Runnable::run));
+    if (isEmpty())
+      return List.of();
+    try (final IndexCursor cursor = open(index)) {
+      final long[] entries = entries(cursor, most, new AtomicLong());
+      return entries == null ? null : byBucket(entries, entries.length);
+    } catch (final IndexException e) {
+      return null;
+    }
   }
 
   /**
-   * The same, read by several threads when the range is large.
+   * The same, read by several threads when the range is large, each one a part of it. The cursors of the parts are opened before the first
+   * one is read, and only when the index did not change meanwhile are they read: they then show one moment, as a single cursor does. A
+   * record whose key moves from one part to another while they are read would be missed otherwise.
    *
    * @param rows    of the table
    * @param threads that {@code runner} runs its tasks on at most
    */
   List<Positions> records(final TypeIndex index, final long most, final long rows, final int threads, final Consumer<List<Runnable>> runner) {
     try {
-      return records(index, most, parts(index, rows, threads), runner);
+      final List<IndexRange> parts = parts(index, rows, threads);
+      final long[] state = parts.size() == 1 ? null : index.getReadState();
+      if (state != null)
+        try (final Cursors cursors = new Cursors(parts.size())) {
+          runner.accept(cursors.tasks(part -> cursors.put(part, parts.get(part).open(index))));
+          if (Arrays.equals(state, index.getReadState())) {
+            final long[][] found = new long[parts.size()][];
+            final AtomicLong counted = new AtomicLong();
+            runner.accept(cursors.tasks(part -> {
+              try (final IndexCursor cursor = cursors.take(part)) {
+                if (cursor != null)
+                  found[part] = entries(cursor, most, counted);
+              }
+            }));
+            return merged(found);
+          }
+        }
     } catch (final IndexException e) {
       return null;
+    }
+    return records(index, most);
+  }
+
+  /** The cursors of the parts of a range, each until a thread takes it. A thread can still be at work when the read has failed. */
+  private static final class Cursors implements AutoCloseable {
+    private final AtomicReferenceArray<IndexCursor> cursors;
+    private volatile boolean                        closed;
+
+    private Cursors(final int count) {
+      cursors = new AtomicReferenceArray<>(count);
+    }
+
+    private List<Runnable> tasks(final IntConsumer ofPart) {
+      return IntStream.range(0, cursors.length()).<Runnable>mapToObj(part -> () -> ofPart.accept(part)).toList();
+    }
+
+    private void put(final int part, final IndexCursor cursor) {
+      cursors.set(part, cursor);
+      if (closed)
+        close(part);
+    }
+
+    /** The cursor of the part, which the caller closes, {@code null} when it was closed. */
+    private IndexCursor take(final int part) {
+      return cursors.getAndSet(part, null);
+    }
+
+    private void close(final int part) {
+      final IndexCursor cursor = take(part);
+      if (cursor != null)
+        cursor.close();
+    }
+
+    @Override
+    public void close() {
+      closed = true;
+      for (int part = 0; part < cursors.length(); part++)
+        close(part);
     }
   }
 
@@ -243,46 +314,40 @@ record IndexRange(Column column, Type type, long low, long high) {
     final Long last = first == null ? null : end(index, false);
     if (last == null || first == UNREADABLE || last == UNREADABLE)
       return List.of(this);
-    // the parts at the ends reach as far as the range, for the infinities and for what is written while this runs
     final long from = Math.max(low, first);
     final long to = Math.min(high, last);
     final double values = (double) to - from + 1;
-    if (values < 2 || values / ((double) last - first + 1) * rows < MIN_SPLIT)
+    final double entries = values / ((double) last - first + 1) * rows;
+    final int count = (int) Math.min(Math.min(values, entries / MIN_PART), (double) threads * PARTS_PER_THREAD);
+    if (count < 2)
       return List.of(this);
-    final int count = (int) Math.min(values, (long) threads * PARTS_PER_THREAD);
+    // The number of the values can need the whole 64 bits, so it is divided as an unsigned one, less 1. The first parts get what is left
+    // over, one value each.
+    final long step = Long.divideUnsigned(to - from, count);
+    final long longer = Long.remainderUnsigned(to - from, count) + 1;
     final List<IndexRange> parts = new ArrayList<>(count);
+    // the parts at the ends reach as far as the range, for the infinities and for what is written while this runs
     long next = low;
     for (int i = 1; i < count; i++) {
-      final long end = from + (long) (values / count * i) - 1;
-      parts.add(new IndexRange(column, type, next, end));
-      next = end + 1;
+      final long start = from + step * i + Math.min(i, longer);
+      parts.add(new IndexRange(column, type, next, start - 1));
+      next = start;
     }
     parts.add(new IndexRange(column, type, next, high));
     return parts;
   }
 
-  private static List<Positions> records(final TypeIndex index, final long most, final List<IndexRange> parts,
-      final Consumer<List<Runnable>> runner) {
-    final long[][] found = new long[parts.size()][];
-    final AtomicLong counted = new AtomicLong();
-    final List<Runnable> tasks = new ArrayList<>(found.length);
-    for (int i = 0; i < found.length; i++) {
-      final int part = i;
-      tasks.add(() -> found[part] = parts.get(part).entries(index, most, counted));
-    }
-    try {
-      runner.accept(tasks);
-    } catch (final IndexException e) {
-      return null;
-    }
+  private IndexCursor open(final TypeIndex index) {
+    return index.rangeForQuery(true, key(low), true, key(high), true);
+  }
+
+  private static List<Positions> merged(final long[][] found) {
     int count = 0;
     for (final long[] entries : found) {
       if (entries == null)
         return null;
       count += entries.length;
     }
-    if (found.length == 1)
-      return byBucket(found[0], count);
     final long[] all = new long[count];
     int next = 0;
     for (final long[] entries : found) {
@@ -295,33 +360,28 @@ record IndexRange(Column column, Type type, long low, long high) {
   }
 
   /**
-   * The entries of the range as numbers, sorted: the bucket, then the position in it.
+   * The entries of a cursor as numbers, sorted: the bucket, then the position in it.
    *
-   * @param counted the entries of all parts
+   * @param counted the entries of all cursors
    *
-   * @return {@code null} when all parts have more than {@code most}, or for an entry that is no record of a bucket
+   * @return {@code null} when all cursors have more than {@code most}, or for an entry that is no record of a bucket
    */
-  private long[] entries(final TypeIndex index, final long most, final AtomicLong counted) {
-    if (isEmpty())
-      return new long[0];
+  private static long[] entries(final IndexCursor cursor, final long most, final AtomicLong counted) {
     long[] found = new long[1024];
     int count = 0;
     int alone = 0;
-    try (final IndexCursor cursor = index.rangeForQuery(true, key(low), true, key(high), true)) {
-      while (cursor.hasNext()) {
-        final RID rid = cursor.next().getIdentity();
-        if (++alone == COUNTED_ALONE) {
-          if (counted.addAndGet(alone) > most)
-            return null;
-          alone = 0;
-        }
-        if (rid.getBucketId() < 0 || rid.getBucketId() >= MAX_BUCKET || rid.getPosition() < 0
-            || rid.getPosition() >>> POSITION_BITS != 0)
+    while (cursor.hasNext()) {
+      final RID rid = cursor.next().getIdentity();
+      if (++alone == COUNTED_ALONE) {
+        if (counted.addAndGet(alone) > most)
           return null;
-        if (count == found.length)
-          found = Arrays.copyOf(found, count * 2);
-        found[count++] = (long) rid.getBucketId() << POSITION_BITS | rid.getPosition();
+        alone = 0;
       }
+      if (rid.getBucketId() < 0 || rid.getBucketId() >= MAX_BUCKET || rid.getPosition() < 0 || rid.getPosition() >>> POSITION_BITS != 0)
+        return null;
+      if (count == found.length)
+        found = Arrays.copyOf(found, count * 2);
+      found[count++] = (long) rid.getBucketId() << POSITION_BITS | rid.getPosition();
     }
     if (counted.addAndGet(alone) > most)
       return null;

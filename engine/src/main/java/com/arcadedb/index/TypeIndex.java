@@ -282,6 +282,23 @@ public class TypeIndex implements RangeIndex, IndexInternal {
     return openForQuery(() -> range(ascending, beginKeys, beginKeysInclusive, endKeys, endKeysInclusive));
   }
 
+  /**
+   * What cursors of {@link #rangeForQuery} that are opened now read, {@code null} when the index cannot tell: those opened between two calls
+   * that answer the same read the same entries, as one cursor would. For a reader that cuts a range into parts.
+   */
+  public long[] getReadState() {
+    long[] state = { subIndexChanges.get() };
+    for (final IndexInternal index : subIndexesToRead()) {
+      if (!(index instanceof LSMTreeIndex lsm))
+        return null;
+      final long[] ofBucket = lsm.getReadState();
+      final int before = state.length;
+      state = Arrays.copyOf(state, before + ofBucket.length);
+      System.arraycopy(ofBucket, 0, state, before, ofBucket.length);
+    }
+    return state;
+  }
+
   /** {@link #iterator(boolean)} guarded as {@link #rangeForQuery} is (issue #14062). */
   public IndexCursor iteratorForQuery(final boolean ascendingOrder) {
     return openForQuery(() -> iterator(ascendingOrder));

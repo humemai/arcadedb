@@ -1218,7 +1218,7 @@ public final class TableSource implements RelationSource {
     final int workers = workers();
     final long rows = rows();
     final List<Positions> found = range.records(index, (long) (rows * IndexRange.maxShare(workers)), rows, workers,
-        tasks -> ParallelRecordScan.runReads((DatabaseInternal) database, "The parallel read of an index range", tasks));
+        tasks -> ParallelRecordScan.runReads((DatabaseInternal) database, "The parallel read of an index range", tasks, workers));
     // with ONLY the records of the types under this one are not read at all
     return found == null ? null : found.stream().filter(positions -> buckets.contains(positions.bucketId())).toList();
   }
