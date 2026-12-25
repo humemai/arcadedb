@@ -220,25 +220,21 @@ class PostgreSQLStoredAnswerWireTest extends PostgresWireProtocolTestBase {
   }
 
   /**
-   * What a message wrote is committed before the first row is sent, so its rows are read before: nothing that comes later, such as a
-   * cancel, answers it as failed. The cap bounds these rows.
+   * What a message wrote is committed after its rows are sent, as PostgreSQL does: they are sent from where the language keeps them,
+   * so the cap does not apply, and a cancel while they are sent takes back what the message wrote.
    */
   @Test
-  void theRowsOfAMessageThatWritesAreReadBeforeItsCommit() throws Exception {
-    final ContextConfiguration configuration = getServer(0).getConfiguration();
+  void aCancelWhileTheRowsOfAMessageThatWritesAreSentTakesTheWritesBack() throws Exception {
     try (final Connection connection = connect("simple"); final Statement statement = connection.createStatement()) {
       statement.execute("{postgresql} CREATE TABLE written (id int)");
-      assertThatThrownBy(() -> statement.execute("{postgresql} INSERT INTO written VALUES (1); {postgresql} " + QUERY))
-          .hasMessageContaining(GlobalConfiguration.POSTGRES_QUERY_MAX_ROWS.getKey());
-      assertThat(count(statement, "written")).isZero();
+      statement.execute("{postgresql} INSERT INTO written VALUES (1); {postgresql} " + QUERY);
+      assertThat(count(statement, "written")).isEqualTo(1);
 
-      configuration.setValue(GlobalConfiguration.POSTGRES_QUERY_MAX_ROWS, 10_000);
-      assertThat(terminatedWhileSending("{postgresql} INSERT INTO written VALUES (1); ")).isEqualTo('C');
+      assertThat(terminatedWhileSending("{postgresql} INSERT INTO written VALUES (2); ")).isEqualTo('E');
       assertThat(count(statement, "written")).isEqualTo(1);
       statement.execute("{postgresql} CREATE TABLE dropped (id int)");
-      assertThat(terminatedWhileSending("{postgresql} DROP TABLE dropped; ")).isEqualTo('C');
-    } finally {
-      configuration.setValue(GlobalConfiguration.POSTGRES_QUERY_MAX_ROWS, ROW_CAP);
+      assertThat(terminatedWhileSending("{postgresql} DROP TABLE dropped; ")).isEqualTo('E');
+      assertThat(count(statement, "dropped")).isZero();
     }
   }
 
@@ -299,10 +295,8 @@ class PostgreSQLStoredAnswerWireTest extends PostgresWireProtocolTestBase {
       for (final RunningQuery running : getServer(0).getRunningQueries().getRunning())
         if (running.getText() != null && running.getText().contains("generate_series(1, 5000)"))
           sending = running;
-      if (before.isEmpty())
-        assertThat(sending).as("the statement is listed while its rows are sent").isNotNull();
-      if (sending != null)
-        sending.terminate("test");
+      assertThat(sending).as("the statement is listed while its rows are sent").isNotNull();
+      sending.terminate("test");
 
       int rows = 1;
       int type = in.readUnsignedByte();
