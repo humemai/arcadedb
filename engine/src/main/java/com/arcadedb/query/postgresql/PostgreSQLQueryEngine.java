@@ -73,6 +73,7 @@ import com.arcadedb.query.postgresql.catalog.TablesSetAside;
 import com.arcadedb.query.postgresql.catalog.EnumTypes;
 import com.arcadedb.query.postgresql.catalog.Views;
 import com.arcadedb.query.postgresql.eval.Parameters;
+import com.arcadedb.query.postgresql.eval.RegClass;
 import com.arcadedb.query.postgresql.eval.TemporaryFiles;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
@@ -1303,9 +1304,57 @@ public class PostgreSQLQueryEngine implements QueryEngine {
    * @throws PostgreSQLFeatureNotSupportedException when the text is outside the subset, or is the empty statement
    */
   private Statement parse(final String query) {
-    final Statement cached = statements.get(query);
-    if (cached != null)
-      return cached;
+    return inSearchPath(parsed(query));
+  }
+
+  /** The statement of the text, kept for every session. */
+  private Statement parsed(final String query) {
+    Statement statement = statements.get(query);
+    if (statement == null) {
+      statement = parseText(query);
+      statements.put(query, statement);
+    }
+    return statement;
+  }
+
+  /** What the statement is under the {@code search_path} of the session, see {@link UnqualifiedNames}. */
+  private Statement inSearchPath(final Statement statement) {
+    return searchPathLeavesOut() ? UnqualifiedNames.resolve(statement, this::isRelation, this::isEnumType) : statement;
+  }
+
+  private boolean searchPathLeavesOut() {
+    return SessionSettings.searchPathLeavesOut(RelationalCatalog.SCHEMA, database.getName());
+  }
+
+  private boolean isRelation(final String name) {
+    return RegClass.isRelation(catalog(), Identifier.quoted(name));
+  }
+
+  private boolean isEnumType(final String name) {
+    return EnumTypes.find(database, name) != null;
+  }
+
+  /**
+   * The leader reads the text without the {@code search_path} of this session, where what {@code IF EXISTS} skipped here is found
+   * (fork issue #720): a statement with nothing left to do is answered by the replica, and one with a part left is refused, as is
+   * one that the leader would answer differently, see {@link UnqualifiedNames#requireSchemaInStrings}.
+   */
+  @Override
+  public boolean forwardsToLeader(final String query) {
+    final Statement written = parsed(query);
+    final Statement statement = inSearchPath(written);
+    if (statement == written) {
+      if (searchPathLeavesOut())
+        UnqualifiedNames.requireSchemaInStrings(statement, this::isRelation, this::isEnumType);
+      return true;
+    }
+    if (UnqualifiedNames.doesNothing(statement))
+      return false;
+    throw new PostgreSQLFeatureNotSupportedException("A replica of a high availability cluster cannot send the leader a statement"
+        + " of which the search_path skips a part", "Name every object with its schema, as in public.name");
+  }
+
+  private Statement parseText(final String query) {
     final Statement statement;
     try {
       statement = StatementParser.parse(query);
@@ -1320,7 +1369,6 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     if (statement instanceof EmptyStatement)
       throw new PostgreSQLFeatureNotSupportedException(
           "An empty statement is not supported by the postgresql language (" + statement.position() + ")");
-    statements.put(query, statement);
     return statement;
   }
 

@@ -226,6 +226,35 @@ final class PostgresSessionSettings {
   private final String[]            reportedValues = new String[REPORTED_PARAMETERS.length];
 
   /**
+   * The settings as a statement of the {@code postgresql} language reads them, which a connection of {@code sql} sends too, with
+   * its {@code {postgresql}} marker: the {@code search_path} is the one the session asked for, and not the database name that
+   * {@code sql} resolves names in (fork issue #720).
+   */
+  final SessionSettings.Session forLanguage = new SessionSettings.Session() {
+    // the path the verdict is of. SET, RESET, the end of a transaction and the like all leave another string as the current one,
+    // so the verdict follows them without being told
+    private String  judged;
+    private boolean leftOut;
+
+    @Override
+    public String apply(final String name) {
+      return SEARCH_PATH.equalsIgnoreCase(name) ? postgreSqlSearchPath() : showOrNull(name);
+    }
+
+    @Override
+    public boolean searchPathLeavesOut(final String schema, final String alias) {
+      final String path = requestedSearchPath();
+      if (path == null)
+        return false;
+      if (path != judged) {
+        leftOut = SessionSettings.leavesOut(path, schema, alias);
+        judged = path;
+      }
+      return leftOut;
+    }
+  };
+
+  /**
    * Applies a session-scoped {@code SET <name> = <value>}. A null value - the unquoted {@code DEFAULT} keyword, as
    * {@code PostgresNetworkExecutor.parseSetCommand()} returns it - restores the reset value.
    *
@@ -960,23 +989,6 @@ final class PostgresSessionSettings {
   /** The {@code search_path} the session asked for, or null when it asked for none, as it is kept. */
   String requestedSearchPath() {
     return current(SEARCH_PATH);
-  }
-
-  /**
-   * True when the session asked for a {@code search_path} that names neither {@code schema} nor the database, as
-   * {@link #searchPathNames} reads the names.
-   */
-  boolean searchPathLeavesOut(final String schema) {
-    final String path = requestedSearchPath();
-    if (path == null)
-      return false;
-    final List<String> names = searchPathNames(path);
-    if (names == null)
-      return true;
-    for (final String name : names)
-      if (name.equals(schema) || name.equalsIgnoreCase(currentSchema))
-        return false;
-    return true;
   }
 
   /**

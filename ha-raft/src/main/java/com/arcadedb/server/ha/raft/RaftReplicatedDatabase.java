@@ -2010,7 +2010,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       // see issue #4039), where the local page cache lags behind the asynchronous state
       // machine apply and produces inconsistent IDs across the cluster.
       if (queryEngine.isExecutedByTheLeader() || analyzed.isDDL() || !analyzed.isIdempotent()) {
-        if (!runsInTheClientTransaction(queryEngine, analyzed, query)) {
+        if (!runsOnThisReplica(queryEngine, analyzed, query)) {
           refuseScriptOfUserCode(queryEngine);
           return forwardCommandToLeaderViaRaft(language, query, null, args, analyzed.isDDL() || !analyzed.isIdempotent());
         }
@@ -2067,6 +2067,20 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       final Map<String, Object> args) {
     ForwardedRequestIdContext.markExecutedLocally();
     return proxied.command(language, query, configuration, args);
+  }
+
+  /**
+   * Whether a statement that is for the leader is run here: one of the client's transaction
+   * ({@link #runsInTheClientTransaction}), or a schema change with nothing left to do here, which the leader would read
+   * differently ({@link QueryEngine#forwardsToLeader}). That is also where a text that must not reach the leader is refused.
+   */
+  private boolean runsOnThisReplica(final QueryEngine queryEngine, final QueryEngine.AnalyzedQuery analyzed, final String query) {
+    // asked before the client's transaction for a schema change, which that one refuses
+    if (analyzed.isDDL() && !queryEngine.forwardsToLeader(query))
+      return true;
+    if (runsInTheClientTransaction(queryEngine, analyzed, query))
+      return true;
+    return !analyzed.isDDL() && !queryEngine.forwardsToLeader(query);
   }
 
   /**
@@ -2296,7 +2310,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       if (analyzed.inspectsTheLocalNode())
         return runInspectionOfThisNode(language, query, configuration, args);
       if (queryEngine.isExecutedByTheLeader() || analyzed.isDDL() || !analyzed.isIdempotent()) {
-        if (!runsInTheClientTransaction(queryEngine, analyzed, query)) {
+        if (!runsOnThisReplica(queryEngine, analyzed, query)) {
           refuseScriptOfUserCode(queryEngine);
           return forwardCommandToLeaderViaRaft(language, query, args, null, analyzed.isDDL() || !analyzed.isIdempotent());
         }

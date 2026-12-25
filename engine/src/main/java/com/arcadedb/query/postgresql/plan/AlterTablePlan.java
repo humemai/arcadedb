@@ -151,6 +151,8 @@ public final class AlterTablePlan {
     // asked before anything is looked up, as by DropPlan: a refusal names types and constraints (fork issue #355)
     ((DatabaseInternal) database).checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
     final String name = declarations.tableName(statement.table(), statement.position());
+    if (statement.skipped())
+      return answer("ALTER TABLE " + name + ": no such table, nothing to do");
     Views.requireNotView(database, name, "ALTER TABLE");
     final Table table = catalog.findTable(CreateTablePlan.identifier(statement.table().get(statement.table().size() - 1)));
     if (table == null) {

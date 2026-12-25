@@ -84,7 +84,7 @@ final class SequenceFunctions {
     if (parts.size() > 2 || parts.size() == 2 && !catalog.isSchema(parts.get(0)))
       throw new PostgreSQLUndefinedTableException(tableName);
     final Table table = catalog.findTable(relation);
-    if (table == null)
+    if (table == null || parts.size() == 1 && RegClass.searchPathSkips(catalog))
       throw new PostgreSQLUndefinedTableException(tableName);
     if (table.listedColumns().stream().noneMatch(column -> column.name().equals(columnName)))
       throw new PostgreSQLUndefinedColumnException(columnName, table.name(),

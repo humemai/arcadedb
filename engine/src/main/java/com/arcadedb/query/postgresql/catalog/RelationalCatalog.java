@@ -113,6 +113,9 @@ public final class RelationalCatalog {
   private final Database          database;
   /** The enum types (fork issue #492) by name, as the schema had them when the catalog was built. */
   private final Map<String, EnumTypes> enums;
+  // see asMade(): the copy, and whether this is it
+  private volatile RelationalCatalog made;
+  private boolean                    asMade;
 
   private RelationalCatalog(final String databaseName, final Database database, final List<Table> tables, final List<Views> views,
       final Map<String, EnumTypes> enums) {
@@ -343,6 +346,27 @@ public final class RelationalCatalog {
     for (final Table each : tables)
       changed.add(!each.name().equals(table) ? each : column == null ? each.withoutPrimaryKey() : each.withoutColumn(column));
     return new RelationalCatalog(databaseName, database, changed, views, enums);
+  }
+
+  /**
+   * This catalog for what was stored, such as the query of a view: its names are those of when it was made, whatever the
+   * {@code search_path} of the session that reads it says (fork issue #720).
+   */
+  public RelationalCatalog asMade() {
+    if (asMade)
+      return this;
+    RelationalCatalog copy = made;
+    if (copy == null) {
+      copy = new RelationalCatalog(databaseName, database, tables, views, enums);
+      copy.asMade = true;
+      made = copy;
+    }
+    return copy;
+  }
+
+  /** Whether this is the catalog of {@link #asMade}. */
+  public boolean isAsMade() {
+    return asMade;
   }
 
   /** The enum type of this name, {@code null} when there is none. */

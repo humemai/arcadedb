@@ -29,8 +29,10 @@ import java.util.Objects;
  * @param table    the name of the table, one or two parts
  * @param ifExists whether {@code IF EXISTS} is written
  * @param actions  what to change, in the order written, never empty
+ * @param skipped  whether the {@code search_path} of the session finds no table of the name, so that {@code IF EXISTS} skips the
+ *                 statement; the parser leaves it false
  */
-public record AlterTableStatement(SourcePosition position, List<Name> table, boolean ifExists, List<Action> actions)
+public record AlterTableStatement(SourcePosition position, List<Name> table, boolean ifExists, List<Action> actions, boolean skipped)
     implements Statement {
 
   /** One change of a table. */
@@ -76,6 +78,11 @@ public record AlterTableStatement(SourcePosition position, List<Name> table, boo
 
   /** {@code ALTER [COLUMN] c SET NOT NULL}, or {@code DROP NOT NULL}. */
   public record SetNotNull(Name column, boolean notNull) implements Action {
+  }
+
+  public AlterTableStatement(final SourcePosition position, final List<Name> table, final boolean ifExists,
+      final List<Action> actions) {
+    this(position, table, ifExists, actions, false);
   }
 
   public AlterTableStatement {
