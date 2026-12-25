@@ -267,6 +267,7 @@ public class PostgresPortal {
     portal.cachedResultSet = readOnly(template.cachedResultSet);
     portal.fullResultSet = readOnly(template.fullResultSet);
     portal.columns = template.columns;
+    portal.columnOrigins = template.columnOrigins;
     portal.columnsDescribed = template.columnsDescribed;
     portal.statement = template;
     portal.queryTargetType = template.queryTargetType;

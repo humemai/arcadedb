@@ -25,15 +25,16 @@ import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.util.ArrayList;
 import java.sql.Types;
 import java.sql.PreparedStatement;
 import java.sql.Statement;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Properties;
 
@@ -258,6 +259,163 @@ class PostgreSQLReviewFindingsWireTest extends PostgresWireProtocolTestBase {
             assertThat(values).as(sql).containsExactly(sql.contains("coalesce(m") ? "a" : "b");
         }
     }
+  }
+
+  @Test
+  void aDescribeOfAPortalRunsNoFunctionThatChangesSomething() throws Exception {
+    raw((out, in) -> {
+      query(out, in, "CREATE SEQUENCE taken");
+      for (final String sql : List.of("SELECT nextval('taken')", "SELECT setval('taken', 41)", "SELECT pg_advisory_lock(7)",
+          "SELECT pg_try_advisory_lock(7)", "SELECT \"NEXTVAL\"('taken')")) {
+        sendParse(out, "", sql);
+        sendBind(out, "", "");
+        sendDescribe(out, 'P', "");
+        sendSync(out);
+        assertThat(types(readUntilReadyForQuery(in))).as(sql).contains('T').doesNotContain('D', 'E');
+      }
+      // no lock is held: there is none to release
+      assertThat(query(out, in, "SELECT pg_advisory_unlock(7)")).containsExactly("f");
+
+      // and the Execute that follows a Describe takes one value, the first
+      sendParse(out, "", "SELECT nextval('taken')");
+      sendBind(out, "", "");
+      sendDescribe(out, 'P', "");
+      sendExecute(out, "");
+      sendSync(out);
+      assertThat(firstValues(readUntilReadyForQuery(in))).containsExactly("1");
+      assertThat(query(out, in, "SELECT nextval('taken')")).containsExactly("2");
+    });
+  }
+
+  @Test
+  void aDescribeOfAPortalDrawsNoRandomNumber() throws Exception {
+    raw((out, in) -> {
+      query(out, in, "SELECT setseed(0.5)");
+      final List<String> first = query(out, in, "SELECT random()");
+      query(out, in, "SELECT setseed(0.5)");
+      sendParse(out, "", "SELECT random()");
+      sendBind(out, "", "");
+      sendDescribe(out, 'P', "");
+      sendSync(out);
+      assertThat(types(readUntilReadyForQuery(in))).contains('T').doesNotContain('D', 'E');
+      assertThat(query(out, in, "SELECT random()")).isEqualTo(first);
+    });
+  }
+
+  @Test
+  void aDescribeOfAPortalRunsNoViewThatChangesSomething() throws Exception {
+    raw((out, in) -> {
+      query(out, in, "CREATE SEQUENCE viewed");
+      query(out, in, "CREATE VIEW next_viewed AS SELECT nextval('viewed') AS n");
+      query(out, in, "CREATE VIEW over_viewed AS SELECT n FROM next_viewed");
+      for (final String sql : List.of("SELECT * FROM next_viewed", "SELECT n FROM over_viewed")) {
+        sendParse(out, "", sql);
+        sendBind(out, "", "");
+        sendDescribe(out, 'P', "");
+        sendSync(out);
+        assertThat(types(readUntilReadyForQuery(in))).as(sql).contains('T').doesNotContain('D', 'E');
+      }
+      assertThat(query(out, in, "SELECT nextval('viewed')")).containsExactly("1");
+    });
+  }
+
+  @Test
+  void aDescribeOfAPortalLeavesACursorAsItIs() throws Exception {
+    raw((out, in) -> {
+      query(out, in, "CREATE TABLE cursored (a int)");
+      query(out, in, "INSERT INTO cursored VALUES (1), (2), (3)");
+      query(out, in, "BEGIN");
+      query(out, in, "DECLARE c CURSOR FOR SELECT a FROM cursored ORDER BY a");
+      for (final String sql : List.of("FETCH 1 FROM c", "MOVE 1 FROM c", "CLOSE c", "DECLARE d CURSOR FOR SELECT 1")) {
+        sendParse(out, "", sql);
+        sendBind(out, "", "");
+        sendDescribe(out, 'P', "");
+        sendSync(out);
+        assertThat(types(readUntilReadyForQuery(in))).as(sql).doesNotContain('D', 'E');
+      }
+      // the cursor is open and before its first row, and the one of the described DECLARE was not made
+      assertThat(query(out, in, "FETCH 1 FROM c")).containsExactly("1");
+      sendParse(out, "", "FETCH 1 FROM c");
+      sendBind(out, "", "");
+      sendDescribe(out, 'P', "");
+      sendExecute(out, "");
+      sendSync(out);
+      assertThat(firstValues(readUntilReadyForQuery(in))).containsExactly("2");
+      query(out, in, "DECLARE d CURSOR FOR SELECT 1");
+      query(out, in, "COMMIT");
+    });
+  }
+
+  @Test
+  void aPortalOfAPreparedStatementIsDescribedAsItRunsNow() throws Exception {
+    raw((out, in) -> {
+      query(out, in, "CREATE TABLE changed (a int, b int, d int)");
+      query(out, in, "INSERT INTO changed VALUES (1, 2, 3)");
+      query(out, in, "BEGIN");
+      query(out, in, "DECLARE c CURSOR FOR SELECT a FROM changed");
+      sendParse(out, "fetched", "FETCH 1 FROM c");
+      sendDescribe(out, 'S', "fetched");
+      sendSync(out);
+      assertThat(fields(readUntilReadyForQuery(in))).containsExactly("a");
+      assertThat(fields(describedAndRun(out, in, "fetched"))).containsExactly("a");
+      query(out, in, "CLOSE c");
+      query(out, in, "DECLARE c CURSOR FOR SELECT b, d FROM changed");
+      // PostgreSQL 18 answers the columns of the new cursor
+      assertThat(fields(describedAndRun(out, in, "fetched"))).containsExactly("b", "d");
+      query(out, in, "COMMIT");
+
+      sendParse(out, "all", "SELECT *, random() FROM changed");
+      sendDescribe(out, 'S', "all");
+      sendSync(out);
+      assertThat(fields(readUntilReadyForQuery(in))).containsExactly("a", "b", "d", "random");
+      query(out, in, "ALTER TABLE changed ADD COLUMN z int");
+      assertThat(fields(describedAndRun(out, in, "all"))).containsExactly("a", "b", "d", "z", "random");
+    });
+  }
+
+  @Test
+  void aPortalOfAPreparedReadKeepsWhereItsColumnsComeFrom() throws Exception {
+    raw((out, in) -> {
+      query(out, in, "CREATE TABLE came (id int)");
+      final int table = Integer.parseInt(query(out, in, "SELECT oid FROM pg_catalog.pg_class WHERE relname = 'came'").get(0));
+      sendParse(out, "from", "SELECT id, random() FROM came");
+      sendDescribe(out, 'S', "from");
+      sendSync(out);
+      readUntilReadyForQuery(in);
+      final byte[] described = describedAndRun(out, in, "from").stream().filter(message -> message.type() == 'T').findFirst()
+          .orElseThrow().body();
+      // the count of fields, the name "id" and its zero, then the table and the number of the column in it
+      final ByteBuffer field = ByteBuffer.wrap(described, 2 + 3, 6);
+      assertThat(field.getInt()).isEqualTo(table);
+      assertThat(field.getShort()).isEqualTo((short) 1);
+    });
+  }
+
+  /** Bind, Describe of the portal, and Execute of a prepared statement. */
+  private List<WireMessage> describedAndRun(final DataOutputStream out, final DataInputStream in, final String statement)
+      throws Exception {
+    sendBind(out, "", statement);
+    sendDescribe(out, 'P', "");
+    sendExecute(out, "");
+    sendSync(out);
+    final List<WireMessage> answer = readUntilReadyForQuery(in);
+    assertThat(types(answer)).doesNotContain('E');
+    return answer;
+  }
+
+  /** The names of the columns of the row description of an answer. */
+  private static List<String> fields(final List<WireMessage> messages) {
+    final ByteBuffer body = ByteBuffer.wrap(
+        messages.stream().filter(message -> message.type() == 'T').findFirst().orElseThrow().body());
+    final List<String> names = new ArrayList<>();
+    for (int i = body.getShort(); i > 0; i--) {
+      final StringBuilder name = new StringBuilder();
+      for (byte c = body.get(); c != 0; c = body.get())
+        name.append((char) c);
+      names.add(name.toString());
+      body.position(body.position() + 18);
+    }
+    return names;
   }
 
   @Test
