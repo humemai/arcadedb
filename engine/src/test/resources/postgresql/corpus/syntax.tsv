@@ -1661,4 +1661,6 @@ collate-index-other	ok	outside	-	CREATE INDEX i ON person (name COLLATE "en_US")
 for-update-in-update	ok	inside	-	UPDATE job SET state = 'taken' WHERE id = (SELECT id FROM job WHERE state = 'new' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING *	fork issue #854	42P01
 for-update-in-delete	ok	inside	-	DELETE FROM job WHERE id IN (SELECT id FROM job ORDER BY id LIMIT 5 FOR UPDATE SKIP LOCKED)	fork issue #854	42P01
 for-update-in-with	ok	inside	-	WITH next AS (SELECT id FROM job ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) UPDATE job SET state = 'taken' FROM next WHERE job.id = next.id RETURNING job.id	fork issue #854	42P01
+for-update-in-array	ok	inside	-	UPDATE job SET state = 'taken' WHERE id = ANY(ARRAY(SELECT id FROM job WHERE state = 'new' ORDER BY id LIMIT 5 FOR UPDATE SKIP LOCKED)) RETURNING *	fork issue #854	42P01
+for-update-in-array-all	ok	outside	-	DELETE FROM job WHERE id <> ALL(ARRAY(SELECT id FROM job FOR UPDATE))	fork issue #854	42P01
 for-update-in-select-subquery	ok	outside	-	SELECT id FROM job WHERE id = (SELECT id FROM job ORDER BY id LIMIT 1 FOR UPDATE)	fork issue #854	42P01

@@ -147,6 +147,12 @@ class PostgreSQLRowLockAgainstPostgresTest extends PostgreSQLSessionAgainstPostg
           "a:EXPLAIN UPDATE t SET n = 0 WHERE id = (SELECT id FROM t WHERE id = 3 FOR UPDATE)", "b:SELECT id FROM t WHERE id = 3 FOR UPDATE NOWAIT",
           "a:UPDATE t SET n = 0 WHERE id = (SELECT id FROM t FOR UPDATE)", "a:ROLLBACK",
           "a:UPDATE t SET n = 0 WHERE id = (SELECT id FROM t WHERE id = 77 FOR UPDATE)", "a:UPDATE t SET n = 0 WHERE id IN (SELECT id, n FROM t FOR UPDATE)"),
+      List.of("a:BEGIN", "a:UPDATE t SET note = 'taken' WHERE id = ANY(ARRAY(SELECT id FROM t ORDER BY id LIMIT 2 FOR UPDATE SKIP LOCKED)) RETURNING id",
+          "b:BEGIN", "b:UPDATE t SET note = 'taken' WHERE id = ANY(ARRAY(SELECT id FROM t ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED)::int[]) RETURNING id",
+          "b:DELETE FROM t WHERE id = SOME(ARRAY(SELECT id FROM t ORDER BY id LIMIT 1 FOR UPDATE NOWAIT))", "b:ROLLBACK", "b:BEGIN",
+          "b:DELETE FROM t WHERE id = ANY(ARRAY(SELECT id FROM t WHERE id > 2 ORDER BY id LIMIT 1 FOR UPDATE)) RETURNING id", "b:ROLLBACK",
+          "b:UPDATE t SET n = 0 WHERE id = ANY(ARRAY(SELECT id FROM t WHERE id = 77 FOR UPDATE)) RETURNING id",
+          "b:UPDATE t SET n = 0 WHERE id = ANY(ARRAY(SELECT id, n FROM t FOR UPDATE))", "a:ROLLBACK", "a:SELECT count(*) FROM t WHERE note = 'taken'"),
       // a query of a WITH locks when something reads it, and once
       List.of("a:BEGIN", "a:WITH next AS (SELECT id FROM t ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) UPDATE t SET note = 'taken' FROM next"
           + " WHERE t.id = next.id RETURNING t.id, t.note",
@@ -198,7 +204,7 @@ class PostgreSQLRowLockAgainstPostgresTest extends PostgreSQLSessionAgainstPostg
         final List<String> expected = play(postgres, simple);
         assertThat(play(arcade, simple)).as("simple=" + simple).containsExactlyElementsOf(expected);
         // the scenarios wait where they are meant to
-        assertThat(expected.stream().filter(line -> line.endsWith("55P03")).count()).isEqualTo(71);
+        assertThat(expected.stream().filter(line -> line.endsWith("55P03")).count()).isEqualTo(72);
       });
   }
 

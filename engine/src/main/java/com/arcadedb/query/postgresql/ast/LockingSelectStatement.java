@@ -55,7 +55,8 @@ public record LockingSelectStatement(SourcePosition position, SelectStatement qu
   /**
    * The queries of a statement that may have a locking clause: each of them runs once for the statement, before anything reads its rows.
    * They are the statement itself, the queries of its {@code WITH}, and in the {@code WHERE} of an {@code UPDATE} or {@code DELETE} of
-   * one table a subquery that a term {@code x = (SELECT ...)} or {@code x IN (SELECT ...)} compares with, which every row has to pass.
+   * one table a subquery that a term {@code x = (SELECT ...)}, {@code x IN (SELECT ...)}, or {@code x = ANY (ARRAY(SELECT ...))} compares
+   * with, which every row has to pass.
    */
   public static List<Statement> placesIn(final Statement statement) {
     final List<Statement> places = new ArrayList<>();
@@ -83,6 +84,14 @@ public record LockingSelectStatement(SourcePosition position, SelectStatement qu
           places.add(subquery.query());
     } else if (where instanceof Expression.InSubquery in && !in.negated() && in.comparison() == null)
       places.add(in.query());
+    else if (where instanceof Expression.Quantified any && !any.all() && any.operator() == Expression.BinaryOperator.EQUAL) {
+      // a cast of the array, as in ANY (ARRAY(SELECT ...)::int[]), changes nothing of how often the query runs
+      Expression array = any.array();
+      while (array instanceof Expression.Cast cast)
+        array = cast.operand();
+      if (array instanceof Expression.ScalarSubquery subquery && subquery.array())
+        places.add(subquery.query());
+    }
   }
 
   /** The clauses as they are written. */
