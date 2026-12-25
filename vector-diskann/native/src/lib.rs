@@ -165,12 +165,16 @@ fn assemble(
     }))
 }
 
-/// Trains the quantizer on the sample and makes the start point, a vector that is no row: a row there would keep its code for the life of the
-/// graph, after that row is deleted.
+/// Rows the start point is chosen from.
+const START_SAMPLE: usize = 1000;
+
+/// Trains the quantizer on the sample and makes the start point: a copy of one sampled row, the one closest to the mean of up to
+/// [`START_SAMPLE`] of them. A copy in a slot of its own, never a result: deleting that row leaves the start point, and every path from it, in
+/// place, but the row's code then stays in memory and in saved files until the graph is built anew.
 ///
-/// Cosine: the zero vector, at distance 1 from every row. Not the mean of the sample: embeddings often share a direction, their mean is then
-/// close to every row, pruning drops real links in favour of it, and rows become unreachable (measured on 768d text embeddings: about 4% of
-/// rows with the mean, under 0.1% with zero). L2: the mean of the sample (not measured on real data).
+/// A real row, because both made-up points failed on one shape of data. The mean is close to every row of embeddings that share a direction,
+/// so pruning drops real links in favour of it (768d text embeddings: about 4% of rows unreachable). The zero vector is equally far from all
+/// rows, and lost recall for queries unlike the data.
 fn create(dim: usize, cosine: bool, settings: Settings, sample: &[f32]) -> R<Box<Handle>> {
     let rows = sample.len() / dim;
     let mut unit = Vec::with_capacity(sample.len());
@@ -181,18 +185,39 @@ fn create(dim: usize, cosine: bool, settings: Settings, sample: &[f32]) -> R<Box
         .map_err(|e| (DG_E_ARG, format!("sample: {e}")))?;
     let std = Positive::<f64>::new(3.0).map_err(internal)?;
     let quantizer = ScalarQuantizationParameters::new(std).train(view);
-    let mut start = vec![0.0f32; dim];
-    if !cosine {
-        let mut sum = vec![0.0f64; dim];
-        for row in unit.chunks_exact(dim) {
-            for (m, &x) in sum.iter_mut().zip(row) {
-                *m += f64::from(x);
-            }
-        }
-        for (s, m) in start.iter_mut().zip(sum) {
-            *s = (m / rows as f64) as f32;
-        }
+    // pseudo-random with a fixed seed, not every n-th row: data with a period would give a sample of one kind
+    let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut order: Vec<usize> = (0..rows).collect();
+    let take = rows.min(START_SAMPLE);
+    for i in 0..take {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        order.swap(i, i + (x % (rows - i) as u64) as usize);
     }
+    let row = |i: usize| &unit[i * dim..(i + 1) * dim];
+    let mut mean = vec![0.0f32; dim];
+    for &i in &order[..take] {
+        mean.iter_mut()
+            .zip(row(i))
+            .for_each(|(m, &v)| *m += v / take as f32);
+    }
+    // cosine: the largest dot product with the mean; L2: the smallest distance to it
+    let score = |r: &[f32]| -> f32 {
+        let pairs = r.iter().zip(&mean);
+        if cosine {
+            pairs.map(|(a, b)| a * b).sum()
+        } else {
+            -pairs.map(|(a, b)| (a - b) * (a - b)).sum::<f32>()
+        }
+    };
+    let Some(best) = order[..take]
+        .iter()
+        .max_by(|&&a, &&b| score(row(a)).total_cmp(&score(row(b))))
+    else {
+        return arg("the sample holds no row");
+    };
+    let start = row(*best).to_vec();
     let store = Store::new(code_bytes(dim), settings.max_degree).map_err(|e| (DG_E_ARG, e))?;
     let handle = assemble(
         store,

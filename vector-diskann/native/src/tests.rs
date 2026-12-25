@@ -185,52 +185,38 @@ fn insert_search_delete_and_their_errors() {
     assert_eq!(unsafe { dg_delete(std::ptr::null(), 1) }, DG_E_ARG);
 }
 
-/// The row nearest to the mean is the one a medoid start point would be a copy of.
+/// The start point is a copy of one row. Deleting that row must leave the copy, and so every path, in place.
 #[test]
-fn deleting_the_row_nearest_the_mean_leaves_nothing_of_it_and_keeps_recall() {
+fn deleting_the_row_the_start_point_copies_keeps_the_start_point() {
     let data = rows(2000, 3);
     let (g, mut live) = built(&data);
-    let unit: Vec<Vec<f32>> = data
-        .iter()
-        .map(|v| prepared(true, v).unwrap().into_owned())
-        .collect();
-    let mean: Vec<f32> = (0..DIM)
-        .map(|j| unit.iter().map(|v| v[j]).sum::<f32>() / 2000.0)
-        .collect();
-    let l2 = |v: &[f32]| {
-        v.iter()
-            .zip(&mean)
-            .map(|(a, b)| (a - b) * (a - b))
-            .sum::<f32>()
-    };
-    let nearest = (0..2000)
-        .min_by(|&a, &b| l2(&unit[a]).total_cmp(&l2(&unit[b])))
-        .unwrap();
-    let mut code = vec![0u8; code_bytes(DIM)];
     // SAFETY: a live handle that only this thread uses
-    unsafe { &*g.0 }
-        .graph
-        .coder
-        .encode(&mut code, &unit[nearest])
-        .unwrap();
-    let holds = |path: &Path| {
-        std::fs::read(path)
-            .unwrap()
-            .windows(code.len())
-            .any(|w| w == code)
-    };
-    let path = scratch("nearest");
-    assert_eq!(g.save(&path, b""), DG_OK);
-    assert!(
-        holds(&path),
-        "the row's code is in the file while the row lives"
-    );
+    let graph = unsafe { &(*g.0).graph };
+    let start = graph.store.code(crate::store::START).unwrap().to_vec();
+    let copied: Vec<u64> = (0..2000u64)
+        .filter(|&i| {
+            let mut code = vec![0u8; code_bytes(DIM)];
+            let unit = prepared(true, &data[i as usize]).unwrap();
+            graph.coder.encode(&mut code, &unit).unwrap();
+            code == start
+        })
+        .collect();
+    assert_eq!(copied.len(), 1, "the start point is a copy of one row");
+    let row = copied[0];
 
-    assert_eq!(g.delete(nearest as u64), DG_OK);
-    live.remove(&(nearest as u64));
-    assert_eq!(g.save(&path, b""), DG_OK);
-    assert!(!holds(&path), "the deleted row's code is still in the file");
+    assert_eq!(g.delete(row), DG_OK);
+    live.remove(&row);
+    assert_eq!(graph.store.code(crate::store::START).unwrap(), start);
+    assert!(!g.search(&data[row as usize], 30, 100).contains(&row));
+    let (walked, unreached) = g.walk();
+    assert_eq!(walked, 1999);
+    assert!(unreached <= 10, "{unreached} rows cannot be reached");
     assert!(recall(&g, &data, &live, &rows(50, 5)) >= 0.95);
+
+    let path = scratch("start");
+    assert_eq!(g.save(&path, b""), DG_OK);
+    let loaded = load(&path, b"").ok().unwrap();
+    assert!(recall(&loaded, &data, &live, &rows(50, 5)) >= 0.95);
     std::fs::remove_file(path).unwrap();
 }
 
