@@ -19,6 +19,7 @@
 package com.arcadedb.query.postgresql;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.event.AfterRecordReadListener;
 import com.arcadedb.query.postgresql.catalog.Sequences;
 import com.arcadedb.query.postgresql.catalog.TablesSetAside;
@@ -27,6 +28,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -111,5 +113,71 @@ class OwedAfterTransactionTest extends TestHelper {
     } finally {
       database.getEvents().unregisterListener(refuse);
     }
+    // kept for a later statement
+    rows("SELECT 1");
+    assertThat(hiddenTables()).isZero();
+  }
+
+  @Test
+  void aCommitDoesNothingOfWhatOtherTransactionsOwe() {
+    database.begin();
+    rows("CREATE TABLE made (id integer)");
+    // the caller ends it itself: the table is taken back by a later statement
+    database.rollback();
+
+    database.transaction(() -> database.command("sql", "CREATE DOCUMENT TYPE other").close());
+    assertThat(database.getSchema().existsType("made")).isTrue();
+    rows("SELECT 1");
+    assertThat(database.getSchema().existsType("made")).isFalse();
+  }
+
+  @Test
+  void aStatementOfAnotherSessionDoesNotTakeWhatACommitFinishes() {
+    tableWithARow();
+    final Thread other = new Thread(() -> rows("SELECT 1"));
+    other.setDaemon(true);
+    final AtomicBoolean blocked = new AtomicBoolean(true);
+    database.transaction(() -> {
+      rows("DROP TABLE t");
+      // runs after what the engine registered, while this commit still holds the database lock
+      ((DatabaseInternal) database).getTransaction().addAfterCompletionCallbackIfAbsent("test", () -> {
+        other.start();
+        try {
+          other.join(10_000);
+        } catch (final InterruptedException e) {
+          throw new IllegalStateException(e);
+        }
+        blocked.set(other.isAlive());
+      });
+    });
+    assertThat(blocked).isFalse();
+    assertThat(hiddenTables()).isZero();
+  }
+
+  @Test
+  void theFinishOfAnInterruptedCommitRunsWithTheFlagCleared() {
+    tableWithARow();
+    final AtomicBoolean seen = new AtomicBoolean();
+    final AtomicBoolean interrupted = new AtomicBoolean();
+    final AfterRecordReadListener look = record -> {
+      if (TablesSetAside.isSetAside(record.asDocument().getTypeName())) {
+        seen.set(true);
+        interrupted.compareAndSet(false, Thread.currentThread().isInterrupted());
+      }
+      return record;
+    };
+    database.getEvents().registerListener(look);
+    try {
+      database.transaction(() -> {
+        rows("DROP TABLE t");
+        ((DatabaseInternal) database).getTransaction()
+            .addAfterCompletionCallbackIfAbsent("test", () -> Thread.currentThread().interrupt());
+      });
+      assertThat(Thread.interrupted()).isTrue();
+    } finally {
+      database.getEvents().unregisterListener(look);
+    }
+    assertThat(seen).isTrue();
+    assertThat(interrupted).isFalse();
   }
 }

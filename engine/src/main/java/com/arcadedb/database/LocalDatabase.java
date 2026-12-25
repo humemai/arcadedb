@@ -1043,6 +1043,16 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
   @Override
   public void commit() {
+    final Runnable schemaFinish = claimSchemaFinish();
+    try {
+      commitInReadLock();
+    } finally {
+      if (schemaFinish != null)
+        schemaFinish.run();
+    }
+  }
+
+  private void commitInReadLock() {
     executeInReadLock(() -> {
       checkTransactionToEnd();
 
@@ -1073,17 +1083,21 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
       return null;
     });
-    finishSchemaChanges();
   }
 
   /**
-   * Does what the committed transaction owes the schema of the postgresql language, such as the drop of the table that a DROP TABLE
-   * set aside, now rather than at the next statement outside a transaction, which may never come (fork issue #831). Every
-   * {@code commit()} of a database calls it, once it has released the database lock. Nothing is thrown.
+   * For every {@code commit()} of a database, before it commits: what the transaction will owe the schema of the postgresql
+   * language once it has committed, such as the drop of the table that a DROP TABLE set aside (fork issue #831), to be run after
+   * the database lock is released, which the schema changes take.
+   *
+   * @return {@code null} when there is nothing to run: no schema change, a nested transaction, or a caller that holds the lock,
+   *     which leave it to a later statement
    */
-  public void finishSchemaChanges() {
-    if (reusableQueryEngines.get(PostgreSQLQueryEngine.ENGINE_NAME) instanceof PostgreSQLQueryEngine engine)
-      engine.finishAfterCommit();
+  public Runnable claimSchemaFinish() {
+    if (isLockedByCurrentThread())
+      return null;
+    final TransactionContext transaction = getTransactionIfExists();
+    return transaction != null && getNestedTransactions() == 1 ? PostgreSQLQueryEngine.claimAtCommit(transaction) : null;
   }
 
   @Override

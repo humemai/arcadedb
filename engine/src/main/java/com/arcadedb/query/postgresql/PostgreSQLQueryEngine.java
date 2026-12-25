@@ -466,6 +466,11 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     private final List<Runnable> finish    = new ArrayList<>();
     /** the tables that {@code CREATE TABLE} made in the transaction */
     private final Set<DocumentType> created = Collections.newSetFromMap(new IdentityHashMap<>());
+    /** a {@code commit()} of the database finishes this itself, see {@link #claimAtCommit} */
+    private       boolean           claimed;
+    /** the transaction has committed, and what is left to do waits for that {@code commit()} */
+    private       boolean           held;
+    private       Runnable          atCommit;
   }
 
   /** The key under which a transaction holds what it owes. */
@@ -755,6 +760,10 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     transaction.addAfterCompletionCallbackIfAbsent(OWED, () -> {
       if (nested && block.open && !committed.get())
         block.failed = true;
+      if (owed.claimed && committed.get()) {
+        owed.held = true;
+        return;
+      }
       ended.add(() -> {
         if (committed.get())
           owed.finish.forEach(this::attempt);
@@ -764,6 +773,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
             attempt(owed.back.get(i));
       });
     });
+    owed.atCommit = () -> finishHeld(owed);
     transaction.setAttachment(OWED, owed);
     block.schemaChanges++;
     return owed;
@@ -778,11 +788,46 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         && internal.getQueryEngine(ENGINE_NAME) instanceof PostgreSQLQueryEngine engine ? engine.block().schemaChanges : 0;
   }
 
-  private void attempt(final Runnable change) {
+  private boolean attempt(final Runnable change) {
     try {
       change.run();
+      return true;
     } catch (final RuntimeException e) {
       LogManager.instance().log(this, Level.WARNING, "Cannot complete a schema change of a transaction that ended", e);
+      return false;
+    }
+  }
+
+  /**
+   * For {@code commit()} of the database (fork issue #831): a transaction committed from Java may have no statement after it to
+   * finish its schema changes. Asked before the commit; what it returns is run after it, once the database lock is released. It
+   * does what this transaction owes and nothing of others, on the committing thread, and throws nothing.
+   *
+   * @return {@code null} when {@code transaction} changed no schema
+   */
+  public static Runnable claimAtCommit(final TransactionContext transaction) {
+    if (!(transaction.getAttachment(OWED) instanceof Owed owed))
+      return null;
+    owed.claimed = true;
+    return owed.atCommit;
+  }
+
+  private void finishHeld(final Owed owed) {
+    owed.claimed = false;
+    // not committed, or not concluded yet: what is owed is left to the completion callback
+    if (!owed.held)
+      return;
+    owed.held = false;
+    // as for the save of the schema at the end of a transaction: a commit cancelled late leaves the thread interrupted
+    final boolean interrupted = Thread.interrupted();
+    try {
+      for (final Runnable change : owed.finish)
+        if (!attempt(change))
+          // once more, by a later statement
+          ended.add(() -> attempt(change));
+    } finally {
+      if (interrupted)
+        Thread.currentThread().interrupt();
     }
   }
 
@@ -842,22 +887,10 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     }
   }
 
-  /**
-   * For {@code commit()} of the database, once it has released its lock (fork issue #831): a transaction that is committed from Java
-   * may have no statement after it to do what it owes. Nothing is thrown, the commit stands.
-   */
-  public void finishAfterCommit() {
-    // not in the middle of a schema change: one under the database lock, or what this thread is doing here
-    if (ended.isEmpty() || settling.isHeldByCurrentThread()
-        || database.getEmbedded() instanceof RWLockContext lock && lock.isLockedByCurrentThread())
-      return;
-    afterEnd(database);
-  }
-
   /** Does what ended transactions owe the schema, that of the transaction that ended last first. */
   private void settle() {
     // empty is read first: a thread that took the last entry holds the lock until it has run it
-    if (ended.isEmpty() && !settling.isLocked() || database.isTransactionActive())
+    if (database.isTransactionActive() || ended.isEmpty() && !settling.isLocked())
       return;
     // What is owed changes the schema, which waits for the database lock: a thread that holds that lock must not wait here for one
     // that waits for it. With the shared lock alone it could not change the schema either, so a later statement does it
