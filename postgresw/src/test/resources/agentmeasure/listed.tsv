@@ -14,6 +14,7 @@ D45	Choices, 2: a record id is text
 D46	After D44: a foreign key on a `LINK` column is not enforced
 D47	After D44: deleting a vertex deletes its edges
 D48	From the engine: a foreign key on a `LINK` column is listed as not enforced
+D50	After D44: deleting a vertex deletes its edges
 D51	Choices, 2 and 10: a record id is text and is reported as an identity column
 C16	`pg_extension`: `vector` alone, built in, and no `plpgsql`, a language that the language does not have
 K271	`pg_extension`: `vector` alone, built in, so it is listed before any `CREATE EXTENSION vector`, which the test image never ran
@@ -23,4 +24,5 @@ C20	Server version: 18.7, where the reference reports its own minor version and 
 F87	Server version: 18.7, where the reference reports its own minor version and build
 L01	Server version: 18.7, where the reference reports its own minor version and build
 K270	Server version: 18.7, where the reference reports its own minor version and build
+K266	Session functions, the values: `current_user` is the login name, `root` here and `postgres` on the reference
 L05	The `vector` type on the wire: `vector` before `CREATE EXTENSION vector`, where `pg_type` lists the built-in type from the first statement
