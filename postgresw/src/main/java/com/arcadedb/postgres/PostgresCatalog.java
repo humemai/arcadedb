@@ -20,14 +20,11 @@ package com.arcadedb.postgres;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
-import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.postgres.PostgresCatalogSyntax.FromEntry;
 import com.arcadedb.postgres.PostgresCatalogSyntax.Join;
 import com.arcadedb.postgres.PostgresCatalogSyntax.SetOperation;
 import com.arcadedb.postgres.PostgresCatalogSyntax.Statement;
-import com.arcadedb.query.postgresql.ast.Expression;
-import com.arcadedb.query.postgresql.ast.SelectItem;
 import com.arcadedb.query.postgresql.ast.TypeName;
 import com.arcadedb.query.postgresql.eval.ObjectText;
 import com.arcadedb.query.postgresql.parser.StatementParser;
@@ -77,6 +74,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.logging.Level;
@@ -2455,6 +2453,8 @@ public class PostgresCatalog {
     private Map<String, DocumentType> typesByFoldedName;
     /** The types that hold the rows of a materialized view or a continuous aggregate, by name (issue #10691). */
     private Map<String, MaterializedRelation> materializedRelations;
+    // the type names of the statement as the parser read them, for regtype
+    private final Map<String, Optional<TypeName>> typeNames = new HashMap<>();
     /** Whether the principal may be given the defining query of each materialized view asked for, see {@link #definitionOf}. */
     private final Map<String, Boolean>        readableDefinitions = new HashMap<>();
     /** The columns of each relation, by type name: built at most once per statement, see {@link #columnsOf}. */
@@ -5618,7 +5618,9 @@ public class PostgresCatalog {
       }
 
       // a text that is no type name to the parser of the language answers no row: PostgreSQL may still read it
-      final TypeName read = readTypeName(written);
+      // read once for a statement, not once for each row it looks at
+      final TypeName read = context.typeNames.computeIfAbsent(written, w -> Optional.ofNullable(StatementParser.parseTypeName(w)))
+          .orElse(null);
       if (read == null || read.name().size() > 2)
         return null;
       final String schema = read.name().size() == 2 ? read.name().getFirst() : null;
@@ -5648,20 +5650,6 @@ public class PostgresCatalog {
       return null;
     }
 
-    /** {@code written} read by the parser of the language, {@code null} when it does not read it as one type name. */
-    private static TypeName readTypeName(final String written) {
-      try {
-        if (StatementParser.parse("SELECT CAST(NULL AS " + written + ")") instanceof com.arcadedb.query.postgresql.ast.SelectStatement select
-            && select.from().isEmpty() && select.where() == null && select.items().size() == 1
-            && select.items().getFirst() instanceof SelectItem.Projection item && item.alias() == null
-            && item.expression() instanceof Expression.Cast cast && cast.operand() instanceof Expression.NullLiteral)
-          return cast.type();
-      } catch (final CommandParsingException e) {
-        // no type name of the subset of the language
-      }
-      return null;
-    }
-
     /**
      * The OID of the row type of the table or view of this name, or of the enum type, {@code null} without one. The row type of a
      * relation is a type of the same name (issue #10873). The exact name comes first; a name that is not quoted then finds the
@@ -5686,6 +5674,9 @@ public class PostgresCatalog {
         if (enumType.name().equalsIgnoreCase(name))
           inAnotherCase.add(enumTypeOidOf(enumType.name()));
       }
+      // two tables that differ only in case answer nothing, and so no third type beside them
+      if (table == null && context.typesByFoldedName != null && context.typesByFoldedName.containsKey(name.toLowerCase(Locale.ENGLISH)))
+        return null;
       return !quoted && inAnotherCase.size() == 1 ? inAnotherCase.getFirst() : null;
     }
 
