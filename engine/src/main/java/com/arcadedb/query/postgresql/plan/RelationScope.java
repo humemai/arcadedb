@@ -376,6 +376,27 @@ public final class RelationScope implements ExpressionCompiler.Scope {
     return field == null || field.table() == null || field.ordinal() == 0 ? null : field;
   }
 
+  /** The type of a column with its modifier, as {@link TypeModifiers#of(Expression, RelationScope)} gives it for any expression. */
+  String modifiedType(final Expression.ColumnRef reference) {
+    if (reference.qualifier().isEmpty() && outputs != null && showsHere(reference.column()))
+      return output(reference.column()).modified();
+    final RelationSource.Field field = fieldOf(reference);
+    return field == null ? TypeModifiers.UNKNOWN : field.modified();
+  }
+
+  /** {@link #modifiedType} of the columns that {@link #expand} gives for {@code *}, which names a merged column by one of its sides. */
+  List<String> modifiedTypes(final SelectItem.Star star, final List<Expression.ColumnRef> expanded) {
+    final List<String> types = new ArrayList<>(expanded.size());
+    if (star.qualifier().isEmpty() && outputs != null) {
+      for (final RelationSource.Output output : outputs)
+        if (!fields.get(output.index()).hidden())
+          types.add(output.modified());
+    } else
+      for (final Expression.ColumnRef reference : expanded)
+        types.add(modifiedType(reference));
+    return types;
+  }
+
   /** The column of this query that a reference reads, {@code null} when it is not one or several could be meant. */
   private RelationSource.Field fieldOf(final Expression expression) {
     if (!(expression instanceof Expression.ColumnRef reference) || reference.qualifier().size() > 2)

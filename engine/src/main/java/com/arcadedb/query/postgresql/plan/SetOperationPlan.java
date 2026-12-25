@@ -146,9 +146,9 @@ final class SetOperationPlan implements QueryPlan {
   }
 
   @Override
-  public void inferParameter(final int index, final PgType type) {
-    left.inferParameter(index, type);
-    right.inferParameter(index, type);
+  public void inferParameter(final int index, final PgType type, final String typeName) {
+    left.inferParameter(index, type, typeName);
+    right.inferParameter(index, type, typeName);
   }
 
   @Override

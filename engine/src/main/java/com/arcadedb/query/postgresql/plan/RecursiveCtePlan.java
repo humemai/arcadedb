@@ -95,9 +95,9 @@ final class RecursiveCtePlan implements QueryPlan {
   }
 
   @Override
-  public void inferParameter(final int index, final PgType type) {
-    anchor.inferParameter(index, type);
-    recursive.inferParameter(index, type);
+  public void inferParameter(final int index, final PgType type, final String typeName) {
+    anchor.inferParameter(index, type, typeName);
+    recursive.inferParameter(index, type, typeName);
   }
 
   @Override

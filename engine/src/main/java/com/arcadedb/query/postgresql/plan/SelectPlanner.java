@@ -319,7 +319,8 @@ public class SelectPlanner {
     final List<RelationSource.Field> fields = new ArrayList<>();
     for (int i = 0; i < names.size(); i++)
       fields.add(new RelationSource.Field(relation, names.get(i), rows.types().get(i), rows.typeNames().get(i), false, true,
-          rows.holdsRecordIds(i) ? RelationSource.RecordIds.PASSED_ON : RelationSource.RecordIds.NONE));
+          rows.holdsRecordIds(i) ? RelationSource.RecordIds.PASSED_ON : RelationSource.RecordIds.NONE, null, 0,
+          TypeModifiers.UNKNOWN));
     return new LateralSubquerySource(rows, fields, "LATERAL SUBQUERY " + relation);
   }
 
@@ -666,9 +667,12 @@ public class SelectPlanner {
     final List<Evaluable> outputs = new ArrayList<>();
     final List<String> names = new ArrayList<>();
     final List<Expression> asts = new ArrayList<>();
+    final List<String> modified = new ArrayList<>();
     for (final SelectItem item : select.items()) {
       if (item instanceof SelectItem.Star star) {
-        for (final Expression.ColumnRef reference : scope.expand(star)) {
+        final List<Expression.ColumnRef> expanded = scope.expand(star);
+        modified.addAll(scope.modifiedTypes(star, expanded));
+        for (final Expression.ColumnRef reference : expanded) {
           outputs.add(listCompiler.compile(reference));
           names.add(reference.column().value());
           asts.add(reference);
@@ -683,6 +687,7 @@ public class SelectPlanner {
         outputs.add(output);
         names.add(projection.alias() != null ? projection.alias().value() : outputName(projection.expression()));
         asts.add(projection.expression());
+        modified.add(TypeModifiers.of(projection.expression(), scope));
       }
     }
     if (keepUnknown)
@@ -771,8 +776,8 @@ public class SelectPlanner {
     final BitSet recordIds = new BitSet();
     for (int i = 0; i < outputs.size(); i++) {
       final RelationSource.Field origin = scope.tableColumnOf(asts.get(i));
-      columns.add(origin == null ? new PostgreSQLResultSet.Column(names.get(i), outputs.get(i).typeName())
-          : new PostgreSQLResultSet.Column(names.get(i), outputs.get(i).typeName(), origin.table(), origin.ordinal()));
+      columns.add(new PostgreSQLResultSet.Column(names.get(i), outputs.get(i).typeName(), origin == null ? null : origin.table(),
+          origin == null ? 0 : origin.ordinal(), modified.get(i)));
       recordIds.set(i, compiler.recordIdColumn(asts.get(i)) != null);
     }
 
@@ -2339,20 +2344,22 @@ public class SelectPlanner {
       return null;
     if (recursive.columns().size() != anchor.columns().size())
       throw new PostgreSQLEvaluationException("42601", "each UNION query must have the same number of columns");
-    final BitSet untyped = new BitSet();
-    for (int i = 0; i < names.size(); i++)
-      untyped.set(i, recursive.outputTypes().get(i) == PgType.UNKNOWN);
-    final String modifiers = RecursiveWithCheck.modifierMismatch(name, set.left(), set.right(), untyped);
-    if (modifiers != null)
-      throw new PostgreSQLEvaluationException("42804", modifiers);
     for (int i = 0; i < names.size(); i++) {
-      // a literal, a NULL or a parameter of the recursive term is read in the type of the column, as in PostgreSQL. Not for an array,
-      // nor for a column that may have a type modifier, which PostgreSQL refuses and no output column here carries
       final PgType type = anchor.outputTypes().get(i);
-      if (untyped.get(i) && type != PgType.ARRAY && RecursiveWithCheck.hasNoModifier(set.left(), i, type)) {
+      final boolean untyped = recursive.outputTypes().get(i) == PgType.UNKNOWN;
+      final String modified = anchor.columns().get(i).modified();
+      // a column keeps its modifier only when both terms have it, and PostgreSQL refuses the query when it does not
+      if (modified != null && !modified.equals(TypeModifiers.UNKNOWN) && (untyped || recursive.outputTypes().get(i) == type)
+          && TypeModifiers.common(modified, recursive.columns().get(i).modified()) == null)
+        throw new PostgreSQLEvaluationException("42804", "recursive query \"" + name + "\" column " + (i + 1) + " has type " + modified
+            + " in non-recursive term but type " + TypeModifiers.without(modified) + " overall. Hint: Cast the output of the"
+            + " non-recursive term to the correct type.");
+      // a literal, a NULL or a parameter of the recursive term is read in the type of the column, as in PostgreSQL
+      if (untyped && TypeModifiers.isNone(modified, type)) {
         final String literal = recursive.literal(i);
-        recursive.inferParameter(i, type);
-        recursive.typeLiteral(i, type, literal == null ? null
+        final PgType element = type == PgType.ARRAY ? ValueInput.elementType(typeNames.get(i)) : null;
+        recursive.inferParameter(i, type, typeNames.get(i));
+        recursive.typeLiteral(i, type, literal == null ? null : element != null ? ValueInput.parseArray(literal, element)
             : SetOperationPlan.read(literal, type, type == PgType.ENUM ? EnumTypes.find(database, typeNames.get(i)) : null));
       }
       final PgType produced = recursive.outputTypes().get(i);
@@ -2392,7 +2399,7 @@ public class SelectPlanner {
     final PostgreSQLResultSet.Column inner = plan.columns().get(index);
     return new RelationSource.Field(relation, name, type, typeName, false, true,
         plan.holdsRecordIds(index) ? RelationSource.RecordIds.PASSED_ON : RelationSource.RecordIds.NONE, inner.table(),
-        inner.ordinal());
+        inner.ordinal(), inner.modified());
   }
 
   private static MaterializedSource cteSource(final Cte cte, final String relation) {
@@ -2450,14 +2457,15 @@ public class SelectPlanner {
       // every set operation but UNION ALL looks for equal rows
       if (set.kind() != SetOperationStatement.Kind.UNION || !set.all())
         Comparison.requireEquality(type);
-      left.inferParameter(i, type);
-      right.inferParameter(i, type);
       final String typeName = widerElement != null ? "_" + widerElement.typeName()
           : leftType == type && !leftUnnamed ? leftName : rightType == type ? rightName : type.typeName();
+      left.inferParameter(i, type, typeName);
+      right.inferParameter(i, type, typeName);
       enums.add(type == PgType.ENUM ? EnumTypes.find(database, typeName) : null);
       types.add(type);
       names.add(left.columns().get(i).name());
-      columns.add(new PostgreSQLResultSet.Column(left.columns().get(i).name(), typeName));
+      columns.add(new PostgreSQLResultSet.Column(left.columns().get(i).name(), typeName, null, 0,
+          leftType == rightType ? TypeModifiers.common(left.columns().get(i).modified(), right.columns().get(i).modified()) : null));
     }
 
     final List<SelectPlan.SortKey> sortKeys = new ArrayList<>();

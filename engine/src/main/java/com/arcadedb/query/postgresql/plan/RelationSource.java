@@ -58,9 +58,10 @@ public interface RelationSource {
    *                  unknown column {@code id} (fork issue #240)
    * @param table     the table that the column is a column of, {@code null} for a column of anything else (fork issue #425)
    * @param ordinal   the number of the column in the catalog of that table ({@code pg_attribute.attnum}), 0 when it has none
+   * @param modified  the type with its modifier ({@link TypeModifiers}), {@code null} for a column without one
    */
   record Field(String relation, String name, PgType type, String typeName, boolean hidden, boolean listed, RecordIds recordIds,
-               String table, int ordinal) {
+               String table, int ordinal, String modified) {
     public Field(final String relation, final String name, final PgType type, final String typeName) {
       this(relation, name, type, typeName, false, true, RecordIds.NONE);
     }
@@ -68,7 +69,7 @@ public interface RelationSource {
     /** A column that is no column of a table: a derived table, a function, a value of a query. */
     public Field(final String relation, final String name, final PgType type, final String typeName, final boolean hidden,
         final boolean listed, final RecordIds recordIds) {
-      this(relation, name, type, typeName, hidden, listed, recordIds, null, 0);
+      this(relation, name, type, typeName, hidden, listed, recordIds, null, 0, null);
     }
   }
 
@@ -89,8 +90,9 @@ public interface RelationSource {
    * @param index    the position of the value in the row
    * @param type     the type the column has for the query that reads it (the common type of the two columns of a merged column)
    * @param typeName the name of the type as the client sees it
+   * @param modified the type with its modifier ({@link TypeModifiers}): a merged column has one when both columns have the same
    */
-  record Output(String name, int index, PgType type, String typeName) {
+  record Output(String name, int index, PgType type, String typeName, String modified) {
   }
 
   /** The columns of every row, in order. */

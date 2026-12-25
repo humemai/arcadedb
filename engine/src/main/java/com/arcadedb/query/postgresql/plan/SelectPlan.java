@@ -216,8 +216,11 @@ public final class SelectPlan implements QueryPlan {
   }
 
   @Override
-  public void inferParameter(final int index, final PgType type) {
-    ExpressionCompiler.inferParameter(outputs[index], type);
+  public void inferParameter(final int index, final PgType type, final String typeName) {
+    if (type == PgType.ARRAY)
+      ExpressionCompiler.inferArrayParameter(outputs[index], typeName);
+    else
+      ExpressionCompiler.inferParameter(outputs[index], type);
   }
 
   @Override

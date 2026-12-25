@@ -58,8 +58,10 @@ public interface QueryPlan {
   /**
    * The place that reads output column {@code index}, counted from 0, converts it to {@code type}: a parameter of a described
    * statement that is that whole column, and has no type yet, takes it.
+   *
+   * @param typeName the name of the type, which says what an array holds ({@code _text})
    */
-  void inferParameter(int index, PgType type);
+  void inferParameter(int index, PgType type, String typeName);
 
   /** The string literal that is output column {@code index}, counted from 0, {@code null} when the column is none. */
   default String literal(final int index) {

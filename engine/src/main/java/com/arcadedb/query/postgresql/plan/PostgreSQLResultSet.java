@@ -40,11 +40,11 @@ public final class PostgreSQLResultSet extends InternalResultSet {
   /**
    * The label and the type of one output column; the label is the name PostgreSQL would send. {@code table} and {@code ordinal} say
    * which column of which table the column is, for the {@code RowDescription} (fork issue #425): {@code null} and 0 for a column
-   * that is any other value.
+   * that is any other value. {@code modified} is the type with its modifier ({@link TypeModifiers}), {@code null} without one.
    */
-  public record Column(String name, String typeName, String table, int ordinal) {
+  public record Column(String name, String typeName, String table, int ordinal, String modified) {
     public Column(final String name, final String typeName) {
-      this(name, typeName, null, 0);
+      this(name, typeName, null, 0, null);
     }
   }
 

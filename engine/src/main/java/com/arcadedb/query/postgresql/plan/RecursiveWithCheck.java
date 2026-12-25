@@ -20,22 +20,18 @@ package com.arcadedb.query.postgresql.plan;
 
 import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
 import com.arcadedb.query.postgresql.ast.Expression;
-import com.arcadedb.query.postgresql.ast.SelectItem;
 import com.arcadedb.query.postgresql.ast.SelectStatement;
 import com.arcadedb.query.postgresql.ast.SetOperationStatement;
 import com.arcadedb.query.postgresql.ast.Statement;
 import com.arcadedb.query.postgresql.ast.TableReference;
-import com.arcadedb.query.postgresql.ast.TypeName;
 import com.arcadedb.query.postgresql.ast.WithStatement;
 import com.arcadedb.query.postgresql.ast.WriteStatement;
 import com.arcadedb.query.postgresql.eval.ExpressionCompiler;
-import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 
 import java.lang.reflect.RecordComponent;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.BitSet;
 import java.util.Deque;
 import java.util.HashSet;
 import java.util.List;
@@ -91,98 +87,6 @@ final class RecursiveWithCheck {
         if (reads[i][j] && reads[j][i])
           throw new PostgreSQLFeatureNotSupportedException("mutual recursion between WITH items is not implemented",
               "Write one recursive item that does both, or let an item read the other only in a query after it");
-  }
-
-  /**
-   * The type modifiers of the two terms of a recursive union, as PostgreSQL's {@code analyzeCTE} compares them (fork issue #613,
-   * line 1073 of {@code with.sql}): a column that the non-recursive term gives a {@code numeric(p,s)} or a {@code varchar(n)} keeps
-   * that modifier only when the recursive term gives the same, else the union has none, and the item is refused with {@code 42804}.
-   * The planner carries no modifier on an output column, so only a column that is a cast in the select list of each term is known
-   * here; a column that is not (an arithmetic result, a column of a table) is not judged, which accepts what PostgreSQL may refuse.
-   *
-   * @param untyped the columns where the recursive term has a literal, {@code NULL} or a parameter of no type, which has no modifier
-   * @return the message of the refusal, or {@code null} when no pair of columns is known to differ
-   */
-  static String modifierMismatch(final String name, final Statement nonRecursive, final Statement recursive,
-      final BitSet untyped) {
-    final List<TypeName> declared = castTypes(nonRecursive);
-    final List<TypeName> produced = castTypes(recursive);
-    if (declared == null)
-      return null;
-    for (int i = 0; i < declared.size(); i++) {
-      final TypeName first = declared.get(i);
-      final TypeName second = produced == null || produced.size() != declared.size() ? null : produced.get(i);
-      if (first == null || !untyped.get(i) && (second == null || !first.name().equals(second.name())))
-        continue;
-      final String type = first.name().get(first.name().size() - 1);
-      final String shown = "numeric".equals(type) ? "numeric" : "varchar".equals(type) ? "character varying" : null;
-      final String modifier = shown == null ? null : modifier(first, "numeric".equals(type));
-      if (modifier == null || modifier.isEmpty() || !untyped.get(i) && modifier.equals(modifier(second, "numeric".equals(type))))
-        continue;
-      return "recursive query \"" + name + "\" column " + (i + 1) + " has type " + shown + modifier
-          + " in non-recursive term but type " + shown + " overall. Hint: Cast the output of the non-recursive term to the correct"
-          + " type.";
-    }
-    return null;
-  }
-
-  /**
-   * Whether column {@code index} of the term is known to have no type modifier: a type that takes none, a cast that gives none, a
-   * decimal literal, or the result of a function. An output column carries no modifier here, so another expression is not known.
-   */
-  static boolean hasNoModifier(final Statement term, final int index, final PgType type) {
-    switch (type) {
-    case VARCHAR, NUMERIC, TIMESTAMP, TIMESTAMPTZ, TIME, INTERVAL, VECTOR -> {
-      final List<Expression> columns = columns(term);
-      if (columns == null || index >= columns.size())
-        return false;
-      final Expression column = columns.get(index);
-      return column instanceof Expression.Cast cast ? cast.type().modifiers().isEmpty()
-          : column instanceof Expression.DecimalLiteral || column instanceof Expression.FunctionCall;
-    }
-    default -> {
-      return true;
-    }
-    }
-  }
-
-  /** {@code (3,0)} for {@code numeric(3)} or {@code numeric(3,0)}, {@code (3)} for {@code varchar(3)}, {@code null} for none. */
-  private static String modifier(final TypeName type, final boolean numeric) {
-    final List<Expression> modifiers = type.modifiers();
-    if (modifiers.isEmpty() || !(modifiers.get(0) instanceof Expression.IntegerLiteral first))
-      return modifiers.isEmpty() ? "" : null;
-    if (modifiers.size() == 1)
-      return "(" + first.value() + (numeric ? ",0" : "") + ")";
-    return modifiers.get(1) instanceof Expression.IntegerLiteral second ? "(" + first.value() + "," + second.value() + ")" : null;
-  }
-
-  /**
-   * The type of the cast that each column of a term is, {@code null} for a column that is no cast; {@code null} for a term that is
-   * not one {@code SELECT} with no {@code *}, where the columns cannot be told apart from the items.
-   */
-  private static List<TypeName> castTypes(final Statement term) {
-    final List<Expression> columns = columns(term);
-    if (columns == null)
-      return null;
-    final List<TypeName> types = new ArrayList<>(columns.size());
-    for (final Expression column : columns)
-      types.add(column instanceof Expression.Cast cast && cast.type().arrayDimensions() == 0 ? cast.type() : null);
-    return types;
-  }
-
-  private static List<Expression> columns(final Statement term) {
-    Statement core = term;
-    while (core instanceof WithStatement with)
-      core = with.body();
-    if (!(core instanceof SelectStatement select))
-      return null;
-    final List<Expression> columns = new ArrayList<>();
-    for (final SelectItem item : select.items()) {
-      if (!(item instanceof SelectItem.Projection projection))
-        return null;
-      columns.add(projection.expression());
-    }
-    return columns;
   }
 
   /**

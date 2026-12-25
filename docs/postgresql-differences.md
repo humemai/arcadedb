@@ -218,6 +218,7 @@ The engine applies the length of a `varchar(n)` and the precision and scale of a
 | --- | --- | --- |
 | Writes of `sql`, openCypher, and the Java API | not applicable | the same rule as in this language: a number is rounded half away from zero to the scale, spaces over a length are cut off, and a value that does not fit fails the write (SQLSTATE `22001` or `22003` over the PostgreSQL protocol, a validation error elsewhere) |
 | A `DEFAULT` that does not fit its column | the table is made, and each row that takes the default fails | `CREATE TABLE` is `0A000` |
+| `NULL` or a literal in the recursive term of `WITH RECURSIVE`, for a `numeric`, `varchar`, time, `vector`, or array column that the first term reads from a scalar subquery, a `LATERAL` subquery that is run for each row, a column of the query around a correlated subquery, or a `vector` column of a table | takes the type of the column when it has no type modifier | `42804`, because the modifier is not known there: write a cast, as in `NULL::numeric` (fork issue [#826](https://github.com/humemai/arcadedb/issues/826)) |
 | The type modifier in a result description (`RowDescription`) | the one of the column | `-1`: a driver reads the length and the precision from the catalog, not from the description of a result |
 | `char(n)` | a type | `0A000`; write `varchar(n)`, which does not pad |
 | An end of a link table | any compatible type | the length or precision of its key, or `text` |
