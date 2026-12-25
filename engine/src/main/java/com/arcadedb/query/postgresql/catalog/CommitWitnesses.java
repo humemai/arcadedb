@@ -26,6 +26,8 @@ import com.arcadedb.database.Document;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
+import com.arcadedb.database.TransactionContext;
+import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.query.opencypher.procedures.dbms.DbmsInfo;
 import com.arcadedb.schema.Schema;
@@ -67,10 +69,12 @@ public final class CommitWitnesses {
   public static RID pending(final Database database) {
     final RID[] made = new RID[1];
     asEngine(database, () -> {
-      synchronized (NEW_TYPE) {
-        if (!database.getSchema().existsType(TYPE_NAME))
-          database.getSchema().buildDocumentType().withName(TYPE_NAME).withTotalBuckets(1).create();
-      }
+      // looked at first: creating the type waits for the cluster, and no commit of another database is to wait with it
+      if (!database.getSchema().existsType(TYPE_NAME))
+        synchronized (NEW_TYPE) {
+          if (!database.getSchema().existsType(TYPE_NAME))
+            database.getSchema().buildDocumentType().withName(TYPE_NAME).withTotalBuckets(1).create();
+        }
       alone(database, () -> {
         final MutableDocument record = database.newDocument(TYPE_NAME).set(STATE, PENDING).set(NODE, node(database))
             .set(MADE_AT, System.currentTimeMillis());
@@ -83,9 +87,31 @@ public final class CommitWitnesses {
 
   /** In the transaction whose commit the record tells of. */
   public static void markCommitted(final Database database, final RID witness) {
-    // a transaction under explicit locks has not locked the file of the records
-    ((DatabaseInternal) database).getTransaction().tryExtendExplicitLock(new int[] { witness.getBucketId() });
+    lockToo(database, witness);
     asEngine(database, () -> set(database, witness, COMMITTED));
+  }
+
+  /**
+   * A transaction under explicit locks has to lock the file of the records as well. All such commits of a database share it, so one
+   * waits for the other, as long as a commit waits for its locks. The record is written after every other lock is held, so the one
+   * that holds this file waits for nothing that the waiting one has.
+   */
+  private static void lockToo(final Database database, final RID witness) {
+    final TransactionContext transaction = ((DatabaseInternal) database).getTransaction();
+    if (!transaction.holdsExplicitLocks())
+      return;
+    final int[] file = { witness.getBucketId() };
+    final long deadline = System.currentTimeMillis() + database.getConfiguration().getValueAsLong(GlobalConfiguration.COMMIT_LOCK_TIMEOUT);
+    while (!transaction.tryExtendExplicitLock(file)) {
+      if (System.currentTimeMillis() >= deadline)
+        throw new NeedRetryException("Cannot lock the records of commit outcomes, which another transaction holds. Retry the transaction");
+      try {
+        Thread.sleep(5);
+      } catch (final InterruptedException e) {
+        Thread.currentThread().interrupt();
+        throw new NeedRetryException("Interrupted while waiting to lock the records of commit outcomes");
+      }
+    }
   }
 
   /**

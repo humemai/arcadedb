@@ -18,14 +18,18 @@
  */
 package com.arcadedb.server.ha.raft;
 
+import com.arcadedb.ContextConfiguration;
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.exception.TransactionOutcomeUnknownException;
+import com.arcadedb.server.ArcadeDBServer;
 import org.awaitility.Awaitility;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -43,6 +47,19 @@ class RaftPostgreSQLUnknownCommitIT extends BaseRaftHATest {
     return 3;
   }
 
+  @Override
+  protected boolean persistentRaftStorage() {
+    return true;
+  }
+
+  @Override
+  protected void onServerConfiguration(final ContextConfiguration config) {
+    super.onServerConfiguration(config);
+    // the checks for idle databases are driven by the test
+    config.setValue(GlobalConfiguration.SERVER_DATABASE_IDLE_CHECK_INTERVAL, TimeUnit.HOURS.toMillis(1));
+    config.setValue(GlobalConfiguration.SERVER_QUERY_WARM_UP, false);
+  }
+
   @AfterEach
   void clearHooks() {
     RaftGroupCommitter.TEST_FORCE_DISPATCHED_TIMEOUT = null;
@@ -55,33 +72,73 @@ class RaftPostgreSQLUnknownCommitIT extends BaseRaftHATest {
     final Database database = prepare(origin);
     // the first entry is the record that tells the outcome, the second one is the commit
     final AtomicInteger entries = new AtomicInteger();
-    RaftGroupCommitter.TEST_FORCE_DISPATCHED_TIMEOUT = entry -> entries.incrementAndGet() == 2;
-
-    commitAndSettleAcrossLeaderChanges(origin, database);
+    commitAndSettleAcrossLeaderChanges(origin, database,
+        () -> RaftGroupCommitter.TEST_FORCE_DISPATCHED_TIMEOUT = entry -> entries.incrementAndGet() == 2);
 
     assertThat(database.getSchema().getType("t").existsProperty("s")).isTrue();
+    // the table that the transaction dropped is gone, and not only hidden
+    assertThat(database.getSchema().getTypes()).extracting(type -> type.getName())
+        .noneMatch(name -> name.equals("gone") || name.startsWith("_postgresql_dropped_") && !name.endsWith("marks"));
     assertThat(database.countType("t", false)).isEqualTo(2);
   }
 
   @Test
-  void aCommitThatWasNeverSentTakesItsColumnBack() {
+  void aCommitThatWasNeverSentTakesItsSchemaBack() {
     final int origin = findLeaderIndex();
     final Database database = prepare(origin);
     final AtomicInteger commits = new AtomicInteger();
+    commitAndSettleAcrossLeaderChanges(origin, database, () -> RaftReplicatedDatabase.TEST_PRE_DISPATCH_HOOK = name -> {
+      if (commits.incrementAndGet() == 2)
+        throw new ReplicationDispatchedTimeoutException("TEST: the entry is lost");
+    });
+
+    assertThat(database.getSchema().getType("t").existsProperty("s")).isFalse();
+    assertThat(database.getSchema().existsType("gone")).isTrue();
+    assertThat(database.countType("t", false)).isEqualTo(1);
+  }
+
+  @Test
+  void aDatabaseWithACommitToSettleIsNotClosedForIdleness() throws Exception {
+    final int origin = findLeaderIndex();
+    final Database database = prepare(origin);
+    final AtomicInteger commits = new AtomicInteger();
+    database.begin();
+    sql(database, "ALTER TABLE t ADD COLUMN s text");
+    sql(database, "INSERT INTO t (id, s) VALUES (2, 'x')");
     RaftReplicatedDatabase.TEST_PRE_DISPATCH_HOOK = name -> {
       if (commits.incrementAndGet() == 2)
         throw new ReplicationDispatchedTimeoutException("TEST: the entry is lost");
     };
+    assertThatThrownBy(database::commit).isInstanceOf(TransactionOutcomeUnknownException.class);
+    RaftReplicatedDatabase.TEST_PRE_DISPATCH_HOOK = null;
+    waitForReplicationIsCompleted(origin);
 
-    commitAndSettleAcrossLeaderChanges(origin, database);
+    assertThat(closeIdle(origin)).as("closed before the outcome is asked").isFalse();
 
-    assertThat(database.getSchema().getType("t").existsProperty("s")).isFalse();
-    assertThat(database.countType("t", false)).isEqualTo(1);
+    sql(database, "SELECT 1");
+    waitForReplicationIsCompleted(origin);
+    assertThat(closeIdle(origin)).as("closed once it is settled").isTrue();
+  }
+
+  /** Several checks a little apart: work of the background between two of them delays the close. */
+  private boolean closeIdle(final int serverIndex) throws InterruptedException {
+    final ArcadeDBServer server = getServer(serverIndex);
+    server.getConfiguration().setValue(GlobalConfiguration.SERVER_DATABASE_IDLE_TIMEOUT, 1L);
+    try {
+      for (int attempt = 0; attempt < 40 && server.existsDatabase(getDatabaseName()); attempt++) {
+        server.getDatabaseIdleCloser().check();
+        Thread.sleep(50);
+      }
+    } finally {
+      server.getConfiguration().setValue(GlobalConfiguration.SERVER_DATABASE_IDLE_TIMEOUT, 0L);
+    }
+    return !server.existsDatabase(getDatabaseName());
   }
 
   private Database prepare(final int origin) {
     final Database database = getServerDatabase(origin, getDatabaseName());
     sql(database, "CREATE TABLE t (id integer)");
+    sql(database, "CREATE TABLE gone (id integer)");
     // one such commit ahead, so that the type of the records is there and the next one sends two entries
     database.begin();
     sql(database, "ALTER TABLE t ADD COLUMN first text");
@@ -90,10 +147,13 @@ class RaftPostgreSQLUnknownCommitIT extends BaseRaftHATest {
     return database;
   }
 
-  private void commitAndSettleAcrossLeaderChanges(final int origin, final Database database) {
+  private void commitAndSettleAcrossLeaderChanges(final int origin, final Database database, final Runnable loseTheReply) {
     database.begin();
     sql(database, "ALTER TABLE t ADD COLUMN s text");
     sql(database, "INSERT INTO t (id, s) VALUES (2, 'x')");
+    sql(database, "DROP TABLE gone");
+    // only now: the statements above replicate entries of their own
+    loseTheReply.run();
     assertThatThrownBy(database::commit).isInstanceOf(TransactionOutcomeUnknownException.class);
     RaftGroupCommitter.TEST_FORCE_DISPATCHED_TIMEOUT = null;
     RaftReplicatedDatabase.TEST_PRE_DISPATCH_HOOK = null;
@@ -106,7 +166,9 @@ class RaftPostgreSQLUnknownCommitIT extends BaseRaftHATest {
 
     Awaitility.await().atMost(Duration.ofMinutes(2)).pollInterval(Duration.ofSeconds(1)).untilAsserted(() -> {
       sql(database, "SELECT 1");
-      assertThat(database.countType("_postgresql_commits", false)).isZero();
+      // the record is the last thing to go; there is none without the change, and then the schema is wrong below
+      assertThat(database.getSchema().existsType("_postgresql_commits") ? database.countType("_postgresql_commits", false) : 0)
+          .isZero();
     });
     waitForReplicationIsCompleted(origin);
   }

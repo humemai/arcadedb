@@ -147,6 +147,7 @@ import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -762,8 +763,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       if (!committed && failure != null && isUnknownOutcome(failure)) {
         if (witness != null) {
           concluded = true;
-          // a later statement asks, not the commit that failed: the cluster may not answer yet
-          PostgreSQLQueryEngine.this.ended.add(new Steps(new ArrayDeque<>(List.of(new Step(null, new Unsettled(this))))));
+          database.getWrappers().put(UNSETTLED, (BooleanSupplier) () -> PostgreSQLQueryEngine.this.unsettled.get() > 0);
+          PostgreSQLQueryEngine.this.ended.add(new Steps(new ArrayDeque<>(List.of(new Step(null, new Unsettled(this))))).unsettled(true));
           return;
         }
         // no take-back will run that could need the names that this level dropped
@@ -871,7 +872,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     @Override
     public void run() {
       owed.committed = CommitWitnesses.hasCommitted(database.getWrappedDatabaseInstance(), owed.witness);
-      PostgreSQLQueryEngine.this.ended.add(new Steps(owed.owedSteps()));
+      PostgreSQLQueryEngine.this.ended.add(new Steps(owed.owedSteps()).unsettled(false));
     }
 
     /** When it is given up: no take-back is left that could need the names. */
@@ -895,9 +896,20 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     private final Deque<Step> left;
     private       int         failures;
     private       long        pausedAt;
+    /** whether it is, or comes from, a commit of unknown outcome, which keeps the database open until it is done */
+    private       boolean     counted;
+    /** whether it asks for an outcome, which only the start of a statement does */
+    private       boolean     asks;
 
     private Steps(final Deque<Step> steps) {
       this.left = steps;
+    }
+
+    private Steps unsettled(final boolean asks) {
+      this.counted = true;
+      this.asks = asks;
+      PostgreSQLQueryEngine.this.unsettled.incrementAndGet();
+      return this;
     }
 
     private boolean isDue() {
@@ -906,6 +918,13 @@ public class PostgreSQLQueryEngine implements QueryEngine {
 
     /** Answers whether there is something left to try again. */
     private boolean run() {
+      final boolean again = runSteps();
+      if (!again && counted)
+        PostgreSQLQueryEngine.this.unsettled.decrementAndGet();
+      return again;
+    }
+
+    private boolean runSteps() {
       final boolean due = isDue();
       final List<Step> failed = new ArrayList<>();
       RuntimeException failure = null;
@@ -979,6 +998,20 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     }
   }
 
+  /** How many commits of unknown outcome are not settled yet. */
+  private final AtomicInteger unsettled = new AtomicInteger();
+
+  /** The key under which the database holds what tells whether its engine has {@link #unsettled} commits. */
+  private static final String UNSETTLED = "postgresql:unsettled";
+
+  /**
+   * Whether a commit of unknown outcome waits to be settled. What it owes the schema is held in memory only, so the database is not to
+   * be closed for idleness before (fork issue #899).
+   */
+  public static boolean holdsUnsettled(final DatabaseInternal database) {
+    return database.getWrappers().get(UNSETTLED) instanceof BooleanSupplier holds && holds.getAsBoolean();
+  }
+
   /** Held while {@link #ended} is worked off, so that no session goes on while another still does what it owed (fork issue #751). */
   private final ReentrantLock settling = new ReentrantLock();
 
@@ -997,7 +1030,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     // what current_user and current_database() answer for the statements of this thread from now on (fork issue #242)
     SessionIdentity.set(database.getName(), database.getCurrentUserName());
     // a transaction that the caller ended itself left its schema changes to this statement (fork issues #229 and #230)
-    settle(false);
+    // the one place that asks for the outcome of a commit: not the call in which it failed, whose cluster may not answer
+    settle(false, true);
     final Block state = block();
     if (state.open && (!database.isTransactionActive() || DatabaseContext.INSTANCE.getContext(database.getDatabasePath())
         .getTransactionAt(0).getAttachment(BLOCK) != state)) {
@@ -1504,6 +1538,11 @@ public class PostgreSQLQueryEngine implements QueryEngine {
 
   /** Does what ended transactions owe the schema, that of the transaction that ended last first. */
   private void settle(final boolean early) {
+    settle(early, false);
+  }
+
+  /** @param asks whether to ask for the outcome of commits that did not tell it */
+  private void settle(final boolean early, final boolean asks) {
     // empty is read first: a thread that took the last entry holds the lock until it has run it
     if (database.isTransactionActive() || ended.isEmpty() && !settling.isLocked())
       return;
@@ -1523,7 +1562,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       try {
         Steps next;
         while ((next = ended.pollLast()) != null)
-          if (early || next.isDue())
+          if ((asks || !next.asks) && (early || next.isDue()))
             runOrKeep(next, later::add);
           else
             later.add(next);

@@ -26,6 +26,7 @@ import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.RID;
+import com.arcadedb.database.TransactionContext;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.TransactionCommittedRemotelyException;
@@ -37,7 +38,11 @@ import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.security.SecurityManager;
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -230,12 +235,126 @@ class UnknownCommitOutcomeTest extends TestHelper {
   }
 
   @Test
+  void twoCommitsInFlightDoNotFailEachOther() throws Exception {
+    twoCommitsInFlight(false);
+  }
+
+  @Test
+  void twoCommitsUnderExplicitLocksDoNotFailEachOther() throws Exception {
+    twoCommitsInFlight(true);
+  }
+
+  /**
+   * Both commits have their record. The one of table {@code a} writes it and stops, and only then the one of table {@code b} writes
+   * its own, and is through before the first one is, or has to wait for it.
+   */
+  private void twoCommitsInFlight(final boolean locked) throws Exception {
+    sql("CREATE TABLE a (id integer)");
+    sql("CREATE TABLE b (id integer)");
+    // the type of the records is there
+    database.begin();
+    sql("ALTER TABLE a ADD COLUMN first text");
+    sql("INSERT INTO a VALUES (0, 'x')");
+    commitReplicated(() -> database.commit());
+
+    // both run their statements before either commits: a change of the schema waits for a commit that is on its way
+    final CountDownLatch secondIsWritten = new CountDownLatch(1);
+    final CountDownLatch firstIsWritten = new CountDownLatch(1);
+    final CountDownLatch secondMayCommit = new CountDownLatch(1);
+    final CountDownLatch secondHasItsRecord = new CountDownLatch(1);
+    final CountDownLatch firstHasWritten = new CountDownLatch(1);
+    final CountDownLatch secondIsThrough = new CountDownLatch(1);
+    final List<Throwable> failures = new CopyOnWriteArrayList<>();
+    // a callback registered before commitReplicated runs ahead of the one that writes the record, one registered in it runs after
+    final Thread second = writer("b", locked, failures, () -> {
+      secondIsWritten.countDown();
+      await(secondMayCommit, 30);
+    }, () -> {
+      secondHasItsRecord.countDown();
+      await(firstHasWritten, 30);
+    }, null, secondIsThrough);
+    second.start();
+    assertThat(secondIsWritten.await(30, TimeUnit.SECONDS)).isTrue();
+    final Thread first = writer("a", locked, failures, () -> {
+      firstIsWritten.countDown();
+      await(secondHasItsRecord, 30);
+    }, null, () -> {
+      firstHasWritten.countDown();
+      // runs out when the second one waits for this one
+      await(secondIsThrough, 2);
+    }, new CountDownLatch(1));
+    first.start();
+    assertThat(firstIsWritten.await(30, TimeUnit.SECONDS)).isTrue();
+    secondMayCommit.countDown();
+    assertThat(secondHasItsRecord.await(30, TimeUnit.SECONDS)).isTrue();
+    first.join();
+    second.join();
+
+    assertThat(failures).isEmpty();
+    assertThat(database.countType("a", false)).isEqualTo(2);
+    assertThat(database.countType("b", false)).isEqualTo(1);
+  }
+
+  private Thread writer(final String table, final boolean locked, final List<Throwable> failures, final Runnable written,
+      final Runnable ahead,
+      final Runnable behind, final CountDownLatch through) {
+    return new Thread(() -> {
+      try {
+        database.begin();
+        if (locked)
+          database.acquireLock().type(table).lock();
+        sql("ALTER TABLE " + table + " ADD COLUMN s text");
+        sql("INSERT INTO " + table + " (id, s) VALUES (1, 'x')");
+        written.run();
+        commitReplicated(() -> {
+          final TransactionContext transaction = ((DatabaseInternal) database).getTransaction();
+          if (behind != null)
+            transaction.addBeforeCommitCallbackIfAbsent("behind", behind);
+          database.commit();
+        }, ahead);
+      } catch (final Throwable e) {
+        failures.add(e);
+      } finally {
+        through.countDown();
+      }
+    });
+  }
+
+  private static void await(final CountDownLatch latch, final int seconds) {
+    try {
+      latch.await(seconds, TimeUnit.SECONDS);
+    } catch (final InterruptedException e) {
+      throw new IllegalStateException(e);
+    }
+  }
+
+  @Test
+  void theCallThatFailedDoesNotAskForTheOutcome() {
+    sql("CREATE TABLE t (id integer)");
+    database.begin();
+    sql("ALTER TABLE t ADD COLUMN s text");
+    sql("INSERT INTO t VALUES (1, 'x')");
+    assertThatThrownBy(() -> commitReplicated(() -> {
+      database.rollback();
+      throw new TransactionOutcomeUnknownException("the reply is lost");
+    })).isInstanceOf(TransactionOutcomeUnknownException.class);
+
+    // what a server does right after a commit of its own failed
+    PostgreSQLQueryEngine.afterRollback(database);
+    assertThat(database.getSchema().getType("t").existsProperty("s")).isTrue();
+
+    sql("SELECT 1");
+    assertThat(database.getSchema().getType("t").existsProperty("s")).isFalse();
+  }
+
+  @Test
   void theNameOfTheRecordsIsReserved() {
     sql("CREATE TABLE t (id integer)");
     for (final String statement : new String[] { "CREATE TABLE " + WITNESSES + " (id integer)",
         "ALTER TABLE t RENAME TO " + WITNESSES, "CREATE VIEW " + WITNESSES + " AS SELECT 1",
         "CREATE SEQUENCE " + WITNESSES, "CREATE TYPE " + WITNESSES + " AS ENUM ('a')" })
-      assertThatThrownBy(() -> sql(statement)).as(statement).isInstanceOf(RuntimeException.class);
+      assertThatThrownBy(() -> sql(statement)).as(statement).isInstanceOf(RuntimeException.class)
+          .hasMessageNotContaining("counters");
     assertThat(database.getSchema().existsType(WITNESSES)).isFalse();
   }
 
@@ -284,7 +403,14 @@ class UnknownCommitOutcomeTest extends TestHelper {
   }
 
   private void commitReplicated(final Runnable commit) {
+    commitReplicated(commit, null);
+  }
+
+  /** @param ahead a callback of the commit that runs ahead of the one that writes the record, {@code null} for none */
+  private void commitReplicated(final Runnable commit, final Runnable ahead) {
     final LocalDatabase local = (LocalDatabase) database;
+    if (ahead != null)
+      local.getTransaction().addBeforeCommitCallbackIfAbsent("ahead", ahead);
     local.endTransactionAndItsSchemaChanges(local.getTransactionIfExists(), true, commit);
   }
 
