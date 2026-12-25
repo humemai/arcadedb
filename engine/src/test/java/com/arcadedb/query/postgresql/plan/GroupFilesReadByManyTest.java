@@ -103,7 +103,7 @@ class GroupFilesReadByManyTest extends TestHelper {
   }
 
   private static int fileOf(final int key) {
-    return SplitFiles.fileOf(List.of(key), 0);
+    return SplitFiles.fileOf(key, 0);
   }
 
   /** The groups of the keys, each with two rows that are far apart. */

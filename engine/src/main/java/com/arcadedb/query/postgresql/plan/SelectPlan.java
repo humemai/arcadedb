@@ -859,6 +859,7 @@ public final class SelectPlan implements QueryPlan {
     private static final long ACCUMULATOR_BYTES = 64;
 
     private final Evaluable[]          keys;
+    private final GroupKeys            groupKeys;
     private final RowSize              keySize;
     private final List<AggregateSpec>  specs;
     /** The columns that the keys determine through a primary key: a group row holds them after the aggregates. */
@@ -876,6 +877,7 @@ public final class SelectPlan implements QueryPlan {
         final int[][] sets, final boolean mayWrite) {
       this.sets = sets;
       this.keys = keys;
+      this.groupKeys = new GroupKeys(keys);
       this.keySize = RowSize.ofValues(keys);
       this.specs = List.copyOf(specs);
       this.determined = determined;
@@ -1031,7 +1033,7 @@ public final class SelectPlan implements QueryPlan {
        */
       List<Object[]> aggregate(final Iterator<Object[]> rows, final int splits) {
         final int setCount = sets == null ? 1 : sets.length;
-        final List<Map<List<Object>, Group>> groups = new ArrayList<>(setCount);
+        final List<Map<Object, Group>> groups = new ArrayList<>(setCount);
         for (int s = 0; s < setCount; s++)
           groups.add(new LinkedHashMap<>());
         final BuildMemory memory = newMemory(capBytes);
@@ -1073,7 +1075,7 @@ public final class SelectPlan implements QueryPlan {
               for (final int index : sets[s])
                 values[index] = all[index];
             }
-            final List<Object> key = distinctKey(values, values.length);
+            final Object key = groupKeys.of(values);
             Group group = groups.get(s).get(key);
             if (group == null) {
               final Object[] dependent = determined.length > 0 ? determinedOf(row) : null;
@@ -1132,7 +1134,7 @@ public final class SelectPlan implements QueryPlan {
           return List.of();
         }
         final List<Object[]> out = new ArrayList<>(made.size());
-        for (final Map<List<Object>, Group> set : groups)
+        for (final Map<Object, Group> set : groups)
           for (final Group group : set.values())
             out.add(rowOf(group));
         return out;

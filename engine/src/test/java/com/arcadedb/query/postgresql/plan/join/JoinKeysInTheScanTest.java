@@ -233,13 +233,31 @@ class JoinKeysInTheScanTest extends TestHelper {
     assertThat(two.of(3, 2)).isNull();
   }
 
+  /** Fork issue #880: only a value of another class, from a column that is not cast, becomes a new object. */
+  @Test
+  void aValueInTheFormOfItsTypeIsTheKey() {
+    final Long number = 5_000_000_000L;
+    assertThat(JoinSource.normalize(number, PgType.INT8)).isSameAs(number);
+    final Integer small = 100_000;
+    assertThat(JoinSource.normalize(small, PgType.INT4)).isSameAs(small);
+    assertThat(JoinSource.normalize(small, PgType.INT8)).isEqualTo(100_000L);
+    assertThat(JoinSource.normalize((short) 7, PgType.INT4)).isEqualTo(7);
+    // no value of the type
+    assertThat(JoinSource.normalize(4_294_967_297L, PgType.INT4)).isEqualTo(4_294_967_297L);
+    assertThat(JoinSource.normalize(65_537, PgType.INT2)).isEqualTo(65_537L);
+    final Double real = 0.5;
+    assertThat(JoinSource.normalize(real, PgType.FLOAT8)).isSameAs(real);
+    assertThat(JoinSource.normalize(0.5f, PgType.FLOAT4)).isEqualTo(0.5);
+    assertThat(JoinSource.normalize(-0.0, PgType.FLOAT8)).isEqualTo(0.0);
+  }
+
   @Test
   void keysThatDropFewRowsAreNoLongerTested() {
-    final JoinKeys keys = new JoinKeys(new int[] { 0 }, new PgType[] { PgType.INT4 }, Set.of(1L), JoinSource::normalize);
+    final JoinKeys keys = new JoinKeys(new int[] { 0 }, new PgType[] { PgType.INT4 }, Set.of(1), JoinSource::normalize);
     for (int i = 0; i < 4096; i++)
       assertThat(keys.passes(new Object[] { i % 10 == 0 ? 2 : 1 })).isEqualTo(i % 10 != 0);
     assertThat(keys.passes(new Object[] { 2 })).isTrue();
-    final JoinKeys good = new JoinKeys(new int[] { 0 }, new PgType[] { PgType.INT4 }, Set.of(1L), JoinSource::normalize);
+    final JoinKeys good = new JoinKeys(new int[] { 0 }, new PgType[] { PgType.INT4 }, Set.of(1), JoinSource::normalize);
     for (int i = 0; i < 9000; i++)
       assertThat(good.passes(new Object[] { i % 2 })).isEqualTo(i % 2 == 1);
   }
