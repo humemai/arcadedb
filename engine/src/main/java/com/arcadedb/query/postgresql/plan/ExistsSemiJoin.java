@@ -85,7 +85,7 @@ final class ExistsSemiJoin implements SemiJoin {
     private final long                               capBytes;
     private final TemporaryFiles                     files;
     /** The rows by key, while they fit in memory; {@code null} before the first read and after a reset. */
-    private Map<List<Object>, Bucket>                table;
+    private Map<Object, Bucket>                      table;
     /** {@code null} when the subquery is always read as a whole. */
     private Narrowing                                narrowing;
     /** Whether a step read only the keys of its rows since the last reset. The next one reads the whole table, which is then kept. */
@@ -142,8 +142,12 @@ final class ExistsSemiJoin implements SemiJoin {
       return true;
     }
 
-    /** The keys of an outer row, {@code null} when one is {@code NULL}: the ones after it are then not evaluated. */
-    private List<Object> outerKey(final Object[] row) {
+    /** The keys of an outer row, one value or a list, {@code null} when one is {@code NULL}: the ones after it are then not evaluated. */
+    private Object outerKey(final Object[] row) {
+      if (outerKeys.length == 1) {
+        final Object value = outerKeys[0].eval(row);
+        return value == null ? null : outerToCommon.get(0).apply(value);
+      }
       final List<Object> key = new ArrayList<>(outerKeys.length);
       for (int i = 0; i < outerKeys.length; i++) {
         final Object value = outerKeys[i].eval(row);
@@ -154,7 +158,9 @@ final class ExistsSemiJoin implements SemiJoin {
       return key;
     }
 
-    private List<Object> innerKey(final Object[] row) {
+    private Object innerKey(final Object[] row) {
+      if (innerToCommon.size() == 1)
+        return row[0] == null ? null : innerToCommon.get(0).apply(row[0]);
       final List<Object> key = new ArrayList<>(innerToCommon.size());
       for (int i = 0; i < innerToCommon.size(); i++) {
         if (row[i] == null)
@@ -178,7 +184,7 @@ final class ExistsSemiJoin implements SemiJoin {
      * were kept under the key already would be tested the same way, when their types are such ({@link #equalsIsExact}).
      * {@code false}, and not kept, when it does not fit.
      */
-    private boolean keep(final Map<List<Object>, Bucket> kept, final List<Object> key, final Object[] row, final BuildMemory memory) {
+    private boolean keep(final Map<Object, Bucket> kept, final Object key, final Object[] row, final BuildMemory memory) {
       Bucket bucket = kept.get(key);
       if (bucket != null && (test == null || exact && bucket.holds(row, innerToCommon.size())))
         return true;
@@ -193,9 +199,9 @@ final class ExistsSemiJoin implements SemiJoin {
     }
 
     /** Moves the rows that are kept to the files of a split, giving up each as it goes. */
-    private void write(final Map<List<Object>, Bucket> kept, final SplitFiles split) {
-      for (final Iterator<Map.Entry<List<Object>, Bucket>> entries = kept.entrySet().iterator(); entries.hasNext(); ) {
-        final Map.Entry<List<Object>, Bucket> entry = entries.next();
+    private void write(final Map<Object, Bucket> kept, final SplitFiles split) {
+      for (final Iterator<Map.Entry<Object, Bucket>> entries = kept.entrySet().iterator(); entries.hasNext(); ) {
+        final Map.Entry<Object, Bucket> entry = entries.next();
         for (final Object[] row : entry.getValue().rows)
           split.write(entry.getKey(), row);
         entries.remove();
@@ -211,7 +217,7 @@ final class ExistsSemiJoin implements SemiJoin {
     private synchronized SplitFiles load(final boolean mayWrite) {
       if (table != null)
         return null;
-      final Map<List<Object>, Bucket> kept = new HashMap<>();
+      final Map<Object, Bucket> kept = new HashMap<>();
       final SplitFiles split = read(rows.plan(), kept, mayWrite);
       if (split == null)
         table = kept;
@@ -219,11 +225,11 @@ final class ExistsSemiJoin implements SemiJoin {
     }
 
     /** Runs a plan of the subquery into {@code kept}, or into the files that it returns when the rows do not fit. */
-    private SplitFiles read(final QueryPlan plan, final Map<List<Object>, Bucket> kept, final boolean mayWrite) {
+    private SplitFiles read(final QueryPlan plan, final Map<Object, Bucket> kept, final boolean mayWrite) {
       final BuildMemory memory = memory();
       final SplitFiles[] split = new SplitFiles[1];
       final Consumer<Object[]> sink = row -> {
-        final List<Object> key = innerKey(row);
+        final Object key = innerKey(row);
         if (key == null)
           return;
         if (split[0] == null) {
@@ -250,7 +256,7 @@ final class ExistsSemiJoin implements SemiJoin {
     }
 
     /** Whether a row of the subquery under the keys of the outer row passes the other terms. */
-    private boolean matches(final Map<List<Object>, Bucket> kept, final List<Object> key, final Object[] row) {
+    private boolean matches(final Map<Object, Bucket> kept, final Object key, final Object[] row) {
       final Bucket candidates = kept.get(key);
       if (candidates == null)
         return false;
@@ -328,7 +334,7 @@ final class ExistsSemiJoin implements SemiJoin {
 
   @Override
   public Object eval(final Object[] row) {
-    final List<Object> key = subquery.outerKey(row);
+    final Object key = subquery.outerKey(row);
     if (key == null)
       return anti;
     subquery.load(false);
@@ -354,11 +360,11 @@ final class ExistsSemiJoin implements SemiJoin {
     private SplitFiles         outer;
     private int                splits;
     /** The rows of the subquery with the keys of the outer rows, when only these were read and they are in memory. */
-    private Map<List<Object>, Bucket> asked;
+    private Map<Object, Bucket>       asked;
     private final ArrayDeque<Pair> pending = new ArrayDeque<>();
     /** The outer rows of the pair that is being tested, and the rows of the subquery of that pair. */
     private Iterator<Object[]>        probed;
-    private Map<List<Object>, Bucket> matched;
+    private Map<Object, Bucket>       matched;
     private Object[]                  next;
 
     Step(final Iterator<Object[]> rows, final Supplier<List<PgType>> types) {
@@ -410,7 +416,7 @@ final class ExistsSemiJoin implements SemiJoin {
 
     /** Whether the row passes now; a row that is not decided yet is written to the file of its key. */
     private boolean route(final Object[] row) {
-      final List<Object> key = subquery.outerKey(row);
+      final Object key = subquery.outerKey(row);
       if (key == null)
         return anti;
       if (inner == null) {
@@ -434,7 +440,7 @@ final class ExistsSemiJoin implements SemiJoin {
       routed = ahead.rest();
       if (ahead.all() == null)
         return;
-      final Map<List<Object>, Bucket> kept = new HashMap<>();
+      final Map<Object, Bucket> kept = new HashMap<>();
       inner = subquery.read(subquery.narrowing.plan(ahead.all()), kept, true);
       if (inner == null)
         asked = kept;
@@ -458,11 +464,11 @@ final class ExistsSemiJoin implements SemiJoin {
     private void start(final Pair pair) {
       final BuildMemory memory = subquery.memory();
       memory.chargeBytes(pair.inner().bufferSize());
-      final Map<List<Object>, Bucket> kept = new HashMap<>();
+      final Map<Object, Bucket> kept = new HashMap<>();
       final Iterator<Object[]> input = pair.inner().read(pair.number());
       while (input.hasNext()) {
         final Object[] row = input.next();
-        final List<Object> key = subquery.innerKey(row);
+        final Object key = subquery.innerKey(row);
         if (subquery.keep(kept, key, row, memory))
           continue;
         // the rows of one key are over the cap, which no split changes

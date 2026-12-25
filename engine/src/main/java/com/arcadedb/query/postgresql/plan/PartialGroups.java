@@ -120,15 +120,15 @@ final class PartialGroups {
 
   /** The groups of a part that go to one slice, in the order of their first rows, and what they are estimated to hold. */
   private static final class Chunk {
-    private final List<List<Object>> keys   = new ArrayList<>();
-    private final List<Group>        groups = new ArrayList<>();
-    private long                     bytes;
+    private final List<Object> keys   = new ArrayList<>();
+    private final List<Group>  groups = new ArrayList<>();
+    private long               bytes;
   }
 
   /** The groups whose keys go to the same file, put together in the order of the parts. */
   private static final class Slice {
     /** The groups without those in {@link #over}. */
-    private final Map<List<Object>, Group>              byKey    = new LinkedHashMap<>();
+    private final Map<Object, Group>                    byKey    = new LinkedHashMap<>();
     /** What is to be added of the parts that are read to their end, by the number of the part. */
     private final ConcurrentSkipListMap<Integer, Chunk> finished = new ConcurrentSkipListMap<>();
     private final ReentrantLock                         merging  = new ReentrantLock();
@@ -136,6 +136,7 @@ final class PartialGroups {
 
   private final Evaluable[]     keys;
   private final AggregateSpec[] specs;
+  private final GroupKeys       groupKeys;
   private final RowSize         keySize;
   private final long            capBytes;
   /** The number of values that the states of a group are in a file. */
@@ -163,6 +164,7 @@ final class PartialGroups {
 
   PartialGroups(final Evaluable[] keys, final List<AggregateSpec> specs, final long capBytes, final TemporaryFiles files) {
     this.keys = keys;
+    this.groupKeys = new GroupKeys(keys);
     this.keySize = RowSize.ofValues(keys);
     this.specs = specs.toArray(new AggregateSpec[0]);
     this.capBytes = capBytes;
@@ -219,7 +221,7 @@ final class PartialGroups {
     /** The part that the worker reads, or one after the last when it is done. It is done with every part before it. */
     private volatile int part = -1;
     /** The groups of the part, {@code null} before its first row. */
-    private Map<List<Object>, Group> groups;
+    private Map<Object, Group> groups;
     private Group        only;
     private long         rows;
     /** The groups that this worker made, the same one again for each part. */
@@ -288,7 +290,7 @@ final class PartialGroups {
       final Chunk[] chunks = new Chunk[slices.length];
       long kept = 0;
       long number = (long) part << 32;
-      for (final Map.Entry<List<Object>, Group> entry : groups.entrySet()) {
+      for (final Map.Entry<Object, Group> entry : groups.entrySet()) {
         final Group group = entry.getValue();
         group.first = number++;
         final int slice = slices.length == 1 ? 0 : SplitFiles.fileOf(entry.getKey(), 0);
@@ -323,7 +325,7 @@ final class PartialGroups {
       final Object[] values = new Object[keys.length];
       for (int i = 0; i < values.length; i++)
         values[i] = keys[i].eval(row);
-      final List<Object> key = SelectPlan.distinctKey(values, values.length);
+      final Object key = groupKeys.of(values);
       Group group = groups.get(key);
       if (group == null) {
         chargePart(part, sizeOf(values));
@@ -457,7 +459,7 @@ final class PartialGroups {
     }
   }
 
-  private void merge(final Slice slice, final List<Object> key, final Group group) {
+  private void merge(final Slice slice, final Object key, final Group group) {
     final Group before = slice.byKey.get(key);
     if (before == null) {
       final long size = sizeOf(group.values) + keptBytes(group);
@@ -475,7 +477,7 @@ final class PartialGroups {
     charge(keptBytes(before) - held);
   }
 
-  private void write(final List<Object> key, final Group group) {
+  private void write(final Object key, final Group group) {
     final Object[] row = Arrays.copyOf(group.values, keys.length + savedWidth);
     int at = keys.length;
     for (final Accumulator state : group.states) {
@@ -672,7 +674,7 @@ final class PartialGroups {
   }
 
   /** The rows of these groups that pass {@code having}. The groups are given up. */
-  private List<Object[]> answersOf(final Map<List<Object>, Group> groups, final Evaluable having) {
+  private List<Object[]> answersOf(final Map<Object, Group> groups, final Evaluable having) {
     final List<Object[]> out = new ArrayList<>(having == null ? groups.size() : 16);
     for (final Group group : groups.values()) {
       final Object[] row = answerOf(group, having);
@@ -778,12 +780,12 @@ final class PartialGroups {
       int read = 0;
       try {
         final BuildMemory memory = memoryFor(file, most);
-        final Map<List<Object>, Group> groups = new LinkedHashMap<>();
+        final Map<Object, Group> groups = new LinkedHashMap<>();
         for (final Iterator<Object[]> rows = file.split.readAgain(file.number); rows.hasNext(); ) {
           if ((read++ & CHECKED_ROWS - 1) == 0 && isStopped())
             return;
           final Object[] row = rows.next();
-          if (!add(SelectPlan.distinctKey(row, keys.length), row, groups, memory))
+          if (!add(groupKeys.of(row), row, groups, memory))
             return;
         }
         file.answer = answersOf(groups, having);
@@ -803,7 +805,7 @@ final class PartialGroups {
      * Adds a row of a file to its group, or answers {@code false} when the memory has no room for a new one. A value that {@code min} or
      * {@code max} keeps can get longer: that is charged too.
      */
-    private boolean add(final List<Object> key, final Object[] row, final Map<List<Object>, Group> groups, final BuildMemory memory) {
+    private boolean add(final Object key, final Object[] row, final Map<Object, Group> groups, final BuildMemory memory) {
       final Group before = groups.get(key);
       if (before == null && !memory.tryCharge(row, GROUP_BYTES + STATE_BYTES * specs.length))
         return false;
@@ -827,11 +829,11 @@ final class PartialGroups {
       // over the cap no new group is made, and those that are there may still grow
       final BuildMemory memory = memoryFor(file, capBytes).whenFull(() -> {
       });
-      final Map<List<Object>, Group> groups = new LinkedHashMap<>();
+      final Map<Object, Group> groups = new LinkedHashMap<>();
       SplitFiles rest = null;
       for (final Iterator<Object[]> rows = file.split.read(file.number); rows.hasNext(); ) {
         final Object[] row = rows.next();
-        final List<Object> key = SelectPlan.distinctKey(row, keys.length);
+        final Object key = groupKeys.of(row);
         // once a group did not fit, no new one is made: the groups in memory come before those of the files
         if ((rest == null || groups.containsKey(key)) && add(key, row, groups, memory))
           continue;

@@ -1584,10 +1584,17 @@ public class SelectPlanner {
       final PgType common = innerType.isNumber() && outerType.isNumber() ? Numbers.common(innerType, outerType)
           : SetTypes.resolve(innerType, outerType, context);
       values[i] = key;
-      innerToCommon.add(value -> SelectPlan.normalize(SetTypes.convert(value, innerType, common)));
-      outerToCommon.add(value -> SelectPlan.normalize(SetTypes.convert(value, outerType, common)));
+      innerToCommon.add(toCommon(innerType, common));
+      outerToCommon.add(toCommon(outerType, common));
     }
     return new KeyPairs(values, innerToCommon, outerToCommon);
+  }
+
+  /** How a value of a type becomes a key of the common type. */
+  private static Function<Object, Object> toCommon(final PgType type, final PgType common) {
+    if (GroupKeys.hasForms(common))
+      return value -> SelectPlan.normalize(SetTypes.convert(value, type, common));
+    return type == common ? Function.identity() : value -> SetTypes.convert(value, type, common);
   }
 
   // ---- a correlated aggregate for all keys at once ----

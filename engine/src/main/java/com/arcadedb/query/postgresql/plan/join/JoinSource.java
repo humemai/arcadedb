@@ -1208,24 +1208,34 @@ public final class JoinSource implements RelationSource {
   }
 
   /**
-   * A value as the hash key of its common type: integers as {@code Long}, {@code numeric} without trailing zeros (so
+   * A value as the hash key of its common type: integers in the class of the type, {@code numeric} without trailing zeros (so
    * {@code 1.0} and {@code 1.00} are one key), floats as {@code Double} with {@code -0.0} as {@code 0.0}. Other types are
-   * already values whose {@code equals} is the equality of the type.
+   * already values whose {@code equals} is the equality of the type. A value that has this form already is the key, with no new object
+   * (fork issue #880): only one that comes from a row without the cast can be of another class.
    */
   static Object normalize(final Object value, final PgType type) {
-    if (type.isInteger())
-      return ((Number) value).longValue();
-    if (type == PgType.NUMERIC) {
-      final BigDecimal decimal = Numbers.toBigDecimal(value);
-      return decimal.signum() == 0 ? BigDecimal.ZERO : decimal.stripTrailingZeros();
-    }
-    if (type.isFloat()) {
-      final double number = ((Number) value).doubleValue();
-      return number == 0.0 ? 0.0 : number;
-    }
-    if (type == PgType.JSONB)
-      return Jsonb.key(value);
-    return value;
+    return switch (type) {
+      case INT8 -> value instanceof Long ? value : (Object) ((Number) value).longValue();
+      case INT4 -> value instanceof Integer ? value : integerKey(((Number) value).longValue(), Integer.MIN_VALUE, Integer.MAX_VALUE, type);
+      case INT2 -> value instanceof Short ? value : integerKey(((Number) value).longValue(), Short.MIN_VALUE, Short.MAX_VALUE, type);
+      case NUMERIC -> {
+        final BigDecimal decimal = Numbers.toBigDecimal(value);
+        yield decimal.signum() == 0 ? BigDecimal.ZERO : decimal.stripTrailingZeros();
+      }
+      case FLOAT4, FLOAT8 -> {
+        final double number = ((Number) value).doubleValue();
+        yield number == 0.0 ? 0.0 : value instanceof Double ? value : (Object) number;
+      }
+      case JSONB -> Jsonb.key(value);
+      default -> value;
+    };
+  }
+
+  /** The number in the class of the type, or as a {@code Long}, which equals no value of the type, when it is out of its range. */
+  private static Object integerKey(final long number, final long least, final long most, final PgType type) {
+    if (number < least || number > most)
+      return number;
+    return type == PgType.INT4 ? (Object) (int) number : (Object) (short) number;
   }
 
   private boolean accepts(final Object[] row) {
