@@ -24,6 +24,7 @@ import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.postgresql.PostgreSQLAmbiguousIdentifierException;
 import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
+import com.arcadedb.query.postgresql.PostgreSQLQueryEngine;
 import com.arcadedb.query.postgresql.PostgreSQLUndefinedTableException;
 import com.arcadedb.query.postgresql.ast.AlterSequenceStatement;
 import com.arcadedb.query.postgresql.ast.CreateSequenceStatement;
@@ -77,6 +78,8 @@ public final class SequencePlan {
     ((DatabaseInternal) database).checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
     final String name = nameOf(statement.name(), statement.position().toString());
     final Sequences.Named before = Sequences.named(database, name);
+    // not left out by IF NOT EXISTS: the drop may commit, and then there is no sequence
+    PostgreSQLQueryEngine.requireSequenceNameNotHeld(database, name);
     if (before != null || taken(statement.name().get(statement.name().size() - 1))) {
       if (statement.ifNotExists())
         return answer("CREATE SEQUENCE " + name + ": relation already exists, nothing to do");
@@ -422,6 +425,8 @@ public final class SequencePlan {
       final Sequences.Named found = Sequences.named(database, name);
       if (found == null)
         continue;
+      // ahead of the drop, so that the name is never free in between
+      PostgreSQLQueryEngine.holdSequenceName(database, name);
       disown(found.key());
       Sequences.remove(database, found.key());
       takeBack.add(() -> Sequences.put(database, found));
@@ -432,6 +437,9 @@ public final class SequencePlan {
 
   /** A table, a view or an index of this name is no sequence: {@code 42809}, also with {@code IF EXISTS} (fork issue #643). */
   private void notASequence(final Name written, final String name) {
+    // a sequence that an open transaction dropped is not there, though its name is taken
+    if (PostgreSQLQueryEngine.isSequenceNameHeld(database, written.value()))
+      return;
     final boolean relation;
     try {
       relation = catalog.findTable(CreateTablePlan.identifier(written)) != null || Views.find(database, written.value()) != null

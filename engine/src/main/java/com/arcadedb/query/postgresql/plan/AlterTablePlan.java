@@ -29,6 +29,7 @@ import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
+import com.arcadedb.query.postgresql.PostgreSQLQueryEngine;
 import com.arcadedb.query.postgresql.PostgreSQLUndefinedTableException;
 import com.arcadedb.query.postgresql.StatementGuard;
 import com.arcadedb.query.postgresql.ast.AlterTableStatement;
@@ -2186,7 +2187,8 @@ public final class AlterTablePlan {
 
   /** As {@link #relationNamed(Database, String)}, without the sequences of the columns of the table that are being added. */
   static boolean relationNamed(final Database database, final String name, final String table, final Set<String> added) {
-    if (database.getSchema().existsType(name) || Views.find(database, name) != null || Sequences.named(database, name) != null)
+    if (database.getSchema().existsType(name) || Views.find(database, name) != null || Sequences.named(database, name) != null
+        || PostgreSQLQueryEngine.isSequenceNameHeld(database, name))
       return true;
     for (final DocumentType type : database.getSchema().getTypes()) {
       // a table that a DROP TABLE set aside until its message ends holds no name (fork issue #339)

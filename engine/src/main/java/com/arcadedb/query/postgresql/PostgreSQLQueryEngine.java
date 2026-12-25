@@ -137,6 +137,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
@@ -719,6 +720,10 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       if (!ended && failure instanceof TransactionCommittedRemotelyException)
         committed = true;
       if (!committed && (failure instanceof Error || CauseChain.contains(failure, TransactionOutcomeUnknownException.class))) {
+        // no take-back will run that could need the names that this level dropped
+        for (final Change change : changes)
+          if (change.back() instanceof Release release)
+            release.run();
         // the rows may still arrive in a table that CREATE TABLE made, and the drop of a table may be committed
         if (!changes.isEmpty())
           LogManager.instance().log(PostgreSQLQueryEngine.this, Level.SEVERE, "It is not known whether a transaction that changed the"
@@ -816,6 +821,11 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         LogManager.instance().log(PostgreSQLQueryEngine.this, Level.SEVERE,
             "Cannot complete a schema change of a transaction that ended: given up after %d tries, %d steps are left", failure, TRIES,
             left.size());
+      // no take-back is left that could need a name
+      if (failures == TRIES - 1)
+        for (final Step step : left)
+          if (step.work() instanceof Release release)
+            release.run();
       pausedAt = System.nanoTime();
       return ++failures < TRIES;
     }
@@ -833,6 +843,24 @@ public class PostgreSQLQueryEngine implements QueryEngine {
 
   /** What is owed by transactions that have ended, until the next statement outside a transaction. */
   private final ConcurrentLinkedDeque<Steps> ended = new ConcurrentLinkedDeque<>();
+
+  /**
+   * The names of the sequences that open transactions have dropped, each with what those outermost transactions owe: a rollback
+   * brings a sequence back, so no other session may take the name before (fork issue #918). A name may have more than one holder: a
+   * transaction may make a sequence of the name it dropped, and another session may drop that one.
+   */
+  private final Map<String, Set<Owed>> heldNames = new ConcurrentHashMap<>();
+
+  /** Gives up the hold of an outermost transaction on the name of a sequence it dropped. */
+  private record Release(Map<String, Set<Owed>> heldNames, String name, Owed holder) implements Runnable {
+    @Override
+    public void run() {
+      heldNames.computeIfPresent(name, (key, holders) -> {
+        holders.remove(holder);
+        return holders.isEmpty() ? null : holders;
+      });
+    }
+  }
 
   /** Held while {@link #ended} is worked off, so that no session goes on while another still does what it owed (fork issue #751). */
   private final ReentrantLock settling = new ReentrantLock();
@@ -1142,6 +1170,53 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       owed.block.schemaChanges++;
     }
     return owed;
+  }
+
+  /**
+   * For {@code DROP SEQUENCE}, ahead of the drop: in a transaction, the name stays taken for every other one until it has ended and
+   * what it owes the schema is done.
+   */
+  public static void holdSequenceName(final Database database, final String name) {
+    if (database.isTransactionActive() && database instanceof DatabaseInternal internal
+        && internal.getQueryEngine(ENGINE_NAME) instanceof PostgreSQLQueryEngine engine) {
+      final Owed owed = engine.owed();
+      Owed outermost = owed;
+      while (outermost.outer != null)
+        outermost = outermost.outer;
+      final Owed holder = outermost;
+      final boolean[] added = new boolean[1];
+      engine.heldNames.compute(name, (key, holders) -> {
+        final Set<Owed> kept = holders != null ? holders : ConcurrentHashMap.newKeySet();
+        added[0] = kept.add(holder);
+        return kept;
+      });
+      // noted before the take-back of the drop, so that it runs after it
+      if (added[0])
+        owed.changes.add(Change.anyway(null, new Release(engine.heldNames, name, holder)));
+    }
+  }
+
+  /** Whether another transaction than the current one dropped a sequence of this name and has not ended. */
+  public static boolean isSequenceNameHeld(final Database database, final String name) {
+    if (!(database instanceof DatabaseInternal internal
+        && internal.getQueryEngine(ENGINE_NAME) instanceof PostgreSQLQueryEngine engine))
+      return false;
+    final Set<Owed> holders = engine.heldNames.get(name);
+    if (holders == null)
+      return false;
+    final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContextIfExists(database.getDatabasePath());
+    final Object own = context == null || context.getTransactionDepth() == 0 ? null : context.getTransactionAt(0).getAttachment(OWED);
+    return holders.stream().anyMatch(holder -> holder != own);
+  }
+
+  /**
+   * Refuses a name that {@link #isSequenceNameHeld is held}. For the statements that create something, ahead of their
+   * {@code IF NOT EXISTS}: the drop may commit, and then there is nothing of the name.
+   */
+  public static void requireSequenceNameNotHeld(final Database database, final String name) {
+    if (isSequenceNameHeld(database, name))
+      throw new PostgreSQLEvaluationException("42P07", "relation \"" + name + "\" already exists: a transaction that has not ended"
+          + " dropped it, and the name is free when that one commits");
   }
 
   /** Notes how to take back a change of the current transaction. */

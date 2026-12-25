@@ -24,6 +24,7 @@ import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.ValidationException;
 import com.arcadedb.query.postgresql.PostgreSQLAmbiguousIdentifierException;
 import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
+import com.arcadedb.query.postgresql.PostgreSQLQueryEngine;
 import com.arcadedb.query.postgresql.PostgreSQLUndefinedColumnException;
 import com.arcadedb.query.postgresql.PostgreSQLUndefinedTableException;
 import com.arcadedb.query.postgresql.StatementGuard;
@@ -249,6 +250,7 @@ public final class CreateTablePlan {
     if (EnumTypes.find(database, table) != null)
       throw PostgreSQLEvaluationException.duplicateType(table);
     // an index and a sequence are relations too
+    PostgreSQLQueryEngine.requireSequenceNameNotHeld(database, table);
     if (exists(statement.table().get(statement.table().size() - 1)) || AlterTablePlan.relationNamed(database, table)) {
       if (statement.ifNotExists())
         return answer("CREATE TABLE " + table + ": the table exists, nothing to do");
