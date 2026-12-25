@@ -65,6 +65,7 @@ class RefusalStatementsTest extends TestHelper {
         "CREATE TABLE ar (id int PRIMARY KEY, tags text[])", //
         "CREATE TABLE js (id int PRIMARY KEY, j jsonb)", //
         "CREATE TABLE bt (id int PRIMARY KEY, b bytea)", //
+        "CREATE TABLE idt (id int GENERATED ALWAYS AS IDENTITY, x int)", //
         "CREATE TABLE person (id bigint PRIMARY KEY, code text UNIQUE)", //
         "CREATE TABLE knows (source_id bigint NOT NULL REFERENCES person (id), target_id bigint NOT NULL REFERENCES person (id))", //
         "CREATE TABLE p2 (id int PRIMARY KEY, code text UNIQUE)", //
@@ -98,6 +99,7 @@ class RefusalStatementsTest extends TestHelper {
       "eval/ExpressionCompiler.java\tA regclass cast", "CREATE TABLE rc (a text, CHECK (a::regclass IS NOT NULL))", //
       "eval/ExpressionCompiler.java\tof type is not supported", "SELECT GREATEST(tags, tags) FROM ar", //
       "eval/Functions.java\tAn infinite timestamp", "SELECT to_timestamp('Infinity'::float8)", //
+      "plan/SequencePlan.java\tcannot change ownership", "ALTER SEQUENCE idt_id_seq OWNED BY t.a", //
       "plan/WindowStage.java\tFILTER is not implemented", "SELECT row_number() FILTER (WHERE a > 0) OVER () FROM t", //
       "plan/WindowStage.java\taggregate ORDER BY", "SELECT array_agg(a ORDER BY a) OVER () FROM t");
 

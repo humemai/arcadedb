@@ -185,6 +185,8 @@ public final class CreateTablePlan {
     String                 defaultText;
     /** {@code serial} or identity, {@code null} for any other column */
     Counted                counted;
+    /** the name of the sequence of an identity column, set when the table is described */
+    String                 identitySequence;
     /** the key of the sequence that {@code SET DEFAULT nextval(...)} names, {@code null} for any other default */
     String                 counter;
 
@@ -861,11 +863,16 @@ public final class CreateTablePlan {
    * @param added the columns that an {@code ALTER TABLE} adds to the table, whose names hold no sequence yet
    */
   static String serialDefault(final Database database, final String table, final String column, final Set<String> added) {
+    return nextvalOf(sequenceName(database, table, column, added));
+  }
+
+  /** The name of a new sequence of a {@code serial} or identity column, as {@link #serialDefault} says. */
+  static String sequenceName(final Database database, final String table, final String column, final Set<String> added) {
     final String base = table + "_" + column + "_seq";
     String sequence = base;
     for (int next = 1; AlterTablePlan.relationNamed(database, sequence, table, added); next++)
       sequence = base + next;
-    return nextvalOf(sequence);
+    return sequence;
   }
 
   /** The text of the default that takes its values from the sequence. */
@@ -1286,16 +1293,19 @@ public final class CreateTablePlan {
     for (final Spec spec : columns.values())
       if (spec.hasDefault)
         defaults.put(spec.name, spec.defaultText);
-      else if (spec.counted == Counted.SERIAL) {
-        final String sequence = serialDefault(database, table, spec.name, Set.of());
+      else if (spec.counted != null) {
+        final String sequence = sequenceName(database, table, spec.name, Set.of());
         // the sequence is made first, so a key that the statement names like it is refused, as by PostgreSQL
         for (final Table.Key key : keysOf(primary, unique))
-          if (nextvalOf(key.name()).equals(sequence))
+          if (key.name().equals(sequence))
             throw PostgreSQLEvaluationException.duplicateRelation(AlreadyExistsException.Kind.INDEX, key.name());
-        defaults.put(spec.name, sequence);
+        if (spec.counted == Counted.SERIAL)
+          defaults.put(spec.name, nextvalOf(sequence));
+        else {
+          identity.put(spec.name, spec.counted == Counted.ALWAYS ? Column.ALWAYS : Column.BY_DEFAULT);
+          spec.identitySequence = sequence;
+        }
       }
-      else if (spec.counted != null)
-        identity.put(spec.name, spec.counted == Counted.ALWAYS ? Column.ALWAYS : Column.BY_DEFAULT);
     return new TableDefinition(List.copyOf(columns.keySet()), text, primary, unique, defaults, foreignKeys, instants, identity,
         uuids, jsons);
   }
@@ -1325,6 +1335,8 @@ public final class CreateTablePlan {
             counters.add(counter);
             property.setDefaultValue(Sequences.defaultDefinition(counter));
           }
+          if (spec.identitySequence != null)
+            property.setCustomValue(Sequences.IDENTITY_NAME_KEY, spec.identitySequence);
         }
       for (final Key key : keys)
         if (key.columns().stream().noneMatch(endTables::containsKey))

@@ -37,12 +37,15 @@ import com.arcadedb.query.postgresql.catalog.Table;
 import com.arcadedb.query.postgresql.catalog.TableDefinition;
 import com.arcadedb.query.postgresql.catalog.Views;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
+import com.arcadedb.query.postgresql.eval.RegClass;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Property;
 import com.arcadedb.security.SecurityDatabaseUser;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * {@code CREATE SEQUENCE}, {@code ALTER SEQUENCE} and {@code DROP SEQUENCE} (fork issue #477): a sequence of its own is a record of
@@ -94,8 +97,22 @@ public final class SequencePlan {
     final Sequences.Named made = new Sequences.Named(Sequences.newKey(), name, type, start, increment, minimum, maximum,
         Boolean.TRUE.equals(o.cycle()), start, false);
     Sequences.put(database, made);
-    takeBack.add(() -> Sequences.remove(database, made.key()));
+    takeBack.add(() -> unmake(made.key()));
     return answer("CREATE SEQUENCE " + name);
+  }
+
+  /**
+   * Takes a {@code CREATE SEQUENCE} back. Another session sees the sequence at once and may have given it to a column since: a column
+   * that only owns it (fork issue #857) lets go of it, and one whose default reads it keeps it, or every insert would fail.
+   */
+  private void unmake(final String key) {
+    for (final DocumentType type : database.getSchema().getTypes())
+      for (final Property property : type.getProperties())
+        if (key.equals(Sequences.keyOf(property.getDefaultValueDefinition())))
+          return;
+        else if (key.equals(property.getCustomValue(Sequences.OWNED_KEY)))
+          property.setCustomValue(Sequences.OWNED_KEY, null);
+    Sequences.remove(database, key);
   }
 
   public PostgreSQLResultSet alter(final AlterSequenceStatement statement) {
@@ -104,9 +121,15 @@ public final class SequencePlan {
     if (statement.skipped())
       return answer("ALTER SEQUENCE " + name + ": no such sequence, nothing to do");
     final Sequences.Named before = Sequences.named(database, name);
-    if (statement.ownedBy() != null && (before != null || isSerialSequence(name)))
+    if (statement.ownedBy() != null && (before != null || isColumnSequence(name))) {
+      if (before == null && !columnOf(RegClass.columnSequence(catalog, name)).isSerial())
+        throw new PostgreSQLFeatureNotSupportedException("cannot change ownership of identity sequence");
       return own(statement, name, before);
+    }
     if (before == null) {
+      final RegClass.Sequence ofColumn = RegClass.columnSequence(catalog, name);
+      if (ofColumn != null)
+        return alterOfColumn(statement, name, ofColumn);
       notASequence(statement.name().get(statement.name().size() - 1), name);
       if (statement.ifExists())
         return answer("ALTER SEQUENCE " + name + ": no such sequence, nothing to do");
@@ -133,6 +156,62 @@ public final class SequencePlan {
           old.cycle(), back ? old.last() : current.last(), back ? old.called() : current.called());
     }));
     return answer("ALTER SEQUENCE " + name);
+  }
+
+  /**
+   * {@code ALTER SEQUENCE} of the sequence of a {@code serial} or identity column (fork issue #857), which is the counter of the column:
+   * {@code RESTART} and {@code RENAME TO}, and no other option.
+   */
+  private PostgreSQLResultSet alterOfColumn(final AlterSequenceStatement statement, final String name, final RegClass.Sequence sequence) {
+    if (statement.rename() != null)
+      return renameOfColumn(statement, name, sequence);
+    final SequenceOptions o = statement.options();
+    if (!o.equals(new SequenceOptions(null, null, null, null, false, null, false, null, null, true, o.restartValue())))
+      throw refused("An option other than RESTART for the sequence of a serial or identity column", statement,
+          "Write ALTER SEQUENCE " + name + " RESTART WITH n, in a statement of its own");
+    takeBack.add(Sequences.restart(database, sequence.key(), o.restartValue()));
+    return answer("ALTER SEQUENCE " + name);
+  }
+
+  private PostgreSQLResultSet renameOfColumn(final AlterSequenceStatement statement, final String name,
+      final RegClass.Sequence sequence) {
+    final String renamed = statement.rename().value();
+    if (Sequences.named(database, renamed) != null || taken(statement.rename()))
+      throw PostgreSQLEvaluationException.duplicateRelation(AlreadyExistsException.Kind.TYPE, renamed);
+    final Table table = tableOf(sequence);
+    final Column column = columnOf(sequence);
+    final String type = table.documentType().getName();
+    final String property = column.property();
+    // a serial column says the name in its default, an identity column beside it
+    if (column.isSerial()) {
+      setDefaultText(type, property, CreateTablePlan.nextvalOf(renamed));
+      takeBack.add(() -> setDefaultText(type, property, CreateTablePlan.nextvalOf(name)));
+    } else {
+      final Property counted = database.getSchema().getType(type).getProperty(property);
+      final Object before = counted.getCustomValue(Sequences.IDENTITY_NAME_KEY);
+      counted.setCustomValue(Sequences.IDENTITY_NAME_KEY, renamed);
+      takeBack.add(() -> database.getSchema().getType(type).getProperty(property).setCustomValue(Sequences.IDENTITY_NAME_KEY, before));
+    }
+    return answer("ALTER SEQUENCE " + name);
+  }
+
+  /** Writes one default text into the definition as it is now: what another session changed beside it since stays. */
+  private void setDefaultText(final String type, final String property, final String text) {
+    final DocumentType declaring = database.getSchema().getType(type);
+    final TableDefinition definition = TableDefinition.of(declaring);
+    final Map<String, String> defaults = new LinkedHashMap<>(definition.defaults());
+    defaults.put(property, text);
+    declaring.setCustomValue(TableDefinition.CUSTOM_KEY, new TableDefinition(definition.columns(), definition.textColumns(),
+        definition.primaryKey(), definition.uniqueKeys(), defaults, definition.foreignKeys(), definition.timestamptzColumns(),
+        definition.identity(), definition.uuidColumns(), definition.jsonColumns()).toJson());
+  }
+
+  private Table tableOf(final RegClass.Sequence sequence) {
+    return catalog.tables().stream().filter(each -> each.name().equals(sequence.table())).findFirst().orElseThrow();
+  }
+
+  private Column columnOf(final RegClass.Sequence sequence) {
+    return tableOf(sequence).listedColumns().stream().filter(each -> each.name().equals(sequence.column())).findFirst().orElseThrow();
   }
 
   /**
@@ -260,7 +339,7 @@ public final class SequencePlan {
       final String name = nameOf(written, statement.position().toString());
       if (Sequences.named(database, name) != null)
         continue;
-      if (isSerialSequence(name))
+      if (isColumnSequence(name))
         throw new PostgreSQLEvaluationException("2BP01", "cannot drop sequence " + name
             + " because other objects depend on it. Hint: it belongs to a serial or identity column: drop the column or the table");
       notASequence(written.get(written.size() - 1), name);
@@ -281,11 +360,12 @@ public final class SequencePlan {
     return answer(dropped.isEmpty() ? "DROP SEQUENCE: no such sequence, nothing to do" : "DROP SEQUENCE " + String.join(", ", dropped));
   }
 
-  /** A table or a view of this name is no sequence: {@code 42809}, also with {@code IF EXISTS} (fork issue #643). */
+  /** A table, a view or an index of this name is no sequence: {@code 42809}, also with {@code IF EXISTS} (fork issue #643). */
   private void notASequence(final Name written, final String name) {
     final boolean relation;
     try {
-      relation = catalog.findTable(CreateTablePlan.identifier(written)) != null || Views.find(database, written.value()) != null;
+      relation = catalog.findTable(CreateTablePlan.identifier(written)) != null || Views.find(database, written.value()) != null
+          || AlterTablePlan.relationNamed(database, written.value());
     } catch (final PostgreSQLAmbiguousIdentifierException severalMatch) {
       return;
     }
@@ -293,9 +373,9 @@ public final class SequencePlan {
       throw new PostgreSQLEvaluationException("42809", "\"" + name + "\" is not a sequence");
   }
 
-  private boolean isSerialSequence(final String name) {
-    return catalog.tables().stream().anyMatch(table -> table.listedColumns().stream().anyMatch(column ->
-        readsSequence(column, name)));
+  /** Whether a {@code serial} or identity column has a sequence of this name. */
+  private boolean isColumnSequence(final String name) {
+    return RegClass.columnSequence(catalog, name) != null;
   }
 
   private static boolean readsSequence(final Column column, final String name) {
@@ -325,7 +405,7 @@ public final class SequencePlan {
     try {
       return catalog.findTable(CreateTablePlan.identifier(name)) != null || database.getSchema().existsType(name.value())
           || Views.find(database, name.value()) != null || EnumTypes.find(database, name.value()) != null
-          || isSerialSequence(name.value()) || AlterTablePlan.relationNamed(database, name.value());
+          || isColumnSequence(name.value()) || AlterTablePlan.relationNamed(database, name.value());
     } catch (final PostgreSQLAmbiguousIdentifierException severalMatch) {
       return true;
     }

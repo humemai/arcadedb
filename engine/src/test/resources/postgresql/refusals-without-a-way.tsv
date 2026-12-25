@@ -14,5 +14,6 @@ eval/Functions.java	An infinite timestamp is not supported	the language has no i
 eval/Json.java	A json value of a value of class is not supported	an array element of a Java class that no column, literal or parameter yields; a guard with no statement that reaches it
 eval/Jsonb.java	A jsonb value of a value of class is not supported	an array element of a Java class that no column, literal or parameter yields; a guard with no statement that reaches it
 plan/CheckClause.java	The expression of the CHECK is not written as PostgreSQL writes it	never reaches a client: CheckClause.of catches it and gives the check as it was declared
+plan/SequencePlan.java	cannot change ownership of identity sequence	PostgreSQL refuses it too, with the same message (0A000)
 plan/WindowStage.java	FILTER is not implemented for non-aggregate window functions	PostgreSQL refuses it too, with the same message (0A000)
 plan/WindowStage.java	aggregate ORDER BY is not implemented for window functions	PostgreSQL refuses it too, with the same message (0A000)
