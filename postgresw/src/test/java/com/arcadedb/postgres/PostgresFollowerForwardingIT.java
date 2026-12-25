@@ -185,6 +185,51 @@ class PostgresFollowerForwardingIT extends BaseRaftHATest {
   }
 
   /**
+   * Fork issue #720: the leader reads the text of a follower's statement without the {@code search_path} of its session, so what
+   * {@code IF EXISTS} skips on the follower is not sent there, where it would be found.
+   */
+  @Test
+  @Timeout(180)
+  void whatTheSearchPathSkipsStaysOnEveryServer() throws Exception {
+    final int leader = requireLeaderIndex();
+    final Database leaderDb = getServerDatabase(leader, getDatabaseName());
+    createNotes(leader, "kept720");
+    leaderDb.command("postgresql", "CREATE TABLE other720 (id int)");
+    leaderDb.command("postgresql", "CREATE SEQUENCE seq720");
+    waitForAllServers();
+
+    for (final String queryMode : new String[] { "simple", "extended" })
+      try (final Connection connection = connect(firstFollowerOf(leader), queryMode, "postgresql");
+          final Statement statement = connection.createStatement()) {
+        statement.execute("SET search_path TO ''");
+        for (final String skipped : List.of("DROP TABLE IF EXISTS kept720", "ALTER TABLE IF EXISTS kept720 DROP COLUMN note",
+            "DROP SEQUENCE IF EXISTS seq720", "ALTER SEQUENCE IF EXISTS seq720 RESTART WITH 50",
+            "DROP TABLE IF EXISTS kept720; SELECT 1"))
+          statement.execute(skipped);
+        final Throwable refused = catchThrowable(() -> statement.execute("DROP TABLE IF EXISTS kept720, public.other720"));
+        assertThat(refused).as(queryMode).isInstanceOf(SQLException.class);
+        assertThat(((SQLException) refused).getSQLState()).as(refused.getMessage()).isEqualTo("0A000");
+      }
+
+    assertNotesOnEveryServer("kept720", "1 a", "2 b");
+    for (int i = 0; i < getServerCount(); i++)
+      assertThat(getServerDatabase(i, getDatabaseName()).getSchema().existsType("other720")).as("server %d", i).isTrue();
+    try (final ResultSet next = leaderDb.command("postgresql", "SELECT nextval('seq720') AS n")) {
+      assertThat(next.next().<Number>getProperty("n").longValue()).isEqualTo(1);
+    }
+
+    // what is named with its schema goes to the leader as before
+    try (final Connection connection = connect(firstFollowerOf(leader), "simple", "postgresql");
+        final Statement statement = connection.createStatement()) {
+      statement.execute("SET search_path TO ''");
+      statement.execute("DROP TABLE IF EXISTS public.other720");
+    }
+    waitForAllServers();
+    for (int i = 0; i < getServerCount(); i++)
+      assertThat(getServerDatabase(i, getDatabaseName()).getSchema().existsType("other720")).as("server %d", i).isFalse();
+  }
+
+  /**
    * Fork issue #338: the writes of the messages before one {@code Sync}, here a JDBC batch, are one transaction on a follower
    * too. Each one forwarded to the leader would commit there at once, out of reach of the failure of a later one.
    */

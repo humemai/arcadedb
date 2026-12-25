@@ -71,7 +71,7 @@ final class ViewDependencies {
   /** The names of the columns that the query of the view plans to, {@code null} when it does not plan. */
   private static List<String> columns(final Database database, final RelationalCatalog catalog, final Views view) {
     try {
-      return new SelectPlanner(database, catalog, Parameters.NONE).planQuery(StatementParser.parse(view.query())).columns().stream()
+      return new SelectPlanner(database, catalog.asMade(), Parameters.NONE).planQuery(StatementParser.parse(view.query())).columns().stream()
           .map(column -> column.name()).toList();
     } catch (final RuntimeException e) {
       return null;

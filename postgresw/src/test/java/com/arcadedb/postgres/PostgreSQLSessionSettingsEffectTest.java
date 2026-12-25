@@ -97,7 +97,7 @@ class PostgreSQLSessionSettingsEffectTest extends PostgreSQLSessionAgainstPostgr
   }
 
   @Test
-  void aSearchPathThatLeavesOutPublicRefusesTheStatements() throws Exception {
+  void aSearchPathThatLeavesOutPublicFindsNoTable() throws Exception {
     compare((postgres, arcade) -> {
       for (final boolean simple : new boolean[] { false, true })
         try (final Connection pg = postgres.connect(simple); final Connection own = arcade.connect(simple)) {
@@ -115,10 +115,9 @@ class PostgreSQLSessionSettingsEffectTest extends PostgreSQLSessionAgainstPostgr
           }
           final String away = "SET search_path TO no_such_schema";
           assertThat(answer(own, away)).isEqualTo(answer(pg, away));
-          // PostgreSQL finds no table; here the statement is refused with what to send
-          assertThat(answer(pg, read)).isEqualTo("error 42P01");
-          assertThat(answer(own, read)).isEqualTo("error 0A000");
-          assertThat(errorMessage(own, "INSERT INTO " + table + " (id) VALUES (2)")).contains("SET search_path TO public");
+          assertThat(answer(own, read)).isEqualTo(answer(pg, read)).isEqualTo("error 42P01");
+          final String write = "INSERT INTO " + table + " (id) VALUES (2)";
+          assertThat(answer(own, write)).isEqualTo(answer(pg, write)).isEqualTo("error 42P01");
           answer(own, "SET search_path TO public");
           assertThat(answer(own, read)).isEqualTo("rows [1]");
         }

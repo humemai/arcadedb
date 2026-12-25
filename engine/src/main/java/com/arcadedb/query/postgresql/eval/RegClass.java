@@ -20,12 +20,14 @@ package com.arcadedb.query.postgresql.eval;
 
 import com.arcadedb.query.postgresql.PostgreSQLUndefinedSchemaException;
 import com.arcadedb.query.postgresql.PostgreSQLUndefinedTableException;
+import com.arcadedb.query.postgresql.SessionSettings;
 import com.arcadedb.query.postgresql.catalog.Column;
 import com.arcadedb.query.postgresql.catalog.DeclaredIndexes;
 import com.arcadedb.query.postgresql.catalog.Identifier;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.catalog.Sequences;
 import com.arcadedb.query.postgresql.catalog.Table;
+import com.arcadedb.query.postgresql.catalog.Views;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -39,15 +41,25 @@ import java.util.regex.Pattern;
  * {@code CREATE INDEX} named, or the sequence of a {@code serial} column, which the catalog lists too. The language has no OIDs, so
  * the value is the name as PostgreSQL prints a {@code regclass}: bare, and quoted where it has to be.
  */
-final class RegClass {
+public final class RegClass {
   /** The default PostgreSQL shows for a {@code serial} column, {@code nextval('users_id_seq'::regclass)}. */
   private static final Pattern SERIAL_DEFAULT = Pattern.compile("nextval\\('((?:[^']|'')+)'::regclass\\)");
 
   private RegClass() {
   }
 
-  /** The relation {@code written} names, or NULL ({@code to_regclass}) or {@code 42P01} (the cast) when it names none. */
+  /**
+   * The relation {@code written} names, or NULL ({@code to_regclass}) or {@code 42P01} (the cast) when it names none. As PostgreSQL
+   * prints it: with its schema when the {@code search_path} of the session leaves that out.
+   */
   static String lookup(final RelationalCatalog catalog, final String written, final boolean required) {
+    final String name = bareName(catalog, written, required);
+    return name != null && SessionSettings.searchPathLeavesOut(RelationalCatalog.SCHEMA, catalog.databaseName())
+        ? RelationalCatalog.SCHEMA + "." + name
+        : name;
+  }
+
+  private static String bareName(final RelationalCatalog catalog, final String written, final boolean required) {
     final List<Identifier> parts = parse(written);
     if (parts == null) {
       if (required)
@@ -70,11 +82,15 @@ final class RegClass {
         return null;
       }
     }
-    final String found = find(catalog, relation);
+    String found = find(catalog, relation);
+    // a name without a schema finds no relation of a schema that the search_path leaves out (fork issue #720)
+    final boolean skipped = found != null && parts.size() == 1 && searchPathSkips(catalog);
+    if (skipped)
+      found = null;
     if (found != null)
       return printed(found);
     // PostgreSQL finds a name of its own catalog first, which the language does not list
-    if (parts.size() == 1 && relation.text().startsWith("pg_"))
+    if (!skipped && parts.size() == 1 && relation.text().startsWith("pg_"))
       throw PostgreSQLEvaluationException.unsupported("A regclass of a relation of PostgreSQL's catalog is not supported: read pg_class");
     if (required) {
       final StringBuilder name = new StringBuilder();
@@ -83,6 +99,25 @@ final class RegClass {
       throw new PostgreSQLUndefinedTableException(name.toString());
     }
     return null;
+  }
+
+  /**
+   * Whether the {@code search_path} of the session leaves out the schema of the tables for a name of the client's statement. A view
+   * names what it named when it was made ({@link RelationalCatalog#asMade}).
+   */
+  static boolean searchPathSkips(final RelationalCatalog catalog) {
+    return !catalog.isAsMade() && SessionSettings.searchPathLeavesOut(RelationalCatalog.SCHEMA, catalog.databaseName());
+  }
+
+  /** Whether the text is a name that says its schema. */
+  public static boolean isQualified(final String written) {
+    final List<Identifier> parts = parse(written);
+    return parts != null && parts.size() > 1;
+  }
+
+  /** Whether the schema of the tables has a relation of this name: a table, a view, an index, or a sequence. */
+  public static boolean isRelation(final RelationalCatalog catalog, final Identifier relation) {
+    return find(catalog, relation) != null || Views.find(catalog.database(), relation.text()) != null;
   }
 
   /**
@@ -103,7 +138,7 @@ final class RegClass {
    *                                           relation is no sequence
    */
   static Sequence sequence(final RelationalCatalog catalog, final String written) {
-    final String printed = lookup(catalog, written, true);
+    final String printed = bareName(catalog, written, true);
     for (final Table table : catalog.tables())
       for (final Sequence sequence : sequencesOf(table))
         if (printed(sequence.name()).equals(printed))

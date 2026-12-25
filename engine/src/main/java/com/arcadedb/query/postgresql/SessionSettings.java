@@ -42,6 +42,14 @@ public final class SessionSettings {
     void apply(String name, String value, boolean local);
   }
 
+  /**
+   * The settings of a session that keeps the verdict of {@link #searchPathLeavesOut} until its {@code search_path} changes, as
+   * every statement asks for it, and a function over a column once per row.
+   */
+  public interface Session extends Function<String, String> {
+    boolean searchPathLeavesOut(String schema, String alias);
+  }
+
   private SessionSettings() {
   }
 
@@ -112,6 +120,29 @@ public final class SessionSettings {
         name.append(c);
     }
     return currentSchema(names, schema, null);
+  }
+
+  /**
+   * Whether the session that runs the statement has a {@code search_path} that names neither {@code schema} nor {@code alias}, the
+   * database name that stands for it, so that no name without a schema is found (fork issue #720).
+   */
+  public static boolean searchPathLeavesOut(final String schema, final String alias) {
+    final Function<String, String> settings = SESSION.get();
+    if (settings instanceof Session session)
+      return session.searchPathLeavesOut(schema, alias);
+    final String path = settings == null ? null : settings.apply("search_path");
+    return path != null && leavesOut(path, schema, alias);
+  }
+
+  /** {@link #searchPathLeavesOut} of the value of a {@code search_path} as it was written. */
+  public static boolean leavesOut(final String path, final String schema, final String alias) {
+    final List<String> names = SearchPath.names(path);
+    if (names == null)
+      return true;
+    for (final String name : names)
+      if (name.equals(schema) || name.equalsIgnoreCase(alias))
+        return false;
+    return true;
   }
 
   /**

@@ -423,7 +423,7 @@ public class SelectPlanner {
    * in PostgreSQL; a column that is gone is an error that says so.
    */
   private RelationSource planView(final TableReference.Table reference, final Views view) {
-    final SelectPlanner inner = new SelectPlanner(database, catalog, parameters, joinMemoryCap, Map.of(), null, reads);
+    final SelectPlanner inner = new SelectPlanner(database, catalog.asMade(), parameters, joinMemoryCap, Map.of(), null, reads);
     inner.scans = scans;
     final QueryPlan plan = inner.planQuery(StatementParser.parse(view.query()), false);
     if (plan.columns().size() < view.columns().size())

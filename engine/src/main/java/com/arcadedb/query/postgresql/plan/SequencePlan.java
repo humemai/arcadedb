@@ -96,6 +96,8 @@ public final class SequencePlan {
   public PostgreSQLResultSet alter(final AlterSequenceStatement statement) {
     ((DatabaseInternal) database).checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
     final String name = nameOf(statement.name(), statement.position().toString());
+    if (statement.skipped())
+      return answer("ALTER SEQUENCE " + name + ": no such sequence, nothing to do");
     final Sequences.Named before = Sequences.named(database, name);
     if (before == null) {
       notASequence(statement.name().get(statement.name().size() - 1), name);

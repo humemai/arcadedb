@@ -29,9 +29,16 @@ import java.util.Objects;
  * @param name     the name of the sequence: one part, or schema and name
  * @param rename   the new name, {@code null} unless the statement is {@code RENAME TO}
  * @param options  the options written
+ * @param skipped  whether the {@code search_path} of the session finds no sequence of the name, so that {@code IF EXISTS} skips
+ *                 the statement; the parser leaves it false
  */
 public record AlterSequenceStatement(SourcePosition position, boolean ifExists, List<Name> name, Name rename,
-                                     SequenceOptions options) implements Statement {
+                                     SequenceOptions options, boolean skipped) implements Statement {
+  public AlterSequenceStatement(final SourcePosition position, final boolean ifExists, final List<Name> name, final Name rename,
+      final SequenceOptions options) {
+    this(position, ifExists, name, rename, options, false);
+  }
+
   public AlterSequenceStatement {
     Objects.requireNonNull(position, "position");
     Objects.requireNonNull(options, "options");

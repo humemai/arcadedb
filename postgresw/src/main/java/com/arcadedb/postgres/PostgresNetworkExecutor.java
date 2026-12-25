@@ -6641,7 +6641,7 @@ public class PostgresNetworkExecutor extends Thread {
     SessionTimeZone.set(sessionSettings.show("timezone"));
     // what inet_server_addr() answers (fork issue #242)
     com.arcadedb.query.postgresql.SessionIdentity.serverAddress(channel.socket.getLocalAddress());
-    SessionSettings.set(sessionSettings::showOrNull);
+    SessionSettings.set(sessionSettings.forLanguage);
     SessionSettings.setter(this::assignSetting);
     final PostgreSQLQueryEngine.Description description = engine.describeStatement(portal.query, types, Arrays.asList(arrayNames));
     portal.inferredParameterTypes = IntStream.range(0, description.parameterTypes().size())
@@ -7048,10 +7048,11 @@ public class PostgresNetworkExecutor extends Thread {
     // ({@link #keepTheBlocksWritesOnThisReplica}, issue #13760), which is all that keeps it from being forwarded
     if (!schemaChange)
       return;
-    final boolean follower = isHAFollower();
-    final boolean writesWait = follower && writesWaitOnThisReplica();
+    // whether the leader would run it: a replica answers itself what a search_path skips whole (fork issue #720)
+    final boolean forLeader = isHAFollower() && engine.forwardsToLeader(portal.query);
+    final boolean writesWait = forLeader && writesWaitOnThisReplica();
     final boolean follow = moreThanSyncFollows(described);
-    if (follow && follower)
+    if (follow && forLeader)
       engine.checkSchemaChangeThatStatementsFollowOnReplica(portal.query);
     if (writesWait)
       engine.checkSchemaChangeAfterWritesOnReplica(portal.query);
@@ -7327,27 +7328,20 @@ public class PostgresNetworkExecutor extends Thread {
 
   /**
    * What a statement of the {@code postgresql} language takes from the session before it runs (fork issue #237): its time
-   * zone, and a refusal when its {@code search_path} leaves out the one schema the language reads, where PostgreSQL would find
-   * no table. A setting that this server accepts has an effect, or what depends on it is refused.
+   * zone and its settings, among them the {@code search_path}, which decides what a name without a schema finds (fork issue
+   * #720). A setting that this server accepts has an effect, or what depends on it is refused.
    *
    * A time zone that names none, which a connection can only have taken while its language was another one, refuses the
    * statement too, see {@link SessionTimeZone#set}.
-   *
-   * @throws PostgresSessionSettings.SettingException {@code 0A000} for such a search_path
    */
   private void applySessionToLanguage(final String language) {
     if (!PostgresQueryLanguages.POSTGRESQL.equals(language))
       return;
-    if (sessionSettings.searchPathLeavesOut(RelationalCatalog.SCHEMA))
-      throw new PostgresSessionSettings.SettingException("the postgresql language reads every table from the schema "
-          + RelationalCatalog.SCHEMA + ", which the search_path \"" + sessionSettings.requestedSearchPath()
-          + "\" leaves out: send SET search_path TO " + RelationalCatalog.SCHEMA,
-          PostgresSessionSettings.SQLSTATE_FEATURE_NOT_SUPPORTED);
     SessionTimeZone.set(sessionSettings.show("timezone"));
     // what inet_server_addr() answers (fork issue #242)
     com.arcadedb.query.postgresql.SessionIdentity.serverAddress(channel.socket.getLocalAddress());
     // what current_setting reads: the settings of this connection, as SHOW answers them (fork issue #247)
-    SessionSettings.set(sessionSettings::showOrNull);
+    SessionSettings.set(sessionSettings.forLanguage);
     SessionSettings.setter(this::assignSetting);
   }
 
