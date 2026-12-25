@@ -140,13 +140,15 @@ public abstract class RowSteps {
 
   /**
    * {@link #over(Iterator, RowSteps)} for rows that are read already, or come from a file, when several threads may take them through the
-   * steps: up to some thousand rows are read ahead, and no more than {@link MadeByWorkers#AHEAD_BYTES}. Not for rows that are computed as they are read, as an error would come before the rows of
-   * the answer that are due first.
+   * steps: up to some thousand rows are read ahead, and no more than 16 MiB. Not for rows that are computed as they are read, as an error
+   * would come before the rows of the answer that are due first.
    *
-   * @param workers runs tasks on several threads and returns when all are done, {@code null} when there is only this thread
+   * @param inMemory how many of the first rows are in memory already, and counted there: their bytes do not matter here
+   * @param workers  runs tasks on several threads and returns when all are done, {@code null} when there is only this thread
    */
-  public static Iterator<Object[]> over(final Iterator<Object[]> rows, final RowSteps steps, final Consumer<List<Runnable>> workers) {
-    return workers == null || steps.isEmpty() || !steps.isPure() ? over(rows, steps) : new MadeByWorkers(rows, steps, workers);
+  public static Iterator<Object[]> over(final Iterator<Object[]> rows, final int inMemory, final RowSteps steps,
+      final Consumer<List<Runnable>> workers) {
+    return workers == null || steps.isEmpty() || !steps.isPure() ? over(rows, steps) : new MadeByWorkers(rows, inMemory, steps, workers);
   }
 
   /** The rows that the steps make of one row. */
@@ -199,12 +201,14 @@ public abstract class RowSteps {
 
   /**
    * The rows that the steps make, some thousand rows of the input at a time. They come in the order of the input. What is held besides the
-   * memory of the join is limited by rows and by bytes, whatever the width of a row, and also when one row makes very many.
+   * memory of the join is limited by rows and by bytes. A row that makes very many is left to the thread of the statement, which holds what
+   * each step makes of it, as without workers.
    */
   private static final class MadeByWorkers implements Iterator<Object[]> {
-    /** The rows that a worker takes at once, and how many times that are read ahead. */
-    private static final int CHUNK  = 512;
-    private static final int CHUNKS = 32;
+    /** The most rows that a worker takes at once, the fewest after chunks that it could not finish, and how many chunks are read ahead. */
+    private static final int  CHUNK       = 512;
+    private static final int  LEAST       = 16;
+    private static final int  CHUNKS      = 32;
     /** The estimated bytes of the rows that are read ahead, over which no more are read. */
     private static final long AHEAD_BYTES = 16L * 1024 * 1024;
     /**
@@ -221,10 +225,15 @@ public abstract class RowSteps {
     private Iterator<Object[]>              current = Collections.emptyIterator();
     /** The rows after those of {@link #current} that no worker took through the steps, {@code null} for none. */
     private Iterator<Object[]>              rest;
+    /** The rows of the next chunks. */
+    private int                             chunkRows = CHUNK;
+    /** How many of the next rows of the input are in memory already. */
+    private int                             inMemory;
     private boolean                         ended;
 
-    private MadeByWorkers(final Iterator<Object[]> input, final RowSteps steps, final Consumer<List<Runnable>> workers) {
+    private MadeByWorkers(final Iterator<Object[]> input, final int inMemory, final RowSteps steps, final Consumer<List<Runnable>> workers) {
       this.input = input;
+      this.inMemory = inMemory;
       this.steps = steps;
       this.workers = workers;
     }
@@ -294,16 +303,24 @@ public abstract class RowSteps {
       long bytes = 0;
       while (chunks.size() < CHUNKS && bytes < AHEAD_BYTES && input.hasNext()) {
         final Chunk chunk = new Chunk();
-        while (chunk.rows.size() < CHUNK && bytes < AHEAD_BYTES && input.hasNext()) {
+        final long most = bytes + AHEAD_BYTES / CHUNKS;
+        while (chunk.rows.size() < chunkRows && bytes < most && input.hasNext()) {
           final Object[] row = input.next();
-          bytes += BuildMemory.sizeOf(row);
+          if (inMemory > 0)
+            --inMemory;
+          else
+            bytes += BuildMemory.sizeOf(row);
           chunk.rows.add(row);
         }
         chunks.add(chunk);
       }
       // a few rows are sooner done here
-      if (chunks.size() > 1)
-        workers.accept(chunks.stream().<Runnable>map(chunk -> () -> chunk.make(steps)).toList());
+      if (chunks.size() < 2)
+        return;
+      workers.accept(chunks.stream().<Runnable>map(chunk -> () -> chunk.make(steps)).toList());
+      // rows that make many, or wide ones: the workers finish smaller chunks of them
+      final int done = chunks.stream().mapToInt(chunk -> chunk.done).sum() / chunks.size();
+      chunkRows = chunks.stream().allMatch(chunk -> chunk.done == chunk.rows.size()) ? Math.min(CHUNK, 2 * chunkRows) : Math.max(LEAST, done);
     }
 
     @Override

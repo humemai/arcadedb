@@ -49,8 +49,10 @@ class RowStepsOnWorkersTest {
     private final int           times;
     private final int           failing;
     private final boolean       pure;
-    private final AtomicInteger taken   = new AtomicInteger();
-    private final Set<Thread>   threads = ConcurrentHashMap.newKeySet();
+    private final AtomicInteger taken     = new AtomicInteger();
+    private final Thread        test      = Thread.currentThread();
+    private final AtomicInteger takenHere = new AtomicInteger();
+    private final Set<Thread>   threads   = ConcurrentHashMap.newKeySet();
 
     private Repeat(final int times, final int failing, final boolean pure, final RowSteps next) {
       super(next);
@@ -62,6 +64,8 @@ class RowStepsOnWorkersTest {
     @Override
     protected void make(final Object[] row, final Consumer<Object[]> out) {
       taken.incrementAndGet();
+      if (Thread.currentThread() == test)
+        takenHere.incrementAndGet();
       threads.add(Thread.currentThread());
       final int number = (Integer) row[0];
       // every third row is dropped
@@ -118,11 +122,15 @@ class RowStepsOnWorkersTest {
         for (final int times : new int[] { 1, 3, 40 }) {
           final Repeat steps = new Repeat(times, -1, true, RowSteps.where(new Even(), RowSteps.NONE));
           final AtomicInteger rounds = new AtomicInteger();
-          final List<List<Object>> many = read(RowSteps.over(input(size), steps, on(threads, rounds)));
+          final List<List<Object>> many = read(RowSteps.over(input(size), 0, steps, on(threads, rounds)));
           final String as = size + " rows, each " + times + " times";
           assertThat(many.equals(read(RowSteps.over(input(size), steps.again())))).as(as).isTrue();
           // a batch of one piece is left to this thread
-          assertThat(rounds).as(as).hasValue(size <= 512 ? 0 : size <= BATCH + 1 ? 1 : 4);
+          if (times < 40)
+            assertThat(rounds).as(as).hasValue(size <= 512 ? 0 : size <= BATCH + 1 ? 1 : 4);
+          else if (size > BATCH + 1)
+            // each worker finishes few rows of its first piece, so the next pieces are smaller, and the workers finish most of them
+            assertThat(steps.takenHere.get()).as(as).isLessThan(size / 2);
           assertThat(steps.taken).as(as).hasValue(size);
           assertThat(steps.threads.contains(Thread.currentThread())).as(as).isEqualTo(size > 0 && (size <= 512 || times == 40 || size == BATCH + 1));
         }
@@ -151,7 +159,7 @@ class RowStepsOnWorkersTest {
   void theWorkersStopWhenTheyMadeMany() {
     try (final ExecutorService threads = Executors.newFixedThreadPool(4)) {
       final Repeat steps = new Repeat(1_000, -1, true, RowSteps.NONE);
-      final Iterator<Object[]> rows = RowSteps.over(input(BATCH), steps, on(threads, new AtomicInteger()));
+      final Iterator<Object[]> rows = RowSteps.over(input(BATCH), 0, steps, on(threads, new AtomicInteger()));
       assertThat(rows.hasNext()).isTrue();
       // 2,048 rows for each of the 32 pieces, of which a row gives 1,000 or none
       assertThat(steps.taken.get()).isBetween(32 * 3, 32 * 5);
@@ -163,7 +171,7 @@ class RowStepsOnWorkersTest {
   void aRowThatMakesVeryManyIsLeftToTheStatementsThread() {
     try (final ExecutorService threads = Executors.newFixedThreadPool(4)) {
       final Repeat steps = new Repeat(5_000, -1, true, RowSteps.NONE);
-      final Iterator<Object[]> rows = RowSteps.over(input(1_100), steps, on(threads, new AtomicInteger()));
+      final Iterator<Object[]> rows = RowSteps.over(input(1_100), 0, steps, on(threads, new AtomicInteger()));
       final int[] next = { 1, 0 };
       long count = 0;
       for (; rows.hasNext(); count++) {
@@ -187,15 +195,22 @@ class RowStepsOnWorkersTest {
   void theRowsReadAheadAreLimitedByTheirBytes() {
     final String wide = "x".repeat(500_000);
     final AtomicInteger read = new AtomicInteger();
+    final AtomicInteger rounds = new AtomicInteger();
     try (final ExecutorService threads = Executors.newFixedThreadPool(4)) {
       final Iterator<Object[]> input = IntStream.range(0, 5_000).mapToObj(i -> {
         read.incrementAndGet();
         return new Object[] { i, wide };
       }).iterator();
-      final Iterator<Object[]> rows = RowSteps.over(input, new Repeat(1, -1, true, RowSteps.NONE), on(threads, new AtomicInteger()));
+      final Iterator<Object[]> rows = RowSteps.over(input, 1_000, new Repeat(1, -1, true, RowSteps.NONE), on(threads, rounds));
       assertThat(rows.hasNext()).isTrue();
-      assertThat(read.get()).isBetween(10, 20);
-      assertThat(read(rows)).hasSize(5_000 - 1_667 + 1);
+      // those in memory already are not counted
+      assertThat(read.get()).isBetween(1_010, 1_020);
+      for (int i = 0; i < 1_000; i++)
+        rows.next();
+      assertThat(read.get()).isBetween(1_500, 1_540);
+      assertThat(read(rows)).hasSize(5_000 - 1_667 + 1 - 1_000);
+      // a piece ends early when its rows are wide, so several threads have some of them
+      assertThat(rounds.get()).isGreaterThan(200);
     }
   }
 
@@ -204,7 +219,7 @@ class RowStepsOnWorkersTest {
     try (final ExecutorService threads = Executors.newFixedThreadPool(4)) {
       final int failing = BATCH + 1_000;
       assertThat(failing % 3).isNotZero();
-      final Iterator<Object[]> rows = RowSteps.over(input(3 * BATCH), new Repeat(2, failing, true, RowSteps.NONE), on(threads, new AtomicInteger()));
+      final Iterator<Object[]> rows = RowSteps.over(input(3 * BATCH), 0, new Repeat(2, failing, true, RowSteps.NONE), on(threads, new AtomicInteger()));
       final List<Integer> numbers = new ArrayList<>();
       assertThatThrownBy(() -> rows.forEachRemaining(row -> numbers.add((Integer) row[0]))).isInstanceOf(IllegalArgumentException.class)
           .hasMessage("row " + failing);
@@ -216,7 +231,7 @@ class RowStepsOnWorkersTest {
   @Test
   void stepsOfTheStatementsThreadStayThere() {
     final Repeat steps = new Repeat(1, -1, false, RowSteps.NONE);
-    final List<List<Object>> rows = read(RowSteps.over(input(2 * BATCH), steps, tasks -> {
+    final List<List<Object>> rows = read(RowSteps.over(input(2 * BATCH), 0, steps, tasks -> {
       throw new IllegalStateException("on other threads");
     }));
     assertThat(rows).hasSize(2 * BATCH - (2 * BATCH + 2) / 3 + 1);
