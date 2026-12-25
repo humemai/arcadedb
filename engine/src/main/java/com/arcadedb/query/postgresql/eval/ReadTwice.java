@@ -22,18 +22,27 @@ import com.arcadedb.query.postgresql.ast.Expression;
 
 import java.util.Locale;
 import java.util.Set;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 /** What an expression holds that a step must know before it reads the expression more often than PostgreSQL does. */
 public final class ReadTwice {
   /**
-   * The functions that PostgreSQL marks {@code VOLATILE} and that answer differently on each call or change something, whether the
-   * language has them or not. Those that only read what another call of the statement may change are in {@link #SESSION}.
+   * The volatile functions of PostgreSQL that change something: a sequence, a setting, an advisory lock, or the generator that
+   * {@code random()} draws from, whether the language has them or not.
    */
-  private static final Set<String> VOLATILE = Set.of("random", "setseed", "gen_random_uuid", "uuid_generate_v4", "uuidv4", "uuidv7",
-      "nextval", "setval", "set_config", "clock_timestamp", "timeofday", "pg_advisory_lock", "pg_advisory_lock_shared",
-      "pg_advisory_xact_lock", "pg_advisory_xact_lock_shared", "pg_try_advisory_lock", "pg_try_advisory_lock_shared",
-      "pg_try_advisory_xact_lock", "pg_try_advisory_xact_lock_shared", "pg_advisory_unlock", "pg_advisory_unlock_shared",
-      "pg_advisory_unlock_all");
+  private static final Set<String> CHANGING = Set.of("random", "setseed", "nextval", "setval", "set_config", "pg_advisory_lock",
+      "pg_advisory_lock_shared", "pg_advisory_xact_lock", "pg_advisory_xact_lock_shared", "pg_try_advisory_lock",
+      "pg_try_advisory_lock_shared", "pg_try_advisory_xact_lock", "pg_try_advisory_xact_lock_shared", "pg_advisory_unlock",
+      "pg_advisory_unlock_shared", "pg_advisory_unlock_all");
+
+  /**
+   * The functions that PostgreSQL marks {@code VOLATILE} and that answer differently on each call or change something. Those that
+   * only read what another call of the statement may change are in {@link #SESSION}.
+   */
+  private static final Set<String> VOLATILE = Stream.concat(CHANGING.stream(),
+          Stream.of("gen_random_uuid", "uuid_generate_v4", "uuidv4", "uuidv7", "clock_timestamp", "timeofday"))
+      .collect(Collectors.toUnmodifiableSet());
 
   /** The functions that read what {@code nextval}, {@code setval}, or {@code set_config} of the same statement may change. */
   private static final Set<String> SESSION = Set.of("currval", "lastval", "current_setting", "current_schema");
@@ -41,6 +50,11 @@ public final class ReadTwice {
   private static final Set<String> SEQUENCE_READS = Set.of("currval", "lastval");
 
   private ReadTwice() {
+  }
+
+  /** Whether a call of the function changes something; the name is taken as the compiler takes it, in any case. */
+  public static boolean changesSomething(final String function) {
+    return CHANGING.contains(function.toLowerCase(Locale.ROOT));
   }
 
   /** Whether the expression calls a volatile function, itself or in a part of it; the inside of a subquery is not looked at. */

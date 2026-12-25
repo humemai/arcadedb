@@ -909,9 +909,9 @@ public class PostgresNetworkExecutor extends Thread {
         // A write is not run by a Describe: PostgreSQL's runs nothing, so a client that then syncs or closes without an Execute
         // has written nothing (fork issue #651). The plan names the columns
         try {
-          // a Describe of the statement has named them already
-          if (!portal.columnsDescribed || portal.columns == null || portal.columns.isEmpty())
-            portal.columns = describeLanguageStatement(portal);
+          // named anew, whatever a Describe of the statement answered: the cursor of a FETCH or the columns of a table may be
+          // others by now
+          portal.columns = describeLanguageStatement(portal);
         } catch (final RuntimeException e) {
           setExtendedProtocolError();
           writeError(ERROR_SEVERITY.ERROR, clientMessage("Error on describing query: " + e.getMessage(), e), sqlStateFor(e));
@@ -1106,6 +1106,7 @@ public class PostgresNetworkExecutor extends Thread {
       return;
     // a copy: the portal keeps adjusting its own map, the statement's layout is a promise that must not move
     statement.columns = new LinkedHashMap<>(portal.columns);
+    statement.columnOrigins = portal.columnOrigins;
     statement.columnsDescribed = true;
   }
 
@@ -6652,16 +6653,16 @@ public class PostgresNetworkExecutor extends Thread {
   }
 
   /**
-   * Whether the portal is a statement of the {@code postgresql} language that changes something and that this node runs. A
-   * follower's write is run by its leader, whose answer says nothing about a RETURNING: its Describe runs it as before.
+   * Whether a Describe of the portal must not run it: a statement of the {@code postgresql} language that changes something. A
+   * {@code SELECT} can, by the functions it calls (fork issue #721). A follower's write is run by its leader, whose answer says
+   * nothing about a RETURNING: its Describe runs it as before.
    */
   private boolean isLanguageWrite(final PostgresPortal portal) {
-    if (!PostgresQueryLanguages.POSTGRESQL.equals(portal.language) || portal.catalogQuery || isHAFollower())
+    if (!PostgresQueryLanguages.POSTGRESQL.equals(portal.language) || portal.catalogQuery)
       return false;
     try {
-      // set_config is a SELECT that changes a setting of the session, so it is described from its plan as a write is
-      return portal.query.toLowerCase(Locale.ROOT).contains("set_config")
-          || !database.getQueryEngine(PostgresQueryLanguages.POSTGRESQL).analyze(portal.query).isIdempotent();
+      final PostgreSQLQueryEngine engine = (PostgreSQLQueryEngine) database.getQueryEngine(PostgresQueryLanguages.POSTGRESQL);
+      return engine.isDescribedWithoutRunning(portal.query, isHAFollower());
     } catch (final RuntimeException refused) {
       // the statement is refused, and answered, when it runs
       return false;

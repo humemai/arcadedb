@@ -44,6 +44,7 @@ import com.arcadedb.query.postgresql.ast.CreateViewStatement;
 import com.arcadedb.query.postgresql.ast.CreateTableStatement;
 import com.arcadedb.query.postgresql.ast.DeleteStatement;
 import com.arcadedb.query.postgresql.ast.DropStatement;
+import com.arcadedb.query.postgresql.ast.Expression;
 import com.arcadedb.query.postgresql.ast.MaintenanceStatement;
 import com.arcadedb.query.postgresql.ast.CloseStatement;
 import com.arcadedb.query.postgresql.ast.DiscardSequencesStatement;
@@ -57,6 +58,7 @@ import com.arcadedb.query.postgresql.ast.InsertStatement;
 import com.arcadedb.query.postgresql.ast.MergeStatement;
 import com.arcadedb.query.postgresql.ast.Name;
 import com.arcadedb.query.postgresql.ast.Statement;
+import com.arcadedb.query.postgresql.ast.TableReference;
 import com.arcadedb.query.postgresql.ast.TransactionStatement;
 import com.arcadedb.query.postgresql.ast.UpdateStatement;
 import com.arcadedb.query.postgresql.ast.SelectStatement;
@@ -74,6 +76,7 @@ import com.arcadedb.query.postgresql.catalog.EnumTypes;
 import com.arcadedb.query.postgresql.catalog.Views;
 import com.arcadedb.query.postgresql.eval.Parameters;
 import com.arcadedb.query.postgresql.eval.RegClass;
+import com.arcadedb.query.postgresql.eval.ReadTwice;
 import com.arcadedb.query.postgresql.eval.TemporaryFiles;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
@@ -107,6 +110,7 @@ import com.arcadedb.schema.Schema;
 import com.arcadedb.utility.CollectionUtils;
 import com.arcadedb.utility.RWLockContext;
 
+import java.lang.reflect.RecordComponent;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -259,6 +263,70 @@ public class PostgreSQLQueryEngine implements QueryEngine {
   }
 
   /**
+   * Whether a caller that only wants the columns of the statement has to take them from {@link #describeStatement}, which runs
+   * nothing, instead of running it: the statement is a write that this server runs, or it changes something although
+   * {@link #analyze} calls it a read, as it declares, moves, reads, or closes a cursor, is a maintenance command, or calls a function
+   * that changes something ({@code nextval}, {@code random}, an advisory lock). A follower's write is run by its leader, and only
+   * that run says whether it gives rows (fork issue #721).
+   */
+  public boolean isDescribedWithoutRunning(final String query, final boolean follower) {
+    final Statement statement = parse(query);
+    return analyze(statement).isIdempotent() ? changes(query, statement, new HashSet<>()) : !follower;
+  }
+
+  /**
+   * Whether the statement, or the query of a view that it reads, changes something. A view is looked up on every call, as it can be
+   * replaced while the statement that reads it stays.
+   */
+  private boolean changes(final String query, final Statement statement, final Set<String> viewsSeen) {
+    final StatementCache.Effects effects = statements.effects(query, statement, PostgreSQLQueryEngine::effectsOf);
+    if (effects.changes())
+      return true;
+    for (final String table : effects.tables()) {
+      final Views view = viewsSeen.add(table) ? Views.find(database, table) : null;
+      if (view != null && changes(view.query(), parse(view.query()), viewsSeen))
+        return true;
+    }
+    return false;
+  }
+
+  private static StatementCache.Effects effectsOf(final Statement statement) {
+    // an EXPLAIN only plans its statement, whatever that one calls
+    if (statement instanceof ExplainStatement || statement instanceof ExplainWriteStatement)
+      return new StatementCache.Effects(false, Set.of());
+    final Set<String> tables = new HashSet<>();
+    final boolean changes = callsChangingFunction(statement, tables) || statement instanceof DeclareStatement
+        || statement instanceof FetchStatement || statement instanceof CloseStatement
+        || statement instanceof DiscardSequencesStatement || statement instanceof MaintenanceStatement;
+    return new StatementCache.Effects(changes, tables);
+  }
+
+  /** Whether the tree calls a function that changes something; the names of the tables it reads are added on the way. */
+  private static boolean callsChangingFunction(final Object node, final Set<String> tables) {
+    if (node instanceof List<?> list) {
+      for (final Object element : list)
+        if (callsChangingFunction(element, tables))
+          return true;
+      return false;
+    }
+    if (!(node instanceof Record record))
+      return false;
+    if (node instanceof Expression.FunctionCall call
+        && ReadTwice.changesSomething(call.name().get(call.name().size() - 1).value()))
+      return true;
+    if (node instanceof TableReference.Table table)
+      tables.add(table.name().get(table.name().size() - 1).value());
+    for (final RecordComponent component : record.getClass().getRecordComponents())
+      try {
+        if (callsChangingFunction(component.getAccessor().invoke(record), tables))
+          return true;
+      } catch (final ReflectiveOperationException e) {
+        throw new IllegalStateException("cannot read " + component.getName() + " of " + record.getClass().getName(), e);
+      }
+    return false;
+  }
+
+  /**
    * A {@code SELECT} and an {@code EXPLAIN} are reads, {@code INSERT}, {@code UPDATE} and {@code DELETE} the writes of their
    * name, {@code BEGIN}, {@code COMMIT} and {@code ROLLBACK} transaction control. Everything else is refused: text that is not
    * PostgreSQL syntax with SQLSTATE {@code 42601}, and a statement outside the subset, which includes the empty statement, with
@@ -266,7 +334,11 @@ public class PostgreSQLQueryEngine implements QueryEngine {
    */
   @Override
   public AnalyzedQuery analyze(final String query) {
-    return switch (parse(query)) {
+    return analyze(parse(query));
+  }
+
+  private static AnalyzedQuery analyze(final Statement statement) {
+    return switch (statement) {
       case WriteStatement write -> analyzeWrite(write);
       case TruncateStatement ignored -> DELETE;
       case TransactionStatement ignored -> TRANSACTION;

@@ -22,6 +22,8 @@ import com.arcadedb.query.postgresql.ast.Statement;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Set;
+import java.util.function.Function;
 
 /**
  * The parsed statements of one database, by their text (fork issue #76). Parsing is a function of the text alone: the tree is made
@@ -37,7 +39,7 @@ final class StatementCache {
   static final int MAX_TEXT_LENGTH = 4096;
 
   private final int                      size;
-  private final Map<String, Statement>   entries;
+  private final Map<String, Kept>        entries;
   private long                           hits;
   private long                           misses;
 
@@ -45,7 +47,7 @@ final class StatementCache {
     this.size = Math.max(0, size);
     this.entries = new LinkedHashMap<>(16, 0.75f, true) {
       @Override
-      protected boolean removeEldestEntry(final Map.Entry<String, Statement> eldest) {
+      protected boolean removeEldestEntry(final Map.Entry<String, Kept> eldest) {
         return size() > StatementCache.this.size;
       }
     };
@@ -55,18 +57,29 @@ final class StatementCache {
   synchronized Statement get(final String text) {
     if (size == 0)
       return null;
-    final Statement statement = entries.get(text);
-    if (statement == null)
+    final Kept kept = entries.get(text);
+    if (kept == null) {
       ++misses;
-    else
-      ++hits;
-    return statement;
+      return null;
+    }
+    ++hits;
+    return kept.statement;
   }
 
   /** Keeps the tree of a text that was accepted, unless the cache is off or the text is too long. */
   synchronized void put(final String text, final Statement statement) {
     if (size > 0 && text.length() <= MAX_TEXT_LENGTH)
-      entries.put(text, statement);
+      entries.put(text, new Kept(statement));
+  }
+
+  /** What the tree of a text tells by itself, read once for a tree that is kept. */
+  synchronized Effects effects(final String text, final Statement statement, final Function<Statement, Effects> read) {
+    final Kept kept = entries.get(text);
+    if (kept == null || kept.statement != statement)
+      return read.apply(statement);
+    if (kept.effects == null)
+      kept.effects = read.apply(statement);
+    return kept.effects;
   }
 
   synchronized int count() {
@@ -79,5 +92,21 @@ final class StatementCache {
 
   synchronized long misses() {
     return misses;
+  }
+
+  /**
+   * @param changes whether running the statement itself changes something
+   * @param tables  the names it reads, the schema left out: each can be the name of a view
+   */
+  record Effects(boolean changes, Set<String> tables) {
+  }
+
+  private static final class Kept {
+    private final Statement statement;
+    private       Effects   effects;
+
+    private Kept(final Statement statement) {
+      this.statement = statement;
+    }
   }
 }
