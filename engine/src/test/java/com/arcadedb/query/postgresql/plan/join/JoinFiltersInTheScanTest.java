@@ -153,7 +153,7 @@ class JoinFiltersInTheScanTest extends TestHelper {
   @Test
   void aJoinThatRunsForEachRow() {
     assertThat(rows("SELECT o.id, (SELECT count(*) FROM i JOIN b ON b.id = i.b WHERE i.n = o.id) FROM b o WHERE o.id < 14 ORDER BY 1"))
-        .isEqualTo(rows("SELECT o.id, (SELECT count(*) FROM i JOIN b ON b.id = i.b WHERE random() >= 0 AND i.n = o.id) FROM b o WHERE o.id < 14 "
+        .isEqualTo(rows("SELECT o.id, (SELECT count(*) FROM i JOIN b ON b.id = i.b WHERE ((i.n = o.id) OR random() < 0)) FROM b o WHERE o.id < 14 "
             + "ORDER BY 1"));
   }
 }
