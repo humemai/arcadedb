@@ -49,6 +49,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.BiFunction;
+import java.util.function.UnaryOperator;
 import java.util.logging.Level;
 
 /**
@@ -149,11 +151,14 @@ public final class SequencePlan {
     // what the sequence was and what the statement made of it, both read while no nextval runs
     final Sequences.Named[] was = new Sequences.Named[1];
     final Sequences.Named[] made = new Sequences.Named[1];
-    Sequences.update(database, before.key(), current -> {
+    final UnaryOperator<Sequences.Named> change = current -> {
       was[0] = current;
       return made[0] = altered(current, statement);
-    });
+    };
     final boolean restarted = statement.rename() == null && statement.options().restart();
+    final Sequences.Restart restart = restarted ? Sequences.restartNamed(database, before.key(), change) : null;
+    if (!restarted)
+      Sequences.update(database, before.key(), change);
     final Name written = statement.name().get(statement.name().size() - 1);
     takeBack.add(() -> {
       // another session has dropped it: there is nothing to put back
@@ -161,12 +166,12 @@ public final class SequencePlan {
         return;
       // only a rename gives the name back, and only while it is free
       final boolean renamedBack = statement.rename() != null && isStillFree(written);
-      Sequences.update(database, before.key(), current -> {
+      final BiFunction<Sequences.Named, Boolean, Sequences.Named> undo = (current, latest) -> {
         final Sequences.Named old = was[0];
         // a value taken after the statement is never given again (fork issue #897): only an untouched counter goes back, or a
-        // restarted one that has given no value the old one has still to give
-        final boolean back = restarted && !current.isPast(old)
-            || current.last() == made[0].last() && current.called() == made[0].called();
+        // restarted one that has given no value the old one has still to give. A later restart stays (fork issue #935)
+        final boolean back = latest && (restarted && !current.isPast(old)
+            || current.last() == made[0].last() && current.called() == made[0].called());
         // each option goes back only while it is as the statement made it: what another session set since stays (fork issue #899)
         final Sequences.Named mine = made[0];
         final String type = restored(current.type(), mine.type(), old.type());
@@ -182,7 +187,11 @@ public final class SequencePlan {
             restored(current.increment(), mine.increment(), old.increment()), fit ? minimum : current.minimum(),
             fit ? maximum : current.maximum(), restored(current.cycle(), mine.cycle(), old.cycle()),
             back ? old.last() : current.last(), back ? old.called() : current.called());
-      });
+      };
+      if (restarted)
+        Sequences.undoRestart(database, before.key(), restart, undo);
+      else
+        Sequences.update(database, before.key(), current -> undo.apply(current, true));
     });
     return answer("ALTER SEQUENCE " + name);
   }
@@ -428,8 +437,9 @@ public final class SequencePlan {
       // ahead of the drop, so that the name is never free in between
       PostgreSQLQueryEngine.holdSequenceName(database, name);
       disown(found.key());
+      final String restartMark = Sequences.restartMark(database, found.key());
       Sequences.remove(database, found.key());
-      takeBack.add(() -> Sequences.put(database, found));
+      takeBack.add(() -> Sequences.putBack(database, found, restartMark));
       dropped.add(name);
     }
     return answer(dropped.isEmpty() ? "DROP SEQUENCE: no such sequence, nothing to do" : "DROP SEQUENCE " + String.join(", ", dropped));
