@@ -46,6 +46,8 @@ public class PostgresPortal {
   // of a prepared statement: whether it casts to regclass or regtype, null until asked
   public Boolean                   castsToObjectType;
   public boolean                   languageRowless      = false;
+  /** True for the answer of a query, which keeps its rows itself (fork issue #698): see {@link PostgresLanguageAnswer#isQuery()}. */
+  public boolean                   languageQuery        = false;
   public long                      languageAffected     = 0;
   public Statement                 sqlStatement;
   public List<Long>                parameterTypes;
@@ -195,7 +197,8 @@ public class PostgresPortal {
    * <p>
    * Only for a portal whose rows alone can name its columns - a wildcard, an expression, an undeclared property, a
    * language this server does not parse - since a document can carry a property no earlier row had. A portal whose
-   * columns are fixed before its first row is read is served from {@link #cursor} instead (issue #6659).
+   * columns are fixed before its first row is read is served from {@link #cursor} instead (issue #6659), and so is a query of the
+   * {@code postgresql} language, whose answer keeps its rows itself (fork issue #698).
    */
   public List<Result>              fullResultSet;
   /**

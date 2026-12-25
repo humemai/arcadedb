@@ -40,6 +40,7 @@ public final class RowStore implements AutoCloseable {
   private List<Object[]>       rows = new ArrayList<>();
   private RowFile              file;
   private long                 size;
+  private boolean              overMemory;
 
   /** @param files where to write, {@code null} for nowhere */
   public RowStore(final TemporaryFiles files, final BuildMemory memory) {
@@ -73,12 +74,14 @@ public final class RowStore implements AutoCloseable {
       }
       if (files == null || !files.enabled() || !writeHeld()) {
         memory.refuse();
+        overMemory = true;
         rows.add(row);
         return;
       }
     }
     if (!file.write(row)) {
       memory.refuse();
+      overMemory = true;
       rows = new ArrayList<>();
       file.read().forEachRemaining(rows::add);
       file = null;
@@ -109,6 +112,11 @@ public final class RowStore implements AutoCloseable {
   /** The number of rows. */
   public long size() {
     return size;
+  }
+
+  /** Whether the rows are over the cap of the memory and in memory all the same, as no file could keep them. */
+  public boolean overMemory() {
+    return overMemory;
   }
 
   /** The end of the statement leaves the file open: from now on only {@link #close()} closes it. */

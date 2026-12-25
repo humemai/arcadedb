@@ -995,7 +995,7 @@ public class PostgresNetworkExecutor extends Thread {
               if (ownTransaction)
                 runPortalAsItsOwnTransaction(portal, true);
               else
-                portal.fullResultSet = browseAndCacheBoundedResultSet(runPortalQuery(portal));
+                runPortalForItsRows(portal);
               portal.executed = true;
               if (!isRowless(portal))
                 resolvePortalColumns(portal, true);
@@ -1183,6 +1183,7 @@ public class PostgresNetworkExecutor extends Thread {
         return engineAnswer;
       portal.languageColumns = languageAnswer.languageColumns();
       portal.languageRowless = languageAnswer.rowless();
+      portal.languageQuery = languageAnswer.isQuery();
       portal.languageAffected = languageAnswer.affected();
       return languageAnswer.rows();
     }
@@ -1543,7 +1544,7 @@ public class PostgresNetworkExecutor extends Thread {
               if (ownTransaction)
                 runPortalAsItsOwnTransaction(portal, false);
               else
-                portal.fullResultSet = browseAndCacheBoundedResultSet(runPortalQuery(portal));
+                runPortalForItsRows(portal);
               portal.executed = true;
               profile.addEngineNanos(System.nanoTime() - engineStart);
               // Execute never answers with a RowDescription (issue #8244): PostgreSQL's protocol reserves it for
@@ -2098,7 +2099,15 @@ public class PostgresNetworkExecutor extends Thread {
           }
         }
       }
-      final List<Result> cachedResultSet = browseAndCacheBoundedResultSet(resultSet);
+      // What this message wrote is committed below. Its rows are read before that, so that nothing after the commit can fail it
+      final boolean commitsWrites = !explicitTransactionStarted && (multiStatementQuery
+          || database.isTransactionActive() && ((DatabaseInternal) database).getTransaction().hasChanges());
+      // The answer of any other query of the postgresql language is complete and keeps its rows itself (fork issue #698): they are
+      // read as they are sent, unless a transaction of its own has read them
+      final boolean storedAnswer = languageAnswer != null && languageAnswer.isQuery() && resultSet == languageAnswer.rows()
+          && !commitsWrites;
+      final List<Result> cachedResultSet = storedAnswer ? Collections.emptyList() : browseAndCacheBoundedResultSet(resultSet);
+      long rowCount = cachedResultSet.size();
       // Committed before anything is written back, so a commit that fails is answered with an ErrorResponse rather
       // than after a RowDescription and a CommandComplete that already told the client the statement succeeded
       commitSimpleQueryTransaction();
@@ -2116,7 +2125,7 @@ public class PostgresNetworkExecutor extends Thread {
           applyDeclaredColumns(parsedStatement, cachedResultSet, columns);
         if (systemQuery == null && upperCaseText.startsWith("SHOW "))
           columns = textColumns(columns);
-        if (columns.isEmpty() && cachedResultSet.isEmpty()) {
+        if (languageAnswer == null && columns.isEmpty() && cachedResultSet.isEmpty()) {
           final Map<String, PostgresType> schemaColumns = resolveEmptyResultSchemaColumns(query.query, query.language, NO_PARAMETERS,
               parsedStatement);
           if (schemaColumns != null)
@@ -2125,20 +2134,25 @@ public class PostgresNetworkExecutor extends Thread {
         // THE SLOT GOES BACK ONCE THE COLUMNS ARE RESOLVED - THEIR PROBE MAY REPLAY THE QUERY - AND BEFORE ANY ROW IS WRITTEN
         if (admission != null)
           admission.close();
-        if (statement != null)
+        // but the rows of a stored answer are read from its file while they are sent, for as long as the client takes: a cancel stops that
+        if (statement != null && !storedAnswer)
           statement.close();
         writeRowDescription(columns, null, languageAnswer != null ? languageAnswer.wireOrigins() : null);
-        writeDataRows(cachedResultSet, columns, null, query.language);
+        if (storedAnswer)
+          rowCount = writeDataRows(languageAnswer.rows(), 0, columns, null, query.language,
+              statement != null ? statement.entry : null);
+        else
+          writeDataRows(cachedResultSet, columns, null, query.language);
       }
       // query.query is the language-prefix-stripped text (the tag matches bare "BEGIN"/"COMMIT"/... against it); the raw
       // queryText still carries a "{sql}" prefix when the client sends one, which the tag doesn't recognise and answers
       // with an empty command tag instead of e.g. "BEGIN". A statement the engine ran is tagged from what it parsed, not its
       // text (issue #11313); one answered with a canonical tag (transaction control, SET, a session command) keeps that tag
       if (languageAnswer != null && !answersNoRows)
-        writeCommandCompleteTag(PostgresLanguageAnswer.commandTag(query.query, rowlessWrite ? languageAnswer.affected() : cachedResultSet.size()));
+        writeCommandCompleteTag(PostgresLanguageAnswer.commandTag(query.query, rowlessWrite ? languageAnswer.affected() : rowCount));
       else
         writeCommandComplete(answersNoRows ? null : parsedStatement, commandTag,
-            rowlessWrite ? affectedRecords(parsedStatement, cachedResultSet) : cachedResultSet.size());
+            rowlessWrite ? affectedRecords(parsedStatement, cachedResultSet) : rowCount);
       profile.addSerializationNanos(System.nanoTime() - serStart);
       return true;
 
@@ -2152,6 +2166,8 @@ public class PostgresNetworkExecutor extends Thread {
     } catch (final Exception e) {
       failSimpleQuery(clientMessage("Error on executing query: " + e.getMessage(), e), sqlStateFor(e));
     } finally {
+      if (languageAnswer != null)
+        languageAnswer.rows().close();
       if (admission != null)
         admission.close();
       if (statement != null)
@@ -2319,7 +2335,9 @@ public class PostgresNetworkExecutor extends Thread {
    * than {@link GlobalConfiguration#POSTGRES_QUERY_MAX_ROWS} - and stopping the scan as soon as that is known,
    * rather than paying to read the rest of an oversized source just to reject it.
    * <p>
-   * Every wire path that answers a statement goes through here: the simple-query ('Q') path, and the two
+   * Every wire path that answers a statement goes through here, except one that sends rows as it reads them - a portal with a live
+   * cursor (issue #6659), a COPY whose columns the schema names, and a query of the postgresql language, whose answer names its
+   * columns and keeps its rows itself (fork issue #698): the simple-query ('Q') path, and the two
    * extended-protocol sites that materialize a portal (Describe('P') and the first Execute of a portal that was
    * never Described - issue #6458). The whole result has to be held in memory before the first row is sent on
    * either protocol: determining the row description (the union of columns and their types across
@@ -3839,16 +3857,39 @@ public class PostgresNetworkExecutor extends Thread {
     if (resultSet.isEmpty())
       return;
 
-    final Binary bufferData = new Binary();
-    final Binary bufferValues = new Binary();
-
-    final PostgresObjectIds objectIds = objectIds();
-    for (final Result row : resultSet)
-      writeDataRow(row, columns, resultFormats, language, objectIds, bufferData, bufferValues);
+    writeDataRows(resultSet.iterator(), 0, columns, resultFormats, language, null);
 
     if (DEBUG)
       LogManager.instance().log(this, Level.INFO, "PSQL:-> %d row(s) data written (thread=%s)", resultSet.size(),
           Thread.currentThread().threadId());
+  }
+
+  /**
+   * Writes the next {@code limit} rows, or every row left for 0, as they are taken from {@code rows}: none is held.
+   *
+   * @param statement the statement whose termination stops the rows, {@code null} for none. The engine checks a termination where
+   *                  it does work, and rows past a blocking step (an ORDER BY sorts on the first fetch) are only handed out:
+   *                  checked here too, so a cancel or a termination - one that came while the client was between two fetches
+   *                  included - stops the rows as well as the work
+   *
+   * @return the number of rows written
+   */
+  private long writeDataRows(final Iterator<Result> rows, final int limit, final Map<String, PostgresType> columns,
+      final List<Integer> resultFormats, final String language, final RunningQuery statement) throws IOException {
+    final Binary bufferData = new Binary();
+    final Binary bufferValues = new Binary();
+    final PostgresObjectIds objectIds = objectIds();
+    long sent = 0;
+    while ((limit <= 0 || sent < limit) && rows.hasNext()) {
+      if (statement != null)
+        statement.checkNotTerminated("the fetch");
+      final Result row = rows.next();
+      if (row == null)
+        continue;
+      writeDataRow(row, columns, resultFormats, language, objectIds, bufferData, bufferValues);
+      ++sent;
+    }
+    return sent;
   }
 
   /**
@@ -7754,10 +7795,7 @@ public class PostgresNetworkExecutor extends Thread {
    * thread serves the connection's other statements without carrying it. The caller holds the admission slot.
    */
   private void openPortalCursor(final PostgresPortal portal, final Map<String, PostgresType> columns) {
-    final RunningQuery statement = server.getRunningQueries()
-        .open(database != null ? database.getName() : databaseName, userName, "postgres", null, null,
-            RunningQuery.Client.of(String.valueOf(processId), clientSocketAddress()));
-    statement.setStatement(portal.language, portal.query);
+    final RunningQuery statement = openCursorStatement(portal);
     final RunningQuery previous = runningStatement;
     boolean opened = false;
     try (final RunningQuery.Binding ignored = statement.bind()) {
@@ -7775,6 +7813,30 @@ public class PostgresNetworkExecutor extends Thread {
     portal.executed = true;
   }
 
+  /** The registry entry of a portal that is served from a cursor. */
+  private RunningQuery openCursorStatement(final PostgresPortal portal) {
+    final RunningQuery statement = server.getRunningQueries()
+        .open(database != null ? database.getName() : databaseName, userName, "postgres", null, null,
+            RunningQuery.Client.of(String.valueOf(processId), clientSocketAddress()));
+    statement.setStatement(portal.language, portal.query);
+    return statement;
+  }
+
+  /**
+   * Runs a portal's statement to its end, before a row of it is sent. The answer of a query of the postgresql language names its
+   * columns and keeps its rows itself (fork issue #698), so the portal is served from it as from a live cursor; the rows of every
+   * other answer are read into a list.
+   */
+  private void runPortalForItsRows(final PostgresPortal portal) {
+    final ResultSet rows = runPortalQuery(portal);
+    if (portal.languageColumns != null && portal.languageQuery && !portal.promisedNoData()) {
+      portal.cursor = rows;
+      portal.cursorStatement = openCursorStatement(portal);
+      portal.streamed = true;
+    } else
+      portal.fullResultSet = browseAndCacheBoundedResultSet(rows);
+  }
+
   /**
    * Answers an Execute of a portal served from its live cursor (issue #6659): writes the next {@code limit} rows, or every
    * row left for 0, as they are pulled, then PortalSuspended while rows remain, or CommandComplete once the cursor is
@@ -7786,37 +7848,27 @@ public class PostgresNetworkExecutor extends Thread {
    * leaves idle holds no admission slot, and a cancel reaches a fetch as it reaches any statement. The command timeout is
    * the statement's own, taken once when it starts, as {@code arcadedb.command.timeout} documents: it keeps running while
    * the client waits between two fetches, where PostgreSQL's {@code statement_timeout} restarts with each Execute.
+   * <p>
+   * The answer of a query of the postgresql language was complete before its first row (see {@link #runPortalForItsRows}): a
+   * fetch from it runs nothing in the engine, and needs no admission.
    */
   private void executeFromCursor(final PostgresPortal portal, final int limit, final QueryProfile profile) throws IOException {
     final ResultSet cursor = portal.cursor;
     if (cursor == null) {
       // Drained by an earlier Execute: no row is sent twice, exactly as for a drained materialized portal
-      writeCommandComplete(portal.sqlStatement, portal.query, 0);
+      writePortalCommandComplete(portal, 0);
       return;
     }
 
     final long serStart = System.nanoTime();
     final RunningQuery statement = portal.cursorStatement;
     final RunningQuery previous = runningStatement;
-    int sent = 0;
+    final long sent;
     final boolean more;
-    try (final QueryAdmissionGate.Ticket ignored = QueryAdmissionGate.getInstance().admit();
+    try (final QueryAdmissionGate.Ticket ignored = portal.languageColumns != null ? null : QueryAdmissionGate.getInstance().admit();
         final RunningQuery.Binding ignoredBinding = statement.bind()) {
       runningStatement = statement;
-      final Binary bufferData = new Binary();
-      final Binary bufferValues = new Binary();
-      final PostgresObjectIds objectIds = objectIds();
-      while ((limit <= 0 || sent < limit) && cursor.hasNext()) {
-        // The engine checks a termination where it does work, and a cursor past a blocking step (an ORDER BY sorts on the
-        // first fetch) only hands out rows it already holds: checked here too, so a cancel or a termination - one that
-        // came while the client was between two fetches included - stops the rows as well as the work
-        statement.checkNotTerminated("the fetch");
-        final Result row = cursor.next();
-        if (row == null)
-          continue;
-        writeDataRow(row, portal.columns, portal.resultFormats, portal.language, objectIds, bufferData, bufferValues);
-        ++sent;
-      }
+      sent = writeDataRows(cursor, limit, portal.columns, portal.resultFormats, portal.language, statement);
       more = cursor.hasNext();
     } catch (final RuntimeException | IOException e) {
       // The rows already written stand, the ErrorResponse follows them, and the portal has nothing more to give
@@ -7831,7 +7883,7 @@ public class PostgresNetworkExecutor extends Thread {
       portalSuspendedResponse();
     else {
       closePortalCursor(portal);
-      writeCommandComplete(portal.sqlStatement, portal.query, portal.cursorRows);
+      writePortalCommandComplete(portal, portal.cursorRows);
     }
     profile.addSerializationNanos(System.nanoTime() - serStart);
   }
