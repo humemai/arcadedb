@@ -16,9 +16,8 @@
  * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
  * SPDX-License-Identifier: Apache-2.0
  */
-package com.arcadedb.query.postgresql;
+package com.arcadedb.postgres;
 
-import com.arcadedb.postgres.PostgresType;
 import com.arcadedb.query.postgresql.catalog.ColumnType;
 import com.arcadedb.schema.Type;
 import org.junit.jupiter.api.Test;
