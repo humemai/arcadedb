@@ -55,6 +55,7 @@ import com.arcadedb.query.postgresql.eval.Casts;
 import com.arcadedb.query.postgresql.eval.Evaluable;
 import com.arcadedb.query.postgresql.eval.ExpressionCompiler;
 import com.arcadedb.query.postgresql.eval.Parameters;
+import com.arcadedb.query.postgresql.eval.Format;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.postgresql.eval.RegClass;
@@ -368,7 +369,7 @@ public final class AlterTablePlan {
           // type drops its own, also where the column is NOT NULL now (fork issue #894). DROP has nothing to change here
           if (set.notNull())
             throw refused("ALTER COLUMN SET NOT NULL of an inherited column, a NOT NULL of this table alone,", statement.position(),
-                "For this table alone, ADD CHECK (" + set.column().value() + " IS NOT NULL) to it; for every table under it, set"
+                "For this table alone, ADD CHECK (" + Format.quoteIdent(set.column().value()) + " IS NOT NULL) to it; for every table under it, set"
                     + " NOT NULL on the table that declares the column");
           break;
         }

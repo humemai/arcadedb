@@ -148,6 +148,15 @@ class AlterTableInheritedColumnTest extends TestHelper {
     assertThat(PostgreSQLErrors.sqlState(failure("INSERT INTO c (w) VALUES (1)"))).isEqualTo("23514");
   }
 
+  /** The statement that the hint names has to read back as the column it is for. */
+  @Test
+  void theHintOfTheRefusalQuotesTheName() {
+    link("\"Order Id\" int NOT NULL", "w int");
+
+    assertThat(PostgreSQLErrors.hint(failure("ALTER TABLE c ALTER COLUMN \"Order Id\" SET NOT NULL")))
+        .contains("ADD CHECK (\"Order Id\" IS NOT NULL)");
+  }
+
   @Test
   void theNotNullOfAGrandparentKeepsItsName() {
     run("CREATE TABLE g (k int CONSTRAINT nn NOT NULL)");
