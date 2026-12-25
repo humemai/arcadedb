@@ -180,8 +180,8 @@ final class JoinOrder {
       final Input next = inputs.get(best);
       final int referred = keys.referred(best, joined);
       if (keys.unique(best, joined))
-        // one record for each row, by the edge or by an index
-        read = plus(read, walking ? rows : Math.min(rows, next.read()));
+        // one record for each row, by the edge or by an index, but an input with a lookup of its own is read by that
+        read = plus(read, walking || next.read() == next.fullRows() ? Math.min(rows, next.fullRows()) : next.read());
       else if (walking && referred >= 0) {
         // all edges of the vertices, before the conditions on them
         read = plus(read, matches(rows, next.fullRows(), inputs.get(referred).fullRows()));

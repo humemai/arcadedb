@@ -781,6 +781,8 @@ public final class JoinPlanner {
       if (term.mentionsAny() && term.within(relations))
         terms.add(term);
     int[] order = null;
+    // a walk goes on from the left input only, so ( ) around later tables would end it, although the order is the one written
+    boolean leftDeep = true;
     if (movable(inputs, on) && bindAsWritten(on, scope(top))) {
       // a join of two tables chooses the table to build by itself, but it walks from its left input only
       final boolean edges = traversalRule && inputs.stream()
@@ -790,15 +792,21 @@ public final class JoinPlanner {
         final BitSet starts = edges ? walkStarts(top, inputs, reaches, terms) : new BitSet();
         if (inputs.size() >= 3 || !starts.isEmpty())
           order = chooseOrder(top, inputs, reaches, terms, starts);
+        leftDeep = starts.isEmpty() || isLeftDeep(top);
       }
     }
-    if (order == null || JoinOrder.identity(order)) {
+    if (order == null || leftDeep && JoinOrder.identity(order)) {
       if (same)
         return top;
       final Iterator<Node> next = changed.iterator();
       return replaceInputs(top, next);
     }
     return leftDeep(changed, order, on);
+  }
+
+  private static boolean isLeftDeep(final Node node) {
+    return !(node instanceof JoinNode join && isRun(join))
+        || !(join.right instanceof JoinNode right && isRun(right)) && isLeftDeep(join.left);
   }
 
   private static Node replaceInputs(final Node node, final Iterator<Node> inputs) {
@@ -940,8 +948,11 @@ public final class JoinPlanner {
       if (sized[i] == null) {
         final Node input = inputs.get(i);
         final long full = rowsOf(input);
-        sized[i] = new JoinOrder.Input(input.relations(), input instanceof Leaf leaf && leaf.table != null
-            ? kept(full, share(leaf, ownTerms(input, terms), readsLarge && !startsSmall)) : Math.max(1L, full / 4), full);
+        final long rows = input instanceof Leaf leaf && leaf.table != null
+            ? kept(full, share(leaf, ownTerms(input, terms), readsLarge && !startsSmall)) : Math.max(1L, full / 4);
+        // a lookup that finds too many rows to count them
+        final long read = reaches.get(i).lookup() ? Math.min(full, Math.max(MAX_COUNTED_ROWS, rows)) : full;
+        sized[i] = new JoinOrder.Input(input.relations(), rows, full, false, read);
       }
     final List<JoinOrder.Input> sizes = List.of(sized);
     final List<Set<String>> links = new ArrayList<>();

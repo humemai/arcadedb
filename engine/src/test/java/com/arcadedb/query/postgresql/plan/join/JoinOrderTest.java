@@ -123,6 +123,35 @@ class JoinOrderTest {
   }
 
   @Test
+  void anInputWithALookupIsReadByItAlsoAfterAWalk() {
+    // the walk from v comes to 5 rows, but the lookup of c finds 90, as it does when c starts, and then the 5 edges need no walk
+    final List<JoinOrder.Input> inputs = List.of(new JoinOrder.Input(Set.of("v"), 1, 1, true), input("e", 5),
+        new JoinOrder.Input(Set.of("c"), 90, 1_000, true));
+    final JoinOrder.Keys keys = new JoinOrder.Keys() {
+      @Override
+      public boolean unique(final int input, final Set<String> joined) {
+        return input != 1;
+      }
+
+      @Override
+      public int referred(final int input, final Set<String> joined) {
+        return input == 1 && joined.contains("v") ? 0 : -1;
+      }
+
+      @Override
+      public boolean startsWalk(final int input) {
+        return input == 0;
+      }
+
+      @Override
+      public boolean walks(final int input, final Set<String> joined) {
+        return input == 1 && joined.contains("v");
+      }
+    };
+    assertThat(names(inputs, JoinOrder.order(inputs, List.of(Set.of("v", "e"), Set.of("e", "c")), keys))).containsExactly("c", "e", "v");
+  }
+
+  @Test
   void twoTablesThatReferToTheSameRowsMultiply() {
     // 5 of 100 rows of d leave 300 rows of f and 100 of g, but each of these has 60 partners in f
     assertThat(JoinOrder.matches(5, 6000, 100)).isEqualTo(300);

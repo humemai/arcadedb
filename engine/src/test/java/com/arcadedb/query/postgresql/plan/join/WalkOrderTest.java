@@ -125,6 +125,14 @@ class WalkOrderTest extends TestHelper {
       assertReads("SELECT b.id FROM " + from + " WHERE f.source_id = a.id AND b.id = f.target_id AND a.id = 55", "56", 10);
   }
 
+  /** The tables are written in the order of the walk, but the join of the last two is the right input of the first join. */
+  @Test
+  void parenthesesDoNotEndTheWalk() {
+    graph(" LIGHTWEIGHT");
+    assertReads("SELECT sum(c.num) FROM people v JOIN (knows e JOIN cities c ON e.target_id = c.rid) ON e.source_id = v.rid WHERE v.num = 55",
+        "5", 6);
+  }
+
   /** From the end that is written last, against the direction of the edges: 40 people know the city. */
   @Test
   void aWalkStartsAtTheNamedVertexOfTheOtherEnd() {
