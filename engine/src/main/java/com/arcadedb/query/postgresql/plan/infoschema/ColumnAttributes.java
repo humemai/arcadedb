@@ -57,7 +57,7 @@ record ColumnAttributes(String dataType, String udtName, Integer characterOctetL
     return new ColumnAttributes(bare.dataType, bare.udtName, null, modifier.size(), 10, modifier.scale() & 0x7ff, null);
   }
 
-  /** {@code character_maximum_length} of a column of a table: only a {@code varchar(n)} has one. */
+  /** {@code character_maximum_length} of a column of a table: only a {@code varchar(n)} and a {@code char(n)} have one. */
   static Integer characterMaximumLength(final Column column) {
     final TypeModifier modifier = column.modifier();
     return modifier == null || modifier.isNumeric() ? null : modifier.size();
@@ -80,6 +80,7 @@ record ColumnAttributes(String dataType, String udtName, Integer characterOctetL
       case TIMESTAMP -> new ColumnAttributes("timestamp without time zone", "timestamp", null, null, null, null, 6);
       case TIMESTAMPTZ -> new ColumnAttributes("timestamp with time zone", "timestamptz", null, null, null, null, 6);
       case VARCHAR -> new ColumnAttributes("character varying", "varchar", UNBOUNDED_OCTETS, null, null, null, null);
+      case BPCHAR -> new ColumnAttributes("character", "bpchar", UNBOUNDED_OCTETS, null, null, null, null);
       case TEXT -> new ColumnAttributes("text", "text", UNBOUNDED_OCTETS, null, null, null, null);
       case JSONPATH -> new ColumnAttributes("jsonpath", "jsonpath", null, null, null, null, null);
       case UUID -> new ColumnAttributes("uuid", "uuid", null, null, null, null, null);

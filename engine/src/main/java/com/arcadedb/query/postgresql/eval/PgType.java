@@ -43,6 +43,7 @@ import java.util.Locale;
  * <tr><td>{@code numeric}</td><td>{@link BigDecimal}, finite only (no {@code NaN})</td></tr>
  * <tr><td>{@code float4}, {@code float8}</td><td>{@link Float}, {@link Double}</td></tr>
  * <tr><td>{@code text}, {@code varchar}</td><td>{@link String}</td></tr>
+ * <tr><td>{@code character(n)}</td><td>{@link PaddedText}</td></tr>
  * <tr><td>{@code uuid}</td><td>{@link String}: the 36 characters in lower case, whose order is the order of the bytes</td></tr>
  * <tr><td>{@code date}</td><td>{@link LocalDate}</td></tr>
  * <tr><td>{@code time}</td><td>{@link java.time.LocalTime}, to the microsecond; {@code 24:00:00} is not held</td></tr>
@@ -69,7 +70,9 @@ public enum PgType {
   /** A value of an enum type (fork issue #492), an {@link EnumValue}: the name of the type is the type name of the expression. */
   ENUM("enum"),
   /** {@code time without time zone} (fork issue #481): a {@link java.time.LocalTime}, kept as text in a column. */
-  TIME("time");
+  TIME("time"),
+  /** {@code character(n)} (fork issue #872): a {@link PaddedText}, whose spaces at the end mean nothing to its operators. */
+  BPCHAR("bpchar");
 
   private final String typeName;
 
@@ -95,6 +98,7 @@ public enum PgType {
       case TIMESTAMP -> "timestamp without time zone";
       case TIMESTAMPTZ -> "timestamp with time zone";
       case VARCHAR -> "character varying";
+      case BPCHAR -> "character";
       case ARRAY -> "anyarray";
       default -> typeName;
     };
@@ -113,8 +117,33 @@ public enum PgType {
     return isInteger() || this == NUMERIC || isFloat();
   }
 
+  /** The types whose values are a {@link String} as it is written: not {@link #BPCHAR}, see {@link #isText()}. */
   public boolean isString() {
     return this == TEXT || this == VARCHAR;
+  }
+
+  /** The string category of PostgreSQL: every {@link #isString() string} type and {@code character(n)}. */
+  public boolean isText() {
+    return isString() || this == BPCHAR;
+  }
+
+  /**
+   * The type that two different types of the {@link #isText() string category} are compared in, as PostgreSQL picks the operator:
+   * {@code character(n)} beside {@code varchar} stays one, and beside {@code text} it is a {@code text}.
+   */
+  public static PgType commonText(final PgType left, final PgType right) {
+    return left == BPCHAR && right != TEXT || right == BPCHAR && left != TEXT ? BPCHAR : TEXT;
+  }
+
+  /**
+   * Whether an index on a column of the type {@code column} finds the rows that equal a key of the type {@code key}, both of the
+   * string category. A record keeps a {@code character(n)} without the spaces at its end, and a {@code varchar} with them, so an
+   * index of the second cannot find what the first ignores.
+   */
+  public static boolean sameTextKeys(final PgType column, final PgType key) {
+    if (column == BPCHAR || key == BPCHAR)
+      return column == key || column == TEXT || key == TEXT;
+    return column.isString() && key.isString();
   }
 
   public boolean isDateTime() {
@@ -145,6 +174,7 @@ public enum PgType {
       case TIMESTAMP -> TIMESTAMP;
       case TIMESTAMPTZ -> TIMESTAMPTZ;
       case VARCHAR -> VARCHAR;
+      case BPCHAR -> BPCHAR;
       case TEXT -> TEXT;
       case UUID -> UUID;
       case BYTEA -> BYTEA;
@@ -190,6 +220,8 @@ public enum PgType {
       return FLOAT8;
     if (value instanceof CharSequence || value instanceof Character)
       return TEXT;
+    if (value instanceof PaddedText)
+      return BPCHAR;
     if (value instanceof java.util.UUID)
       return UUID;
     if (value instanceof float[])
@@ -233,6 +265,7 @@ public enum PgType {
       case "float8" -> FLOAT8;
       case "text" -> TEXT;
       case "varchar" -> VARCHAR;
+      case "bpchar" -> BPCHAR;
       case "date" -> DATE;
       case "time" -> TIME;
       case "timestamp" -> TIMESTAMP;

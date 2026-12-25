@@ -25,6 +25,7 @@ import com.arcadedb.query.postgresql.eval.EnumValue;
 import com.arcadedb.query.postgresql.eval.Json;
 import com.arcadedb.query.postgresql.eval.Jsonb;
 import com.arcadedb.query.postgresql.eval.JsonbText;
+import com.arcadedb.query.postgresql.eval.PaddedText;
 import com.arcadedb.query.postgresql.eval.PgInterval;
 import com.arcadedb.query.postgresql.eval.TemporaryFiles;
 import com.arcadedb.serializer.json.JSONObject;
@@ -96,6 +97,7 @@ public final class RowFile implements AutoCloseable {
   private static final byte JSON_NULL       = 35;
   private static final byte SHORT_LIST      = 36;
   private static final byte SMALL_DECIMAL   = 37;
+  private static final byte PADDED_TEXT     = 38;
 
   /** The most digits of a number that always fit in a {@code long}. */
   private static final int LONG_DIGITS = 18;
@@ -244,7 +246,7 @@ public final class RowFile implements AutoCloseable {
     final Class<?> type = value.getClass();
     if (type == Boolean.class || type == Short.class || type == Integer.class || type == Long.class || type == Float.class
         || type == Double.class || type == BigDecimal.class || type == LocalDate.class || type == LocalTime.class
-        || type == LocalDateTime.class || type == OffsetDateTime.class || type == PgInterval.class || type == EnumValue.class
+        || type == LocalDateTime.class || type == OffsetDateTime.class || type == PgInterval.class || type == EnumValue.class || type == PaddedText.class
         || type == byte[].class || type == float[].class || type == double[].class || type == short[].class || type == int[].class
         || type == long[].class || type == RID.class || type == DatabaseRID.class || type == Json.Value.class
         || type == JsonbText.class || type == String[].class)
@@ -334,6 +336,11 @@ public final class RowFile implements AutoCloseable {
       writeString(label.type());
       writeString(label.label());
       out.writeInt(label.position());
+    }
+    case PaddedText padded -> {
+      out.writeByte(PADDED_TEXT);
+      writeString(padded.text());
+      out.writeInt(padded.size());
     }
     case byte[] bytes -> {
       out.writeByte(BYTES);
@@ -500,6 +507,8 @@ public final class RowFile implements AutoCloseable {
       return new PgInterval(in.readInt(), in.readInt(), in.readLong());
     case ENUM:
       return new EnumValue((String) readValue(in), (String) readValue(in), in.readInt());
+    case PADDED_TEXT:
+      return new PaddedText((String) readValue(in), in.readInt());
     case BYTES:
       return readBytes(in);
     case FLOATS: {

@@ -25,33 +25,43 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 
 /**
- * The length of a {@code varchar(n)} column, or the precision and scale of a {@code numeric(p,s)} column (fork issue #226).
+ * The length of a {@code varchar(n)} or {@code char(n)} column, or the precision and scale of a {@code numeric(p,s)} column (fork
+ * issues #226 and #872).
  * {@code CREATE TABLE} of the {@code postgresql} language keeps it in the custom value {@value #CUSTOM_KEY} of the property,
- * {@code n} on a {@code STRING} property and {@code p,s} on a {@code DECIMAL} one, and the engine applies it to every record that
+ * {@code n} or {@code char(n)} on a {@code STRING} property and {@code p,s} on a {@code DECIMAL} one, and the engine applies it to every record that
  * any language creates or updates, as PostgreSQL's assignment casts do (see {@link #assign}). Records that exist when the custom
  * value is set are not changed or checked until they are written again. {@code ALTER PROPERTY t.c CUSTOM arcadedb_typeModifier
  * = null} of the {@code sql} language removes the limit.
  *
  * @param size  the length of a string in characters, or the precision of a number
  * @param scale the scale of a number, {@code null} for the length of a string
+ * @param blank whether the string is a {@code char(n)}, whose spaces at the end mean nothing: a record keeps it without them, and
+ *              the {@code postgresql} language shows it with spaces up to its length
  */
-public record TypeModifier(int size, Integer scale) {
+public record TypeModifier(int size, Integer scale, boolean blank) {
   /** The key of the custom value of a property, under the engine's prefix as {@link ForeignKey#CUSTOM_KEY}. */
   public static final String CUSTOM_KEY = "arcadedb_typeModifier";
 
-  /** The longest {@code varchar(n)} of PostgreSQL. */
+  private static final String BLANK_PREFIX = "char(";
+
+  /** The longest {@code varchar(n)} and {@code char(n)} of PostgreSQL. */
   private static final int MAX_LENGTH    = 10 * 1024 * 1024;
   /** The largest precision of a {@code numeric}, and the largest scale on either side of zero. */
   private static final int MAX_PRECISION = 1000;
 
   /** The length of a {@code varchar(n)}. */
   public static TypeModifier length(final int length) {
-    return new TypeModifier(length, null);
+    return new TypeModifier(length, null, false);
+  }
+
+  /** The length of a {@code char(n)}. */
+  public static TypeModifier blankPadded(final int length) {
+    return new TypeModifier(length, null, true);
   }
 
   /** The precision and scale of a {@code numeric(p,s)}. */
   public static TypeModifier numeric(final int precision, final int scale) {
-    return new TypeModifier(precision, scale);
+    return new TypeModifier(precision, scale, false);
   }
 
   /** The modifier that the property declares, {@code null} when it declares none or one that cannot be applied. */
@@ -63,13 +73,15 @@ public record TypeModifier(int size, Integer scale) {
   static TypeModifier parse(final Type type, final Object declared) {
     if (declared == null)
       return null;
-    final String[] parts = declared.toString().split(",", -1);
+    final String written = declared.toString();
+    final boolean blank = written.startsWith(BLANK_PREFIX) && written.endsWith(")");
+    final String[] parts = (blank ? written.substring(BLANK_PREFIX.length(), written.length() - 1) : written).split(",", -1);
     try {
       if (type == Type.STRING && parts.length == 1) {
         final int length = Integer.parseInt(parts[0].trim());
-        return length >= 1 && length <= MAX_LENGTH ? length(length) : null;
+        return length >= 1 && length <= MAX_LENGTH ? new TypeModifier(length, null, blank) : null;
       }
-      if (type == Type.DECIMAL && parts.length == 2) {
+      if (type == Type.DECIMAL && parts.length == 2 && !blank) {
         final int precision = Integer.parseInt(parts[0].trim());
         final int scale = Integer.parseInt(parts[1].trim());
         return precision >= 1 && precision <= MAX_PRECISION && Math.abs((long) scale) <= MAX_PRECISION ?
@@ -88,13 +100,13 @@ public record TypeModifier(int size, Integer scale) {
 
   /** The custom value that declares this modifier. */
   public String declaration() {
-    return scale == null ? Integer.toString(size) : size + "," + scale;
+    return blank ? BLANK_PREFIX + size + ")" : scale == null ? Integer.toString(size) : size + "," + scale;
   }
 
   /**
    * The value that a column with this modifier holds when {@code value} is assigned to it. A number is rounded to the scale, half
-   * away from zero. A string that is too long is cut when all the characters over the limit are spaces. A value of another class,
-   * and {@code null}, are returned as they are.
+   * away from zero. A string that is too long is cut when all the characters over the limit are spaces, and a {@code char(n)} loses
+   * every space at its end. A value of another class, and {@code null}, are returned as they are.
    *
    * @throws ValidationException {@link ValidationException.Kind#OUT_OF_RANGE} for a number with more than {@code p - s} digits
    *                             before the point once rounded, {@link ValidationException.Kind#MAX_LENGTH} for a string that is
@@ -102,8 +114,16 @@ public record TypeModifier(int size, Integer scale) {
    */
   public Object assign(final Object value) {
     if (scale == null)
-      return value instanceof String text ? cut(text) : value;
+      return value instanceof String text ? blank ? withoutBlanks(cut(text)) : cut(text) : value;
     return value instanceof BigDecimal number ? round(number) : value;
+  }
+
+  /** The text as a {@code character(n)} is kept: without the spaces at its end. */
+  public static String withoutBlanks(final String text) {
+    int end = text.length();
+    while (end > 0 && text.charAt(end - 1) == ' ')
+      --end;
+    return text.substring(0, end);
   }
 
   private String cut(final String text) {
@@ -113,7 +133,7 @@ public record TypeModifier(int size, Integer scale) {
     for (int i = end; i < text.length(); i++)
       if (text.charAt(i) != ' ')
         throw new ValidationException(ValidationException.Kind.MAX_LENGTH,
-            "value too long for type character varying(" + size + ")");
+            "value too long for type character" + (blank ? "(" : " varying(") + size + ")");
     return text.substring(0, end);
   }
 

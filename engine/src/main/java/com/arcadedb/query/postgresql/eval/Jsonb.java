@@ -667,6 +667,9 @@ public final class Jsonb {
     case TEXT:
     case VARCHAR:
       return value;
+    case BPCHAR:
+      // with its spaces, as PostgreSQL writes it
+      return value.toString();
     case UUID:
       // a JSON string of the 36 characters
       return Casts.fromEngine(value, type);

@@ -23,6 +23,7 @@ import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.graph.Edge;
+import com.arcadedb.query.postgresql.eval.PaddedText;
 import com.arcadedb.schema.TypeModifier;
 
 import java.util.Objects;
@@ -83,7 +84,7 @@ public final class Column {
   private final String     identity;
   /** the key an end of a link table refers to, {@code null} for the record id and for every other column */
   private final EndKey     endKey;
-  /** the length of a {@code varchar(n)} or the precision and scale of a {@code numeric(p,s)}, {@code null} for none */
+  /** the length of a {@code varchar(n)} or a {@code char(n)}, or the precision and scale of a {@code numeric(p,s)}, {@code null} for none */
   private final TypeModifier modifier;
   private final EnumTypes   enumType;
 
@@ -319,6 +320,8 @@ public final class Column {
       return identifiable.getIdentity().toString();
     if (enumType != null && value instanceof String label)
       return enumType.valueOf(label);
+    if (type == ColumnType.BPCHAR && value instanceof String text)
+      return PaddedText.of(text, modifier == null ? 0 : modifier.size());
     if (type == ColumnType.JSONB && value != null)
       return EmbeddedValues.read(record.getType().getPolymorphicPropertyIfExists(property), value);
     return value;

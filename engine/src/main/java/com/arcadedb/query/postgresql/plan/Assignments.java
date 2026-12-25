@@ -27,6 +27,7 @@ import com.arcadedb.query.postgresql.eval.Evaluable;
 import com.arcadedb.query.postgresql.eval.ExpressionCompiler;
 import com.arcadedb.query.postgresql.eval.Json;
 import com.arcadedb.query.postgresql.eval.JsonbText;
+import com.arcadedb.query.postgresql.eval.PaddedText;
 import com.arcadedb.query.postgresql.eval.PgInterval;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
@@ -86,7 +87,7 @@ final class Assignments {
       throw PostgreSQLEvaluationException.mismatch(
           "column \"" + column.name() + "\" is of type " + column.type() + " but expression is of type " + source);
     }
-    if (from == to || from == PgType.UNKNOWN || to.isString() || (from.isString() && to.isString()))
+    if (from == to || from == PgType.UNKNOWN || to.isText())
       return;
     if (from.isNumber() && to.isNumber())
       return;
@@ -162,6 +163,10 @@ final class Assignments {
       return ValueInput.toVector(value);
     case ENUM:
       return enumLabel(value, column);
+    case BPCHAR:
+      // the text that the property holds; the modifier of the column takes the spaces at its end
+      return value instanceof PaddedText padded ? padded.toString() : value instanceof String ? value
+          : Casts.toText(value, from);
     default:
       break;
     }

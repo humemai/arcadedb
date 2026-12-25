@@ -114,6 +114,9 @@ public final class Casts {
     case VARCHAR:
     case UNKNOWN:
       return (String) value;
+    case BPCHAR:
+      // the cast to text, which drops the spaces at the end; what shows the value writes them (PaddedText.toString)
+      return ((PaddedText) value).text();
     case UUID:
       return value.toString();
     case JSONPATH:
@@ -257,6 +260,8 @@ public final class Casts {
     case VARCHAR:
     case UNKNOWN:
       return text;
+    case BPCHAR:
+      return PaddedText.of(text, 0);
     case UUID:
       return parseUuid(text);
     case JSONPATH:
@@ -661,13 +666,18 @@ public final class Casts {
    * @param from   the type of the value; {@link PgType#UNKNOWN} for a string literal
    * @param to     the target type
    * @param typmod the type modifiers of the target, {@code null} for none: {@code {precision, scale}} for {@code numeric}, the
-   *               length for {@code varchar}, the precision for {@code timestamp}, the dimensions for {@code vector}
+   *               length for {@code varchar} and {@code bpchar}, the precision for {@code timestamp}, the dimensions for {@code vector}
    */
   public static Object cast(final Object value, final PgType from, final PgType to, final int[] typmod) {
     if (value == null)
       return null;
     if (from == to)
       return applyModifier(value, to, typmod);
+    if (from == PgType.BPCHAR)
+      // the cast to a text drops the spaces, and the input function of any other type reads the value as it is shown
+      return cast(to.isString() ? ((PaddedText) value).text() : value.toString(), PgType.TEXT, to, typmod);
+    if (to == PgType.BPCHAR)
+      return applyModifier(PaddedText.of(from.isString() || from == PgType.UNKNOWN ? (String) value : toText(value, from), 0), to, typmod);
     if (to.isString())
       return applyModifier(from.isString() || from == PgType.UNKNOWN ? value : toText(value, from), to, typmod);
     if (from.isString() || from == PgType.UNKNOWN)
@@ -787,6 +797,8 @@ public final class Casts {
       return instant(roundTimestamp(((OffsetDateTime) value).toLocalDateTime(), typmod[0]));
     if (type == PgType.VECTOR && typmod.length >= 1 && ((float[]) value).length != typmod[0])
       throw new PostgreSQLEvaluationException("22000", "expected " + typmod[0] + " dimensions, not " + ((float[]) value).length);
+    if (type == PgType.BPCHAR && typmod.length >= 1)
+      return ((PaddedText) value).cast(typmod[0]);
     if (type == PgType.VARCHAR && typmod.length >= 1) {
       final String text = (String) value;
       if (text.codePointCount(0, text.length()) > typmod[0])
@@ -882,6 +894,8 @@ public final class Casts {
     case VARCHAR:
     case UNKNOWN:
       return raw.toString();
+    case BPCHAR:
+      return raw instanceof PaddedText ? raw : PaddedText.of(raw.toString(), 0);
     case JSONPATH:
       return JsonPath.parseStored(raw.toString()).canonical();
     case UUID:

@@ -3821,10 +3821,12 @@ public class PostgresCatalog {
   private static List<Column> tableColumns(final DocumentType type) {
     final List<Property> properties = sortedProperties(type);
     final List<Column> columns = new ArrayList<>(properties.size());
-    for (final Property property : properties)
-      columns.add(new Column(property.getName(), PostgresType.getTypeFromArcade(property.getType(), property.getOfType()),
-          property.isNotNull() || property.isMandatory(), property.getDefaultValueDefinition(), Identity.NONE,
-          TypeModifier.of(property)));
+    for (final Property property : properties) {
+      final TypeModifier modifier = TypeModifier.of(property);
+      columns.add(new Column(property.getName(), modifier != null && modifier.blank() ? PostgresType.BPCHAR
+          : PostgresType.getTypeFromArcade(property.getType(), property.getOfType()),
+          property.isNotNull() || property.isMandatory(), property.getDefaultValueDefinition(), Identity.NONE, modifier));
+    }
     return columns;
   }
 
@@ -5436,10 +5438,11 @@ public class PostgresCatalog {
       if (type == PostgresType.BPCHAR && (arguments.size() < 2 || !(arguments.get(1) instanceof Number typmod)
           || typmod.intValue() < 0))
         return type.typeName;
-      // the length of a varchar(n), and the precision and scale of a numeric(p,s), are in the type modifier (fork issue #226)
+      // the length of a varchar(n) or a char(n), and the precision and scale of a numeric(p,s), are in the type modifier (fork issues
+      // #226 and #872)
       if (arguments.size() > 1 && arguments.get(1) instanceof Number modifier && modifier.intValue() >= TYPMOD_HEADER) {
         final int value = modifier.intValue() - TYPMOD_HEADER;
-        if (type == PostgresType.VARCHAR)
+        if (type == PostgresType.VARCHAR || type == PostgresType.BPCHAR)
           return type.sqlName() + "(" + value + ")";
         if (type == PostgresType.NUMERIC)
           return type.sqlName() + "(" + (value >> 16) + "," + (((value & 0x7ff) ^ 1024) - 1024) + ")";

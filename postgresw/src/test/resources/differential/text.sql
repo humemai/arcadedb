@@ -38,7 +38,7 @@ SELECT ascii('A'), chr(66), md5('abc'), char_length('héllo'), octet_length('hé
 SELECT 'abc' < 'abd', 'a' < 'B', 'Z' < 'a', 'abc' = 'ABC', lower('ABC') = 'abc'
 --@ text-19 SAME
 SELECT string_to_array('a,b,c', ','), array_to_string(ARRAY['x', 'y'], '+')
---@ text-20 REFUSED-EXPECTED diff:Not built yet there is no char(n)
+--@ text-20 SAME
 SELECT 'x'::varchar(3), 'abcdef'::varchar(3), 'abcdef'::char(3), length('abc  '::char(5))
 --@ text-21 SAME
 SELECT name, length(name) AS n FROM customers ORDER BY n DESC, name LIMIT 3

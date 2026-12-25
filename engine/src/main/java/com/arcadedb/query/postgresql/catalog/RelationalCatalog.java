@@ -540,14 +540,17 @@ public final class RelationalCatalog {
         columnType = ColumnType.INTERVAL;
       if (columnType == ColumnType.TIMESTAMP && definition != null && definition.timestamptzColumns().contains(property.getName()))
         columnType = ColumnType.TIMESTAMPTZ;
+      // fork issues #226 and #872: the length of a varchar(n) or a char(n), the precision and scale of a numeric(p,s)
+      final TypeModifier modifier = columnType == ColumnType.VARCHAR || columnType == ColumnType.NUMERIC ? TypeModifier.of(property) : null;
+      if (modifier != null && modifier.blank())
+        columnType = ColumnType.BPCHAR;
       Column column = new Column(shown, columnType, !property.isNotNull(), Column.Kind.PROPERTY, property.getName(), link);
       // a STRING property that names an enum type that is there (fork issue #492); one whose type is gone is a varchar
       if (property.getType() == Type.STRING && property.getCustomValue(Column.ENUM_KEY) != null
           && enums.get(property.getCustomValue(Column.ENUM_KEY).toString()) != null)
         column = column.withEnum(enums.get(property.getCustomValue(Column.ENUM_KEY).toString()));
-      // fork issue #226: the length of a varchar(n), the precision and scale of a numeric(p,s)
-      if (columnType == ColumnType.VARCHAR || columnType == ColumnType.NUMERIC)
-        column = column.withModifier(TypeModifier.of(property));
+      if (modifier != null)
+        column = column.withModifier(modifier);
       if (definition != null) {
         // a default that a later statement dropped is not shown. The definition is asked, because reading the default of a
         // serial or identity column takes its next value (fork issue #221)

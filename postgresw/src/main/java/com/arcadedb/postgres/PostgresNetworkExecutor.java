@@ -66,6 +66,7 @@ import com.arcadedb.query.postgresql.SessionTimeZone;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.eval.JsonbText;
 import com.arcadedb.query.postgresql.eval.ObjectText;
+import com.arcadedb.query.postgresql.eval.PaddedText;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.postgresql.eval.PgInterval;
 import com.arcadedb.query.postgresql.eval.PgType;
@@ -2384,6 +2385,8 @@ public class PostgresNetworkExecutor extends Thread {
           parameters[i] = new UnknownText(text);
         else if (parameters[i] instanceof String text && portal.parameterTypes.get(i) == PostgresType.VARCHAR.code)
           parameters[i] = new VarcharText(text);
+        else if (parameters[i] instanceof String text && portal.parameterTypes.get(i) == PostgresType.BPCHAR.code)
+          parameters[i] = PaddedText.of(text, 0);
         else if (parameters[i] instanceof String text && PostgresLanguageAnswer.isInstant(portal.parameterTypes.get(i)))
           parameters[i] = PostgresLanguageAnswer.instants(portal.parameterTypes.get(i), text);
         else if (parameters[i] instanceof String text && portal.parameterTypes.get(i) == PostgresType.INTERVAL.code)
@@ -2488,6 +2491,7 @@ public class PostgresNetworkExecutor extends Thread {
     for (int i = 0; i < parameters.length; i++)
       catalogParameters[i] = parameters[i] instanceof UnknownText unknown ? unknown.text()
           : parameters[i] instanceof VarcharText varchar ? varchar.text()
+          : parameters[i] instanceof PaddedText padded ? padded.toString()
           : parameters[i] instanceof Object[] array ? Arrays.asList(array) : parameters[i];
 
     // The relational names are seen per statement, by the language it runs in (fork issue #10): a statement of the postgresql

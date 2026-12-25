@@ -106,14 +106,15 @@ public final class TypeModifiers {
   /** Whether a column of the type is known to have no modifier. */
   static boolean isNone(final String modified, final PgType type) {
     return modified == null || modified.equals(UNKNOWN) && switch (type) {
-      case VARCHAR, NUMERIC, TIMESTAMP, TIMESTAMPTZ, TIME, VECTOR, ARRAY -> false;
+      case VARCHAR, BPCHAR, NUMERIC, TIMESTAMP, TIMESTAMPTZ, TIME, VECTOR, ARRAY -> false;
       default -> true;
     };
   }
 
-  /** The same type without the modifier. */
+  /** The same type without the modifier. PostgreSQL calls a {@code character} without one {@code bpchar}. */
   static String without(final String modified) {
-    return modified.replaceFirst("\\(.*\\)", "");
+    final String type = modified.replaceFirst("\\(.*\\)", "");
+    return type.equals("character") ? "bpchar" : type;
   }
 
   private static String text(final PgType type, final int... modifier) {

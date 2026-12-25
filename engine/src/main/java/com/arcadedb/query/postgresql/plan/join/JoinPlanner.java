@@ -1570,7 +1570,8 @@ public final class JoinPlanner {
 
   /** The position of a column whose stored values and those of its cast to the common type make the same hash key, {@code -1} for no such one. */
   private static int plainSlot(final Evaluable raw, final Evaluable cast, final PgType common) {
-    return raw instanceof Evaluable.Slot slot && (cast == raw || slot.type().isInteger() && common.isInteger()) ? slot.index() : -1;
+    // a character(n) is stored without its spaces, so what is stored is not the value
+    return raw instanceof Evaluable.Slot slot && common != PgType.BPCHAR && (cast == raw || slot.type().isInteger() && common.isInteger()) ? slot.index() : -1;
   }
 
   /** The type the two sides of an equality are compared in, {@code null} for a pair this step does not hash. */
@@ -1579,8 +1580,10 @@ public final class JoinPlanner {
       return null;
     if (a.isNumber() && b.isNumber())
       return Numbers.common(a, b);
-    if (a.isString() && b.isString())
-      return PgType.TEXT;
+    if (a == PgType.BPCHAR && b == PgType.BPCHAR)
+      return PgType.BPCHAR;
+    if (a.isText() && b.isText())
+      return PgType.commonText(a, b);
     if (a.isDateTime() && b.isDateTime())
       return a == b ? a : PgType.commonDateTime(a, b);
     if (a == PgType.BOOL && b == PgType.BOOL)
@@ -1665,7 +1668,8 @@ public final class JoinPlanner {
         continue;
       final PgType columnType = slot.type();
       final PgType keyType = candidate.rawLeft().type();
-      final boolean fits = (columnType.isInteger() && keyType.isInteger()) || (columnType.isString() && keyType.isString());
+      final boolean fits = (columnType.isInteger() && keyType.isInteger())
+          || (columnType.isText() && keyType.isText() && PgType.sameTextKeys(columnType, keyType));
       if (!fits)
         continue;
       if (column.kind() == Column.Kind.IDENTITY && columnType.isString())

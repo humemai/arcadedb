@@ -49,6 +49,7 @@ import com.arcadedb.query.postgresql.catalog.Table;
 import com.arcadedb.query.postgresql.eval.Casts;
 import com.arcadedb.query.postgresql.eval.EnumValue;
 import com.arcadedb.query.postgresql.eval.Evaluable;
+import com.arcadedb.query.postgresql.eval.PaddedText;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.postgresql.plan.join.BuildMemory;
@@ -2030,8 +2031,8 @@ public final class TableSource implements RelationSource {
   }
 
   private Iterator<Document> readById() {
-    final Object value = key.eval(NO_ROW);
-    if (!(value instanceof String text))
+    // a character(n) is compared with the text of an id without its spaces
+    if (!(toIndexKey(key.eval(NO_ROW), Type.STRING) instanceof String text))
       return Collections.emptyIterator();
     final Record record;
     try {
@@ -2062,7 +2063,8 @@ public final class TableSource implements RelationSource {
   /** The key as the index of a property of this type holds it, or {@link #NO_MATCH} when no value of the type is equal. */
   private static Object toIndexKey(final Object value, final Type propertyType) {
     if (propertyType == Type.STRING)
-      return value instanceof String ? value : value instanceof EnumValue label ? label.label() : NO_MATCH;
+      return value instanceof String ? value : value instanceof EnumValue label ? label.label()
+          : value instanceof PaddedText padded ? padded.text() : NO_MATCH;
     final long number;
     if (value instanceof Number integral && !(value instanceof BigDecimal) && !(value instanceof Float)
         && !(value instanceof Double))

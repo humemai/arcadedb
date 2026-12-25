@@ -109,7 +109,6 @@ class PostgreSQLTypeModifierTest extends PostgreSQLSideBySideTestBase {
             { "CREATE TABLE e (a numeric(1, 2, 3))", "22023" }, { "CREATE TABLE e (a varchar(1, 2))", "42601" } })
           sameError(postgres, arcade, error[0], error[1]);
 
-        refused(arcade, "CREATE TABLE e (a char(3))", "Write varchar(n)");
         refused(arcade, "CREATE TABLE e (a varchar(2) DEFAULT 'abc')", "A DEFAULT that does not fit its column");
         refused(arcade, "CREATE TABLE e (a numeric(3,1) DEFAULT 1234)", "A DEFAULT that does not fit its column");
         refused(arcade, "CREATE TABLE e (a varchar(5)[])", "A type modifier on a column of type varchar[]");
