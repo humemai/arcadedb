@@ -1272,9 +1272,6 @@ public class SelectPlanner {
    */
   private static final int LOOKED_UP_KEY = 10;
 
-  /** The most keys that one lookup of a list has. */
-  private static final int MOST_LOOKED_UP_KEYS = 10_000;
-
   /** How many answers of a correlated subquery are kept, by the values of the outer columns it reads. */
   private static final int MAX_REMEMBERED_ANSWERS = 10_000;
 
@@ -2852,10 +2849,11 @@ public class SelectPlanner {
     if (rows.size() > scanned)
       return null;
     final Set<Object> values = new HashSet<>();
+    final BuildMemory memory = memoryOfKeys();
     final StatementGuard guard = StatementGuard.current();
     for (final Object[] row : rows) {
       guard.tick();
-      if (row[0] != null && values.add(row[0]) && isTooManyKeys(values.size(), scanned))
+      if (row[0] != null && values.add(row[0]) && (isTooManyKeys(values.size(), scanned) || !memory.tryCharge(row, 0)))
         return null;
     }
     final PgType column = compiler.compile(in.operand()).type();
@@ -2869,7 +2867,26 @@ public class SelectPlanner {
 
   /** Whether so many lookups cost more than to read {@code scanned} records of the table. */
   private static boolean isTooManyKeys(final long lookups, final long scanned) {
-    return lookups > MOST_LOOKED_UP_KEYS || lookups * LOOKED_UP_KEY >= scanned;
+    return lookups >= Math.ceilDiv(scanned, LOOKED_UP_KEY);
+  }
+
+  /** What the keys of one lookup may take. The share of a hash table entry in the size of a row stands for the record id a key finds. */
+  private BuildMemory memoryOfKeys() {
+    return new BuildMemory(joinMemoryCap, "a lookup of many keys", "the table is read instead");
+  }
+
+  /** Each key with each value after it, {@code null} when they are over the memory cap. */
+  private static List<Object[]> longerKeys(final List<Object[]> keys, final List<Object> values, final BuildMemory memory) {
+    final List<Object[]> longer = new ArrayList<>();
+    for (final Object[] key : keys)
+      for (final Object value : values) {
+        final Object[] with = Arrays.copyOf(key, key.length + 1);
+        with[key.length] = value;
+        if (!memory.tryCharge(with, 0))
+          return null;
+        longer.add(with);
+      }
+    return longer;
   }
 
   /**
@@ -3039,6 +3056,7 @@ public class SelectPlanner {
     for (final TableSource.IndexedProperties index : table.indexedProperties()) {
       final List<Column> columns = new ArrayList<>();
       List<Object[]> keys = List.<Object[]>of(new Object[0]);
+      final BuildMemory memory = memoryOfKeys();
       boolean listed = false;
       for (final String property : index.properties()) {
         final Listed list = columnOf.containsKey(property) ? null : listOf.get(property);
@@ -3051,15 +3069,11 @@ public class SelectPlanner {
         final long lookups = (long) keys.size() * values.size();
         if (lookups >= least || isTooManyKeys(lookups, scanned))
           break;
+        final List<Object[]> longer = longerKeys(keys, values, memory);
+        if (longer == null)
+          break;
         columns.add(column);
         listed |= list != null;
-        final List<Object[]> longer = new ArrayList<>(keys.size() * values.size());
-        for (final Object[] key : keys)
-          for (final Object value : values) {
-            final Object[] with = Arrays.copyOf(key, key.length + 1);
-            with[key.length] = value;
-            longer.add(with);
-          }
         keys = longer;
       }
       if (!listed)

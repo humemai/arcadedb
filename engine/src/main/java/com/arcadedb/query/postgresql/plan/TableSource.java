@@ -95,6 +95,7 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Consumer;
+import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
@@ -739,10 +740,12 @@ public final class TableSource implements RelationSource {
       return -1;
     final Object[] single = prefix != null ? null : singleKey(type);
     long rows = 0;
+    final StatementGuard guard = StatementGuard.current();
     try {
       for (final Object[] indexKeys : prefix != null ? prefixKeys(type) : single == null ? List.<Object[]>of() : List.<Object[]>of(single)) {
         if (rows >= cap)
           break;
+        guard.tick();
         // both reads stop at the cap: the first is streamed, the second takes it as its limit
         try (final IndexCursor cursor = prefix != null ? index.rangeForQuery(true, indexKeys, true, indexKeys, true)
             : index.get(indexKeys, cap)) {
@@ -851,10 +854,9 @@ public final class TableSource implements RelationSource {
    */
   private List<Identifiable> entriesOfMany(final TypeIndex index, final List<Object[]> keys, final boolean whole) {
     final PageManager pages = ((DatabaseInternal) database).getPageManager();
-    // a commit shows its pages one after the other: the state is of no use while one of them does
-    final long before = pages.awaitPublicationEnd(ConsistentKeyLookup.PUBLICATION_WAIT_NANOS);
-    final long[] state = index.getReadState();
-    if (state == null || (before & 1) != 0 || pages.getPublicationSequence() != before)
+    final long[] state = stateBetweenCommits(() -> pages.awaitPublicationEnd(ConsistentKeyLookup.PUBLICATION_WAIT_NANOS),
+        pages::getPublicationSequence, index::getReadState);
+    if (state == null)
       return null;
     final List<Identifiable> found = new ArrayList<>();
     for (final Object[] indexKeys : keys) {
@@ -862,6 +864,26 @@ public final class TableSource implements RelationSource {
       found.addAll(entries(whole ? index.getForQuery(indexKeys) : index.prefixForQuery(indexKeys)));
     }
     return Arrays.equals(state, index.getReadState()) ? found : null;
+  }
+
+  /**
+   * The state of an index while no commit shows its pages, which it does one after the other. No key was read yet, so a commit that comes
+   * in between costs another look and not a scan (fork issue #862). {@code null} when commits leave no such moment in
+   * {@link ConsistentKeyLookup#MAX_ATTEMPTS} looks, or when the index has no state.
+   *
+   * @param awaitEnd waits for the end of a commit and answers the publication sequence, which is odd while there still is one
+   */
+  static long[] stateBetweenCommits(final LongSupplier awaitEnd, final LongSupplier sequence, final Supplier<long[]> readState) {
+    for (int attempt = 0; attempt < ConsistentKeyLookup.MAX_ATTEMPTS; attempt++) {
+      StatementGuard.current().tick();
+      final long before = awaitEnd.getAsLong();
+      if ((before & 1) != 0)
+        continue;
+      final long[] state = readState.get();
+      if (state == null || sequence.getAsLong() == before)
+        return state;
+    }
+    return null;
   }
 
   /** The entries of a cursor, which is read to its end and closed: the index counts an open cursor as a reader of its pages. */

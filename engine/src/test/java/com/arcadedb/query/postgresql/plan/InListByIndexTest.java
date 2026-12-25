@@ -19,7 +19,11 @@
 package com.arcadedb.query.postgresql.plan;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.index.ConsistentKeyLookup;
+import com.arcadedb.query.postgresql.eval.Parameters;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
+import com.arcadedb.query.postgresql.parser.StatementParser;
+import com.arcadedb.query.postgresql.plan.join.BuildMemory;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Tag;
@@ -27,7 +31,9 @@ import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Iterator;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
@@ -243,9 +249,15 @@ class InListByIndexTest extends TestHelper {
     final String join = "SELECT l.id FROM p JOIN large l ON l.id = p.x WHERE p.id = 20 AND l.kind IN (3, 4)";
     assertThat(rows(join)).containsExactly(List.of(20));
     assertThat(plan(join)).contains("INDEX NESTED LOOP").contains("probe l by id");
-    // no lookup has more than 10,000 keys
-    assertThat(plan("SELECT kind FROM large WHERE id = ANY ($1)", keys(10_000))).contains("for 10000 keys");
-    assertThat(plan("SELECT kind FROM large WHERE id = ANY ($1)", keys(10_001))).contains("SCAN TYPE large");
+    // the size of the table says how many keys a lookup has (fork issue #862)
+    final String byKeys = "SELECT count(kind) FROM large WHERE id = ANY ($1)";
+    for (final int[] keysAndRead : new int[][] { { 10_001, 10_001 }, { 11_999, 11_999 }, { 12_000, 120_000 } }) {
+      before = recordsRead();
+      assertThat(rows(byKeys, keys(keysAndRead[0]))).containsExactly(List.of((long) keysAndRead[0]));
+      assertThat(recordsRead() - before).as("records read for %d keys", keysAndRead[0]).isEqualTo(keysAndRead[1]);
+    }
+    assertThat(plan(byKeys, keys(10_001))).contains("for 10001 keys");
+    assertThat(plan(byKeys, keys(12_000))).contains("SCAN TYPE large");
   }
 
   /** The lookup of a key counts as much as 10 records of a scan, whether a row has the key or not. */
@@ -269,6 +281,49 @@ class InListByIndexTest extends TestHelper {
     final String both = "SELECT id FROM middle WHERE a = ANY ($1) AND b = ANY ($2)";
     assertThat(plan(both, keys(10), keys(90))).contains("middle[a, b]").contains("for 900 keys");
     assertThat(plan(both, keys(10), keys(100))).contains("middle[a]").contains("for 10 keys");
+  }
+
+  /** The keys of a lookup are kept in memory: over the cap of the statement the table is read (fork issue #862). */
+  @Test
+  void aListOfMoreKeysThanTheMemoryHolds() {
+    run("CREATE TABLE middle (id integer PRIMARY KEY, a integer, b integer)");
+    run("INSERT INTO middle SELECT g, g % 100, g / 100 FROM generate_series(0, 9999) g");
+    run("CREATE INDEX ON middle (a, b)");
+    final long key = BuildMemory.sizeOf(new Object[] { 1 });
+    final String some = "SELECT id FROM middle WHERE id IN (" + keys(500).stream().map(String::valueOf).collect(Collectors.joining(", ")) + ")";
+    assertThat(planWithin(500 * key, some)).contains("for 500 keys");
+    assertThat(planWithin(499 * key, some)).contains("SCAN TYPE middle");
+    // of two lists the keys of the first one are left
+    final String both = "SELECT id FROM middle WHERE a IN (1, 2, 3) AND b IN (1, 2, 3, 4, 5)";
+    assertThat(planWithin(100 * key, both)).contains("middle[a, b]").contains("for 15 keys");
+    assertThat(planWithin(10 * key, both)).contains("middle[a]").contains("for 3 keys");
+  }
+
+  private String planWithin(final long cap, final String sql) {
+    return String.join("\n", new SelectPlanner(database, Parameters.NONE, cap).planQuery(StatementParser.parse(sql)).steps());
+  }
+
+  /** A commit that shows its pages while no key was read yet costs another look at the index, not a scan (fork issue #862). */
+  @Test
+  void theLookupStartsAgainWhenNothingWasReadYet() {
+    final long[] state = { 7 };
+    final AtomicInteger looks = new AtomicInteger();
+    // a commit goes on for longer than the wait, the next one starts after it, and then there is none
+    final Iterator<Long> ends = List.of(1L, 2L, 4L).iterator();
+    final Iterator<Long> sequences = List.of(3L, 4L).iterator();
+    assertThat(TableSource.stateBetweenCommits(ends::next, sequences::next, () -> {
+      looks.incrementAndGet();
+      return state;
+    })).isSameAs(state);
+    assertThat(looks).hasValue(2);
+    // a commit after the other, without an end
+    looks.set(0);
+    assertThat(TableSource.stateBetweenCommits(() -> 2L * looks.incrementAndGet() + 1, () -> 0L, () -> state)).isNull();
+    assertThat(looks).hasValue(ConsistentKeyLookup.MAX_ATTEMPTS);
+    // an index without a state is asked once
+    looks.set(0);
+    assertThat(TableSource.stateBetweenCommits(() -> 2L * looks.incrementAndGet(), () -> 0L, () -> null)).isNull();
+    assertThat(looks).hasValue(1);
   }
 
   /** An index of {@code sql} over the items of a list has no entry for a row whose list is empty or {@code NULL}. */
