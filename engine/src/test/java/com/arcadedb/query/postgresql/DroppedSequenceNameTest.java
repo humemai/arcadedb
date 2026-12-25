@@ -54,6 +54,21 @@ class DroppedSequenceNameTest extends TestHelper {
     assertThat(number("SELECT nextval('s') AS n")).isEqualTo(2);
   }
 
+  /** The name is taken, but nothing is there of it: a statement about it answers as for an absent name (fork issue #937). */
+  @Test
+  void anotherSessionFindsNoRelationOfTheNameOfADroppedSequence() {
+    sql("CREATE SEQUENCE q");
+    database.begin();
+    sql("DROP SEQUENCE q");
+
+    assertThat(elsewhere("ALTER SEQUENCE IF EXISTS q OWNER TO root")).isNull();
+    assertThat(elsewhere("ALTER SEQUENCE IF EXISTS q RESTART")).isNull();
+    for (final String statement : new String[] { "COMMENT ON TABLE q IS 'x'", "COMMENT ON VIEW q IS 'x'", "COMMENT ON INDEX q IS 'x'",
+        "ALTER SEQUENCE q OWNER TO root" })
+      assertThat(elsewhere(statement)).as(statement).isEqualTo("42P01");
+    database.rollback();
+  }
+
   @Test
   void theNameIsFreeOnceTheDropIsCommitted() {
     sql("CREATE SEQUENCE s");

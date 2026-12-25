@@ -2191,8 +2191,19 @@ public final class AlterTablePlan {
 
   /** As {@link #relationNamed(Database, String)}, without the sequences of the columns of the table that are being added. */
   static boolean relationNamed(final Database database, final String name, final String table, final Set<String> added) {
-    if (database.getSchema().existsType(name) || Views.find(database, name) != null || Sequences.named(database, name) != null
-        || PostgreSQLQueryEngine.isSequenceNameHeld(database, name))
+    return PostgreSQLQueryEngine.isSequenceNameHeld(database, name) || relationThere(database, name, table, added);
+  }
+
+  /**
+   * As {@link #relationNamed(Database, String)}, without a name that is only kept taken because a transaction that has not ended
+   * dropped its relation: for an answer about what the name is, which for such a name is that of an absent one (fork issue #937).
+   */
+  static boolean relationThere(final Database database, final String name) {
+    return relationThere(database, name, null, Set.of());
+  }
+
+  private static boolean relationThere(final Database database, final String name, final String table, final Set<String> added) {
+    if (database.getSchema().existsType(name) || Views.find(database, name) != null || Sequences.named(database, name) != null)
       return true;
     for (final DocumentType type : database.getSchema().getTypes()) {
       // a table that a DROP TABLE set aside until its message ends holds no name (fork issue #339)

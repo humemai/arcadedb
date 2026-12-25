@@ -78,11 +78,11 @@ public final class AlterOwnerPlan {
       case VIEW -> view;
       case SEQUENCE -> sequence;
       case TYPE -> EnumTypes.find(database, name) != null;
-      default -> table || view || sequence || AlterTablePlan.relationNamed(database, name);
+      default -> table || view || sequence || AlterTablePlan.relationThere(database, name);
     };
     // an index is a relation too: no view and no sequence
     if (found || !table && !view && !sequence
-        && (statement.kind() == DropStatement.Kind.TYPE || !AlterTablePlan.relationNamed(database, name)))
+        && (statement.kind() == DropStatement.Kind.TYPE || !AlterTablePlan.relationThere(database, name)))
       return found;
     if (statement.kind() != DropStatement.Kind.TYPE)
       throw new PostgreSQLEvaluationException("42809",
