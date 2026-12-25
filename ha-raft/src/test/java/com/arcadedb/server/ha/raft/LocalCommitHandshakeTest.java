@@ -63,7 +63,9 @@ import java.util.concurrent.atomic.AtomicLong;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -110,6 +112,11 @@ class LocalCommitHandshakeTest {
       // An interface mock is already a generated class, so the inline maker's retransformation never applies to it.
       when(proxied.getSchema()).thenReturn(mock(Schema.class, RETURNS_DEEP_STUBS));
       when(proxied.executeInReadLock(any())).thenAnswer(inv -> ((Callable<?>) inv.getArgument(0)).call());
+      // the end of a transaction runs inside the step that settles its schema changes (fork issue #864)
+      doAnswer(inv -> {
+        ((Runnable) inv.getArgument(2)).run();
+        return null;
+      }).when(proxied).endTransactionAndItsSchemaChanges(any(), anyBoolean(), any());
 
       broker = new FakeRaftTransactionBroker();
       raftServer = FakeRaftHAServer.detached();
@@ -943,6 +950,11 @@ class LocalCommitHandshakeTest {
       when(proxied.getTransactionManager()).thenReturn(SubclassMocks.mock(TransactionManager.class));
       when(proxied.getSchema()).thenReturn(mock(Schema.class, RETURNS_DEEP_STUBS));
       when(proxied.executeInReadLock(any())).thenAnswer(inv -> ((Callable<?>) inv.getArgument(0)).call());
+      // the end of a transaction runs inside the step that settles its schema changes (fork issue #864)
+      doAnswer(inv -> {
+        ((Runnable) inv.getArgument(2)).run();
+        return null;
+      }).when(proxied).endTransactionAndItsSchemaChanges(any(), anyBoolean(), any());
 
       broker = new FakeRaftTransactionBroker();
       raftServer = FakeRaftHAServer.detached();
