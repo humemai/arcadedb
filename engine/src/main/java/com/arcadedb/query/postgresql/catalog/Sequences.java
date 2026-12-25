@@ -37,6 +37,7 @@ import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BiFunction;
 import java.util.function.UnaryOperator;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -74,6 +75,8 @@ public final class Sequences {
   private static final String  MAXIMUM   = "maximum";
   private static final String  NAME      = "name";
   private static final String  SEQTYPE   = "seqtype";
+  /** A new text with each restart, so that the rollback of one sees a later restart of another session (fork issue #935). */
+  private static final String  RESTARTED = "restarted";
   private static final String  FUNCTION  = "postgresql_nextval(";
   private static final Pattern DEFAULT   = Pattern.compile("postgresql_nextval\\('([0-9a-f]{32})'\\)");
   private static final int     ATTEMPTS  = 10;
@@ -237,7 +240,7 @@ public final class Sequences {
    *
    * @return what gives the counter back the value it had, for a transaction that does not commit (fork issue #386). Other statements
    * may have taken values since, in other sessions too: none of those is given again, so the counter stays where it is once it has
-   * given a value past the old one (fork issues #864 and #897)
+   * given a value past the old one (fork issues #864 and #897). After a later restart it stays too (fork issue #935)
    */
   public static Runnable restart(final Database database, final String key) {
     return restart(database, key, null);
@@ -250,11 +253,14 @@ public final class Sequences {
    * @throws PostgreSQLEvaluationException with SQLSTATE {@code 22023} when {@code from} is below 1 or above the largest of the column
    */
   public static Runnable restart(final Database database, final String key, final Long from) {
-    final Object[] before = new Object[3];
+    final Object[] before = new Object[4];
+    final String stamp = newKey();
     committed(database, () -> {
       final MutableDocument counter = counter(database, key).modify();
       before[0] = counter.get(LAST);
       before[1] = counter.get("called");
+      before[3] = counter.getString(RESTARTED);
+      counter.set(RESTARTED, stamp);
       if (counter.getString(NAME) == null) {
         final long next = from == null ? 1 : from;
         final long maximum = counter.getLong(MAXIMUM);
@@ -272,12 +278,54 @@ public final class Sequences {
       final MutableDocument counter = counter(database, key).modify();
       final long last = ((Number) before[0]).longValue();
       // the counter of a column that is as the restart left it has given nothing, however high it was set
-      if (counter.getString(NAME) == null ? counter.getLong(LAST) > last && !counter.getLong(LAST).equals(before[2])
-          : Named.of(counter).isPast(last, Boolean.TRUE.equals(before[1])))
+      if (!stamp.equals(counter.getString(RESTARTED))
+          || (counter.getString(NAME) == null ? counter.getLong(LAST) > last && !counter.getLong(LAST).equals(before[2])
+          : Named.of(counter).isPast(last, Boolean.TRUE.equals(before[1]))))
         return;
+      restoreRestarted(counter, (String) before[3]);
       counter.set(LAST, last);
       if (before[1] != null)
         counter.set("called", before[1]);
+      counter.save();
+    });
+  }
+
+  private static void restoreRestarted(final MutableDocument counter, final String stamp) {
+    if (stamp == null)
+      counter.remove(RESTARTED);
+    else
+      counter.set(RESTARTED, stamp);
+  }
+
+  /** The mark of a restart of a sequence of its own, and that of the restart before it, {@code null} for none. */
+  public record Restart(String stamp, String before) {
+  }
+
+  /** As {@link #update}, for {@code ALTER SEQUENCE ... RESTART}: the answer is what {@link #undoRestart} needs. */
+  public static Restart restartNamed(final Database database, final String key, final UnaryOperator<Named> change) {
+    final String stamp = newKey();
+    final String[] before = new String[1];
+    committed(database, () -> {
+      final MutableDocument counter = counter(database, key).modify();
+      before[0] = counter.getString(RESTARTED);
+      Named.write(counter, change.apply(Named.of(counter)));
+      counter.set(RESTARTED, stamp).save();
+    });
+    return new Restart(stamp, before[0]);
+  }
+
+  /**
+   * As {@link #update}, for the rollback of {@link #restartNamed}. {@code back} is told whether no
+   * later restart was made (fork issue #935); then the one before counts as the last one again.
+   */
+  public static void undoRestart(final Database database, final String key, final Restart restart,
+      final BiFunction<Named, Boolean, Named> back) {
+    committed(database, () -> {
+      final MutableDocument counter = counter(database, key).modify();
+      final boolean latest = restart.stamp().equals(counter.getString(RESTARTED));
+      Named.write(counter, back.apply(Named.of(counter), latest));
+      if (latest)
+        restoreRestarted(counter, restart.before());
       counter.save();
     });
   }
@@ -470,6 +518,21 @@ public final class Sequences {
     });
   }
 
+  /** The mark that {@link #restartNamed} left on the sequence, {@code null} for none. */
+  public static String restartMark(final Database database, final String key) {
+    return counter(database, key).getString(RESTARTED);
+  }
+
+  /**
+   * As {@link #put}, for a sequence that comes back after a drop: with the mark it had, so that the rollback of a restart of
+   * before the drop still knows its own (fork issue #935).
+   */
+  public static void putBack(final Database database, final Named named, final String restartMark) {
+    put(database, named);
+    if (restartMark != null)
+      committed(database, () -> counter(database, named.key()).modify().set(RESTARTED, restartMark).save());
+  }
+
   /** Takes the sequence away. */
   public static void remove(final Database database, final String key) {
     drop(database, List.of(key));
@@ -522,12 +585,13 @@ public final class Sequences {
       final ReentrantLock lock = LOCKS.computeIfAbsent(database.getDatabasePath(), path -> new ReentrantLock());
       lock.lock();
       try {
-        // one level more than the caller has, also where the caller used all that a thread may nest
+        // two levels more than the caller has, also where the caller used all that a thread may nest: one for the work, and one
+        // for the dictionary when a record gets a property that the database has not seen
         final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContextIfExists(database.getDatabasePath());
         final int allowed = context == null ? 0 : context.getMaxNested();
-        final boolean full = context != null && database.getNestedTransactions() >= allowed;
+        final boolean full = context != null && database.getNestedTransactions() + 1 >= allowed;
         if (full)
-          context.setMaxNested(allowed + 1);
+          context.setMaxNested(allowed + 2);
         try {
           database.transaction(work, false, ATTEMPTS);
         } finally {
