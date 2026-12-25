@@ -80,6 +80,8 @@ class AlterTableInheritedColumnTest extends TestHelper {
       "k int DEFAULT 5; ALTER COLUMN k DROP DEFAULT",
       "k serial; ALTER COLUMN k DROP DEFAULT",
       "k int; ALTER COLUMN k SET NOT NULL",
+      // no change now, but it would have to stay when the parent drops its own (fork issue #894)
+      "k int NOT NULL; ALTER COLUMN k SET NOT NULL",
       "k int; ADD PRIMARY KEY (k)",
       "k int; ADD COLUMN z int, ADD PRIMARY KEY (k)" })
   void aChangeThatWouldReachTheParentIsRefused(final String parentColumn, final String action) {
@@ -109,7 +111,6 @@ class AlterTableInheritedColumnTest extends TestHelper {
   @ParameterizedTest
   @CsvSource(delimiter = ';', value = {
       // the parent has what these ask for, or nothing to drop
-      "k int NOT NULL; ALTER COLUMN k SET NOT NULL",
       "k int NOT NULL; ADD PRIMARY KEY (k)",
       "k int; ALTER COLUMN k DROP NOT NULL",
       "k int; ALTER COLUMN k DROP DEFAULT",
@@ -132,6 +133,19 @@ class AlterTableInheritedColumnTest extends TestHelper {
     database.transaction(() -> database.command("sql", "INSERT INTO c SET w = 1").close());
 
     assertThat(PostgreSQLErrors.sqlState(failure("ALTER TABLE c ALTER COLUMN k SET NOT NULL"))).isEqualTo("0A000");
+  }
+
+  /** What the refusal of SET NOT NULL names holds for the child alone, also after the parent drops its own (fork issue #894). */
+  @Test
+  void aCheckOfTheChildKeepsNullOutWhenTheParentDropsNotNull() {
+    link("k int NOT NULL, x int", "w int");
+
+    assertThat(failure("ALTER TABLE c ALTER COLUMN k SET NOT NULL")).hasMessageContaining("SET NOT NULL of an inherited column");
+    run("ALTER TABLE c ADD CHECK (k IS NOT NULL)");
+    run("ALTER TABLE p ALTER COLUMN k DROP NOT NULL");
+
+    run("INSERT INTO p (x) VALUES (1)");
+    assertThat(PostgreSQLErrors.sqlState(failure("INSERT INTO c (w) VALUES (1)"))).isEqualTo("23514");
   }
 
   @Test

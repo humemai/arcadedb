@@ -364,9 +364,12 @@ public final class AlterTablePlan {
           }
         }
         if (!added.containsKey(column.property) && onlyInherited(type, column.property)) {
-          // the super type has what the statement asks for, so there is nothing to change. A column that may be null stays so
-          if (set.notNull() && !requiresValue(type.getPolymorphicPropertyIfExists(column.property)))
-            throw changesSuperType("ALTER COLUMN SET NOT NULL of");
+          // the engine keeps one declaration of an inherited column, so a NOT NULL of this table alone would be lost when the super
+          // type drops its own, also where the column is NOT NULL now (fork issue #894). DROP has nothing to change here
+          if (set.notNull())
+            throw refused("ALTER COLUMN SET NOT NULL of an inherited column, a NOT NULL of this table alone,", statement.position(),
+                "For this table alone, ADD CHECK (" + set.column().value() + " IS NOT NULL) to it; for every table under it, set"
+                    + " NOT NULL on the table that declares the column");
           break;
         }
         if (!set.notNull())
