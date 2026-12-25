@@ -435,7 +435,7 @@ public final class AlterTablePlan {
     final Set<String> seen = new HashSet<>();
     final List<Retyped> retyped = new ArrayList<>();
     for (final AlterTableStatement.SetType change : changes) {
-      final Column column = ownColumn(table, change.column(),
+      final Column column = ownColumn(table, change.column(), "alter",
           "column \"" + change.column().value() + "\" of relation \"" + table.name() + "\" does not exist");
       final String property = column.property();
       if (!seen.add(property))
@@ -1006,11 +1006,15 @@ public final class AlterTablePlan {
     return views.stream().map(view -> "view " + view + " depends on " + on).collect(java.util.stream.Collectors.joining("; "));
   }
 
-  /** The column that a drop or a rename names, which has to be a column that the type itself declares. */
-  private Column ownColumn(final Table table, final Name name, final String missing) {
+  /** The column that a drop, a rename or a type change names, which has to be a column that the type alone declares. */
+  private Column ownColumn(final Table table, final Name name, final String change, final String missing) {
     final Column column = table.findColumn(CreateTablePlan.identifier(name));
     if (column == null)
       throw new PostgreSQLEvaluationException("42703", missing);
+    // also when the type declares it too: its values are the ones of the super type's column, which stays (fork issue #863)
+    if (column.kind() == Column.Kind.PROPERTY && table.documentType().getSuperTypes().stream()
+        .anyMatch(parent -> parent.getPolymorphicPropertyIfExists(column.property()) != null))
+      throw new PostgreSQLEvaluationException("42P16", "cannot " + change + " inherited column \"" + column.name() + "\"");
     if (column.kind() != Column.Kind.PROPERTY || table.documentType().getPropertyIfExists(column.property()) == null
         || !table.documentType().getSubTypes().isEmpty())
       throw refused("DROP or RENAME of the column " + column.name() + ", which the engine fills or another type shares,",
@@ -1026,7 +1030,7 @@ public final class AlterTablePlan {
     final Table table = current(typeName);
     if (drop.ifExists() && table.findColumn(CreateTablePlan.identifier(drop.column())) == null)
       return;
-    final Column column = ownColumn(table, drop.column(),
+    final Column column = ownColumn(table, drop.column(), "drop",
         "column \"" + drop.column().value() + "\" of relation \"" + table.name() + "\" does not exist");
     final String property = column.property();
     final DocumentType type = table.documentType();
@@ -1113,7 +1117,7 @@ public final class AlterTablePlan {
    */
   private void renameColumn(final String typeName, final AlterTableStatement.RenameColumn rename) {
     final Table table = current(typeName);
-    final Column column = ownColumn(table, rename.from(), "column \"" + rename.from().value() + "\" does not exist");
+    final Column column = ownColumn(table, rename.from(), "rename", "column \"" + rename.from().value() + "\" does not exist");
     final String from = column.property();
     final String to = rename.to().value();
     final DocumentType type = table.documentType();
