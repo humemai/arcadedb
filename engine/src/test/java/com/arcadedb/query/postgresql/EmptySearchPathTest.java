@@ -185,6 +185,28 @@ class EmptySearchPathTest extends TestHelper {
     assertThat(answered("ALTER SEQUENCE IF EXISTS s RESTART")).contains("ALTER SEQUENCE s: no such sequence");
   }
 
+  /** The size and the comment functions find what a name with its schema names (fork issue #938). */
+  @Test
+  void theSizeAndTheCommentOfARelationNamedWithItsSchema() {
+    run("CREATE TABLE sized (a int PRIMARY KEY)");
+    run("INSERT INTO sized VALUES (1)");
+    run("CREATE INDEX sized_i ON sized (a)");
+    run("COMMENT ON TABLE sized IS 'table'");
+    run("COMMENT ON COLUMN sized.a IS 'column'");
+    run("COMMENT ON INDEX sized_i IS 'index'");
+    SessionSettings.set(name -> "search_path".equals(name) ? "" : null);
+    try {
+      for (final String size : List.of("pg_total_relation_size", "pg_relation_size", "pg_table_size", "pg_indexes_size"))
+        assertThat(value("SELECT " + size + "('public.sized'::regclass) > 0 AS v")).as(size).isEqualTo(true);
+      assertThat(value("SELECT pg_relation_size('public.sized_i') > 0 AS v")).isEqualTo(true);
+      assertThat(value("SELECT obj_description('public.sized'::regclass) AS v")).isEqualTo("table");
+      assertThat(value("SELECT col_description('public.sized'::regclass, 1) AS v")).isEqualTo("column");
+      assertThat(value("SELECT obj_description('public.sized_i'::regclass, 'pg_class') AS v")).isEqualTo("index");
+    } finally {
+      SessionSettings.set(null);
+    }
+  }
+
   private String answered(final String statement) {
     try (final ResultSet result = database.command("postgresql", statement)) {
       return result.getExecutionPlan().orElseThrow().prettyPrint(0, 2);

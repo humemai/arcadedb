@@ -110,7 +110,8 @@ public final class RegClass {
    * @param column the number of the column from 1, {@code null} for the relation itself
    */
   static String comment(final RelationalCatalog catalog, final String written, final Integer column) {
-    final String printed = lookup(catalog, written, true);
+    // without the schema that lookup adds when the search_path leaves it out, as the names below are (fork issue #938)
+    final String printed = bareName(catalog, written, true);
     for (final Table table : catalog.tables()) {
       if (printed(table.name()).equals(printed)) {
         if (column == null)
@@ -132,7 +133,8 @@ public final class RegClass {
 
   /** What a size function answers for the relation that {@code written} names (fork issue #852); a sequence and a view take no file. */
   static long size(final RelationalCatalog catalog, final String function, final String written) {
-    final String printed = lookup(catalog, written, true);
+    // without the schema that lookup adds when the search_path leaves it out, as the names below are (fork issue #938)
+    final String printed = bareName(catalog, written, true);
     for (final Table table : catalog.tables()) {
       if (printed(table.name()).equals(printed))
         return RelationSizes.ofTable(catalog.database(), function, table.documentType());
