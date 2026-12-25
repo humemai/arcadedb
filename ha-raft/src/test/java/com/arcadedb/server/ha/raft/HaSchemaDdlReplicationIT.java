@@ -23,6 +23,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.LocalDatabase;
+import com.arcadedb.engine.Bucket;
 import com.arcadedb.exception.CauseChain;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.NeedRetryException;
@@ -60,6 +61,7 @@ import java.time.Duration;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Date;
 import java.util.HashSet;
 import java.util.List;
@@ -74,6 +76,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.logging.Level;
+import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -1091,23 +1094,45 @@ class HaSchemaDdlReplicationIT extends SharedClusterRaftHATest {
     leader.command("postgresql", "BEGIN").close();
     leader.command("postgresql", "CREATE TABLE " + made + " (id integer)").close();
     leader.command("postgresql", "INSERT INTO " + made + " VALUES (1)").close();
-    final AtomicBoolean fired = new AtomicBoolean();
-    RaftGroupCommitter.TEST_FORCE_DISPATCHED_TIMEOUT = entry ->
-        RaftLogEntryCodec.decode(ByteString.copyFrom(entry)).type() == RaftLogEntryType.TX_ENTRY && fired.compareAndSet(false, true);
+    // a take-back would leave a table that has rows, so one without tells whether it ran
+    final String madeEmpty = uniqueName("unanswered_empty");
+    leader.command("postgresql", "CREATE TABLE " + madeEmpty + " (id integer)").close();
+    // The reply is lost after the cluster has applied the commit, which is told apart by what it writes: a COMMIT may send other
+    // entries too. Not by giving up on the entry while it is on its way: the leader refuses such an entry when the schema has changed
+    // since the transaction began, as here, and whether it sees the entry before or after that is a matter of timing.
+    final Set<Integer> rows = leader.getSchema().getType(made).getBuckets(false).stream().map(Bucket::getFileId)
+        .collect(Collectors.toSet());
+    final AtomicBoolean sending = new AtomicBoolean();
+    final AtomicBoolean lost = new AtomicBoolean();
+    RaftGroupCommitter.TEST_FORCE_DISPATCHED_TIMEOUT = entry -> {
+      final RaftLogEntryCodec.DecodedEntry decoded = RaftLogEntryCodec.decode(ByteString.copyFrom(entry));
+      if (decoded.type() == RaftLogEntryType.TX_ENTRY && !Collections.disjoint(decoded.bucketRecordDelta().keySet(), rows))
+        sending.set(true);
+      return false;
+    };
+    RaftReplicatedDatabase.TEST_POST_REPLICATION_HOOK = name -> {
+      if (sending.compareAndSet(true, false)) {
+        lost.set(true);
+        // as the commit does itself when it gives up on an entry: the transaction of this thread ends, its locks with it
+        ((DatabaseInternal) leader).getTransaction().rollback();
+        throw new ReplicationDispatchedTimeoutException("TEST: the reply is lost");
+      }
+    };
     try {
-      leader.command("postgresql", "COMMIT").close();
-    } catch (final RuntimeException e) {
-      // the entry can also have been applied before the wait was given up: the commit then completes
-      assertThat(CauseChain.contains(e, ReplicationDispatchedTimeoutException.class)).isTrue();
+      assertThatThrownBy(() -> leader.command("postgresql", "COMMIT").close())
+          .matches(e -> CauseChain.contains(e, ReplicationDispatchedTimeoutException.class));
     } finally {
       RaftGroupCommitter.TEST_FORCE_DISPATCHED_TIMEOUT = null;
+      RaftReplicatedDatabase.TEST_POST_REPLICATION_HOOK = null;
     }
-    assertThat(fired).isTrue();
+    assertThat(lost).isTrue();
     leader.command("postgresql", "SELECT 1").close();
 
     Awaitility.await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> {
-      for (int i = 0; i < getServerCount(); i++)
+      for (int i = 0; i < getServerCount(); i++) {
         assertThat(getServerDatabase(i, getDatabaseName()).countType(made, false)).isOne();
+        assertThat(getServerDatabase(i, getDatabaseName()).getSchema().existsType(madeEmpty)).isTrue();
+      }
     });
   }
 
