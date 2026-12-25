@@ -67,6 +67,7 @@ import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -848,9 +849,22 @@ public final class CreateTablePlan {
     };
   }
 
-  /** The default of a {@code serial} column as PostgreSQL 18 shows it, with the sequence it would make. */
-  static String serialDefault(final String table, final String column) {
-    String sequence = table + "_" + column + "_seq";
+  /**
+   * The default of a {@code serial} column as PostgreSQL 18 shows it, with the sequence it would make: as there, its name takes a
+   * number when a relation has it.
+   *
+   * @param added the columns that an {@code ALTER TABLE} adds to the table, whose names hold no sequence yet
+   */
+  static String serialDefault(final Database database, final String table, final String column, final Set<String> added) {
+    final String base = table + "_" + column + "_seq";
+    String sequence = base;
+    for (int next = 1; AlterTablePlan.relationNamed(database, sequence, table, added); next++)
+      sequence = base + next;
+    return nextvalOf(sequence);
+  }
+
+  /** The text of the default that takes its values from the sequence. */
+  static String nextvalOf(String sequence) {
     if (!sequence.matches("[a-z_][a-z0-9_$]*"))
       sequence = "\"" + sequence.replace("\"", "\"\"") + "\"";
     return "nextval('" + sequence.replace("'", "''") + "'::regclass)";
@@ -1265,12 +1279,25 @@ public final class CreateTablePlan {
     for (final Spec spec : columns.values())
       if (spec.hasDefault)
         defaults.put(spec.name, spec.defaultText);
-      else if (spec.counted == Counted.SERIAL)
-        defaults.put(spec.name, serialDefault(table, spec.name));
+      else if (spec.counted == Counted.SERIAL) {
+        final String sequence = serialDefault(database, table, spec.name, Set.of());
+        // the sequence is made first, so a key that the statement names like it is refused, as by PostgreSQL
+        for (final Table.Key key : keysOf(primary, unique))
+          if (nextvalOf(key.name()).equals(sequence))
+            throw PostgreSQLEvaluationException.duplicateRelation(AlreadyExistsException.Kind.INDEX, key.name());
+        defaults.put(spec.name, sequence);
+      }
       else if (spec.counted != null)
         identity.put(spec.name, spec.counted == Counted.ALWAYS ? Column.ALWAYS : Column.BY_DEFAULT);
     return new TableDefinition(List.copyOf(columns.keySet()), text, primary, unique, defaults, foreignKeys, instants, identity,
         uuids, jsons);
+  }
+
+  private static List<Table.Key> keysOf(final Table.Key primary, final List<Table.Key> unique) {
+    final List<Table.Key> keys = new ArrayList<>(unique);
+    if (primary != null)
+      keys.add(primary);
+    return keys;
   }
 
   private void create(final String table, final Map<String, Spec> columns, final List<Key> keys,

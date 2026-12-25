@@ -2230,7 +2230,7 @@ public class SelectPlanner {
     reads.owners.put(working, own);
     reads.rounds.add(working);
     try {
-      recursive = planQuery(set.right(), false);
+      recursive = planQuery(set.right(), true);
     } finally {
       scope.remove(name);
       reads.dependents = outerDependents;
@@ -2250,15 +2250,29 @@ public class SelectPlanner {
       return null;
     if (recursive.columns().size() != anchor.columns().size())
       throw new PostgreSQLEvaluationException("42601", "each UNION query must have the same number of columns");
+    final BitSet untyped = new BitSet();
     for (int i = 0; i < names.size(); i++)
-      if (recursive.outputTypes().get(i) != anchor.outputTypes().get(i))
-        throw new PostgreSQLEvaluationException("42804", "recursive query \"" + name + "\" column " + (i + 1) + " has type "
-            + anchor.outputTypes().get(i).displayName() + " in non-recursive term but type "
-            + recursive.outputTypes().get(i).displayName() + " overall. Hint: Cast the output of the non-recursive term to the"
-            + " correct type.");
-    final String modifiers = RecursiveWithCheck.modifierMismatch(name, set.left(), set.right());
+      untyped.set(i, recursive.outputTypes().get(i) == PgType.UNKNOWN);
+    final String modifiers = RecursiveWithCheck.modifierMismatch(name, set.left(), set.right(), untyped);
     if (modifiers != null)
       throw new PostgreSQLEvaluationException("42804", modifiers);
+    for (int i = 0; i < names.size(); i++) {
+      // a literal, a NULL or a parameter of the recursive term is read in the type of the column, as in PostgreSQL. Not for an array,
+      // nor for a column that may have a type modifier, which PostgreSQL refuses and no output column here carries
+      final PgType type = anchor.outputTypes().get(i);
+      if (untyped.get(i) && type != PgType.ARRAY && RecursiveWithCheck.hasNoModifier(set.left(), i, type)) {
+        final String literal = recursive.literal(i);
+        recursive.inferParameter(i, type);
+        recursive.typeLiteral(i, type, literal == null ? null
+            : SetOperationPlan.read(literal, type, type == PgType.ENUM ? EnumTypes.find(database, typeNames.get(i)) : null));
+      }
+      final PgType produced = recursive.outputTypes().get(i);
+      if (produced != type)
+        throw new PostgreSQLEvaluationException("42804", "recursive query \"" + name + "\" column " + (i + 1) + " has type "
+            + type.displayName() + " in non-recursive term but type "
+            + (produced == PgType.UNKNOWN ? PgType.TEXT : produced).displayName() + " overall. Hint: Cast the output of the"
+            + " non-recursive term to the correct type.");
+    }
     final RecursiveCtePlan plan = new RecursiveCtePlan(name, set.all(), anchor, recursive, working, dependents, joinMemoryCap);
     final MaterializedSource.Materialization kept = materialization(plan, "a common table expression");
     // inside the recursive term of another recursive query, the rows of this one change with the round of that one

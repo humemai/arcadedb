@@ -29,11 +29,13 @@ import com.arcadedb.query.postgresql.ast.TypeName;
 import com.arcadedb.query.postgresql.ast.WithStatement;
 import com.arcadedb.query.postgresql.ast.WriteStatement;
 import com.arcadedb.query.postgresql.eval.ExpressionCompiler;
+import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 
 import java.lang.reflect.RecordComponent;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.Deque;
 import java.util.HashSet;
 import java.util.List;
@@ -98,28 +100,50 @@ final class RecursiveWithCheck {
    * The planner carries no modifier on an output column, so only a column that is a cast in the select list of each term is known
    * here; a column that is not (an arithmetic result, a column of a table) is not judged, which accepts what PostgreSQL may refuse.
    *
+   * @param untyped the columns where the recursive term has a literal, {@code NULL} or a parameter of no type, which has no modifier
    * @return the message of the refusal, or {@code null} when no pair of columns is known to differ
    */
-  static String modifierMismatch(final String name, final Statement nonRecursive, final Statement recursive) {
+  static String modifierMismatch(final String name, final Statement nonRecursive, final Statement recursive,
+      final BitSet untyped) {
     final List<TypeName> declared = castTypes(nonRecursive);
     final List<TypeName> produced = castTypes(recursive);
-    if (declared == null || produced == null || declared.size() != produced.size())
+    if (declared == null)
       return null;
     for (int i = 0; i < declared.size(); i++) {
       final TypeName first = declared.get(i);
-      final TypeName second = produced.get(i);
-      if (first == null || second == null || !first.name().equals(second.name()))
+      final TypeName second = produced == null || produced.size() != declared.size() ? null : produced.get(i);
+      if (first == null || !untyped.get(i) && (second == null || !first.name().equals(second.name())))
         continue;
       final String type = first.name().get(first.name().size() - 1);
       final String shown = "numeric".equals(type) ? "numeric" : "varchar".equals(type) ? "character varying" : null;
       final String modifier = shown == null ? null : modifier(first, "numeric".equals(type));
-      if (modifier == null || modifier.isEmpty() || modifier.equals(modifier(second, "numeric".equals(type))))
+      if (modifier == null || modifier.isEmpty() || !untyped.get(i) && modifier.equals(modifier(second, "numeric".equals(type))))
         continue;
       return "recursive query \"" + name + "\" column " + (i + 1) + " has type " + shown + modifier
           + " in non-recursive term but type " + shown + " overall. Hint: Cast the output of the non-recursive term to the correct"
           + " type.";
     }
     return null;
+  }
+
+  /**
+   * Whether column {@code index} of the term is known to have no type modifier: a type that takes none, a cast that gives none, a
+   * decimal literal, or the result of a function. An output column carries no modifier here, so another expression is not known.
+   */
+  static boolean hasNoModifier(final Statement term, final int index, final PgType type) {
+    switch (type) {
+    case VARCHAR, NUMERIC, TIMESTAMP, TIMESTAMPTZ, TIME, INTERVAL, VECTOR -> {
+      final List<Expression> columns = columns(term);
+      if (columns == null || index >= columns.size())
+        return false;
+      final Expression column = columns.get(index);
+      return column instanceof Expression.Cast cast ? cast.type().modifiers().isEmpty()
+          : column instanceof Expression.DecimalLiteral || column instanceof Expression.FunctionCall;
+    }
+    default -> {
+      return true;
+    }
+    }
   }
 
   /** {@code (3,0)} for {@code numeric(3)} or {@code numeric(3,0)}, {@code (3)} for {@code varchar(3)}, {@code null} for none. */
@@ -137,18 +161,28 @@ final class RecursiveWithCheck {
    * not one {@code SELECT} with no {@code *}, where the columns cannot be told apart from the items.
    */
   private static List<TypeName> castTypes(final Statement term) {
+    final List<Expression> columns = columns(term);
+    if (columns == null)
+      return null;
+    final List<TypeName> types = new ArrayList<>(columns.size());
+    for (final Expression column : columns)
+      types.add(column instanceof Expression.Cast cast && cast.type().arrayDimensions() == 0 ? cast.type() : null);
+    return types;
+  }
+
+  private static List<Expression> columns(final Statement term) {
     Statement core = term;
     while (core instanceof WithStatement with)
       core = with.body();
     if (!(core instanceof SelectStatement select))
       return null;
-    final List<TypeName> types = new ArrayList<>();
+    final List<Expression> columns = new ArrayList<>();
     for (final SelectItem item : select.items()) {
       if (!(item instanceof SelectItem.Projection projection))
         return null;
-      types.add(projection.expression() instanceof Expression.Cast cast && cast.type().arrayDimensions() == 0 ? cast.type() : null);
+      columns.add(projection.expression());
     }
-    return types;
+    return columns;
   }
 
   /**

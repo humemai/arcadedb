@@ -28,6 +28,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Set;
+import java.util.function.Function;
 
 /**
  * A function in {@code FROM} (fork issue #243): {@code generate_series} of numbers and of times, {@code unnest} of arrays, and
@@ -340,7 +341,8 @@ public final class TableFunction {
       if (a[i].type() != wanted[i] && !(i == 1 && (a[i].type().isString() || a[i].type() == PgType.JSONPATH)))
         throw PostgreSQLEvaluationException.noFunction(name, types(args));
     }
-    final JsonPath constant = a[1] instanceof Evaluable.Constant fixed && fixed.value() instanceof String text ? JsonPath.parse(text)
+    final Function<String, JsonPath> read = a[1].type() == PgType.JSONPATH ? JsonPath::parseStored : JsonPath::parse;
+    final JsonPath constant = a[1] instanceof Evaluable.Constant fixed && fixed.value() instanceof String text ? read.apply(text)
         : null;
     return new TableFunction(List.of(new Column(name, PgType.JSONB, PgType.JSONB.typeName())), true, row -> {
       final Object[] v = new Object[a.length];
@@ -349,7 +351,7 @@ public final class TableFunction {
         if (v[i] == null)
           return empty();
       }
-      final JsonPath path = constant != null ? constant : JsonPath.parse((String) v[1]);
+      final JsonPath path = constant != null ? constant : read.apply((String) v[1]);
       final List<Object[]> out = new ArrayList<>();
       for (final Object item : path.query(v[0], v.length > 2 ? v[2] : null, v.length > 3 && (Boolean) v[3]))
         out.add(new Object[] { item });

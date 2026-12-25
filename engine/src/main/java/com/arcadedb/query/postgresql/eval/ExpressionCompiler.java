@@ -1381,11 +1381,12 @@ public final class ExpressionCompiler {
     final Evaluable[] a = new Evaluable[args.length];
     for (int i = 0; i < a.length; i++)
       a[i] = i == 1 && args[i].type() == PgType.JSONPATH ? args[i] : require(args[i], wanted[i], name, args);
-    final JsonPath constant = a[1] instanceof Evaluable.Constant fixed && fixed.value() instanceof String text ? JsonPath.parse(text)
+    final Function<String, JsonPath> read = a[1].type() == PgType.JSONPATH ? JsonPath::parseStored : JsonPath::parse;
+    final JsonPath constant = a[1] instanceof Evaluable.Constant fixed && fixed.value() instanceof String text ? read.apply(text)
         : null;
     final PgType type = function.endsWith("_array") || function.endsWith("_first") ? PgType.JSONB : PgType.BOOL;
     return strictCall(type, a, v -> {
-      final JsonPath path = constant != null ? constant : JsonPath.parse((String) v[1]);
+      final JsonPath path = constant != null ? constant : read.apply((String) v[1]);
       final Object vars = v.length > 2 ? v[2] : null;
       final boolean silent = operator || v.length > 3 && (Boolean) v[3];
       return switch (function) {
@@ -1990,7 +1991,7 @@ public final class ExpressionCompiler {
     final PgType type = expression.type();
     if (type.isString() || type == PgType.UNKNOWN)
       return implicit(expression, PgType.TEXT);
-    if (type.isOpaque() && type != PgType.JSONB && type != PgType.JSON)
+    if (type.isOpaque() && type != PgType.JSONB && type != PgType.JSON && type != PgType.JSONPATH)
       throw PostgreSQLEvaluationException.unsupported("The text form of a value of type " + type.displayName() + " is not supported");
     return new Evaluable.Node(PgType.TEXT, row -> {
       final Object value = expression.eval(row);
@@ -2918,7 +2919,8 @@ public final class ExpressionCompiler {
     }
     final boolean betweenJson = from == PgType.JSON && target == PgType.JSONB || from == PgType.JSONB && target == PgType.JSON;
     final boolean possible = from == target || (target == PgType.VECTOR && from == PgType.ARRAY) || from == PgType.UNKNOWN
-        || (target.isString() && (!from.isOpaque() || from == PgType.JSONB || from == PgType.JSON)) || from.isString() || betweenJson
+        || (target.isString() && (!from.isOpaque() || from == PgType.JSONB || from == PgType.JSON || from == PgType.JSONPATH)) || from.isString()
+        || betweenJson
         || (from == PgType.JSONB && (target.isNumber() || target == PgType.BOOL))
         || (from.isNumber() && target.isNumber()) || (from == PgType.BOOL && target == PgType.INT4)
         || (from == PgType.INT4 && target == PgType.BOOL) || (from.isDateTime() && target.isDateTime())

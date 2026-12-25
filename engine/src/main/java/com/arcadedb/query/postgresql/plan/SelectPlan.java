@@ -218,6 +218,17 @@ public final class SelectPlan implements QueryPlan {
   }
 
   @Override
+  public String literal(final int index) {
+    return outputs[index] instanceof Evaluable.Constant constant && constant.parameter() == null
+        && constant.type() == PgType.UNKNOWN && constant.value() instanceof String text ? text : null;
+  }
+
+  @Override
+  public void typeLiteral(final int index, final PgType type, final Object value) {
+    outputs[index] = new Evaluable.Constant(type, value);
+  }
+
+  @Override
   public boolean holdsRecordIds(final int index) {
     return recordIds.get(index);
   }

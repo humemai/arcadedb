@@ -105,6 +105,9 @@ final class SetOperationPlan implements QueryPlan {
     if (limit != null)
       lines.add("LIMIT");
     this.steps = List.copyOf(lines);
+    // a literal is read in the type of its column when the statement is planned, as in PostgreSQL, though no row of it may come
+    checkLiterals(left);
+    checkLiterals(right);
   }
 
   @Override
@@ -132,6 +135,14 @@ final class SetOperationPlan implements QueryPlan {
   @Override
   public boolean holdsRecordIds(final int index) {
     return left.holdsRecordIds(index) || right.holdsRecordIds(index);
+  }
+
+  private void checkLiterals(final QueryPlan side) {
+    for (int i = 0; i < types.size(); i++) {
+      final String literal = side.literal(i);
+      if (literal != null)
+        convert(literal, PgType.UNKNOWN, PgType.UNKNOWN.typeName(), i);
+    }
   }
 
   @Override
@@ -288,15 +299,21 @@ final class SetOperationPlan implements QueryPlan {
           + "LIMIT, or raise the cap with the JVM property " + BuildMemory.CAP_PROPERTY + " (MiB)"), target);
   }
 
+  /** A text of no type yet as a value of the type, of the enum type when it is one. */
+  static Object read(final String text, final PgType type, final EnumTypes enumType) {
+    if (enumType == null)
+      return SetTypes.convert(text, PgType.UNKNOWN, type);
+    if (enumType.indexOf(text) < 0)
+      throw PostgreSQLEvaluationException.invalidEnumLabel(text, enumType.name());
+    return enumType.valueOf(text);
+  }
+
   /** A value of an operand as a value of column {@code i} of the result. */
   private Object convert(final Object value, final PgType from, final String fromName, final int i) {
     final PgType type = types.get(i);
     // an untyped literal or parameter beside an enum is a label of it
-    if (value instanceof String label && type == PgType.ENUM && enums.get(i) != null) {
-      if (enums.get(i).indexOf(label) < 0)
-        throw PostgreSQLEvaluationException.invalidEnumLabel(label, enums.get(i).name());
-      return enums.get(i).valueOf(label);
-    }
+    if (value instanceof String label && type == PgType.ENUM && enums.get(i) != null)
+      return read(label, type, enums.get(i));
     if (value == null || type != PgType.ARRAY)
       return SetTypes.convert(value, from, type);
     final PgType element = ValueInput.elementType(columns.get(i).typeName());

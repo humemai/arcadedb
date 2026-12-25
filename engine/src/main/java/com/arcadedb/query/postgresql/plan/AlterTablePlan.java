@@ -45,6 +45,7 @@ import com.arcadedb.query.postgresql.catalog.Identifier;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.catalog.Sequences;
 import com.arcadedb.query.postgresql.catalog.Table;
+import com.arcadedb.query.postgresql.catalog.TablesSetAside;
 import com.arcadedb.query.postgresql.catalog.Views;
 import com.arcadedb.query.postgresql.catalog.TableDefinition;
 import com.arcadedb.query.postgresql.eval.Casts;
@@ -84,6 +85,7 @@ import java.util.Set;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.logging.Level;
+import java.util.function.Predicate;
 
 /**
  * {@code ALTER TABLE} (fork issue #230) on a table that {@code CREATE TABLE} made: {@code ADD COLUMN} with its {@code NOT NULL}
@@ -1776,11 +1778,16 @@ public final class AlterTablePlan {
 
   /** Whether a table, a view, a sequence, an index that {@code CREATE INDEX} named, or a key has the name. */
   static boolean relationNamed(final Database database, final String name) {
+    return relationNamed(database, name, null, Set.of());
+  }
+
+  /** As {@link #relationNamed(Database, String)}, without the sequences of the columns of the table that are being added. */
+  static boolean relationNamed(final Database database, final String name, final String table, final Set<String> added) {
     if (database.getSchema().existsType(name) || Views.find(database, name) != null || Sequences.named(database, name) != null)
       return true;
     for (final DocumentType type : database.getSchema().getTypes()) {
       // a table that a DROP TABLE set aside until its message ends holds no name (fork issue #339)
-      if (com.arcadedb.query.postgresql.catalog.TablesSetAside.isSetAside(type.getName()))
+      if (TablesSetAside.isSetAside(type.getName()))
         continue;
       if (DeclaredIndexes.of(type).containsKey(name))
         return true;
@@ -1789,13 +1796,32 @@ public final class AlterTablePlan {
           || definition.uniqueKeys().stream().anyMatch(key -> key.name().equals(name))))
         return true;
     }
+    return columnSequenceNamed(database, name, table, added);
+  }
+
+  /** Whether the sequence of a {@code serial} or an identity column has the name. */
+  private static boolean columnSequenceNamed(final Database database, final String name, final String table,
+      final Set<String> added) {
+    final String nextval = CreateTablePlan.nextvalOf(name);
+    for (final DocumentType type : database.getSchema().getTypes()) {
+      final TableDefinition definition = TableDefinition.of(type);
+      if (definition == null || TablesSetAside.isSetAside(type.getName()))
+        continue;
+      // what a column that another language dropped left behind holds no name, also when a column of its name is being added
+      final Predicate<String> holds = column -> type.getPropertyIfExists(column) != null
+          && !(type.getName().equals(table) && added.contains(column));
+      if (definition.defaults().entrySet().stream().anyMatch(e -> e.getValue().equals(nextval) && holds.test(e.getKey()))
+          || definition.identity().keySet().stream()
+          .anyMatch(column -> name.equals(type.getName() + "_" + column + "_seq") && holds.test(column)))
+        return true;
+    }
     return false;
   }
 
   /** The kind of object that holds a name that is taken: an index or a key, else a relation that PostgreSQL gives a type. */
   static AlreadyExistsException.Kind holderOf(final Database database, final String name) {
     return database.getSchema().existsType(name) || Views.find(database, name) != null || Sequences.named(database, name) != null
-        || !relationNamed(database, name) ? AlreadyExistsException.Kind.TYPE : AlreadyExistsException.Kind.INDEX;
+        || columnSequenceNamed(database, name, null, Set.of()) || !relationNamed(database, name) ? AlreadyExistsException.Kind.TYPE : AlreadyExistsException.Kind.INDEX;
   }
 
   /** Changes a custom value of the type, and keeps how to take that back. */
@@ -1858,7 +1884,7 @@ public final class AlterTablePlan {
 
   // ------------------------------------------------------------------------------------------------ the definition
 
-  private static TableDefinition changed(final String table, final TableDefinition definition,
+  private TableDefinition changed(final String table, final TableDefinition definition,
       final Map<String, CreateTablePlan.Spec> added,
       final Map<String, CreateTablePlan.Spec> defaults) {
     final Set<String> columns = new LinkedHashSet<>(definition.columns());
@@ -1889,7 +1915,7 @@ public final class AlterTablePlan {
       if (spec.hasDefault)
         texts.put(spec.name, spec.defaultText);
       else if (spec.counted == CreateTablePlan.Counted.SERIAL)
-        texts.put(spec.name, CreateTablePlan.serialDefault(table, spec.name));
+        texts.put(spec.name, CreateTablePlan.serialDefault(database, table, spec.name, added.keySet()));
       else if (spec.counted != null)
         identity.put(spec.name, spec.counted == CreateTablePlan.Counted.ALWAYS ? Column.ALWAYS : Column.BY_DEFAULT);
     }

@@ -303,6 +303,9 @@ public final class ValueInput {
       } catch (final NumberFormatException e) {
         throw new PostgreSQLEvaluationException("22003", "value \"" + token + "\" is out of range for type numeric");
       }
+      // a zero is zero whatever its exponent, up to the one that the input of numeric refuses
+      if (decimal.signum() == 0 && decimal.scale() < 0 && decimal.scale() >= -(Integer.MAX_VALUE / 2))
+        decimal = BigDecimal.ZERO;
       if (Math.abs((long) decimal.scale()) > 16383)
         throw new PostgreSQLEvaluationException("22003", "value \"" + token + "\" is out of range for type numeric");
       if (numeric && decimal.scale() < 0) {
