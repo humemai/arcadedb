@@ -230,8 +230,8 @@ record IndexRange(Column column, Type type, long low, long high) {
     if (isEmpty())
       return List.of();
     try (final IndexCursor cursor = open(index)) {
-      final long[] entries = entries(cursor, most, new AtomicLong());
-      return entries == null ? null : byBucket(entries, entries.length);
+      final Entries entries = entries(cursor, most, new AtomicLong());
+      return entries == null ? null : byBucket(entries.ids, entries.count);
     } catch (final IndexException e) {
       return null;
     }
@@ -253,7 +253,7 @@ record IndexRange(Column column, Type type, long low, long high) {
         try (final Cursors cursors = new Cursors(parts.size())) {
           runner.accept(cursors.tasks(part -> cursors.put(part, parts.get(part).open(index))));
           if (Arrays.equals(state, index.getReadState())) {
-            final long[][] found = new long[parts.size()][];
+            final Entries[] found = new Entries[parts.size()];
             final AtomicLong counted = new AtomicLong();
             runner.accept(cursors.tasks(part -> {
               try (final IndexCursor cursor = cursors.take(part)) {
@@ -341,22 +341,29 @@ record IndexRange(Column column, Type type, long low, long high) {
     return index.rangeForQuery(true, key(low), true, key(high), true);
   }
 
-  private static List<Positions> merged(final long[][] found) {
+  private static List<Positions> merged(final Entries[] found) {
     int count = 0;
-    for (final long[] entries : found) {
+    for (final Entries entries : found) {
       if (entries == null)
         return null;
-      count += entries.length;
+      count += entries.count;
     }
     final long[] all = new long[count];
     int next = 0;
-    for (final long[] entries : found) {
-      System.arraycopy(entries, 0, all, next, entries.length);
-      next += entries.length;
+    for (int part = 0; part < found.length; part++) {
+      final Entries entries = found[part];
+      System.arraycopy(entries.ids, 0, all, next, entries.count);
+      next += entries.count;
+      // not kept while the others are copied and sorted
+      found[part] = null;
     }
     // it merges the sorted parts
     Arrays.sort(all);
     return byBucket(all, count);
+  }
+
+  /** The first {@code count} of {@code ids} are the entries of a cursor as numbers. */
+  private record Entries(long[] ids, int count) {
   }
 
   /**
@@ -366,7 +373,7 @@ record IndexRange(Column column, Type type, long low, long high) {
    *
    * @return {@code null} when all cursors have more than {@code most}, or for an entry that is no record of a bucket
    */
-  private static long[] entries(final IndexCursor cursor, final long most, final AtomicLong counted) {
+  private static Entries entries(final IndexCursor cursor, final long most, final AtomicLong counted) {
     long[] found = new long[1024];
     int count = 0;
     int alone = 0;
@@ -386,7 +393,7 @@ record IndexRange(Column column, Type type, long low, long high) {
     if (counted.addAndGet(alone) > most)
       return null;
     Arrays.sort(found, 0, count);
-    return count == found.length ? found : Arrays.copyOf(found, count);
+    return new Entries(found, count);
   }
 
   /** The positions of the records, bucket by bucket: {@code ids} are the first {@code count}, in storage order. */
