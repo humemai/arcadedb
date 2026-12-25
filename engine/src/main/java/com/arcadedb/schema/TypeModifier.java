@@ -56,16 +56,20 @@ public record TypeModifier(int size, Integer scale) {
 
   /** The modifier that the property declares, {@code null} when it declares none or one that cannot be applied. */
   public static TypeModifier of(final Property property) {
-    final Object declared = property.getCustomValue(CUSTOM_KEY);
+    return parse(property.getType(), property.getCustomValue(CUSTOM_KEY));
+  }
+
+  /** The modifier that the custom value {@code declared} gives a property of {@code type}, as {@link #of}. */
+  static TypeModifier parse(final Type type, final Object declared) {
     if (declared == null)
       return null;
     final String[] parts = declared.toString().split(",", -1);
     try {
-      if (property.getType() == Type.STRING && parts.length == 1) {
+      if (type == Type.STRING && parts.length == 1) {
         final int length = Integer.parseInt(parts[0].trim());
         return length >= 1 && length <= MAX_LENGTH ? length(length) : null;
       }
-      if (property.getType() == Type.DECIMAL && parts.length == 2) {
+      if (type == Type.DECIMAL && parts.length == 2) {
         final int precision = Integer.parseInt(parts[0].trim());
         final int scale = Integer.parseInt(parts[1].trim());
         return precision >= 1 && precision <= MAX_PRECISION && Math.abs((long) scale) <= MAX_PRECISION ?

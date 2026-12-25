@@ -61,6 +61,7 @@ import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.ForeignKey;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.TypeModifier;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.serializer.json.JSONArray;
@@ -324,6 +325,8 @@ public final class AlterTablePlan {
       if (value)
         required.add(property);
     });
+    for (final CreateTablePlan.Spec spec : added.values())
+      checkChildColumns(type, spec, new HashSet<>());
     checkRows(table, type, added, required);
     // as PostgreSQL does: the keys first, so that a foreign key of the statement can refer to one of them
     constraints.sort(Comparator.comparingInt((CreateTableStatement.Constraint each) -> switch (each.kind()) {
@@ -537,7 +540,7 @@ public final class AlterTablePlan {
     for (final Retyped each : retyped) {
       final String property = each.property();
       database.getSchema().getType(typeName).dropProperty(property);
-      undo.push(() -> each.before().create(database.getSchema().getType(typeName), property));
+      undo.push(() -> each.before().restore(database.getSchema().getType(typeName), property));
       final CreateTablePlan.Spec spec = specs.get(property);
       spec.notNull = false;
       final Property made = declarations.createProperty(database.getSchema().getType(typeName), spec);
@@ -767,6 +770,24 @@ public final class AlterTablePlan {
   }
 
   // ------------------------------------------------------------------------------------------------ the rows
+
+  /**
+   * A column that ADD COLUMN gives a table is inherited by its child tables, and one that a child has already, from its own
+   * declaration or from another parent, is merged with it only when both have the same type modifier: as in PostgreSQL, none
+   * differs from any. The engine refuses only two different modifiers (fork issue #642).
+   */
+  private static void checkChildColumns(final DocumentType type, final CreateTablePlan.Spec spec, final Set<DocumentType> visited) {
+    for (final DocumentType child : type.getSubTypes()) {
+      // a diamond reaches a child through every path
+      if (!visited.add(child))
+        continue;
+      for (final Property property : child.getPolymorphicProperties())
+        if (property.getName().equals(spec.name) && !Objects.equals(TypeModifier.of(property), spec.mapped.modifier()))
+          throw new PostgreSQLEvaluationException("42804",
+              "child table \"" + child.getName() + "\" has different type for column \"" + spec.name + "\"");
+      checkChildColumns(child, spec, visited);
+    }
+  }
 
   /** What the rows say about the statement, before the schema changes. */
   private void checkRows(final Table table, final DocumentType type, final Map<String, CreateTablePlan.Spec> added,
@@ -1009,7 +1030,7 @@ public final class AlterTablePlan {
     if (counter != null)
       replacedCounters.add(counter);
     type.dropProperty(property);
-    undo.push(() -> snapshot.create(database.getSchema().getType(typeName), property));
+    undo.push(() -> snapshot.restore(database.getSchema().getType(typeName), property));
 
     for (final Iterator<Record> records = database.iterateType(typeName, true); records.hasNext(); ) {
       final Document record = records.next().asDocument(true);
@@ -1080,7 +1101,7 @@ public final class AlterTablePlan {
       }
     }
     database.getSchema().getType(typeName).dropProperty(from);
-    undo.push(() -> snapshot.withoutNotNull().create(database.getSchema().getType(typeName), from));
+    undo.push(() -> snapshot.withoutNotNull().restore(database.getSchema().getType(typeName), from));
     if (snapshot.mandatory() || snapshot.notNull()) {
       final Property made = database.getSchema().getType(typeName).getPropertyIfExists(to);
       made.setMandatory(snapshot.mandatory());
