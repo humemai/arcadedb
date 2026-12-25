@@ -100,6 +100,12 @@ public final class CheckClause {
     return out;
   }
 
+  /** Whether two expressions of a check are one, however each was written; {@code second} may be null, which is none. */
+  static boolean same(final DocumentType type, final String first, final String second) {
+    return second != null && (first.equals(second) || of(new Declared("", type, first, List.of()), type, false)
+        .equals(of(new Declared("", type, second, List.of()), type, false)));
+  }
+
   private static void collect(final DocumentType type, final DocumentType declaring, final Set<String> seen,
       final List<Declared> out) {
     if (!seen.add(declaring.getName()))
@@ -115,7 +121,7 @@ public final class CheckClause {
             // a constraint that cannot be checked is listed without its columns: the writes of its type say why
           }
           // a check that a table under the declaring one declares again is one constraint, listed once
-          if (out.stream().noneMatch(each -> each.name().equals(check.name()) && each.expression().equals(check.expression())))
+          if (out.stream().noneMatch(each -> each.name().equals(check.name()) && same(type, each.expression(), check.expression())))
             out.add(new Declared(check.name(), declaring, check.expression(), read));
         }
       } catch (final RuntimeException unreadable) {

@@ -510,6 +510,10 @@ public final class RelationalCatalog {
     final Set<String> used = new HashSet<>(reserved);
     final Map<String, String> shownByProperty = new HashMap<>();
     final Map<String, String> linkTargets = new HashMap<>();
+    // read once for each table that declares a column
+    final Map<DocumentType, TableDefinition> definitions = new HashMap<>();
+    if (definition != null)
+      definitions.put(type, definition);
     for (final Property property : properties.values()) {
       String shown = property.getName();
       if (reserved.contains(shown)) {
@@ -522,7 +526,8 @@ public final class RelationalCatalog {
       shownByProperty.put(property.getName(), shown);
 
       // what only the definition holds, such as text, is in the one of the table that declares the column
-      final TableDefinition declared = TableDefinition.ofColumn(type, property.getName());
+      final TableDefinition declared = definitions.computeIfAbsent(TableDefinition.declaringType(type, property.getName()),
+          TableDefinition::of);
       final boolean link = property.getType() == Type.LINK;
       ColumnType columnType = ColumnType.of(property.getType(), property.getOfType());
       // the timestamp of a time series type is stored as milliseconds in a LONG property and shown as a timestamp (fork issue #36)

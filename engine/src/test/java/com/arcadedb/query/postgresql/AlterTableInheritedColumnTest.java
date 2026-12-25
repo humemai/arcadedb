@@ -297,11 +297,12 @@ class AlterTableInheritedColumnTest extends TestHelper {
   }
 
   /** As PostgreSQL, which merges the two: the table has the check itself too, listed once, and still inherits it. */
-  @Test
-  void aCheckWithTheNameAndExpressionOfAnInheritedOneIsMerged() {
+  @ParameterizedTest
+  @CsvSource(delimiter = ';', value = { "id > 0", "(ID>0)" })
+  void aCheckWithTheNameAndExpressionOfAnInheritedOneIsMerged(final String expression) {
     linkConstraints();
 
-    run("ALTER TABLE c ADD CONSTRAINT id_pos CHECK (id > 0)");
+    run("ALTER TABLE c ADD CONSTRAINT id_pos CHECK (" + expression + ")");
 
     assertThat(notNullsOf("c")).containsOnlyOnce("id_pos");
     assertThat(failure("ALTER TABLE c DROP CONSTRAINT id_pos")).hasMessageContaining("cannot drop inherited constraint");

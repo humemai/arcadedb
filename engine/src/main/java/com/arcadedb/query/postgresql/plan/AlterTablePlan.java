@@ -1920,7 +1920,7 @@ public final class AlterTablePlan {
     final List<CheckConstraint> checks = new ArrayList<>(value == null ? List.of() : CheckConstraint.fromJson(value.toString()));
     // as PostgreSQL, a check with the name and the expression of an inherited one is merged with it: the table gets its own copy
     final String written = constraint.name() == null ? null : constraint.name().value();
-    final boolean merged = written != null && constraint.text().equals(inheritedConstraints(type).get(written))
+    final boolean merged = written != null && CheckClause.same(type, constraint.text(), inheritedConstraints(type).get(written))
         && !ownConstraintNames(type, Set.of()).contains(written);
     final String name = merged ? written : constraintName(table, constraint, table.name()
         + (compiled.columnNames().size() == 1 ? "_" + compiled.columnNames().get(0) : "") + "_check");
@@ -2034,9 +2034,10 @@ public final class AlterTablePlan {
   private static Map<String, String> inheritedConstraints(final DocumentType type) {
     final Map<String, String> found = new HashMap<>();
     for (final DocumentType parent : type.getSuperTypes()) {
-      checks(parent).forEach(check -> found.put(check.name(), check.expression()));
-      foreignKeys(parent).forEach(key -> found.put(key.name(), null));
-      found.putAll(inheritedConstraints(parent));
+      // the nearest type that declares a name is asked for it
+      checks(parent).forEach(check -> found.putIfAbsent(check.name(), check.expression()));
+      foreignKeys(parent).forEach(key -> found.putIfAbsent(key.name(), null));
+      inheritedConstraints(parent).forEach(found::putIfAbsent);
     }
     return found;
   }
@@ -2062,7 +2063,8 @@ public final class AlterTablePlan {
       return false;
     final Map<String, String> above = inheritedConstraints(type);
     if (above.containsKey(name))
-      return !ownConstraintNames(type, Set.of()).contains(name) || checks(type).contains(new CheckConstraint(name, above.get(name)));
+      return !ownConstraintNames(type, Set.of()).contains(name)
+          || checks(type).stream().anyMatch(own -> own.name().equals(name) && CheckClause.same(type, own.expression(), above.get(name)));
     return !ownConstraintNames(type, Set.of()).contains(name) && isInheritedKey(table, type, name);
   }
 
