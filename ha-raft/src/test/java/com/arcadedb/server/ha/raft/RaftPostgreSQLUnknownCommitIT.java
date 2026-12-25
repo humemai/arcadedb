@@ -21,16 +21,23 @@ package com.arcadedb.server.ha.raft;
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.engine.Bucket;
 import com.arcadedb.exception.TransactionOutcomeUnknownException;
 import com.arcadedb.server.ArcadeDBServer;
+import org.apache.ratis.thirdparty.com.google.protobuf.ByteString;
 import org.awaitility.Awaitility;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
+import java.util.Collections;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -63,6 +70,7 @@ class RaftPostgreSQLUnknownCommitIT extends BaseRaftHATest {
   @AfterEach
   void clearHooks() {
     RaftGroupCommitter.TEST_FORCE_DISPATCHED_TIMEOUT = null;
+    RaftReplicatedDatabase.TEST_POST_REPLICATION_HOOK = null;
     RaftReplicatedDatabase.TEST_PRE_DISPATCH_HOOK = null;
   }
 
@@ -70,10 +78,9 @@ class RaftPostgreSQLUnknownCommitIT extends BaseRaftHATest {
   void aCommitThatWasSentKeepsItsColumn() {
     final int origin = findLeaderIndex();
     final Database database = prepare(origin);
-    // the first entry is the record that tells the outcome, the second one is the commit
-    final AtomicInteger entries = new AtomicInteger();
-    commitAndSettleAcrossLeaderChanges(origin, database,
-        () -> RaftGroupCommitter.TEST_FORCE_DISPATCHED_TIMEOUT = entry -> entries.incrementAndGet() == 2);
+    final AtomicBoolean lost = new AtomicBoolean();
+    commitAndSettleAcrossLeaderChanges(origin, database, () -> loseTheReplyOfTheRows(database, lost));
+    assertThat(lost).isTrue();
 
     assertThat(database.getSchema().getType("t").existsProperty("s")).isTrue();
     // the table that the transaction dropped is gone, and not only hidden
@@ -135,6 +142,31 @@ class RaftPostgreSQLUnknownCommitIT extends BaseRaftHATest {
     return !server.existsDatabase(getDatabaseName());
   }
 
+  /**
+   * Loses the reply of the commit that writes the rows of {@code t}, after the cluster has applied it. A COMMIT sends other entries as
+   * well, such as a name that is new to the dictionary, so it is told by what it writes. Not by giving up on the entry while it is on
+   * its way: the leader refuses such an entry when the schema has changed since the transaction began.
+   */
+  private static void loseTheReplyOfTheRows(final Database database, final AtomicBoolean lost) {
+    final Set<Integer> rows = database.getSchema().getType("t").getBuckets(false).stream().map(Bucket::getFileId)
+        .collect(Collectors.toSet());
+    final AtomicBoolean sending = new AtomicBoolean();
+    RaftGroupCommitter.TEST_FORCE_DISPATCHED_TIMEOUT = entry -> {
+      final RaftLogEntryCodec.DecodedEntry decoded = RaftLogEntryCodec.decode(ByteString.copyFrom(entry));
+      if (decoded.type() == RaftLogEntryType.TX_ENTRY && !Collections.disjoint(decoded.bucketRecordDelta().keySet(), rows))
+        sending.set(true);
+      return false;
+    };
+    RaftReplicatedDatabase.TEST_POST_REPLICATION_HOOK = name -> {
+      if (sending.compareAndSet(true, false)) {
+        lost.set(true);
+        // as the commit does itself when it gives up on an entry: the transaction of this thread ends, its locks with it
+        ((DatabaseInternal) database).getTransaction().rollback();
+        throw new ReplicationDispatchedTimeoutException("TEST: the reply is lost");
+      }
+    };
+  }
+
   private Database prepare(final int origin) {
     final Database database = getServerDatabase(origin, getDatabaseName());
     sql(database, "CREATE TABLE t (id integer)");
@@ -143,6 +175,9 @@ class RaftPostgreSQLUnknownCommitIT extends BaseRaftHATest {
     database.begin();
     sql(database, "ALTER TABLE t ADD COLUMN first text");
     sql(database, "INSERT INTO t (id) VALUES (1)");
+    // a first DROP TABLE in a commit adds names to the dictionary, each in an entry of its own
+    sql(database, "CREATE TABLE early (id integer)");
+    sql(database, "DROP TABLE early");
     database.commit();
     return database;
   }
@@ -156,6 +191,7 @@ class RaftPostgreSQLUnknownCommitIT extends BaseRaftHATest {
     loseTheReply.run();
     assertThatThrownBy(database::commit).isInstanceOf(TransactionOutcomeUnknownException.class);
     RaftGroupCommitter.TEST_FORCE_DISPATCHED_TIMEOUT = null;
+    RaftReplicatedDatabase.TEST_POST_REPLICATION_HOOK = null;
     RaftReplicatedDatabase.TEST_PRE_DISPATCH_HOOK = null;
 
     assertThat(getRaftPlugin(origin).getRaftHAServer().transferLeadership(15_000)).isTrue();
