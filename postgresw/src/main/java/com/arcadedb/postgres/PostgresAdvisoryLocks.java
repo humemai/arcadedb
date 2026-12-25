@@ -21,6 +21,7 @@ package com.arcadedb.postgres;
 import com.arcadedb.query.RunningQuery;
 import com.arcadedb.query.postgresql.AdvisoryLocks;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
+import com.arcadedb.query.sql.executor.QueryAdmissionGate;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -51,7 +52,7 @@ import java.util.function.LongSupplier;
  * Every state change happens under the table's monitor. A waiting session wakes on every release and at least every 100 ms, to
  * notice a cancelled statement ({@code CancelRequest}, {@code pg_cancel_backend}), which fails it with {@code 57014}, and ends
  * its wait when the session's {@code lock_timeout} ({@code 55P03}) or {@code statement_timeout} ({@code 57014}) passes (fork
- * issue #422).
+ * issue #422). It holds no slot of the {@link QueryAdmissionGate} while it waits.
  * <p>
  * A statement that the server runs again after a write conflict takes each lock once (fork issue #422): what a failed run took
  * stays held, the next run takes it over instead of taking it again, and what the last run did not take again is released when
@@ -243,7 +244,7 @@ final class PostgresAdvisoryLocks {
           release(this, taken.key(), taken.shared(), taken.transaction());
     }
 
-    /** The transaction ended, committed or rolled back: its transaction-level locks go. */
+    /** The transaction ended, committed or rolled back, or failed, so that it can only roll back: its transaction-level locks go. */
     void endTransaction() {
       releaseAll(this, false, true);
     }
@@ -273,6 +274,8 @@ final class PostgresAdvisoryLocks {
     final RunningQuery statement = RunningQuery.current();
     final String function = transaction ? "pg_advisory_xact_lock" : "pg_advisory_lock";
     final long ranBefore = statement != null ? statement.getElapsedMillis() : 0;
+    // the holder needs a slot for its next statement, which it does not get when the waiting ones have them all (fork issue #871)
+    QueryAdmissionGate.getInstance().releaseCurrentSlot();
     try {
       final long start = System.nanoTime();
       boolean checked = false;
