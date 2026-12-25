@@ -178,9 +178,14 @@ public final class PostgreSQLResultSet extends InternalResultSet {
   /** The answer with the rows that {@code giver} gives, kept as those of a query are: see {@link #outliveStatement()}. */
   public static PostgreSQLResultSet stored(final List<Column> columns, final Plan plan, final Consumer<Consumer<Object[]>> giver,
       final Database database, final TemporaryFiles files) {
+    return stored(columns, plan, List.of(), giver, database, files);
+  }
+
+  static PostgreSQLResultSet stored(final List<Column> columns, final Plan plan, final List<String> warnings,
+      final Consumer<Consumer<Object[]>> giver, final Database database, final TemporaryFiles files) {
     final RowStore rows = new RowStore(files, ofAnswer(BuildMemory.configuredCapBytes()));
     giver.accept(rows::add);
-    return new PostgreSQLResultSet(columns, plan).keep(rows, database);
+    return new PostgreSQLResultSet(columns, plan, warnings).keep(rows, database);
   }
 
   private PostgreSQLResultSet keep(final RowStore rows, final Database database) {

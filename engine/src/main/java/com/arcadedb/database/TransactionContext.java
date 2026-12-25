@@ -5411,7 +5411,7 @@ public class TransactionContext implements Transaction {
         for (final CommitCheck check : commitChecks.values()) {
           if (!isLeader)
             // as for the foreign keys: the check is only safe where the commits are ordered
-            throw new TransactionException(check.replicaRefusal());
+            throw check.replicaRefusal();
           check.filesToLock(checkedFiles);
         }
       } catch (final RuntimeException e) {

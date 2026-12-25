@@ -82,7 +82,7 @@ Changing these means changing the ArcadeDB engine.
 
 ## Write conflicts
 
-PostgreSQL makes the second writer of a row wait. The engine locks no row: of two transactions that change the same data, the one that commits last fails. Over the PostgreSQL protocol, the server runs a statement again when it is a transaction of its own, so a single `INSERT`, `UPDATE`, or `DELETE` in autocommit needs no retry loop (fork issue [#239](https://github.com/humemai/arcadedb/issues/239)). Nothing of a run that failed is sent to the client, so a row of `RETURNING` arrives once.
+Over the PostgreSQL protocol, an `UPDATE` or `DELETE` of one table waits for the transaction that locked or changed the row, as in PostgreSQL (see [Row locks](#row-locks)). Every other write waits for nobody: of two transactions that change the same data, the one that commits last fails. The server runs a statement again when it is a transaction of its own, so a single `INSERT`, `UPDATE`, or `DELETE` in autocommit needs no retry loop (fork issue [#239](https://github.com/humemai/arcadedb/issues/239)). Nothing of a run that failed is sent to the client, so a row of `RETURNING` arrives once.
 
 | what the client sends | on a write conflict |
 | --- | --- |
@@ -95,16 +95,35 @@ PostgreSQL makes the second writer of a row wait. The engine locks no row: of tw
 
 What stays different from PostgreSQL:
 
-- A statement that waits in PostgreSQL can still fail here with `40001`, when many sessions write the same rows and every run meets a conflict.
+- A statement that waits in PostgreSQL and takes no row lock here (see [Row locks](#row-locks)) can still fail with `40001`, when many sessions write the same rows and every run meets a conflict.
 - Each run is a new transaction, so `now()` and the clock defaults give the time of the run that commits, not the time the statement arrived.
 - Each run takes new values from the counter of a `serial` or identity column, so the gaps are larger. PostgreSQL has gaps too.
 - A record listener of a plugin, or of an application that embeds the server, runs once for each run.
 - `INSERT ... ON CONFLICT` is also run again when another transaction inserted its key in the meantime, and then does what its clause says, as PostgreSQL does after it waited. In a transaction block, or in a message of several statements, it fails with `23505` or `40001` instead. Every other duplicate key is `23505` at once, as in PostgreSQL.
 - Through the engine API (`db.command`) a statement runs once.
 
+### Row locks
+
+Over the PostgreSQL protocol, `SELECT ... FOR UPDATE` of one table locks each row that it returns until the transaction ends, and an `UPDATE` or `DELETE` of one table locks each row that it changes (fork issue [#854](https://github.com/humemai/arcadedb/issues/854)). Another session that locks or changes such a row waits, and then goes on with the committed row, or without it when the row is gone or does not match any more. A plain `SELECT` waits for nobody. `FOR UPDATE` needs the permission to update the table. A program that reads a row, computes, and writes the result back therefore loses no update at `READ COMMITTED`. The locks are in the table of the [advisory locks](#advisory-locks): the same queue, `lock_timeout` (`55P03`), `statement_timeout` (`57014`), and deadlock check (`40P01`). The scenarios are compared with PostgreSQL 18 (`PostgreSQLRowLockAgainstPostgresTest`).
+
+| | PostgreSQL 18 | `postgresql` |
+| --- | --- | --- |
+| `FOR NO KEY UPDATE`, `FOR SHARE`, `FOR KEY SHARE`, `OF`, `NOWAIT`, `SKIP LOCKED` | supported | `0A000` |
+| `FOR UPDATE` of a join, of a view, in a subquery, in a statement with a `WITH`, or of a cursor | supported | `0A000` |
+| `UPDATE ... FROM`, `DELETE ... USING`, `MERGE`, and `INSERT ... ON CONFLICT DO UPDATE` | wait for the row | wait for nobody: `40001` when another transaction changed the row first |
+| A second `INSERT` of a key that another transaction has inserted and not committed, and an `INSERT` that refers to a locked row by a foreign key | waits | waits for nobody, and is checked at the commit |
+| Writes that take no row lock: `sql`, openCypher, the engine API, and other servers | (no such writes) | they do not wait. A transaction that locked a row with `FOR UPDATE` and that such a write changed fails at its `COMMIT` with `40001` |
+| A row that changed while the statement waited for it | only that row is read again | the whole query runs again, so it can also return other rows that were committed in the meantime, and a volatile function is evaluated again. A write inside a `WITH` is `40001` instead |
+| A session that waited after it wrote to other rows of the same table | goes on | goes on, but `40001` when what it wrote cannot be combined with the committed page: what a transaction wrote is over 16 MB (`arcadedb.txPageSlotMergeMaxBytes`), or another transaction changed the same row without a row lock |
+| The rows that `OFFSET` skips | locked too | not locked |
+| More than 100,000 locked rows in one transaction | allowed | `FOR UPDATE` is `53200`. An `UPDATE` or `DELETE` goes on without locks for the rows past the limit: `40001` when another transaction changed one of them |
+| A follower of a cluster | (a standby is read only) | `FOR UPDATE` is `0A000`, and the hint names the leader. The writes of a follower wait for nobody. A transaction that locked rows on a server that is not the leader any more fails at its `COMMIT` with `40001` |
+| Through the engine API (`db.query`) | (no such API) | `0A000`: a lock needs a connection that ends |
+| `pg_locks` | lists the row locks | not listed |
+
 ### Advisory locks
 
-To make two writers wait for each other, take an advisory lock first: `SELECT pg_advisory_xact_lock(key)` at the start of the transaction. Over the PostgreSQL protocol the server keeps a lock table as PostgreSQL 18 does (`PostgreSQLAdvisoryLockTest`, fork issue [#382](https://github.com/humemai/arcadedb/issues/382)): `pg_advisory_lock`, `pg_try_advisory_lock`, `pg_advisory_unlock`, their `_shared` forms, the `_xact_` forms of the first two, and `pg_advisory_unlock_all`, with a `bigint` key or two `integer` keys. Session locks end with the connection, transaction locks with the transaction, and when a block fails, at the error and not at the `ROLLBACK` after it (fork issue [#871](https://github.com/humemai/arcadedb/issues/871)). A statement that waits for a lock holds no slot of `arcadedb.queryMaxConcurrent`. A wait that closes a cycle fails with `40P01` after one second, a wait longer than `lock_timeout` with `55P03`, one that outlasts `statement_timeout` or is cancelled with `57014`. The lock functions without a value answer a `void` column, and `pg_advisory_unlock` of a lock the session does not hold answers `false` with PostgreSQL's warning (`01000`, `you don't own a lock of type ExclusiveLock`). A write that the server runs again after a write conflict (see above) takes each lock once, as its one run on PostgreSQL does (fork issue [#422](https://github.com/humemai/arcadedb/issues/422)). Row locks (`FOR UPDATE`, `FOR SHARE`, `SKIP LOCKED`, `NOWAIT`) stay `0A000`.
+To make two sessions wait for each other where no row stands for what they share, take an advisory lock: `SELECT pg_advisory_xact_lock(key)` at the start of the transaction. Over the PostgreSQL protocol the server keeps a lock table as PostgreSQL 18 does (`PostgreSQLAdvisoryLockTest`, fork issue [#382](https://github.com/humemai/arcadedb/issues/382)): `pg_advisory_lock`, `pg_try_advisory_lock`, `pg_advisory_unlock`, their `_shared` forms, the `_xact_` forms of the first two, and `pg_advisory_unlock_all`, with a `bigint` key or two `integer` keys. Session locks end with the connection, transaction locks with the transaction, and when a block fails, at the error and not at the `ROLLBACK` after it (fork issue [#871](https://github.com/humemai/arcadedb/issues/871)). A statement that waits for a lock holds no slot of `arcadedb.queryMaxConcurrent`. A wait that closes a cycle fails with `40P01` after one second, a wait longer than `lock_timeout` with `55P03`, one that outlasts `statement_timeout` or is cancelled with `57014`. The lock functions without a value answer a `void` column, and `pg_advisory_unlock` of a lock the session does not hold answers `false` with PostgreSQL's warning (`01000`, `you don't own a lock of type ExclusiveLock`). A write that the server runs again after a write conflict (see above) takes each lock once, as its one run on PostgreSQL does (fork issue [#422](https://github.com/humemai/arcadedb/issues/422)).
 
 | | PostgreSQL 18 | `postgresql` |
 | --- | --- | --- |
@@ -592,7 +611,7 @@ On a replica of a high availability cluster, a write that the replica sends to t
 
 | statement | SQLSTATE | hint |
 | --- | --- | --- |
-| `SELECT 1 FOR UPDATE` | `0A000` | Leave the clause out: no row is locked. Of two transactions that change one row the later commit fails with SQLSTATE 40001, run it again. To make writers wait for each other, take an advisory lock first, as in SELECT pg_advisory_xact_lock(key) |
+| `SELECT n FROM t FOR UPDATE NOWAIT` | `0A000` | Write FOR UPDATE alone, which locks the rows of one table until the transaction ends. A wait for a lock ends at lock_timeout, so SET lock_timeout stands in for NOWAIT |
 | `JOIN knows k ON k.source_id = p.id` | `42883` | k.source_id holds record ids, which are text such as '#12:3', not the values of p.id: join on p.rid. A cast will not match them |
 | `SELECT v FROM acc LIMIT 1, 2` | `42601`, as PostgreSQL | Use separate LIMIT and OFFSET clauses: LIMIT 1, 2 is LIMIT 2 OFFSET 1 |
 

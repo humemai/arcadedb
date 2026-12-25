@@ -29,6 +29,7 @@ import com.arcadedb.database.TransactionContext;
 import com.arcadedb.database.TransactionIndexContext;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.RecordNotFoundException;
+import com.arcadedb.exception.TransactionException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.ConsistentKeyLookup;
@@ -387,9 +388,9 @@ final class LinkKeys {
     }
 
     @Override
-    public String replicaRefusal() {
-      return "A commit that starts on a replica cannot insert a link by its keys, or change a key that links refer to: run the"
-          + " transaction on the leader";
+    public RuntimeException replicaRefusal() {
+      return new TransactionException("A commit that starts on a replica cannot insert a link by its keys, or change a key that links"
+          + " refer to: run the transaction on the leader");
     }
 
     /**

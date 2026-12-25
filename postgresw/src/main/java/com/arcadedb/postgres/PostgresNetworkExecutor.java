@@ -648,7 +648,8 @@ public class PostgresNetworkExecutor extends Thread {
       // session settings end theirs, and the finally below releases what is left when the connection ends
       // A wait ends when the session's lock_timeout or the statement's timeout passes (fork issue #422)
       advisoryLocks = PostgresAdvisoryLocks.of(server.getServerName(), databaseName)
-          .newSession(sessionSettings::lockTimeoutMillis, () -> CommandTimeoutOverride.effectiveTimeout((DatabaseInternal) database));
+          .newSession(sessionSettings::lockTimeoutMillis, () -> CommandTimeoutOverride.effectiveTimeout((DatabaseInternal) database),
+              () -> server.getHA() != null ? server.getHA().getLeaderForRefusal() : null);
       AdvisoryLocks.set(advisoryLocks);
       sessionSettings.onTransactionEnd(advisoryLocks::endTransaction);
 
@@ -8023,7 +8024,7 @@ public class PostgresNetworkExecutor extends Thread {
   }
 
   /**
-   * Refuses a statement that can write inside a block that {@code BEGIN READ ONLY} opened, with PostgreSQL's SQLSTATE (fork
+   * Refuses a statement that can write, or that locks rows, inside a block that {@code BEGIN READ ONLY} opened, with PostgreSQL's SQLSTATE (fork
    * issue #236). The engine of the statement's language says whether it writes.
    *
    * @throws PostgresSessionSettings.SettingException {@code 25006} read_only_sql_transaction
@@ -8031,10 +8032,13 @@ public class PostgresNetworkExecutor extends Thread {
   private void checkReadOnlyBlock(final String language, final String text) {
     if (!sessionSettings.transactionReadOnly)
       return;
-    final QueryEngine.AnalyzedQuery analyzed = database.getQueryEngine(language).analyze(toEngineText(language, text));
-    if (!analyzed.isIdempotent() && !analyzed.isTransactionControl())
+    final QueryEngine engine = database.getQueryEngine(language);
+    final String engineText = toEngineText(language, text);
+    final QueryEngine.AnalyzedQuery analyzed = engine.analyze(engineText);
+    if (!analyzed.isIdempotent() && !analyzed.isTransactionControl()
+        || engine instanceof PostgreSQLQueryEngine postgresql && postgresql.locksRows(engineText))
       throw new PostgresSessionSettings.SettingException(
-          "cannot execute a statement that writes in a read-only transaction: send ROLLBACK, then BEGIN without READ ONLY", "25006");
+          "cannot execute a statement that writes or locks rows in a read-only transaction: send ROLLBACK, then BEGIN without READ ONLY", "25006");
   }
 
   /**

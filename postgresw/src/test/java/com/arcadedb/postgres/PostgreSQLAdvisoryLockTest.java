@@ -213,6 +213,18 @@ class PostgreSQLAdvisoryLockTest extends PostgresWireProtocolTestBase {
         a("SELECT id, v FROM acc_retry ORDER BY id")));
   }
 
+  /** In a block it is not the server that runs the statement again, but the statement that finds its rows again (fork issue #854). */
+  @Test
+  void aStatementThatFindsItsRowsAgainTakesEachLockOnce() throws Exception {
+    for (final String statement : List.of("UPDATE acc_again SET v = v + 10 WHERE pg_advisory_lock_shared(id) IS NOT NULL",
+        "SELECT id, v FROM acc_again WHERE pg_advisory_lock_shared(id) IS NOT NULL ORDER BY id FOR UPDATE"))
+      same("extended", List.of(a("DROP TABLE IF EXISTS acc_again"), a("CREATE TABLE acc_again (id integer PRIMARY KEY, v integer)"),
+          a("INSERT INTO acc_again VALUES (51, 0), (52, 0)"), a("SELECT pg_advisory_lock(52)"), b("BEGIN"), waits('B', statement),
+          a("UPDATE acc_again SET v = v + 1 WHERE id = 52"), a("SELECT pg_advisory_unlock(52)"), await('B'), b("COMMIT"),
+          b("SELECT pg_advisory_unlock_shared(51)"), a("SELECT pg_try_advisory_lock(51)"), a("SELECT pg_advisory_unlock_all()"),
+          a("SELECT id, v FROM acc_again ORDER BY id")));
+  }
+
   /** {@code lock_timeout} and {@code statement_timeout} end a wait for a lock with PostgreSQL's codes (fork issue #422). */
   @Test
   void aTimeoutEndsALockWait() throws Exception {
@@ -348,13 +360,13 @@ class PostgreSQLAdvisoryLockTest extends PostgresWireProtocolTestBase {
   }
 
   @Test
-  void rowLocksStayRefusedWithAWayOut() throws Exception {
+  void skipLockedStaysRefusedWithAWayOut() throws Exception {
     try (final Connection arcade = arcade("extended"); final Statement statement = arcade.createStatement()) {
       statement.execute("CREATE TABLE job (id integer PRIMARY KEY, state text)");
       assertThatThrownBy(() -> statement.executeQuery("SELECT id FROM job WHERE state = 'new' LIMIT 1 FOR UPDATE SKIP LOCKED"))
           .isInstanceOf(SQLException.class)
           .satisfies(e -> assertThat(((SQLException) e).getSQLState()).isEqualTo("0A000"))
-          .hasMessageContaining("pg_advisory_xact_lock");
+          .hasMessageContaining("FOR UPDATE alone");
     }
   }
 

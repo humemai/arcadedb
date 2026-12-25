@@ -156,8 +156,8 @@ class StatementSavepointTest extends TestHelper {
     }
 
     @Override
-    public String replicaRefusal() {
-      return "refused";
+    public RuntimeException replicaRefusal() {
+      return new TransactionException("refused");
     }
 
     @Override

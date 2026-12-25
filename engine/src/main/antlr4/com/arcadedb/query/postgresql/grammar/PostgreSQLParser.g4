@@ -708,7 +708,7 @@ unsupportedTransactionStmt
 // ============================================================================
 
 selectStmt
-  : withClause? queryExpr sortClause? (unsupportedLockingClause skipRest)? selectLimit? (unsupportedLockingClause skipRest)?
+  : withClause? queryExpr sortClause? (lockingClause+ selectLimit? | selectLimit lockingClause*)?
   ;
 
 // WITH RECURSIVE (fork issue #498): a query of the form non_recursive_term UNION [ALL] recursive_term may read its own name
@@ -804,8 +804,15 @@ windowDefinition
   : name=colId AS windowSpec
   ;
 
+// FOR UPDATE alone so far (fork issue #854): every other form is refused by the first word that is not of it
+lockingClause
+  : FOR UPDATE
+  | FOR unsupportedLockingClause skipRest
+  | FOR UPDATE unsupportedLockingClause skipRest
+  ;
+
 unsupportedLockingClause
-  : FOR
+  : NO | SHARE | KEY | READ | OF | NOWAIT | SKIP_KW
   ;
 
 // ---------------------------------------------------------------- select list

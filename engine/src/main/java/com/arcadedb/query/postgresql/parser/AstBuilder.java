@@ -44,6 +44,7 @@ import com.arcadedb.query.postgresql.ast.Expression.BinaryOperator;
 import com.arcadedb.query.postgresql.ast.Expression.SpecialFunctionKind;
 import com.arcadedb.query.postgresql.ast.Expression.UnaryOperator;
 import com.arcadedb.query.postgresql.ast.InsertStatement;
+import com.arcadedb.query.postgresql.ast.LockingSelectStatement;
 import com.arcadedb.query.postgresql.ast.MaintenanceStatement;
 import com.arcadedb.query.postgresql.ast.MergeStatement;
 import com.arcadedb.query.postgresql.ast.CloseStatement;
@@ -895,7 +896,7 @@ final class AstBuilder {
     boolean bare = true;
     while (true) {
       bare &= select.withClause() == null && select.sortClause() == null && select.selectLimit() == null
-          && select.unsupportedLockingClause().isEmpty();
+          && select.lockingClause().isEmpty();
       if (!(select.queryExpr() instanceof PrimaryQueryContext primary))
         break;
       if (primary.queryPrimary() instanceof ParenQueryContext paren)
@@ -1218,6 +1219,13 @@ final class AstBuilder {
 
     final Statement body = withOrderAndLimit(queryExpression(context.queryExpr()), orderBy, limit, offset, context.getStart());
     final WithClauseContext with = context.withClause();
+    if (!context.lockingClause().isEmpty()) {
+      final Token start = context.lockingClause(0).getStart();
+      // a lock is only taken for the statement itself: anywhere else the clause is refused, never dropped
+      if (with != null || !atTheTopLevel(context) || !(body instanceof SelectStatement select))
+        throw Diagnostics.notSupported("FOR UPDATE of anything but a plain SELECT, which is the whole statement,", start);
+      return new LockingSelectStatement(position(context.getStart()), select);
+    }
     if (with == null)
       return body;
     return new WithStatement(position(with.getStart()), commonTableExpressions(with, atTheTopLevel(context)), body,

@@ -76,6 +76,23 @@ public final class AdvisoryLocks {
      */
     boolean lockRow(RID row, RowMode mode);
 
+    /**
+     * A statement that may be run again starts: each run takes over the advisory locks that the one before it took, so the statement
+     * takes each once.
+     *
+     * @return {@code false} when it had started already: who started it ends it
+     */
+    boolean startStatement();
+
+    /** The run of the statement is given up and it is run again: what the run took stays held for the next one. */
+    void runAgain();
+
+    /** The statement ended: what a run before the last one took and the last one did not take again is released. */
+    void endStatement();
+
+    /** The leader of the cluster, as a refusal names it: the only server that locks rows. {@code null} when none is known. */
+    String leader();
+
     /** Releases every session-level lock of the session; its transaction-level ones stay until the transaction ends. */
     void unlockAll();
   }

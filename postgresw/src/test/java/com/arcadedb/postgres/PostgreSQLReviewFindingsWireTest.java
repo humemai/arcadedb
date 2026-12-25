@@ -206,8 +206,8 @@ class PostgreSQLReviewFindingsWireTest extends PostgresWireProtocolTestBase {
   @Test
   void anUnlockDoesNotReleaseWhatOnlyAFailedRunTook() {
     final PostgresAdvisoryLocks table = PostgresAdvisoryLocks.of("review", "findings");
-    final PostgresAdvisoryLocks.Session session = table.newSession(() -> 0, () -> 0);
-    final PostgresAdvisoryLocks.Session other = table.newSession(() -> 0, () -> 0);
+    final PostgresAdvisoryLocks.Session session = table.newSession(() -> 0, () -> 0, () -> null);
+    final PostgresAdvisoryLocks.Session other = table.newSession(() -> 0, () -> 0, () -> null);
     try {
       session.startStatement();
       session.lock(1, 1, false, false);

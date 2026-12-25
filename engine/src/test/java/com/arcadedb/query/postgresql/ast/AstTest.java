@@ -156,6 +156,7 @@ class AstTest {
     final Statement statement = new EmptyStatement(P1);
     final String statementKind = switch (statement) {
       case SelectStatement s -> "select";
+      case LockingSelectStatement s -> "locking select";
       case SetOperationStatement s -> "set operation";
       case WithStatement s -> "with";
       case ExplainStatement s -> "explain";

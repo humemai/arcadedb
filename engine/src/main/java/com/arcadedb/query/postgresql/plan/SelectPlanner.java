@@ -31,12 +31,14 @@ import com.arcadedb.query.postgresql.ast.AstPrinter;
 import com.arcadedb.query.postgresql.ast.DeleteStatement;
 import com.arcadedb.query.postgresql.ast.Expression;
 import com.arcadedb.query.postgresql.ast.InsertStatement;
+import com.arcadedb.query.postgresql.ast.LockingSelectStatement;
 import com.arcadedb.query.postgresql.ast.Name;
 import com.arcadedb.query.postgresql.ast.Node;
 import com.arcadedb.query.postgresql.ast.SelectItem;
 import com.arcadedb.query.postgresql.ast.SelectStatement;
 import com.arcadedb.query.postgresql.ast.SetOperationStatement;
 import com.arcadedb.query.postgresql.ast.SortItem;
+import com.arcadedb.query.postgresql.ast.SourcePosition;
 import com.arcadedb.query.postgresql.ast.Statement;
 import com.arcadedb.query.postgresql.ast.TableReference;
 import com.arcadedb.query.postgresql.ast.UpdateStatement;
@@ -512,10 +514,42 @@ public class SelectPlanner {
   private QueryPlan planQuery(final Statement statement, final boolean operand) {
     return switch (statement) {
       case SelectStatement select -> plan(select, operand);
+      case LockingSelectStatement locking -> planLocking(locking.query());
       case SetOperationStatement set -> planSetOperation(set);
       case WithStatement with -> planWith(with, operand);
       default -> throw new IllegalArgumentException("Not a query: " + statement);
     };
+  }
+
+  /**
+   * {@code SELECT ... FOR UPDATE} of one table (fork issue #854): the query gives the record id and the fingerprint of each row
+   * too, which {@link LockRowsPlan} locks and compares.
+   */
+  private QueryPlan planLocking(final SelectStatement select) {
+    final String refused = select.distinct() || !select.distinctOn().isEmpty() ? "DISTINCT clause"
+        : !select.groupBy().isEmpty() ? "GROUP BY clause"
+        : select.having() != null ? "HAVING clause"
+        : hasAggregate(select) ? "aggregate functions"
+        : select.items().stream().anyMatch(item -> item instanceof SelectItem.Projection projection && hasWindow(projection.expression()))
+            || select.orderBy().stream().anyMatch(item -> hasWindow(item.expression())) ? "window functions"
+        : SelectListUnnest.rewrite(select) != select ? "set-returning functions in the target list" : null;
+    if (refused != null)
+      throw new PostgreSQLFeatureNotSupportedException("FOR UPDATE is not allowed with " + refused + " (" + select.position() + ")");
+    if (select.from().size() == 1 && select.from().get(0) instanceof TableReference.Table table)
+      reads.targets.add(table);
+    if (select.from().size() != 1 || !(select.from().get(0) instanceof TableReference.Table)
+        || !(planFrom(select.from()) instanceof TableSource locked) || locked.table().identityColumn() == null)
+      throw new PostgreSQLFeatureNotSupportedException("FOR UPDATE of anything but the rows of one table is not supported by the"
+          + " postgresql language (" + select.position() + ")");
+    final SourcePosition at = select.position();
+    final Name relation = new Name(at, locked.columns().get(0).relation(), true);
+    final List<SelectItem> items = new ArrayList<>(select.items());
+    for (final String column : List.of(locked.table().identityColumn().name(), Column.CONTENT))
+      items.add(new SelectItem.Projection(at, new Expression.ColumnRef(at, List.of(relation), new Name(at, column, true)),
+          new Name(at, "__lock" + items.size(), true)));
+    return new LockRowsPlan(plan(new SelectStatement(at, false, List.of(), items, select.from(), select.where(), List.of(), null,
+        select.orderBy(), select.limit(), select.offset()), false), locked, (DatabaseInternal) database,
+        parameters.temporaryFiles(), joinMemoryCap);
   }
 
   public SelectPlan plan(final SelectStatement select) {

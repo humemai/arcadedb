@@ -87,8 +87,10 @@ final class LockedRows implements CommitCheck {
   }
 
   @Override
-  public String replicaRefusal() {
-    return "A commit that starts on a replica cannot check the rows that it locked: run the transaction on the leader";
+  public RuntimeException replicaRefusal() {
+    // only the leader locks rows, so it stopped being that since: another transaction may have changed them on the new one
+    return new ConcurrentModificationException("The server is no longer the leader of the cluster, so the rows that this transaction"
+        + " locked are not locked any more. Please retry the operation on the leader");
   }
 
   /** A statement that is taken back keeps its locks but not its rows: over the protocol only a rollback can follow it. */

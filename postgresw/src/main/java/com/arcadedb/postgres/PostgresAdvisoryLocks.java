@@ -38,6 +38,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.LongSupplier;
+import java.util.function.Supplier;
 
 /**
  * The advisory lock table of one database of one server (fork issue #382), as PostgreSQL 18 keeps it:
@@ -125,10 +126,10 @@ final class PostgresAdvisoryLocks {
 
   /**
    * A session of a new connection, whose waits end when {@code lockTimeout} or {@code statementTimeout} (milliseconds, {@code 0}
-   * for none) passes.
+   * for none) passes. {@code leader} names the leader of the cluster, see {@link AdvisoryLocks.Session#leader()}.
    */
-  Session newSession(final LongSupplier lockTimeout, final LongSupplier statementTimeout) {
-    return new Session(lockTimeout, statementTimeout);
+  Session newSession(final LongSupplier lockTimeout, final LongSupplier statementTimeout, final Supplier<String> leader) {
+    return new Session(lockTimeout, statementTimeout, leader);
   }
 
   /** The advisory locks of one connection. */
@@ -137,6 +138,7 @@ final class PostgresAdvisoryLocks {
     private final Set<Key>     keys = new HashSet<>();
     private final LongSupplier lockTimeout;
     private final LongSupplier statementTimeout;
+    private final Supplier<String> leader;
     private       Waiter       waiting;
     /** How many of the keys are rows. */
     private       int          rows;
@@ -150,9 +152,10 @@ final class PostgresAdvisoryLocks {
     private       List<Taken>  credits;
     private       int          warningsBeforeRun;
 
-    private Session(final LongSupplier lockTimeout, final LongSupplier statementTimeout) {
+    private Session(final LongSupplier lockTimeout, final LongSupplier statementTimeout, final Supplier<String> leader) {
       this.lockTimeout = lockTimeout;
       this.statementTimeout = statementTimeout;
+      this.leader = leader;
     }
 
     @Override
@@ -169,6 +172,11 @@ final class PostgresAdvisoryLocks {
     public boolean lockRow(final RID row, final RowMode mode) {
       // not counted as the locks of the functions are: a statement that is run again keeps the row
       return acquireRow(this, Key.of(row), mode);
+    }
+
+    @Override
+    public String leader() {
+      return leader.get();
     }
 
     @Override
@@ -237,17 +245,20 @@ final class PostgresAdvisoryLocks {
       return taken;
     }
 
-    /** A statement that may be run again after a write conflict starts. */
-    void startStatement() {
+    @Override
+    public boolean startStatement() {
+      if (granted != null)
+        return false;
       granted = new ArrayList<>(2);
       released = new ArrayList<>(2);
       kept = new ArrayList<>(2);
       credits = new ArrayList<>(2);
       warningsBeforeRun = warnings == null ? 0 : warnings.size();
+      return true;
     }
 
-    /** The run of the statement failed and it is run again: what the run took stays held for the next one. */
-    void runAgain() {
+    @Override
+    public void runAgain() {
       // a hold that the run took and released again is not held
       for (final Iterator<Taken> it = released.iterator(); it.hasNext(); )
         if (granted.remove(it.next()))
@@ -261,8 +272,8 @@ final class PostgresAdvisoryLocks {
         warnings.subList(warningsBeforeRun, warnings.size()).clear();
     }
 
-    /** The statement ended: what a failed run took and the last run did not take again is released. */
-    void endStatement() {
+    @Override
+    public void endStatement() {
       final List<Taken> left = kept;
       granted = released = kept = credits = null;
       if (left != null)

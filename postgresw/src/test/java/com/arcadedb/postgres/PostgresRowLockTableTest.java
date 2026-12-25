@@ -45,9 +45,9 @@ class PostgresRowLockTableTest {
 
   private final PostgresAdvisoryLocks         table  = PostgresAdvisoryLocks.of("rows", "table");
   // nothing here waits that long: a wait that never ends fails the test
-  private final PostgresAdvisoryLocks.Session holder = table.newSession(() -> 20_000, () -> 0);
+  private final PostgresAdvisoryLocks.Session holder = table.newSession(() -> 20_000, () -> 0, () -> null);
   // a request that conflicts ends with 55P03 instead of waiting for ever
-  private final PostgresAdvisoryLocks.Session other  = table.newSession(() -> 1, () -> 0);
+  private final PostgresAdvisoryLocks.Session other  = table.newSession(() -> 1, () -> 0, () -> null);
 
   @AfterEach
   void close() {
@@ -128,7 +128,7 @@ class PostgresRowLockTableTest {
 
   @Test
   void twoSessionsThatRaiseOneRowAreADeadlock() throws Exception {
-    final PostgresAdvisoryLocks.Session second = table.newSession(() -> 20_000, () -> 0);
+    final PostgresAdvisoryLocks.Session second = table.newSession(() -> 20_000, () -> 0, () -> null);
     try {
       holder.lockRow(ROW, SHARE);
       second.lockRow(ROW, SHARE);

@@ -1173,25 +1173,28 @@ public final class WritePlanner {
     return new WritePlan(steps, returning.present() ? returning.columns() : List.of(), db -> {
       // find the rows first and compute what each is set to from the row as it is now, so no row sees another's change
       final List<Match> matches = new ArrayList<>();
-      final MatchedRows kept = new MatchedRows();
-      final Iterator<Document> records = where != null && where.isNeverTrue() || filters.once() != null && !filters.once().passes()
-          ? Collections.emptyIterator() : found.openRecords();
-      while (records.hasNext()) {
-        final Document record = records.next();
-        // a row that another write of the same WITH inserted is not in the rows as they were (fork issue #381)
-        if (changes != null && changes.insertedBefore(record))
-          continue;
-        final Object[] row = found.rowOf(record);
-        if (where != null && !Boolean.TRUE.equals(where.eval(row)))
-          continue;
-        if (changes != null)
-          changes.change(record);
-        final Object[] set = new Object[columns.size()];
-        for (int i = 0; i < set.length; i++)
-          set[i] = values.get(i) == null ? DEFAULT : Assignments.convert(values.get(i).eval(row), types.get(i), columns.get(i));
-        kept.keep(record, set);
-        matches.add(new Match(record, set));
-      }
+      final MatchedRows kept = findAndLock(rows -> {
+        matches.clear();
+        final Iterator<Document> records = where != null && where.isNeverTrue() || filters.once() != null && !filters.once().passes()
+            ? Collections.emptyIterator() : found.openRecords();
+        while (records.hasNext()) {
+          final Document record = records.next();
+          // a row that another write of the same WITH inserted is not in the rows as they were (fork issue #381)
+          if (changes != null && changes.insertedBefore(record))
+            continue;
+          final Object[] row = found.rowOf(record);
+          if (where != null && !Boolean.TRUE.equals(where.eval(row)))
+            continue;
+          if (changes != null)
+            changes.change(record);
+          final Object[] set = new Object[columns.size()];
+          for (int i = 0; i < set.length; i++)
+            set[i] = values.get(i) == null ? DEFAULT : Assignments.convert(values.get(i).eval(row), types.get(i), columns.get(i));
+          rows.keep(record, set);
+          matches.add(new Match(record, set));
+        }
+        return matches.stream().map(Match::record).toList();
+      });
       if (!linkKeys.isEmpty()) {
         // a key that links point at cannot change: checked for all the rows before the first is written
         final List<LinkKeys.Change> changes = new ArrayList<>();
@@ -1289,6 +1292,34 @@ public final class WritePlanner {
     }
   }
 
+  /**
+   * Finds the rows of a write and locks them, before the first is written (fork issue #854). When one of them changed between its
+   * read and its lock, the rows are found again, with the locks kept, as the change can decide whether a row is one of them.
+   *
+   * @param find finds the rows from the start, keeps them in the object it is given, and answers them
+   *
+   * @return the rows of the last run
+   */
+  private MatchedRows findAndLock(final Function<MatchedRows, List<Document>> find) {
+    final RowLocks locks = RowLocks.ofWrite((DatabaseInternal) database);
+    if (locks == null) {
+      final MatchedRows rows = new MatchedRows();
+      find.apply(rows);
+      return rows;
+    }
+    return locks.untilLocked(() -> {
+      final MatchedRows rows = new MatchedRows();
+      boolean asRead = true;
+      for (final Document record : find.apply(rows))
+        asRead &= locks.lock(record.getIdentity(), Column.contentOf(record));
+      // the writes of a WITH see the rows as they were before the first of them, which is not what a second run would find
+      if (!asRead && changes != null)
+        throw new ConcurrentModificationException("A row was changed by another transaction while the statement ran. Please retry the"
+            + " operation");
+      return asRead ? rows : null;
+    });
+  }
+
   // ------------------------------------------------------------------------------------------------ DELETE
 
   private WritePlan delete(final DeleteStatement delete) {
@@ -1321,24 +1352,28 @@ public final class WritePlanner {
 
     return new WritePlan(steps, returning.present() ? returning.columns() : List.of(), db -> {
       final List<Document> matched = new ArrayList<>();
-      final MatchedRows kept = new MatchedRows();
       final List<Object[]> returned = new ArrayList<>();
-      final Iterator<Document> records = where != null && where.isNeverTrue() || filters.once() != null && !filters.once().passes()
-          ? Collections.emptyIterator() : found.openRecords();
-      while (records.hasNext()) {
-        final Document record = records.next();
-        if (changes != null && changes.insertedBefore(record))
-          continue;
-        final Object[] row = found.rowOf(record);
-        if (where != null && !Boolean.TRUE.equals(where.eval(row)))
-          continue;
-        if (changes != null)
-          changes.change(record);
-        kept.keep(record, null);
-        matched.add(record);
-        if (returning.present())
-          returned.add(kept.keep(project(returning, row)));
-      }
+      findAndLock(rows -> {
+        matched.clear();
+        returned.clear();
+        final Iterator<Document> records = where != null && where.isNeverTrue() || filters.once() != null && !filters.once().passes()
+            ? Collections.emptyIterator() : found.openRecords();
+        while (records.hasNext()) {
+          final Document record = records.next();
+          if (changes != null && changes.insertedBefore(record))
+            continue;
+          final Object[] row = found.rowOf(record);
+          if (where != null && !Boolean.TRUE.equals(where.eval(row)))
+            continue;
+          if (changes != null)
+            changes.change(record);
+          rows.keep(record, null);
+          matched.add(record);
+          if (returning.present())
+            returned.add(rows.keep(project(returning, row)));
+        }
+        return matched;
+      });
       if (!linkKeys.isEmpty()) {
         // the rules of the ends that refer to a key, checked for all the rows before the first is deleted
         final Map<RID, Vertex> vertices = new LinkedHashMap<>();

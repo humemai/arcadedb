@@ -51,6 +51,7 @@ import com.arcadedb.query.postgresql.ast.CreateTableStatement;
 import com.arcadedb.query.postgresql.ast.DeleteStatement;
 import com.arcadedb.query.postgresql.ast.DropStatement;
 import com.arcadedb.query.postgresql.ast.Expression;
+import com.arcadedb.query.postgresql.ast.LockingSelectStatement;
 import com.arcadedb.query.postgresql.ast.MaintenanceStatement;
 import com.arcadedb.query.postgresql.ast.CloseStatement;
 import com.arcadedb.query.postgresql.ast.CommentStatement;
@@ -283,8 +284,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
   /**
    * Whether a caller that only wants the columns of the statement has to take them from {@link #describeStatement}, which runs
    * nothing, instead of running it: the statement is a write, on a follower too, or it changes something although
-   * {@link #analyze} calls it a read, as it declares, moves, reads, or closes a cursor, is a maintenance command, or calls a function
-   * that changes something ({@code nextval}, {@code random}, an advisory lock).
+   * {@link #analyze} calls it a read, as it declares, moves, reads, or closes a cursor, is a maintenance command, locks rows, or
+   * calls a function that changes something ({@code nextval}, {@code random}, an advisory lock).
    */
   public boolean isDescribedWithoutRunning(final String query) {
     final Statement statement = parse(query);
@@ -298,6 +299,11 @@ public class PostgreSQLQueryEngine implements QueryEngine {
   public boolean isAnsweredWithoutRows(final String query) {
     final Statement statement = parse(query);
     return statement instanceof WriteStatement write ? write.returning().isEmpty() : isCommand(statement);
+  }
+
+  /** Whether the statement is a query that locks its rows: {@link #analyze} calls it a read, and a read-only transaction refuses it. */
+  public boolean locksRows(final String query) {
+    return parse(query) instanceof LockingSelectStatement;
   }
 
   /** Whether the statement is a {@code FETCH}, whose columns are those of the cursor that is open when it runs. */
@@ -327,7 +333,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       return new StatementCache.Effects(false, Set.of());
     final Set<String> tables = new HashSet<>();
     final boolean changes = callsChangingFunction(statement, tables) || statement instanceof DeclareStatement
-        || statement instanceof FetchStatement || statement instanceof CloseStatement
+        || statement instanceof FetchStatement || statement instanceof CloseStatement || statement instanceof LockingSelectStatement
         || statement instanceof DiscardSequencesStatement || statement instanceof MaintenanceStatement;
     return new StatementCache.Effects(changes, tables);
   }
@@ -453,6 +459,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
   public boolean isQuery(final String query) {
     return switch (parse(query)) {
       case SelectStatement ignored -> true;
+      case LockingSelectStatement ignored -> true;
       case SetOperationStatement ignored -> true;
       case WithStatement with -> !with.modifiesData();
       default -> false;

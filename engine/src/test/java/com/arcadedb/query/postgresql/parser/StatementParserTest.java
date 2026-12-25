@@ -464,7 +464,7 @@ class StatementParserTest {
         new String[] { "SELECT (1, 2)", "A row constructor is not supported" },
         new String[] { "SELECT string_agg(a, ',') WITHIN GROUP (ORDER BY a) FROM t", "WITHIN GROUP is not supported" },
         new String[] { "SELECT 1 INTO TEMP t", "A temporary or unlogged table is not supported" },
-        new String[] { "SELECT 1 FOR UPDATE", "A locking clause (FOR UPDATE and the others) is not supported by the postgresql language (line 1, column 10)" },
+        new String[] { "SELECT 1 FOR SHARE", "A locking clause other than FOR UPDATE is not supported by the postgresql language (line 1, column 14)" },
         new String[] { "SELECT a FROM t ORDER BY a FETCH FIRST 1 ROWS WITH TIES", "FETCH FIRST ... WITH TIES is not supported" },
         new String[] { "SELECT FROM t", "A select list with no item is not supported" },
         new String[] { "SELECT a FROM t ORDER BY a USING <", "ORDER BY with USING is not supported" },
@@ -515,7 +515,8 @@ class StatementParserTest {
       "SELECT * FROM (WITH x AS (DELETE FROM t RETURNING a) SELECT a FROM x) s", "TABLE t", "EXPLAIN ANALYZE SELECT 1",
       "EXPLAIN CREATE TABLE t (a int)", "SELECT * FROM a JOIN b USING (x) AS j",
       "SELECT * FROM ROWS FROM (generate_series(1, 3))", "SELECT (1, 2)",
-      "SELECT 1 INTO TEMP t", "SELECT 1 FOR UPDATE",
+      "SELECT 1 INTO TEMP t", "SELECT a FROM t FOR SHARE", "SELECT a FROM t FOR UPDATE NOWAIT", "SELECT a FROM t FOR READ ONLY",
+      "SELECT a FROM (SELECT a FROM t FOR UPDATE) s", "WITH s AS (SELECT 1) SELECT a FROM t FOR UPDATE", "SELECT 1 UNION SELECT 2 FOR UPDATE",
       "SELECT a FROM t ORDER BY a FETCH FIRST 1 ROWS WITH TIES", "SELECT a IS TRUE", "SELECT 1 + ANY (ARRAY[1])",
       "SELECT a COLLATE \"C\"", "SELECT f(a => 1)", "CREATE EXTENSION vector",
       "SAVEPOINT a", "MERGE INTO t USING s ON t.a = s.a WHEN MATCHED THEN DELETE RETURNING t.a", "CREATE TEMP SEQUENCE s",
@@ -569,6 +570,7 @@ class StatementParserTest {
       "SELECT extract(year FROM d), substring(a FROM 1 FOR 2), trim(both 'x' FROM y), position('a' IN b), coalesce(a, 1), nullif(a, 2) FROM t",
       "SELECT -5, - -5, -(5), +5, -1.5, 1e3, 0x1F, $1, 'it''s', E'a\\nb', $$x$$, TRUE, NULL, current_timestamp(3) FROM ONLY t",
       "SELECT - a, NOT a, (a + b) * c, a ^ b ^ c, a - (b - c) FROM s.t u",
+      "SELECT a FROM t WHERE b = 1 ORDER BY a LIMIT 1 FOR UPDATE", "EXPLAIN SELECT a FROM t FOR UPDATE",
       "EXPLAIN SELECT 1" })
   void printingATreeAndParsingThePrintGivesAnEqualTree(final String text) {
     final Statement tree = StatementParser.parse(text);
@@ -589,7 +591,7 @@ class StatementParserTest {
 
   @ParameterizedTest
   @ValueSource(strings = {
-      "SELECT a FROM t FETCH FIRST 2 ROW WITH TIES",
+      "SELECT a FROM t FETCH FIRST 2 ROW WITH TIES", "SELECT a FROM t FOR UPDATE LIMIT 1 FOR UPDATE",
       "SELECT a FROM t ORDER BY a FETCH FIRST 1 ROW WITH TIES FOR UPDATE SKIP LOCKED",
       "SELECT U&'wrong: \\061'", "SELECT U&'wrong: \\+0061'", "SELECT U&'wrong: +0061' UESCAPE +",
       "SELECT U&'wrong: +0061' UESCAPE '+'", "SELECT U&'wrong: \\db99'", "SELECT U&'wrong: \\db99xy'",
