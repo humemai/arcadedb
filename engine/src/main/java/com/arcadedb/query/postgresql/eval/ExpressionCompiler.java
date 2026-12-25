@@ -99,6 +99,14 @@ public final class ExpressionCompiler {
     Evaluable column(Expression.ColumnRef reference);
 
     /**
+     * The column that a reference reads, in this query or in one around it, as a value that is equal for two references to one
+     * column, without reading it (fork issue #905); {@code null} when it is no column or the scope cannot tell.
+     */
+    default Object columnIdentity(final Expression.ColumnRef reference) {
+      return null;
+    }
+
+    /**
      * The columns of a relation of this query, or of one around it, in their order: what a whole row of it holds (fork issue
      * #387). {@code null} when the name is no such relation, or the scope cannot read its whole rows.
      */
@@ -193,6 +201,11 @@ public final class ExpressionCompiler {
   /** {@link Scope#shows} of the scope of this compiler. */
   public boolean shows(final Name column) {
     return scope.shows(column);
+  }
+
+  /** {@link Scope#columnIdentity} of the scope of this compiler. */
+  public Object columnIdentity(final Expression.ColumnRef reference) {
+    return scope.columnIdentity(reference);
   }
 
   /** {@link Scope#showsHere} of the scope of this compiler. */

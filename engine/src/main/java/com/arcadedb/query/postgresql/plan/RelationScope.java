@@ -293,6 +293,29 @@ public final class RelationScope implements ExpressionCompiler.Scope {
     }
   }
 
+  /** The precedence of {@link #column}, without recording a read. */
+  @Override
+  public Object columnIdentity(final Expression.ColumnRef reference) {
+    if (outer != null && reference.qualifier().isEmpty() && find(reference.column()) == Found.UNLISTED && outer.shows(reference.column()))
+      return outer.columnIdentity(reference);
+    try {
+      return new Identity(this, position(reference));
+    } catch (final PostgreSQLReferenceException notHere) {
+      if (!(reference.qualifier().isEmpty() ? "42703" : "42P01").equals(notHere.getSqlState()))
+        return null;
+      final Expression.ColumnRef value = scalarNamed(reference);
+      if (value != null && (outer == null || !outer.shows(reference.column())))
+        return columnIdentity(value);
+      return outer == null ? null : outer.columnIdentity(reference);
+    } catch (final PostgreSQLEvaluationException | PostgreSQLCatalogException notAColumn) {
+      return null;
+    }
+  }
+
+  /** A column of the rows of one scope. */
+  private record Identity(RelationScope scope, int position) {
+  }
+
   /**
    * The value that a name stands for when it is the name of a function in {@code FROM} that returns one value, as the column of that
    * value, which PostgreSQL reads there instead of a row (fork issue #852); {@code null} for any other name.
@@ -441,14 +464,24 @@ public final class RelationScope implements ExpressionCompiler.Scope {
     return field.relation().isEmpty() ? field.name() : field.relation() + "." + field.name();
   }
 
-  private Evaluable own(final Expression.ColumnRef reference) {
+  /** The position in the rows of the column of this query that a reference reads. */
+  private int position(final Expression.ColumnRef reference) {
+    final Name relation = relationOf(reference);
+    return relation == null && outputs != null ? output(reference.column()).index() : resolve(relation, reference.column());
+  }
+
+  /** The relation that a reference names, {@code null} for an unqualified one. */
+  private Name relationOf(final Expression.ColumnRef reference) {
     final List<Name> qualifier = reference.qualifier();
-    Name relation = null;
     if (qualifier.size() == 2) {
       requireSchema(qualifier.get(0));
-      relation = qualifier.get(1);
-    } else if (qualifier.size() == 1)
-      relation = qualifier.get(0);
+      return qualifier.get(1);
+    }
+    return qualifier.size() == 1 ? qualifier.get(0) : null;
+  }
+
+  private Evaluable own(final Expression.ColumnRef reference) {
+    final Name relation = relationOf(reference);
     if (relation == null && outputs != null) {
       final RelationSource.Output output = output(reference.column());
       final RelationSource.Field source = fields.get(output.index());

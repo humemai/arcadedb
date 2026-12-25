@@ -412,6 +412,12 @@ class JsonPathTest extends TestHelper {
         .containsExactly("true");
     assertThat(rows("SELECT jsonb_path_exists('[1,2]', '$[0, $x]')")).containsExactly("true");
     assertThat(rows("SELECT jsonb_path_query_array('[{\"a\":[1,2]},{\"a\":3}]', '$.a ? (@ > 1)')::text")).containsExactly("[2, 3]");
+    // the steps behind a subscript run before the next subscript is read (fork issue #905)
+    assertThat(rows("SELECT jsonb_path_exists('[[1],2]', '$[0, $x][*]')")).containsExactly("true");
+    assertThat(rows("SELECT jsonb_path_exists('[{\"a\":1}]', 'lax $[0, $x].a')")).containsExactly("true");
+    assertThat(refusal("SELECT jsonb_path_exists('[[],2]', '$[0, $x][*]')")).startsWith("42704 ");
+    assertThat(refusal("SELECT jsonb_path_query_array('[[1],2]', '$[0, $x][*]')")).startsWith("42704 ");
+    assertThat(refusal("SELECT jsonb_path_exists('[[1],2]', 'strict $[0, $x][*]')")).startsWith("42704 ");
     // the first item needs the variable, strict mode looks at every item, and a query gives every item
     assertThat(refusal("SELECT jsonb_path_exists('[2,1]', '$[*]" + filter + "')")).startsWith("42704 ");
     assertThat(refusal("SELECT jsonb_path_exists('[2,1]', '$" + filter + "')")).startsWith("42704 ");

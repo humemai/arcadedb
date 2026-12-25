@@ -18,12 +18,8 @@
  */
 package com.arcadedb.query.postgresql.plan;
 
-import com.arcadedb.query.postgresql.PostgreSQLCatalogException;
 import com.arcadedb.query.postgresql.ast.Expression;
 import com.arcadedb.query.postgresql.ast.SortItem;
-import com.arcadedb.query.postgresql.eval.Evaluable;
-import com.arcadedb.query.postgresql.eval.ExpressionCompiler;
-import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 
 import java.util.IdentityHashMap;
 import java.util.List;
@@ -37,18 +33,16 @@ import java.util.Objects;
  * compared as written, and so are the query of a subquery and the {@code OVER} of a window function, as PostgreSQL compares that.
  */
 final class SameExpressions {
-  private final RelationScope            columns;
-  private final ExpressionCompiler.Scope outer;
+  private final RelationScope columns;
   /** The column that a reference reads, by the reference: a wide GROUP BY asks for each one many times. */
-  private final Map<Expression.ColumnRef, Integer> slots = new IdentityHashMap<>();
+  private final Map<Expression.ColumnRef, Object> identities = new IdentityHashMap<>();
 
   /**
-   * @param columns the columns of the query alone, apart from the scope that records which columns the statement reads
-   * @param outer   the scope of the query around, {@code null} without one
+   * @param columns the columns of the query and of the queries around it, apart from the scope that records which columns the
+   *                statement reads
    */
-  SameExpressions(final RelationScope columns, final ExpressionCompiler.Scope outer) {
+  SameExpressions(final RelationScope columns) {
     this.columns = columns;
-    this.outer = outer;
   }
 
   /** The first of the expressions that is the same one, else -1. */
@@ -70,8 +64,7 @@ final class SameExpressions {
         // one name without a qualifier is one column, also a merged column of USING that no slot of the input holds
         if (column.qualifier().isEmpty() && other.qualifier().isEmpty() && column.column().value().equals(other.column().value()))
           yield true;
-        final int slot = slots.computeIfAbsent(column, this::slotOf);
-        yield slot >= 0 && slot == slots.computeIfAbsent(other, this::slotOf);
+        yield identities.computeIfAbsent(column, this::identityOf).equals(identities.computeIfAbsent(other, this::identityOf));
       }
       case Expression.UnaryOp op -> right instanceof Expression.UnaryOp other && op.operator() == other.operator()
           && same(op.operand(), other.operand());
@@ -137,15 +130,9 @@ final class SameExpressions {
     return true;
   }
 
-  /** The column of this query that the name reads, -1 for one of a query around and for what is no column. */
-  private int slotOf(final Expression.ColumnRef reference) {
-    // a column that the catalog does not list gives way to one that a query around shows
-    if (outer != null && reference.qualifier().isEmpty() && !columns.showsHere(reference.column()) && outer.shows(reference.column()))
-      return -1;
-    try {
-      return columns.column(reference) instanceof Evaluable.Slot slot ? slot.index() : -1;
-    } catch (final PostgreSQLEvaluationException | PostgreSQLCatalogException notAColumn) {
-      return -1;
-    }
+  /** For what is no column, a value that no other reference has. */
+  private Object identityOf(final Expression.ColumnRef reference) {
+    final Object column = columns.columnIdentity(reference);
+    return column != null ? column : new Object();
   }
 }

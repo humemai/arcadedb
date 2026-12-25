@@ -60,6 +60,12 @@ final class UnreadableScope implements ExpressionCompiler.Scope {
   }
 
   @Override
+  public Object columnIdentity(final Expression.ColumnRef reference) {
+    // a column of the query around is refused when it is compiled, so only one further out has to be told apart
+    return beyond == null ? null : beyond.columnIdentity(reference);
+  }
+
+  @Override
   public String recordIdColumn(final Expression expression) {
     return beyond == null ? null : beyond.recordIdColumn(expression);
   }

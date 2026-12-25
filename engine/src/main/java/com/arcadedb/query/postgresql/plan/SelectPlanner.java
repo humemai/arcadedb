@@ -702,7 +702,7 @@ public class SelectPlanner {
     final RelationScope scope = new RelationScope(source.columns(), catalog, subqueryPlanner(), source.outputs(), outerScope);
     final ExpressionCompiler compiler = new ExpressionCompiler(scope, parameters);
     final SameExpressions same = new SameExpressions(
-        new RelationScope(source.columns(), catalog, subqueryPlanner(), source.outputs()), outerScope);
+        new RelationScope(source.columns(), catalog, subqueryPlanner(), source.outputs(), outerScope));
 
     Evaluable where = null;
     TermsOfOneTable whereTerms = null;
@@ -848,8 +848,8 @@ public class SelectPlanner {
       windowScope.check(window);
 
     // HAVING, or grouping sets, without a key and without an aggregate: PostgreSQL answers from no row at all, and neither reads the
-    // input nor tests WHERE (is_degenerate_grouping of planner.c)
-    if (where != null && groupingScope != null && (select.having() != null || groupBy.sets() != null) && groupBy.keys().isEmpty()
+    // input nor tests WHERE (is_degenerate_grouping of planner.c), nor a condition of a join, which this join may hold inside it
+    if ((where != null || joined != null) && groupingScope != null && (select.having() != null || groupBy.sets() != null) && groupBy.keys().isEmpty()
         && groupingScope.specs.isEmpty()) {
       // PostgreSQL has resolved every column and computed the constant terms by then, so those errors stay, in that order
       groupingScope.refuseNotGrouped();
@@ -2290,6 +2290,12 @@ public class SelectPlanner {
     }
 
     @Override
+    public Object columnIdentity(final Expression.ColumnRef reference) {
+      final Object own = inner.givesWay(reference, outer) ? null : inner.columnIdentity(reference);
+      return own != null ? own : outer.columnIdentity(reference);
+    }
+
+    @Override
     public String recordIdColumn(final Expression expression) {
       final String own = inner.recordIdColumn(expression);
       return own != null ? own : outer.recordIdColumn(expression);
@@ -3665,6 +3671,8 @@ public class SelectPlanner {
     private final Reads                           reads;
     /** The first column that is not grouped: PostgreSQL reports it when every name of the query is resolved. */
     private       PostgreSQLEvaluationException   notGrouped;
+    /** An argument of GROUPING that is no key, reported then too, and before a column. */
+    private       PostgreSQLEvaluationException   notGroupingArgument;
     private final List<Evaluable>                 groupEvaluables;
     private final ExpressionCompiler              inputCompiler;
     private final ExpressionCompiler              localCompiler;
@@ -3703,6 +3711,8 @@ public class SelectPlanner {
     }
 
     void refuseNotGrouped() {
+      if (notGroupingArgument != null)
+        throw notGroupingArgument;
       if (notGrouped != null)
         throw notGrouped;
     }
@@ -3729,6 +3739,11 @@ public class SelectPlanner {
     @Override
     public boolean showsHere(final Name column) {
       return inputCompiler.showsHere(column);
+    }
+
+    @Override
+    public Object columnIdentity(final Expression.ColumnRef reference) {
+      return inputCompiler.columnIdentity(reference);
     }
 
     @Override
@@ -3827,6 +3842,7 @@ public class SelectPlanner {
       if (call.args().size() > 31)
         throw new PostgreSQLEvaluationException("54023", "GROUPING must have fewer than 32 arguments");
       final int[] keyOf = new int[call.args().size()];
+      boolean ungrouped = false;
       for (int a = 0; a < keyOf.length; a++) {
         keyOf[a] = same.indexOf(groupAsts, call.args().get(a));
         if (keyOf[a] < 0) {
@@ -3837,9 +3853,18 @@ public class SelectPlanner {
             if (!notAColumn.isWholeRow())
               throw notAColumn;
           }
-          throw new PostgreSQLEvaluationException("42803", "arguments to GROUPING must be grouping expressions of the associated"
-              + " query level");
+          ungrouped = true;
         }
+      }
+      if (ungrouped) {
+        final PostgreSQLEvaluationException refusal = new PostgreSQLEvaluationException("42803",
+            "arguments to GROUPING must be grouping expressions of the associated query level");
+        if (reads.trials > 0)
+          throw refusal;
+        // as a column that is not grouped: the statement fails in stage(), after the names that are unknown
+        if (notGroupingArgument == null)
+          notGroupingArgument = refusal;
+        return new Evaluable.Constant(PgType.INT4, 0);
       }
       if (sets == null)
         return new Evaluable.Constant(PgType.INT4, 0);
@@ -4180,6 +4205,11 @@ public class SelectPlanner {
       this.base = base;
       this.input = input;
       this.width = width;
+    }
+
+    @Override
+    public Object columnIdentity(final Expression.ColumnRef reference) {
+      return base.columnIdentity(reference);
     }
 
     boolean isEmpty() {

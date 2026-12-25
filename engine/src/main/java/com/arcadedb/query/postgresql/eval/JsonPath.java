@@ -30,6 +30,7 @@ import java.util.Deque;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.function.Consumer;
 
 /**
@@ -1038,8 +1039,11 @@ public final class JsonPath {
         if (!strict && level.unwrap() && item instanceof List<?> array && !(steps.get(step) instanceof AnyElement)
             && !(steps.get(step) instanceof Elements))
           levels.push(new Level(Collections.<Object>unmodifiableList(array).iterator(), null, step, false));
+        else if (steps.get(step) instanceof Elements elements)
+          // one by one: each goes through the steps left before the next subscript is read, as in PostgreSQL
+          levels.push(new Level(elements(elements, item, current), null, step + 1, true));
         else
-          levels.push(level(step + 1, items -> apply(steps.get(step), item, current, items, one && step == steps.size() - 1)));
+          levels.push(level(step + 1, items -> apply(steps.get(step), item, current, items)));
       }
     }
 
@@ -1054,8 +1058,7 @@ public final class JsonPath {
       return new Level(items.iterator(), failure, next, true);
     }
 
-    /** With {@code one}, no subscript is read behind the first that gives an item. */
-    private void apply(final Step step, final Object item, final Object current, final List<Object> out, final boolean one) {
+    private void apply(final Step step, final Object item, final Object current, final List<Object> out) {
       switch (step) {
       case Member member -> {
         if (item instanceof Map<?, ?> object) {
@@ -1086,29 +1089,48 @@ public final class JsonPath {
         else
           throw new Failure("22039", "jsonpath wildcard array accessor can only be applied to an array");
       }
-      case Elements elements -> {
-        final List<?> array;
-        if (item instanceof List<?> list)
-          array = list;
-        else if (!strict)
-          array = List.of(item);
-        else
-          throw new Failure("22039", "jsonpath array accessor can only be applied to an array");
-        for (final Node index : elements.indexes()) {
-          final int position = position(index, current, array.size());
-          if (position >= 0 && position < array.size())
-            out.add(array.get(position));
-          else if (strict)
-            throw new Failure("22033", "jsonpath array subscript is out of bounds");
-          if (one && !out.isEmpty())
-            break;
-        }
-      }
+      case Elements ignored -> throw new IllegalStateException("The subscripts are walked by elements()");
       case Filter filter -> {
         if (Boolean.TRUE.equals(predicate(filter.predicate(), item)))
           out.add(item);
       }
       }
+    }
+
+    /** The elements that the subscripts give, each subscript read when its element is asked for. */
+    private Iterator<Object> elements(final Elements elements, final Object item, final Object current) {
+      final List<?> array;
+      if (item instanceof List<?> list)
+        array = list;
+      else if (!strict)
+        array = Collections.singletonList(item);
+      else
+        throw new Failure("22039", "jsonpath array accessor can only be applied to an array");
+      final Iterator<Node> indexes = elements.indexes().iterator();
+      return new Iterator<>() {
+        private int position = -1;
+
+        @Override
+        public boolean hasNext() {
+          while (position < 0 && indexes.hasNext()) {
+            final int asked = position(indexes.next(), current, array.size());
+            if (asked >= 0 && asked < array.size())
+              position = asked;
+            else if (strict)
+              throw new Failure("22033", "jsonpath array subscript is out of bounds");
+          }
+          return position >= 0;
+        }
+
+        @Override
+        public Object next() {
+          if (!hasNext())
+            throw new NoSuchElementException();
+          final Object element = array.get(position);
+          position = -1;
+          return element;
+        }
+      };
     }
 
     /** The subscript that the node gives for an array of this size, its fraction cut off. */

@@ -146,6 +146,38 @@ class SameExpressionsTest extends TestHelper {
     assertRefused("SELECT 1 FROM h WHERE 1 / a = 1 HAVING true ORDER BY count(*)", "22012");
   }
 
+  /** Fork issue #905: one column of a query around is one, however it is written. */
+  @Test
+  void aColumnOfTheQueryAroundWrittenAnotherWay() {
+    final String around = " FROM (SELECT id AS k FROM t) q ORDER BY q.k";
+    assertRows("SELECT (SELECT s.a + k FROM s GROUP BY s.a + q.k ORDER BY 1 LIMIT 1)" + around, "6", "7", "8");
+    assertRows("SELECT (SELECT s.a + q.k FROM s GROUP BY s.a + k ORDER BY 1 LIMIT 1)" + around, "6", "7", "8");
+    assertRows("SELECT (SELECT h.a + id FROM h GROUP BY h.a + public.t.id) FROM t ORDER BY t.id", "1", "2", "3");
+    // id is the one of s, so it is not the one of the query around
+    assertRefused("SELECT (SELECT s.a + id FROM s GROUP BY s.a + t.id) FROM t", "42803");
+    assertRefused("SELECT (SELECT s.id + q.k FROM s GROUP BY s.id + r.k) FROM (SELECT 1 AS k) q, (SELECT 1 AS k) r", "42803");
+  }
+
+  @Test
+  void anUnknownNameComesBeforeAnArgumentOfGrouping() {
+    assertRefused("SELECT grouping(id), nope FROM t GROUP BY a", "42703");
+    assertRefused("SELECT grouping(id, nope) FROM t GROUP BY a", "42703");
+    assertRefused("SELECT grouping(id) FROM t GROUP BY a", "42803");
+    assertRefused("SELECT id, grouping(id) FROM t GROUP BY a", "42803");
+  }
+
+  @Test
+  void havingWithoutKeysAndAggregatesReadsNoRowOfAJoin() {
+    database.command("postgresql", "INSERT INTO s VALUES (0, 0)").close();
+    database.command("postgresql", "INSERT INTO h VALUES (1)").close();
+    assertRows("SELECT 1 AS one FROM h JOIN t ON h.a = t.id WHERE 1 / h.a = 1 HAVING 1 < 2", "1");
+    assertRows("SELECT 1 AS one FROM h, t WHERE 1 / h.a = 1 HAVING true", "1");
+    assertRows("SELECT 1 AS one FROM h JOIN s ON 1 / h.a = 1 HAVING true", "1");
+    assertRows("SELECT 1 AS one FROM h LEFT JOIN s ON h.a = s.id WHERE 1 / h.a = 1 HAVING 1 > 2");
+    assertRefused("SELECT count(*) FROM h JOIN s ON h.a = s.id WHERE 1 / h.a = 1 HAVING true", "22012");
+    assertRefused("SELECT 1 FROM h JOIN s ON h.a = s.id WHERE 1 / 0 = 1 HAVING true", "22012");
+  }
+
   /** The rows in their order; without expected rows only that the statement runs, or for one with HAVING that it has none. */
   private void assertRows(final String sql, final String... expected) {
     final List<String> rows = new ArrayList<>();
