@@ -162,7 +162,7 @@ public final class CreateIndexPlan {
   private PostgreSQLResultSet create(final Table table, final Consumer<DocumentType> permitted) {
     final String given = statement.name() == null ? null : statement.name().value();
     if (given != null)
-      PostgreSQLQueryEngine.requireSequenceNameNotHeld(database, given);
+      PostgreSQLQueryEngine.requireNameNotHeld(database, given);
     if (given != null && AlterTablePlan.relationNamed(database, given)) {
       if (statement.ifNotExists())
         return answer("CREATE INDEX " + given + ": the relation exists, nothing to do");

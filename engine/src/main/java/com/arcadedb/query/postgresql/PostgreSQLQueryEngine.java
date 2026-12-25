@@ -870,13 +870,14 @@ public class PostgreSQLQueryEngine implements QueryEngine {
   private final ConcurrentLinkedDeque<Steps> ended = new ConcurrentLinkedDeque<>();
 
   /**
-   * The names of the sequences that open transactions have dropped, each with what those outermost transactions owe: a rollback
-   * brings a sequence back, so no other session may take the name before (fork issue #918). A name may have more than one holder: a
+   * The names of the sequences, views, and enum types that open transactions have dropped, each with what those outermost
+   * transactions owe: a rollback brings it back, so no other session may take the name before (fork issues #918 and #936). A
+   * name may have more than one holder: a
    * transaction may make a sequence of the name it dropped, and another session may drop that one.
    */
   private final Map<String, Set<Owed>> heldNames = new ConcurrentHashMap<>();
 
-  /** Gives up the hold of an outermost transaction on the name of a sequence it dropped. */
+  /** Gives up the hold of an outermost transaction on a name that it dropped. */
   private record Release(Map<String, Set<Owed>> heldNames, String name, Owed holder) implements Runnable {
     @Override
     public void run() {
@@ -1195,10 +1196,10 @@ public class PostgreSQLQueryEngine implements QueryEngine {
   }
 
   /**
-   * For {@code DROP SEQUENCE}, ahead of the drop: in a transaction, the name stays taken for every other one until it has ended and
-   * what it owes the schema is done.
+   * For {@code DROP SEQUENCE}, {@code DROP VIEW}, and {@code DROP TYPE} (fork issues #918 and #936), ahead of the drop: in a
+   * transaction, the name stays taken for every other one until it has ended and what it owes the schema is done.
    */
-  public static void holdSequenceName(final Database database, final String name) {
+  public static void holdName(final Database database, final String name) {
     if (database.isTransactionActive() && database instanceof DatabaseInternal internal
         && internal.getQueryEngine(ENGINE_NAME) instanceof PostgreSQLQueryEngine engine) {
       final Owed owed = engine.owed();
@@ -1218,8 +1219,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     }
   }
 
-  /** Whether another transaction than the current one dropped a sequence of this name and has not ended. */
-  public static boolean isSequenceNameHeld(final Database database, final String name) {
+  /** Whether another transaction than the current one dropped a relation or a type of this name and has not ended. */
+  public static boolean isNameHeld(final Database database, final String name) {
     if (!(database instanceof DatabaseInternal internal
         && internal.getQueryEngine(ENGINE_NAME) instanceof PostgreSQLQueryEngine engine))
       return false;
@@ -1232,12 +1233,12 @@ public class PostgreSQLQueryEngine implements QueryEngine {
   }
 
   /**
-   * Refuses a name that {@link #isSequenceNameHeld is held}. For the statements that create something, ahead of their
+   * Refuses a name that {@link #isNameHeld is held}. For the statements that create something, ahead of their
    * {@code IF NOT EXISTS}: the drop may commit, and then there is nothing of the name.
    */
-  public static void requireSequenceNameNotHeld(final Database database, final String name) {
-    if (isSequenceNameHeld(database, name))
-      throw PostgreSQLEvaluationException.heldSequenceName(name);
+  public static void requireNameNotHeld(final Database database, final String name) {
+    if (isNameHeld(database, name))
+      throw PostgreSQLEvaluationException.heldName(name);
   }
 
   /** Notes how to take back a change of the current transaction. */

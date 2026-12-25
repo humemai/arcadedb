@@ -2191,7 +2191,7 @@ public final class AlterTablePlan {
 
   /** As {@link #relationNamed(Database, String)}, without the sequences of the columns of the table that are being added. */
   static boolean relationNamed(final Database database, final String name, final String table, final Set<String> added) {
-    return PostgreSQLQueryEngine.isSequenceNameHeld(database, name) || relationThere(database, name, table, added);
+    return PostgreSQLQueryEngine.isNameHeld(database, name) || relationThere(database, name, table, added);
   }
 
   /**
