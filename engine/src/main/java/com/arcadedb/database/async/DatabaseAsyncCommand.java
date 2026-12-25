@@ -23,6 +23,7 @@ import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.UserCodeNesting;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.query.postgresql.SessionState;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.security.SecurityDatabaseUser;
 
@@ -111,6 +112,9 @@ public class DatabaseAsyncCommand extends DatabaseAsyncAbstractTask {
     if (dbContext != null)
       dbContext.setCurrentUser(requestUser);
     final int previousNesting = UserCodeNesting.resume(nesting);
+    // A command begins with no session of the postgresql language, whichever thread runs it. That thread may be the caller's own
+    // (caller-runs), so its session is put aside and given back, not dropped (fork issue #752)
+    final SessionState previousSession = SessionState.suspend();
 
     // A query takes no configuration: Database has no query(..., ContextConfiguration, ...) twin of command(), so
     // passing it here bound the configuration as the first query parameter (issue #9941).
@@ -162,6 +166,7 @@ public class DatabaseAsyncCommand extends DatabaseAsyncAbstractTask {
 
       notifyError(e);
     } finally {
+      SessionState.resume(previousSession);
       UserCodeNesting.exit(previousNesting);
       if (dbContext != null)
         dbContext.setCurrentUser(previousUser);

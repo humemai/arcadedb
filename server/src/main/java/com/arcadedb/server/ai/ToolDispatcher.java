@@ -22,6 +22,7 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.QueryEngine;
 import com.arcadedb.query.RunningQuery;
+import com.arcadedb.query.postgresql.SessionState;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.serializer.json.JSONArray;
@@ -187,6 +188,8 @@ public class ToolDispatcher {
       if (!engine.analysisEvaluatesQuery() && !engine.analyze(command).writesNothing())
         return errorJson("Query '" + command + "' is not a read-only statement");
 
+      // A tool call has no session of the postgresql language: it begins with nothing and leaves nothing (fork issue #752)
+      SessionState.leave();
       try (ResultSet rs = database.query(language, command)) {
         final JSONArray records = new JSONArray();
         long approxBytes = 0;
@@ -210,6 +213,8 @@ public class ToolDispatcher {
         if (truncated)
           envelope.put("truncated", true);
         return envelope.toString();
+      } finally {
+        SessionState.leave();
       }
     });
   }

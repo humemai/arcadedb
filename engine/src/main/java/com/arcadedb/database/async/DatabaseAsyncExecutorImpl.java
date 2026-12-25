@@ -50,6 +50,7 @@ import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.QueryEngine;
+import com.arcadedb.query.postgresql.SessionState;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.utility.RetryBackoff;
 import com.arcadedb.utility.StringUtils;
@@ -683,7 +684,13 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
           taskBatchTxForwardedWrites = taskBatchTx != null ? taskBatchTx.getWritesCommittedByAnotherNode() : 0;
         }
 
-        message.execute(this, database);
+        // A task, and its own callbacks, begin with no session of the postgresql language (fork issue #752)
+        final SessionState previousSession = SessionState.suspend();
+        try {
+          message.execute(this, database);
+        } finally {
+          SessionState.resume(previousSession);
+        }
 
         if (!nested) {
           // #7615: only a message that is still sitting on the (still active) shared batch transaction

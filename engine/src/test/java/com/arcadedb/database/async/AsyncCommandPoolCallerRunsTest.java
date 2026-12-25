@@ -173,6 +173,27 @@ class AsyncCommandPoolCallerRunsTest extends TestHelper {
     assertThat(database.countType("V", false)).isEqualTo(1);
   }
 
+  /**
+   * A command run inline begins with nothing of PostgreSQL's session state, as on any other thread, and the submitter keeps its
+   * own (fork issue #752).
+   */
+  @Test
+  @Timeout(60)
+  void aCommandOnTheCallerNeitherReadsNorDropsTheCallersSession() {
+    database.command("postgresql", "CREATE SEQUENCE s").close();
+    database.command("postgresql", "SELECT nextval('s')").close();
+
+    final DatabaseAsyncCommand task = new DatabaseAsyncCommand(database.getConfiguration(), false, "postgresql",
+        "SELECT currval('s')", (Object[]) null, null);
+    assertThatThrownBy(() -> AsyncCommandPool.getInstance()
+        .runOnCaller(() -> task.execute(null, (DatabaseInternal) database), QUEUE_CAPACITY, POOL_THREADS))
+        .hasStackTraceContaining("not yet defined in this session");
+
+    try (final ResultSet resultSet = database.query("postgresql", "SELECT currval('s') AS t")) {
+      assertThat(resultSet.next().<Number>getProperty("t").longValue()).isEqualTo(1);
+    }
+  }
+
   /** And the submitter is still told: the runner delivers through the same callback the task would have used. */
   @Test
   @Timeout(120)

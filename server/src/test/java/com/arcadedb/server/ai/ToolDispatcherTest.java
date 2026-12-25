@@ -18,6 +18,7 @@
  */
 package com.arcadedb.server.ai;
 
+import com.arcadedb.database.Database;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.BaseGraphServerTest;
@@ -36,6 +37,19 @@ class ToolDispatcherTest extends BaseGraphServerTest {
 
   private ServerSecurityUser rootUser() {
     return getServer(0).getSecurity().authenticate("root", DEFAULT_PASSWORD_FOR_TESTS, null);
+  }
+
+  /** A query of the AI chat tool begins with nothing of PostgreSQL's session state (fork issue #752). */
+  @Test
+  void aQueryBeginsWithoutASessionOfPostgreSQL() {
+    final Database database = getServerDatabase(0, getDatabaseName());
+    database.command("postgresql", "CREATE SEQUENCE s").close();
+    database.command("postgresql", "SELECT nextval('s')").close();
+
+    final String result = new ToolDispatcher(getServer(0), rootUser(), getDatabaseName()).execute("query_database",
+        new JSONObject().put("language", "postgresql").put("command", "SELECT currval('s') AS t"));
+
+    assertThat(result).contains("not yet defined in this session");
   }
 
   @Test
