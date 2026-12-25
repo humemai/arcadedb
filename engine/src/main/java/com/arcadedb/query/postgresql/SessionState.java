@@ -106,6 +106,11 @@ public final class SessionState {
     return session != null && !session.blocks.isEmpty();
   }
 
+  /** Whether a server named the session, and keeps it from one request to the next. */
+  boolean ofServer() {
+    return entered;
+  }
+
   /** The transaction block of this session in the database of {@code engine}. */
   PostgreSQLQueryEngine.Block blockOf(final PostgreSQLQueryEngine engine) {
     return blocks.computeIfAbsent(engine, each -> new PostgreSQLQueryEngine.Block());

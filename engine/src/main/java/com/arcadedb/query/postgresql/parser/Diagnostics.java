@@ -76,7 +76,7 @@ final class Diagnostics {
       Map.entry("unsupportedMultiAssign", "A multiple-column assignment"),
       Map.entry("unsupportedUpdateFrom", "UPDATE with FROM"),
       Map.entry("unsupportedCurrentOf", "WHERE CURRENT OF"),
-      Map.entry("unsupportedTransactionMode", "A transaction mode (ISOLATION LEVEL, READ ONLY, DEFERRABLE)"),
+      Map.entry("unsupportedTransactionMode", "The isolation level SERIALIZABLE"),
       Map.entry("unsupportedTransactionChain", "AND CHAIN"),
       Map.entry("unsupportedTableKind", "A temporary or unlogged table"),
       Map.entry("unsupportedExplainedCreate", "CREATE"),
@@ -221,7 +221,7 @@ final class Diagnostics {
       case "unsupportedUpdateFrom" -> "Put the condition in WHERE with a subquery, as in"
           + " WHERE id IN (SELECT ...)";
       case "unsupportedCurrentOf" -> "Name the row in WHERE by its key";
-      case "unsupportedTransactionMode" -> "Send BEGIN with no mode";
+      case "unsupportedTransactionMode" -> "Ask for REPEATABLE READ or READ COMMITTED";
       case "unsupportedTransactionChain" -> "Send COMMIT, then BEGIN";
       case "unsupportedTableKind" -> "Create an ordinary table, or name the query in a WITH clause";
       case "unsupportedExplainedCreate" -> "Run the CREATE statement without EXPLAIN";

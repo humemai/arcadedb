@@ -65,7 +65,9 @@ public final class AstPrinter {
       case UpdateStatement update -> print(update);
       case DeleteStatement delete -> print(delete);
       case MergeStatement merge -> print(merge);
-      case TransactionStatement transaction -> transaction.kind().name();
+      case TransactionStatement transaction -> transaction.kind().name()
+          + (transaction.isolation() == null ? "" : " ISOLATION LEVEL " + transaction.isolation().name().replace('_', ' '))
+          + (transaction.readOnly() == null ? "" : transaction.readOnly() ? " READ ONLY" : " READ WRITE");
       case CreateTableStatement create -> print(create);
       case CreateIndexStatement create -> print(create);
       case CreateTableAsStatement create -> "CREATE TABLE " + (create.ifNotExists() ? "IF NOT EXISTS " : "") + dotted(create.table())

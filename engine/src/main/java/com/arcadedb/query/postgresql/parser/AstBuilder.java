@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.postgresql.parser;
 
+import com.arcadedb.database.Database;
 import com.arcadedb.query.postgresql.AdvisoryLocks.RowMode;
 import com.arcadedb.query.postgresql.AdvisoryLocks.RowWait;
 import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
@@ -1173,13 +1174,32 @@ final class AstBuilder {
 
   private TransactionStatement transaction(final TransactionStmtContext context) {
     final TransactionStatement.Kind kind;
-    if (context instanceof BeginTransactionContext || context instanceof StartTransactionContext)
+    PostgreSQLParser.TransactionModesContext modes = null;
+    if (context instanceof BeginTransactionContext begin) {
       kind = TransactionStatement.Kind.BEGIN;
-    else if (context instanceof CommitTransactionContext)
+      modes = begin.transactionModes();
+    } else if (context instanceof StartTransactionContext start) {
+      kind = TransactionStatement.Kind.BEGIN;
+      modes = start.transactionModes();
+    } else if (context instanceof CommitTransactionContext)
       kind = TransactionStatement.Kind.COMMIT;
     else
       kind = TransactionStatement.Kind.ROLLBACK;
-    return new TransactionStatement(position(context.getStart()), kind);
+
+    // of two modes of one kind the last one stands, as over the PostgreSQL protocol
+    Database.TRANSACTION_ISOLATION_LEVEL isolation = null;
+    Boolean readOnly = null;
+    if (modes != null)
+      for (final PostgreSQLParser.TransactionModeContext mode : modes.transactionMode()) {
+        if (mode instanceof PostgreSQLParser.IsolationModeContext level)
+          // READ UNCOMMITTED runs as READ COMMITTED, as in PostgreSQL
+          isolation = level.REPEATABLE() != null ?
+              Database.TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ :
+              Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED;
+        else if (mode instanceof PostgreSQLParser.AccessModeContext access)
+          readOnly = access.ONLY() != null;
+      }
+    return new TransactionStatement(position(context.getStart()), kind, isolation, readOnly);
   }
 
   /** {@code qualified_name} of a table: one part or schema and name; a name with three parts is a cross-database reference. */

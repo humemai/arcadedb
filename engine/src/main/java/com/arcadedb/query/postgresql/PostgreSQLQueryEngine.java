@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.postgresql;
 
+import com.arcadedb.database.ProtocolContext;
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
@@ -854,6 +855,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
 
   /** The keys under which a transaction holds its BEGIN block, and the callback that refuses its commit (fork issue #836). */
   private static final String BLOCK  = "postgresql:block";
+  /** Set on a transaction that {@code BEGIN READ ONLY} asked to refuse writes. */
+  private static final String READ_ONLY = "postgresql:readOnly";
   private static final String REFUSE = "postgresql:refuse-commit";
 
   /** The key under which a transaction holds what it owes. */
@@ -924,18 +927,15 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         throw new PostgreSQLEvaluationException("25P02",
             "current transaction is aborted, commands ignored until end of transaction block");
       }
-      if (readOnly && (statement instanceof WriteStatement || statement instanceof TransactionStatement
-          || statement instanceof WithStatement with && with.modifiesData()
-          || statement instanceof CreateTableStatement || statement instanceof CreateIndexStatement
-          || statement instanceof CreateViewStatement || statement instanceof CreateTypeStatement
-          || statement instanceof AlterTypeStatement || statement instanceof CreateTableAsStatement
-          || statement instanceof CreateSequenceStatement || statement instanceof AlterSequenceStatement
-          || statement instanceof AlterOwnerStatement || statement instanceof AlterTableStatement || statement instanceof DropStatement
-          || statement instanceof TruncateStatement || statement instanceof CommentStatement))
+      if (readOnly && (statement instanceof TransactionStatement || writes(statement)))
         throw new PostgreSQLEvaluationException("25006", "cannot execute " + statementName(statement)
             + " in a read-only query: run it with command (" + statement.position() + ")");
+      if ((writes(statement) || statement instanceof LockingSelectStatement) && database.isTransactionActive()
+          && Boolean.TRUE.equals(outermostTransaction().getAttachment(READ_ONLY)))
+        throw new PostgreSQLEvaluationException("25006", "cannot execute " + statementName(statement)
+            + " in a read-only transaction (" + statement.position() + ")");
       if (statement instanceof TransactionStatement transaction)
-        return transaction(transaction.kind(), state);
+        return transaction.kind() == TransactionStatement.Kind.BEGIN ? begin(transaction, state) : transaction(transaction.kind(), state);
       // what the extension would add is built in: nothing is read or changed, in a transaction block too (fork issue #231)
       if (statement instanceof CreateExtensionStatement extension)
         return new PostgreSQLResultSet(List.of(), new PostgreSQLResultSet.Plan(List.of("CREATE EXTENSION "
@@ -1508,8 +1508,65 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     return database.getTransaction().getAttachment(OWED) instanceof Owed owed && owed.created.contains(table);
   }
 
+  private static boolean writes(final Statement statement) {
+    return statement instanceof WriteStatement || statement instanceof WithStatement with && with.modifiesData()
+        || statement instanceof CreateTableStatement || statement instanceof CreateIndexStatement
+        || statement instanceof CreateViewStatement || statement instanceof CreateTypeStatement
+        || statement instanceof AlterTypeStatement || statement instanceof CreateTableAsStatement
+        || statement instanceof CreateSequenceStatement || statement instanceof AlterSequenceStatement
+        || statement instanceof AlterOwnerStatement || statement instanceof AlterTableStatement || statement instanceof DropStatement
+        || statement instanceof TruncateStatement || statement instanceof CommentStatement;
+  }
+
+  private TransactionContext outermostTransaction() {
+    return DatabaseContext.INSTANCE.getContext(database.getDatabasePath()).getTransactionAt(0);
+  }
+
   /**
-   * {@code BEGIN} opens the transaction of the database, {@code COMMIT} commits it and {@code ROLLBACK} rolls it back; the
+   * {@code BEGIN}: opens a transaction when the caller has none, else goes on in the caller's. Refused where what it opens or
+   * marks would not be the caller's to end (fork issue #934): in an HTTP request without a session and in a transaction a server
+   * opened around one request, both gone with the request, and on a thread of the asynchronous executor, whose transaction takes
+   * the statements of other callers too. The PostgreSQL protocol runs its transaction statements itself.
+   */
+  private ResultSet begin(final TransactionStatement statement, final Block state) {
+    final Database.TRANSACTION_ISOLATION_LEVEL level = statement.isolation();
+    final boolean active = database.isTransactionActive();
+    final String protocol = ProtocolContext.get();
+    if (!"postgres".equals(protocol) && (Thread.currentThread() instanceof DatabaseAsyncExecutorImpl.AsyncThread
+        || "http".equals(protocol) && !SessionState.current().ofServer() || active && outermostTransaction().isImplicit()))
+      throw new PostgreSQLFeatureNotSupportedException("BEGIN cannot open a transaction here: the transaction of this request ends"
+          + " with it, or is not its own (" + statement.position() + ")", "Open one with the transaction call of your client (over"
+          + " HTTP, POST /api/v1/begin/{database} and the arcadedb-session-id header it answers), and send the statement in it");
+    if (!active) {
+      final DatabaseInternal transactions = database.getWrappedDatabaseInstance();
+      if (level == null)
+        transactions.begin();
+      else
+        transactions.begin(level);
+      state.open = true;
+      // tells the transaction of the block from a later one of the caller (fork issue #836)
+      database.getTransaction().setAttachment(BLOCK, state);
+      // the clock of the transaction is read now
+      TransactionClock.now(database);
+    } else {
+      final TransactionContext transaction = outermostTransaction();
+      if (level != null && level != transaction.getIsolationLevel())
+        throw new PostgreSQLEvaluationException("25001", "the isolation level of a transaction that is open cannot change ("
+            + statement.position() + ")" + PostgreSQLError.HINT
+            + "Give the level as isolationLevel to /api/v1/begin, or to database.begin()");
+    }
+    if (Boolean.TRUE.equals(statement.readOnly()))
+      outermostTransaction().setAttachment(READ_ONLY, Boolean.TRUE);
+    else if (Boolean.FALSE.equals(statement.readOnly()) && Boolean.TRUE.equals(outermostTransaction().getAttachment(READ_ONLY)))
+      // PostgreSQL lifts it only before the first query, which is not tracked here
+      throw new PostgreSQLEvaluationException("25001", "a read-only transaction cannot be made read-write (" + statement.position()
+          + ")" + PostgreSQLError.HINT + "End it, and begin another one");
+    state.failed = false;
+    return new PostgreSQLResultSet(List.of(), new PostgreSQLResultSet.Plan(List.of("BEGIN"))).rowless().withAffectedRows(0);
+  }
+
+  /**
+   * {@code BEGIN} ({@link #begin}) opens the transaction of the database, {@code COMMIT} commits it and {@code ROLLBACK} rolls it back; the
    * answer has no column and no row. As in PostgreSQL, a {@code BEGIN} inside a transaction, and a {@code COMMIT} or a
    * {@code ROLLBACK} with none, change nothing and are no error. A commit that the engine refuses because another transaction
    * changed a record first is SQLSTATE {@code 40001} (serialization_failure), which a client answers by running the block
@@ -1519,17 +1576,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     // the wrapper of the database ends the transaction, so a high availability server replicates what a COMMIT wrote
     final DatabaseInternal transactions = database.getWrappedDatabaseInstance();
     switch (kind) {
-    case BEGIN -> {
-      if (!database.isTransactionActive()) {
-        transactions.begin();
-        state.open = true;
-        // tells the transaction of the block from a later one of the caller (fork issue #836)
-        database.getTransaction().setAttachment(BLOCK, state);
-        // the clock of the transaction is read now
-        TransactionClock.now(database);
-      }
-      state.failed = false;
-    }
+    case BEGIN -> throw new IllegalStateException("BEGIN is run by begin()");
     case COMMIT -> {
       // in a nested level the statement ends that level only: the block goes on
       if (database.getNestedTransactions() <= 1) {
@@ -1699,6 +1746,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       case TruncateStatement ignored -> "TRUNCATE TABLE";
       case CommentStatement ignored -> "COMMENT";
       case TransactionStatement transaction -> transaction.kind().name();
+      case LockingSelectStatement locking -> "SELECT " + locking.mode().clause();
       default -> throw new IllegalStateException("Not a write: " + statement);
     };
   }
