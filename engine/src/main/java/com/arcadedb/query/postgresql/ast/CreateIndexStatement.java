@@ -57,10 +57,12 @@ public record CreateIndexStatement(SourcePosition position, boolean unique, bool
   /**
    * {@code index_elem} of {@code gram.y} over a column.
    *
+   * @param collation     the {@code COLLATE} clause of the column, {@code null} when there is none
    * @param operatorClass the name of the operator class, {@code null} when there is none
    * @param order         the order written after the column
    */
-  public record Element(SourcePosition position, Name column, Name operatorClass, Order order) implements Node {
+  public record Element(SourcePosition position, Name column, Expression.UnaryOperator collation, Name operatorClass, Order order)
+      implements Node {
     public Element {
       Objects.requireNonNull(order, "order");
     }

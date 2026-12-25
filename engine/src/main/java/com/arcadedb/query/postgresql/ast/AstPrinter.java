@@ -156,7 +156,8 @@ public final class AstPrinter {
     if (create.method() != null)
       text.append(" USING ").append(print(create.method()));
     text.append(create.elements().stream()
-        .map(element -> print(element.column()) + (element.operatorClass() == null ? "" : " " + print(element.operatorClass()))
+        .map(element -> print(element.column()) + (element.collation() == null ? "" : " " + element.collation().symbol())
+            + (element.operatorClass() == null ? "" : " " + print(element.operatorClass()))
             + (element.order() == CreateIndexStatement.Order.DEFAULT ? "" : " " + element.order().name()))
         .collect(Collectors.joining(", ", " (", ")")));
     if (!create.parameters().isEmpty())
@@ -493,7 +494,8 @@ public final class AstPrinter {
         final String qualifier = column.qualifier().stream().map(AstPrinter::print).collect(Collectors.joining("."));
         yield (qualifier.isEmpty() ? "" : qualifier + ".") + print(column.column());
       }
-      case Expression.UnaryOp unary -> "(" + unary.operator().symbol() + " " + print(unary.operand()) + ")";
+      case Expression.UnaryOp unary -> "(" + (unary.operator().isCollation() ? print(unary.operand()) + " " + unary.operator().symbol()
+          : unary.operator().symbol() + " " + print(unary.operand())) + ")";
       case Expression.BinaryOp binary ->
           "(" + print(binary.left()) + " " + binary.operator().symbol() + " " + print(binary.right()) + ")";
       case Expression.Subscript subscript -> print(subscript.base()) + "[" + (subscript.slice() ?

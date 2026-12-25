@@ -50,6 +50,7 @@ public record TypeModifiers(PgType type, int size, int scale, int dimensions) {
   static TypeModifiers of(final Expression expression, final RelationScope scope) {
     return switch (expression) {
       case Expression.ColumnRef reference -> scope.modifiedType(reference);
+      case Expression.UnaryOp unary when unary.operator().isCollation() -> of(unary.operand(), scope);
       case Expression.Cast cast -> {
         if (cast.type().modifiers().isEmpty())
           yield null;

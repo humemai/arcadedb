@@ -74,6 +74,8 @@ import com.arcadedb.query.postgresql.eval.ExpressionCompiler;
 import com.arcadedb.query.postgresql.eval.Numbers;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.postgresql.eval.TableFunction;
+import com.arcadedb.query.postgresql.grammar.PostgreSQLParser.CollateColumnConstraintContext;
+import com.arcadedb.query.postgresql.grammar.PostgreSQLParser.CollateExprContext;
 import com.arcadedb.query.postgresql.grammar.PostgreSQLParser;
 import com.arcadedb.query.postgresql.grammar.PostgreSQLParser.*;
 import org.antlr.v4.runtime.ParserRuleContext;
@@ -383,6 +385,9 @@ final class AstBuilder {
 
   // ------------------------------------------------------------------------------------------------ CREATE EXTENSION
 
+  /** The type names of a column that has a collation, see {@link #columnConstraints}. */
+  private static final Set<String> COLLATABLE_TYPES = Set.of("text", "varchar", "bpchar");
+
   /** The extensions of which the language has what a schema script asks for: the vector type and operators, and uuids. */
   private static final Set<String> BUILT_IN_EXTENSIONS = Set.of("vector", "pgcrypto");
 
@@ -431,11 +436,9 @@ final class AstBuilder {
         actions.add(new AlterTableStatement.DropConstraint(name(drop.constraint), drop.EXISTS() != null,
             drop.behavior != null && drop.behavior.getType() == PostgreSQLParser.CASCADE));
       else if (action instanceof AddColumnActionContext add) {
-        final List<CreateTableStatement.Constraint> own = new ArrayList<>();
-        for (final ColumnOptionContext option : add.constraints)
-          own.add(columnConstraint(option));
-        actions.add(new AlterTableStatement.AddColumn(add.EXISTS() != null,
-            new CreateTableStatement.Column(position(add.column.getStart()), name(add.column), typeName(add.typename()), own)));
+        final TypeName type = typeName(add.typename());
+        actions.add(new AlterTableStatement.AddColumn(add.EXISTS() != null, new CreateTableStatement.Column(position(add.column.getStart()),
+            name(add.column), type, columnConstraints(add.constraints, type))));
       } else if (action instanceof AddConstraintActionContext add)
         actions.add(new AlterTableStatement.AddConstraint(tableConstraint(add.tableConstraint())));
       else if (action instanceof SetColumnDefaultActionContext set)
@@ -635,9 +638,7 @@ final class AstBuilder {
     final List<CreateTableStatement.Constraint> constraints = new ArrayList<>();
     for (final TableElementContext element : body.items) {
       if (element instanceof ColumnElementContext column) {
-        final List<CreateTableStatement.Constraint> own = new ArrayList<>();
-        for (final ColumnOptionContext option : column.constraints)
-          own.add(columnConstraint(option));
+        final List<CreateTableStatement.Constraint> own = columnConstraints(column.constraints, typeName(column.typename()));
         // AdjustNotNullInheritance: the not-null constraints of one column are one constraint, which has one name
         String notNullName = null;
         for (final CreateTableStatement.Constraint constraint : own) {
@@ -655,6 +656,45 @@ final class AstBuilder {
     }
     return new CreateTableStatement(position(context.getStart()), qualifiedName(context.table, context.table.getStart()),
         context.EXISTS() != null, columns, constraints);
+  }
+
+  /**
+   * The constraints of a column. A {@code COLLATE} clause is one of them in the grammar and leaves nothing: the collations that are
+   * taken order as a column without one does (fork issue 924). It takes a column of text, as in PostgreSQL.
+   */
+  private List<CreateTableStatement.Constraint> columnConstraints(final List<ColumnOptionContext> options, final TypeName type) {
+    final List<CreateTableStatement.Constraint> constraints = new ArrayList<>();
+    boolean collated = false;
+    for (final ColumnOptionContext option : options) {
+      if (!(option.columnConstraintElem() instanceof CollateColumnConstraintContext collate)) {
+        constraints.add(columnConstraint(option));
+        continue;
+      }
+      // only a constraint has a name, and PostgreSQL reads the name and then no COLLATE
+      if (option.constraintName != null)
+        throw Diagnostics.syntaxError(collate.COLLATE().getSymbol());
+      collation(collate.qualifiedName());
+      if (collated)
+        throw Diagnostics.syntaxError("multiple COLLATE clauses not allowed", option.getStart());
+      collated = true;
+      final String name = type.name().get(type.name().size() - 1);
+      if (!COLLATABLE_TYPES.contains(name))
+        throw new PostgreSQLEvaluationException("42804", "collations are not supported by type " + name);
+    }
+    return constraints;
+  }
+
+  private Expression.UnaryOperator collation(final QualifiedNameContext written) {
+    final List<Name> parts = new ArrayList<>();
+    parts.add(name(written.first));
+    for (final AttrNameContext part : written.rest)
+      parts.add(name(part));
+    final Expression.UnaryOperator collation = Expression.UnaryOperator.collation(parts);
+    if (collation == null)
+      throw new PostgreSQLFeatureNotSupportedException(
+          "COLLATE with another collation than \"C\", \"POSIX\" or ucs_basic is not supported by the postgresql language ("
+              + position(written.getStart()) + ")", "Leave COLLATE out: text compares as in the C collation");
+    return collation;
   }
 
   private CreateTableStatement.Constraint columnConstraint(final ColumnOptionContext option) {
@@ -794,7 +834,7 @@ final class AstBuilder {
       final CreateIndexStatement.Order order = element.order == null ? CreateIndexStatement.Order.DEFAULT
           : element.order.getType() == PostgreSQLParser.DESC ? CreateIndexStatement.Order.DESC : CreateIndexStatement.Order.ASC;
       elements.add(new CreateIndexStatement.Element(position(element.getStart()), name(element.column),
-          element.operatorClass == null ? null : name(element.operatorClass), order));
+          element.collation == null ? null : collation(element.collation), element.operatorClass == null ? null : name(element.operatorClass), order));
     }
     final List<CreateIndexStatement.Parameter> parameters = new ArrayList<>();
     for (final IndexParameterContext parameter : context.parameters) {
@@ -1647,6 +1687,10 @@ final class AstBuilder {
       return unary(e.op, expression(e.aExpr()));
     if (context instanceof BitNotExprContext e)
       return new Expression.UnaryOp(position(e.getStart()), Expression.UnaryOperator.BIT_NOT, expression(e.aExpr()));
+    if (context instanceof CollateExprContext e) {
+      final Expression operand = expression(e.aExpr());
+      return new Expression.UnaryOp(position(e.COLLATE().getSymbol()), collation(e.qualifiedName()), operand);
+    }
     if (context instanceof PowerExprContext e)
       return binary(BinaryOperator.POWER, e.CARET().getSymbol(), expression(e.l), expression(e.r));
     if (context instanceof MultiplicativeExprContext e)

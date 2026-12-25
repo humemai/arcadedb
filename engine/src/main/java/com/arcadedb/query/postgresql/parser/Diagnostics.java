@@ -69,7 +69,6 @@ final class Diagnostics {
       Map.entry("unsupportedSimilarEscape", "SUBSTRING with SIMILAR"),
       Map.entry("unsupportedBitString", "A bit string constant"),
       Map.entry("unsupportedSetof", "SETOF"),
-      Map.entry("unsupportedCollate", "COLLATE"),
       Map.entry("unsupportedAtTimeZone", "AT LOCAL"),
       Map.entry("unsupportedStarArg", "A whole-row reference such as t.*"),
       Map.entry("unsupportedUnicodeIdent", "A Unicode escape identifier"),
@@ -87,7 +86,7 @@ final class Diagnostics {
       Map.entry("unsupportedExecute", "CREATE TABLE ... AS EXECUTE"),
       Map.entry("unsupportedTableElement", "LIKE in CREATE TABLE"),
       Map.entry("unsupportedColumnConstraint",
-          "This column option (CHECK, a generated column, COLLATE, storage, a deferrable or unenforced constraint and the like)"),
+          "This column option (CHECK, a generated column, storage, a deferrable or unenforced constraint and the like)"),
       Map.entry("unsupportedReferenceOption", "MATCH in a foreign key"),
       Map.entry("unsupportedTableConstraint", "This table constraint (CHECK, EXCLUDE, NOT NULL, NULLS NOT DISTINCT or USING INDEX)"),
       Map.entry("unsupportedConstraintOption", "An option of a table constraint (INCLUDE, WITH, DEFERRABLE and the like)"),
@@ -97,7 +96,7 @@ final class Diagnostics {
       Map.entry("unsupportedAlterTarget", "ALTER TABLE ALL IN TABLESPACE"),
       Map.entry("unsupportedIndexExpression", "An index on an expression"),
       Map.entry("unsupportedIndexElementOption",
-          "This option of an index column (COLLATE, NULLS FIRST or LAST, a qualified operator class or its parameters)"),
+          "This option of an index column (NULLS FIRST or LAST, a qualified operator class or its parameters)"),
       Map.entry("unsupportedIndexParameter", "An index parameter that is not a whole number"),
       Map.entry("unsupportedParameterNamespace", "An index parameter name with a namespace"),
       Map.entry("unsupportedIndexOption", "This clause of CREATE INDEX (INCLUDE, NULLS NOT DISTINCT or TABLESPACE)"),
@@ -216,7 +215,6 @@ final class Diagnostics {
       case "unsupportedVariadic" -> "Pass the values one by one";
       case "unsupportedSimilarEscape" -> "Use substring(value FROM start FOR length), or match with LIKE";
       case "unsupportedUnicodeIdent" -> "Write the characters themselves";
-      case "unsupportedCollate" -> "Leave COLLATE out: text compares as in the C collation";
       case "unsupportedAtTimeZone" -> "Write AT TIME ZONE with the name of the zone, as in AT TIME ZONE 'UTC'";
       case "unsupportedStarArg" -> "Name the columns one by one";
       case "unsupportedMultiAssign" -> "Assign one column at a time";

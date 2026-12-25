@@ -293,12 +293,14 @@ columnConstraintElem
   | CHECK LPAREN aExpr RPAREN               # checkColumnConstraint
   // an identity column, fork issue #221
   | GENERATED generatedWhen AS IDENTITY (LPAREN identityOptions+=identityOption+ RPAREN)?   # identityColumnConstraint
+  // a collation that orders as this language does (fork issue 924)
+  | COLLATE qualifiedName                   # collateColumnConstraint
   | unsupportedColumnConstraint skipRest    # otherColumnConstraint
   ;
 
 // GENERATED ALWAYS AS (expression) is a generated column, which the language does not run
 unsupportedColumnConstraint
-  : GENERATED ALWAYS AS LPAREN | COLLATE | STORAGE | COMPRESSION | OPTIONS | DEFERRABLE | INITIALLY | ENFORCED | NO
+  : GENERATED ALWAYS AS LPAREN | STORAGE | COMPRESSION | OPTIONS | DEFERRABLE | INITIALLY | ENFORCED | NO
   | NULLS | WITH | USING | NOT DEFERRABLE | NOT ENFORCED
   ;
 
@@ -442,7 +444,8 @@ createIndexStmt
 
 indexElement
   : unsupportedIndexExpression skipRest                                                                 # expressionElement
-  | column=colId operatorClass=colId? order=(ASC | DESC)? (unsupportedIndexElementOption skipRest)?    # columnIndexElement
+  | column=colId (COLLATE collation=qualifiedName)? operatorClass=colId? order=(ASC | DESC)?
+    (unsupportedIndexElementOption skipRest)?                                                           # columnIndexElement
   ;
 
 // an expression in parentheses, or a function call
@@ -452,7 +455,7 @@ unsupportedIndexExpression
   ;
 
 unsupportedIndexElementOption
-  : COLLATE | NULLS | DOT | LPAREN
+  : NULLS | DOT | LPAREN
   ;
 
 indexParameter
@@ -1025,7 +1028,7 @@ aExpr
   : cExpr                                                                     # primaryExpr
   | aExpr TYPECAST typename                                                   # typecastExpr
   | op=(PLUS | MINUS) aExpr                                                   # unaryExpr
-  | aExpr unsupportedCollate                                                  # unsupportedCollateExpr
+  | aExpr COLLATE qualifiedName                                               # collateExpr
   | aExpr unsupportedAtTimeZone                                               # unsupportedAtTimeZoneExpr
   | l=aExpr AT TIME ZONE r=aExpr                                               # atTimeZoneExpr
   | l=aExpr CARET r=aExpr                                                     # powerExpr
@@ -1438,10 +1441,6 @@ colLabel
 bareColLabel
   : identTok
   | bareLabelKeyword
-  ;
-
-unsupportedCollate
-  : COLLATE colId (DOT colLabel)*
   ;
 
 unsupportedAtTimeZone

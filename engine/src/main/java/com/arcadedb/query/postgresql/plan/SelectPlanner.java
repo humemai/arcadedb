@@ -743,8 +743,11 @@ public class SelectPlanner {
       final List<Evaluable> groupEvaluables = new ArrayList<>();
       for (final Expression expression : groupAsts) {
         // grouped by, an unknown literal is text, as in PostgreSQL, also in the query of an INSERT
-        final Evaluable key = compiler.resolveOutput(compiler.compile(expression));
+        Evaluable key = compiler.resolveOutput(compiler.compile(expression));
         Comparison.requireEquality(key.type());
+        // grouped by a column with COLLATE, the bare column is not grouped by, as in PostgreSQL: the key is not the slot of a column
+        if (expression instanceof Expression.UnaryOp unary && unary.operator().isCollation() && key instanceof Evaluable.Slot column)
+          key = new Evaluable.Node(column.type(), column::eval, column);
         groupEvaluables.add(key);
       }
       final List<RelationSource.Field> fields = source.columns();
@@ -3143,7 +3146,9 @@ public class SelectPlanner {
 
   private static Evaluable.Slot indexedColumn(final TableSource table, final Expression expression, final ExpressionCompiler compiler,
       final Set<String> indexed) {
-    if (!(expression instanceof Expression.ColumnRef) || !(compiler.compile(expression) instanceof Evaluable.Slot slot)
+    // a collation that is taken changes nothing of the values (fork issue #924)
+    final Expression named = expression instanceof Expression.UnaryOp unary && unary.operator().isCollation() ? unary.operand() : expression;
+    if (!(named instanceof Expression.ColumnRef) || !(compiler.compile(named) instanceof Evaluable.Slot slot)
         || slot.index() >= table.table().columns().size())
       return null;
     final Column column = table.table().columns().get(slot.index());
@@ -4461,6 +4466,8 @@ public class SelectPlanner {
   static String outputName(final Expression expression) {
     if (expression instanceof Expression.ColumnRef reference)
       return reference.column().value();
+    if (expression instanceof Expression.UnaryOp unary && unary.operator().isCollation())
+      return outputName(unary.operand());
     // a subscript keeps the name of what it subscripts
     if (expression instanceof Expression.Subscript subscript)
       return outputName(subscript.base());

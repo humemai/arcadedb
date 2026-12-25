@@ -186,6 +186,10 @@ public final class CreateIndexPlan {
         throw new PostgreSQLEvaluationException("42703", "column \"" + element.column().value() + "\" does not exist");
       if (names.contains(column.name()))
         throw unsupported("An index that names a column twice", element.position());
+      if (element.collation() != null && column.type() != ColumnType.TEXT && column.type() != ColumnType.VARCHAR
+          && column.type() != ColumnType.BPCHAR && column.type() != ColumnType.TEXT_ARRAY)
+        throw new PostgreSQLEvaluationException("42804",
+            "collations are not supported by type " + PgType.of(column.type()).displayName());
       columns.add(column);
       names.add(column.name());
     }
