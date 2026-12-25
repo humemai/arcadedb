@@ -61,6 +61,16 @@ public interface QueryPlan {
    */
   void inferParameter(int index, PgType type);
 
+  /** The string literal that is output column {@code index}, counted from 0, {@code null} when the column is none. */
+  default String literal(final int index) {
+    return null;
+  }
+
+  /** Gives the column that {@link #literal} answers for the type it is read in, and its value of that type. */
+  default void typeLiteral(final int index, final PgType type, final Object value) {
+    throw new IllegalStateException("No literal to type in column " + index);
+  }
+
   /**
    * The rows of the answer, each as wide as {@link #columns()}. The rows that stay in memory are charged to the memory when it
    * is not {@code null}, which stops the statement with SQLSTATE {@code 53200} when the cap is over.

@@ -127,15 +127,28 @@ public final class JsonPath {
    * @throws PostgreSQLEvaluationException {@code 42601} for a text that is no path, {@code 0A000} for a part the language lacks
    */
   public static JsonPath parse(final String text) {
-    return new Parser(text).path();
+    return new Parser(text, false).path();
+  }
+
+  /**
+   * The path of a text that a property holds, or of a value that is of the type already: what only the input refuses is read, since a
+   * value that was stored before, or by another language, must stay readable.
+   */
+  public static JsonPath parseStored(final String text) {
+    return new Parser(text, true).path();
   }
 
   private static final class Parser {
     private final String text;
     private int          at;
+    /** The filters that are open: {@code @} stands for the item of one of them. */
+    private int          filters;
 
-    private Parser(final String text) {
+    private final boolean stored;
+
+    private Parser(final String text, final boolean stored) {
       this.text = text;
+      this.stored = stored;
     }
 
     private JsonPath path() {
@@ -225,6 +238,8 @@ public final class JsonPath {
         else
           first = new Root();
       } else if (peek('@')) {
+        if (filters == 0 && !stored)
+          throw new PostgreSQLEvaluationException("42601", "@ is not allowed in root expressions");
         at++;
         first = new Current();
       } else if (at + 1 < text.length() && (text.charAt(at) == '-' || text.charAt(at) == '+')
@@ -234,11 +249,12 @@ public final class JsonPath {
         return new Literal(string());
       else if (at < text.length() && (Character.isDigit(text.charAt(at)) || text.charAt(at) == '-' || text.charAt(at) == '.'))
         return new Literal(number());
-      else if (word("true"))
+      // unlike the other keywords, these three are written in lower case only
+      else if ((stored || text.startsWith("true", at)) && word("true"))
         return new Literal(Boolean.TRUE);
-      else if (word("false"))
+      else if ((stored || text.startsWith("false", at)) && word("false"))
         return new Literal(Boolean.FALSE);
-      else if (word("null"))
+      else if ((stored || text.startsWith("null", at)) && word("null"))
         return new Literal(JSONObject.NULL);
       else
         throw syntax();
@@ -256,6 +272,10 @@ public final class JsonPath {
             steps.add(new Member(string()));
           else if (at < text.length() && isKeyChar(text.charAt(at))) {
             final String key = key();
+            // a key without quotes does not start with a digit: PostgreSQL reads a number there
+            if (!stored && Character.isDigit(key.charAt(0)))
+              throw new PostgreSQLEvaluationException("42601", (key.chars().allMatch(Character::isDigit) ? "syntax error"
+                  : "trailing junk after numeric literal") + " at or near \"." + key + "\" of jsonpath input");
             space();
             if (peek('('))
               throw unsupported("The jsonpath method ." + key + "()",
@@ -301,7 +321,9 @@ public final class JsonPath {
         } else if (peek('?')) {
           at++;
           expect('(');
+          filters++;
           final Node predicate = or();
+          filters--;
           expect(')');
           steps.add(new Filter(predicate(predicate)));
         } else
@@ -542,7 +564,15 @@ public final class JsonPath {
     final StringBuilder out = new StringBuilder();
     if (strict)
       out.append("strict ");
-    print(out, root, true);
+    // no recursion: a chain of thousands of && is a tree as deep, which the stack of the thread may not hold
+    final Deque<Object> todo = new ArrayDeque<>();
+    todo.push(new Printed(root, true));
+    while (!todo.isEmpty())
+      switch (todo.pop()) {
+      case Printed printed -> print(out, todo, printed.node(), printed.brackets());
+      case Step step -> print(out, todo, step);
+      case Object text -> out.append(text);
+      }
     return out.toString();
   }
 
@@ -556,7 +586,17 @@ public final class JsonPath {
     };
   }
 
-  private static void print(final StringBuilder out, final Node node, final boolean brackets) {
+  /** A node that is still to print. */
+  private record Printed(Node node, boolean brackets) {
+  }
+
+  /** Puts the parts on the stack, so that the first of them is printed first. */
+  private static void next(final Deque<Object> todo, final Object... parts) {
+    for (int i = parts.length - 1; i >= 0; i--)
+      todo.push(parts[i]);
+  }
+
+  private static void print(final StringBuilder out, final Deque<Object> todo, final Node node, final boolean brackets) {
     switch (node) {
     case Root ignored -> out.append('$');
     case Current ignored -> out.append('@');
@@ -574,40 +614,27 @@ public final class JsonPath {
         out.append(value == JSONObject.NULL ? "null" : value.toString());
     }
     case Path path -> {
-      print(out, path.start(), false);
-      for (final Step step : path.steps())
-        print(out, step);
+      for (int i = path.steps().size() - 1; i >= 0; i--)
+        todo.push(path.steps().get(i));
+      todo.push(new Printed(path.start(), false));
     }
-    case Compare compare -> binary(out, node, compare.left(), " " + (compare.operator().equals("<>") ? "!=" : compare.operator()) + " ",
+    case Compare compare -> binary(todo, node, compare.left(), " " + (compare.operator().equals("<>") ? "!=" : compare.operator()) + " ",
         compare.right(), brackets);
-    case StartsWith startsWith -> binary(out, node, startsWith.left(), " starts with ", startsWith.prefix(), brackets);
-    case And and -> binary(out, node, and.left(), " && ", and.right(), brackets);
-    case Or or -> binary(out, node, or.left(), " || ", or.right(), brackets);
-    case Not not -> {
-      out.append("!(");
-      print(out, not.operand(), false);
-      out.append(')');
-    }
-    case Exists exists -> {
-      out.append("exists (");
-      print(out, exists.path(), false);
-      out.append(')');
-    }
+    case StartsWith startsWith -> binary(todo, node, startsWith.left(), " starts with ", startsWith.prefix(), brackets);
+    case And and -> binary(todo, node, and.left(), " && ", and.right(), brackets);
+    case Or or -> binary(todo, node, or.left(), " || ", or.right(), brackets);
+    case Not not -> next(todo, "!(", new Printed(not.operand(), false), ")");
+    case Exists exists -> next(todo, "exists (", new Printed(exists.path(), false), ")");
     }
   }
 
-  private static void binary(final StringBuilder out, final Node node, final Node left, final String operator, final Node right,
+  private static void binary(final Deque<Object> todo, final Node node, final Node left, final String operator, final Node right,
       final boolean brackets) {
-    if (brackets)
-      out.append('(');
-    print(out, left, priority(left) <= priority(node));
-    out.append(operator);
-    print(out, right, priority(right) <= priority(node));
-    if (brackets)
-      out.append(')');
+    next(todo, brackets ? "(" : "", new Printed(left, priority(left) <= priority(node)), operator,
+        new Printed(right, priority(right) <= priority(node)), brackets ? ")" : "");
   }
 
-  private static void print(final StringBuilder out, final Step step) {
+  private static void print(final StringBuilder out, final Deque<Object> todo, final Step step) {
     switch (step) {
     case Member member -> {
       out.append('.');
@@ -632,11 +659,7 @@ public final class JsonPath {
       }
       out.append(']');
     }
-    case Filter filter -> {
-      out.append("?(");
-      print(out, filter.predicate(), false);
-      out.append(')');
-    }
+    case Filter filter -> next(todo, "?(", new Printed(filter.predicate(), false), ")");
     }
   }
 

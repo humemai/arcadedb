@@ -883,7 +883,7 @@ public final class Casts {
     case UNKNOWN:
       return raw.toString();
     case JSONPATH:
-      return JsonPath.parse(raw.toString()).canonical();
+      return JsonPath.parseStored(raw.toString()).canonical();
     case UUID:
       // what another language wrote into the property was checked against its pattern
       return raw instanceof java.util.UUID ? raw.toString() : parseUuid(raw.toString());

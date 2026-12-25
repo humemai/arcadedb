@@ -197,6 +197,9 @@ class SchemaPresentationReadableWalkCensusTest {
       Map.entry("query/postgresql/plan/AlterTablePlan#relationNamed",
           "whether an index or a key of any type holds a name, for the DDL that makes or renames a relation or a constraint: a "
               + "name is taken whoever may read the type that holds it"),
+      Map.entry("query/postgresql/plan/AlterTablePlan#columnSequenceNamed",
+          "finds the serial or identity column whose sequence has the name that a statement wants to give: a name is taken whether the caller can"
+              + " read its table or not, and the refusal says only that the name exists"),
       Map.entry("query/postgresql/plan/DropPlan#dependencies",
           "what depends on a table that DROP TABLE drops: DDL, where a type that the caller cannot read holds the table too, and "
               + "the refusal asks for the permission to change the schema first"),
