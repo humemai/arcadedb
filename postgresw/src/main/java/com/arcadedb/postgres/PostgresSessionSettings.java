@@ -42,6 +42,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.logging.Level;
@@ -72,9 +73,11 @@ import java.util.stream.Collectors;
  *   accepted only to reset them: a connection always runs with the privileges of the user it authenticated as, and a
  *   client told its role changed would believe it had dropped privileges it still holds (issue #8392);</li>
  *   <li>{@code transaction_isolation} and {@code default_transaction_isolation} (also {@code SET TRANSACTION} and
- *   {@code SET SESSION CHARACTERISTICS AS TRANSACTION}) are accepted for the level the transactions really run at and
- *   refused with {@code 0A000} for any other; {@code transaction_read_only} and {@code default_transaction_read_only}
- *   are accepted only as {@code off}, since this server has no read-only transactions (issue #8392).</li>
+ *   {@code SET SESSION CHARACTERISTICS AS TRANSACTION}) are accepted for {@code read committed} and
+ *   {@code repeatable read}, the first for the open block and the second for the transactions that begin after it (fork
+ *   issue #873), and refused with {@code 0A000} for {@code serializable}; {@code transaction_read_only} and
+ *   {@code default_transaction_read_only} are accepted only as {@code off}, since this server has no read-only transactions
+ *   (issue #8392).</li>
  * </ul>
  * <p>
  * <b>Startup parameters</b>: the same parameters named by a startup packet, or by the {@code options} parameter of one,
@@ -110,6 +113,7 @@ final class PostgresSessionSettings {
   static final String DATESTYLE         = "datestyle";
   static final String STATEMENT_TIMEOUT = "statement_timeout";
   static final String LOCK_TIMEOUT      = "lock_timeout";
+  static final String DEFAULT_ISOLATION = "default_transaction_isolation";
   static final String SEARCH_PATH       = "search_path";
   static final String STANDARD_CONFORMING_STRINGS = "standard_conforming_strings";
   /**
@@ -168,6 +172,7 @@ final class PostgresSessionSettings {
   static final String SQLSTATE_INVALID_VALUE         = "22023";
   static final String SQLSTATE_UNDEFINED_OBJECT      = "42704";
   static final String SQLSTATE_CANT_CHANGE_RUNTIME   = "55P02";
+  static final String SQLSTATE_ACTIVE_TRANSACTION    = "25001";
   static final String READ_ONLY_NOT_SUPPORTED        =
       "read-only transactions are not supported by this server: a transaction declared READ ONLY would still accept writes";
 
@@ -216,10 +221,14 @@ final class PostgresSessionSettings {
   // The same for lock_timeout (fork issue #422)
   private       String              lockTimeoutText   = null;
   private       long                lockTimeoutMillis = 0L;
-  // The isolation level the open transaction runs at (the default one when none is open), and the default level of
-  // every new transaction. Read at SET time, because a database's default level can change while connected.
+  // The isolation level the open transaction runs at (the default one when none is open), and the level of a new transaction
+  // of the database, which is the default of a session that set none. Read each time, because the database's can change while connected.
   private       Supplier<Database.TRANSACTION_ISOLATION_LEVEL> currentIsolation = () -> Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED;
   private       Supplier<Database.TRANSACTION_ISOLATION_LEVEL> defaultIsolation = () -> Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED;
+  // What SET TRANSACTION ISOLATION LEVEL runs for a level other than the current one, set by the executor (fork issue #873)
+  private       Consumer<Database.TRANSACTION_ISOLATION_LEVEL> blockIsolation = level -> {
+    throw outsideABlock();
+  };
   // Bumped on every change, so reportChanges() costs one int comparison on the statements that change nothing.
   private       int                 version        = 0;
   private       int                 reportedVersion = -1;
@@ -380,7 +389,11 @@ final class PostgresSessionSettings {
       if (isSessionUserRequest(request))
         continue;
       try {
-        isStored(request.key(), request.value(), true);
+        if (isStored(request.key(), request.value(), true)) {
+          // what RESET goes back to, like every other parameter of the packet
+          resetValues.put(request.key(), normalize(request.key(), request.value()));
+          ++version;
+        }
       } catch (final SettingException e) {
         if (SQLSTATE_FEATURE_NOT_SUPPORTED.equals(e.sqlState))
           throw e;
@@ -390,7 +403,7 @@ final class PostgresSessionSettings {
   }
 
   /**
-   * True for the startup parameters {@link #isStored} refuses with {@code 0A000}: the ones that are decided once the user
+   * True for the startup parameters {@link #isStored} can refuse with {@code 0A000}: the ones that are decided once the user
    * and the database are known ({@link #checkStartupRequests()}).
    */
   private static boolean isStartupRequest(final String key) {
@@ -577,13 +590,34 @@ final class PostgresSessionSettings {
   }
 
   /**
-   * Where the isolation levels a {@code SET TRANSACTION} / {@code SET SESSION CHARACTERISTICS} is checked against come
-   * from: the level of the open transaction (the default one when none is open) and the default level.
+   * Where the isolation levels come from that this connection did not set: the level of the open transaction (the default
+   * one when none is open) and the default level of the database.
    */
   void setIsolationLevels(final Supplier<Database.TRANSACTION_ISOLATION_LEVEL> currentIsolation,
       final Supplier<Database.TRANSACTION_ISOLATION_LEVEL> defaultIsolation) {
     this.currentIsolation = currentIsolation;
     this.defaultIsolation = defaultIsolation;
+  }
+
+  /** Sets what gives the open block another isolation level, or refuses to with a {@link SettingException}. */
+  void onBlockIsolation(final Consumer<Database.TRANSACTION_ISOLATION_LEVEL> blockIsolation) {
+    this.blockIsolation = blockIsolation;
+  }
+
+  /**
+   * The isolation level of a transaction that this connection begins without naming one: what
+   * {@code default_transaction_isolation} says, else the default of the database.
+   */
+  Database.TRANSACTION_ISOLATION_LEVEL defaultIsolationLevel() {
+    final String level = current(DEFAULT_ISOLATION);
+    return level == null ? defaultIsolation.get() : isolationLevel(level);
+  }
+
+  /** The refusal of a {@code SET TRANSACTION} that PostgreSQL answers with a warning, as it changes nothing there. */
+  static SettingException outsideABlock() {
+    return new SettingException("SET TRANSACTION ISOLATION LEVEL sets the level of a transaction block and none is open: send BEGIN "
+        + "first, or set the level of the session with SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL",
+        SQLSTATE_FEATURE_NOT_SUPPORTED);
   }
 
   /** What else ends with every transaction of the connection: its transaction-level advisory locks (fork issue #382). */
@@ -699,7 +733,10 @@ final class PostgresSessionSettings {
       case "role" -> "none";
       case "session_authorization" -> sessionUser;
       case "transaction_isolation" -> isolationName(currentIsolation.get());
-      case "default_transaction_isolation" -> isolationName(defaultIsolation.get());
+      case DEFAULT_ISOLATION -> {
+        final String level = current(DEFAULT_ISOLATION);
+        yield level != null ? level : isolationName(defaultIsolation.get());
+      }
       case "transaction_read_only" -> transactionReadOnly ? "on" : "off";
       case "default_transaction_read_only" -> "off";
       // sql resolves names in the database whatever the client named (issue #9329); the postgresql language answers as PostgreSQL
@@ -771,12 +808,18 @@ final class PostgresSessionSettings {
         yield false;
       }
       case "transaction_isolation" -> {
-        checkIsolation(key, value, currentIsolation.get());
+        if (value != null) {
+          final Database.TRANSACTION_ISOLATION_LEVEL level = isolationLevel(parseIsolation(key, value));
+          if (level != currentIsolation.get())
+            blockIsolation.accept(level);
+        }
         yield false;
       }
-      case "default_transaction_isolation" -> {
-        checkIsolation(key, value, defaultIsolation.get());
-        yield false;
+      case DEFAULT_ISOLATION -> {
+        // refused before it is kept
+        if (value != null)
+          parseIsolation(key, value);
+        yield true;
       }
       case "transaction_read_only", "default_transaction_read_only" -> {
         if (value != null && parseBoolean(key, value))
@@ -882,23 +925,30 @@ final class PostgresSessionSettings {
   }
 
   /**
-   * Accepts an isolation level only when it is the one the transactions really run at. {@code read uncommitted} is
-   * {@code read committed}, as in PostgreSQL, whose READ UNCOMMITTED behaves as READ COMMITTED.
+   * The isolation level that {@code value} names, as PostgreSQL shows it.
+   *
+   * @throws SettingException {@code 22023} for a value that is no level, {@code 0A000} for {@code serializable}, which this
+   *                          server does not have
    */
-  private static void checkIsolation(final String key, final String value, final Database.TRANSACTION_ISOLATION_LEVEL actual) {
-    if (value == null)
-      return;
+  private static String parseIsolation(final String key, final String value) {
     final String level = value.trim().replaceAll("\\s+", " ").toLowerCase(Locale.ENGLISH);
-    final String effective = switch (level) {
-      case "read uncommitted", "read committed" -> "read committed";
-      case "repeatable read", "serializable" -> level;
+    return switch (level) {
+      case "read uncommitted", "read committed", "repeatable read" -> level;
+      case "serializable" -> throw new SettingException(
+          "transaction isolation level \"serializable\" is not supported by this server: transactions run at \"read committed\" or "
+              + "\"repeatable read\"",
+          SQLSTATE_FEATURE_NOT_SUPPORTED);
       default -> throw new SettingException("invalid value for parameter \"" + key + "\": \"" + value + "\"", SQLSTATE_INVALID_VALUE);
     };
-    final String actualName = isolationName(actual);
-    if (!effective.equals(actualName))
-      throw new SettingException(
-          "transaction isolation level \"" + level + "\" is not supported here: transactions run at \"" + actualName + "\"",
-          SQLSTATE_FEATURE_NOT_SUPPORTED);
+  }
+
+  /**
+   * The level transactions run at for a name of {@link #parseIsolation}. {@code read uncommitted} is {@code read committed}, as
+   * in PostgreSQL, whose READ UNCOMMITTED behaves as READ COMMITTED.
+   */
+  private static Database.TRANSACTION_ISOLATION_LEVEL isolationLevel(final String name) {
+    return "repeatable read".equals(name) ? Database.TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ
+        : Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED;
   }
 
   /**
@@ -971,6 +1021,7 @@ final class PostgresSessionSettings {
       case "intervalstyle" -> parseIntervalStyle(value);
       case STANDARD_CONFORMING_STRINGS -> parseBoolean(key, value) ? "on" : "off";
       case LANGUAGE -> value.trim().toLowerCase(Locale.ENGLISH);
+      case DEFAULT_ISOLATION -> parseIsolation(key, value);
       // shown as PostgreSQL shows a millisecond setting: in the largest unit that holds it exactly (1500 is 1500ms, 60s is 1min)
       case STATEMENT_TIMEOUT, LOCK_TIMEOUT -> durationText(parseDurationMillis(key, value));
       default -> value;
