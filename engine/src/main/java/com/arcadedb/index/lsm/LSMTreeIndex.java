@@ -867,6 +867,22 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
   }
 
   /**
+   * What a cursor that is opened now reads: the files, how many pages they have, and the version of the last page of the mutable file,
+   * where every change is added. Cursors opened between two calls that answer the same read the same entries, as one cursor would.
+   */
+  public long[] getReadState() {
+    checkIsValid();
+    return readLive(() -> {
+      final LSMTreeIndexCompacted compacted = mutable.getSubIndex();
+      final int pages = mutable.getTotalPages();
+      final long version = pages < 1 ? -1 : getDatabase().getTransaction()
+          .getPageForAbsoluteReads(new PageId(getDatabase(), mutable.getFileId(), pages - 1), mutable.getPageSize()).getVersion();
+      return new long[] { mutable.getFileId(), pages, version, compacted == null ? -1 : compacted.getFileId(),
+          compacted == null ? 0 : compacted.getTotalPages() };
+    });
+  }
+
+  /**
    * Whether every component of a lookup key or a range bound can be read as a key of the index (issue #10541). A {@code null} key or
    * component is the lookup of the null key, which is not asked about.
    */

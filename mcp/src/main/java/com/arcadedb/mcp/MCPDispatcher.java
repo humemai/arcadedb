@@ -26,6 +26,7 @@ import com.arcadedb.exception.ErrorCategory;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.network.binary.ServerIsNotTheLeaderException;
 import com.arcadedb.query.RunningQuery;
+import com.arcadedb.query.postgresql.SessionState;
 import com.arcadedb.query.sql.executor.QueryAdmissionGate;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONException;
@@ -524,6 +525,8 @@ public class MCPDispatcher {
         // database work of every other protocol (issue #9774)
         if (isListedTool(toolName))
           entry = registerRunningQuery(toolName, args, user, client);
+        // MCP has no session of the postgresql language: a call begins with nothing and leaves nothing (fork issue #752)
+        SessionState.leave();
         heap.beginStatement();
         toolResult = runTool(toolName, user, args, heap);
         answered = true;
@@ -531,6 +534,7 @@ public class MCPDispatcher {
         if (!answered)
           // The rows of a call that failed are dropped, while the other answers of its batch are still to come
           heap.giveBackTo(heldBefore);
+        SessionState.leave();
         try {
           if (admission != null)
             admission.close();

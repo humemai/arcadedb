@@ -19,6 +19,7 @@
 package com.arcadedb.server.grpc;
 
 import com.arcadedb.database.ProtocolContext;
+import com.arcadedb.query.postgresql.SessionState;
 import io.grpc.ForwardingServerCallListener;
 import io.grpc.Metadata;
 import io.grpc.ServerCall;
@@ -44,6 +45,10 @@ import java.util.function.Supplier;
  * <p>
  * Work an RPC hands to a client transaction's dedicated thread runs outside these callbacks, so
  * {@code ArcadeDbGrpcService} tags that thread's tasks itself.
+ * <p>
+ * A callback also leaves nothing of the {@code postgresql} session on its thread ({@link SessionState}), so a call outside a
+ * transaction begins with nothing, whichever thread serves it (fork issue #752). The calls of a client transaction share the
+ * state of the thread of that transaction, which ends with it.
  */
 class GrpcProtocolContextInterceptor implements ServerInterceptor {
 
@@ -87,6 +92,7 @@ class GrpcProtocolContextInterceptor implements ServerInterceptor {
     try {
       callback.run();
     } finally {
+      SessionState.leave();
       ProtocolContext.set(previous);
     }
   }

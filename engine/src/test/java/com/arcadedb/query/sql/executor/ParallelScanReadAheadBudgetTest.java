@@ -20,6 +20,8 @@ package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.Document;
 import com.arcadedb.engine.ScanReadAheadBudget;
 import com.arcadedb.event.AfterRecordReadListener;
 import com.arcadedb.query.ParallelScanProducerPool;
@@ -36,6 +38,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assumptions.assumeThat;
 
 /**
  * Regression tests for issue #15491: the rows the producers of a parallel type scan queue for its consumer are read ahead
@@ -136,6 +139,69 @@ class ParallelScanReadAheadBudgetTest extends TestHelper {
         .until(() -> ScanReadAheadBudget.getReservedBytes() <= reservedBefore);
   }
 
+  /** A scan that its consumer reads slowly, or left open, does not take the pool from the scans of the other queries. */
+  @Test
+  @Timeout(value = 120, unit = TimeUnit.SECONDS)
+  void anOpenScanLeavesRoomInThePoolForTheOthers() {
+    final long poolBytes = 24L * 1024 * 1024;
+    GlobalConfiguration.QUERY_SCAN_READ_AHEAD_MAX_RAM.setValue(poolBytes / 1024 / 1024);
+    // THE READ-AHEAD OF THE BUCKET SCAN UNDER A WORKER: ONE RECORD
+    database.getConfiguration().setValue(GlobalConfiguration.QUERY_BATCH_MAX_BYTES, (long) BATCH_BYTES);
+    final long reservedBefore = ScanReadAheadBudget.getReservedBytes();
+    try (final ResultSet rs = database.query("sql", "SELECT id, payload FROM Wide")) {
+      assertThat(rs.hasNext()).isTrue();
+      rs.next();
+      settledLoads();
+      // HALF THE POOL, AND WHAT EVERY WORKER ADDS PAST IT: THE BATCH IT LOADED AND WHAT ITS BUCKET SCAN READ AHEAD
+      final long bound = poolBytes / 2 + 3L * PAYLOAD_BYTES * ParallelScanProducerPool.getInstance().getScanWidth();
+      assumeThat(bound).as("a machine with so many cores needs a larger pool and type to tell the two apart").isLessThan(poolBytes * 9 / 10);
+      assertThat(ScanReadAheadBudget.getReservedBytes() - reservedBefore).as("bytes one open scan holds")
+          .isGreaterThan(poolBytes / 4).isLessThanOrEqualTo(bound);
+    }
+  }
+
+  /** What a mapper made of a record on the worker counts against the pool too, however small the record is (fork issue #695). */
+  @Test
+  @Timeout(value = 120, unit = TimeUnit.SECONDS)
+  void whatAMapperKeepsBesidesTheRecordIsCharged() {
+    final int rows = 20_000;
+    // BY THEIR PAGES ALONE, A BATCH OF THIS SIZE HOLDS 256 OF THESE ROWS, AND ONE ROW BY WHAT THE MAPPER SAYS
+    final long batchBytes = 512 * 1024L;
+    database.getConfiguration().setValue(GlobalConfiguration.QUERY_PARALLEL_SCAN_MAX_BATCH_BYTES, batchBytes);
+    final String text = "x".repeat(500);
+    database.getSchema().createDocumentType("Small", 1);
+    database.transaction(() -> {
+      for (int i = 0; i < rows; i++)
+        database.newDocument("Small").set("id", i, "text", text).save();
+    });
+    final AtomicInteger mapped = new AtomicInteger();
+    final BasicCommandContext context = new BasicCommandContext();
+    context.setDatabase((DatabaseInternal) database);
+    final ParallelRecordScan scan = ParallelRecordScan.plan(context, "Small", () -> (record, workerContext) -> {
+      mapped.incrementAndGet();
+      return new ResultInternal((Document) record) {
+        @Override
+        protected long bytesBesidesElement() {
+          return batchBytes;
+        }
+      };
+    });
+    assertThat(scan).as("a parallel scan").isNotNull();
+    try (final ResultSet rs = scan.pull(context)) {
+      assertThat(rs.hasNext()).isTrue();
+      rs.next();
+      final int[] last = { -1 };
+      Awaitility.await("the producers stop").pollInterval(300, TimeUnit.MILLISECONDS).atMost(60, TimeUnit.SECONDS).until(() -> {
+        final int now = mapped.get();
+        final boolean settled = now == last[0];
+        last[0] = now;
+        return settled;
+      });
+      final int bound = (int) (POOL_MB * 1024 * 1024 / batchBytes) + 1 + 4 * ParallelScanProducerPool.getInstance().getScanWidth() + 1;
+      assertThat(last[0]).as("rows held by an open scan").isLessThanOrEqualTo(bound);
+    }
+  }
+
   /** A scan of a type far larger than the pool returns every row, in the order of the sequential scan. */
   @Test
   @Timeout(value = 120, unit = TimeUnit.SECONDS)
@@ -156,7 +222,7 @@ class ParallelScanReadAheadBudgetTest extends TestHelper {
    */
   private static int boundInRows(final int scans) {
     final int poolRows = POOL_MB * 1024 * 1024 / PAYLOAD_BYTES + 1;
-    final int workers = ParallelScanProducerPool.getInstance().getMaxParallelism();
+    final int workers = ParallelScanProducerPool.getInstance().getScanWidth();
     final int bound = poolRows + scans * (4 * workers + 1);
     // THE TEST MEANS SOMETHING ONLY IF THE BOUND IS WELL UNDER WHAT AN UNBOUNDED SCAN HOLDS: THE WHOLE TYPE
     assertThat(bound).as("the fixture is larger than the bound").isLessThan(scans * ROWS / 2);

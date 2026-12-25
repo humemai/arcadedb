@@ -20,6 +20,7 @@
 /* JavaCCOptions:MULTI=true,NODE_USES_PARSER=false,VISITOR=true,TRACK_TOKENS=true,NODE_PREFIX=O,NODE_EXTENDS=,NODE_FACTORY=,SUPPORT_USERTYPE_VISIBILITY_PUBLIC=true */
 package com.arcadedb.query.sql.parser;
 
+import com.arcadedb.database.async.AsyncQuiesce;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.bucketselectionstrategy.BucketSelectionStrategy;
 import com.arcadedb.engine.Bucket;
@@ -790,9 +791,14 @@ public class AlterTypeStatement extends DDLStatement {
         type.removeSuperType(superclass);
         if (position > -1)
           undo.push(() -> {
-            type.addSuperType(superclass);
-            if (type instanceof LocalDocumentType local)
+            if (type instanceof LocalDocumentType local) {
+              // quiesced before the schema frame, which the link would otherwise ask it under
+              try (final AsyncQuiesce paused = ((DatabaseInternal) context.getDatabase()).quiesceAsync()) {
+                local.putBack(() -> local.addSuperType(superclass));
+              }
               local.restoreSuperTypePosition(superclass, position, subPosition);
+            } else
+              type.addSuperType(superclass);
           });
       }
     }

@@ -1,0 +1,1652 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.query.postgresql;
+
+import com.arcadedb.ContextConfiguration;
+import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseContext;
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.TransactionContext;
+import com.arcadedb.exception.CauseChain;
+import com.arcadedb.exception.ConcurrentModificationException;
+import com.arcadedb.exception.DuplicatedKeyException;
+import com.arcadedb.exception.LockTimeoutException;
+import com.arcadedb.exception.WALVersionGapException;
+import com.arcadedb.log.LogManager;
+import com.arcadedb.query.OperationType;
+import com.arcadedb.query.QueryEngine;
+import com.arcadedb.query.postgresql.ast.AstPrinter;
+import com.arcadedb.query.postgresql.ast.AlterTableStatement;
+import com.arcadedb.query.postgresql.ast.CreateExtensionStatement;
+import com.arcadedb.query.postgresql.ast.CreateIndexStatement;
+import com.arcadedb.query.postgresql.ast.AlterTypeStatement;
+import com.arcadedb.query.postgresql.ast.CreateTypeStatement;
+import com.arcadedb.query.postgresql.ast.CreateTableAsStatement;
+import com.arcadedb.query.postgresql.ast.AlterOwnerStatement;
+import com.arcadedb.query.postgresql.ast.AlterSequenceStatement;
+import com.arcadedb.query.postgresql.ast.CreateSequenceStatement;
+import com.arcadedb.query.postgresql.ast.CreateViewStatement;
+import com.arcadedb.query.postgresql.ast.CreateTableStatement;
+import com.arcadedb.query.postgresql.ast.DeleteStatement;
+import com.arcadedb.query.postgresql.ast.DropStatement;
+import com.arcadedb.query.postgresql.ast.Expression;
+import com.arcadedb.query.postgresql.ast.MaintenanceStatement;
+import com.arcadedb.query.postgresql.ast.CloseStatement;
+import com.arcadedb.query.postgresql.ast.CommentStatement;
+import com.arcadedb.query.postgresql.ast.DiscardSequencesStatement;
+import com.arcadedb.query.postgresql.ast.DeclareStatement;
+import com.arcadedb.query.postgresql.ast.FetchStatement;
+import com.arcadedb.query.postgresql.ast.TruncateStatement;
+import com.arcadedb.query.postgresql.ast.EmptyStatement;
+import com.arcadedb.query.postgresql.ast.ExplainStatement;
+import com.arcadedb.query.postgresql.ast.ExplainWriteStatement;
+import com.arcadedb.query.postgresql.ast.InsertStatement;
+import com.arcadedb.query.postgresql.ast.MergeStatement;
+import com.arcadedb.query.postgresql.ast.Name;
+import com.arcadedb.query.postgresql.ast.Statement;
+import com.arcadedb.query.postgresql.ast.TableReference;
+import com.arcadedb.query.postgresql.ast.TransactionStatement;
+import com.arcadedb.query.postgresql.ast.UpdateStatement;
+import com.arcadedb.query.postgresql.ast.SelectStatement;
+import com.arcadedb.query.postgresql.ast.SetOperationStatement;
+import com.arcadedb.query.postgresql.ast.WithStatement;
+import com.arcadedb.query.postgresql.ast.WithWriteStatement;
+import com.arcadedb.query.postgresql.ast.WriteStatement;
+import com.arcadedb.query.postgresql.catalog.Column;
+import com.arcadedb.query.postgresql.catalog.Identifier;
+import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
+import com.arcadedb.query.postgresql.catalog.Sequences;
+import com.arcadedb.query.postgresql.catalog.Table;
+import com.arcadedb.query.postgresql.catalog.TablesSetAside;
+import com.arcadedb.query.postgresql.catalog.EnumTypes;
+import com.arcadedb.query.postgresql.catalog.Views;
+import com.arcadedb.query.postgresql.eval.Parameters;
+import com.arcadedb.query.postgresql.eval.RegClass;
+import com.arcadedb.query.postgresql.eval.ReadTwice;
+import com.arcadedb.query.postgresql.eval.TemporaryFiles;
+import com.arcadedb.query.postgresql.eval.PgType;
+import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
+import com.arcadedb.query.postgresql.eval.TransactionClock;
+import com.arcadedb.query.postgresql.parser.StatementHints;
+import com.arcadedb.query.postgresql.parser.StatementParser;
+import com.arcadedb.query.postgresql.plan.ConstraintNames;
+import com.arcadedb.query.postgresql.plan.CommentPlan;
+import com.arcadedb.query.postgresql.plan.CreateIndexPlan;
+import com.arcadedb.query.postgresql.plan.CreateViewPlan;
+import com.arcadedb.query.postgresql.plan.SequencePlan;
+import com.arcadedb.query.postgresql.plan.EnumTypePlan;
+import com.arcadedb.query.postgresql.plan.AlterOwnerPlan;
+import com.arcadedb.query.postgresql.plan.AlterTablePlan;
+import com.arcadedb.query.postgresql.plan.CreateTableAsPlan;
+import com.arcadedb.query.postgresql.plan.CreateTablePlan;
+import com.arcadedb.query.postgresql.plan.DropPlan;
+import com.arcadedb.query.postgresql.plan.MaintenancePlan;
+import com.arcadedb.query.postgresql.plan.TruncatePlan;
+import com.arcadedb.query.postgresql.plan.PostgreSQLResultSet;
+import com.arcadedb.query.postgresql.plan.QueryPlan;
+import com.arcadedb.query.postgresql.plan.ReadPermission;
+import com.arcadedb.query.postgresql.plan.SelectPlanner;
+import com.arcadedb.query.postgresql.plan.TableScans;
+import com.arcadedb.query.postgresql.plan.WriteErrors;
+import com.arcadedb.query.postgresql.plan.WritePlanner;
+import com.arcadedb.query.postgresql.plan.join.JoinWarnings;
+import com.arcadedb.query.sql.executor.ResultInternal;
+import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.Property;
+import com.arcadedb.schema.Schema;
+import com.arcadedb.utility.CollectionUtils;
+import com.arcadedb.utility.RWLockContext;
+
+import java.lang.reflect.RecordComponent;
+import java.time.ZoneId;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.EnumSet;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.WeakHashMap;
+import java.util.concurrent.ConcurrentLinkedDeque;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Predicate;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.logging.Level;
+
+/**
+ * The {@code postgresql} query language: PostgreSQL-style SQL over a relational view of the schema, next to {@code sql} and
+ * {@code opencypher} and with no effect on either. It reads, and its parser reads the writes ({@code INSERT}, {@code UPDATE},
+ * {@code DELETE}) and the transaction statements too. {@code INSERT}, {@code UPDATE} and {@code DELETE} run on document, vertex and
+ * edge tables ({@link WritePlanner}, fork issue #29), {@code BEGIN}, {@code COMMIT} and {@code ROLLBACK} are the transaction of
+ * the database, {@code CREATE TABLE} makes a vertex or an edge type ({@link CreateTablePlan}, fork issue #118), and
+ * {@code CREATE INDEX} a tree or a vector index ({@link CreateIndexPlan}, fork issue #125). A statement goes through three steps:
+ * <ol>
+ * <li>the parser ({@link StatementParser}): text that is not PostgreSQL syntax is refused with SQLSTATE {@code 42601},
+ * PostgreSQL syntax outside the subset ({@code WITH RECURSIVE}, a {@code NATURAL} join, other DDL) with {@code 0A000};</li>
+ * <li>the planner ({@link SelectPlanner}): names are bound through the {@link com.arcadedb.query.postgresql.catalog.RelationalCatalog}
+ * ({@code 42703}, {@code 42P01}, {@code 42702}), every expression is typed by the evaluator with PostgreSQL's rules
+ * ({@code 42883}, {@code 42804}, {@code 22P02}) and the access path of the table is chosen;</li>
+ * <li>the execution of the plan ({@link QueryPlan#execute}): the answer is a {@link PostgreSQLResultSet}, whose columns carry
+ * the PostgreSQL names and type names, and whose execution plan says how the table was read.</li>
+ * </ol>
+ * Parameters are {@code $1}, {@code $2} and so on: {@code db.query("postgresql", sql, a, b)} binds {@code $1} to {@code a}; a map
+ * binds the keys {@code "1"} or {@code "$1"}. {@code EXPLAIN SELECT ...} answers the plan as rows of one column
+ * {@code QUERY PLAN} and reads nothing.
+ */
+public class PostgreSQLQueryEngine implements QueryEngine {
+  public static final String ENGINE_NAME = "postgresql";
+
+  /** The name PostgreSQL gives the column of a select list item that has no name, as in {@code SELECT 1}. */
+  static final String UNNAMED_COLUMN = "?column?";
+
+  /** The column of an {@code EXPLAIN}, as PostgreSQL names it. */
+  static final String PLAN_COLUMN = "QUERY PLAN";
+
+  /** The analysis of a {@code SELECT} and of an {@code EXPLAIN}: a read, never schema, never a write. */
+  private static final AnalyzedQuery READ = new Analysis(true, false, CollectionUtils.singletonSet(OperationType.READ));
+
+  /** {@code TRUNCATE}. */
+  private static final AnalyzedQuery DELETE = new Analysis(false, false, CollectionUtils.singletonSet(OperationType.DELETE));
+
+  private static final Set<OperationType> UPDATE_ONLY = CollectionUtils.singletonSet(OperationType.UPDATE);
+
+  /** {@code BEGIN}, {@code COMMIT} and {@code ROLLBACK} read and write nothing themselves: a request about the transaction. */
+  private static final AnalyzedQuery TRANSACTION = new Analysis(false, true, CollectionUtils.singletonSet(OperationType.READ));
+
+  /**
+   * {@code CREATE TABLE} and {@code CREATE INDEX} change the schema: the servers run them on the leader and ask for the permission
+   * to change it.
+   */
+  private static final AnalyzedQuery SCHEMA_CHANGE = new Analysis(false, false, CollectionUtils.singletonSet(OperationType.SCHEMA));
+
+  private record Analysis(boolean idempotent, boolean transactionControl, Set<OperationType> operations) implements AnalyzedQuery {
+    @Override
+    public boolean isIdempotent() {
+      return idempotent;
+    }
+
+    @Override
+    public boolean isDDL() {
+      return operations.contains(OperationType.SCHEMA);
+    }
+
+    @Override
+    public boolean isTransactionControl() {
+      return transactionControl;
+    }
+
+    @Override
+    public Set<OperationType> getOperationTypes() {
+      return operations;
+    }
+  }
+
+  public static class PostgreSQLQueryEngineFactory implements QueryEngineFactory {
+    @Override
+    public String getLanguage() {
+      return ENGINE_NAME;
+    }
+
+    @Override
+    public QueryEngine getInstance(final DatabaseInternal database) {
+      return new PostgreSQLQueryEngine(database);
+    }
+  }
+
+  private final DatabaseInternal database;
+  private final StatementCache   statements;
+  private final AtomicLong       parallelScans = new AtomicLong();
+  private final AtomicLong       groupedScans = new AtomicLong();
+
+  protected PostgreSQLQueryEngine(final DatabaseInternal database) {
+    this.database = database;
+    this.statements = new StatementCache(database.getConfiguration().getValueAsInteger(GlobalConfiguration.POSTGRESQL_STATEMENT_CACHE));
+  }
+
+  /** The catalog as it was built, and the number of schema changes of the database that it was built after. */
+  private record CatalogSnapshot(long schemaChanges, RelationalCatalog catalog) {
+  }
+
+  private volatile CatalogSnapshot catalogSnapshot;
+
+  /**
+   * The relational catalog of the schema as it is now (fork issue #88). It is a function of the schema alone, so it is kept and
+   * given back until the schema changes. Every schema change of the database (a type, a property, an index, a custom value of a type,
+   * from any thread, or applied from another server) ends by emptying the plan cache of {@code sql}, which counts the times it is
+   * emptied; the count is read before the catalog is built, so a change that happens meanwhile leaves a catalog that is never given
+   * back. The catalog of an older count that a slow thread stores late is replaced at the next call, which sees a count that differs.
+   */
+  RelationalCatalog catalog() {
+    final long schemaChanges = database.getExecutionPlanCache().getInvalidationEpoch();
+    final CatalogSnapshot kept = catalogSnapshot;
+    if (kept != null && kept.schemaChanges() == schemaChanges)
+      return kept.catalog();
+    final RelationalCatalog built = RelationalCatalog.of(database);
+    catalogSnapshot = new CatalogSnapshot(schemaChanges, built);
+    return built;
+  }
+
+  /** The parsed statements this engine keeps (fork issue #76), for the tests. */
+  StatementCache statements() {
+    return statements;
+  }
+
+  /** The parallel scans of tables that statements have started (fork issue #695), for the tests. */
+  public long parallelScans() {
+    return parallelScans.get();
+  }
+
+  /** Those of {@link #parallelScans()} whose workers grouped the rows, for the tests. */
+  public long groupedScans() {
+    return groupedScans.get();
+  }
+
+  @Override
+  public String getLanguage() {
+    return ENGINE_NAME;
+  }
+
+  /**
+   * Whether a caller that only wants the columns of the statement has to take them from {@link #describeStatement}, which runs
+   * nothing, instead of running it: the statement is a write, on a follower too, or it changes something although
+   * {@link #analyze} calls it a read, as it declares, moves, reads, or closes a cursor, is a maintenance command, or calls a function
+   * that changes something ({@code nextval}, {@code random}, an advisory lock).
+   */
+  public boolean isDescribedWithoutRunning(final String query) {
+    final Statement statement = parse(query);
+    return !analyze(statement).isIdempotent() || changes(query, statement, new HashSet<>());
+  }
+
+  /**
+   * Whether the statement is answered with a command tag and no row: a write with no {@code RETURNING}, or a command. A replica
+   * asks it of what the leader ran for it, whose answer does not say so (fork issue #868).
+   */
+  public boolean isAnsweredWithoutRows(final String query) {
+    final Statement statement = parse(query);
+    return statement instanceof WriteStatement write ? write.returning().isEmpty() : isCommand(statement);
+  }
+
+  /** Whether the statement is a {@code FETCH}, whose columns are those of the cursor that is open when it runs. */
+  public boolean isFetch(final String query) {
+    return parse(query) instanceof FetchStatement;
+  }
+
+  /**
+   * Whether the statement, or the query of a view that it reads, changes something. A view is looked up on every call, as it can be
+   * replaced while the statement that reads it stays.
+   */
+  private boolean changes(final String query, final Statement statement, final Set<String> viewsSeen) {
+    final StatementCache.Effects effects = statements.effects(query, statement, PostgreSQLQueryEngine::effectsOf);
+    if (effects.changes())
+      return true;
+    for (final String table : effects.tables()) {
+      final Views view = viewsSeen.add(table) ? Views.find(database, table) : null;
+      if (view != null && changes(view.query(), parse(view.query()), viewsSeen))
+        return true;
+    }
+    return false;
+  }
+
+  private static StatementCache.Effects effectsOf(final Statement statement) {
+    // an EXPLAIN only plans its statement, whatever that one calls
+    if (statement instanceof ExplainStatement || statement instanceof ExplainWriteStatement)
+      return new StatementCache.Effects(false, Set.of());
+    final Set<String> tables = new HashSet<>();
+    final boolean changes = callsChangingFunction(statement, tables) || statement instanceof DeclareStatement
+        || statement instanceof FetchStatement || statement instanceof CloseStatement
+        || statement instanceof DiscardSequencesStatement || statement instanceof MaintenanceStatement;
+    return new StatementCache.Effects(changes, tables);
+  }
+
+  /** Whether the tree calls a function that changes something; the names of the tables it reads are added on the way. */
+  private static boolean callsChangingFunction(final Object tree, final Set<String> tables) {
+    return anyNode(tree, node -> {
+      if (node instanceof TableReference.Table table)
+        tables.add(table.name().get(table.name().size() - 1).value());
+      return node instanceof Expression.FunctionCall call
+          && ReadTwice.changesSomething(call.name().get(call.name().size() - 1).value());
+    });
+  }
+
+  /**
+   * Whether the statement casts something to {@code regclass} or {@code regtype}, so a parameter of it can be of one of them;
+   * {@code null} when it is refused as the session is now, which another {@code search_path} can change.
+   */
+  public Boolean castsToObjectType(final String query) {
+    final Statement statement;
+    try {
+      statement = parse(query);
+    } catch (final RuntimeException refused) {
+      // the statement says why it is refused when it is described or run
+      return null;
+    }
+    return anyNode(statement, node -> {
+      if (!(node instanceof Expression.Cast cast))
+        return false;
+      final String type = cast.type().name().getLast();
+      return "regclass".equalsIgnoreCase(type) || "regtype".equalsIgnoreCase(type);
+    });
+  }
+
+  /** Whether the test is true for a node of the tree, asked in the order of its records until one says so. */
+  private static boolean anyNode(final Object node, final Predicate<Record> test) {
+    if (node instanceof List<?> list) {
+      for (final Object element : list)
+        if (anyNode(element, test))
+          return true;
+      return false;
+    }
+    if (!(node instanceof Record record))
+      return false;
+    if (test.test(record))
+      return true;
+    for (final RecordComponent component : record.getClass().getRecordComponents())
+      try {
+        if (anyNode(component.getAccessor().invoke(record), test))
+          return true;
+      } catch (final ReflectiveOperationException e) {
+        throw new IllegalStateException("cannot read " + component.getName() + " of " + record.getClass().getName(), e);
+      }
+    return false;
+  }
+
+  /**
+   * A {@code SELECT} and an {@code EXPLAIN} are reads, {@code INSERT}, {@code UPDATE} and {@code DELETE} the writes of their
+   * name, {@code BEGIN}, {@code COMMIT} and {@code ROLLBACK} transaction control. Everything else is refused: text that is not
+   * PostgreSQL syntax with SQLSTATE {@code 42601}, and a statement outside the subset, which includes the empty statement, with
+   * SQLSTATE {@code 0A000} and its position.
+   */
+  @Override
+  public AnalyzedQuery analyze(final String query) {
+    return analyze(parse(query));
+  }
+
+  private static AnalyzedQuery analyze(final Statement statement) {
+    return switch (statement) {
+      case WriteStatement write -> analyzeWrite(write);
+      case TruncateStatement ignored -> DELETE;
+      case TransactionStatement ignored -> TRANSACTION;
+      case CreateTableStatement ignored -> SCHEMA_CHANGE;
+      case CommentStatement ignored -> SCHEMA_CHANGE;
+      case CreateIndexStatement ignored -> SCHEMA_CHANGE;
+      case CreateViewStatement ignored -> SCHEMA_CHANGE;
+      case CreateTableAsStatement ignored -> SCHEMA_CHANGE;
+      case CreateSequenceStatement ignored -> SCHEMA_CHANGE;
+      case AlterSequenceStatement ignored -> SCHEMA_CHANGE;
+      case AlterOwnerStatement ignored -> SCHEMA_CHANGE;
+      case CreateTypeStatement ignored -> SCHEMA_CHANGE;
+      case AlterTypeStatement ignored -> SCHEMA_CHANGE;
+      case AlterTableStatement ignored -> SCHEMA_CHANGE;
+      case DropStatement ignored -> SCHEMA_CHANGE;
+      // a WITH with a write is a write, which a server runs through command and sends to the leader (fork issue #381)
+      case WithStatement with when with.modifiesData() -> analyzeWrite(with);
+      default -> READ;
+    };
+  }
+
+  /**
+   * The analysis of a statement that writes: the operations of every write of it, the ones in its {@code WITH} included (fork
+   * issues #381 and #719). A caller that permits some operations and not others asks for each of them.
+   */
+  private static AnalyzedQuery analyzeWrite(final Statement statement) {
+    final Set<OperationType> operations = EnumSet.noneOf(OperationType.class);
+    addOperations(statement, operations);
+    return new Analysis(false, false, Collections.unmodifiableSet(operations));
+  }
+
+  private static void addOperations(final Statement statement, final Set<OperationType> operations) {
+    switch (statement) {
+    case InsertStatement insert -> {
+      operations.add(OperationType.CREATE);
+      if (insert.onConflict() != null && !insert.onConflict().doNothing())
+        operations.add(OperationType.UPDATE);
+    }
+    case UpdateStatement ignored -> operations.add(OperationType.UPDATE);
+    case DeleteStatement ignored -> operations.add(OperationType.DELETE);
+    case MergeStatement merge -> {
+      final Set<OperationType> clauses = EnumSet.noneOf(OperationType.class);
+      for (final MergeStatement.When when : merge.whens())
+        switch (when.action()) {
+        case MergeStatement.Insert ignored -> clauses.add(OperationType.CREATE);
+        case MergeStatement.Update ignored -> clauses.add(OperationType.UPDATE);
+        case MergeStatement.Delete ignored -> clauses.add(OperationType.DELETE);
+        case MergeStatement.DoNothing ignored -> {
+        }
+        }
+      // a merge that only does nothing is a write all the same: it is not run as a read
+      operations.addAll(clauses.isEmpty() ? UPDATE_ONLY : clauses);
+    }
+    case WithWriteStatement with -> {
+      addWritesOfWith(with.ctes(), operations);
+      addOperations(with.write(), operations);
+    }
+    case WithStatement with -> addWritesOfWith(with.ctes(), operations);
+    default -> {
+    }
+    }
+  }
+
+  private static void addWritesOfWith(final List<WithStatement.Cte> ctes, final Set<OperationType> operations) {
+    for (final WithStatement.Cte cte : ctes)
+      if (cte.query() instanceof WriteStatement write)
+        addOperations(write, operations);
+  }
+
+  /**
+   * Whether the statement is a query: a {@code SELECT}, a set operation, or a {@code WITH} that writes nothing. It changes no row,
+   * so a server needs no transaction to roll it back (fork issue #695). {@link #analyze} calls more than these a read.
+   *
+   * @throws PostgreSQLSyntaxException or another error of the parser, as {@link #analyze}
+   */
+  public boolean isQuery(final String query) {
+    return switch (parse(query)) {
+      case SelectStatement ignored -> true;
+      case SetOperationStatement ignored -> true;
+      case WithStatement with -> !with.modifiesData();
+      default -> false;
+    };
+  }
+
+  /**
+   * A schema change that a replica would send to the leader out of a transaction block is refused (fork issue #316): there it
+   * runs and commits at once, so a {@code ROLLBACK} would take nothing back, and a {@code DROP} would take the rows with it.
+   */
+  @Override
+  public void checkSchemaChangeOutsideClientTransaction(final String query) {
+    final Statement statement = parse(query);
+    throw new PostgreSQLFeatureNotSupportedException(statementName(statement) + " inside a transaction block is not supported by"
+        + " the postgresql language on a replica of a high availability cluster, because it would run on the leader at once,"
+        + " outside the block (" + statement.position() + ")");
+  }
+
+  /** The key under which a server says that more statements share the transaction of the one it runs next. */
+  private static final String FOLLOWED = "postgresql:followed";
+
+  /**
+   * For a server that runs several statements in a transaction that it opened, as the PostgreSQL protocol does for the messages
+   * before one {@code Sync} (fork issue #335): says, before a schema change runs, whether more statements follow it in the
+   * current transaction. The failure of one of them rolls the transaction back, which would not bring back what a {@code DROP}
+   * dropped, so a {@code DROP} that more statements follow is refused before it drops anything.
+   */
+  public static void statementsFollow(final Database database, final boolean follow) {
+    ((DatabaseInternal) database).getTransaction().setAttachment(FOLLOWED, follow);
+  }
+
+  /** The key under which a server says that the transaction is that of a message of several statements, which it ends. */
+  private static final String MESSAGE = "postgresql:message";
+
+  /**
+   * For a server that runs the statements of one message in a transaction that it opened and ends with the message, as the
+   * PostgreSQL protocol does for a simple query with several statements (fork issue #339): says, before a statement runs, whether
+   * the current transaction is such a one. A {@code DROP TABLE} there sets the table aside until the message ends.
+   */
+  public static void statementOfMessage(final Database database, final boolean message) {
+    ((DatabaseInternal) database).getTransaction().setAttachment(MESSAGE, message);
+  }
+
+  /**
+   * A schema change that more statements follow is refused on a replica (fork issue #335): the leader would run it as a
+   * transaction of its own, which the failure of a later statement would not roll back.
+   */
+  public void checkSchemaChangeThatStatementsFollowOnReplica(final String query) {
+    final Statement statement = parse(query);
+    throw new PostgreSQLFeatureNotSupportedException(statementName(statement) + " followed by other statements of the same batch"
+        + " or pipeline is not supported by the postgresql language on a replica of a high availability cluster, because it would"
+        + " run on the leader at once (" + statement.position() + ")",
+        "A failure of a later statement would not take it back: send the statement on its own, in autocommit, or connect to the"
+            + " leader");
+  }
+
+  /**
+   * A schema change that follows writes of its run is refused on a replica (fork issue #338): the writes wait there for the end
+   * of the run, and the leader would commit the schema change before them.
+   */
+  public void checkSchemaChangeAfterWritesOnReplica(final String query) {
+    final Statement statement = parse(query);
+    throw new PostgreSQLFeatureNotSupportedException(statementName(statement) + " after other writes of the same batch or"
+        + " pipeline is not supported by the postgresql language on a replica of a high availability cluster, because it would run"
+        + " on the leader at once, before those writes commit (" + statement.position() + ")",
+        "Send the statement on its own, in autocommit, or connect to the leader");
+  }
+
+  @Override
+  public ResultSet query(final String query, final ContextConfiguration configuration, final Map<String, Object> parameters) {
+    return execute(query, Parameters.of(parameters), true);
+  }
+
+  @Override
+  public ResultSet query(final String query, final ContextConfiguration configuration, final Object... parameters) {
+    return execute(query, Parameters.of(parameters), true);
+  }
+
+  /**
+   * A command runs every statement of the language. A write and a transaction statement are not idempotent, so
+   * {@code Database.query} refuses them as it does for {@code sql}: they run through {@code command}.
+   */
+  @Override
+  public ResultSet command(final String query, final ContextConfiguration configuration, final Map<String, Object> parameters) {
+    return execute(query, Parameters.of(parameters), false);
+  }
+
+  @Override
+  public ResultSet command(final String query, final ContextConfiguration configuration, final Object... parameters) {
+    return execute(query, Parameters.of(parameters), false);
+  }
+
+  /**
+   * The transaction block of one session ({@link SessionState}) of this database. {@code BEGIN} opens it, and an error inside it
+   * fails it: every statement after that is {@code 25P02} until {@code ROLLBACK} or {@code COMMIT}, and {@code COMMIT} of a failed
+   * block is a rollback, as in PostgreSQL. A block exists only when this language opened the transaction: a transaction that the caller opened with
+   * {@code Database.begin()} is the caller's, and a failed statement in it is taken back by the database and leaves it usable. So is a
+   * transaction nested in a block: a failed statement in it does not fail the block. The rollback of a nested one that changed the
+   * schema does.
+   */
+  static final class Block {
+    private boolean open;
+    private boolean failed;
+    /** how many transactions of this session changed the schema in a way that their rollback has to take back */
+    private int     schemaChanges;
+    /** the cursors of {@code DECLARE ... WITH HOLD}, which outlive the transaction that made them (fork issue #392) */
+    private final Map<String, Cursor> held = new HashMap<>();
+    /** the session has ended: a transaction that goes on without it leaves no cursor behind */
+    private boolean ended;
+  }
+
+  /**
+   * Every cursor of every session: each may own a file (fork issue #698), which is gone at the latest when the database closes. Weak,
+   * as nobody tells the end of a session that is a thread of an application: its cursors go with it.
+   */
+  private final Set<Cursor> cursors = Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
+
+  private void end(final Cursor cursor) {
+    cursors.remove(cursor);
+    cursor.close();
+  }
+
+  private void endHeld(final Block state) {
+    state.held.values().forEach(this::end);
+    state.held.clear();
+  }
+
+  /**
+   * The session of {@code state} has ended. A transaction that is still open, as that of an asynchronous batch, ends its own cursors.
+   *
+   * @param all whether no transaction of the session is open either
+   */
+  void sessionEnded(final Block state, final boolean all) {
+    state.ended = true;
+    endHeld(state);
+    if (all)
+      for (final Cursor cursor : openCursors())
+        if (cursor.session() == state)
+          end(cursor);
+  }
+
+  private List<Cursor> openCursors() {
+    synchronized (cursors) {
+      return new ArrayList<>(cursors);
+    }
+  }
+
+  @Override
+  public void close() {
+    openCursors().forEach(this::end);
+  }
+
+  private Block block() {
+    return SessionState.current().blockOf(this);
+  }
+
+  /**
+   * What a transaction owes the schema (fork issues #229 and #230). The schema of the engine is not transactional: what a
+   * statement changed is there at once, so it is taken back when the transaction does not commit, and finished when it does.
+   */
+  private static final class Owed {
+    /** how to take each change back, in the order the changes were made */
+    private final List<Runnable> back      = new ArrayList<>();
+    /** what is left to do for the changes once the transaction has committed */
+    private final List<Runnable> finish    = new ArrayList<>();
+    /** the tables that {@code CREATE TABLE} made in the transaction */
+    private final Set<DocumentType> created = Collections.newSetFromMap(new IdentityHashMap<>());
+    /** run by the {@code commit()} or {@code rollback()} of the database, see {@link #finishAtEnd} */
+    private       Runnable          atEnd;
+  }
+
+  /** The keys under which a transaction holds its BEGIN block, and the callback that refuses its commit (fork issue #836). */
+  private static final String BLOCK  = "postgresql:block";
+  private static final String REFUSE = "postgresql:refuse-commit";
+
+  /** The key under which a transaction holds what it owes. */
+  private static final String OWED = "postgresql:schema";
+
+  /** What is owed by transactions that have ended, until the next statement outside a transaction. */
+  private final ConcurrentLinkedDeque<Runnable> ended = new ConcurrentLinkedDeque<>();
+
+  /** Held while {@link #ended} is worked off, so that no session goes on while another still does what it owed (fork issue #751). */
+  private final ReentrantLock settling = new ReentrantLock();
+
+  /** The engine keeps what ended transactions owe, so one instance serves the database. */
+  @Override
+  public boolean isReusable() {
+    return true;
+  }
+
+  /**
+   * @param readOnly true for {@code query}, the read-only entry of the database as it is for {@code sql}: a write or a transaction
+   *                 statement is refused there with SQLSTATE {@code 25006} (read_only_sql_transaction) and runs through
+   *                 {@code command}, which is what {@link #analyze} says by reporting it as not idempotent
+   */
+  private ResultSet execute(final String query, final Parameters parameters, final boolean readOnly) {
+    // what current_user and current_database() answer for the statements of this thread from now on (fork issue #242)
+    SessionIdentity.set(database.getName(), database.getCurrentUserName());
+    // a transaction that the caller ended itself left its schema changes to this statement (fork issues #229 and #230)
+    settle();
+    final Block state = block();
+    if (state.open && (!database.isTransactionActive() || DatabaseContext.INSTANCE.getContext(database.getDatabasePath())
+        .getTransactionAt(0).getAttachment(BLOCK) != state)) {
+      // the transaction ended in another way: the caller committed it, or the database closed it
+      state.open = false;
+      state.failed = false;
+    }
+    // the depth the statement starts at: a COMMIT that fails has ended its level by the time it is caught
+    final int levels = database.isTransactionActive() ? database.getNestedTransactions() : 0;
+    // after settle(): what an ended transaction left to do is none of the statement, and is done whatever its time is
+    final StatementGuard outer = StatementGuard.begin(database);
+    // every answer is complete when this method returns, so nothing reads a temporary file of the statement after it, but for the one
+    // that holds the rows of the answer and is its own from then on (fork issue #698), nor a parallel scan of it: what it stopped reading
+    // early, by a LIMIT or an error, has its workers ended here (fork issue #695)
+    try (final TemporaryFiles files = new TemporaryFiles(database); final TableScans scans = new TableScans(parallelScans, groupedScans)) {
+      final Statement statement = parse(query);
+      if (state.failed) {
+        if (statement instanceof TransactionStatement transaction && transaction.kind() != TransactionStatement.Kind.BEGIN)
+          return transaction(TransactionStatement.Kind.ROLLBACK, state);
+        throw new PostgreSQLEvaluationException("25P02",
+            "current transaction is aborted, commands ignored until end of transaction block");
+      }
+      if (readOnly && (statement instanceof WriteStatement || statement instanceof TransactionStatement
+          || statement instanceof WithStatement with && with.modifiesData()
+          || statement instanceof CreateTableStatement || statement instanceof CreateIndexStatement
+          || statement instanceof CreateViewStatement || statement instanceof CreateTypeStatement
+          || statement instanceof AlterTypeStatement || statement instanceof CreateTableAsStatement
+          || statement instanceof CreateSequenceStatement || statement instanceof AlterSequenceStatement
+          || statement instanceof AlterOwnerStatement || statement instanceof AlterTableStatement || statement instanceof DropStatement
+          || statement instanceof TruncateStatement || statement instanceof CommentStatement))
+        throw new PostgreSQLEvaluationException("25006", "cannot execute " + statementName(statement)
+            + " in a read-only query: run it with command (" + statement.position() + ")");
+      if (statement instanceof TransactionStatement transaction)
+        return transaction(transaction.kind(), state);
+      // what the extension would add is built in: nothing is read or changed, in a transaction block too (fork issue #231)
+      if (statement instanceof CreateExtensionStatement extension)
+        return new PostgreSQLResultSet(List.of(), new PostgreSQLResultSet.Plan(List.of("CREATE EXTENSION "
+            + extension.name().value() + ": built in, nothing to do"))).rowless().withAffectedRows(0);
+      if (statement instanceof CreateTableStatement create) {
+        final CreateTablePlan plan = new CreateTablePlan(database, catalog(), create);
+        final PostgreSQLResultSet made = plan.execute();
+        if (plan.created() != null && database.isTransactionActive())
+          dropIfRolledBack(plan.created());
+        return made;
+      }
+      if (statement instanceof CreateTableAsStatement create) {
+        final CreateTableAsPlan plan = new CreateTableAsPlan(database, catalog(), parameters.at(TransactionClock.now(database), files),
+            create);
+        try {
+          return plan.execute();
+        } catch (final RuntimeException e) {
+          // the rows could not be written, and the table was made before them (fork issue #750)
+          if (plan.created() != null && !database.isTransactionActive())
+            StatementGuard.unstopped(() -> dropIfEmpty(plan.created()));
+          throw e;
+        } finally {
+          if (plan.created() != null && database.isTransactionActive())
+            dropIfRolledBack(plan.created());
+        }
+      }
+      if (statement instanceof CreateViewStatement create) {
+        final CreateViewPlan plan = new CreateViewPlan(database, catalog(), create);
+        final PostgreSQLResultSet made = plan.execute();
+        // a view is a definition of the schema, which a rollback takes back: the one that was replaced comes back (fork issue #491)
+        if (database.isTransactionActive())
+          owed().back.add(plan::takeBack);
+        return made;
+      }
+      if (statement instanceof CreateSequenceStatement || statement instanceof AlterSequenceStatement
+          || statement instanceof DropStatement dropped && dropped.kind() == DropStatement.Kind.SEQUENCE) {
+        // a definition of the schema, which a rollback takes back (fork issue #477)
+        final SequencePlan plan = new SequencePlan(database, catalog());
+        final PostgreSQLResultSet made = statement instanceof CreateSequenceStatement create ? plan.create(create)
+            : statement instanceof AlterSequenceStatement alter ? plan.alter(alter) : plan.drop((DropStatement) statement);
+        if (database.isTransactionActive() && !plan.takeBack().isEmpty())
+          owed().back.add(() -> {
+            for (int i = plan.takeBack().size() - 1; i >= 0; i--)
+              plan.takeBack().get(i).run();
+          });
+        return made;
+      }
+      if (statement instanceof AlterOwnerStatement alter)
+        return new AlterOwnerPlan(database, catalog(), alter).execute();
+      if (statement instanceof CreateTypeStatement || statement instanceof AlterTypeStatement) {
+        // a definition of the schema, which a rollback takes back (fork issue #492)
+        final EnumTypePlan plan = new EnumTypePlan(database, catalog());
+        final PostgreSQLResultSet made = statement instanceof CreateTypeStatement create ? plan.create(create)
+            : plan.alter((AlterTypeStatement) statement);
+        if (database.isTransactionActive() && plan.after() != null)
+          owed().back.add(plan::takeBack);
+        return made;
+      }
+      if (statement instanceof CreateIndexStatement create) {
+        if (create.concurrently())
+          requireOutsideBlock(state);
+        final CreateIndexPlan plan = new CreateIndexPlan(database, catalog(), create);
+        final PostgreSQLResultSet made = plan.execute(table -> requireTableOfBlock(state, table, create));
+        // a transaction that a server opened around the statement can still be ended by a later one of the same run (fork issue
+        // #293): the index of a table that was there before is taken back then, and that of a table it made goes with the table
+        if (plan.changed() != null && database.isTransactionActive() && !createdByTransaction(plan.changed()))
+          owed().back.add(plan::takeBack);
+        return made;
+      }
+      if (statement instanceof AlterTableStatement alter) {
+        final AlterTablePlan plan = new AlterTablePlan(database, catalog(), alter, parameters.at(TransactionClock.now(database), files));
+        final PostgreSQLResultSet changed;
+        try {
+          changed = plan.execute();
+        } catch (final RuntimeException e) {
+          // the plan leaves its take-back to the end of a transaction that goes on when it would build an index over rows that the
+          // failed statement changed: it then happens after a rollback, and after a commit of the caller too
+          if (plan.takeBackPending() && database.isTransactionActive()) {
+            final Owed owed = owed();
+            owed.back.add(plan::takeBack);
+            owed.finish.add(plan::takeBack);
+          }
+          throw e;
+        }
+        if (database.isTransactionActive() && plan.changedSchema()) {
+          // the rows are of the transaction; the schema is taken back by a rollback, and finished by a commit (fork issue #230)
+          final Owed owed = owed();
+          owed.back.add(plan::takeBack);
+          owed.finish.add(plan::finish);
+        } else if (!database.isTransactionActive())
+          plan.finish();
+        return changed;
+      }
+      if (statement instanceof DropStatement drop && drop.kind() == DropStatement.Kind.VIEW) {
+        // only definitions go, so a rollback can bring them back: DROP VIEW runs in a transaction block (fork issue #491)
+        final DropPlan plan = new DropPlan(database, catalog(), drop, false, false);
+        final PostgreSQLResultSet dropped = plan.execute();
+        if (database.isTransactionActive() && !plan.droppedViews().isEmpty())
+          owed().back.add(() -> plan.droppedViews().forEach(view -> Views.put(database, view)));
+        return dropped;
+      }
+      if (statement instanceof DropStatement drop && drop.kind() == DropStatement.Kind.TYPE) {
+        // only definitions go, so a rollback can bring them back (fork issue #492)
+        final DropPlan plan = new DropPlan(database, catalog(), drop, false, false);
+        final PostgreSQLResultSet dropped = plan.execute();
+        if (database.isTransactionActive() && !plan.droppedTypes().isEmpty())
+          owed().back.add(() -> plan.droppedTypes().forEach(type -> EnumTypes.put(database, type)));
+        return dropped;
+      }
+      if (statement instanceof DropStatement drop) {
+        final boolean active = database.isTransactionActive();
+        final TransactionContext transaction = active ? database.getTransaction() : null;
+        // a message of several statements, or the messages before one Sync, is one transaction that the server ends: there a
+        // table is set aside until the end, dropped when every statement succeeded and given its name back when one failed
+        // (fork issue #339)
+        final boolean message = active && !state.open && Boolean.TRUE.equals(transaction.getAttachment(MESSAGE));
+        final boolean followed = active && Boolean.TRUE.equals(transaction.getAttachment(FOLLOWED));
+        // a table dropped in a transaction block that the caller opened is set aside the same way: COMMIT drops it, ROLLBACK
+        // gives it back with its rows, as in PostgreSQL (fork issue: DROP TABLE in a block)
+        final boolean block = active && (state.open || !transaction.isImplicit());
+        final boolean aside = active && drop.kind() == DropStatement.Kind.TABLE && (block
+            || (transaction.isImplicit() || message) && (message || followed || transaction.hasChanges()));
+        // the schema is not transactional, and a rollback could not bring dropped rows back (fork issue #230); a transaction
+        // that a server opened around one request is not a block, unless it has changes of its own
+        if (active && !aside && (state.open || !transaction.isImplicit() || transaction.hasChanges()))
+          throw new PostgreSQLFeatureNotSupportedException("DROP " + drop.kind() + " inside a transaction block is not supported"
+              + " by the postgresql language, because a rollback would not bring back what it drops (" + drop.position() + ")");
+        // nor DROP INDEX when the server says that statements follow it, whose failure rolls that transaction back (fork issue #335)
+        final DropPlan plan = new DropPlan(database, catalog(), drop, followed, aside);
+        final PostgreSQLResultSet dropped = plan.execute();
+        if (!plan.setAside().isEmpty()) {
+          final Owed owed = owed();
+          plan.setAside().forEach((hidden, name) -> {
+            owed.back.add(() -> TablesSetAside.putBack(database, hidden, name));
+            owed.finish.add(() -> TablesSetAside.drop(database, hidden));
+          });
+        }
+        return dropped;
+      }
+      if (statement instanceof CommentStatement comment) {
+        // a value of the schema, which a rollback takes back (fork issue #852)
+        final CommentPlan plan = new CommentPlan(database, catalog(), comment);
+        final PostgreSQLResultSet kept = plan.execute();
+        if (database.isTransactionActive())
+          owed().back.add(plan::takeBack);
+        return kept;
+      }
+      if (statement instanceof TruncateStatement truncate) {
+        final TruncatePlan plan = new TruncatePlan(database, catalog(), truncate);
+        final PostgreSQLResultSet emptied = plan.execute();
+        // the counters are of no transaction: one that does not commit gives them their values back (fork issue #386)
+        if (plan.restarted() && database.isTransactionActive())
+          owed().back.add(plan::restoreCounters);
+        return emptied;
+      }
+      if (statement instanceof MaintenanceStatement maintenance) {
+        // as in PostgreSQL, which does not run VACUUM in a block, nor in a run of statements that changed something
+        if (maintenance.kind() == MaintenanceStatement.Kind.VACUUM && database.isTransactionActive() && (state.open
+            || !database.getTransaction().isImplicit() || database.getTransaction().hasChanges()))
+          throw new PostgreSQLEvaluationException("25001", "VACUUM cannot run inside a transaction block");
+        return new MaintenancePlan(catalog(), maintenance).execute();
+      }
+      // the time of the transaction, which every clock function and default of the statement answers (fork issue #222)
+      final Parameters timed = parameters.at(TransactionClock.now(database), files);
+      if (statement instanceof DeclareStatement declare)
+        return declare(declare, state, timed);
+      if (statement instanceof FetchStatement fetch)
+        return fetch(fetch, state, files);
+      if (statement instanceof CloseStatement close)
+        return close(close, state);
+      if (statement instanceof DiscardSequencesStatement) {
+        SessionSequences.clear();
+        return new PostgreSQLResultSet(List.of(), new PostgreSQLResultSet.Plan(List.of("DISCARD SEQUENCES"))).rowless()
+            .withAffectedRows(0);
+      }
+      if (statement instanceof ExplainWriteStatement explain)
+        return explain(new WritePlanner(database, catalog(), timed).plan(explain.statement()).steps());
+      if (statement instanceof WriteStatement write)
+        return inSessionZone(new WritePlanner(database, catalog(), timed).plan(write).execute(database));
+      final SelectPlanner planner = new SelectPlanner(database, catalog(), timed).scanningInParallel(scans);
+      if (statement instanceof ExplainStatement explain) {
+        final QueryPlan explained = planner.planQuery(explain.select());
+        return explain(explained.steps(), explained.warnings());
+      }
+      final QueryPlan plan = planner.planQuery(statement);
+      // a join that no edge, link or index supports: one warning in the log for each distinct statement (fork issue #9)
+      if (!plan.warnings().isEmpty() && database.getConfiguration().getValueAsBoolean(GlobalConfiguration.POSTGRESQL_JOIN_WARNING))
+        JoinWarnings.shared().warn(database.getName(), AstPrinter.fingerprint(statement), plan.warnings());
+      final PostgreSQLResultSet answer = inSessionZone(plan.execute(database));
+      // the end of a query that was too short to be asked before, but one that writes has committed
+      if (!(statement instanceof WithStatement with && with.modifiesData()))
+        StatementGuard.current().check();
+      return answer.outliveStatement();
+    } catch (final RuntimeException e) {
+      // not for a statement of a nested transaction, which is rolled back by itself, as to a savepoint (fork issue #751). The block
+      // is the outermost transaction: BEGIN opens none inside another. A nested one that changed the schema fails the block when
+      // it is rolled back, see owed()
+      if (state.open && !state.failed && database.isTransactionActive() && levels <= 1)
+        state.failed = true;
+      throw ReadPermission.answer(database, StatementGuard.current().translate(e));
+    } finally {
+      StatementGuard.end(outer);
+    }
+  }
+
+  /**
+   * The answer of a statement with every {@code timestamptz} at the offset of the session's time zone, which is how a server
+   * writes it (fork issue #270). The rows are changed when they are taken, so that inside a statement an instant has one form, but
+   * the zone is the one of now: a later {@code SET} does not change the answer.
+   */
+  private static PostgreSQLResultSet inSessionZone(final PostgreSQLResultSet answer) {
+    final ZoneId zone = SessionTimeZone.ofInstants();
+    return answer.shown("timestamptz", value -> SessionTimeZone.shownValue(value, zone));
+  }
+
+  /**
+   * What the current transaction owes the schema, made at its first change. The transaction tells how it ended while the database
+   * is locked for that, where no schema change can be made, so what is owed is only noted there and done by {@link #settle}. A
+   * conclusion that is neither a commit nor a rollback, and a transaction of a thread that died, leave the changes in place.
+   */
+  private Owed owed() {
+    final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContext(database.getDatabasePath());
+    final List<TransactionContext> enclosing = new ArrayList<>();
+    for (int level = 0; level < database.getNestedTransactions() - 1; level++)
+      enclosing.add(context.getTransactionAt(level));
+    return owed(database.getTransaction(), enclosing);
+  }
+
+  /** As {@link #owed()}, for {@code transaction}, which is nested in the {@code enclosing} ones, the outermost first. */
+  private Owed owed(final TransactionContext transaction, final List<TransactionContext> enclosing) {
+    if (transaction.getAttachment(OWED) instanceof Owed there)
+      return there;
+    final Owed owed = new Owed();
+    final AtomicBoolean committed = new AtomicBoolean();
+    transaction.addAfterCommitCallback(() -> committed.set(true));
+    final Block block = block();
+    // the outermost transaction has one too, so that its end settles what a nested level leaves to it
+    final Owed outer = enclosing.isEmpty() ? null : owed(enclosing.getFirst(), List.of());
+    final Runnable entry = () -> {
+      if (committed.get()) {
+        for (final Runnable change : owed.finish)
+          if (!attempt(change))
+            // once more
+            ended.add(() -> attempt(change));
+      } else
+        // the last change first
+        for (int i = owed.back.size() - 1; i >= 0; i--)
+          attempt(owed.back.get(i));
+    };
+    transaction.addAfterCompletionCallbackIfAbsent(OWED, () -> {
+      // a nested level: rolled back for whatever reason, nothing may be committed on top of its changes, which are only taken back
+      // when the outermost transaction has ended. So the enclosing ones are refused their commit, and a BEGIN block fails (fork
+      // issues #751, #836)
+      if (outer != null && !committed.get()) {
+        if (block.open)
+          block.failed = true;
+        enclosing.forEach(this::refuseCommit);
+        outer.back.add(() -> {
+          if (ended.remove(entry))
+            entry.run();
+        });
+      }
+      ended.add(entry);
+    });
+    owed.atEnd = () -> {
+      final boolean done = committed.get();
+      // a commit that failed and left the transaction open: its rollback comes. A high availability commit that rolls back what
+      // it could not replicate defers the callbacks, so nothing is queued yet, and it must not wait for another session there
+      if (!done && (transaction.isActive() || transaction.isDeferringCallbacks()))
+        return;
+      if ((done ? owed.finish : owed.back).isEmpty())
+        // nothing to do, such as after a commit of CREATE TABLE: no reason to wait for what others do
+        ended.remove(entry);
+      else if (done)
+        finishOwn(entry);
+      else {
+        // the commits of the take-back are no work of the caller: a retry loop that counted them would not run its block again
+        final long commits = transaction.getCommitCount();
+        finishOwn(entry);
+        transaction.disownCommitsSince(commits);
+      }
+    };
+    transaction.setAttachment(OWED, owed);
+    block.schemaChanges++;
+    return owed;
+  }
+
+  private void refuseCommit(final TransactionContext transaction) {
+    if (transaction.isActive())
+      transaction.addBeforeCommitCallbackIfAbsent(REFUSE, () -> {
+        // a commit drops its callbacks before it runs them: a second try is refused as the first was
+        refuseCommit(transaction);
+        throw new PostgreSQLEvaluationException("25P02", "current transaction is aborted: a nested transaction that changed the"
+            + " schema was rolled back, so this one cannot commit");
+      });
+  }
+
+  /**
+   * A count that grows with every transaction of this session that changes the schema. A block nested in another transaction is
+   * not run again when it grew: its changes are only taken back when the enclosing transaction has ended (fork issue #751).
+   */
+  public static int schemaChangesOfSession(final Database database) {
+    return database instanceof DatabaseInternal internal
+        && internal.getQueryEngine(ENGINE_NAME) instanceof PostgreSQLQueryEngine engine ? engine.block().schemaChanges : 0;
+  }
+
+  private boolean attempt(final Runnable change) {
+    try {
+      StatementGuard.unstopped(change);
+      return true;
+    } catch (final RuntimeException e) {
+      LogManager.instance().log(this, Level.WARNING, "Cannot complete a schema change of a transaction that ended", e);
+      return false;
+    }
+  }
+
+  /**
+   * For {@code commit()} and {@code rollback()} of the database (fork issues #831 and #839): a transaction ended from Java may have
+   * no statement after it to finish its schema changes, or to take them back. Asked before the transaction ends; what it returns is
+   * run after that, once the database lock is released.
+   *
+   * @return {@code null} when {@code transaction} changed no schema
+   */
+  public static Runnable finishAtEnd(final TransactionContext transaction) {
+    return transaction.getAttachment(OWED) instanceof Owed owed ? owed.atEnd : null;
+  }
+
+  /**
+   * Runs {@code entry}, unless another thread has, and nothing that other transactions owe. That thread holds {@link #settling}
+   * until it has run it, so either way it is done on return. The caller holds no database lock.
+   */
+  private void finishOwn(final Runnable entry) {
+    // as for the save of the schema at the end of a transaction: a commit cancelled late leaves the thread interrupted
+    final boolean interrupted = Thread.interrupted();
+    settling.lock();
+    try {
+      if (ended.remove(entry))
+        entry.run();
+    } finally {
+      settling.unlock();
+      if (interrupted)
+        Thread.currentThread().interrupt();
+    }
+  }
+
+  /**
+   * A table that {@code CREATE TABLE} made in a transaction is there, and other sessions see it, as soon as it has run. When that
+   * transaction does not commit, the table is dropped if it holds no record (fork issue #229).
+   */
+  private void dropIfRolledBack(final DocumentType table) {
+    final Owed owed = owed();
+    owed.created.add(table);
+    owed.back.add(() -> dropIfEmpty(table));
+  }
+
+  /**
+   * For a server that rolls a transaction back itself, as the PostgreSQL protocol does for {@code ROLLBACK}, for an error and for
+   * a connection that ends: takes back the schema changes of the transaction. Nothing is thrown.
+   */
+  public static void afterRollback(final Database database) {
+    afterEnd(database);
+  }
+
+  /**
+   * For a server that commits a transaction itself, as the PostgreSQL protocol does at a {@code Sync} and at the end of a message:
+   * finishes the schema changes of the transaction, such as the drop of a table that a message set aside (fork issue #339).
+   * Nothing is thrown.
+   */
+  public static void afterCommit(final Database database) {
+    afterEnd(database);
+  }
+
+  /** {@code DISCARD ALL} closes every cursor of the session, those that hold too (fork issue #392). */
+  public static void discardCursors(final Database database) {
+    if (database instanceof DatabaseInternal internal && internal.getQueryEngine(ENGINE_NAME) instanceof PostgreSQLQueryEngine engine)
+      engine.endHeld(engine.block());
+  }
+
+  /**
+   * The columns of the cursor that {@code name} names for this session, or null when there is none. A cursor is a portal in
+   * PostgreSQL, and a client that declared one describes it by name (psycopg's named cursor does).
+   */
+  public static List<PostgreSQLResultSet.Column> cursorColumns(final Database database, final String name) {
+    if (database instanceof DatabaseInternal internal && internal.getQueryEngine(ENGINE_NAME) instanceof PostgreSQLQueryEngine engine) {
+      final Cursor found = engine.cursorNamed(name, engine.block());
+      return found == null ? null : found.columns();
+    }
+    return null;
+  }
+
+  private static void afterEnd(final Database database) {
+    try {
+      if (database instanceof DatabaseInternal internal
+          && internal.getQueryEngine(ENGINE_NAME) instanceof PostgreSQLQueryEngine engine)
+        engine.settle();
+    } catch (final RuntimeException e) {
+      LogManager.instance().log(PostgreSQLQueryEngine.class, Level.WARNING,
+          "Cannot take back or finish the schema changes of a transaction that ended", e);
+    }
+  }
+
+  /** Does what ended transactions owe the schema, that of the transaction that ended last first. */
+  private void settle() {
+    // empty is read first: a thread that took the last entry holds the lock until it has run it
+    if (database.isTransactionActive() || ended.isEmpty() && !settling.isLocked())
+      return;
+    // What is owed changes the schema, which waits for the database lock: a thread that holds that lock must not wait here for one
+    // that waits for it. With the shared lock alone it could not change the schema either, so a later statement does it
+    final RWLockContext lock = database.getEmbedded() instanceof RWLockContext context ? context : null;
+    if (lock == null || !lock.isLockedByCurrentThread())
+      settling.lock();
+    else if (!lock.isWriteLockedByCurrentThread() || !settling.tryLock())
+      return;
+    try {
+      Runnable next;
+      while ((next = ended.pollLast()) != null)
+        next.run();
+    } finally {
+      settling.unlock();
+    }
+  }
+
+  private void dropIfEmpty(final DocumentType table) {
+    final String name = table.getName();
+    try {
+      // no commit comes between the look and the drop: a table that another session has written by now stays
+      final List<String> counters = database.executeInWriteLock(() -> {
+        final Schema schema = database.getSchema();
+        if (!schema.existsType(name) || schema.getType(name) != table || database.countType(name, false) > 0)
+          return List.of();
+        final List<String> keys = Sequences.keysOf(table);
+        schema.dropType(name);
+        return keys;
+      });
+      Sequences.drop(database, counters);
+    } catch (final RuntimeException e) {
+      LogManager.instance().log(this, Level.WARNING, "Cannot drop the table %s that a rolled back transaction made", e, name);
+    }
+  }
+
+  /**
+   * A transaction block can stay open for long, and other sessions see an index as soon as it is made. So {@code CREATE INDEX}
+   * runs in a transaction block only on a table that the same transaction made, whose rollback drops the table with its indexes,
+   * and is refused with SQLSTATE {@code 0A000} on any other (fork issue #277). A block is a transaction that this language
+   * opened, or the caller: a transaction that a server opened around one request, as its auto-commit, is not one. There the
+   * statement runs, and a rollback takes the index back (fork issue #293).
+   */
+  private void requireTableOfBlock(final Block state, final DocumentType table, final CreateIndexStatement create) {
+    if (!database.isTransactionActive())
+      return;
+    if ((state.open || !database.getTransaction().isImplicit()) && !createdByTransaction(table))
+      throw new PostgreSQLFeatureNotSupportedException("CREATE INDEX inside a transaction block is not supported by the"
+          + " postgresql language on a table that the block did not create, because a rollback would not take the index back ("
+          + create.position() + ")");
+  }
+
+  /**
+   * {@code CREATE INDEX CONCURRENTLY} builds the index as {@code CREATE INDEX} does, and is refused as PostgreSQL refuses it, with
+   * SQLSTATE {@code 25001} before anything is looked up (fork issue #380): in a block of {@code BEGIN} or of the caller, in a
+   * simple query message with several statements, after writes of a run of messages before one {@code Sync}, and when statements
+   * follow it in such a run. PostgreSQL runs one that comes first in a run and keeps its index when a later statement fails; the
+   * language refuses it, as it does {@code DROP}, because that failure would take the index back. One that follows only reads of
+   * its run runs, where PostgreSQL refuses it: nothing is attached to the transaction to say that a read ran, because that would
+   * keep the database from taking back a failed statement of the caller's transaction.
+   */
+  private void requireOutsideBlock(final Block state) {
+    if (!database.isTransactionActive())
+      return;
+    final TransactionContext transaction = database.getTransaction();
+    if (state.open || !transaction.isImplicit() || transaction.hasChanges()
+        || Boolean.TRUE.equals(transaction.getAttachment(FOLLOWED)))
+      throw new PostgreSQLEvaluationException("25001", "CREATE INDEX CONCURRENTLY cannot run inside a transaction block");
+  }
+
+  /** Whether {@code CREATE TABLE} made the table in the current transaction. */
+  private boolean createdByTransaction(final DocumentType table) {
+    return database.getTransaction().getAttachment(OWED) instanceof Owed owed && owed.created.contains(table);
+  }
+
+  /**
+   * {@code BEGIN} opens the transaction of the database, {@code COMMIT} commits it and {@code ROLLBACK} rolls it back; the
+   * answer has no column and no row. As in PostgreSQL, a {@code BEGIN} inside a transaction, and a {@code COMMIT} or a
+   * {@code ROLLBACK} with none, change nothing and are no error. A commit that the engine refuses because another transaction
+   * changed a record first is SQLSTATE {@code 40001} (serialization_failure), which a client answers by running the block
+   * again; the transaction is rolled back and the block is over.
+   */
+  private ResultSet transaction(final TransactionStatement.Kind kind, final Block state) {
+    // the wrapper of the database ends the transaction, so a high availability server replicates what a COMMIT wrote
+    final DatabaseInternal transactions = database.getWrappedDatabaseInstance();
+    switch (kind) {
+    case BEGIN -> {
+      if (!database.isTransactionActive()) {
+        transactions.begin();
+        state.open = true;
+        // tells the transaction of the block from a later one of the caller (fork issue #836)
+        database.getTransaction().setAttachment(BLOCK, state);
+        // the clock of the transaction is read now
+        TransactionClock.now(database);
+      }
+      state.failed = false;
+    }
+    case COMMIT -> {
+      // in a nested level the statement ends that level only: the block goes on
+      if (database.getNestedTransactions() <= 1) {
+        state.open = false;
+        state.failed = false;
+      }
+      if (database.isTransactionActive()) {
+        final int levels = database.getNestedTransactions();
+        try {
+          transactions.commit();
+        } catch (final RuntimeException e) {
+          // not the level around the one that failed, which the commit may have ended already
+          if (database.isTransactionActive() && database.getNestedTransactions() == levels) {
+            try {
+              transactions.rollback();
+            } catch (final RuntimeException suppressed) {
+              e.addSuppressed(suppressed);
+            }
+          }
+          settle();
+          throw WriteErrors.translate(e, database);
+        }
+        settle();
+      }
+    }
+    case ROLLBACK -> {
+      if (database.getNestedTransactions() <= 1) {
+        state.open = false;
+        state.failed = false;
+      }
+      if (database.isTransactionActive())
+        transactions.rollback();
+      settle();
+    }
+    }
+    return new PostgreSQLResultSet(List.of(), new PostgreSQLResultSet.Plan(List.of(kind.name()))).withAffectedRows(0);
+  }
+
+  // ------------------------------------------------------------------------------------------------ cursors (fork issue #392)
+
+  /** The key under which a transaction keeps its cursors: they end with it, as in PostgreSQL. */
+  private static final String CURSORS = "postgresql:cursors";
+
+  @SuppressWarnings("unchecked")
+  private Map<String, Cursor> cursorsOfTransaction(final boolean create) {
+    if (!database.isTransactionActive())
+      return null;
+    final TransactionContext transaction = database.getTransaction();
+    if (transaction.getAttachment(CURSORS) instanceof Map<?, ?> kept)
+      return (Map<String, Cursor>) kept;
+    if (!create)
+      return null;
+    final Map<String, Cursor> made = new LinkedHashMap<>();
+    transaction.setAttachment(CURSORS, made);
+    // after what a commit runs, so a cursor that holds is among the held ones by then
+    transaction.addAfterCompletionCallbackIfAbsent(CURSORS, () -> {
+      for (final Cursor cursor : made.values())
+        if (cursor.session().held.get(cursor.name()) != cursor)
+          end(cursor);
+    });
+    return made;
+  }
+
+  private Cursor cursorNamed(final String name, final Block state) {
+    final Map<String, Cursor> own = cursorsOfTransaction(false);
+    final Cursor found = own == null ? null : own.get(name);
+    return found != null ? found : state.held.get(name);
+  }
+
+  /**
+   * {@code DECLARE}: the query runs now and its rows are kept, which is the snapshot that PostgreSQL gives a cursor. A cursor lives
+   * in a transaction block, and ends with it, unless it is {@code WITH HOLD}.
+   */
+  private ResultSet declare(final DeclareStatement declare, final Block state, final Parameters timed) {
+    final String name = declare.name().value();
+    if (declare.binary())
+      throw new PostgreSQLFeatureNotSupportedException("A BINARY cursor is not supported by the postgresql language ("
+          + declare.position() + ")", "Declare it without BINARY: a driver asks for the binary format of each column itself");
+    final boolean block = database.isTransactionActive() && (state.open || !database.getTransaction().isImplicit());
+    if (!declare.hold() && !block)
+      throw new PostgreSQLEvaluationException("25P01", "DECLARE CURSOR can only be used in transaction blocks");
+    if (cursorNamed(name, state) != null)
+      throw new PostgreSQLEvaluationException("42P03", "cursor \"" + name + "\" already exists");
+    final QueryPlan plan = new SelectPlanner(database, catalog(), timed).planQuery(declare.query());
+    final Cursor cursor = new Cursor(state, name, inSessionZone(plan.execute(database)).outliveStatement(),
+        Boolean.FALSE.equals(declare.scroll()));
+    cursors.add(cursor);
+    if (block) {
+      final Map<String, Cursor> own = cursorsOfTransaction(true);
+      own.put(name, cursor);
+      if (declare.hold())
+        // a cursor that holds is kept past the commit unless it was closed, and is gone with a transaction that does not commit
+        database.getTransaction().addAfterCommitCallback(() -> {
+          if (own.get(name) == cursor && !state.ended)
+            state.held.put(name, cursor);
+        });
+    } else
+      state.held.put(name, cursor);
+    return new PostgreSQLResultSet(List.of(), new PostgreSQLResultSet.Plan(List.of("DECLARE " + name))).rowless().withAffectedRows(0);
+  }
+
+  /** {@code FETCH} answers the rows that the cursor passes; {@code MOVE} passes them and answers none. */
+  private ResultSet fetch(final FetchStatement fetch, final Block state, final TemporaryFiles files) {
+    final String name = fetch.name().value();
+    final Cursor cursor = cursorNamed(name, state);
+    if (cursor == null)
+      throw new PostgreSQLEvaluationException("34000", "cursor \"" + name + "\" does not exist");
+    final PostgreSQLResultSet.Plan plan = new PostgreSQLResultSet.Plan(List.of((fetch.move() ? "MOVE " : "FETCH ") + name));
+    // the rows are copied, as PostgreSQL does: they can be read after the cursor moved on or was closed
+    final long before = cursor.position();
+    final PostgreSQLResultSet answer;
+    try {
+      if (fetch.move())
+        return new PostgreSQLResultSet(List.of(), plan).rowless().withAffectedRows(cursor.move(fetch, null));
+      answer = PostgreSQLResultSet.stored(cursor.columns(), plan, rows -> cursor.move(fetch, rows), database, files);
+    } catch (final RuntimeException e) {
+      // the move is refused, or the copy could not be written: no row was answered
+      cursor.moveBackTo(before);
+      throw e;
+    }
+    return answer.withAffectedRows(answer.countEntries()).outliveStatement();
+  }
+
+  private ResultSet close(final CloseStatement close, final Block state) {
+    final Map<String, Cursor> own = cursorsOfTransaction(false);
+    if (close.name() == null) {
+      if (own != null) {
+        own.values().forEach(this::end);
+        own.clear();
+      }
+      endHeld(state);
+    } else {
+      final String name = close.name().value();
+      final Cursor closed = cursorNamed(name, state);
+      if (own != null)
+        own.remove(name);
+      state.held.remove(name);
+      if (closed != null)
+        end(closed);
+      else
+        throw new PostgreSQLEvaluationException("34000", "cursor \"" + name + "\" does not exist");
+    }
+    return new PostgreSQLResultSet(List.of(), new PostgreSQLResultSet.Plan(List.of("CLOSE"))).rowless().withAffectedRows(0);
+  }
+
+  private static String statementName(final Statement statement) {
+    return switch (statement) {
+      case InsertStatement ignored -> "INSERT";
+      case UpdateStatement ignored -> "UPDATE";
+      case DeleteStatement ignored -> "DELETE";
+      case MergeStatement ignored -> "MERGE";
+      case WithWriteStatement with -> statementName(with.write());
+      case ExplainWriteStatement ignored -> "EXPLAIN of a write";
+      case WithStatement with when with.modifiesData() -> "a WITH with " + statementName(with.firstWrite());
+      case CreateTableStatement ignored -> "CREATE TABLE";
+      case CreateIndexStatement ignored -> "CREATE INDEX";
+      case CreateViewStatement ignored -> "CREATE VIEW";
+      case CreateTableAsStatement ignored -> "CREATE TABLE AS";
+      case CreateSequenceStatement ignored -> "CREATE SEQUENCE";
+      case AlterSequenceStatement ignored -> "ALTER SEQUENCE";
+      case AlterOwnerStatement alter -> "ALTER " + alter.kind();
+      case CreateTypeStatement ignored -> "CREATE TYPE";
+      case AlterTypeStatement ignored -> "ALTER TYPE";
+      case AlterTableStatement ignored -> "ALTER TABLE";
+      case DropStatement drop -> "DROP " + drop.kind();
+      case TruncateStatement ignored -> "TRUNCATE TABLE";
+      case CommentStatement ignored -> "COMMENT";
+      case TransactionStatement transaction -> transaction.kind().name();
+      default -> throw new IllegalStateException("Not a write: " + statement);
+    };
+  }
+
+  private PostgreSQLResultSet explain(final List<String> steps) {
+    return explain(steps, List.of());
+  }
+
+  /** {@code EXPLAIN}: the plan, one line per row, and nothing is read or written. */
+  private PostgreSQLResultSet explain(final List<String> steps, final List<String> warnings) {
+    final List<PostgreSQLResultSet.Column> columns = List.of(new PostgreSQLResultSet.Column(PLAN_COLUMN, "text"));
+    final PostgreSQLResultSet result = new PostgreSQLResultSet(columns, new PostgreSQLResultSet.Plan(steps), warnings);
+    for (final String line : steps) {
+      final ResultInternal row = new ResultInternal(database);
+      row.setProperty(PLAN_COLUMN, line);
+      result.add(row);
+    }
+    return result;
+  }
+
+  /**
+   * What a Describe of a statement answers.
+   *
+   * @param columns        the columns in order, empty for a statement that returns no rows: {@code BEGIN}, {@code COMMIT} and
+   *                       {@code ROLLBACK}, and a write without {@code RETURNING}
+   * @param parameterTypes the type of {@code $1}, {@code $2} and so on, {@link PgType#UNKNOWN} for one that nothing types
+   * @param parameterTypeNames the names of those types; an array that goes into a column or a cast is named with its element
+   *                           type ({@code _text})
+   */
+  public record Description(List<PostgreSQLResultSet.Column> columns, List<PgType> parameterTypes,
+      List<String> parameterTypeNames) {
+  }
+
+  /**
+   * For a server that runs a write as a transaction of its own and may run it again (fork issue #239): the exception of the
+   * engine that says another transaction got there first, so that a new transaction can succeed where {@code query} failed.
+   * That is a concurrent modification, or a lock that the commit did not get in time. For an {@code INSERT ... ON CONFLICT} it
+   * is also a duplicate of a key that the clause answers for: another transaction wrote the row after this one looked for it,
+   * and the new transaction finds it and does what the clause says, where PostgreSQL waits for that row. Every other duplicate
+   * is the answer of the statement, as in PostgreSQL.
+   *
+   * @param query the text of an {@code INSERT}, an {@code UPDATE}, or a {@code DELETE} that failed
+   * @param error what it failed with, the commit included
+   *
+   * @return the exception in the cause chain of {@code error}, or {@code null} when running the statement again is no answer
+   */
+  public RuntimeException conflictOf(final String query, final Throwable error) {
+    final ConcurrentModificationException changed = CauseChain.find(error, ConcurrentModificationException.class);
+    if (changed != null)
+      // a gap in the write-ahead log is a database that diverged, not another writer: running again does not mend it
+      return changed instanceof WALVersionGapException ? null : changed;
+    final LockTimeoutException locked = CauseChain.find(error, LockTimeoutException.class);
+    if (locked != null)
+      return locked;
+    final DuplicatedKeyException duplicate = CauseChain.find(error, DuplicatedKeyException.class);
+    if (duplicate != null)
+      for (final InsertStatement insert : insertsOf(parse(query)))
+        if (insert.onConflict() != null && answersFor(insert, duplicate))
+          return duplicate;
+    return null;
+  }
+
+  /** Every {@code INSERT} that a statement runs: itself, the write behind its {@code WITH}, and the ones in it. */
+  private static List<InsertStatement> insertsOf(final Statement statement) {
+    final List<InsertStatement> inserts = new ArrayList<>();
+    final List<WithStatement.Cte> ctes = statement instanceof WithWriteStatement with ? with.ctes()
+        : statement instanceof WithStatement query ? query.ctes() : List.of();
+    for (final WithStatement.Cte cte : ctes)
+      if (cte.query() instanceof InsertStatement insert)
+        inserts.add(insert);
+    if ((statement instanceof WithWriteStatement with ? with.write() : statement) instanceof InsertStatement insert)
+      inserts.add(insert);
+    return inserts;
+  }
+
+  /** Whether the unique index that holds the duplicate is one that the {@code ON CONFLICT} clause answers for. */
+  private boolean answersFor(final InsertStatement insert, final DuplicatedKeyException duplicate) {
+    final InsertStatement.OnConflict clause = insert.onConflict();
+    // with no target the clause answers for every unique index
+    if (clause.target().isEmpty() && clause.constraint() == null)
+      return true;
+    final Schema schema = database.getSchema();
+    if (!schema.existsIndex(duplicate.getIndexName()))
+      return false;
+    final Set<String> key = new HashSet<>();
+    // the endpoints of an index of a link table are its columns source_id and target_id (fork issue #429)
+    for (final String property : schema.getIndexByName(duplicate.getIndexName()).getPropertyNames())
+      key.add(Property.OUT_PROPERTY.equals(property) ? Column.SOURCE_ID
+          : Property.IN_PROPERTY.equals(property) ? Column.TARGET_ID : property.toLowerCase(Locale.ROOT));
+    if (clause.constraint() != null)
+      // ON CONSTRAINT answers for the unique index that PostgreSQL shows under that name (fork issue #246)
+      return clause.constraint().value().equals(ConstraintNames.of(database, duplicate.getIndexName()));
+    final Set<String> target = new HashSet<>();
+    for (final Name name : clause.target())
+      target.add(name.value().toLowerCase(Locale.ROOT));
+    return key.equals(target);
+  }
+
+  /** The columns of {@link #describeStatement}, for a caller that does not need the types of the parameters. */
+  public List<PostgreSQLResultSet.Column> describe(final String query, final PgType... parameterTypes) {
+    return describeStatement(query, parameterTypes).columns();
+  }
+
+  /**
+   * The columns of the answer of {@code query} and the types of its parameters, found by planning it: nothing is read and nothing
+   * is written. It is what a client asks with a Describe message before it binds values, a JDBC
+   * {@code PreparedStatement.getMetaData()} for one. Every name is bound and every expression typed, so a statement with an unknown
+   * table or column, or a type error, is refused here with the SQLSTATE that it would be refused with when it runs.
+   *
+   * @param parameterTypes the types of {@code $1}, {@code $2} and so on that the caller declares; a parameter with no type here, or
+   *                       {@link PgType#UNKNOWN}, takes its type from the first expression that converts it, as it does in
+   *                       PostgreSQL: the column it is compared with or written to, a cast, {@code bigint} for {@code LIMIT},
+   *                       {@code text} when it is a whole output column and nothing else types it
+   */
+  public Description describeStatement(final String query, final PgType... parameterTypes) {
+    return describeStatement(query, parameterTypes, List.of());
+  }
+
+  /**
+   * {@link #describeStatement(String, PgType...)} for a caller that declares array parameters: {@code arrayNames} has for each
+   * {@code $n}, at {@code n - 1}, the name of the array type that it declares ({@code _int4}), {@code null} for no array.
+   */
+  public Description describeStatement(final String query, final PgType[] parameterTypes, final List<String> arrayNames) {
+    final Statement statement = parse(query);
+    final Parameters parameters = Parameters.describing(parameterTypes, arrayNames);
+    List<PostgreSQLResultSet.Column> columns = plannedColumns(statement, parameters);
+    final List<PgType> types = parameters.describedTypes();
+    if (!types.equals(parameterTypes == null ? List.of() : Arrays.asList(parameterTypes)))
+      // an expression can use a parameter before the one that types it: with every type known from the start the columns are
+      // those of a run with values of these types
+      columns = plannedColumns(statement, Parameters.describing(types.toArray(new PgType[0]), parameters.typeNamesToKeep()));
+    if (statement instanceof ExplainStatement || statement instanceof ExplainWriteStatement)
+      columns = List.of(new PostgreSQLResultSet.Column(PLAN_COLUMN, "text"));
+    // the names come from the first plan: in the second one every type is declared, so nothing infers it again
+    return new Description(columns, types, parameters.describedTypeNames());
+  }
+
+  /** The columns of a statement planned with described parameters; for {@code EXPLAIN} those of the statement it explains. */
+  private List<PostgreSQLResultSet.Column> plannedColumns(final Statement statement, final Parameters parameters) {
+    try {
+      return columnsOf(statement, parameters);
+    } catch (final RuntimeException e) {
+      throw ReadPermission.answer(database, e);
+    }
+  }
+
+  /** Whether the statement is one that has no columns whatever it does. */
+  private static boolean isCommand(final Statement statement) {
+    return statement instanceof TransactionStatement || statement instanceof CreateTableStatement
+        || statement instanceof CreateTableAsStatement || statement instanceof CreateIndexStatement || statement instanceof CreateExtensionStatement
+        || statement instanceof CreateViewStatement || statement instanceof CreateTypeStatement
+        || statement instanceof AlterTypeStatement || statement instanceof AlterTableStatement || statement instanceof DropStatement
+        || statement instanceof CreateSequenceStatement || statement instanceof AlterSequenceStatement
+        || statement instanceof AlterOwnerStatement || statement instanceof TruncateStatement || statement instanceof CommentStatement
+        || statement instanceof MaintenanceStatement
+        || statement instanceof DeclareStatement || statement instanceof CloseStatement
+        || statement instanceof DiscardSequencesStatement;
+  }
+
+  private List<PostgreSQLResultSet.Column> columnsOf(final Statement statement, final Parameters parameters) {
+    if (isCommand(statement))
+      return List.of();
+    // as PostgreSQL describes it: the columns of a cursor that exists, nothing for one that does not (yet)
+    if (statement instanceof FetchStatement fetch) {
+      final Cursor cursor = fetch.move() ? null : cursorNamed(fetch.name().value(), block());
+      return cursor == null ? List.of() : cursor.columns();
+    }
+    if (statement instanceof ExplainWriteStatement explain)
+      return new WritePlanner(database, catalog(), parameters).plan(explain.statement()).columns();
+    if (statement instanceof WriteStatement write)
+      return new WritePlanner(database, catalog(), parameters).plan(write).columns();
+    final SelectPlanner planner = new SelectPlanner(database, catalog(), parameters);
+    if (statement instanceof ExplainStatement explain)
+      return planner.planQuery(explain.select()).columns();
+    return planner.planQuery(statement).columns();
+  }
+
+  /**
+   * @return the syntax tree of a statement of the language, the one kept from an earlier call with the same text when there is one
+   *
+   * @throws PostgreSQLSyntaxException               when the text is not PostgreSQL syntax
+   * @throws PostgreSQLFeatureNotSupportedException when the text is outside the subset, or is the empty statement
+   */
+  private Statement parse(final String query) {
+    return inSearchPath(parsed(query));
+  }
+
+  /** The statement of the text, kept for every session. */
+  private Statement parsed(final String query) {
+    Statement statement = statements.get(query);
+    if (statement == null) {
+      statement = parseText(query);
+      statements.put(query, statement);
+    }
+    return statement;
+  }
+
+  /** What the statement is under the {@code search_path} of the session, see {@link UnqualifiedNames}. */
+  private Statement inSearchPath(final Statement statement) {
+    return searchPathLeavesOut() ? UnqualifiedNames.resolve(statement, this::isRelation, this::isEnumType) : statement;
+  }
+
+  private boolean searchPathLeavesOut() {
+    return SessionSettings.searchPathLeavesOut(RelationalCatalog.SCHEMA, database.getName());
+  }
+
+  private boolean isRelation(final String name) {
+    return RegClass.isRelation(catalog(), Identifier.quoted(name));
+  }
+
+  private boolean isEnumType(final String name) {
+    return EnumTypes.find(database, name) != null;
+  }
+
+  /**
+   * The leader reads the text without the {@code search_path} of this session, where what {@code IF EXISTS} skipped here is found
+   * (fork issue #720): a statement with nothing left to do is answered by the replica, and one with a part left is refused, as is
+   * one that the leader would answer differently, see {@link UnqualifiedNames#requireSchemaInStrings}.
+   */
+  @Override
+  public boolean forwardsToLeader(final String query) {
+    final Statement written = parsed(query);
+    final Statement statement = inSearchPath(written);
+    if (statement == written) {
+      if (searchPathLeavesOut())
+        UnqualifiedNames.requireSchemaInStrings(statement, this::isRelation, this::isEnumType);
+      return true;
+    }
+    if (UnqualifiedNames.doesNothing(statement))
+      return false;
+    throw new PostgreSQLFeatureNotSupportedException("A replica of a high availability cluster cannot send the leader a statement"
+        + " of which the search_path skips a part", "Name every object with its schema, as in public.name");
+  }
+
+  private Statement parseText(final String query) {
+    final Statement statement;
+    try {
+      statement = StatementParser.parse(query);
+    } catch (final PostgreSQLFeatureNotSupportedException e) {
+      if (e.getStatement().isEmpty())
+        throw e;
+      // a statement of sql that the hint suggests names tables and columns as they are stored, where case counts
+      throw new PostgreSQLFeatureNotSupportedException(e.getMessage().substring(0,
+          e.getMessage().length() - PostgreSQLError.HINT.length() - e.getHint().length()),
+          StatementHints.of(e.getStatement(), storedNames()), e.getStatement());
+    }
+    if (statement instanceof EmptyStatement)
+      throw new PostgreSQLFeatureNotSupportedException(
+          "An empty statement is not supported by the postgresql language (" + statement.position() + ")");
+    return statement;
+  }
+
+  private StatementHints.Names storedNames() {
+    return new StatementHints.Names() {
+      @Override
+      public String table(final String name) {
+        final Table table = storedTable(name);
+        return table == null ? name : table.name();
+      }
+
+      @Override
+      public String column(final String tableName, final String name) {
+        final Table table = storedTable(tableName);
+        if (table != null)
+          for (final Column column : table.columns())
+            if (column.name().equalsIgnoreCase(name))
+              return column.name();
+        return name;
+      }
+    };
+  }
+
+  /** The table that the name stands for, {@code null} when none or several do. */
+  private Table storedTable(final String name) {
+    try {
+      // a hint writes the stored name of a table, which only a user who may read the table is told
+      return catalog().readableBy(database).findTable(Identifier.unquoted(name));
+    } catch (final PostgreSQLCatalogException ambiguous) {
+      return null;
+    }
+  }
+}

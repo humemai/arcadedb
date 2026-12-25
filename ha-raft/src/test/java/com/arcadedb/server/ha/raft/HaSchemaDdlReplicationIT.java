@@ -30,6 +30,7 @@ import com.arcadedb.integration.exporter.Exporter;
 import com.arcadedb.integration.importer.Importer;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.network.binary.ServerIsNotTheLeaderException;
+import com.arcadedb.query.postgresql.catalog.TablesSetAside;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalEdgeType;
@@ -1013,6 +1014,36 @@ class HaSchemaDdlReplicationIT extends SharedClusterRaftHATest {
   @FunctionalInterface
   private interface NodeCheck<T> {
     void accept(int serverIndex, T value) throws Exception;
+  }
+
+  /** Fork issue #831: DROP TABLE of the postgresql language, committed from Java with no statement after it. */
+  @Test
+  void aDropTableCommittedFromJavaRemovesTheTableOnEveryNode() throws Exception {
+    final Database leader = leader();
+    final String t = uniqueName("dropped");
+    leader.command("postgresql", "CREATE TABLE " + t + " (id integer)").close();
+
+    leader.transaction(() -> leader.command("postgresql", "DROP TABLE " + t).close());
+
+    assertOnEveryNode(schema -> {
+      assertThat(schema.existsType(t)).isFalse();
+      assertThat(schema.getTypes()).noneMatch(
+          type -> TablesSetAside.isSetAside(type.getName()) && !TablesSetAside.MARKS.equals(type.getName()));
+    }, file -> assertThat(file.getJSONObject("types").has(t)).isFalse());
+  }
+
+  /** Fork issue #839: CREATE TABLE of the postgresql language, rolled back from Java with no statement after it. */
+  @Test
+  void aCreateTableRolledBackFromJavaIsGoneOnEveryNode() throws Exception {
+    final Database leader = leader();
+    final String t = uniqueName("rolledback");
+
+    leader.begin();
+    leader.command("postgresql", "CREATE TABLE " + t + " (id integer)").close();
+    leader.rollback();
+
+    assertOnEveryNode(schema -> assertThat(schema.existsType(t)).isFalse(),
+        file -> assertThat(file.getJSONObject("types").has(t)).isFalse());
   }
 
   private Database leader() {

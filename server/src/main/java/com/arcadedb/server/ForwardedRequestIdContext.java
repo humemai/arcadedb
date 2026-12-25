@@ -250,6 +250,14 @@ public final class ForwardedRequestIdContext {
     state.committedWriteAnswerArmed = true;
   }
 
+  /**
+   * Whether the leader's answer to a write of this thread may be sent to an HTTP client as it is: such a forward asks the leader
+   * for a rendering that a client reads.
+   */
+  public static boolean keepsCommittedWriteAnswer() {
+    return STATE.get().committedWriteAnswerArmed;
+  }
+
   /** Drops what {@link #armCommittedWriteAnswer()} started keeping, whether or not an answer was taken. */
   public static void disarmCommittedWriteAnswer() {
     clearCommittedWrites(STATE.get());

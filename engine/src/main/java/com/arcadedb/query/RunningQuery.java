@@ -136,6 +136,24 @@ public final class RunningQuery implements AutoCloseable {
     CURRENT.set(this);
   }
 
+  /**
+   * Runs {@code work} on this thread as work of no statement: a commit that puts back what a terminated statement changed must not
+   * be refused because that statement was terminated.
+   */
+  public static void withoutCurrent(final Runnable work) {
+    final RunningQuery query = CURRENT.get();
+    if (query == null) {
+      work.run();
+      return;
+    }
+    CURRENT.remove();
+    try {
+      work.run();
+    } finally {
+      CURRENT.set(query);
+    }
+  }
+
   /** The entry of the statement running on this thread, or {@code null} when nothing registered one. */
   public static RunningQuery current() {
     final RunningQuery query = CURRENT.get();

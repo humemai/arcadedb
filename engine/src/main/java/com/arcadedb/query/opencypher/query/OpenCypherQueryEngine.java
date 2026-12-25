@@ -86,6 +86,7 @@ import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.parser.ExplainResultSet;
 import com.arcadedb.utility.DateUtils;
+import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.MultiTypeIndexes;
@@ -1209,9 +1210,14 @@ public class OpenCypherQueryEngine implements QueryEngine {
         // refuses at DDL time since #12040 (#6134 before it) - is left off: stopping at it would also drop every attribute applied
         // after it (MANDATORY, READONLY, NOTNULL, the bounds, the pattern, the custom values), and the default was failing every
         // record create of the type already.
-        type.createProperty(propName, previous, (attribute, refusal) -> LogManager.instance().log(this, Level.WARNING,
+        final Runnable restore = () -> type.createProperty(propName, previous, (attribute, refusal) -> LogManager.instance().log(this,
+            Level.WARNING,
             "The %s of property '%s.%s' was not put back after the refused change of its type, because the schema refuses it: %s",
             attribute, typeName, propName, refusal.getMessage()));
+        if (type instanceof LocalDocumentType local)
+          local.putBack(restore);
+        else
+          restore.run();
       } catch (final Throwable restoreFailure) {
         e.addSuppressed(restoreFailure);
       }

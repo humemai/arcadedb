@@ -107,6 +107,8 @@ import com.arcadedb.query.QueryEngineManager;
 import com.arcadedb.query.opencypher.optimizer.statistics.GraphStatisticsCache;
 import com.arcadedb.query.opencypher.query.CypherPlanCache;
 import com.arcadedb.query.opencypher.query.CypherStatementCache;
+import com.arcadedb.query.postgresql.PostgreSQLQueryEngine;
+import com.arcadedb.query.postgresql.eval.PostgreSQLSerializationException;
 import com.arcadedb.query.select.Select;
 import com.arcadedb.query.sql.SQLQueryEngine;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -1046,6 +1048,16 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
   @Override
   public void commit() {
+    final Runnable schemaFinish = schemaFinishOfTransaction(false);
+    try {
+      commitInReadLock();
+    } finally {
+      if (schemaFinish != null)
+        schemaFinish.run();
+    }
+  }
+
+  private void commitInReadLock() {
     executeInReadLock(() -> {
       checkTransactionToEnd();
 
@@ -1078,10 +1090,42 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     });
   }
 
+  /**
+   * For every {@code commit()} and {@code rollback()} of a database, before the transaction ends: what it will owe the schema of
+   * the postgresql language once it has, such as the drop of the table that a DROP TABLE set aside after a commit (fork issue
+   * #831), or of the table that a CREATE TABLE made after a rollback (#839), to be run after the database lock is released, which
+   * the schema changes take.
+   *
+   * @return {@code null} when there is nothing to run: no schema change, a nested transaction, a caller that holds the lock, or a
+   *     worker of the asynchronous executor. The last three leave it to a later statement. A worker would wait for a thread that
+   *     may be building an index, which waits for this worker, and is refused when it has an index to build itself
+   */
+  public Runnable schemaFinishOfTransaction(final boolean allLevels) {
+    final TransactionContext transaction;
+    if (allLevels) {
+      // all of them end, so what counts is what the outermost one owes, which includes what the ones inside it leave
+      final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContextIfExists(databasePath);
+      transaction = context != null && context.getTransactionDepth() > 0 ? context.getTransactionAt(0) : null;
+    } else
+      transaction = getTransactionIfExists();
+    // looked at first: a transaction that changed no schema through the language pays for this lookup only
+    final Runnable finish = transaction != null ? PostgreSQLQueryEngine.finishAtEnd(transaction) : null;
+    if (finish == null || !allLevels && getNestedTransactions() != 1 || isLockedByCurrentThread())
+      return null;
+    final DatabaseAsyncExecutorImpl executor = async;
+    return executor != null && executor.isCurrentThreadOneOfMyWorkers() ? null : finish;
+  }
+
   @Override
   public void rollback() {
     stats.txRollbacks.incrementAndGet();
-    rollbackUncounted();
+    final Runnable schemaFinish = schemaFinishOfTransaction(false);
+    try {
+      rollbackUncounted();
+    } finally {
+      if (schemaFinish != null)
+        schemaFinish.run();
+    }
   }
 
   /**
@@ -1113,6 +1157,16 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
     stats.txRollbacks.incrementAndGet();
 
+    final Runnable schemaFinish = schemaFinishOfTransaction(true);
+    try {
+      rollbackAllNestedInReadLock();
+    } finally {
+      if (schemaFinish != null)
+        schemaFinish.run();
+    }
+  }
+
+  private void rollbackAllNestedInReadLock() {
     executeInReadLock(() -> {
       final DatabaseContext.DatabaseContextTL current =
           DatabaseContext.INSTANCE.getContext(LocalDatabase.this.getDatabasePath());
@@ -1789,6 +1843,9 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     if (record instanceof MutableDocument doc)
       doc.validate();
 
+    // fork issue #228: a foreign key that cannot be checked refuses the writes of its types
+    schema.getForeignKeys().checkWritable(record);
+
     // INVOKE EVENT CALLBACKS
     final boolean beforeListened = events.hasBeforeCreateListeners()
         || record instanceof Document typed && ((LocalDocumentType) typed.getType()).hasBeforeCreateListeners();
@@ -2173,6 +2230,8 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
     // only the refresh of a materialized view or a continuous aggregate writes its backing type (issue #11020)
     schema.checkBackingTypeWrite(record.getIdentity().getBucketId(), "update a record of");
+    // fork issue #228: a foreign key that cannot be checked refuses the writes of its types
+    schema.getForeignKeys().checkWritable(record);
 
     // THE UPDATE GRANT IS CHECKED BEFORE THE RECORD IS EVALUATED, the order a delete follows (issue #9305). LocalBucket.updateRecord
     // checks UPDATE_RECORD too, but an update queued in a transaction reaches it at the commit, after the constraints and the
@@ -2650,6 +2709,8 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
     // only the refresh of a materialized view or a continuous aggregate writes its backing type (issue #11020)
     schema.checkBackingTypeWrite(record.getIdentity().getBucketId(), "delete from");
+    // fork issue #228: a foreign key that cannot be checked refuses the writes of its types
+    schema.getForeignKeys().checkWritable(record);
 
     // REFUSE UP FRONT (issue #9305). LocalBucket.deleteRecord checks DELETE_RECORD too, but it is the LAST thing a delete
     // does: by then the index entries, the EXTERNAL values and the edges are already gone, and a caller that owns its
@@ -3101,6 +3162,8 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       // transaction this attempt's block actually runs in. See the guard in the catch below (#7916).
       TransactionContext txAtStart = null;
       long commitCountAtStart = 0;
+      // only a nested transaction asks for it, a call that joins the caller's never does
+      final int schemaChangesAtStart = callerLevels > 0 && !joinCurrentTx ? PostgreSQLQueryEngine.schemaChangesOfSession(wrappedDatabaseInstance) : 0;
 
       try {
         if (joinCurrentTx && callerLevels > 0)
@@ -3122,7 +3185,10 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         // OK
         return createdNewTx;
 
-      } catch (final NeedRetryException | DuplicatedKeyException e) {
+      } catch (final NeedRetryException | DuplicatedKeyException | PostgreSQLSerializationException e) {
+        // A statement of the postgresql language that met a conflict itself: the conflict decides (fork issue #751)
+        final ArcadeDBException conflict = e instanceof PostgreSQLSerializationException statement ? statement.getConflict() : e;
+
         // #661: when we joined a transaction owned by the caller (createdNewTx == false) we must NOT retry
         // here. Retrying would roll back the caller's outer transaction - discarding work the caller did
         // before this call and resetting the RID of any records it created to null (surfacing later as
@@ -3135,7 +3201,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
           // The caller may be no retry loop of ours, but its own code or a client: a block that committed part of its work
           // does not reach it as a retryable conflict either (#13251)
           if (TransactionContext.isPartiallyCommitted(txAtStart, commitCountAtStart))
-            throw TransactionContext.notReplayable(e, "Transaction block", txAtStart, commitCountAtStart);
+            throw TransactionContext.notReplayable(conflict, "Transaction block", txAtStart, commitCountAtStart);
           throw e;
         }
 
@@ -3147,7 +3213,8 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
         // Decided before the error callback runs, so the callback is told the failure the caller is (#13251)
         final boolean partiallyCommitted = TransactionContext.isPartiallyCommitted(txAtStart, commitCountAtStart);
-        final ArcadeDBException failure = partiallyCommitted ? TransactionContext.notReplayable(e, "Transaction block", txAtStart, commitCountAtStart) : e;
+        final ArcadeDBException failure = partiallyCommitted ? TransactionContext.notReplayable(conflict, "Transaction block", txAtStart, commitCountAtStart) : e;
+        takeBackSchemaChanges(callerLevels);
 
         if (error != null)
           error.call(failure);
@@ -3174,7 +3241,11 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         // attempts (#5061: a transient duplicate from an in-flight sibling transaction is unreachable - checkUniqueIndexKeys
         // reads committed pages plus THIS transaction's own overlay). Both rules live in TransactionRetryPolicy, shared by
         // every retry loop (#10759)
-        if (!retryPolicy.mayRetry(e))
+        if (!retryPolicy.mayRetry(conflict))
+          throw e;
+
+        // Nested in another transaction, the schema changes of this attempt stay until that one ends: a second run would meet them
+        if (callerLevels > 0 && PostgreSQLQueryEngine.schemaChangesOfSession(wrappedDatabaseInstance) != schemaChangesAtStart)
           throw e;
 
         if (retry < attempts - 1)
@@ -3187,6 +3258,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         // open) are rolled back: rolling back the caller's would discard work done before this call, and the caller
         // would only find out at its next write ("Transaction not begun").
         rollbackLevelsAbove(callerLevels);
+        takeBackSchemaChanges(callerLevels);
 
         if (error != null)
           error.call(e);
@@ -3222,6 +3294,16 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         break;
       }
     }
+  }
+
+  /**
+   * Takes back what the postgresql statements of a rolled-back block changed in the schema now: the next transaction can begin
+   * before the next statement, which would leave it to a later one, after the changes of that transaction (fork issue #751). Its
+   * commits count on the transaction context, so it follows the check for a block that committed part of its work.
+   */
+  private void takeBackSchemaChanges(final int callerLevels) {
+    if (callerLevels == 0)
+      PostgreSQLQueryEngine.afterRollback(wrappedDatabaseInstance);
   }
 
   @Override
@@ -5717,6 +5799,11 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         // The indexes a truncate dropped and did not create again (issue #14339): after the WAL replay, so over the records it left, and
         // before the open returns, so no write comes in without their UNIQUE check. Outside any schema frame, and never failing the open
         schema.rebuildPendingIndexesAfterOpen();
+
+        // fork issue #339: a server that stopped inside a message of the postgresql language left the tables that a DROP TABLE of the
+        // message set aside; nothing is thrown
+        if (mode == ComponentFile.MODE.READ_WRITE)
+          com.arcadedb.query.postgresql.catalog.TablesSetAside.dropLeftovers(this);
 
         openedOn = lastUsedOn = lastUpdatedOn = System.currentTimeMillis();
 

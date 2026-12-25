@@ -1,0 +1,229 @@
+#
+# Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+# SPDX-License-Identifier: Apache-2.0
+#
+
+# Fork only (humemai/arcadedb, PostgreSQL-style SQL prototype): PostgreSQL's regression files, statement by statement, on
+# PostgreSQL 18.7 and on the postgresql language (fork issue #119, rules in docs/postgresql-regression-rules.md). The files are
+# fetched at the tag by .github/scripts/pg_regress.sh and are not committed.
+#
+# A pull request that changes the harness, and every push to the prototype branch, runs its self-tests and the eight files of the syntax corpus,
+# with PostgreSQL on both sides and with ArcadeDB. A shard fails when the harness fails, never because of a verdict of ArcadeDB. The job `merge` also
+# fails when the run is worse than the committed result: a new wrong statement, or a file with fewer passed ones (fork issue #121). Start it by hand for
+# any other set of files ("all" for every file). "all" runs as parallel jobs, one per shard of files (fork issue #121): every file runs on
+# its own fresh databases, so a shard's verdicts do not depend on the others, and the job `merge` writes the folder that a one-job run writes.
+# Drop this file when anything goes upstream.
+name: PostgreSQL prototype - regression files
+
+on:
+  # The slow tier of CI (fork issue #473): over 15 minutes, so not on every pull request check list. A pull request runs it when it changes the
+  # harness (the paths of the job `gate`) or carries the label `run-slow`; every push to the prototype branch runs it, and so does a run by hand.
+  # A failed run that is not a pull request opens one issue "slow CI: <workflow> failed" (.github/actions/pg-slow-ci-report).
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+    branches:
+      - feat/postgresql-prototype
+  push:
+    branches:
+      - feat/postgresql-prototype
+  workflow_dispatch:
+    inputs:
+      files:
+        description: "Regression files, separated by commas, or all. Empty: the eight files of the syntax corpus"
+        type: string
+        default: ""
+      shards:
+        description: "Parallel jobs for files=all (ignored for any other set of files)"
+        type: string
+        default: "16"
+
+permissions:
+  contents: read
+
+# A newer push to a pull request cancels the run of the older one; every run by hand has a group of its own and is never cancelled
+# (fork issue #430). Labels are added right after a pull request is opened, each with a run of its own. The run of the label `run-slow` waits for
+# the one before it instead of cancelling it: a run that is cancelled after it started leaves a check that never turns green (fork issue #743).
+# The run of any other label does nothing, so it stands alone, or it would take the place of the one that waits.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.action == 'labeled' && github.event.label.name != 'run-slow' && github.run_id || github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event.action == 'synchronize' }}
+
+jobs:
+  # Decides whether a pull request runs the slow job: it changes the harness, or carries the label `run-slow`. A labeled event of another label
+  # runs nothing. A push and a run by hand always run.
+  gate:
+    name: Does this run need the regression files
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+    steps:
+      - id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          ACTION: ${{ github.event.action }}
+          LABEL: ${{ github.event.label.name }}
+          LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" != pull_request ]; then echo "run=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+          if [ "$ACTION" = labeled ] && [ "$LABEL" != run-slow ]; then echo "run=false" >> "$GITHUB_OUTPUT"; exit 0; fi
+          case ",$LABELS," in *,run-slow,*) echo "run=true" >> "$GITHUB_OUTPUT"; exit 0 ;; esac
+          if gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --paginate --jq '.[].filename' \
+            | grep -Eq '^(\.github/workflows/pg-regress\.yml|\.github/scripts/pg_regress\.sh|e2e/src/test/java/com/arcadedb/e2e/pgparity/(Regress.*\.java|PgRegress.*\.java|ArcadeSide\.java|PostgresServer\.java)|e2e/src/test/resources/pgregress/.*)$'; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  # Splits the files into shards, one job each. Only a run of every file has more than one.
+  plan:
+    name: Plan the shards
+    needs: gate
+    if: ${{ needs.gate.outputs.run == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
+      order: ${{ steps.plan.outputs.order }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: plan
+        env:
+          FILES: ${{ inputs.files }}
+          SHARDS: ${{ inputs.shards || '16' }}
+        run: .github/scripts/pg_regress_plan.sh "$FILES" "$SHARDS"
+
+  regress:
+    name: PostgreSQL regression files, shard ${{ matrix.shard.index }}
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
+    permissions:
+      contents: read
+    env:
+      PGREGRESS_FILES: ${{ matrix.shard.files }}
+      PGREGRESS_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up JDK 21 and Maven
+        uses: ./.github/actions/pg-maven-setup
+
+      - name: Build the e2e module and what it depends on
+        id: build
+        run: ./mvnw install -DskipTests --batch-mode --errors --show-version -pl e2e -am
+
+      # the self-tests run in the first shard only
+      - name: Self-tests, and the files with PostgreSQL on both sides
+        run: |
+          if [ "${{ matrix.shard.index }}" = 0 ]; then self=--self-test; else self=; fi
+          .github/scripts/pg_regress.sh --skip-build $self --subject postgresql "$PGREGRESS_FILES"
+
+      - name: The files on ArcadeDB
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: .github/scripts/pg_regress.sh --skip-build --subject arcadedb "$PGREGRESS_FILES"
+
+      - name: Upload the verdicts of the shard
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pgregress-shard-${{ matrix.shard.index }}
+          path: e2e/target/pgregress/
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload the test reports of a red shard
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pgregress-test-reports-${{ matrix.shard.index }}
+          path: e2e/target/failsafe-reports/*
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Where the Maven files came from
+        if: always()
+        run: bash .github/scripts/pg_maven_report.sh
+
+  # Puts the shards together: the artifact `pgregress-results` is the folder of a one-job run, the input of pg_regress_page.py.
+  merge:
+    name: Merge the shards
+    needs: [plan, regress]
+    if: ${{ always() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: pgregress-shard-*
+          path: shards
+
+      - name: Merge
+        env:
+          ORDER: ${{ needs.plan.outputs.order }}
+        run: |
+          # download-artifact puts one artifact straight into the path and several into a folder each (a run of one shard)
+          if [ -d shards/arcadedb ]; then dirs=(shards); else dirs=(shards/pgregress-shard-*); fi
+          python3 .github/scripts/pg_regress_merge.py e2e/target/pgregress "$ORDER" "${dirs[@]}"
+
+      - name: Counts of the run
+        if: always()
+        run: |
+          for subject in arcadedb postgresql; do
+            if [ -f "e2e/target/pgregress/${subject}/summary.md" ]; then
+              {
+                echo "## PostgreSQL regression files: ${subject}"
+                echo
+                cat "e2e/target/pgregress/${subject}/summary.md"
+              } >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+
+      - name: Upload the verdicts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pgregress-results
+          path: e2e/target/pgregress/
+          if-no-files-found: warn
+          retention-days: 30
+
+      # an improvement does not fail: the next full run is committed with `collect`
+      - name: Not worse than the committed result
+        run: python3 .github/scripts/pg_regress_page.py compare e2e/target/pgregress
+
+      - name: Open or update the issue of this workflow
+        if: ${{ failure() && github.event_name != 'pull_request' }}
+        uses: ./.github/actions/pg-slow-ci-report
+        with:
+          workflow: PostgreSQL prototype - regression files
+          token: ${{ github.token }}

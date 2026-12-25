@@ -311,6 +311,9 @@ class ParallelScanSafetyTest extends TestHelper {
     // through db.getConfiguration() at scan start (setting only the global would be too late, the database
     // snapshotted its context configuration at creation - same lesson as the LSM compaction harness).
     database.getConfiguration().setValue(GlobalConfiguration.PARALLEL_SCAN_ABANDONED_TIMEOUT, 200L);
+    // Without the read-ahead pool a queue holds 4096 rows, fewer than a unit has
+    final Object pool = GlobalConfiguration.QUERY_SCAN_READ_AHEAD_MAX_RAM.getValue();
+    GlobalConfiguration.QUERY_SCAN_READ_AHEAD_MAX_RAM.setValue(0L);
     try {
       final BasicCommandContext context = new BasicCommandContext();
       context.setDatabase(database);
@@ -337,6 +340,7 @@ class ParallelScanSafetyTest extends TestHelper {
         step.close();
       }
     } finally {
+      GlobalConfiguration.QUERY_SCAN_READ_AHEAD_MAX_RAM.setValue(pool);
       database.getConfiguration().setValue(GlobalConfiguration.PARALLEL_SCAN_ABANDONED_TIMEOUT, 600_000L);
     }
   }

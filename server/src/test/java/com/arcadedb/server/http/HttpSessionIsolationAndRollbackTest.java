@@ -171,6 +171,20 @@ class HttpSessionIsolationAndRollbackTest extends BaseGraphServerTest {
       sessions().removeSession(session.id);
     }
 
+    /** So does a session that the server ends, on a thread that never ran a request of it. */
+    @Test
+    void aSessionThatTheServerEndsRefreshesTheAggregate() throws Exception {
+      final ServerSecurityUser user = rootUser();
+      final HttpSession session = beginSession(user);
+
+      onWorker("session-end-insert", () -> request(session, user, false, () -> database().command("sql", insertSample(2000, 10.0))));
+      onWorker("session-end-close", session::close);
+
+      assertThat(definingQueryTotals()).isEqualTo(new Totals(2, 11.0));
+      assertThat(aggregateTotals()).as("the rollback of the ended session runs the refresh the insert owes")
+          .isEqualTo(new Totals(2, 11.0));
+    }
+
     /** What {@code POST /begin} does, on a worker thread of its own. */
     private HttpSession beginSession(final ServerSecurityUser user) throws Exception {
       final AtomicReference<HttpSession> session = new AtomicReference<>();

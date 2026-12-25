@@ -61,7 +61,6 @@ import com.arcadedb.utility.FileUtils;
 
 import java.io.IOException;
 import java.util.*;
-import java.util.function.Predicate;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -71,6 +70,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.IntPredicate;
+import java.util.function.Predicate;
 import java.util.logging.Level;
 
 public class LocalDocumentType implements DocumentType {
@@ -228,6 +228,8 @@ public class LocalDocumentType implements DocumentType {
   // Map: primary bucket id -> external bucket id. Populated lazily when the first EXTERNAL property is
   // set on the type, and persisted in schema.json under the per-type "externalBuckets" key.
   protected final Map<Integer, Integer>             externalBucketIdByPrimaryBucketId = new ConcurrentHashMap<>();
+  // set while putBack() runs, under the database write lock
+  private boolean puttingBack;
   // Cached count of OWN properties (not inherited) currently flagged EXTERNAL. Avoids O(N) scans of
   // getPolymorphicProperties() on hot paths (cascadeDeleteExternalValues, addBucketInternal, addSuperType).
   // Maintained by LocalProperty.setExternal, dropProperty, and the schema-load path.
@@ -920,6 +922,8 @@ public class LocalDocumentType implements DocumentType {
    */
   public void rename(final String newName) {
     checkForSchemaMutation();
+    // fork issue #228: a foreign key refers to a type by its name
+    schema.getForeignKeys().checkRenamable(name);
 
     // BEFORE A FILE MOVES: THE FILES ARE RENAMED FIRST AND THE FRAME THAT REFUSES A READ-ONLY DATABASE IS OPENED AFTER THEM, WHICH WOULD
     // HAVE MOVED THEM UNDER THE NEW NAME AND BACK IN A DIRECTORY THE HANDLE DOES NOT OWN (issue #14360)
@@ -2000,8 +2004,9 @@ public class LocalDocumentType implements DocumentType {
         throw new AlreadyExistsException(AlreadyExistsException.Kind.PROPERTY,
             "Cannot create the property '" + propertyName + "' in type '" + name + "' because it already exists");
 
-      // a name a super type holds is the same conflict as one this type holds (issue #10153)
-      if (getPolymorphicPropertyNames().contains(propertyName))
+      // a name a super type holds is the same conflict as one this type holds (issue #10153). Not while putBack() runs: a type linked
+      // to a super type after both declared the name holds the two, and gets its own declaration back (fork issue #835)
+      if (!puttingBack && getPolymorphicPropertyNames().contains(propertyName))
         throw new AlreadyExistsException(AlreadyExistsException.Kind.PROPERTY,
             "Cannot create the property '" + propertyName + "' in type '" + name + "' because it was already defined in a super type");
 
@@ -2016,6 +2021,10 @@ public class LocalDocumentType implements DocumentType {
         throw new AlreadyExistsException(AlreadyExistsException.Kind.PROPERTY,
             "Cannot create the property '" + propertyName + "' in type '" + name + "' as " + describeKind(propertyType, resolvedOfType)
                 + otherKindReason(otherKind));
+
+      // not while the schema loads: what it holds was checked when it was made
+      if (propertyType == Type.JSON && !schema.isReadingFromFile())
+        JsonValues.checkNotIndexed(this, propertyName);
 
       // The construction stays HERE, after the checks and inside the callback, although the constructor reaches
       // Dictionary.getIdByName(name, true) - which, for a name the dictionary has not seen, opens and commits a
@@ -2237,37 +2246,97 @@ public class LocalDocumentType implements DocumentType {
    * visited once per direction, so a lattice of diamonds costs its size and not its number of paths.
    */
   Property findDeclarationOfAnotherKind(final String propertyName, final Type type, final String ofType, final Property self) {
-    return findDeclarationOfAnotherKindBelow(propertyName, type, ofType, self, new HashSet<>(), new HashSet<>());
+    return findDeclarationBelow(propertyName, declared -> declared != self && !isOfKind(declared, type, ofType), new HashSet<>(),
+        new HashSet<>());
   }
 
-  private Property findDeclarationOfAnotherKindBelow(final String propertyName, final Type type, final String ofType,
-      final Property self, final Set<LocalDocumentType> visitedBelow, final Set<LocalDocumentType> visitedAbove) {
+  /**
+   * Refuses a declaration of {@code propertyName} with {@code modifier} (the length of a {@code varchar(n)}, or the precision and
+   * scale of a {@code numeric(p,s)}) when a type of this hierarchy would see another declaration of the name with a different one
+   * (fork issue #642). A record is held to every one of them in turn: the scale of one rounds {@code 9.99} to {@code 10}, past the
+   * precision of another that accepted {@code 9.99}, so the saved record could not be saved again. A declaration without a
+   * modifier asks nothing of a record and agrees with every other one. Nothing is asked while the schema loads, so a database that
+   * holds two different ones opens; while {@link #putBack} runs they are logged and accepted.
+   *
+   * @param modifier {@code null} for none
+   * @param self     the declaration that is changing, which is not compared with itself; {@code null} for none
+   * @param refusing the start of the refusal
+   */
+  void checkDeclarationsKeepTheirModifier(final String propertyName, final TypeModifier modifier, final Property self,
+      final String refusing) {
+    if (modifier == null || schema.isReadingFromFile())
+      return;
+    final Property other = findDeclarationBelow(propertyName, declared -> {
+      final TypeModifier declaredModifier = declared == self ? null : TypeModifier.of(declared);
+      return declaredModifier != null && !declaredModifier.equals(modifier);
+    }, new HashSet<>(), new HashSet<>());
+    if (other == null)
+      return;
+    if (puttingBack)
+      LogManager.instance().log(this, Level.WARNING,
+          "The declarations of the property '%s' carry different type modifiers in the hierarchy of type '%s': remove the modifiers"
+              + " that disagree, or a record saved once may not be saved again", null, propertyName, name);
+    else
+      throw new SchemaException(refusing + " because type '" + ((AbstractProperty) other).owner.getName() + "' declares it with "
+          + describeModifier(TypeModifier.of(other)) + " in the same type hierarchy, and one name cannot have two type modifiers"
+          + " there");
+  }
+
+  /**
+   * Runs {@code change}, which gives this type a property or a super type that it, or the database it is imported from, already
+   * had (fork issue #642). Different modifiers are logged and not refused: a refusal here would leave the type without what it
+   * had. A {@code change} that links a super type is called with the async executor quiesced
+   * ({@link com.arcadedb.database.DatabaseInternal#quiesceAsync()}). Internal, as
+   * {@link #checkSuperTypeFitsTheSchema(DocumentType)}.
+   */
+  public void putBack(final Runnable change) {
+    checkForSchemaMutation();
+    recordFileChanges(() -> {
+      // read and written under the database write lock the schema frame holds
+      final boolean before = puttingBack;
+      puttingBack = true;
+      try {
+        change.run();
+      } finally {
+        puttingBack = before;
+      }
+      return null;
+    });
+  }
+
+  static String describeModifier(final TypeModifier modifier) {
+    return "the type modifier (" + modifier.declaration() + ")";
+  }
+
+  /** The first declaration of {@code propertyName} that {@code differs}, seen by this type or by a type below it. */
+  private Property findDeclarationBelow(final String propertyName, final Predicate<Property> differs,
+      final Set<LocalDocumentType> visitedBelow, final Set<LocalDocumentType> visitedAbove) {
     if (!visitedBelow.add(this))
       return null;
 
-    Property found = findDeclarationOfAnotherKindAbove(propertyName, type, ofType, self, visitedAbove);
+    Property found = findDeclarationAbove(propertyName, differs, visitedAbove);
     if (found != null)
       return found;
 
     for (final LocalDocumentType subType : subTypes) {
-      found = subType.findDeclarationOfAnotherKindBelow(propertyName, type, ofType, self, visitedBelow, visitedAbove);
+      found = subType.findDeclarationBelow(propertyName, differs, visitedBelow, visitedAbove);
       if (found != null)
         return found;
     }
     return null;
   }
 
-  private Property findDeclarationOfAnotherKindAbove(final String propertyName, final Type type, final String ofType,
-      final Property self, final Set<LocalDocumentType> visitedAbove) {
+  private Property findDeclarationAbove(final String propertyName, final Predicate<Property> differs,
+      final Set<LocalDocumentType> visitedAbove) {
     if (!visitedAbove.add(this))
       return null;
 
     final Property declared = properties.get(propertyName);
-    if (declared != null && declared != self && !isOfKind(declared, type, ofType))
+    if (declared != null && differs.test(declared))
       return declared;
 
     for (final LocalDocumentType superType : superTypes) {
-      final Property found = superType.findDeclarationOfAnotherKindAbove(propertyName, type, ofType, self, visitedAbove);
+      final Property found = superType.findDeclarationAbove(propertyName, differs, visitedAbove);
       if (found != null)
         return found;
     }
@@ -2528,6 +2597,8 @@ public class LocalDocumentType implements DocumentType {
         throw new AlreadyExistsException(AlreadyExistsException.Kind.PROPERTY,
             "Cannot rename the property '" + propertyName + "' in type '" + name + "' to '" + newPropertyName + "'" + otherKindReason(
                 otherKind));
+      checkDeclarationsKeepTheirModifier(newPropertyName, TypeModifier.of(property), property,
+          "Cannot rename the property '" + propertyName + "' in type '" + name + "' to '" + newPropertyName + "'");
 
       final TypeIndex indexOnProperty = findIndexOnProperty(propertyName);
       if (indexOnProperty != null)
@@ -4664,6 +4735,14 @@ public class LocalDocumentType implements DocumentType {
       if (otherKind != null)
         throw new SchemaException("Cannot make type '" + name + "' a sub type of '" + superType.getName() + "', which declares the property '"
             + inherited.getName() + "' as " + describeKind(inherited.getType(), inherited.getOfType()) + otherKindReason(otherKind));
+      // held against this type's side only, on purpose: two that differ above the super type are in a database from before the
+      // check (#642), and a type made under them adds no conflict that its super type does not have already
+      final TypeModifier modifier = TypeModifier.of(inherited);
+      if (modifier != null)
+        checkDeclarationsKeepTheirModifier(inherited.getName(), modifier, null,
+            "Cannot make type '" + name + "' a sub type of '" + superType.getName() + "', where type '"
+                + ((AbstractProperty) inherited).owner.getName() + "' declares the property '" + inherited.getName() + "' with "
+                + describeModifier(modifier));
     }
   }
 

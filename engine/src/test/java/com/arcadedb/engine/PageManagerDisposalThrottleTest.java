@@ -163,6 +163,48 @@ class PageManagerDisposalThrottleTest {
         .isLessThan(readers);
   }
 
+  /**
+   * The pass sorts the whole cache. A reader that finds one running goes on while the cache is a little over its cap only: here the cap
+   * is set 5% to 8% below what the data needs. Holding the monitor from the test stands for the running pass.
+   */
+  @Test
+  void aReaderGoesOnWhileAnotherOneEvicts() throws InterruptedException {
+    open(256);
+    insert(4300);
+    scan();
+    final int capMb = (int) (((DatabaseInternal) db).getPageManager().getReadCacheRAM() / 1.05 / 1024 / 1024);
+    db.close();
+    GlobalConfiguration.MAX_PAGE_RAM.setValue(capMb);
+    db = new DatabaseFactory(DB_PATH).open();
+    letTheThrottleWindowLapse();
+
+    final PageManager pageManager = ((DatabaseInternal) db).getPageManager();
+    final Thread evicts = new Thread(this::scan, "disposal-evicting-reader");
+    final Thread goesOn = new Thread(this::scan, "disposal-other-reader");
+    try {
+      synchronized (pageManager) {
+        evicts.start();
+        await().atMost(Duration.ofSeconds(60)).until(() -> isQueuedOnTheEvictionMonitor(evicts));
+        goesOn.start();
+        await().atMost(Duration.ofSeconds(120)).until(() -> !goesOn.isAlive() || isQueuedOnTheEvictionMonitor(goesOn));
+        assertThat(goesOn.isAlive()).as("the second reader waits for the pass of the first one, with %d bytes in the cache: %s",
+            pageManager.getReadCacheRAM(), Arrays.toString(goesOn.getStackTrace())).isFalse();
+        assertThat(isQueuedOnTheEvictionMonitor(evicts)).isTrue();
+        assertThat(pageManager.getReadCacheRAM()).isBetween(capMb * 1024L * 1024L, capMb * 1024L * 1024L * 11 / 10);
+      }
+    } finally {
+      evicts.join(60_000);
+      goesOn.join(60_000);
+    }
+  }
+
+  @Test
+  void aCacheIsFarOverItsCapFromATenthOn() {
+    assertThat(PageManager.isFarOverCap(990, 1000)).isFalse();
+    assertThat(PageManager.isFarOverCap(1100, 1000)).isFalse();
+    assertThat(PageManager.isFarOverCap(1101, 1000)).isTrue();
+  }
+
   @Test
   void aboveTheCapEvictionFiresAgainOnceTheThrottleWindowPassed() {
     open(4);

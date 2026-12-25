@@ -4742,6 +4742,10 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
     capabilityMonitor.invalidateFixedWidthFloatArraysCapability();
   }
 
+  void invalidatePostgresqlObjectParametersCapability() {
+    capabilityMonitor.invalidatePostgresqlObjectParametersCapability();
+  }
+
   public boolean canWriteDownsampledGranularity() {
     return capabilityMonitor.canWriteDownsampledGranularity();
   }
@@ -4886,6 +4890,17 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
   // Asked on every write of a float or double array, so the same short-lived, membership-aware verdict as the two above
   final TxPreparedAtCapabilityCache fixedWidthFloatArraysCapability = new TxPreparedAtCapabilityCache(
       () -> capabilityMonitor.allPeersSupportOnceAsked(PeerCapabilities.FIXED_WIDTH_FLOAT_ARRAYS, false), System::currentTimeMillis, 1_000L);
+
+  // Asked for a forwarded statement with a regclass or regtype parameter, so the same verdict as the ones above.
+  // Every peer, not only the leader: an election while the request is on its way can give it to any of them to read
+  final TxPreparedAtCapabilityCache postgresqlObjectParametersCapability = new TxPreparedAtCapabilityCache(
+      () -> capabilityMonitor.allPeersSupportOnceAsked(PeerCapabilities.POSTGRESQL_OBJECT_PARAMETERS, false), System::currentTimeMillis,
+      1_000L);
+
+  /** Whether every peer, so the leader, reads a forwarded {@code regclass} or {@code regtype} parameter as one (fork issue #842). */
+  public boolean canForwardPostgresqlObjectParameters() {
+    return postgresqlObjectParametersCapability.isCapable();
+  }
 
   /** Whether this node states the index a transaction was prepared at on the entries it replicates (issue #8686). */
   public boolean isTxSchemaCheckEnabled() {

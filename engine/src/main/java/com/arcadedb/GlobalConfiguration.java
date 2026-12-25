@@ -386,8 +386,11 @@ public enum GlobalConfiguration {
       """
       Maximum number of threads in the JVM-wide pool that runs the (blocking) producer tasks of \
       parallel bucket scans. Kept separate from the query-parallelism pool because scan producers \
-      block on each query's bounded result queue and would starve non-blocking compute work. \
-      0 = available cores (min 2); consider capping explicitly on very high core-count machines""",
+      block on each query's bounded result queue and would starve non-blocking compute work. One scan \
+      uses at most as many of them as there are cores, or half of them if that is more, and a scan that starts inside another \
+      one needs those that are left. \
+      0 = twice the available cores (min 4); consider capping explicitly on very high core-count machines, but a cap at or below \
+      the number of cores leaves none for a scan inside another one""",
       Integer.class, 0),
 
   COLUMNAR_FLUSH_INTERVAL("arcadedb.columnar.flushInterval", SCOPE.DATABASE,
@@ -1123,8 +1126,8 @@ public enum GlobalConfiguration {
       taken once, when execution starts, and is shared by everything the statement does - a CALL subquery, a \
       correlated COUNT { }, a UNION branch and a CALL algo.* procedure all run against the same instant rather than \
       each starting a fresh budget. It is checked inside the scan, expansion and filter loops, so a statement that \
-      produces no row for minutes is bounded too, not only one that streams rows. Covers SQL and openCypher, \
-      including SELECT/UPDATE/DELETE/MATCH/TRAVERSE and the openCypher algo.* procedures. A per-statement SQL \
+      produces no row for minutes is bounded too, not only one that streams rows. Covers SQL, openCypher, and \
+      the postgresql language, including SELECT/UPDATE/DELETE/MATCH/TRAVERSE and the openCypher algo.* procedures. A per-statement SQL \
       TIMEOUT clause is enforced alongside it and the earlier of the two wins, so a statement may ask for less \
       time than this setting allows but not for more. A Gremlin traversal is checked on every pass of a repeat() loop, \
       whatever the loop does. The other polyglot scripting \
@@ -1378,7 +1381,8 @@ public enum GlobalConfiguration {
       per page of the batch (issue #15811). The limit is soft: a batch always holds at least one record. The bytes are given \
       back when a batch is handed over, and by the garbage collector for a scan the caller abandoned. The rows the workers of a \
       parallel type scan queue for its consumer are charged to the same pool until the consumer takes them (issue #15491): a \
-      worker waits for room before it loads a batch, except the worker of the part of the scan the consumer is reading, which \
+      worker loads a batch only while its scan holds less than what is left of the pool, so one scan alone stops at \
+      about half of it. The worker of the part of the scan the consumer is reading \
       may always queue one batch, so a full pool slows a parallel scan down without stopping it. A queued row is charged with \
       the whole page image it keeps in the heap, not with the size of its record (issue #15315). When left at the default it is \
       an eighth of the JVM max heap, never below 16 MB nor above 200 MB. 0 or a negative value disables the pool""",
@@ -1392,7 +1396,7 @@ public enum GlobalConfiguration {
       alone predicts. A row counts for the memory it keeps: the buffer of a multi-page record, the whole page image for a record \
       that fits in its page, once for all the rows of the batch on that page. Once a batch's total bytes reach this bound, the \
       producer stops adding to it early even if under 256 rows, and starts a new one. Every unit of the scan (a range of pages) has a queue of \
-      its own of up to 16 such batches, and the batches queued across all the units of all the parallel scans of the \
+      its own of up to 256 such batches (16 when that pool is disabled), and the batches queued across all the units of all the parallel scans of the \
       JVM are bounded together by arcadedb.queryScanReadAheadMaxRAM (issue #15491), so this is the per-batch slice of \
       that budget, not the whole of it. A batch is also held to its share of that pool: a quarter of it divided by the threads of \
       the scan producer pool, never below 512 KB (issue #15315). 0 or a negative value disables this bound only, and that share still holds: a batch is \
@@ -3657,9 +3661,11 @@ public enum GlobalConfiguration {
       Comma-separated query languages a statement received through the Postgres wire protocol may select with a \
       leading {language} marker, as in '{cypher}MATCH (n) RETURN n'. The marker is only read as the first token of the \
       statement (leading whitespace and comments aside). A statement without a marker is SQL, which is always \
-      permitted. A marker naming any other language, or one no query engine of this server answers, is refused. \
-      Leave empty to accept SQL only. Default is 'sqlscript,cypher,opencypher,gremlin,graphql,mongo'""", String.class,
-      "sqlscript,cypher,opencypher,gremlin,graphql,mongo"),
+      permitted, unless the connection chose another language of this list for itself with the setting \
+      'arcadedb.language' (the startup parameter 'options' of the client, or SET). A marker naming any other language, or one \
+      no query engine of this server answers, is refused. \
+      Leave empty to accept SQL only. Default is 'sqlscript,cypher,opencypher,gremlin,graphql,mongo,postgresql'""", String.class,
+      "sqlscript,cypher,opencypher,gremlin,graphql,mongo,postgresql"),
 
   POSTGRES_QUOTED_IDENTIFIERS("arcadedb.postgres.quotedIdentifiers", SCOPE.SERVER, """
       Interprets double-quoted tokens in SQL statements received through the Postgres wire protocol as identifiers, as \
@@ -3680,10 +3686,63 @@ public enum GlobalConfiguration {
       error instead of risking an OutOfMemoryError; narrow it with a WHERE or LIMIT clause or raise the limit. \
       An extended-protocol SELECT whose columns are known before its first row - one that projects only declared \
       properties of its type, or one whose statement was already described to the client - is fetched from a live \
-      cursor, each Execute reading only the rows it asks for, and is not subject to this limit. Its \
+      cursor, each Execute reading only the rows it asks for, and is not subject to this limit. Neither is a \
+      query of the postgresql language, whose rows are in a temporary file when they are over its memory cap, unless no \
+      file can keep them, it writes, or it shares a simple-query message with other statements. The cursor's \
       arcadedb.command.timeout (or statement_timeout) runs from when the query starts to its last fetch, the time \
       the client takes between two fetches included. \
       0 means unlimited. Default is 1000000""", Integer.class, 1_000_000),
+
+  // POSTGRESQL QUERY LANGUAGE (the prototype of the postgresql language, not the Postgres wire protocol above)
+  POSTGRESQL_TRAVERSAL_RULE("arcadedb.postgresql.traversalRule", SCOPE.DATABASE, """
+      Lets the planner of the postgresql query language run a join through an edge table as a traversal: for \
+      person JOIN works_at ON works_at.source_id = person.id JOIN company ON works_at.target_id = company.id it walks the \
+      stored edges of each person instead of joining the three tables by value. The walk is used only where its start is bound: \
+      the first table of the join is restricted by a term to the rows of a key (key = constant, or key IN (constants), where \
+      the key is the id or a unique key of the table alone and a constant is a literal or a parameter), or it is the continuation \
+      of such a walk. A join that reads all the rows of a table, or whose start is bound by a join with another table, stays the \
+      plain hash join, which is cheaper there; the plan line says so. The rows are the same with the rule on and off; \
+      only the cost and the plan differ. Set to false to plan every such join as a plain equality join, which is the control of \
+      a measurement. Default is true""", Boolean.class, true),
+
+  POSTGRESQL_STATEMENT_CACHE("arcadedb.postgresql.statementCache", SCOPE.DATABASE, """
+      Maximum number of parsed statements of the postgresql query language to keep in cache, by their text, as \
+      arcadedb.sqlStatementCache does for sql. A call with a text that is in the cache skips the parser: names are still bound \
+      and the plan is still made on every call, against the schema as it is then, so the answer never depends on the cache. \
+      A text that is refused is never kept, and a text longer than 4096 characters is not kept. 0 turns the cache off. \
+      Read when the language is first used on a database. Default is 300""", Integer.class, 300),
+
+  POSTGRESQL_JOIN_WARNING("arcadedb.postgresql.joinWarning", SCOPE.DATABASE, """
+      Writes one WARNING to the log, the first time a statement of the postgresql query language joins two tables that no edge, \
+      LINK or index supports: such a join usually means that a relationship is missing from the model. A statement is its \
+      parsed text with the literals replaced by a placeholder, so the same query run many times logs once; at most 10000 \
+      statements are remembered, the one used longest ago is forgotten first. The join still runs and the rows are the same. \
+      The plan of EXPLAIN lists the same sentence whatever this setting is. Set to false to log nothing. Default is true""",
+      Boolean.class, true),
+
+  POSTGRESQL_TEMPORARY_FILE_LIMIT("arcadedb.postgresql.temporaryFileLimit", SCOPE.DATABASE, """
+      Maximum number of MiB that one statement of the postgresql query language writes to temporary files. A hash join whose \
+      smaller side does not fit its memory cap writes the rows of both sides, a GROUP BY whose groups do not fit writes the \
+      rows of the groups it does not keep, a correlated EXISTS or NOT EXISTS of WHERE with an equality between the two queries \
+      whose subquery does not fit writes the rows of both sides, a derived table or a WITH query that does not fit writes its \
+      rows, a set operation writes the rows it cannot keep, and so does a DISTINCT, a DISTINCT ON, an ORDER BY, or a window function, \
+      to files in the directory of the database, which are removed when the statement ends. The answer of a query that does not fit is \
+      written to a file too, which is removed when its last row is read or the result is closed. Every byte written counts, \
+      also in a file that is removed before the statement ends. The groups of a correlated aggregate subquery that is computed \
+      once for all keys are written sorted to a file when they do not fit. All such subqueries of a statement may write half of \
+      what is left of the limit when the first one begins; over that, or with no file, the subquery runs once for each key instead. \
+      A statement over the limit answers SQLSTATE 53400. 0 writes no file, and such a statement then answers SQLSTATE 53200, but \
+      for the answer of a query and the DISTINCT, ORDER BY, and window functions of that query, which stay in memory; a \
+      database with data encryption, or in a directory that cannot be written, writes no file either. \
+      A negative value is no limit. Default is 10240""", Long.class, 10_240L),
+
+  POSTGRESQL_AUTOCOMMIT_RETRIES("arcadedb.postgresql.autocommitRetries", SCOPE.DATABASE, """
+      Maximum number of times the PostgreSQL protocol runs an INSERT, UPDATE, or DELETE of the postgresql query language again \
+      after a write conflict, when the statement is a transaction of its own (autocommit, and the only statement of its \
+      message). The wait before each run is that of arcadedb.txRetryDelayBase and arcadedb.txRetryDelay. A statement that \
+      conflicts every time answers SQLSTATE 40001, and statement_timeout bounds the runs together. Statements in a \
+      transaction block, a message of several statements, a database with a trigger, and a follower of a replicated database \
+      are not run again. 0 turns it off. Default is 50""", Integer.class, 50),
 
   // BOLT (Neo4j)
   BOLT_PORT("arcadedb.bolt.port", SCOPE.SERVER,

@@ -22,6 +22,8 @@ import com.arcadedb.database.TransactionContext;
 import com.arcadedb.exception.LockTimeoutException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.QuerySession;
+import com.arcadedb.query.postgresql.PostgreSQLQueryEngine;
+import com.arcadedb.query.postgresql.SessionState;
 import com.arcadedb.server.security.ServerSecurityUser;
 
 import java.util.Collections;
@@ -54,6 +56,8 @@ public class HttpSession implements QuerySession {
   // Set when a failed command rolled the transaction back (issue #9006): what the client wrote before is gone, so the session
   // refuses every request that would run in it, instead of running them in autocommit and letting /commit report success.
   private volatile     boolean             rolledBackByFailure;
+  // What the postgresql language keeps between the statements of the session, whichever thread serves the next request
+  private final        SessionState        languageState   = new SessionState();
   // The label the client gave the session at /begin (issue #9680): the statements run in it are listed with it, unless a
   // request carries a label of its own, and "terminate transaction" finds the session by it
   private volatile     String              tag;
@@ -89,6 +93,11 @@ public class HttpSession implements QuerySession {
     // Invalidate the session so later references to its id fail, then roll back its open transaction.
     manager.removeSession(id);
     cancel();
+  }
+
+  /** What the {@code postgresql} language keeps for the session. Used only under the session lock, see {@link #execute}. */
+  public SessionState getLanguageState() {
+    return languageState;
   }
 
   public String getTag() {
@@ -141,6 +150,7 @@ public class HttpSession implements QuerySession {
       rollbackOnRelease = false;
       return rollbackIfActive();
     } finally {
+      languageState.close();
       lock.unlock();
     }
   }
@@ -177,6 +187,7 @@ public class HttpSession implements QuerySession {
       rollbackIfActive();
       return true;
     } finally {
+      languageState.close();
       lock.unlock();
     }
   }
@@ -234,6 +245,7 @@ public class HttpSession implements QuerySession {
       } finally {
         // AFTER the rollback: until here the idle-database check still sees a session on the database (issue #12115)
         manager.unregister(this);
+        languageState.close();
       }
     } finally {
       lock.unlock();
@@ -261,7 +273,12 @@ public class HttpSession implements QuerySession {
   private boolean rollbackIfActive() {
     try {
       if (transaction != null && transaction.isActive()) {
+        // Whoever holds the lock carries the transaction, the idle sweep and an administrator's thread too: the work it owes
+        // whichever way it ends runs here (issue #12805)
+        transaction.transferToCurrentThread();
         transaction.rollback();
+        // the database does not see this rollback, so the postgresql language is told to take back its schema changes
+        PostgreSQLQueryEngine.afterRollback(transaction.getDatabase());
         return true;
       }
     } catch (Exception e) {
@@ -389,6 +406,9 @@ public class HttpSession implements QuerySession {
             rollbackOnRelease = false;
             rollbackIfActive();
           }
+          if (!manager.isSessionRegistered(id))
+            // the request ended the session
+            languageState.close();
         } finally {
           lock.unlock();
         }

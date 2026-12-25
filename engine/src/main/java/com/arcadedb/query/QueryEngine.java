@@ -215,6 +215,27 @@ public interface QueryEngine {
     return false;
   }
 
+  /**
+   * Asked on a replica server before a statement that changes the schema, sent inside a transaction that the client ends itself,
+   * goes to the leader, where it runs at once and outside that transaction (fork issue #316). A language whose users read it as a
+   * part of the transaction throws its refusal here. By default nothing is refused.
+   */
+  default void checkSchemaChangeOutsideClientTransaction(String query) {
+    // NO OPERATIONS
+  }
+
+  /**
+   * Asked on a replica server before the text of a statement goes to the leader, which runs it without the session settings of the
+   * replica.
+   *
+   * @return false when the statement has nothing to do here, so that the replica answers it: run by the leader it would do more
+   *
+   * @throws RuntimeException when a part of the statement is left to do and the text says more than that
+   */
+  default boolean forwardsToLeader(final String query) {
+    return true;
+  }
+
   default boolean isReusable() {
     return true;
   }

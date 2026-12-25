@@ -69,6 +69,15 @@ public interface HAReplicatedDatabase {
   }
 
   /**
+   * Waits until this node has applied what the leader had committed when this was called. Nothing to do on the leader.
+   *
+   * @throws RuntimeException when the node cannot catch up in time
+   */
+  default void catchUpWithLeader() {
+    // No-op by default; overridden by HA implementations
+  }
+
+  /**
    * Returns the last applied index of this node, or -1 if not available: the index of the last entry its state machine
    * applied, which leaves out the metadata entries the replication layer appends on its own (issue #11742). It is what a
    * response's read-your-writes bookmark is built from. Two cases answer an index that is not such an entry: before the state
