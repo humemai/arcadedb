@@ -38,8 +38,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * The scan of the one table of a query tests the terms of its {@code WHERE} that come before a subquery (fork issue #814). Table
- * {@code i} has 12,000 rows, which are read in parallel, and {@code b} has 100. Behind {@code random() >= 0} a term stays with the
- * thread of the statement, which gives the answer to compare with.
+ * {@code i} has 12,000 rows, which are read in parallel, and {@code b} has 100. A condition in an {@code OR} with
+ * {@code random() < 0} stays as a whole with the thread of the statement, which gives the answer to compare with.
  */
 class ScanFilterBesideSubqueryTest extends TestHelper {
   @Override
@@ -69,8 +69,12 @@ class ScanFilterBesideSubqueryTest extends TestHelper {
     return (TableSource) ((SelectPlan) new SelectPlanner(database, Parameters.NONE).planQuery(StatementParser.parse(sql))).source();
   }
 
+  private static String onOneThread(final String condition) {
+    return "((" + condition + ") OR random() < 0)";
+  }
+
   private void same(final String select, final String condition, final String rest) {
-    final List<String> expected = rows(select + "random() >= 0 AND " + condition + rest);
+    final List<String> expected = rows(select + onOneThread(condition) + rest);
     assertThat(rows(select + condition + rest)).as(condition).isNotEmpty().containsExactlyInAnyOrderElementsOf(expected);
     database.getConfiguration().setValue(GlobalConfiguration.QUERY_PARALLEL_SCAN, false);
     try {
@@ -137,12 +141,24 @@ class ScanFilterBesideSubqueryTest extends TestHelper {
     assertThat(rows(select + " LIMIT 5")).hasSize(5);
   }
 
+  @Test
+  void theReferenceIsNotTestedByTheScan() {
+    assertThat(scan("SELECT i.id FROM i WHERE " + onOneThread("i.id < 3000 AND EXISTS (SELECT * FROM b WHERE b.id = i.b)")).scanFilter()).isNull();
+  }
+
+  /** A term without a column is no reason for a scan that reads none to have a condition. */
+  @Test
+  void aConstantIsNotTestedByTheScan() {
+    assertThat(scan("SELECT (SELECT max(id) FROM b) FROM i WHERE 1 = 1").scanFilter()).isNull();
+    assertThat(rows("SELECT count(*), (SELECT max(id) FROM b) FROM i WHERE 1 = 1")).containsExactly("[12000, 99]");
+  }
+
   /** The query of a subquery reads the row around it, which no worker may do. */
   @Test
   void aQueryThatRunsForEachRow() {
     for (final String condition : new String[] { "i.n = o.id AND i.b < 50", "i.b < 50 AND i.n < o.id", "i.b < 50 AND i.n = o.id AND EXISTS (SELECT 1 FROM b x WHERE x.id = i.b)" })
       assertThat(rows("SELECT o.id, (SELECT count(*) FROM i WHERE " + condition + ") FROM b o WHERE o.id < 6 ORDER BY 1")).isEqualTo(
-          rows("SELECT o.id, (SELECT count(*) FROM i WHERE random() >= 0 AND " + condition + ") FROM b o WHERE o.id < 6 ORDER BY 1"));
+          rows("SELECT o.id, (SELECT count(*) FROM i WHERE " + onOneThread(condition) + ") FROM b o WHERE o.id < 6 ORDER BY 1"));
   }
 
   @Test

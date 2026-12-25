@@ -742,7 +742,8 @@ public class SelectPlanner {
     // A scan of one table reads only the columns that the compiled expressions read, and applies the WHERE clause to a row that holds
     // only its own columns, reading the rest for the records that pass (fork issue #85). The plan lines above are those of the
     // statement, whatever the scan does. Not for a join, a subquery (either way), a window function or a source that is not a scan.
-    // With a subquery the scan still tests the terms before it (fork issue #814).
+    // For the three others that read one table by a scan, the rows hold the columns that the statement names, and the scan tests the
+    // terms before the first one that has to stay on this thread (fork issue #814).
     Evaluable filter = where;
     if (joined == null && !readsAQueryAround() && windows == null && !scope.askedForSubquery() && source instanceof TableSource scan
         && scan.access() == TableSource.Access.SCAN) {
@@ -757,7 +758,7 @@ public class SelectPlanner {
       final ExpressionCompiler apart = new ExpressionCompiler(asked, parameters);
       final List<Expression> terms = whereTerms.terms();
       final ScanTerms split = ScanTerms.of(whereTerms.conditions(), i -> apart.compileFilter(terms.get(i), "WHERE"));
-      if (split.scanned() != null) {
+      if (split.scanned() != null && !split.scanned().isConstant()) {
         source = scan.withScanFilter(split.scanned(), asked.usedColumns());
         filter = split.rest();
       }
