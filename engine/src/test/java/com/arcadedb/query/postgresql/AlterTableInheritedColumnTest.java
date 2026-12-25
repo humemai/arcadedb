@@ -144,6 +144,7 @@ class AlterTableInheritedColumnTest extends TestHelper {
 
     assertThat(failure("ALTER TABLE c ALTER COLUMN k DROP NOT NULL"))
         .hasMessageContaining("cannot drop inherited constraint \"nn\" of relation \"c\"");
+    assertThat(notNullsOf("c")).containsExactly("nn");
   }
 
   @Test
@@ -155,6 +156,70 @@ class AlterTableInheritedColumnTest extends TestHelper {
     run("INSERT INTO c (x) VALUES (1)");
     assertThat(rows("SELECT k FROM c")).containsExactly("9");
     assertThat(parent()).isEqualTo(before);
+  }
+
+  @ParameterizedTest
+  @CsvSource(delimiter = ';', value = {
+      "DROP CONSTRAINT p_k_not_null; cannot drop inherited constraint \"p_k_not_null\" of relation \"c\"",
+      "DROP CONSTRAINT IF EXISTS p_k_not_null; cannot drop inherited constraint \"p_k_not_null\" of relation \"c\"",
+      "RENAME CONSTRAINT p_k_not_null TO other; cannot rename inherited constraint \"p_k_not_null\"" })
+  void anInheritedNotNullIsNeitherDroppedNorRenamedByItsName(final String action, final String message) {
+    link("k int NOT NULL", "w int");
+
+    final Throwable failure = failure("ALTER TABLE c " + action);
+    assertThat(failure).hasMessageContaining(message);
+    assertThat(PostgreSQLErrors.sqlState(failure)).isEqualTo("42P16");
+    assertThat(notNullsOf("c")).containsExactly("p_k_not_null");
+  }
+
+  /** The catalog shows the declaration of the table, which the engine enforces. */
+  @Test
+  void aColumnThatBothDeclareIsShownAsTheTableDeclaresIt() {
+    link("k int, x int", "w int, k int");
+
+    run("ALTER TABLE c ALTER COLUMN k SET NOT NULL, ALTER COLUMN k SET DEFAULT 9");
+
+    assertThat(rows("SELECT table_name, column_name, is_nullable, column_default FROM information_schema.columns"
+        + " WHERE column_name = 'k' ORDER BY 1")).containsExactly("c|k|NO|9", "p|k|YES|null");
+  }
+
+  @ParameterizedTest
+  @CsvSource(delimiter = ';', value = { "p; ALTER COLUMN k DROP NOT NULL", "p; DROP CONSTRAINT p_k_not_null" })
+  void aNotNullThatAKeyOfAChildNeedsIsNotDropped(final String table, final String action) {
+    link("k int NOT NULL", "w int");
+    run("ALTER TABLE c ADD PRIMARY KEY (k)");
+
+    final Throwable failure = failure("ALTER TABLE " + table + " " + action);
+    assertThat(failure).hasMessageContaining("column \"k\" is in a primary key");
+    assertThat(PostgreSQLErrors.sqlState(failure)).isEqualTo("42P16");
+    assertThat(PostgreSQLErrors.sqlState(failure("INSERT INTO c (w) VALUES (1)"))).isEqualTo("23502");
+  }
+
+  /** The default that the parent has already, or none to drop, is no change. */
+  @ParameterizedTest
+  @CsvSource(delimiter = ';', value = { "k int DEFAULT 5; ALTER COLUMN k SET DEFAULT 5",
+      "k text DEFAULT 'a'; ALTER COLUMN k SET DEFAULT 'a'", "k int; ALTER COLUMN k SET DEFAULT NULL" })
+  void aDefaultThatTheParentHasIsNoChange(final String parentColumn, final String action) {
+    link(parentColumn + ", x int", "w int");
+    final String before = parent();
+
+    run("ALTER TABLE c " + action);
+    assertThat(parent()).isEqualTo(before);
+  }
+
+  @Test
+  void theOnlyOwnColumnOfATableThatInheritsIsDropped() {
+    link("k int", "w int");
+    run("INSERT INTO c (k, w) VALUES (1, 2)");
+
+    run("ALTER TABLE c DROP COLUMN w");
+
+    assertThat(rows("SELECT column_name FROM information_schema.columns WHERE table_name = 'c'")).containsExactly("k");
+    assertThat(rows("SELECT * FROM c")).containsExactly("1");
+  }
+
+  private List<String> notNullsOf(final String table) {
+    return rows("SELECT constraint_name FROM information_schema.table_constraints WHERE table_name = '" + table + "'");
   }
 
   private void link(final String parentColumns, final String childColumns) {

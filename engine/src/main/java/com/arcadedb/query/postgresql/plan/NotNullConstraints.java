@@ -62,8 +62,10 @@ public final class NotNullConstraints {
         continue;
       final String property = column.property();
       final boolean own = property == null || type == null || type.existsProperty(property);
-      final String declaring = own ? table.name() : declaringTable(type, property);
-      final String given = own && type != null ? givenName(type, column.name()) : null;
+      // an inherited column has the constraint of the table that declares it, under the name that table gave it
+      final DocumentType declared = own ? type : declaringType(type, property);
+      final String declaring = own ? table.name() : declared.getName();
+      final String given = declared != null ? givenName(declared, column.name()) : null;
       out.add(new NotNull(given != null ? given : declaring + "_" + column.name() + "_not_null", column.name(), declaring, own,
           own ? 0 : inheritedCount(type, property)));
     }
@@ -95,13 +97,13 @@ public final class NotNullConstraints {
   }
 
   /** The nearest type, depth first, that declares the property; the type itself when none does. */
-  private static String declaringTable(final DocumentType type, final String property) {
+  private static DocumentType declaringType(final DocumentType type, final String property) {
     for (final DocumentType parent : type.getSuperTypes()) {
       if (parent.existsProperty(property))
-        return parent.getName();
+        return parent;
       if (parent.getPolymorphicPropertyIfExists(property) != null)
-        return declaringTable(parent, property);
+        return declaringType(parent, property);
     }
-    return type.getName();
+    return type;
   }
 }

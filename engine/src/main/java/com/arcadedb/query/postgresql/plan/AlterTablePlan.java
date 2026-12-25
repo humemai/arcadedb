@@ -299,17 +299,18 @@ public final class AlterTablePlan {
         final State column = column(table, set.column(), added, changed);
         if (column.identity != null)
           throw identityColumn(table, set.column());
-        if (!added.containsKey(column.property) && onlyInherited(type, column.property)) {
-          // nothing to drop: the super type has no default
-          if ((set.value() == null || set.value() instanceof Expression.NullLiteral)
-              && !type.getPolymorphicPropertyIfExists(column.property).hasDefaultFillingInAValue())
-            break;
-          throw changesSuperType("ALTER COLUMN SET or DROP DEFAULT of");
-        }
-        final CreateTablePlan.Spec spec = new CreateTablePlan.Spec(column.property, statement.position(), column.mapped);
+        final boolean inherited = !added.containsKey(column.property) && onlyInherited(type, column.property);
+        // an inherited column is read as the table that declares it has it: what only its definition holds, such as text, is there
+        final CreateTablePlan.Spec spec = new CreateTablePlan.Spec(column.property, statement.position(), !inherited ? column.mapped
+            : column(current(declaring(type, column.property).getName()), set.column(), added, new LinkedHashMap<>()).mapped);
         spec.literal = set.value() instanceof Expression.NullLiteral ? null : set.value();
         if (spec.literal != null && !readNextval(table, spec))
           declarations.readDefault(spec);
+        if (inherited) {
+          if (!inheritsAlready(type, spec))
+            throw changesSuperType("ALTER COLUMN SET or DROP DEFAULT of");
+          break;
+        }
         // for a column of this statement PostgreSQL fills the rows with the default of the definition, not with this one
         (added.containsKey(column.property) ? later : defaults).put(column.property, spec);
       }
@@ -321,8 +322,10 @@ public final class AlterTablePlan {
                 "column \"" + set.column().value() + "\" is in a primary key");
           if (column.identity != null)
             throw identityColumn(table, set.column());
-          if (!added.containsKey(column.property))
+          if (!added.containsKey(column.property)) {
             requireNoInheritedNotNull(table, column.property);
+            requireNoKeyBelow(type, column.property);
+          }
         }
         if (!added.containsKey(column.property) && onlyInherited(type, column.property)) {
           // the super type has what the statement asks for, so there is nothing to change. A column that may be null stays so
@@ -330,9 +333,8 @@ public final class AlterTablePlan {
             throw changesSuperType("ALTER COLUMN SET NOT NULL of");
           break;
         }
-        if (!set.notNull()) {
+        if (!set.notNull())
           forgetNotNullNames(typeName, column.property);
-        }
         column.notNull = set.notNull();
         final CreateTablePlan.Spec own = added.get(column.property);
         if (own == null)
@@ -1070,6 +1072,36 @@ public final class AlterTablePlan {
     return property.isMandatory() && property.isNotNull();
   }
 
+  /** Whether the inherited declaration has the default that the statement asks for, so that there is nothing to change. */
+  private static boolean inheritsAlready(final DocumentType type, final CreateTablePlan.Spec spec) {
+    final boolean filled = type.getPolymorphicPropertyIfExists(spec.name).hasDefaultFillingInAValue();
+    if (spec.literal == null)
+      return !filled;
+    final TableDefinition definition = TableDefinition.of(declaring(type, spec.name));
+    return filled && definition != null && spec.defaultText != null
+        && spec.defaultText.equals(definition.defaults().get(spec.name));
+  }
+
+  /** Whether {@code name} is the {@code NOT NULL} of a column that the table only inherits, as the catalog lists it. */
+  private static boolean isInheritedNotNull(final Table table, final String name) {
+    return NotNullConstraints.of(table).stream().anyMatch(each -> !each.local() && each.name().equals(name));
+  }
+
+  /**
+   * As PostgreSQL: {@code NOT NULL} is not dropped while the primary key of a table under it is over the column, which the engine
+   * keeps {@code NOT NULL} by the declaration that goes.
+   */
+  private static void requireNoKeyBelow(final DocumentType type, final String property) {
+    for (final DocumentType subType : type.getSubTypes()) {
+      if (subType.getPropertyIfExists(property) != null)
+        continue;
+      final TableDefinition definition = TableDefinition.of(subType);
+      if (definition != null && definition.primaryKey() != null && definition.primaryKey().columns().contains(property))
+        throw new PostgreSQLEvaluationException("42P16", "column \"" + property + "\" is in a primary key");
+      requireNoKeyBelow(subType, property);
+    }
+  }
+
   /** PostgreSQL changes the child table alone there, which the engine cannot (fork issue #883). */
   private PostgreSQLFeatureNotSupportedException changesSuperType(final String change) {
     return refused(change + " an inherited column, which would change the table it is inherited from,", statement.position(),
@@ -1125,7 +1157,8 @@ public final class AlterTablePlan {
     final TableDefinition definition = TableDefinition.of(type);
     // a statement that adds a column too (DROP COLUMN a, ADD COLUMN b) leaves the table one, as in PostgreSQL: the columns are
     // dropped first, and the new one is there before the statement ends
-    if (!(type instanceof EdgeType) && type.getPropertyNames().size() <= 1
+    // the inherited columns stay with the table (fork issue #884)
+    if (!(type instanceof EdgeType) && type.getPolymorphicPropertyNames().size() <= 1
         && statement.actions().stream().noneMatch(AlterTableStatement.AddColumn.class::isInstance))
       throw refused("DROP COLUMN of the only column of a table", statement.position(), "Write DROP TABLE " + table.name());
 
@@ -1521,10 +1554,14 @@ public final class AlterTablePlan {
         throw new PostgreSQLEvaluationException("42601",
             "column \"" + notNullColumn + "\" of relation \"" + table.name() + "\" is an identity column");
       requireNoInheritedNotNull(table, notNullColumn);
+      requireNoKeyBelow(type, notNullColumn);
       forgetNotNullNames(typeName, notNullColumn);
       setNotNull(typeName, notNullColumn, false);
       return;
     }
+    if (isInheritedNotNull(table, name))
+      throw new PostgreSQLEvaluationException("42P16",
+          "cannot drop inherited constraint \"" + name + "\" of relation \"" + table.name() + "\"");
     if (keptNotNullNames(type).contains(name))
       throw refused("DROP CONSTRAINT of " + name + ", the name of a NOT NULL that no column is recorded for,",
           statement.position(), "Name the column instead: ALTER TABLE " + table.name() + " ALTER COLUMN ... DROP NOT NULL");
@@ -1552,6 +1589,8 @@ public final class AlterTablePlan {
     final boolean foreign = foreignKeys(type).stream().anyMatch(key -> key.name().equals(from));
     final boolean check = checks(type).stream().anyMatch(each -> each.name().equals(from));
     final String notNullColumn = primary != null || unique || link || foreign || check ? null : notNullColumnOf(table, type, from);
+    if (notNullColumn == null && isInheritedNotNull(table, from))
+      throw new PostgreSQLEvaluationException("42P16", "cannot rename inherited constraint \"" + from + "\"");
     if (primary == null && !unique && !link && !foreign && !check && notNullColumn == null && !keptNotNullNames(type).contains(from))
       throw new PostgreSQLEvaluationException("42704",
           "constraint \"" + from + "\" for table \"" + table.name() + "\" does not exist");
