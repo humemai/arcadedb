@@ -223,6 +223,7 @@ class MissingObjectRefusalCensusTest {
       Map.entry("integration/importer/format/JsonlImporterFormat#loadEdge", DATA),
       Map.entry("query/postgresql/PostgreSQLReferenceException#undefinedColumn", SQLSTATE),
       Map.entry("query/postgresql/PostgreSQLUndefinedColumnException#<init>", SQLSTATE),
+      Map.entry("query/postgresql/PostgreSQLUndefinedDatabaseException#<init>", SQLSTATE),
       Map.entry("query/postgresql/PostgreSQLUndefinedSchemaException#<init>", SQLSTATE),
       Map.entry("query/postgresql/PostgreSQLUndefinedTableException#<init>", SQLSTATE),
       Map.entry("query/postgresql/plan/WritePlanner$Upsert#<init>", SQLSTATE),

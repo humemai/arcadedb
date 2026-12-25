@@ -53,10 +53,12 @@ class EmptySearchPathTest extends TestHelper {
     for (final String statement : List.of("DROP INDEX i", "DROP TYPE e", "ALTER TYPE e ADD VALUE 'x'"))
       check(wrong, statement, "42704");
     for (final String statement : List.of("DROP VIEW v", "DROP SEQUENCE s", "ALTER SEQUENCE s RESTART", "EXPLAIN SELECT a FROM t",
-        "DECLARE c CURSOR FOR SELECT a FROM t", "VACUUM t", "ANALYZE t", "DROP TABLE t, public.t"))
+        "DECLARE c CURSOR FOR SELECT a FROM t", "VACUUM t", "ANALYZE t", "DROP TABLE t, public.t", "COMMENT ON TABLE t IS 'x'",
+        "COMMENT ON COLUMN t.a IS 'x'", "COMMENT ON VIEW v IS 'x'", "COMMENT ON INDEX i IS 'x'"))
       check(wrong, statement, "42P01");
-    for (final String statement : List.of("PREPARE p AS SELECT a FROM public.t", "COMMENT ON TABLE public.t IS 'x'"))
-      check(wrong, statement, "0A000");
+    check(wrong, "PREPARE p AS SELECT a FROM public.t", "0A000");
+    for (final String statement : List.of("COMMENT ON TABLE public.t IS 'x'", "COMMENT ON COLUMN public.t.a IS 'x'", "COMMENT ON VIEW public.v IS 'x'"))
+      check(wrong, statement, "00000");
     // what IF EXISTS does not find is skipped
     for (final String statement : List.of("DROP TABLE IF EXISTS t", "DROP VIEW IF EXISTS v", "DROP SEQUENCE IF EXISTS s",
         "DROP TYPE IF EXISTS e", "DROP INDEX IF EXISTS i", "ALTER TABLE IF EXISTS t ADD COLUMN c int",

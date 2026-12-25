@@ -22,6 +22,7 @@ import com.arcadedb.query.postgresql.ast.AlterOwnerStatement;
 import com.arcadedb.query.postgresql.ast.AlterSequenceStatement;
 import com.arcadedb.query.postgresql.ast.AlterTableStatement;
 import com.arcadedb.query.postgresql.ast.AlterTypeStatement;
+import com.arcadedb.query.postgresql.ast.CommentStatement;
 import com.arcadedb.query.postgresql.ast.CreateIndexStatement;
 import com.arcadedb.query.postgresql.ast.CreateSequenceStatement;
 import com.arcadedb.query.postgresql.ast.CreateTableAsStatement;
@@ -199,6 +200,9 @@ final class UnqualifiedNames {
       if (alter.name().size() == 1)
         throw noObject("type", alter.name());
     }
+    // the last part of the name of a column is the column
+    case CommentStatement comment -> existing(comment.kind() == CommentStatement.Kind.COLUMN
+        ? comment.name().subList(0, comment.name().size() - 1) : comment.name());
     case DropStatement drop -> drop.names().forEach(name -> dropped(drop.kind(), name));
     case CreateTableStatement.Reference reference -> existing(reference.table());
     // the built-in types are of pg_catalog, an enum type is of the schema of the tables
