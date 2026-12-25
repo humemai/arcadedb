@@ -184,6 +184,9 @@ class SchemaPresentationReadableWalkCensusTest {
       Map.entry("query/postgresql/plan/AlterTablePlan#dropKey",
           "the foreign keys that need a key that DROP CONSTRAINT drops: DDL, where the key of a type that the caller cannot "
               + "read needs it too, as DropPlan#referring"),
+      Map.entry("query/postgresql/plan/AlterTablePlan#finish",
+          "the sequences that a column still owns when ALTER TABLE is final, so that they are not dropped: the owner may be a type "
+              + "that the caller cannot read, and nothing is answered"),
       Map.entry("query/postgresql/plan/AlterTablePlan#links",
           "the link tables whose end refers to a column that DROP COLUMN drops: DDL, where a type that the caller cannot read "
               + "refers to it too"),
@@ -205,6 +208,9 @@ class SchemaPresentationReadableWalkCensusTest {
               + "the refusal asks for the permission to change the schema first"),
       Map.entry("query/postgresql/plan/DropPlan#findIndex",
           "the type that holds the index a DROP INDEX or a DROP TABLE names: DDL, which resolves a name the caller gave"),
+      Map.entry("query/postgresql/plan/SequencePlan#disown",
+          "the column that owns a sequence until OWNED BY gives it to another one: DDL, which changes the owner whoever may read "
+              + "its type, and answers nothing of it"),
       Map.entry("query/postgresql/plan/TruncatePlan#execute",
           "the types whose foreign keys or link ends refer to a table that TRUNCATE empties: they are found whoever may read "
               + "them, the refusal names one only through ReadPermission#shown, and CASCADE reads and deletes its rows through "
