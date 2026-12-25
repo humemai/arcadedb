@@ -87,6 +87,22 @@ class KeyReadDuringCommitTest extends TestHelper {
     assertThat(duringTheCommitOf(REPLACE, "SELECT n FROM tally WHERE name = 'a'")).containsExactly(20);
   }
 
+  /** The values of a list are looked up one after the other, and all of them are read from one commit (fork issue #846). */
+  @Test
+  void aSelectByAListOfKeysDuringTheReplacementOfTheRowReadsTheNewOne() throws Exception {
+    for (int i = 0; i < 20; i++)
+      run("INSERT INTO tally (name, n) VALUES ('other" + i + "', 0)");
+    run("INSERT INTO tally (name, n) VALUES ('a', 10)");
+    final String select = "SELECT n FROM tally WHERE name IN ('z', 'a') ORDER BY n";
+    try (final ResultSet rows = database.query("postgresql", "EXPLAIN " + select)) {
+      final StringBuilder plan = new StringBuilder();
+      while (rows.hasNext())
+        plan.append(rows.next().toJSON());
+      assertThat(plan.toString()).contains("FETCH FROM INDEX tally[name]").contains("for 2 keys");
+    }
+    assertThat(duringTheCommitOf(REPLACE, select)).containsExactly(0, 20);
+  }
+
   @Test
   void anUpdateByKeyDuringTheReplacementOfTheRowChangesTheNewOne() throws Exception {
     run("INSERT INTO tally (name, n) VALUES ('a', 10)");

@@ -1,0 +1,330 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.query.postgresql.plan;
+
+import com.arcadedb.TestHelper;
+import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
+import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.ResultSet;
+import org.junit.jupiter.api.Test;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/**
+ * A condition that names several values of an indexed column reads the records of those values only (fork issue #846). Each answer is
+ * that of the same statement on a table without an index, and the records it read are counted.
+ */
+class InListByIndexTest extends TestHelper {
+  private static final int ROWS = 2_000;
+
+  @Override
+  protected void beginTest() {
+    for (final String table : List.of("p", "plain")) {
+      run("CREATE TABLE " + table + " (id integer, big bigint, small smallint, name text, code varchar(10), grp integer, sub integer, d date, u uuid, x integer)");
+      if (table.equals("p")) {
+        run("ALTER TABLE p ADD PRIMARY KEY (id)");
+        for (final String columns : List.of("big", "small", "name", "code", "grp, sub", "d", "u"))
+          run("CREATE INDEX ON p (" + columns + ")");
+      }
+      run("INSERT INTO " + table + " SELECT g, g * 10::bigint, (g % 400)::smallint, 'n' || g, 'c' || g % 500, g % 100, g % 7, DATE '2020-01-01' + g, "
+          + "lpad(g::text, 32, '0')::uuid, g FROM generate_series(0, " + (ROWS - 1) + ") g");
+      run("INSERT INTO " + table + " (id, x) VALUES (5000, -1)");
+    }
+  }
+
+  /** The condition gives the rows of the table without an index, and reads {@code records} records. */
+  private void reads(final int records, final String where, final Object... parameters) {
+    final String sql = "SELECT id, x FROM %s WHERE " + where;
+    final List<List<Object>> expected = rows(sql.replace("%s", "plain"), parameters);
+    final long before = recordsRead();
+    assertThat(rows(sql.replace("%s", "p"), parameters)).as(where).containsExactlyInAnyOrderElementsOf(expected);
+    assertThat(recordsRead() - before).as("records read by %s", where).isEqualTo(records);
+  }
+
+  /** As {@link #reads}, for a condition that reads the whole table. */
+  private void readsAll(final String where, final Object... parameters) {
+    reads(ROWS + 1, where, parameters);
+  }
+
+  @Test
+  void aListOfLiteralsReadsTheRowsItNames() {
+    reads(1, "id IN (5)");
+    reads(2, "id IN (5, 6)");
+    reads(2, "id IN (6, 5)");
+    reads(2, "id = ANY (ARRAY[5, 6])");
+    reads(2, "id = SOME ('{5,6}')");
+    reads(2, "id = 5 OR id = 6");
+    reads(3, "id = 5 OR 6 = id OR id IN (7, 5) OR id = ANY ('{7}')");
+    reads(2, "id IN (5, 6, 7000, -1)");
+    reads(2, "(id IN (5, 6)) AND x > 0");
+    reads(2, "id IN (5, 6) AND x = 6");
+    reads(2, "id IN (2 + 3, '6'::integer, abs(-5))");
+    reads(300, "id = ANY (ARRAY(SELECT 1))".replace("ARRAY(SELECT 1)", "'{" + IntStream.range(100, 400).mapToObj(String::valueOf).collect(Collectors.joining(",")) + "}'"));
+  }
+
+  @Test
+  void aListOfParametersReadsTheRowsItNames() {
+    reads(2, "id IN ($1, $2)", 5, 6);
+    reads(1, "id IN ($1, $2)", 5, null);
+    reads(1, "id IN ($1, $2)", 5, 5L);
+    reads(2, "id = ANY ($1)", List.of(5, 6));
+    reads(2, "id = ANY ($1)", (Object) new int[] { 5, 6 });
+    reads(2, "id = ANY ($1)", (Object) new Long[] { 5L, 6L, null });
+    reads(2, "id = ANY ($1::integer[])", "{5,6}");
+    reads(2, "id = $1 OR id = $2", 5, 6);
+    reads(2, "name = ANY ($1)", List.of("n5", "n6"));
+    reads(0, "id = ANY ($1)", Collections.emptyList());
+  }
+
+  @Test
+  void eachRowComesOnce() {
+    reads(1, "id IN (5, 5)");
+    reads(1, "id IN (5, 5::bigint, 5::smallint)");
+    reads(1, "id = 5 OR id = 5");
+    reads(2, "id IN (5, 6) OR id IN (6, 5)");
+    reads(2, "id IN (5, 6) AND id IN (5, 7)");
+    reads(1, "id IN (5, 6) AND id = 6");
+  }
+
+  @Test
+  void aNullOrAnEmptyListNamesNothing() {
+    reads(1, "id IN (5, NULL)");
+    reads(0, "id IN (NULL)");
+    reads(0, "id IN (NULL, NULL)");
+    reads(1, "id = 5 OR id = NULL");
+    reads(0, "id = ANY ('{}')");
+    reads(0, "id = ANY (NULL::integer[])");
+    reads(1, "id = ANY ('{5,NULL}')");
+    reads(0, "big IN (100000, NULL)");
+  }
+
+  /** What is no list of values that an index has is read as before, from the whole table. */
+  @Test
+  void otherConditionsReadTheTable() {
+    readsAll("id = 5.0");
+    readsAll("id IN (5, 6.0)");
+    readsAll("id = ANY (ARRAY[5.0, 6.0])");
+    readsAll("id NOT IN (5, 6)");
+    readsAll("id NOT IN (5, NULL)");
+    readsAll("id <> ALL (ARRAY[5, 6])");
+    readsAll("id = ALL (ARRAY[5, 6])");
+    readsAll("NOT (id IN (5, 6))");
+    readsAll("coalesce(id IN (5, 6), false)");
+    readsAll("id = 5 OR x = 6");
+    readsAll("id = 5 OR name = 'n6'");
+    readsAll("id IN (5, x)");
+    readsAll("id IN (5, 6) OR id > 1990");
+    readsAll("x IN (5, 6)");
+  }
+
+  @Test
+  void theTypesOfTheKeys() {
+    reads(2, "big IN (50, 60, 65)");
+    reads(5, "small IN (5, 100000)");
+    reads(10, "small IN (5, 6)");
+    reads(2, "name IN ('n5', 'n6', 'N7', '')");
+    reads(2, "name IN ('n5'::varchar, 'n6'::text)");
+    reads(2, "name = 'n5' OR name = 'n6'");
+    reads(8, "code IN ('c5', 'c6')");
+    reads(8, "code = ANY (ARRAY['c5', 'c6'])");
+    reads(8, "code = ANY ('{c5,c6}')");
+    // an equality of these types is no lookup either
+    readsAll("d = '2020-01-06'");
+    readsAll("d IN ('2020-01-06', DATE '2020-01-07')");
+    readsAll("u = '00000000-0000-0000-0000-000000000005'");
+    readsAll("u IN ('00000000-0000-0000-0000-000000000005', '00000000-0000-0000-0000-000000000006')");
+  }
+
+  @Test
+  void aListInAnIndexOfSeveralColumns() {
+    // 20 rows of each grp, of which 2 or 3 have a given sub
+    reads(6, "grp IN (3, 4) AND sub = 5");
+    reads(6, "sub = 5 AND grp IN (3, 4)");
+    reads(6, "grp = 3 AND sub IN (4, 5)");
+    reads(12, "grp IN (3, 4) AND sub IN (4, 5)");
+    reads(40, "grp IN (3, 4)");
+    reads(20, "grp = 3 AND x IN (4, 303)");
+    reads(0, "grp IN (3, 4) AND sub = NULL::integer");
+    readsAll("sub IN (4, 5)");
+  }
+
+  /** The lookup that finds the fewest rows is taken, and none for a large part of the table. */
+  @Test
+  void theSmallestLookupIsTaken() {
+    reads(2, "grp IN (3, 4) AND id IN (3, 4)");
+    reads(1, "grp IN (3, 4) AND id = 3");
+    reads(4, "code = 'c5' AND grp IN (3, 5)");
+    reads(2, "code = 'c5' AND id IN (5, 505)");
+    reads(5, "d >= '2020-01-01' AND d < '2020-01-06' AND grp IN (3, 4)");
+    reads(2, "d >= '2020-01-01' AND d < '2020-02-06' AND id IN (3, 4)");
+    readsAll("id < 1000 AND id = ANY ($1)", IntStream.range(0, 1000).boxed().toList());
+    readsAll("grp IN (" + IntStream.range(0, 30).mapToObj(String::valueOf).collect(Collectors.joining(", ")) + ")");
+  }
+
+  /** Rows are counted in the index up to some thousand, and estimated by a sample of the table beyond. */
+  @Test
+  void aListOfManyRowsOfALargeTable() {
+    run("CREATE TABLE large (id integer PRIMARY KEY, kind integer)");
+    run("INSERT INTO large SELECT g, g % 16 FROM generate_series(0, 119999) g");
+    run("CREATE INDEX ON large (kind)");
+    long before = recordsRead();
+    assertThat(rows("SELECT count(*) FROM large WHERE kind IN (3, 4)")).containsExactly(List.of(15_000L));
+    assertThat(recordsRead() - before).isEqualTo(15_000);
+    // 22,500 rows, and those of the pages of the sample
+    before = recordsRead();
+    assertThat(rows("SELECT count(*) FROM large WHERE kind IN (3, 4, 5)")).containsExactly(List.of(22_500L));
+    assertThat(recordsRead() - before).isLessThan(100_000);
+    before = recordsRead();
+    assertThat(rows("SELECT count(*) FROM large WHERE kind IN (1, 2, 3, 4, 5, 6, 7, 8)")).containsExactly(List.of(60_000L));
+    assertThat(recordsRead() - before).isGreaterThanOrEqualTo(120_000);
+    // a join that reads the table by its own key goes on doing so
+    final String join = "SELECT l.id FROM p JOIN large l ON l.id = p.x WHERE p.id = 20 AND l.kind IN (3, 4)";
+    assertThat(rows(join)).containsExactly(List.of(20));
+    assertThat(plan(join)).contains("INDEX NESTED LOOP").contains("probe l by id");
+  }
+
+  @Test
+  void theRowsAreInTheOrderThatIsAskedFor() {
+    assertThat(rows("SELECT id FROM p WHERE id IN (7, 5, 6) ORDER BY id")).containsExactly(List.of(5), List.of(6), List.of(7));
+    assertThat(rows("SELECT id FROM p WHERE id IN (7, 5, 6) ORDER BY id DESC LIMIT 2")).containsExactly(List.of(7), List.of(6));
+    assertThat(rows("SELECT name FROM p WHERE name IN ('n7', 'n10') ORDER BY name")).containsExactly(List.of("n10"), List.of("n7"));
+  }
+
+  @Test
+  void aCorrelatedSubqueryLooksUpTheValuesOfTheOuterRow() {
+    final String sql = "SELECT o.id, (SELECT sum(i.x) FROM %1$s i WHERE i.id IN (o.id + 1, o.x, 9)), "
+        + "(SELECT count(*) FROM %1$s i WHERE i.id = o.id OR i.id = o.small) FROM %1$s o WHERE o.id IN (5, 6, 5000) ORDER BY 1";
+    final long before = recordsRead();
+    final List<List<Object>> rows = rows(sql.formatted("p"));
+    assertThat(recordsRead() - before).isLessThan(20);
+    assertThat(rows).isEqualTo(rows(sql.formatted("plain"))).hasSize(3);
+  }
+
+  @Test
+  void aJoinReadsTheRowsOfAList() {
+    final String sql = "SELECT a.id, b.id FROM %1$s a JOIN %1$s b ON a.x = b.x WHERE a.id IN (5, 6) AND b.name IN ('n6', 'n7')";
+    final long before = recordsRead();
+    assertThat(rows(sql.formatted("p"))).containsExactly(List.of(6, 6));
+    assertThat(recordsRead() - before).isEqualTo(4);
+  }
+
+  @Test
+  void updateAndDeleteReadTheRowsTheyChange() {
+    for (final String sql : List.of("UPDATE %s SET id = id + 1000000, x = 0 WHERE id IN (5, 6, 6) RETURNING x",
+        "UPDATE %s SET grp = 4 WHERE grp IN (3, 4) AND sub = 5 RETURNING id", "DELETE FROM %s WHERE id = 7 OR id = 8 RETURNING id")) {
+      final long before = recordsRead();
+      final List<List<Object>> changed = rows(sql.formatted("p"));
+      assertThat(recordsRead() - before).as(sql).isLessThan(30);
+      assertThat(changed).as(sql).isNotEmpty().isEqualTo(rows(sql.formatted("plain")));
+    }
+    assertThat(rows("SELECT id, x, grp FROM p ORDER BY id")).isEqualTo(rows("SELECT id, x, grp FROM plain ORDER BY id"));
+  }
+
+  @Test
+  void theChangesOfTheOpenTransactionAreSeen() {
+    database.begin();
+    try {
+      for (final String table : List.of("p", "plain")) {
+        rows("INSERT INTO " + table + " (id, grp, x) VALUES (6000, 3, 1)");
+        rows("DELETE FROM " + table + " WHERE id = 5");
+        rows("UPDATE " + table + " SET id = 6001 WHERE id = 6");
+        rows("UPDATE " + table + " SET x = -7 WHERE id = 7");
+      }
+      final String sql = "SELECT id, x FROM %s WHERE id IN (5, 6, 7, 6000, 6001) ORDER BY id";
+      assertThat(rows(sql.formatted("p"))).isEqualTo(rows(sql.formatted("plain"))).hasSize(3);
+      assertThat(rows("SELECT id FROM p WHERE grp IN (3, 4) ORDER BY id")).isEqualTo(rows("SELECT id FROM plain WHERE grp IN (3, 4) ORDER BY id"));
+    } finally {
+      database.rollback();
+    }
+  }
+
+  @Test
+  void aPartialIndexIsReadAsForAnEquality() {
+    run("CREATE INDEX ON p (x) WHERE x > 100");
+    reads(1, "x = 5");
+    reads(2, "x IN (5, 500)");
+  }
+
+  /** The other conditions are tested on the rows that are read, as with an equality; a mistake in the list is the error it was. */
+  @Test
+  void theErrorsOfTheConditions() {
+    reads(2, "10 / (id - 100) = 0 AND id IN (5, 6)");
+    fails("22012", "id IN (5, 6) AND 10 / (x - 6) = 0");
+    fails("22012", "id IN (5, 1 / 0)");
+    fails("22012", "id IN (5, 6) AND 1 / 0 = 1");
+    fails("22P02", "id IN (5, 'a')");
+    fails("22P02", "id = ANY ('{5,a}')");
+    fails("42883", "id IN (5, true)");
+    fails("42809", "id = ANY (5)");
+    reads(0, "false AND id IN (5, 6)");
+    reads(0, "false AND grp = 1 / 0 AND sub IN (5, 6)");
+  }
+
+  @Test
+  void aTableWithSubtypesIsReadWholeUnlessItIsReadAlone() {
+    database.getSchema().createVertexType("under").addSuperType("p");
+    run("INSERT INTO under (id, x) VALUES (8000, 5)");
+    assertThat(rows("SELECT x FROM p WHERE id IN (5, 8000) ORDER BY id")).containsExactly(List.of(5), List.of(5));
+    final long before = recordsRead();
+    assertThat(rows("SELECT x FROM ONLY p WHERE id IN (5, 6) ORDER BY id")).containsExactly(List.of(5), List.of(6));
+    assertThat(recordsRead() - before).isEqualTo(2);
+  }
+
+  @Test
+  void thePlanNamesTheIndex() {
+    assertThat(plan("SELECT x FROM p WHERE id IN (5, 6)")).contains("FETCH FROM INDEX p[id] (id = key) for 2 keys");
+    assertThat(plan("SELECT x FROM p WHERE id IN (5)")).contains("FETCH FROM INDEX p[id] (id = key)").doesNotContain("keys");
+  }
+
+  private void fails(final String state, final String where) {
+    for (final String table : List.of("p", "plain"))
+      assertThatThrownBy(() -> rows("SELECT id FROM " + table + " WHERE " + where)).as(where)
+          .isInstanceOfSatisfying(PostgreSQLEvaluationException.class, e -> assertThat(e.getSqlState()).isEqualTo(state));
+  }
+
+  private long recordsRead() {
+    return (Long) database.getStats().get("readRecord");
+  }
+
+  private void run(final String sql) {
+    database.command("postgresql", sql).close();
+  }
+
+  private String plan(final String sql) {
+    return rows("EXPLAIN " + sql).toString();
+  }
+
+  private List<List<Object>> rows(final String sql, final Object... parameters) {
+    final List<List<Object>> rows = new ArrayList<>();
+    try (final ResultSet resultSet = database.command("postgresql", sql, parameters)) {
+      while (resultSet.hasNext()) {
+        final Result row = resultSet.next();
+        rows.add(row.getPropertyNames().stream().map(name -> (Object) row.getProperty(name)).toList());
+      }
+    }
+    return rows;
+  }
+}

@@ -2610,6 +2610,25 @@ public final class ExpressionCompiler {
     }, operand, array);
   }
 
+  /**
+   * The elements of the array of {@code column = ANY (array)} as constants, for a lookup of them in an index; none for the array
+   * {@code NULL}. {@code null} when the array is not known before the query runs, or nothing says the type of its elements.
+   */
+  public List<Evaluable> constantElements(final Expression array, final PgType column) {
+    final Evaluable compiled = compile(array);
+    final boolean typed = compiled.type() == PgType.ARRAY;
+    if (!compiled.isConstant())
+      return null;
+    final PgType written = typed ? ValueInput.elementType(compiled.typeName()) : null;
+    if (written == null && !(compiled instanceof Evaluable.Constant))
+      return null;
+    // as in quantified: a literal, a parameter with no type, and an empty array that nothing types have the type of the column
+    final PgType element = written != null ? written : textual(column);
+    final Object value = compiled.eval(NO_ROW);
+    final List<Object> items = elements(typed ? value : ValueInput.toArray(value, element), element);
+    return items == null ? List.of() : items.stream().<Evaluable>map(item -> new Evaluable.Constant(element, item)).toList();
+  }
+
   /** A literal, a {@code NULL} or a parameter of no declared type as an array of {@code element}. */
   private static Evaluable arrayOfUntyped(final Evaluable expression, final PgType element) {
     if (!(expression instanceof Evaluable.Constant constant))
