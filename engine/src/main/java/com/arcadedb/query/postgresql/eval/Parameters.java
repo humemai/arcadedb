@@ -42,7 +42,10 @@ public final class Parameters {
   private final Map<Integer, PgType> fromContext;
   /** Described statements only, by number: the type of a parameter that is all of an output or sort expression. */
   private final Map<Integer, PgType> fromOutput;
-  /** Described statements only, by number: the name of the array type of a parameter that a context typed as an array. */
+  /**
+   * Described statements only, by number: the name of the type of a parameter whose {@link PgType} does not say it, the array type
+   * of an array, or {@code regclass} and {@code regtype} of a {@code text}.
+   */
   private final Map<Integer, String> arrayNames;
   /** Described statements only: the name of the array type that each parameter was declared with, {@code null} for none. */
   private List<String>               declaredArrayNames = List.of();
@@ -68,6 +71,12 @@ public final class Parameters {
       infer(PgType.ARRAY);
       if (owner.fromContext.get(index) == PgType.ARRAY)
         owner.arrayNames.putIfAbsent(index, typeName);
+    }
+
+    /** A context converts the parameter to {@code regclass} or {@code regtype}, which are {@code text} to every operator. */
+    void inferObject(final String typeName) {
+      if (owner.fromContext.putIfAbsent(index, PgType.TEXT) == null)
+        owner.arrayNames.put(index, typeName);
     }
 
     /** The parameter is a whole output expression, which takes {@code type} unless a context decides otherwise. */
@@ -162,7 +171,8 @@ public final class Parameters {
     final PgType type = describedType(index);
     if (type == PgType.UNKNOWN)
       return new Evaluable.Constant(type, null, new Untyped(this, index));
-    final String arrayName = type == PgType.ARRAY && index <= declaredArrayNames.size() ? declaredArrayNames.get(index - 1) : null;
+    final boolean named = type == PgType.ARRAY || type == PgType.TEXT;
+    final String arrayName = named && index <= declaredArrayNames.size() ? declaredArrayNames.get(index - 1) : null;
     return new Evaluable.Constant(type, null, null, arrayName);
   }
 
@@ -190,7 +200,8 @@ public final class Parameters {
     final List<PgType> types = describedTypes();
     final List<String> names = new ArrayList<>(types.size());
     for (int i = 0; i < types.size(); i++)
-      names.add(types.get(i) == PgType.ARRAY ? arrayNames.getOrDefault(i + 1, PgType.ARRAY.typeName()) : types.get(i).typeName());
+      names.add(types.get(i) == PgType.ARRAY || types.get(i) == PgType.TEXT ? arrayNames.getOrDefault(i + 1, types.get(i).typeName())
+          : types.get(i).typeName());
     return names;
   }
 

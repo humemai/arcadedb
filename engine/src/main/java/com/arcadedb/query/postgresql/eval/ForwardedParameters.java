@@ -109,6 +109,9 @@ public final class ForwardedParameters {
       case Jsonb.Scalar scalar -> tagged("jsonb", Jsonb.write(scalar));
       case UnknownText unknown -> tagged("unknown", unknown.text());
       case VarcharText varchar -> tagged("varchar", varchar.text());
+      // as a plain string, which a server of an older version reads too. The leader loses the type: it reports text, and a cast
+      // refuses the "-" or the number of no object that it keeps on this server (fork issue #842)
+      case ObjectText object -> tagged("string", object.name());
       case JsonbText jsonb -> tagged("jsonbText", jsonb.text());
       // a parameter declared json, whose text a json column keeps as written (fork issue #388)
       case Json.Value json -> tagged("json", json.text());
