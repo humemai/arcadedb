@@ -30,6 +30,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.List;
 import java.util.Locale;
+import java.util.stream.IntStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
@@ -136,12 +137,18 @@ class ReadPermissionNamesTest {
         "CREATE INDEX ON town (num) UNIQUE", "CREATE EDGE TYPE lives LIGHTWEIGHT", "ALTER TYPE lives CUSTOM source_table = 'SecretPeople'",
         "ALTER TYPE lives CUSTOM target_table = 'town'"))
       database.command("sql", command).close();
+    run("INSERT INTO town (num) SELECT g FROM generate_series(100, 1599) g");
     database.transaction(() -> database.newVertex("SecretPeople").save().newEdge("lives", database.newVertex("town").set("num", 5).save()));
     bind();
 
     final SoftAssertions softly = new SoftAssertions();
     for (final String from : List.of("town c, lives e", "lives e, town c", "town c, lives e, own o", "lives e, own o, town c"))
       softly.assertThat(answer("SELECT count(*) FROM " + from + " WHERE e.target_id = c.rid AND c.num = 5")).as(from)
+          .isEqualTo("not refused");
+    // a list of many keys is not joined by a scan of the edges, which reads them
+    final String list = String.join(", ", IntStream.range(0, 1000).mapToObj(String::valueOf).toList());
+    for (final String from : List.of("town c, lives e", "lives e, town c"))
+      softly.assertThat(answer("SELECT count(*) FROM " + from + " WHERE e.target_id = c.rid AND c.num IN (" + list + ")")).as(from)
           .isEqualTo("not refused");
     // a scan of the edges does read them
     softly.assertThat(answer("SELECT count(*) FROM lives e JOIN town c ON e.target_id = c.rid")).startsWith("SecurityException");

@@ -28,8 +28,8 @@ import java.util.stream.IntStream;
  * The order in which the inputs of a run of {@code INNER} joins are joined (fork issue #682). The inputs are the tables (and the
  * other things that are no part of the run: an outer join as a whole, a derived table), and the order is chosen greedily:
  * <ol>
- * <li>when a walk can start at an input that a key names, the start is that input, one that an index lookup reads, or the smallest of
- * the others, whichever is expected to cost the least by the records read (fork issue #834). The inputs that the walk reaches come next, as only a walk without a gap
+ * <li>when a walk can start at an input that a key names, the start is that input, one that an index lookup reads, or for a long
+ * list of keys the smallest of the others, whichever is expected to cost the least by the records read (fork issue #834). The inputs that the walk reaches come next, as only a walk without a gap
  * reads the edges of the named vertex alone and not a whole table;</li>
  * <li>else the start is the input with the fewest estimated rows among those that a condition links to another input (a greedy choice of the start by the sum of the estimates was tried and gave a worse Q8, as the estimates are too crude to compare two orders);</li>
  * <li>an input whose conditions are an index lookup that finds few rows (the number is counted, not estimated) starts instead when
@@ -55,9 +55,6 @@ final class JoinOrder {
    * own place, and a scan reads them page by page. It is a guess of the size of both, no measurement.
    */
   private static final long WALKED_EDGE = 10;
-
-  /** A walk that costs no more than this is taken before any scan: tables so small that a scan would cost less are not worth the choice. */
-  private static final long SMALL_WALK = 1_000;
 
   /**
    * One input of the run.
@@ -102,6 +99,11 @@ final class JoinOrder {
       return false;
     }
 
+    /** Whether a scan of the edges can be better than the walk that starts at the input. */
+    default boolean mayScanInstead(final int input) {
+      return false;
+    }
+
     /** Whether the input is the next step of a walk that has come to {@code joined}: the edges of a vertex, or the end of an edge. */
     default boolean walks(final int input, final Set<String> joined) {
       return false;
@@ -127,7 +129,7 @@ final class JoinOrder {
             least = other;
         }
       // the plan walks from a start that a key names, so the order without a walk starts at another input
-      final int other = least.cost() <= SMALL_WALK ? -1 : smallest(inputs, links, i -> !keys.startsWalk(i));
+      final int other = keys.mayScanInstead(least.order()[0]) ? smallest(inputs, links, i -> !keys.startsWalk(i)) : -1;
       final Candidate scan = other < 0 ? least : from(other, inputs, links, keys);
       return (scan.cost() < least.cost() ? scan : least).order();
     }

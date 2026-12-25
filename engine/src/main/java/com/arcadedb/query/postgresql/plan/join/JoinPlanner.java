@@ -266,6 +266,9 @@ public final class JoinPlanner {
   /** The most entries of an index that the planner counts for an estimate: a lookup that finds more is no small start of a join. */
   private static final int MAX_COUNTED_ROWS = 256;
 
+  /** The most keys of a list from which edges are always walked. How many edges a longer one has is compared with a scan of them. */
+  private static final int SHORT_LIST = 100;
+
   /** The rows from which on a table is worth a sample, which reads about 2,000 of them. */
   static final long SAMPLED_FROM = 50_000;
 
@@ -981,6 +984,13 @@ public final class JoinPlanner {
       @Override
       public boolean startsWalk(final int input) {
         return starts.get(input);
+      }
+
+      @Override
+      public boolean mayScanInstead(final int input) {
+        // a scan of lightweight edges is itself a walk, from all vertices
+        return starts.get(input) && reaches.get(input).named() > SHORT_LIST && inputs.stream().noneMatch(other -> other instanceof Leaf leaf
+            && leaf.table != null && leaf.table.table().edgeScan() == Table.EdgeScan.VERTEX_WALK);
       }
 
       @Override

@@ -39,6 +39,10 @@ class WalkOrderTest extends TestHelper {
   private static final String JOINED = " WHERE e.source_id = v.rid AND c.rid = e.target_id AND ";
 
   private void graph(final String storage) {
+    graph(storage, 50);
+  }
+
+  private void graph(final String storage, final int cities) {
     for (final String command : new String[] { "CREATE VERTEX TYPE people", "CREATE PROPERTY people.num INTEGER",
         "CREATE INDEX ON people (num) UNIQUE", "CREATE VERTEX TYPE cities", "CREATE PROPERTY cities.num INTEGER",
         "CREATE INDEX ON cities (num) UNIQUE", "CREATE EDGE TYPE knows" + storage, "ALTER TYPE knows CUSTOM source_table = 'people'",
@@ -47,9 +51,9 @@ class WalkOrderTest extends TestHelper {
       database.command("sql", command);
     database.transaction(() -> {
       rows("INSERT INTO people (num) SELECT g FROM generate_series(0, 1999) g");
-      rows("INSERT INTO cities (num) SELECT g FROM generate_series(0, 49) g");
-      rows("INSERT INTO knows (source_id, target_id) SELECT v.rid, c.rid FROM people v JOIN cities c ON c.num = v.num % 50");
-      rows("INSERT INTO near (source_id, target_id) SELECT a.rid, b.rid FROM cities a JOIN cities b ON b.num = (a.num + 1) % 50");
+      rows("INSERT INTO cities (num) SELECT g FROM generate_series(0, " + (cities - 1) + ") g");
+      rows("INSERT INTO knows (source_id, target_id) SELECT v.rid, c.rid FROM people v JOIN cities c ON c.num = v.num % " + cities);
+      rows("INSERT INTO near (source_id, target_id) SELECT a.rid, b.rid FROM cities a JOIN cities b ON b.num = (a.num + 1) % " + cities);
     });
     database.command("postgresql", "CREATE TABLE q (id integer)");
     database.command("postgresql", "CREATE TABLE names (num integer, name text)");
@@ -144,6 +148,27 @@ class WalkOrderTest extends TestHelper {
     graph("");
     for (final String from : orders("people v", "knows e", "cities c"))
       assertReads("SELECT sum(v.num) FROM " + from + JOINED + "c.num = 5", "39200", 100);
+  }
+
+  /** A fifth of the people know the city: a scan of lightweight edges walks from all people, and is no cheaper than that. */
+  @Test
+  void aWalkOverManyLightweightEdgesIsNoScanOfThem() {
+    graph(" LIGHTWEIGHT", 5);
+    for (final String from : orders("people v", "knows e", "cities c"))
+      assertReads("SELECT count(*) FROM " + from + JOINED + "c.num = 3", "400", 1_300);
+  }
+
+  /** The three admins have three of the 2,003 edges, which the average over the admins alone does not say. */
+  @Test
+  void aNamedVertexOfASmallSubtypeStartsTheWalk() {
+    graph("");
+    database.command("sql", "CREATE VERTEX TYPE admins EXTENDS people");
+    database.transaction(() -> {
+      rows("INSERT INTO admins (num) SELECT g FROM generate_series(5000, 5002) g");
+      rows("INSERT INTO knows (source_id, target_id) SELECT v.rid, c.rid FROM admins v JOIN cities c ON c.num = v.num % 50");
+    });
+    for (final String from : orders("admins v", "knows e"))
+      assertReads("SELECT count(*) FROM " + from + " WHERE e.source_id = v.rid AND v.num = 5001", "1", 10);
   }
 
   /** With both ends named, the walk starts where it is expected to pass fewer edges. */
