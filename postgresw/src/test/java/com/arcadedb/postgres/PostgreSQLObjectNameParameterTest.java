@@ -52,6 +52,61 @@ class PostgreSQLObjectNameParameterTest extends PostgreSQLSideBySideTestBase {
     }
   }
 
+  /** Fork issue #927: a name that no type has fails a catalog query, as the cast of PostgreSQL does. */
+  @Test
+  void aRegtypeOfNoTypeFailsACatalogQuery() throws Exception {
+    try (final Connection arcade = arcade("")) {
+      execute(arcade, "CREATE TYPE mood AS ENUM ('sad')");
+      final String byType = "SELECT typname FROM pg_catalog.pg_type WHERE oid = ";
+      for (final String unknown : new String[] { "'nosuch'", "'public.nosuch'", "'nosuch[]'" })
+        assertThatThrownBy(() -> column(arcade, byType + unknown + "::regtype")).as(unknown).isInstanceOf(SQLException.class)
+            .hasFieldOrPropertyWithValue("SQLState", "42704");
+      assertThat(column(arcade, byType + "to_regtype('nosuch')")).isEmpty();
+      assertThat(column(arcade, byType + "'int4'::regtype")).containsExactly("int4");
+      assertThat(column(arcade, byType + "'mood'::regtype")).containsExactly("mood");
+      execute(arcade, "CREATE TABLE t (a int)");
+      execute(arcade, "CREATE VIEW v AS SELECT a FROM t");
+      assertThat(column(arcade, "SELECT relname FROM pg_catalog.pg_class WHERE reltype = 'v'::regtype")).containsExactly("v");
+      // types of PostgreSQL that this server has no rows for are no error
+      for (final String known : new String[] { "'point'", "'money[]'", "'bit varying(3)'", "'-'", "'mood[]'", "'t[]'", "'v[]'",
+          "'pg_class'", "'nchar varying'" })
+        assertThat(column(arcade, byType + known + "::regtype")).as(known).isEmpty();
+    }
+  }
+
+  /** An enum type and a view follow the search_path and the quoting of a name as a table does (fork issues #867 and #927). */
+  @Test
+  void aRegtypeOfAnEnumOrAViewFollowsThePathAndTheQuotes() throws Exception {
+    try (final Connection arcade = arcade("")) {
+      execute(arcade, "CREATE TYPE mood AS ENUM ('sad')");
+      execute(arcade, "CREATE TABLE t (a int)");
+      execute(arcade, "CREATE VIEW v AS SELECT a FROM t");
+      final String ofEnum = "SELECT typname FROM pg_catalog.pg_type WHERE oid = ";
+      final String ofView = "SELECT relname FROM pg_catalog.pg_class WHERE reltype = ";
+      assertThat(column(arcade, ofEnum + "'MOOD'::regtype")).containsExactly("mood");
+      assertThat(column(arcade, ofEnum + "'\"mood\"'::regtype")).containsExactly("mood");
+      assertThat(column(arcade, ofView + "'V'::regtype")).containsExactly("v");
+      for (final String other : new String[] { "'\"Mood\"'", "'\"V\"'", "'\"Mood\"[]'" })
+        assertUndefined(arcade, ofEnum + other + "::regtype");
+      // in quotes an SQL spelling names no type
+      assertUndefined(arcade, "SELECT '\"integer\"'::regtype");
+
+      execute(arcade, "SET search_path TO ''");
+      for (final String bare : new String[] { "'mood'", "'v'", "'mood[]'", "'\"mood\"'" })
+        assertUndefined(arcade, ofEnum + bare + "::regtype");
+      assertThat(column(arcade, ofEnum + "to_regtype('mood')")).isEmpty();
+      assertThat(column(arcade, ofView + "to_regtype('v')")).isEmpty();
+      assertThat(column(arcade, ofEnum + "'public.mood'::regtype")).containsExactly("mood");
+      assertThat(column(arcade, ofView + "'public.v'::regtype")).containsExactly("v");
+      assertThat(column(arcade, ofEnum + "'public.mood[]'::regtype")).isEmpty();
+    }
+  }
+
+  private static void assertUndefined(final Connection connection, final String sql) {
+    assertThatThrownBy(() -> column(connection, sql)).as(sql).isInstanceOf(SQLException.class)
+        .hasFieldOrPropertyWithValue("SQLState", "42704");
+  }
+
   private static void execute(final Connection connection, final String sql) throws SQLException {
     try (final Statement statement = connection.createStatement()) {
       statement.execute(sql);

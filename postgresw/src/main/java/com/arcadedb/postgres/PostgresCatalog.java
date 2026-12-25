@@ -4005,6 +4005,22 @@ public class PostgresCatalog {
     return FIRST_USER_OID + Math.floorMod(("pg_sequence:" + name).hashCode(), OID_SPACE);
   }
 
+  /** The names of the built-in types of PostgreSQL 18 ({@code pg_type}) and the SQL spellings that {@link PostgresType} lacks. */
+  private static final Set<String> POSTGRESQL_TYPE_NAMES = Set.of(
+      ("aclitem,any,anyarray,anycompatible,anycompatiblearray,anycompatiblemultirange,anycompatiblenonarray,"
+      + "anycompatiblerange,anyelement,anyenum,anymultirange,anynonarray,anyrange,bit,bool,box,bpchar,bytea,char,cid,"
+      + "cidr,circle,cstring,date,datemultirange,daterange,event_trigger,fdw_handler,float4,float8,gtsvector,"
+      + "index_am_handler,inet,int2,int2vector,int4,int4multirange,int4range,int8,int8multirange,int8range,internal,"
+      + "interval,json,jsonb,jsonpath,language_handler,line,lseg,macaddr,macaddr8,money,name,numeric,nummultirange,"
+      + "numrange,oid,oidvector,path,pg_brin_bloom_summary,pg_brin_minmax_multi_summary,pg_ddl_command,pg_dependencies,"
+      + "pg_lsn,pg_mcv_list,pg_ndistinct,pg_node_tree,pg_snapshot,point,polygon,record,refcursor,regclass,regcollation,"
+      + "regconfig,regdictionary,regnamespace,regoper,regoperator,regproc,regprocedure,regrole,regtype,table_am_handler,"
+      + "text,tid,time,timestamp,timestamptz,timetz,trigger,tsm_handler,tsmultirange,tsquery,tsrange,tstzmultirange,"
+      + "tstzrange,tsvector,txid_snapshot,unknown,uuid,varbit,varchar,void,xid,xid8,xml,dec,float,nchar,bit varying,"
+      + "char varying,national character,national character varying,"
+      + "nchar varying,national char,national char varying,sql_identifier,character_data,cardinal_number,yes_or_no,time_stamp")
+      .split(","));
+
   /** The enum types of the language (fork issue #492), none for any other. */
   private static List<EnumTypes> relationalEnums(final Context context) {
     return context.relational ? EnumTypes.all(context.database()) : List.of();
@@ -5583,6 +5599,9 @@ public class PostgresCatalog {
           return null;
         }
 
+      // the OID 0, as PostgreSQL reads it
+      if ("-".equals(written))
+        return 0;
       final String name = unqualify(written);
       final boolean quoted = written.indexOf('"') >= 0;
       final boolean ofTables = context.relational
@@ -5591,17 +5610,49 @@ public class PostgresCatalog {
       final PostgresType type = ofTables && !"vector".equalsIgnoreCase(name) ? null : PostgresType.byName(name);
       if (type != null && (!context.relational || !quoted || type.typeName.equals(name)))
         return type.code;
-      // the row type of a relation is a type of the same name (issue #10873)
-      final DocumentType relation = context.typeNamed(name);
-      if (relation == null || context.relational && quoted && !relation.getName().equals(name))
-        return null;
-      if (!ofTables && context.searchPathSkips()) {
-        if (required)
-          throw new PostgreSQLEvaluationException("42704",
-              "type \"" + (quoted ? name : name.toLowerCase(Locale.ENGLISH)) + "\" does not exist");
-        return null;
+      // the array of a type of the tables is there, with no row here
+      final boolean array = context.relational && name.endsWith("[]");
+      final Integer own = ownTypeOid(array ? name.substring(0, name.length() - 2) : name, quoted, context);
+      if (own != null && (ofTables || !context.searchPathSkips()))
+        return array ? null : own;
+      // as the cast of PostgreSQL, and unlike to_regtype (fork issue #927), also for a type that the search_path leaves out. A type
+      // of PostgreSQL that this catalog has no row for is no error: nothing here is of it
+      if (required && !isTypeOfPostgreSQL(written, quoted)) {
+        final String read = quoted ? written.replace("\"", "") : written.toLowerCase(Locale.ENGLISH);
+        throw new PostgreSQLEvaluationException("42704", "type \"" + read + "\" does not exist");
       }
-      return rowTypeOidOf(relation.getName());
+      return null;
+    }
+
+    /**
+     * The OID of the row type of the table or view of this name, or of the enum type, {@code null} without one. The row type of a
+     * relation is a type of the same name (issue #10873). A quoted name is itself.
+     */
+    private static Integer ownTypeOid(final String name, final boolean quoted, final Context context) {
+      final DocumentType relation = context.typeNamed(name);
+      if (relation != null && (!context.relational || !quoted || relation.getName().equals(name)))
+        return rowTypeOidOf(relation.getName());
+      for (final Views view : relationalViews(context))
+        if (quoted ? view.name().equals(name) : view.name().equalsIgnoreCase(name))
+          return rowTypeOidOf(view.name());
+      for (final EnumTypes enumType : relationalEnums(context))
+        if (quoted ? enumType.name().equals(name) : enumType.name().equalsIgnoreCase(name))
+          return enumTypeOidOf(enumType.name());
+      return null;
+    }
+
+    /** Whether PostgreSQL has a built-in type that is written this way, with a type modifier and as an array too. */
+    private static boolean isTypeOfPostgreSQL(final String written, final boolean quoted) {
+      String name = (quoted ? written : written.toLowerCase(Locale.ENGLISH)).replaceAll("\\([^)]*\\)|\\[\\s*\\d*\\]|\"", " ").trim().replaceAll("\\s+", " ");
+      if (name.startsWith("pg_catalog."))
+        name = name.substring("pg_catalog.".length());
+      if (name.startsWith("_"))
+        name = name.substring(1);
+      // a relation of PostgreSQL's catalog has a row type of its name
+      // in quotes a name is the catalog's own, so an SQL spelling such as "boolean" or "integer" is none of its types
+      final PostgresType type = PostgresType.byName(name);
+      return type != null && (!quoted || type.typeName.equals(name)) || POSTGRESQL_TYPE_NAMES.contains(name)
+          || RELATIONS.containsKey(name) || !quoted && name.startsWith("interval ");
     }
 
     /**
