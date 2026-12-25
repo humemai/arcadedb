@@ -161,6 +161,22 @@ class PostgreSQLHttpSessionStateTest extends BaseGraphServerTest {
     }
   }
 
+  /** The session rolls back on another thread than the one that ran its statement, and takes back the table all the same. */
+  @Test
+  void aSessionThatTheServerEndsTakesItsTableBack() throws Exception {
+    for (final boolean bounded : new boolean[] { false, true }) {
+      final String session = begin();
+      assertThat(value(session, "CREATE TABLE made (i int)")).isEmpty();
+      final HttpSession ended = getServer(0).getHttpServer().getSessionManager()
+          .getSessionById(getServer(0).getSecurity().getUser("root"), session);
+      if (bounded)
+        assertThat(ended.cancel(30_000)).isTrue();
+      else
+        ended.close();
+      assertThat(value(null, "SELECT count(*)::text AS t FROM made")).contains("relation \\\"made\\\" does not exist");
+    }
+  }
+
   private static long openFiles(final Path descriptors) throws IOException {
     try (final Stream<Path> links = Files.list(descriptors)) {
       return links.filter(link -> {

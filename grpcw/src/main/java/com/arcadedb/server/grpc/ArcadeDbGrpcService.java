@@ -69,6 +69,7 @@ import com.arcadedb.network.binary.ServerIsNotTheLeaderException;
 import com.arcadedb.query.RunningQuery;
 import com.arcadedb.query.RunningQueryRegistry;
 import com.arcadedb.query.facet.FacetResults;
+import com.arcadedb.query.postgresql.SessionState;
 import com.arcadedb.query.sql.executor.CommandTimeoutOverride;
 import com.arcadedb.query.sql.executor.QueryAdmissionGate;
 import com.arcadedb.query.sql.executor.QueryStatistics;
@@ -263,6 +264,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           try {
             r.run();
           } finally {
+            // so does the session of the postgresql language, with the files of its cursors
+            SessionState.leave();
             DatabaseContext.INSTANCE.releaseCurrentThreadContextsIfIdle();
           }
         }, "arcadedb-tx-" + txId);
