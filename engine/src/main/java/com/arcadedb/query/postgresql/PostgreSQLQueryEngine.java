@@ -116,6 +116,7 @@ import com.arcadedb.utility.CollectionUtils;
 import com.arcadedb.utility.RWLockContext;
 
 import java.lang.reflect.RecordComponent;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -621,8 +622,9 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     }
     // the depth the statement starts at: a COMMIT that fails has ended its level by the time it is caught
     final int levels = database.isTransactionActive() ? database.getNestedTransactions() : 0;
-    // every answer is complete when this method returns, so nothing reads a temporary file of the statement after it
-    // nor a parallel scan of it: what it stopped reading early, by a LIMIT or an error, has its workers ended here (fork issue #695)
+    // every answer is complete when this method returns, so nothing reads a temporary file of the statement after it, but for the one
+    // that holds the rows of the answer and is its own from then on (fork issue #698), nor a parallel scan of it: what it stopped reading
+    // early, by a LIMIT or an error, has its workers ended here (fork issue #695)
     try (final TemporaryFiles files = new TemporaryFiles(database); final TableScans scans = new TableScans(parallelScans, groupedScans)) {
       final Statement statement = parse(query);
       if (state.failed) {
@@ -831,7 +833,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       // a join that no edge, link or index supports: one warning in the log for each distinct statement (fork issue #9)
       if (!plan.warnings().isEmpty() && database.getConfiguration().getValueAsBoolean(GlobalConfiguration.POSTGRESQL_JOIN_WARNING))
         JoinWarnings.shared().warn(database.getName(), AstPrinter.fingerprint(statement), plan.warnings());
-      return inSessionZone(plan.execute(database));
+      return inSessionZone(plan.execute(database)).outliveStatement();
     } catch (final RuntimeException e) {
       // not for a statement of a nested transaction, which is rolled back by itself, as to a savepoint (fork issue #751). The block
       // is the outermost transaction: BEGIN opens none inside another. A nested one that changed the schema fails the block when
@@ -844,23 +846,12 @@ public class PostgreSQLQueryEngine implements QueryEngine {
 
   /**
    * The answer of a statement with every {@code timestamptz} at the offset of the session's time zone, which is how a server
-   * writes it (fork issue #270). The rows are changed here, at the end, so that inside a statement an instant has one form.
+   * writes it (fork issue #270). The rows are changed when they are taken, so that inside a statement an instant has one form, but
+   * the zone is the one of now: a later {@code SET} does not change the answer.
    */
   private static PostgreSQLResultSet inSessionZone(final PostgreSQLResultSet answer) {
-    final List<String> keys = PostgreSQLResultSet.uniqueKeys(answer.columns());
-    final List<String> instants = new ArrayList<>();
-    for (int i = 0; i < keys.size(); i++)
-      if (answer.columns().get(i).typeName().contains("timestamptz"))
-        instants.add(keys.get(i));
-    if (instants.isEmpty())
-      return answer;
-    while (answer.hasNext()) {
-      final ResultInternal row = (ResultInternal) answer.next();
-      for (final String key : instants)
-        row.setProperty(key, SessionTimeZone.shownValue(row.getProperty(key)));
-    }
-    answer.reset();
-    return answer;
+    final ZoneId zone = SessionTimeZone.ofInstants();
+    return answer.shown("timestamptz", value -> SessionTimeZone.shownValue(value, zone));
   }
 
   /**

@@ -161,18 +161,6 @@ class SortWithLimitTest extends TestHelper {
   }
 
   @Test
-  void theRowsThatAreHeldBeyondTheLimitAreDroppedBeforeTheyAreCounted() {
-    final Comparator<Object[]> order = Comparator.comparing(row -> (Integer) row[0]);
-    final SelectPlan.FirstRows first = new SelectPlan.FirstRows(100, null, order);
-    for (int i = 0; i < 180; i++)
-      first.add(new Object[] { -i });
-    final BuildMemory memory = new BuildMemory(100 * BuildMemory.sizeOf(new Object[] { 1 }));
-    first.count(memory);
-    assertThat(first.sorted()).hasSize(100);
-    assertThat(memory.used()).isEqualTo(memory.cap());
-  }
-
-  @Test
   void aFullMemoryTakesFewComparisonsForEachRow() {
     final int wanted = 20_000;
     final int input = 400_000;
@@ -225,15 +213,14 @@ class SortWithLimitTest extends TestHelper {
   }
 
   @Test
-  void rowsThatWereNeverCountedAreNotChargedAtTheEnd() {
-    // the subquery of the last row writes the first temporary files: the wide rows before it were not counted, and are more than
-    // the memory of an answer over written rows takes
+  void wideRowsBeforeASubqueryThatWritesFiles() {
+    // the subquery of the last row writes files of its own, when the wide rows before it are in the file of the answer
     final String query = "SELECT id, repeat('x', 100000) AS w, CASE WHEN id = 399 THEN "
         + "(SELECT count(*) FROM (SELECT id, t FROM s ORDER BY t) d) END AS n FROM s WHERE id < 400 OFFSET 1";
     try (final TemporaryFiles files = new TemporaryFiles(database)) {
-      final List<Object[]> answer = new SelectPlanner(database, Parameters.NONE.at(Instant.now(), files), 32 * 1024)
-          .planQuery(StatementParser.parse(query)).rows(null);
-      assertThat(answer).hasSize(399);
+      final PostgreSQLResultSet answer = new SelectPlanner(database, Parameters.NONE.at(Instant.now(), files), 32 * 1024)
+          .planQuery(StatementParser.parse(query)).execute(database);
+      assertThat(answer.stream().map(row -> row.<Integer>getProperty("id")).toList()).hasSize(399).doesNotHaveDuplicates();
       assertThat(files.written()).isPositive();
     }
   }

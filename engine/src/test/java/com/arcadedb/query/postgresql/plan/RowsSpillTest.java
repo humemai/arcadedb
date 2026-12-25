@@ -153,7 +153,7 @@ class RowsSpillTest extends TestHelper {
   void derivedTablesAndWithQueries() {
     // OFFSET needs all rows first: a derived table that only computes its rows passes them on, and keeps none
     same("SELECT * FROM (SELECT id, k, n, f, s, j, l FROM a OFFSET 0) d");
-    assertThat(run("SELECT * FROM (SELECT id, k, n, f, s, j, l FROM a) d", TINY).written).isZero();
+    assertThat(run("SELECT count(*), max(s) FROM (SELECT id, k, n, f, s, j, l FROM a) d", TINY).written).isZero();
     same("SELECT count(*), sum(d.id), sum(e.id) FROM (SELECT id, k FROM a OFFSET 0) d JOIN b e ON d.id = e.id");
     same("SELECT count(*), sum(d.id), sum(e.id) FROM a d JOIN (SELECT id, k FROM b OFFSET 0) e ON d.id = e.id");
     // the right side of a nested loop is kept by the join, the left side is read from the file
@@ -201,21 +201,23 @@ class RowsSpillTest extends TestHelper {
     assertThat(lateral.mostOpen).isLessThan(5);
   }
 
-  /** The answer stays in memory, so files must not turn a refusal into a full heap. */
+  /** The answer goes to a file too; one partition of a window stays in memory, so files must not turn a refusal into a full heap. */
   @Test
-  void theAnswerHasALimit() {
+  void anAnswerOverRowsInFiles() {
     final String wide = "SELECT repeat('x', 100000) || x AS w FROM generate_series(1, 500) x";
-    refused(wide + " UNION SELECT 'y'", SMALL, "53200", "the answer of a set operation holds more than");
-    refused(wide + " UNION ALL SELECT 'y'", SMALL, "53200", "the answer of a set operation holds more than");
+    assertThat(run(wide + " UNION SELECT 'y'", SMALL).rows).hasSize(501).contains("[y]|");
+    assertThat(run(wide + " UNION ALL SELECT 'y'", SMALL).rows).hasSize(501).endsWith("[y]|");
     for (final String sql : new String[] { "SELECT * FROM (" + wide + ") d", "SELECT * FROM (" + wide + ") d ORDER BY w",
-        "SELECT DISTINCT w FROM (" + wide + ") d", "SELECT w, count(*) OVER () FROM (" + wide + ") d LIMIT 1" })
-      refused(sql, SMALL, "53200", "the answer of a query over rows in temporary files holds more than");
+        "SELECT DISTINCT w FROM (" + wide + ") d", "SELECT w, count(*) OVER () FROM (" + wide + ") d" })
+      assertThat(run(sql, SMALL).rows).as(sql).hasSize(500).doesNotHaveDuplicates();
+    refused("SELECT w, ntile(2) OVER () FROM (" + wide + " UNION SELECT repeat('y', 100000) || x FROM generate_series(1, 500) x) d LIMIT 1",
+        SMALL, "53200", "one partition of a window function holds more than");
     // the files are written while the rows of the answer are read
     final String lateral = "SELECT o.x, l.w%s FROM generate_series(1, 200) o(x), LATERAL (SELECT w FROM (SELECT repeat('x', 100000) || y "
         + "AS w, y FROM generate_series(1, 20) y) d WHERE d.y <= 3 AND o.x > 0) l%s";
-    refused(lateral.formatted("", ""), SMALL, "53200", "the answer of a query over rows in temporary files holds more than");
-    refused(lateral.formatted(", count(*) OVER ()", ""), SMALL, "53200", "the answer of a query over rows in temporary files holds more than");
-    refused(lateral.formatted("", " ORDER BY 1 LIMIT 500"), SMALL, "53200", "the answer of a query over rows in temporary files holds more than");
+    assertThat(run(lateral.formatted("", ""), SMALL).rows).hasSize(600);
+    assertThat(run(lateral.formatted(", count(*) OVER ()", ""), SMALL).rows).hasSize(600);
+    assertThat(run(lateral.formatted("", " ORDER BY 1 LIMIT 500"), SMALL).rows).hasSize(500);
     // what is not kept does not count
     assertThat(run("SELECT w FROM (" + wide + ") d ORDER BY w LIMIT 3", SMALL).rows).hasSize(3);
     assertThat(run("SELECT count(*) FROM (" + wide + " UNION ALL " + wide + ") d", SMALL).rows).containsExactly("[1000]|");

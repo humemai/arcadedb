@@ -76,11 +76,16 @@ public final class SplitFiles {
 
   /** @throws PostgreSQLEvaluationException {@code 53200} for a row a file cannot keep */
   public void write(final Object key, final Object[] row) {
+    if (!tryWrite(key, row))
+      memory.refuse();
+  }
+
+  /** As {@link #write}, but answers {@code false} for a row a file cannot keep. */
+  public boolean tryWrite(final Object key, final Object[] row) {
     final int number = fileOf(key);
     if (parts[number] == null)
       parts[number] = new RowFile(files, bufferSize, kept);
-    if (!parts[number].write(row))
-      memory.refuse();
+    return parts[number].write(row);
   }
 
   /** Gives the buffers back: no row is written after this. */

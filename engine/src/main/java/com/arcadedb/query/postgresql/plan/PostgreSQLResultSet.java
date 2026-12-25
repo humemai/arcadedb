@@ -18,6 +18,11 @@
  */
 package com.arcadedb.query.postgresql.plan;
 
+import com.arcadedb.database.Database;
+import com.arcadedb.query.postgresql.eval.TemporaryFiles;
+import com.arcadedb.query.postgresql.plan.join.BuildMemory;
+import com.arcadedb.query.postgresql.plan.join.RowSize;
+import com.arcadedb.query.postgresql.plan.join.RowStore;
 import com.arcadedb.query.sql.executor.ExecutionPlan;
 import com.arcadedb.query.sql.executor.ExecutionStep;
 import com.arcadedb.query.sql.executor.InternalResultSet;
@@ -25,8 +30,11 @@ import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.List;
+import java.util.NoSuchElementException;
 import java.util.function.Supplier;
+import java.util.function.UnaryOperator;
 
 /**
  * The answer of a {@code postgresql} query: ArcadeDB's rows, and the description of the columns the rows of a {@code Result}
@@ -34,6 +42,10 @@ import java.util.function.Supplier;
  * so the row gives the second and later duplicate a suffix ({@code name}, {@code name_1}, {@code name_2}) while {@link #columns()}
  * keeps the names as PostgreSQL labels them, in order, each with its PostgreSQL type name ({@code int4}, {@code varchar},
  * {@code _text}). The plan is {@link #getExecutionPlan()}: one step per line of {@link Plan#prettyPrint(int, int)}.
+ *
+ * <p>The answer of a query keeps its rows in a {@link RowStore}, so in a temporary file when they are over the memory cap, and makes
+ * a {@code Result} of a row when it is taken (fork issue #698). All rows are there before the first one is taken: nothing that is
+ * written later changes them. The file is gone when the last row is taken or the answer is closed.
  */
 public final class PostgreSQLResultSet extends InternalResultSet {
 
@@ -131,6 +143,16 @@ public final class PostgreSQLResultSet extends InternalResultSet {
   private final List<String> warnings;
   private       long         affectedRows = -1;
   private       boolean      returnsRows  = true;
+  /** The rows of a query, {@code null} for an answer whose rows were given to {@link #add}. */
+  private       RowStore            stored;
+  private       Database            database;
+  private       List<String>        keys;
+  /** The rows that are not taken yet, {@code null} when the answer is closed or its file is gone. */
+  private       Iterator<Object[]>  rest;
+  private       long                taken;
+  /** The columns that {@link #shown} changes. */
+  private       boolean[]           changed;
+  private       UnaryOperator<Object> shown;
 
   public PostgreSQLResultSet(final List<Column> columns, final Plan plan) {
     this(columns, plan, List.of());
@@ -140,6 +162,136 @@ public final class PostgreSQLResultSet extends InternalResultSet {
     this.columns = List.copyOf(columns);
     this.warnings = List.copyOf(warnings);
     setPlan(plan);
+  }
+
+  /** Runs a query to its end and keeps its rows; the files are of the statement until {@link #outliveStatement()}. */
+  static PostgreSQLResultSet stored(final QueryPlan plan, final Database database, final TemporaryFiles files, final long capBytes) {
+    final RowStore rows = new RowStore(files, ofAnswer(capBytes), RowSize.of(plan.outputTypes()));
+    plan.forEachRow(ofAnswer(capBytes), rows::add);
+    rows.finish();
+    final PostgreSQLResultSet answer = new PostgreSQLResultSet(plan.columns(), new Plan(plan.steps()), plan.warnings());
+    answer.stored = rows;
+    answer.database = database;
+    answer.keys = uniqueKeys(answer.columns);
+    answer.rest = rows.read();
+    return answer;
+  }
+
+  private static BuildMemory ofAnswer(final long capBytes) {
+    return new BuildMemory(capBytes, "the answer of a statement", "").goingOn(true);
+  }
+
+  /** The answer is read after its statement: from now on it closes its file itself. */
+  public PostgreSQLResultSet outliveStatement() {
+    if (stored != null)
+      stored.outliveStatement();
+    return this;
+  }
+
+  /** Gives every value of the columns whose type name contains {@code typeName} as {@code change} makes it, when its row is taken. */
+  public PostgreSQLResultSet shown(final String typeName, final UnaryOperator<Object> change) {
+    for (int i = 0; i < columns.size(); i++)
+      if (columns.get(i).typeName().contains(typeName)) {
+        if (changed == null)
+          changed = new boolean[columns.size()];
+        if (keys == null)
+          keys = uniqueKeys(columns);
+        changed[i] = true;
+        shown = change;
+      }
+    return this;
+  }
+
+  @Override
+  public boolean hasNext() {
+    return stored == null ? super.hasNext() : rest != null && rest.hasNext();
+  }
+
+  @Override
+  public Result next() {
+    if (stored == null) {
+      final Result row = super.next();
+      if (changed != null)
+        for (int i = 0; i < changed.length; i++)
+          if (changed[i])
+            ((ResultInternal) row).setProperty(keys.get(i), shown.apply(row.getProperty(keys.get(i))));
+      return row;
+    }
+    if (!hasNext())
+      throw new NoSuchElementException();
+    final Object[] values;
+    try {
+      values = rest.next();
+    } catch (final RuntimeException e) {
+      // the file cannot be read
+      close();
+      throw e;
+    }
+    taken++;
+    if (stored.inMemory() == null && !rest.hasNext())
+      close();
+    return resultOf(values);
+  }
+
+  private ResultInternal resultOf(final Object[] values) {
+    final ResultInternal row = new ResultInternal(database);
+    for (int i = 0; i < keys.size(); i++)
+      row.setProperty(keys.get(i), changed != null && changed[i] ? shown.apply(values[i]) : values[i]);
+    return row;
+  }
+
+  @Override
+  public void close() {
+    super.close();
+    rest = null;
+    if (stored != null)
+      stored.close();
+  }
+
+  /** @throws IllegalStateException when the rows were in a file, which is gone */
+  @Override
+  public void reset() {
+    super.reset();
+    if (stored == null)
+      return;
+    rest = readAgain();
+    taken = 0;
+  }
+
+  private Iterator<Object[]> readAgain() {
+    if (rest == null)
+      throw new IllegalStateException("The rows of this answer cannot be read again: it is closed, or the last row of its temporary "
+          + "file was read");
+    return stored.read();
+  }
+
+  @Override
+  public long countEntries() {
+    return stored == null ? super.countEntries() : stored.size();
+  }
+
+  @Override
+  public long estimateSize() {
+    return countEntries();
+  }
+
+  @Override
+  public long getBrowsed() {
+    return stored == null ? super.getBrowsed() : taken;
+  }
+
+  @Override
+  public InternalResultSet copy() {
+    if (stored == null)
+      return super.copy();
+    final InternalResultSet copy = new InternalResultSet();
+    readAgain().forEachRemaining(values -> copy.add(resultOf(values)));
+    return copy;
+  }
+
+  @Override
+  public String toString() {
+    return stored == null ? super.toString() : countEntries() + " rows of " + columns;
   }
 
   /**

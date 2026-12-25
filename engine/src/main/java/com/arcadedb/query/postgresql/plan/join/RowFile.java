@@ -225,6 +225,12 @@ public final class RowFile implements AutoCloseable {
     };
   }
 
+  /** As {@link TemporaryFiles.TemporaryFile#outliveStatement()}. */
+  void outliveStatement() {
+    if (file != null)
+      file.outliveStatement();
+  }
+
   /** As {@link TemporaryFiles.TemporaryFile#unkeep()}. */
   void unkeep() {
     if (file != null)

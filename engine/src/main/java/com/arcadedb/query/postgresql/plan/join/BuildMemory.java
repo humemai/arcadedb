@@ -49,9 +49,9 @@ import java.util.Map;
  * derived table, a {@code WITH} query, and a set operation ({@link RowStore}), and {@code DISTINCT}, {@code DISTINCT ON},
  * {@code ORDER BY}, and the window functions where one of those reads their rows, and the groups of a correlated aggregate that is
  * computed for all keys at once (fork issue #731). A nested loop join, a subquery, and a recursive
- * query do not spill to disk: over the cap they are refused, the way PostgreSQL refuses when it has no memory left. An answer that
- * was read back from files, and one partition of a window whose functions need all of it, is kept in memory up to
- * {@link #ofAnswer}.
+ * query do not spill to disk: over the cap they are refused, the way PostgreSQL refuses when it has no memory left. One partition
+ * of a window whose functions need all of it is kept in memory up to {@link #ofAnswer}. The answer of a statement goes to a file
+ * too, and is never refused: where no file can be written it stays in memory (fork issue #698).
  *
  * <p>The cap of a planner made without one is a share of the heap of the JVM, {@link #defaultCapBytes}: a sixteenth of the maximum
  * heap, never under {@link #FLOOR_CAP_BYTES} and never over {@link #CEILING_CAP_BYTES}, or the number of MiB in the JVM property
@@ -88,12 +88,13 @@ public final class BuildMemory {
   /** The most digits of a {@code numeric} that is counted as one of the usual size. */
   private static final int USUAL_DIGITS = 18;
 
-  private final long   cap;
+  private long         cap;
   private final String holder;
   private final String hint;
   private long         used;
   /** What a step does instead of stopping when a charge goes over the cap, {@code null} to stop. */
   private Runnable     whenFull;
+  private boolean      goesOn;
 
   /**
    * The cap of a planner made without one for a JVM with this maximum heap: {@code maxHeapBytes / }{@link #HEAP_SHARE}, between
@@ -163,6 +164,20 @@ public final class BuildMemory {
     return this;
   }
 
+  /**
+   * For what the answer of a statement needs, which had no limit before its rows could go to files (fork issue #698): where they
+   * cannot, {@link #refuse} lifts the cap and returns, and the step keeps its rows in memory.
+   */
+  public BuildMemory goingOn(final boolean on) {
+    this.goesOn = on;
+    return this;
+  }
+
+  /** Whether {@link #refuse} returns, see {@link #goingOn}. */
+  public boolean goesOn() {
+    return goesOn;
+  }
+
   public long cap() {
     return cap;
   }
@@ -222,16 +237,21 @@ public final class BuildMemory {
     if (used > cap) {
       if (whenFull == null)
         refuse();
-      whenFull.run();
+      else
+        whenFull.run();
     }
   }
 
   /**
    * Stops the statement: the rows are over the cap and the step cannot do without keeping them.
    *
-   * @throws PostgreSQLEvaluationException with SQLSTATE {@code 53200}, always
+   * @throws PostgreSQLEvaluationException with SQLSTATE {@code 53200}, always but for a memory that is {@link #goingOn}
    */
   public void refuse() {
+    if (goesOn) {
+      cap = Long.MAX_VALUE;
+      return;
+    }
     throw new PostgreSQLEvaluationException("53200",
         "out of memory: " + holder + " holds more than " + cap + " bytes of rows in memory (estimated). Hint: " + hint);
   }

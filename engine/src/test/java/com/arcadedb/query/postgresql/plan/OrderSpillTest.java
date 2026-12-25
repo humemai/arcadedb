@@ -227,7 +227,7 @@ class OrderSpillTest extends TestHelper {
     sameInAnyOrder("(SELECT DISTINCT id FROM t) UNION (SELECT n FROM t ORDER BY n)");
   }
 
-  /** The order by of a statement that is a set operation: the answer is in memory, the rows before an OFFSET need not be. */
+  /** The order by of a statement that is a set operation: its rows and the answer go to files. */
   @Test
   void theOrderByOfAWholeSetOperation() {
     final String wide = "SELECT repeat('x', 100000) || x AS w FROM generate_series(1000, 1800) x";
@@ -236,8 +236,7 @@ class OrderSpillTest extends TestHelper {
     assertThat(run.openAfter).isZero();
     assertThat(run.rows).containsExactly(run(wide + " UNION ALL SELECT 'y' ORDER BY w OFFSET 800", LARGE).rows.get(0),
         "[y]|");
-    refused(wide + " UNION ALL SELECT 'y' ORDER BY w", SMALL, "53200", "the answer of a set operation holds more than");
-    refused(wide + " UNION ALL SELECT 'y' ORDER BY w OFFSET 1", SMALL, "53200", "the answer of a set operation holds more than");
+    assertThat(run(wide + " UNION ALL SELECT 'y' ORDER BY w", SMALL).rows).hasSize(802).endsWith("[y]|");
     assertNoFiles();
   }
 

@@ -121,17 +121,18 @@ class GroupBySpillTest extends TestHelper {
       same("SELECT " + key + ", count(*), count(s), sum(id), avg(n), min(s), max(id) FROM t GROUP BY " + key, TINY);
   }
 
-  /** The rows of the answer stay in memory, so files must not turn a refusal into a full heap. */
+  /** The answer goes to a file too; one partition of a window stays in memory, so files must not turn a refusal into a full heap. */
   @Test
-  void theAnswerOfAGroupByThatWroteFilesHasALimit() {
+  void theAnswerOfAGroupByThatWroteFiles() {
     final String wide = "SELECT x, repeat('x', 100000) || x AS w FROM generate_series(1, 2000) x GROUP BY x";
-    // the rows that a window keeps count too, whatever the limit
-    for (final String sql : new String[] { wide,
-        "SELECT x, max(repeat('x', 100000) || x), count(*) OVER () FROM generate_series(1, 2000) x GROUP BY x LIMIT 1" }) {
-      assertThatThrownBy(() -> run(sql, SMALL)).as(sql).isInstanceOf(PostgreSQLEvaluationException.class)
-          .hasMessageContaining("the answer of a GROUP BY that wrote temporary files");
-      refused(sql, SMALL, "53200");
-    }
+    final Run all = run(wide.replace("AS w", "AS w, length(repeat('x', 100000) || x) AS n"), SMALL);
+    assertThat(all.rows).hasSize(2000);
+    assertThat(all.openAfter).isZero();
+    // the rows that a window keeps count, whatever the limit
+    final String window = "SELECT x, max(repeat('x', 100000) || x), ntile(2) OVER () FROM generate_series(1, 2000) x GROUP BY x LIMIT 1";
+    assertThatThrownBy(() -> run(window, SMALL)).isInstanceOf(PostgreSQLEvaluationException.class)
+        .hasMessageContaining("one partition of a window function");
+    refused(window, SMALL, "53200");
     same("SELECT k, count(*), count(*) OVER (), sum(count(*)) OVER (ORDER BY k) FROM t GROUP BY k", TINY);
     // what is not kept does not count
     final Run few = run(wide + " ORDER BY x LIMIT 3", SMALL);

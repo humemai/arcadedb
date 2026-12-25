@@ -110,10 +110,14 @@ public final class SessionTimeZone {
 
   /** An instant at the offset that the session's zone has then: its local time, and what a server writes. */
   public static OffsetDateTime shown(final OffsetDateTime instant) {
+    return shown(instant, ofInstants());
+  }
+
+  private static OffsetDateTime shown(final OffsetDateTime instant, final ZoneId zone) {
     // an infinity has no local time: it is the same in every zone
     if (PgInfinity.isInfinite(instant))
       return instant;
-    return instant.atZoneSameInstant(ofInstants()).toOffsetDateTime();
+    return instant.atZoneSameInstant(zone).toOffsetDateTime();
   }
 
   /** The size of an offset in seconds as PostgreSQL writes it, without the sign: {@code 09}, {@code 05:30}, {@code 08:27:52}. */
@@ -128,14 +132,14 @@ public final class SessionTimeZone {
     return digits.toString();
   }
 
-  /** A value of an answer, or a list of them, with every instant {@link #shown}. */
-  static Object shownValue(final Object value) {
+  /** A value of an answer, or a list of them, with every instant {@link #shown} in the zone. */
+  static Object shownValue(final Object value, final ZoneId zone) {
     if (value instanceof OffsetDateTime instant)
-      return shown(instant);
+      return shown(instant, zone);
     if (value instanceof List<?> list) {
       final List<Object> out = new ArrayList<>(list.size());
       for (final Object item : list)
-        out.add(shownValue(item));
+        out.add(shownValue(item, zone));
       return out;
     }
     return value;

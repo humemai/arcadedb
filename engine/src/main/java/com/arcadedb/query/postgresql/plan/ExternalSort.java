@@ -36,7 +36,8 @@ import java.util.function.Consumer;
  * written to a file as one run, and at the end the runs are merged, with one row of each in memory. Rows that tie come in the order
  * they were added, as they do in memory: a run holds rows that were added one after the other, only neighbouring runs are merged,
  * and of two equal rows the one of the earlier run is first. With a limit, only the rows that can still be wanted are kept
- * ({@link SelectPlan.FirstRows}), and files are written only when the wanted rows do not fit.
+ * ({@link SelectPlan.FirstRows}), and files are written only when the wanted rows do not fit. With a memory that is
+ * {@link BuildMemory#goingOn}, all rows are in memory again when one comes that no file can keep.
  */
 final class ExternalSort implements AutoCloseable {
   /** The most runs that are merged at one time. */
@@ -50,7 +51,7 @@ final class ExternalSort implements AutoCloseable {
   private final BuildMemory          memory;
   private final Comparator<Object[]> order;
   private final long                 wanted;
-  private final SelectPlan.FirstRows held;
+  private SelectPlan.FirstRows       held;
   private final boolean              kept;
   /** What was charged to the memory before this sort. */
   private final long                 usedBefore;
@@ -78,7 +79,11 @@ final class ExternalSort implements AutoCloseable {
     this.order = order;
     this.wanted = wanted;
     this.usedBefore = memory.used();
-    this.held = new SelectPlan.FirstRows((int) Math.min(wanted, SelectPlan.FirstRows.MOST), memory, order);
+    this.held = newHeld();
+  }
+
+  private SelectPlan.FirstRows newHeld() {
+    return new SelectPlan.FirstRows((int) Math.min(wanted, SelectPlan.FirstRows.MOST), memory, order);
   }
 
   void add(final Object[] row) {
@@ -107,6 +112,9 @@ final class ExternalSort implements AutoCloseable {
    * the rows can charge them to the same memory.
    */
   Iterator<Object[]> rows() {
+    // the rows that are left go to a file too: what takes the rows of the merge has the memory to itself
+    if (!runs.isEmpty() && !held.rows.isEmpty())
+      writeRun();
     if (runs.isEmpty()) {
       held.trim();
       memory.releaseTo(usedBefore);
@@ -126,9 +134,6 @@ final class ExternalSort implements AutoCloseable {
         }
       };
     }
-    // the rows that are left go to a file too: what takes the rows of the merge has the memory to itself
-    if (!held.rows.isEmpty())
-      writeRun();
     final int most = mostMerged();
     while (runs.size() > most)
       mergeSmallest(Math.min(most, runs.size() - most + 1));
@@ -140,10 +145,18 @@ final class ExternalSort implements AutoCloseable {
       memory.refuse();
     held.trim();
     final RowFile file = newFile();
-    runs.add(new Run(file, 0, held.rows.size()));
+    // among the runs while it is written, so that it is closed with them when the limit of the files ends that
+    final Run run = new Run(file, 0, held.rows.size());
+    runs.add(run);
     for (final Object[] row : held.rows) {
       largest = Math.max(largest, BuildMemory.sizeOf(row));
-      write(file, row);
+      if (!file.write(row)) {
+        runs.remove(run);
+        file.close();
+        memory.refuse();
+        readBack();
+        return;
+      }
     }
     held.rows.clear();
     memory.releaseTo(usedBefore);
@@ -153,6 +166,17 @@ final class ExternalSort implements AutoCloseable {
     // merged as they come, so that few files are open: as many runs of one level make one of the next
     for (int most = mostMerged(); runs.size() >= most && runs.get(runs.size() - most).level() == runs.getLast().level(); )
       merge(runs.size() - most, most);
+  }
+
+  /** Holds the rows of the runs in memory again, before those that came later. */
+  private void readBack() {
+    if (runs.isEmpty())
+      return;
+    final List<Object[]> later = held.rows;
+    held = newHeld();
+    merge(runs).forEachRemaining(held::add);
+    close();
+    later.forEach(held::add);
   }
 
   /** Fewer than {@link #MOST_MERGED} when rows are wide: the rows that a merge holds, one of each run, stay within half the cap. */

@@ -253,12 +253,12 @@ class WindowSpillTest extends TestHelper {
     assertThat(limited.openAfter).isLessThanOrEqualTo(1);
   }
 
-  /** The rows of the statement itself are its answer, which is in memory. */
   @Test
-  void theStatementItselfWritesNothing() {
+  void theStatementItselfWritesFilesToo() {
     for (final String sql : new String[] { "SELECT id, ntile(3) OVER (ORDER BY k) FROM t", "SELECT DISTINCT ON (k) k, id FROM t" }) {
       final Run run = run(sql, TINY);
-      assertThat(run.written).isZero();
+      assertThat(run.written).isPositive();
+      assertThat(run.openAfter).isZero();
       assertThat(run.rows).isEqualTo(run(sql, LARGE).rows);
     }
   }
