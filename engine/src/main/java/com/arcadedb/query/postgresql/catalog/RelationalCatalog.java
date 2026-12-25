@@ -141,7 +141,7 @@ public final class RelationalCatalog {
       // a time series type is a table: its samples are no records and have no record id (fork issue #36)
       if (!Sequences.TYPE_NAME.equals(type.getName())
           && !Views.TYPE_NAME.equals(type.getName()) && !EnumTypes.TYPE_NAME.equals(type.getName())
-          && !TablesSetAside.isSetAside(type.getName()))
+          && !TablesSetAside.isSetAside(type.getName()) && !CommitWitnesses.TYPE_NAME.equals(type.getName()))
         types.add(type);
     types.sort(Comparator.comparing(DocumentType::getName));
 
