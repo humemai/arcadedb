@@ -4,7 +4,9 @@
 set -euo pipefail
 M="$(cd "$(dirname "$0")" && pwd)"; W="$(dirname "$M")"; O="${1:?out directory}"; J="${JAVA_HOME:?}/bin"; CP="${DEPS_CP:?}"
 mkdir -p "$O"; O="$(cd "$O" && pwd)"
+# uncommitted engine edits rebuild the jar too, and show in the name the kit records
 rev="$(git -C "$W" rev-parse HEAD)"
+[ -z "$(git -C "$W" status --porcelain -- engine)" ] || rev="$rev+$( { git -C "$W" diff HEAD -- engine; git -C "$W" status --porcelain -- engine; } | sha256sum | cut -c1-12)"
 if [ ! -f "$O/engine.rev" ] || [ "$(cat "$O/engine.rev")" != "$rev" ]; then
     rm -rf -- "$O/engine" "$O/gen"; mkdir -p "$O/engine" "$O/gen"
     antlr="$(tr ':' '\n' <<< "$CP" | grep -E '/(antlr4|antlr4-runtime|antlr-runtime|ST4|treelayout|javax.json|icu4j)-[^/]*\.jar$' | tr '\n' ':')${ANTLR_CP:-}"

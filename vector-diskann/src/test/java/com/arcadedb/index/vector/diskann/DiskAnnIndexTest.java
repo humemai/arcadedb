@@ -15,6 +15,7 @@
  */
 package com.arcadedb.index.vector.diskann;
 
+import org.assertj.core.data.Offset;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.RID;
@@ -118,7 +119,7 @@ class DiskAnnIndexTest {
             assertThat(found).noneMatch(p -> deleted.contains(p.getFirst()));
             assertThat(found).isSortedAccordingTo(Comparator.comparing(Pair::getSecond));
             final float[] first = data[rids.indexOf(found.getFirst().getFirst())];
-            assertThat((double) found.getFirst().getSecond()).isCloseTo(cosine(query, first), org.assertj.core.data.Offset.offset(1e-5));
+            assertThat((double) found.getFirst().getSecond()).isCloseTo(cosine(query, first), Offset.offset(1e-5));
             final List<RID> truth = exact(query, data, rids, deleted);
             hits += (int) found.stream().filter(p -> truth.contains(p.getFirst())).count();
           }

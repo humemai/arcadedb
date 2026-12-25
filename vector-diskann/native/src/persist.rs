@@ -140,12 +140,8 @@ pub fn save(graph: &Graph, settings: Settings, tag: &[u8], path: &Path) -> io::R
         return done;
     }
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty());
-    let synced = File::open(dir.unwrap_or(Path::new("."))).and_then(|d| d.sync_all());
-    if synced.is_err() {
-        // a save that returns an error leaves no file: the older log must not be followed by a file it does not belong to
-        let _ = std::fs::remove_file(path);
-    }
-    synced
+    // the file is in place from here on: an error says only that its name may not survive a power cut
+    File::open(dir.unwrap_or(Path::new("."))).and_then(|d| d.sync_all())
 }
 
 struct In<R: Read>(R);

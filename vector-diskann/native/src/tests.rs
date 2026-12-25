@@ -331,3 +331,15 @@ fn a_panic_is_an_error_and_poisons_the_graph() {
     );
     assert_eq!(g.insert(500, &data[0]), DG_E_INTERNAL);
 }
+
+/// A saved file refuses such an id, so the graph must not take it.
+#[test]
+fn an_id_past_the_signed_range_is_refused() {
+    let data = rows(100, 9);
+    let (g, _) = built(&data);
+    assert_eq!(g.insert(1 << 63, &data[0]), DG_E_ARG);
+    let (old, new) = ([1u64], [u64::MAX]);
+    // SAFETY: a live handle and one id each
+    let code = unsafe { dg_remap(g.0, 1, old.as_ptr(), new.as_ptr()) };
+    assert_eq!(code, DG_E_ARG);
+}

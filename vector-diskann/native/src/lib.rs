@@ -158,6 +158,7 @@ fn assemble(
             config,
             ids: parking_lot::Mutex::new(ids),
             writes: parking_lot::RwLock::new(()),
+            names: parking_lot::RwLock::new(()),
         },
         settings,
         poisoned: AtomicBool::new(false),
@@ -304,6 +305,9 @@ pub unsafe extern "C" fn dg_insert(h: *const Handle, id: u64, vector: *const f32
     unsafe {
         with(h, |h| {
             let v = slice(vector, h.graph.coder.dim())?;
+            if id > i64::MAX as u64 {
+                return arg("dg_insert: an id of 2^63 or more");
+            }
             match h.graph.insert(id, &h.prepared(v)?).map_err(internal)? {
                 Insertion::Done => Ok(()),
                 Insertion::Exists => Err((DG_E_EXISTS, format!("id {id} is in the graph"))),
@@ -379,6 +383,9 @@ pub unsafe extern "C" fn dg_remap(
         with(h, |h| {
             let old = slice(old, count as usize)?;
             let new = slice(new, count as usize)?;
+            if new.iter().any(|&id| id > i64::MAX as u64) {
+                return arg("dg_remap: an id of 2^63 or more");
+            }
             h.graph.remap(old, new).map_err(|m| (DG_E_ARG, m))
         })
     }

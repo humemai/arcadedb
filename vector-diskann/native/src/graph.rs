@@ -131,6 +131,8 @@ pub struct Graph {
     pub ids: parking_lot::Mutex<HashMap<u64, u32>>,
     /// Inserts hold it for reading (they run beside each other); a delete, a remap, and a save hold it alone. Searches never take it.
     pub writes: parking_lot::RwLock<()>,
+    /// A search reads ids while it holds this; `remap` renames with no search in between.
+    pub names: parking_lot::RwLock<()>,
 }
 
 /// Every future of a provider that works in memory is ready at the first poll.
@@ -214,6 +216,7 @@ impl Graph {
     /// taken twice; nothing has changed then.
     pub fn remap(&self, old: &[u64], new: &[u64]) -> Result<(), String> {
         let _w = self.writes.write();
+        let _n = self.names.write();
         let mut ids = self.ids.lock();
         let mut moved = Vec::with_capacity(old.len());
         let mut left = ids.clone();
@@ -261,6 +264,7 @@ impl Graph {
     }
 
     pub fn search(&self, v: &[f32], knn: Knn, ids: &mut [u64], d: &mut [f32]) -> ANNResult<usize> {
+        let _n = self.names.read();
         let _g = self.store.epochs.enter();
         let mut accessor = self.search_accessor(v)?;
         let mut out = IdDistance::new(ids, d);

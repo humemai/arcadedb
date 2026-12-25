@@ -24,6 +24,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -55,10 +56,10 @@ public final class DiskAnnIndex implements AutoCloseable {
       throw new IllegalStateException("The index holds no vectors");
 
     // training rows spread over the whole index, not its first rows
-    final int step = Math.max(1, ids.length / SAMPLE);
-    final List<float[]> sample = new ArrayList<>(SAMPLE);
-    for (int i = 0; i < ids.length && sample.size() < SAMPLE; i += step) {
-      final float[] v = reader.vector(ids[i]);
+    final int wanted = Math.min(SAMPLE, ids.length);
+    final List<float[]> sample = new ArrayList<>(wanted);
+    for (int i = 0; i < wanted; i++) {
+      final float[] v = reader.vector(ids[(int) ((long) i * ids.length / wanted)]);
       if (v != null)
         sample.add(v);
     }
@@ -66,7 +67,7 @@ public final class DiskAnnIndex implements AutoCloseable {
     final DiskAnnGraph graph = DiskAnnGraph.create(library, metric, settings, sample.toArray(float[][]::new));
     final AtomicInteger next = new AtomicInteger();
     try (final var pool = Executors.newFixedThreadPool(threads)) {
-      final List<java.util.concurrent.Future<?>> workers = new ArrayList<>(threads);
+      final List<Future<?>> workers = new ArrayList<>(threads);
       for (int t = 0; t < threads; t++)
         workers.add(pool.submit(() -> {
           for (int i = next.getAndIncrement(); i < ids.length; i = next.getAndIncrement()) {

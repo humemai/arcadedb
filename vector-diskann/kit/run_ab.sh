@@ -61,7 +61,9 @@ fresh() {
 }
 effort_of() { grep -a "\"arm\":\"$1\",\"phase\":\"search\"" "$R" | grep -o '"effort":[0-9]*' | tail -1 | cut -d: -f2; }
 
+loaded=no
 if arm load load - db="$W/loaded" n=$N; then
+    loaded=yes
     fresh && arm jvector jvector - db="$W/db"
     fresh && arm jvnative jvector "$NATIVE_ON" db="$W/db"
     fresh && arm diskann diskann - db="$W/db"
@@ -91,6 +93,6 @@ PCT=$(awk -v d=$((T1 - T0)) -v s=$ELAPSED 'BEGIN { printf "%.1f", d / (s * 10) }
   grep -av '"phase":"tune"' "$R"
   echo '```'
   echo
-  if awk -v p="$PCT" 'BEGIN { exit !(p > 5) }'; then echo "VALID $OUT for memory and recall; times and latencies NOT VALID (thermal throttling ${PCT}%)"; else echo "VALID $OUT"; fi
+  if [ "$loaded" = no ]; then echo "NOTHING MEASURED $OUT (the load failed, see load.log)"; elif awk -v p="$PCT" 'BEGIN { exit !(p > 5) }'; then echo "VALID $OUT for memory and recall; times and latencies NOT VALID (thermal throttling ${PCT}%)"; else echo "VALID $OUT"; fi
 } > "$O/summary.md"
 tail -1 "$O/summary.md"

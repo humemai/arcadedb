@@ -26,6 +26,7 @@ import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.Pair;
+import io.github.jbellis.jvector.vector.VectorizationProvider;
 
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
@@ -39,6 +40,7 @@ import java.nio.ByteOrder;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -176,6 +178,7 @@ public final class Bench {
         memory.record(emit("diskann", "build").put("seconds", seconds(start)).put("live", walk.live()).put("unreachable", walk.unreached())
             .put("native_graph_bytes", diskann.graph().nativeBytes()));
         final int candidates = number("rerank", 3 * K);
+        narrowest = candidates;
         final Search search = (query, effort) -> diskann.search(query, K, effort, candidates);
         final int effort = tune("diskann", db, queries, truth, search);
         evaluate("diskann", db, queries, truth, search, effort);
@@ -325,10 +328,13 @@ public final class Bench {
     List<Pair<RID, Float>> search(float[] query, int effort);
   }
 
+  /** A search never walks with a beam narrower than this. */
+  private int narrowest;
+
   private int tune(final String arm, final Database db, final Vectors queries, final int[][] truth, final Search search) throws IOException {
     for (final int effort : EFFORTS) {
       final double recall = recall(db, queries, truth, 0, search, effort, null, TUNE);
-      emit(arm, "tune").put("effort", effort).put("recall", recall).write();
+      emit(arm, "tune").put("effort", effort).put("beam", Math.max(effort, narrowest)).put("recall", recall).write();
       if (recall >= TUNE_TARGET || effort == EFFORTS[EFFORTS.length - 1])
         return effort;
     }
@@ -339,7 +345,7 @@ public final class Bench {
       final int effort) throws IOException {
     final Latencies latencies = new Latencies();
     final double recall = recall(db, queries, truth, TUNE, search, effort, latencies, EVAL);
-    memory.record(emit(arm, "search").put("effort", effort).put("recall", recall).put("search", latencies.drain()));
+    memory.record(emit(arm, "search").put("effort", effort).put("beam", Math.max(effort, narrowest)).put("recall", recall).put("search", latencies.drain()));
   }
 
   private static double recall(final Database db, final Vectors queries, final int[][] truth, final int from, final Search search,
@@ -462,7 +468,7 @@ public final class Bench {
   }
 
   private static String jvectorProvider() {
-    return io.github.jbellis.jvector.vector.VectorizationProvider.getInstance().getClass().getSimpleName();
+    return VectorizationProvider.getInstance().getClass().getSimpleName();
   }
 
   private static double seconds(final long start) {
@@ -492,8 +498,8 @@ public final class Bench {
     }
 
     void write() throws IOException {
-      try (final PrintStream stream = new PrintStream(Files.newOutputStream(out, java.nio.file.StandardOpenOption.CREATE,
-          java.nio.file.StandardOpenOption.APPEND), true)) {
+      try (final PrintStream stream = new PrintStream(Files.newOutputStream(out, StandardOpenOption.CREATE,
+          StandardOpenOption.APPEND), true)) {
         stream.println(json.toString());
       }
       System.out.println(json);
