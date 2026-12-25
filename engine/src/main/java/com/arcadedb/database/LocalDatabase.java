@@ -1073,6 +1073,17 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
       return null;
     });
+    finishSchemaChanges();
+  }
+
+  /**
+   * Does what the committed transaction owes the schema of the postgresql language, such as the drop of the table that a DROP TABLE
+   * set aside, now rather than at the next statement outside a transaction, which may never come (fork issue #831). Every
+   * {@code commit()} of a database calls it, once it has released the database lock. Nothing is thrown.
+   */
+  public void finishSchemaChanges() {
+    if (reusableQueryEngines.get(PostgreSQLQueryEngine.ENGINE_NAME) instanceof PostgreSQLQueryEngine engine)
+      engine.finishAfterCommit();
   }
 
   @Override

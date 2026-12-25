@@ -842,10 +842,22 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     }
   }
 
+  /**
+   * For {@code commit()} of the database, once it has released its lock (fork issue #831): a transaction that is committed from Java
+   * may have no statement after it to do what it owes. Nothing is thrown, the commit stands.
+   */
+  public void finishAfterCommit() {
+    // not in the middle of a schema change: one under the database lock, or what this thread is doing here
+    if (ended.isEmpty() || settling.isHeldByCurrentThread()
+        || database.getEmbedded() instanceof RWLockContext lock && lock.isLockedByCurrentThread())
+      return;
+    afterEnd(database);
+  }
+
   /** Does what ended transactions owe the schema, that of the transaction that ended last first. */
   private void settle() {
     // empty is read first: a thread that took the last entry holds the lock until it has run it
-    if (database.isTransactionActive() || ended.isEmpty() && !settling.isLocked())
+    if (ended.isEmpty() && !settling.isLocked() || database.isTransactionActive())
       return;
     // What is owed changes the schema, which waits for the database lock: a thread that holds that lock must not wait here for one
     // that waits for it. With the shared lock alone it could not change the schema either, so a later statement does it

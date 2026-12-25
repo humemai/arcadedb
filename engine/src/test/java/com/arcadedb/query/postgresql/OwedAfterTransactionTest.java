@@ -1,0 +1,115 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.query.postgresql;
+
+import com.arcadedb.TestHelper;
+import com.arcadedb.event.AfterRecordReadListener;
+import com.arcadedb.query.postgresql.catalog.Sequences;
+import com.arcadedb.query.postgresql.catalog.TablesSetAside;
+import com.arcadedb.query.sql.executor.ResultSet;
+import org.junit.jupiter.api.Test;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * What a transaction owes the schema is done when it has committed from Java, without a statement after it (fork issue #831).
+ */
+class OwedAfterTransactionTest extends TestHelper {
+  private List<Object> rows(final String sql) {
+    final List<Object> rows = new ArrayList<>();
+    try (final ResultSet resultSet = database.command("postgresql", sql)) {
+      while (resultSet.hasNext())
+        rows.add(resultSet.next().toMap());
+    }
+    return rows;
+  }
+
+  private long hiddenTables() {
+    return database.getSchema().getTypes().stream()
+        .filter(type -> TablesSetAside.isSetAside(type.getName()) && !TablesSetAside.MARKS.equals(type.getName())).count();
+  }
+
+  private void tableWithARow() {
+    rows("CREATE TABLE t (id integer)");
+    rows("INSERT INTO t VALUES (1)");
+  }
+
+  @Test
+  void transactionDropsTheTableThatItDropped() {
+    tableWithARow();
+    database.transaction(() -> rows("DROP TABLE t"));
+    assertThat(hiddenTables()).isZero();
+  }
+
+  @Test
+  void commitDropsTheTableThatWasDropped() {
+    tableWithARow();
+    database.begin();
+    rows("DROP TABLE t");
+    assertThat(hiddenTables()).isOne();
+    database.commit();
+    assertThat(hiddenTables()).isZero();
+  }
+
+  @Test
+  void anAsynchronousTransactionDropsTheTableThatItDropped() {
+    tableWithARow();
+    database.async().transaction(() -> rows("DROP TABLE t"));
+    database.async().waitCompletion();
+    assertThat(hiddenTables()).isZero();
+  }
+
+  @Test
+  void transactionFinishesAlterTable() {
+    rows("CREATE TABLE t (id serial, v integer)");
+    assertThat(database.countType(Sequences.TYPE_NAME, false)).isOne();
+    database.transaction(() -> rows("ALTER TABLE t DROP COLUMN id"));
+    assertThat(database.countType(Sequences.TYPE_NAME, false)).isZero();
+  }
+
+  @Test
+  void aFinishingStepThatFailsLeavesTheCommitAndRunsNothingAgain() {
+    tableWithARow();
+    final AfterRecordReadListener refuse = record -> {
+      if (TablesSetAside.isSetAside(record.asDocument().getTypeName()))
+        throw new IllegalStateException("cannot read a row of the dropped table");
+      return record;
+    };
+    database.getEvents().registerListener(refuse);
+    try {
+      final AtomicInteger runs = new AtomicInteger();
+      final AtomicInteger committed = new AtomicInteger();
+      database.transaction(() -> {
+        runs.incrementAndGet();
+        rows("DROP TABLE t");
+      }, false, 3, committed::incrementAndGet, null);
+      assertThat(runs).hasValue(1);
+      assertThat(committed).hasValue(1);
+      assertThat(database.getSchema().existsType("t")).isFalse();
+      // it stayed: the step did fail
+      assertThat(hiddenTables()).isOne();
+    } finally {
+      database.getEvents().unregisterListener(refuse);
+    }
+  }
+}

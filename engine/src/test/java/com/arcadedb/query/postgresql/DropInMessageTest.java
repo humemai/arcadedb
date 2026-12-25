@@ -117,7 +117,8 @@ class DropInMessageTest extends TestHelper {
     ((DatabaseInternal) database).getTransaction().setImplicit(true);
     PostgreSQLQueryEngine.statementsFollow(database, true);
     database.command("postgresql", "DROP TABLE t");
-    database.commit();
+    // the transaction alone: Database.commit() would drop the table too (fork issue #831)
+    ((DatabaseInternal) database).getTransaction().commit();
     assertThat(hidden()).hasSize(1);
 
     reopenDatabase();
