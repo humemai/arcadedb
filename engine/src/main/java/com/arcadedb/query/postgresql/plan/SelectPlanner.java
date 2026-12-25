@@ -783,7 +783,8 @@ public class SelectPlanner {
 
     // a join that no edge, link or index supports: the plan says so, and the engine writes the log line once per statement
     final List<String> warnings = JoinWarnings.of(source);
-    final WindowStage windows = windowScope.isEmpty() ? null : windowScope.stage(group == null ? -1 : group.rowWidth());
+    final WindowStage windows = windowScope.isEmpty() ? null : windowScope.stage(group == null ? -1 : group.rowWidth(),
+        groupBy == null ? List.of() : groupBy.keys());
     // the plan lines are built when they are read (EXPLAIN, the plan of a result set): a statement is planned on every call
     final PlanSteps steps = new PlanSteps(source.planLines(), exactReason, gate != null, where, group == null ? -1 : group.keyCount(),
         group == null ? 0 : group.aggregateCount(), having, windows == null ? 0 : windows.count(), outputs.size(),
@@ -3783,11 +3784,26 @@ public class SelectPlanner {
       return calls.isEmpty();
     }
 
-    /** The stage; {@code groupWidth} is the width of a group row when the input is grouped, otherwise ignored. */
-    WindowStage stage(final int groupWidth) {
+    /**
+     * The stage; {@code groupWidth} is the width of a group row when the input is grouped, otherwise ignored, and {@code groupBy}
+     * are its keys.
+     */
+    WindowStage stage(final int groupWidth, final List<Expression> groupBy) {
       if (width < 0)
         width = groupWidth;
-      return new WindowStage(width, calls);
+      return new WindowStage(width, calls, groupBy, this::keyOf);
+    }
+
+    /** What two sort keys that PostgreSQL takes for one have in common: a column is the same as {@code a} and as {@code t.a}. */
+    private Object keyOf(final Expression expression) {
+      if (expression instanceof Expression.ColumnRef reference)
+        try {
+          if (rows.column(reference) instanceof Evaluable.Slot slot)
+            return slot.index();
+        } catch (final PostgreSQLEvaluationException | PostgreSQLCatalogException notAColumn) {
+          // only in a window that no call uses, which is not compiled
+        }
+      return expression;
     }
 
     @Override

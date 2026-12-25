@@ -127,7 +127,8 @@ final class MergeSourceNames {
       final Expression.Frame frame = window.frame();
       return new Expression.Window(window.position(), expressions(window.partitionBy()), sortItems(window.orderBy()),
           frame == null ? null :
-              new Expression.Frame(frame.mode(), bound(frame.start()), bound(frame.end()), frame.exclusion()), window.identity());
+              new Expression.Frame(frame.mode(), bound(frame.start()), bound(frame.end()), frame.exclusion()), window.identity(),
+          window.clause().stream().map(this::window).toList());
     }
 
     Expression.Bound bound(final Expression.Bound bound) {

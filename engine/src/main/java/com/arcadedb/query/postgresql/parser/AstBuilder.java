@@ -1254,13 +1254,12 @@ final class AstBuilder {
         final String name = definition.name.getText().toLowerCase(Locale.ROOT);
         if (out.containsKey(name))
           throw new PostgreSQLEvaluationException("42P20", "window \"" + name + "\" is already defined");
-        Expression.Window window = windowSpec(definition.windowSpec());
+        final Expression.Window window = windowSpec(definition.windowSpec());
         final String identity = window.identity();
         // PostgreSQL keeps each name a window of its own, equal to another or not: an OVER (...) joins the first one
-        if (out.values().stream().anyMatch(other -> other.identity().equals(identity)))
-          window = new Expression.Window(window.position(), window.partitionBy(), window.orderBy(), window.frame(),
-              "#" + name + " " + identity);
-        out.put(name, window);
+        final boolean repeated = out.values().stream().anyMatch(other -> other.identity().equals(identity));
+        out.put(name, repeated ? new Expression.Window(window.position(), window.partitionBy(), window.orderBy(), window.frame(),
+            "#" + name + " " + identity) : window);
       }
     } finally {
       windows = outer;
@@ -1868,8 +1867,9 @@ final class AstBuilder {
         if (window == null)
           throw new PostgreSQLEvaluationException("42704", "window \"" + name + "\" does not exist");
       }
-      return new Expression.FunctionCall(call.position(), call.name(), call.args(), call.distinct(), call.star(), window,
-          call.orderBy(), call.filter());
+      return new Expression.FunctionCall(call.position(), call.name(), call.args(), call.distinct(), call.star(),
+          windows.isEmpty() ? window : new Expression.Window(window.position(), window.partitionBy(), window.orderBy(), window.frame(),
+              window.identity(), List.copyOf(windows.values())), call.orderBy(), call.filter());
     }
     if (context instanceof WithinGroupCallExprContext e) {
       // f(args) WITHIN GROUP (ORDER BY keys): the aggregate of the name "f within group", which has the keys as its ORDER BY

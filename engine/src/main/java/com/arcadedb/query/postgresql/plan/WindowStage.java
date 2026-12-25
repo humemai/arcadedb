@@ -39,6 +39,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -46,6 +47,7 @@ import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.Function;
 
 /**
  * The window functions of a {@code SELECT} (fork issue #56): a step between the rows of the {@code FROM} clause ({@code WHERE}
@@ -57,8 +59,12 @@ import java.util.Set;
  * {@code dense_rank}, {@code lag}, {@code lead}, {@code first_value}, {@code last_value}, and {@code count}, {@code sum},
  * {@code avg}, {@code min}, {@code max} as running aggregates. Two rows are peers when no {@code ORDER BY} key tells them apart.
  * The frame {@code ROWS UNBOUNDED PRECEDING} (also written {@code ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW}) ends at the current
- * row instead of its last peer. {@code DISTINCT} and the aggregates that collect their rows are {@code 0A000}. The rows
- * of a partition keep their input order for ties, as a stable sort does.
+ * row instead of its last peer. {@code DISTINCT} and the aggregates that collect their rows are {@code 0A000}.
+ *
+ * <p>The rows come out in the order of the last window, by its {@code PARTITION BY} and then its {@code ORDER BY}, as PostgreSQL
+ * gives them: SQL does not say this order, but a program that reads a query without an {@code ORDER BY} of its own relies on it.
+ * Each window sorts the rows that the one before it gives, and rows that tie keep the order they come in, as in a stable sort.
+ * {@link #inOrder} says which window is the last.
  *
  * <p>The rows are kept in memory. Where the query is read by a derived table, a {@code WITH} query, or a set operation they have a
  * memory cap, and over it they are written to temporary files (fork issue #699) and computed one partition at a time
@@ -122,12 +128,111 @@ final class WindowStage {
 
   private static final Offsets NO_OFFSETS = new Offsets(null, null);
 
-  private final int        width;
-  private final List<Call> calls;
+  private final int                width;
+  private final List<Call>         calls;
+  /** The different windows of the calls, in the order they are computed in. */
+  private final List<SortedWindow> windows;
 
-  WindowStage(final int width, final List<Call> calls) {
+  /**
+   * @param groupBy the keys of the {@code GROUP BY} of the query, which say with the windows which of them is the last
+   * @param keyOf   gives the same for two expressions that are one sort key
+   */
+  WindowStage(final int width, final List<Call> calls, final List<Expression> groupBy, final Function<Expression, Object> keyOf) {
     this.width = width;
     this.calls = List.copyOf(calls);
+    this.windows = inOrder(groupBy, keyOf);
+  }
+
+  /**
+   * The windows in the order that PostgreSQL computes them in ({@code select_active_windows}). It numbers the expressions of the
+   * sort keys as it meets them: those of {@code GROUP BY}, then for each window, those of the {@code WINDOW} clause first, used or
+   * not, the keys of its {@code ORDER BY} and of its {@code PARTITION BY}. The window whose first key has the highest number comes
+   * first, descending before ascending, and the longer one when one starts with the other, which then needs no sort. So the window
+   * that is written first is mostly the last one.
+   */
+  private List<SortedWindow> inOrder(final List<Expression> groupBy, final Function<Expression, Object> keyOf) {
+    final List<SortedWindow> found = new ArrayList<>();
+    for (int k = 0; k < calls.size(); k++) {
+      final Call call = calls.get(k);
+      SortedWindow window = null;
+      for (final SortedWindow other : found)
+        if (other.isOf(call))
+          window = other;
+      if (window == null) {
+        window = new SortedWindow(call, width + calls.size() + 1, keyOf);
+        found.add(window);
+      }
+      window.members.add(k);
+    }
+    if (found.size() > 1) {
+      final Map<Object, Integer> numbers = new HashMap<>();
+      for (final Expression key : groupBy)
+        numbers.putIfAbsent(keyOf.apply(key), numbers.size());
+      for (final Expression.Window window : calls.getFirst().over().clause())
+        number(window, numbers, keyOf);
+      for (final SortedWindow window : found)
+        number(window.first.over(), numbers, keyOf);
+      final Map<SortedWindow, List<SortNumber>> keys = new IdentityHashMap<>();
+      for (final SortedWindow window : found)
+        keys.put(window, sortNumbers(window.first.over(), numbers, keyOf));
+      found.sort((a, b) -> compareSorts(keys.get(a), keys.get(b)));
+    }
+    return found;
+  }
+
+  private static void number(final Expression.Window window, final Map<Object, Integer> numbers,
+      final Function<Expression, Object> keyOf) {
+    for (final SortItem item : window.orderBy())
+      numbers.putIfAbsent(keyOf.apply(item.expression()), numbers.size());
+    for (final Expression key : window.partitionBy())
+      numbers.putIfAbsent(keyOf.apply(key), numbers.size());
+  }
+
+  /** The key of the {@code ORDER BY} of the window that {@code PARTITION BY} has too, which gives it its direction, or -1. */
+  private static int orderKeyOf(final Expression partitionKey, final Expression.Window window, final Function<Expression, Object> keyOf) {
+    final Object key = keyOf.apply(partitionKey);
+    for (int o = 0; o < window.orderBy().size(); o++)
+      if (keyOf.apply(window.orderBy().get(o).expression()).equals(key))
+        return o;
+    return -1;
+  }
+
+  /** One key of the sort of a window: the number of its expression, and its direction. */
+  private record SortNumber(int expression, boolean descending, boolean nullsFirst) {
+    static SortNumber of(final int expression, final SortItem item) {
+      final boolean descending = item.direction() == SortItem.Direction.DESC;
+      return new SortNumber(expression, descending,
+          item.nulls() == SortItem.Nulls.FIRST || descending && item.nulls() != SortItem.Nulls.LAST);
+    }
+  }
+
+  private static List<SortNumber> sortNumbers(final Expression.Window window, final Map<Object, Integer> numbers,
+      final Function<Expression, Object> keyOf) {
+    // an expression sorts once, where it is first
+    final Map<Integer, SortNumber> keys = new LinkedHashMap<>();
+    for (final Expression key : window.partitionBy()) {
+      final int number = numbers.get(keyOf.apply(key));
+      final int order = orderKeyOf(key, window, keyOf);
+      keys.putIfAbsent(number, order < 0 ? new SortNumber(number, false, false) : SortNumber.of(number, window.orderBy().get(order)));
+    }
+    for (final SortItem item : window.orderBy()) {
+      final int number = numbers.get(keyOf.apply(item.expression()));
+      keys.putIfAbsent(number, SortNumber.of(number, item));
+    }
+    return List.copyOf(keys.values());
+  }
+
+  private static int compareSorts(final List<SortNumber> a, final List<SortNumber> b) {
+    for (int i = 0; i < Math.min(a.size(), b.size()); i++) {
+      int order = Integer.compare(b.get(i).expression(), a.get(i).expression());
+      if (order == 0)
+        order = Boolean.compare(b.get(i).descending(), a.get(i).descending());
+      if (order == 0)
+        order = Boolean.compare(b.get(i).nullsFirst(), a.get(i).nullsFirst());
+      if (order != 0)
+        return order;
+    }
+    return Integer.compare(b.size(), a.size());
   }
 
   int count() {
@@ -403,11 +508,11 @@ final class WindowStage {
   }
 
   private List<Object[]> apply(final List<Object[]> input, final Offsets[] offsets) {
-    final List<Object[]> out = new ArrayList<>(input.size());
+    List<Object[]> out = new ArrayList<>(input.size());
     for (final Object[] row : input)
       out.add(Arrays.copyOf(row, width + calls.size()));
-    for (int k = 0; k < calls.size(); k++)
-      compute(calls.get(k), offsets[k], input, out, width + k);
+    for (final SortedWindow window : windows)
+      out = compute(window, offsets, out);
     return out;
   }
 
@@ -417,13 +522,12 @@ final class WindowStage {
    * The rows of {@link #apply(Iterator, Offsets[])}, in the same order, for an input that can be over the memory cap (fork issue
    * #699). While the input fits, nothing else is done. Else it goes to a file, and for each different window the rows are sorted
    * by its partition and its {@code ORDER BY} ({@link ExternalSort}), get the values of its calls, and go to the sort of the next
-   * window; the last sort puts them back in the order of the input. A window whose calls all need only the rows before the
+   * window. A window whose calls all need only the rows before the
    * current one is computed as the rows come ({@link RunningWindow}); any other one keeps one partition at a time in memory
    * ({@link PartitionWindow}). The files are closed at the end of the query that this stage belongs to.
    */
   Iterator<Object[]> apply(final Iterator<Object[]> rows, final Offsets[] offsets, final TemporaryFiles files, final long capBytes) {
     final int number = width + calls.size();
-    final List<SortedWindow> windows = new ArrayList<>();
     Iterator<Object[]> out;
     // the keys are computed when the input has ended, as they are in memory
     try (final RowStore input = new RowStore(files, newMemory(capBytes), false)) {
@@ -433,33 +537,23 @@ final class WindowStage {
       if (input.inMemory() != null)
         return apply(input.inMemory(), offsets).iterator();
 
-      for (int k = 0; k < calls.size(); k++) {
-        final int call = k;
-        windows.stream().filter(window -> window.isOf(calls.get(call))).findFirst().orElseGet(() -> {
-          windows.add(new SortedWindow(calls.get(call), number + 1));
-          return windows.getLast();
-        }).members.add(k);
-      }
-      final SortedWindow first = windows.getFirst();
-      final ExternalSort sort = newSort(files, capBytes, first);
-      final Iterator<Object[]> read = input.read();
-      for (long i = 0; read.hasNext(); i++) {
-        final Object[] row = first.withKeys(read.next());
-        row[number] = i;
-        sort.add(row);
-      }
-      out = computed(first, sort, offsets, files, capBytes);
+      out = computed(windows.getFirst(), input.read(), offsets, files, capBytes);
     }
-    for (final SortedWindow window : windows.subList(1, windows.size())) {
-      final ExternalSort sort = newSort(files, capBytes, window);
-      while (out.hasNext())
-        sort.add(window.withKeys(out.next()));
-      out = computed(window, sort, offsets, files, capBytes);
-    }
-    final ExternalSort sort = newSort(files, capBytes, (a, b) -> Long.compare((Long) a[number], (Long) b[number]));
-    while (out.hasNext())
-      sort.add(Arrays.copyOf(out.next(), number + 1));
-    return sort.rows();
+    for (final SortedWindow window : windows.subList(1, windows.size()))
+      out = computed(window, out, offsets, files, capBytes);
+    final Iterator<Object[]> computed = out;
+    return new Iterator<>() {
+      @Override
+      public boolean hasNext() {
+        return computed.hasNext();
+      }
+
+      @Override
+      public Object[] next() {
+        // without the keys of the last window
+        return Arrays.copyOf(computed.next(), number);
+      }
+    };
   }
 
   private static ExternalSort newSort(final TemporaryFiles files, final long capBytes, final Comparator<Object[]> order) {
@@ -486,17 +580,24 @@ final class WindowStage {
         + "condition, or raise the cap with the JVM property " + BuildMemory.CAP_PROPERTY + " (MiB)");
   }
 
-  private Iterator<Object[]> computed(final SortedWindow window, final ExternalSort sort, final Offsets[] offsets,
+  private Iterator<Object[]> computed(final SortedWindow window, final Iterator<Object[]> rows, final Offsets[] offsets,
       final TemporaryFiles files, final long capBytes) {
+    final ExternalSort sort = newSort(files, capBytes, window);
+    for (long i = 0; rows.hasNext(); i++) {
+      final Object[] row = window.withKeys(rows.next());
+      row[window.at - 1] = i;
+      sort.add(row);
+    }
     return window.runs() ? new RunningWindow(window, sort.rows(), files, capBytes)
         : new PartitionWindow(window, sort.rows(), offsets, capBytes);
   }
 
   /**
    * The calls over one window, or over windows that differ only in their frame, and the order its rows are sorted in. A row then
-   * holds the columns of the input, the values of all calls, its number in the input, the hash of its partition, and the values
-   * of the keys of {@code PARTITION BY} and {@code ORDER BY}. The hash comes first in the order: a type with no order, such as
-   * {@code jsonb}, can be a key of {@code PARTITION BY}, and then the rows of two partitions with one hash are sorted together.
+   * holds the columns of the input, the values of all calls, its number among the rows this window is given, the hash of its
+   * partition, and the values of the keys of {@code PARTITION BY} and {@code ORDER BY}. The hash comes after the keys that have an
+   * order: a type with none, such as {@code jsonb}, can be a key of {@code PARTITION BY}, and then the rows of two partitions with
+   * one hash are sorted together.
    */
   private final class SortedWindow implements Comparator<Object[]> {
     private final Call          first;
@@ -507,11 +608,15 @@ final class WindowStage {
     /** The order of each key of {@code PARTITION BY}, {@code null} for one whose type has none. */
     private final List<Comparator<Object>> partitionOrder = new ArrayList<>();
 
-    SortedWindow(final Call first, final int at) {
+    SortedWindow(final Call first, final int at, final Function<Expression, Object> keyOf) {
       this.first = first;
       this.at = at;
-      for (final Evaluable key : first.partition())
-        partitionOrder.add(Comparison.isComparable(key.type()) ? Comparison.ordering(key.type(), false, null) : null);
+      for (int p = 0; p < first.partition().length; p++) {
+        final PgType type = first.partition()[p].type();
+        final int order = orderKeyOf(first.over().partitionBy().get(p), first.over(), keyOf);
+        partitionOrder.add(!Comparison.isComparable(type) ? null
+            : order < 0 ? Comparison.ordering(type, false, null) : first.orderings().get(order));
+      }
     }
 
     boolean isOf(final Call call) {
@@ -545,10 +650,16 @@ final class WindowStage {
     }
 
     int comparePartitions(final Object[] a, final Object[] b) {
-      int result = Integer.compare((Integer) a[at], (Integer) b[at]);
+      final int result = comparePartitionKeys(a, b, at + 1);
+      return result != 0 ? result : Integer.compare((Integer) a[at], (Integer) b[at]);
+    }
+
+    /** The order of the keys of {@code PARTITION BY} whose type has one; they start at {@code from}. */
+    int comparePartitionKeys(final Object[] a, final Object[] b, final int from) {
+      int result = 0;
       for (int p = 0; result == 0 && p < partitionOrder.size(); p++)
         if (partitionOrder.get(p) != null)
-          result = partitionOrder.get(p).compare(a[at + 1 + p], b[at + 1 + p]);
+          result = partitionOrder.get(p).compare(a[from + p], b[from + p]);
       return result;
     }
 
@@ -565,7 +676,7 @@ final class WindowStage {
       int result = comparePartitions(a, b);
       if (result == 0)
         result = comparePeers(a, b);
-      // rows that tie come in the order of the input, whatever the window before this one sorted them by
+      // rows that tie come in the order in which the window before this one gave them
       return result != 0 ? result : Long.compare((Long) a[at - 1], (Long) b[at - 1]);
     }
   }
@@ -664,7 +775,14 @@ final class WindowStage {
         for (final List<Integer> members : partitions.values())
           computePartition(calls.get(k), offsets[k], members.toArray(new Integer[0]), orderValues, rows, rows, width + k);
       }
-      ready = rows.iterator();
+      if (partitions.size() > 1) {
+        final List<Object[]> together = new ArrayList<>(rows.size());
+        for (final List<Integer> members : partitions.values())
+          for (final int member : members)
+            together.add(rows.get(member));
+        ready = together.iterator();
+      } else
+        ready = rows.iterator();
     }
   }
 
@@ -825,28 +943,57 @@ final class WindowStage {
     return 0;
   }
 
-  private static void compute(final Call call, final Offsets offsets, final List<Object[]> input, final List<Object[]> out, final int slot) {
+  /** The rows of one partition in memory: the values of its keys, their hash, and the numbers of its rows. */
+  private record Partition(Object[] key, int hash, List<Integer> members) {
+    int firstRow() {
+      return members.getFirst();
+    }
+  }
+
+  /** Computes the calls of a window for all rows, and gives the rows in the order of the window. */
+  private List<Object[]> compute(final SortedWindow window, final Offsets[] offsets, final List<Object[]> input) {
+    final Call first = window.first;
     final int n = input.size();
-    final Map<List<Object>, List<Integer>> partitions = new LinkedHashMap<>();
+    final Map<List<Object>, Partition> partitions = new LinkedHashMap<>();
     final Object[][] orderValues = new Object[n][];
     for (int i = 0; i < n; i++) {
       final Object[] row = input.get(i);
-      final Object[] key = new Object[call.partition().length];
+      final Object[] key = new Object[first.partition().length];
       for (int p = 0; p < key.length; p++)
-        key[p] = call.partition()[p].eval(row);
-      partitions.computeIfAbsent(SelectPlan.distinctKey(key, key.length), ignored -> new ArrayList<>()).add(i);
-      final Object[] order = new Object[call.orderKeys().length];
+        key[p] = first.partition()[p].eval(row);
+      partitions.computeIfAbsent(SelectPlan.distinctKey(key, key.length),
+          distinct -> new Partition(key, distinct.hashCode(), new ArrayList<>())).members().add(i);
+      final Object[] order = new Object[first.orderKeys().length];
       for (int o = 0; o < order.length; o++)
-        order[o] = call.orderKeys()[o].eval(row);
+        order[o] = first.orderKeys()[o].eval(row);
       orderValues[i] = order;
     }
-    refuseNegativeRange(offsets, orderValues);
-    for (final List<Integer> members : partitions.values()) {
-      final Integer[] rows = members.toArray(new Integer[0]);
-      if (call.orderKeys().length > 0)
-        Arrays.sort(rows, (a, b) -> compareOrder(call, orderValues[a], orderValues[b]));
-      computePartition(call, offsets, rows, orderValues, input, out, slot);
+    for (final int k : window.members)
+      refuseNegativeRange(offsets[k], orderValues);
+
+    // the partitions are found by their hash, so only one key of each is sorted
+    final List<Partition> sorted = new ArrayList<>(partitions.values());
+    if (first.orderKeys().length > 0)
+      for (final Partition partition : sorted)
+        partition.members().sort((a, b) -> compareOrder(first, orderValues[a], orderValues[b]));
+    sorted.sort((a, b) -> {
+      int order = window.comparePartitionKeys(a.key(), b.key(), 0);
+      if (order == 0)
+        order = Integer.compare(a.hash(), b.hash());
+      // two keys with no order and one hash: as the sort of a file has them
+      if (order == 0)
+        order = compareOrder(first, orderValues[a.firstRow()], orderValues[b.firstRow()]);
+      return order != 0 ? order : Integer.compare(a.firstRow(), b.firstRow());
+    });
+    final List<Object[]> out = new ArrayList<>(n);
+    for (final Partition partition : sorted) {
+      final Integer[] rows = partition.members().toArray(new Integer[0]);
+      for (final int k : window.members)
+        computePartition(calls.get(k), offsets[k], rows, orderValues, input, input, width + k);
+      for (final Integer row : rows)
+        out.add(input.get(row));
     }
+    return out;
   }
 
   /** PostgreSQL refuses a negative RANGE offset in the function that compares a key with it, so only where there is a key. */

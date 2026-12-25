@@ -21,7 +21,9 @@ package com.arcadedb.query.postgresql;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.function.Function;
 
 /**
@@ -83,13 +85,19 @@ public final class SessionSettings {
    * @return the schema, or {@code null}
    */
   public static String currentSchema(final List<String> names, final String schema, final String alias) {
-    for (final String name : names) {
+    final List<String> schemas = currentSchemas(names, schema, alias);
+    return schemas.isEmpty() ? null : schemas.getFirst();
+  }
+
+  /** {@code current_schemas(false)} for the names of a {@code search_path}: each of them that is a schema which exists, once. */
+  public static List<String> currentSchemas(final List<String> names, final String schema, final String alias) {
+    final Set<String> schemas = new LinkedHashSet<>();
+    for (final String name : names)
       if (name.equals(schema) || alias != null && !alias.isEmpty() && name.equalsIgnoreCase(alias))
-        return schema;
-      if (CATALOG_SCHEMAS.contains(name))
-        return name;
-    }
-    return null;
+        schemas.add(schema);
+      else if (CATALOG_SCHEMAS.contains(name))
+        schemas.add(name);
+    return List.copyOf(schemas);
   }
 
   /**

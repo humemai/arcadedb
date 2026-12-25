@@ -25,13 +25,15 @@ Fork only (humemai/arcadedb, PostgreSQL-style SQL prototype, fork issue #265).
     pg_agent_measure.py collect RUN_DIRECTORY   judge the answers of a run, keep what the page needs in the result directory,
                                                and write the page
     pg_agent_measure.py summary RUN_DIRECTORY   print the numbers of a run and what differs from the committed result
+    pg_agent_measure.py silent RUN_DIRECTORY    fail when a run has a silent difference that listed.tsv does not name
     pg_agent_measure.py write                   write the page from the result directory
     pg_agent_measure.py check                   fail unless the page is the one that the result directory gives and the result
                                                is one of the committed corpus
 
 RUN_DIRECTORY holds one file per script, written by PostgreSQLAgentMeasureTest: postgresw/target/pg-agent-measure, or the
-artifact `pg-agent-measure` of a CI run. Nothing here fails because of an answer of the language: only a run that is not
-complete, or a page that is not the one of its result, fails.
+artifact `pg-agent-measure` of a CI run. A statement that the language refuses, or answers with another code, fails nothing here:
+what fails is a silent difference that is not in listed.tsv, a run that is not complete, and a page that is not the one of its
+result.
 """
 
 import collections
@@ -508,9 +510,10 @@ def render():
         "## Write this page again\n\nDownload the artifact `pg-agent-measure` of a run of the workflow "
         "[pg-agent-measure](../.github/workflows/pg-agent-measure.yml) and run:\n\n"
         "```sh\nuv run --no-project python .github/scripts/pg_agent_measure.py collect DOWNLOADED_DIRECTORY\n```\n\n"
-        "CI fails when this page and the [result](../postgresw/src/test/resources/agentmeasure/result) disagree. It does not "
-        "fail because an answer changed: each run prints its own numbers and the statements whose verdict differs from this "
-        "page in its job summary.\n")
+        "CI fails when this page and the [result](../postgresw/src/test/resources/agentmeasure/result) disagree, and when a run "
+        "has a silent difference that [listed.tsv](../postgresw/src/test/resources/agentmeasure/listed.tsv) does not name. No other "
+        "answer fails it: each run prints its own numbers and the statements whose verdict differs from this page in its job "
+        "summary.\n")
     return "".join(out)
 
 
@@ -552,6 +555,19 @@ def summary(directory):
             print(f"| {row['id']} | {old} | {new} | {shown(row['statement'])} | {shown(detail)} |")
 
 
+def silent(directory):
+    """Fails when an answer differs from PostgreSQL's, no error says so, and the list of kept differences does not name it."""
+    entries = listed()
+    found = [row for row in judge(directory) if row["set"] in SETS and verdict_of(row, entries) == "silent"]
+    for row in found:
+        print(f"{row['id']}: {row['statement']}\n  PostgreSQL 18: {row['postgresql_18_answer']}\n"
+              f"  postgresql:    {row['language_answer']}")
+    if found:
+        fail(f"{len(found)} silent differences are not in {LISTED.relative_to(ROOT)}: {', '.join(row['id'] for row in found)}. "
+             "Fix the answer, or add the line that names the row of docs/postgresql-differences.md that keeps the difference")
+    print("no silent difference that is not listed")
+
+
 def check():
     _, rows, _ = load()
     expected = [identity(script, kind, statement) for script, (kind, groups) in SCRIPTS.items()
@@ -571,12 +587,15 @@ def main(arguments):
         collect(pathlib.Path(arguments[1]))
     elif len(arguments) == 2 and arguments[0] == "summary":
         summary(pathlib.Path(arguments[1]))
+    elif len(arguments) == 2 and arguments[0] == "silent":
+        silent(pathlib.Path(arguments[1]))
     elif arguments == ["write"]:
         PAGE.write_text(render(), encoding="utf-8")
     elif arguments == ["check"]:
         check()
     else:
-        fail("usage: pg_agent_measure.py collect RUN_DIRECTORY | summary RUN_DIRECTORY | write | check")
+        fail("usage: pg_agent_measure.py collect RUN_DIRECTORY | summary RUN_DIRECTORY | silent RUN_DIRECTORY | write | "
+             "check")
 
 
 if __name__ == "__main__":

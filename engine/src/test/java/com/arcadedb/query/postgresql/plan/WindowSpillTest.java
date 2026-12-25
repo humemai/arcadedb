@@ -178,7 +178,7 @@ class WindowSpillTest extends TestHelper {
     same("SELECT id, count(*) OVER (PARTITION BY make_interval(0, k % 3)) FROM t");
   }
 
-  /** Each window has a sort of its own, and the rows come in the order of the input after the last one. */
+  /** Each window has a sort of its own, and the rows come in the order of the last one. */
   @Test
   void severalWindows() {
     same("SELECT id, row_number() OVER (ORDER BY k), sum(k) OVER (PARTITION BY g), ntile(5) OVER (ORDER BY s, id), "

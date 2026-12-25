@@ -22,8 +22,9 @@
 # the postgresql language of an in-process server, both over JDBC (PostgreSQLAgentMeasureTest). The job summary has the numbers
 # of the run and the statements whose verdict differs from the committed page, and the artifact has what each side answered.
 #
-# The job fails when the measure cannot run to its end, or when docs/postgresql-agent-measure.md is not the page that its
-# committed result gives. It never fails because of an answer of the language. Drop this file when anything goes upstream.
+# The job fails when the measure cannot run to its end, when docs/postgresql-agent-measure.md is not the page that its committed
+# result gives, and when an answer differs from PostgreSQL's with no error and agentmeasure/listed.tsv does not name the
+# statement. A refusal does not fail it. Drop this file when anything goes upstream.
 name: PostgreSQL prototype - agent measure
 
 on:
@@ -97,6 +98,11 @@ jobs:
           path: postgresw/target/pg-agent-measure/
           if-no-files-found: warn
           retention-days: 30
+
+      # after the upload, so that a red run still has the answers
+      - name: No silent difference that is not listed
+        if: ${{ !cancelled() && steps.run.outcome == 'success' }}
+        run: uv run --no-project --python 3.12 python .github/scripts/pg_agent_measure.py silent postgresw/target/pg-agent-measure
 
       # No build and no PostgreSQL file: the script writes the page from the committed result and compares.
       - name: Check the measure page against its result
