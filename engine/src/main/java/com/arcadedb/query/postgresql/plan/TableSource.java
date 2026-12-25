@@ -1066,6 +1066,9 @@ public final class TableSource implements RelationSource {
    * @param readTimeout in milliseconds, 0 for none
    */
   private Iterator<Object[]> scanInParallel(final List<Positions> found, final long readTimeout, final Partners partners, final RowSteps steps) {
+    // with no column to read, handing the rows over costs more than reading them, but not grouping them on the workers (fork issue #820)
+    if (scanFilter == null && rowSet.columns.length == 0)
+      return null;
     final BasicCommandContext context = newContext();
     final LongAdder dropped = new LongAdder();
     final boolean stepsOnWorkers = !steps.isEmpty() && steps.isPure() && mayTakeSteps();
@@ -1341,8 +1344,7 @@ public final class TableSource implements RelationSource {
    */
   private ParallelRecordScan planParallelScan(final List<Positions> found, final CommandContext context, final long deadline,
       final Partners partners, final RowSteps steps, final LongAdder dropped) {
-    // with no column to read, handing the records over costs more than reading them
-    if (Thread.currentThread().isInterrupted() || scanFilter == null && rowSet.columns.length == 0)
+    if (Thread.currentThread().isInterrupted())
       return null;
     for (final Bucket bucket : table.documentType().getBuckets(!only))
       if (bucket.getFileId() <= 0 || hasReadListeners(bucket))

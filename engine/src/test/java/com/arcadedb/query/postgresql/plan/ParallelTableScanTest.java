@@ -422,9 +422,26 @@ class ParallelTableScanTest extends TestHelper {
     return ((PostgreSQLQueryEngine) ((DatabaseInternal) database).getQueryEngine("postgresql")).groupedScans();
   }
 
-  /** Handing the records over costs more than reading them when no column of them is wanted (fork issue #740). */
+  /** The workers count the rows and hand none over (fork issue #820). */
   @Test
-  void aScanThatReadsNoColumnStaysSequential() {
+  void theWorkersGroupRowsOfNoColumn() {
+    for (final String query : List.of("SELECT sum(1) FROM one", "SELECT sum(2), count(*), max('a') FROM item HAVING count(*) > 1",
+        "SELECT sum(1) FROM ONLY item")) {
+      final long before = groupedScans();
+      final List<List<Object>> parallel = rows(query);
+      assertThat(groupedScans() - before).as("scans grouped by the workers of %s", query).isEqualTo(1);
+      assertThat(sequential(query)).as(query).hasSize(1).isEqualTo(parallel);
+    }
+    assertThat(rows("SELECT sum(1) FROM one")).containsExactly(List.of((long) ROWS));
+    // the workers give up at the first row, and the thread of the statement raises the error
+    assertThat(catchThrowableOfType(PostgreSQLEvaluationException.class, () -> rows("SELECT sum(1 / 0) FROM one")).getSqlState())
+        .isEqualTo("22012");
+    assertNoWorkerLeft();
+  }
+
+  /** Handing the rows over costs more than reading them when no column of them is wanted (fork issue #740). */
+  @Test
+  void aScanThatHandsOverRowsOfNoColumnStaysSequential() {
     final long before = parallelScans();
     assertThat(rows("SELECT 1 FROM one")).hasSize(ROWS);
     assertThat(rows("SELECT count(*) FILTER (WHERE random() >= 0) FROM one")).containsExactly(List.of((long) ROWS));
