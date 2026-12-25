@@ -1097,9 +1097,19 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
    * @param replicated  whether {@code end} is a commit of high availability, whose outcome may stay unknown
    */
   public void endTransactionAndItsSchemaChanges(final TransactionContext transaction, final boolean replicated, final Runnable end) {
+    endAndItsSchemaChanges(transaction, replicated, true, end);
+  }
+
+  /** As {@link #endTransactionAndItsSchemaChanges}, for a {@code rollback()}. */
+  public void rollbackTransactionAndItsSchemaChanges(final TransactionContext transaction, final Runnable rollback) {
+    endAndItsSchemaChanges(transaction, false, false, rollback);
+  }
+
+  private void endAndItsSchemaChanges(final TransactionContext transaction, final boolean replicated, final boolean commits,
+      final Runnable end) {
     // looked at first: a transaction that changed no schema through the language pays for this lookup only
     final Consumer<Throwable> schemaEnd = transaction == null ? null
-        : PostgreSQLQueryEngine.endOf(transaction, replicated, this::isSchemaChangeAllowedHere);
+        : PostgreSQLQueryEngine.endOf(transaction, replicated, commits, this::isSchemaChangeAllowedHere);
     if (schemaEnd == null) {
       end.run();
       return;
@@ -1129,7 +1139,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
   @Override
   public void rollback() {
     stats.txRollbacks.incrementAndGet();
-    endTransactionAndItsSchemaChanges(getTransactionIfExists(), false, this::rollbackUncounted);
+    rollbackTransactionAndItsSchemaChanges(getTransactionIfExists(), this::rollbackUncounted);
   }
 
   /**
@@ -1161,7 +1171,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
     stats.txRollbacks.incrementAndGet();
 
-    endTransactionAndItsSchemaChanges(getOutermostTransactionIfExists(), false, this::rollbackAllNestedInReadLock);
+    rollbackTransactionAndItsSchemaChanges(getOutermostTransactionIfExists(), this::rollbackAllNestedInReadLock);
   }
 
   private void rollbackAllNestedInReadLock() {

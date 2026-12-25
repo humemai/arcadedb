@@ -2829,8 +2829,8 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
    */
   private void rollbackDeferringCallbacks(final boolean allNested) {
     // run after the deferred callbacks, which queue what is owed (fork issue #839)
-    proxied.endTransactionAndItsSchemaChanges(
-        allNested ? proxied.getOutermostTransactionIfExists() : proxied.getTransactionIfExists(), false,
+    proxied.rollbackTransactionAndItsSchemaChanges(
+        allNested ? proxied.getOutermostTransactionIfExists() : proxied.getTransactionIfExists(),
         () -> rollbackWithCallbacksAfterwards(allNested));
   }
 

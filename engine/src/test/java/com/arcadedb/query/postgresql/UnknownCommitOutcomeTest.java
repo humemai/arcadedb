@@ -22,12 +22,15 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.ConcurrentModificationException;
+import com.arcadedb.exception.NeedRetryException;
+import com.arcadedb.exception.TransactionCommittedRemotelyException;
 import com.arcadedb.exception.TransactionOutcomeUnknownException;
 import com.arcadedb.query.postgresql.catalog.CommitWitnesses;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Type;
 import org.junit.jupiter.api.Test;
 
+import java.util.Locale;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -149,6 +152,35 @@ class UnknownCommitOutcomeTest extends TestHelper {
     sql("SELECT 1");
 
     assertThat(database.countType(WITNESSES, false)).isEqualTo(1);
+  }
+
+  @Test
+  void aColumnStaysWhenTheCommitOfANestedLevelDidNotTell() {
+    for (final RuntimeException told : new RuntimeException[] { new TransactionOutcomeUnknownException("the reply is lost"),
+        new TransactionCommittedRemotelyException("committed, and not applied here") })
+      assertThat(columnAfterNestedCommit(told)).as(told.getClass().getSimpleName()).isTrue();
+  }
+
+  @Test
+  void aColumnGoesWhenTheCommitOfANestedLevelFailed() {
+    assertThat(columnAfterNestedCommit(new NeedRetryException("refused"))).isFalse();
+  }
+
+  /** An outer transaction adds a column, the commit of a nested one that writes it ends as told, and the outer one rolls back. */
+  private boolean columnAfterNestedCommit(final RuntimeException told) {
+    final String table = ("t" + told.getClass().getSimpleName()).toLowerCase(Locale.ROOT);
+    sql("CREATE TABLE " + table + " (id integer)");
+    database.begin();
+    sql("ALTER TABLE " + table + " ADD COLUMN s text");
+    database.begin();
+    sql("INSERT INTO " + table + " VALUES (1, 'x')");
+    assertThatThrownBy(() -> commitReplicated(() -> {
+      // whether the rows are there is up to the cluster: here only what the commit throws says
+      database.rollback();
+      throw told;
+    })).isSameAs(told);
+    database.rollback();
+    return database.getSchema().getType(table).existsProperty("s");
   }
 
   @Test
