@@ -547,6 +547,11 @@ final class PeerCapabilityMonitor {
     ha.fixedWidthFloatArraysCapability.invalidate();
   }
 
+  /** Drops the cached answer about {@link PeerCapabilities#POSTGRESQL_OBJECT_PARAMETERS}; called when the membership changes. */
+  void invalidatePostgresqlObjectParametersCapability() {
+    ha.postgresqlObjectParametersCapability.invalidate();
+  }
+
   /**
    * Whether every peer reads the fixed-width form of a float or double array, so a record may be written in it (issue #10856).
    * Until then the varint form is written, which every build reads: a "no" costs bytes, a wrong "yes" an unreadable record on

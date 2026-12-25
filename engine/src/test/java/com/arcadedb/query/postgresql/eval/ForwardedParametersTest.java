@@ -82,6 +82,17 @@ class ForwardedParametersTest {
     assertThat(((List<?>) decoded.get(Integer.toString(values.length - 2))).get(0)).isInstanceOf(Short.class);
   }
 
+  /** Fork issue #842: a regclass or regtype parameter arrives as one at a leader that reads it, and else as its name. */
+  @Test
+  void aRegclassParameterArrivesAsOneAtALeaderThatReadsIt() {
+    final Object[] values = { new ObjectText("-", "regclass"), new ObjectText("4000000", "regtype") };
+
+    final Map<String, Object> read = ForwardedParameters.decode(ForwardedParameters.encode(null, values, () -> true));
+    assertThat(read.get("0")).isEqualTo(values[0]);
+    assertThat(read.get("1")).isEqualTo(values[1]);
+    assertThat(ForwardedParameters.decode(ForwardedParameters.encode(null, values, () -> false)).get("0")).isEqualTo("-");
+  }
+
   @Test
   void jsonValuesAndNamedParametersArrive() {
     final Map<String, Object> named = new LinkedHashMap<>();

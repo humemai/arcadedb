@@ -6697,7 +6697,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
         null;
 
     final String requestBody = wholeRequest != null ? wholeRequest.clientBody() : rebuildForwardBody(language, query, mapArgs,
-        positionalArgs);
+        positionalArgs, () -> raftHAServer.canForwardPostgresqlObjectParameters());
 
     // Built once and used for both the request and the failure messages below: a TLS handshake error reported
     // against the plain-HTTP address the request was never sent to is the message an operator would take to a
@@ -6992,14 +6992,14 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
    * only when it is posted - a whole-request forward posts the client's own body instead (issue #8359).
    */
   private static String rebuildForwardBody(final String language, final String query, final Map<String, Object> mapArgs,
-      final Object[] positionalArgs) {
+      final Object[] positionalArgs, final BooleanSupplier leaderReadsObjects) {
     final JSONObject body = new JSONObject();
     body.put("language", language);
     body.put("command", query);
     if (PostgreSQLQueryEngine.ENGINE_NAME.equalsIgnoreCase(language)) {
       // The postgresql language types a parameter by its Java class, which plain JSON loses (fork issue #341)
       if (mapArgs != null && !mapArgs.isEmpty() || positionalArgs != null && positionalArgs.length > 0)
-        body.put(ForwardedParameters.REQUEST_FIELD, ForwardedParameters.encode(mapArgs, positionalArgs));
+        body.put(ForwardedParameters.REQUEST_FIELD, ForwardedParameters.encode(mapArgs, positionalArgs, leaderReadsObjects));
     } else if (mapArgs != null && !mapArgs.isEmpty())
       body.put("params", new JSONObject(mapArgs));
     else if (positionalArgs != null && positionalArgs.length > 0) {
