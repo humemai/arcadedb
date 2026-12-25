@@ -149,6 +149,7 @@ public class HttpSession implements QuerySession {
       rollbackOnRelease = false;
       return rollbackIfActive();
     } finally {
+      languageState.close();
       lock.unlock();
     }
   }
@@ -185,6 +186,7 @@ public class HttpSession implements QuerySession {
       rollbackIfActive();
       return true;
     } finally {
+      languageState.close();
       lock.unlock();
     }
   }
@@ -242,6 +244,7 @@ public class HttpSession implements QuerySession {
       } finally {
         // AFTER the rollback: until here the idle-database check still sees a session on the database (issue #12115)
         manager.unregister(this);
+        languageState.close();
       }
     } finally {
       lock.unlock();
@@ -397,6 +400,9 @@ public class HttpSession implements QuerySession {
             rollbackOnRelease = false;
             rollbackIfActive();
           }
+          if (!manager.isSessionRegistered(id))
+            // the request ended the session
+            languageState.close();
         } finally {
           lock.unlock();
         }

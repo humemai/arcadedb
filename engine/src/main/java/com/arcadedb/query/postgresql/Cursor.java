@@ -22,138 +22,171 @@ package com.arcadedb.query.postgresql;
 import com.arcadedb.query.postgresql.ast.FetchStatement;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.postgresql.plan.PostgreSQLResultSet;
-import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.postgresql.plan.join.RowStore;
 
-import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
+import java.util.function.Consumer;
 
 /**
  * A cursor of {@code DECLARE} (fork issue #392): the rows of its query as they were when it was declared, which is the snapshot that
  * PostgreSQL gives a cursor, and the position in them. The position {@code at} is the number of the row the cursor is on, 1 to the
  * number of rows; 0 is before the first and one past the last is after the last. {@code FETCH} and {@code MOVE} move it as
  * {@code DoPortalRunFetch} of PostgreSQL does.
+ *
+ * <p>The rows stay where the answer of the query keeps them, in a temporary file when they are over the memory cap (fork issue
+ * #698); the cursor holds the block it is in, and owns the file until {@link #close()}.
  */
-final class Cursor {
-  private final String                             name;
-  private final List<PostgreSQLResultSet.Column>   columns;
-  private final List<Object[]>                     rows;
-  private final boolean                            noScroll;
-  private int                                      at;
+final class Cursor implements AutoCloseable {
+  private final PostgreSQLQueryEngine.Block session;
+  private final String              name;
+  private final List<PostgreSQLResultSet.Column> columns;
+  /** {@code null} when the cursor is closed: it leads to the database, which a session that kept it would hold in memory. */
+  private PostgreSQLResultSet       answer;
+  private final long                size;
+  private final boolean             noScroll;
+  private long                      at;
+  private RowStore.Block            block;
 
-  /** What a {@code FETCH} found: the rows it returns, and in a {@code MOVE} how many it passed. */
-  record Moved(List<Object[]> rows) {
+  /**
+   * @param session the session that declared it
+   * @param answer  the answer of the query, of which no row was taken
+   */
+  Cursor(final PostgreSQLQueryEngine.Block session, final String name, final PostgreSQLResultSet answer, final boolean noScroll) {
+    this.session = session;
+    this.name = name;
+    this.columns = answer.columns();
+    this.answer = answer;
+    this.size = answer.countEntries();
+    this.noScroll = noScroll;
   }
 
-  Cursor(final String name, final List<PostgreSQLResultSet.Column> columns, final List<Object[]> rows, final boolean noScroll) {
-    this.name = name;
-    this.columns = columns;
-    this.rows = rows;
-    this.noScroll = noScroll;
+  PostgreSQLQueryEngine.Block session() {
+    return session;
   }
 
   String name() {
     return name;
   }
 
+  long position() {
+    return at;
+  }
+
+  /** Takes a move back. */
+  void moveBackTo(final long position) {
+    at = position;
+  }
+
   List<PostgreSQLResultSet.Column> columns() {
     return columns;
   }
 
-  static Cursor of(final String name, final PostgreSQLResultSet answer, final boolean noScroll) {
-    final List<String> keys = PostgreSQLResultSet.uniqueKeys(answer.columns());
-    final List<Object[]> rows = new ArrayList<>();
-    while (answer.hasNext()) {
-      final Result row = answer.next();
-      final Object[] values = new Object[keys.size()];
-      for (int i = 0; i < values.length; i++)
-        values[i] = row.getProperty(keys.get(i));
-      rows.add(values);
-    }
-    return new Cursor(name, answer.columns(), rows, noScroll);
+  /** Gives the file back: the cursor is not used after this. */
+  @Override
+  public void close() {
+    block = null;
+    if (answer != null)
+      answer.close();
+    answer = null;
   }
 
-  /** Moves the cursor as the statement says, and returns the rows that it passes in the order it passes them. */
-  Moved move(final FetchStatement fetch) {
+  /**
+   * Moves the cursor as the statement says, and gives {@code reader} the rows that it passes in the order it passes them.
+   *
+   * @param reader {@code null} for a {@code MOVE}, which reads no row
+   *
+   * @return the number of those rows
+   */
+  long move(final FetchStatement fetch, final Consumer<Object[]> reader) {
     final long count = fetch.count();
     return switch (fetch.direction()) {
-      case NEXT -> forward(1);
-      case PRIOR -> backward(1);
-      case FIRST -> absolute(1);
-      case LAST -> absolute(-1);
-      case ABSOLUTE -> absolute(count);
+      case NEXT -> forward(1, reader);
+      case PRIOR -> backward(1, reader);
+      case FIRST -> absolute(1, reader);
+      case LAST -> absolute(-1, reader);
+      case ABSOLUTE -> absolute(count, reader);
       case RELATIVE -> {
         if (count > 0) {
-          forward(count - 1);
-          yield forward(1);
+          forward(count - 1, null);
+          yield forward(1, reader);
         } else if (count < 0) {
-          backward(-count - 1);
-          yield backward(1);
+          backward(-count - 1, null);
+          yield backward(1, reader);
         }
-        yield forward(0);
+        yield forward(0, reader);
       }
-      case FORWARD -> forward(count);
-      case BACKWARD -> backward(count);
+      case FORWARD -> forward(count, reader);
+      case BACKWARD -> backward(count, reader);
     };
   }
 
-  private Moved absolute(final long count) {
+  private long absolute(final long count, final Consumer<Object[]> reader) {
     if (count > 0) {
       // as PostgreSQL does: a target in the first half of the rows before the cursor is reached from the start, any other from
       // where the cursor is, so a cursor that cannot scroll back can still go forward to it
-      final long done = Math.min(at, rows.size());
+      final long done = Math.min(at, size);
       if (count - 1 <= done / 2) {
         rewind();
-        forward(count - 1);
+        forward(count - 1, null);
       } else if (count <= at)
-        backward(at - count + 1);
+        backward(at - count + 1, null);
       else if (count > at + 1)
-        forward(count - at - 1);
-      return forward(1);
+        forward(count - at - 1, null);
+      return forward(1, reader);
     }
     if (count < 0) {
       // advance to the end, back up -count - 1 rows, return the prior row
-      forward(FetchStatement.ALL);
-      backward(-count - 1);
-      return backward(1);
+      forward(FetchStatement.ALL, null);
+      backward(-count - 1, null);
+      return backward(1, reader);
     }
     rewind();
-    return new Moved(List.of());
+    return 0;
   }
 
-  /** The rows after the current one, up to {@code count}; none moves nothing and answers the current row. */
-  private Moved forward(final long count) {
+  /** Passes the rows after the current one, up to {@code count}; none moves nothing and answers the current row. */
+  private long forward(final long count, final Consumer<Object[]> reader) {
     if (count <= 0)
-      return new Moved(current());
-    final List<Object[]> found = new ArrayList<>();
-    while (found.size() < count && at < rows.size()) {
-      at++;
-      found.add(rows.get(at - 1));
-    }
+      return current(reader);
+    final long from = Math.min(at, size);
+    final long passed = Math.min(count, size - from);
+    if (reader != null)
+      for (long row = from + 1; row <= from + passed; row++)
+        reader.accept(row(row));
     // a fetch that wanted more than there was ends after the last row
-    if (found.size() < count)
-      at = rows.size() + 1;
-    return new Moved(found);
+    at = passed < count ? size + 1 : from + passed;
+    return passed;
   }
 
-  /** The rows before the current one, nearest first, up to {@code count}. */
-  private Moved backward(final long count) {
+  /** Passes the rows before the current one, nearest first, up to {@code count}. */
+  private long backward(final long count, final Consumer<Object[]> reader) {
     requireScroll();
     if (count <= 0)
-      return new Moved(current());
-    final List<Object[]> found = new ArrayList<>();
-    int row = Math.min(at, rows.size() + 1);
-    while (found.size() < count && row > 1) {
-      row--;
-      found.add(rows.get(row - 1));
-    }
+      return current(reader);
+    final long from = Math.min(at, size + 1);
+    final long passed = Math.min(count, Math.max(0, from - 1));
+    if (reader != null)
+      for (long row = from - 1; row >= from - passed; row--)
+        reader.accept(row(row));
     // a fetch that wanted more than there was ends before the first row
-    at = found.size() < count ? 0 : row;
-    return new Moved(found);
+    at = passed < count ? 0 : from - passed;
+    return passed;
   }
 
-  private List<Object[]> current() {
-    return at >= 1 && at <= rows.size() ? Collections.singletonList(rows.get(at - 1)) : List.of();
+  private long current(final Consumer<Object[]> reader) {
+    if (at < 1 || at > size)
+      return 0;
+    if (reader != null)
+      reader.accept(row(at));
+    return 1;
+  }
+
+  /** The row with this number, counted from 1. */
+  private Object[] row(final long number) {
+    final long index = number - 1;
+    if (block == null || index < block.first() || index >= block.first() + block.rows().size())
+      block = answer.block(index);
+    return answer.asShown(block.rows().get((int) (index - block.first())));
   }
 
   private void rewind() {

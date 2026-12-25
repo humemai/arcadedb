@@ -28,16 +28,18 @@ import java.util.WeakHashMap;
  * <p>
  * A session is a thread, unless a server says otherwise: a connection of the PostgreSQL protocol has a thread of its own, and so
  * has an application that embeds the database. HTTP has not: any thread of the server may serve the next request of a session, and
- * the next request of a thread may be of somebody else. There the server names the session of each request with {@link #enter} and
- * ends it with {@link #leave} (fork issue #749). A call that belongs to no session (gRPC outside a transaction, MCP) is followed
- * by {@link #leave}, and a task of the asynchronous executor, which may run on the thread that submitted it, runs between
- * {@link #suspend} and {@link #resume} (fork issue #752).
+ * the next request of a thread may be of somebody else. There the server names the session of each request with {@link #enter}, ends
+ * the request with {@link #leave} (fork issue #749), and the session with {@link #close}. A call that belongs to no session (gRPC
+ * outside a transaction, MCP) is followed by {@link #leave}, and a task of the asynchronous executor, which may run on the thread
+ * that submitted it, runs between {@link #suspend} and {@link #resume} (fork issue #752).
  */
 public final class SessionState {
   private static final ThreadLocal<SessionState> CURRENT = new ThreadLocal<>();
 
   SessionSequences.Values                                         sequences;
   SessionRandom.State                                             random;
+  /** A server named the session, and closes it. */
+  private boolean                                                 entered;
   private final Map<PostgreSQLQueryEngine, PostgreSQLQueryEngine.Block> blocks = new WeakHashMap<>(4);
 
   /** The state of the session that this thread serves. */
@@ -55,12 +57,27 @@ public final class SessionState {
    * the statements of a session.
    */
   public static void enter(final SessionState session) {
+    session.entered = true;
     CURRENT.set(session);
   }
 
-  /** This thread serves no session any more: what it runs next begins with nothing. */
+  /**
+   * This thread serves no session any more: what it runs next begins with nothing. A session that began on this thread, and not with
+   * {@link #enter}, ends here.
+   */
   public static void leave() {
+    end(CURRENT.get());
     CURRENT.remove();
+  }
+
+  /** The session has ended, and its transaction: its cursors are gone, with the files that hold their rows (fork issue #698). */
+  public void close() {
+    blocks.forEach((engine, block) -> engine.sessionEnded(block, true));
+  }
+
+  private static void end(final SessionState session) {
+    if (session != null && !session.entered)
+      session.blocks.forEach((engine, block) -> engine.sessionEnded(block, false));
   }
 
   /**
@@ -77,6 +94,9 @@ public final class SessionState {
 
   /** Gives this thread back the session that {@link #suspend} took away, and drops what came in between. */
   public static void resume(final SessionState session) {
+    final SessionState between = CURRENT.get();
+    if (between != session)
+      end(between);
     CURRENT.set(session);
   }
 

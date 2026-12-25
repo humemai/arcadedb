@@ -32,6 +32,13 @@ import java.util.List;
  * read. With a memory that is {@link BuildMemory#goingOn}, all rows are in memory again when one comes that no file can keep.
  */
 public final class RowStore implements AutoCloseable {
+  /** A block of the file ends with the row that makes it this large. */
+  private static final int BLOCK_BYTES = 64 * 1024;
+
+  /** Rows that follow each other, the first of which has the number {@code first}, counted from 0. */
+  public record Block(long first, List<Object[]> rows) {
+  }
+
   private final TemporaryFiles files;
   private final BuildMemory    memory;
   private final boolean        kept;
@@ -41,6 +48,8 @@ public final class RowStore implements AutoCloseable {
   private RowFile              file;
   private long                 size;
   private boolean              overMemory;
+  /** For each block of the file the number of its first row, from 0, and the offset where that starts. */
+  private final List<long[]>   blocks = new ArrayList<>();
 
   /** @param files where to write, {@code null} for nowhere */
   public RowStore(final TemporaryFiles files, final BuildMemory memory) {
@@ -79,14 +88,25 @@ public final class RowStore implements AutoCloseable {
         return;
       }
     }
-    if (!file.write(row)) {
+    if (!write(file, row)) {
       memory.refuse();
       overMemory = true;
       rows = new ArrayList<>();
       file.read().forEachRemaining(rows::add);
       file = null;
+      blocks.clear();
       rows.add(row);
     }
+  }
+
+  private boolean write(final RowFile to, final Object[] row) {
+    final long number = to.rows();
+    final long start = to.position();
+    if (!to.write(row))
+      return false;
+    if (blocks.isEmpty() || start - blocks.getLast()[1] >= BLOCK_BYTES)
+      blocks.add(new long[] { number, start });
+    return true;
   }
 
   /** Moves the rows from the memory to a file, or answers {@code false} and leaves them when one of them cannot be written. */
@@ -94,9 +114,10 @@ public final class RowStore implements AutoCloseable {
     // set while it is written, so that close() closes it when the limit of the files ends that
     file = new RowFile(files, JoinSource.bufferSize(memory.cap()), kept);
     for (final Object[] held : rows)
-      if (!file.write(held)) {
+      if (!write(file, held)) {
         file.close();
         file = null;
+        blocks.clear();
         return false;
       }
     files.rowsWritten(memory.cap());
@@ -128,6 +149,26 @@ public final class RowStore implements AutoCloseable {
   /** The rows when they are in memory, {@code null} when they are in the file. */
   public List<Object[]> inMemory() {
     return rows;
+  }
+
+  /**
+   * The block with the row {@code number}, counted from 0, for a reader that does not go from the first row to the last: all rows
+   * when they are in memory, else a small part of the file.
+   */
+  public Block block(final long number) {
+    if (file == null)
+      return new Block(0, rows);
+    int low = 0;
+    int high = blocks.size() - 1;
+    while (low < high) {
+      final int middle = (low + high + 1) >>> 1;
+      if (blocks.get(middle)[0] <= number)
+        low = middle;
+      else
+        high = middle - 1;
+    }
+    final long end = low + 1 < blocks.size() ? blocks.get(low + 1)[1] : file.position();
+    return new Block(blocks.get(low)[0], file.readBetween(blocks.get(low)[1], end));
   }
 
   public Iterator<Object[]> read() {

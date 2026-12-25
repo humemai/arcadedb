@@ -62,6 +62,7 @@ import com.arcadedb.query.postgresql.PostgreSQLErrors;
 import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
 import com.arcadedb.query.postgresql.PostgreSQLQueryEngine;
 import com.arcadedb.query.postgresql.SessionSettings;
+import com.arcadedb.query.postgresql.SessionState;
 import com.arcadedb.query.postgresql.SessionTimeZone;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.eval.JsonbText;
@@ -731,8 +732,8 @@ public class PostgresNetworkExecutor extends Thread {
         // a session's advisory locks end with its connection, the ones of a transaction it left open included
         advisoryLocks.close();
         AdvisoryLocks.clear();
-        com.arcadedb.query.postgresql.SessionSequences.clear();
-        com.arcadedb.query.postgresql.SessionRandom.clear();
+        // what the postgresql language keeps for the session, its cursors among it
+        SessionState.leave();
       }
 
     } finally {
