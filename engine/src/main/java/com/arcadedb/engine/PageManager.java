@@ -51,6 +51,7 @@ import java.util.*;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicIntegerArray;
 import java.util.concurrent.atomic.AtomicLong;
@@ -153,6 +154,8 @@ public class PageManager extends LockContext {
   private final    AtomicLong                        totalSnapshotBarriersFailedSuspend    = new AtomicLong();
   private final    AtomicLong                        totalSnapshotBarriersFailedFlush      = new AtomicLong();
   private volatile long                              lastCheckForRAM                       = 0;
+  /** Whether a reader runs, or is about to run, the eviction pass that is due. */
+  private final    AtomicBoolean                     readerEvicts                          = new AtomicBoolean();
   // LIFECYCLE INVARIANT (#5070): flushThread and readCache are written only under LIFECYCLE_LOCK
   // during the 0->1 startup / 1->0 shutdown transitions, and read lock-free on the hot paths. That is safe
   // ONLY because a reader implies refcount > 0 (its database holds a reference), so no transition can run
@@ -313,6 +316,8 @@ public class PageManager extends LockContext {
 
   /** One eviction pass per window while the read cache is over its RAM cap. Read from the coarse clock, see {@link #checkForPageDisposal()}. */
   private static final long EVICTION_THROTTLE_MS = 100;
+  /** The part of the RAM cap, 1 / n of it, by which the read cache may be over the cap before the readers wait for the pass that frees it. */
+  private static final int  READERS_WAIT_OVER_CAP_BY = 10;
 
   /**
    * Fraction of the space still usable on the spill volume that the automatically sized shadow cap may claim
@@ -3389,18 +3394,33 @@ public class PageManager extends LockContext {
 
   private void checkForPageDisposal() {
     // Runs on every page access, so no clock is read below the cap (#12971). Above it the coarse clock is enough for the 100 ms window
-    if (totalReadCacheRAM.get() < maxRAM)
+    final long totalRAM = totalReadCacheRAM.get();
+    if (totalRAM < maxRAM)
       return;
 
     if (CoarseClock.currentTimeMillis() - lastCheckForRAM < EVICTION_THROTTLE_MS)
       return;
 
-    evictIfStillDue();
+    // One reader runs the pass, which sorts the whole cache. The others go on, or every thread of a parallel scan of more than the cache
+    // holds would stand still for each pass. They wait only when the pages they load meanwhile become too many.
+    if (readerEvicts.compareAndSet(false, true))
+      try {
+        evictIfStillDue();
+      } finally {
+        readerEvicts.set(false);
+      }
+    else if (isFarOverCap(totalRAM, maxRAM))
+      evictIfStillDue();
+  }
+
+  /** More than one part in {@link #READERS_WAIT_OVER_CAP_BY} over the cap: more than what readers load while one pass runs. */
+  static boolean isFarOverCap(final long totalRAM, final long maxRAM) {
+    return totalRAM - maxRAM > maxRAM / READERS_WAIT_OVER_CAP_BY;
   }
 
   /**
-   * Runs the throttled eviction pass, unless one that ran while this thread waited for the monitor already did the job. Every
-   * thread that passes the throttle while a pass is running queues here, and the pass re-arms the throttle only when it ends:
+   * Runs the throttled eviction pass, unless one that ran while this thread waited for the monitor already did the job. When the cache
+   * is far over its cap, every thread that passes the throttle while a pass is running queues here, and the pass re-arms the throttle only when it ends:
    * without this second look each of them ran a full sort of the cache of its own right after, one per thread and per window,
    * freeing that many times what a window is meant to (measured with 8 reader threads over a 16 MB cap: 36-48 passes in the 5
    * windows of the run).
@@ -3411,6 +3431,12 @@ public class PageManager extends LockContext {
       return;
 
     evictOldestPages(totalRAM * freePageRAM / 100, totalRAM);
+
+    final long newTotalRAM = totalReadCacheRAM.get();
+    if (isFarOverCap(newTotalRAM, maxRAM))
+      LogManager.instance()
+          .log(this, Level.WARNING, "Page cache is still far over its cap after a pass that freed pages (current=%s > max=%s threadId=%d)", null,
+              FileUtils.getSizeAsString(newTotalRAM), FileUtils.getSizeAsString(maxRAM), Thread.currentThread().threadId());
   }
 
   /** A cached page with the eviction keys it had when an eviction run read them. */
@@ -3428,11 +3454,8 @@ public class PageManager extends LockContext {
       return lastAccessed;
 
     // SAME TIMESTAMP, CHECK THE PAGE SIZE: LARGER PAGE SHOULD BE REMOVED FIRST THAN OTHERS
-    final int pageSize = -Long.compare(o1.size(), o2.size());
-    if (pageSize != 0)
-      return pageSize;
-
-    return o1.page().getPageId().compareTo(o2.page().getPageId());
+    // THE REST IS A TIE: A SCAN READS MANY PAGES IN ONE TICK OF THE COARSE CLOCK, AND TO COMPARE THEIR IDS TOOK MOST OF THE TIME OF A PASS
+    return -Long.compare(o1.size(), o2.size());
   };
 
   private synchronized void evictOldestPages(final long ramToFree, final long totalRAM) {
@@ -3476,7 +3499,8 @@ public class PageManager extends LockContext {
           .log(this, Level.FINE, "Freed %s RAM (current=%s max=%s threadId=%d)", null, FileUtils.getSizeAsString(freedRAM),
               FileUtils.getSizeAsString(newTotalRAM), FileUtils.getSizeAsString(maxRAM), Thread.currentThread().threadId());
 
-    if (newTotalRAM > maxRAM)
+    // READERS THAT LOAD PAGES DURING THE PASS CAN LEAVE THE CACHE OVER ITS CAP TOO: THE NEXT PASS FREES THESE
+    if (newTotalRAM > maxRAM && freedRAM < ramToFree)
       LogManager.instance().log(this, Level.WARNING, "Cannot free pages in RAM (current=%s > max=%s threadId=%d)", null,
           FileUtils.getSizeAsString(newTotalRAM), FileUtils.getSizeAsString(maxRAM), Thread.currentThread().threadId());
 
