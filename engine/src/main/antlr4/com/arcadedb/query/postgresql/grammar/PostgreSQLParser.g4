@@ -678,8 +678,8 @@ unsupportedCurrentOf
   ;
 
 transactionStmt
-  : BEGIN transactionKeyword? (unsupportedTransactionMode skipRest)?                   # beginTransaction
-  | START TRANSACTION (unsupportedTransactionMode skipRest)?                           # startTransaction
+  : BEGIN transactionKeyword? transactionModes?                                        # beginTransaction
+  | START TRANSACTION transactionModes?                                                # startTransaction
   | (COMMIT | END) transactionKeyword? (unsupportedTransactionChain skipRest)?          # commitTransaction
   | (ROLLBACK | ABORT) transactionKeyword? (unsupportedTransactionChain skipRest)?      # rollbackTransaction
   ;
@@ -689,11 +689,20 @@ transactionKeyword
   | TRANSACTION
   ;
 
+transactionModes
+  : transactionMode (COMMA? transactionMode)*
+  ;
+
+// DEFERRABLE says nothing without SERIALIZABLE, as in PostgreSQL
+transactionMode
+  : ISOLATION LEVEL (READ (COMMITTED | UNCOMMITTED) | REPEATABLE READ)   # isolationMode
+  | READ (ONLY | WRITE)                                                  # accessMode
+  | NOT? DEFERRABLE                                                      # deferrableMode
+  | unsupportedTransactionMode skipRest                                  # otherMode
+  ;
+
 unsupportedTransactionMode
-  : ISOLATION
-  | READ
-  | DEFERRABLE
-  | NOT
+  : ISOLATION LEVEL SERIALIZABLE
   ;
 
 unsupportedTransactionChain

@@ -1537,7 +1537,7 @@ w1-out-delete-using	ok	inside	-	DELETE FROM person USING company WHERE person.pi
 w1-out-update-current-of	ok	outside	-	UPDATE person SET age = 1 WHERE CURRENT OF c	w1 (fork issue #29)	-
 w1-out-delete-current-of	ok	outside	-	DELETE FROM person WHERE CURRENT OF c	w1 (fork issue #29)	-
 w1-out-begin-isolation	ok	outside	-	BEGIN ISOLATION LEVEL SERIALIZABLE	w1 (fork issue #29)	-
-w1-out-start-read-only	ok	outside	-	START TRANSACTION READ ONLY	w1 (fork issue #29)	-
+w1-out-start-read-only	ok	inside	-	START TRANSACTION READ ONLY	w1 (fork issue #29)	-
 w1-out-commit-chain	ok	outside	-	COMMIT AND CHAIN	w1 (fork issue #29)	-
 w1-out-rollback-to	ok	outside	-	ROLLBACK TO SAVEPOINT a	w1 (fork issue #29)	-
 w1-out-savepoint	ok	outside	-	SAVEPOINT a	w1 (fork issue #29)	-
