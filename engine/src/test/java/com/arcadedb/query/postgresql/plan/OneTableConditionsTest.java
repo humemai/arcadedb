@@ -110,6 +110,12 @@ class OneTableConditionsTest extends TestHelper {
         "argument of AND must be type boolean, not type integer");
     assertThatThrownBy(() -> column("SELECT id FROM a WHERE x")).hasMessageContaining(
         "argument of WHERE must be type boolean, not type integer");
+    assertThatThrownBy(() -> column("SELECT a.id FROM a, a b WHERE current_schema()")).hasMessageContaining(
+        "argument of WHERE must be type boolean");
+    assertThatThrownBy(() -> column("SELECT a.id FROM a JOIN a b ON current_schema()")).hasMessageContaining(
+        "argument of JOIN/ON must be type boolean");
+    assertThatThrownBy(() -> column("SELECT a.id FROM a, a b WHERE a.id = b.id AND current_schema()")).hasMessageContaining(
+        "argument of AND must be type boolean");
   }
 
   private void indexed() {

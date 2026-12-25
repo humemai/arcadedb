@@ -471,7 +471,7 @@ public final class JoinPlanner {
     if (gates && !parameters.isDescribing()) {
       // in PostgreSQL's order: ON from the innermost join out, then WHERE
       takeTestedOnce(tree, once, constants);
-      takeTestedOnce(tree, incoming, once, constants);
+      takeTestedOnce(tree, incoming, "WHERE", once, constants);
     }
     final List<Conjunct> early = new ArrayList<>();
     final List<Conjunct> late = new ArrayList<>();
@@ -488,13 +488,14 @@ public final class JoinPlanner {
   }
 
   /** Moves the terms that are tested once; constants are placed as they always were, and only listed. */
-  private void takeTestedOnce(final Node node, final List<Conjunct> terms, final List<Evaluable> once,
+  private void takeTestedOnce(final Node node, final List<Conjunct> terms, final String clause, final List<Evaluable> once,
       final List<Evaluable> constants) {
     final ExpressionCompiler compiler = compiler(node);
+    final String argumentOf = terms.size() < 2 ? clause : "AND";
     terms.removeIf(term -> {
       if (term.mentionsAny() || !fixed(term.expression()) && !ReadTwice.mayBeTestedOnce(term.expression()))
         return false;
-      final Evaluable condition = compiler.compileFilter(term.expression(), "AND");
+      final Evaluable condition = compiler.compileFilter(term.expression(), argumentOf);
       // as in the WHERE of one table: a constant is also an IS NULL, an IN, or a BETWEEN over constants
       if (condition.isConstant() && condition.isPure() || fixed(term.expression())) {
         constants.add(condition);
@@ -510,7 +511,7 @@ public final class JoinPlanner {
     if (node instanceof JoinNode join && join.type == TableReference.JoinType.INNER) {
       takeTestedOnce(join.left, once, constants);
       takeTestedOnce(join.right, once, constants);
-      takeTestedOnce(join, join.on, once, constants);
+      takeTestedOnce(join, join.on, "JOIN/ON", once, constants);
     }
   }
 
