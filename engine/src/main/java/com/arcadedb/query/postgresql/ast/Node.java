@@ -18,6 +18,10 @@
  */
 package com.arcadedb.query.postgresql.ast;
 
+import java.lang.reflect.RecordComponent;
+import java.util.List;
+import java.util.function.Predicate;
+
 /**
  * A node of the syntax tree of the {@code postgresql} language. The tree is immutable: every node is a record, lists are
  * unmodifiable copies, and a node never changes after the parser built it. The sealed hierarchies ({@link Statement},
@@ -33,4 +37,26 @@ package com.arcadedb.query.postgresql.ast;
 public interface Node {
   /** Where the node starts, except where the javadoc of the node says otherwise (an operator node starts at its operator). */
   SourcePosition position();
+
+  /** Whether the test is true for a node of the tree, asked in the order of its records until one says so. */
+  static boolean any(final Object node, final Predicate<Record> test) {
+    if (node instanceof List<?> list) {
+      for (final Object element : list)
+        if (any(element, test))
+          return true;
+      return false;
+    }
+    if (!(node instanceof Record record))
+      return false;
+    if (test.test(record))
+      return true;
+    for (final RecordComponent component : record.getClass().getRecordComponents())
+      try {
+        if (any(component.getAccessor().invoke(record), test))
+          return true;
+      } catch (final ReflectiveOperationException e) {
+        throw new IllegalStateException("cannot read " + component.getName() + " of " + record.getClass().getName(), e);
+      }
+    return false;
+  }
 }

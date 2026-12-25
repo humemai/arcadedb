@@ -178,6 +178,11 @@ public final class ExpressionCompiler {
     this.parameters = parameters;
   }
 
+  /** A compiler for the same rows with these parameters. */
+  public ExpressionCompiler with(final Parameters others) {
+    return new ExpressionCompiler(scope, others);
+  }
+
   // ---- entry points ----
 
   /** Whether this subquery, which this compiler has compiled, reads the row around it, so that it runs for more than one row. */

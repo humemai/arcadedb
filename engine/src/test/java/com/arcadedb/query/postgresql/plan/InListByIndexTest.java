@@ -180,6 +180,22 @@ class InListByIndexTest extends TestHelper {
     readsAll("u IN ('00000000-0000-0000-0000-000000000005', '00000000-0000-0000-0000-000000000006')");
   }
 
+  /** The spaces at the end of a {@code char(n)} mean nothing, but beside a {@code text}. */
+  @Test
+  void theSpacesAtTheEndOfACharacterValue() {
+    for (final String table : List.of("padded", "unindexed")) {
+      run("CREATE TABLE " + table + " (code char(8), x integer)");
+      run("INSERT INTO " + table + " SELECT 'd' || g, g FROM generate_series(0, 1999) g");
+    }
+    run("CREATE INDEX ON padded (code)");
+    for (final String list : List.of("'d5  '", "'d5  ', 'd6'", "'d5  '::varchar, 'd6 '::varchar", "'d5  '::text, 'd6'::text", "'d5  '::char(5), 'd6'")) {
+      final long before = recordsRead();
+      final List<List<Object>> rows = rows("SELECT x FROM padded WHERE code IN (" + list + ")");
+      assertThat(recordsRead() - before).as(list).isEqualTo(rows.size());
+      assertThat(rows).as(list).isNotEmpty().isEqualTo(rows("SELECT x FROM unindexed WHERE code IN (" + list + ")"));
+    }
+  }
+
   @Test
   void aListInAnIndexOfSeveralColumns() {
     // 20 rows of each grp, of which 2 or 3 have a given sub

@@ -66,6 +66,7 @@ import com.arcadedb.query.postgresql.ast.Statement;
 import com.arcadedb.query.postgresql.ast.TableReference;
 import com.arcadedb.query.postgresql.ast.TransactionStatement;
 import com.arcadedb.query.postgresql.ast.UpdateStatement;
+import com.arcadedb.query.postgresql.ast.Node;
 import com.arcadedb.query.postgresql.ast.SelectStatement;
 import com.arcadedb.query.postgresql.ast.SetOperationStatement;
 import com.arcadedb.query.postgresql.ast.WithStatement;
@@ -118,7 +119,6 @@ import com.arcadedb.utility.CollectionUtils;
 import com.arcadedb.utility.RWLockContext;
 import com.arcadedb.utility.IntHashSet;
 
-import java.lang.reflect.RecordComponent;
 import java.time.ZoneId;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -141,7 +141,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
-import java.util.function.Predicate;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.logging.Level;
 
@@ -332,7 +331,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
 
   /** Whether the tree calls a function that changes something; the names of the tables it reads are added on the way. */
   private static boolean callsChangingFunction(final Object tree, final Set<String> tables) {
-    return anyNode(tree, node -> {
+    return Node.any(tree, node -> {
       if (node instanceof TableReference.Table table)
         tables.add(table.name().get(table.name().size() - 1).value());
       return node instanceof Expression.FunctionCall call
@@ -352,34 +351,12 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       // the statement says why it is refused when it is described or run
       return null;
     }
-    return anyNode(statement, node -> {
+    return Node.any(statement, node -> {
       if (!(node instanceof Expression.Cast cast))
         return false;
       final String type = cast.type().name().getLast();
       return "regclass".equalsIgnoreCase(type) || "regtype".equalsIgnoreCase(type);
     });
-  }
-
-  /** Whether the test is true for a node of the tree, asked in the order of its records until one says so. */
-  private static boolean anyNode(final Object node, final Predicate<Record> test) {
-    if (node instanceof List<?> list) {
-      for (final Object element : list)
-        if (anyNode(element, test))
-          return true;
-      return false;
-    }
-    if (!(node instanceof Record record))
-      return false;
-    if (test.test(record))
-      return true;
-    for (final RecordComponent component : record.getClass().getRecordComponents())
-      try {
-        if (anyNode(component.getAccessor().invoke(record), test))
-          return true;
-      } catch (final ReflectiveOperationException e) {
-        throw new IllegalStateException("cannot read " + component.getName() + " of " + record.getClass().getName(), e);
-      }
-    return false;
   }
 
   /**

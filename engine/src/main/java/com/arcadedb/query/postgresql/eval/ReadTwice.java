@@ -19,6 +19,8 @@
 package com.arcadedb.query.postgresql.eval;
 
 import com.arcadedb.query.postgresql.ast.Expression;
+import com.arcadedb.query.postgresql.ast.Node;
+import com.arcadedb.query.postgresql.ast.Statement;
 
 import java.util.Locale;
 import java.util.Set;
@@ -79,9 +81,17 @@ public final class ReadTwice {
     return !callsVolatile(condition) && !calls(condition, SEQUENCE_READS);
   }
 
+  /** Whether it matters when a query runs, or if it does: it calls a volatile function or reads a value of the session, at any depth. */
+  public static boolean dependsOnItsTime(final Statement query) {
+    return Node.any(query, node -> node instanceof Expression.FunctionCall call && (isOneOf(call, VOLATILE) || isOneOf(call, SESSION)));
+  }
+
+  private static boolean isOneOf(final Expression.FunctionCall call, final Set<String> functions) {
+    return functions.contains(call.name().get(call.name().size() - 1).value().toLowerCase(Locale.ROOT));
+  }
+
   private static boolean calls(final Expression expression, final Set<String> functions) {
-    if (expression instanceof Expression.FunctionCall call
-        && functions.contains(call.name().get(call.name().size() - 1).value().toLowerCase(Locale.ROOT)))
+    if (expression instanceof Expression.FunctionCall call && isOneOf(call, functions))
       return true;
     for (final Expression child : ExpressionCompiler.children(expression))
       if (calls(child, functions))

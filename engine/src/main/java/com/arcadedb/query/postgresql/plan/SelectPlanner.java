@@ -26,10 +26,13 @@ import com.arcadedb.query.postgresql.PostgreSQLErrors;
 import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
 import com.arcadedb.query.postgresql.PostgreSQLReferenceException;
 import com.arcadedb.query.postgresql.PostgreSQLSyntaxException;
+import com.arcadedb.query.postgresql.StatementGuard;
+import com.arcadedb.query.postgresql.ast.AstPrinter;
 import com.arcadedb.query.postgresql.ast.DeleteStatement;
 import com.arcadedb.query.postgresql.ast.Expression;
 import com.arcadedb.query.postgresql.ast.InsertStatement;
 import com.arcadedb.query.postgresql.ast.Name;
+import com.arcadedb.query.postgresql.ast.Node;
 import com.arcadedb.query.postgresql.ast.SelectItem;
 import com.arcadedb.query.postgresql.ast.SelectStatement;
 import com.arcadedb.query.postgresql.ast.SetOperationStatement;
@@ -53,6 +56,7 @@ import com.arcadedb.query.postgresql.eval.Evaluable;
 import com.arcadedb.query.postgresql.eval.ExpressionCompiler;
 import com.arcadedb.query.postgresql.eval.Json;
 import com.arcadedb.query.postgresql.eval.Numbers;
+import com.arcadedb.query.postgresql.eval.PaddedText;
 import com.arcadedb.query.postgresql.eval.Parameters;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.Subquery;
@@ -94,6 +98,7 @@ import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
+import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
@@ -196,9 +201,13 @@ public class SelectPlanner {
   private record Learned(OuterBindings outer, QueryPlan probe) {
   }
 
-  /** A common table expression of a {@code WITH}: its kept rows, and the names and types its readers see. */
+  /**
+   * A common table expression of a {@code WITH}: its kept rows, and the names and types its readers see.
+   *
+   * @param timed whether it matters when it runs, see {@link #dependsOnItsTime}
+   */
   private record Cte(Name name, QueryPlan plan, MaterializedSource.Materialization rows, List<String> names, List<PgType> types,
-                     List<String> typeNames) {
+                     List<String> typeNames, boolean timed) {
   }
 
   public SelectPlanner(final Database database, final Parameters parameters) {
@@ -2302,7 +2311,8 @@ public class SelectPlanner {
     final List<String> typeNames = new ArrayList<>();
     for (final PostgreSQLResultSet.Column column : plan.columns())
       typeNames.add(column.typeName());
-    return new Cte(definition.name(), plan, keptSource(plan, "a common table expression"), names, plan.outputTypes(), typeNames);
+    return new Cte(definition.name(), plan, keptSource(plan, "a common table expression"), names, plan.outputTypes(), typeNames,
+        dependsOnItsTime(definition.query()));
   }
 
   /** A common table expression that is a query, planned by this planner with the names of {@code scope}, the ones before it. */
@@ -2363,7 +2373,7 @@ public class SelectPlanner {
       typeNames.add(column.typeName());
     final MaterializedSource.Materialization working = materialization(anchor, "a recursive query");
     working.set(List.of());
-    scope.put(name, new Cte(definition.name(), anchor, working, names, anchor.outputTypes(), typeNames));
+    scope.put(name, new Cte(definition.name(), anchor, working, names, anchor.outputTypes(), typeNames, false));
     final boolean read = reads.ctes.remove(name);
     final QueryPlan recursive;
     final List<MaterializedSource.Materialization> outerDependents = reads.dependents;
@@ -2437,7 +2447,7 @@ public class SelectPlanner {
     final MaterializedSource.Materialization kept = materialization(plan, "a common table expression");
     // inside the recursive term of another recursive query, the rows of this one change with the round of that one
     markIfReadingARound(kept, roundReads);
-    return new Cte(definition.name(), plan, kept, names, anchor.outputTypes(), typeNames);
+    return new Cte(definition.name(), plan, kept, names, anchor.outputTypes(), typeNames, dependsOnItsTime(definition.query()));
   }
 
   /** The names a reader sees: the ones of the select list, the first ones replaced by a list of names when there is one. */
@@ -2726,6 +2736,149 @@ public class SelectPlanner {
    */
   private TableSource chooseAccessPath(final TableSource table, final List<Expression> terms, final ExpressionCompiler compiler,
       final boolean joined) {
+    final TableSource chosen = pathOfConstants(table, terms, compiler, joined, true);
+    final List<Expression.InSubquery> asked = chosen.access() == TableSource.Access.ID ? List.of() : lookedUpLater(table, terms, compiler);
+    if (asked.isEmpty() || !readsMany(chosen))
+      return chosen;
+    final LaterLookup later = new LaterLookup(() -> lookupBySubqueries(table, chosen, terms, asked, compiler),
+        ", OR FETCH FROM INDEX " + table.table().name() + " (" + asked.stream().map(in -> AstPrinter.print(in.operand()) + " IN subquery")
+            .collect(Collectors.joining(", ")) + ") when the subquery gives few values");
+    for (final Expression.InSubquery in : asked)
+      planned.get(in.query()).onReset(later::forget);
+    return chosen.withLater(later);
+  }
+
+  /**
+   * The terms {@code column IN (SELECT ...)} whose values an index can look up once they are known (fork issue #856). The subquery reads
+   * nothing of the query around it, and it does not matter whether it runs before a row asks for it.
+   */
+  private List<Expression.InSubquery> lookedUpLater(final TableSource table, final List<Expression> terms, final ExpressionCompiler compiler) {
+    if (parameters.isDescribing() || terms.stream().noneMatch(Expression.InSubquery.class::isInstance))
+      return List.of();
+    final List<TableSource.IndexedProperties> indexes = table.indexedProperties();
+    final Set<String> indexed = new HashSet<>();
+    for (final TableSource.IndexedProperties index : indexes)
+      indexed.addAll(index.properties());
+    final List<Expression.InSubquery> asked = new ArrayList<>();
+    // the columns that a term leaves some values to: an index is read by its first ones
+    final Set<String> compared = new HashSet<>();
+    final Map<Expression, String> propertyOf = new IdentityHashMap<>();
+    for (final Expression term : terms) {
+      final List<Expression> sides = switch (term) {
+        case Expression.BinaryOp op when op.operator() == Expression.BinaryOperator.EQUAL -> List.of(op.left(), op.right());
+        case Expression.InList in when !in.negated() -> List.of(in.operand());
+        case Expression.Quantified in when !in.all() && in.operator() == Expression.BinaryOperator.EQUAL -> List.of(in.operand());
+        case Expression.InSubquery in when !in.negated() && in.comparison() == null -> List.of(in.operand());
+        default -> List.of();
+      };
+      for (final Expression side : sides) {
+        final Evaluable.Slot slot = indexedColumn(table, side, compiler, indexed);
+        if (slot == null)
+          continue;
+        final String property = table.table().columns().get(slot.index()).property();
+        if (term instanceof Expression.InSubquery in) {
+          final Subquery subquery = planned.get(in.query());
+          if (subquery == null || !hasKeysOf(slot.type(), subquery.types().get(0)) || dependsOnItsTime(in.query()))
+            continue;
+          asked.add(in);
+          propertyOf.put(in, property);
+        }
+        compared.add(property);
+      }
+    }
+    asked.removeIf(in -> indexes.stream().noneMatch(index -> {
+      final int at = index.properties().indexOf(propertyOf.get(in));
+      return at >= 0 && compared.containsAll(index.properties().subList(0, at));
+    }));
+    return asked;
+  }
+
+  /** {@link ReadTwice#dependsOnItsTime} of a query or of what it reads by a name: a query of a {@code WITH} around it, or a view. */
+  private boolean dependsOnItsTime(final Statement query) {
+    return ReadTwice.dependsOnItsTime(query) || Node.any(query, node -> {
+      if (!(node instanceof TableReference.Table table))
+        return false;
+      final Cte cte = table.name().size() == 1 ? ctes.get(table.name().get(0).value()) : null;
+      if (cte != null)
+        return cte.timed();
+      final Views view = viewOf(table);
+      return view != null && new SelectPlanner(database, catalog.asMade(), parameters, joinMemoryCap, Map.of(), null, reads)
+          .dependsOnItsTime(StatementParser.parse(view.query()));
+    });
+  }
+
+  /** Whether the values of a subquery of this type can be looked up in an index on a column of the other one, see {@link #fitsKey}. */
+  private static boolean hasKeysOf(final PgType column, final PgType subquery) {
+    return (subquery.isInteger() || subquery.isText()) && fitsKey(column, new Evaluable.Constant(subquery, null));
+  }
+
+  /** Whether a read is large enough that it may cost more than a subquery that no row would have asked for (fork issue #856). */
+  private static boolean readsMany(final TableSource source) {
+    final long found = source.access() == TableSource.Access.SCAN ? -1 : source.lookupRows((int) IndexRange.MIN_ROWS);
+    return (found >= 0 ? found : source.scannedShare() * source.rows()) >= IndexRange.MIN_ROWS;
+  }
+
+  /**
+   * The lookup by the values of these subqueries, {@code null} when there is none that reads less than {@code chosen}. The values take the
+   * place of the subquery, as an array, and the path is chosen again: so the rules are those of a list that the statement writes.
+   */
+  private TableSource lookupBySubqueries(final TableSource table, final TableSource chosen, final List<Expression> terms,
+      final List<Expression.InSubquery> asked, final ExpressionCompiler compiler) {
+    final List<Expression> known = new ArrayList<>(terms);
+    Parameters bound = parameters;
+    TableSource best = chosen;
+    for (final Expression.InSubquery in : asked) {
+      // the next subquery may cost more than the rows that are left
+      if (!readsMany(best))
+        break;
+      final List<Object> values = fewValues(table, in, compiler);
+      if (values == null)
+        continue;
+      bound = bound.and(values);
+      final Expression among = new Expression.Quantified(in.position(), Expression.BinaryOperator.EQUAL, in.operand(),
+          new Expression.ParameterRef(in.position(), bound.size()), false);
+      known.replaceAll(term -> term == in ? among : term);
+      best = pathOfConstants(table, known, compiler.with(bound), false, false);
+    }
+    return best == chosen || best.access() == TableSource.Access.SCAN ? null : best;
+  }
+
+  /** The different values of a subquery but {@code NULL}, which is run here, {@code null} when they are too many to look them up. */
+  private List<Object> fewValues(final TableSource table, final Expression.InSubquery in, final ExpressionCompiler compiler) {
+    final Subquery subquery = planned.get(in.query());
+    final List<Object[]> rows = subquery.rows();
+    final long scanned = table.rows();
+    // to look through more rows than the table has costs more than its scan
+    if (rows.size() > scanned)
+      return null;
+    final Set<Object> values = new HashSet<>();
+    final StatementGuard guard = StatementGuard.current();
+    for (final Object[] row : rows) {
+      guard.tick();
+      if (row[0] != null && values.add(row[0]) && isTooManyKeys(values.size(), scanned))
+        return null;
+    }
+    final PgType column = compiler.compile(in.operand()).type();
+    final PgType type = subquery.types().get(0);
+    return values.stream().map(value -> {
+      final Object key = asKey(column, new Evaluable.Constant(type, value)).eval(new Object[0]);
+      // there is no array of character(n), and as text it equals the same values of the column
+      return key instanceof PaddedText padded ? padded.text() : key;
+    }).toList();
+  }
+
+  /** Whether so many lookups cost more than to read {@code scanned} records of the table. */
+  private static boolean isTooManyKeys(final long lookups, final long scanned) {
+    return lookups > MOST_LOOKED_UP_KEYS || lookups * LOOKED_UP_KEY >= scanned;
+  }
+
+  /**
+   * The access path by what is known before the query runs: the terms with a subquery say nothing here.
+   *
+   * @param oneIsEqual whether a list of one value is an equality, whose lookup takes the place of a scan without a comparison of the two
+   */
+  private TableSource pathOfConstants(final TableSource table, final List<Expression> terms, final ExpressionCompiler compiler,
+      final boolean joined, final boolean oneIsEqual) {
     TableSource best = table;
     final Map<String, Column> columnOf = new HashMap<>();
     final Map<String, Evaluable> valueOf = new HashMap<>();
@@ -2745,7 +2898,7 @@ public class SelectPlanner {
         final Listed list = keyList(table, conjunct, compiler);
         if (list == null)
           continue;
-        if (list.keys().size() != 1) {
+        if (list.keys().size() != 1 || !oneIsEqual) {
           // of two lists for one column the shorter one
           listOf.merge(list.column().property(), list, (one, two) -> two.keys().size() < one.keys().size() ? two : one);
           continue;
@@ -2849,7 +3002,7 @@ public class SelectPlanner {
       // a NULL equals no value
       if (!item.isConstant() || value != null && !fitsKey(slot.type(), item))
         return null;
-      values.add(value);
+      values.add(value == null ? null : asKey(slot.type(), item).eval(new Object[0]));
     }
     return slot;
   }
@@ -2896,7 +3049,7 @@ public class SelectPlanner {
             : table.indexKeys(column, Collections.singletonList(valueOf.get(property).eval(new Object[0])));
         // too many lookups: those by the columns before this one may be few
         final long lookups = (long) keys.size() * values.size();
-        if (lookups >= least || lookups > MOST_LOOKED_UP_KEYS || lookups * LOOKED_UP_KEY >= scanned)
+        if (lookups >= least || isTooManyKeys(lookups, scanned))
           break;
         columns.add(column);
         listed |= list != null;
