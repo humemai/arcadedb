@@ -21,21 +21,23 @@ package com.arcadedb.query.postgresql.eval;
 import com.arcadedb.serializer.json.JSONObject;
 
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.Deque;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
  * The SQL/JSON path language of PostgreSQL ({@code jsonpath}), the part that agents and their libraries write (fork issue #390):
  * {@code lax} and {@code strict}, {@code $}, {@code @}, variables, literals, {@code .key}, {@code ."key"}, {@code .*},
  * {@code [*]}, subscripts with {@code last}, filters {@code ? (...)}, the comparisons, {@code &&}, {@code ||}, {@code !},
- * {@code exists (...)} and {@code starts with}. LangChain's PGVector filters are {@code jsonb_path_match} of
- * {@code $.key <op> $value}. Item methods, arithmetic, ranges ({@code to}), {@code **}, {@code like_regex} and
+ * {@code exists (...)}, {@code starts with}, and a sign ({@code -$.a}). LangChain's PGVector filters are {@code jsonb_path_match} of
+ * {@code $.key <op> $value}. Item methods, arithmetic with two operands, ranges ({@code to}), {@code **}, {@code like_regex} and
  * {@code is unknown} are refused with {@code 0A000}.
  * <p>
  * The answers follow {@code jsonpath_exec.c} of PostgreSQL 18: in lax mode an array is unwrapped where an object or a comparison is
@@ -43,9 +45,11 @@ import java.util.regex.Pattern;
  * calls (the operators {@code @?} and {@code @@}, and the argument {@code silent}) as no answer.
  */
 public final class JsonPath {
-  private static final Pattern NUMBER = Pattern.compile("-?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?");
+  private static final Pattern NUMBER    = Pattern.compile("(?:(?:0|[1-9][0-9]*)(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?");
+  /** The height of the tree of a path, a chain of {@code &&} and {@code ||} counted as one: running it takes some of the stack for each. */
+  private static final int     MAX_DEPTH = 250;
 
-  private sealed interface Node permits Root, Current, Variable, Literal, Path, Compare, StartsWith, Exists, And, Or, Not {
+  private sealed interface Node permits Root, Current, Variable, Literal, Last, Signed, Path, Compare, StartsWith, Exists, And, Or, Not {
   }
 
   private record Root() implements Node {
@@ -59,6 +63,13 @@ public final class JsonPath {
 
   /** @param value a {@link String}, a {@link BigDecimal}, a {@link Boolean} or {@link JSONObject#NULL} */
   private record Literal(Object value) implements Node {
+  }
+
+  /** The last subscript of the array, less {@code minus} when it is not {@code null}. */
+  private record Last(BigDecimal minus) implements Node {
+  }
+
+  private record Signed(char sign, Node operand) implements Node {
   }
 
   private record Path(Node start, List<Step> steps) implements Node {
@@ -94,8 +105,7 @@ public final class JsonPath {
   private record AnyElement() implements Step {
   }
 
-  /** @param indexes for each subscript the offset, from the end when {@code fromLast} */
-  private record Elements(List<long[]> indexes, List<String> strings) implements Step {
+  private record Elements(List<Node> indexes) implements Step {
   }
 
   private record Filter(Node predicate) implements Step {
@@ -143,6 +153,9 @@ public final class JsonPath {
     private int          at;
     /** The filters that are open: {@code @} stands for the item of one of them. */
     private int          filters;
+    /** The subscripts that are open: {@code last} stands for the end of the array of the innermost one. */
+    private int          subscripts;
+    private int          depth;
 
     private final boolean stored;
 
@@ -164,18 +177,102 @@ public final class JsonPath {
       space();
       if (at < text.length())
         throw syntax();
+      checkHeight(root);
       return new JsonPath(strict, root);
     }
 
+    /** Refuses a tree that is too high, whatever brackets its text has: the text of a path that was read is always read again. */
+    private static void checkHeight(final Node root) {
+      List<Node> level = List.of(root);
+      for (int height = 1; !level.isEmpty(); height++) {
+        if (height > MAX_DEPTH)
+          throw tooDeep();
+        final List<Node> next = new ArrayList<>();
+        for (final Node node : level)
+          addOperands(node, next);
+        level = next;
+      }
+    }
+
+    private static void addOperands(final Node node, final List<Node> out) {
+      switch (node) {
+      case Signed signed -> out.add(signed.operand());
+      case Path path -> {
+        out.add(path.start());
+        for (final Step step : path.steps())
+          if (step instanceof Filter filter)
+            out.add(filter.predicate());
+          else if (step instanceof Elements elements)
+            out.addAll(elements.indexes());
+      }
+      case Compare compare -> {
+        out.add(compare.left());
+        out.add(compare.right());
+      }
+      case StartsWith startsWith -> {
+        out.add(startsWith.left());
+        out.add(startsWith.prefix());
+      }
+      case Exists exists -> out.add(exists.path());
+      case Not not -> out.add(not.operand());
+      case And ignored -> addChain(node, out);
+      case Or ignored -> addChain(node, out);
+      default -> {
+      }
+      }
+    }
+
+    /** The conditions of a chain, which {@link Run#chain} runs in a loop. */
+    private static void addChain(final Node chain, final List<Node> out) {
+      Node first = chain;
+      while (first instanceof And || first instanceof Or) {
+        out.add(first instanceof And and ? and.right() : ((Or) first).right());
+        first = first instanceof And and ? and.left() : ((Or) first).left();
+      }
+      out.add(first);
+    }
+
+    private static PostgreSQLEvaluationException tooDeep() {
+      return new PostgreSQLEvaluationException("54001", "stack depth limit exceeded: the jsonpath is nested too deeply (maximum "
+          + MAX_DEPTH + " levels)");
+    }
+
+    /**
+     * Called where the parser calls itself. For the text that {@link #canonical} writes it does so at most once for each level of the
+     * tree and once for the whole, so a path that passed {@link #checkHeight} is read again.
+     */
+    private void enter() {
+      if (++depth > MAX_DEPTH + 1)
+        throw tooDeep();
+    }
+
     private Node or() {
-      Node left = and();
-      while (symbol("||"))
-        left = new Or(predicate(left), predicate(and()));
+      enter();
+      // the brackets in front are read in a loop: the text of a chain of thousands of conditions has one for each
+      int brackets = 0;
+      for (space(); peek('('); space()) {
+        at++;
+        brackets++;
+      }
+      Node left = or(not());
+      for (; brackets > 0; brackets--) {
+        expect(')');
+        left = or(comparison(accessors(left)));
+      }
+      depth--;
       return left;
     }
 
-    private Node and() {
-      Node left = not();
+    /** What follows a first condition. */
+    private Node or(final Node first) {
+      Node left = and(first);
+      while (symbol("||"))
+        left = new Or(predicate(left), predicate(and(not())));
+      return left;
+    }
+
+    private Node and(final Node first) {
+      Node left = first;
       while (symbol("&&"))
         left = new And(predicate(left), predicate(not()));
       return left;
@@ -185,38 +282,99 @@ public final class JsonPath {
       space();
       if (peek('!') && !text.startsWith("!=", at)) {
         at++;
-        expect('(');
-        final Node operand = or();
-        expect(')');
-        return new Not(predicate(operand));
+        space();
+        final Node operand;
+        if (peek('(')) {
+          at++;
+          operand = predicate(or());
+          expect(')');
+        } else if (!((operand = primary()) instanceof Exists))
+          throw syntax();
+        return new Not(operand);
       }
-      final Node left = primary();
+      return comparison(signed());
+    }
+
+    /** What follows the left side of a comparison, or a whole expression. */
+    private Node comparison(final Node left) {
+      noArithmetic();
       for (final String operator : new String[] { "==", "!=", "<>", "<=", ">=", "<", ">" })
         if (symbol(operator))
-          return new Compare(operator, value(left), value(primary()));
+          return new Compare(operator, value(left), value(operand()));
       if (word("starts")) {
         if (!word("with"))
           throw syntax();
-        return new StartsWith(value(left), value(primary()));
+        space();
+        // a string or a variable, without brackets and accessors
+        final int start = at;
+        final Node prefix = peek('"') ? new Literal(string()) : value(primary());
+        if (!stored && (text.charAt(start) == '(' || !(prefix instanceof Literal(String ignored)) && !(prefix instanceof Variable))) {
+          at = start;
+          throw syntax();
+        }
+        return new StartsWith(value(left), prefix);
       }
       if (word("like_regex"))
         throw unsupported("like_regex", "compare with == or use starts with");
       if (word("is"))
         throw unsupported("is unknown", null);
-      space();
-      if (at < text.length() && "+-*/%".indexOf(text.charAt(at)) >= 0)
-        throw unsupported("arithmetic", "compute in SQL on the value that ->> or jsonb_path_query_first gives");
       return left;
     }
 
+    /** The right side of a comparison. */
+    private Node operand() {
+      final Node node = signed();
+      noArithmetic();
+      return node;
+    }
+
+    /** Refuses an operator of arithmetic, which PostgreSQL reads behind an expression. */
+    private void noArithmetic() {
+      space();
+      if (at < text.length() && "+-*/%".indexOf(text.charAt(at)) >= 0)
+        throw unsupported("Arithmetic", "compute with the SQL operators on the value that the path reads");
+    }
+
+    /** The signs bind less than an accessor, so {@code -$.a} is the negative of {@code $.a}; a number takes them into itself. */
+    private Node signed() {
+      space();
+      if (!peek('-') && !peek('+'))
+        return primary();
+      final StringBuilder signs = new StringBuilder();
+      while (peek('-') || peek('+')) {
+        signs.append(text.charAt(at++));
+        space();
+      }
+      Node node = value(primary());
+      if (node instanceof Literal(BigDecimal number))
+        return new Literal(signs.chars().filter(sign -> sign == '-').count() % 2 == 0 ? number : number.negate());
+      for (int i = signs.length() - 1; i >= 0; i--)
+        node = new Signed(signs.charAt(i), node);
+      return node;
+    }
+
+    private Node subscript() {
+      enter();
+      subscripts++;
+      Node index = value(signed());
+      space();
+      if (index instanceof Last && peek('-')) {
+        at++;
+        if (!(signed() instanceof Literal(BigDecimal minus)))
+          throw unsupported("An expression after last -", "write the subscript as last - n with a number n");
+        index = new Last(minus);
+      }
+      noArithmetic();
+      if (word("to"))
+        throw unsupported("A range of subscripts", "write the subscripts one by one, as in $[0, 1, 2]");
+      subscripts--;
+      depth--;
+      return index;
+    }
+
+    /** A value and the accessors behind it, or a condition in brackets. */
     private Node primary() {
       space();
-      if (peek('(')) {
-        at++;
-        final Node inner = or();
-        expect(')');
-        return inner;
-      }
       final int start = at;
       if (word("exists")) {
         space();
@@ -229,7 +387,11 @@ public final class JsonPath {
         at = start;
       }
       final Node first;
-      if (peek('$')) {
+      if (peek('(')) {
+        at++;
+        first = or();
+        expect(')');
+      } else if (peek('$')) {
         at++;
         if (peek('"'))
           first = new Variable(string());
@@ -242,27 +404,34 @@ public final class JsonPath {
           throw new PostgreSQLEvaluationException("42601", "@ is not allowed in root expressions");
         at++;
         first = new Current();
-      } else if (at + 1 < text.length() && (text.charAt(at) == '-' || text.charAt(at) == '+')
-          && !Character.isDigit(text.charAt(at + 1)) && text.charAt(at + 1) != '.')
-        throw unsupported("A unary operator", "compute with the SQL operators on the value that the path reads");
-      else if (peek('"'))
-        return new Literal(string());
-      else if (at < text.length() && (Character.isDigit(text.charAt(at)) || text.charAt(at) == '-' || text.charAt(at) == '.'))
-        return new Literal(number());
+      } else if (peek('"'))
+        first = new Literal(string());
+      else if (at < text.length() && (Character.isDigit(text.charAt(at)) || text.charAt(at) == '.'))
+        first = new Literal(number());
       // unlike the other keywords, these three are written in lower case only
       else if ((stored || text.startsWith("true", at)) && word("true"))
-        return new Literal(Boolean.TRUE);
+        first = new Literal(Boolean.TRUE);
       else if ((stored || text.startsWith("false", at)) && word("false"))
-        return new Literal(Boolean.FALSE);
+        first = new Literal(Boolean.FALSE);
       else if ((stored || text.startsWith("null", at)) && word("null"))
-        return new Literal(JSONObject.NULL);
-      else
+        first = new Literal(JSONObject.NULL);
+      else if (word("last")) {
+        if (subscripts == 0)
+          throw new PostgreSQLEvaluationException("42601", "LAST is allowed only in array subscripts");
+        first = new Last(null);
+      } else
         throw syntax();
-      final List<Step> steps = new ArrayList<>();
+      return accessors(first);
+    }
+
+    /** The node with the accessors behind it: {@code ($.a).b} is {@code $.a.b}. */
+    private Node accessors(final Node first) {
+      final List<Step> steps = first instanceof Path path ? path.steps() : new ArrayList<>();
       while (true) {
         space();
         if (peek('.')) {
           at++;
+          space();
           if (peek('*')) {
             at++;
             if (peek('*'))
@@ -292,32 +461,12 @@ public final class JsonPath {
             steps.add(new AnyElement());
             continue;
           }
-          final List<long[]> indexes = new ArrayList<>();
-          final List<String> strings = new ArrayList<>();
-          do {
-            space();
-            if (peek('"')) {
-              // PostgreSQL reads the subscript as an expression and refuses a string when the path runs (fork issue #566)
-              strings.add(string());
-              indexes.add(new long[] { 2, 0 });
-              continue;
-            }
-            final long[] index;
-            if (word("last")) {
-              final boolean minus = symbol("-");
-              index = new long[] { 1, minus ? integer() : 0, minus ? 1 : 0 };
-            } else
-              index = new long[] { 0, integer() };
-            space();
-            if (peek('?') || peek('+') || peek('*') || peek('/') || peek('%'))
-              throw unsupported("An expression as a subscript", "write the subscript as a number or as last - n");
-            if (word("to"))
-              throw unsupported("A range of subscripts", "write the subscripts one by one, as in $[0, 1, 2]");
-            indexes.add(index);
-            strings.add(null);
-          } while (symbol(","));
+          final List<Node> indexes = new ArrayList<>();
+          do
+            indexes.add(subscript());
+          while (symbol(","));
           expect(']');
-          steps.add(new Elements(indexes, strings));
+          steps.add(new Elements(indexes));
         } else if (peek('?')) {
           at++;
           expect('(');
@@ -329,10 +478,7 @@ public final class JsonPath {
         } else
           break;
       }
-      space();
-      if (at < text.length() && "+-*/%".indexOf(text.charAt(at)) >= 0)
-        throw unsupported("Arithmetic", "compute with the SQL operators on the value that the path reads");
-      return steps.isEmpty() ? first : new Path(first, steps);
+      return steps.isEmpty() || first instanceof Path ? first : new Path(first, steps);
     }
 
     private Node predicate(final Node node) {
@@ -349,45 +495,17 @@ public final class JsonPath {
       return node;
     }
 
-    private long integer() {
-      space();
-      final int start = at;
-      while (at < text.length() && Character.isDigit(text.charAt(at)))
-        at++;
-      if (start == at)
-        throw syntax();
-      try {
-        return Long.parseLong(text.substring(start, at));
-      } catch (final NumberFormatException tooLarge) {
-        // a subscript is checked against the range of an integer when the path runs (fork issue #566)
-        return Long.MAX_VALUE;
-      }
-    }
-
+    /** The longest number that the text has here, as PostgreSQL scans it: {@code 1.2.e3} is the key {@code e3} of {@code 1.2}. */
     private BigDecimal number() {
-      final int start = at;
-      if (peek('-'))
-        at++;
-      final int digits = at;
-      while (at < text.length() && (Character.isDigit(text.charAt(at)) || text.charAt(at) == '.'))
-        at++;
-      // a number has no leading zero: 00 and 0755 are a number with junk after it (fork issue #564)
-      if (at - digits > 1 && text.charAt(digits) == '0' && Character.isDigit(text.charAt(digits + 1)))
-        throw new PostgreSQLEvaluationException("42601", "trailing junk after numeric literal at or near \"" + text.substring(start, at)
-            + "\" of jsonpath input");
-      if (at < text.length() && (text.charAt(at) == 'e' || text.charAt(at) == 'E')) {
-        at++;
-        if (at < text.length() && (text.charAt(at) == '+' || text.charAt(at) == '-'))
-          at++;
-        while (at < text.length() && Character.isDigit(text.charAt(at)))
-          at++;
-      }
-      final String token = text.substring(start, at);
-      if (!NUMBER.matcher(token).matches()) {
-        at = start;
+      final Matcher number = NUMBER.matcher(text).region(at, text.length());
+      if (!number.lookingAt())
         throw syntax();
-      }
-      return Numbers.numeric(token);
+      // a number has no leading zero: 00 and 0755 are a number with junk after it (fork issue #564)
+      if (number.end() < text.length() && isKeyChar(text.charAt(number.end())))
+        throw new PostgreSQLEvaluationException("42601", "trailing junk after numeric literal at or near \""
+            + text.substring(at, number.end() + 1) + "\" of jsonpath input");
+      at = number.end();
+      return Numbers.numeric(number.group());
     }
 
     private String string() {
@@ -558,7 +676,8 @@ public final class JsonPath {
    * The text that PostgreSQL 18 prints for this path ({@code printJsonPathItem} of {@code jsonpath.c}): {@code strict} as a prefix
    * and nothing for {@code lax}, every key and variable name quoted, no space before {@code ?}, one space around an operator, a
    * numeric as {@code numeric_out} writes it, and a bracket around an operator that has an operator of the same or a higher
-   * priority as an operand and around the whole path when it is an operator.
+   * priority as an operand and around the whole path when it is an operator. It differs only where PostgreSQL's text would not read
+   * back as the same path.
    */
   public String canonical() {
     final StringBuilder out = new StringBuilder();
@@ -582,6 +701,7 @@ public final class JsonPath {
       case And ignored -> 1;
       case Compare ignored -> 2;
       case StartsWith ignored -> 2;
+      case Signed ignored -> 5;
       default -> 6;
     };
   }
@@ -613,10 +733,21 @@ public final class JsonPath {
       else
         out.append(value == JSONObject.NULL ? "null" : value.toString());
     }
+    case Last last -> {
+      out.append("last");
+      if (last.minus() != null)
+        out.append(" - ").append(last.minus().toPlainString());
+    }
+    case Signed signed -> next(todo, brackets ? "(" : "", String.valueOf(signed.sign()),
+        new Printed(signed.operand(), priority(signed.operand()) <= priority(node)), brackets ? ")" : "");
     case Path path -> {
       for (int i = path.steps().size() - 1; i >= 0; i--)
         todo.push(path.steps().get(i));
-      todo.push(new Printed(path.start(), false));
+      final Node start = path.start();
+      // an operator before an accessor always gets its brackets. PostgreSQL leaves them out in a filter and a subscript, and those of
+      // ! and exists everywhere: its text of (-@).a is that of -@.a there. A value is kept as this text, so it has to read back
+      final boolean bare = start instanceof Literal(BigDecimal ignored) || start instanceof Not || start instanceof Exists;
+      next(todo, bare ? "(" : "", new Printed(start, true), bare ? ")" : "");
     }
     case Compare compare -> binary(todo, node, compare.left(), " " + (compare.operator().equals("<>") ? "!=" : compare.operator()) + " ",
         compare.right(), brackets);
@@ -643,21 +774,9 @@ public final class JsonPath {
     case AnyMember ignored -> out.append(".*");
     case AnyElement ignored -> out.append("[*]");
     case Elements elements -> {
-      out.append('[');
-      for (int i = 0; i < elements.indexes().size(); i++) {
-        final long[] index = elements.indexes().get(i);
-        if (i > 0)
-          out.append(',');
-        if (index[0] == 2)
-          quote(out, elements.strings().get(i));
-        else if (index[0] == 1) {
-          out.append("last");
-          if (index[2] == 1)
-            out.append(" - ").append(index[1]);
-        } else
-          out.append(index[1]);
-      }
-      out.append(']');
+      todo.push("]");
+      for (int i = elements.indexes().size() - 1; i >= 0; i--)
+        next(todo, i == 0 ? "[" : ",", new Printed(elements.indexes().get(i), false));
     }
     case Filter filter -> next(todo, "?(", new Printed(filter.predicate(), false), ")");
     }
@@ -692,7 +811,7 @@ public final class JsonPath {
   /** {@code jsonb_path_exists}: whether the path gives an item; {@code null} for an error of a silent call. */
   public Boolean exists(final Object document, final Object vars, final boolean silent) {
     try {
-      return !new Run(document, vars).items(root, null).isEmpty();
+      return new Run(document, vars).any(root, null);
     } catch (final Failure failure) {
       if (silent)
         return null;
@@ -755,6 +874,8 @@ public final class JsonPath {
   private final class Run {
     private final Object document;
     private final Map<?, ?> vars;
+    /** The size of the array whose subscript is read, for {@code last}. */
+    private int             size;
 
     private Run(final Object document, final Object vars) {
       this.document = document;
@@ -772,6 +893,23 @@ public final class JsonPath {
       return out;
     }
 
+    /** Whether the node gives an item. In lax mode PostgreSQL stops at the first one, so it does not meet an error behind it. */
+    private boolean any(final Node node, final Object current) {
+      if (strict)
+        return !items(node, current).isEmpty();
+      // nor does it refuse a value that takes no sign, which it only does to give the items
+      if (node instanceof Signed signed)
+        return operand(signed.operand(), current).stream().anyMatch(BigDecimal.class::isInstance);
+      final List<Object> found = new ArrayList<>();
+      try {
+        collect(node, current, found);
+      } catch (final Failure failure) {
+        if (found.isEmpty())
+          throw failure;
+      }
+      return !found.isEmpty();
+    }
+
     /** Adds the items of the node to {@code out}, which holds those found so far when an error ends the walk. */
     private void collect(final Node node, final Object current, final List<Object> out) {
       switch (node) {
@@ -783,10 +921,18 @@ public final class JsonPath {
         out.add(vars.get(variable.name()));
       }
       case Literal literal -> out.add(literal.value());
-      case Path path -> {
-        for (final Object item : items(path.start(), current))
-          walk(path.steps(), 0, item, out);
+      case Last last -> {
+        final BigDecimal index = BigDecimal.valueOf(size - 1L);
+        out.add(last.minus() == null ? index : index.subtract(last.minus()));
       }
+      case Signed signed -> {
+        for (final Object item : operand(signed.operand(), current)) {
+          if (!(item instanceof BigDecimal number))
+            throw new Failure("2203B", "operand of unary jsonpath operator " + signed.sign() + " is not a numeric value");
+          out.add(signed.sign() == '-' ? number.negate() : number);
+        }
+      }
+      case Path path -> walk(path, current, out);
       default -> {
         final Boolean result = predicate(node, current);
         out.add(result == null ? JSONObject.NULL : result);
@@ -794,33 +940,48 @@ public final class JsonPath {
       }
     }
 
-    /** One item through all the steps left before the next item, as {@code executeNextItem} of PostgreSQL. */
-    private void walk(final List<Step> steps, final int at, final Object item, final List<Object> out) {
+    /** The items that are still to walk, and the error that comes after them, or {@code null}. */
+    private record Level(Iterator<Object> items, Failure failure) {
+    }
+
+    /** Each item through all the steps left before the next item, as {@code executeNextItem} of PostgreSQL. */
+    private void walk(final Path path, final Object current, final List<Object> out) {
+      final List<Step> steps = path.steps();
       // the items still to walk, one level for each step taken: a path may have more steps than the stack of the thread holds
-      final Deque<Iterator<Object>> levels = new ArrayDeque<>();
-      levels.push(Collections.singletonList(item).iterator());
+      final Deque<Level> levels = new ArrayDeque<>();
+      levels.push(level(items -> collect(path.start(), current, items)));
       while (!levels.isEmpty()) {
-        final Iterator<Object> level = levels.peek();
-        if (!level.hasNext()) {
+        final Level level = levels.peek();
+        if (!level.items().hasNext()) {
+          if (level.failure() != null)
+            throw level.failure();
           levels.pop();
           continue;
         }
-        final Object each = level.next();
-        final int step = at + levels.size() - 1;
+        final Object each = level.items().next();
+        final int step = levels.size() - 1;
         if (step == steps.size())
           out.add(each);
-        else {
-          final List<Object> next = new ArrayList<>();
-          apply(steps.get(step), Jsonb.view(each), next, true);
-          levels.push(next.iterator());
-        }
+        else
+          levels.push(level(items -> apply(steps.get(step), Jsonb.view(each), current, items, true)));
       }
     }
 
-    private void apply(final Step step, final Object item, final List<Object> out, final boolean unwrap) {
+    private static Level level(final Consumer<List<Object>> step) {
+      final List<Object> items = new ArrayList<>();
+      Failure failure = null;
+      try {
+        step.accept(items);
+      } catch (final Failure e) {
+        failure = e;
+      }
+      return new Level(items.iterator(), failure);
+    }
+
+    private void apply(final Step step, final Object item, final Object current, final List<Object> out, final boolean unwrap) {
       if (!strict && unwrap && item instanceof List<?> array && !(step instanceof AnyElement) && !(step instanceof Elements)) {
         for (final Object element : array)
-          apply(step, Jsonb.view(element), out, false);
+          apply(step, Jsonb.view(element), current, out, false);
         return;
       }
       switch (step) {
@@ -861,14 +1022,10 @@ public final class JsonPath {
           array = List.of(item);
         else
           throw new Failure("22039", "jsonpath array accessor can only be applied to an array");
-        for (final long[] index : elements.indexes()) {
-          if (index[0] == 2)
-            throw new Failure("22033", "jsonpath array subscript is not a single numeric value");
-          if (index[1] > Integer.MAX_VALUE)
-            throw new Failure("22033", "jsonpath array subscript is out of integer range");
-          final long position = index[0] == 1 ? array.size() - 1 - index[1] : index[1];
+        for (final Node index : elements.indexes()) {
+          final int position = position(index, current, array.size());
           if (position >= 0 && position < array.size())
-            out.add(array.get((int) position));
+            out.add(array.get(position));
           else if (strict)
             throw new Failure("22033", "jsonpath array subscript is out of bounds");
         }
@@ -880,22 +1037,42 @@ public final class JsonPath {
       }
     }
 
+    /** The subscript that the node gives for an array of this size, its fraction cut off. */
+    private int position(final Node index, final Object current, final int arraySize) {
+      // the usual ones make no garbage for a row
+      if (index instanceof Literal(BigDecimal constant) && isSmall(constant))
+        return constant.intValue();
+      if (index instanceof Last(BigDecimal minus) && (minus == null || isSmall(minus)))
+        return arraySize - 1 - (minus == null ? 0 : minus.intValue());
+      final int outer = size;
+      final List<Object> values;
+      size = arraySize;
+      try {
+        values = items(index, current);
+      } finally {
+        size = outer;
+      }
+      if (values.size() != 1 || !(Jsonb.view(values.getFirst()) instanceof BigDecimal number))
+        throw new Failure("22033", "jsonpath array subscript is not a single numeric value");
+      final BigDecimal whole = number.setScale(0, RoundingMode.DOWN);
+      if (whole.compareTo(BigDecimal.valueOf(Integer.MIN_VALUE)) < 0 || whole.compareTo(BigDecimal.valueOf(Integer.MAX_VALUE)) > 0)
+        throw new Failure("22033", "jsonpath array subscript is out of integer range");
+      return whole.intValue();
+    }
+
+    /** An integer that is far from the ends of the range. */
+    private static boolean isSmall(final BigDecimal number) {
+      return number.scale() == 0 && number.precision() < 10;
+    }
+
     /** {@code TRUE}, {@code FALSE}, or {@code null} for unknown. */
     private Boolean predicate(final Node node, final Object current) {
       switch (node) {
       case And and -> {
-        final Boolean left = predicate(and.left(), current);
-        if (Boolean.FALSE.equals(left))
-          return false;
-        final Boolean right = predicate(and.right(), current);
-        return Boolean.FALSE.equals(right) ? Boolean.FALSE : left == null || right == null ? null : Boolean.TRUE;
+        return chain(and, current);
       }
       case Or or -> {
-        final Boolean left = predicate(or.left(), current);
-        if (Boolean.TRUE.equals(left))
-          return true;
-        final Boolean right = predicate(or.right(), current);
-        return Boolean.TRUE.equals(right) ? Boolean.TRUE : left == null || right == null ? null : Boolean.FALSE;
+        return chain(or, current);
       }
       case Not not -> {
         final Boolean operand = predicate(not.operand(), current);
@@ -903,7 +1080,7 @@ public final class JsonPath {
       }
       case Exists exists -> {
         try {
-          return !items(exists.path(), current).isEmpty();
+          return any(exists.path(), current);
         } catch (final Failure failure) {
           return null;
         }
@@ -917,6 +1094,27 @@ public final class JsonPath {
       }
       default -> throw new IllegalStateException("Not a predicate: " + node);
       }
+    }
+
+    /** A chain of {@code &&} and {@code ||}, from its first condition on: the tree is as deep as the chain is long. */
+    private Boolean chain(final Node node, final Object current) {
+      final Deque<Node> later = new ArrayDeque<>();
+      Node first = node;
+      while (first instanceof And || first instanceof Or) {
+        later.push(first);
+        first = first instanceof And and ? and.left() : ((Or) first).left();
+      }
+      Boolean result = predicate(first, current);
+      while (!later.isEmpty()) {
+        final Node next = later.pop();
+        // the value that decides the whole, whatever the other side is
+        final Boolean decides = next instanceof Or;
+        if (decides.equals(result))
+          continue;
+        final Boolean right = predicate(next instanceof And and ? and.right() : ((Or) next).right(), current);
+        result = decides.equals(right) ? decides : result == null || right == null ? null : right;
+      }
+      return result;
     }
 
     /** Any pair of the two sides for which the test holds, as {@code executePredicate} of PostgreSQL. */
