@@ -772,7 +772,7 @@ public final class SelectPlan implements QueryPlan {
      * one of.
      */
     boolean mayGroupInParts() {
-      return sets == null && determined.length == 0 && Arrays.stream(keys).allMatch(Evaluable::isPure) && specs.stream().allMatch(
+      return sets == null && determined.length == 0 && Arrays.stream(keys).allMatch(Evaluable::isPureKey) && specs.stream().allMatch(
           spec -> Accumulator.MERGED.contains(spec.name()) && !spec.distinct() && spec.orderKeys().length == 0 && spec.delimiter() == null
               && (spec.argument() == null || spec.argument().isPure()) && (spec.filter() == null || spec.filter().isPure()));
     }

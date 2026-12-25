@@ -424,7 +424,7 @@ public final class JoinSource implements RelationSource {
   /** Whether the look-up of a row of one side may run on the workers of a scan. */
   private boolean isPureProbe(final boolean leftSide) {
     return tried == null && (residual == null || residual.isPure()) && keys.stream()
-        .allMatch(key -> (leftSide ? key.left() : key.right()).isPure());
+        .allMatch(key -> (leftSide ? key.left() : key.right()).isPureKey());
   }
 
   /** Looks up a row in the hash table of the other side, which nobody changes any more. */

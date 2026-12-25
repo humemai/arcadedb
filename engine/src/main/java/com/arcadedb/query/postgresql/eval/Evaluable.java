@@ -55,6 +55,16 @@ public interface Evaluable {
   }
 
   /**
+   * True when the value is the same on every thread, as {@link #isPure}, and several of them may also look into it at once, as those do
+   * that make the key of a join or a group of it. A {@code jsonb} value or an array can hold a document of the engine, for a property that
+   * does not declare what it holds. The engine reads the properties of a document from a buffer with one position, and the row of one side
+   * of a join is part of many rows.
+   */
+  default boolean isPureKey() {
+    return isPure() && type() != PgType.JSONB && type() != PgType.ARRAY;
+  }
+
+  /**
    * True for the condition of a filter that lets no row through, whatever the row is: the constant {@code false} or {@code NULL}.
    * Such a filter opens nothing, the {@code One-Time Filter: false} of PostgreSQL (fork issue #738).
    */
