@@ -2070,6 +2070,16 @@ public final class TableSource implements RelationSource {
       private Document         next;
 
       private boolean advance() {
+        try {
+          return walkOn();
+        } catch (final SecurityException e) {
+          // the engine refuses a read of the vertices, whose table the statement need not mention: the refusal names the table of
+          // the statement, as PostgreSQL does (fork issue #870). Without the engine's as its cause, whose text a surface would repeat
+          throw new SecurityException("permission denied for table " + table.name());
+        }
+      }
+
+      private boolean walkOn() {
         while (true) {
           if (edges.hasNext()) {
             final Edge edge = edges.next();
