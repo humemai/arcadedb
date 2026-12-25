@@ -36,6 +36,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -255,6 +256,19 @@ final class PostgresSessionSettings {
     @Override
     public String apply(final String name) {
       return SEARCH_PATH.equalsIgnoreCase(name) ? postgreSqlSearchPath() : showOrNull(name);
+    }
+
+    @Override
+    public Map<String, String> all() {
+      final Map<String, String> all = new LinkedHashMap<>();
+      for (final String[] row : showAll())
+        all.put(row[0].toLowerCase(Locale.ENGLISH), row[1]);
+      all.put(SEARCH_PATH, postgreSqlSearchPath());
+      // SHOW ALL leaves it out until it is set, and current_setting answers it
+      final String language = showOrNull(LANGUAGE);
+      if (language != null)
+        all.put(LANGUAGE, language);
+      return all;
     }
 
     @Override

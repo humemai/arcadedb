@@ -215,8 +215,8 @@ class PostgresFollowerForwardingIT extends BaseRaftHATest {
   }
 
   /**
-   * Fork issue #720: the leader reads the text of a follower's statement without the {@code search_path} of its session, so what
-   * {@code IF EXISTS} skips on the follower is not sent there, where it would be found.
+   * Fork issues #720 and #868: what {@code IF EXISTS} skips under the {@code search_path} of a session on a follower is found
+   * by no server, as the leader has that path for the statements that are sent to it.
    */
   @Test
   @Timeout(180)
@@ -236,25 +236,21 @@ class PostgresFollowerForwardingIT extends BaseRaftHATest {
             "DROP SEQUENCE IF EXISTS seq720", "ALTER SEQUENCE IF EXISTS seq720 RESTART WITH 50",
             "DROP TABLE IF EXISTS kept720; SELECT 1"))
           statement.execute(skipped);
-        final Throwable refused = catchThrowable(() -> statement.execute("DROP TABLE IF EXISTS kept720, public.other720"));
-        assertThat(refused).as(queryMode).isInstanceOf(SQLException.class);
-        assertThat(((SQLException) refused).getSQLState()).as(refused.getMessage()).isEqualTo("0A000");
       }
 
     assertNotesOnEveryServer("kept720", "1 a", "2 b");
-    for (int i = 0; i < getServerCount(); i++)
-      assertThat(getServerDatabase(i, getDatabaseName()).getSchema().existsType("other720")).as("server %d", i).isTrue();
     try (final ResultSet next = leaderDb.command("postgresql", "SELECT nextval('seq720') AS n")) {
       assertThat(next.next().<Number>getProperty("n").longValue()).isEqualTo(1);
     }
 
-    // what is named with its schema goes to the leader as before
-    try (final Connection connection = connect(firstFollowerOf(leader), "simple", "postgresql");
+    // of a statement with a part left, the leader does that part and skips the other one
+    try (final Connection connection = connect(firstFollowerOf(leader), "extended", "postgresql");
         final Statement statement = connection.createStatement()) {
       statement.execute("SET search_path TO ''");
-      statement.execute("DROP TABLE IF EXISTS public.other720");
+      statement.execute("DROP TABLE IF EXISTS kept720, public.other720");
     }
     waitForAllServers();
+    assertNotesOnEveryServer("kept720", "1 a", "2 b");
     for (int i = 0; i < getServerCount(); i++)
       assertThat(getServerDatabase(i, getDatabaseName()).getSchema().existsType("other720")).as("server %d", i).isFalse();
   }

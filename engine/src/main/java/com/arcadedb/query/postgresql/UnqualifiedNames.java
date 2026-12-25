@@ -62,8 +62,6 @@ final class UnqualifiedNames {
   private final Predicate<String> relation;
   private final Predicate<String> enumType;
   private final Set<String>       ctes = new HashSet<>();
-  /** whether the statement is also checked for the leader of a replica, see {@link #requireSchemaInStrings} */
-  private boolean                 forOtherNode;
   /** whether the walk is in the query of a view that is being made */
   private boolean                 inNewView;
 
@@ -90,23 +88,6 @@ final class UnqualifiedNames {
 
   /** The functions whose first argument names a relation. */
   private static final Set<String> NAMING_FUNCTIONS = Set.of("nextval", "currval", "setval", "pg_get_serial_sequence");
-
-  /** The functions whose answer is another one under another {@code search_path}. */
-  private static final Set<String> PATH_FUNCTIONS = Set.of("current_schema", "current_schemas", "to_regclass");
-
-  /**
-   * For a statement that goes to another node, which reads it without the {@code search_path}: the name a sequence function looks
-   * up has to be written in the statement with its schema, and nothing may answer by the path, such as {@code current_schema()}
-   * or a printed {@code regclass}.
-   *
-   * @throws PostgreSQLFeatureNotSupportedException otherwise
-   */
-  static void requireSchemaInStrings(final Statement statement, final Predicate<String> relation,
-      final Predicate<String> enumType) {
-    final UnqualifiedNames names = new UnqualifiedNames(relation, enumType);
-    names.forOtherNode = true;
-    names.walk(statement);
-  }
 
   /** Whether {@code IF EXISTS} left nothing of a statement that {@link #resolve} answered. */
   static boolean doesNothing(final Statement statement) {
@@ -212,25 +193,17 @@ final class UnqualifiedNames {
             "type \"" + type.name().get(0) + (type.arrayDimensions() > 0 ? "[]" : "") + "\" does not exist");
       components(type, null);
     }
-    case Expression.FunctionCall call when inNewView && !forOtherNode && !call.args().isEmpty()
+    case Expression.FunctionCall call when inNewView && !call.args().isEmpty()
         && NAMING_FUNCTIONS.contains(call.name().getLast().value())
         // its arguments are texts, which it looks up when it runs
         && !"pg_get_serial_sequence".equals(call.name().getLast().value()) -> {
       lookedUp(call.args().getFirst());
       walk(call.args());
     }
-    case Expression.Cast cast when inNewView && !forOtherNode && isRegclass(cast) -> {
+    case Expression.Cast cast when inNewView && isRegclass(cast) -> {
       lookedUp(cast.operand());
       components(cast, null);
     }
-    case Expression.FunctionCall call when forOtherNode && !call.args().isEmpty()
-        && NAMING_FUNCTIONS.contains(call.name().getLast().value()) -> {
-      namedInStatement(call.args().getFirst());
-      walk(call.args().subList(1, call.args().size()));
-    }
-    case Expression.FunctionCall call when forOtherNode && PATH_FUNCTIONS.contains(call.name().getLast().value()) ->
-        throw answersByPath(call.name().getLast().value() + "()");
-    case Expression.Cast cast when forOtherNode && isRegclass(cast) -> throw answersByPath("a cast to regclass");
     case Record record -> components(record, null);
     default -> {
     }
@@ -248,27 +221,8 @@ final class UnqualifiedNames {
     }
   }
 
-  /** What a sequence function looks up: a cast to {@code regclass} there is read and not printed. */
-  private void namedInStatement(final Expression argument) {
-    switch (argument) {
-    case Expression.StringLiteral string when RegClass.isQualified(string.value()) -> {
-    }
-    case Expression.Cast cast -> namedInStatement(cast.operand());
-    // it answers a name with its schema, and its own argument is looked at
-    case Expression.FunctionCall call when "pg_get_serial_sequence".equals(call.name().getLast().value()) -> walk(call);
-    default -> throw new PostgreSQLFeatureNotSupportedException("A replica of a high availability cluster cannot send the leader"
-        + " a statement that looks up a name which is not written in it with its schema",
-        "Write the name in the statement, with its schema, as in nextval('public.s')");
-    }
-  }
-
   private static boolean isRegclass(final Expression.Cast cast) {
     return "regclass".equalsIgnoreCase(cast.type().name().getLast());
-  }
-
-  private static PostgreSQLFeatureNotSupportedException answersByPath(final String what) {
-    return new PostgreSQLFeatureNotSupportedException("A replica of a high availability cluster cannot send the leader a"
-        + " statement with " + what + ", which answers by the search_path", "Write the value itself, or connect to the leader");
   }
 
   private void components(final Object node, final Object skip) {

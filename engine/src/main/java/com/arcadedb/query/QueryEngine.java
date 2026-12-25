@@ -225,12 +225,9 @@ public interface QueryEngine {
   }
 
   /**
-   * Asked on a replica server before the text of a statement goes to the leader, which runs it without the session settings of the
-   * replica.
+   * Asked on a replica server before the text of a statement goes to the leader.
    *
-   * @return false when the statement has nothing to do here, so that the replica answers it: run by the leader it would do more
-   *
-   * @throws RuntimeException when a part of the statement is left to do and the text says more than that
+   * @return false when the statement has nothing to do here, so that the replica answers it
    */
   default boolean forwardsToLeader(final String query) {
     return true;

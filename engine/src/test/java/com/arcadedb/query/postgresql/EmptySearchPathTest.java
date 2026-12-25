@@ -11,7 +11,6 @@ import java.util.ArrayList;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * A {@code search_path} that leaves out {@code public} finds no name without a schema, and the names with one stay (fork issue
@@ -127,10 +126,6 @@ class EmptySearchPathTest extends TestHelper {
     run("CREATE VIEW public.serials AS SELECT pg_get_serial_sequence('t', 'id') AS s");
     // digits are an OID, not a name
     run("CREATE VIEW public.numbered AS SELECT '12345'::regclass AS c");
-    // a replica still leaves the leader no name to look up under a path of its own
-    assertThatThrownBy(() -> ((DatabaseInternal) database).getQueryEngine("postgresql")
-        .forwardsToLeader("CREATE VIEW public.other AS SELECT 'public.t'::regclass AS c"))
-        .isInstanceOf(PostgreSQLFeatureNotSupportedException.class);
   }
 
   /** An enum type is of the schema of the tables, a built-in type is not. */
@@ -163,37 +158,23 @@ class EmptySearchPathTest extends TestHelper {
     assertThat(value("SELECT to_regclass('pg_s') AS v")).isNull();
   }
 
-  /** What IF EXISTS skips is skipped with its actions; a replica does not send it to the leader, which would find it. */
+  /** What IF EXISTS skips is skipped with its actions; a replica answers a statement of which nothing is left. */
   @Test
   void skippedByIfExists() {
     run("CREATE TABLE t (a int)");
     run("CREATE TABLE u (a int)");
     final PostgreSQLQueryEngine engine = (PostgreSQLQueryEngine) database.getQueryEngine("postgresql");
     assertThat(engine.forwardsToLeader("DROP TABLE IF EXISTS t")).isTrue();
-    assertThat(engine.forwardsToLeader("INSERT INTO t VALUES (current_schema(), 'public.t'::regclass, nextval($1))")).isTrue();
     SessionSettings.set(name -> "search_path".equals(name) ? path : null);
     path = "\"\"";
     run("ALTER TABLE IF EXISTS t ADD FOREIGN KEY (a) REFERENCES u");
     for (final String statement : List.of("DROP TABLE IF EXISTS t", "DROP TABLE IF EXISTS t, u",
         "ALTER TABLE IF EXISTS t ADD COLUMN c int", "ALTER SEQUENCE IF EXISTS s RESTART"))
       assertThat(engine.forwardsToLeader(statement)).as(statement).isFalse();
-    for (final String statement : List.of("DROP TABLE IF EXISTS public.t", "ALTER TABLE IF EXISTS public.t ADD COLUMN c int",
-        "INSERT INTO public.t VALUES (1)", "INSERT INTO public.t VALUES (nextval('public.s'))",
-        "SELECT setval(pg_get_serial_sequence('public.t', 'a'), 2)", "INSERT INTO public.t VALUES (nextval('public.s'::regclass))"))
+    // the leader has the path of the session, and skips the same part
+    for (final String statement : List.of("DROP TABLE IF EXISTS public.t", "DROP TABLE IF EXISTS t, public.u",
+        "INSERT INTO public.t VALUES (nextval('s'))", "INSERT INTO public.log VALUES (current_schema(), 'x')"))
       assertThat(engine.forwardsToLeader(statement)).as(statement).isTrue();
-    final List<String> wrong = new ArrayList<>();
-    check(wrong, () -> engine.forwardsToLeader("DROP TABLE IF EXISTS t, public.u"), "DROP TABLE IF EXISTS t, public.u", "0A000");
-    for (final String statement : List.of("INSERT INTO public.t VALUES (nextval('s'))",
-        "DELETE FROM public.t WHERE to_regclass('t') IS NULL", "INSERT INTO public.t SELECT 1 WHERE 't'::regclass IS NULL",
-        "INSERT INTO public.log VALUES (current_schema(), 'x')", "INSERT INTO public.log VALUES (current_schema, 'x')",
-        "INSERT INTO public.log VALUES (current_schemas(true), 'x')",
-        "INSERT INTO public.log VALUES ('x', 'public.t'::regclass::text)",
-        "INSERT INTO public.log VALUES ('x', to_regclass('public.t'))", "INSERT INTO public.t VALUES (nextval($1))",
-        "INSERT INTO public.t VALUES (to_regclass($1))", "SELECT setval($1, 5)"))
-      check(wrong, () -> engine.forwardsToLeader(statement), statement, "0A000");
-    assertThat(wrong).isEmpty();
-    assertThatThrownBy(() -> engine.forwardsToLeader("SELECT setval($1, 5)")).hasMessageContaining(
-        "not written in it with its schema");
   }
 
   @Test

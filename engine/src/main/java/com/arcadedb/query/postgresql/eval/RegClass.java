@@ -158,12 +158,6 @@ public final class RegClass {
     return parts != null && parts.size() == 1 ? parts.get(0).text() : null;
   }
 
-  /** Whether the text is a name that says its schema. */
-  public static boolean isQualified(final String written) {
-    final List<Identifier> parts = parse(written);
-    return parts != null && parts.size() > 1;
-  }
-
   /** Whether the schema of the tables has a relation of this name: a table, a view, an index, or a sequence. */
   public static boolean isRelation(final RelationalCatalog catalog, final Identifier relation) {
     return find(catalog, relation) != null || Views.find(catalog.database(), relation.text()) != null;

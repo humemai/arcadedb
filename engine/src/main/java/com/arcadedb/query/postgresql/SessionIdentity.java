@@ -75,6 +75,11 @@ public final class SessionIdentity {
       SERVER_ADDRESS.set(address);
   }
 
+  /** The address that {@link #serverAddress(InetAddress)} gave this thread. */
+  static InetAddress address() {
+    return SERVER_ADDRESS.get();
+  }
+
   /**
    * The text of {@code inet_server_addr()}: the address as PostgreSQL writes the {@code inet} of one host, without {@code /32},
    * and {@code null} without a connection, as for a connection over a Unix socket.

@@ -1777,23 +1777,12 @@ public class PostgreSQLQueryEngine implements QueryEngine {
   }
 
   /**
-   * The leader reads the text without the {@code search_path} of this session, where what {@code IF EXISTS} skipped here is found
-   * (fork issue #720): a statement with nothing left to do is answered by the replica, and one with a part left is refused, as is
-   * one that the leader would answer differently, see {@link UnqualifiedNames#requireSchemaInStrings}.
+   * The leader runs a statement under the {@code search_path} of this session, so it resolves its names as this server does (fork
+   * issue #868). One of which {@code IF EXISTS} left nothing to do is answered here, with nothing to send.
    */
   @Override
   public boolean forwardsToLeader(final String query) {
-    final Statement written = parsed(query);
-    final Statement statement = inSearchPath(written);
-    if (statement == written) {
-      if (searchPathLeavesOut())
-        UnqualifiedNames.requireSchemaInStrings(statement, this::isRelation, this::isEnumType);
-      return true;
-    }
-    if (UnqualifiedNames.doesNothing(statement))
-      return false;
-    throw new PostgreSQLFeatureNotSupportedException("A replica of a high availability cluster cannot send the leader a statement"
-        + " of which the search_path skips a part", "Name every object with its schema, as in public.name");
+    return !UnqualifiedNames.doesNothing(inSearchPath(parsed(query)));
   }
 
   private Statement parseText(final String query) {

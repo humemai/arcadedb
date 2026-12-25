@@ -106,6 +106,7 @@ import com.arcadedb.query.opencypher.optimizer.statistics.GraphStatisticsCache;
 import com.arcadedb.query.opencypher.query.CypherPlanCache;
 import com.arcadedb.query.opencypher.query.CypherStatementCache;
 import com.arcadedb.query.postgresql.ForwardedAnswer;
+import com.arcadedb.query.postgresql.ForwardedSession;
 import com.arcadedb.query.postgresql.PostgreSQLQueryEngine;
 import com.arcadedb.query.postgresql.eval.ForwardedParameters;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
@@ -2097,8 +2098,8 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
 
   /**
    * Whether a statement that is for the leader is run here: one of the client's transaction
-   * ({@link #runsInTheClientTransaction}), or a schema change with nothing left to do here, which the leader would read
-   * differently ({@link QueryEngine#forwardsToLeader}). That is also where a text that must not reach the leader is refused.
+   * ({@link #runsInTheClientTransaction}), or a schema change with nothing left to do here
+   * ({@link QueryEngine#forwardsToLeader}).
    */
   private boolean runsOnThisReplica(final QueryEngine queryEngine, final QueryEngine.AnalyzedQuery analyzed, final String query) {
     // asked before the client's transaction for a schema change, which that one refuses
@@ -6800,10 +6801,13 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     final boolean withoutRows = typedAnswer
         && proxied.getQueryEngineManager().getEngine(language, this) instanceof PostgreSQLQueryEngine engine
         && engine.isAnsweredWithoutRows(query);
+    // The statement runs on the leader under the settings of this session. The name of the language goes with them, so that a
+    // leader that does not read them refuses the statement
+    final JSONObject sessionSettings = typedAnswer ? ForwardedSession.ofThisThread() : null;
 
     final String requestBody = wholeRequest != null ? wholeRequest.clientBody()
-        : rebuildForwardBody(typedAnswer && !withoutRows ? ForwardedAnswer.LANGUAGE : language, query, mapArgs,
-        positionalArgs, () -> raftHAServer.canForwardPostgresqlObjectParameters());
+        : rebuildForwardBody(typedAnswer && (!withoutRows || sessionSettings != null) ? ForwardedAnswer.LANGUAGE : language, query,
+        mapArgs, positionalArgs, () -> raftHAServer.canForwardPostgresqlObjectParameters(), sessionSettings);
 
     // Built once and used for both the request and the failure messages below: a TLS handshake error reported
     // against the plain-HTTP address the request was never sent to is the message an operator would take to a
@@ -6985,7 +6989,9 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
         });
 
       final ResultSet resultSet = !typedAnswer ? parseResultSetFromJson(response.body())
-          : withoutRows ? ForwardedAnswer.command(parseResultSetFromJson(response.body()))
+          // a statement without rows may be answered in JSON, as its answer is one count
+          : withoutRows && !new JSONObject(response.body()).has(ForwardedAnswer.FIELD) ?
+          ForwardedAnswer.command(parseResultSetFromJson(response.body()))
           : ForwardedAnswer.fromJSON(new JSONObject(response.body()));
       // The answer to the client's own body, in the rendering it asked for (issue #8359): the handler sends it as it is.
       // Parsed as well, for a caller that reads the result set, but only a 'record'-shaped body parses to its rows.
@@ -7100,10 +7106,12 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
    * only when it is posted - a whole-request forward posts the client's own body instead (issue #8359).
    */
   private static String rebuildForwardBody(final String language, final String query, final Map<String, Object> mapArgs,
-      final Object[] positionalArgs, final BooleanSupplier leaderReadsObjects) {
+      final Object[] positionalArgs, final BooleanSupplier leaderReadsObjects, final JSONObject sessionSettings) {
     final JSONObject body = new JSONObject();
     body.put("language", language);
     body.put("command", query);
+    if (sessionSettings != null)
+      body.put(ForwardedSession.FIELD, sessionSettings);
     if (PostgreSQLQueryEngine.ENGINE_NAME.equalsIgnoreCase(language) || ForwardedAnswer.LANGUAGE.equals(language)) {
       // The postgresql language types a parameter by its Java class, which plain JSON loses (fork issue #341)
       if (mapArgs != null && !mapArgs.isEmpty() || positionalArgs != null && positionalArgs.length > 0)
