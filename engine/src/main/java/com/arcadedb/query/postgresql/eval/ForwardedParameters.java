@@ -38,6 +38,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -77,13 +78,22 @@ public final class ForwardedParameters {
    * @throws PostgreSQLEvaluationException {@code 0A000} for a value that cannot be sent as it is
    */
   public static String encode(final Map<String, Object> named, final Object[] positional) {
+    return encode(named, positional, () -> false);
+  }
+
+  /**
+   * {@link #encode(Map, Object[])} for a leader that may read an {@link ObjectText} as one, which is asked only when a parameter is
+   * one. Otherwise its name travels as a plain string, which every version reads (fork issue #842).
+   */
+  public static String encode(final Map<String, Object> named, final Object[] positional, final BooleanSupplier leaderReadsObjects) {
+    final Map<String, Object> byName = named != null && !named.isEmpty() ? named : null;
     final JSONObject encoded = new JSONObject();
-    if (named != null && !named.isEmpty())
-      for (final Map.Entry<String, Object> parameter : named.entrySet())
-        encoded.put(parameter.getKey(), encodeValue(parameter.getValue(), parameter.getKey(), 0));
+    if (byName != null)
+      for (final Map.Entry<String, Object> parameter : byName.entrySet())
+        encoded.put(parameter.getKey(), encodeParameter(parameter.getValue(), parameter.getKey(), leaderReadsObjects));
     else if (positional != null)
       for (int i = 0; i < positional.length; i++)
-        encoded.put(Integer.toString(i), encodeValue(positional[i], Integer.toString(i + 1), 0));
+        encoded.put(Integer.toString(i), encodeParameter(positional[i], Integer.toString(i + 1), leaderReadsObjects));
     return encoded.toString();
   }
 
@@ -94,6 +104,13 @@ public final class ForwardedParameters {
     for (final String name : encoded.keySet())
       parameters.put(name, decodeValue(encoded.getJSONArray(name), 0));
     return parameters;
+  }
+
+  private static JSONArray encodeParameter(final Object value, final String parameter, final BooleanSupplier leaderReadsObjects) {
+    // a regclass or a regtype is a parameter itself, never an element of one
+    if (value instanceof ObjectText object && leaderReadsObjects.getAsBoolean())
+      return tagged("object", object.name()).put(object.typeName());
+    return encodeValue(value, parameter, 0);
   }
 
   private static JSONArray encodeValue(final Object value, final String parameter, final int depth) {
@@ -109,8 +126,7 @@ public final class ForwardedParameters {
       case Jsonb.Scalar scalar -> tagged("jsonb", Jsonb.write(scalar));
       case UnknownText unknown -> tagged("unknown", unknown.text());
       case VarcharText varchar -> tagged("varchar", varchar.text());
-      // as a plain string, which a server of an older version reads too. The leader loses the type: it reports text, and a cast
-      // refuses the "-" or the number of no object that it keeps on this server (fork issue #842)
+      // to a leader that does not read the kind of its own: it reports text, and a cast refuses the "-" or the number of no object
       case ObjectText object -> tagged("string", object.name());
       case JsonbText jsonb -> tagged("jsonbText", jsonb.text());
       // a parameter declared json, whose text a json column keeps as written (fork issue #388)
@@ -188,6 +204,7 @@ public final class ForwardedParameters {
         yield new PgInterval(Integer.parseInt(fields[0]), Integer.parseInt(fields[1]), Long.parseLong(fields[2]));
       }
       case "string" -> value.getString(1);
+      case "object" -> new ObjectText(value.getString(1), value.getString(2));
       case "character" -> value.getString(1).charAt(0);
       case "boolean" -> Boolean.valueOf(value.getString(1));
       case "byte" -> Byte.valueOf(value.getString(1));

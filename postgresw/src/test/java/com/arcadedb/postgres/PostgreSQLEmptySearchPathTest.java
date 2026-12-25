@@ -70,6 +70,8 @@ class PostgreSQLEmptySearchPathTest extends PostgreSQLSideBySideTestBase {
       both(postgres, arcade, "ALTER TABLE IF EXISTS t ADD COLUMN c int");
       sameValues(postgres, arcade, "SELECT * FROM public.t");
 
+      both(postgres, arcade, "CREATE TABLE public.\"Article\" (a int)");
+      sameValues(postgres, arcade, "SELECT c.oid::regclass::text AS shown FROM pg_catalog.pg_class c WHERE c.relname = 'Article'");
       both(postgres, arcade, "CREATE TABLE public.u (a int)");
       sameValues(postgres, arcade, "SELECT relname FROM pg_class WHERE relname = 'u'");
       assertThat(failures).as(String.join("\n", failures)).isEmpty();
@@ -93,6 +95,13 @@ class PostgreSQLEmptySearchPathTest extends PostgreSQLSideBySideTestBase {
       sameValues(postgres, arcade, "SELECT to_regclass('t') IS NULL, to_regclass('public.t') IS NULL");
       sameValues(postgres, arcade, "SELECT pg_get_serial_sequence('public.t', 'id'), nextval('public.s')");
       sameValues(postgres, arcade, "SELECT c::text, n FROM public.reg");
+      sameError(postgres, arcade, "CREATE VIEW public.late AS SELECT nextval('s') AS n", "42P01");
+      sameError(postgres, arcade, "SELECT n FROM public.late", "42P01");
+      // the catalog queries that the wire protocol answers itself read the path too
+      sameError(postgres, arcade,
+          "SELECT attname FROM pg_catalog.pg_attribute WHERE attrelid = 't'::regclass AND attnum > 0", "42P01");
+      sameValues(postgres, arcade,
+          "SELECT c.oid::regclass::text AS shown, to_regclass('t') IS NULL AS missing FROM pg_catalog.pg_class c WHERE c.relname = 't'");
       assertThat(failures).as(String.join("\n", failures)).isEmpty();
     }
   }

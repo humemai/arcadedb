@@ -30,6 +30,7 @@ import com.arcadedb.server.security.ServerSecurity;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.postgresql.util.PGobject;
 import org.testcontainers.Testcontainers;
 import org.testcontainers.containers.Container;
 import org.testcontainers.containers.GenericContainer;
@@ -88,6 +89,35 @@ class PostgresFollowerForwardingIT extends BaseRaftHATest {
   @Override
   protected int getServerCount() {
     return 3;
+  }
+
+  /** Fork issue #842: the leader reads a forwarded regclass or regtype parameter as one, so it keeps what no object has. */
+  @Test
+  @Timeout(180)
+  void aRegclassParameterOfNoObjectIsForwardedAsOne() throws Exception {
+    final int leader = requireLeaderIndex();
+    getServerDatabase(leader, getDatabaseName()).command("postgresql", "CREATE TABLE objects842 (name text)");
+    waitForAllServers();
+
+    try (final Connection connection = connect(firstFollowerOf(leader), "extended", "postgresql")) {
+      for (final String type : List.of("regclass", "regtype"))
+        try (final PreparedStatement insert = connection.prepareStatement("INSERT INTO objects842 VALUES (?::" + type + "::text)")) {
+          for (final String number : List.of("0", "4000000")) {
+            final PGobject value = new PGobject();
+            value.setType(type);
+            value.setValue(number);
+            insert.setObject(1, value);
+            insert.execute();
+          }
+        }
+    }
+    waitForAllServers();
+    final List<String> stored = new ArrayList<>();
+    try (final ResultSet rows = getServerDatabase(leader, getDatabaseName()).query("sql", "SELECT name FROM objects842")) {
+      while (rows.hasNext())
+        stored.add(rows.next().getProperty("name"));
+    }
+    assertThat(stored).containsExactlyInAnyOrder("-", "-", "4000000", "4000000");
   }
 
   /**

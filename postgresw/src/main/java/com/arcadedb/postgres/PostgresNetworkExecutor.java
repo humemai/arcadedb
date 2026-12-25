@@ -4462,9 +4462,14 @@ public class PostgresNetworkExecutor extends Thread {
                 : jsonbForTheLanguage
                     ? new JsonbText(new String(paramValue, skipped, paramValue.length - skipped, DatabaseFactory.getDefaultCharset()))
                     : PostgresType.deserialize(typeCode, formatCode, paramValue));
+            // a text for an undeclared parameter: its type is inferred, as that of a binary value is. A Bind that is discarded, here
+            // and below, reads nothing, so that it cannot answer with an error of its own
+            if (typeCode == 0L && formatCode == 0 && !skipUntilSync && !errorInTransaction
+                && portal.parameterValues.getLast() instanceof String)
+              inferObjectParameters(portal.statement);
             // the language reads them as PostgreSQL prints them; a query of the catalog takes what was sent
             final PostgresType objectType = portal.parameterTypes != null && i < portal.parameterTypes.size()
-                && !portal.catalogQuery && !errorInTransaction && PostgresQueryLanguages.POSTGRESQL.equals(portal.language)
+                && !portal.catalogQuery && !skipUntilSync && !errorInTransaction && PostgresQueryLanguages.POSTGRESQL.equals(portal.language)
                 ? objectTypeOf(portal, i) : null;
             if (objectType != null) {
               if (objectIds == null)
@@ -6492,6 +6497,21 @@ public class PostgresNetworkExecutor extends Thread {
     if (value.length != 4)
       throw PostgresType.MalformedValueException.binary("A binary regclass or regtype is 4 bytes, not " + value.length);
     return Integer.toUnsignedString(ByteBuffer.wrap(value).getInt());
+  }
+
+  /**
+   * Infers the parameter types of a statement of the postgresql language that casts to {@code regclass} or {@code regtype}, when a
+   * client that declared none and did not describe the statement sends a text (fork issue #844).
+   */
+  private void inferObjectParameters(final PostgresPortal statement) {
+    if (statement == null || statement.inferredParameterTypes != null || statement.catalogQuery || statement.ignoreExecution
+        || !PostgresQueryLanguages.POSTGRESQL.equals(statement.language))
+      return;
+    if (statement.castsToObjectType == null)
+      statement.castsToObjectType = ((PostgreSQLQueryEngine) database.getQueryEngine(PostgresQueryLanguages.POSTGRESQL))
+          .castsToObjectType(statement.query);
+    if (Boolean.TRUE.equals(statement.castsToObjectType))
+      describeLanguageStatement(statement);
   }
 
   /**

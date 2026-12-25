@@ -43,6 +43,8 @@ public class PostgresPortal {
   public List<PostgreSQLResultSet.Column> languageColumns;
   /** Where each of those columns comes from, by its key in {@link #columns}: table OID and column number (fork issue #425). */
   public Map<String, int[]>        columnOrigins;
+  // of a prepared statement: whether it casts to regclass or regtype, null until asked
+  public Boolean                   castsToObjectType;
   public boolean                   languageRowless      = false;
   public long                      languageAffected     = 0;
   public Statement                 sqlStatement;
