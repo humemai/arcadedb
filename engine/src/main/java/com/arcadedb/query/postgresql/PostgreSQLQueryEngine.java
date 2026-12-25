@@ -466,6 +466,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     private final List<Runnable> finish    = new ArrayList<>();
     /** the tables that {@code CREATE TABLE} made in the transaction */
     private final Set<DocumentType> created = Collections.newSetFromMap(new IdentityHashMap<>());
+    /** run by the {@code commit()} of the database, see {@link #finishOfCommit} */
+    private       Runnable          afterCommit;
   }
 
   /** The key under which a transaction holds what it owes. */
@@ -752,18 +754,32 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     // a level nested in the block: rolled back for whatever reason, it fails the block, since its changes are only taken back when
     // the block has ended and nothing may be committed on top of them (fork issue #751)
     final boolean nested = block.open && database.getNestedTransactions() > 1;
+    final Runnable entry = () -> {
+      if (committed.get()) {
+        for (final Runnable change : owed.finish)
+          if (!attempt(change))
+            // once more
+            ended.add(() -> attempt(change));
+      } else
+        // the last change first
+        for (int i = owed.back.size() - 1; i >= 0; i--)
+          attempt(owed.back.get(i));
+    };
     transaction.addAfterCompletionCallbackIfAbsent(OWED, () -> {
       if (nested && block.open && !committed.get())
         block.failed = true;
-      ended.add(() -> {
-        if (committed.get())
-          owed.finish.forEach(this::attempt);
-        else
-          // the last change first
-          for (int i = owed.back.size() - 1; i >= 0; i--)
-            attempt(owed.back.get(i));
-      });
+      ended.add(entry);
     });
+    owed.afterCommit = () -> {
+      // a commit that failed leaves what it owes to a later statement, as a rollback does
+      if (!committed.get())
+        return;
+      if (owed.finish.isEmpty())
+        // nothing to do, such as after CREATE TABLE: no reason to wait for what others do
+        ended.remove(entry);
+      else
+        finishOwn(entry);
+    };
     transaction.setAttachment(OWED, owed);
     block.schemaChanges++;
     return owed;
@@ -778,11 +794,41 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         && internal.getQueryEngine(ENGINE_NAME) instanceof PostgreSQLQueryEngine engine ? engine.block().schemaChanges : 0;
   }
 
-  private void attempt(final Runnable change) {
+  private boolean attempt(final Runnable change) {
     try {
       change.run();
+      return true;
     } catch (final RuntimeException e) {
       LogManager.instance().log(this, Level.WARNING, "Cannot complete a schema change of a transaction that ended", e);
+      return false;
+    }
+  }
+
+  /**
+   * For {@code commit()} of the database (fork issue #831): a transaction committed from Java may have no statement after it to
+   * finish its schema changes. Asked before the commit; what it returns is run after it, once the database lock is released.
+   *
+   * @return {@code null} when {@code transaction} changed no schema
+   */
+  public static Runnable finishOfCommit(final TransactionContext transaction) {
+    return transaction.getAttachment(OWED) instanceof Owed owed ? owed.afterCommit : null;
+  }
+
+  /**
+   * Runs {@code entry}, unless another thread has, and nothing that other transactions owe. That thread holds {@link #settling}
+   * until it has run it, so either way it is done on return. The caller holds no database lock.
+   */
+  private void finishOwn(final Runnable entry) {
+    // as for the save of the schema at the end of a transaction: a commit cancelled late leaves the thread interrupted
+    final boolean interrupted = Thread.interrupted();
+    settling.lock();
+    try {
+      if (ended.remove(entry))
+        entry.run();
+    } finally {
+      settling.unlock();
+      if (interrupted)
+        Thread.currentThread().interrupt();
     }
   }
 

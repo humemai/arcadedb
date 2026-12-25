@@ -816,6 +816,16 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
    */
   @Override
   public void commit() {
+    final Runnable schemaFinish = proxied.schemaFinishOfCommit();
+    try {
+      commitReplicated();
+    } finally {
+      if (schemaFinish != null)
+        schemaFinish.run();
+    }
+  }
+
+  private void commitReplicated() {
     // Before anything is prepared (issue #8363): a transaction a client began before its database started being
     // replaced read the copy the cluster is discarding, and its page deltas are computed against those pages. It is
     // rolled back here rather than left open, the same end a conflict at commit gives it, so the retry the refusal
