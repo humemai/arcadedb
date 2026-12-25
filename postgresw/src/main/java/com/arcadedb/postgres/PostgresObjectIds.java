@@ -125,6 +125,11 @@ final class PostgresObjectIds {
     return qualified ? "public." + printed : printed;
   }
 
+  /** Whether a table, an index, a view, or a sequence of the schema of the tables has this OID. */
+  boolean isRelation(final long oid) {
+    return objects(PostgresType.REGCLASS).byOid().containsKey(oid);
+  }
+
   /** Whether {@code text} is already what PostgreSQL prints for an object. */
   boolean prints(final PostgresType type, final String text) {
     try {

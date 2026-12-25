@@ -6962,12 +6962,21 @@ public class PostgresNetworkExecutor extends Thread {
    * nothing has stays digits, 0 is {@code -}, and a name is refused when nothing has it, as the input function of the type does.
    */
   private ObjectText objectText(final PostgresType type, final String sent, final PostgresObjectIds objectIds) {
+    // a relation is printed with its schema when the search_path of the session leaves that out (fork issue #926)
+    boolean leftOut = false;
+    if (type == PostgresType.REGCLASS) {
+      applySessionToLanguage(PostgresQueryLanguages.POSTGRESQL);
+      leftOut = SessionSettings.searchPathLeavesOut(RelationalCatalog.SCHEMA, database.getName());
+    }
     if (!sent.isEmpty() && sent.chars().allMatch(c -> c >= '0' && c <= '9')) {
       if (!PostgresObjectIds.isNumber(sent) || Long.parseLong(sent) > 0xFFFF_FFFFL)
         throw new PostgreSQLEvaluationException("22003", "value \"" + sent + "\" is out of range for type oid");
-      return new ObjectText(objectIds.name(type, Long.parseLong(sent)), type.typeName);
+      final long oid = Long.parseLong(sent);
+      final String name = objectIds.name(type, oid);
+      return new ObjectText(leftOut && objectIds.isRelation(oid) ? RelationalCatalog.SCHEMA + "." + name : name, type.typeName);
     }
-    if (objectIds.prints(type, sent))
+    // under such a path a bare name names nothing: only the cast of the language knows that
+    if ((!leftOut || "-".equals(sent)) && objectIds.prints(type, sent))
       return new ObjectText(sent, type.typeName);
     // any other spelling is read as a cast of the language reads it
     applySessionToLanguage(PostgresQueryLanguages.POSTGRESQL);
