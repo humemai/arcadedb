@@ -35,10 +35,10 @@ class ChangingReadTest extends TestHelper {
     database.command("postgresql", "CREATE VIEW drawn AS SELECT random() AS r");
     database.command("postgresql", "CREATE VIEW of_drawn AS SELECT r FROM drawn");
     for (final String query : List.of("SELECT * FROM drawn", "SELECT * FROM public.of_drawn", "SELECT 1 WHERE EXISTS (SELECT r FROM of_drawn)"))
-      assertThat(engine.isDescribedWithoutRunning(query, true)).as(query).isTrue();
+      assertThat(engine.isDescribedWithoutRunning(query)).as(query).isTrue();
     // the statement is the same and the view is another one
     database.command("postgresql", "CREATE OR REPLACE VIEW drawn AS SELECT 1.5::float8 AS r");
-    assertThat(engine.isDescribedWithoutRunning("SELECT * FROM drawn", true)).isFalse();
+    assertThat(engine.isDescribedWithoutRunning("SELECT * FROM drawn")).isFalse();
   }
 
   @Test
@@ -50,9 +50,9 @@ class ChangingReadTest extends TestHelper {
         "WITH w AS (SELECT nextval('s') AS n) SELECT n FROM w", "SELECT \"NEXTVAL\"('s')", "SELECT random()",
         "SELECT 1 ORDER BY random()", "FETCH 1 FROM c", "MOVE 1 FROM c", "CLOSE c", "DECLARE c CURSOR FOR SELECT 1",
         "DISCARD SEQUENCES", "VACUUM"))
-      assertThat(engine.isDescribedWithoutRunning(query, true)).as(query).isTrue();
+      assertThat(engine.isDescribedWithoutRunning(query)).as(query).isTrue();
     for (final String query : List.of("SELECT 1", "SELECT 'nextval(1)'", "SELECT currval('s')", "SELECT upper('a')",
         "SELECT gen_random_uuid()", "EXPLAIN SELECT nextval('s')"))
-      assertThat(engine.isDescribedWithoutRunning(query, true)).as(query).isFalse();
+      assertThat(engine.isDescribedWithoutRunning(query)).as(query).isFalse();
   }
 }

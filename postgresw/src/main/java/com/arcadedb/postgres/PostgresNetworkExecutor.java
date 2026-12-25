@@ -30,6 +30,7 @@ import com.arcadedb.database.Document;
 import com.arcadedb.database.ProtocolContext;
 import com.arcadedb.database.QueryMetricsRecorder;
 import com.arcadedb.database.TransactionContext;
+import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.CheckConstraintException;
 import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.ArithmeticErrorException;
@@ -163,6 +164,7 @@ import java.util.logging.Level;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.IntStream;
+import java.util.function.Supplier;
 
 import static com.arcadedb.schema.Property.CAT_PROPERTY;
 import static com.arcadedb.schema.Property.IN_PROPERTY;
@@ -1124,6 +1126,7 @@ public class PostgresNetworkExecutor extends Thread {
     // a copy: the portal keeps adjusting its own map, the statement's layout is a promise that must not move
     statement.columns = new LinkedHashMap<>(portal.columns);
     statement.columnOrigins = portal.columnOrigins;
+    statement.plannedColumns = portal.plannedColumns;
     statement.describedAtSchema = portal.describedAtSchema;
     statement.columnsDescribed = true;
   }
@@ -1181,6 +1184,8 @@ public class PostgresNetworkExecutor extends Thread {
           server.getConfiguration(), getParams(portal));
       // The postgresql language says what its columns are and whether the statement answers with a tag alone (fork issue #12)
       final PostgresLanguageAnswer languageAnswer = PostgresLanguageAnswer.of(engineAnswer, database);
+      if (engineAnswer instanceof PostgreSQLResultSet answered && answered.isForwarded())
+        checkForwardedColumns(portal, languageAnswer);
       if (languageAnswer == null)
         return engineAnswer;
       portal.languageColumns = languageAnswer.languageColumns();
@@ -1373,6 +1378,7 @@ public class PostgresNetworkExecutor extends Thread {
       if (engine.isFetch(statement.query) || isAnnouncedAs(statement, describeLanguageStatement(planned))) {
         // the same columns can have another place in their table by now
         statement.columnOrigins = planned.columnOrigins;
+        statement.plannedColumns = planned.plannedColumns;
         statement.describedAtSchema = schemaChanges;
         return false;
       }
@@ -6940,7 +6946,9 @@ public class PostgresNetworkExecutor extends Thread {
     com.arcadedb.query.postgresql.SessionIdentity.serverAddress(channel.socket.getLocalAddress());
     SessionSettings.set(sessionSettings.forLanguage);
     SessionSettings.setter(this::assignSetting);
-    final PostgreSQLQueryEngine.Description description = engine.describeStatement(portal.query, types, Arrays.asList(arrayNames));
+    final PostgreSQLQueryEngine.Description description = describeAsTheLeaderWould(engine, portal.query,
+        () -> engine.describeStatement(portal.query, types, Arrays.asList(arrayNames)));
+    portal.plannedColumns = description.columns();
     portal.inferredParameterTypes = IntStream.range(0, description.parameterTypes().size())
         .mapToObj(i -> PostgresLanguageAnswer.parameterOid(description.parameterTypes().get(i), description.parameterTypeNames().get(i)))
         .toList();
@@ -6949,16 +6957,75 @@ public class PostgresNetworkExecutor extends Thread {
   }
 
   /**
+   * The plan of a statement, which on a follower is that of what the leader has where it matters (fork issue #868). The leader
+   * runs a write, so a follower that is behind would announce other columns of {@code RETURNING} than it answers, or refuse a
+   * table that it does not have yet. It catches up before it plans a write with rows, and before it plans once more any other write
+   * that it could not plan: a write without rows needs no plan that is new, so a follower that is behind does not refuse it.
+   * Inside a transaction block that has written, the statement runs here, on the schema that this node has.
+   */
+  private PostgreSQLQueryEngine.Description describeAsTheLeaderWould(final PostgreSQLQueryEngine engine, final String query,
+      final Supplier<PostgreSQLQueryEngine.Description> plan) {
+    // an implicit transaction that has changed nothing can still send its write to the leader
+    if (!isHAFollower() || explicitTransactionStarted
+        || database.isTransactionActive() && !((DatabaseInternal) database).getTransaction().hasChangedNothing()
+        || engine.analyze(query).isIdempotent())
+      return plan.get();
+    if (engine.isAnsweredWithoutRows(query))
+      try {
+        return plan.get();
+      } catch (final RuntimeException notPlanned) {
+        LogManager.instance().log(this, Level.FINE, "PSQL: planning again after catching up: %s", notPlanned.getMessage());
+      }
+    catchUpWithLeader();
+    return plan.get();
+  }
+
+  private void catchUpWithLeader() {
+    final Database wrapped = database instanceof HAReplicatedDatabase ? database
+        : ((DatabaseInternal) database).getWrappedDatabaseInstance();
+    try {
+      ((HAReplicatedDatabase) wrapped).catchUpWithLeader();
+    } catch (final NeedRetryException e) {
+      throw e;
+    } catch (final RuntimeException e) {
+      // nothing has run, so the client may send the statement again, as after a forward that found no leader
+      throw new NeedRetryException(e.getMessage(), e);
+    }
+  }
+
+  /**
+   * A write that the leader ran for this follower after the client was told its columns: when the leader answered other ones, the
+   * rows are not sent under the old description, and the error says that the write is done (fork issue #868).
+   */
+  private void checkForwardedColumns(final PostgresPortal portal, final PostgresLanguageAnswer answer) {
+    if (answer == null || answer.rowless() || portal.plannedColumns == null)
+      return;
+    // the names in their order, and the types as the client reads them. A column of no table of a statement with parameters may be
+    // typed from the value where the plan typed it from its context, and is then sent under the type announced, as on the leader
+    final Map<String, PostgresType> announced = PostgresLanguageAnswer.wireColumns(portal.plannedColumns);
+    final Map<String, PostgresType> answered = answer.wireColumns();
+    boolean same = List.copyOf(announced.keySet()).equals(List.copyOf(answered.keySet()));
+    final boolean parameters = portal.parameterValues != null && !portal.parameterValues.isEmpty();
+    final Iterator<PostgresType> types = answered.values().iterator();
+    final Iterator<PostgresType> planned = announced.values().iterator();
+    for (int i = 0; same && i < portal.plannedColumns.size(); i++)
+      same = types.next() == planned.next() || parameters && portal.plannedColumns.get(i).table() == null;
+    if (!same)
+      throw PostgresProtocolException.refusal("0A000", "cached plan must not change result type: the leader has run and committed "
+          + "the statement, do not send it again. Prepare it again to read its columns");
+  }
+
+  /**
    * Whether a Describe of the portal must not run it: a statement of the {@code postgresql} language that changes something. A
-   * {@code SELECT} can, by the functions it calls (fork issue #721). A follower's write is run by its leader, whose answer says
-   * nothing about a RETURNING: its Describe runs it as before.
+   * {@code SELECT} can, by the functions it calls (fork issue #721). A follower's write too, which the follower plans without
+   * running it (fork issue #868).
    */
   private boolean isLanguageWrite(final PostgresPortal portal) {
     if (!PostgresQueryLanguages.POSTGRESQL.equals(portal.language) || portal.catalogQuery)
       return false;
     try {
       final PostgreSQLQueryEngine engine = (PostgreSQLQueryEngine) database.getQueryEngine(PostgresQueryLanguages.POSTGRESQL);
-      return engine.isDescribedWithoutRunning(portal.query, isHAFollower());
+      return engine.isDescribedWithoutRunning(portal.query);
     } catch (final RuntimeException refused) {
       // the statement is refused, and answered, when it runs
       return false;

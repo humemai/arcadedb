@@ -105,6 +105,7 @@ import com.arcadedb.query.facet.FacetResults;
 import com.arcadedb.query.opencypher.optimizer.statistics.GraphStatisticsCache;
 import com.arcadedb.query.opencypher.query.CypherPlanCache;
 import com.arcadedb.query.opencypher.query.CypherStatementCache;
+import com.arcadedb.query.postgresql.ForwardedAnswer;
 import com.arcadedb.query.postgresql.PostgreSQLQueryEngine;
 import com.arcadedb.query.postgresql.eval.ForwardedParameters;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
@@ -6310,6 +6311,13 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
   }
 
   @Override
+  public void catchUpWithLeader() {
+    final RaftHAServer raft = requireRaftServer();
+    if (!raft.isLeader())
+      raft.ensureLinearizableFollowerRead(getName());
+  }
+
+  @Override
   public boolean isLeader() {
     return raftHAServer != null && raftHAServer.isLeader();
   }
@@ -6716,7 +6724,17 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
         ForwardedRequestIdContext.wholeRequestForward(forwardOrdinal, language, query) :
         null;
 
-    final String requestBody = wholeRequest != null ? wholeRequest.clientBody() : rebuildForwardBody(language, query, mapArgs,
+    // A statement of the postgresql language is answered here as it was on the leader, with its types (ForwardedAnswer). Asked
+    // before the statement leaves, so that nothing can fail on it once the leader has committed
+    // An HTTP client is answered in JSON whatever the types are, and may be given the leader's body as it is
+    final boolean typedAnswer = wholeRequest == null && PostgreSQLQueryEngine.ENGINE_NAME.equalsIgnoreCase(language)
+        && !ForwardedRequestIdContext.keepsCommittedWriteAnswer();
+    final boolean withoutRows = typedAnswer
+        && proxied.getQueryEngineManager().getEngine(language, this) instanceof PostgreSQLQueryEngine engine
+        && engine.isAnsweredWithoutRows(query);
+
+    final String requestBody = wholeRequest != null ? wholeRequest.clientBody()
+        : rebuildForwardBody(typedAnswer && !withoutRows ? ForwardedAnswer.LANGUAGE : language, query, mapArgs,
         positionalArgs, () -> raftHAServer.canForwardPostgresqlObjectParameters());
 
     // Built once and used for both the request and the failure messages below: a TLS handshake error reported
@@ -6898,7 +6916,9 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
           }
         });
 
-      final ResultSet resultSet = parseResultSetFromJson(response.body());
+      final ResultSet resultSet = !typedAnswer ? parseResultSetFromJson(response.body())
+          : withoutRows ? ForwardedAnswer.command(parseResultSetFromJson(response.body()))
+          : ForwardedAnswer.fromJSON(new JSONObject(response.body()));
       // The answer to the client's own body, in the rendering it asked for (issue #8359): the handler sends it as it is.
       // Parsed as well, for a caller that reads the result set, but only a 'record'-shaped body parses to its rows.
       if (wholeRequest != null)
@@ -7016,7 +7036,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     final JSONObject body = new JSONObject();
     body.put("language", language);
     body.put("command", query);
-    if (PostgreSQLQueryEngine.ENGINE_NAME.equalsIgnoreCase(language)) {
+    if (PostgreSQLQueryEngine.ENGINE_NAME.equalsIgnoreCase(language) || ForwardedAnswer.LANGUAGE.equals(language)) {
       // The postgresql language types a parameter by its Java class, which plain JSON loses (fork issue #341)
       if (mapArgs != null && !mapArgs.isEmpty() || positionalArgs != null && positionalArgs.length > 0)
         body.put(ForwardedParameters.REQUEST_FIELD, ForwardedParameters.encode(mapArgs, positionalArgs, leaderReadsObjects));

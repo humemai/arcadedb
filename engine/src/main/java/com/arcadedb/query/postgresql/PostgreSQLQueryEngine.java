@@ -272,14 +272,22 @@ public class PostgreSQLQueryEngine implements QueryEngine {
 
   /**
    * Whether a caller that only wants the columns of the statement has to take them from {@link #describeStatement}, which runs
-   * nothing, instead of running it: the statement is a write that this server runs, or it changes something although
+   * nothing, instead of running it: the statement is a write, on a follower too, or it changes something although
    * {@link #analyze} calls it a read, as it declares, moves, reads, or closes a cursor, is a maintenance command, or calls a function
-   * that changes something ({@code nextval}, {@code random}, an advisory lock). A follower's write is run by its leader, and only
-   * that run says whether it gives rows (fork issue #721).
+   * that changes something ({@code nextval}, {@code random}, an advisory lock).
    */
-  public boolean isDescribedWithoutRunning(final String query, final boolean follower) {
+  public boolean isDescribedWithoutRunning(final String query) {
     final Statement statement = parse(query);
-    return analyze(statement).isIdempotent() ? changes(query, statement, new HashSet<>()) : !follower;
+    return !analyze(statement).isIdempotent() || changes(query, statement, new HashSet<>());
+  }
+
+  /**
+   * Whether the statement is answered with a command tag and no row: a write with no {@code RETURNING}, or a command. A replica
+   * asks it of what the leader ran for it, whose answer does not say so (fork issue #868).
+   */
+  public boolean isAnsweredWithoutRows(final String query) {
+    final Statement statement = parse(query);
+    return statement instanceof WriteStatement write ? write.returning().isEmpty() : isCommand(statement);
   }
 
   /** Whether the statement is a {@code FETCH}, whose columns are those of the cursor that is open when it runs. */
@@ -1506,8 +1514,9 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     }
   }
 
-  private List<PostgreSQLResultSet.Column> columnsOf(final Statement statement, final Parameters parameters) {
-    if (statement instanceof TransactionStatement || statement instanceof CreateTableStatement
+  /** Whether the statement is one that has no columns whatever it does. */
+  private static boolean isCommand(final Statement statement) {
+    return statement instanceof TransactionStatement || statement instanceof CreateTableStatement
         || statement instanceof CreateTableAsStatement || statement instanceof CreateIndexStatement || statement instanceof CreateExtensionStatement
         || statement instanceof CreateViewStatement || statement instanceof CreateTypeStatement
         || statement instanceof AlterTypeStatement || statement instanceof AlterTableStatement || statement instanceof DropStatement
@@ -1515,7 +1524,11 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         || statement instanceof AlterOwnerStatement || statement instanceof TruncateStatement || statement instanceof CommentStatement
         || statement instanceof MaintenanceStatement
         || statement instanceof DeclareStatement || statement instanceof CloseStatement
-        || statement instanceof DiscardSequencesStatement)
+        || statement instanceof DiscardSequencesStatement;
+  }
+
+  private List<PostgreSQLResultSet.Column> columnsOf(final Statement statement, final Parameters parameters) {
+    if (isCommand(statement))
       return List.of();
     // as PostgreSQL describes it: the columns of a cursor that exists, nothing for one that does not (yet)
     if (statement instanceof FetchStatement fetch) {
