@@ -47,6 +47,7 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.TypeModifier;
 import com.arcadedb.schema.VertexType;
 
 import java.io.IOException;
@@ -427,7 +428,7 @@ final class RegressArcade implements RegressSubject {
       final Document document = records.next().asDocument();
       final List<Object> row = new ArrayList<>(columns.size());
       for (final RegressDatabase.Column column : table.columns()) {
-        final Object value = document.get(column.name());
+        final Object value = padded(document.getType().getPolymorphicPropertyIfExists(column.name()), document.get(column.name()));
         // the engine API holds a timestamptz as the local time of UTC; the reference's side is the instant it names
         row.add(column.type().equals("timestamptz") && value instanceof java.time.LocalDateTime local && !PgInfinity.isInfinite(local)
             ? local.toInstant(java.time.ZoneOffset.UTC).toString() : Values.normalize(value));
@@ -439,6 +440,13 @@ final class RegressArcade implements RegressSubject {
       rows.add(row);
     }
     return rows;
+  }
+
+  /** The text of a {@code char(n)} with the spaces that the language shows and the record does not keep (fork issue #872). */
+  private static Object padded(final Property property, final Object value) {
+    final TypeModifier modifier = property == null ? null : TypeModifier.of(property);
+    return modifier != null && modifier.blank() && value instanceof String text
+        ? text + " ".repeat(Math.max(0, modifier.size() - text.codePointCount(0, text.length()))) : value;
   }
 
   @Override
@@ -574,6 +582,8 @@ final class RegressArcade implements RegressSubject {
       final RegressValues.Holder holder = RegressValues.holder(column.type());
       if (holder == null)
         throw new RegressValues.Unsupported("column " + column.name() + " of type " + column.formatted() + " cannot be held");
+      if (column.type().equals("bpchar"))
+        RegressValues.length(column); // refuses a bpchar without a length before the type is made
       holders.add(holder);
     }
     final List<Object[]> values = values(reference, table);
@@ -588,6 +598,8 @@ final class RegressArcade implements RegressSubject {
         property.setNotNull(true);
         property.setMandatory(true);
       }
+      if (column.type().equals("bpchar"))
+        property.setCustomValue(TypeModifier.CUSTOM_KEY, TypeModifier.blankPadded(RegressValues.length(column)).declaration());
     }
     final List<List<String>> keys = new ArrayList<>(table.uniqueKeys());
     if (!table.primaryKey().isEmpty())

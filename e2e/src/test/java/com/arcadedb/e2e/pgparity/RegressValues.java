@@ -64,6 +64,8 @@ final class RegressValues {
       Map.entry("varchar", Type.STRING), Map.entry("date", Type.DATE), Map.entry("timestamp", Type.DATETIME_MICROS),
       Map.entry("bytea", Type.BINARY));
 
+  private static final Pattern CHARACTER = Pattern.compile("character\\((\\d+)\\)");
+
   private static final DateTimeFormatter ISO_TIMESTAMP = new DateTimeFormatterBuilder().appendPattern("uuuu-MM-dd HH:mm:ss")
       .appendFraction(ChronoField.NANO_OF_SECOND, 0, 9, true).toFormatter(Locale.ROOT);
 
@@ -77,6 +79,9 @@ final class RegressValues {
       return new Holder(scalar, null);
     if (pgType.equals("jsonb"))
       return new Holder(Type.MAP, null);
+    // not among the scalars: the language has no array of it
+    if (pgType.equals("bpchar"))
+      return new Holder(Type.STRING, null);
     // the arrays as CREATE TABLE of the language holds them
     switch (pgType) {
     case "_int4" -> {
@@ -97,6 +102,14 @@ final class RegressValues {
         return new Holder(Type.LIST, element.name());
     }
     return null;
+  }
+
+  /** The length of a column of the type {@code character(n)}. */
+  static int length(final RegressDatabase.Column column) {
+    final Matcher matcher = CHARACTER.matcher(column.formatted());
+    if (!matcher.matches())
+      throw new Unsupported("column " + column.name() + " of type " + column.formatted() + " cannot be held");
+    return Integer.parseInt(matcher.group(1));
   }
 
   /**
@@ -306,7 +319,7 @@ final class RegressValues {
         case "float4" -> Float.valueOf(text);
         case "float8" -> Double.valueOf(text);
         case "numeric" -> new BigDecimal(text);
-        case "text", "varchar" -> text;
+        case "text", "varchar", "bpchar" -> text;
         case "date" -> LocalDate.parse(text, DateTimeFormatter.ISO_LOCAL_DATE);
         case "timestamp" -> LocalDateTime.parse(text, ISO_TIMESTAMP);
         case "bytea" -> bytes(text);
