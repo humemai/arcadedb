@@ -783,16 +783,16 @@ final class PostgresCatalogIndexes {
   }
 
   /** The {@code information_schema.table_constraints} columns of the unique constraint of an index. */
-  static Object[] tableConstraintValues(final Info index, final String schema) {
-    return new Object[] { "constraint_catalog", schema, "constraint_schema", schema, "constraint_name", index.name(),
-        "table_catalog", schema, "table_schema", schema, "table_name", index.type().getName(), "constraint_type",
+  static Object[] tableConstraintValues(final Info index, final String catalog, final String schema) {
+    return new Object[] { "constraint_catalog", catalog, "constraint_schema", schema, "constraint_name", index.name(),
+        "table_catalog", catalog, "table_schema", schema, "table_name", index.type().getName(), "constraint_type",
         index.primary() ? "PRIMARY KEY" : "UNIQUE", "is_deferrable", "NO", "initially_deferred", "NO", "enforced", "YES", "nulls_distinct", "YES" };
   }
 
   /** The {@code information_schema.key_column_usage} columns of the {@code position}th key (from 1) of a unique constraint. */
-  static Object[] keyColumnValues(final Info index, final String schema, final int position) {
-    return new Object[] { "constraint_catalog", schema, "constraint_schema", schema, "constraint_name", index.name(),
-        "table_catalog", schema, "table_schema", schema, "table_name", index.type().getName(), "column_name",
+  static Object[] keyColumnValues(final Info index, final String catalog, final String schema, final int position) {
+    return new Object[] { "constraint_catalog", catalog, "constraint_schema", schema, "constraint_name", index.name(),
+        "table_catalog", catalog, "table_schema", schema, "table_name", index.type().getName(), "column_name",
         index.columns()[position - 1], "ordinal_position", position, "position_in_unique_constraint", null };
   }
 

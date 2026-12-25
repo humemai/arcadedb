@@ -996,11 +996,17 @@ final class PostgresSessionSettings {
    * does, and {@code schema} when the session asked for no path (see {@link SessionSettings#currentSchema}).
    */
   String currentSchema(final String schema) {
+    final List<String> schemas = currentSchemas(schema);
+    return schemas.isEmpty() ? null : schemas.getFirst();
+  }
+
+  /** {@code current_schemas(false)} of the connection: the schemas of its {@code search_path} that exist. */
+  List<String> currentSchemas(final String schema) {
     final String path = requestedSearchPath();
     if (path == null)
-      return schema;
+      return List.of(schema);
     final List<String> names = searchPathNames(path);
-    return names == null ? null : SessionSettings.currentSchema(names, schema, currentSchema);
+    return names == null ? List.of() : SessionSettings.currentSchemas(names, schema, currentSchema);
   }
 
   /**

@@ -2732,6 +2732,24 @@ public class PostgresCatalog {
       return relational ? RelationalCatalog.SCHEMA : database.getName();
     }
 
+    /**
+     * The name of the database, which the {@code *_catalog} columns of {@code information_schema} and {@code pg_database.datname}
+     * hold and {@code current_database()} answers, so that a filter on one of them with it finds its rows.
+     */
+    String catalog() {
+      return database.getName();
+    }
+
+    /** What {@code current_schema()} answers: null when the {@code search_path} of a session of the language names no schema. */
+    String currentSchema() {
+      return relational ? settings.currentSchema(RelationalCatalog.SCHEMA) : schema();
+    }
+
+    /** What {@code current_schemas(false)} answers. */
+    List<String> currentSchemas() {
+      return relational ? settings.currentSchemas(RelationalCatalog.SCHEMA) : List.of(schema());
+    }
+
     /** The materialized view whose {@code _RETURN} rule has {@code oid} (issue #10976), or null for an OID that names no rule. */
     String ruleViewNamed(final int oid) {
       for (final DocumentType type : sortedTypes(this))
@@ -3045,7 +3063,7 @@ public class PostgresCatalog {
     final String schema = context.schema();
     return new Row()//
         .with("pg_namespace", "oid", SCHEMA_OID, "nspname", schema, "nspowner", OWNER_OID)//
-        .with("information_schema.schemata", "catalog_name", schema, "schema_name", schema, "schema_owner",
+        .with("information_schema.schemata", "catalog_name", context.catalog(), "schema_name", schema, "schema_owner",
             context.userName())//
         .with("pg_roles", "oid", OWNER_OID, "rolname", context.userName(), "rolsuper", Boolean.FALSE, "rolinherit",
             Boolean.TRUE, "rolcreaterole", Boolean.FALSE, "rolcreatedb", Boolean.FALSE, "rolcanlogin", Boolean.TRUE,//
@@ -3054,18 +3072,18 @@ public class PostgresCatalog {
             "usesuper", Boolean.FALSE, "userepl", Boolean.FALSE, "usebypassrls", Boolean.FALSE)//
         // the database is named by the database, and not by its schema, which is public for a statement of the postgresql
         // language: DBeaver finds its own row by datname (fork issue #141)
-        .with("pg_database", "oid", FIRST_USER_OID, "datname", context.database().getName(), "datdba", OWNER_OID,//
+        .with("pg_database", "oid", FIRST_USER_OID, "datname", context.catalog(), "datdba", OWNER_OID,//
             // 6 is UTF8 in PostgreSQL's pg_encoding table, which is the only encoding this protocol speaks.
             "encoding", 6, "datcollate", "C", "datctype", "C", "datistemplate", Boolean.FALSE, "datallowconn",
             Boolean.TRUE, "datconnlimit", -1, "dattablespace", 0, "datlocprovider", "c")//
         .with("information_schema.usage_privileges", "grantor", context.userName(), "grantee", context.userName(),//
-            "object_catalog", schema, "object_schema", schema, "object_name", schema, "object_type", "SCHEMA",//
+            "object_catalog", context.catalog(), "object_schema", schema, "object_name", schema, "object_type", "SCHEMA",//
             "privilege_type", "USAGE", "is_grantable", "NO")//
         .with("information_schema.character_sets", "character_set_catalog", null, "character_set_schema", null,//
             "character_set_name", "UTF8", "character_repertoire", "UCS", "form_of_use", "UTF8",//
-            "default_collate_catalog", schema, "default_collate_schema", PG_CATALOG_SCHEMA, "default_collate_name",
+            "default_collate_catalog", context.catalog(), "default_collate_schema", PG_CATALOG_SCHEMA, "default_collate_name",
             "default")//
-        .with("information_schema.collations", "collation_catalog", schema, "collation_schema", PG_CATALOG_SCHEMA,//
+        .with("information_schema.collations", "collation_catalog", context.catalog(), "collation_schema", PG_CATALOG_SCHEMA,//
             "collation_name", "default", "pad_attribute", "NO PAD")//
         // the collation every text type names in pg_type.typcollation, with PostgreSQL's own OID and provider (issue #10711)
         .with("pg_collation", DEFAULT_COLLATION_VALUES);
@@ -3097,7 +3115,7 @@ public class PostgresCatalog {
       rows.add(singletonRow(context)//
           .with("pg_views", "schemaname", schema, "viewname", view.name(), "viewowner", context.userName(), "definition",
               view.query() + ";")//
-          .with("information_schema.views", "table_catalog", schema, "table_schema", schema, "table_name", view.name(),
+          .with("information_schema.views", "table_catalog", context.catalog(), "table_schema", schema, "table_name", view.name(),
               "view_definition", view.query() + ";", "check_option", "NONE", "is_updatable", "NO", "is_insertable_into", "NO")
           .complete());
     return rows;
@@ -3187,7 +3205,7 @@ public class PostgresCatalog {
         .with("pg_tables", "schemaname", schema, "tablename", name, "tableowner", context.userName(),//
             "hasindexes", hasIndexes, "hasrules", Boolean.FALSE, "hastriggers", Boolean.FALSE,//
             "rowsecurity", Boolean.FALSE)//
-        .with("information_schema.tables", "table_catalog", schema, "table_schema", schema, "table_name",
+        .with("information_schema.tables", "table_catalog", context.catalog(), "table_schema", schema, "table_name",
             name, "table_type", "BASE TABLE", "is_insertable_into", "YES", "is_typed", "NO");
   }
 
@@ -3225,14 +3243,14 @@ public class PostgresCatalog {
           // a column of an enum type is of that type: its OID, its size of four bytes (fork issue #492)
           row.with("pg_attribute", "atttypid", enumTypeOidOf(column.enumName()), "attlen", 4, "attbyval", Boolean.TRUE);
         if (table)
-          row.with("information_schema.columns", "table_catalog", schema, "table_schema", schema, "table_name",
+          row.with("information_schema.columns", "table_catalog", context.catalog(), "table_schema", schema, "table_name",
                 type.getName(), "column_name", column.name(), "ordinal_position", ordinal,//
                 "column_default", defaultValue == null ? null : defaultValue.toString(),//
                 // data_type is the SQL standard name and udt_name the pg_type one: PostgreSQL keeps the two apart, and an
                 // array is the literal ARRAY in the first (its element type is another relation's business) - issue #10370
                 "is_nullable", notNull ? "NO" : "YES", "data_type",
                 column.enumName() != null ? "USER-DEFINED" : pgType.isArrayType() ? "ARRAY" : pgType.sqlName(),
-                "udt_catalog", schema, "udt_schema", column.enumName() != null ? schema : PG_CATALOG_SCHEMA, "udt_name",
+                "udt_catalog", context.catalog(), "udt_schema", column.enumName() != null ? schema : PG_CATALOG_SCHEMA, "udt_name",
                 column.enumName() != null ? column.enumName() : pgType.typeName,
                 // the record id of the language is GENERATED ALWAYS AS IDENTITY: the engine gives it and a statement cannot
                 "is_identity", identity == Identity.NONE ? "NO" : "YES", "identity_generation",
@@ -3519,7 +3537,7 @@ public class PostgresCatalog {
     for (final PostgresCatalogIndexes.Info index : context.indexes())
       if (index.hasConstraint())
         rows.add(completeMap("information_schema.table_constraints",
-            PostgresCatalogIndexes.tableConstraintValues(index, context.schema())));
+            PostgresCatalogIndexes.tableConstraintValues(index, context.catalog(), context.schema())));
     return rows;
   }
 
@@ -3529,7 +3547,7 @@ public class PostgresCatalog {
       if (index.hasConstraint())
         for (int position = 1; position <= index.columns().length; position++)
           rows.add(completeMap("information_schema.key_column_usage",
-              PostgresCatalogIndexes.keyColumnValues(index, context.schema(), position)));
+              PostgresCatalogIndexes.keyColumnValues(index, context.catalog(), context.schema(), position)));
     return rows;
   }
 
@@ -5069,7 +5087,8 @@ public class PostgresCatalog {
     @Override
     public Object function(final String name, final List<Object> arguments) {
       return switch (name) {
-        case "current_schema", "current_database", "current_catalog" -> context.schema();
+        case "current_schema" -> context.currentSchema();
+        case "current_database", "current_catalog" -> context.catalog();
         case "current_user", "session_user", "user", "current_role" -> context.userName();
         case "current_schemas" -> currentSchemas(arguments, context);
         case "version" -> "PostgreSQL " + PostgresNetworkExecutor.PG_SERVER_VERSION;
@@ -5178,8 +5197,11 @@ public class PostgresCatalog {
         return PostgresCatalogExpression.UNKNOWN;
       if (arguments.get(0) == null)
         return null;
-      return PostgresCatalogExpression.truth(arguments.get(0)) ? List.of(PG_CATALOG_SCHEMA, context.schema()) :
-          List.of(context.schema());
+      final List<String> schemas = new ArrayList<>(2);
+      schemas.addAll(context.currentSchemas());
+      if (PostgresCatalogExpression.truth(arguments.get(0)) && !schemas.contains(PG_CATALOG_SCHEMA))
+        schemas.addFirst(PG_CATALOG_SCHEMA);
+      return schemas;
     }
 
     /**
