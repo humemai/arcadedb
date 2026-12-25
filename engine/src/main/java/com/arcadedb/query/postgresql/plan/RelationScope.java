@@ -167,6 +167,16 @@ public final class RelationScope implements ExpressionCompiler.Scope {
     return (BitSet) used.clone();
   }
 
+  /** Runs {@code compile} and says whether what it compiled reads a column of this scope, in a subquery of it too. */
+  boolean readsColumn(final Runnable compile) {
+    final BitSet before = (BitSet) used.clone();
+    used.clear();
+    compile.run();
+    final boolean read = !used.isEmpty();
+    used.or(before);
+    return read;
+  }
+
   /** Those of {@link #usedColumns} that were read as a column of {@code USING} that has another type, which it has above the join only. */
   public BitSet convertedColumns() {
     return (BitSet) converted.clone();

@@ -1113,11 +1113,12 @@ public final class WritePlanner {
     if (!update.from().isEmpty())
       return updateFrom(update, table);
     TableSource source = new TableSource(database, table, relationOf(update.table(), table), update.table().only());
-    final ExpressionCompiler compiler = new ExpressionCompiler(new RelationScope(source.columns(), catalog, selectPlanner.subqueries()),
-        parameters);
+    final RelationScope scope = new RelationScope(source.columns(), catalog, selectPlanner.subqueries());
+    final ExpressionCompiler compiler = new ExpressionCompiler(scope, parameters);
 
     final Expression whereClause = parameters.isDescribing() ? update.where() : OrFactoring.factor(update.where());
-    final Evaluable where = whereClause == null ? null : selectPlanner.filterOfOneTable(whereClause, compiler);
+    final SelectPlanner.Filters filters = selectPlanner.filtersOfOneTable(whereClause, compiler, scope);
+    final Evaluable where = filters.where();
     if (whereClause != null)
       source = selectPlanner.chooseAccessPath(source, whereClause, compiler);
 
@@ -1131,6 +1132,8 @@ public final class WritePlanner {
     final List<String> steps = new ArrayList<>();
     steps.add("UPDATE " + table.name() + " SET " + columns.size() + " column(s)");
     steps.addAll(found.describeTree().stream().map(line -> "  " + line).toList());
+    if (filters.once() != null)
+      steps.add("  " + SelectPlanner.ONE_TIME);
     if (where != null)
       steps.add("  FILTER WHERE");
     if (where != null && where.isNeverTrue())
@@ -1142,7 +1145,8 @@ public final class WritePlanner {
       // find the rows first and compute what each is set to from the row as it is now, so no row sees another's change
       final List<Match> matches = new ArrayList<>();
       final MatchedRows kept = new MatchedRows();
-      final Iterator<Document> records = where != null && where.isNeverTrue() ? Collections.emptyIterator() : found.openRecords();
+      final Iterator<Document> records = where != null && where.isNeverTrue() || filters.once() != null && !filters.once().passes()
+          ? Collections.emptyIterator() : found.openRecords();
       while (records.hasNext()) {
         final Document record = records.next();
         // a row that another write of the same WITH inserted is not in the rows as they were (fork issue #381)
@@ -1261,11 +1265,12 @@ public final class WritePlanner {
     if (!delete.using().isEmpty())
       return deleteUsing(delete, table);
     TableSource source = new TableSource(database, table, relationOf(delete.table(), table), delete.table().only());
-    final ExpressionCompiler compiler = new ExpressionCompiler(new RelationScope(source.columns(), catalog, selectPlanner.subqueries()),
-        parameters);
+    final RelationScope scope = new RelationScope(source.columns(), catalog, selectPlanner.subqueries());
+    final ExpressionCompiler compiler = new ExpressionCompiler(scope, parameters);
 
     final Expression whereClause = parameters.isDescribing() ? delete.where() : OrFactoring.factor(delete.where());
-    final Evaluable where = whereClause == null ? null : selectPlanner.filterOfOneTable(whereClause, compiler);
+    final SelectPlanner.Filters filters = selectPlanner.filtersOfOneTable(whereClause, compiler, scope);
+    final Evaluable where = filters.where();
     if (whereClause != null)
       source = selectPlanner.chooseAccessPath(source, whereClause, compiler);
 
@@ -1274,6 +1279,8 @@ public final class WritePlanner {
     final List<String> steps = new ArrayList<>();
     steps.add("DELETE FROM " + table.name() + (table.kind() == Table.Kind.VERTEX ? " (the edges of a deleted vertex go with it)" : ""));
     steps.addAll(found.describeTree().stream().map(line -> "  " + line).toList());
+    if (filters.once() != null)
+      steps.add("  " + SelectPlanner.ONE_TIME);
     if (where != null)
       steps.add("  FILTER WHERE");
     if (where != null && where.isNeverTrue())
@@ -1285,7 +1292,8 @@ public final class WritePlanner {
       final List<Document> matched = new ArrayList<>();
       final MatchedRows kept = new MatchedRows();
       final List<Object[]> returned = new ArrayList<>();
-      final Iterator<Document> records = where != null && where.isNeverTrue() ? Collections.emptyIterator() : found.openRecords();
+      final Iterator<Document> records = where != null && where.isNeverTrue() || filters.once() != null && !filters.once().passes()
+          ? Collections.emptyIterator() : found.openRecords();
       while (records.hasNext()) {
         final Document record = records.next();
         if (changes != null && changes.insertedBefore(record))

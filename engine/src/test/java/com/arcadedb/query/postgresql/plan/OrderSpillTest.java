@@ -164,7 +164,8 @@ class OrderSpillTest extends TestHelper {
     assertThat(first.rows).hasSize(5);
     assertThat(first.written).isZero();
     assertThat(run("SELECT * FROM (SELECT id FROM t ORDER BY k LIMIT 0) q", TINY).rows).isEmpty();
-    refused("SELECT * FROM (SELECT 1 / (id - 500) FROM t ORDER BY k LIMIT 0) q", TINY, "22012", "division by zero");
+    // nothing is read, as in PostgreSQL 18, so nothing fails
+    assertThat(run("SELECT * FROM (SELECT 1 / (id - 500) FROM t ORDER BY k LIMIT 0) q", TINY).rows).isEmpty();
   }
 
   /** The ten wanted rows fit: a later row that is wider than the room left, and not wanted, does not make the sort write them. */

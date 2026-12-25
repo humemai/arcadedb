@@ -57,11 +57,12 @@ public final class ReadTwice {
   }
 
   /**
-   * Whether PostgreSQL evaluates a condition once, before it reads a row (its {@code One-Time Filter}): it reads no column and calls
-   * nothing that PostgreSQL marks {@code VOLATILE}, as it does {@code currval} and {@code lastval} too.
+   * Whether PostgreSQL may evaluate a condition once, before it reads a row (its {@code One-Time Filter}): it calls nothing that
+   * PostgreSQL marks {@code VOLATILE}, as it does {@code currval} and {@code lastval} too. It also has to read no column of its
+   * query, which the caller knows: a subquery or a query around can be the reader.
    */
-  public static boolean isTestedOnce(final Expression condition) {
-    return !ExpressionCompiler.readsColumns(condition) && !callsVolatile(condition) && !calls(condition, SEQUENCE_READS);
+  public static boolean mayBeTestedOnce(final Expression condition) {
+    return !callsVolatile(condition) && !calls(condition, SEQUENCE_READS);
   }
 
   private static boolean calls(final Expression expression, final Set<String> functions) {

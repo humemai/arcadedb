@@ -526,6 +526,9 @@ public class SelectPlanner {
   /** The line of a plan whose condition is constantly not true, the {@code One-Time Filter: false} of PostgreSQL (fork issue #738). */
   static final String NEVER_TRUE = "READ NOTHING, the condition is never true";
 
+  /** The line of a plan with a {@link OneTimeFilter}. */
+  static final String ONE_TIME = "ONE-TIME FILTER, tested before a row is read";
+
   /**
    * The lines of a plan: those of the source, then one for each step applied to its rows, then the warnings. They are built when
    * they are read, from these values alone.
@@ -534,14 +537,17 @@ public class SelectPlanner {
    * @param groupKeys   the number of group keys, -1 for a statement that does not group
    * @param windows     the number of window functions, 0 for none
    */
-  private record PlanSteps(Supplier<List<String>> source, String exactReason, Evaluable where, int groupKeys, int aggregates,
-      Evaluable having, int windows, int outputs, boolean distinct, int sortKeys, int distinctOnKeys, boolean offset, boolean limit,
+  private record PlanSteps(Supplier<List<String>> source, String exactReason, boolean gated, Evaluable where,
+      int groupKeys, int aggregates, Evaluable having, int windows,
+      int outputs, boolean distinct, int sortKeys, int distinctOnKeys, boolean offset, boolean limit,
       List<String> warnings) implements Supplier<List<String>> {
     @Override
     public List<String> get() {
       final List<String> steps = new ArrayList<>(source.get());
       if (exactReason != null)
         steps.add("SCAN + SORT exact distance (" + exactReason + ")");
+      if (gated)
+        steps.add(ONE_TIME);
       if (where != null)
         steps.add("FILTER WHERE");
       if (where != null && where.isNeverTrue() || having != null && having.isNeverTrue())
@@ -578,7 +584,7 @@ public class SelectPlanner {
     RelationSource source;
     JoinPlanner.Result joined = null;
     if (hasJoin(select.from())) {
-      joined = joinPlanner().plan(select.from(), whereClause);
+      joined = joinPlanner().plan(select.from(), whereClause, true);
       source = joined.source();
     } else
       source = planFrom(select.from());
@@ -587,12 +593,17 @@ public class SelectPlanner {
 
     Evaluable where = null;
     TermsOfOneTable whereTerms = null;
+    // the compiled terms that are tested once; each is compiled one time, as a subquery in it is planned with each compilation
+    final List<Evaluable> once = new ArrayList<>(joined == null ? List.of() : joined.once());
+    final List<Evaluable> folded = new ArrayList<>(joined == null ? List.of() : joined.constants());
     if (whereClause != null) {
       if (joined != null)
         where = compiler.compileFilter(whereClause, "WHERE");
       else {
-        whereTerms = termsOfOneTable(whereClause, compiler);
+        whereTerms = termsOfOneTable(whereClause, compiler, scope, select.from().isEmpty());
         where = whereTerms.filter();
+        once.addAll(whereTerms.once());
+        folded.addAll(whereTerms.constants());
       }
       if (joined != null && !where.isNeverTrue()) {
         // the join planner applied the terms it could place below the joins; the others are the filter on top
@@ -670,8 +681,31 @@ public class SelectPlanner {
         Comparison.requireEquality(output.type());
 
     Evaluable having = null;
-    if (select.having() != null)
-      having = outputCompiler.compileFilter(select.having(), "HAVING");
+    if (select.having() != null) {
+      final List<Expression> terms = new ArrayList<>();
+      havingTerms(select.having(), groupBy.keys(), terms);
+      // PostgreSQL copies a term that is tested once into WHERE (subquery_planner), but not one with a subquery that it runs as a
+      // SubPlan (IN, ANY, ALL), and none beside GROUPING SETS, where the empty set has a row without any input
+      final boolean copied = !parameters.isDescribing() && groupBy.sets() == null;
+      final List<Evaluable> conditions = new ArrayList<>(terms.size());
+      for (final Expression term : terms) {
+        final int before = groupingScope.columnsRead;
+        final Evaluable condition = outputCompiler.compileFilter(term, terms.size() < 2 ? "HAVING" : "AND");
+        conditions.add(condition);
+        // one that reads the group row, as a term that repeats a key of GROUP BY does, has to stay
+        final boolean read = groupingScope.columnsRead > before;
+        if (!copied || read || ExpressionCompiler.containsAggregate(term) || hasSubPlan(term))
+          continue;
+        if (condition.isConstant() && condition.isPure() || JoinPlanner.fixed(term))
+          folded.add(condition);
+        else if (isTestedOnce(term, read))
+          once.add(condition);
+      }
+      having = Evaluable.All.of(conditions);
+    }
+    // a WHERE or HAVING that is constantly false is all that PostgreSQL keeps of the conditions
+    final boolean never = where != null && where.isNeverTrue() || having != null && having.isNeverTrue();
+    final OneTimeFilter gate = never ? null : OneTimeFilter.of(folded, once);
 
     // ORDER BY: a key is an output column (by position or name) or an expression over the input row
     final List<SelectPlan.SortKey> sortKeys = new ArrayList<>();
@@ -735,7 +769,7 @@ public class SelectPlanner {
     final List<String> warnings = JoinWarnings.of(source);
     final WindowStage windows = windowScope.isEmpty() ? null : windowScope.stage(group == null ? -1 : group.rowWidth());
     // the plan lines are built when they are read (EXPLAIN, the plan of a result set): a statement is planned on every call
-    final PlanSteps steps = new PlanSteps(source.planLines(), exactReason, where, group == null ? -1 : group.keyCount(),
+    final PlanSteps steps = new PlanSteps(source.planLines(), exactReason, gate != null, where, group == null ? -1 : group.keyCount(),
         group == null ? 0 : group.aggregateCount(), having, windows == null ? 0 : windows.count(), outputs.size(),
         select.distinct(), sortKeys.size(), distinctKeys.length, offset != null, limit != null, warnings);
 
@@ -752,7 +786,7 @@ public class SelectPlanner {
         filter = null;
       } else
         source = scan.withReadColumns(scope.usedColumns());
-    } else if (whereTerms != null && !where.isNeverTrue() && source instanceof TableSource scan
+    } else if (whereTerms != null && where != null && !where.isNeverTrue() && source instanceof TableSource scan
         && scan.access() == TableSource.Access.SCAN) {
       final RelationScope asked = scope.unused();
       final ExpressionCompiler apart = new ExpressionCompiler(asked, parameters);
@@ -764,7 +798,8 @@ public class SelectPlanner {
       }
     }
 
-    return new SelectPlan(source, filter, group, having, outputs.toArray(new Evaluable[0]), extras.toArray(new Evaluable[0]), columns,
+    return new SelectPlan(source, gate, filter, group, having, outputs.toArray(new Evaluable[0]), extras.toArray(new Evaluable[0]),
+        columns,
         select.distinct(), sortKeys, distinctKeys, limit, offset, steps, warnings, windows, recordIds, parameters.temporaryFiles(),
         scans, joinMemoryCap);
   }
@@ -1302,7 +1337,7 @@ public class SelectPlanner {
   private Evaluable correlatedExists(final SelectStatement select, final ExpressionCompiler outer) {
     // the columns that the subquery's own FROM clause offers decide which references are its own and which are the outer query's
     final RelationSource innerSource = hasJoin(select.from())
-        ? joinPlanner().plan(select.from(), null).source()
+        ? joinPlanner().plan(select.from(), null, false).source()
         : planFrom(select.from());
     final RelationScope innerScope = new RelationScope(innerSource.columns(), catalog, subqueryPlanner(), innerSource.outputs());
     final Sides sides = new Sides(innerScope, outer);
@@ -1676,7 +1711,7 @@ public class SelectPlanner {
       ahead = null;
       final SelectPlanner apart = inside(new UnreadableScope(outer, outerScope));
       final RelationSource source = hasJoin(select.from())
-          ? apart.joinPlanner().plan(select.from(), null).source()
+          ? apart.joinPlanner().plan(select.from(), null, false).source()
           : apart.planFrom(select.from());
       final RelationScope own = new RelationScope(source.columns(), catalog, apart.subqueryPlanner(), source.outputs());
       final Sides sides = new Sides(own, outer);
@@ -2447,42 +2482,92 @@ public class SelectPlanner {
   }
 
   /**
-   * The {@code WHERE} of a query on one table, whose terms are tested in the order of {@link Pushdown#inOrderOfCost} (fork issue #781).
-   * They are compiled as they are written, so of two mistakes the first is reported.
+   * The terms of a {@code WHERE} in the order in which they are tested, as written and compiled.
+   *
+   * @param constants those of them that are constants
+   * @param once      the terms that are not among them as they are tested once ({@link OneTimeFilter})
    */
-  Evaluable filterOfOneTable(final Expression where, final ExpressionCompiler compiler) {
-    return termsOfOneTable(where, compiler).filter();
-  }
-
-  /** The terms of a {@code WHERE} in the order in which they are tested, as written and compiled. */
-  private record TermsOfOneTable(List<Expression> terms, List<Evaluable> conditions) {
+  private record TermsOfOneTable(List<Expression> terms, List<Evaluable> conditions, List<Evaluable> constants,
+      List<Evaluable> once) {
+    /** {@code null} when every term is tested once. */
     Evaluable filter() {
-      return conditions.size() == 1 ? conditions.get(0) : Evaluable.All.of(conditions);
+      return conditions.isEmpty() ? null : conditions.size() == 1 ? conditions.get(0) : Evaluable.All.of(conditions);
     }
   }
 
-  private TermsOfOneTable termsOfOneTable(final Expression where, final ExpressionCompiler compiler) {
+  /** The {@code WHERE} of an {@code UPDATE} or {@code DELETE} of one table, {@code null} for none of either part. */
+  record Filters(Evaluable where, OneTimeFilter once) {
+  }
+
+  Filters filtersOfOneTable(final Expression where, final ExpressionCompiler compiler, final RelationScope scope) {
+    if (where == null)
+      return new Filters(null, null);
+    final TermsOfOneTable terms = termsOfOneTable(where, compiler, scope, false);
+    final Evaluable filter = terms.filter();
+    return new Filters(filter,
+        filter != null && filter.isNeverTrue() ? null : OneTimeFilter.of(terms.constants(), terms.once()));
+  }
+
+  /**
+   * The terms of the {@code WHERE} of a query on one table, in the order of {@link Pushdown#inOrderOfCost} (fork issue #781). They
+   * are compiled as they are written, so of two mistakes the first is reported.
+   */
+  private TermsOfOneTable termsOfOneTable(final Expression where, final ExpressionCompiler compiler, final RelationScope scope,
+      final boolean withoutFrom) {
     final List<Expression> terms = conjuncts(where);
-    if (terms.size() < 2 || parameters.isDescribing())
-      return new TermsOfOneTable(List.of(where), List.of(compiler.compileFilter(where, "WHERE")));
+    if (parameters.isDescribing())
+      return new TermsOfOneTable(List.of(where), List.of(compiler.compileFilter(where, "WHERE")), List.of(), List.of());
     final Map<Expression, Evaluable> conditions = new IdentityHashMap<>();
-    // what PostgreSQL computes before it reads a row comes first, constants before what it computes when the query starts
+    // constants come before what PostgreSQL computes for each row
     final List<Expression> ordered = new ArrayList<>();
     final List<Expression> once = new ArrayList<>();
     final List<Expression> others = new ArrayList<>();
     for (final Expression term : terms) {
-      final Evaluable condition = compiler.compileFilter(term, "AND");
-      conditions.put(term, condition);
-      if (!ReadTwice.isTestedOnce(term))
-        others.add(term);
-      else if (condition.isConstant() && condition.isPure())
+      // the type of a parameter is that of its first place in the text, so every term is compiled here, in the order of the text
+      final boolean read = scope.readsColumn(
+          () -> conditions.put(term, compiler.compileFilter(term, terms.size() < 2 ? "WHERE" : "AND")));
+      final Evaluable condition = conditions.get(term);
+      if (condition.isConstant() && condition.isPure() || JoinPlanner.fixed(term))
         ordered.add(term);
-      else
+      else if (isTestedOnce(term, read))
         once.add(term);
+      else
+        others.add(term);
     }
-    for (final List<Expression> part : List.of(once, others))
-      ordered.addAll(Pushdown.inOrderOfCost(part, Function.identity(), compiler::readsRow));
-    return new TermsOfOneTable(ordered, ordered.stream().map(conditions::get).toList());
+    final List<Evaluable> constants = ordered.stream().map(conditions::get).toList();
+    ordered.addAll(Pushdown.inOrderOfCost(others, Function.identity(), compiler::readsRow));
+    // PostgreSQL tests them as they are written over a table, and sorts them by cost without FROM
+    final List<Expression> tested = withoutFrom ? Pushdown.inOrderOfCostOnce(once, Function.identity()) : once;
+    return new TermsOfOneTable(ordered, ordered.stream().map(conditions::get).toList(), constants,
+        tested.stream().map(conditions::get).toList());
+  }
+
+  /**
+   * Whether PostgreSQL tests a term of a condition once: it reads no column of this query and calls nothing volatile. A term whose
+   * compilation read a column never is, as it is evaluated without a row then.
+   *
+   * @param read whether the compilation of the term read a column: one of this query in a subquery too, none of a query around,
+   *             which is one value for a run of this one
+   */
+  private boolean isTestedOnce(final Expression term, final boolean read) {
+    // a column that is written here is one of this query, unless there is a query around
+    return !read && ReadTwice.mayBeTestedOnce(term)
+        && (!ExpressionCompiler.readsColumns(term) || ReadTwice.hasSubquery(term) || readsAQueryAround());
+  }
+
+  /** Whether a term has a subquery that PostgreSQL runs as a SubPlan, here or in a part of it. */
+  private static boolean hasSubPlan(final Expression expression) {
+    return expression instanceof Expression.InSubquery
+        || ExpressionCompiler.children(expression).stream().anyMatch(SelectPlanner::hasSubPlan);
+  }
+
+  /** The {@code AND} terms of a {@code HAVING}; one that is a key of {@code GROUP BY} stays whole, to be found as that key. */
+  private static void havingTerms(final Expression expression, final List<Expression> keys, final List<Expression> out) {
+    if (expression instanceof Expression.BinaryOp op && op.operator() == Expression.BinaryOperator.AND && !keys.contains(expression)) {
+      havingTerms(op.left(), keys, out);
+      havingTerms(op.right(), keys, out);
+    } else
+      out.add(expression);
   }
 
   /** The access path of the table for a {@code WHERE} clause; the write planner uses it for {@code UPDATE} and {@code DELETE}. */
@@ -2970,6 +3055,9 @@ public class SelectPlanner {
     private       BitSet                          determinable;
     /** The keys of each grouping set, or {@code null} for a plain {@code GROUP BY}. */
     private final int[][]                         sets;
+    /** How often a column or a key was read, to tell a term of {@code HAVING} that reads none. */
+    int columnsRead;
+
     /** The key that an output column named by the {@code GROUP BY} reads, while that column is compiled; else -1. */
     private       int                             preferred = -1;
 
@@ -3030,6 +3118,7 @@ public class SelectPlanner {
         final Evaluable value = inputCompiler.compile(reference);
         if (value instanceof Evaluable.Constant outer)
           return outer;
+        columnsRead++;
         if (value instanceof Evaluable.Slot input && localCompiler.compile(reference) instanceof Evaluable.Slot local
             && local.index() == input.index()) {
           for (int i = 0; i < groupEvaluables.size(); i++)
@@ -3068,6 +3157,7 @@ public class SelectPlanner {
       }
       for (int i = 0; i < groupAsts.size(); i++)
         if (groupAsts.get(i).equals(expression)) {
+          columnsRead++;
           final Evaluable key = groupEvaluables.get(i);
           return new Evaluable.Slot(key.type(), key.typeName(), i);
         }

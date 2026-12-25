@@ -27,6 +27,7 @@ import com.arcadedb.query.postgresql.plan.join.BuildMemory;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -138,6 +139,31 @@ class NestedQueryPlanTest extends TestHelper {
     // the inner query has five rows; with LIMIT 1 the kept rows are one, which fits a cap that five rows do not
     final long oneRow = 80 + 8 + 16;
     assertThat(planned("SELECT name FROM person WHERE EXISTS (SELECT pid FROM person)", oneRow + 1).execute(database).hasNext()).isTrue();
+  }
+
+  /**
+   * A term that is tested once is compiled once, or each level of subqueries in it would double the plans (fork issue #797). No
+   * shape with a join: its planner plans a subquery of a condition several times at each level.
+   */
+  @Test
+  @Timeout(60)
+  void subqueriesInTermsThatAreTestedOnceArePlannedOnce() {
+    for (final String[] shape : new String[][] { { "SELECT 1 WHERE (@) = 1", "SELECT 1", "SELECT (@)" },
+        { "SELECT 1 WHERE EXISTS (@)", "SELECT 1", "SELECT count(*) FROM (@) t" },
+        { "SELECT 1 HAVING (@) = 1", "SELECT 1", "SELECT (@)" },
+        { "SELECT 1 WHERE 1 = 1 AND (@) = 1", "SELECT 1", "SELECT (@)" } }) {
+      String query = shape[1];
+      for (int i = 0; i < 40; i++)
+        query = shape[0].replace("@", query);
+      assertThat(planned(shape[2].replace("@", query), BuildMemory.FLOOR_CAP_BYTES).execute(database).hasNext()).as(shape[0]).isTrue();
+    }
+    for (final String write : new String[] { "UPDATE person SET age = age WHERE (@) = 1", "DELETE FROM person WHERE pid < 0 AND (@) = 1" }) {
+      String query = "SELECT 1";
+      for (int i = 0; i < 40; i++)
+        query = "SELECT 1 WHERE (@) = 1".replace("@", query);
+      final String sql = write.replace("@", query);
+      database.transaction(() -> database.command("postgresql", sql).close());
+    }
   }
 
   @Test

@@ -111,6 +111,8 @@ public final class SelectPlan implements QueryPlan {
   }
 
   private final RelationSource source;
+  /** Tested before anything is read, {@code null} for none. */
+  private final OneTimeFilter  once;
   private final Evaluable      where;
   private final GroupStage     group;
   private final Evaluable      having;
@@ -137,7 +139,7 @@ public final class SelectPlan implements QueryPlan {
   /** The memory cap of {@code DISTINCT}, of the sort, and of the windows, when their rows are given one at a time. */
   private final long           capBytes;
 
-  SelectPlan(final RelationSource source, final Evaluable where, final GroupStage group, final Evaluable having,
+  SelectPlan(final RelationSource source, final OneTimeFilter once, final Evaluable where, final GroupStage group, final Evaluable having,
       final Evaluable[] outputs, final Evaluable[] extras, final List<PostgreSQLResultSet.Column> columns, final boolean distinct,
       final List<SortKey> sortKeys, final int[] distinctOn, final Evaluable limit, final Evaluable offset,
       final Supplier<List<String>> steps, final List<String> warnings, final WindowStage windows, final BitSet recordIds,
@@ -149,6 +151,7 @@ public final class SelectPlan implements QueryPlan {
     this.windows = windows;
     this.recordIds = recordIds;
     this.source = source;
+    this.once = once;
     this.where = where;
     this.group = group;
     this.having = having;
@@ -287,12 +290,14 @@ public final class SelectPlan implements QueryPlan {
       final Long offsetValue = count(offset, "OFFSET", "2201X");
       final long skip = offsetValue == null ? 0L : offsetValue;
       final long wanted = limitValue == null || limitValue > Long.MAX_VALUE - skip ? Long.MAX_VALUE : skip + limitValue;
+      // a limit of 0 reads nothing, sorted or not: PostgreSQL never runs what is under it, a one-time filter neither
+      if (limitValue != null && limitValue == 0)
+        return;
       if (distinct || !sortKeys.isEmpty()) {
         distinctAndSorted(inputRows(true), skip, wanted, sink);
         return;
       }
-      // a limit of 0 reads nothing
-      final Iterator<Object[]> input = wanted > 0 ? inputRows(true) : Collections.emptyIterator();
+      final Iterator<Object[]> input = inputRows(true);
       long read = 0;
       while (read < wanted && input.hasNext()) {
         final Object[] row = project(input.next());
@@ -359,10 +364,15 @@ public final class SelectPlan implements QueryPlan {
 
   /** The rows of the answer of a {@link #isProjection projection} as they are read, after {@code steps}. */
   Iterator<Object[]> open(final RowSteps steps) {
-    if (where != null && where.isNeverTrue())
+    if (readsNothing())
       return RowSteps.leftOf(steps);
     final RowSteps projected = new Projection(steps);
     return source.open(List.of(), where == null ? projected : RowSteps.where(where, projected));
+  }
+
+  /** Whether no row of the source can pass, which is known without reading one; asked once for each read of the source. */
+  private boolean readsNothing() {
+    return where != null && where.isNeverTrue() || once != null && !once.passes();
   }
 
   /** The select list, as a step of a read. */
@@ -417,9 +427,11 @@ public final class SelectPlan implements QueryPlan {
     final long skip = offsetValue == null ? 0L : offsetValue;
     final boolean sorted = !sortKeys.isEmpty();
     final long wanted = limitValue == null || limitValue > Long.MAX_VALUE - skip ? Long.MAX_VALUE : skip + limitValue;
+    // a limit of 0 reads nothing, sorted or not
+    if (limitValue != null && limitValue == 0)
+      return new ArrayList<>();
     final long cap = !sorted && !distinct ? wanted : Long.MAX_VALUE;
-    // a limit of 0 reads nothing
-    final Iterator<Object[]> input = cap > 0 ? inputRows(false) : Collections.emptyIterator();
+    final Iterator<Object[]> input = inputRows(false);
     // the groups that a GROUP BY read back from files would not fit its memory, so the answer that keeps them has a limit too
     // and so has one over the rows of a derived table, a WITH query, or a set operation that are in files
     final long usedBefore = given == null ? 0 : given.used();
@@ -702,7 +714,9 @@ public final class SelectPlan implements QueryPlan {
   private Iterator<Object[]> inputRows(final boolean mayWrite) {
     // PostgreSQL reads the frame offsets of the windows before it reads any input
     final WindowStage.Offsets[] offsets = windows == null ? null : windows.readOffsets();
-    final long counted = group != null && where == null && group.countsRowsOnly() && source instanceof TableSource table
+    // PostgreSQL folds a HAVING that is constantly false into WHERE, so then nothing else is tested
+    final boolean closed = having != null && having.isNeverTrue() || readsNothing();
+    final long counted = !closed && group != null && where == null && group.countsRowsOnly() && source instanceof TableSource table
         ? table.countWithoutReading() : -1;
     Iterator<Object[]> rows;
     if (having != null && having.isNeverTrue())
@@ -712,10 +726,10 @@ public final class SelectPlan implements QueryPlan {
     else {
       final PartialGroups parts = group != null && group.mayGroupInParts() ? group.inParts(temporaryFiles) : null;
       final RowSteps grouped = parts == null ? RowSteps.NONE : RowSteps.groupedInto(parts);
-      if (where == null)
-        rows = source.open(List.of(), grouped);
-      else if (where.isNeverTrue())
+      if (closed)
         rows = Collections.emptyIterator();
+      else if (where == null)
+        rows = source.open(List.of(), grouped);
       else if (where.isPure())
         rows = source.open(List.of(), RowSteps.where(where, grouped));
       else
