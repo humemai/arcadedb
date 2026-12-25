@@ -211,6 +211,13 @@ class TraversalBoundStartTest extends TestHelper {
     assertThat(multiset(rows(sql))).isEqualTo(rowsWithTheRuleOff(sql));
   }
 
+  @Test
+  void aTermOnTheFarEndMakesItTheStart() {
+    final String sql = HOP + " WHERE c.cid = 20";
+    assertAWalk(sql, "c.cid = 20");
+    assertThat(multiset(rows(sql))).containsExactlyElementsOf(multiset(List.of(row("Cy", "Birch", 2021), row("Di", "Birch", 2023))));
+  }
+
   // ---- what does not bind it ----
 
   @Test
@@ -244,13 +251,6 @@ class TraversalBoundStartTest extends TestHelper {
     final String sql = HOP + " WHERE p.city = 'Delft'";
     assertThat(plan(sql)).contains("FETCH FROM INDEX person[city]");
     assertNotAWalk(sql);
-  }
-
-  @Test
-  void aTermOnTheFarEndAloneDoesNotBindTheStart() {
-    final String sql = HOP + " WHERE c.cid = 20";
-    assertNotAWalk(sql);
-    assertThat(multiset(rows(sql))).containsExactlyElementsOf(multiset(List.of(row("Cy", "Birch", 2021), row("Di", "Birch", 2023))));
   }
 
   @Test

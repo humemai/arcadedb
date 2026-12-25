@@ -21,12 +21,17 @@ package com.arcadedb.query.postgresql.plan.join;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.function.IntPredicate;
+import java.util.stream.IntStream;
 
 /**
  * The order in which the inputs of a run of {@code INNER} joins are joined (fork issue #682). The inputs are the tables (and the
  * other things that are no part of the run: an outer join as a whole, a derived table), and the order is chosen greedily:
  * <ol>
- * <li>the start is the input with the fewest estimated rows among those that a condition links to another input (a greedy choice of the start by the sum of the estimates was tried and gave a worse Q8, as the estimates are too crude to compare two orders);</li>
+ * <li>when a walk can start at an input that a key names, the start is that input, one that an index lookup reads, or for a long
+ * list of keys the smallest of the others, whichever is expected to cost the least by the records read (fork issue #834). The inputs that the walk reaches come next, as only a walk without a gap
+ * reads the edges of the named vertex alone and not a whole table;</li>
+ * <li>else the start is the input with the fewest estimated rows among those that a condition links to another input (a greedy choice of the start by the sum of the estimates was tried and gave a worse Q8, as the estimates are too crude to compare two orders);</li>
  * <li>an input whose conditions are an index lookup that finds few rows (the number is counted, not estimated) starts instead when
  * the order that begins with it is expected to pass fewer rows through its joins: the table that a correlated subquery ties to the
  * outer row, or one that a constant ties to a few rows (fork issue #683);</li>
@@ -45,24 +50,41 @@ import java.util.Set;
  */
 final class JoinOrder {
   /**
+   * What an edge that a walk reads counts, against a record of a scan or a lookup. The edges of a vertex are known as an average only,
+   * and one vertex can have very many, while the rows of a lookup are counted. A walk also reads its records one by one, each at its
+   * own place, and a scan reads them page by page. It is a guess of the size of both, no measurement.
+   */
+  private static final long WALKED_EDGE = 10;
+
+  /**
    * One input of the run.
    *
    * @param relations the relation names (aliases) the input holds
    * @param rows      the estimated rows after its own conditions
    * @param fullRows  the rows it holds without them, for the share its conditions keep
    * @param counted   whether {@code rows} was counted in an index and is no estimate
+   * @param read      the records read to get its rows apart from the other inputs: those a lookup finds, else all it holds
    */
-  record Input(Set<String> relations, long rows, long fullRows, boolean counted) {
+  record Input(Set<String> relations, long rows, long fullRows, boolean counted, long read) {
+    Input(final Set<String> relations, final long rows, final long fullRows, final boolean counted) {
+      this(relations, rows, fullRows, counted, counted ? rows : fullRows);
+    }
+
     Input(final Set<String> relations, final long rows, final long fullRows) {
       this(relations, rows, fullRows, false);
     }
   }
 
-  /** An order, and the sum of the rows expected after its start and after each join. */
-  private record Candidate(int[] order, long rows) {
+  /**
+   * An order.
+   *
+   * @param rows the sum of the rows expected after its start and after each join
+   * @param cost the records expected to be read, an edge of a walk counted {@link #WALKED_EDGE} times
+   */
+  private record Candidate(int[] order, long rows, long cost) {
   }
 
-  /** What the declared keys say about a join. */
+  /** What the declared keys and the edges say about a join. */
   interface Keys {
     /** Whether the equalities between the input and the relations {@code joined} fix a primary key or a unique key of it. */
     boolean unique(int input, Set<String> joined);
@@ -70,6 +92,21 @@ final class JoinOrder {
     /** The position of an input among {@code joined} that the equalities with this input fix a key of, below 0 for none. */
     default int referred(final int input, final Set<String> joined) {
       return -1;
+    }
+
+    /** Whether a walk can start at the input: a key names its rows, and another input is the next step of a walk from there. */
+    default boolean startsWalk(final int input) {
+      return false;
+    }
+
+    /** Whether a scan of the edges can be better than the walk that starts at the input. */
+    default boolean mayScanInstead(final int input) {
+      return false;
+    }
+
+    /** Whether the input is the next step of a walk that has come to {@code joined}: the edges of a vertex, or the end of an edge. */
+    default boolean walks(final int input, final Set<String> joined) {
+      return false;
     }
   }
 
@@ -83,13 +120,20 @@ final class JoinOrder {
    */
   static int[] order(final List<Input> inputs, final List<Set<String>> links, final Keys keys) {
     final int n = inputs.size();
-    int start = -1;
-    for (int i = 0; i < n; i++) {
-      if (!linked(inputs, links, i, null))
-        continue;
-      if (start < 0 || inputs.get(i).rows() < inputs.get(start).rows())
-        start = i;
+    if (IntStream.range(0, n).anyMatch(keys::startsWalk)) {
+      Candidate least = null;
+      for (int i = 0; i < n; i++)
+        if (keys.startsWalk(i) || inputs.get(i).read() < inputs.get(i).fullRows() && linked(inputs, links, i, null)) {
+          final Candidate other = from(i, inputs, links, keys);
+          if (least == null || other.cost() < least.cost())
+            least = other;
+        }
+      // the plan walks from a start that a key names, so the order without a walk starts at another input
+      final int other = keys.mayScanInstead(least.order()[0]) ? smallest(inputs, links, i -> !keys.startsWalk(i)) : -1;
+      final Candidate scan = other < 0 ? least : from(other, inputs, links, keys);
+      return (scan.cost() < least.cost() ? scan : least).order();
     }
+    final int start = smallest(inputs, links, i -> true);
     if (start < 0) {
       final int[] order = new int[n];
       for (int i = 0; i < n; i++)
@@ -106,6 +150,15 @@ final class JoinOrder {
     return best.order();
   }
 
+  /** The input with the fewest rows among those that a condition links to another one, below 0 for none. */
+  private static int smallest(final List<Input> inputs, final List<Set<String>> links, final IntPredicate asked) {
+    int smallest = -1;
+    for (int i = 0; i < inputs.size(); i++)
+      if (asked.test(i) && linked(inputs, links, i, null) && (smallest < 0 || inputs.get(i).rows() < inputs.get(smallest).rows()))
+        smallest = i;
+    return smallest;
+  }
+
   /** The greedy order that begins with {@code start}. */
   private static Candidate from(final int start, final List<Input> inputs, final List<Set<String>> links, final Keys keys) {
     final int n = inputs.size();
@@ -116,13 +169,18 @@ final class JoinOrder {
     taken[start] = true;
     long rows = inputs.get(start).rows();
     long sum = rows;
+    boolean walking = keys.startsWalk(start);
+    long cost = inputs.get(start).read();
     for (int step = 1; step < n; step++) {
       int best = -1;
       long bestRows = Long.MAX_VALUE;
-      // linked through a key, linked, and then anything that is left
-      for (int pass = 0; pass < 3 && best < 0; pass++) {
+      // the next step of the walk, linked through a key, linked, and then anything that is left
+      for (int pass = walking ? -1 : 0; pass < 3 && best < 0; pass++) {
+        walking = pass < 0;
         for (int i = 0; i < n; i++) {
           if (taken[i] || (pass < 2 && !linked(inputs, links, i, joined)))
+            continue;
+          if (pass < 0 && !keys.walks(i, joined))
             continue;
           if (pass == 0 && !keys.unique(i, joined) && keys.referred(i, joined) < 0)
             continue;
@@ -133,13 +191,27 @@ final class JoinOrder {
           }
         }
       }
+      final Input next = inputs.get(best);
+      final int referred = keys.referred(best, joined);
+      if (keys.unique(best, joined))
+        // one record for each row, by the edge or by an index, but an input with a lookup of its own is read by that
+        cost = plus(cost, walking || next.read() == next.fullRows() ? Math.min(rows, next.fullRows()) : next.read());
+      else if (walking && referred >= 0)
+        // all edges of the vertices, before the conditions on them
+        cost = plus(cost, matches(matches(rows, next.fullRows(), inputs.get(referred).fullRows()), WALKED_EDGE, 1));
+      else
+        cost = plus(cost, next.read());
       order[step] = best;
       taken[best] = true;
       joined.addAll(inputs.get(best).relations());
       rows = Math.max(1L, bestRows);
-      sum = rows > Long.MAX_VALUE - sum ? Long.MAX_VALUE : sum + rows;
+      sum = plus(sum, rows);
     }
-    return new Candidate(order, sum);
+    return new Candidate(order, sum, cost);
+  }
+
+  private static long plus(final long a, final long b) {
+    return b > Long.MAX_VALUE - a ? Long.MAX_VALUE : a + b;
   }
 
   /** The rows after joining the input to {@code rows} rows of the relations {@code joined}. */
