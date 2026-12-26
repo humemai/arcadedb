@@ -1212,13 +1212,14 @@ public class TransactionContext implements Transaction {
   /**
    * Call it when an operation of several writes fails after the first one. What it wrote is in the transaction, so a caller that handles
    * the failure and commits would store half of the operation, such as an edge record that no vertex lists. The commit is refused instead,
-   * as after a delete that was refused halfway. A statement is taken back to its savepoint by the layer that runs it.
+   * as after a delete that was refused halfway. A statement is taken back to its savepoint by the layer that runs it, and a rollback to a
+   * savepoint of the transaction lifts the refusal with the half it takes back.
    */
   public void failedHalfway(final String operation, final Throwable cause) {
-    if (statement == null)
+    if (running == null)
       setRollbackOnly(operation + " failed after a part of it was written (" + cause.getClass().getSimpleName() + ")");
     else
-      statement.nestedStatementFailed(cause);
+      running.nestedStatementFailed(cause);
   }
 
   /** Why {@link #commit1stPhase(boolean)} will refuse this transaction, or {@code null} when it will not. */
@@ -5734,6 +5735,12 @@ public class TransactionContext implements Transaction {
    *                 conflict-rebase, which stays leader-only.
    */
   public TransactionPhase1 commit1stPhase(final boolean isLeader) {
+    // What a statement that still runs has left half applied (see StatementSavepoint.nestedStatementFailed) is judged when it ends, and a
+    // commit inside it comes before that. Not marked here: the statement can still fail and be taken back, and the transaction goes on
+    if (running != null && running.getNestedFailure() != null)
+      throw new TransactionException("Transaction cannot be committed: an operation of the statement that is running failed after a part of "
+          + "it was written (" + running.getNestedFailure().getClass().getSimpleName() + "). Let the statement fail, or roll back");
+
     // nothing is taken back past this point, and the commit writes pages of its own
     if (topSavepointJournal() != null)
       endJournals();

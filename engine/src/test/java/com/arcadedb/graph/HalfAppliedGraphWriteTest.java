@@ -20,13 +20,19 @@ package com.arcadedb.graph;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
+import com.arcadedb.database.TransactionContext;
 import com.arcadedb.event.AfterRecordCreateListener;
 import com.arcadedb.event.BeforeRecordCreateListener;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.RecordVetoedException;
 import com.arcadedb.exception.TransactionException;
 import com.arcadedb.exception.ValidationException;
+import com.arcadedb.function.sql.SQLFunctionAbstract;
+import com.arcadedb.function.sql.SQLFunctionFactoryTemplate;
+import com.arcadedb.query.sql.SQLQueryEngine;
+import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Type;
 import org.junit.jupiter.api.BeforeEach;
@@ -35,6 +41,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.List;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -141,6 +148,93 @@ class HalfAppliedGraphWriteTest extends TestHelper {
       database.getEvents().unregisterListener(refusing);
     }
     counts(3, 1);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = { "newEdge", "newLightEdge", "newEdges" })
+  @SuppressWarnings("deprecation")
+  void aListenerFailsAfterTheFirstEntryOfALightweightEdge(final String call) {
+    final GraphEngine.EdgeWriteListener failing = new GraphEngine.EdgeWriteListener() {
+      @Override
+      public void onLightEdgeCreated(final Edge edge) {
+        throw new IllegalStateException("no edges");
+      }
+
+      @Override
+      public void onEdgesWrittenInBulk(final Set<String> edgeTypeNames) {
+        // not of interest
+      }
+    };
+    final GraphEngine graph = ((DatabaseInternal) database).getGraphEngine();
+    graph.registerEdgeWriteListener(failing);
+    try {
+      database.begin();
+      assertThatThrownBy(() -> {
+        switch (call) {
+          case "newEdge" -> vertex(a).newEdge("Light", vertex(b));
+          case "newLightEdge" -> vertex(a).newLightEdge("Light", vertex(b));
+          default -> graph.newEdges((VertexInternal) vertex(a), List.of(new GraphEngine.CreateEdgeOperation("Light", vertex(b), null)), true);
+        }
+      }).isInstanceOf(IllegalStateException.class);
+      commitIsRefused();
+    } finally {
+      graph.unregisterEdgeWriteListener(failing);
+    }
+    counts(3, 1);
+  }
+
+  /** A function that handles the failure and commits, before the statement that calls it is over. */
+  @ParameterizedTest
+  @ValueSource(booleans = { true, false })
+  void aCommitInsideTheStatementThatIsRunning(final boolean savepoint) {
+    final Vertex[] gone = new Vertex[1];
+    final SQLFunctionAbstract function = new SQLFunctionAbstract("edge_and_commit") {
+      @Override
+      public Object execute(final Object self, final Identifiable record, final Object result, final Object[] params, final CommandContext context) {
+        assertThatThrownBy(() -> vertex(a).newEdge("E", gone[0])).isInstanceOf(ConcurrentModificationException.class);
+        context.getDatabase().commit();
+        return null;
+      }
+
+      @Override
+      public String getSyntax() {
+        return "edge_and_commit()";
+      }
+    };
+    final SQLFunctionFactoryTemplate functions = ((SQLQueryEngine) ((DatabaseInternal) database).getQueryEngine("sql")).getFunctionFactory();
+    functions.register(function);
+    try {
+      database.begin();
+      if (savepoint)
+        ((DatabaseInternal) database).getTransaction().setSavepoint("s");
+      gone[0] = vertex(c);
+      delete(c);
+      assertThatThrownBy(() -> database.command("sql", "UPDATE V SET x = edge_and_commit() WHERE @rid = " + b).close())
+          .hasStackTraceContaining("failed after a part of it was written");
+      // the statement was taken back with the half of the edge, so the transaction goes on
+      vertex(a).newEdge("E", vertex(b), "n", 2);
+      database.commit();
+    } finally {
+      functions.unregister(function.getName());
+    }
+    counts(2, 1);
+  }
+
+  /** Under a savepoint of the transaction the commit is refused all the same, until the half is taken back with a rollback to it. */
+  @ParameterizedTest
+  @ValueSource(booleans = { true, false })
+  void underASavepointOfTheTransaction(final boolean takenBack) {
+    database.begin();
+    final TransactionContext transaction = ((DatabaseInternal) database).getTransaction();
+    transaction.setSavepoint("s");
+    assertThatThrownBy(() -> newEdges(5, 99)).isInstanceOf(ValidationException.class);
+    if (takenBack) {
+      transaction.rollbackToSavepoint("s");
+      vertex(a).newEdge("E", vertex(b), "n", 2);
+      database.commit();
+    } else
+      commitIsRefused();
+    counts(3, takenBack ? 2 : 1);
   }
 
   /** What failed before its first write, or took it back itself, leaves the transaction as it was. */
