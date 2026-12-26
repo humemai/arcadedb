@@ -16,4 +16,4 @@ if [ "$1" = 1 ]; then
 fi
 N=native-image; command -v native-image.cmd >/dev/null && N=native-image.cmd
 $N -O3 -march=$2 --no-fallback --add-modules=jdk.incubator.vector ${A[@]+"${A[@]}"} -cp "c$P$CP" Check check-$1 > build-$1.log 2>&1 || { tail -40 build-$1.log; exit 1; }
-echo "== with=$1 march=$2 $(uname -sm)"; ./check-$1 1 | tee out-$1; grep -q ' 0 wrong$' out-$1; grep -q 'bound ok' out-$1; grep -q ', 0 wrong;' out-$1
+echo "== with=$1 march=$2 $(uname -sm)"; ./check-$1 1 | tee out-$1; grep -q ' 0 wrong$' out-$1; grep -q 'bound ok' out-$1; grep -q 'nan NaN NaN' out-$1; grep -q ', 0 wrong;' out-$1
