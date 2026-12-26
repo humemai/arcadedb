@@ -46,9 +46,11 @@ class RaftPostgreSQLSavepointSchemaIT extends BaseRaftHATest {
     final Database leader = getServerDatabase(leaderIndex, getDatabaseName());
     run(leader, "CREATE TABLE t (id int PRIMARY KEY)");
     run(leader, "INSERT INTO t VALUES (1)");
+    run(leader, "CREATE TABLE u (id int PRIMARY KEY)");
 
     leader.begin();
-    run(leader, "INSERT INTO t VALUES (2)");
+    // a row written before the savepoint, in a table whose schema the block leaves as it is: the other case is refused
+    run(leader, "INSERT INTO u VALUES (1)");
     run(leader, "SAVEPOINT a");
     run(leader, "ALTER TABLE t ADD COLUMN gone text");
     run(leader, "CREATE TABLE taken (id int PRIMARY KEY)");
@@ -81,7 +83,8 @@ class RaftPostgreSQLSavepointSchemaIT extends BaseRaftHATest {
           rows.add(row.<Object>getProperty("id") + " " + row.<Object>getProperty("kept"));
         }
       }
-      assertThat(rows).as("server %d", i).containsExactly("1 null", "2 null", "4 y");
+      assertThat(rows).as("server %d", i).containsExactly("1 null", "4 y");
+      assertThat(database.countType("u", false)).as("server %d", i).isEqualTo(1);
     }
   }
 
