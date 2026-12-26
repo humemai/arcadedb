@@ -24,6 +24,9 @@ public final class FaultyProvider implements NativeVectorGraph.Provider {
   static volatile int     widest;
   /** The times the engine asked for links to the rows that no search reaches. */
   static final AtomicInteger relinks = new AtomicInteger();
+  /** While set, a save beside the commits counts {@link #saveHeld} down and waits for it before it writes. */
+  static volatile CountDownLatch holdSave;
+  static volatile CountDownLatch saveHeld;
 
   private final DiskAnnProvider real = new DiskAnnProvider();
 
@@ -107,6 +110,31 @@ public final class FaultyProvider implements NativeVectorGraph.Provider {
       @Override
       public void save(final Path file, final String tag, final byte[] payload) {
         graph.save(file, tag, payload);
+      }
+
+      @Override
+      public Save saveBeside(final Path file, final String tag, final byte[] payload, final long highestId) {
+        final Save save = graph.saveBeside(file, tag, payload, highestId);
+        return new Save() {
+          @Override
+          public void run() {
+            final CountDownLatch hold = holdSave;
+            if (hold != null)
+              try {
+                saveHeld.countDown();
+                if (!hold.await(60, TimeUnit.SECONDS))
+                  throw new IllegalStateException("the save was never let go");
+              } catch (final InterruptedException e) {
+                throw new IllegalStateException(e);
+              }
+            save.run();
+          }
+
+          @Override
+          public void stop() {
+            save.stop();
+          }
+        };
       }
 
       @Override

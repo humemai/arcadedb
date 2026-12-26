@@ -39,6 +39,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -63,6 +65,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Level;
 import java.util.stream.Stream;
@@ -1016,6 +1019,170 @@ class DiskAnnIndexTest {
       try (final Database db = factory.open()) {
         search(db, data[0]);
         assertThat(FaultyProvider.relinks.get()).isEqualTo(3);
+      }
+    }
+  }
+
+  private static void awaitMore(final AtomicInteger count, final int more) throws InterruptedException {
+    final int target = count.get() + more;
+    final long deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(1);
+    while (count.get() < target && System.nanoTime() < deadline)
+      Thread.sleep(1);
+    assertThat(count.get()).isGreaterThanOrEqualTo(target);
+  }
+
+  private static boolean savingBeside() {
+    return Thread.getAllStackTraces().keySet().stream().anyMatch(t -> t.getName().startsWith("ArcadeDB-NativeGraphSave-"));
+  }
+
+  private static void awaitNoSaveBeside() throws InterruptedException {
+    final long deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(1);
+    while (savingBeside() && System.nanoTime() < deadline)
+      Thread.sleep(10);
+    assertThat(savingBeside()).isFalse();
+  }
+
+  @ParameterizedTest
+  @ValueSource(longs = { 3, 4, 5 })
+  void aGraphSavedBesideWritesIsBroughtUpToDateAfterAKill(final long seed) throws Exception {
+    final float[][] data = vectors(ROWS, seed);
+    final List<RID> rids = new ArrayList<>();
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString())) {
+      final Database first = create(factory, data, rids, NATIVE);
+      final Map<RID, float[]> expected = new ConcurrentHashMap<>(expected(rids, data));
+      final List<RID> gone = new CopyOnWriteArrayList<>();
+      final long saves = stat(first, "nativeGraphSaves");
+      final AtomicBoolean stop = new AtomicBoolean();
+      final AtomicReference<Throwable> failure = new AtomicReference<>();
+      final AtomicInteger commits = new AtomicInteger();
+      final Thread writer = new Thread(() -> {
+        try {
+          final Random random = new Random(seed);
+          final List<RID> mine = new ArrayList<>(rids);
+          for (int round = 0; !stop.get(); round++) {
+            final float[][] fresh = vectors(300, seed * 100_000 + round);
+            final Map<RID, float[]> put = new HashMap<>();
+            final List<RID> removed = new ArrayList<>();
+            first.transaction(() -> {
+              put.clear();
+              removed.clear();
+              for (int i = 0; i < 200; i++)
+                put.put(first.newDocument("Doc").set("vector", fresh[i]).save().getIdentity(), fresh[i]);
+              for (int i = 200; i < 300; i++) {
+                final RID changed = mine.get(random.nextInt(mine.size()));
+                if (!removed.contains(changed)) {
+                  update(first, changed, fresh[i]);
+                  put.put(changed, fresh[i]);
+                }
+                final RID victim = mine.get(random.nextInt(mine.size()));
+                if (!put.containsKey(victim) && !removed.contains(victim)) {
+                  delete(first, victim);
+                  removed.add(victim);
+                }
+              }
+            });
+            expected.putAll(put);
+            removed.forEach(expected::remove);
+            gone.addAll(removed);
+            mine.removeAll(removed);
+            put.keySet().stream().filter(rid -> !mine.contains(rid)).forEach(mine::add);
+            commits.incrementAndGet();
+          }
+        } catch (final Throwable t) {
+          failure.set(t);
+        }
+      });
+      // hold the first save until more rows are written, so that the writer surely runs beside it
+      FaultyProvider.saveHeld = new CountDownLatch(1);
+      final CountDownLatch hold = FaultyProvider.holdSave = new CountDownLatch(1);
+      try {
+        writer.start();
+        assertThat(FaultyProvider.saveHeld.await(2, TimeUnit.MINUTES)).isTrue();
+        // rows written after the rows were taken and before the file is, and rows written beside and after its writing
+        awaitMore(commits, 2);
+        FaultyProvider.holdSave = null;
+        hold.countDown();
+        final long deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(1);
+        while (stat(first, "nativeGraphSaves") == saves && System.nanoTime() < deadline)
+          Thread.sleep(1);
+        awaitMore(commits, 2);
+      } finally {
+        FaultyProvider.holdSave = null;
+        hold.countDown();
+        stop.set(true);
+        writer.join();
+      }
+      assertThat(failure.get()).isNull();
+      awaitNoSaveBeside();
+      assertThat(stat(first, "nativeGraphSaves")).isGreaterThan(saves);
+      ((DatabaseInternal) first).kill();
+      // lets go of the instance; after a kill it writes nothing
+      first.close();
+      try (final Database db = factory.open()) {
+        for (final Map.Entry<RID, float[]> row : expected.entrySet())
+          assertThat(search(db, row.getValue())).as("row %s", row.getKey()).contains(row.getKey());
+        // without the places that newer rows took
+        final Set<RID> dead = new HashSet<>(gone);
+        dead.removeAll(expected.keySet());
+        assertThat(dead).isNotEmpty();
+        for (int i = 0; i < 200; i++)
+          assertThat(search(db, one(seed * 100 + i))).doesNotContainAnyElementsOf(dead);
+        assertThat(reader(db).nativeWalk()).satisfies(walk -> {
+          assertThat(walk.live()).isEqualTo(expected.size());
+          assertThat(walk.unreached()).isZero();
+        });
+        assertThat(stat(db, "nativeGraphLoads")).isEqualTo(1);
+        assertThat(stat(db, "nativeGraphBuilds")).isZero();
+        assertThat(stat(db, "nativeGraphLoadInserted")).isPositive();
+      }
+    }
+  }
+
+  @Test
+  void aCompactionStopsASaveBesideWrites() throws Exception {
+    final float[][] data = vectors(ROWS, 1);
+    final List<RID> rids = new ArrayList<>();
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString())) {
+      final Map<RID, float[]> expected;
+      final List<RID> touched = new ArrayList<>();
+      try (final Database db = create(factory, data, rids, NATIVE)) {
+        expected = expected(rids, data);
+        final Path before = snapshot();
+        FaultyProvider.saveHeld = new CountDownLatch(1);
+        final CountDownLatch hold = FaultyProvider.holdSave = new CountDownLatch(1);
+        final long saves = stat(db, "nativeGraphSaves");
+        try {
+          // 3 rounds of 2,000 updates, each an insert and a delete
+          for (int round = 0; round < 3; round++) {
+            final float[][] fresh = vectors(ROWS, 500 + round);
+            db.transaction(() -> {
+              for (int i = 0; i < ROWS; i++)
+                update(db, rids.get(i), fresh[i]);
+            });
+            for (int i = 0; i < ROWS; i++)
+              expected.put(rids.get(i), fresh[i]);
+          }
+          assertThat(FaultyProvider.saveHeld.await(1, TimeUnit.MINUTES)).isTrue();
+          assertThat(index(db).scheduleCompaction()).isTrue();
+          assertThat(index(db).compact()).isTrue();
+        } finally {
+          FaultyProvider.holdSave = null;
+          hold.countDown();
+        }
+        awaitNoSaveBeside();
+        // only the save after the compaction
+        assertThat(stat(db, "nativeGraphSaves")).isEqualTo(saves + 1);
+        assertThat(snapshot()).isNotEqualTo(before);
+        try (final Stream<Path> files = Files.list(before.getParent())) {
+          assertThat(files.map(f -> f.getFileName().toString()).filter(f -> f.startsWith(before.getFileName().toString()))
+              .filter(f -> f.contains(".diskann"))).isEmpty();
+        }
+        touched.addAll(rids.subList(0, 30));
+      }
+      try (final Database db = factory.open()) {
+        assertHolds(db, expected, touched);
+        assertThat(stat(db, "nativeGraphLoads")).isEqualTo(1);
+        assertThat(stat(db, "nativeGraphBuilds")).isZero();
       }
     }
   }

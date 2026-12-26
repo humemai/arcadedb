@@ -379,6 +379,86 @@ fn a_saved_graph_loads_and_answers_the_same_and_a_damaged_file_is_refused() {
     std::fs::remove_file(path).unwrap();
 }
 
+fn save_beside(g: &G, path: &Path, highest: u64, stop: u32) -> c_int {
+    let p = CString::new(path.to_str().unwrap()).unwrap();
+    // SAFETY: a live handle, a C string, a tag with its length, a number that nobody writes
+    unsafe {
+        dg_save_beside(
+            g.0,
+            p.as_ptr(),
+            b"t".as_ptr(),
+            1,
+            std::ptr::null(),
+            0,
+            highest,
+            &stop,
+        )
+    }
+}
+
+#[test]
+fn a_save_beside_writes_leaves_out_later_rows_and_stops_when_told() {
+    let data = rows(600, 29);
+    let (g, _) = built(&data);
+    let path = scratch("beside");
+    assert_eq!(save_beside(&g, &path, 399, 0), DG_OK);
+    let loaded = load(&path, b"t").unwrap();
+    assert_eq!(loaded.walk().0, 400);
+    // SAFETY: a live handle that only this thread uses
+    let graph = unsafe { &(*loaded.0).graph };
+    let mut list = Vec::new();
+    for slot in 0..graph.store.slots() as u32 {
+        graph.store.links(slot, &mut list);
+        assert!(
+            list.iter().all(|&x| graph.store.state(x) != crate::store::FREE),
+            "a link to a slot that was free in the file"
+        );
+    }
+    // the rows left out are free slots, which take rows again
+    for id in 400..600 {
+        assert_eq!(loaded.insert(id, &data[id as usize]), DG_OK);
+    }
+    relink(&loaded);
+    assert_eq!(loaded.walk(), (600, 0));
+
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(save_beside(&g, &path, 599, 1), DG_E_IO);
+    assert!(!path.exists());
+}
+
+#[test]
+fn saves_beside_inserts_and_deletes_load() {
+    for seed in [31, 37, 41] {
+        let data = rows(3000, seed);
+        let (g, _) = built(&data[..1000]);
+        let path = scratch(&format!("beside-{seed}"));
+        let done = AtomicBool::new(false);
+        let mut saves = 0;
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for i in 1000..3000u64 {
+                    assert_eq!(g.insert(i, &data[i as usize]), DG_OK);
+                    if i % 2 == 0 {
+                        assert_eq!(g.delete((i - 1000) / 2), DG_OK);
+                    }
+                }
+                done.store(true, Ordering::SeqCst);
+            });
+            while !done.load(Ordering::SeqCst) || saves == 0 {
+                assert_eq!(save_beside(&g, &path, 1999, 0), DG_OK);
+                let loaded = load(&path, b"t").expect("a file that loads");
+                let (live, _) = loaded.walk();
+                assert!(live <= 2000);
+                for q in rows(5, 43) {
+                    assert!(loaded.search(&q, 10, 64).iter().all(|&id| id <= 1999));
+                }
+                saves += 1;
+            }
+        });
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
 #[test]
 fn remap_renames_rows() {
     let data = rows(300, 23);

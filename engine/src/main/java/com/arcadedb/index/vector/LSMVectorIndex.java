@@ -1704,6 +1704,11 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     return nextId.getAndIncrement();
   }
 
+  /** The highest id {@link #allocateVectorId} has handed out. */
+  int highestVectorId() {
+    return nextId.get() - 1;
+  }
+
   /**
    * Records that the location load missed entries on disk, so the allocator cannot be trusted to stay above every id
    * already handed out. Logged once at SEVERE: from here on vector writes to this index fail until it is rebuilt.

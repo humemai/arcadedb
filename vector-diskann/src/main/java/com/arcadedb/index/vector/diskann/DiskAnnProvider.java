@@ -17,6 +17,9 @@ package com.arcadedb.index.vector.diskann;
 
 import com.arcadedb.index.vector.NativeVectorGraph;
 
+import java.lang.foreign.Arena;
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
 import java.nio.file.Path;
 
 /** The engine's way to a {@link DiskAnnGraph}: loads the library named by {@code -Darcadedb.diskann.library}, or fails. */
@@ -123,6 +126,23 @@ public final class DiskAnnProvider implements NativeVectorGraph.Provider {
       @Override
       public void save(final Path file, final String tag, final byte[] payload) {
         graph.save(file, tag, payload);
+      }
+
+      @Override
+      public Save saveBeside(final Path file, final String tag, final byte[] payload, final long highestId) {
+        // collected with the save
+        final MemorySegment stop = Arena.ofAuto().allocate(ValueLayout.JAVA_INT);
+        return new Save() {
+          @Override
+          public void run() {
+            graph.saveBeside(file, tag, payload, highestId, stop);
+          }
+
+          @Override
+          public void stop() {
+            DiskAnnGraph.stop(stop);
+          }
+        };
       }
 
       @Override

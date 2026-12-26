@@ -7,7 +7,7 @@
 //! everything but `dg_close`: a `parking_lot` lock does not mark the state it guarded, so nothing of it is trusted again.
 //!
 //! Threads: none are started here. Inserts run beside inserts and beside searches; delete, remap, walk, relink, and save run alone among writes;
-//! searches never wait for a writer's lock. `dg_close` must run alone.
+//! searches never wait for a writer's lock. `dg_save_beside` shares the writes lock with inserts, for a chunk of slots at a time. `dg_close` must run alone.
 
 mod codes;
 mod graph;
@@ -22,13 +22,13 @@ use diskann::graph::search::Knn;
 use diskann_utils::views::rowmajor;
 use diskann_vector::distance::Metric;
 use graph::{Graph, Insertion, freeze_start};
-use persist::{LoadError, MAX_TAG, Settings};
+use persist::{Beside, LoadError, MAX_TAG, Settings};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_int};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use store::Store;
 
 pub const DG_ABI_VERSION: u32 = 6;
@@ -538,6 +538,41 @@ pub unsafe extern "C" fn dg_save(
                 return arg("dg_save: the tag is too long");
             }
             persist::save(&h.graph, h.settings, tag, payload, file)
+                .map_err(|e| (DG_E_IO, format!("{}: {e}", file.display())))
+        })
+    }
+}
+
+/// Writes the graph to `file` while inserts go on and deletes come in between, and syncs it; the caller renames it into place. Rows with an id
+/// above `highest` are left out. It gives up (`DG_E_IO`) once `*stop` is not zero. After an error there is no file.
+///
+/// # Safety
+/// As [`dg_save`]; `stop` points to an aligned number that lives for the call and is only written atomically.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dg_save_beside(
+    h: *const Handle,
+    file: *const c_char,
+    tag: *const u8,
+    tag_len: u32,
+    payload: *const u8,
+    payload_len: u64,
+    highest: u64,
+    stop: *const u32,
+) -> c_int {
+    // SAFETY: by this function's contract
+    unsafe {
+        with(h, |h| {
+            let file = path(file)?;
+            let payload = slice(payload, payload_len as usize)?;
+            let tag = slice(tag, tag_len as usize)?;
+            if tag.len() > MAX_TAG || stop.is_null() {
+                return arg("dg_save_beside: the tag is too long, or stop is missing");
+            }
+            let beside = Beside {
+                highest,
+                stop: AtomicU32::from_ptr(stop.cast_mut()),
+            };
+            persist::save_beside(&h.graph, h.settings, tag, payload, file, &beside)
                 .map_err(|e| (DG_E_IO, format!("{}: {e}", file.display())))
         })
     }
