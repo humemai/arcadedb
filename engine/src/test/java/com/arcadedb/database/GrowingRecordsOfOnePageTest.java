@@ -1,0 +1,166 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.database;
+
+import com.arcadedb.TestHelper;
+import com.arcadedb.exception.ConcurrentModificationException;
+import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.ResultSet;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/**
+ * Two transactions make different records of one page longer, and the page has room for only one of them (fork issue #944): the commit
+ * that comes last keeps its record too, with the part that does not fit on another page.
+ */
+class GrowingRecordsOfOnePageTest extends TestHelper {
+  private static final int ROWS = 100;
+
+  private final List<RID> rows = new ArrayList<>();
+
+  @BeforeEach
+  void rowsOfOnePage() {
+    database.getSchema().buildDocumentType().withName("t").withTotalBuckets(1).create();
+    database.transaction(() -> {
+      for (int i = 0; i < ROWS; i++)
+        rows.add(database.newDocument("t").set("d", "x".repeat(300)).save().getIdentity());
+    });
+    assertThat(rows.getLast().getPosition()).as("all rows are on the first page").isLessThan(2048);
+  }
+
+  @Test
+  void bothRowsStay() {
+    begin();
+    write(0, 'a', 20_000);
+    inAnotherTransaction(() -> write(1, 'b', 20_000));
+    database.commit();
+    assertRows("a20000", "b20000");
+  }
+
+  @Test
+  void theLastRowOfThePageStays() {
+    begin();
+    write(ROWS - 1, 'a', 20_000);
+    inAnotherTransaction(() -> write(1, 'b', 20_000));
+    database.commit();
+    assertThat(value(ROWS - 1)).isEqualTo("a20000");
+    assertRows("x300", "b20000");
+  }
+
+  @Test
+  void manyRowsOfOneCommitStay() {
+    begin();
+    for (int i = 0; i < 40; i += 2)
+      write(i, 'a', 1_500);
+    inAnotherTransaction(() -> {
+      for (int i = 1; i < 40; i += 2)
+        write(i, 'b', 1_500);
+    });
+    database.commit();
+    for (int i = 0; i < 40; i++)
+      assertThat(value(i)).isEqualTo((i % 2 == 0 ? "a" : "b") + 1_500);
+    assertRows("a1500", "b1500");
+  }
+
+  @Test
+  void aRowLongerThanAPageStaysBesideOneThatFillsThePage() {
+    begin();
+    write(0, 'a', 25_000);
+    write(2, 'c', 2_000);
+    inAnotherTransaction(() -> write(1, 'b', 200_000));
+    inAnotherTransaction(() -> write(3, 'd', 25_000));
+    database.commit();
+    assertThat(value(2)).isEqualTo("c2000");
+    assertThat(value(3)).isEqualTo("d25000");
+    assertRows("a25000", "b200000");
+  }
+
+  @Test
+  void aRowThatWasMovedCanBeChangedAndDeleted() {
+    bothRowsStay();
+    database.transaction(() -> write(0, 'c', 30_000));
+    assertRows("c30000", "b20000");
+    database.transaction(() -> write(0, 'e', 10));
+    assertRows("e10", "b20000");
+    database.transaction(() -> database.lookupByRID(rows.get(0), true).delete());
+    assertThat(database.countType("t", false)).isEqualTo(ROWS - 1);
+  }
+
+  @Test
+  void theSameRowIsStillAConflict() {
+    begin();
+    write(0, 'a', 20_000);
+    inAnotherTransaction(() -> write(0, 'b', 20_000));
+    assertThatThrownBy(database::commit).isInstanceOf(ConcurrentModificationException.class);
+    assertRows("b20000", "x300");
+  }
+
+  private void begin() {
+    database.begin(Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED);
+    // the insert takes the page into the transaction, as it is now
+    database.newDocument("t").set("d", "x").save().delete();
+  }
+
+  private void write(final int row, final char with, final int length) {
+    database.lookupByRID(rows.get(row), true).asDocument().modify().set("d", String.valueOf(with).repeat(length)).save();
+  }
+
+  /** The letter of a row and how often it stands there. */
+  private String value(final int row) {
+    final String value = database.lookupByRID(rows.get(row), true).asDocument().getString("d");
+    assertThat(value.chars().allMatch(c -> c == value.charAt(0))).isTrue();
+    return value.charAt(0) + "" + value.length();
+  }
+
+  private void assertRows(final String first, final String second) {
+    assertThat(value(0)).isEqualTo(first);
+    assertThat(value(1)).isEqualTo(second);
+    assertThat(database.countType("t", false)).isEqualTo(ROWS);
+    try (final ResultSet check = database.command("sql", "check database")) {
+      final Result result = check.next();
+      assertThat(result.<Number>getProperty("totalErrors").longValue()).isZero();
+      assertThat(result.<Number>getProperty("autoFix").longValue()).isZero();
+    }
+  }
+
+  private void inAnotherTransaction(final Runnable change) {
+    final AtomicReference<Throwable> failure = new AtomicReference<>();
+    final Thread thread = new Thread(() -> {
+      try {
+        database.transaction(change::run, false, 1);
+      } catch (final Throwable e) {
+        failure.set(e);
+      }
+    });
+    thread.start();
+    try {
+      thread.join();
+    } catch (final InterruptedException e) {
+      throw new IllegalStateException(e);
+    }
+    assertThat(failure.get()).isNull();
+  }
+}

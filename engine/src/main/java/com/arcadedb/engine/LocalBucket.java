@@ -5072,6 +5072,40 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
   }
 
   /**
+   * Second half of the replay of a growth {@link #rebaseRecordOnPage} found no room for (fork issue #944): two transactions that
+   * grew different records of one page can each have had the room that only one of them gets. The record keeps its slot as the head
+   * of a chain of chunks, and the rest goes to other pages, as when an update finds its page full. Called once every page of the
+   * commit is rebased, because the chunks can land on any page of the bucket.
+   *
+   * @return false when the slot cannot take the head of a chain: nothing was written, and the transaction has to run again
+   */
+  public boolean spillRebasedRecord(final MutablePage page, final int positionInPage, final byte[] body) throws IOException {
+    final short recordCountInPage = page.readShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET);
+    final int recordPositionInPage = getRecordPositionInPage(page, positionInPage);
+    final long[] recordSize = page.readNumberAndSize(recordPositionInPage);
+    final int lastRecordPositionInPage = getLastRecordPositionInPage(page, recordCountInPage);
+    if (growRecordInPage(page, recordCountInPage, recordPositionInPage, lastRecordPositionInPage, recordSize, false, body, 0, body.length))
+      // the compression that ended the rebase gave the room back
+      return true;
+
+    final boolean isLast = lastRecordPositionInPage == recordPositionInPage;
+    final int slotFootprint = (int) (recordSize[0] + recordSize[1]);
+    final int pageOccupiedInBytes = getPageOccupiedInBytes(page, lastRecordPositionInPage, recordPositionInPage, recordSize);
+    final int freeTailInPage = page.getMaxContentSize() - pageOccupiedInBytes;
+    final int available = isLast ? slotFootprint + freeTailInPage : slotFootprint;
+    final int enlargement = slotEnlargementForChunkHead(MINIMUM_SPACE_FOR_FIRST_CHUNK, available, freeTailInPage, isLast);
+    if (enlargement < 0)
+      return false;
+    if (enlargement > 0) {
+      shiftFollowingRecordsRight(page, recordCountInPage, recordPositionInPage + slotFootprint, pageOccupiedInBytes, enlargement);
+      updatePageStatistics(page, freeTailInPage, -enlargement);
+    }
+    writeMultiPageRecord(new RID(fileId, recordPosition(page.pageId.getPageNumber(), maxRecordsInPage, positionInPage)), new Binary(body), page,
+        recordPositionInPage, available + enlargement, 0, slotFootprint + enlargement, false);
+    return true;
+  }
+
+  /**
    * Whether the record stored at {@code recordPositionInPage} holds exactly {@code baseBody}: the byte-for-byte
    * pre-image check every slot-merge replay makes before touching a slot, which is what tells a false page conflict
    * (a concurrent write to ANOTHER slot) from a true one (a concurrent write to THIS record).
