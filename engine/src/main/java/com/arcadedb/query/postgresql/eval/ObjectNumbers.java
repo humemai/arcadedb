@@ -19,6 +19,7 @@
 package com.arcadedb.query.postgresql.eval;
 
 import com.arcadedb.query.postgresql.catalog.CatalogOids;
+import com.arcadedb.query.postgresql.catalog.DeclaredIndexes;
 import com.arcadedb.query.postgresql.catalog.EnumTypes;
 import com.arcadedb.query.postgresql.catalog.Identifier;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
@@ -35,7 +36,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.function.UnaryOperator;
 
 /**
  * The numbers behind the values of {@code regclass}, {@code regtype} and {@code regnamespace} (fork issue #1011). Such a value is
@@ -44,16 +44,13 @@ import java.util.function.UnaryOperator;
  */
 final class ObjectNumbers {
   private final RelationalCatalog       catalog;
-  /** What {@code regtype} prints for a name, as the cast of a text reads it. */
-  private final UnaryOperator<String>   typeName;
   private       Map<String, Long>       relations;
   private       Map<Long, String>       relationsByOid;
   private       Map<String, Long>       types;
   private       Map<Long, String>       typesByOid;
 
-  ObjectNumbers(final RelationalCatalog catalog, final UnaryOperator<String> typeName) {
+  ObjectNumbers(final RelationalCatalog catalog) {
     this.catalog = catalog;
-    this.typeName = typeName;
   }
 
   /** The OID of what a value of the type {@code kind} names. */
@@ -172,6 +169,18 @@ final class ObjectNumbers {
           found.putIfAbsent(RegClass.printed(sequence.name()), (long) CatalogOids.sequence(sequence.name()));
       for (final Sequences.Named named : Sequences.named(catalog.database()))
         found.putIfAbsent(RegClass.printed(named.name()), (long) CatalogOids.sequence(named.name()));
+      // and every other name that a regclass finds, which the catalog does not list: a table that the user cannot read, and a
+      // second name of the same index
+      for (final Table table : catalog.tables()) {
+        found.putIfAbsent(RegClass.printed(table.name()), (long) CatalogOids.relation(table.name()));
+        final List<String> indexes = new ArrayList<>(DeclaredIndexes.of(table.documentType()).keySet());
+        RegClass.keys(table).forEach(key -> indexes.add(key.name()));
+        for (final String index : indexes)
+          if (!found.containsKey(RegClass.printed(index)))
+            found.put(RegClass.printed(index), (long) CatalogOids.free("index:" + index, used));
+        for (final RegClass.Sequence sequence : RegClass.sequencesOf(table))
+          found.putIfAbsent(RegClass.printed(sequence.name()), (long) CatalogOids.sequence(sequence.name()));
+      }
     }
     relationsByOid = new HashMap<>();
     found.forEach((name, oid) -> relationsByOid.putIfAbsent(oid, name));
@@ -193,12 +202,13 @@ final class ObjectNumbers {
         found.put(shown + "[]", (long) type.array());
     });
     if (catalog != null && catalog.database() != null) {
+      // as the cast of a text prints them: a row type with its schema when the search_path leaves that out, an enum type without
       for (final EnumTypes enumType : EnumTypes.all(catalog.database()))
-        schemaType(found, enumType.name(), CatalogOids.enumType(enumType.name()));
+        schemaType(found, Format.quoteIdent(enumType.name()), CatalogOids.enumType(enumType.name()));
       for (final Table table : catalog.tables())
-        schemaType(found, table.name(), CatalogOids.rowType(table.name()));
+        schemaType(found, qualified(Format.quoteIdent(table.name())), CatalogOids.rowType(table.name()));
       for (final Views view : Views.all(catalog.database()))
-        schemaType(found, view.name(), CatalogOids.rowType(view.name()));
+        schemaType(found, qualified(Format.quoteIdent(view.name())), CatalogOids.rowType(view.name()));
     }
     typesByOid = new HashMap<>();
     found.forEach((name, oid) -> typesByOid.putIfAbsent(oid, name));
@@ -207,8 +217,7 @@ final class ObjectNumbers {
   }
 
   /** A type of the schema and its array type, under what {@code regtype} prints for each. */
-  private void schemaType(final Map<String, Long> found, final String name, final int oid) {
-    final String printed = typeName.apply(Format.quoteIdent(name));
+  private static void schemaType(final Map<String, Long> found, final String printed, final int oid) {
     found.putIfAbsent(printed, (long) oid);
     found.putIfAbsent(printed + "[]", (long) CatalogOids.arrayType(oid));
   }

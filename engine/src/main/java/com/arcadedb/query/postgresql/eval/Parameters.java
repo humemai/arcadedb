@@ -168,10 +168,15 @@ public final class Parameters {
     final PgType type = describedType(index);
     if (type == PgType.UNKNOWN)
       return new Evaluable.Constant(type, null, new Untyped(this, index));
-    final boolean named = type == PgType.ARRAY || type == PgType.TEXT;
+    final boolean named = named(type, index);
     // the declared name, or the one a context gave at another reference to the parameter
     final String arrayName = named ? arrayNames.get(index) : null;
     return new Evaluable.Constant(type, null, null, arrayName);
+  }
+
+  /** Whether the name of the type of {@code $index} can say more than {@code type}: an array, a text, or an {@code oid}. */
+  private boolean named(final PgType type, final int index) {
+    return type == PgType.ARRAY || type == PgType.TEXT || type == PgType.INT8 && "oid".equals(arrayNames.get(index));
   }
 
   /** A context that is known before the statement is planned converts {@code $index} to {@code type}. Bound values ignore it. */
@@ -209,8 +214,7 @@ public final class Parameters {
     final List<PgType> types = describedTypes();
     final List<String> names = new ArrayList<>(types.size());
     for (int i = 0; i < types.size(); i++)
-      names.add(types.get(i) == PgType.ARRAY || types.get(i) == PgType.TEXT ? arrayNames.getOrDefault(i + 1, types.get(i).typeName())
-          : types.get(i).typeName());
+      names.add(named(types.get(i), i + 1) ? arrayNames.getOrDefault(i + 1, types.get(i).typeName()) : types.get(i).typeName());
     return names;
   }
 

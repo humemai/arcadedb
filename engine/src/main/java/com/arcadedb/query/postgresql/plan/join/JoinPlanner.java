@@ -1622,7 +1622,7 @@ public final class JoinPlanner {
     final Evaluable y = rightCompiler.compile(rightExpression);
     nodeCompiler.comparison(Expression.BinaryOperator.EQUAL, leftExpression, x, rightExpression, y);
     final PgType common = commonType(x.type(), y.type());
-    if (common == null)
+    if (common == null || !ExpressionCompiler.sameHashDomain(x, y))
       return null;
     final Evaluable castLeft = leftCompiler.coerce(x, common);
     final Evaluable castRight = rightCompiler.coerce(y, common);

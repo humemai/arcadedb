@@ -804,8 +804,25 @@ public final class ExpressionCompiler {
     return (ValueInput.isEnumArray(left) || ValueInput.isEnumArray(right)) && !left.equals(right);
   }
 
+  /** The object type that every branch but a {@code NULL} has, {@code null} when there is none. */
+  private static String sharedObjectKind(final List<Evaluable> branches) {
+    String shared = null;
+    for (final Evaluable branch : branches) {
+      if (branch instanceof Evaluable.Constant constant && constant.value() == null && constant.parameter() == null)
+        continue;
+      final String kind = objectKind(branch);
+      if (kind == null || shared != null && !shared.equals(kind))
+        return null;
+      shared = kind;
+    }
+    return shared;
+  }
+
   /** The name of the type of a {@code CASE} or {@code COALESCE}, which for an array says the element type. */
   private static String branchTypeName(final PgType type, final List<Evaluable> branches) {
+    final String kind = sharedObjectKind(branches);
+    if (kind != null)
+      return kind;
     final PgType element = type == PgType.ARRAY ? elementOfArrays(branches, "CASE") : null;
     if (type == PgType.ENUM)
       return branches.stream().filter(branch -> branch.type() == PgType.ENUM && !isUnnamedEnum(branch)).map(Evaluable::typeName).findFirst().orElse("enum");
@@ -2397,7 +2414,8 @@ public final class ExpressionCompiler {
     final Evaluable equal = comparison(Expression.BinaryOperator.EQUAL, new Evaluable.Slot(operand.type(), operand.typeName(), 0),
         new Evaluable.Slot(innerType, columnTypeNames.get(0), 1));
 
-    final Function<Object, Object> key = hashKey(operand.type(), innerType);
+    final Function<Object, Object> key = sameHashDomain(operand, new Evaluable.Slot(innerType, columnTypeNames.get(0), 1))
+        ? hashKey(operand.type(), innerType) : null;
     if (key != null && correlated == null) {
       final InSet set = new InSet(subquery, key);
       return new Evaluable.Node(PgType.BOOL, row -> {
@@ -2599,7 +2617,13 @@ public final class ExpressionCompiler {
     final List<Evaluable> first = new ArrayList<>();
     final List<Evaluable> others = new ArrayList<>();
     final List<Evaluable> written = new ArrayList<>();
-    for (final Expression value : e.values()) {
+    // of two or more values that read no column PostgreSQL makes one array, whose literals are of the type of the operand
+    final String kind = objectKind(operand);
+    final boolean typed = kind != null && !"oid".equals(kind) && e.values().stream().filter(value -> !(value instanceof Expression.ColumnRef)).count() > 1;
+    for (final Expression listed : e.values()) {
+      final Expression value = typed && listed instanceof Expression.StringLiteral
+          ? new Expression.Cast(listed.position(), listed, new TypeName(listed.position(), List.of(kind), List.of(), null, 0))
+          : listed;
       final Evaluable item = compile(value);
       final Evaluable compared = comparison(Expression.BinaryOperator.EQUAL, e.operand(), operand, value, item);
       written.add(compared);
@@ -3088,7 +3112,7 @@ public final class ExpressionCompiler {
     Evaluable operand = compile(e.operand());
     final String kind = objectKind(operand);
     if (kind != null && target.isNumber())
-      operand = numberOfObject(kind, operand, target);
+      operand = numberOfObject(kind, operand, target, target.typeName());
     // a Java value bound as a parameter takes the type of the cast, as a text parameter does
     if (e.operand() instanceof Expression.ParameterRef && operand instanceof Evaluable.Constant constant && constant.value() != null
         && (target == PgType.JSONB && constant.type() == PgType.ARRAY || target == PgType.VECTOR && constant.type() == PgType.ARRAY))
@@ -3575,6 +3599,25 @@ public final class ExpressionCompiler {
   // ---- oid, regclass, regtype, and regnamespace ----
 
   /**
+   * Whether equal values of the two sides are equal for {@code =}, so that a hash of them finds the pairs. Two different object
+   * types that are held as names compare as their OIDs.
+   */
+  public static boolean sameHashDomain(final Evaluable left, final Evaluable right) {
+    final String a = objectKind(left);
+    final String b = objectKind(right);
+    return a == null && b == null || Objects.equals(a, b) || "oid".equals(a) || "oid".equals(b);
+  }
+
+  /**
+   * The OID of each value of {@code side} where it is held as a name, {@code null} where it is not: a key that meets the OIDs of
+   * another object type.
+   */
+  public Function<Object, Object> oidKey(final Evaluable side) {
+    final String kind = objectKind(side);
+    return kind == null || "oid".equals(kind) ? null : value -> value == null ? null : objectNumbers().oid(kind, (String) value);
+  }
+
+  /**
    * The types whose values name an object of the database. An {@code oid} is held as a {@code bigint}, a value of the other
    * three as the name that PostgreSQL prints; the type name of the expression tells them apart (fork issue #1011).
    */
@@ -3595,7 +3638,7 @@ public final class ExpressionCompiler {
 
   private ObjectNumbers objectNumbers() {
     if (objectNumbers == null)
-      objectNumbers = new ObjectNumbers(scope.catalog(), this::regtypeName);
+      objectNumbers = new ObjectNumbers(scope.catalog());
     return objectNumbers;
   }
 
@@ -3611,7 +3654,7 @@ public final class ExpressionCompiler {
       return operand;
     if (source != null) {
       if (oid)
-        return numberOfObject(source, operand, PgType.INT8);
+        return numberOfObject(source, operand, PgType.INT8, "oid");
       if (!"oid".equals(source))
         throw new PostgreSQLEvaluationException("42846", "cannot cast type " + source + " to " + kind);
       return objectOfNumber(kind, operand);
@@ -3664,11 +3707,11 @@ public final class ExpressionCompiler {
   }
 
   /** The number of a value of an object type, as {@code int4}, {@code int8}, or the {@code oid} that another such type casts to. */
-  private Evaluable numberOfObject(final String kind, final Evaluable operand, final PgType target) {
+  private Evaluable numberOfObject(final String kind, final Evaluable operand, final PgType target, final String typeName) {
     if (target != PgType.INT4 && target != PgType.INT8)
       throw new PostgreSQLEvaluationException("42846", "cannot cast type " + kind + " to " + target.displayName());
     final boolean named = !"oid".equals(kind);
-    return new Evaluable.Node(target, row -> {
+    return new Evaluable.Node(target, typeName, row -> {
       final Object value = operand.eval(row);
       if (value == null)
         return null;
@@ -3697,7 +3740,7 @@ public final class ExpressionCompiler {
   private Evaluable oidSide(final String operator, final Evaluable side, final Evaluable left, final Evaluable right) {
     final String kind = objectKind(side);
     if (kind != null)
-      return "oid".equals(kind) ? side : numberOfObject(kind, side, PgType.INT8);
+      return "oid".equals(kind) ? side : numberOfObject(kind, side, PgType.INT8, "int8");
     if (side.type().isInteger())
       return implicit(side, PgType.INT8);
     if (side.type() != PgType.UNKNOWN || !(side instanceof Evaluable.Constant constant))
@@ -3777,7 +3820,12 @@ public final class ExpressionCompiler {
     default: {
       final PgType type = text.isEmpty() || text.contains(".") || text.contains(" ") ? null : PgType.byName(List.of(text));
       if (type == null || type == PgType.ARRAY) {
-        final String own = text.startsWith("public.") ? text.substring("public.".length()) : text;
+        String own = text.startsWith("public.") ? text.substring("public.".length()) : text;
+        // a name in double quotes keeps its case
+        final List<Identifier> parts = own.startsWith("\"") ? RegClass.parse(array ? written.substring(0, written.lastIndexOf('[')) : written)
+            : null;
+        if (parts != null)
+          own = parts.get(parts.size() - 1).folded();
         final EnumTypes enumType = scope.enumType(own);
         if (enumType != null)
           return Format.quoteIdent(enumType.name()) + (array ? "[]" : "");
@@ -5067,13 +5115,15 @@ public final class ExpressionCompiler {
       final PgType type = unified.type();
       final Evaluable a = unified.left();
       final Evaluable b = unified.right();
-      return new Evaluable.Node(type, branchTypeName(type, List.of(a)), row -> {
+      // a comparison with an object type is one of OIDs, and the answer is still the first argument
+      final Evaluable first = objectKind(args[0]) != null ? args[0] : a;
+      return new Evaluable.Node(first.type(), first == a ? branchTypeName(type, List.of(a)) : first.typeName(), row -> {
         final Object x = a.eval(row);
         if (x == null)
           return null;
         final Object y = b.eval(row);
-        return y != null && Comparison.compare(type, x, y) == 0 ? null : x;
-      }, a, b).asPure();
+        return y != null && Comparison.compare(type, x, y) == 0 ? null : first.eval(row);
+      }, a, b, first).asPure();
     }
     case GREATEST:
     case LEAST: {

@@ -395,7 +395,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       if (!(node instanceof Expression.Cast cast))
         return false;
       final String type = cast.type().name().getLast();
-      return "regclass".equalsIgnoreCase(type) || "regtype".equalsIgnoreCase(type);
+      return "regclass".equalsIgnoreCase(type) || "regtype".equalsIgnoreCase(type) || "regnamespace".equalsIgnoreCase(type);
     });
   }
 

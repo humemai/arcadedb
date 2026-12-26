@@ -7204,7 +7204,7 @@ public class PostgresNetworkExecutor extends Thread {
     writeMessage("no data", null, 'n', 4);
   }
 
-  /** {@code regclass} or {@code regtype} when parameter {@code index} is declared, or was announced, as one; else null. */
+  /** The object type that parameter {@code index} is declared or was announced as, {@code regclass} and its kind; else null. */
   private static PostgresType objectTypeOf(final PostgresPortal portal, final int index) {
     long type = portal.parameterTypes.get(index);
     if (type == 0L && portal.statement != null)
@@ -7218,7 +7218,7 @@ public class PostgresNetworkExecutor extends Thread {
     if (formatCode == 0)
       return new String(value, DatabaseFactory.getDefaultCharset());
     if (value.length != 4)
-      throw PostgresType.MalformedValueException.binary("A binary regclass or regtype is 4 bytes, not " + value.length);
+      throw PostgresType.MalformedValueException.binary("A binary regclass, regtype, or regnamespace is 4 bytes, not " + value.length);
     return Integer.toUnsignedString(ByteBuffer.wrap(value).getInt());
   }
 

@@ -316,7 +316,7 @@ public final class RegClass {
     return properties.length == key.columns().size() ? table.documentType().getPolymorphicIndexByProperties(properties) : null;
   }
 
-  private static List<Table.Key> keys(final Table table) {
+  static List<Table.Key> keys(final Table table) {
     final List<Table.Key> keys = new ArrayList<>(table.uniqueKeys());
     if (table.primaryKey() != null)
       keys.add(table.primaryKey());

@@ -318,7 +318,8 @@ final class PostgresLanguageAnswer {
   /** {@code regclass} or {@code regtype} for their OID, else {@code null}. */
   static String objectTypeName(final long oid) {
     return oid == PostgresType.REGCLASS.code ? PostgresType.REGCLASS.typeName
-        : oid == PostgresType.REGTYPE.code ? PostgresType.REGTYPE.typeName : null;
+        : oid == PostgresType.REGTYPE.code ? PostgresType.REGTYPE.typeName
+        : oid == PostgresType.REGNAMESPACE.code ? PostgresType.REGNAMESPACE.typeName : null;
   }
 
   /** Whether {@code oid} is the type {@code timestamptz} or {@code timestamptz[]}. */

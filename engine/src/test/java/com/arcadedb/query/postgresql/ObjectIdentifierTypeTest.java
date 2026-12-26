@@ -125,6 +125,54 @@ class ObjectIdentifierTypeTest extends TestHelper {
     assertThat(rows("SELECT o::oid FROM (SELECT ('p' || 'erson')::regclass AS o FROM person) x")).containsExactly(oid, oid);
   }
 
+  /** The expressions that take the type of their arguments keep it, and {@code IN} reads its literals as that type. */
+  @Test
+  void theTypeStaysThroughExpressions() {
+    assertThat(row("SELECT nullif('person'::regclass, 'v'::regclass), pg_typeof(nullif('person'::regclass, 'v'::regclass))"))
+        .isEqualTo("person|regclass");
+    assertThat(row("SELECT coalesce(to_regclass('nosuch'), to_regclass('person'))::oid = 'person'::regclass,"
+        + " pg_typeof(CASE WHEN true THEN pg_typeof(1) END) = 'regtype'::regtype,"
+        + " coalesce(pg_typeof(1), pg_typeof(2)) = 'integer'::regtype, greatest(1::oid, NULL) = 1")).isEqualTo("true|true|true|true");
+    assertThat(row("SELECT pg_typeof('person'::regclass::oid)")).isEqualTo("oid");
+    assertRefused("'person'::regclass::oid + 1", "42883", "operator does not exist");
+    assertThat(row("SELECT pg_typeof(1) IN ('integer', 'bigint'), 'person'::regclass IN ('v', 'person'),"
+        + " 'person'::regclass IN ('v', 's')")).isEqualTo("true|true|false");
+    assertRefused("'person'::regclass IN ('person')", "22P02", "invalid input syntax for type oid");
+  }
+
+  /** A table and its row type have a name in common and two OIDs. */
+  @Test
+  void twoTypesCompareTheirOids() {
+    final String two = "WITH a(c) AS (SELECT 'person'::regclass), b(t) AS (SELECT 'person'::regtype) ";
+    assertThat(rows(two + "SELECT count(*) FROM a JOIN b ON a.c = b.t")).containsExactly("0");
+    assertThat(rows(two + "SELECT count(*) FROM a WHERE c IN (SELECT t FROM b)")).containsExactly("0");
+    assertThat(rows(two + "SELECT count(*) FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.t = a.c)")).containsExactly("0");
+    assertThat(rows(two + "SELECT count(*) FROM a WHERE c NOT IN (SELECT t FROM b)")).containsExactly("1");
+  }
+
+  /** The names of types that need quotes, and those that the search_path leaves out. */
+  @Test
+  void theNamesOfTypesOfTheSchema() {
+    run("CREATE TYPE \"Role\" AS ENUM ('a')");
+    run("CREATE TABLE \"Up\" (i int)");
+    for (final String name : new String[] { "\"Role\"", "\"Role\"[]", "\"Up\"", "\"Up\"[]" })
+      assertThat(value("('" + name + "'::regtype::oid)::regtype")).as(name).isEqualTo(name);
+    SessionSettings.set(name -> "search_path".equals(name) ? "pg_catalog" : null);
+    try {
+      assertThat(row("SELECT 23::regtype, 'public.person'::regclass = 'public.person'::regclass,"
+          + " ('public.person'::regtype::oid)::regtype")).isEqualTo("integer|true|public.person");
+    } finally {
+      SessionSettings.set(null);
+    }
+  }
+
+  /** Every name that a regclass finds has a number, also the second index over the columns of a key. */
+  @Test
+  void everyRelationThatRegclassFindsHasANumber() {
+    run("CREATE INDEX person_id_again ON person (id)");
+    assertThat(row("SELECT to_regclass('person_id_again') = 'person'::regclass")).isEqualTo("false");
+  }
+
   private String value(final String expression) {
     return row("SELECT " + expression);
   }

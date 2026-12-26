@@ -5888,6 +5888,15 @@ public class PostgresCatalog {
           default -> Integer.toString(oid.intValue());
         };
       final String written = PostgresCatalogExpression.asString(value).trim();
+      // the OID 0 and a number, as regclass reads them
+      if ("-".equals(written))
+        return 0;
+      if (isDigits(written))
+        try {
+          return Integer.valueOf(written);
+        } catch (final NumberFormatException e) {
+          return null;
+        }
       final String name = written.length() > 1 && written.startsWith("\"") && written.endsWith("\"") ?
           written.substring(1, written.length() - 1) : written.toLowerCase(Locale.ENGLISH);
       if ("pg_catalog".equals(name))

@@ -76,6 +76,18 @@ class PostgreSQLObjectIdentifierTest extends PostgreSQLSideBySideTestBase {
           assertThat(values(arcade, "SELECT '" + type + "'::regtype::oid")).as(type)
               .isEqualTo(values(arcade, "SELECT oid FROM pg_type WHERE typname = '" + type + "'"));
 
+        sameValues(postgres, arcade, "SELECT '2200'::regnamespace, '-'::regnamespace::oid");
+        assertThat(values(arcade, "SELECT count(*) FROM pg_class WHERE relnamespace = '2200'::regnamespace"))
+            .isEqualTo(values(arcade, "SELECT count(*) FROM pg_class WHERE relnamespace = 'public'::regnamespace"));
+        // a parameter with no declared type is described as PostgreSQL describes it
+        for (final String cast : new String[] { "?::oid", "?::regnamespace" })
+          try (final PreparedStatement postgresStatement = postgres.prepareStatement("SELECT " + cast);
+              final PreparedStatement arcadeStatement = arcade.prepareStatement("SELECT " + cast)) {
+            assertThat(arcadeStatement.getParameterMetaData().getParameterTypeName(1)).as(cast)
+                .isEqualTo(postgresStatement.getParameterMetaData().getParameterTypeName(1));
+          }
+        assertThat(failures).as(String.join("\n", failures)).isEmpty();
+
         // a parameter and a binary result of each type
         try (final PreparedStatement statement = arcade.prepareStatement("SELECT ?::oid, ?::regnamespace, 'book'::regclass::oid")) {
           statement.setInt(1, 23);

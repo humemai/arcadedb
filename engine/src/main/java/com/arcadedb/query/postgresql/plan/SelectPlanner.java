@@ -1979,6 +1979,16 @@ public class SelectPlanner {
       // "inner = outer" is typed as PostgreSQL types it
       outer.comparison(Expression.BinaryOperator.EQUAL, new Evaluable.Slot(innerType, plan.columns().get(i).typeName(), 0),
           new Evaluable.Slot(outerType, key.typeName(), 1));
+      // two object types that are held as names meet in their OIDs, as "=" compares them
+      final Evaluable innerSide = new Evaluable.Slot(innerType, plan.columns().get(i).typeName(), 0);
+      if (!ExpressionCompiler.sameHashDomain(innerSide, key)) {
+        final Function<Object, Object> inner = outer.oidKey(innerSide);
+        final Function<Object, Object> other = outer.oidKey(key);
+        values[i] = key;
+        innerToCommon.add(inner != null ? inner : toCommon(innerType, PgType.INT8));
+        outerToCommon.add(other != null ? other : toCommon(outerType, PgType.INT8));
+        continue;
+      }
       // numbers meet where "=" compares them: an integer or a numeric with a real is double precision, not real
       final PgType common = innerType.isNumber() && outerType.isNumber() ? Numbers.common(innerType, outerType)
           : SetTypes.resolve(innerType, outerType, context);
