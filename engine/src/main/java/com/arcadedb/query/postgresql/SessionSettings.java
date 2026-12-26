@@ -114,10 +114,19 @@ public final class SessionSettings {
    * {@code schema} outside a session.
    */
   public static String currentSchema(final String schema) {
+    final List<String> schemas = currentSchemas(schema);
+    return schemas.isEmpty() ? null : schemas.getFirst();
+  }
+
+  /**
+   * {@code current_schemas(false)} of the session that runs the statement, as {@link #currentSchema(String)}: {@code schema} alone
+   * outside a session.
+   */
+  public static List<String> currentSchemas(final String schema) {
     final Function<String, String> settings = SESSION.get();
     final String path = settings == null ? null : settings.apply("search_path");
     if (path == null)
-      return schema;
+      return List.of(schema);
     final List<String> names = new ArrayList<>();
     final StringBuilder name = new StringBuilder();
     boolean quoted = false;
@@ -136,7 +145,7 @@ public final class SessionSettings {
       } else
         name.append(c);
     }
-    return currentSchema(names, schema, null);
+    return currentSchemas(names, schema, null);
   }
 
   /**

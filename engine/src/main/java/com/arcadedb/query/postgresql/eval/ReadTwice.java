@@ -47,7 +47,7 @@ public final class ReadTwice {
       .collect(Collectors.toUnmodifiableSet());
 
   /** The functions that read what {@code nextval}, {@code setval}, or {@code set_config} of the same statement may change. */
-  private static final Set<String> SESSION = Set.of("currval", "lastval", "current_setting", "current_schema");
+  private static final Set<String> SESSION = Set.of("currval", "lastval", "current_setting", "current_schema", "current_schemas");
 
   private static final Set<String> SEQUENCE_READS = Set.of("currval", "lastval");
 

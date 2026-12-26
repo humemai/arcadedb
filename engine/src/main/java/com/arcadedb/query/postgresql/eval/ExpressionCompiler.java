@@ -3753,6 +3753,16 @@ public final class ExpressionCompiler {
       if (args.length != 0)
         throw PostgreSQLEvaluationException.noFunction(name, types(args));
       return new Evaluable.Node(PgType.TEXT, "name", row -> SessionSettings.currentSchema(RelationalCatalog.SCHEMA));
+    case "current_schemas": {
+      // the same schemas as current_schema reads, with the catalog that every session searches first if asked (fork issue #1004)
+      final Evaluable[] a = arguments(name, args, PgType.BOOL);
+      return strictCall(PgType.ARRAY, "_text", a, v -> {
+        final List<String> schemas = new ArrayList<>(SessionSettings.currentSchemas(RelationalCatalog.SCHEMA));
+        if ((Boolean) v[0] && !schemas.contains("pg_catalog"))
+          schemas.addFirst("pg_catalog");
+        return schemas;
+      });
+    }
     case "current_setting": {
       // the value SHOW answers on the connection, NULL for no such setting with missing_ok, else 42704 (fork issue #247)
       if (args.length == 1)
