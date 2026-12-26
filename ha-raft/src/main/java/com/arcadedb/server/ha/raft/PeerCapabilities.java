@@ -167,6 +167,12 @@ public final class PeerCapabilities {
   public static final String TS_DOWNSAMPLED_GRANULARITY = "ts-downsampled-granularity";
 
   /**
+   * This node reads an array of 16-bit floats in a record ({@code BinaryTypes.TYPE_ARRAY_OF_FLOATS_HALF}). The form lives in the
+   * record bytes of replicated pages, so no property takes the FLOAT16 encoding while a peer has not advertised this token.
+   */
+  public static final String HALF_FLOAT_ARRAYS = "half-float-arrays";
+
+  /**
    * This node knows the {@code backupDatabase} database permission (issue #11334).
    * <p>
    * Not an entry and not a section: the name lives inside the group and the API-token documents. A build that predates it installs
@@ -187,7 +193,7 @@ public final class PeerCapabilities {
   public static final Set<String> LOCAL = Set.of(SCHEMA_DELTA, SECURITY_PRECONDITION, SECURITY_GROUPS_ENTRY,
       SECURITY_API_TOKENS_ENTRY, TX_PREPARED_AT_INDEX, SCHEMA_FILE_RENAMES, DATABASE_CONFIGURATION_ENTRY,
       TX_FULLTEXT_CORPUS_DELTAS, FIXED_WIDTH_FLOAT_ARRAYS, RESTORE_FENCE, TS_DOWNSAMPLED_GRANULARITY,
-      SECURITY_BACKUP_PERMISSION);
+      SECURITY_BACKUP_PERMISSION, HALF_FLOAT_ARRAYS);
 
   private PeerCapabilities() {
     // utility class

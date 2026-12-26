@@ -4746,6 +4746,10 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
     return capabilityMonitor.canWriteDownsampledGranularity();
   }
 
+  public boolean canWriteHalfFloatArrays() {
+    return capabilityMonitor.canWriteHalfFloatArrays();
+  }
+
   public boolean canWriteFixedWidthFloatArrays() {
     return capabilityMonitor.canWriteFixedWidthFloatArrays();
   }

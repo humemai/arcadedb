@@ -565,6 +565,11 @@ final class PeerCapabilityMonitor {
     return allPeersSupportOnceAsked(PeerCapabilities.TS_DOWNSAMPLED_GRANULARITY, false);
   }
 
+  /** Whether every peer reads an array of 16-bit floats. Asked by a schema change only, so not cached. */
+  public boolean canWriteHalfFloatArrays() {
+    return allPeersSupportOnceAsked(PeerCapabilities.HALF_FLOAT_ARRAYS, false);
+  }
+
   /** Substitutes how a capability probe is made, so the fan-out can be driven without a network. */
   // @VisibleForTesting
   void setCapabilityProber(final CapabilityProber prober) {
