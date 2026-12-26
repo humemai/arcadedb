@@ -200,8 +200,12 @@ final class KitSummary {
       return "INVALID " + args.get("label") + " (" + problems.getFirst() + (problems.size() > 1 ? ", and " + (problems.size() - 1) + " more" : "") + ")";
     }
     // an outside cause: it spoils times, not memory or recall
-    return throttled > 5 ? "VALID " + args.get("label") + " for memory, sizes, and recall; times NOT VALID (thermal throttling " + throttled + "%)" :
+    final String verdict = throttled > 5 ? "VALID " + args.get("label") + " for memory, sizes, and recall; times NOT VALID (thermal throttling " + throttled + "%)" :
         "VALID " + args.get("label");
+    // a limit of the index and no fault of the run, but nobody may take these arms for compared at equal recall
+    final List<String> unequal = arms.stream().filter(a -> lines.stream().anyMatch(l -> phase(l, "effort") && a.equals(l.getString("arm"))))
+        .filter(a -> effortAt(a, workingPoint(lines)) == null).toList();
+    return unequal.isEmpty() ? verdict : verdict + "; NOT AT EQUAL RECALL: " + String.join(", ", unequal);
   }
 
   private void statuses() throws IOException {
