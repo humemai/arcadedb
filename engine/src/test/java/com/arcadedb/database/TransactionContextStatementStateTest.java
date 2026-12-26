@@ -73,6 +73,8 @@ class TransactionContextStatementStateTest {
     CLASSIFICATION.put("registeredCallbackKeys", JOURNALED);
     CLASSIFICATION.put("indexChanges", JOURNALED);
     CLASSIFICATION.put("scannedBuckets", CAPTURED);
+    // Issue #958: the modes of SET CONSTRAINTS, copied with the mark of the checks that wait (markConstraints)
+    CLASSIFICATION.put("constraintModes", CAPTURED);
     CLASSIFICATION.put("newRecords", MARKED);
     CLASSIFICATION.put("afterCommitCallbacks", MARKED);
     // the match-or-create relationships of issue #11482: arrays grown in place, put back by their counts
