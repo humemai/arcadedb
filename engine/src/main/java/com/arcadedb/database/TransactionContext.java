@@ -1320,7 +1320,7 @@ public class TransactionContext implements Transaction {
   private static final int MAX_SPARE_JOURNALS = 8;
 
   private record Savepoint(String name, StatementSavepoint journal, long schemaChanges, String rollbackOnlyReason,
-      ArrayList<Runnable> undos) {
+      LinkedHashMap<Object, Runnable> undos) {
   }
 
   /**
@@ -1346,7 +1346,7 @@ public class TransactionContext implements Transaction {
         new StatementSavepoint(this) :
         spareJournals.removeLast();
     journal.begin(Integer.MAX_VALUE);
-    savepoints.add(new Savepoint(name, journal, schemaChanges, rollbackOnlyReason, new ArrayList<>(0)));
+    savepoints.add(new Savepoint(name, journal, schemaChanges, rollbackOnlyReason, new LinkedHashMap<>(0)));
     statement = journal;
     // the object queued for the commit is the only copy of its update, and the caller may hold it and change it
     if (updatedRecords != null)
@@ -1396,10 +1396,11 @@ public class TransactionContext implements Transaction {
       undoFailed |= journal.hasUndoFailed();
       journal.end(false);
       // what the caller keeps outside the transaction, newest first too
-      final ArrayList<Runnable> undos = savepoints.get(i).undos;
-      for (int u = undos.size() - 1; u >= 0; u--)
-        undos.get(u).run();
+      final LinkedHashMap<Object, Runnable> undos = savepoints.get(i).undos;
+      final Runnable[] newestFirst = undos.values().toArray(new Runnable[0]);
       undos.clear();
+      for (int u = newestFirst.length - 1; u >= 0; u--)
+        newestFirst[u].run();
       if (i > found) {
         savepoints.remove(i);
         spare(journal);
@@ -1430,7 +1431,7 @@ public class TransactionContext implements Transaction {
       final Savepoint released = savepoints.remove(i);
       final StatementSavepoint journal = released.journal;
       savepoints.get(i - 1).journal.absorb(journal);
-      savepoints.get(i - 1).undos.addAll(released.undos);
+      released.undos.forEach(savepoints.get(i - 1).undos::putIfAbsent);
       journal.end(false);
       spare(journal);
     }
@@ -1457,8 +1458,17 @@ public class TransactionContext implements Transaction {
    * one. Nothing is kept when no savepoint is set.
    */
   public void addSavepointUndo(final Runnable undo) {
+    addSavepointUndo(undo, () -> undo);
+  }
+
+  /**
+   * {@link #addSavepointUndo(Runnable)} for what one undo takes back whole, such as a copy of the settings as they were: each
+   * savepoint keeps the first one made under {@code key}, also over the ones that releases hand down, and {@code undo} is asked
+   * for only then.
+   */
+  public void addSavepointUndo(final Object key, final Supplier<Runnable> undo) {
     if (topSavepointJournal() != null)
-      savepoints.getLast().undos.add(undo);
+      savepoints.getLast().undos.computeIfAbsent(key, k -> undo.get());
   }
 
   /**

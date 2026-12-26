@@ -122,6 +122,7 @@ import com.arcadedb.query.postgresql.plan.TableScans;
 import com.arcadedb.query.postgresql.plan.WriteErrors;
 import com.arcadedb.query.postgresql.plan.WritePlanner;
 import com.arcadedb.query.postgresql.plan.join.JoinWarnings;
+import com.arcadedb.query.sql.executor.DDLExecutionPlan;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
@@ -1048,20 +1049,29 @@ public class PostgreSQLQueryEngine implements QueryEngine {
    *                 {@code command}, which is what {@link #analyze} says by reporting it as not idempotent
    */
   private ResultSet execute(final String query, final Parameters parameters, final boolean readOnly) {
-    final ResultSet answer = executeStatement(query, parameters, readOnly);
-    reportSchemaChangeUnderSavepoint(query);
-    return answer;
+    final boolean underSavepoint = database.isTransactionActive() && database.getTransaction().hasSavepoints();
+    final long saves = underSavepoint ? DDLExecutionPlan.schemaChangesOf(database) : 0;
+    boolean done = false;
+    try {
+      final ResultSet answer = executeStatement(query, parameters, readOnly);
+      done = true;
+      return answer;
+    } finally {
+      // one that failed partway can leave a change too
+      if (underSavepoint && database.isTransactionActive() && (done || DDLExecutionPlan.schemaChangesOf(database) != saves))
+        reportSchemaChangeUnderSavepoint(parse(query), DDLExecutionPlan.schemaChangesOf(database) != saves);
+    }
   }
 
   /**
-   * A savepoint does not take back a schema statement, whose work ends with the transaction: each one is reported, so that
-   * {@code ROLLBACK TO} is refused. {@code TRUNCATE} deletes records, which it does take back.
+   * A savepoint does not take back a schema statement, whose work ends with the transaction, so it is reported and
+   * {@code ROLLBACK TO} is refused. One that found nothing to do is not: it asked for no save of the schema. A sequence that is
+   * altered or restarted moves without one. {@code TRUNCATE} without {@code RESTART IDENTITY} deletes records only.
    */
-  private void reportSchemaChangeUnderSavepoint(final String query) {
-    if (!database.isTransactionActive() || !database.getTransaction().hasSavepoints())
-      return;
-    final Statement done = parse(query);
-    if (changesSchema(done) && !(done instanceof TruncateStatement))
+  private void reportSchemaChangeUnderSavepoint(final Statement statement, final boolean saved) {
+    final boolean moved = statement instanceof AlterSequenceStatement
+        || statement instanceof TruncateStatement truncate && truncate.restartIdentity();
+    if (moved || saved && !(statement instanceof TruncateStatement) && changesSchema(statement))
       database.getTransaction().reportSchemaChange();
   }
 

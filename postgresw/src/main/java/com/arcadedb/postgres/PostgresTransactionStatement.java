@@ -148,14 +148,12 @@ final class PostgresTransactionStatement {
   static PostgresTransactionStatement parseSavepoint(final String statement) {
     if (statement.isEmpty())
       return null;
-    // Cheap rejection first: this runs on every statement the wire dispatches
-    switch (statement.charAt(0)) {
-    case 'R', 'r', 'S', 's', '-', '/' -> {
-    }
-    default -> {
+    // Cheap rejection first: this runs on every statement the wire dispatches, comments and all, so nothing is copied before the
+    // first word is one of these
+    final int word = firstWord(statement);
+    if (!statement.regionMatches(true, word, "SAVEPOINT", 0, 9) && !statement.regionMatches(true, word, "RELEASE", 0, 7)
+        && !statement.regionMatches(true, word, "ROLLBACK", 0, 8))
       return null;
-    }
-    }
     final Matcher matcher = SAVEPOINT.matcher(withoutComments(statement));
     if (!matcher.matches())
       return null;
@@ -170,6 +168,33 @@ final class PostgresTransactionStatement {
       default -> name.toLowerCase(Locale.ROOT);
     };
     return parsed;
+  }
+
+  /** Where the first word of the text begins, behind white space and comments. */
+  private static int firstWord(final String text) {
+    int depth = 0;
+    int i = 0;
+    while (i < text.length()) {
+      final char c = text.charAt(i);
+      final char next = i + 1 < text.length() ? text.charAt(i + 1) : 0;
+      if (c == '/' && next == '*') {
+        ++depth;
+        i += 2;
+      } else if (depth > 0) {
+        if (c == '*' && next == '/') {
+          --depth;
+          ++i;
+        }
+        ++i;
+      } else if (c == '-' && next == '-') {
+        while (i < text.length() && text.charAt(i) != '\n' && text.charAt(i) != '\r')
+          ++i;
+      } else if (Character.isWhitespace(c))
+        ++i;
+      else
+        break;
+    }
+    return i;
   }
 
   /**

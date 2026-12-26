@@ -269,6 +269,9 @@ public class PostgresNetworkExecutor extends Thread {
   private static final String                                         ROWS_OPERATION    = "Postgres result";
   /** A buffer that grew larger than this for one row is not kept for the next. */
   private static final int                                            MAX_REUSED_BUFFER = 256 * 1024;
+  /** What a savepoint keeps one undo of, see {@code TransactionContext.addSavepointUndo}. */
+  private static final Object                                         PORTALS_UNDO      = new Object();
+  private static final Object                                         SETTINGS_UNDO     = new Object();
   /** The estimated heap of a prepared statement and of a portal, without what follows from their text and values. */
   private static final int                                            STATEMENT_BYTES   = 1024;
   private static final int                                            PORTAL_BYTES      = 512;
@@ -651,8 +654,8 @@ public class PostgresNetworkExecutor extends Thread {
       AdvisoryLocks.set(advisoryLocks);
       sessionSettings.onTransactionEnd(advisoryLocks::endTransaction);
       // what a rollback to a savepoint gives back besides the records
-      sessionSettings.onSavepointUndo(this::addSavepointUndo);
-      advisoryLocks.onSavepointUndo(this::addSavepointUndo);
+      sessionSettings.onSavepointUndo(undo -> addSavepointUndo(SETTINGS_UNDO, undo));
+      advisoryLocks.onSavepointUndo(undo -> addSavepointUndo(undo, undo));
 
       writeMessage("authentication ok", () -> channel.writeUnsignedInt(0), 'R', 8);
 
@@ -2592,11 +2595,11 @@ public class PostgresNetworkExecutor extends Thread {
 
   /**
    * As in PostgreSQL, a portal bound after a savepoint is gone when it is rolled back to; the one that rolls back stays. One
-   * undo for each savepoint, so a long block keeps no portal that was closed.
+   * undo for each savepoint, so a long block keeps no portal that was closed, nor an undo for each savepoint it released.
    */
   private void dropLaterPortalsOnRollback() {
     final long bound = portalsBound;
-    addSavepointUndo(() -> () -> portals.values().removeIf(portal -> {
+    addSavepointUndo(PORTALS_UNDO, () -> () -> portals.values().removeIf(portal -> {
       if (portal.boundAt <= bound || portal.transactionControl == PostgresPortal.TransactionControl.ROLLBACK_TO)
         return false;
       releasePortal(portal);
@@ -8179,9 +8182,9 @@ public class PostgresNetworkExecutor extends Thread {
     return database.isTransactionActive() && ((DatabaseInternal) database).getTransaction().hasSavepoints();
   }
 
-  private void addSavepointUndo(final Supplier<Runnable> undo) {
+  private void addSavepointUndo(final Object key, final Supplier<Runnable> undo) {
     if (hasSavepoints())
-      ((DatabaseInternal) database).getTransaction().addSavepointUndo(undo.get());
+      ((DatabaseInternal) database).getTransaction().addSavepointUndo(key, undo);
   }
 
   /**

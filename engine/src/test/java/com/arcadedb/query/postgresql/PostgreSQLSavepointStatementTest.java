@@ -134,14 +134,31 @@ class PostgreSQLSavepointStatementTest extends TestHelper {
   @Test
   void aSchemaChangeAfterAnEarlierOneIsNotTakenBackEither() {
     run("CREATE TABLE kept (id int PRIMARY KEY)");
-    for (final String change : List.of("DROP TABLE kept", "CREATE TABLE later (id int PRIMARY KEY)")) {
+    run("CREATE VIEW seen AS SELECT id FROM t");
+    run("CREATE SEQUENCE numbers");
+    for (final String change : List.of("DROP TABLE kept", "CREATE TABLE later (id int PRIMARY KEY)", "DROP VIEW seen",
+        "CREATE VIEW seen2 AS SELECT id FROM t", "CREATE TYPE mood AS ENUM ('a')", "CREATE SEQUENCE more",
+        "ALTER SEQUENCE numbers RESTART WITH 100", "COMMENT ON TABLE t IS 'x'", "ALTER TABLE t ADD COLUMN w int",
+        "TRUNCATE kept RESTART IDENTITY")) {
       run("BEGIN");
       run("CREATE TABLE scratch (id int PRIMARY KEY)");
       run("SAVEPOINT a");
       run(change);
-      assertState("0A000", "ROLLBACK TO a");
+      assertThatThrownBy(() -> run("ROLLBACK TO a")).as(change).hasMessageContaining("the schema changed after it");
       run("ROLLBACK");
       assertThat(database.getSchema().existsType("kept")).isTrue();
+    }
+  }
+
+  @Test
+  void aSchemaStatementThatFindsNothingToDoChangesNothing() {
+    for (final String nothing : List.of("CREATE TABLE IF NOT EXISTS t (id int)", "DROP TABLE IF EXISTS none",
+        "DROP VIEW IF EXISTS none")) {
+      run("BEGIN");
+      run("SAVEPOINT a");
+      run(nothing);
+      run("ROLLBACK TO a");
+      run("ROLLBACK");
     }
   }
 
