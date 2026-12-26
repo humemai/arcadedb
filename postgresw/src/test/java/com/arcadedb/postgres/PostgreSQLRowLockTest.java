@@ -263,6 +263,8 @@ class PostgreSQLRowLockTest extends PostgresWireProtocolTestBase {
       run(setup, "CREATE TABLE job (id int PRIMARY KEY, state text, taken int)");
       for (final String statement : List.of(take + "WHERE id = (" + free + "1 FOR UPDATE SKIP LOCKED) RETURNING id",
           take + "WHERE id IN (" + free + "3 FOR UPDATE SKIP LOCKED) RETURNING id",
+          take + "WHERE id = ANY(ARRAY(" + free + "3 FOR UPDATE SKIP LOCKED)) RETURNING id",
+          "DELETE FROM job WHERE id = ANY(ARRAY(" + free + "2 FOR UPDATE SKIP LOCKED)::int[]) RETURNING id",
           "WITH next AS (" + free + "1 FOR UPDATE SKIP LOCKED) " + take + "FROM next WHERE job.id = next.id RETURNING job.id")) {
         run(setup, "DELETE FROM job");
         run(setup, "INSERT INTO job SELECT i, 'new', 0 FROM generate_series(1, " + jobs + ") AS i");
@@ -286,7 +288,9 @@ class PostgreSQLRowLockTest extends PostgresWireProtocolTestBase {
         for (final Future<List<String>> session : sessions)
           done.addAll(session.get(120, TimeUnit.SECONDS));
         assertThat(done).as(statement).hasSize(jobs).doesNotHaveDuplicates();
-        assertThat(run(setup, "SELECT count(*) FROM job WHERE state = 'done' AND taken = 1")).as(statement).isEqualTo("" + jobs);
+        assertThat(run(setup, "SELECT count(*) FROM job WHERE state = 'done' AND taken = 1")).as(statement)
+            .isEqualTo(statement.startsWith("DELETE") ? "0" : "" + jobs);
+        assertThat(run(setup, "SELECT count(*) FROM job WHERE state = 'new'")).as(statement).isEqualTo("0");
       }
     } finally {
       threads.shutdownNow();
@@ -519,6 +523,10 @@ class PostgreSQLRowLockTest extends PostgresWireProtocolTestBase {
           // a subquery that can run for each row, or not at all
           "UPDATE t SET n = 1 WHERE id = (SELECT x.id FROM t AS x WHERE x.n = t.n LIMIT 1 FOR UPDATE)",
           "UPDATE t SET n = 1 WHERE id IN (SELECT x.id FROM t AS x WHERE x.n = t.n FOR UPDATE)",
+          "UPDATE t SET n = 1 WHERE id = ANY(ARRAY(SELECT x.id FROM t AS x WHERE x.n = t.n FOR UPDATE))",
+          "UPDATE t SET n = 1 WHERE id <> ALL(ARRAY(SELECT id FROM t FOR UPDATE))", "UPDATE t SET n = 1 WHERE id > ANY(ARRAY(SELECT id FROM t FOR UPDATE))",
+          "UPDATE t SET n = 1 WHERE id = ANY(ARRAY(SELECT id FROM t FOR UPDATE) || 3)", "UPDATE t SET n = 1 WHERE ARRAY(SELECT id FROM t FOR UPDATE) = ARRAY[1]",
+          "SELECT id FROM t WHERE id = ANY(ARRAY(SELECT id FROM t FOR UPDATE))",
           "UPDATE t SET n = 1 WHERE id NOT IN (SELECT id FROM t FOR UPDATE)", "UPDATE t SET n = 1 WHERE id > (SELECT id FROM t LIMIT 1 FOR UPDATE)",
           "UPDATE t SET n = 1 WHERE n = 2 OR id = (SELECT id FROM t LIMIT 1 FOR UPDATE)", "DELETE FROM t WHERE EXISTS (SELECT 1 FROM t FOR UPDATE)",
           "UPDATE t SET n = (SELECT id FROM t LIMIT 1 FOR UPDATE)", "DELETE FROM t WHERE id = (SELECT id FROM t FOR UPDATE) + 1",

@@ -761,6 +761,13 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       if (!ended && failure instanceof TransactionCommittedRemotelyException)
         committed = true;
       if (!committed && failure != null && isUnknownOutcome(failure)) {
+        if (outer != null) {
+          // the outermost transaction decides what becomes of the changes, as after a commit of the level (fork issue #941): what
+          // rows may need stays, and the enclosing ones are not refused their commit, as the level is not known to be rolled back
+          committed = true;
+          conclude();
+          return;
+        }
         if (witness != null) {
           concluded = true;
           database.getWrappers().put(UNSETTLED, (BooleanSupplier) () -> PostgreSQLQueryEngine.this.unsettled.get() > 0);

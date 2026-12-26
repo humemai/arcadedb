@@ -121,6 +121,43 @@ class PostgresFollowerForwardingIT extends BaseRaftHATest {
   }
 
   /**
+   * Fork issue #928: an INSERT that a follower forwards takes the value of its serial column on the leader, and the session on the
+   * follower reads it, with {@code currval} of a value it took itself before, which the leader is sent in turn.
+   */
+  @Test
+  @Timeout(180)
+  void theSequenceValuesOfAForwardedWriteAreThoseOfTheSession() throws Exception {
+    final int leader = requireLeaderIndex();
+    final Database leaderDb = getServerDatabase(leader, getDatabaseName());
+    leaderDb.command("postgresql", "CREATE TABLE serial928 (id serial PRIMARY KEY, v int)");
+    leaderDb.command("postgresql", "CREATE TABLE other928 (id serial PRIMARY KEY, v int)");
+    waitForAllServers();
+
+    for (final String queryMode : new String[] { "simple", "extended" })
+      try (final Connection connection = connect(firstFollowerOf(leader), queryMode, "postgresql");
+          final Statement statement = connection.createStatement()) {
+        statement.executeUpdate("INSERT INTO other928 (v) VALUES (0)");
+        final long other = single(statement, "SELECT currval('other928_id_seq')");
+        // the statement that the leader runs reads a value of the session
+        statement.executeUpdate("INSERT INTO serial928 (v) VALUES (currval('other928_id_seq'))");
+        final long id = single(statement, "SELECT lastval()");
+        assertThat(single(statement, "SELECT v FROM serial928 WHERE id = " + id)).as(queryMode).isEqualTo(other);
+        assertThat(single(statement, "SELECT currval('serial928_id_seq')")).as(queryMode).isEqualTo(id);
+        assertThat(single(statement, "SELECT currval('other928_id_seq')")).as(queryMode).isEqualTo(other);
+        // a write with rows in its answer
+        final long returned = single(statement, "INSERT INTO serial928 (v) VALUES (1) RETURNING id");
+        assertThat(single(statement, "SELECT lastval()")).as(queryMode).isEqualTo(returned);
+      }
+  }
+
+  private static long single(final Statement statement, final String query) throws SQLException {
+    try (final java.sql.ResultSet rows = statement.executeQuery(query)) {
+      assertThat(rows.next()).isTrue();
+      return rows.getLong(1);
+    }
+  }
+
+  /**
    * Fork issue #854: only the leader locks rows. A follower refuses {@code FOR UPDATE} and names the leader, its plain writes run as
    * before, and a transaction that locked a row on a server that stops being the leader cannot commit what it computed from it.
    */

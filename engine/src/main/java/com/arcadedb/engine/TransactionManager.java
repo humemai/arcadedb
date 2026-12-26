@@ -117,12 +117,11 @@ public class TransactionManager {
   private final Map<Integer, Long>           unidirectionalEdgeLastCommit = new ConcurrentHashMap<>();
   // The relationships committed by a match-or-create, by stripe of their key (#11482)
   private final MergedEdgeRegistry           mergedEdges                  = new MergedEdgeRegistry();
-  // Sequence of the transactions that deleted records, and for each stripe of vertex RIDs the last one that deleted a vertex in it
-  // (#11592). Allocated on the first vertex delete: most databases never delete one. 16K stripes, 128KB; a stripe shared by two
-  // vertices only costs a retry
+  // Sequence of the transactions that deleted records, and for each stripe of vertex RIDs the last ones that deleted a vertex in it
+  // (#11592). Allocated on the first vertex delete: most databases never delete one. 16K stripes, 384KB
   private static final int                   VERTEX_DELETE_STRIPES = 1 << 14;
   private final AtomicLong                   vertexDeleteSequence = new AtomicLong();
-  private volatile AtomicLongArray           vertexDeletedAt;
+  private volatile VertexDeletes             vertexDeletes;
   // For each stripe of vertex bucket pages, the sequence the last replicated apply that wrote one of them took once its pages were
   // published, and how many applies are writing one of them now (#11592). An entry carries page images, not the records it
   // deleted: a vertex it deleted, or gave to a new vertex, is one whose page it wrote. Allocated on the first such apply
@@ -325,7 +324,7 @@ public class TransactionManager {
   public enum VertexChange {
     /** Nothing since the sequence was taken: the vertex is the one the transaction read. */
     NONE,
-    /** A commit deleted a vertex with this RID, or one sharing its stripe. */
+    /** A commit deleted a vertex with this RID, or two others sharing its stripe. */
     DELETED,
     /** The bucket of the RID is gone, and the vertex with it. */
     BUCKET_DROPPED,
@@ -337,7 +336,7 @@ public class TransactionManager {
   }
 
   /**
-   * Whether a vertex with this RID (or one sharing its stripe) was deleted by a commit after {@code sequence} was taken, or a
+   * Whether a vertex with this RID (or two others sharing its stripe) was deleted by a commit after {@code sequence} was taken, or a
    * replicated apply wrote the page of the RID (or one sharing its stripe) after it or is writing it now. The RID can be holding a
    * vertex created after the delete, which no image of the record tells apart from the one deleted (#11592). A delete is reported
    * before a replicated write, so a vertex both deleted and on a replicated page reads as deleted.
@@ -345,8 +344,8 @@ public class TransactionManager {
    * @return {@link VertexChange#NONE} when neither happened, otherwise which one did
    */
   public VertexChange vertexChangeSince(final RID rid, final long sequence) {
-    final AtomicLongArray deletedAt = vertexDeletedAt;
-    if (deletedAt != null && deletedAt.get(vertexDeleteStripe(rid.getBucketId(), rid.getPosition())) > sequence)
+    final VertexDeletes deletes = vertexDeletes;
+    if (deletes != null && deletes.deletedSince(vertexKey(rid.getBucketId(), rid.getPosition()), sequence))
       return VertexChange.DELETED;
     final ReplicatedVertexPages replicated = replicatedVertexPages;
     if (replicated == null)
@@ -377,16 +376,48 @@ public class TransactionManager {
     deleted.forEach((bucketId, position) -> {
       if (!(schema.getTypeByBucketId(bucketId) instanceof VertexType))
         return;
-      AtomicLongArray deletedAt = vertexDeletedAt;
-      if (deletedAt == null)
+      VertexDeletes deletes = vertexDeletes;
+      if (deletes == null)
         synchronized (vertexDeleteSequence) {
-          deletedAt = vertexDeletedAt;
-          if (deletedAt == null)
-            vertexDeletedAt = deletedAt = new AtomicLongArray(VERTEX_DELETE_STRIPES);
+          deletes = vertexDeletes;
+          if (deletes == null)
+            vertexDeletes = deletes = new VertexDeletes();
         }
-      // max: with an explicit lock list two commits can reach here out of order
-      deletedAt.accumulateAndGet(vertexDeleteStripe(bucketId, position), sequence, Math::max);
+      deletes.deleted(vertexKey(bucketId, position), sequence);
     });
+  }
+
+  /**
+   * The vertex deletes, by stripe of their RID (#11592). A stripe names the vertex deleted last in it, so that the delete of another
+   * vertex sharing the stripe is told apart from one of the vertex asked for. It remembers one vertex: once another took its place,
+   * a delete of the first one is only known to be at most as recent as {@code othersAt}, and that refuses every other vertex too.
+   */
+  private static final class VertexDeletes {
+    /** The last delete in the stripe, whatever its vertex. */
+    private final AtomicLongArray deletedAt = new AtomicLongArray(VERTEX_DELETE_STRIPES);
+    /** The {@link #vertexKey} of the vertex deleted last in the stripe. */
+    private final AtomicLongArray lastKey   = new AtomicLongArray(VERTEX_DELETE_STRIPES);
+    /** No delete of a vertex other than {@code lastKey} is more recent than this. */
+    private final AtomicLongArray othersAt  = new AtomicLongArray(VERTEX_DELETE_STRIPES);
+
+    private synchronized void deleted(final long key, final long sequence) {
+      final int stripe = stripeOf(key);
+      final long last = deletedAt.get(stripe);
+      // in this order, the reverse of the one deletedSince reads in: a reader that no longer finds a vertex in lastKey finds its
+      // delete in othersAt, and one that finds the new sequence finds the vertex it belongs to
+      if (lastKey.get(stripe) != key) {
+        // deletedAt only grows, so it covers every delete of the vertex that leaves lastKey
+        othersAt.set(stripe, last);
+        lastKey.set(stripe, key);
+      }
+      // max: with an explicit lock list two commits can reach here out of order
+      deletedAt.set(stripe, Math.max(last, sequence));
+    }
+
+    private boolean deletedSince(final long key, final long sequence) {
+      final int stripe = stripeOf(key);
+      return deletedAt.get(stripe) > sequence && (lastKey.get(stripe) == key || othersAt.get(stripe) > sequence);
+    }
   }
 
   /**
@@ -459,7 +490,16 @@ public class TransactionManager {
   }
 
   private static int vertexDeleteStripe(final int bucketId, final long position) {
-    return (int) ((bucketId * 0x9E3779B97F4A7C15L + position) & (VERTEX_DELETE_STRIPES - 1));
+    return stripeOf(vertexKey(bucketId, position));
+  }
+
+  /** One number for a RID, or for a page. Two that share it are taken for the same one, which only costs a retry. */
+  private static long vertexKey(final int bucketId, final long position) {
+    return bucketId * 0x9E3779B97F4A7C15L + position;
+  }
+
+  private static int stripeOf(final long key) {
+    return (int) (key & (VERTEX_DELETE_STRIPES - 1));
   }
 
   /**

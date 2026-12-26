@@ -27,6 +27,9 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -91,6 +94,63 @@ class RowLocksRunAgainTest extends TestHelper {
     }
   }
 
+  /** A join gives a parent once for each child, and the parent is locked once in a run (fork issue #942). */
+  @Test
+  void aRowThatAJoinGivesAgainIsLockedOnce() {
+    family(3, 100);
+    final CountingSession session = new CountingSession();
+    AdvisoryLocks.set(session);
+    for (final String clause : List.of("FOR UPDATE", "FOR UPDATE SKIP LOCKED")) {
+      session.asked.clear();
+      assertThat(count("SELECT c.id FROM p JOIN c ON c.pid = p.id " + clause)).as(clause).isEqualTo(300);
+      assertThat(session.asked).as(clause).hasSize(303).allSatisfy((row, times) -> assertThat(times).as(clause + " " + row).isEqualTo(1));
+    }
+    // each table of a self join is asked for in its own mode
+    session.asked.clear();
+    assertThat(count("SELECT x.id FROM p AS x, p AS y FOR UPDATE OF x FOR KEY SHARE OF y")).isEqualTo(9);
+    assertThat(session.asked).hasSize(3).allSatisfy((row, times) -> assertThat(times).isEqualTo(2));
+  }
+
+  /** The transaction that holds the parent ends between two children: the parent was skipped, and stays so for all of them. */
+  @Test
+  void aRowThatIsSkippedStaysSkippedForTheStatement() {
+    family(2, 50);
+    final CountingSession session = new CountingSession();
+    session.busyOnce = true;
+    AdvisoryLocks.set(session);
+    assertThat(count("SELECT c.id FROM p JOIN c ON c.pid = p.id ORDER BY c.id FOR UPDATE OF p SKIP LOCKED")).isEqualTo(50);
+    assertThat(session.asked).hasSize(2).allSatisfy((row, times) -> assertThat(times).isEqualTo(1));
+  }
+
+  /** The rows that are remembered stay within the memory cap, here 1 MiB: past it a row is locked again, and the answer is the same. */
+  @Test
+  void theLockedRowsAreRememberedWithinTheMemoryCap() {
+    database.getConfiguration().setValue(GlobalConfiguration.POSTGRESQL_TEMPORARY_FILE_LIMIT, 64);
+    family(20_000, 2);
+    final CountingSession session = new CountingSession();
+    AdvisoryLocks.set(session);
+    assertThat(count("SELECT c.id FROM p JOIN c ON c.pid = p.id FOR UPDATE OF p")).isEqualTo(40_000);
+    assertThat(session.asked).hasSize(20_000);
+    assertThat(session.asked.values().stream().mapToInt(Integer::intValue).sum()).isBetween(20_001, 39_999);
+  }
+
+  private void family(final int parents, final int children) {
+    database.command("postgresql", "CREATE TABLE p (id int PRIMARY KEY, n int)").close();
+    database.command("postgresql", "CREATE TABLE c (id int PRIMARY KEY, pid int)").close();
+    database.command("postgresql", "INSERT INTO p SELECT g, 0 FROM generate_series(1, " + parents + ") g").close();
+    database.command("postgresql", "INSERT INTO c SELECT g, 1 + (g - 1) % " + parents + " FROM generate_series(1, " + parents * children + ") g")
+        .close();
+  }
+
+  private long count(final String sql) {
+    try (final ResultSet answer = database.command("postgresql", sql)) {
+      long rows = 0;
+      for (; answer.hasNext(); rows++)
+        answer.next();
+      return rows;
+    }
+  }
+
   private void rows(final int count, final int width) {
     database.command("postgresql", "CREATE TABLE t (id int PRIMARY KEY, n int, s text)").close();
     database.command("postgresql", "INSERT INTO t SELECT g, 0, repeat('s', " + width + ") || g FROM generate_series(1, " + count + ") g")
@@ -98,7 +158,7 @@ class RowLocksRunAgainTest extends TestHelper {
   }
 
   /** Another transaction commits a change of the first row of each run but the last, just before the statement has its lock. */
-  private final class ChangingSession implements AdvisoryLocks.Session {
+  private final class ChangingSession extends LocksOnly {
     private int     runs;
     private boolean running;
 
@@ -114,13 +174,34 @@ class RowLocksRunAgainTest extends TestHelper {
     }
 
     @Override
+    public void runAgain() {
+      running = false;
+    }
+  }
+
+  /** Counts how often each row is asked for. */
+  private static final class CountingSession extends LocksOnly {
+    private final Map<RID, Integer> asked = new HashMap<>();
+    private boolean                 busyOnce;
+
+    @Override
+    public AdvisoryLocks.RowLock lockRow(final RID row, final AdvisoryLocks.RowMode mode, final boolean wait) {
+      asked.merge(row, 1, Integer::sum);
+      final boolean busy = busyOnce;
+      busyOnce = false;
+      return busy ? AdvisoryLocks.RowLock.BUSY : AdvisoryLocks.RowLock.TAKEN;
+    }
+  }
+
+  /** A session of a statement that takes no advisory lock. */
+  private abstract static class LocksOnly implements AdvisoryLocks.Session {
+    @Override
     public boolean startStatement() {
       return true;
     }
 
     @Override
     public void runAgain() {
-      running = false;
     }
 
     @Override
