@@ -147,8 +147,8 @@ public final class SelectPlan implements QueryPlan {
   private final TableScans     scans;
   /** The memory cap of {@code DISTINCT}, of the sort, and of the windows, when their rows are given one at a time. */
   private final long           capBytes;
-  /** {@link #takesConditions}, computed when it is asked for. */
-  private final Supplier<List<Expression>> takesConditions;
+  /** {@link #takesConditions}, computed when it is asked for first. */
+  private Supplier<List<Expression>> takesConditions;
 
   SelectPlan(final RelationSource source, final OneTimeFilter once, final Evaluable where, final GroupStage group, final Evaluable having,
       final Evaluable[] outputs, final Evaluable[] extras, final List<PostgreSQLResultSet.Column> columns, final boolean distinct,
@@ -186,7 +186,9 @@ public final class SelectPlan implements QueryPlan {
    * there is none ({@link InnerConditions}).
    */
   List<Expression> takesConditions() {
-    return takesConditions.get();
+    final List<Expression> taken = takesConditions.get();
+    takesConditions = () -> taken;
+    return taken;
   }
 
   /** The lines of the plan, the way the source reads first. */
@@ -418,7 +420,7 @@ public final class SelectPlan implements QueryPlan {
   RelationSource.RowsOfTable rowsOfTable() {
     if (once != null || !isProjection())
       return null;
-    final RelationSource.RowsOfTable inner = source instanceof TableSource scan ? scan.rowsOfTable() : source.rowsOfTable();
+    final RelationSource.RowsOfTable inner = source.rowsOfTable();
     if (inner == null)
       return null;
     final int[] columns = Arrays.stream(outputs)

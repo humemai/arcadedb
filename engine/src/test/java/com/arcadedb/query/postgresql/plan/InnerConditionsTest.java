@@ -131,6 +131,8 @@ class InnerConditionsTest extends TestHelper {
     reads(ROWS + 100, 2, "SELECT x FROM (SELECT * FROM k UNION ALL SELECT id + 0, g, x, s FROM o) q WHERE id = 5");
     reads(ROWS, 1, "SELECT x FROM (SELECT * FROM k WHERE length(s || s) > 0 AND s ~ '^[0-9]+$') q WHERE s::int = 6");
     reads(1, 1, "SELECT x FROM (SELECT * FROM k) q WHERE s::int = 6 AND id = 6");
+    reads(1, 1, "SELECT x FROM (SELECT * FROM k) q WHERE s LIKE '6%' AND id = 6");
+    assertThat(rows("SELECT x FROM (SELECT x, s, CASE WHEN x = 5 THEN '\\' ELSE s END AS p FROM k WHERE length(s || s) > 0 AND x <> 5) q WHERE s LIKE p")).hasSize(ROWS - 1);
     assertThat(rows("SELECT q.x FROM (SELECT k.* FROM k JOIN o ON o.id = k.id WHERE o.x <> 5) q WHERE s::int = 6")).hasSize(1);
     assertThat(rows("SELECT x FROM (SELECT x, s::int AS n FROM k WHERE length(s || s) > 0 AND s ~ '^[0-9]+$') q WHERE n = 6")).hasSize(1);
     reads(ROWS, 1, "SELECT x FROM (SELECT * FROM k WHERE id <> 5) q WHERE s::int = 6");
@@ -148,11 +150,21 @@ class InnerConditionsTest extends TestHelper {
     assertThat(rows("SELECT x FROM v WHERE g = 5 ORDER BY id DESC LIMIT 2 OFFSET 1").toString()).contains("1805", "1705").doesNotContain("1905", "1605");
   }
 
+  /** A subquery of the inner query still gives the keys of a lookup, and runs once. */
+  @Test
+  void aSubqueryOfTheQueryRunsOnce() {
+    reads(103, 3, "SELECT x FROM (SELECT * FROM k WHERE id IN (SELECT x FROM o WHERE x < 3)) q");
+    reads(103, 3, "SELECT x FROM (SELECT * FROM (SELECT * FROM k WHERE id IN (SELECT x FROM o WHERE x < 3)) p WHERE g >= 0) q WHERE x >= 0");
+    reads(103 + 100, 3, "SELECT q.x FROM (SELECT * FROM k WHERE id IN (SELECT x FROM o WHERE x < 3)) q JOIN o ON o.id = q.id WHERE q.x >= 0");
+  }
+
   /** A name after the query, and the name of a table around it, are not read by the condition or by the query. */
   @Test
   void namesKeepTheirMeaning() {
     reads(1, 1, "SELECT k.x FROM (SELECT o.id, o.x FROM k AS o) k WHERE k.id = 1999");
     reads(1, 1, "WITH a AS (SELECT * FROM o), o AS (SELECT 1 AS id) SELECT x FROM a WHERE id = 5");
+    assertThat(rows("SELECT x FROM ((WITH o AS (SELECT 7 AS id, 7 AS x) SELECT id, x FROM o) UNION ALL SELECT id, x FROM k) q WHERE id IN (SELECT x FROM o WHERE x = 5)"))
+        .hasSize(1);
     reads(ROWS, 1, "WITH k AS (SELECT * FROM k) SELECT (SELECT max(x) FROM k) FROM (SELECT 1 AS id) q WHERE id = 1");
     reads(2, 1, "SELECT p.x FROM (SELECT * FROM (SELECT * FROM k) WHERE x >= 0) AS p, (SELECT * FROM o) WHERE p.id = 5 AND unnamed_subquery_1.id = 5");
   }

@@ -3118,12 +3118,14 @@ public class SelectPlanner {
     final List<LaterKeys> asked = chosen.access() == TableSource.Access.ID ? List.of() : lookedUpLater(table, terms, compiler);
     if (asked.isEmpty() || !readsMany(chosen))
       return chosen;
-    final LaterLookup later = new LaterLookup(() -> lookupBySubqueries(table, chosen, terms, asked, compiler),
+    // the lookup runs when the table is read, and then the planner may be at another plan
+    final Map<Statement, Planned<Subquery>> subqueries = planned();
+    final LaterLookup later = new LaterLookup(() -> lookupBySubqueries(table, chosen, terms, asked, subqueries, compiler),
         ", OR FETCH FROM INDEX " + table.table().name() + " (" + asked.stream()
             .map(in -> AstPrinter.print(in.operand()) + (in.one() ? " = subquery" : " IN subquery"))
             .collect(Collectors.joining(", ")) + ") when the subquery gives few values");
     for (final LaterKeys in : asked)
-      planned().get(in.query()).what().onReset(later::forget);
+      subqueries.get(in.query()).what().onReset(later::forget);
     return chosen.withLater(later);
   }
 
@@ -3240,7 +3242,7 @@ public class SelectPlanner {
    * place of the subquery, as an array, and the path is chosen again: so the rules are those of a list that the statement writes.
    */
   private TableSource lookupBySubqueries(final TableSource table, final TableSource chosen, final List<Expression> terms,
-      final List<LaterKeys> asked, final ExpressionCompiler compiler) {
+      final List<LaterKeys> asked, final Map<Statement, Planned<Subquery>> subqueries, final ExpressionCompiler compiler) {
     final List<Expression> known = new ArrayList<>(terms);
     Parameters bound = parameters;
     TableSource best = chosen;
@@ -3248,7 +3250,7 @@ public class SelectPlanner {
       // the next subquery may cost more than the rows that are left
       if (!readsMany(best))
         break;
-      final List<Object> values = fewValues(best, in, compiler);
+      final List<Object> values = fewValues(best, in, subqueries.get(in.query()).what(), compiler);
       if (values == null)
         continue;
       bound = bound.and(values);
@@ -3262,8 +3264,7 @@ public class SelectPlanner {
   }
 
   /** The different values of a subquery but {@code NULL}, which is run here, {@code null} when they are too many to look them up or an error. */
-  private List<Object> fewValues(final TableSource instead, final LaterKeys in, final ExpressionCompiler compiler) {
-    final Subquery subquery = planned().get(in.query()).what();
+  private List<Object> fewValues(final TableSource instead, final LaterKeys in, final Subquery subquery, final ExpressionCompiler compiler) {
     final List<Object[]> rows = subquery.rows();
     final long scanned = instead.rows();
     // to look through more rows than the table has costs more than its scan

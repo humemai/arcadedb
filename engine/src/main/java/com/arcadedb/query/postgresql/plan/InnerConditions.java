@@ -103,8 +103,10 @@ final class InnerConditions {
       case Expression.UnaryOp op -> op.operator() == Expression.UnaryOperator.NOT || op.operator().isCollation() ? areSafe(expression)
           : !readsColumn(expression);
       case Expression.SpecialFunction call -> call.kind() == Expression.SpecialFunctionKind.COALESCE ? areSafe(expression) : !readsColumn(expression);
-      case Expression.Cast cast -> !readsColumn(expression);
-      case Expression.FunctionCall call -> !readsColumn(expression);
+      // a pattern that ends in its escape character is an error
+      case Expression.Like like -> isSafe(like.operand()) && !readsColumn(like.pattern()) && (like.escape() == null || !readsColumn(like.escape()));
+      case Expression.Cast cast -> !readsColumn(cast);
+      case Expression.FunctionCall call -> !readsColumn(call);
       default -> areSafe(expression);
     };
   }
@@ -132,7 +134,7 @@ final class InnerConditions {
     if (readsRelation(query))
       for (final Condition condition : conditions)
         // the names in a subquery would be looked up among those of the WITH
-        if ((condition.subqueries().isEmpty() || !(query instanceof WithStatement)) && condition.columns().values().stream().allMatch(
+        if ((condition.subqueries().isEmpty() || !hasWith(query)) && condition.columns().values().stream().allMatch(
             column -> takes(query, plan, column, plan.outputTypes().get(column), plan.columns().get(column).typeName())))
           moving.add(condition);
     if (moving.isEmpty())
@@ -157,6 +159,10 @@ final class InnerConditions {
       order.add(new SortItem(item.position(), column, item.direction(), item.nulls()));
     }
     return select.withFirst(order, first.limit());
+  }
+
+  private static boolean hasWith(final Statement query) {
+    return query instanceof WithStatement || query instanceof SetOperationStatement set && (hasWith(set.left()) || hasWith(set.right()));
   }
 
   /** Whether the query reads anything: the rows of {@code VALUES} are here already. */
