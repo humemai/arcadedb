@@ -333,6 +333,22 @@ class DeferrableForeignKeyTest extends TestHelper {
     assertThat(rows("SELECT id FROM c ORDER BY id")).containsExactly("[1]", "[6]");
   }
 
+  /** A constraint of the name that refers to another table takes the place of the first one, until it is taken back. */
+  @Test
+  void aConstraintThatIsReplacedAfterASavepointIsTheFirstOneAgain() throws InterruptedException {
+    run("CREATE TABLE p (id integer PRIMARY KEY)", "CREATE TABLE q (id integer PRIMARY KEY)",
+        "CREATE TABLE c (id integer PRIMARY KEY, a integer CONSTRAINT cfk REFERENCES p)", "INSERT INTO p VALUES (6)", "INSERT INTO q VALUES (6)");
+    database.begin();
+    run("DELETE FROM p WHERE id = 6", "SAVEPOINT s", "ALTER TABLE c DROP CONSTRAINT cfk",
+        "ALTER TABLE c ADD CONSTRAINT cfk FOREIGN KEY (a) REFERENCES q", "DELETE FROM q WHERE id = 6", "ROLLBACK TO s");
+    final Thread other = new Thread(() -> run("INSERT INTO c VALUES (1, 6)"));
+    other.start();
+    other.join();
+    assertThat(failure(database::commit)).contains("cfk");
+    assertThat(rows("SELECT id FROM c")).containsExactly("[1]");
+    assertThat(rows("SELECT id FROM p")).containsExactly("[6]");
+  }
+
   @Test
   void aRefusedSetConstraintsKeepsTheCheckAndTheMode() {
     run("CREATE TABLE p (id integer PRIMARY KEY)",

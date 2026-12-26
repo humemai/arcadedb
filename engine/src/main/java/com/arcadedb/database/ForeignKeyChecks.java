@@ -23,6 +23,7 @@ import com.arcadedb.exception.ForeignKeyException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexInternal;
+import com.arcadedb.index.StaleIndexException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.schema.ForeignKey;
 import com.arcadedb.schema.ForeignKeys;
@@ -63,9 +64,13 @@ final class ForeignKeyChecks {
 
   /**
    * @param value the key, in the types of the index that changed
-   * @param left  what is left to look at, which the notes of one id share
    */
-  private record Note(ForeignKeys.Resolved key, boolean referencedSide, Object[] value, Left left) {
+  private record Note(boolean referencedSide, Object[] value, Left left) {
+    /** The key as it was when it was noted last, or as the commit found it, see {@link #resolveAgain()}. */
+    ForeignKeys.Resolved key() {
+      return left.key;
+    }
+
     /** For the referenced side, the records that lost the key, else the last record that took it. */
     Set<RID> records() {
       return left.records;
@@ -77,7 +82,9 @@ final class ForeignKeyChecks {
     }
   }
 
+  /** What is left to look at. */
   private static final class Left {
+    private       ForeignKeys.Resolved key;
     private final Set<RID> records = new LinkedHashSet<>(1);
     /** how often the key was noted, but for what was taken back */
     private       int      times;
@@ -86,7 +93,7 @@ final class ForeignKeyChecks {
   }
 
   /** What was left before a change, to go back to. */
-  private record Step(Left left, List<RID> records, int times) {
+  private record Step(Left left, ForeignKeys.Resolved key, List<RID> records, int times) {
   }
 
   /** The records that the changes of this transaction add to a key of an index, and take from it. */
@@ -120,13 +127,13 @@ final class ForeignKeyChecks {
         return;
     final Id id = new Id(key.type(), key.key().name(), referencedSide, new TransactionIndexContext.ComparableKey(value));
     Note note = all.get(id);
-    if (note == null || note.key() != key) {
-      // The schema changed since the note was made: ALTER CONSTRAINT, or an index of the key that was made again. Not equals(), which
-      // asks the indexes, and those of a table that a rollback to a savepoint took back do not answer any more
-      note = new Note(key, referencedSide, value.clone(), note == null ? new Left() : note.left());
+    if (note == null) {
+      note = new Note(referencedSide, value.clone(), new Left());
       all.put(id, note);
     }
     step(note.left());
+    // another one after a change of the schema: ALTER CONSTRAINT, or an index of the key that was made again
+    note.left().key = key;
     note.left().times++;
     if (!referencedSide)
       note.records().clear();
@@ -152,7 +159,7 @@ final class ForeignKeyChecks {
     if (!keepsSteps || left.lastStep >= marked)
       return;
     left.lastStep = steps.size();
-    steps.add(new Step(left, List.copyOf(left.records), left.times));
+    steps.add(new Step(left, left.key, List.copyOf(left.records), left.times));
   }
 
   /** No mark is gone back to any more: a transaction of many statements does not keep the steps of each. */
@@ -168,6 +175,7 @@ final class ForeignKeyChecks {
     // records that lost a key in what is taken back did not lose it, and their ids can be given to other records
     while (steps.size() > (mark == null ? 0 : mark.steps())) {
       final Step last = steps.removeLast();
+      last.left().key = last.key();
       last.left().records.clear();
       last.left().records.addAll(last.records());
       last.left().times = last.times();
@@ -186,6 +194,22 @@ final class ForeignKeyChecks {
         entries.remove();
     }
     return notes;
+  }
+
+  /**
+   * Gives every note the indexes that its key has now. Another session can drop an index of a key and create it again while this
+   * transaction is open, which {@code REBUILD INDEX} does on a replicated database. Only for the commit, which has queued what this
+   * transaction wrote for the new index by then: before it, the new index does not find the records of this transaction.
+   */
+  void resolveAgain() {
+    final ForeignKeys keys = database.getSchema().getEmbedded().getForeignKeys();
+    for (final Note note : all.values())
+      if (!note.isTakenBack() && (note.key().referringIndex().isDropped() || note.key().referencedIndex().isDropped())) {
+        final ForeignKeys.Resolved now = keys.find(note.key().type(), note.key().key().name());
+        if (now == null)
+          throw conflict(note);
+        note.left().key = now;
+      }
   }
 
   /** Whether a check of the key, or of the table of the name, is still to come. */
@@ -242,7 +266,8 @@ final class ForeignKeyChecks {
     } catch (final RuntimeException e) {
       // a caller that goes on is refused again at its commit, unless what it wrote was taken back
       pending.putAll(checking);
-      throw e;
+      // another session dropped an index of the key: the transaction can run again
+      throw e instanceof StaleIndexException stale ? stale.asWriteConflict() : e;
     }
   }
 
@@ -406,7 +431,7 @@ final class ForeignKeyChecks {
   }
 
   private static ConcurrentModificationException conflict(final Note note) {
-    return new ConcurrentModificationException("A concurrent transaction changed a record that the foreign key '"
+    return new ConcurrentModificationException("A concurrent transaction changed a record or an index that the foreign key '"
         + note.key().key().name() + "' of type '" + note.key().type() + "' depends on. Please retry the operation");
   }
 

@@ -5826,6 +5826,7 @@ public class TransactionContext implements Transaction {
           // the second check is only safe where the commits are ordered
           throw new TransactionException("A commit that starts on a replica cannot write what a foreign key has to check:"
               + " run the transaction on the leader");
+        foreignKeys.resolveAgain();
         // what SET CONSTRAINTS and the declarations put off is due now
         foreignKeys.checkPostponed(key -> false);
         referencedFiles = foreignKeys.referencedFiles();

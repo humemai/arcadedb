@@ -146,6 +146,14 @@ public final class ForeignKeys {
     return found == null ? List.of() : found;
   }
 
+  /** The key of a name that the type declares, with the indexes it has now, or null: it is gone, or an index of it is. */
+  public Resolved find(final String type, final String name) {
+    for (final Resolved each : keys)
+      if (each.type().equals(type) && each.key().name().equals(name))
+        return each;
+    return null;
+  }
+
   /** Refuses a write of a record of a type that a key which cannot be checked refers from or to. */
   public void checkWritable(final Record record) {
     if (broken.isEmpty() || !(record instanceof Document document))

@@ -26,6 +26,9 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.ForeignKey;
 import com.sun.management.ThreadMXBean;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.lang.management.ManagementFactory;
 import java.util.ArrayList;
@@ -78,7 +81,11 @@ class ForeignKeyEngineTest extends TestHelper {
   }
 
   private void refused(final String language, final String statement) {
-    assertThatThrownBy(() -> write(language, statement)).hasStackTraceContaining("violates foreign key constraint");
+    refused(language, statement, "violates foreign key constraint");
+  }
+
+  private void refused(final String language, final String statement, final String message) {
+    assertThatThrownBy(() -> write(language, statement)).hasStackTraceContaining(message);
   }
 
   @Test
@@ -242,6 +249,68 @@ class ForeignKeyEngineTest extends TestHelper {
     } finally {
       if (database.isTransactionActive())
         database.rollback();
+      other.shutdownNow();
+    }
+  }
+
+  /** Another session drops an index of the key and creates it again while a transaction that has to check the key is open. */
+  @ParameterizedTest
+  @CsvSource({ "parent, id, UNIQUE, false", "parent, id, UNIQUE, true", "child, pid, NOTUNIQUE, false", "child, pid, NOTUNIQUE, true" })
+  void anIndexOfAKeyIsMadeAgainWhileATransactionIsOpen(final String type, final String column, final String kind, final boolean checked)
+      throws Exception {
+    schema(ForeignKey.Action.NO_ACTION, ForeignKey.Action.NO_ACTION);
+    final List<String> again = List.of("DROP INDEX `" + type + "[" + column + "]`", "CREATE INDEX ON " + type + " (" + column + ") " + kind);
+
+    // a good commit is one all the same
+    openWhile("INSERT INTO child SET id = 20, pid = 2", checked, again);
+    database.commit();
+    assertThat(count("child WHERE pid = 2")).isEqualTo(1);
+    write("sql", "DELETE FROM child WHERE id = 20");
+    openWhile("DELETE FROM parent WHERE id = 2", checked, again);
+    database.commit();
+    assertThat(count("parent WHERE id = 2")).isZero();
+
+    // and one that would leave a record referring to nothing is refused. The rows of this transaction are queued again
+    // for an index of their own table, and their check with them; a check that ran already is otherwise made again under the locks
+    final Class<?> ofChild = checked && type.equals("parent") ? ConcurrentModificationException.class : ForeignKeyException.class;
+    final Class<?> ofParent = checked && type.equals("child") ? ConcurrentModificationException.class : ForeignKeyException.class;
+    write("sql", "INSERT INTO parent SET id = 2");
+    openWhile("INSERT INTO child SET id = 20, pid = 2", checked, List.of(again.get(0), again.get(1), "DELETE FROM parent WHERE id = 2"));
+    assertThatThrownBy(() -> database.commit()).isInstanceOf(ofChild);
+    assertThat(count("child WHERE pid = 2")).isZero();
+    write("sql", "INSERT INTO parent SET id = 3");
+    openWhile("DELETE FROM parent WHERE id = 3", checked, List.of(again.get(0), again.get(1), "INSERT INTO child SET id = 21, pid = 3"));
+    assertThatThrownBy(() -> database.commit()).isInstanceOf(ofParent);
+    assertThat(count("parent WHERE id = 3")).isEqualTo(1);
+  }
+
+  /** The key cannot be checked without the index: a conflict, so the transaction runs again and is told what is missing. */
+  @ParameterizedTest
+  @ValueSource(strings = { "parent[id]", "child[pid]" })
+  void anIndexOfAKeyIsDroppedWhileATransactionIsOpen(final String index) throws Exception {
+    schema(ForeignKey.Action.NO_ACTION, ForeignKey.Action.NO_ACTION);
+    openWhile("INSERT INTO child SET id = 20, pid = 2", true, List.of("DROP INDEX `" + index + "`"));
+    assertThatThrownBy(() -> database.commit()).isInstanceOf(ConcurrentModificationException.class);
+    assertThat(count("child")).isEqualTo(1);
+    refused("sql", "INSERT INTO child SET id = 20, pid = 2", "cannot be checked");
+  }
+
+  /** Begins a transaction with {@code statement}, and lets another session run {@code others} before it goes on. */
+  private void openWhile(final String statement, final boolean checked, final List<String> others) throws Exception {
+    database.begin();
+    database.command("sql", statement).close();
+    if (checked)
+      checkNow();
+    final ExecutorService other = Executors.newSingleThreadExecutor();
+    try {
+      for (final String each : others)
+        other.submit(() -> {
+          if (each.contains("INDEX"))
+            database.command("sql", each).close();
+          else
+            write("sql", each);
+        }).get(60, TimeUnit.SECONDS);
+    } finally {
       other.shutdownNow();
     }
   }
