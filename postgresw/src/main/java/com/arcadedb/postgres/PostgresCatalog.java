@@ -37,6 +37,7 @@ import com.arcadedb.query.postgresql.PostgreSQLUndefinedDatabaseException;
 import com.arcadedb.query.postgresql.catalog.ArrayTypeNames;
 import com.arcadedb.query.postgresql.catalog.Comments;
 import com.arcadedb.query.postgresql.catalog.EnumTypes;
+import com.arcadedb.query.postgresql.catalog.Sequences;
 import com.arcadedb.query.postgresql.catalog.Views;
 import com.arcadedb.query.postgresql.catalog.RelationSizes;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
@@ -3002,21 +3003,21 @@ public class PostgresCatalog {
               final Property property = type.getPropertyIfExists(column.name());
               String name = sequenceOf(column.defaultValue());
               final boolean identity = name == null && property != null
-                  && com.arcadedb.query.postgresql.catalog.Sequences.keyOf(property.getDefaultValueDefinition()) != null;
+                  && Sequences.keyOf(property.getDefaultValueDefinition()) != null;
               if (identity)
-                name = com.arcadedb.query.postgresql.catalog.Sequences.identityName(property, type.getName(), column.name());
+                name = Sequences.identityName(property, type.getName(), column.name());
               if (name != null)
                 list.add(new Sequence(name, sequenceOidOf(name), oidOf(type.getName()), attnum, identity));
               if (property != null)
-                owners.put(property.getCustomValue(com.arcadedb.query.postgresql.catalog.Sequences.OWNED_KEY),
+                owners.put(property.getCustomValue(Sequences.OWNED_KEY),
                     new int[] { oidOf(type.getName()), attnum });
             }
           }
         // the sequences that CREATE SEQUENCE made (fork issue #477): in the schema, owned by no column unless
         // OWNED BY names one
         if (relational)
-          for (final com.arcadedb.query.postgresql.catalog.Sequences.Named named
-              : com.arcadedb.query.postgresql.catalog.Sequences.named(database())) {
+          for (final Sequences.Named named
+              : Sequences.named(database())) {
             final int[] owner = owners.getOrDefault(named.key(), new int[2]);
             list.add(new Sequence(named.name(), sequenceOidOf(named.name()), owner[0], owner[1], false));
           }
@@ -4282,8 +4283,8 @@ public class PostgresCatalog {
   private static List<Map<String, Object>> sequenceRows(final Context context) {
     final List<Map<String, Object>> rows = new ArrayList<>();
     if (context.relational)
-      for (final com.arcadedb.query.postgresql.catalog.Sequences.Named named
-          : com.arcadedb.query.postgresql.catalog.Sequences.named(context.database()))
+      for (final Sequences.Named named
+          : Sequences.named(context.database()))
         rows.add(completeMap("pg_sequence", "seqrelid", sequenceOidOf(named.name()), "seqtypid",
             "smallint".equals(named.type()) ? 21 : "integer".equals(named.type()) ? 23 : 20, "seqstart", named.start(),
             "seqincrement", named.increment(), "seqmax", named.maximum(), "seqmin", named.minimum(), "seqcache", 1L,
@@ -5863,16 +5864,6 @@ public class PostgresCatalog {
       };
     }
 
-    /**
-     * {@code regtype}: the same two directions as {@link #regClass}, over the types this protocol can
-     * produce. {@code atttypid::regtype} is how a client prints a column's type; {@code 'int4'::regtype} is
-     * how it names one to filter by.
-     * <p>
-     * A statement of the {@code postgresql} language reads the name of a row type as PostgreSQL does (fork issue #867): the schema
-     * of the tables and quotes leave out the SQL spellings of the built-in types, and a name without the schema finds no row type
-     * that the {@code search_path} leaves out, which the cast ({@code required}) refuses with {@code 42704}. A connection of another
-     * language is refused nothing.
-     */
     /** {@code regnamespace}: the OID of the schema of a name, and the name of an OID, as {@link #regClass} reads either. */
     private static Object regNamespace(final List<Object> arguments, final Context context) {
       if (arguments.size() != 1)
@@ -5908,6 +5899,16 @@ public class PostgresCatalog {
       throw new PostgreSQLEvaluationException("3F000", "schema \"" + name + "\" does not exist");
     }
 
+    /**
+     * {@code regtype}: the same two directions as {@link #regClass}, over the types this protocol can
+     * produce. {@code atttypid::regtype} is how a client prints a column's type; {@code 'int4'::regtype} is
+     * how it names one to filter by.
+     * <p>
+     * A statement of the {@code postgresql} language reads the name of a row type as PostgreSQL does (fork issue #867): the schema
+     * of the tables and quotes leave out the SQL spellings of the built-in types, and a name without the schema finds no row type
+     * that the {@code search_path} leaves out, which the cast ({@code required}) refuses with {@code 42704}. A connection of another
+     * language is refused nothing.
+     */
     private static Object regType(final List<Object> arguments, final Context context, final boolean required) {
       if (arguments.size() != 1)
         return PostgresCatalogExpression.UNKNOWN;

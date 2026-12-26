@@ -201,6 +201,9 @@ final class ObjectNumbers {
       if (type.array() != 0)
         found.put(shown + "[]", (long) type.array());
     });
+    // the two pseudo-types that pg_typeof answers
+    found.put("unknown", 705L);
+    found.put("record", 2249L);
     if (catalog != null && catalog.database() != null) {
       // as the cast of a text prints them: a row type with its schema when the search_path leaves that out, an enum type without
       for (final EnumTypes enumType : EnumTypes.all(catalog.database()))

@@ -173,6 +173,23 @@ class ObjectIdentifierTypeTest extends TestHelper {
     assertThat(row("SELECT to_regclass('person_id_again') = 'person'::regclass")).isEqualTo("false");
   }
 
+  /** An {@code oid} beside a name that has one, the pseudo-types, lists of parameters, and the index of a key. */
+  @Test
+  void theEdgesOfTheTypes() {
+    assertThat(rows("WITH a(r) AS (SELECT 'person'::regclass), b(o) AS (SELECT 'person'::regclass::oid)"
+        + " SELECT r FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.o = a.r)")).containsExactly("person");
+    assertThat(row("SELECT pg_typeof('a') = 'text'::regtype, pg_typeof(NULL) = 705")).isEqualTo("false|true");
+    run("CREATE TYPE \"Role\" AS ENUM ('a')");
+    assertThat(row("SELECT pg_typeof('a'::\"Role\") = '\"Role\"'::regtype, pg_typeof('a'::\"Role\")"))
+        .isEqualTo("true|\"Role\"");
+    assertThat(Answers.rows(database, "SELECT 'person'::regclass IN ($1, $2)", "person", "v")).containsExactly("true");
+    assertRefused("-(1::oid)", "42883", "operator does not exist");
+    assertRefused("1::oid & 1", "42883", "operator does not exist");
+    run("CREATE TABLE two (a int, b int, PRIMARY KEY (b, a))");
+    run("INSERT INTO two VALUES (1, 2)");
+    assertThat(value("pg_relation_size('two_pkey') > 0")).isEqualTo("true");
+  }
+
   private String value(final String expression) {
     return row("SELECT " + expression);
   }

@@ -839,6 +839,8 @@ public final class ExpressionCompiler {
     }
     case MINUS: {
       final PgType type = operand.type();
+      if ("oid".equals(objectKind(operand)))
+        throw new PostgreSQLEvaluationException("42883", "operator does not exist: - oid");
       if (type == PgType.INTERVAL)
         return intervalNode(operand, new Evaluable.Constant(PgType.INTERVAL, PgInterval.ZERO),
             (value, unused) -> ((PgInterval) value).opposite());
@@ -980,8 +982,13 @@ public final class ExpressionCompiler {
     case BIT_OR:
     case BIT_XOR:
     case SHIFT_LEFT:
-    case SHIFT_RIGHT:
-      return bitwise(operator, compile(e.left()), compile(e.right()));
+    case SHIFT_RIGHT: {
+      final Evaluable first = compile(e.left());
+      final Evaluable second = compile(e.right());
+      if ("oid".equals(objectKind(first)) || "oid".equals(objectKind(second)))
+        throw noObjectOperator(operator.symbol(), first, second);
+      return bitwise(operator, first, second);
+    }
     case ADD:
     case SUBTRACT:
     case MULTIPLY:
@@ -2621,7 +2628,7 @@ public final class ExpressionCompiler {
     final String kind = objectKind(operand);
     final boolean typed = kind != null && !"oid".equals(kind) && e.values().stream().filter(value -> !(value instanceof Expression.ColumnRef)).count() > 1;
     for (final Expression listed : e.values()) {
-      final Expression value = typed && listed instanceof Expression.StringLiteral
+      final Expression value = typed && (listed instanceof Expression.StringLiteral || listed instanceof Expression.ParameterRef)
           ? new Expression.Cast(listed.position(), listed, new TypeName(listed.position(), List.of(kind), List.of(), null, 0))
           : listed;
       final Evaluable item = compile(value);
@@ -3605,7 +3612,8 @@ public final class ExpressionCompiler {
   public static boolean sameHashDomain(final Evaluable left, final Evaluable right) {
     final String a = objectKind(left);
     final String b = objectKind(right);
-    return a == null && b == null || Objects.equals(a, b) || "oid".equals(a) || "oid".equals(b);
+    // an oid is held as a number, as an integer is
+    return Objects.equals(a, b) || a == null && "oid".equals(b) || b == null && "oid".equals(a);
   }
 
   /**
@@ -4420,7 +4428,8 @@ public final class ExpressionCompiler {
       final PgType given = args[0].type();
       final String typeName;
       if (given == PgType.ENUM)
-        typeName = args[0].typeName();
+        // quoted where it has to be, as regtype prints it
+        typeName = Format.quoteIdent(args[0].typeName());
       else if (given == PgType.ARRAY) {
         final String element = args[0].typeName();
         final PgType elementType = element.startsWith("_") ? PgType.byName(List.of(element.substring(1))) : null;
