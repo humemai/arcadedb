@@ -201,18 +201,20 @@ sql_expect "CREATE PROPERTY" 'location' "CREATE PROPERTY SmokePlace.location STR
 sql_expect "GEOSPATIAL index" 'SmokePlace' "CREATE INDEX ON SmokePlace (location) GEOSPATIAL"
 sql_expect "GEOSPATIAL insert" 'Rome' "INSERT INTO SmokePlace SET name = 'Rome', location = 'POINT (12.4964 41.9028)'"
 sql_expect "GEOSPATIAL query" 'Rome' "SELECT name FROM SmokePlace WHERE geo.within(location, geo.geomFromText('POLYGON ((12 41, 13 41, 13 42, 12 42, 12 41))')) = true"
-# The distances of a native image are C, linked into it by VectorKernelsFeature. 40 dimensions are one full step of its loop and a rest, and
-# the vectors differ in the rest alone, so an answer in the right order comes from both.
+# The distances of a native image are C, linked into it by VectorKernelsFeature. 40 dimensions are one full step of its loop and a rest of 8.
+# In the first query the first two numbers speak for "left" and the last two, less loudly, for "right"; in the second it is the other way
+# round. So neither part can be missing.
 echo "[exercise] vector search"
-ones() { printf '1,%.0s' $(seq 1 38); }
+ones="$(printf '1,%.0s' $(seq 1 36))"
 for similarity in COSINE EUCLIDEAN DOT_PRODUCT; do
   type="SmokeVec_$similarity"
   sql_expect "CREATE TYPE" "$type" "CREATE DOCUMENT TYPE $type"
   sql_expect "CREATE PROPERTY" 'v' "CREATE PROPERTY $type.v ARRAY_OF_FLOATS"
   sql_expect "vector index" "$type" "CREATE INDEX ON $type (v) LSM_VECTOR METADATA {dimensions: 40, similarity: '$similarity'}"
-  sql_expect "vector insert" 'left' "INSERT INTO $type SET name = 'left', v = [$(ones)5,0]"
-  sql_expect "vector insert" 'right' "INSERT INTO $type SET name = 'right', v = [$(ones)0,5]"
-  sql_expect "$similarity search" 'right' "SELECT name FROM (SELECT expand(vector.neighbors('$type[v]', [$(ones)0,4], 1)))"
+  sql_expect "vector insert" 'left' "INSERT INTO $type SET name = 'left', v = [5,0,${ones}0,5]"
+  sql_expect "vector insert" 'right' "INSERT INTO $type SET name = 'right', v = [0,5,${ones}5,0]"
+  sql_expect "$similarity search" 'left' "SELECT name FROM (SELECT expand(vector.neighbors('$type[v]', [4,0,${ones}1,0], 1)))"
+  sql_expect "$similarity search" 'right' "SELECT name FROM (SELECT expand(vector.neighbors('$type[v]', [1,0,${ones}4,0], 1)))"
 done
 
 echo "[exercise] Cypher round-trip"

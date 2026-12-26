@@ -81,13 +81,18 @@ public final class VectorKernelsFeature implements Feature {
     final List<String> options = new ArrayList<>();
     if (windows) {
       // /Zl: the object names no C runtime of its own, the linker takes the one of the image
-      options.addAll(List.of("/nologo", "/c", "/O2", "/fp:contract", "/Zl", "/Fo" + object));
-      if ("x86-64-v3".equals(march))
-        options.add("/arch:AVX2");
+      options.addAll(List.of("/nologo", "/c", "/O2", "/fp:fast", "/Zl", "/Fo" + object));
+      switch (march == null ? "" : march) {
+      case "x86-64-v3", "haswell", "skylake" -> options.add("/arch:AVX2");
+      case "x86-64-v4", "skylake-avx512" -> options.add("/arch:AVX512");
+      default -> {
+        // what every x86-64 CPU has
+      }
+      }
     } else {
       options.addAll(List.of("-c", "-std=c99", "-O3", "-ffp-contract=fast", "-fPIC", "-o", object.toString()));
-      // "compatibility" is native-image's own name for what the compiler targets without a -march
-      if (march != null && !NativeImageOptions.MICRO_ARCHITECTURE_COMPATIBILITY.equals(march))
+      // two names of native-image for what the compiler targets without a -march; it knows all the others by the same name
+      if (march != null && !NativeImageOptions.MICRO_ARCHITECTURE_COMPATIBILITY.equals(march) && !"x86-64-v1".equals(march))
         options.add("-march=" + march);
     }
 
