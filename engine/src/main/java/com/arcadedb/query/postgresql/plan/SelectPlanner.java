@@ -2923,38 +2923,73 @@ public class SelectPlanner {
   private TableSource chooseAccessPath(final TableSource table, final List<Expression> terms, final ExpressionCompiler compiler,
       final boolean joined) {
     final TableSource chosen = pathOfConstants(table, terms, compiler, joined, true);
-    final List<Expression.InSubquery> asked = chosen.access() == TableSource.Access.ID ? List.of() : lookedUpLater(table, terms, compiler);
+    final List<LaterKeys> asked = chosen.access() == TableSource.Access.ID ? List.of() : lookedUpLater(table, terms, compiler);
     if (asked.isEmpty() || !readsMany(chosen))
       return chosen;
     final LaterLookup later = new LaterLookup(() -> lookupBySubqueries(table, chosen, terms, asked, compiler),
-        ", OR FETCH FROM INDEX " + table.table().name() + " (" + asked.stream().map(in -> AstPrinter.print(in.operand()) + " IN subquery")
+        ", OR FETCH FROM INDEX " + table.table().name() + " (" + asked.stream()
+            .map(in -> AstPrinter.print(in.operand()) + (in.one() ? " = subquery" : " IN subquery"))
             .collect(Collectors.joining(", ")) + ") when the subquery gives few values");
-    for (final Expression.InSubquery in : asked)
+    for (final LaterKeys in : asked)
       planned.get(in.query()).what().onReset(later::forget);
     return chosen.withLater(later);
   }
 
   /**
-   * The terms {@code column IN (SELECT ...)} whose values an index can look up once they are known (fork issue #856). The subquery reads
-   * nothing of the query around it, and it does not matter whether it runs before a row asks for it.
+   * A term that compares a column with the values of a subquery: {@code column IN (SELECT ...)}, {@code column = (SELECT ...)}, or
+   * {@code column = ANY (ARRAY(SELECT ...))}.
+   *
+   * @param array the array of the values, with its casts, {@code null} for the other two
+   * @param one   whether the subquery has one value, and more rows are an error
    */
-  private List<Expression.InSubquery> lookedUpLater(final TableSource table, final List<Expression> terms, final ExpressionCompiler compiler) {
-    if (parameters.isDescribing() || terms.stream().noneMatch(Expression.InSubquery.class::isInstance))
+  private record LaterKeys(Expression term, Expression operand, Statement query, Expression array, boolean one) {
+  }
+
+  /** The term as {@link LaterKeys}, {@code null} when it is none. */
+  private static LaterKeys laterKeys(final Expression term) {
+    return switch (term) {
+      case Expression.InSubquery in when !in.negated() && in.comparison() == null -> new LaterKeys(in, in.operand(), in.query(), null, false);
+      case Expression.BinaryOp op when op.operator() == Expression.BinaryOperator.EQUAL ->
+          op.right() instanceof Expression.ScalarSubquery value && !value.array() ? new LaterKeys(op, op.left(), value.query(), null, true)
+              : op.left() instanceof Expression.ScalarSubquery value && !value.array() ? new LaterKeys(op, op.right(), value.query(), null, true)
+              : null;
+      case Expression.Quantified any when !any.all() && any.operator() == Expression.BinaryOperator.EQUAL -> {
+        final Expression array = any.array() instanceof Expression.Cast cast ? cast.operand() : any.array();
+        yield array instanceof Expression.ScalarSubquery values && values.array()
+            ? new LaterKeys(any, any.operand(), values.query(), any.array(), false) : null;
+      }
+      default -> null;
+    };
+  }
+
+  /** Whether an array compares as the values of its subquery do: it has their type, or a cast to a wider type of integers, which never fails. */
+  private static boolean holds(final Evaluable array, final PgType values) {
+    final PgType element = ValueInput.elementType(array.typeName());
+    // a cast to character varying(n) cuts a text
+    return element != null && (element.isInteger() && values.isInteger() ? values.compareTo(element) <= 0 : element == PgType.TEXT && values == PgType.TEXT);
+  }
+
+  /**
+   * The terms whose values an index can look up once the subquery has run (fork issues #856 and #947). It reads nothing of the query
+   * around it, and it does not matter whether it runs before a row asks for it.
+   */
+  private List<LaterKeys> lookedUpLater(final TableSource table, final List<Expression> terms, final ExpressionCompiler compiler) {
+    if (parameters.isDescribing() || terms.stream().noneMatch(ReadTwice::hasSubquery))
       return List.of();
     final List<TableSource.IndexedProperties> indexes = table.indexedProperties();
     final Set<String> indexed = new HashSet<>();
     for (final TableSource.IndexedProperties index : indexes)
       indexed.addAll(index.properties());
-    final List<Expression.InSubquery> asked = new ArrayList<>();
+    final List<LaterKeys> asked = new ArrayList<>();
     // the columns that a term leaves some values to: an index is read by its first ones
     final Set<String> compared = new HashSet<>();
     final Map<Expression, String> propertyOf = new IdentityHashMap<>();
     for (final Expression term : terms) {
-      final List<Expression> sides = switch (term) {
+      final LaterKeys later = laterKeys(term);
+      final List<Expression> sides = later != null ? List.of(later.operand()) : switch (term) {
         case Expression.BinaryOp op when op.operator() == Expression.BinaryOperator.EQUAL -> List.of(op.left(), op.right());
         case Expression.InList in when !in.negated() -> List.of(in.operand());
         case Expression.Quantified in when !in.all() && in.operator() == Expression.BinaryOperator.EQUAL -> List.of(in.operand());
-        case Expression.InSubquery in when !in.negated() && in.comparison() == null -> List.of(in.operand());
         default -> List.of();
       };
       for (final Expression side : sides) {
@@ -2962,20 +2997,21 @@ public class SelectPlanner {
         if (slot == null)
           continue;
         final String property = table.table().columns().get(slot.index()).property();
-        if (term instanceof Expression.InSubquery in) {
-          final Planned<Subquery> known = planned.get(in.query());
+        if (later != null) {
+          final Planned<Subquery> known = planned.get(later.query());
           // not one that a recursive query runs again in each round
           final Subquery subquery = known == null || !known.read().isEmpty() ? null : known.what();
-          if (subquery == null || !hasKeysOf(slot.type(), subquery.types().get(0)) || dependsOnItsTime(in.query()))
+          if (subquery == null || !hasKeysOf(slot.type(), subquery.types().get(0)) || dependsOnItsTime(later.query())
+              || later.array() != null && !holds(compiler.compile(later.array()), subquery.types().get(0)))
             continue;
-          asked.add(in);
-          propertyOf.put(in, property);
+          asked.add(later);
+          propertyOf.put(term, property);
         }
         compared.add(property);
       }
     }
     asked.removeIf(in -> indexes.stream().noneMatch(index -> {
-      final int at = index.properties().indexOf(propertyOf.get(in));
+      final int at = index.properties().indexOf(propertyOf.get(in.term()));
       return at >= 0 && compared.containsAll(index.properties().subList(0, at));
     }));
     return asked;
@@ -3011,11 +3047,11 @@ public class SelectPlanner {
    * place of the subquery, as an array, and the path is chosen again: so the rules are those of a list that the statement writes.
    */
   private TableSource lookupBySubqueries(final TableSource table, final TableSource chosen, final List<Expression> terms,
-      final List<Expression.InSubquery> asked, final ExpressionCompiler compiler) {
+      final List<LaterKeys> asked, final ExpressionCompiler compiler) {
     final List<Expression> known = new ArrayList<>(terms);
     Parameters bound = parameters;
     TableSource best = chosen;
-    for (final Expression.InSubquery in : asked) {
+    for (final LaterKeys in : asked) {
       // the next subquery may cost more than the rows that are left
       if (!readsMany(best))
         break;
@@ -3023,21 +3059,22 @@ public class SelectPlanner {
       if (values == null)
         continue;
       bound = bound.and(values);
-      final Expression among = new Expression.Quantified(in.position(), Expression.BinaryOperator.EQUAL, in.operand(),
-          new Expression.ParameterRef(in.position(), bound.size()), false);
-      known.replaceAll(term -> term == in ? among : term);
+      final SourcePosition at = in.term().position();
+      final Expression among = new Expression.Quantified(at, Expression.BinaryOperator.EQUAL, in.operand(), new Expression.ParameterRef(at, bound.size()),
+          false);
+      known.replaceAll(term -> term == in.term() ? among : term);
       best = pathOfConstants(table, known, compiler.with(bound), false, false);
     }
     return best == chosen || best.access() == TableSource.Access.SCAN ? null : best;
   }
 
-  /** The different values of a subquery but {@code NULL}, which is run here, {@code null} when they are too many to look them up. */
-  private List<Object> fewValues(final TableSource instead, final Expression.InSubquery in, final ExpressionCompiler compiler) {
+  /** The different values of a subquery but {@code NULL}, which is run here, {@code null} when they are too many to look them up or an error. */
+  private List<Object> fewValues(final TableSource instead, final LaterKeys in, final ExpressionCompiler compiler) {
     final Subquery subquery = planned.get(in.query()).what();
     final List<Object[]> rows = subquery.rows();
     final long scanned = instead.rows();
     // to look through more rows than the table has costs more than its scan
-    if (rows.size() > scanned)
+    if (rows.size() > scanned || in.one() && rows.size() > 1)
       return null;
     final long most = tooManyKeys(instead, scanned);
     final Set<Object> values = new HashSet<>();
