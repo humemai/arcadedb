@@ -38,10 +38,12 @@ import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.parser.Identifier;
+import com.arcadedb.schema.CheckConstraints;
 import com.arcadedb.schema.ContinuousAggregateRefresher;
 import com.arcadedb.schema.LocalTimeSeriesType;
 import com.arcadedb.schema.Type;
 import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.security.SecurityHelper;
 
 import java.io.IOException;
 import java.time.Instant;
@@ -164,6 +166,10 @@ public class SaveElementStep extends AbstractExecutionStep {
               cachedTypeName = docType.getName();
               cachedUniqueIndexes = docType.getMaintainedIndexes(true).stream().filter(TypeIndex::isUniqueIfPresent).toList();
             }
+            // a new record is asked about as it is going to be saved: a key, or what the condition of a partial index reads, can
+            // come from a default or be a generated column
+            if (modifiableDoc.getIdentity() == null && !cachedUniqueIndexes.isEmpty())
+              completeForTheProbe(context, modifiableDoc);
             final DuplicateKeyConflict conflict = findDuplicateKeyConflict(modifiableDoc, cachedUniqueIndexes);
             if (conflict != null)
               return skippedResult(modifiableDoc, conflict);
@@ -176,6 +182,19 @@ public class SaveElementStep extends AbstractExecutionStep {
         return result;
       }
     };
+  }
+
+  /**
+   * Gives a new record its defaults and generated values ahead of the save, which then finds them there: no default is evaluated
+   * twice. The grant to create is asked first, as the save asks it before it evaluates anything (issue #9305).
+   */
+  private static void completeForTheProbe(final CommandContext context, final MutableDocument doc) {
+    final DatabaseInternal database = (DatabaseInternal) context.getDatabase();
+    SecurityHelper.checkAccessOnType(database, doc.getType(), SecurityDatabaseUser.ACCESS.CREATE_RECORD);
+    doc.getType().applyDefaultValues(doc);
+    final CheckConstraints checks = database.getSchema().getEmbedded().getCheckConstraints();
+    if (!checks.hasNoGeneratedColumn())
+      checks.generate(doc);
   }
 
   /**

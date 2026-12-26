@@ -265,6 +265,29 @@ public class InsertOnDuplicateKeySkipTest extends TestHelper {
   }
 
   @Test
+  void skipsARecordWhoseKeyComesFromADefault() {
+    database.getSchema().createDocumentType("Coupon").createProperty("code", Type.STRING).setDefaultValue("'none'");
+    database.command("sql", "CREATE INDEX ON Coupon (code) UNIQUE");
+    database.command("sql", "INSERT INTO Coupon SET n = 1");
+
+    final Result skipped = database.command("sql", "INSERT INTO Coupon SET n = 2 ON DUPLICATE KEY SKIP").next();
+    assertThat(skipped.<Boolean>getProperty("@skipped")).isTrue();
+    assertThat(skipped.<String>getProperty("code")).isEqualTo("none");
+    assertThat(database.countType("Coupon", true)).isEqualTo(1);
+  }
+
+  @Test
+  void skipsARecordWhoseKeyIsAGeneratedColumn() {
+    database.command("postgresql", "CREATE TABLE gen (a integer, g integer GENERATED ALWAYS AS (a * 2) STORED)");
+    database.command("sql", "CREATE INDEX ON gen (g) UNIQUE");
+    database.command("sql", "INSERT INTO gen SET a = 1");
+
+    final Result skipped = database.command("sql", "INSERT INTO gen SET a = 1 ON DUPLICATE KEY SKIP").next();
+    assertThat(skipped.<Boolean>getProperty("@skipped")).isTrue();
+    assertThat(database.countType("gen", true)).isEqualTo(1);
+  }
+
+  @Test
   void duplicateAsAPropertyNameStillParsesAsAnIdentifier() {
     database.getSchema().createDocumentType("Labelled");
 

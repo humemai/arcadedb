@@ -242,6 +242,18 @@ class UniquePartialIndexTest extends TestHelper {
   }
 
   @Test
+  void anInsertThatSkipsDuplicatesAsksTheConditionOfTheDefaults() {
+    database.command("sql", "CREATE DOCUMENT TYPE job").close();
+    database.command("sql", "CREATE PROPERTY job.code STRING").close();
+    database.command("sql", "CREATE PROPERTY job.open BOOLEAN (default true)").close();
+    database.transaction(() -> database.getSchema().buildTypeIndex("job", new String[] { "code" }).withCondition("open")
+        .withType(Schema.INDEX_TYPE.LSM_TREE).withUnique(true).withIndexName("job_open").create());
+    write("INSERT INTO job SET code = 'a'");
+    write("INSERT INTO job SET code = 'a' ON DUPLICATE KEY SKIP");
+    assertThat(count("SELECT FROM job")).isEqualTo(1);
+  }
+
+  @Test
   void theSubtypesAreHeldToIt() {
     database.command("sql", "CREATE DOCUMENT TYPE early EXTENDS account").close();
     insert(1, "a", false);

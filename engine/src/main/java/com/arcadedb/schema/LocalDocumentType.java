@@ -2142,13 +2142,6 @@ public class LocalDocumentType implements DocumentType {
     return createProperty(propertyName, propertyType, ofType);
   }
 
-  /**
-   * The index, if any, anywhere in the type hierarchy that names {@code propertyName} - this type's own indexes,
-   * a super type's (both via {@link #getAllIndexes(boolean)}, which only ever walks up), and a SUBTYPE's own index
-   * on the inherited property, which {@code getAllIndexes} alone misses. {@link #dropProperty} and {@link
-   * #renameProperty} both need the full picture: an index a subtype declared on a property this type owns would
-   * otherwise survive a rename or a drop, left pointing at a name the type no longer has under that meaning.
-   */
   /** The names that an index of {@code type} reads: those of its key, and those that the condition of a partial one names. */
   static Collection<String> namesReadBy(final DocumentType type, final TypeIndex index) {
     final String condition = index.getCondition();
@@ -2166,6 +2159,13 @@ public class LocalDocumentType implements DocumentType {
     return index.getPropertyNames().contains(propertyName) || condition != null && CheckExpression.reads(condition, propertyName);
   }
 
+  /**
+   * The index, if any, anywhere in the type hierarchy that names {@code propertyName} - this type's own indexes,
+   * a super type's (both via {@link #getAllIndexes(boolean)}, which only ever walks up), and a SUBTYPE's own index
+   * on the inherited property, which {@code getAllIndexes} alone misses. {@link #dropProperty} and {@link
+   * #renameProperty} both need the full picture: an index a subtype declared on a property this type owns would
+   * otherwise survive a rename or a drop, left pointing at a name the type no longer has under that meaning.
+   */
   private TypeIndex findIndexOnProperty(final String propertyName) {
     return findIndexOnProperty(propertyName, List.of());
   }

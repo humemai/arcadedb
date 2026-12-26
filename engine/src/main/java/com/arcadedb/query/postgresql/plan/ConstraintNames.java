@@ -18,9 +18,9 @@
  */
 package com.arcadedb.query.postgresql.plan;
 
-import com.arcadedb.index.IndexInternal;
 import com.arcadedb.database.Database;
 import com.arcadedb.index.Index;
+import com.arcadedb.index.IndexInternal;
 import com.arcadedb.query.postgresql.catalog.Column;
 import com.arcadedb.query.postgresql.catalog.DeclaredIndexes;
 import com.arcadedb.query.postgresql.catalog.Identifier;
