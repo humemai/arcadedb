@@ -21,6 +21,7 @@ package com.arcadedb.postgres;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.query.sql.parser.Identifier;
 
+import java.util.LinkedHashSet;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -150,6 +151,13 @@ public final class PostgresCopyStatement {
 
   boolean isForceNotNull(final String column) {
     return forceNotNullAll || forceNotNull.contains(column);
+  }
+
+  /** The columns that FORCE_NOT_NULL and FORCE_NULL name. */
+  Set<String> getForcedColumns() {
+    final Set<String> forced = new LinkedHashSet<>(forceNotNull);
+    forced.addAll(forceNull);
+    return forced;
   }
 
   boolean isForceNull(final String column) {
@@ -549,6 +557,15 @@ public final class PostgresCopyStatement {
               break;
           }
           i++;
+        }
+      } else if (c == '$') {
+        // a dollar quoted string holds quotes and parentheses as they are
+        final int tagEnd = text.indexOf('$', i + 1);
+        if (tagEnd > 0 && (i == 0 || !Character.isLetterOrDigit(text.charAt(i - 1)) && text.charAt(i - 1) != '_')
+            && text.substring(i + 1, tagEnd).matches("([\\p{L}_][\\p{L}\\p{N}_]*)?")) {
+          final String tag = text.substring(i, tagEnd + 1);
+          final int end = text.indexOf(tag, tagEnd + 1);
+          i = end < 0 ? length : end + tag.length() - 1;
         }
       } else if (c == '`') {
         // A back-tick identifier escapes with a backslash, which indexOf() cannot see: `a\`b)` used to end at the

@@ -29,13 +29,21 @@ import org.testcontainers.images.builder.Transferable;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
 import java.io.IOException;
+import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.List;
 
+import static com.arcadedb.postgres.PostgresWireMessages.readUntilReadyForQuery;
+import static com.arcadedb.postgres.PostgresWireMessages.sendSimpleQuery;
+import static com.arcadedb.postgres.PostgresWireProtocolTestBase.readMessageOfType;
+import static com.arcadedb.postgres.PostgresWireProtocolTestBase.sendPasswordMessage;
+import static com.arcadedb.postgres.PostgresWireProtocolTestBase.sendStartupMessage;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -112,7 +120,13 @@ class PostgreSQLCopyTest extends PostgreSQLSideBySideTestBase {
       new Load("COPY g FROM STDIN", "7\ta\n"),
       new Load("COPY knows FROM STDIN", "1\t2\t2024\n2\t1\t\\N\n"),
       new Load("COPY knows (source_id, target_id) FROM STDIN", "1\t2\n1\t99\n"),
+      // a carriage return alone ends the lines too, and a dropped tail after the end marker
+      new Load("COPY item (name, code) FROM STDIN", "a\tx\rb\ty\r"),
+      new Load("COPY item (name, code) FROM STDIN (FORMAT csv)", "a,x\rb,y"),
+      new Load("COPY item (name) FROM STDIN", "a\rb\n"),
       // the errors: none of them leaves a row
+      new Load("COPY item (name, code) FROM STDIN (FORMAT csv, FORCE_NOT_NULL (cdoe))", "a,\n"),
+      new Load("COPY item (name, code) FROM STDIN (FORMAT csv, FORCE_NULL (qty))", "a,\n"),
       new Load("COPY item (name, qty) FROM STDIN", "a\t1\nb\tmany\n"),
       new Load("COPY item (name, qty) FROM STDIN", "a\t1\nb\t-1\n"),
       new Load("COPY item (name) FROM STDIN", "a\n\\N\n"),
@@ -243,6 +257,73 @@ class PostgreSQLCopyTest extends PostgreSQLSideBySideTestBase {
         load.endCopy();
       }).isInstanceOfSatisfying(SQLException.class, e -> assertThat(e.getSQLState()).isEqualTo("22P02"));
       assertThat(count(connection)).isZero();
+    }
+  }
+
+  @Test
+  void aQueryWithoutRowsIsRefusedBeforeItRuns() throws Exception {
+    try (final Connection connection = arcade("")) {
+      run(connection, "CREATE TABLE t (id int PRIMARY KEY)");
+      run(connection, "INSERT INTO t VALUES (1), (2)");
+      for (final String query : List.of("DELETE FROM t", "UPDATE t SET id = id + 10", "DROP TABLE t"))
+        assertThat(out(connection, "COPY (" + query + ") TO STDOUT")).contains("error 0A000");
+      assertThat(out(connection, "COPY (SELECT id, $$it's (a$$ AS s FROM t ORDER BY id) TO STDOUT")).isEqualTo("1\tit's (a\n2\tit's (a\n");
+      assertThat(out(connection, "COPY (DELETE FROM t WHERE id = 2 RETURNING id) TO STDOUT")).isEqualTo("2\n");
+      assertThat(count(connection)).isEqualTo(1);
+    }
+  }
+
+  @Test
+  void aCopyOverTheExtendedProtocolHasTheTimeoutOfItsSession() throws Exception {
+    try (final GenericContainer<?> container = startPostgres()) {
+      Testcontainers.exposeHostPorts(getServerPostgresPort());
+      final StringBuilder script = new StringBuilder("CREATE TABLE s (id int PRIMARY KEY);\nSET statement_timeout = '1ms';\n"
+          + "COPY s FROM STDIN \\bind \\g\n");
+      for (int i = 0; i < 100_000; i++)
+        script.append(i).append('\n');
+      container.copyFileToContainer(Transferable.of(script.append("\\.\n").toString()), "/tmp/timeout.sql");
+      final Container.ExecResult arcade = psql(container, "host.testcontainers.internal", getServerPostgresPort(), getDatabaseName(),
+          "root", DEFAULT_PASSWORD_FOR_TESTS, "-qAt", "-f", "/tmp/timeout.sql");
+      assertThat(arcade.getStderr()).contains("statement timeout");
+    }
+  }
+
+  @Test
+  void aNulInALineDoesNotBreakTheError() throws Exception {
+    try (final Connection connection = arcade("")) {
+      run(connection, "CREATE TABLE t (id text PRIMARY KEY)");
+      try {
+        connection.unwrap(PGConnection.class).getCopyAPI().copyIn("COPY t FROM STDIN",
+            new ByteArrayInputStream("a\0Mother\n".getBytes(StandardCharsets.UTF_8)));
+        throw new AssertionError("a NUL was stored");
+      } catch (final PSQLException e) {
+        assertThat(e.getSQLState()).isEqualTo("22021");
+        assertThat(e.getServerErrorMessage().getMessage()).contains("0x00");
+        assertThat(e.getServerErrorMessage().getWhere()).isEqualTo("COPY t, line 1: \"a\\0Mother\"");
+      }
+      assertThat(count(connection)).isZero();
+    }
+  }
+
+  @Test
+  void aMessageThatIsNotCopyDataEndsTheConnection() throws Exception {
+    try (final Connection connection = arcade("")) {
+      run(connection, "CREATE TABLE t (id int PRIMARY KEY)");
+    }
+    try (final Socket socket = new Socket("localhost", getServerPostgresPort())) {
+      socket.setSoTimeout(30_000);
+      final DataOutputStream to = new DataOutputStream(socket.getOutputStream());
+      final DataInputStream from = new DataInputStream(socket.getInputStream());
+      sendStartupMessage(to, "root", getDatabaseName());
+      readMessageOfType(from, 'R');
+      sendPasswordMessage(to, DEFAULT_PASSWORD_FOR_TESTS);
+      readUntilReadyForQuery(from);
+      sendSimpleQuery(to, "{postgresql} COPY t FROM STDIN");
+      readMessageOfType(from, 'G');
+      sendSimpleQuery(to, "SELECT 1");
+      assertThat((char) from.readUnsignedByte()).isEqualTo('E');
+      assertThat(new String(from.readNBytes(from.readInt() - 4), StandardCharsets.UTF_8)).contains("FATAL", "08P01");
+      assertThat(from.read()).isEqualTo(-1);
     }
   }
 

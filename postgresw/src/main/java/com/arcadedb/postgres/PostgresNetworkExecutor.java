@@ -1531,6 +1531,7 @@ public class PostgresNetworkExecutor extends Thread {
           writeError(ERROR_SEVERITY.ERROR, "portal already executed: a COPY cannot be run twice", "34000");
         else {
           portal.executed = true;
+          publishStatementTimeout();
           final int rows = portal.copyStatement.isFrom() ? copyIn(portal.copyStatement, portal.language)
               : copyOut(portal.copyStatement, portal.language, getParams(portal), portal.sqlStatement, profile);
           writeCommandComplete("COPY", rows);
@@ -4352,7 +4353,18 @@ public class PostgresNetworkExecutor extends Thread {
         engine.describeStatement(insert);
         if (!database.isTransactionActive())
           database.begin(sessionSettings.defaultIsolationLevel());
+        // the rows are written in this transaction on this node: a leader that steps down fails the commit instead of
+        // forwarding the rows that are left to the new one, to be committed one by one
+        ((DatabaseInternal) database).getTransaction().setClientManaged(true);
       }
+
+      for (final String forced : copy.getForcedColumns())
+        if (!names.contains(forced)) {
+          if (engine.describe("SELECT * FROM ONLY " + copy.getTable()).stream().noneMatch(column -> column.name().equals(forced)))
+            throw new PostgresCopyStatement.CopyException("column \"" + forced + "\" does not exist", "42703");
+          throw new PostgresCopyStatement.CopyException("FORCE_NOT_NULL or FORCE_NULL column \"" + forced + "\" not referenced by COPY",
+              "42P10");
+        }
 
       final int count = columns.size();
       writeMessage("copy in response", () -> {
@@ -4399,7 +4411,9 @@ public class PostgresNetworkExecutor extends Thread {
     final byte[] buffer = new byte[COPY_READ_BUFFER];
     final boolean[] done = { false };
     while (!done[0]) {
-      final boolean open = readMessage("copy data", (type, length) -> {
+      final boolean open;
+      try {
+        open = readMessage("copy data", (type, length) -> {
         // as in ignoreCopyMessage(): nothing is sized from the declared length
         if (length < 0 || length + 4 > (type == 'd' ? MAX_COPY_DATA_LENGTH : MAX_SMALL_MESSAGE_LENGTH)) {
           writeError(ERROR_SEVERITY.FATAL, "invalid message length", SQLSTATE_PROTOCOL_VIOLATION);
@@ -4438,6 +4452,14 @@ public class PostgresNetworkExecutor extends Thread {
         default -> channel.getDataInput().skipNBytes(length);
         }
       }, NO_LENGTH_LIMIT, 'd', 'c', 'f', 'H', 'S');
+      } catch (final UnexpectedMessageTypeException e) {
+        // the client is not sending the data of this COPY: where its next message starts is not to be trusted
+        writeError(ERROR_SEVERITY.FATAL, "unexpected message type " + (int) e.type + " during COPY from stdin", SQLSTATE_PROTOCOL_VIOLATION);
+        fatalErrorSent = true;
+        shutdown = true;
+        drainRefusedMessage(e.bodyLength);
+        throw e;
+      }
       if (!open) {
         shutdown = true;
         throw new PostgresProtocolException("The connection was closed during a COPY");
@@ -4499,12 +4521,13 @@ public class PostgresNetworkExecutor extends Thread {
     if (PostgresQueryLanguages.POSTGRESQL.equals(language)) {
       applySessionToLanguage(language);
       checkReadOnlyBlock(language, queryText);
+      // asked of the plan first: a write or a DROP without rows to copy must not run and then be refused
+      if (((PostgreSQLQueryEngine) database.getQueryEngine(language)).describe(toEngineText(language, queryText)).isEmpty())
+        throw new PostgresCopyStatement.CopyException("COPY query must have a RETURNING clause", "0A000");
       final PostgresLanguageAnswer answer = PostgresLanguageAnswer.of(
           database.command(language, toEngineText(language, queryText), server.getConfiguration(), parameters), database);
       // its rows are kept by the answer and read as they are sent (fork issue #698)
       try (final ResultSet rows = answer.rows()) {
-        if (answer.rowless())
-          throw new PostgresCopyStatement.CopyException("COPY query must have a RETURNING clause", "0A000");
         profile.addEngineNanos(System.nanoTime() - engineStart);
         return copyOut(copy, answer.wireColumns(), answer.languageColumns(), rows, profile);
       }
@@ -6704,6 +6727,9 @@ public class PostgresNetworkExecutor extends Thread {
   }
 
   private void writeError(final ERROR_SEVERITY severity, final String message, final String errorCode) {
+    // a FATAL is the last the client is told: the connection ends with it
+    if (fatalErrorSent)
+      return;
     // Every field of an ErrorResponse ends at its first NUL, and a NUL where a field should start ends the response: a message
     // that echoes one the client sent (a parameter value, a statement) would cut the severity and the SQLSTATE off (issue #14424)
     final String errorMessage = message.indexOf('\0') < 0 ? message : message.replace("\0", "\\0");
@@ -6713,6 +6739,7 @@ public class PostgresNetworkExecutor extends Thread {
       // The character position of the error in the statement the client sent, counted from 1, for an error of the postgresql
       // language that the parser or the binder could place (fork issue #12): read once, so it belongs to this error alone
       final String context = pendingErrorContext;
+      final String where = context == null ? null : context.replace("\0", "\\0");
       pendingErrorContext = null;
       // a position in the statement a COPY builds for a row means nothing to the client
       final String position = pendingErrorPosition > 0 && context == null ? Integer.toString(pendingErrorPosition) : null;
@@ -6729,7 +6756,7 @@ public class PostgresNetworkExecutor extends Thread {
           (position != null ? 1 + position.length() + 1 : 0) +//
           (hint != null ? 1 + hint.getBytes(StandardCharsets.UTF_8).length + 1 : 0) +//
           (routine != null ? 1 + routine.length() + 1 : 0) +//
-          (context != null ? 1 + context.getBytes(StandardCharsets.UTF_8).length + 1 : 0) +//
+          (where != null ? 1 + where.getBytes(StandardCharsets.UTF_8).length + 1 : 0) +//
           1;
 
       channel.writeByte((byte) 'E');
@@ -6759,9 +6786,9 @@ public class PostgresNetworkExecutor extends Thread {
         writeString(routine);
       }
 
-      if (context != null) {
+      if (where != null) {
         channel.writeByte((byte) 'W');
-        writeString(context);
+        writeString(where);
       }
 
       channel.writeByte((byte) 0);

@@ -176,6 +176,7 @@ class MissingObjectRefusalCensusTest {
       Map.entry("server/http/ws/insert/WebSocketInsertSessionManager#resolve", SESSION),
       Map.entry("server/http/ws/insert/WebSocketInsertSessionManager#resolveExternalTransaction", SESSION),
       Map.entry("postgres/PostgresCatalog$RowResolver#regType", SQLSTATE),
+      Map.entry("postgres/PostgresNetworkExecutor#copyIn", SQLSTATE),
       Map.entry("postgres/PostgresNetworkExecutor#applySessionCommand", SESSION),
       Map.entry("postgres/PostgresNetworkExecutor#parseKeywordSetCommand", SESSION),
       Map.entry("server/ServerControlPlane#dropUser", SERVER),

@@ -34,6 +34,10 @@ import java.util.List;
  * the line is split as bytes and a field is decoded once it is whole.
  */
 final class PostgresCopyReader {
+  private enum LineEnd {
+    NL, CR, CRLF
+  }
+
   /** Receives one data row; a null field is SQL NULL. The header line is not passed on. */
   interface Rows {
     void row(List<String> fields) throws IOException;
@@ -58,8 +62,8 @@ final class PostgresCopyReader {
   private boolean inQuote;
   private boolean escaped;
   private boolean carriageReturn;
-  // null until the first line end says which of the two the data uses
-  private Boolean crlf;
+  // null until the first line end says which of the three the data uses
+  private LineEnd lineEnd;
   private boolean header;
   private boolean done;
 
@@ -88,6 +92,9 @@ final class PostgresCopyReader {
   }
 
   void feed(final byte[] data, final int count) throws IOException {
+    // what follows the end-of-data marker is read and dropped
+    if (done)
+      return;
     heap.written(count);
     for (int i = 0; i < count && !done; i++)
       read(data[i]);
@@ -100,9 +107,11 @@ final class PostgresCopyReader {
     if (inQuote) {
       throw badLine("unterminated CSV quoted field");
     }
-    if (carriageReturn)
-      throw badLine("literal carriage return found in data");
-    if (length > 0)
+    if (carriageReturn) {
+      if (lineEnd == LineEnd.NL || lineEnd == LineEnd.CRLF)
+        throw badLine("literal carriage return found in data");
+      endLine();
+    } else if (length > 0)
       endLine();
     done = true;
   }
@@ -110,11 +119,18 @@ final class PostgresCopyReader {
   private void read(final byte b) throws IOException {
     if (carriageReturn) {
       carriageReturn = false;
-      if (b != '\n' || Boolean.FALSE.equals(crlf))
+      if (b == '\n' && lineEnd != LineEnd.NL) {
+        lineEnd = LineEnd.CRLF;
+        endLine();
+        return;
+      }
+      if (lineEnd != null)
         throw badLine("literal carriage return found in data");
-      crlf = true;
+      // the first line ended with a carriage return alone, so all of them do
+      lineEnd = LineEnd.CR;
       endLine();
-      return;
+      if (done)
+        return;
     }
     if (csv) {
       if (inQuote && b == escape)
@@ -140,13 +156,16 @@ final class PostgresCopyReader {
       escaped = true;
 
     if (b == '\n') {
-      if (Boolean.TRUE.equals(crlf))
+      if (lineEnd == LineEnd.CR || lineEnd == LineEnd.CRLF)
         throw badLine("literal newline found in data");
-      crlf = false;
+      lineEnd = LineEnd.NL;
       endLine();
-    } else if (b == '\r')
-      carriageReturn = true;
-    else
+    } else if (b == '\r') {
+      if (lineEnd == LineEnd.CR)
+        endLine();
+      else
+        carriageReturn = true;
+    } else
       append(b);
   }
 
