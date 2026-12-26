@@ -20,6 +20,7 @@ package com.arcadedb.database;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.exception.ConcurrentModificationException;
+import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.BeforeEach;
@@ -99,6 +100,48 @@ class GrowingRecordsOfOnePageTest extends TestHelper {
   }
 
   @Test
+  void theRestGoesToAPageThatTheTransactionDidNotTouch() {
+    final List<RID> second = new ArrayList<>();
+    database.transaction(() -> {
+      for (int i = 0; i < 4; i++)
+        second.add(database.newDocument("t").set("d", "s".repeat(12_000)).save().getIdentity());
+    });
+    assertThat(second.getLast().getPosition()).as("the last one is on the second page").isGreaterThanOrEqualTo(2048);
+    begin();
+    write(0, 'a', 9_000);
+    inAnotherTransaction(() -> write(1, 'b', 9_000));
+    database.commit();
+    for (final RID rid : second)
+      assertThat(database.lookupByRID(rid, true).asDocument().getString("d")).isEqualTo("s".repeat(12_000));
+    assertThat(value(0)).isEqualTo("a9000");
+    assertThat(value(1)).isEqualTo("b9000");
+    assertSound();
+  }
+
+  @Test
+  void verticesKeepTheirEdges() {
+    database.getSchema().buildVertexType().withName("v").withTotalBuckets(1).create();
+    database.getSchema().buildEdgeType().withName("e").withTotalBuckets(1).create();
+    rows.clear();
+    database.transaction(() -> {
+      for (int i = 0; i < ROWS; i++)
+        rows.add(database.newVertex("v").set("d", "x".repeat(300)).save().getIdentity());
+      for (int i = 0; i < 2; i++)
+        rows.get(i).asVertex().newEdge("e", rows.get(5));
+    });
+    database.begin(Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED);
+    database.newVertex("v").set("d", "x").save().delete();
+    write(0, 'a', 20_000);
+    inAnotherTransaction(() -> write(1, 'b', 20_000));
+    database.commit();
+    assertThat(value(0)).isEqualTo("a20000");
+    assertThat(value(1)).isEqualTo("b20000");
+    for (int i = 0; i < 2; i++)
+      assertThat(rows.get(i).asVertex(true).getVertices(Vertex.DIRECTION.OUT, "e")).hasSize(1);
+    assertSound();
+  }
+
+  @Test
   void aRowThatWasMovedCanBeChangedAndDeleted() {
     bothRowsStay();
     database.transaction(() -> write(0, 'c', 30_000));
@@ -139,6 +182,10 @@ class GrowingRecordsOfOnePageTest extends TestHelper {
     assertThat(value(0)).isEqualTo(first);
     assertThat(value(1)).isEqualTo(second);
     assertThat(database.countType("t", false)).isEqualTo(ROWS);
+    assertSound();
+  }
+
+  private void assertSound() {
     try (final ResultSet check = database.command("sql", "check database")) {
       final Result result = check.next();
       assertThat(result.<Number>getProperty("totalErrors").longValue()).isZero();

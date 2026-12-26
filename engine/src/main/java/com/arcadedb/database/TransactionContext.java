@@ -4913,7 +4913,7 @@ public class TransactionContext implements Transaction {
           || ownPage.isStaleReadRecorded() && (ownPage.isWholePageRead() || ownPage.isSlotRead(slot))
           || !replayEdgeAppendsOnSlot(bucket, committed, slot, baseBody, finalBody))) {
         // #944: the record is the one this transaction started from, so what is missing is only the room to grow
-        final boolean noRoom = !insertedHere && buffer.kindOf(slot) == SLOT_KIND_RECORD
+        final boolean noRoom = !insertedHere && buffer.kindOf(slot) == SLOT_KIND_RECORD && finalBody.length > baseBody.length
             && Arrays.equals(bucket.readPlainRecordBody(committed, slot), baseBody);
         if (!noRoom || withoutRoom == null)
           throw new ConcurrentModificationException("Slot rebase not possible on page " + pageId + " slot " + slot + (noRoom ? NO_ROOM_TO_GROW :
