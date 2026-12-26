@@ -2346,13 +2346,15 @@ public final class AlterTablePlan {
     }, database.getSchema());
     final Object value = type.getCustomValue(CheckConstraint.CUSTOM_KEY);
     final List<CheckConstraint> checks = new ArrayList<>(value == null ? List.of() : CheckConstraint.fromJson(value.toString()));
+    // 'today' is the day of this statement, as PostgreSQL has it, and not of each write
+    final String text = CheckExpression.withWordsFixed(constraint.text(), declared, database.getSchema());
     // as PostgreSQL, a check with the name and the expression of an inherited one is merged with it: the table gets its own copy
     final String written = constraint.name() == null ? null : constraint.name().value();
-    final boolean merged = written != null && CheckClause.same(type, constraint.text(), inheritedConstraints(type).get(written))
+    final boolean merged = written != null && CheckClause.same(type, text, inheritedConstraints(type).get(written))
         && !ownConstraintNames(type, Set.of()).contains(written);
     final String name = merged ? written : constraintName(table, constraint, table.name()
         + (compiled.columnNames().size() == 1 ? "_" + compiled.columnNames().get(0) : "") + "_check");
-    checks.add(new CheckConstraint(name, constraint.text()));
+    checks.add(new CheckConstraint(name, text));
     setCustomValue(typeName, CheckConstraint.CUSTOM_KEY, CheckConstraint.toJson(checks));
     markValidity(typeName, name, unchecked.contains(constraint));
     if (!unchecked.contains(constraint))
@@ -2654,7 +2656,9 @@ public final class AlterTablePlan {
       final List<GeneratedColumn> columns = new ArrayList<>(ownGenerated(type));
       // what a column of this name that another language dropped left behind goes
       columns.removeIf(each -> added.containsKey(each.property()));
-      computed.forEach(spec -> columns.add(new GeneratedColumn(spec.name, spec.generated.text())));
+      final Function<String, Column> declared = CheckExpression.declared(type, type);
+      computed.forEach(spec -> columns.add(new GeneratedColumn(spec.name,
+          CheckExpression.withWordsFixed(spec.generated.text(), declared, database.getSchema()))));
       setGenerated(type.getName(), columns);
     }
     if (filled.isEmpty() && computed.isEmpty() && required.isEmpty())
