@@ -9,4 +9,8 @@ tr ':' '\n' <<< "${DEPS_CP:?}" | grep -E '/(slf4j-api|disruptor|lz4-java|lucene-
 cp "$B/arcadedb-engine.jar" "$B/arcadedb-vector-diskann.jar" "$B/libarcadedb_diskann.so" "$K/lib/"
 cp "$M/kit/${3:-run_ab.sh}" "$K/run_ab.sh"
 cp "$M/NOTICE" "$M/LICENSE-DiskANN.txt" "$M/NOTICE-DiskANN.txt" "$K/"
-echo "engine: $(cat "$B/engine.rev"), DiskANN b5030451cabbba0bd66cc3f7155a0d99051317ce, x86-64-v3" > "$K/lib/BUILD"
+# two spaces at the end: a line break in the summary
+{ sed 's/$/  /' "$B/parts"
+  echo "run_ab.sh: ${3:-run_ab.sh}, last changed in $(git -C "$M" log -1 --format=%H -- "kit/${3:-run_ab.sh}")$([ -z "$(git -C "$M" status --porcelain -- "kit/${3:-run_ab.sh}")" ] || echo " WITH UNCOMMITTED CHANGES")  "
+  echo "DiskANN b5030451cabbba0bd66cc3f7155a0d99051317ce, x86-64-v3; JVector $(basename "$K"/lib/jvector-*.jar .jar)  "; } > "$K/lib/BUILD"
+(cd "$K" && find . -type f ! -name MANIFEST.sha256 | LC_ALL=C sort | xargs sha256sum > MANIFEST.sha256)

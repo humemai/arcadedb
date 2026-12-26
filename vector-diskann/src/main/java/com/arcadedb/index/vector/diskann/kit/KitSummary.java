@@ -237,8 +237,8 @@ final class KitSummary {
 
   private void build() {
     say("\n## 1, 3, 4. Build, memory, and disk\n");
-    say("*complete* is the time from `CREATE INDEX` on a type that holds its rows to a graph that holds every row and is written to its file; `CREATE INDEX` is the part of it in the statement. For both it contains reading the vectors, writing the index pages, building the graph, and saving it. *on disk* adds a sync of all pages and files, which DiskANN3 does for its graph file while saving and JVector leaves to later. The rows were read once before, so both find them in the file cache. *written* counts the bytes given to write calls until everything is on disk.\n");
-    table("walk scored on", "arm", "CREATE INDEX s", "complete s", "on disk s", "CPU s", "mean cores", "threads that build", "that read the vectors", "builds", "peak heap MB", "peak outside heap MB", "threads in the process, peak");
+    say("*complete* is the time from `CREATE INDEX` on a type that holds its rows to a graph that holds every row and is written to its file; `CREATE INDEX` is the part of it in the statement. For both it contains reading the vectors, writing the index pages, building the graph, and saving it, so the `CREATE INDEX` times can be compared directly: neither index leaves its first graph to a search. *on disk* adds a sync of all pages and files, which DiskANN3 does for its graph file while saving and JVector leaves to later. The rows were read once before, so both find them in the file cache. *written* counts the bytes given to write calls until everything is on disk.\n");
+    table("walk scored on", "arm", "CREATE INDEX s", "complete s", "on disk s", "CPU s", "mean cores", "threads that build", "that read the vectors", "builds", "of these inside CREATE INDEX", "peak heap MB", "peak outside heap MB", "threads in the process, peak");
     for (final String arm : arms) {
       final JSONObject b = last(arm, "build");
       if (b == null || b.getLong("n") <= 0) {
@@ -247,8 +247,10 @@ final class KitSummary {
       }
       if (!b.getBoolean("graph_saved"))
         problems.add("build: the graph of " + arm + " was not saved");
+      if (b.getLong("builds") != 1 || b.getLong("builds_in_create_index") != 1)
+        problems.add("build: " + arm + " built its graph " + b.getLong("builds") + " times, " + b.getLong("builds_in_create_index") + " of them inside CREATE INDEX: its times are not those of one build");
       row(width(arm), arm, num(b, "create_index_seconds"), num(b, "complete_seconds"), num(b, "on_disk_seconds"), num(b, "cpu_seconds"),
-          num(b, "mean_cores"), b.getLong("build_threads"), b.has("reader_threads") ? b.getLong("reader_threads") : "1, then the builders", b.getLong("builds"), mb(b, "peak_heap_used_bytes"), mb(b, "peak_outside_heap_bytes"), b.getLong("peak_process_threads"));
+          num(b, "mean_cores"), b.getLong("build_threads"), b.has("reader_threads") ? b.getLong("reader_threads") : "1, then the builders", b.getLong("builds"), b.getLong("builds_in_create_index"), mb(b, "peak_heap_used_bytes"), mb(b, "peak_outside_heap_bytes"), b.getLong("peak_process_threads"));
     }
     say("\nAfter the build. The graph and the vectors kept for scoring are inside the heap for JVector and outside it for DiskANN3. The vectors of a JVector search cache are filled by searches: see the memory table of the search group.\n");
     table("walk scored on", "arm", "live heap MB", "outside heap MB", "graph in memory MB", "index page files MB", "graph files MB", "written MB", "rows no path reaches");
