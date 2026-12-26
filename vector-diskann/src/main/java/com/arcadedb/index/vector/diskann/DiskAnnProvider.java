@@ -40,9 +40,14 @@ public final class DiskAnnProvider implements NativeVectorGraph.Provider {
   @Override
   public NativeVectorGraph create(final boolean cosine, final int degree, final int maxDegree, final int buildBeam, final float alpha,
       final float[][] sample) {
-    final DiskAnnGraph graph = DiskAnnGraph.create(library, cosine ? DiskAnnGraph.Metric.COSINE : DiskAnnGraph.Metric.L2,
-        new DiskAnnGraph.Settings(degree, maxDegree, buildBeam, alpha), sample);
-    return wrap(graph);
+    try {
+      return wrap(DiskAnnGraph.create(library, cosine ? DiskAnnGraph.Metric.COSINE : DiskAnnGraph.Metric.L2,
+          new DiskAnnGraph.Settings(degree, maxDegree, buildBeam, alpha), sample));
+    } catch (final DiskAnnGraph.DiskAnnException e) {
+      if (e.code() != DiskAnnGraph.FULL)
+        throw e;
+      throw new NativeVectorGraph.NoRoomException(e.getMessage());
+    }
   }
 
   @Override
@@ -67,6 +72,8 @@ public final class DiskAnnProvider implements NativeVectorGraph.Provider {
         try {
           graph.insert(id, vector);
         } catch (final DiskAnnGraph.DiskAnnException e) {
+          if (e.code() == DiskAnnGraph.FULL)
+            throw new NativeVectorGraph.NoRoomException(e.getMessage());
           if (e.code() != DiskAnnGraph.EXISTS)
             throw e;
         }

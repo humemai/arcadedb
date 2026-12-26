@@ -69,10 +69,14 @@ public final class DiskAnnGraph implements AutoCloseable {
   /** Codes of native/src/lib.rs. */
   static final int NOT_FOUND = -2;
   static final int EXISTS    = -3;
+  static final int FULL      = -7;
+  /** Test hooks: the next search panics in the library; inserts find no memory while set. */
+  static volatile boolean testPanic;
+  static volatile boolean testNoRoom;
 
   /** The library's exports, bound once. */
   public static final class Library {
-    private final MethodHandle lastError, create, insert, delete, search, remap, walk, stats, save, load, payload, close;
+    private final MethodHandle lastError, create, insert, delete, search, remap, walk, stats, save, load, payload, close, panic;
 
     public Library(final Path file) {
       checkPlatform();
@@ -101,6 +105,7 @@ public final class DiskAnnGraph implements AutoCloseable {
       payload = bind(linker, symbols, "dg_payload", FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, JAVA_LONG, ADDRESS));
       load = bind(linker, symbols, "dg_load", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT, JAVA_INT, ADDRESS, JAVA_INT, ADDRESS));
       close = bind(linker, symbols, "dg_close", FunctionDescriptor.of(JAVA_INT, ADDRESS));
+      panic = bind(linker, symbols, "dg_test_panic", FunctionDescriptor.of(JAVA_INT, ADDRESS));
     }
 
     private static MethodHandle bind(final Linker linker, final SymbolLookup symbols, final String name, final FunctionDescriptor type) {
@@ -117,7 +122,8 @@ public final class DiskAnnGraph implements AutoCloseable {
         final List<String> lines = Files.readAllLines(Path.of("/proc/cpuinfo"));
         final List<String> flags = Arrays.asList(
             lines.stream().filter(l -> l.startsWith("flags")).findFirst().orElse("").split("\\s+"));
-        for (final String needed : new String[] { "avx2", "fma", "f16c", "bmi2" })
+        // what DiskANN's x86-64-v3 level is made of; Linux names lzcnt "abm"
+        for (final String needed : new String[] { "avx", "avx2", "bmi1", "bmi2", "f16c", "fma", "abm", "movbe", "xsave" })
           if (!flags.contains(needed))
             throw new UnsupportedOperationException("This CPU lacks " + needed + ", which the DiskANN library needs");
       } catch (final IOException e) {
@@ -182,6 +188,8 @@ public final class DiskAnnGraph implements AutoCloseable {
   }
 
   public void insert(final long id, final float[] vector) {
+    if (testNoRoom)
+      throw new DiskAnnException(FULL, "no memory, says the test");
     run((arena, graph) -> library.check((int) library.insert.invokeExact(graph, id, floats(arena, vector))));
   }
 
@@ -196,6 +204,11 @@ public final class DiskAnnGraph implements AutoCloseable {
       final MemorySegment ids = arena.allocate(JAVA_LONG, k);
       final MemorySegment distances = arena.allocate(JAVA_FLOAT, k);
       final MemorySegment n = arena.allocate(JAVA_INT);
+      if (testPanic) {
+        testPanic = false;
+        // the call reports the panic as an error; the search below then meets the poisoned graph
+        final int ignored = (int) library.panic.invokeExact(graph);
+      }
       library.check((int) library.search.invokeExact(graph, floats(arena, query), k, effort, ids, distances, n));
       found[0] = ids.asSlice(0, (long) n.get(JAVA_INT, 0) * Long.BYTES).toArray(JAVA_LONG);
     });

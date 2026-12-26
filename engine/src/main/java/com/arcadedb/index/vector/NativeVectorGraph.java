@@ -52,6 +52,13 @@ public interface NativeVectorGraph extends AutoCloseable {
   record Walk(long live, long unreached) {
   }
 
+  /** There is no memory for more of the graph: it is not built again until it could fit. */
+  final class NoRoomException extends RuntimeException {
+    public NoRoomException(final String message) {
+      super(message);
+    }
+  }
+
   /** Nothing when the id is there already. */
   void insert(long id, float[] vector);
 

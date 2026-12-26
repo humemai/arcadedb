@@ -142,6 +142,8 @@ fn graph_config(s: Settings, cosine: bool) -> R<diskann::graph::Config> {
         metric.into(),
     );
     b.alpha(s.alpha);
+    // without it, rows of one kind occlude each other: of many equal vectors most are on no path after deletes
+    b.saturate_after_prune(true);
     b.build()
         .map_err(|e| (DG_E_ARG, format!("graph config: {e}")))
 }
@@ -221,7 +223,7 @@ fn create(dim: usize, cosine: bool, settings: Settings, sample: &[f32]) -> R<Box
         return arg("the sample holds no row");
     };
     let start = row(*best).to_vec();
-    let store = Store::new(code_bytes(dim), settings.max_degree).map_err(|e| (DG_E_ARG, e))?;
+    let store = Store::new(code_bytes(dim), settings.max_degree).map_err(|e| (DG_E_FULL, e))?;
     let handle = assemble(
         store,
         Coder::new(quantizer, cosine),
@@ -323,6 +325,16 @@ pub unsafe extern "C" fn dg_create(
         unsafe { out.write(Box::into_raw(handle)) };
         Ok(())
     })
+}
+
+/// For the caller's tests: a panic in a call on this graph, which poisons it as a real one would.
+///
+/// # Safety
+/// `h` is a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dg_test_panic(h: *const Handle) -> c_int {
+    // SAFETY: by this function's contract
+    unsafe { with(h, |_| panic!("on purpose")) }
 }
 
 /// # Safety

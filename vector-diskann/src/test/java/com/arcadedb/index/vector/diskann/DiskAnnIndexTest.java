@@ -27,11 +27,11 @@ import com.arcadedb.index.vector.NativeVectorGraph;
 import com.arcadedb.index.vector.VectorIndexReader;
 import com.arcadedb.log.DefaultLogger;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.log.Logger;
 import com.arcadedb.schema.Type;
 import com.arcadedb.utility.Pair;
 import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
@@ -788,7 +788,7 @@ class DiskAnnIndexTest {
           same.remove(rids.get(i));
         }
       });
-      // only the nearest ten: of 500 identical rows the graph reaches far fewer than all (see the disabled test below)
+      // the nearest ten; the next test asks for all of them
       assertThat(search(db, data[0])).hasSize(10).doesNotHaveDuplicates().allMatch(same::contains);
       // the rows that differ are still found
       for (int i = ROWS / 2 + 1; i < ROWS; i += 97)
@@ -797,7 +797,6 @@ class DiskAnnIndexTest {
   }
 
   @Test
-  @Disabled("Known limit: of 500 identical rows a search for 100 returns 82 of them and 18 farther ones; JVector returns all")
   void everyOneOfManyIdenticalVectorsIsFound() {
     final float[][] data = vectors(ROWS, 1);
     for (int i = 0; i < ROWS / 2; i++)
@@ -935,6 +934,68 @@ class DiskAnnIndexTest {
           missed++;
       assertThat(stat(db, "nativeGraphBuilds")).isEqualTo(1);
       assertThat(missed).isLessThanOrEqualTo(5);
+    }
+  }
+
+  @Test
+  void aPanicInASearchDropsTheGraphAndTheScanAnswers() {
+    final float[][] data = vectors(ROWS, 1);
+    final List<RID> rids = new ArrayList<>();
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString());
+        final Database db = create(factory, data, rids, NATIVE)) {
+      search(db, data[0]);
+      DiskAnnGraph.testPanic = true;
+      assertThat(search(db, data[7])).contains(rids.get(7));
+      assertThat(stat(db, "nativeGraphBytes")).isZero();
+      // and the next one builds another
+      assertThat(search(db, data[8])).contains(rids.get(8));
+      assertThat(stat(db, "nativeGraphBuilds")).isEqualTo(2);
+    }
+  }
+
+  @Test
+  void withoutMemoryTheGraphIsNotBuiltAgainUntilItCouldFit() {
+    final float[][] data = vectors(ROWS, 1);
+    final List<RID> rids = new ArrayList<>();
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString());
+        final Database db = create(factory, data, rids, NATIVE)) {
+      search(db, data[0]);
+      DiskAnnGraph.testNoRoom = true;
+      try {
+        final float[] v = one(70_000);
+        final RID added = add(db, v);
+        for (int i = 0; i < 3; i++)
+          assertThat(search(db, v)).contains(added);
+        assertThat(stat(db, "nativeGraphNoRoom")).isEqualTo(1);
+        assertThat(stat(db, "nativeGraphBuilds")).isEqualTo(1);
+      } finally {
+        DiskAnnGraph.testNoRoom = false;
+      }
+      // the data changed so that it could fit
+      db.transaction(() -> {
+        for (int i = 0; i < 10; i++)
+          delete(db, rids.get(i));
+      });
+      assertThat(search(db, data[20])).contains(rids.get(20));
+      assertThat(stat(db, "nativeGraphBuilds")).isEqualTo(2);
+    }
+  }
+
+  @Test
+  void aBuildStopsAtTheQuerysTimeout() {
+    final float[][] data = vectors(ROWS, 1);
+    final List<RID> rids = new ArrayList<>();
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString())) {
+      create(factory, data, rids, NATIVE).close();
+      // CREATE INDEX built it: without the file the next search builds again
+      deleteSnapshots();
+      try (final Database db = factory.open()) {
+        assertThatThrownBy(() -> index(db).findNeighborsFromVector(data[0], 10, 0, null,
+            WorkGuard.forDeadline("the test", System.currentTimeMillis() - 1))).hasMessageContaining("the test");
+        assertThat(stat(db, "nativeGraphBuilds")).isZero();
+        assertThat(search(db, data[0])).contains(rids.get(0));
+        assertThat(stat(db, "nativeGraphBuilds")).isEqualTo(1);
+      }
     }
   }
 
