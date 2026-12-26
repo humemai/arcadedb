@@ -3504,8 +3504,8 @@ public final class ExpressionCompiler {
 
   /**
    * {@code x::regtype} (fork issue #560): the name of a type of the language as PostgreSQL's {@code format_type} writes it
-   * ({@code 'int4'::regtype} is {@code integer}). The language has no OIDs, so the value is that name; a name that is no type is
-   * {@code 42704}, as in PostgreSQL.
+   * ({@code 'int4'::regtype} is {@code integer}), or that of an enum type. The language has no OIDs, so the value is that name; a name
+   * that is no type is {@code 42704}, as in PostgreSQL, and a type that only PostgreSQL has is not supported.
    */
   private Evaluable regtypeCast(final Evaluable operand) {
     if (operand.type() != PgType.UNKNOWN && !operand.type().isText())
@@ -3515,7 +3515,13 @@ public final class ExpressionCompiler {
     return strictCall(PgType.TEXT, "regtype", a, v -> regtypeName((String) v[0]));
   }
 
-  private static String regtypeName(final String written) {
+  /** The types of PostgreSQL that the language lacks. */
+  private static final Set<String> LACKING_TYPES = Set.of(("aclitem bit box char cid cidr circle datemultirange daterange gtsvector inet int2vector "
+      + "int4multirange int4range int8multirange int8range jsonpath line lseg macaddr macaddr8 money nummultirange numrange oid oidvector path "
+      + "point polygon refcursor regcollation regconfig regdictionary regnamespace regoper regoperator regproc regprocedure regrole tid timetz "
+      + "tsmultirange tsquery tsrange tstzmultirange tstzrange tsvector txid_snapshot varbit xid xid8 xml").split(" "));
+
+  private String regtypeName(final String written) {
     String text = written.trim().toLowerCase(Locale.ROOT);
     if (text.startsWith("pg_catalog."))
       text = text.substring("pg_catalog.".length());
@@ -3530,8 +3536,16 @@ public final class ExpressionCompiler {
       break;
     default: {
       final PgType type = text.isEmpty() || text.contains(".") || text.contains(" ") ? null : PgType.byName(List.of(text));
-      if (type == null || type == PgType.ARRAY)
+      if (type == null || type == PgType.ARRAY) {
+        final String own = text.startsWith("public.") ? text.substring("public.".length()) : text;
+        final EnumTypes enumType = scope.enumType(own);
+        // an enum type has no array type here (fork issue #952)
+        if (enumType != null && !array)
+          return Format.quoteIdent(enumType.name());
+        if (enumType != null || LACKING_TYPES.contains(text))
+          throw PostgreSQLEvaluationException.unsupported("The type " + written.trim() + " is not supported by the postgresql language");
         throw new PostgreSQLEvaluationException("42704", "type \"" + written + "\" does not exist");
+      }
       shown = type.displayName();
     }
     }
