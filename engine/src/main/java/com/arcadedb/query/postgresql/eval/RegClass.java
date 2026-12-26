@@ -177,8 +177,9 @@ public final class RegClass {
         return RelationSizes.ofTable(catalog.database(), function, table.documentType());
       for (final Map.Entry<String, DeclaredIndexes.Index> index : DeclaredIndexes.of(table.documentType()).entrySet())
         if (printed(index.getKey()).equals(printed))
-          return RelationSizes.ofIndex(catalog.database(), function, index.getValue().engine()
-              ? table.documentType().getPolymorphicIndexByProperties(index.getValue().columns().toArray(new String[0])) : null);
+          return RelationSizes.ofIndex(catalog.database(), function, !index.getValue().engine() ? null : index.getValue().partial()
+              ? DeclaredIndexes.partialIndexOf(table.documentType(), index.getValue().columns(), index.getValue().predicate())
+              : table.documentType().getPolymorphicIndexByProperties(index.getValue().columns().toArray(new String[0])));
     }
     return 0;
   }

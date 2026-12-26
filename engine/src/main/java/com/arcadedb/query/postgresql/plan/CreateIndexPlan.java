@@ -66,10 +66,11 @@ import java.util.function.Consumer;
  * engine's own rule for the same graph is {@code 2 * m}.</li>
  * <li>The engine reaches the edges of a vertex without an index, so an index on an end of an edge, or on a record id, only records
  * its name. An index over columns that have one records its name too: one index of the engine serves both.</li>
- * <li>{@code CONCURRENTLY}, {@code ASC} and {@code DESC}, a pattern operator class, and the condition of a partial index build the
- * same tree index (fork issue #380): the engine keeps one order and indexes every row, which answers the same. The condition is
- * checked as PostgreSQL checks it, and kept with the name, for the catalog to show it. A unique partial index would hold its key
- * over the rows the condition leaves out too, so it is refused.</li>
+ * <li>{@code CONCURRENTLY}, {@code ASC} and {@code DESC}, a pattern operator class, and the condition of an index that is not
+ * unique build the same tree index (fork issue #380): the engine keeps one order and indexes every row, which answers the same.
+ * The condition is checked as PostgreSQL checks it, and kept with the name, for the catalog to show it.</li>
+ * <li>A unique index with a condition is a partial index of the engine, whose key holds over the rows the condition is true of
+ * (fork issue #978).</li>
  * </ul>
  * The checks follow PostgreSQL's SQLSTATEs; what PostgreSQL accepts and the engine cannot do is {@code 0A000} with its position.
  */
@@ -141,7 +142,7 @@ public final class CreateIndexPlan {
           .noneMatch(index -> index.partial() && builtCondition.equals(index.predicate())))
         schema.dropIndex(builtPartial);
       if (built != null && DeclaredIndexes.of(changed).values().stream()
-          .noneMatch(index -> index.engine() && index.columns().equals(List.of(built)))) {
+          .noneMatch(index -> index.engine() && !index.partial() && index.columns().equals(List.of(built)))) {
         final TypeIndex index = treeIndexOf(changed, built);
         if (index != null)
           schema.dropIndex(index.getName());

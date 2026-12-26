@@ -458,6 +458,19 @@ final class PostgresCatalogIndexes {
         if (info != null)
           infos.add(info);
       }
+      // a partial unique index is kept apart from the indexes of the type, so it is found by the name that made it (fork issue #978)
+      for (final Map.Entry<String, DeclaredIndexes.Index> each : DeclaredIndexes.of(type).entrySet()) {
+        final DeclaredIndexes.Index declared = each.getValue();
+        if (!declared.partial())
+          continue;
+        final TypeIndex index = DeclaredIndexes.partialIndexOf(type, declared.columns(), declared.predicate());
+        if (index == null || !index.getTypeName().equals(type.getName()))
+          continue;
+        final Info info = describeRelational(index, type, tableOid.applyAsInt(type), numbers, shownByProperty, used, firstOid,
+            oidSpace, Map.of(each.getKey(), declared));
+        if (info != null)
+          infos.add(info);
+      }
       // a gin index over jsonb columns is a name with no index of the engine behind it (fork issue #411)
       for (final Map.Entry<String, DeclaredIndexes.Index> each : DeclaredIndexes.of(type).entrySet()) {
         final DeclaredIndexes.Index declared = each.getValue();
@@ -538,8 +551,10 @@ final class PostgresCatalogIndexes {
     final boolean ready;
     final AccessMethod method;
     final List<String> properties;
+    final String condition;
     try {
       engineName = index.getName();
+      condition = index.getCondition();
       unique = index.isUniqueIfPresent();
       ready = index.isOnline();
       method = accessMethodOf(index.getType());
@@ -553,7 +568,9 @@ final class PostgresCatalogIndexes {
     // the first CREATE INDEX over these columns gives the name (fork issue #424) and says how the definition reads: DESC, an
     // operator class, a condition (#380). The name of the engine's index stays internal; one that no CREATE INDEX names keeps it
     final Map.Entry<String, DeclaredIndexes.Index> first = named.entrySet().stream()
-        .filter(each -> each.getValue().engine() && each.getValue().columns().equals(properties)).findFirst().orElse(null);
+        .filter(each -> each.getValue().engine() && each.getValue().columns().equals(properties)
+            && (condition == null ? !each.getValue().partial() : condition.equals(each.getValue().predicate())))
+        .findFirst().orElse(null);
     final DeclaredIndexes.Index declared = first == null ? null : first.getValue();
     final String name = first == null ? engineName : first.getKey();
 
@@ -569,7 +586,8 @@ final class PostgresCatalogIndexes {
     }
 
     final int oid = freeOid("index:" + name, used, firstOid, oidSpace);
-    final int constraintOid = unique && !expression ? freeOid("constraint:" + name, used, firstOid, oidSpace) : 0;
+    // a partial index is no constraint, as in PostgreSQL, which has no unique constraint over some of the rows
+    final int constraintOid = unique && !expression && condition == null ? freeOid("constraint:" + name, used, firstOid, oidSpace) : 0;
     return new Info(name, type, tableOid, oid, constraintOid, unique, ready, method, columns, attnums,
         attributeNames(columns, attnums), false, false, declared);
   }
@@ -601,7 +619,7 @@ final class PostgresCatalogIndexes {
         return false;
       final List<String> properties = index.getPropertyNames();
       return foreign.stream().anyMatch(key -> Set.copyOf(key.columns()).equals(Set.copyOf(properties)))
-          && named.stream().noneMatch(name -> name.engine() && name.columns().equals(properties));
+          && named.stream().noneMatch(name -> name.engine() && !name.partial() && name.columns().equals(properties));
     } catch (final RuntimeException e) {
       // being created or dropped: described, or left out, as any other index
       return false;

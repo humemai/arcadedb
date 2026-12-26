@@ -185,8 +185,9 @@ public final class AstPrinter {
     if (!create.parameters().isEmpty())
       text.append(create.parameters().stream().map(parameter -> print(parameter.name()) + " = " + parameter.value())
           .collect(Collectors.joining(", ", " WITH (", ")")));
+    // the tree keeps the text of the condition too, which is part of what has to read back; a fingerprint has no literal of it
     if (create.predicate() != null)
-      text.append(" WHERE ").append(print(create.predicate()));
+      text.append(" WHERE ").append(MASK_LITERALS.get() ? print(create.predicate()) : create.predicateText());
     return text.toString();
   }
 

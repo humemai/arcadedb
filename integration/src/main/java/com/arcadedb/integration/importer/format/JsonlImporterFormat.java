@@ -1115,7 +1115,8 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
    * explicitly; everything else (dimensions, modifier, weightQuantization) comes back through the dedicated builder.
    */
   /** One entry per bucket describes the same partial index: the first makes it, under its own name. */
-  private void loadPartialIndex(final DatabaseInternal database, final Schema databaseSchema, final String typeName, final String[] fields, final JSONObject idx) {
+  private void loadPartialIndex(final DatabaseInternal database, final Schema databaseSchema, final String typeName, final String[] fields,
+      final JSONObject idx) {
     final String name = idx.getString("typeIndexName");
     if (databaseSchema.existsIndex(name))
       return;

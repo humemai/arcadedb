@@ -1605,7 +1605,7 @@ g1-on-conflict-do-update	ok	inside	-	INSERT INTO company (cid, name) VALUES (1, 
 g1-on-conflict-returning	ok	inside	-	INSERT INTO company (cid) VALUES (1) ON CONFLICT DO NOTHING RETURNING cid	g1 (fork issue #55)	-
 g1-out-on-conflict-on-constraint	ok	inside	-	INSERT INTO company (cid) VALUES (1) ON CONFLICT ON CONSTRAINT c DO NOTHING	g1 (fork issue #55)	42704
 g1-out-on-conflict-expression	ok	outside	-	INSERT INTO company (cid) VALUES (1) ON CONFLICT (lower(name)) DO NOTHING	g1 (fork issue #55)	-
-g1-out-on-conflict-predicate	ok	outside	-	INSERT INTO company (cid) VALUES (1) ON CONFLICT (cid) WHERE cid > 0 DO NOTHING	g1 (fork issue #55)	-
+g1-out-on-conflict-predicate	ok	inside	-	INSERT INTO company (cid) VALUES (1) ON CONFLICT (cid) WHERE cid > 0 DO NOTHING	g1 (fork issue #55)	-
 g1-on-conflict-do-update-no-target	syntax-error	error	-	INSERT INTO company (cid) VALUES (1) ON CONFLICT DO UPDATE SET cid = 1	g1 (fork issue #55)	42601
 g2-window-partition-order	ok	inside	-	SELECT row_number() OVER (PARTITION BY a ORDER BY b DESC NULLS LAST) FROM t	g2 (fork issue #56)	42P01
 g2-window-empty	ok	inside	-	SELECT count(*) OVER () FROM t	g2 (fork issue #56)	42P01
@@ -1688,3 +1688,5 @@ alter-table-drop-expression	ok	inside	-	ALTER TABLE person ALTER COLUMN twice DR
 operator-of-pg-catalog	ok	inside	-	SELECT name FROM person WHERE name OPERATOR(pg_catalog.~) '^(a)$' COLLATE pg_catalog.default	written for the parser	-
 operator-of-pg-catalog-any	ok	inside	-	SELECT name FROM person WHERE age OPERATOR(pg_catalog.=) ANY (ARRAY[1, 2])	written for the parser	-
 like-operators	ok	inside	-	SELECT name FROM person WHERE name ~~ 'a%' AND name !~~* 'B%'	written for the parser	-
+i978-unique-partial	ok	inside	-	CREATE UNIQUE INDEX u ON company (cid) WHERE cid > 0 AND name IS NOT NULL	fork issue #978	-
+i978-on-conflict-predicate-update	ok	inside	-	INSERT INTO company (cid) VALUES (1) ON CONFLICT (cid) WHERE cid > 0 AND name IS NULL DO UPDATE SET name = excluded.name WHERE company.cid > 0	fork issue #978	-
