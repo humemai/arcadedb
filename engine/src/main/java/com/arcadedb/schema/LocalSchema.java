@@ -657,6 +657,8 @@ public class LocalSchema implements Schema {
   private final       AtomicLong                             saveRequests                  = new AtomicLong();
   private volatile    UnidirectionalFlag                     unidirectionalFlag;
   private final       AtomicLong                             typesChangeSerial             = new AtomicLong();
+  // Tells the types whose records hold properties a module computes (issue #12592), null while no module does
+  private volatile    DerivedProperties.Provider             derivedPropertiesProvider;
   private final       Map<String, FunctionLibraryDefinition> functionLibraries             = new ConcurrentHashMap<>();
   private final       Map<Integer, Integer>                  migratedFileIds               = new ConcurrentHashMap<>();
   /**
@@ -5003,7 +5005,10 @@ public class LocalSchema implements Schema {
       // already, and cannot tell them from the ones it owes: queueing the owed ones from the committed state would queue those
       // again. Idempotent for an index keyed by (key, record), not for one that counts what it is given (the corpus counters of a
       // full-text index): it is refused, retryably, and the retry finds the index there from its first write
-      if (tx.hasQueuedIndexEntriesIn(index.getFileIds()))
+      // An index on a property a module derives from the others is owed the property too: the records were saved without it, because no
+      // index asked for it, and the entries queued from them would hold no key (issue #12592). The retry saves them with it
+      if (tx.hasQueuedIndexEntriesIn(index.getFileIds())
+          || getTypeByBucketId(index.getAssociatedBucketId()) instanceof LocalDocumentType type && type.derivesAnyOf(index.getPropertyNames()))
         throw new ConcurrentModificationException(
             "The index '" + (index.getTypeIndex() != null ? index.getTypeIndex().getName() : indexName) + "' was created on type '"
                 + index.getTypeName() + "' while this transaction was writing to it. Please retry the transaction");
@@ -9667,6 +9672,18 @@ public class LocalSchema implements Schema {
    */
   void typesChanged() {
     typesChangeSerial.incrementAndGet();
+  }
+
+  /**
+   * Has {@code provider} tell which types hold properties computed from the others, kept by every write of their records (issue
+   * #12592). It stays for the life of this schema, across its reloads. Setting the provider that is already set costs nothing.
+   */
+  public void setDerivedPropertiesProvider(final DerivedProperties.Provider provider) {
+    derivedPropertiesProvider = provider;
+  }
+
+  DerivedProperties.Provider getDerivedPropertiesProvider() {
+    return derivedPropertiesProvider;
   }
 
   /**
