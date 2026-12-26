@@ -104,17 +104,17 @@ class GrowingRecordsOfOnePageTest extends TestHelper {
     final List<RID> second = new ArrayList<>();
     database.transaction(() -> {
       for (int i = 0; i < 4; i++)
-        second.add(database.newDocument("t").set("d", "s".repeat(12_000)).save().getIdentity());
+        second.add(database.newDocument("t").set("d", "s".repeat(14_000)).save().getIdentity());
     });
     assertThat(second.getLast().getPosition()).as("the last one is on the second page").isGreaterThanOrEqualTo(2048);
     begin();
-    write(0, 'a', 9_000);
-    inAnotherTransaction(() -> write(1, 'b', 9_000));
+    write(0, 'a', 8_000);
+    inAnotherTransaction(() -> write(1, 'b', 8_000));
     database.commit();
     for (final RID rid : second)
-      assertThat(database.lookupByRID(rid, true).asDocument().getString("d")).isEqualTo("s".repeat(12_000));
-    assertThat(value(0)).isEqualTo("a9000");
-    assertThat(value(1)).isEqualTo("b9000");
+      assertThat(database.lookupByRID(rid, true).asDocument().getString("d")).isEqualTo("s".repeat(14_000));
+    assertThat(value(0)).isEqualTo("a8000");
+    assertThat(value(1)).isEqualTo("b8000");
     assertSound();
   }
 
