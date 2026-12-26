@@ -1034,6 +1034,7 @@ public final class KitE {
         final int count = 200;
         final int[][] truth = KitData.truth(base, live.rowOf, live.ids, id -> KitData.passes(id, percent), queries, 0, count, number("threads"));
         // from the effort of the plain searches upwards, until the answers are as good as exact ones
+        double before = -1;
         for (int effort = working; ; effort *= 2) {
           for (int i = 0; i < 5; i++)
             index.findNeighborsFromVector(queries.row(number("q") + i), K, effort, allowed);
@@ -1056,8 +1057,10 @@ public final class KitE {
           emit(line("filter").put("percent", percent).put("allowed_rows", allowed.size()).put("effort", effort)
               .put("way", scan ? "scores every allowed row" : "graph walk that skips the others").put("recall", recall).put("search", latencies.drain())
               .put("cpu_us_per_search", Math.round(used.cpuNanos() / 100.0 / asked) / 10.0));
-          if (scan || recall >= 0.995 || effort * 2 > MAX_EFFORT)
+          // or until a wider beam gives no more: the codes set the limit then
+          if (scan || recall >= 0.995 || recall < before + 0.001 || effort * 2 > MAX_EFFORT)
             break;
+          before = recall;
         }
       }
     });

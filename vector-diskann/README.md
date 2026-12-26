@@ -4,7 +4,7 @@ A DiskANN3 graph behind ArcadeDB's `LSM_VECTOR` index, to measure it beside JVec
 
 - `native/`: a Rust library with a small C interface over the DiskANN3 crates (`diskann`, pinned and unmodified). The graph and 8-bit codes live in native memory.
 - `src/main/java`: the FFM binding (Java 22 or later), the provider the engine loads, and `Bench`, the measuring program.
-- `build.sh <out dir> [test]`: builds without Maven. `kit/make-kit.sh` puts a build into a folder a host can run (`kit/run_ab.sh`).
+- `build.sh <out dir> [test]`: builds without Maven. `kit/make-kit.sh` puts a build into a folder a host can run (`kit/run_ab.sh`, or `kit/run_ab_e.sh`: both indexes at equal recall, one label per group of measurements, described at its head).
 
 ## Using it
 

@@ -19,6 +19,7 @@
 #           bNNN       a build beam of NNN for every arm (100 without it)
 #           native     JVector with its native library (arcadedb.vectorIndex.nativeVectorization)
 #   rN      the repetition: the order of the arms turns with it
+# Builds of one size, beam, and repetition share store/: run them one after the other, and the groups that use them after them.
 # A group that finds no database of its size, beam, and repetition in store/ makes its own and deletes it.
 #
 # Exit 0: the job ran to its end (an arm that failed is in the verdict), 2: usage, or a host that cannot run it.
@@ -52,7 +53,7 @@ case "$SIZE" in
     smoke) N=2000; heap=2g; mem=5G; limit=1800; Q=1000; WARM=1; SECS=1; SETTLE=120; SELF=2000; OPENS="close-0 close-500 kill-500 kill-1000 kill-2000" ;;
     100k) N=100000; heap=4g; mem=10G; limit=21600; Q=2000; WARM=10; SECS=15; SETTLE=1800; SELF=20000 ;;
     1m) N=1000000; heap=16g; mem=30G; limit=86400; Q=2000; WARM=30; SECS=30; SETTLE=14400; SELF=5000 ;;
-    10m) N=10000000; heap=31g; mem=56G; limit=259200; Q=1000; WARM=120; SECS=60; SETTLE=0; SELF=2000 ;;
+    10m) N=10000000; heap=31g; mem=50G; limit=259200; Q=1000; WARM=120; SECS=60; SETTLE=0; SELF=2000 ;;
     *) usage "$SIZE is no size" ;;
 esac
 OPENS="${OPENS:-close-0 close-10000 kill-1000 kill-10000 kill-100000}"
@@ -90,12 +91,12 @@ arms=()
 for (( i = 0; i < ${#all[@]}; i++ )); do
     a="${all[$(( (i + (REP - 1) * 3) % ${#all[@]} ))]}"
     case "$a" in
-        *-inline) width=float; [ "$INLINE" = true ] || continue ;;
-        jvector-float) width=float ;;
-        jvector-int8) width=8 ;;
+        jvector-float*) width=float ;;
+        jvector-int8*) width=8 ;;
         jvector-binary) width=1 ;;
         *) width="${a#diskann-}" ;;
     esac
+    [[ "$a" != *-inline ]] || [ "$INLINE" = true ] || continue
     [ -z "$WIDTHS" ] || [[ " $WIDTHS " == *" $width "* ]] || continue
     arms+=("$a")
 done

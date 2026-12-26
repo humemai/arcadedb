@@ -70,15 +70,13 @@ final class KitSummary {
   }
 
   /**
-   * What the graph walk is scored on. An INT8 index with its vectors in the graph file is scored on those, which are floats, so it belongs
-   * to the float arms.
+   * What the graph walk is scored on. An INT8 index with its vectors in the graph file is scored on those: floats by type, but written from
+   * the 8-bit values, so its answers are those of the INT8 index.
    */
   static String width(final String arm) {
     if (arm.startsWith("diskann-"))
       return arm.substring(8) + " bit";
-    if (arm.endsWith("-inline") || arm.equals("jvector-float"))
-      return "float";
-    return arm.equals("jvector-int8") ? "8 bit" : "1 bit";
+    return arm.startsWith("jvector-float") ? "float" : arm.startsWith("jvector-int8") ? "8 bit" : "1 bit";
   }
 
   // ---------------------------------------------------------------- the recalls to compare at
@@ -246,7 +244,7 @@ final class KitSummary {
       if (!b.getBoolean("graph_saved"))
         problems.add("build: the graph of " + arm + " was not saved");
       row(width(arm), arm, num(b, "create_index_seconds"), num(b, "complete_seconds"), num(b, "on_disk_seconds"), num(b, "cpu_seconds"),
-          num(b, "mean_cores"), b.getLong("build_threads"), b.has("reader_threads") ? b.getLong("reader_threads") : "the same", b.getLong("builds"), mb(b, "peak_heap_used_bytes"), mb(b, "peak_outside_heap_bytes"), b.getLong("peak_process_threads"));
+          num(b, "mean_cores"), b.getLong("build_threads"), b.has("reader_threads") ? b.getLong("reader_threads") : "1, then the builders", b.getLong("builds"), mb(b, "peak_heap_used_bytes"), mb(b, "peak_outside_heap_bytes"), b.getLong("peak_process_threads"));
     }
     say("\nAfter the build. The graph and the vectors kept for scoring are inside the heap for JVector and outside it for DiskANN3. The vectors of a JVector search cache are filled by searches: see the memory table of the search group.\n");
     table("walk scored on", "arm", "live heap MB", "outside heap MB", "graph in memory MB", "index page files MB", "graph files MB", "written MB", "rows no path reaches");
@@ -464,11 +462,11 @@ final class KitSummary {
   private void differences() {
     say("\n## Not like for like\n");
     say("""
-        - DiskANN3 ranks its candidates on the stored floats; JVector INT8 returns the scores of its 8-bit values, so its recall has a ceiling. JVector float has no DiskANN3 counterpart: read it at the same recall, not as the same width.
+        - DiskANN3 ranks its candidates on the stored floats; JVector INT8 returns the scores of its 8-bit values, so its recall has a ceiling, with its vectors in the graph file too (they are written there from the 8-bit values). JVector float has no DiskANN3 counterpart: read it at the same recall, not as the same width.
         - DiskANN3 links are 28 per row after pruning (7/8 of `maxConnections`, 32 at most); JVector's are 32.
         - The heap is the same. DiskANN3 has its graph and codes outside it, JVector inside, so DiskANN3 leaves more of the heap to the page cache.
         - JVector keeps the vectors its searches read in a cache of up to a quarter of the free heap. DiskANN3 has no such cache in the prototype and reads each candidate's record.
-        - During CREATE INDEX one thread reads the vectors for DiskANN3 and four insert them; JVector's builder reads on its own threads.
+        - During CREATE INDEX one thread reads the vectors for DiskANN3 while four insert them. JVector first reads them all on one thread into a build cache of up to a quarter of the heap; its four builders read again what did not fit.
         - DiskANN3 syncs its graph file when it saves; JVector's graph is written without a sync. *on disk* in the build table removes this, the other times contain it.
         - DiskANN3 does not count its native memory in ArcadeDB's budgets, and has no grouped search and no replication.""");
   }
