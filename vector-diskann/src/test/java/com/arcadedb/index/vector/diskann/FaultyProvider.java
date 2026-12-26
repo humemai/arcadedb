@@ -1,0 +1,90 @@
+package com.arcadedb.index.vector.diskann;
+
+import com.arcadedb.index.vector.NativeVectorGraph;
+
+import java.nio.file.Path;
+
+/**
+ * What the engine sees in this test run: {@link DiskAnnProvider}, with two faults the tests can switch on. It answers to the same name and
+ * stands after the module on the test class path, where the engine takes the last one of a name. Nothing of it is in what ships.
+ */
+public final class FaultyProvider implements NativeVectorGraph.Provider {
+  /** The next search fails as one does after a panic in the library. */
+  static volatile boolean panicOnce;
+  /** Inserts find no memory while set. */
+  static volatile boolean noRoom;
+
+  private final DiskAnnProvider real = new DiskAnnProvider();
+
+  @Override
+  public String name() {
+    return real.name();
+  }
+
+  @Override
+  public NativeVectorGraph create(final boolean cosine, final int degree, final int maxDegree, final int buildBeam, final float alpha,
+      final int codeBits, final float[][] sample) {
+    return faulty(real.create(cosine, degree, maxDegree, buildBeam, alpha, codeBits, sample));
+  }
+
+  @Override
+  public NativeVectorGraph.Saved load(final Path file, final boolean cosine, final int dimensions, final String tag) {
+    final NativeVectorGraph.Saved saved = real.load(file, cosine, dimensions, tag);
+    return new NativeVectorGraph.Saved(faulty(saved.graph()), saved.payload());
+  }
+
+  private static NativeVectorGraph faulty(final NativeVectorGraph graph) {
+    return new NativeVectorGraph() {
+      @Override
+      public void insert(final long id, final float[] vector) {
+        if (noRoom)
+          throw new NativeVectorGraph.NoRoomException("no memory, says the test");
+        graph.insert(id, vector);
+      }
+
+      @Override
+      public void delete(final long id) {
+        graph.delete(id);
+      }
+
+      @Override
+      public long[] search(final float[] query, final int k, final int effort) {
+        if (panicOnce) {
+          panicOnce = false;
+          throw new DiskAnnGraph.DiskAnnException(-6, "a panic, says the test");
+        }
+        return graph.search(query, k, effort);
+      }
+
+      @Override
+      public void remap(final long[] oldIds, final long[] newIds) {
+        graph.remap(oldIds, newIds);
+      }
+
+      @Override
+      public Walk walk() {
+        return graph.walk();
+      }
+
+      @Override
+      public long size() {
+        return graph.size();
+      }
+
+      @Override
+      public void save(final Path file, final String tag, final byte[] payload) {
+        graph.save(file, tag, payload);
+      }
+
+      @Override
+      public long nativeBytes() {
+        return graph.nativeBytes();
+      }
+
+      @Override
+      public void close() {
+        graph.close();
+      }
+    };
+  }
+}

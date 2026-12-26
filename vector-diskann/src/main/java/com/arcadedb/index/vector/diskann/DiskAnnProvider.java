@@ -39,10 +39,10 @@ public final class DiskAnnProvider implements NativeVectorGraph.Provider {
 
   @Override
   public NativeVectorGraph create(final boolean cosine, final int degree, final int maxDegree, final int buildBeam, final float alpha,
-      final float[][] sample) {
+      final int codeBits, final float[][] sample) {
     try {
       return wrap(DiskAnnGraph.create(library, cosine ? DiskAnnGraph.Metric.COSINE : DiskAnnGraph.Metric.L2,
-          new DiskAnnGraph.Settings(degree, maxDegree, buildBeam, alpha), sample));
+          new DiskAnnGraph.Settings(degree, maxDegree, buildBeam, alpha, codeBits), sample));
     } catch (final DiskAnnGraph.DiskAnnException e) {
       if (e.code() != DiskAnnGraph.FULL)
         throw e;

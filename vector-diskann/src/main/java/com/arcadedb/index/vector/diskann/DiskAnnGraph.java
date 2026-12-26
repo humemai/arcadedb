@@ -36,7 +36,7 @@ import static java.lang.foreign.ValueLayout.JAVA_INT;
 import static java.lang.foreign.ValueLayout.JAVA_LONG;
 
 /**
- * The FFM binding of the native DiskANN3 graph (native/src/lib.rs): rows are caller ids, the graph holds 8-bit codes and links in native memory.
+ * The FFM binding of the native DiskANN3 graph (native/src/lib.rs): rows are caller ids, the graph holds codes and links in native memory.
  * <p>
  * Calls may come from any thread. Inserts run beside inserts and searches; the library itself runs delete, remap, walk, and save alone among
  * writes. {@link #close()} waits for the calls that run and refuses later ones. Run with {@code --enable-native-access=ALL-UNNAMED}.
@@ -44,9 +44,16 @@ import static java.lang.foreign.ValueLayout.JAVA_LONG;
 public final class DiskAnnGraph implements AutoCloseable {
   public enum Metric {L2, COSINE}
 
-  /** {@code degree}: links after pruning; {@code maxDegree}: links a node may collect before it; {@code buildBeam}: L of an insert. */
-  public record Settings(int degree, int maxDegree, int buildBeam, float alpha) {
-    public static final Settings DEFAULT = new Settings(28, 32, 100, 1.2f);
+  /**
+   * {@code degree}: links after pruning; {@code maxDegree}: links a node may collect before it; {@code buildBeam}: L of an insert;
+   * {@code codeBits}: bits per dimension of the codes in memory, 8, 4, 2, or 1.
+   */
+  public record Settings(int degree, int maxDegree, int buildBeam, float alpha, int codeBits) {
+    public static final Settings DEFAULT = new Settings(28, 32, 100, 1.2f, 8);
+
+    public Settings(final int degree, final int maxDegree, final int buildBeam, final float alpha) {
+      this(degree, maxDegree, buildBeam, alpha, DEFAULT.codeBits);
+    }
   }
 
   public record Walk(long live, long unreached) {
@@ -65,18 +72,15 @@ public final class DiskAnnGraph implements AutoCloseable {
     }
   }
 
-  private static final int ABI = 3;
+  private static final int ABI = 4;
   /** Codes of native/src/lib.rs. */
   static final int NOT_FOUND = -2;
   static final int EXISTS    = -3;
   static final int FULL      = -7;
-  /** Test hooks: the next search panics in the library; inserts find no memory while set. */
-  static volatile boolean testPanic;
-  static volatile boolean testNoRoom;
 
   /** The library's exports, bound once. */
   public static final class Library {
-    private final MethodHandle lastError, create, insert, delete, search, remap, walk, stats, save, load, payload, close, panic;
+    private final MethodHandle lastError, create, insert, delete, search, remap, walk, stats, save, load, payload, close;
 
     public Library(final Path file) {
       checkPlatform();
@@ -92,7 +96,8 @@ public final class DiskAnnGraph implements AutoCloseable {
       }
       lastError = bind(linker, symbols, "dg_last_error", FunctionDescriptor.of(ADDRESS));
       create = bind(linker, symbols, "dg_create",
-          FunctionDescriptor.of(JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_FLOAT, ADDRESS, JAVA_LONG, ADDRESS));
+          FunctionDescriptor.of(JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_FLOAT, JAVA_INT, ADDRESS, JAVA_LONG,
+              ADDRESS));
       insert = bind(linker, symbols, "dg_insert", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_LONG, ADDRESS));
       delete = bind(linker, symbols, "dg_delete", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_LONG));
       search = bind(linker, symbols, "dg_search",
@@ -105,7 +110,6 @@ public final class DiskAnnGraph implements AutoCloseable {
       payload = bind(linker, symbols, "dg_payload", FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, JAVA_LONG, ADDRESS));
       load = bind(linker, symbols, "dg_load", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT, JAVA_INT, ADDRESS, JAVA_INT, ADDRESS));
       close = bind(linker, symbols, "dg_close", FunctionDescriptor.of(JAVA_INT, ADDRESS));
-      panic = bind(linker, symbols, "dg_test_panic", FunctionDescriptor.of(JAVA_INT, ADDRESS));
     }
 
     private static MethodHandle bind(final Linker linker, final SymbolLookup symbols, final String name, final FunctionDescriptor type) {
@@ -150,7 +154,7 @@ public final class DiskAnnGraph implements AutoCloseable {
     this.handle = handle;
   }
 
-  /** An empty graph; {@code sample} trains the 8-bit codes and places the start point at its mean. */
+  /** An empty graph; {@code sample} trains the codes and places the start point near its mean. */
   public static DiskAnnGraph create(final Library library, final Metric metric, final Settings settings, final float[][] sample) {
     if (sample.length == 0)
       throw new IllegalArgumentException("The sample is empty");
@@ -161,7 +165,7 @@ public final class DiskAnnGraph implements AutoCloseable {
         MemorySegment.copy(checked(sample[i], dimensions), 0, rows, JAVA_FLOAT, (long) i * dimensions * Float.BYTES, dimensions);
       final MemorySegment out = arena.allocate(ADDRESS);
       library.check((int) library.create.invokeExact(dimensions, metric.ordinal(), settings.degree, settings.maxDegree, settings.buildBeam,
-          settings.alpha, rows, (long) sample.length, out));
+          settings.alpha, settings.codeBits, rows, (long) sample.length, out));
       return new DiskAnnGraph(library, dimensions, out.get(ADDRESS, 0));
     } catch (final Throwable t) {
       throw rethrow(t);
@@ -188,8 +192,6 @@ public final class DiskAnnGraph implements AutoCloseable {
   }
 
   public void insert(final long id, final float[] vector) {
-    if (testNoRoom)
-      throw new DiskAnnException(FULL, "no memory, says the test");
     run((arena, graph) -> library.check((int) library.insert.invokeExact(graph, id, floats(arena, vector))));
   }
 
@@ -204,11 +206,6 @@ public final class DiskAnnGraph implements AutoCloseable {
       final MemorySegment ids = arena.allocate(JAVA_LONG, k);
       final MemorySegment distances = arena.allocate(JAVA_FLOAT, k);
       final MemorySegment n = arena.allocate(JAVA_INT);
-      if (testPanic) {
-        testPanic = false;
-        // the call reports the panic as an error; the search below then meets the poisoned graph
-        final int ignored = (int) library.panic.invokeExact(graph);
-      }
       library.check((int) library.search.invokeExact(graph, floats(arena, query), k, effort, ids, distances, n));
       found[0] = ids.asSlice(0, (long) n.get(JAVA_INT, 0) * Long.BYTES).toArray(JAVA_LONG);
     });

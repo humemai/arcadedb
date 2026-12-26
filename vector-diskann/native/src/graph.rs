@@ -6,6 +6,7 @@
 //! `diskann-inmem` of DiskANN (Copyright (c) Microsoft Corporation, MIT license, see ../NOTICE); the code here is written against the store
 //! of this crate.
 
+use crate::codes::{Coder, Query};
 use crate::store::{FROZEN, LIVE, RETIRED, START, Store};
 use diskann::graph::adjacencylist::Empty;
 use diskann::graph::algorithms::{inplace_delete, insert};
@@ -15,13 +16,7 @@ use diskann::graph::search_output_buffer::IdDistance;
 use diskann::graph::{self, AdjacencyList, SearchOutputBuffer, workingset};
 use diskann::neighbor::Neighbor;
 use diskann::{ANNError, ANNResult};
-use diskann_quantization::bits::{Representation, Unsigned};
-use diskann_quantization::scalar::{
-    CompensatedCosineNormalized, CompensatedSquaredL2, CompensatedVector, CompensatedVectorRef,
-    MutCompensatedVectorRef, ScalarQuantizer,
-};
-use diskann_quantization::{AsFunctor, CompressInto, distances};
-use diskann_utils::{Reborrow, ReborrowMut};
+use diskann_utils::Reborrow;
 use diskann_vector::DistanceFunction;
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
@@ -29,90 +24,10 @@ use std::num::NonZeroUsize;
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
-const BITS: usize = 8;
 /// How many codes ahead the beam expansion prefetches (the value of `diskann-inmem`).
 const LOOKAHEAD: usize = 12;
 /// Replacements of the in-place delete (the value of `diskann-inmem`).
 const REPLACEMENTS: NonZeroUsize = NonZeroUsize::new(3).unwrap();
-
-const _: fn() = || {
-    fn check<T: Representation<BITS>>() {}
-    check::<Unsigned>();
-};
-
-pub fn code_bytes(dim: usize) -> usize {
-    CompensatedVector::<BITS>::canonical_bytes(dim)
-}
-
-/// 8-bit scalar codes and the distance between them.
-pub struct Coder {
-    pub quantizer: ScalarQuantizer,
-    pub cosine: bool,
-    l2: CompensatedSquaredL2,
-    cos: CompensatedCosineNormalized,
-}
-
-fn err<E: std::fmt::Display>(e: E) -> ANNError {
-    ANNError::message(e.to_string())
-}
-
-impl Coder {
-    pub fn new(quantizer: ScalarQuantizer, cosine: bool) -> Self {
-        let l2: CompensatedSquaredL2 = quantizer.as_functor();
-        let cos: CompensatedCosineNormalized = quantizer.as_functor();
-        Self {
-            quantizer,
-            cosine,
-            l2,
-            cos,
-        }
-    }
-
-    pub fn dim(&self) -> usize {
-        self.quantizer.dim()
-    }
-
-    pub fn encode(&self, out: &mut [u8], v: &[f32]) -> ANNResult<()> {
-        if v.len() != self.dim() {
-            return Err(ANNError::message("wrong dimension"));
-        }
-        let code = MutCompensatedVectorRef::<BITS>::from_canonical_back_mut(out, self.dim())
-            .map_err(err)?;
-        self.quantizer.compress_into(v, code).map_err(err)?;
-        Ok(())
-    }
-
-    pub fn query(&self, v: &[f32]) -> ANNResult<CompensatedVector<BITS>> {
-        if v.len() != self.dim() {
-            return Err(ANNError::message("wrong dimension"));
-        }
-        let mut q = CompensatedVector::<BITS>::new_boxed(self.dim());
-        self.quantizer
-            .compress_into(v, q.reborrow_mut())
-            .map_err(err)?;
-        Ok(q)
-    }
-
-    #[inline]
-    fn between(
-        &self,
-        x: CompensatedVectorRef<'_, BITS>,
-        y: CompensatedVectorRef<'_, BITS>,
-    ) -> Option<f32> {
-        let d: distances::Result<f32> = if self.cosine {
-            self.cos.evaluate_similarity(x, y)
-        } else {
-            self.l2.evaluate_similarity(x, y)
-        };
-        d.ok()
-    }
-
-    /// A code that does not have the layout of one is the farthest there is (codes are checked at load and written by [`Coder::encode`]).
-    #[inline]
-    fn code<'a>(&self, c: &'a [u8]) -> Option<CompensatedVectorRef<'a, BITS>> {
-        CompensatedVectorRef::<BITS>::from_canonical_back(c, self.dim()).ok()
-    }
-}
 
 /// How an insert ended.
 #[derive(Debug, PartialEq, Eq)]
@@ -279,15 +194,16 @@ impl Graph {
 
 pub struct Search<'a> {
     ix: &'a Graph,
-    query: CompensatedVector<BITS>,
+    query: Query,
     list: Vec<u32>,
 }
 
 impl Search<'_> {
     #[inline]
     fn distance(&self, slot: u32) -> Option<f32> {
-        let code = self.ix.coder.code(self.ix.store.code(slot)?)?;
-        self.ix.coder.between(self.query.reborrow(), code)
+        self.ix
+            .coder
+            .distance(&self.query, self.ix.store.code(slot)?)
     }
 
     fn expand<I, P, F>(&mut self, ids: I, pred: &mut P, mut found: F)
@@ -416,10 +332,7 @@ impl DistanceFunction<Element<'_>, Element<'_>, f32> for Between<'_> {
     #[inline]
     fn evaluate_similarity(&self, x: Element<'_>, y: Element<'_>) -> f32 {
         let c = self.0;
-        match (c.code(x.0), c.code(y.0)) {
-            (Some(x), Some(y)) => c.between(x, y).unwrap_or(f32::MAX),
-            _ => f32::MAX,
-        }
+        c.between(x.0, y.0).unwrap_or(f32::MAX)
     }
 }
 

@@ -9,6 +9,7 @@
 //! Threads: none are started here. Inserts run beside inserts and beside searches; delete, remap, walk, and save run alone among writes;
 //! searches never wait for a writer's lock. `dg_close` must run alone.
 
+mod codes;
 mod graph;
 mod persist;
 mod store;
@@ -16,12 +17,11 @@ mod store;
 #[cfg(test)]
 mod tests;
 
+use codes::Coder;
 use diskann::graph::search::Knn;
-use diskann_quantization::num::Positive;
-use diskann_quantization::scalar::train::ScalarQuantizationParameters;
 use diskann_utils::views::rowmajor;
 use diskann_vector::distance::Metric;
-use graph::{Coder, Graph, Insertion, code_bytes, freeze_start};
+use graph::{Graph, Insertion, freeze_start};
 use persist::{LoadError, MAX_TAG, Settings};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -31,7 +31,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use store::Store;
 
-pub const DG_ABI_VERSION: u32 = 3;
+pub const DG_ABI_VERSION: u32 = 4;
 pub const DG_OK: c_int = 0;
 pub const DG_E_ARG: c_int = -1;
 pub const DG_E_NOT_FOUND: c_int = -2;
@@ -180,7 +180,13 @@ const START_SAMPLE: usize = 1000;
 /// A real row, because both made-up points failed on one shape of data. The mean is close to every row of embeddings that share a direction,
 /// so pruning drops real links in favour of it (768d text embeddings: about 4% of rows unreachable). The zero vector is equally far from all
 /// rows, and lost recall for queries unlike the data.
-fn create(dim: usize, cosine: bool, settings: Settings, sample: &[f32]) -> R<Box<Handle>> {
+fn create(
+    dim: usize,
+    cosine: bool,
+    settings: Settings,
+    width: u32,
+    sample: &[f32],
+) -> R<Box<Handle>> {
     let rows = sample.len() / dim;
     let mut unit = Vec::with_capacity(sample.len());
     for row in sample.chunks_exact(dim) {
@@ -188,8 +194,10 @@ fn create(dim: usize, cosine: bool, settings: Settings, sample: &[f32]) -> R<Box
     }
     let view = rowmajor::Ref::try_from_data(&unit, rows, dim)
         .map_err(|e| (DG_E_ARG, format!("sample: {e}")))?;
-    let std = Positive::<f64>::new(3.0).map_err(internal)?;
-    let quantizer = ScalarQuantizationParameters::new(std).train(view);
+    let Some(kind) = codes::kind(width) else {
+        return arg("a code width is 8, 4, 2, or 1 bits");
+    };
+    let coder = Coder::train(kind, cosine, view).map_err(internal)?;
     // pseudo-random with a fixed seed, not every n-th row: data with a period would give a sample of one kind
     let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
     let mut order: Vec<usize> = (0..rows).collect();
@@ -223,13 +231,8 @@ fn create(dim: usize, cosine: bool, settings: Settings, sample: &[f32]) -> R<Box
         return arg("the sample holds no row");
     };
     let start = row(*best).to_vec();
-    let store = Store::new(code_bytes(dim), settings.max_degree).map_err(|e| (DG_E_FULL, e))?;
-    let handle = assemble(
-        store,
-        Coder::new(quantizer, cosine),
-        settings,
-        HashMap::new(),
-    )?;
+    let store = Store::new(coder.code_bytes(), settings.max_degree).map_err(|e| (DG_E_FULL, e))?;
+    let handle = assemble(store, coder, settings, HashMap::new())?;
     freeze_start(&handle.graph, &start).map_err(internal)?;
     Ok(handle)
 }
@@ -288,7 +291,8 @@ pub extern "C" fn dg_last_error() -> *const c_char {
     .unwrap_or(c"".as_ptr())
 }
 
-/// An empty graph. `sample` is `rows` vectors of `dim` floats that train the 8-bit codes and place the start point.
+/// An empty graph. `sample` is `rows` vectors of `dim` floats that train the codes, of `code_bits` bits per
+/// dimension (8, 4, 2, or 1), and place the start point.
 ///
 /// # Safety
 /// `sample` holds `rows * dim` floats; `out` is a place for one pointer.
@@ -300,6 +304,7 @@ pub unsafe extern "C" fn dg_create(
     max_degree: u32,
     l_build: u32,
     alpha: f32,
+    code_bits: u32,
     sample: *const f32,
     rows: u64,
     out: *mut *mut Handle,
@@ -320,21 +325,11 @@ pub unsafe extern "C" fn dg_create(
         };
         // SAFETY: by this function's contract
         let sample = unsafe { slice(sample, rows as usize * dim) }?;
-        let handle = create(dim, metric == DG_METRIC_COSINE, settings, sample)?;
+        let handle = create(dim, metric == DG_METRIC_COSINE, settings, code_bits, sample)?;
         // SAFETY: not null, and a place for a pointer by this function's contract
         unsafe { out.write(Box::into_raw(handle)) };
         Ok(())
     })
-}
-
-/// For the caller's tests: a panic in a call on this graph, which poisons it as a real one would.
-///
-/// # Safety
-/// `h` is a live handle.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn dg_test_panic(h: *const Handle) -> c_int {
-    // SAFETY: by this function's contract
-    unsafe { with(h, |_| panic!("on purpose")) }
 }
 
 /// # Safety

@@ -79,8 +79,6 @@ final class NativeGraphPath {
   /** Apart: a cosine distance above this, or for Euclidean a squared distance above this share of the squared lengths. */
   private static final float APART = 1e-4f;
   private static final int SAMPLE = 25_000;
-  /** Rows asked of the graph per row wanted, ranked again on the stored vectors. */
-  private static final int OVERFETCH = 3;
   static final String SNAPSHOT_EXTENSION = ".diskann";
   private static final String SNAPSHOT_MARK_EXTENSION = ".mark";
   /** Id, bucket, and position. */
@@ -460,7 +458,7 @@ final class NativeGraphPath {
 
       final var metadata = index.getMetadata();
       final NativeVectorGraph built = implementation.create(cosine(), degree(), metadata.maxConnections, metadata.beamWidth,
-          metadata.alphaDiversityRelaxation, sample.toArray(float[][]::new));
+          metadata.alphaDiversityRelaxation, metadata.graphCodeBits, sample.toArray(float[][]::new));
       sample.clear();
       boolean done = false;
       try {
@@ -620,7 +618,19 @@ final class NativeGraphPath {
   private String tag() {
     final var metadata = index.getMetadata();
     return index.getName() + '|' + metadata.similarityFunction + '|' + metadata.dimensions + '|' + degree() + '|'
-        + metadata.maxConnections + '|' + metadata.beamWidth + '|' + metadata.alphaDiversityRelaxation;
+        + metadata.maxConnections + '|' + metadata.beamWidth + '|' + metadata.alphaDiversityRelaxation + '|' + metadata.graphCodeBits;
+  }
+
+  /**
+   * How many candidates per wanted row are scored again on the stored vectors: {@code graphRerankFactor} when the index sets one,
+   * else what the width of the codes needs (fewer bits order the candidates worse).
+   */
+  private int overfetch() {
+    final var metadata = index.getMetadata();
+    if (metadata.graphRerankFactor > 0)
+      return metadata.graphRerankFactor;
+    // at a search beam of 96, 3 reaches recall@10 of .97 on 768d and 1536d text embeddings down to 2 bits, and 1 bit needs 10
+    return metadata.graphCodeBits == 1 ? 10 : 3;
   }
 
   private Path markFile() {
@@ -827,8 +837,9 @@ final class NativeGraphPath {
 
   // ---------------------------------------------------------------- search
 
-  List<Pair<RID, Float>> search(final float[] query, final int requestedK, final int efSearch, final Set<RID> allowList,
-      final WorkGuard guard) {
+  /** {@code rerank}: the query's own candidates per wanted row, or -1 for the index's. */
+  List<Pair<RID, Float>> search(final float[] query, final int requestedK, final int efSearch, final int rerank,
+      final Set<RID> allowList, final WorkGuard guard) {
     ensureBuilt(guard);
     final TransactionVectorOverlay overlay = index.transactionOverlay();
     return index.underSearchLocks("Error performing vector search", null, () -> {
@@ -845,7 +856,7 @@ final class NativeGraphPath {
       } else if (ranking.filtered || current == null || index.isUnscorable(query)) {
         ranking.addAll();
       } else {
-        int wanted = (int) Math.min(Integer.MAX_VALUE, (long) k * OVERFETCH);
+        int wanted = (int) Math.min(Integer.MAX_VALUE, (long) k * (rerank < 0 ? overfetch() : Math.max(1, rerank)));
         final int beam = efSearch > 0 ? efSearch : index.getMetadata().efSearchConfigured ? index.getMetadata().efSearch :
             LSMVectorIndex.DEFAULT_SEARCH_BEAM_FLOOR;
         while (wanted > 0) {

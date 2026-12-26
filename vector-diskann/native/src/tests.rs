@@ -37,6 +37,10 @@ unsafe impl Sync for G {}
 
 impl G {
     fn new(data: &[Vec<f32>], metric: c_int) -> Self {
+        Self::with_bits(data, metric, 8)
+    }
+
+    fn with_bits(data: &[Vec<f32>], metric: c_int, bits: u32) -> Self {
         let sample: Vec<f32> = data.iter().flatten().copied().collect();
         let mut h = std::ptr::null_mut();
         // SAFETY: the sample holds rows * DIM floats
@@ -48,6 +52,7 @@ impl G {
                 32,
                 100,
                 1.2,
+                bits,
                 sample.as_ptr(),
                 data.len() as u64,
                 &mut h,
@@ -134,22 +139,41 @@ fn cosine(a: &[f32], b: &[f32]) -> f32 {
 
 /// recall@10 against all rows of `live`, compared on the floats.
 fn recall(g: &G, data: &[Vec<f32>], live: &HashSet<u64>, queries: &[Vec<f32>]) -> f64 {
+    recall_of(g, data, live, queries, 30, DG_METRIC_COSINE)
+}
+
+/// As [`recall`], with `candidates` rows from the graph compared again.
+fn recall_of(
+    g: &G,
+    data: &[Vec<f32>],
+    live: &HashSet<u64>,
+    queries: &[Vec<f32>],
+    candidates: usize,
+    metric: c_int,
+) -> f64 {
+    let distance = |a: &[f32], b: &[f32]| -> f32 {
+        if metric == DG_METRIC_COSINE {
+            cosine(a, b)
+        } else {
+            a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum()
+        }
+    };
     let mut hit = 0;
     for q in queries {
         let mut all: Vec<(f32, u64)> = live
             .iter()
-            .map(|&i| (cosine(q, &data[i as usize]), i))
+            .map(|&i| (distance(q, &data[i as usize]), i))
             .collect();
         all.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let truth: HashSet<u64> = all[..10].iter().map(|x| x.1).collect();
-        let found = g.search(q, 30, 100);
+        let found = g.search(q, candidates, candidates.max(100) as u32);
         assert!(
             found.iter().all(|i| live.contains(i)),
             "a removed or unknown id came back"
         );
         let mut best: Vec<(f32, u64)> = found
             .iter()
-            .map(|&i| (cosine(q, &data[i as usize]), i))
+            .map(|&i| (distance(q, &data[i as usize]), i))
             .collect();
         best.sort_by(|a, b| a.partial_cmp(b).unwrap());
         hit += best
@@ -204,7 +228,7 @@ fn deleting_the_row_the_start_point_copies_keeps_the_start_point() {
     let start = graph.store.code(crate::store::START).unwrap().to_vec();
     let copied: Vec<u64> = (0..2000u64)
         .filter(|&i| {
-            let mut code = vec![0u8; code_bytes(DIM)];
+            let mut code = vec![0u8; graph.coder.code_bytes()];
             let unit = prepared(true, &data[i as usize]).unwrap();
             graph.coder.encode(&mut code, &unit).unwrap();
             code == start
@@ -363,4 +387,77 @@ fn rows_around_a_common_direction_stay_reachable() {
         unreached <= 20,
         "{unreached} of {live} rows cannot be reached"
     );
+}
+
+#[test]
+fn every_width_searches_deletes_saves_and_loads() {
+    let data = rows(2000, 41);
+    let queries = rows(50, 43);
+    // fewer bits order the candidates worse, so more of them are compared again
+    for (bits, candidates) in [(8, 30), (4, 30), (2, 60), (1, 300)] {
+        for metric in [DG_METRIC_COSINE, DG_METRIC_L2] {
+            let g = G::with_bits(&data, metric, bits);
+            std::thread::scope(|s| {
+                for t in 0..4 {
+                    let (g, data) = (&g, &data);
+                    s.spawn(move || {
+                        for i in (t..2000).step_by(4) {
+                            assert_eq!(g.insert(i as u64, &data[i]), DG_OK);
+                        }
+                    });
+                }
+            });
+            let mut live: HashSet<u64> = (0..2000).collect();
+            for id in (0..2000).step_by(3) {
+                assert_eq!(g.delete(id), DG_OK);
+                live.remove(&id);
+            }
+            let (walked, unreached) = g.walk();
+            assert_eq!(walked, live.len() as u64, "{bits} bits");
+            assert!(
+                unreached <= 10,
+                "{bits} bits: {unreached} rows cannot be reached"
+            );
+            let found = recall_of(&g, &data, &live, &queries, candidates, metric);
+            assert!(
+                found >= 0.95,
+                "{bits} bits, metric {metric}: recall {found}"
+            );
+            if metric != DG_METRIC_COSINE {
+                continue;
+            }
+            let path = scratch("width");
+            assert_eq!(g.save(&path, b"w"), DG_OK);
+            let again = load(&path, b"w").unwrap();
+            for q in &queries {
+                assert_eq!(g.search(q, 10, 64), again.search(q, 10, 64), "{bits} bits");
+            }
+            assert_eq!(again.insert(9000, &data[1]), DG_OK);
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+}
+
+#[test]
+fn another_width_than_the_four_is_refused() {
+    let sample = [1.0f32; DIM];
+    for bits in [0, 3, 16] {
+        let mut h = std::ptr::null_mut();
+        // SAFETY: the sample holds one row
+        let code = unsafe {
+            dg_create(
+                DIM as u32,
+                DG_METRIC_COSINE,
+                28,
+                32,
+                100,
+                1.2,
+                bits,
+                sample.as_ptr(),
+                1,
+                &mut h,
+            )
+        };
+        assert_eq!(code, DG_E_ARG);
+    }
 }

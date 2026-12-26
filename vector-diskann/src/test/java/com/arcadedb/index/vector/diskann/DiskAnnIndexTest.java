@@ -28,6 +28,7 @@ import com.arcadedb.index.vector.NativeVectorGraph;
 import com.arcadedb.index.vector.VectorIndexReader;
 import com.arcadedb.log.DefaultLogger;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.log.Logger;
 import com.arcadedb.schema.Type;
@@ -50,6 +51,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import java.util.stream.IntStream;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
@@ -174,6 +176,113 @@ class DiskAnnIndexTest {
       assertThat(search(db, one(5))).hasSize(10);
       assertThat(index(db).getStats()).doesNotContainKey("nativeGraphBuilds");
       assertThat(index(db).toJSON().has("graphImplementation")).isFalse();
+    }
+  }
+
+  @Test
+  void theCodeWidthIsASettingOfTheIndex() throws IOException {
+    final float[][] data = vectors(ROWS, 1);
+    long eightBits = Long.MAX_VALUE;
+    for (final int bits : new int[] { 8, 4, 2, 1 }) {
+      final List<RID> rids = new ArrayList<>();
+      final Path path = directory.resolve("db" + bits);
+      try (final DatabaseFactory factory = new DatabaseFactory(path.toString())) {
+        try (final Database db = create(factory, data, rids, NATIVE + ", \"graphCodeBits\": " + bits)) {
+          assertThat(index(db).getMetadata().graphCodeBits).isEqualTo(bits);
+          assertThat(reader(db).nativeWalk().live()).isEqualTo(ROWS);
+          // fewer bits, less memory than 8 (at 32 dimensions the codes of 4, 2, and 1 bits round to the same size)
+          if (bits == 8)
+            eightBits = stat(db, "nativeGraphBytes");
+          else
+            assertThat(stat(db, "nativeGraphBytes")).isLessThan(eightBits);
+          final float[] added = one(11);
+          final RID rid = add(db, added);
+          assertThat(search(db, added)).first().isEqualTo(rid);
+          db.transaction(() -> delete(db, rid));
+          assertThat(search(db, added)).hasSize(10).doesNotContain(rid);
+        }
+        try (final Database db = factory.open()) {
+          assertThat(index(db).getMetadata().graphCodeBits).isEqualTo(bits);
+          assertThat(search(db, data[7])).first().isEqualTo(rids.get(7));
+          assertThat(stat(db, "nativeGraphLoads")).isEqualTo(1);
+          assertThat(stat(db, "nativeGraphBuilds")).isZero();
+        }
+      }
+    }
+  }
+
+  @Test
+  void theRerankFactorIsASettingOfTheIndexAndOfAQuery() {
+    final float[][] data = vectors(ROWS, 1);
+    final float[][] queries = vectors(50, 3);
+    final List<RID> rids = new ArrayList<>();
+    // 1-bit codes order the candidates badly, so that the factor shows in what is found
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString());
+        final Database db = create(factory, data, rids, NATIVE + ", \"graphCodeBits\": 1, \"graphRerankFactor\": 1")) {
+      assertThat(index(db).getMetadata().graphRerankFactor).isEqualTo(1);
+      final int index = found(db, data, rids, queries, "");
+      // the query's own factor goes before the index's
+      final int one = found(db, data, rids, queries, ", {rerank: 1}");
+      final int twenty = found(db, data, rids, queries, ", {rerank: 20}");
+      assertThat(one).isEqualTo(index);
+      assertThat(twenty).isGreaterThan(one + 50);
+    }
+  }
+
+  /** How many of the true 10 nearest rows of each query {@code vector.neighbors} returns, summed. */
+  private static int found(final Database db, final float[][] data, final List<RID> rids, final float[][] queries, final String options) {
+    int hits = 0;
+    for (final float[] query : queries) {
+      final Set<RID> truth = new HashSet<>();
+      IntStream.range(0, data.length).boxed().sorted(Comparator.comparingDouble((Integer i) -> -cosine(query, data[i]))).limit(10)
+          .forEach(i -> truth.add(rids.get(i)));
+      // a beam no wider than asked for: the search takes the larger of the two
+      try (final ResultSet result = db.query("sql",
+          "SELECT expand(vector.neighbors('Doc[vector]', ?, 10" + (options.isEmpty() ? "" : options) + "))", (Object) query)) {
+        while (result.hasNext())
+          if (truth.contains(result.next().getIdentity().orElseThrow()))
+            hits++;
+      }
+    }
+    return hits;
+  }
+
+  private static double cosine(final float[] a, final float[] b) {
+    double dot = 0, first = 0, second = 0;
+    for (int i = 0; i < a.length; i++) {
+      dot += a[i] * b[i];
+      first += a[i] * a[i];
+      second += b[i] * b[i];
+    }
+    return dot / Math.sqrt(first * second);
+  }
+
+  @Test
+  void aSnapshotOfAnotherWidthThanTheSettingIsNotLoaded() throws IOException {
+    final float[][] data = vectors(ROWS, 1);
+    final List<RID> rids = new ArrayList<>();
+    final Path path = directory.resolve("db");
+    try (final DatabaseFactory factory = new DatabaseFactory(path.toString())) {
+      create(factory, data, rids, NATIVE + ", \"graphCodeBits\": 4").close();
+      final Path schema = path.resolve("schema.json");
+      final String text = Files.readString(schema);
+      assertThat(text).containsPattern("\"graphCodeBits\"\\s*:\\s*4");
+      Files.writeString(schema, text.replaceAll("(\"graphCodeBits\"\\s*:\\s*)4", "$12"));
+      try (final Database db = factory.open()) {
+        assertThat(index(db).getMetadata().graphCodeBits).isEqualTo(2);
+        assertThat(search(db, data[7])).first().isEqualTo(rids.get(7));
+        assertThat(stat(db, "nativeGraphLoads")).isZero();
+        assertThat(stat(db, "nativeGraphBuilds")).isEqualTo(1);
+      }
+    }
+  }
+
+  @Test
+  void aCodeWidthThatIsNotOneOfTheFourIsRefused() {
+    final List<RID> rids = new ArrayList<>();
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString())) {
+      assertThatThrownBy(() -> create(factory, vectors(100, 1), rids, NATIVE + ", \"graphCodeBits\": 3"))
+          .hasStackTraceContaining("graphCodeBits");
     }
   }
 
@@ -952,7 +1061,7 @@ class DiskAnnIndexTest {
     try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString());
         final Database db = create(factory, data, rids, NATIVE)) {
       search(db, data[0]);
-      DiskAnnGraph.testPanic = true;
+      FaultyProvider.panicOnce = true;
       assertThat(search(db, data[7])).contains(rids.get(7));
       assertThat(stat(db, "nativeGraphBytes")).isZero();
       // and the next one builds another
@@ -968,7 +1077,7 @@ class DiskAnnIndexTest {
     try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString());
         final Database db = create(factory, data, rids, NATIVE)) {
       search(db, data[0]);
-      DiskAnnGraph.testNoRoom = true;
+      FaultyProvider.noRoom = true;
       try {
         final float[] v = one(70_000);
         final RID added = add(db, v);
@@ -977,7 +1086,7 @@ class DiskAnnIndexTest {
         assertThat(stat(db, "nativeGraphNoRoom")).isEqualTo(1);
         assertThat(stat(db, "nativeGraphBuilds")).isEqualTo(1);
       } finally {
-        DiskAnnGraph.testNoRoom = false;
+        FaultyProvider.noRoom = false;
       }
       // the data changed so that it could fit
       db.transaction(() -> {

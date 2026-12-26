@@ -46,10 +46,13 @@ unsafe impl Zeroed for AtomicU64 {}
 // SAFETY: a null pointer
 unsafe impl Zeroed for AtomicPtr<Chunk> {}
 
-/// 64 bytes of codes. Aligned to 16 only, so that `alloc_zeroed` is the allocator's `calloc`: pages that are never written are never resident
+/// Codes are laid out in steps of this many bytes: a narrow code does not pay for a whole cache line.
+const STEP: usize = 16;
+
+/// [`STEP`] bytes of codes. Aligned to 16 only, so that `alloc_zeroed` is the allocator's `calloc`: pages that are never written are never resident
 /// (above the allocator's own alignment it is an allocation and a `memset`). A chunk starts its codes at the first 64-byte boundary.
 #[repr(C, align(16))]
-struct Line(UnsafeCell<[u8; 64]>);
+struct Line(UnsafeCell<[u8; STEP]>);
 // SAFETY: bytes; who may write them and when is the module's rule above
 unsafe impl Zeroed for Line {}
 // SAFETY: as above
@@ -117,7 +120,7 @@ pub struct Free {
 
 /// The slots `n * CHUNK..(n + 1) * CHUNK`.
 struct Chunk {
-    /// one line more than the slots need: the codes start `lead` bytes in, at a 64-byte boundary
+    /// 64 bytes more than the slots need: the codes start `lead` bytes in, at a 64-byte boundary
     codes: Box<[Line]>,
     lead: usize,
     /// `max_degree + 1` words per slot: the length, then the neighbors
@@ -129,7 +132,7 @@ struct Chunk {
 
 impl Chunk {
     fn new(lines_per_slot: usize, max_degree: usize) -> Result<Self, String> {
-        let codes: Box<[Line]> = zeroed(CHUNK * lines_per_slot + 1)?;
+        let codes: Box<[Line]> = zeroed(CHUNK * lines_per_slot + 64 / STEP)?;
         Ok(Self {
             lead: codes.as_ptr().addr().wrapping_neg() % 64,
             codes,
@@ -169,7 +172,7 @@ impl Store {
         }
         let s = Self {
             code_bytes,
-            lines_per_slot: code_bytes.div_ceil(64),
+            lines_per_slot: code_bytes.div_ceil(STEP),
             max_degree,
             chunks: zeroed(CHUNKS)?,
             slots: AtomicUsize::new(0),
@@ -253,10 +256,10 @@ impl Store {
 
     #[inline]
     fn code_ptr(&self, c: &Chunk, i: usize) -> *mut u8 {
-        debug_assert!((i + 1) * self.lines_per_slot < c.codes.len());
+        debug_assert!((i + 1) * self.lines_per_slot + 64 / STEP <= c.codes.len());
         let base = c.codes.as_ptr().cast::<UnsafeCell<u8>>();
-        // SAFETY: `i` is below CHUNK (from `at`), `lead` is below one line, and `Chunk::new` made one line more than CHUNK slots need
-        UnsafeCell::raw_get(unsafe { base.add(c.lead + i * self.lines_per_slot * 64) })
+        // SAFETY: `i` is below CHUNK (from `at`), `lead` is below 64, and `Chunk::new` made 64 bytes more than CHUNK slots need
+        UnsafeCell::raw_get(unsafe { base.add(c.lead + i * self.lines_per_slot * STEP) })
     }
 
     /// The code of a slot, `None` if it has none to read. The caller holds a [`Guard`] for as long as it uses the slice.
@@ -286,9 +289,12 @@ impl Store {
             return;
         };
         let p = self.code_ptr(c, i);
-        for line in 0..self.lines_per_slot {
-            // SAFETY: inside this slot's lines; a prefetch hint reads nothing
-            unsafe { diskann_vector::prefetch_cache_line(p.add(line * 64).cast::<i8>()) };
+        // every cache line the code touches: it need not start on one
+        let skew = p.addr() % 64;
+        for at in (0..skew + self.code_bytes).step_by(64) {
+            let line = p.wrapping_add(at).wrapping_sub(skew);
+            // SAFETY: a prefetch hint reads nothing
+            unsafe { diskann_vector::prefetch_cache_line(line.cast::<i8>()) };
         }
     }
 
@@ -371,6 +377,6 @@ impl Store {
     /// The bytes of the slots that were handed out: codes, links, state and id.
     pub fn bytes_used(&self) -> usize {
         let n = self.free.lock().minted;
-        n * (self.lines_per_slot * 64 + (self.max_degree + 1) * 4 + 1 + 8)
+        n * (self.lines_per_slot * STEP + (self.max_degree + 1) * 4 + 1 + 8)
     }
 }

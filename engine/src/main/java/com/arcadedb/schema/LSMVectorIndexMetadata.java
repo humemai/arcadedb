@@ -53,7 +53,7 @@ public class LSMVectorIndexMetadata extends IndexMetadata {
       "maxConnections", "beamWidth", "efSearch", "neighborOverflowFactor", "alphaDiversityRelaxation", "idPropertyName",
       "locationCacheSize", "graphBuildCacheSize", "mutationsBeforeRebuild", "inactivityRebuildTimeoutMs",
       "storeVectorsInGraph", "addHierarchy", "pqSubspaces", "pqClusters", "pqCenterGlobally", "pqTrainingLimit", "fusedPQ",
-      "rerankOversample", "sizeOnFirstVector", "graphImplementation");
+      "rerankOversample", "sizeOnFirstVector", "graphImplementation", "graphCodeBits", "graphRerankFactor");
 
   /** The largest {@link #maxConnections} a new index may declare, see {@link #checkGraphParametersBound}. */
   public static final int   MAX_CONNECTIONS_BOUND = 2048;
@@ -105,6 +105,10 @@ public class LSMVectorIndexMetadata extends IndexMetadata {
   /** The graph the index writes and searches: JVector, or another one found on the classpath (prototype). */
   public static final String      GRAPH_JVECTOR            = "jvector";
   public String                   graphImplementation      = GRAPH_JVECTOR;
+  /** Bits per dimension of the codes a {@code diskann} graph keeps in memory: 8, 4, 2, or 1. JVector ignores it. */
+  public int                      graphCodeBits            = 8;
+  /** Candidates per wanted row that a {@code diskann} search scores again on the stored vectors; 0: chosen by {@link #graphCodeBits}. */
+  public int                      graphRerankFactor        = 0;
   public int                      efSearch                 = 100;  // Search beam width (higher = better recall but slower)
   /**
    * Whether {@link #efSearch} was actually configured, as opposed to sitting at its default. The search path used
@@ -185,6 +189,8 @@ public class LSMVectorIndexMetadata extends IndexMetadata {
     copy.fusedPQ = fusedPQ;
     copy.rerankOversample = rerankOversample;
     copy.graphImplementation = graphImplementation;
+    copy.graphCodeBits = graphCodeBits;
+    copy.graphRerankFactor = graphRerankFactor;
     return copy;
   }
 
@@ -271,6 +277,24 @@ public class LSMVectorIndexMetadata extends IndexMetadata {
 
     if (json.has("graphImplementation"))
       setGraphImplementation(json.getString("graphImplementation"));
+
+    if (json.has("graphCodeBits"))
+      setGraphCodeBits(metadataInt(json, "graphCodeBits"));
+
+    if (json.has("graphRerankFactor"))
+      setGraphRerankFactor(metadataInt(json, "graphRerankFactor"));
+  }
+
+  public void setGraphRerankFactor(final int graphRerankFactor) {
+    if (graphRerankFactor < 0 || graphRerankFactor > 1000)
+      throw new IndexException("Invalid graphRerankFactor: " + graphRerankFactor + ". Supported values: 0 (by the code width) to 1000");
+    this.graphRerankFactor = graphRerankFactor;
+  }
+
+  public void setGraphCodeBits(final int graphCodeBits) {
+    if (graphCodeBits != 8 && graphCodeBits != 4 && graphCodeBits != 2 && graphCodeBits != 1)
+      throw new IndexException("Invalid graphCodeBits: " + graphCodeBits + ". Supported values: 8, 4, 2, 1");
+    this.graphCodeBits = graphCodeBits;
   }
 
   public void setGraphImplementation(final String graphImplementation) {
@@ -318,6 +342,8 @@ public class LSMVectorIndexMetadata extends IndexMetadata {
       case "fusedPQ" -> fusedPQ;
       case "rerankOversample" -> rerankOversample;
       case "graphImplementation" -> graphImplementation;
+      case "graphCodeBits" -> graphCodeBits;
+      case "graphRerankFactor" -> graphRerankFactor;
       default -> null;
     };
   }
@@ -655,5 +681,11 @@ public class LSMVectorIndexMetadata extends IndexMetadata {
 
     if (metadata.has("graphImplementation"))
       setGraphImplementation(metadata.getString("graphImplementation"));
+
+    if (metadata.has("graphCodeBits"))
+      setGraphCodeBits(metadataInt(metadata, "graphCodeBits"));
+
+    if (metadata.has("graphRerankFactor"))
+      setGraphRerankFactor(metadataInt(metadata, "graphRerankFactor"));
   }
 }

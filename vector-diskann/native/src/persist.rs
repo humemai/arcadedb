@@ -1,15 +1,15 @@
 //! Save and load: one file, little endian. Adapted from humemai/tiervec (Apache-2.0), `adapters/diskann3-store/src/persist.rs` at 18444784: the
 //! file also carries the caller's `tag` (which data file the ids belong to). See ../NOTICE.
 //!
-//! `magic, version, tag, dim, metric, R, max_degree, L_build, alpha, code_bytes, scale, mean_norm, shift[dim], slots, then per slot: state,
+//! `magic, version, tag, dim, metric, R, max_degree, L_build, alpha, width, code_bytes, quantizer_len, quantizer, slots, then per slot: state,
 //! id, code (only a live or the start slot), neighbor count, neighbors; the free list; the length and bytes of the caller's `payload`; CRC-32 of every byte before it.`
 //!
 //! The file is written under a temporary name, synced, and renamed; the folder is synced after. A load checks the CRC of the whole file before it
 //! reads anything into the index, and then every number against its bounds: a damaged file is an error, never an index with wrong answers.
 
-use crate::graph::{Coder, Graph, code_bytes};
+use crate::codes::{self, Coder};
+use crate::graph::Graph;
 use crate::store::{FREE, FROZEN, LIVE, START, Store};
-use diskann_quantization::scalar::ScalarQuantizer;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAGIC: &[u8; 8] = b"ADBDANN\0";
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 
 pub const MAX_TAG: usize = 4096;
 
@@ -61,13 +61,7 @@ fn bad(what: impl std::fmt::Display) -> io::Error {
     )
 }
 
-fn write(
-    graph: &Graph,
-    s: Settings,
-    tag: &[u8],
-    payload: &[u8],
-    file: &File,
-) -> io::Result<()> {
+fn write(graph: &Graph, s: Settings, tag: &[u8], payload: &[u8], file: &File) -> io::Result<()> {
     let store = &graph.store;
     let mut o = Out {
         w: BufWriter::with_capacity(1 << 20, file),
@@ -83,14 +77,11 @@ fn write(
     o.u32(s.max_degree as u32)?;
     o.u32(s.l_build as u32)?;
     o.f32(s.alpha)?;
+    o.u8(graph.coder.width as u8)?;
     o.u32(store.code_bytes as u32)?;
-    o.f32(graph.coder.quantizer.scale())?;
-    let mean_norm = graph.coder.quantizer.mean_norm();
-    o.u8(u8::from(mean_norm.is_some()))?;
-    o.f32(mean_norm.unwrap_or(0.0))?;
-    for &x in graph.coder.quantizer.shift() {
-        o.f32(x)?;
-    }
+    let quantizer = graph.coder.save().map_err(bad)?;
+    o.u32(quantizer.len() as u32)?;
+    o.bytes(&quantizer)?;
     let free = store.free.lock();
     let slots = free.minted;
     o.u32(slots as u32)?;
@@ -258,22 +249,20 @@ pub fn load(path: &Path, dim: usize, cosine: bool) -> Result<Loaded, LoadError> 
         l_build: i.u32()? as usize,
         alpha: i.f32()?,
     };
+    let width = u32::from(i.u8()?);
     let saved_bytes = i.u32()? as usize;
-    if saved_bytes != code_bytes(dim)
-        || settings.max_degree == 0
-        || settings.max_degree > 4096
-        || settings.degree > settings.max_degree
-    {
-        return Err(bad("settings out of range").into());
+    let len = i.u32()? as usize;
+    // a shift and a few numbers: floats, one per dimension, and a little more
+    if len > 1024 + 16 * dim {
+        return Err(bad("a quantizer too long").into());
     }
-    let scale = i.f32()?;
-    let has_mean_norm = i.u8()?;
-    let mean_norm = i.f32()?;
-    if scale <= 0.0 || has_mean_norm > 1 {
-        return Err(bad("quantizer out of range").into());
+    let mut saved = vec![0; len];
+    i.0.read_exact(&mut saved)?;
+    let kind = codes::kind(width).ok_or_else(|| bad("unknown code width"))?;
+    let coder = Coder::load(kind, cosine, dim, &saved).map_err(bad)?;
+    if saved_bytes != coder.code_bytes() {
+        return Err(bad("a code size that does not fit the dimension").into());
     }
-    let shift = (0..dim).map(|_| i.f32()).collect::<io::Result<Vec<_>>>()?;
-    let quantizer = ScalarQuantizer::new(scale, shift, (has_mean_norm == 1).then_some(mean_norm));
     let slots = i.u32()? as usize;
     if slots == 0 {
         return Err(bad("no start point").into());
@@ -342,7 +331,7 @@ pub fn load(path: &Path, dim: usize, cosine: bool) -> Result<Loaded, LoadError> 
     }
     Ok(Loaded {
         store,
-        coder: Coder::new(quantizer, cosine),
+        coder,
         settings,
         ids,
         tag,

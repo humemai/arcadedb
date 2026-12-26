@@ -5412,6 +5412,10 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       return search.rerankedBinarySearch(queryVector, k, efSearch, rerankOversample >= 0 ? rerankOversample : metadata.rerankOversample,
           allowedRIDs, guard);
     }
+    if (nativeGraph != null) {
+      checkIsValid();
+      return search.searchNeighbors(queryVector, k, efSearch, rerankOversample, allowedRIDs, guard);
+    }
     if (metadata.quantizationType != VectorQuantizationType.PRODUCT)
       return findNeighborsFromVector(queryVector, k, efSearch, allowedRIDs, guard);
     return findNeighborsFromVectorApproximate(queryVector, k, efSearch,
@@ -7483,6 +7487,10 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     json.put("beamWidth", metadata.beamWidth);
     if (!LSMVectorIndexMetadata.GRAPH_JVECTOR.equals(metadata.graphImplementation))
       json.put("graphImplementation", metadata.graphImplementation);
+    if (metadata.graphCodeBits != 8)
+      json.put("graphCodeBits", metadata.graphCodeBits);
+    if (metadata.graphRerankFactor != 0)
+      json.put("graphRerankFactor", metadata.graphRerankFactor);
     // Every remaining knob is written too, so the persisted definition is complete: a setting that only lives until
     // the next restart is barely better than one that was dropped at creation (issue #5639). LSMVectorIndexMetadata
     // reads each of these back, and a value equal to its default round-trips as itself.

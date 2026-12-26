@@ -36,9 +36,10 @@ public interface NativeVectorGraph extends AutoCloseable {
     /**
      * An empty graph. {@code sample} trains its codes and places its start point.
      *
-     * @param cosine cosine distance, else squared Euclidean
+     * @param cosine   cosine distance, else squared Euclidean
+     * @param codeBits bits per dimension of the codes: 8, 4, 2, or 1
      */
-    NativeVectorGraph create(boolean cosine, int degree, int maxDegree, int buildBeam, float alpha, float[][] sample);
+    NativeVectorGraph create(boolean cosine, int degree, int maxDegree, int buildBeam, float alpha, int codeBits, float[][] sample);
 
     /** The graph {@link NativeVectorGraph#save} wrote. Throws when the file is damaged or was written with another tag. */
     Saved load(Path file, boolean cosine, int dimensions, String tag);

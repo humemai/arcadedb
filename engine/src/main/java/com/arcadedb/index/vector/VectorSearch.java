@@ -75,6 +75,12 @@ final class VectorSearch {
 
   List<Pair<RID, Float>> searchNeighbors(final float[] queryVector, final int requestedK, final int efSearch,
       final Set<RID> allowList, final WorkGuard guard) {
+    return searchNeighbors(queryVector, requestedK, efSearch, -1, allowList, guard);
+  }
+
+  /** As above; {@code rerank} is read by a {@code diskann} graph only: the query's candidates per wanted row, or -1 for the index's. */
+  List<Pair<RID, Float>> searchNeighbors(final float[] queryVector, final int requestedK, final int efSearch, final int rerank,
+      final Set<RID> allowList, final WorkGuard guard) {
     // Track search metrics
     final long startTime = System.currentTimeMillis();
     index.metrics().incrementSearchOperations();
@@ -112,7 +118,7 @@ final class VectorSearch {
 
       final NativeGraphPath nativeGraph = index.nativeGraph();
       if (nativeGraph != null)
-        return nativeGraph.search(queryVector, requestedK, efSearch, allowList, guard);
+        return nativeGraph.search(queryVector, requestedK, efSearch, rerank, allowList, guard);
 
       // Ensure graph is available (lazy-load from disk if needed, or build if not persisted)
       index.ensureGraphAvailable(guard);
