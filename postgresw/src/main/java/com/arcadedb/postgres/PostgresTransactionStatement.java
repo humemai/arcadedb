@@ -135,7 +135,7 @@ final class PostgresTransactionStatement {
    * @param upperCaseText the statement upper-cased, trimmed and without its trailing {@code ;}
    */
   static PostgresTransactionStatement parseOfLanguage(final String upperCaseText) {
-    return parse(PostgresStatementText.withoutComments(upperCaseText), true);
+    return parse(mayBeOne(upperCaseText) ? PostgresStatementText.withoutComments(upperCaseText) : upperCaseText, true);
   }
 
   /**
@@ -195,6 +195,12 @@ final class PostgresTransactionStatement {
         break;
     }
     return i;
+  }
+
+  /** Whether the first word starts as a transaction statement does: a statement that does not is not copied to look further. */
+  private static boolean mayBeOne(final String upperCaseText) {
+    final int at = firstWord(upperCaseText);
+    return at < upperCaseText.length() && "ABCERS".indexOf(upperCaseText.charAt(at)) >= 0;
   }
 
   private static PostgresTransactionStatement parse(final String upperCaseText, final boolean readOnlySupported) {

@@ -43,7 +43,8 @@ final class PostgresStatementText {
   }
 
   /**
-   * A {@code SET}, {@code SHOW}, or {@code RESET} with each comment replaced by a space, and any other statement as it is. These
+   * A {@code SET}, {@code SHOW}, {@code RESET}, {@code DISCARD}, or {@code DEALLOCATE} with each comment replaced by a space, and
+   * any other statement as it is. These
    * statements are read by the wire itself, word by word, and PostgreSQL reads no comment as a word (fork issue #1002).
    */
   static String withoutSessionComments(final String text) {
@@ -96,7 +97,7 @@ final class PostgresStatementText {
   }
 
   private static boolean isSessionStatement(final String text, final int word) {
-    for (final String keyword : new String[] { "SET", "SHOW", "RESET" })
+    for (final String keyword : new String[] { "SET", "SHOW", "RESET", "DISCARD", "DEALLOCATE" })
       if (text.regionMatches(true, word, keyword, 0, keyword.length())) {
         final int after = word + keyword.length();
         return after < text.length() && !Character.isLetterOrDigit(text.charAt(after)) && text.charAt(after) != '_';

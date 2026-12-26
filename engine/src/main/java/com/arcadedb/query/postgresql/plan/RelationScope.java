@@ -37,6 +37,8 @@ import com.arcadedb.query.postgresql.plan.infoschema.InformationSchema;
 
 import java.util.ArrayList;
 import java.util.BitSet;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -631,6 +633,7 @@ public final class RelationScope implements ExpressionCompiler.Scope {
     } else if (fields.isEmpty())
       throw new PostgreSQLEvaluationException("42601", "SELECT * with no tables specified is not valid");
     final List<Expression.ColumnRef> out = new ArrayList<>();
+    final Set<List<String>> shared = sharedNames();
     if (relation == null && outputs != null) {
       for (final RelationSource.Output output : outputs) {
         final RelationSource.Field field = fields.get(output.index());
@@ -640,7 +643,7 @@ public final class RelationScope implements ExpressionCompiler.Scope {
           // a merged column of two types: its name stands for it, and is read in the common type
           out.add(new Expression.ColumnRef(star.position(), List.of(), new Name(star.position(), output.name(), true)));
         else
-          out.add(expanded(star, output.index()));
+          out.add(expanded(star, output.index(), shared));
       }
       return out;
     }
@@ -648,7 +651,7 @@ public final class RelationScope implements ExpressionCompiler.Scope {
       final RelationSource.Field field = fields.get(i);
       if (field.hidden() || relation != null && !sameRelation(relation, field.relation()))
         continue;
-      out.add(expanded(star, i));
+      out.add(expanded(star, i, shared));
     }
     return out;
   }
@@ -657,14 +660,23 @@ public final class RelationScope implements ExpressionCompiler.Scope {
    * The reference of {@code *} to the column at {@code index}. Columns of one relation may share a name, as the ones of
    * {@code unnest} with several arrays do: {@code *} reads each, although the name alone is ambiguous (fork issue #1001).
    */
-  private Expression.ColumnRef expanded(final SelectItem.Star star, final int index) {
+  /** The relation and name of each column that another column of its relation has too, found in one pass over a wide table. */
+  private Set<List<String>> sharedNames() {
+    final Set<List<String>> seen = new HashSet<>();
+    final Set<List<String>> shared = new HashSet<>();
+    for (final RelationSource.Field field : fields) {
+      final List<String> name = List.of(field.relation(), field.name());
+      if (!seen.add(name))
+        shared.add(name);
+    }
+    return shared;
+  }
+
+  private Expression.ColumnRef expanded(final SelectItem.Star star, final int index, final Set<List<String>> shared) {
     final RelationSource.Field field = fields.get(index);
-    boolean shared = false;
-    for (int i = 0; i < fields.size() && !shared; i++)
-      shared = i != index && fields.get(i).name().equals(field.name()) && fields.get(i).relation().equals(field.relation());
     final Expression.ColumnRef reference = new Expression.ColumnRef(star.position(),
         List.of(new Name(star.position(), field.relation(), true)), new Name(star.position(), field.name(), true));
-    if (shared)
+    if (shared.contains(List.of(field.relation(), field.name())))
       starred.put(reference, index);
     return reference;
   }

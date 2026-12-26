@@ -1005,6 +1005,9 @@ public final class CreateTablePlan {
     final boolean array = type.arrayDimensions() == 1;
     if (type.intervalFields() != null)
       throw unsupported("A column of type interval with fields (" + type.intervalFields() + ")", type.position());
+    if (array && "timestamptz".equals(name))
+      throw new PostgreSQLFeatureNotSupportedException("A column of type timestamptz[] is not supported by the postgresql"
+          + " language: write timestamp[] and keep its times in UTC (" + type.position() + ")");
     if (!type.modifiers().isEmpty() && !isMicrosecondPrecision(name, type)) {
       // fork issue #226: the length of a varchar and the precision and scale of a numeric, which every write keeps
       if (!array && ("varchar".equals(name) || "numeric".equals(name))) {
@@ -1030,9 +1033,6 @@ public final class CreateTablePlan {
         throw new PostgreSQLEvaluationException("22023", "the dimensions of a vector are between 1 and " + MAX_DIMENSIONS);
       return new Mapped(ColumnType.VECTOR, Type.ARRAY_OF_FLOATS, null, size.value().intValue());
     }
-    if (array && "timestamptz".equals(name))
-      throw new PostgreSQLFeatureNotSupportedException("A column of type timestamptz[] is not supported by the postgresql"
-          + " language: write timestamp[] and keep its times in UTC (" + type.position() + ")");
     final Mapped mapped = array ? arrayType(name) : scalarType(name);
     if (mapped == null) {
       // an enum type of the language (fork issue #492), held as the label in a STRING property

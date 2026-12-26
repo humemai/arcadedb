@@ -47,12 +47,13 @@ public final class SessionIdentity {
     SESSION.set(new Session(database, user));
   }
 
-  /** The name of the database, which {@code current_database()} and {@code current_catalog} answer. */
+  /** The database of the session that runs the statement, {@code null} outside one. */
   public static String databaseOrNull() {
     final Session session = SESSION.get();
     return session == null ? null : session.database();
   }
 
+  /** The name of the database, which {@code current_database()} and {@code current_catalog} answer. */
   public static String database() {
     final Session session = SESSION.get();
     if (session == null)

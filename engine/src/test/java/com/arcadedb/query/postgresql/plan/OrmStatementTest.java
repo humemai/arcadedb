@@ -49,6 +49,14 @@ class OrmStatementTest extends TestHelper {
   }
 
   @Test
+  void aConditionAroundAStarOverSharedNamesReadsItsColumn() {
+    assertThat(rows("SELECT * FROM (SELECT * FROM unnest(ARRAY[1, 2], ARRAY['a', 'b'])) AS s(i, t) WHERE i = 1"))
+        .containsExactly("1|a");
+    assertThat(rows("WITH s(i, t) AS (SELECT * FROM unnest(ARRAY[1, 2], ARRAY['a', 'b'])) SELECT * FROM s WHERE t = 'b'"))
+        .containsExactly("2|b");
+  }
+
+  @Test
   void aColumnOfMicrosecondPrecisionIsATimestamp() {
     database.command("postgresql", "CREATE TABLE ts (a timestamp(6) without time zone, b timestamptz(6), c timestamp(9), d timestamp(6)[])")
         .close();
@@ -61,6 +69,7 @@ class OrmStatementTest extends TestHelper {
     }
     assertThatThrownBy(() -> database.command("postgresql", "CREATE TABLE ts3 (a timestamp(3))"))
         .hasMessageContaining("A precision under 6 on a column of type timestamp");
+    Answers.assertRefused(database, "CREATE TABLE ts4 (a timestamptz(3)[])", "0A000", "timestamptz[] is not supported");
   }
 
   @Test

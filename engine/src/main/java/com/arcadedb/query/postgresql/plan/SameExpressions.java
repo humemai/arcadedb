@@ -61,6 +61,11 @@ final class SameExpressions {
     apart.add(reference);
   }
 
+  /** Whether {@link #keepApart} was told of this very reference. */
+  boolean isApart(final Expression reference) {
+    return apart.contains(reference);
+  }
+
   boolean same(final Expression left, final Expression right) {
     if (left != right && (apart.contains(left) || apart.contains(right)))
       return false;

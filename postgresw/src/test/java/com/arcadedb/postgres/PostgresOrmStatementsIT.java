@@ -41,6 +41,8 @@ class PostgresOrmStatementsIT extends PostgresWireProtocolTestBase {
         statement.execute(set);
       }
       assertThat(shown(statement, "SHOW application_name /*a*/")).isEqualTo("-- kept /* too */");
+      statement.execute("DEALLOCATE ALL /*application='App'*/");
+      statement.execute("/*a*/ DISCARD PLANS -- c");
       statement.execute("RESET application_name -- c");
       assertThat(shown(statement, "/*a*/ SHOW application_name")).isNotEqualTo("-- kept /* too */");
     }

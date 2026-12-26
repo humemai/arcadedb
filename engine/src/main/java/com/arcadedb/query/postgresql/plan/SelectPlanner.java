@@ -1053,7 +1053,8 @@ public class SelectPlanner {
       return out;
     for (int i = 0; i < asts.size(); i++) {
       final Expression value = asts.get(i);
-      if (!ReadTwice.callsVolatile(value) && !ReadTwice.mayChange(value) && !ExpressionCompiler.containsAggregate(value) && !hasWindow(value)
+      // a condition is planned anew by name, which does not tell two columns of one name apart
+      if (!targets.same().isApart(value) && !ReadTwice.callsVolatile(value) && !ReadTwice.mayChange(value) && !ExpressionCompiler.containsAggregate(value) && !hasWindow(value)
           // these have no type of their own
           && !(value instanceof Expression.ParameterRef) && !(value instanceof Expression.NullLiteral)
           && windows.arePartitionedBy(value) && (distinctKeys.length == 0 || isKey(i, distinctKeys, targets)))
