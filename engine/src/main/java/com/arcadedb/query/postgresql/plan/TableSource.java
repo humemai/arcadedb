@@ -166,6 +166,11 @@ public final class TableSource implements RelationSource {
    * array, or a list of such arrays, as the index holds them, for {@link #withKeys}. {@code null} for one column.
    */
   private final List<Column>   prefix;
+  /**
+   * The condition of the partial index that a lookup reads by its whole key, {@code null} for a lookup in an index of every row
+   * (fork issue #978). The planner gives one only to a statement whose {@code WHERE} proves it.
+   */
+  private final String         condition;
   /** The part of an indexed column that a scan has to read, {@code null} for the whole table (fork issue #686). */
   private final IndexRange     range;
   /** The columns a row holds, {@code null} for all of them; the others stay {@code null} (fork issue #85). */
@@ -201,13 +206,14 @@ public final class TableSource implements RelationSource {
 
   /** @param rowsRead counts the records that this source and those made from it read into rows */
   TableSource(final Database database, final Table table, final String relation, final boolean only, final RowCounter rowsRead) {
-    this(database, table, relation, only, Access.SCAN, null, null, null, null, null, null, null, rowsRead, null, null);
+    this(database, table, relation, only, Access.SCAN, null, null, null, null, null, null, null, rowsRead, null, null, null);
   }
 
   private TableSource(final Database database, final Table table, final String relation, final boolean only, final Access access,
       final Column keyColumn, final Evaluable key, final int[] readColumns, final Evaluable scanFilter, final int[] filterColumns,
       final List<Column> prefix, final IndexRange range, final RowCounter rowsRead, final TableScans scans,
-      final LaterLookup later) {
+      final LaterLookup later, final String condition) {
+    this.condition = condition;
     this.rowsRead = rowsRead;
     this.scans = scans;
     this.later = later;
@@ -276,7 +282,7 @@ public final class TableSource implements RelationSource {
    */
   public TableSource withReadColumns(final BitSet columns) {
     return new TableSource(database, table, relation, only, access, keyColumn, key, columns.stream().toArray(), null, null,
-        prefix, range, rowsRead, scans, later);
+        prefix, range, rowsRead, scans, later, condition);
   }
 
   /**
@@ -286,7 +292,7 @@ public final class TableSource implements RelationSource {
    */
   public TableSource withScanFilter(final Evaluable condition, final BitSet conditionColumns, final BitSet columns) {
     return new TableSource(database, table, relation, only, access, keyColumn, key, columns.stream().toArray(), condition,
-        conditionColumns.stream().toArray(), prefix, range, rowsRead, scans, later);
+        conditionColumns.stream().toArray(), prefix, range, rowsRead, scans, later, this.condition);
   }
 
   /** {@link #withScanFilter(Evaluable, BitSet, BitSet)} for the columns that the rows of this source hold already. */
@@ -307,13 +313,13 @@ public final class TableSource implements RelationSource {
       if (names.contains(catalogColumns.get(i).name().toLowerCase(Locale.ROOT)))
         columns.set(i);
     return new TableSource(database, table, relation, only, access, keyColumn, key, columns.stream().toArray(), null, null,
-        prefix, range, rowsRead, scans, later);
+        prefix, range, rowsRead, scans, later, condition);
   }
 
   /** The same source, whose first scan may read in parallel: {@code statementScans} closes it when the statement ends. */
   TableSource withScans(final TableScans statementScans) {
     return new TableSource(database, table, relation, only, access, keyColumn, key, readColumns, scanFilter, filterColumns, prefix, range,
-        rowsRead, statementScans, later);
+        rowsRead, statementScans, later, condition);
   }
 
   /** The condition the scan applies, or {@code null} (for the tests). */
@@ -425,6 +431,8 @@ public final class TableSource implements RelationSource {
 
   /** Whether this is a lookup of one key in an index that has it at most once. */
   boolean isUniqueLookup() {
+    if (condition != null)
+      return true;
     if (access != Access.INDEX || prefix != null)
       return false;
     final TypeIndex index = keyIndex(table.documentType(), keyColumn.property());
@@ -433,7 +441,7 @@ public final class TableSource implements RelationSource {
 
   /** The same table read through the index on the property of {@code column}, for the rows where it equals {@code key}. */
   public TableSource withIndexLookup(final Column column, final Evaluable key) {
-    return new TableSource(database, table, relation, only, Access.INDEX, column, key, readColumns, null, null, null, null, rowsRead, scans, null);
+    return new TableSource(database, table, relation, only, Access.INDEX, column, key, readColumns, null, null, null, null, rowsRead, scans, null, null);
   }
 
   /**
@@ -441,12 +449,12 @@ public final class TableSource implements RelationSource {
    * rows where they equal the values {@code key} gives as an array, in the order of the columns (fork issue #682).
    */
   public TableSource withIndexPrefixLookup(final List<Column> columns, final Evaluable key) {
-    return new TableSource(database, table, relation, only, Access.INDEX, columns.get(0), key, readColumns, null, null, columns, null, rowsRead, scans, null);
+    return new TableSource(database, table, relation, only, Access.INDEX, columns.get(0), key, readColumns, null, null, columns, null, rowsRead, scans, null, null);
   }
 
   /** This lookup by the first columns of an index, for the rows that have a value of {@code next} in its range: the column after them. */
   TableSource withKeyRange(final IndexRange next) {
-    return new TableSource(database, table, relation, only, access, keyColumn, key, readColumns, null, null, prefix, next, rowsRead, scans, null);
+    return new TableSource(database, table, relation, only, access, keyColumn, key, readColumns, null, null, prefix, next, rowsRead, scans, null, condition);
   }
 
   /** Whether this lookup reads a range of the column after its keys. */
@@ -460,7 +468,8 @@ public final class TableSource implements RelationSource {
    * far more rows than this source does.
    */
   public Evaluable keyValues() {
-    if (access != Access.INDEX || range != null || key instanceof Evaluable.Constant constant && constant.value() instanceof List<?>)
+    // a join does not combine its key with those of a partial index, which finds one row at most as it is
+    if (access != Access.INDEX || condition != null || range != null || key instanceof Evaluable.Constant constant && constant.value() instanceof List<?>)
       return null;
     return prefix != null ? key : new Evaluable.Node(key.type(), row -> new Object[] { key.eval(row) });
   }
@@ -490,20 +499,20 @@ public final class TableSource implements RelationSource {
    */
   TableSource withRange(final IndexRange range) {
     return new TableSource(database, table, relation, only, access, keyColumn, key, readColumns, scanFilter, filterColumns,
-        prefix, range, rowsRead, scans, later);
+        prefix, range, rowsRead, scans, later, condition);
   }
 
   /** The same source, which is read by {@code later} instead when that has a lookup (fork issue #856). For the planner it stays what it is. */
   TableSource withLater(final LaterLookup later) {
     return new TableSource(database, table, relation, only, access, keyColumn, key, readColumns, scanFilter, filterColumns, prefix, range,
-        rowsRead, scans, later);
+        rowsRead, scans, later, condition);
   }
 
   /** What is read: this source, or the lookup that the values of a subquery gave, for the same columns and with the same condition. */
   private TableSource decided() {
     final TableSource lookup = later == null ? null : later.get();
     return lookup == null ? this : new TableSource(database, table, relation, only, lookup.access, lookup.keyColumn, lookup.key, readColumns,
-        scanFilter, filterColumns, lookup.prefix, lookup.range, rowsRead, scans, null);
+        scanFilter, filterColumns, lookup.prefix, lookup.range, rowsRead, scans, null, lookup.condition);
   }
 
   /** The whole range of a column that a scan can narrow, or {@code null}: the column has an index of its own and a type with ranges. */
@@ -767,6 +776,35 @@ public final class TableSource implements RelationSource {
         && indexedProperties().stream().anyMatch(index -> index.properties().get(0).equals(column.property()));
   }
 
+  /** A unique index with a condition: its key columns in index order, and the condition as the index keeps it. */
+  record PartialKey(List<String> properties, String condition) {
+  }
+
+  /** The unique indexes with a condition that a lookup of this table could read, see {@link #withPartialLookup}. */
+  List<PartialKey> partialKeys() {
+    if (!only && !table.subTables().isEmpty())
+      return List.of();
+    final DocumentType type = table.documentType();
+    final List<PartialKey> out = new ArrayList<>();
+    for (final TypeIndex index : type.getMaintainedIndexes(false)) {
+      final String where = index.getCondition();
+      if (where != null && index.isUnique() && index.getType() == Schema.INDEX_TYPE.LSM_TREE && index.getPropertyNames().stream()
+          .allMatch(name -> type.getPropertyIfExists(name) instanceof Property property && hasKeys(property)))
+        out.add(new PartialKey(List.copyOf(index.getPropertyNames()), where));
+    }
+    return out;
+  }
+
+  /**
+   * The same table read through a unique index with the condition {@code where}, by its whole key: {@code columns} are those of the
+   * index, and {@code key} gives their values as {@link #withIndexPrefixLookup} takes them. The index holds only the rows that the
+   * condition is true of, so the caller has proven that the statement asks for no other row.
+   */
+  TableSource withPartialLookup(final List<Column> columns, final Evaluable key, final String where) {
+    return new TableSource(database, table, relation, only, Access.INDEX, columns.get(0), key, readColumns, null, null, columns, null,
+        rowsRead, scans, null, where);
+  }
+
   /** The plan line of a lookup of this table by several columns, built when it is read. */
   public Supplier<String> lookupLine(final List<Column> columns) {
     final Table named = table;
@@ -826,6 +864,8 @@ public final class TableSource implements RelationSource {
    * made over the items of a list after them: a row whose list is empty or {@code NULL} has no entry there.
    */
   private TypeIndex prefixIndex(final DocumentType type) {
+    if (condition != null)
+      return partialIndex(type);
     TypeIndex index = null;
     for (final TypeIndex candidate : type.getAllIndexes(false)) {
       if (candidate.getType() != Schema.INDEX_TYPE.LSM_TREE)
@@ -839,6 +879,19 @@ public final class TableSource implements RelationSource {
         index = candidate;
     }
     return index;
+  }
+
+  /**
+   * An index with the key and the condition of this lookup, {@code null} when there is none any more, or none that has all its
+   * entries yet: the table is then read.
+   */
+  private TypeIndex partialIndex(final DocumentType type) {
+    final List<String> wanted = prefix.stream().map(Column::property).toList();
+    for (final TypeIndex candidate : type.getMaintainedIndexes(false))
+      if (condition.equals(candidate.getCondition()) && candidate.isUnique() && candidate.getType() == Schema.INDEX_TYPE.LSM_TREE
+          && candidate.getPropertyNames().equals(wanted) && candidate.isReadyForQueries())
+        return candidate;
+    return null;
   }
 
   /** The keys of the lookup as the index holds them, none when no record can have one of the values. */
@@ -879,7 +932,7 @@ public final class TableSource implements RelationSource {
   }
 
   private TypeIndex indexInOrder(final List<Column> order) {
-    if (access != Access.INDEX || later != null || range != null && !range.column().equals(order.get(0)))
+    if (access != Access.INDEX || condition != null || later != null || range != null && !range.column().equals(order.get(0)))
       return null;
     final int keys = keyColumns().size();
     final List<String> wanted = Stream.concat(keyColumns().stream(), order.stream()).map(Column::property).toList();
@@ -1106,7 +1159,7 @@ public final class TableSource implements RelationSource {
 
   /** The same table read as one record, the one whose id is {@code key}. */
   public TableSource withIdLookup(final Column column, final Evaluable key) {
-    return new TableSource(database, table, relation, only, Access.ID, column, key, readColumns, null, null, null, null, rowsRead, scans, null);
+    return new TableSource(database, table, relation, only, Access.ID, column, key, readColumns, null, null, null, null, rowsRead, scans, null, null);
   }
 
   /**
@@ -1167,6 +1220,10 @@ public final class TableSource implements RelationSource {
   /** The plan line of this lookup by several columns or for several keys. */
   private Supplier<String> prefixLine() {
     final Supplier<String> line = lookupLine(prefix);
+    if (condition != null) {
+      final String where = condition;
+      return () -> line.get() + " of the index WHERE " + where;
+    }
     if (range != null) {
       final String ranged = range.column().name();
       return () -> {

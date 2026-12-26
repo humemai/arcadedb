@@ -22,8 +22,15 @@ import org.junit.jupiter.api.Test;
 import org.testcontainers.containers.GenericContainer;
 
 import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -178,6 +185,69 @@ class PostgreSQLUniquePartialTest extends PostgreSQLSideBySideTestBase {
         sameError(postgres, arcade, "COMMIT", "23503");
         block(postgres, arcade, false);
         sameValues(postgres, arcade, "SELECT id, code, p FROM c ORDER BY id");
+        assertThat(failures).as(String.join("\n", failures)).isEmpty();
+      }
+    }
+  }
+
+  /** What a lookup through the index answers, beside what PostgreSQL answers. */
+  @Test
+  void lookupsThroughTheIndex() throws Exception {
+    try (final GenericContainer<?> container = startPostgres()) {
+      try (final Connection postgres = postgres(container, ""); final Connection arcade = arcade("")) {
+        both(postgres, arcade, "CREATE TABLE a (id int PRIMARY KEY, email text, gone timestamp, state text)");
+        both(postgres, arcade, "CREATE UNIQUE INDEX a_live ON a (email) WHERE gone IS NULL");
+        both(postgres, arcade, "INSERT INTO a VALUES (1, 'a', NULL, 'x'), (2, 'a', now(), 'x'), (3, 'b', NULL, 'y'), (4, NULL, NULL, 'x')");
+        final String live = "SELECT id FROM a WHERE email = 'a' AND gone IS NULL";
+        sameValues(postgres, arcade, live);
+        sameValues(postgres, arcade, "SELECT id FROM a WHERE email = 'a' ORDER BY id");
+        sameValues(postgres, arcade, "SELECT id FROM a WHERE email = NULL AND gone IS NULL");
+        sameValues(postgres, arcade, "SELECT (SELECT count(*) FROM a i WHERE i.email = 'a' AND o.gone IS NULL) FROM a o ORDER BY o.id");
+        assertThat(failures).as(String.join("\n", failures)).isEmpty();
+
+        // a prepared statement, run past the number after which the driver and PostgreSQL keep its plan
+        for (final Connection connection : List.of(postgres, arcade))
+          try (final PreparedStatement statement = connection.prepareStatement("SELECT id FROM a WHERE email = ? AND gone IS NULL")) {
+            for (int i = 0; i < 12; i++) {
+              statement.setString(1, i % 2 == 0 ? "a" : "b");
+              try (final ResultSet row = statement.executeQuery()) {
+                assertThat(row.next()).isTrue();
+                assertThat(row.getInt(1)).isEqualTo(i % 2 == 0 ? 1 : 3);
+                assertThat(row.next()).isFalse();
+              }
+            }
+          }
+
+        block(postgres, arcade, true);
+        both(postgres, arcade, "UPDATE a SET gone = now() WHERE email = 'a' AND gone IS NULL");
+        sameValues(postgres, arcade, live);
+        both(postgres, arcade, "INSERT INTO a VALUES (5, 'a', NULL, 'x')");
+        sameValues(postgres, arcade, live);
+        both(postgres, arcade, "UPDATE a SET state = 'z' WHERE email = 'a' AND gone IS NULL");
+        both(postgres, arcade, "DELETE FROM a WHERE email = 'b' AND gone IS NULL");
+        block(postgres, arcade, false);
+        sameValues(postgres, arcade, "SELECT id, email, gone IS NULL, state FROM a ORDER BY id");
+        assertThat(failures).as(String.join("\n", failures)).isEmpty();
+
+        // READ COMMITTED: a row that left the condition while the statement waited for it is not changed
+        try (final Connection postgresToo = postgres(container, ""); final Connection arcadeToo = arcade("");
+            final ExecutorService waiting = Executors.newSingleThreadExecutor()) {
+          for (final Connection[] pair : new Connection[][] { { postgres, postgresToo }, { arcade, arcadeToo } }) {
+            pair[0].setAutoCommit(false);
+            run(pair[0], "UPDATE a SET gone = now() WHERE id = 5");
+            final Future<Integer> held = waiting.submit(() -> {
+              try (final Statement statement = pair[1].createStatement()) {
+                return statement.executeUpdate("UPDATE a SET state = 'late' WHERE email = 'a' AND gone IS NULL");
+              }
+            });
+            Thread.sleep(1500);
+            assertThat(held.isDone()).as("the second statement waits").isFalse();
+            pair[0].commit();
+            pair[0].setAutoCommit(true);
+            assertThat(held.get(30, TimeUnit.SECONDS)).isZero();
+          }
+        }
+        sameValues(postgres, arcade, "SELECT id, state FROM a ORDER BY id");
         assertThat(failures).as(String.join("\n", failures)).isEmpty();
       }
     }

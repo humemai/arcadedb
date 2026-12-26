@@ -3404,6 +3404,8 @@ public class SelectPlanner {
         termOf.putIfAbsent(keyed.property(), conjunct);
     }
     TableSource best = uniqueLookup(table, byOneColumn, columnOf, valueOf);
+    if (best == null)
+      best = partialLookup(table, terms, columnOf, valueOf, compiler);
     if (best == null) {
       best = table;
       for (final TableSource candidate : byOneColumn)
@@ -3717,6 +3719,35 @@ public class SelectPlanner {
   }
 
   /**
+   * The lookup by all columns of a unique index with a condition (fork issue #978), {@code null} when there is none. The
+   * {@code WHERE} has to prove the condition: each term of the condition's {@code AND} is written in it too, over columns of this
+   * table. A parameter proves nothing, and nothing else is derived, which PostgreSQL does for more.
+   */
+  private static TableSource partialLookup(final TableSource table, final List<Expression> terms, final Map<String, Column> columnOf,
+      final Map<String, Evaluable> valueOf, final ExpressionCompiler compiler) {
+    if (columnOf.isEmpty())
+      return null;
+    Set<String> written = null;
+    for (final TableSource.PartialKey key : table.partialKeys()) {
+      if (!columnOf.keySet().containsAll(key.properties()))
+        continue;
+      if (written == null)
+        written = terms.stream().filter(term -> !ReadTwice.hasSubquery(term) && readsOnly(table, term, compiler))
+            .map(AstPrinter::bare).collect(Collectors.toSet());
+      if (written.containsAll(WritePlanner.conditionConjuncts(key.condition())))
+        return table.withPartialLookup(key.properties().stream().map(columnOf::get).toList(),
+            keyOf(key.properties(), valueOf), key.condition());
+    }
+    return null;
+  }
+
+  /** Whether every column that the term names is one of this table, and not of a query around it. */
+  private static boolean readsOnly(final TableSource table, final Expression term, final ExpressionCompiler compiler) {
+    return !Node.any(term, node -> node instanceof Expression.ColumnRef reference
+        && !(compiler.compile(reference) instanceof Evaluable.Slot slot && slot.index() < table.table().columns().size()));
+  }
+
+  /**
    * The best lookup by an index that starts with columns of the equalities (fork issue #683): {@code a = 1 AND b = 2} reads an index on
    * {@code (a, b)} by both, and {@code a = 1} reads it by the first when no index on {@code a} alone is there. {@code best} is the
    * lookup by one column, or the scan. A lookup by more columns is taken unless the other one finds fewer rows, and a lookup by as many
@@ -3756,13 +3787,18 @@ public class SelectPlanner {
   /** The lookup by these properties, which have a value each. */
   private static TableSource lookupBy(final TableSource table, final List<String> properties, final Map<String, Column> columnOf,
       final Map<String, Evaluable> valueOf) {
+    return table.withIndexPrefixLookup(properties.stream().map(columnOf::get).toList(), keyOf(properties, valueOf));
+  }
+
+  /** The values of these properties as an array, which is the key of a lookup by several columns. */
+  private static Evaluable keyOf(final List<String> properties, final Map<String, Evaluable> valueOf) {
     final Evaluable[] values = properties.stream().map(valueOf::get).toArray(Evaluable[]::new);
-    return table.withIndexPrefixLookup(properties.stream().map(columnOf::get).toList(), new Evaluable.Node(values[0].type(), row -> {
+    return new Evaluable.Node(values[0].type(), row -> {
       final Object[] keys = new Object[values.length];
       for (int i = 0; i < keys.length; i++)
         keys[i] = values[i].eval(row);
       return keys;
-    }, values));
+    }, values);
   }
 
   /**

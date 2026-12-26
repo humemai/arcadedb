@@ -673,8 +673,7 @@ public final class WritePlanner {
      * written in that too. PostgreSQL proves more implications (fork issue #978).
      */
     private boolean implied(final String condition) {
-      return condition == null || predicate != null && conjuncts(predicate).containsAll(conjuncts(
-          ((SelectItem.Projection) ((SelectStatement) StatementParser.parse("SELECT " + condition)).items().get(0)).expression()));
+      return condition == null || predicate != null && conjuncts(predicate).containsAll(conditionConjuncts(condition));
     }
 
     /** The unique indexes whose key is the target, or every unique index when the clause has no target. */
@@ -2158,6 +2157,12 @@ public final class WritePlanner {
         .isTrueFor(record);
   }
 
+  /** {@link #conjuncts} of the condition of a partial index, as the index keeps it. */
+  static Set<String> conditionConjuncts(final String condition) {
+    return conjuncts(((SelectItem.Projection) ((SelectStatement) StatementParser.parse("SELECT " + condition)).items().get(0)).expression());
+  }
+
+  /** The terms of an {@code AND}, each as text that does not say how it wrote its names, see {@link AstPrinter#bare}. */
   private static Set<String> conjuncts(final Expression expression) {
     final Set<String> found = new HashSet<>();
     final Deque<Expression> left = new ArrayDeque<>();
