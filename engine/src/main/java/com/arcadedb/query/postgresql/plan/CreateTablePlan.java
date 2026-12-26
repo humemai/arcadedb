@@ -732,7 +732,8 @@ public final class CreateTablePlan {
     final CreateTableStatement.Reference reference = key.reference();
     // an edge never stays without its ends, so there is nothing to check later
     if (reference.deferral() != com.arcadedb.schema.ForeignKey.Deferral.NOT_DEFERRABLE)
-      throw unsupported("A deferrable foreign key of an end of a link table", reference.position());
+      throw new PostgreSQLFeatureNotSupportedException("A deferrable foreign key of an end of a link table is not supported by the"
+          + " postgresql language (" + reference.position() + ")", "Leave DEFERRABLE out: an edge never stays without its ends");
     final String name = tableName(reference.table(), reference.position());
     if (name.equals(table))
       throw refusedReference(reference.position());
