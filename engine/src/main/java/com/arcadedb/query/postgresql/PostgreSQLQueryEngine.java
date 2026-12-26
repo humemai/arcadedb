@@ -1078,11 +1078,11 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       // reads the catalog, so only once the block takes statements
       final Statement statement = renamedAsAlterTable(parsed);
       if (readOnly && (statement instanceof TransactionStatement || writes(statement)))
-        throw new PostgreSQLEvaluationException("25006", "cannot execute " + statementName(statement)
+        throw new PostgreSQLEvaluationException("25006", "cannot execute " + statementName(parsed)
             + " in a read-only query: run it with command (" + statement.position() + ")");
       if ((writes(statement) || statement instanceof LockingSelectStatement) && database.isTransactionActive()
           && Boolean.TRUE.equals(outermostTransaction().getAttachment(READ_ONLY)))
-        throw new PostgreSQLEvaluationException("25006", "cannot execute " + statementName(statement)
+        throw new PostgreSQLEvaluationException("25006", "cannot execute " + statementName(parsed)
             + " in a read-only transaction (" + statement.position() + ")");
       if (statement instanceof TransactionStatement transaction)
         return transaction.kind() == TransactionStatement.Kind.BEGIN ? begin(transaction, state) : transaction(transaction.kind(), state);

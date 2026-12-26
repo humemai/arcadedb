@@ -115,6 +115,45 @@ class AlterTablePermissionTest {
         "link table secret_link");
   }
 
+  /** {@code ALTER INDEX} of the index of a key does not say which table has it to a user who may not read that table. */
+  @Test
+  void aRenameOfTheIndexOfAKeyDoesNotNameItsTable() {
+    run("CREATE TABLE secret_keyed (k int CONSTRAINT hush PRIMARY KEY)");
+    DatabaseContext.INSTANCE.getContext(database.getDatabasePath()).setCurrentUser(new SecurityDatabaseUser() {
+      @Override
+      public String getName() {
+        return "changer";
+      }
+
+      @Override
+      public boolean requestAccessOnDatabase(final DATABASE_ACCESS access) {
+        return true;
+      }
+
+      @Override
+      public boolean requestAccessOnFile(final int fileId, final ACCESS access) {
+        return false;
+      }
+
+      @Override
+      public boolean requestAccessOnType(final String typeName, final ACCESS access) {
+        return false;
+      }
+
+      @Override
+      public long getResultSetLimit() {
+        return -1L;
+      }
+
+      @Override
+      public long getReadTimeout() {
+        return -1L;
+      }
+    });
+    assertThatThrownBy(() -> run("ALTER INDEX hush RENAME TO parent")).isInstanceOf(SecurityException.class)
+        .hasMessage("permission denied for index hush");
+  }
+
   private void run(final String statement) {
     database.command("postgresql", statement).close();
   }

@@ -74,9 +74,13 @@ public final class AlterRenamePlan {
       return null;
     for (final Table keyed : catalog.tables()) {
       final Table.Key key = ConstraintNames.key(keyed, name);
-      if (key != null)
+      if (key != null) {
+        // the ALTER TABLE names the table, which a user who may not read it did not write
+        if (!ReadPermission.granted(database, keyed.documentType().getName()))
+          throw new SecurityException("permission denied for index " + name);
         return alterTable(List.of(new Name(written.position(), keyed.documentType().getName(), true)),
             new AlterTableStatement.RenameConstraint(new Name(written.position(), key.name(), true), statement.to()));
+      }
     }
     // the name in another case than the one of the table, as an unquoted name may be written
     return table == null ? null : alterTable(statement.name(), new AlterTableStatement.RenameTable(statement.to()));
@@ -128,19 +132,33 @@ public final class AlterRenamePlan {
     return new CreateTablePlan(database, catalog, null).tableName(statement.name(), statement.position());
   }
 
-  /** The table that holds the name of an index that {@code CREATE INDEX} named, {@code null} when none does. */
+  /**
+   * The table that holds the name of an index that {@code CREATE INDEX} named, {@code null} when none does. A name of exactly these
+   * letters goes before one that differs in case, whether it is that of another index or of a constraint.
+   */
   private DocumentType declaredIndex() {
+    final String name = name();
     for (final Table table : catalog.tables())
-      if (indexName(table.documentType(), name()) != null)
+      if (DeclaredIndexes.of(table.documentType()).containsKey(name))
+        return table.documentType();
+    for (final Table table : catalog.tables()) {
+      final Table.Key key = ConstraintNames.key(table, name);
+      if (key != null && key.name().equals(name))
+        return null;
+    }
+    for (final Table table : catalog.tables())
+      if (indexName(table.documentType(), name) != null)
         return table.documentType();
     return null;
   }
 
   private String indexName(final DocumentType type, final String name) {
-    final Identifier written = CreateTablePlan.identifier(statement.name().getLast());
-    for (final String index : DeclaredIndexes.of(type).keySet())
-      if (written.quoted() ? index.equals(name) : index.equalsIgnoreCase(name))
-        return index;
+    if (DeclaredIndexes.of(type).containsKey(name))
+      return name;
+    if (!statement.name().getLast().quoted())
+      for (final String index : DeclaredIndexes.of(type).keySet())
+        if (index.equalsIgnoreCase(name))
+          return index;
     return null;
   }
 

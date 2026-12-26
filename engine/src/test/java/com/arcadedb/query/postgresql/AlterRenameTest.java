@@ -138,6 +138,15 @@ class AlterRenameTest extends TestHelper {
     assertThat(indexes()).containsExactlyInAnyOrder("i");
   }
 
+  @Test
+  void theIndexOfExactlyTheNameIsTheOneRenamed() {
+    sql("CREATE TABLE u (b integer)");
+    sql("CREATE INDEX \"Idx\" ON t (id, a)");
+    sql("CREATE INDEX idx ON u (b)");
+    sql("ALTER INDEX idx RENAME TO z");
+    assertThat(indexes()).containsExactlyInAnyOrder("i", "Idx");
+  }
+
   private List<String> indexes() {
     return List.copyOf(com.arcadedb.query.postgresql.catalog.DeclaredIndexes.of(database.getSchema().getType("t")).keySet());
   }
