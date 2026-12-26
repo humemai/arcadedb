@@ -574,7 +574,7 @@ public final class CreateTablePlan {
 
   // ------------------------------------------------------------------------------------------------ names
 
-  static Identifier identifier(final Name name) {
+  public static Identifier identifier(final Name name) {
     return new Identifier(name.value(), name.quoted());
   }
 

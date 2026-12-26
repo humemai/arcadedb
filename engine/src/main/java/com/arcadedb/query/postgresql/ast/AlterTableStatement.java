@@ -38,7 +38,8 @@ public record AlterTableStatement(SourcePosition position, List<Name> table, boo
 
   /** One change of a table. */
   public sealed interface Action
-      permits AddColumn, AddConstraint, AlterConstraint, DropColumn, DropConstraint, RenameColumn, RenameConstraint, RenameTable, SetDefault, SetNotNull, SetType,
+      permits AddColumn, AddConstraint, AlterConstraint, DropColumn, DropConstraint, RenameColumn, RenameConstraint, RenameTable, SetDefault, SetNotNull,
+      SetType,
       AddIdentity, NoEffect {
   }
 

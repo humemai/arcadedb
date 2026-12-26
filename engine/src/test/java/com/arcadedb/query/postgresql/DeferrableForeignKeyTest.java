@@ -362,4 +362,18 @@ class DeferrableForeignKeyTest extends TestHelper {
         "INSERT INTO p VALUES (9)", "COMMIT");
   }
 
+
+  @Test
+  void aNameInAnotherCaseFindsTheCheckThatWaits() {
+    run("CREATE TABLE \"Person\" (id integer PRIMARY KEY)",
+        "CREATE TABLE c (pid integer REFERENCES \"Person\" DEFERRABLE INITIALLY DEFERRED)");
+
+    for (final String statement : List.of("ALTER TABLE person ADD COLUMN x integer", "TRUNCATE TABLE person, c",
+        "DROP TABLE person CASCADE")) {
+      run("BEGIN", "INSERT INTO c VALUES (1)");
+      assertThat(refused(statement)).as(statement).startsWith("55006");
+      run("ROLLBACK");
+    }
+  }
+
 }

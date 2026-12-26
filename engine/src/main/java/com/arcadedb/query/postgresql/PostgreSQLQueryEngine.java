@@ -1346,11 +1346,13 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       return;
     }
     }
-    for (final List<Name> table : tables) {
-      final String name = table.getLast().value();
-      if (database instanceof DatabaseInternal internal && internal.getTransaction().hasDeferredChecks(name))
+    for (final List<Name> written : tables) {
+      // resolved as the statement resolves it; a name that finds nothing goes on to its own error
+      final Table table = catalog().findTable(CreateTablePlan.identifier(written.getLast()));
+      if (table != null && database instanceof DatabaseInternal internal
+          && internal.getTransaction().hasDeferredChecks(table.documentType().getName()))
         throw new PostgreSQLEvaluationException("55006",
-            "cannot " + command + " \"" + name + "\" because it has pending trigger events");
+            "cannot " + command + " \"" + table.name() + "\" because it has pending trigger events");
     }
   }
 
