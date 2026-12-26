@@ -225,6 +225,8 @@ public final class AlterTablePlan {
       case AlterTableStatement.SetType ignored -> true;
       // only the names change
       case AlterTableStatement.RenameConstraint ignored -> false;
+      // only the declaration changes
+      case AlterTableStatement.AlterConstraint ignored -> false;
       // the engine moves the files of the type, and no row changes
       case AlterTableStatement.RenameTable ignored -> false;
       case AlterTableStatement.AddConstraint ignored -> true;
@@ -253,6 +255,9 @@ public final class AlterTablePlan {
       } else if (action instanceof AlterTableStatement.RenameColumn rename) {
         renameColumn(typeName, rename);
         reshaped = true;
+      } else if (action instanceof AlterTableStatement.AlterConstraint alter) {
+        alterConstraint(typeName, alter);
+        reshaped = true;
       } else if (action instanceof AlterTableStatement.RenameConstraint rename) {
         renameConstraint(typeName, rename);
         return;
@@ -269,7 +274,7 @@ public final class AlterTablePlan {
     }
     if (reshaped && statement.actions().stream().allMatch(action -> action instanceof AlterTableStatement.DropColumn
         || action instanceof AlterTableStatement.DropConstraint || action instanceof AlterTableStatement.RenameColumn
-        || action instanceof AlterTableStatement.SetType))
+        || action instanceof AlterTableStatement.SetType || action instanceof AlterTableStatement.AlterConstraint))
       return;
     final Table table = reshaped ? current(typeName) : found;
     final DocumentType type = table.documentType();
@@ -307,6 +312,9 @@ public final class AlterTablePlan {
         // done above
       }
       case AlterTableStatement.RenameConstraint ignored -> {
+        // done above
+      }
+      case AlterTableStatement.AlterConstraint ignored -> {
         // done above
       }
       case AlterTableStatement.AddColumn add -> {
@@ -520,7 +528,8 @@ public final class AlterTablePlan {
       setCustomValue(to, CheckConstraint.CUSTOM_KEY, CheckConstraint.toJson(renamedChecks));
     keys.forEach((declaring, before) -> setCustomValue(declaring.equals(from) ? to : declaring, ForeignKey.CUSTOM_KEY,
         ForeignKey.toJson(before.stream().map(key -> key.referencedType().equals(from) ?
-            new ForeignKey(key.name(), key.columns(), to, key.referencedColumns(), key.onDelete(), key.onUpdate()) :
+            new ForeignKey(key.name(), key.columns(), to, key.referencedColumns(), key.onDelete(), key.onUpdate(),
+                key.deferral()) :
             key).toList())));
     for (final DocumentType link : database.getSchema().getTypes()) {
       if (from.equals(link.getCustomValue(EdgeEndpoints.SOURCE_KEY)))
@@ -1435,7 +1444,7 @@ public final class AlterTablePlan {
         .map(key -> new ForeignKey(key.name(),
             declaring.equals(typeName) ? renamed(key.columns(), from, to) : key.columns(), key.referencedType(),
             key.referencedType().equals(typeName) ? renamed(key.referencedColumns(), from, to) : key.referencedColumns(),
-            key.onDelete(), key.onUpdate()))
+            key.onDelete(), key.onUpdate(), key.deferral()))
         .toList())));
     if (!checks.isEmpty())
       setCustomValue(typeName, CheckConstraint.CUSTOM_KEY, CheckConstraint.toJson(renamedChecks));
@@ -1472,7 +1481,7 @@ public final class AlterTablePlan {
     return found;
   }
 
-  private static List<ForeignKey> foreignKeys(final DocumentType type) {
+  static List<ForeignKey> foreignKeys(final DocumentType type) {
     final Object value = type.getCustomValue(ForeignKey.CUSTOM_KEY);
     return value == null ? List.of() : ForeignKey.fromJson(value.toString());
   }
@@ -1682,6 +1691,30 @@ public final class AlterTablePlan {
           "constraint \"" + name + "\" of relation \"" + table.name() + "\" does not exist");
   }
 
+  /** {@code ALTER CONSTRAINT} of when a foreign key is checked (fork issue #958). */
+  private void alterConstraint(final String typeName, final AlterTableStatement.AlterConstraint alter) {
+    final Table table = current(typeName);
+    final DocumentType type = table.documentType();
+    final String name = alter.name().value();
+    final List<ForeignKey> keys = foreignKeys(type);
+    if (keys.stream().noneMatch(key -> key.name().equals(name))) {
+      if (TableDefinition.of(type).foreignKeys().containsValue(name)) {
+        // the end of a link table is never deferrable
+        if (alter.deferral() == ForeignKey.Deferral.NOT_DEFERRABLE)
+          return;
+        throw refused("A deferrable foreign key of an end of a link table", statement.position(), "Leave the constraint as it is");
+      }
+      if (constraintNames(type).contains(name))
+        throw new PostgreSQLEvaluationException("42809",
+            "constraint \"" + name + "\" of relation \"" + table.name() + "\" is not a foreign key constraint");
+      throw new PostgreSQLEvaluationException("42704",
+          "constraint \"" + name + "\" of relation \"" + table.name() + "\" does not exist");
+    }
+    setCustomValue(typeName, ForeignKey.CUSTOM_KEY, ForeignKey.toJson(keys.stream()
+        .map(key -> key.name().equals(name) ? new ForeignKey(name, key.columns(), key.referencedType(), key.referencedColumns(),
+            key.onDelete(), key.onUpdate(), alter.deferral()) : key).toList()));
+  }
+
   /**
    * {@code RENAME CONSTRAINT}: a primary key, a unique constraint, a foreign key, a check, or the name of a {@code NOT NULL}. As in
    * PostgreSQL, the name of a key is the one of its index too, so that no relation may have it; any other name has to be free among
@@ -1729,7 +1762,7 @@ public final class AlterTablePlan {
     } else if (foreign) {
       setCustomValue(typeName, ForeignKey.CUSTOM_KEY, ForeignKey.toJson(foreignKeys(type).stream()
           .map(key -> key.name().equals(from) ? new ForeignKey(to, key.columns(), key.referencedType(), key.referencedColumns(),
-              key.onDelete(), key.onUpdate()) : key).toList()));
+              key.onDelete(), key.onUpdate(), key.deferral()) : key).toList()));
     } else if (check) {
       setCustomValue(typeName, CheckConstraint.CUSTOM_KEY, CheckConstraint.toJson(checks(type).stream()
           .map(each -> each.name().equals(from) ? new CheckConstraint(to, each.expression()) : each).toList()));
@@ -2102,7 +2135,7 @@ public final class AlterTablePlan {
     return name;
   }
 
-  private static Set<String> constraintNames(final DocumentType type) {
+  static Set<String> constraintNames(final DocumentType type) {
     return constraintNames(type, Set.of());
   }
 

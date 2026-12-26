@@ -242,6 +242,7 @@ class MissingObjectRefusalCensusTest {
       Map.entry("query/postgresql/eval/PostgreSQLEvaluationException#noNamedParameter", SQLSTATE),
       Map.entry("query/postgresql/eval/PostgreSQLEvaluationException#noOperator", SQLSTATE),
       Map.entry("query/postgresql/plan/AlterOwnerPlan#execute", SQLSTATE),
+      Map.entry("query/postgresql/plan/AlterTablePlan#alterConstraint", SQLSTATE),
       Map.entry("query/postgresql/plan/AlterTablePlan#changeTypes", SQLSTATE),
       Map.entry("query/postgresql/plan/AlterTablePlan#column", SQLSTATE),
       Map.entry("query/postgresql/plan/AlterTablePlan#dropConstraint", SQLSTATE),
@@ -254,6 +255,7 @@ class MissingObjectRefusalCensusTest {
       Map.entry("query/postgresql/plan/EnumTypePlan#alter", SQLSTATE),
       Map.entry("query/postgresql/plan/SelectPlanner#lockedBy", SQLSTATE),
       Map.entry("query/postgresql/plan/SequencePlan#own", SQLSTATE),
+      Map.entry("query/postgresql/plan/SetConstraintsPlan#deferrable", SQLSTATE),
       Map.entry("query/postgresql/plan/join/JoinPlanner#usingOutput", SQLSTATE)));
 
   @Test

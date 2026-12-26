@@ -151,7 +151,7 @@ class PostgreSQLForeignKeyTest extends PostgreSQLSideBySideTestBase {
     sameError(postgres, arcade, "CREATE TABLE bad (a int, b int, FOREIGN KEY (a, b) REFERENCES users (id))", "42830");
     sameError(postgres, arcade, "CREATE TABLE bad (a text REFERENCES users (id))", "42804");
     sameError(postgres, arcade, "CREATE TABLE bad (id int, a int REFERENCES bad)", "42704");
-    refused(arcade, "CREATE TABLE bad (a bigint REFERENCES users DEFERRABLE INITIALLY DEFERRED)", "DEFERRABLE");
+    sameError(postgres, arcade, "CREATE TABLE bad (a bigint REFERENCES users NOT DEFERRABLE INITIALLY DEFERRED)", "42601");
     refused(arcade, "CREATE TABLE bad (a bigint REFERENCES users ON DELETE SET DEFAULT)", "SET DEFAULT");
     refused(arcade, "CREATE TABLE bad (a text REFERENCES users (rid))", "foreign key");
   }

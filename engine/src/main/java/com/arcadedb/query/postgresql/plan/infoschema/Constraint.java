@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.postgresql.plan.infoschema;
 
+import com.arcadedb.schema.ForeignKey;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.catalog.Table;
 import com.arcadedb.query.postgresql.plan.CheckClause;
@@ -51,10 +52,12 @@ import java.util.Map;
  * @param referencedKey     the name of the primary or unique key that a foreign key refers to, {@code null} for a primary or unique key
  * @param updateRule        what a change of the referenced key does, see {@link Table.ForeignKey#updateRule()}, {@code null} for a key
  * @param deleteRule        what deleting the referenced row does, see {@link Table.ForeignKey#deleteRule()}, {@code null} for a key
+ * @param deferral          when a foreign key is checked, {@code NOT_DEFERRABLE} for every other constraint
  * @param enforced          whether the engine holds the constraint, see {@link Table.ForeignKey#enforced()}; a primary or unique key is held
  */
 record Constraint(String name, String table, String type, List<String> columns, String referencedTable,
-    List<String> referencedColumns, String referencedKey, String updateRule, String deleteRule, boolean enforced) {
+    List<String> referencedColumns, String referencedKey, String updateRule, String deleteRule, boolean enforced,
+    ForeignKey.Deferral deferral) {
 
   static final String PRIMARY_KEY = "PRIMARY KEY";
   static final String UNIQUE      = "UNIQUE";
@@ -70,7 +73,7 @@ record Constraint(String name, String table, String type, List<String> columns, 
   }
 
   private static Constraint key(final String table, final String type, final Table.Key key) {
-    return new Constraint(key.name(), table, type, key.columns(), null, List.of(), null, null, null, true);
+    return new Constraint(key.name(), table, type, key.columns(), null, List.of(), null, null, null, true, ForeignKey.Deferral.NOT_DEFERRABLE);
   }
 
   /**
@@ -111,15 +114,16 @@ record Constraint(String name, String table, String type, List<String> columns, 
         final Table referenced = byName.get(foreignKey.referencedTable());
         out.add(new Constraint(foreignKey.name(), table.name(), FOREIGN_KEY, foreignKey.columns(), referenced.name(),
             foreignKey.referencedColumns(), keyName(referenced, foreignKey.referencedColumns()), foreignKey.updateRule(),
-            foreignKey.deleteRule(), foreignKey.enforced()));
+            foreignKey.deleteRule(), foreignKey.enforced(), foreignKey.deferral()));
       }
       // the check constraints of the table, its own and those it inherits (fork issue #227), each with the columns it reads
       for (final CheckClause.Declared check : CheckClause.declaredOn(table.documentType()))
-        out.add(new Constraint(check.name(), table.name(), CHECK, check.columns(), null, List.of(), null, null, null, true));
+        out.add(new Constraint(check.name(), table.name(), CHECK, check.columns(), null, List.of(), null, null, null, true,
+            ForeignKey.Deferral.NOT_DEFERRABLE));
       // PostgreSQL lists each NOT NULL column as a check constraint too (fork issue #519, #501)
       for (final NotNullConstraints.NotNull notNull : NotNullConstraints.of(table))
         out.add(new Constraint(notNull.name(), table.name(), CHECK, List.of(notNull.column()), null, List.of(), null, null, null,
-            true));
+            true, ForeignKey.Deferral.NOT_DEFERRABLE));
     }
     return out;
   }

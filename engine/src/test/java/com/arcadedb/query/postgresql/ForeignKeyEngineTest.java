@@ -52,7 +52,8 @@ class ForeignKeyEngineTest extends TestHelper {
     database.command("sql", "CREATE PROPERTY child.pid INTEGER");
     database.command("sql", "CREATE INDEX ON child (pid) NOTUNIQUE");
     database.getSchema().getType("child").setCustomValue(ForeignKey.CUSTOM_KEY, ForeignKey.toJson(
-        List.of(new ForeignKey("child_pid_fkey", List.of("pid"), "parent", List.of("id"), onDelete, onUpdate))));
+        List.of(new ForeignKey("child_pid_fkey", List.of("pid"), "parent", List.of("id"), onDelete, onUpdate,
+            ForeignKey.Deferral.NOT_DEFERRABLE))));
     write("sql", "INSERT INTO parent SET id = 1");
     write("sql", "INSERT INTO parent SET id = 2");
     write("sql", "INSERT INTO child SET id = 10, pid = 1");

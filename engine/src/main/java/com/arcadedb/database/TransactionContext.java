@@ -62,6 +62,7 @@ import com.arcadedb.query.RunningQuery;
 import com.arcadedb.query.sql.executor.QueryAdmissionGate;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
+import com.arcadedb.schema.ForeignKey;
 import com.arcadedb.schema.FullTextIndexMetadata;
 import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.LocalSchema;
@@ -620,6 +621,9 @@ public class TransactionContext implements Transaction {
   private       Map<String, Runnable>                beforeCommitCallbacks       = null;
   // Fork issue #292: the checks a query language runs inside the commit, under its file locks, see commitCheck()
   private       Map<String, CommitCheck>             commitChecks                = null;
+  // Fork issue #958: what SET CONSTRAINTS said of all constraints, and after that of those it named
+  private       Boolean                              allConstraintsDeferred      = null;
+  private       Map<String, Boolean>                 constraintModes             = null;
   // Read by begin() on the thread that runs the callbacks, which is the one that sets it
   private       boolean                              runningAfterCompletion      = false;
   // Issue #12251: a commit that runs the callbacks its transaction owes somewhere else than where the transaction concludes, see
@@ -5505,7 +5509,8 @@ public class TransactionContext implements Transaction {
           // the second check is only safe where the commits are ordered
           throw new TransactionException("A commit that starts on a replica cannot write what a foreign key has to check:"
               + " run the transaction on the leader");
-        foreignKeys.checkStatement();
+        // what SET CONSTRAINTS and the declarations put off is due now
+        foreignKeys.checkPostponed(key -> false);
         referencedFiles = foreignKeys.referencedFiles();
       } catch (final RuntimeException e) {
         rollback();
@@ -6685,6 +6690,8 @@ public class TransactionContext implements Transaction {
     afterCompletionOwner = null;
     beforeCommitCallbacks = null;
     commitChecks = null;
+    allConstraintsDeferred = null;
+    constraintModes = null;
     attachments = null;
     clientManaged = false;
     implicit = false;
@@ -6816,7 +6823,71 @@ public class TransactionContext implements Transaction {
   public void checkForeignKeys() {
     final ForeignKeyChecks checks = indexChanges.getForeignKeyChecks();
     if (checks != null && status == STATUS.BEGUN)
-      checks.checkStatement();
+      checks.checkStatement(this::isDeferred);
+  }
+
+  /**
+   * {@code SET CONSTRAINTS} (fork issue #958): the deferrable foreign keys of these names, all of them for {@code null}, are checked
+   * at the commit or at the end of each statement from now on. A key made immediate is checked at once.
+   *
+   * @throws com.arcadedb.exception.ForeignKeyException when a key that is immediate now does not hold
+   */
+  public void setConstraintMode(final Collection<String> names, final boolean deferred) {
+    final ConstraintMark mark = markConstraints();
+    if (names == null) {
+      allConstraintsDeferred = deferred;
+      constraintModes = null;
+    } else {
+      if (constraintModes == null)
+        constraintModes = new HashMap<>(names.size());
+      for (final String name : names)
+        constraintModes.put(name, deferred);
+    }
+    final ForeignKeyChecks checks = indexChanges.getForeignKeyChecks();
+    if (checks != null && !deferred && status == STATUS.BEGUN)
+      try {
+        checks.checkPostponed(this::isDeferred);
+      } catch (final RuntimeException e) {
+        // a SET CONSTRAINTS that is refused changes nothing
+        restoreConstraints(mark);
+        throw e;
+      }
+  }
+
+  /** The state of the deferrable constraints: the modes {@code SET CONSTRAINTS} set, and the checks that wait. */
+  record ConstraintMark(Boolean all, Map<String, Boolean> modes, ForeignKeyChecks.Mark checks) {
+  }
+
+  /** What a statement that is taken back restores, see {@link StatementSavepoint}: null for a transaction with none of it. */
+  ConstraintMark markConstraints() {
+    final ForeignKeyChecks checks = indexChanges.getForeignKeyChecks();
+    final ForeignKeyChecks.Mark waiting = checks == null ? null : checks.mark();
+    if (allConstraintsDeferred == null && constraintModes == null && waiting == null)
+      return null;
+    return new ConstraintMark(allConstraintsDeferred, constraintModes == null ? null : new HashMap<>(constraintModes), waiting);
+  }
+
+  void restoreConstraints(final ConstraintMark mark) {
+    allConstraintsDeferred = mark == null ? null : mark.all();
+    constraintModes = mark == null || mark.modes() == null ? null : new HashMap<>(mark.modes());
+    final ForeignKeyChecks checks = indexChanges.getForeignKeyChecks();
+    if (checks != null)
+      checks.restore(mark == null ? null : mark.checks());
+  }
+
+  /** Whether a deferred check of a foreign key still waits for a record of the type. */
+  public boolean hasDeferredChecks(final String typeName) {
+    final ForeignKeyChecks checks = indexChanges.getForeignKeyChecks();
+    return checks != null && checks.isPostponed(typeName);
+  }
+
+  private boolean isDeferred(final ForeignKey key) {
+    if (key.deferral() == ForeignKey.Deferral.NOT_DEFERRABLE)
+      return false;
+    Boolean mode = constraintModes == null ? null : constraintModes.get(key.name());
+    if (mode == null)
+      mode = allConstraintsDeferred;
+    return mode != null ? mode : key.deferral() == ForeignKey.Deferral.INITIALLY_DEFERRED;
   }
 
   public TransactionIndexContext getIndexChanges() {

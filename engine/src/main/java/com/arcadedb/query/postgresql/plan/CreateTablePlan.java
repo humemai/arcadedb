@@ -429,7 +429,7 @@ public final class CreateTablePlan {
       if (!KEY_TYPES.contains(referring) || referring == ColumnType.ENUM)
         throw unsupported("A key over a column of type " + referring, reference.position());
     }
-    return new com.arcadedb.schema.ForeignKey(name, key.columns(), target, properties, onDelete, onUpdate);
+    return new com.arcadedb.schema.ForeignKey(name, key.columns(), target, properties, onDelete, onUpdate, reference.deferral());
   }
 
   /**
@@ -730,6 +730,9 @@ public final class CreateTablePlan {
    */
   private End referencedEnd(final String table, final Spec spec, final ForeignKey key) {
     final CreateTableStatement.Reference reference = key.reference();
+    // an edge never stays without its ends, so there is nothing to check later
+    if (reference.deferral() != com.arcadedb.schema.ForeignKey.Deferral.NOT_DEFERRABLE)
+      throw unsupported("A deferrable foreign key of an end of a link table", reference.position());
     final String name = tableName(reference.table(), reference.position());
     if (name.equals(table))
       throw refusedReference(reference.position());

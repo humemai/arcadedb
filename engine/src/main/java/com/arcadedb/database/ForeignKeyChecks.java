@@ -38,13 +38,14 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Predicate;
 
 /**
  * What the foreign keys of a transaction still have to check (fork issue #228). Every change of an index that holds a key leaves a
  * note: a referring record took a key, or a referenced record lost one. A note names a key value, and the check reads the state of
  * that value, so a write that was taken back leaves a note that finds nothing to refuse.
  * <ol>
- * <li>{@link #checkStatement()}, at the end of a statement of the {@code postgresql} language and at the start of every commit,
+ * <li>{@link #checkStatement}, at the end of a statement of the {@code postgresql} language and at the start of every commit,
  * runs the referential actions and checks the view of the transaction: {@link ForeignKeyException}.</li>
  * <li>{@link #checkCommitted()}, inside the commit and under its file locks, reads the committed state again, because the page
  * versions do not see that one transaction removed a key while another added a record that refers to it. The commit of a
@@ -75,6 +76,9 @@ final class ForeignKeyChecks {
   private final TransactionIndexContext changes;
   private final Map<Id, Note>           all     = new LinkedHashMap<>();
   private final Map<Id, Note>           pending = new LinkedHashMap<>();
+  // what is checked later than the statement that wrote it, its actions run (fork issue #958)
+  // entries are only added: what takes some out makes a new map, which leaves the one a mark holds as it was
+  private       Map<Id, Note>           postponed = new LinkedHashMap<>();
   private final IntHashSet              files   = new IntHashSet();
 
   ForeignKeyChecks(final DatabaseInternal database, final TransactionIndexContext changes) {
@@ -94,8 +98,60 @@ final class ForeignKeyChecks {
     pending.put(id, note);
   }
 
-  /** Runs the referential actions of what changed since the last call, then checks it, in the view of the transaction. */
-  void checkStatement() {
+  /** What waited to be checked when {@link #mark()} was called. */
+  record Mark(Map<Id, Note> postponed, int size, Map<Id, Note> pending) {
+  }
+
+  /** The checks that wait now, or null for none: a statement that is taken back leaves no other (fork issue #958). */
+  Mark mark() {
+    return postponed.isEmpty() && pending.isEmpty() ? null : new Mark(postponed, postponed.size(), new LinkedHashMap<>(pending));
+  }
+
+  void restore(final Mark mark) {
+    pending.clear();
+    if (mark == null) {
+      postponed = new LinkedHashMap<>();
+      return;
+    }
+    pending.putAll(mark.pending());
+    postponed = mark.postponed();
+    int position = 0;
+    for (final var entries = postponed.keySet().iterator(); entries.hasNext(); position++) {
+      entries.next();
+      if (position >= mark.size())
+        entries.remove();
+    }
+  }
+
+  /** Whether a check of the key, or of the table of the name, is still to come. */
+  boolean isPostponed(final String typeName) {
+    for (final Note note : postponed.values())
+      if (typeName.equals(note.referencedSide() ? note.key().key().referencedType() : note.key().type()))
+        return true;
+    return false;
+  }
+
+  /**
+   * Checks what {@code later} no longer puts off, with what changed since the last call: at the commit, and when
+   * {@code SET CONSTRAINTS} makes a key immediate.
+   */
+  void checkPostponed(final Predicate<ForeignKey> later) {
+    final Map<Id, Note> due = new LinkedHashMap<>();
+    final Map<Id, Note> waiting = new LinkedHashMap<>();
+    postponed.forEach((id, note) -> (later.test(note.key().key()) ? waiting : due).put(id, note));
+    postponed = waiting;
+    // in the order in which it was written, which says whose violation is told
+    due.putAll(pending);
+    pending.clear();
+    pending.putAll(due);
+    checkStatement(later);
+  }
+
+  /**
+   * Runs the referential actions of what changed since the last call, then checks it, in the view of the transaction, but for the
+   * keys that {@code later} puts off: their actions run all the same, and {@code RESTRICT} is never put off.
+   */
+  void checkStatement(final Predicate<ForeignKey> later) {
     final Map<Id, Note> checking = new LinkedHashMap<>();
     try {
       for (int round = 0; !pending.isEmpty(); round++) {
@@ -106,8 +162,11 @@ final class ForeignKeyChecks {
         checking.putAll(batch);
         act(batch.values());
       }
-      for (final Note note : checking.values())
-        verify(note);
+      for (final Map.Entry<Id, Note> entry : checking.entrySet())
+        if (later.test(entry.getValue().key().key()))
+          postponed.put(entry.getKey(), entry.getValue());
+        else
+          verify(entry.getValue());
     } catch (final RuntimeException e) {
       // a caller that goes on is refused again at its commit, unless what it wrote was taken back
       pending.putAll(checking);

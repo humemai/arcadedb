@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.postgresql.ast;
 
+import com.arcadedb.schema.ForeignKey;
 import java.util.List;
 import java.util.Objects;
 
@@ -100,8 +101,8 @@ public record CreateTableStatement(SourcePosition position, List<Name> table, bo
    * @param onDelete {@code NO_ACTION} when not written
    * @param onUpdate {@code NO_ACTION} when not written
    */
-  public record Reference(SourcePosition position, List<Name> table, List<Name> columns, Action onDelete, Action onUpdate)
-      implements Node {
+  public record Reference(SourcePosition position, List<Name> table, List<Name> columns, Action onDelete, Action onUpdate,
+      ForeignKey.Deferral deferral) implements Node {
     public Reference {
       table = List.copyOf(table);
       columns = List.copyOf(columns);

@@ -86,10 +86,10 @@ final class Diagnostics {
       Map.entry("unsupportedExecute", "CREATE TABLE ... AS EXECUTE"),
       Map.entry("unsupportedTableElement", "LIKE in CREATE TABLE"),
       Map.entry("unsupportedColumnConstraint",
-          "This column option (CHECK, a generated column, storage, a deferrable or unenforced constraint and the like)"),
+          "This column option (CHECK, a generated column, storage, an unenforced constraint and the like)"),
       Map.entry("unsupportedReferenceOption", "MATCH in a foreign key"),
       Map.entry("unsupportedTableConstraint", "This table constraint (CHECK, EXCLUDE, NOT NULL, NULLS NOT DISTINCT or USING INDEX)"),
-      Map.entry("unsupportedConstraintOption", "An option of a table constraint (INCLUDE, WITH, DEFERRABLE and the like)"),
+      Map.entry("unsupportedConstraintOption", "An option of a table constraint (INCLUDE, WITH, USING and the like)"),
       Map.entry("unsupportedDropConcurrently", "DROP INDEX CONCURRENTLY"),
       Map.entry("unsupportedAlterAction",
           "This action of ALTER TABLE (SET, RESET, VALIDATE, ENABLE, OWNER TO beside another action and the like)"),
@@ -173,11 +173,6 @@ final class Diagnostics {
    * @param first the first word of the construct, in upper case
    */
   private static String hint(final String ruleName, final String what, final String first) {
-    // fork issue #228: foreign keys are checked at the end of each statement, so none can be deferred
-    if (("unsupportedColumnConstraint".equals(ruleName) || "unsupportedConstraintOption".equals(ruleName))
-        && ("DEFERRABLE".equals(first) || "INITIALLY".equals(first)))
-      return "Leave " + first + " and what belongs to it out: a constraint is checked when each statement writes, so insert the"
-          + " referenced row first";
     // fork issue #552: there are no typed tables
     if ("unsupportedTableForm".equals(ruleName) && "OF".equals(first))
       return "There are no typed tables: declare the columns, as in CREATE TABLE name (column type, ...), or copy them from a query"

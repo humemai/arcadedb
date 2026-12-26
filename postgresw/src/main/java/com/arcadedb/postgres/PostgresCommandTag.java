@@ -115,6 +115,8 @@ final class PostgresCommandTag {
       return "SAVEPOINT";
     } else if (upperCaseText.startsWith("RELEASE ")) {
       return "RELEASE";
+    } else if (upperCaseText.startsWith("SET CONSTRAINTS ")) {
+      return "SET CONSTRAINTS";
     } else if (upperCaseText.startsWith("SET ")) {
       return "SET";
     } else if (upperCaseText.startsWith("RESET ")) {

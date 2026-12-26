@@ -73,6 +73,8 @@ import com.arcadedb.query.postgresql.ast.Name;
 import com.arcadedb.query.postgresql.ast.Statement;
 import com.arcadedb.query.postgresql.ast.TableReference;
 import com.arcadedb.query.postgresql.ast.TransactionStatement;
+import com.arcadedb.query.postgresql.plan.SetConstraintsPlan;
+import com.arcadedb.query.postgresql.ast.SetConstraintsStatement;
 import com.arcadedb.query.postgresql.ast.UpdateStatement;
 import com.arcadedb.query.postgresql.ast.Node;
 import com.arcadedb.query.postgresql.ast.SelectStatement;
@@ -361,7 +363,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     final Set<String> tables = new HashSet<>();
     final boolean changes = callsChangingFunction(statement, tables) || statement instanceof DeclareStatement
         || statement instanceof FetchStatement || statement instanceof CloseStatement || locksRows(statement)
-        || statement instanceof DiscardSequencesStatement || statement instanceof MaintenanceStatement;
+        || statement instanceof DiscardSequencesStatement || statement instanceof MaintenanceStatement
+        || statement instanceof SetConstraintsStatement;
     return new StatementCache.Effects(changes, tables);
   }
 
@@ -1077,6 +1080,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       }
       // reads the catalog, so only once the block takes statements
       final Statement statement = renamedAsAlterTable(parsed);
+      if (database.isTransactionActive())
+        refuseWhileChecksWait(statement);
       if (readOnly && (statement instanceof TransactionStatement || writes(statement)))
         throw new PostgreSQLEvaluationException("25006", "cannot execute " + statementName(parsed)
             + " in a read-only query: run it with command (" + statement.position() + ")");
@@ -1284,6 +1289,11 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       }
       if (statement instanceof ExplainWriteStatement explain)
         return explain(new WritePlanner(database, catalog(), timed).plan(explain.statement()).steps());
+      if (statement instanceof SetConstraintsStatement constraints) {
+        SetConstraintsPlan.run(database, constraints);
+        return new PostgreSQLResultSet(List.of(), new PostgreSQLResultSet.Plan(List.of("SET CONSTRAINTS"))).rowless()
+            .withAffectedRows(0);
+      }
       if (statement instanceof WriteStatement write)
         return inSessionZone(new WritePlanner(database, catalog(), timed).plan(write).execute(database));
       final SelectPlanner planner = new SelectPlanner(database, catalog(), timed).scanningInParallel(scans);
@@ -1309,6 +1319,38 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       throw ReadPermission.answer(database, StatementGuard.current().translate(e));
     } finally {
       StatementGuard.end(outer);
+    }
+  }
+
+  /**
+   * As in PostgreSQL, a table is not changed, emptied or dropped while a deferred check of a foreign key still waits for it
+   * (fork issue #958).
+   */
+  private void refuseWhileChecksWait(final Statement statement) {
+    final String command;
+    final List<List<Name>> tables;
+    switch (statement) {
+    case AlterTableStatement alter -> {
+      command = "ALTER TABLE";
+      tables = List.of(alter.table());
+    }
+    case TruncateStatement truncate -> {
+      command = "TRUNCATE";
+      tables = truncate.tables().stream().map(TableReference.Table::name).toList();
+    }
+    case DropStatement drop when drop.kind() == DropStatement.Kind.TABLE -> {
+      command = "DROP TABLE";
+      tables = drop.names();
+    }
+    default -> {
+      return;
+    }
+    }
+    for (final List<Name> table : tables) {
+      final String name = table.getLast().value();
+      if (database instanceof DatabaseInternal internal && internal.getTransaction().hasDeferredChecks(name))
+        throw new PostgreSQLEvaluationException("55006",
+            "cannot " + command + " \"" + name + "\" because it has pending trigger events");
     }
   }
 
@@ -2110,7 +2152,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         || statement instanceof AlterOwnerStatement || statement instanceof AlterRenameStatement || statement instanceof TruncateStatement || statement instanceof CommentStatement
         || statement instanceof MaintenanceStatement
         || statement instanceof DeclareStatement || statement instanceof CloseStatement
-        || statement instanceof DiscardSequencesStatement;
+        || statement instanceof DiscardSequencesStatement || statement instanceof SetConstraintsStatement;
   }
 
   private List<PostgreSQLResultSet.Column> columnsOf(final Statement statement, final Parameters parameters) {

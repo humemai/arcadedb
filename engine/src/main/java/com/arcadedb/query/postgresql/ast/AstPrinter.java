@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.postgresql.ast;
 
+import com.arcadedb.schema.ForeignKey;
 import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.List;
@@ -113,6 +114,9 @@ public final class AstPrinter {
             default -> "";
           }) + " FROM " + print(fetch.name());
       case DiscardSequencesStatement ignored -> "DISCARD SEQUENCES";
+      case SetConstraintsStatement set -> "SET CONSTRAINTS "
+          + (set.names().isEmpty() ? "ALL" : set.names().stream().map(AstPrinter::dotted).collect(Collectors.joining(", ")))
+          + (set.deferred() ? " DEFERRED" : " IMMEDIATE");
       case CloseStatement close -> "CLOSE " + (close.name() == null ? "ALL" : print(close.name()));
     };
   }
@@ -132,6 +136,8 @@ public final class AstPrinter {
         yield text.toString();
       }
       case AlterTableStatement.AddConstraint add -> "ADD " + print(add.constraint());
+      case AlterTableStatement.AlterConstraint alter -> "ALTER CONSTRAINT " + print(alter.name())
+          + (alter.deferral() == ForeignKey.Deferral.NOT_DEFERRABLE ? " NOT DEFERRABLE" : print(alter.deferral()));
       case AlterTableStatement.DropColumn drop -> "DROP COLUMN " + (drop.ifExists() ? "IF EXISTS " : "") + print(drop.column())
           + (drop.cascade() ? " CASCADE" : "");
       // the tree keeps no option and no target, so the print names one of each
@@ -207,7 +213,8 @@ public final class AstPrinter {
         final CreateTableStatement.Reference reference = constraint.reference();
         yield (columns.isEmpty() ? "" : "FOREIGN KEY" + columns + " ") + "REFERENCES " + dotted(reference.table())
             + (reference.columns().isEmpty() ? "" : " " + parenthesised(reference.columns())) + " ON DELETE "
-            + reference.onDelete().name().replace('_', ' ') + " ON UPDATE " + reference.onUpdate().name().replace('_', ' ');
+            + reference.onDelete().name().replace('_', ' ') + " ON UPDATE " + reference.onUpdate().name().replace('_', ' ')
+            + print(reference.deferral());
       }
     };
   }
@@ -579,5 +586,13 @@ public final class AstPrinter {
     if (o.restart())
       out.append(" RESTART").append(o.restartValue() == null ? "" : " WITH " + o.restartValue());
     return out.toString();
+  }
+
+  private static String print(final ForeignKey.Deferral deferral) {
+    return switch (deferral) {
+      case NOT_DEFERRABLE -> "";
+      case INITIALLY_IMMEDIATE -> " DEFERRABLE";
+      case INITIALLY_DEFERRED -> " DEFERRABLE INITIALLY DEFERRED";
+    };
   }
 }

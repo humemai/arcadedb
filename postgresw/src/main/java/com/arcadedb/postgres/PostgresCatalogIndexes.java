@@ -264,7 +264,8 @@ final class PostgresCatalogIndexes {
    */
   record Reference(String name, DocumentType type, int tableOid, int oid, String[] columns, int[] attnums,
                    DocumentType referencedType, int referencedTableOid, String[] referencedColumns, int[] referencedAttnums,
-                   int referencedIndex, String deleteRule, String updateRule, boolean enforced) {
+                   int referencedIndex, String deleteRule, String updateRule, boolean enforced,
+                   ForeignKey.Deferral deferral) {
   }
 
   /** The letter of {@code pg_constraint.confdeltype} and {@code confupdtype} for a rule. */
@@ -486,7 +487,7 @@ final class PostgresCatalogIndexes {
         references.add(new Reference(key.name(), type, tableOid.applyAsInt(type), freeOid("constraint:" + key.name(), used, firstOid,
             oidSpace), columns, attnums, referenced.documentType(), tableOid.applyAsInt(referenced.documentType()),
             referencedColumns, referencedAttnums, target == null ? 0 : target.oid(), key.deleteRule(), key.updateRule(),
-            key.enforced()));
+            key.enforced(), key.deferral()));
       }
     }
 
@@ -804,7 +805,9 @@ final class PostgresCatalogIndexes {
    */
   static Object[] referenceValues(final Reference key, final int schemaOid) {
     return new Object[] { "oid", key.oid(), "conname", key.name(), "connamespace", schemaOid, "contype", "f", "condeferrable",
-        Boolean.FALSE, "condeferred", Boolean.FALSE, "conenforced", key.enforced(), "conperiod", Boolean.FALSE, "convalidated", key.enforced(), "conrelid",
+        key.deferral() != ForeignKey.Deferral.NOT_DEFERRABLE, "condeferred",
+        key.deferral() == ForeignKey.Deferral.INITIALLY_DEFERRED, "conenforced", key.enforced(), "conperiod", Boolean.FALSE, "convalidated", key.enforced(),
+            "conrelid",
         key.tableOid(), "contypid", 0, "conindid", key.referencedIndex(), "conparentid", 0, "confrelid", key.referencedTableOid(),
         "confupdtype", actionCode(key.updateRule()), "confdeltype", actionCode(key.deleteRule()), "confmatchtype", "s",
         "conislocal", Boolean.TRUE,
@@ -821,8 +824,8 @@ final class PostgresCatalogIndexes {
 
   /**
    * {@code pg_get_constraintdef} of a foreign key, as PostgreSQL prints it: {@code FOREIGN KEY (a) REFERENCES t(id)}, followed by
-   * {@code ON UPDATE} and {@code ON DELETE} with their actions other than NO ACTION, and by {@code NOT ENFORCED} for a
-   * {@code LINK} property.
+   * {@code ON UPDATE} and {@code ON DELETE} with their actions other than NO ACTION, by {@code DEFERRABLE} and
+   * {@code INITIALLY DEFERRED} as declared, and by {@code NOT ENFORCED} for a {@code LINK} property.
    */
   static String referenceDefinition(final Reference key) {
     final StringBuilder definition = new StringBuilder("FOREIGN KEY (");
@@ -842,6 +845,10 @@ final class PostgresCatalogIndexes {
       definition.append(" ON UPDATE ").append(key.updateRule());
     if (!"NO ACTION".equals(key.deleteRule()))
       definition.append(" ON DELETE ").append(key.deleteRule());
+    if (key.deferral() != ForeignKey.Deferral.NOT_DEFERRABLE)
+      definition.append(" DEFERRABLE");
+    if (key.deferral() == ForeignKey.Deferral.INITIALLY_DEFERRED)
+      definition.append(" INITIALLY DEFERRED");
     if (!key.enforced())
       definition.append(" NOT ENFORCED");
     return definition.toString();

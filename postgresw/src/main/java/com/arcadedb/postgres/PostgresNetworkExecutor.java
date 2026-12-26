@@ -2049,7 +2049,7 @@ public class PostgresNetworkExecutor extends Thread {
       final String upperCaseText = query.query.toUpperCase(Locale.ENGLISH);
       final PostgresSystemQuery systemQuery = PostgresSystemQuery.parse(query.query);
       PostgresTransactionStatement transactionStatement;
-      if (isSettingCommand(upperCaseText)) {
+      if (isSettingCommand(query.language, upperCaseText)) {
         // Throws for a SET this server cannot parse or cannot honour, which the catch arms below answer with an
         // ErrorResponse: a CommandComplete SET is only ever sent for a SET that did what it asked (issue #8392)
         sessionSettings.apply(resolveSetCommand(query.language, query.query));
@@ -5321,7 +5321,7 @@ public class PostgresNetworkExecutor extends Thread {
         pendingErrorHint = ROLLBACK_TO_HINT;
         writeError(ERROR_SEVERITY.ERROR, ROLLBACK_TO_NOT_SUPPORTED_MESSAGE, PostgresCopyStatement.SQLSTATE_FEATURE_NOT_SUPPORTED);
         return;
-      } else if (isSettingCommand(upperCaseText)) {
+      } else if (isSettingCommand(portal.language, upperCaseText)) {
         // portal.query arrives here without its trailing ';' (normalized at the top of this method, issue #8245):
         // a Parse message keeps the terminator glued onto the text, which otherwise reaches parseSetCommand()
         // attached to the value (issue #6701).
@@ -5490,8 +5490,10 @@ public class PostgresNetworkExecutor extends Thread {
   /**
    * True for the statements {@link #parseSetCommand} answers: {@code SET ...} and {@code RESET ...} (issue #8242).
    */
-  private static boolean isSettingCommand(final String upperCaseText) {
-    return upperCaseText.startsWith("SET ") || upperCaseText.startsWith("RESET ");
+  private static boolean isSettingCommand(final String language, final String upperCaseText) {
+    // SET CONSTRAINTS is a statement of the postgresql language about its transaction, no setting (fork issue #958)
+    return upperCaseText.startsWith("RESET ") || upperCaseText.startsWith("SET ")
+        && !(upperCaseText.startsWith("SET CONSTRAINTS ") && PostgresQueryLanguages.POSTGRESQL.equalsIgnoreCase(language));
   }
 
   /**
@@ -6447,7 +6449,8 @@ public class PostgresNetworkExecutor extends Thread {
    * {@link #withLeaderRedirect}.
    */
   private String clientMessage(final String message, final Throwable cause) {
-    if (PostgreSQLErrors.sqlState(cause) != null) {
+    // a foreign key refuses in PostgreSQL's words, and at a COMMIT this server runs itself (fork issue #958)
+    if (PostgreSQLErrors.sqlState(cause) != null || cause instanceof ForeignKeyException) {
       // An error of the postgresql language: worded as PostgreSQL words it, with no prefix of ours and without the (line, column)
       // that the parser ends its messages with, which goes in the field PostgreSQL has for it, the position (fork issue #12), and
       // without the hint, which goes in the field of the hint (fork issue #241). The text is about the statement the client wrote,

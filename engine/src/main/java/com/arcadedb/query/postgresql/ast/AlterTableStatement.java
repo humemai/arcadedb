@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.postgresql.ast;
 
+import com.arcadedb.schema.ForeignKey;
 import java.util.List;
 import java.util.Objects;
 
@@ -37,7 +38,7 @@ public record AlterTableStatement(SourcePosition position, List<Name> table, boo
 
   /** One change of a table. */
   public sealed interface Action
-      permits AddColumn, AddConstraint, DropColumn, DropConstraint, RenameColumn, RenameConstraint, RenameTable, SetDefault, SetNotNull, SetType,
+      permits AddColumn, AddConstraint, AlterConstraint, DropColumn, DropConstraint, RenameColumn, RenameConstraint, RenameTable, SetDefault, SetNotNull, SetType,
       AddIdentity, NoEffect {
   }
 
@@ -72,6 +73,10 @@ public record AlterTableStatement(SourcePosition position, List<Name> table, boo
 
   /** {@code RENAME CONSTRAINT a TO b}, which is a statement of its own: the only action of one. */
   public record RenameConstraint(Name from, Name to) implements Action {
+  }
+
+  /** {@code ALTER CONSTRAINT name} with when a foreign key is checked (fork issue #958). */
+  public record AlterConstraint(Name name, ForeignKey.Deferral deferral) implements Action {
   }
 
   /** {@code ADD [CONSTRAINT name]} a table constraint: {@code UNIQUE}, {@code PRIMARY KEY}, {@code FOREIGN KEY} or {@code CHECK}. */
