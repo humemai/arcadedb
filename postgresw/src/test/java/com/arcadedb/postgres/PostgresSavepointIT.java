@@ -156,16 +156,53 @@ class PostgresSavepointIT extends PostgresWireProtocolTestBase {
     }
   }
 
-  @Test
-  void aSchemaChangeKeepsTheBlockFailedAndASqlSessionHasSavepointsToo() throws Exception {
-    try (final Connection connection = open("extended", ""); final Statement statement = connection.createStatement()) {
+  /** A test fixture of a framework: tables made and filled under a savepoint, then taken back, and the block goes on. */
+  @ParameterizedTest
+  @ValueSource(strings = { "simple", "extended" })
+  void aSchemaChangeIsTakenBackAndTheBlockGoesOn(final String mode) throws Exception {
+    try (final Connection connection = open(mode, ""); final Statement statement = connection.createStatement()) {
+      statement.execute("CREATE TABLE kept (id serial PRIMARY KEY, v int)");
+      statement.execute("INSERT INTO kept (v) VALUES (1)");
       connection.setAutoCommit(false);
+      for (int round = 0; round < 3; round++) {
+        final Savepoint savepoint = connection.setSavepoint();
+        statement.execute("CREATE TABLE made (id serial PRIMARY KEY, kept_id int REFERENCES kept)");
+        statement.execute("CREATE INDEX made_kept ON made (kept_id)");
+        statement.execute("INSERT INTO made (kept_id) VALUES (1)");
+        statement.execute("DROP TABLE made");
+        statement.execute("ALTER TABLE kept ADD COLUMN w int DEFAULT 2");
+        assertThat(value(statement, "SELECT w FROM kept")).isEqualTo("2");
+        connection.rollback(savepoint);
+        assertThat(value(statement, "SELECT count(*) FROM information_schema.tables WHERE table_name = 'made'")).isEqualTo("0");
+        assertThat(value(statement,
+            "SELECT count(*) FROM information_schema.columns WHERE table_name = 'kept'")).isEqualTo("2");
+      }
       final Savepoint savepoint = connection.setSavepoint();
-      statement.execute("CREATE TABLE made (id int PRIMARY KEY)");
+      statement.execute("DROP TABLE kept");
+      connection.rollback(savepoint);
+      statement.execute("INSERT INTO kept (v) VALUES (2)");
+      connection.commit();
+      assertThat(value(statement, "SELECT count(*) FROM kept")).isEqualTo("2");
+    }
+  }
+
+  @Test
+  void anAlteredTableWithPendingRowsKeepsTheBlockFailed() throws Exception {
+    try (final Connection connection = open("extended", ""); final Statement statement = connection.createStatement()) {
+      statement.execute("CREATE TABLE kept (id int PRIMARY KEY)");
+      connection.setAutoCommit(false);
+      statement.execute("INSERT INTO kept VALUES (1)");
+      final Savepoint savepoint = connection.setSavepoint();
+      statement.execute("ALTER TABLE kept ADD COLUMN w int");
       assertSqlState("0A000", () -> connection.rollback(savepoint));
       assertSqlState("25P02", () -> statement.execute("SELECT 1"));
       connection.rollback();
+      assertThat(value(statement, "SELECT count(*) FROM kept")).isEqualTo("0");
     }
+  }
+
+  @Test
+  void aSqlSessionHasSavepointsTooAndItsSchemaChangesStay() throws Exception {
     final Properties properties = new Properties();
     properties.setProperty("user", "root");
     properties.setProperty("password", DEFAULT_PASSWORD_FOR_TESTS);

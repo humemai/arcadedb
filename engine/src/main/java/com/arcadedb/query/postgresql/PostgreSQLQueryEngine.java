@@ -720,8 +720,10 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     private final Block              block   = block();
     /** in the order the changes were made */
     private final List<Change>       changes = new ArrayList<>();
-    /** the tables that {@code CREATE TABLE} made in the transaction */
-    private final Set<DocumentType>  created = Collections.newSetFromMap(new IdentityHashMap<>());
+    /** the tables that {@code CREATE TABLE} made in the transaction, each with that change */
+    private final Map<DocumentType, Change> created = new IdentityHashMap<>();
+    /** the first of {@link #changes} that a rollback to a savepoint has yet to take back, -1 for none */
+    private       int                rollbackFrom = -1;
     private       boolean            committed;
     /** whether the transaction has told that it committed or rolled back */
     private       boolean            ended;
@@ -745,6 +747,35 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         if (committed || !replicated)
           conclude();
       });
+    }
+
+    private void add(final Change change) {
+      // each savepoint notes, at the first change after it, where its rollback starts; a release hands that to the one below
+      transaction.addSavepointUndo(this, () -> {
+        final int from = changes.size();
+        return () -> rollbackFrom = from;
+      });
+      changes.add(change);
+    }
+
+    /**
+     * Takes back the changes since the savepoint that the transaction was just rolled back to, the last one first. A table that
+     * is altered or indexed has to be free of pending rows then, as the take-back reads and writes its rows, unless the table
+     * goes too.
+     */
+    private void takeBackToSavepoint() {
+      if (rollbackFrom < 0)
+        return;
+      final List<Change> since = changes.subList(rollbackFrom, changes.size());
+      rollbackFrom = -1;
+      for (final Change change : since)
+        if (change.alters() && !since.contains(created.get(change.table())) && change.hasRowsOf(transaction))
+          throw new TransactionException("the table " + change.table().getName() + " was changed after it, and holds rows that"
+              + " the transaction wrote before");
+      for (int i = since.size() - 1; i >= 0; i--) {
+        StatementGuard.unstopped(since.get(i).back());
+        since.remove(i);
+      }
     }
 
     /**
@@ -868,7 +899,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
           for (Owed level = outer; level != null; level = level.outer)
             refuseCommit(level.transaction);
         }
-        changes.forEach(change -> outer.changes.add(committed ? change.ofCommittedLevel() : change));
+        changes.forEach(change -> outer.add(committed ? change.ofCommittedLevel() : change));
         return;
       }
       final Deque<Step> left = owedSteps();
@@ -1049,33 +1080,6 @@ public class PostgreSQLQueryEngine implements QueryEngine {
    *                 {@code command}, which is what {@link #analyze} says by reporting it as not idempotent
    */
   private ResultSet execute(final String query, final Parameters parameters, final boolean readOnly) {
-    final boolean underSavepoint = database.isTransactionActive() && database.getTransaction().hasSavepoints();
-    final long saves = underSavepoint ? DDLExecutionPlan.schemaChangesOf(database) : 0;
-    boolean done = false;
-    try {
-      final ResultSet answer = executeStatement(query, parameters, readOnly);
-      done = true;
-      return answer;
-    } finally {
-      // one that failed partway can leave a change too
-      if (underSavepoint && database.isTransactionActive() && (done || DDLExecutionPlan.schemaChangesOf(database) != saves))
-        reportSchemaChangeUnderSavepoint(parse(query), DDLExecutionPlan.schemaChangesOf(database) != saves);
-    }
-  }
-
-  /**
-   * A savepoint does not take back a schema statement, whose work ends with the transaction, so it is reported and
-   * {@code ROLLBACK TO} is refused. One that found nothing to do is not: it asked for no save of the schema. A sequence that is
-   * altered or restarted moves without one. {@code TRUNCATE} without {@code RESTART IDENTITY} deletes records only.
-   */
-  private void reportSchemaChangeUnderSavepoint(final Statement statement, final boolean saved) {
-    final boolean moved = statement instanceof AlterSequenceStatement
-        || statement instanceof TruncateStatement truncate && truncate.restartIdentity();
-    if (moved || saved && !(statement instanceof TruncateStatement) && changesSchema(statement))
-      database.getTransaction().reportSchemaChange();
-  }
-
-  private ResultSet executeStatement(final String query, final Parameters parameters, final boolean readOnly) {
     // what current_user and current_database() answer for the statements of this thread from now on (fork issue #242)
     SessionIdentity.set(database.getName(), database.getCurrentUserName());
     // a transaction that the caller ended itself left its schema changes to this statement (fork issues #229 and #230)
@@ -1170,7 +1174,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
             : statement instanceof AlterSequenceStatement alter ? plan.alter(alter) : plan.drop((DropStatement) statement);
         if (database.isTransactionActive() && !plan.takeBack().isEmpty())
           // one by one, so that one that is done is not done again with the next
-          plan.takeBack().forEach(back -> owed().changes.add(new Change(back, null, null, false, false)));
+          plan.takeBack().forEach(back -> takenBackBy(back));
         return made;
       }
       if (statement instanceof AlterOwnerStatement alter)
@@ -1198,8 +1202,13 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         final PostgreSQLResultSet made = plan.execute(table -> requireTableOfBlock(state, table, create));
         // a transaction that a server opened around the statement can still be ended by a later one of the same run (fork issue
         // #293): the index of a table that was there before is taken back then, and that of a table it made goes with the table
-        if (plan.changed() != null && database.isTransactionActive() && !createdByTransaction(plan.changed()))
-          takenBackBy(plan::takeBack);
+        if (plan.changed() != null && database.isTransactionActive()) {
+          if (!createdByTransaction(plan.changed()))
+            takenBackBy(plan::takeBack);
+          else if (database.getTransaction().hasSavepoints())
+            // the table may be older than the savepoint, and then stays without the index
+            owed().add(new Change(plan::takeBack, null, plan.changed(), true, false));
+        }
         return made;
       }
       if (statement instanceof AlterTableStatement alter) {
@@ -1211,14 +1220,15 @@ public class PostgreSQLQueryEngine implements QueryEngine {
           // the plan leaves its take-back to the end of a transaction that goes on when it would build an index over rows that the
           // failed statement changed: it then happens after a rollback, and after a commit of the caller too
           if (plan.takeBackPending() && database.isTransactionActive())
-            owed().changes.add(Change.anyway(plan.table(), plan::takeBack));
+            // as the change itself, not over rows that the transaction still has pending
+              owed().add(new Change(plan::takeBack, plan::takeBack, plan.table(), true, false));
           else if (plan.takeBackPending())
             complete(plan::takeBack);
           throw e;
         }
         if (database.isTransactionActive() && plan.changedSchema())
           // the rows are of the transaction; the schema is taken back by a rollback, and finished by a commit (fork issue #230)
-          owed().changes.add(new Change(plan::takeBack, plan::finish, plan.table(), true, plan.rowsWritten()));
+          owed().add(new Change(plan::takeBack, plan::finish, plan.table(), true, plan.rowsWritten()));
         else if (!database.isTransactionActive())
           plan.finish();
         return changed;
@@ -1272,13 +1282,13 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         } catch (final RuntimeException e) {
           // the statement failed, and could not give these their names back
           plan.setAside().forEach((hidden, name) ->
-              owed().changes.add(Change.anyway(database.getSchema().getType(hidden),
+              owed().add(Change.anyway(database.getSchema().getType(hidden),
                   () -> TablesSetAside.putBack(database, hidden, name))));
           throw e;
         }
         plan.setAside().forEach((hidden, name) -> {
           final Owed owed = owed();
-          owed.changes.add(new Change(() -> TablesSetAside.putBack(database, hidden, name),
+          owed.add(new Change(() -> TablesSetAside.putBack(database, hidden, name),
               () -> TablesSetAside.drop(database, hidden), database.getSchema().getType(hidden), false, false));
           Owed outermost = owed;
           while (outermost.outer != null)
@@ -1301,7 +1311,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         // the counters are of no transaction: one that does not commit gives them their values back (fork issue #386)
         // back, unless the rows are gone for good with a nested level (fork issue #864)
         if (database.isTransactionActive())
-          plan.restoreCounters().forEach(back -> owed().changes.add(new Change(back, null, null, false, true)));
+          plan.restoreCounters().forEach(back -> owed().add(new Change(back, null, null, false, true)));
         return emptied;
       }
       if (statement instanceof MaintenanceStatement maintenance) {
@@ -1422,10 +1432,21 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         continue;
       }
       owed = new Owed(transaction, owed);
-      transaction.setAttachment(OWED, owed);
+      // no rollback to a savepoint takes it away: what it takes back are changes in it
+      transaction.setAttachmentOutsideStatements(OWED, owed);
       owed.block.schemaChanges++;
     }
     return owed;
+  }
+
+  /**
+   * For {@link Savepoints}, after the transaction was rolled back to a savepoint: takes back the schema changes made since.
+   *
+   * @throws RuntimeException when one cannot be taken back: the transaction can then only be rolled back
+   */
+  static void takeBackToSavepoint(final Database database) {
+    if (((DatabaseInternal) database).getTransaction().getAttachment(OWED) instanceof Owed owed)
+      owed.takeBackToSavepoint();
   }
 
   /**
@@ -1448,7 +1469,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       });
       // noted before the take-back of the drop, so that it runs after it
       if (added[0])
-        owed.changes.add(Change.anyway(null, new Release(engine.heldNames, name, holder)));
+        owed.add(Change.anyway(null, new Release(engine.heldNames, name, holder)));
     }
   }
 
@@ -1489,7 +1510,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
 
   /** Notes how to take back a change of the current transaction. */
   private void takenBackBy(final Runnable back) {
-    owed().changes.add(Change.takenBackBy(null, back));
+    owed().add(Change.takenBackBy(null, back));
   }
 
   private void refuseCommit(final TransactionContext transaction) {
@@ -1607,8 +1628,9 @@ public class PostgreSQLQueryEngine implements QueryEngine {
    */
   private void dropIfRolledBack(final DocumentType table) {
     final Owed owed = owed();
-    owed.created.add(table);
-    owed.changes.add(Change.takenBackBy(table, dropIfEmpty(table)));
+    final Change change = Change.takenBackBy(table, dropIfEmpty(table));
+    owed.created.put(table, change);
+    owed.add(change);
   }
 
   /**
@@ -1791,7 +1813,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
 
   /** Whether {@code CREATE TABLE} made the table in the current transaction. */
   private boolean createdByTransaction(final DocumentType table) {
-    return database.getTransaction().getAttachment(OWED) instanceof Owed owed && owed.created.contains(table);
+    return database.getTransaction().getAttachment(OWED) instanceof Owed owed && owed.created.containsKey(table);
   }
 
   private static boolean writes(final Statement statement) {

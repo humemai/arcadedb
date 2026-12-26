@@ -1370,6 +1370,15 @@ public class TransactionContext implements Transaction {
    *                              rollback-only
    */
   public void rollbackToSavepoint(final String name) {
+    rollbackToSavepoint(name, null);
+  }
+
+  /**
+   * As {@link #rollbackToSavepoint(String)}, then runs {@code after} before the savepoint journals again: for what takes back
+   * changes that are not journaled, such as those of the schema, and needs the records back first. What it does to the
+   * transaction is not taken back by a later rollback to the savepoint. What it throws leaves the savepoint set.
+   */
+  public void rollbackToSavepoint(final String name, final Runnable after) {
     checkSavepointCall();
     final int found = findSavepoint(name);
     final Savepoint target = savepoints.get(found);
@@ -1407,8 +1416,13 @@ public class TransactionContext implements Transaction {
         spare(journal);
       }
     }
-    target.journal.begin(Integer.MAX_VALUE);
-    statement = target.journal;
+    try {
+      if (after != null && !undoFailed)
+        after.run();
+    } finally {
+      target.journal.begin(Integer.MAX_VALUE);
+      statement = target.journal;
+    }
     if (undoFailed) {
       for (final Savepoint savepoint : savepoints)
         savepoint.journal.markUnrestorable("an earlier rollback to a savepoint failed halfway");
@@ -7073,7 +7087,9 @@ public class TransactionContext implements Transaction {
   }
 
   public void removeFile(final int fileId) {
-    if (statement != null)
+    // a file that the transaction holds nothing of, such as an index that ALTER TABLE drops, takes nothing from a journal; index
+    // entries queued for it are noticed when the journal ends
+    if (statement != null && holdsWritesOfFile(fileId))
       statement.markUnrestorable("the statement dropped a file");
     if (newPages != null)
       newPages.values().removeIf(mutablePage -> fileId == mutablePage.getPageId().getFileId());
@@ -7099,6 +7115,12 @@ public class TransactionContext implements Transaction {
     final PaginatedComponent component = (PaginatedComponent) database.getSchema().getFileByIdIfExists(fileId);
     if (component instanceof LSMTreeIndexAbstract)
       indexChanges.removeIndex(component.getName());
+  }
+
+  private boolean holdsWritesOfFile(final int fileId) {
+    return newPages != null && newPages.keySet().stream().anyMatch(page -> page.getFileId() == fileId)
+        || modifiedPages != null && modifiedPages.keySet().stream().anyMatch(page -> page.getFileId() == fileId)
+        || updatedRecords != null && updatedRecords.keySet().stream().anyMatch(rid -> rid.bucketId == fileId);
   }
 
   /**

@@ -80,7 +80,11 @@ public final class TablesSetAside {
   public static void markAtCommit(final Database database, final TransactionContext transaction, final String hidden) {
     // written when the commit starts, so that it is of the transaction that commits and yet no write of the statements: a run of
     // messages that holds one stops being an implicit block once an earlier statement wrote into it
-    transaction.addBeforeCommitCallbackIfAbsent(MARKS + hidden, () -> database.newDocument(MARKS).set(HIDDEN, hidden).save());
+    transaction.addBeforeCommitCallbackIfAbsent(MARKS + hidden, () -> {
+      // unless a rollback to a savepoint gave the table its name back
+      if (database.getSchema().existsType(hidden))
+        database.newDocument(MARKS).set(HIDDEN, hidden).save();
+    });
   }
 
   private static void makeMarks(final Database database) {
