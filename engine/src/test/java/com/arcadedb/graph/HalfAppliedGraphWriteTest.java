@@ -24,6 +24,7 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
+import com.arcadedb.database.StatementSavepoint;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.event.AfterRecordCreateListener;
@@ -156,37 +157,89 @@ class HalfAppliedGraphWriteTest extends TestHelper {
     counts(3, 1);
   }
 
+  /** The entry of the first vertex is written by then. */
+  @SuppressWarnings("deprecation")
   @ParameterizedTest
   @ValueSource(strings = { "newEdge", "newLightEdge", "newEdges" })
-  @SuppressWarnings("deprecation")
   void aListenerFailsAfterTheFirstEntryOfALightweightEdge(final String call) {
     final GraphEngine.EdgeWriteListener failing = new GraphEngine.EdgeWriteListener() {
       @Override
       public void onLightEdgeCreated(final Edge edge) {
-        throw new IllegalStateException("no edges");
+        throw new IllegalStateException("no light edges");
       }
 
       @Override
       public void onEdgesWrittenInBulk(final Set<String> edgeTypeNames) {
-        // not of interest
+        // not called by these
       }
     };
-    final GraphEngine graph = ((DatabaseInternal) database).getGraphEngine();
-    graph.registerEdgeWriteListener(failing);
+    final GraphEngine engine = ((DatabaseInternal) database).getGraphEngine();
+    engine.registerEdgeWriteListener(failing);
     try {
       database.begin();
       assertThatThrownBy(() -> {
         switch (call) {
-          case "newEdge" -> vertex(a).newEdge("Light", vertex(b));
-          case "newLightEdge" -> vertex(a).newLightEdge("Light", vertex(b));
-          default -> graph.newEdges((VertexInternal) vertex(a), List.of(new GraphEngine.CreateEdgeOperation("Light", vertex(b), null)), true);
+        case "newEdge" -> vertex(a).newEdge("Light", vertex(b));
+        case "newLightEdge" -> vertex(a).newLightEdge("Light", vertex(b));
+        default -> engine.newEdges((VertexInternal) vertex(a),
+            List.of(new GraphEngine.CreateEdgeOperation("Light", vertex(b), new Object[0])), true);
         }
       }).isInstanceOf(IllegalStateException.class);
       commitIsRefused();
     } finally {
-      graph.unregisterEdgeWriteListener(failing);
+      engine.unregisterEdgeWriteListener(failing);
     }
     counts(3, 1);
+  }
+
+  /** A function a statement calls can handle the failure and commit before the statement ends. */
+  @Test
+  void theCommitInsideTheRunningStatementIsRefused() {
+    database.begin();
+    final TransactionContext tx = ((DatabaseInternal) database).getTransaction();
+    final StatementSavepoint statement = tx.beginStatement();
+    assertThatThrownBy(() -> newEdges(5, 99)).isInstanceOf(ValidationException.class);
+    assertThatThrownBy(() -> tx.commit1stPhase(true)).isInstanceOf(TransactionException.class)
+        .hasMessageContaining("after a part of it was written");
+    // the statement can still be taken back, and the transaction goes on
+    assertThat(tx.rollbackStatement(statement)).isTrue();
+    tx.endStatement(statement);
+    vertex(a).newEdge("E", vertex(b), "n", 2);
+    database.commit();
+    counts(3, 2);
+  }
+
+  /** Without a transaction of the caller, the call is one transaction: the record of the edge was committed on its own. */
+  @SuppressWarnings("deprecation")
+  @ParameterizedTest
+  @ValueSource(strings = { "newEdge", "newEdge light", "newLightEdge", "newEdges" })
+  void aCallThatStartsItsOwnTransaction(final String call) {
+    delete(c);
+    database.setAutoTransaction(true);
+    try {
+      assertThatThrownBy(() -> newEdgeWithoutTransaction(call, c)).isInstanceOf(RuntimeException.class);
+      assertThat(database.isTransactionActive()).isFalse();
+      counts(2, 0);
+      newEdgeWithoutTransaction(call, b);
+      assertThat(database.isTransactionActive()).isFalse();
+    } finally {
+      database.setAutoTransaction(false);
+    }
+    database.transaction(() -> {
+      assertThat(vertex(a).countEdges(Vertex.DIRECTION.OUT)).isEqualTo(1);
+      assertThat(vertex(b).countEdges(Vertex.DIRECTION.IN)).isEqualTo(1);
+    });
+  }
+
+  @SuppressWarnings("deprecation")
+  private void newEdgeWithoutTransaction(final String call, final RID to) {
+    switch (call) {
+    case "newEdge" -> vertex(a).newEdge("E", to);
+    case "newEdge light" -> vertex(a).newEdge("Light", to);
+    case "newLightEdge" -> vertex(a).newLightEdge("Light", to);
+    default -> ((DatabaseInternal) database).getGraphEngine()
+        .newEdges((VertexInternal) vertex(a), List.of(new GraphEngine.CreateEdgeOperation("E", to, new Object[0])), true);
+    }
   }
 
   /** A function that handles the failure and commits, before the statement that calls it is over. */
@@ -226,8 +279,9 @@ class HalfAppliedGraphWriteTest extends TestHelper {
     counts(2, 1);
   }
 
+  /** The vertex is deleted by then, although the delete did not return. */
   @Test
-  void aListenerFailsAfterTheVertexThatMovesWasDeleted() {
+  void aListenerFailsAfterTheVertexToMoveWasDeleted() {
     final AfterRecordDeleteListener failing = record -> {
       if (record instanceof Vertex)
         throw new IllegalStateException("no deletes");
@@ -510,10 +564,11 @@ class HalfAppliedGraphWriteTest extends TestHelper {
   /** The vertices, and the edges as records and in the lists of both sides, and a check of the database without a warning. */
   private void counts(final int vertices, final int edges) {
     database.transaction(() -> {
-      assertThat(database.countType("V", true)).isEqualTo(vertices);
-      assertThat(database.countType("Named", true)).isZero();
-      assertThat(database.countType("Other", true)).isZero();
-      assertThat(database.countType("E", true)).isEqualTo(edges);
+      // read, not counted: countType() answers from a cached counter
+      assertThat(database.iterateType("V", true)).toIterable().hasSize(vertices);
+      assertThat(database.iterateType("Named", true)).toIterable().isEmpty();
+      assertThat(database.iterateType("Other", true)).toIterable().isEmpty();
+      assertThat(database.iterateType("E", true)).toIterable().hasSize(edges);
       final long[] listed = new long[2];
       database.iterateType("V", true).forEachRemaining(one -> {
         listed[0] += one.asVertex().countEdges(Vertex.DIRECTION.OUT);

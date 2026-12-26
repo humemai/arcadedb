@@ -176,6 +176,60 @@ class GroupByProjectionTest {
   }
 
   /**
+   * An UNWIND of a property that is neither projected nor a GROUP BY key read null when there is no aggregate, so each group answered one
+   * row. The property is a value of a record of the group, as it is when it is projected or when there is an aggregate.
+   */
+    // Regression: #15992
+  @Nested
+  class UnwindOfANonKeyWithoutAggregate extends TestHelper {
+    @BeforeEach
+    void createData() {
+      database.command("sql", "CREATE DOCUMENT TYPE P");
+      database.transaction(() -> database.command("sql",
+          "INSERT INTO P CONTENT [{\"k\":1,\"tags\":[\"a\",\"b\"]},{\"k\":2,\"tags\":[\"c\"]}]"));
+    }
+
+    @Test
+    void aliasedOperand() {
+      assertThat(rows("SELECT k FROM P GROUP BY k UNWIND tags AS t", "t")).containsExactly("1:a", "1:b", "2:c");
+      assertThat(rows("SELECT k FROM P GROUP BY k UNWIND tags AS t LIMIT 2", "t")).containsExactly("1:a", "1:b");
+      assertThat(rows("SELECT k FROM P GROUP BY k UNWIND [k, tags.size()] AS t", "t")).containsExactly("1:1", "1:2", "2:2", "2:1");
+    }
+
+    @Test
+    void bareField() {
+      assertThat(rows("SELECT k FROM P GROUP BY k UNWIND tags", "k")).containsExactly("1:1", "1:1", "2:2");
+    }
+
+    @Test
+    void operandThatReadsAProjectionAliasAndANonKey() {
+      assertThat(rows("SELECT k, k AS z FROM P GROUP BY k UNWIND [z, tags[0]] AS t", "t"))
+          .containsExactly("1:1", "1:a", "2:2", "2:c");
+      assertThat(rows("SELECT k FROM P GROUP BY k UNWIND tags AS t, [t, k] AS u", "u"))
+          .containsExactly("1:a", "1:1", "1:b", "1:1", "2:c", "2:2");
+    }
+
+    @Test
+    void sameRowsAsWithAnAggregate() {
+      for (final String clause : List.of("GROUP BY k UNWIND tags AS t", "GROUP BY k, tags UNWIND tags AS t", "GROUP BY k UNWIND k AS t",
+          "GROUP BY k ORDER BY k DESC UNWIND tags AS t"))
+        assertThat(rows("SELECT k FROM P " + clause, "t")).as(clause)
+            .isEqualTo(rows("SELECT k, count(*) AS c FROM P " + clause, "t"));
+    }
+
+    private List<String> rows(final String sql, final String name) {
+      final List<String> values = new ArrayList<>();
+      try (final ResultSet rs = database.query("sql", sql)) {
+        while (rs.hasNext()) {
+          final Result row = rs.next();
+          values.add(row.getProperty("k") + ":" + row.getProperty(name));
+        }
+      }
+      return values;
+    }
+  }
+
+  /**
    * An aggregate inside a parenthesised condition ({@code (count(*) = 3)}, {@code IS NULL}, {@code IN}, {@code CONTAINS},
    * {@code BETWEEN}, {@code AND}/{@code OR}/{@code NOT}) or inside a {@code CASE} was not aggregated: the condition was evaluated per
    * record and the CASE answered null. Each query must answer what the same expression answers over the aggregate computed first in a
@@ -279,6 +333,97 @@ class GroupByProjectionTest {
           final Object value = row.getProperty("r");
           values.add(value instanceof Number n && !(value instanceof Double) ? n.intValue() : value);
         }
+      }
+      return values;
+    }
+  }
+
+  /**
+   * An ORDER BY on a LET variable or a property that is neither projected nor a GROUP BY property was evaluated on the aggregated row when
+   * there is no aggregate. That row does not hold it, so the sort key was the same for every group: the rows came back unsorted, and a
+   * LIMIT returned the wrong ones.
+   */
+  @Nested
+  class OrderByUnprojectedKeyWithoutAggregate extends TestHelper {
+    @BeforeEach
+    void createData() {
+      database.command("sql", "CREATE DOCUMENT TYPE P");
+      database.transaction(() -> database.command("sql",
+          "INSERT INTO P CONTENT [{\"k\":1,\"g\":\"a\",\"n\":30},{\"k\":2,\"g\":\"b\",\"n\":10},{\"k\":3,\"g\":\"c\",\"n\":20}]"));
+    }
+
+    // Regression: #15988
+    @Test
+    void letKey() {
+      assertThat(k("SELECT k FROM P LET $x = g GROUP BY k, $x ORDER BY $x DESC")).containsExactly(3, 2, 1);
+      assertThat(k("SELECT k FROM P LET $x = n GROUP BY k, $x ORDER BY $x")).containsExactly(2, 3, 1);
+    }
+
+    // Regression: #15988
+    @Test
+    void letKeyWithSkipAndLimit() {
+      assertThat(k("SELECT k FROM P LET $x = g GROUP BY k, $x ORDER BY $x DESC LIMIT 1")).containsExactly(3);
+      assertThat(k("SELECT k FROM P LET $x = g GROUP BY k, $x ORDER BY $x DESC SKIP 1")).containsExactly(2, 1);
+      assertThat(k("SELECT k FROM P LET $x = g GROUP BY k, $x ORDER BY $x DESC SKIP 1 LIMIT 1")).containsExactly(2);
+    }
+
+    // Regression: #15988
+    @Test
+    void propertyThatIsNotAKey() {
+      assertThat(k("SELECT k FROM P GROUP BY k ORDER BY n")).containsExactly(2, 3, 1);
+      assertThat(k("SELECT k FROM P GROUP BY k ORDER BY n DESC LIMIT 1")).containsExactly(1);
+      assertThat(k("SELECT k FROM P GROUP BY k ORDER BY 0 - n")).containsExactly(1, 3, 2);
+    }
+
+    // Regression: #15988
+    @Test
+    void sameOrderAsWithAnAggregate() {
+      for (final String orderBy : List.of("LET $x = n GROUP BY k, $x ORDER BY $x", "GROUP BY k ORDER BY n DESC",
+          "GROUP BY k, g ORDER BY g DESC", "GROUP BY k, g ORDER BY g.toUpperCase() DESC", "GROUP BY k, 0 - n ORDER BY 0 - n"))
+        assertThat(k("SELECT k FROM P " + orderBy)).as(orderBy).isEqualTo(k("SELECT k, count(*) AS c FROM P " + orderBy));
+    }
+
+    // Regression: #15988
+    @Test
+    void theSortKeyOfAGroupIsThatOfItsFirstRecord() {
+      // ONE BUCKET, SO THE RECORDS ARE READ IN INSERT ORDER. THE LAST, THE SMALLEST OR THE LARGEST VALUE OF EACH GROUP WOULD ANSWER [1, 2]
+      database.command("sql", "CREATE DOCUMENT TYPE Q BUCKETS 1");
+      database.transaction(() -> database.command("sql",
+          "INSERT INTO Q CONTENT [{\"k\":1,\"n\":30},{\"k\":2,\"n\":10},{\"k\":1,\"n\":5},{\"k\":2,\"n\":40}]"));
+
+      assertThat(k("SELECT k FROM Q GROUP BY k ORDER BY n")).containsExactly(2, 1);
+    }
+
+    // Regression: #15988
+    @Test
+    void theSortKeyIsNotReturned() {
+      try (final ResultSet rs = database.query("sql", "SELECT k FROM P LET $x = g GROUP BY k, $x ORDER BY $x DESC")) {
+        while (rs.hasNext())
+          assertThat(rs.next().getPropertyNames()).containsExactly("k");
+      }
+    }
+
+    // Regression: #15988
+    @Test
+    void anIndexOnTheSortKeyStillGivesTheOrder() {
+      database.command("sql", "CREATE PROPERTY P.n INTEGER");
+      database.command("sql", "CREATE INDEX ON P (n) NOTUNIQUE");
+
+      for (final String sql : List.of("SELECT k FROM P GROUP BY k ORDER BY n", "SELECT k FROM P GROUP BY k, n ORDER BY n",
+          "SELECT k FROM P WHERE n > 0 GROUP BY k ORDER BY n")) {
+        assertThat(k(sql)).as(sql).containsExactly(2, 3, 1);
+        try (final ResultSet rs = database.command("sql", "EXPLAIN " + sql)) {
+          assertThat(rs.next().<String>getProperty("executionPlanAsString")).as(sql).contains("FETCH FROM INDEX")
+              .doesNotContain("ORDER BY");
+        }
+      }
+    }
+
+    private List<Object> k(final String sql) {
+      final List<Object> values = new ArrayList<>();
+      try (final ResultSet rs = database.query("sql", sql)) {
+        while (rs.hasNext())
+          values.add(rs.next().getProperty("k"));
       }
       return values;
     }
@@ -405,6 +550,59 @@ class GroupByProjectionTest {
         final String plan = rs.next().getProperty("executionPlanAsString");
         assertThat(plan).contains("LET_KEY").doesNotContain("GROUP_BY_ALIAS");
       }
+    }
+
+    // Regression: #15986
+    @Test
+    void renamedLetKeyWithoutAggregate() {
+      assertThat(column("SELECT $x AS s FROM P LET $x = g GROUP BY $x", "s")).containsExactlyInAnyOrder("a", "b");
+    }
+
+    @Test
+    void renamedLetKeyBesideAPropertyKeyWithoutAggregate() {
+      assertThat(rows("SELECT k, $x AS s FROM P LET $x = g GROUP BY k, $x", "k", "s")).containsExactlyInAnyOrder("1/a", "2/a", "3/b");
+      assertThat(rows("SELECT $x AS s, k FROM P LET $x = g GROUP BY $x, k", "s", "k")).containsExactlyInAnyOrder("a/1", "a/2", "b/3");
+    }
+
+    @Test
+    void twoRenamedLetKeysWithoutAggregate() {
+      assertThat(rows("SELECT $x AS s, $y AS t FROM P LET $x = g, $y = k % 2 GROUP BY $x, $y", "s", "t"))
+          .containsExactlyInAnyOrder("a/1", "a/0", "b/1");
+    }
+
+    @Test
+    void renamedLetSubQueryKeyWithoutAggregate() {
+      database.command("sql", "CREATE DOCUMENT TYPE Q");
+      database.transaction(() -> database.command("sql", "INSERT INTO Q CONTENT [{\"g\":\"a\",\"n\":10},{\"g\":\"b\",\"n\":20}]"));
+
+      final List<Object> values = new ArrayList<>();
+      try (final ResultSet rs = database.query("sql",
+          "SELECT $x AS s FROM P LET $x = (SELECT n FROM Q WHERE g = $parent.$current.g) GROUP BY $x")) {
+        while (rs.hasNext()) {
+          final List<Result> subQueryRows = rs.next().getProperty("s");
+          assertThat(subQueryRows).hasSize(1);
+          values.add(subQueryRows.getFirst().getProperty("n"));
+        }
+      }
+      assertThat(values).containsExactlyInAnyOrder(10, 20);
+    }
+
+    @Test
+    void orderByTheNewNameOfALetKeyWithoutAggregate() {
+      assertThat(column("SELECT $x AS s FROM P LET $x = g GROUP BY $x ORDER BY s", "s")).containsExactly("a", "b");
+      assertThat(column("SELECT $x AS s FROM P LET $x = g GROUP BY $x ORDER BY s DESC", "s")).containsExactly("b", "a");
+      assertThat(column("SELECT $x AS s FROM P LET $x = g GROUP BY $x ORDER BY s LIMIT 1", "s")).containsExactly("a");
+    }
+
+    private List<String> rows(final String sql, final String first, final String second) {
+      final List<String> values = new ArrayList<>();
+      try (final ResultSet rs = database.query("sql", sql)) {
+        while (rs.hasNext()) {
+          final Result row = rs.next();
+          values.add(row.getProperty(first) + "/" + row.getProperty(second));
+        }
+      }
+      return values;
     }
 
     private List<Object> column(final String sql, final String name) {

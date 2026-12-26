@@ -20,6 +20,8 @@ package com.arcadedb.query.opencypher.executor;
 
 import com.arcadedb.query.opencypher.planner.GatelessPlan;
 import com.arcadedb.query.opencypher.planner.CypherPlanningObserver;
+import com.arcadedb.query.opencypher.executor.steps.OptimizedSegmentStep;
+import com.arcadedb.query.opencypher.planner.SubqueryBodyPlanner;
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
@@ -171,7 +173,7 @@ public class CypherExecutionPlan {
       MatchNodeStep.class, MatchRelationshipStep.class, ZeroLengthPathStep.class, AcyclicPathCheckStep.class,
       OptionalMatchStep.class, FilterPropertiesStep.class, UnwindStep.class, WithStep.class, ProjectReturnStep.class,
       VariableProjectionStep.class, AggregationStep.class, GroupByAggregationStep.class, OrderByStep.class, SkipStep.class,
-      LimitStep.class, FinalProjectionStep.class, SeededBindingsStep.class);
+      LimitStep.class, FinalProjectionStep.class, SeededBindingsStep.class, OptimizedSegmentStep.class);
 
   /**
    * How much smaller than its label an index seek's estimated rows must be for a count to be left to the ordinary plan rather than
@@ -230,6 +232,46 @@ public class CypherExecutionPlan {
    */
   public CypherExecutionPlan withSeedGlobalToBody(final boolean global) {
     this.seedGlobalToBody = global;
+    return this;
+  }
+
+  /** Who plans the subquery bodies of the statement when this plan is the one of the whole statement (#15593). */
+  private SubqueryBodyPlanner bodyPlanner = SubqueryBodyPlanner.DEFAULT;
+
+  /**
+   * Whether this plan counts a part of a disconnected pattern, which runs with a seed row as a body does and is none: its statement is
+   * made again for each execution, so planning it would cost each of them and leave a plan in the cache nothing finds again.
+   */
+  private boolean countPart;
+
+  /**
+   * Sets who plans the subquery bodies of the statement, before the plan is run.
+   *
+   * @return this plan
+   */
+  public CypherExecutionPlan withBodyPlanner(final SubqueryBodyPlanner planner) {
+    this.bodyPlanner = planner;
+    return this;
+  }
+
+  /**
+   * The plans of the runs of MATCH clauses of this body, for a seed row of the names {@link #seededPlanNames} (#15593). Set only under
+   * {@link SubqueryPlans}, like {@link #seededChain}: a body of a statement that writes is planned per outer row, on the steps.
+   */
+  private PhysicalPlan seededPlan;
+  private Set<String>  seededPlanNames;
+
+  /** False when the steps of this plan, and of the plans nested in it, take no node from a Graph Analytical View (issue #15997). */
+  private boolean viewNodes = true;
+
+  /**
+   * Says, before this plan is run, whether its steps may take nodes from a Graph Analytical View: not in a branch of a UNION next to
+   * one that writes, see {@link UnionStatement#anotherBranchWrites} (issue #15997).
+   *
+   * @return this plan
+   */
+  public CypherExecutionPlan withViewNodes(final boolean viewNodes) {
+    this.viewNodes = viewNodes;
     return this;
   }
 
@@ -581,7 +623,7 @@ public class CypherExecutionPlan {
     CypherFunctionHelper.inheritStatementTime(context, outerContext);
     inheritIncomingEdgeLookup(context, outerContext);
     inheritGraphViewPins(context, outerContext);
-    SubqueryPlans.install(context, outerContext, statement);
+    SubqueryPlans.install(context, outerContext, statement, bodyPlanner);
     // A branch of a write UNION shares the label replacements of the whole statement: a later branch's label write deletes
     // the records the rows of an earlier branch hold, and the UNION redirects them with that map (issue #10614)
     if (outerContext != null && !statement.isReadOnly() && LabelReplacements.existing(outerContext) != null)
@@ -778,11 +820,13 @@ public class CypherExecutionPlan {
   /**
    * Makes a nested plan read the graph views through the pins of the statement it is part of, and a top-level plan open that
    * statement's scope (issue #10415): every operator of the statement, the nested plans' included, then reads one snapshot of
-   * each view however many times it is rebuilt meanwhile.
+   * each view however many times it is rebuilt meanwhile. A plan that takes no node from a view narrows the scope for itself and
+   * the plans nested in it (issue #15997).
    */
-  private static void inheritGraphViewPins(final BasicCommandContext context, final CommandContext outerContext) {
-    final GraphViewPins pins = outerContext != null ? outerContext.getGraphViewPins() : null;
-    context.setGraphViewPins(pins != null ? pins : new GraphViewPins());
+  private void inheritGraphViewPins(final BasicCommandContext context, final CommandContext outerContext) {
+    final GraphViewPins outerPins = outerContext != null ? outerContext.getGraphViewPins() : null;
+    final GraphViewPins pins = outerPins != null ? outerPins : new GraphViewPins();
+    context.setGraphViewPins(viewNodes ? pins : pins.withholdingNodes());
   }
 
   /** Whether the plan holds the optimizer's plans of runs of MATCH clauses, which steps of the chain run (#15769). */
@@ -860,8 +904,10 @@ public class CypherExecutionPlan {
         final List<CypherExecutionPlan> plans = new ArrayList<>(branches.size());
         for (int i = 0; i < branches.size(); i++) {
           final CypherExecutionPlan branchPlan = new CypherExecutionPlan(database, branches.get(i), parameters, configuration, null,
-              expressionEvaluator).withSeedGlobalToBody(seedGlobalToBody);
-          CypherPlanningObserver.notifyPlannedWithoutGate(GatelessPlan.SEEDED_UNION_BRANCH, branches.get(i));
+              expressionEvaluator).withSeedGlobalToBody(seedGlobalToBody)
+              .withViewNodes(viewNodes && !unionStmt.anotherBranchWrites(branches.get(i)));
+          if (!statement.isReadOnly() || SubqueryPlans.of(outerContext) == null)
+            CypherPlanningObserver.notifyPlannedWithoutGate(GatelessPlan.SEEDED_UNION_BRANCH, branches.get(i));
           branchPlan.setEnclosingSelection(branchEnclosingSelections != null ? branchEnclosingSelections[i] : enclosingSelection);
           plans.add(branchPlan);
         }
@@ -934,7 +980,7 @@ public class CypherExecutionPlan {
     CypherFunctionHelper.inheritStatementTime(context, outerContext);
     inheritIncomingEdgeLookup(context, outerContext);
     inheritGraphViewPins(context, outerContext);
-    SubqueryPlans.install(context, outerContext, statement);
+    SubqueryPlans.install(context, outerContext, statement, bodyPlanner);
     // A CALL { ... } IN TRANSACTIONS in a body that a batch runs is not the statement's outermost one (issue #13872)
     SubqueryStep.inheritInsideBatch(context, outerContext);
 
@@ -947,7 +993,8 @@ public class CypherExecutionPlan {
     final AbstractExecutionStep rootStep;
     if (clausesInOrder != null && !clausesInOrder.isEmpty())
       rootStep = stepBuilder.buildExecutionStepsWithOrder(context, clausesInOrder, seedStep, correlation, seedNames,
-          seedGlobalToBody ? seedStep::currentSeed : null);
+          seedGlobalToBody ? seedStep::currentSeed : null,
+          subqueryPlans != null && !countPart ? () -> seededPlan(subqueryPlans.getBodyPlanner(), seedNames) : null);
     else
       rootStep = seedStep; // Fallback: just return the seed
 
@@ -961,6 +1008,14 @@ public class CypherExecutionPlan {
     }
 
     return rootStep.syncPull(context, batchSize);
+  }
+
+  private PhysicalPlan seededPlan(final SubqueryBodyPlanner planner, final Set<String> seedNames) {
+    if (seededPlan == null || !seedNames.equals(seededPlanNames)) {
+      seededPlan = planner.plan(database, statement, parameters, seedNames, seedGlobalToBody);
+      seededPlanNames = Set.copyOf(seedNames);
+    }
+    return seededPlan;
   }
 
   /** Whether every step from {@code rootStep} down to the seed is one {@link #RE_RUNNABLE_STEPS} names. */
@@ -1249,7 +1304,7 @@ public class CypherExecutionPlan {
     CypherFunctionHelper.inheritStatementTime(context, outerContext);
     inheritIncomingEdgeLookup(context, outerContext);
     inheritGraphViewPins(context, outerContext);
-    SubqueryPlans.install(context, outerContext, statement);
+    SubqueryPlans.install(context, outerContext, statement, bodyPlanner);
 
     final UnionStep unionStep =
         new UnionStep(unionSubqueryPlans, unionRemoveDuplicates, context);
@@ -1531,6 +1586,7 @@ public class CypherExecutionPlan {
     context.setDatabase(database);
     context.setInputParameters(parameters);
     setupFunctionResolver(context);
+    inheritGraphViewPins(context, null);
     return canUseOptimizedPhysicalPlan() ? stepBuilder.buildExecutionStepsWithOptimizer(context) : stepBuilder.buildExecutionSteps(context);
   }
 
@@ -1646,7 +1702,7 @@ public class CypherExecutionPlan {
     installCommandDeadline(context, null);
     context.setProfiling(true);
     context.openGraphViewPins();
-    SubqueryPlans.install(context, null, statement);
+    SubqueryPlans.install(context, null, statement, bodyPlanner);
 
     final HeldRows results = new HeldRows(OperationHeapLimit.of(context, "PROFILE result"));
     try {
@@ -2429,6 +2485,7 @@ public class CypherExecutionPlan {
     for (final CypherStatement part : parts) {
       final CypherExecutionPlan partPlan = new CypherExecutionPlan(database, part, parameters, configuration, null,
           expressionEvaluator);
+      partPlan.countPart = true;
       CypherPlanningObserver.notifyPlannedWithoutGate(GatelessPlan.DISCONNECTED_COUNT_PART, part);
       counted.add(new ProductCountStep.Part() {
         @Override

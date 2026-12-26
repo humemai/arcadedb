@@ -114,6 +114,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Locale;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.TimeUnit;
@@ -678,6 +679,7 @@ public class ArcadeDBServer {
 
     // Discover plugins from lib/plugins directory
     pluginManager.discoverPlugins();
+    notifyAlreadyRegistered();
 
     LogManager.instance().log(this, Level.INFO, "Starting ArcadeDB Server in %s mode with plugins %s ...",
         configuration.getValueAsString(GlobalConfiguration.SERVER_MODE),
@@ -1937,6 +1939,7 @@ public class ArcadeDBServer {
       serverDatabase = new ServerDatabase(this, embeddedDatabase);
 
       // FORCE LOADING INTO THE SERVER
+      notifyOpening(databaseName, embeddedDatabase);
       databases.put(databaseName, serverDatabase);
       closedByCommand.remove(databaseName);
     }
@@ -1993,15 +1996,20 @@ public class ArcadeDBServer {
    * <p>
    * Lock-free and without a look at the disk on each call, like {@link #isDatabaseOfServer}: the part not open is answered from
    * the listing of the database directory kept in memory.
+   * <p>
+   * Sorted by name in natural {@link String} order (upper case before lower case), so a listing reads the same on every call and
+   * every start instead of in the order of a hash table, which changes when another database is created or dropped (issue #15066).
+   * The order is also what picks a default when a client names no database: the Gremlin {@code g} alias with no {@code graph}
+   * database and the Bolt fallback with no {@code arcadedb.bolt.defaultDatabase} take the first name of this set.
    */
   public Set<String> getAvailableDatabaseNames() {
     final DatabaseDirectoryNames names = databaseDirectoryNames;
     final Set<String> onDisk = names != null ? names.names() : Set.of();
     final Set<String> result;
     if (onDisk.isEmpty())
-      result = new LinkedHashSet<>(getDatabaseNames());
+      result = new TreeSet<>(getDatabaseNames());
     else {
-      result = new HashSet<>(databases.keySet());
+      result = new TreeSet<>(databases.keySet());
       for (final String name : onDisk)
         if (!isDatabaseHeld(name))
           result.add(name);
@@ -2292,11 +2300,12 @@ public class ArcadeDBServer {
    * Validates a name about to be given to a NEW database: {@link #checkDatabaseNameIsValid} and two more refusals (issues #14612
    * and #14596).
    * <p>
-   * A {@code ?} is refused here and not in the shared check. The HTTP server decodes the path of a request before it matches the
-   * {@code /{database}} template, and the template ends its parameter at the first {@code ?} of the decoded path, so no request can
-   * name such a database, whatever its encoding: it is not found, or, worse, the request runs on the database named by what precedes
-   * the {@code ?}. The shared check is also the gate of every open, backup and drop, which a database that was created with such a
-   * name before this refusal still needs, so only the commands that create a database ask this one.
+   * A {@code ?} is refused here and not in the shared check. The path of a request ends at its first {@code ?}, so a request that
+   * writes the name as it is does not find the database, or, worse, runs on the database named by what precedes the {@code ?}.
+   * Only a request that encodes it ({@code %3F}) names such a database, and only since the router reads the encoded character as
+   * part of the name (issue #15562): until then no request could, whatever its encoding. The shared check is also the gate of every
+   * open, backup and drop, which a database that was created with such a name before this refusal still needs, so only the commands
+   * that create a database ask this one.
    * <p>
    * A {@linkplain #isReservedDatabaseName reserved} name is refused here for the same reason. The server does not register, list
    * or open a database whose name starts with {@value #RESERVED_DATABASE_PREFIX} or is {@value #FILESYSTEM_RECOVERY_DIRECTORY},
@@ -2340,6 +2349,7 @@ public class ArcadeDBServer {
       serverDatabase = new ServerDatabase(this, wrapForHA(database));
       if (restoringDatabaseNames.contains(databaseName))
         refuseWritesWhileRestoring(serverDatabase);
+      notifyOpening(databaseName, database);
       databases.put(databaseName, serverDatabase);
       closedByCommand.remove(databaseName);
     }
@@ -2480,6 +2490,35 @@ public class ArcadeDBServer {
 
     if (removed != null)
       notifyUnregistered(databaseName);
+  }
+
+  /**
+   * Hands every discovered plugin, configured yet or not, a database that is about to enter the registry (issue #12592): nobody can
+   * reach it through this server before the plugins return. Runs under {@link #databasesLock}.
+   */
+  private void notifyOpening(final String databaseName, final DatabaseInternal database) {
+    if (pluginManager == null)
+      return;
+
+    for (final ServerPlugin plugin : pluginManager.getPlugins())
+      try {
+        plugin.onDatabaseOpening(database);
+      } catch (final Exception e) {
+        LogManager.instance().log(this, Level.SEVERE, "Error on notifying plugin '%s' that database '%s' is opening", e, plugin.getName(),
+            databaseName);
+      }
+  }
+
+  /**
+   * {@link #notifyOpening} for the databases an embedder registered or created before the start of the server, when no plugin was
+   * discovered yet. No listener is up at this point, so no request can have reached them.
+   */
+  private void notifyAlreadyRegistered() {
+    synchronized (databasesLock) {
+      for (final Map.Entry<String, ServerDatabase> entry : databases.entrySet())
+        if (entry.getValue().isOpen())
+          notifyOpening(entry.getKey(), entry.getValue().getWrappedDatabaseInstance());
+    }
   }
 
   /**
@@ -2988,6 +3027,7 @@ public class ArcadeDBServer {
         if (restoringDatabaseNames.contains(databaseName))
           refuseWritesWhileRestoring(db);
 
+        notifyOpening(databaseName, embDatabase);
         databases.put(databaseName, db);
         closedByCommand.remove(databaseName);
         loaded = true;
