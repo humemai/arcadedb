@@ -895,6 +895,50 @@ class DiskAnnIndexTest {
   }
 
   @Test
+  void aTableOfOneVectorGetsItsGraphWhenOthersArrive() {
+    othersArriveAfter(one(60_000), one(60_000), 0f);
+  }
+
+  /** Rows that differ by less than the codes could tell apart give as little to train on as equal ones. */
+  @Test
+  void aTableOfNearlyOneVectorGetsItsGraphWhenOthersArrive() {
+    othersArriveAfter(one(60_000), one(60_000), 0.0001f);
+  }
+
+  @Test
+  void aTableOfTwoNearlyEqualGroupsGetsItsGraphWhenOthersArrive() {
+    othersArriveAfter(one(60_000), one(60_001), 0.0001f);
+  }
+
+  private void othersArriveAfter(final float[] even, final float[] odd, final float noise) {
+    final Random random = new Random(11);
+    final float[][] data = new float[ROWS][];
+    for (int i = 0; i < ROWS; i++) {
+      data[i] = (i % 2 == 0 ? even : odd).clone();
+      for (int d = 0; d < DIMENSIONS; d++)
+        data[i][d] += noise * (random.nextFloat() - 0.5f);
+    }
+    final List<RID> rids = new ArrayList<>();
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString());
+        final Database db = create(factory, data, rids, NATIVE)) {
+      assertThat(search(db, even)).hasSize(10);
+      assertThat(stat(db, "nativeGraphBuilds")).as("nothing to train on yet").isZero();
+      final float[][] others = vectors(500, 61_000);
+      final List<RID> added = new ArrayList<>();
+      db.transaction(() -> {
+        for (final float[] v : others)
+          added.add(db.newDocument("Doc").set("vector", v).save().getIdentity());
+      });
+      int missed = 0;
+      for (int i = 0; i < others.length; i++)
+        if (!search(db, others[i]).contains(added.get(i)))
+          missed++;
+      assertThat(stat(db, "nativeGraphBuilds")).isEqualTo(1);
+      assertThat(missed).isLessThanOrEqualTo(5);
+    }
+  }
+
+  @Test
   void aMissingLibraryLeavesJVectorAndSaysSoOnce() {
     final String file = System.getProperty("arcadedb.diskann.library");
     final List<String> messages = new CopyOnWriteArrayList<>();

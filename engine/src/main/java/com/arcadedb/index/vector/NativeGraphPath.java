@@ -36,12 +36,14 @@ import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.FloatBuffer;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Queue;
@@ -49,6 +51,7 @@ import java.util.ServiceLoader;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
@@ -66,8 +69,14 @@ import java.util.logging.Level;
  * is built.
  */
 final class NativeGraphPath {
-  /** Below this many rows there is too little to train the codes on: searches score every row. */
-  static final int MIN_TRAINING_ROWS = 256;
+  /**
+   * The codes are trained once, on the spread of the first sample. Vectors that do not differ give none, and every later row then
+   * gets the same code as its neighbours or a clipped one: most of the graph is unreachable, without an error. So there is no graph,
+   * and searches score every row, until this many vectors are apart from each other.
+   */
+  static final int MIN_DISTINCT = 32;
+  /** Apart: a cosine distance above this, or for Euclidean a squared distance above this share of the squared lengths. */
+  private static final float APART = 1e-4f;
   private static final int SAMPLE = 25_000;
   /** Rows asked of the graph per row wanted, ranked again on the stored vectors. */
   private static final int OVERFETCH = 3;
@@ -97,6 +106,9 @@ final class NativeGraphPath {
   /** Live ids the graph does not hold: unreadable or unscorable. */
   private final    Set<Integer>               absent  = ConcurrentHashMap.newKeySet();
   private volatile boolean stale;// a saved graph that a read-only handle must not take
+  /** Vectors apart from each other, at most {@link #MIN_DISTINCT}; their number is read without the lock. */
+  private final List<float[]> apart = new CopyOnWriteArrayList<>();
+  private volatile boolean    rowsRead;
   /** Changed since it was last saved. */
   private volatile boolean                    dirty;
 
@@ -141,6 +153,69 @@ final class NativeGraphPath {
 
   boolean isBuilt() {
     return graph != null;
+  }
+
+  // ---------------------------------------------------------------- what the codes can be trained on
+
+  /** Whether writes still have to show their vectors while there is no graph. */
+  boolean wantsTrainingVectors() {
+    return graph == null && apart.size() < MIN_DISTINCT;
+  }
+
+  /** Keeps {@code vector} when it is apart from every one kept, up to {@link #MIN_DISTINCT}. */
+  void offerTrainingVector(final float[] vector) {
+    if (apart.size() >= MIN_DISTINCT || index.isUnscorable(vector))
+      return;
+    final float[] candidate = vector.clone();
+    if (cosine())
+      normalize(candidate);
+    synchronized (apart) {
+      if (apart.size() >= MIN_DISTINCT)
+        return;
+      for (final float[] kept : apart) {
+        double distance = 0, lengths = 0;
+        for (int i = 0; i < candidate.length; i++) {
+          final double d = candidate[i] - kept[i];
+          distance += d * d;
+          lengths += (double) candidate[i] * candidate[i] + (double) kept[i] * kept[i];
+        }
+        // for unit vectors the squared distance is twice the cosine distance and the squared lengths add up to 2
+        if (distance <= APART * lengths)
+          return;
+      }
+      apart.add(candidate);
+    }
+  }
+
+  private static void normalize(final float[] v) {
+    double sum = 0;
+    for (final float x : v)
+      sum += (double) x * x;
+    final float by = (float) (1 / Math.sqrt(sum));
+    for (int i = 0; i < v.length; i++)
+      v[i] *= by;
+  }
+
+  /**
+   * True once {@link #MIN_DISTINCT} vectors apart from each other were seen. The rows that are there are read once, until there are
+   * enough; after that, writes show theirs ({@link #offerTrainingVector}), before they publish them, so none is missed.
+   */
+  private boolean enoughToTrain() {
+    if (apart.size() >= MIN_DISTINCT)
+      return true;
+    if (!rowsRead) {
+      try (final CommittedReadScope ignored = CommittedReadScope.open(index.getDatabase())) {
+        for (final int id : index.vectorIndex().getAllVectorIds().toArray()) {
+          final float[] v = index.readPersistedVectorArray(id);
+          if (v != null)
+            offerTrainingVector(v);
+          if (apart.size() >= MIN_DISTINCT)
+            break;
+        }
+      }
+      rowsRead = true;
+    }
+    return apart.size() >= MIN_DISTINCT;
   }
 
   // ---------------------------------------------------------------- writes
@@ -221,7 +296,7 @@ final class NativeGraphPath {
 
   // ---------------------------------------------------------------- build
 
-  /** Builds the graph from the pages unless it is there, or the index holds too few rows for one. */
+  /** Builds the graph from the pages unless it is there, or its vectors do not differ enough to train the codes on. */
   void ensureBuilt(final WorkGuard guard) {
     // asked here too: at a schema load the database is not yet wrapped by its replication, so the index could not tell then.
     // Never built on a replicated database, since replicated pages do not reach it: searches score every row.
@@ -229,7 +304,10 @@ final class NativeGraphPath {
       return;
     index.vectorIndex();
     index.deriveDimensionsFromData();
-    if (index.vectorIndex().size() < MIN_TRAINING_ROWS)
+    if (index.getMetadata().dimensions < 1)
+      return;
+    // a saved graph was trained when it was built
+    if ((stale || !Files.exists(snapshotFile())) && !enoughToTrain())
       return;
     index.underNativeBuildLocks(guard, () -> {
       if (graph == null && !closed)
@@ -246,7 +324,7 @@ final class NativeGraphPath {
       return;
     index.vectorIndex();
     index.deriveDimensionsFromData();
-    if (index.vectorIndex().size() < MIN_TRAINING_ROWS)
+    if (index.getMetadata().dimensions < 1 || !enoughToTrain())
       return;
     index.underGraphBuildLock(guard, () -> {
       if (closed)
@@ -286,6 +364,9 @@ final class NativeGraphPath {
       final int[] ids = index.vectorIndex().getAllVectorIds().toArray();
       if (mayLoad && load(ids, start))
         return;
+      // a file that could not be used was not counted on above
+      if (!enoughToTrain())
+        return;
       final Made made = make(ids);
       if (made != null) {
         final Set<Integer> unread = ConcurrentHashMap.newKeySet();
@@ -302,14 +383,23 @@ final class NativeGraphPath {
   private Made make(final int[] ids) {
       // training rows spread over the whole index, not its first rows
       final int wanted = Math.min(SAMPLE, ids.length);
-      final List<float[]> sample = new ArrayList<>(wanted);
+      // each vector once, so that a great many of one kind do not narrow the spread; the ones known to differ are part of it
+      final Set<FloatBuffer> once = new LinkedHashSet<>();
       for (int i = 0; i < wanted; i++) {
         final float[] v = index.readPersistedVectorArray(ids[(int) ((long) i * ids.length / wanted)]);
         if (v != null)
-          sample.add(v);
+          once.add(FloatBuffer.wrap(v));
       }
-      if (sample.isEmpty())
+      if (once.isEmpty())
         return null;
+      synchronized (apart) {
+        for (final float[] v : apart)
+          once.add(FloatBuffer.wrap(v));
+      }
+      final List<float[]> sample = new ArrayList<>(once.size());
+      for (final FloatBuffer v : once)
+        sample.add(v.array());
+      once.clear();
 
       final var metadata = index.getMetadata();
       final NativeVectorGraph built = implementation.create(cosine(), degree(), metadata.maxConnections, metadata.beamWidth,
@@ -649,6 +739,7 @@ final class NativeGraphPath {
     } catch (final RuntimeException e) {
       LogManager.instance().log(this, Level.WARNING, "The saved graph '%s' cannot be used (%s): building from the pages", file,
           e.toString());
+      stale = true;
       return false;
     } finally {
       if (!taken && loaded != null)

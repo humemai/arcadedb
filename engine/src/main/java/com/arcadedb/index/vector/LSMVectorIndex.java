@@ -6505,8 +6505,9 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    */
   private int[] insertIntoNativeGraph(final List<Object[]> keysList) {
     final NativeGraphPath graph = nativeGraph;
-    if (graph == null || !graph.isBuilt())
+    if (graph == null || !graph.isBuilt() && !graph.wantsTrainingVectors())
       return null;
+    final boolean built = graph.isBuilt();
     final int[] ids = new int[keysList.size()];
     Arrays.fill(ids, -1);
     for (int i = 0; i < ids.length; i++) {
@@ -6521,10 +6522,14 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       }
       if (vector.length != metadata.dimensions)
         continue;
+      if (!built) {
+        graph.offerTrainingVector(vector);
+        continue;
+      }
       ids[i] = allocateVectorId();
       graph.insert(ids[i], vector);
     }
-    return ids;
+    return built ? ids : null;
   }
 
   /** Takes out of the native graph the ids that a write which failed never published. */
