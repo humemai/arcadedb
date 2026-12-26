@@ -29,7 +29,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.logging.Level;
 
 /**
- * Warms, in the background, the indexes a schema reload re-created cold (issue #10021).
+ * Warms, in the background, the indexes a schema reload re-created cold (issue #10021), and at an open the saved native vector graphs.
  * <p>
  * <b>Why it exists.</b> A schema reload replaces every component with a freshly built instance. For an {@code LSM_VECTOR}
  * index that instance starts with nothing resident: no location map, no graph, no searcher pool. The next search pays for
@@ -274,7 +274,7 @@ final class IndexWarmUpScheduler {
         // A load that was interrupted because the database is closing is the expected end of the thread, not a failure
         final boolean quiet = Thread.currentThread().isInterrupted() || isClosed();
         LogManager.instance().log(this, quiet ? Level.FINE : Level.WARNING,
-            "Could not warm up index '%s' of database '%s' after a schema reload, its first search will load it instead: %s",
+            "Could not warm up index '%s' of database '%s', its first search will load it instead: %s",
             task.name(), databaseName, e.toString());
         if (quiet)
           break;
@@ -282,7 +282,7 @@ final class IndexWarmUpScheduler {
         // An OutOfMemoryError from a graph load that does not fit ends the worker (the loop above is left, and the outer
         // finally clears it), so say so: the next search loads the index instead, and nothing else would tell an operator why
         LogManager.instance().log(this, Level.SEVERE,
-            "Warming up index '%s' of database '%s' after a schema reload failed with %s, the warm-up of the remaining indexes is "
+            "Warming up index '%s' of database '%s' failed with %s, the warm-up of the remaining indexes is "
                 + "abandoned and their first search will load them instead", task.name(), databaseName, e.toString());
         throw e;
       } finally {
@@ -294,7 +294,7 @@ final class IndexWarmUpScheduler {
 
     if (warmed > 0)
       LogManager.instance().log(this, Level.INFO,
-          "Warmed up %d of %d index(es) of database '%s' that a schema reload re-created in %d ms", warmed, batch.size(),
+          "Warmed up %d of %d index(es) of database '%s' in %d ms", warmed, batch.size(),
           databaseName, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos));
   }
 

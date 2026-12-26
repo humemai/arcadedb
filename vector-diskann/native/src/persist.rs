@@ -2,19 +2,23 @@
 //! file also carries the caller's `tag` (which data file the ids belong to). See ../NOTICE.
 //!
 //! `magic, version, tag, dim, metric, R, max_degree, L_build, alpha, width, code_bytes, quantizer_len, quantizer, slots, then per slot: state,
-//! id, code (only a live or the start slot), neighbor count, neighbors; the free list; the length and bytes of the caller's `payload`; CRC-32 of every byte before it.`
+//! id, code (only a live or the start slot), neighbor count, neighbors; the free slots; the length and bytes of the caller's `payload`; CRC-32 of every byte before it.`
 //!
 //! The file is written under a temporary name, synced, and renamed; the folder is synced after. A load checks the CRC of the whole file before it
 //! reads anything into the index, and then every number against its bounds: a damaged file is an error, never an index with wrong answers.
+//!
+//! A save beside writes ([`save_beside`]) takes the slots a chunk at a time, so inserts run beside it and deletes come in between. Its file is a
+//! picture taken over some time: a link may point to a slot that is free in the file, which a load drops, or that holds another row than the link
+//! meant, which is only a poor link. Rows the file lacks or has too many are the caller's to put right from its own records.
 
 use crate::codes::{self, Coder};
 use crate::graph::Graph;
-use crate::store::{FREE, FROZEN, LIVE, START, Store};
+use crate::store::{CHUNK, FREE, FROZEN, LIVE, START, Store};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 const MAGIC: &[u8; 8] = b"ADBDANN\0";
 const VERSION: u32 = 4;
@@ -61,7 +65,21 @@ fn bad(what: impl std::fmt::Display) -> io::Error {
     )
 }
 
-fn write(graph: &Graph, s: Settings, tag: &[u8], payload: &[u8], file: &File) -> io::Result<()> {
+/// A save beside writes: the highest id the caller's records held when it began, and where it learns that it has to stop.
+pub struct Beside<'a> {
+    pub highest: u64,
+    pub stop: &'a AtomicU32,
+}
+
+/// With `beside`, takes the writes lock for one chunk of slots at a time; without, the caller holds it.
+fn write(
+    graph: &Graph,
+    s: Settings,
+    tag: &[u8],
+    payload: &[u8],
+    file: &File,
+    beside: Option<&Beside>,
+) -> io::Result<()> {
     let store = &graph.store;
     let mut o = Out {
         w: BufWriter::with_capacity(1 << 20, file),
@@ -82,34 +100,47 @@ fn write(graph: &Graph, s: Settings, tag: &[u8], payload: &[u8], file: &File) ->
     let quantizer = graph.coder.save().map_err(bad)?;
     o.u32(quantizer.len() as u32)?;
     o.bytes(&quantizer)?;
-    let free = store.free.lock();
-    let slots = free.minted;
-    o.u32(slots as u32)?;
+    // the slots there are now: links to later ones are left out
+    let slots = store.free.lock().minted as u32;
+    o.u32(slots)?;
+    let highest = beside.map_or(u64::MAX, |b| b.highest);
+    let mut free = Vec::new();
     let mut list = Vec::new();
-    for slot in 0..slots as u32 {
-        // no writer is running: a slot is live, the start point, or deleted (free, or waiting for readers: free to a loaded index)
-        let state = match store.state(slot) {
-            x @ (LIVE | FROZEN) => x,
-            _ => FREE,
-        };
-        o.u8(state)?;
-        if state != FREE {
-            o.u64(store.id(slot))?;
-            o.bytes(
-                store
+    let mut chunk = Vec::new();
+    for first in (0..slots).step_by(CHUNK) {
+        chunk.clear();
+        {
+            let _w = beside.map(|_| graph.writes.read());
+            if beside.is_some_and(|b| b.stop.load(Ordering::SeqCst) != 0) {
+                return Err(io::Error::other("the save was stopped"));
+            }
+            let _g = store.epochs.enter();
+            for slot in first..slots.min(first + CHUNK as u32) {
+                // no code: deleted, or a row that is still being written
+                let row = store
                     .code(slot)
-                    .ok_or_else(|| bad("a live slot without a code"))?,
-            )?;
+                    .filter(|_| slot == START || store.id(slot) <= highest);
+                if let Some(code) = row {
+                    chunk.push(if slot == START { FROZEN } else { LIVE });
+                    chunk.extend_from_slice(&store.id(slot).to_le_bytes());
+                    chunk.extend_from_slice(code);
+                } else {
+                    chunk.push(FREE);
+                    free.push(slot);
+                }
+                store.links(slot, &mut list);
+                list.retain(|&x| x < slots);
+                chunk.extend_from_slice(&(list.len() as u32).to_le_bytes());
+                for &x in &list {
+                    chunk.extend_from_slice(&x.to_le_bytes());
+                }
+            }
         }
-        store.links(slot, &mut list);
-        o.u32(list.len() as u32)?;
-        for &x in &list {
-            o.u32(x)?;
-        }
+        // the checksum and the file with no lock held
+        o.bytes(&chunk)?;
     }
-    let waiting = free.queue.iter().chain(&free.previous).chain(&free.current);
-    o.u32((free.queue.len() + free.previous.len() + free.current.len()) as u32)?;
-    for &x in waiting {
+    o.u32(free.len() as u32)?;
+    for &x in &free {
         o.u32(x)?;
     }
     o.u64(payload.len() as u64)?;
@@ -137,7 +168,7 @@ pub fn save(
     ));
     let tmp = PathBuf::from(name);
     let file = File::options().write(true).create_new(true).open(&tmp)?;
-    let done = write(graph, settings, tag, payload, &file)
+    let done = write(graph, settings, tag, payload, &file, None)
         .and_then(|()| file.sync_all())
         .and_then(|()| std::fs::rename(&tmp, path));
     if done.is_err() {
@@ -147,6 +178,24 @@ pub fn save(
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty());
     // the file is in place from here on: an error says only that its name may not survive a power cut
     File::open(dir.unwrap_or(Path::new("."))).and_then(|d| d.sync_all())
+}
+
+/// Writes and syncs `path` while writes go on; the caller renames it into place if it still wants it then. No file is left after an error.
+pub fn save_beside(
+    graph: &Graph,
+    settings: Settings,
+    tag: &[u8],
+    payload: &[u8],
+    path: &Path,
+    beside: &Beside,
+) -> io::Result<()> {
+    let file = File::create(path)?;
+    let done = write(graph, settings, tag, payload, &file, Some(beside))
+        .and_then(|()| file.sync_all());
+    if done.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    done
 }
 
 struct In<R: Read>(R);
@@ -315,6 +364,16 @@ pub fn load(path: &Path, dim: usize, cosine: bool) -> Result<Loaded, LoadError> 
                 return Err(bad("the free list does not match the slots").into());
             }
             free.queue.push_back(x);
+        }
+    }
+    // links to free slots, which a save beside writes and deletes in general leave: the rows that take these slots are others
+    let mut list = Vec::new();
+    for slot in 0..slots as u32 {
+        store.links(slot, &mut list);
+        let n = list.len();
+        list.retain(|&x| store.state(x) != FREE);
+        if list.len() < n {
+            store.write_links(slot, &list, true);
         }
     }
     let payload_len = i.u64()?;

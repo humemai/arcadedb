@@ -39,6 +39,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -59,10 +61,12 @@ import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.stream.IntStream;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Level;
 import java.util.stream.Stream;
@@ -172,6 +176,7 @@ class DiskAnnIndexTest {
   @AfterEach
   void restoreLogger() {
     LogManager.instance().setLogger(new DefaultLogger());
+    FaultyProvider.slowDelete = 0;
   }
 
   @Test
@@ -639,6 +644,8 @@ class DiskAnnIndexTest {
         assertThat(stat(db, "nativeGraphReaderThreads")).isEqualTo(1);
         expected = expected(rids, data);
         change(db, rids, expected, touched);
+        // takes the deleted rows out first: none is left for the file
+        reader(db).nativeWalk();
       }
       snapshot();
       try (final Database db = factory.open()) {
@@ -806,6 +813,74 @@ class DiskAnnIndexTest {
       rebuild.join();
       assertThat(failure.get()).isNull();
       assertHolds(db, expected, touched.subList(0, Math.min(50, touched.size())));
+    }
+  }
+
+  @Test
+  void deletedRowsLeaveTheGraphAfterTheCommitAndNoSearchReturnsThemMeanwhile() throws Exception {
+    final float[][] data = vectors(ROWS, 1);
+    final List<RID> rids = new ArrayList<>();
+    final List<RID> gone = new ArrayList<>();
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString())) {
+      final Map<RID, float[]> expected;
+      try (final Database db = create(factory, data, rids, NATIVE)) {
+        expected = expected(rids, data);
+        // 300 deletes would take a commit 6 seconds
+        FaultyProvider.slowDelete = 20;
+        db.transaction(() -> {
+          for (int i = 0; i < 300; i++)
+            delete(db, rids.get(i));
+        });
+        for (int i = 0; i < 300; i++) {
+          expected.remove(rids.get(i));
+          gone.add(rids.get(i));
+        }
+        // it may take the place of a deleted one
+        final float[] fresh = one(77);
+        final RID added = add(db, fresh);
+        expected.put(added, fresh);
+        gone.remove(added);
+        assertThat(stat(db, "nativeGraphDeadRows")).isGreaterThan(100);
+        for (int i = 0; i < 30; i++)
+          assertThat(search(db, data[i])).hasSize(10).doesNotContainAnyElementsOf(gone);
+        assertThat(search(db, fresh)).first().isEqualTo(added);
+        // closed with deleted rows still in the graph, and so in its file
+        assertThat(stat(db, "nativeGraphDeadRows")).isGreaterThan(0);
+      }
+      FaultyProvider.slowDelete = 0;
+      try (final Database db = factory.open()) {
+        assertHolds(db, expected, List.copyOf(expected.keySet()));
+        assertThat(stat(db, "nativeGraphLoads")).isEqualTo(1);
+        assertThat(stat(db, "nativeGraphBuilds")).isZero();
+        assertThat(stat(db, "nativeGraphLoadDeleted")).isGreaterThan(0);
+        assertThat(stat(db, "nativeGraphLoadInserted")).isZero();
+        assertThat(reader(db).nativeWalk().live()).isEqualTo(expected.size());
+        assertThat(stat(db, "nativeGraphDeadRows")).isZero();
+      }
+    }
+  }
+
+  @Test
+  void aCompactionRightAfterManyDeletesRenamesNoRowToADeletedOne() throws Exception {
+    final float[][] data = vectors(ROWS, 1);
+    final List<RID> rids = new ArrayList<>();
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString());
+        final Database db = create(factory, data, rids, NATIVE)) {
+      final Map<RID, float[]> expected = expected(rids, data);
+      FaultyProvider.slowDelete = 2;
+      db.transaction(() -> {
+        for (int i = 0; i < 500; i++)
+          delete(db, rids.get(i));
+      });
+      for (int i = 0; i < 500; i++)
+        expected.remove(rids.get(i));
+      assertThat(stat(db, "nativeGraphDeadRows")).isGreaterThan(0);
+      final IndexInternal index = index(db);
+      assertThat(index.scheduleCompaction()).isTrue();
+      assertThat(index.compact()).isTrue();
+      FaultyProvider.slowDelete = 0;
+      assertThat(reader(db).nativeWalk().live()).isEqualTo(ROWS - 500);
+      assertHolds(db, expected, List.copyOf(expected.keySet()));
     }
   }
 
@@ -994,6 +1069,255 @@ class DiskAnnIndexTest {
         for (int i = 0; i < 20; i++)
           assertThat(search(database, fresh[i])).as("row %d", i).contains(rids.get(i));
         assertThat(stat(database, "nativeGraphLoads")).isZero();
+      }
+    }
+  }
+
+  @Test
+  void rowsNoSearchReachesAreLinkedAfterABuildARebuildAndALoad() {
+    final float[][] data = vectors(ROWS, 1);
+    final List<RID> rids = new ArrayList<>();
+    FaultyProvider.relinks.set(0);
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString())) {
+      try (final Database db = create(factory, data, rids, NATIVE)) {
+        assertThat(FaultyProvider.relinks.get()).isEqualTo(1);
+        add(db, one(5));
+        assertThat(FaultyProvider.relinks.get()).as("not after a single write").isEqualTo(1);
+        db.command("sql", "REBUILD INDEX `Doc[vector]`");
+        assertThat(FaultyProvider.relinks.get()).isEqualTo(2);
+        assertThat(index(db).getStats()).containsKey("nativeGraphRelinked");
+        assertThat(reader(db).nativeWalk().unreached()).isZero();
+      }
+      try (final Database db = factory.open()) {
+        search(db, data[0]);
+        assertThat(FaultyProvider.relinks.get()).isEqualTo(3);
+      }
+    }
+  }
+
+  private static void awaitMore(final AtomicInteger count, final int more) throws InterruptedException {
+    final int target = count.get() + more;
+    final long deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(1);
+    while (count.get() < target && System.nanoTime() < deadline)
+      Thread.sleep(1);
+    assertThat(count.get()).isGreaterThanOrEqualTo(target);
+  }
+
+  private static boolean savingBeside() {
+    return Thread.getAllStackTraces().keySet().stream().anyMatch(t -> t.getName().startsWith("ArcadeDB-NativeGraphSave-"));
+  }
+
+  private static void awaitNoSaveBeside() throws InterruptedException {
+    final long deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(1);
+    while (savingBeside() && System.nanoTime() < deadline)
+      Thread.sleep(10);
+    assertThat(savingBeside()).isFalse();
+  }
+
+  @ParameterizedTest
+  @ValueSource(longs = { 3, 4, 5 })
+  void aGraphSavedBesideWritesIsBroughtUpToDateAfterAKill(final long seed) throws Exception {
+    final float[][] data = vectors(ROWS, seed);
+    final List<RID> rids = new ArrayList<>();
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString())) {
+      final Database first = create(factory, data, rids, NATIVE);
+      final Map<RID, float[]> expected = new ConcurrentHashMap<>(expected(rids, data));
+      final List<RID> gone = new CopyOnWriteArrayList<>();
+      final long saves = stat(first, "nativeGraphSaves");
+      final AtomicBoolean stop = new AtomicBoolean();
+      final AtomicReference<Throwable> failure = new AtomicReference<>();
+      final AtomicInteger commits = new AtomicInteger();
+      final Thread writer = new Thread(() -> {
+        try {
+          final Random random = new Random(seed);
+          final List<RID> mine = new ArrayList<>(rids);
+          for (int round = 0; !stop.get(); round++) {
+            final float[][] fresh = vectors(300, seed * 100_000 + round);
+            final Map<RID, float[]> put = new HashMap<>();
+            final List<RID> removed = new ArrayList<>();
+            first.transaction(() -> {
+              put.clear();
+              removed.clear();
+              for (int i = 0; i < 200; i++)
+                put.put(first.newDocument("Doc").set("vector", fresh[i]).save().getIdentity(), fresh[i]);
+              for (int i = 200; i < 300; i++) {
+                final RID changed = mine.get(random.nextInt(mine.size()));
+                if (!removed.contains(changed)) {
+                  update(first, changed, fresh[i]);
+                  put.put(changed, fresh[i]);
+                }
+                final RID victim = mine.get(random.nextInt(mine.size()));
+                if (!put.containsKey(victim) && !removed.contains(victim)) {
+                  delete(first, victim);
+                  removed.add(victim);
+                }
+              }
+            });
+            expected.putAll(put);
+            removed.forEach(expected::remove);
+            gone.addAll(removed);
+            mine.removeAll(removed);
+            put.keySet().stream().filter(rid -> !mine.contains(rid)).forEach(mine::add);
+            commits.incrementAndGet();
+          }
+        } catch (final Throwable t) {
+          failure.set(t);
+        }
+      });
+      // hold the first save until more rows are written, so that the writer surely runs beside it
+      FaultyProvider.saveHeld = new CountDownLatch(1);
+      final CountDownLatch hold = FaultyProvider.holdSave = new CountDownLatch(1);
+      try {
+        writer.start();
+        assertThat(FaultyProvider.saveHeld.await(2, TimeUnit.MINUTES)).isTrue();
+        // rows written after the rows were taken and before the file is, and rows written beside and after its writing
+        awaitMore(commits, 2);
+        FaultyProvider.holdSave = null;
+        hold.countDown();
+        final long deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(1);
+        while (stat(first, "nativeGraphSaves") == saves && System.nanoTime() < deadline)
+          Thread.sleep(1);
+        awaitMore(commits, 2);
+      } finally {
+        FaultyProvider.holdSave = null;
+        hold.countDown();
+        stop.set(true);
+        writer.join();
+      }
+      assertThat(failure.get()).isNull();
+      awaitNoSaveBeside();
+      assertThat(stat(first, "nativeGraphSaves")).isGreaterThan(saves);
+      ((DatabaseInternal) first).kill();
+      // lets go of the instance; after a kill it writes nothing
+      first.close();
+      try (final Database db = factory.open()) {
+        for (final Map.Entry<RID, float[]> row : expected.entrySet())
+          assertThat(search(db, row.getValue())).as("row %s", row.getKey()).contains(row.getKey());
+        // without the places that newer rows took
+        final Set<RID> dead = new HashSet<>(gone);
+        dead.removeAll(expected.keySet());
+        assertThat(dead).isNotEmpty();
+        for (int i = 0; i < 200; i++)
+          assertThat(search(db, one(seed * 100 + i))).doesNotContainAnyElementsOf(dead);
+        assertThat(reader(db).nativeWalk()).satisfies(walk -> {
+          assertThat(walk.live()).isEqualTo(expected.size());
+          assertThat(walk.unreached()).isZero();
+        });
+        assertThat(stat(db, "nativeGraphLoads")).isEqualTo(1);
+        assertThat(stat(db, "nativeGraphBuilds")).isZero();
+        assertThat(stat(db, "nativeGraphLoadInserted")).isPositive();
+      }
+    }
+  }
+
+  @Test
+  void aCompactionStopsASaveBesideWrites() throws Exception {
+    final float[][] data = vectors(ROWS, 1);
+    final List<RID> rids = new ArrayList<>();
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString())) {
+      final Map<RID, float[]> expected;
+      final List<RID> touched = new ArrayList<>();
+      try (final Database db = create(factory, data, rids, NATIVE)) {
+        expected = expected(rids, data);
+        final Path before = snapshot();
+        FaultyProvider.saveHeld = new CountDownLatch(1);
+        final CountDownLatch hold = FaultyProvider.holdSave = new CountDownLatch(1);
+        final long saves = stat(db, "nativeGraphSaves");
+        try {
+          // 3 rounds of 2,000 updates, each an insert and a delete
+          for (int round = 0; round < 3; round++) {
+            final float[][] fresh = vectors(ROWS, 500 + round);
+            db.transaction(() -> {
+              for (int i = 0; i < ROWS; i++)
+                update(db, rids.get(i), fresh[i]);
+            });
+            for (int i = 0; i < ROWS; i++)
+              expected.put(rids.get(i), fresh[i]);
+          }
+          assertThat(FaultyProvider.saveHeld.await(1, TimeUnit.MINUTES)).isTrue();
+          assertThat(index(db).scheduleCompaction()).isTrue();
+          assertThat(index(db).compact()).isTrue();
+        } finally {
+          FaultyProvider.holdSave = null;
+          hold.countDown();
+        }
+        awaitNoSaveBeside();
+        // only the save after the compaction
+        assertThat(stat(db, "nativeGraphSaves")).isEqualTo(saves + 1);
+        assertThat(snapshot()).isNotEqualTo(before);
+        try (final Stream<Path> files = Files.list(before.getParent())) {
+          assertThat(files.map(f -> f.getFileName().toString()).filter(f -> f.startsWith(before.getFileName().toString()))
+              .filter(f -> f.contains(".diskann"))).isEmpty();
+        }
+        touched.addAll(rids.subList(0, 30));
+      }
+      try (final Database db = factory.open()) {
+        assertHolds(db, expected, touched);
+        assertThat(stat(db, "nativeGraphLoads")).isEqualTo(1);
+        assertThat(stat(db, "nativeGraphBuilds")).isZero();
+      }
+    }
+  }
+
+  private static void awaitWarmUp(final Database db) {
+    assertThat(((DatabaseInternal) db).getSchema().getEmbedded().awaitIndexWarmUp(60_000)).isTrue();
+  }
+
+  @Test
+  void aSavedGraphIsLoadedAtOpenWhenTheSettingAsks() throws Exception {
+    final float[][] data = vectors(ROWS, 1);
+    final List<RID> rids = new ArrayList<>();
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString())) {
+      create(factory, data, rids, NATIVE).close();
+      try (final Database db = factory.open()) {
+        awaitWarmUp(db);
+        assertThat(stat(db, "nativeGraphLoads")).as("off: on first use").isZero();
+      }
+      GlobalConfiguration.VECTOR_INDEX_NATIVE_GRAPH_LOAD_AT_OPEN.setValue(true);
+      try {
+        try (final Database db = factory.open()) {
+          awaitWarmUp(db);
+          assertThat(stat(db, "nativeGraphLoads")).isEqualTo(1);
+          assertThat(search(db, data[7])).first().isEqualTo(rids.get(7));
+          assertThat(stat(db, "nativeGraphLoads")).isEqualTo(1);
+        }
+
+        // a search waits for the load that runs
+        FaultyProvider.loadHeld = new CountDownLatch(1);
+        CountDownLatch hold = FaultyProvider.holdLoad = new CountDownLatch(1);
+        try (final Database db = factory.open()) {
+          assertThat(FaultyProvider.loadHeld.await(1, TimeUnit.MINUTES)).isTrue();
+          final CompletableFuture<List<RID>> answer = CompletableFuture.supplyAsync(() -> search(db, data[7]));
+          assertThatThrownBy(() -> answer.get(300, TimeUnit.MILLISECONDS)).isInstanceOf(java.util.concurrent.TimeoutException.class);
+          FaultyProvider.holdLoad = null;
+          hold.countDown();
+          assertThat(answer.get(1, TimeUnit.MINUTES)).first().isEqualTo(rids.get(7));
+          assertThat(stat(db, "nativeGraphLoads")).isEqualTo(1);
+          assertThat(stat(db, "nativeGraphBuilds")).isZero();
+        }
+
+        // a close while the load runs
+        FaultyProvider.loadHeld = new CountDownLatch(1);
+        hold = FaultyProvider.holdLoad = new CountDownLatch(1);
+        final Database closing = factory.open();
+        assertThat(FaultyProvider.loadHeld.await(1, TimeUnit.MINUTES)).isTrue();
+        closing.close();
+        FaultyProvider.holdLoad = null;
+        // and at whatever point of the load a close comes
+        for (int i = 0; i < 20; i++) {
+          final Database db = factory.open();
+          Thread.sleep(i % 5);
+          db.close();
+        }
+        try (final Database db = factory.open()) {
+          awaitWarmUp(db);
+          assertHolds(db, expected(rids, data), rids.subList(0, 20));
+          assertThat(stat(db, "nativeGraphLoads")).isEqualTo(1);
+          assertThat(stat(db, "nativeGraphBuilds")).isZero();
+        }
+      } finally {
+        FaultyProvider.holdLoad = null;
+        GlobalConfiguration.VECTOR_INDEX_NATIVE_GRAPH_LOAD_AT_OPEN.reset();
       }
     }
   }

@@ -5,6 +5,8 @@ import com.arcadedb.index.vector.NativeVectorGraph;
 import java.nio.file.Path;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.LockSupport;
 
 /**
  * What the engine sees in this test run: {@link DiskAnnProvider}, with two faults the tests can switch on. It answers to the same name and
@@ -19,8 +21,18 @@ public final class FaultyProvider implements NativeVectorGraph.Provider {
   static volatile int     panicAbove;
   /** While set, an insert waits until it is down to 0: with a count of 2, until a second insert is there beside the first. */
   static volatile CountDownLatch together;
+  /** While not 0, how long a delete takes, in milliseconds. */
+  static volatile int     slowDelete;
   /** The widest beam a search had. */
   static volatile int     widest;
+  /** The times the engine asked for links to the rows that no search reaches. */
+  static final AtomicInteger relinks = new AtomicInteger();
+  /** While set, a save beside the commits counts {@link #saveHeld} down and waits for it before it writes. */
+  static volatile CountDownLatch holdSave;
+  static volatile CountDownLatch saveHeld;
+  /** The same for a load of a saved graph. */
+  static volatile CountDownLatch holdLoad;
+  static volatile CountDownLatch loadHeld;
 
   private final DiskAnnProvider real = new DiskAnnProvider();
 
@@ -37,6 +49,16 @@ public final class FaultyProvider implements NativeVectorGraph.Provider {
 
   @Override
   public NativeVectorGraph.Saved load(final Path file, final boolean cosine, final int dimensions, final String tag) {
+    final CountDownLatch hold = holdLoad;
+    if (hold != null)
+      try {
+        loadHeld.countDown();
+        if (!hold.await(60, TimeUnit.SECONDS))
+          throw new IllegalStateException("the load was never let go");
+      } catch (final InterruptedException e) {
+        Thread.currentThread().interrupt();
+        throw new IllegalStateException(e);
+      }
     final NativeVectorGraph.Saved saved = real.load(file, cosine, dimensions, tag);
     return new NativeVectorGraph.Saved(faulty(saved.graph()), saved.payload());
   }
@@ -61,6 +83,8 @@ public final class FaultyProvider implements NativeVectorGraph.Provider {
 
       @Override
       public void delete(final long id) {
+        if (slowDelete > 0)
+          LockSupport.parkNanos(slowDelete * 1_000_000L);
         graph.delete(id);
       }
 
@@ -91,6 +115,12 @@ public final class FaultyProvider implements NativeVectorGraph.Provider {
       }
 
       @Override
+      public long relink() {
+        relinks.incrementAndGet();
+        return graph.relink();
+      }
+
+      @Override
       public long size() {
         return graph.size();
       }
@@ -98,6 +128,31 @@ public final class FaultyProvider implements NativeVectorGraph.Provider {
       @Override
       public void save(final Path file, final String tag, final byte[] payload) {
         graph.save(file, tag, payload);
+      }
+
+      @Override
+      public Save saveBeside(final Path file, final String tag, final byte[] payload, final long highestId) {
+        final Save save = graph.saveBeside(file, tag, payload, highestId);
+        return new Save() {
+          @Override
+          public void run() {
+            final CountDownLatch hold = holdSave;
+            if (hold != null)
+              try {
+                saveHeld.countDown();
+                if (!hold.await(60, TimeUnit.SECONDS))
+                  throw new IllegalStateException("the save was never let go");
+              } catch (final InterruptedException e) {
+                throw new IllegalStateException(e);
+              }
+            save.run();
+          }
+
+          @Override
+          public void stop() {
+            save.stop();
+          }
+        };
       }
 
       @Override

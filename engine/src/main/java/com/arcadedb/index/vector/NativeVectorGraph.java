@@ -77,11 +77,29 @@ public interface NativeVectorGraph extends AutoCloseable {
 
   Walk walk();
 
+  /** Gives the rows that no search can reach a link; returns how many links that took. */
+  long relink();
+
   /** The live rows. */
   long size();
 
   /** Writes the graph, {@code tag}, and {@code payload} to {@code file}, which is replaced at once or not at all. */
   void save(Path file, String tag, byte[] payload);
+
+  /**
+   * A save that runs while the graph is written to: it writes {@code tag}, {@code payload}, and the rows of an id up to {@code highestId}
+   * to {@code file}, which the caller renames into place. The file holds no single moment: the caller brings a graph loaded from it up to
+   * date from its own records.
+   */
+  Save saveBeside(Path file, String tag, byte[] payload, long highestId);
+
+  interface Save {
+    /** Writes and syncs the file; throws when it fails or was stopped, and leaves no file then. */
+    void run();
+
+    /** Makes {@link #run} give up soon, or at once when it starts later. */
+    void stop();
+  }
 
   /** Bytes outside the heap held for the rows. */
   long nativeBytes();
