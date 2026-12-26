@@ -74,7 +74,8 @@ final class Assignments {
     final PgType to = typeOf(column);
     if (to == PgType.ENUM) {
       // a string literal is read by the input function of the type; text and the other enum types have no assignment cast to it
-      if (from == PgType.UNKNOWN || from == PgType.ENUM && column.typeName().equals(fromTypeName))
+      // a parameter of a described statement that took the type of its column knows only that it is an enum
+      if (from == PgType.UNKNOWN || from == PgType.ENUM && (column.typeName().equals(fromTypeName) || to.typeName().equals(fromTypeName)))
         return;
       throw PostgreSQLEvaluationException.mismatch("column \"" + column.name() + "\" is of type " + column.typeName()
           + " but expression is of type " + nameOf(from, fromTypeName));
@@ -108,8 +109,10 @@ final class Assignments {
   private static String nameOf(final PgType type, final String typeName) {
     if (type == PgType.ENUM)
       return typeName;
-    final PgType element = type == PgType.ARRAY ? ValueInput.elementType(typeName) : null;
-    return element == null ? type.displayName() : element.displayName() + "[]";
+    if (type != PgType.ARRAY || !typeName.startsWith("_"))
+      return type.displayName();
+    final PgType element = ValueInput.elementType(typeName);
+    return (element == null ? typeName.substring(1) : element.displayName()) + "[]";
   }
 
   private static boolean assignableArray(final PgType from, final String fromTypeName, final Column column) {

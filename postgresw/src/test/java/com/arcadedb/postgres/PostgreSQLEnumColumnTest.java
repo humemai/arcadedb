@@ -22,6 +22,9 @@ import org.junit.jupiter.api.Test;
 import org.testcontainers.containers.GenericContainer;
 
 import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.SQLException;
+import java.sql.Types;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -182,6 +185,19 @@ class PostgreSQLEnumColumnTest extends PostgreSQLSideBySideTestBase {
         sameValues(postgres, arcade, "SELECT v, count(*) AS n FROM b GROUP BY v ORDER BY v");
         sameValues(postgres, arcade, "SELECT table_name, column_name, udt_name FROM information_schema.columns WHERE table_name IN ('a', 'b')"
             + " ORDER BY table_name, ordinal_position");
+        // a parameter without a type, as a driver sends a value that it does not know, and with the types of the parameters asked first
+        for (final String write : new String[] { "INSERT INTO c SELECT 40, ?", "INSERT INTO c SELECT 41, ? UNION ALL SELECT 42, 'sad'::mood",
+            "UPDATE c SET v = ? FROM e WHERE e.id = c.id AND e.id = 3",
+            "MERGE INTO c USING e ON c.id = e.id AND e.id = 1 WHEN MATCHED THEN UPDATE SET v = ?" })
+          for (final Connection connection : new Connection[] { postgres, arcade })
+            try (final PreparedStatement prepared = connection.prepareStatement(write)) {
+              prepared.getParameterMetaData();
+              prepared.setObject(1, "ok", Types.OTHER);
+              prepared.executeUpdate();
+            } catch (final SQLException e) {
+              failures.add(write + "\n  " + (connection == postgres ? "PostgreSQL: " : "ArcadeDB:   ") + e.getSQLState() + " " + e.getMessage());
+            }
+        sameValues(postgres, arcade, "SELECT id, v FROM c ORDER BY id");
         for (final String query : new String[] { "SELECT 30, o FROM e", "SELECT 30, t FROM e", "SELECT 30, n FROM e", "SELECT 30, true",
             "SELECT 30, ARRAY['sad']", "SELECT 30, relname FROM pg_class", "SELECT 30, o FROM e UNION ALL SELECT 31, 'x'" })
           sameError(postgres, arcade, "INSERT INTO c " + query, "42804");

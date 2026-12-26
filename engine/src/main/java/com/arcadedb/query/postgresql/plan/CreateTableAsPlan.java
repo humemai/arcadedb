@@ -22,6 +22,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.query.postgresql.ast.CreateTableAsStatement;
 import com.arcadedb.query.postgresql.ast.CreateTableStatement;
 import com.arcadedb.query.postgresql.ast.Name;
+import com.arcadedb.query.postgresql.ast.SourcePosition;
 import com.arcadedb.query.postgresql.ast.TableReference;
 import com.arcadedb.query.postgresql.ast.TypeName;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
@@ -120,8 +121,7 @@ public final class CreateTableAsPlan {
   }
 
   /** The column type that the engine writes for the type name of a column of the query. */
-  private static TypeName typeOf(final com.arcadedb.query.postgresql.ast.SourcePosition position, final String name,
-      final PgType kind) {
+  private static TypeName typeOf(final SourcePosition position, final String name, final PgType kind) {
     // the name of an enum type may be the one of a type of PostgreSQL, or begin as the one of an array
     if (kind == PgType.ENUM)
       return new TypeName(position, List.of("public", name), List.of(), null, 0);

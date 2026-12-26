@@ -19,7 +19,9 @@
 package com.arcadedb.query.postgresql;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.query.postgresql.eval.EnumValue;
+import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
@@ -183,6 +185,23 @@ class EnumColumnTest extends TestHelper {
     failsWith("UPDATE c SET v = e.o FROM e WHERE e.id = c.id", mismatch + "other");
     failsWith("MERGE INTO c USING e ON c.id = e.id WHEN MATCHED THEN UPDATE SET v = e.o", mismatch + "other");
     assertThat(column("SELECT count(*) FROM c")).containsExactly(7L);
+  }
+
+  // a client that asks for the types of the parameters of a statement before it sends their values
+  @Test
+  void aParameterOfADescribedWriteTakesTheTypeOfTheColumn() {
+    command("CREATE TYPE mood AS ENUM ('sad', 'ok')");
+    command("CREATE TABLE e (id int PRIMARY KEY, v mood)");
+    command("CREATE TABLE c (id int PRIMARY KEY, v mood)");
+    command("INSERT INTO e VALUES (1, 'sad')");
+    final PostgreSQLQueryEngine engine = (PostgreSQLQueryEngine) ((DatabaseInternal) database).getQueryEngine("postgresql");
+    for (final String write : new String[] { "INSERT INTO c VALUES (1, $1)", "INSERT INTO c SELECT 2, $1",
+        "UPDATE c SET v = $1 FROM e WHERE e.id = c.id", "MERGE INTO c USING e ON c.id = e.id WHEN MATCHED THEN UPDATE SET v = $1",
+        "MERGE INTO c USING e ON c.id = e.id WHEN NOT MATCHED THEN INSERT VALUES (e.id, $1)" }) {
+      assertThat(engine.describeStatement(write).parameterTypes()).as(write).containsExactly(PgType.ENUM);
+      database.command("postgresql", write, "ok").close();
+    }
+    assertThat(column("SELECT v FROM c")).containsExactly(new EnumValue("mood", "ok", 1), new EnumValue("mood", "ok", 1));
   }
 
   @Test
