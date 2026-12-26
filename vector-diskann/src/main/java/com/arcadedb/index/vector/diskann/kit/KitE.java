@@ -57,7 +57,7 @@ import java.util.concurrent.locks.LockSupport;
 import java.util.stream.Stream;
 
 /**
- * The measuring program of kit e: one mode of one arm per process, {@code KitE MODE key=value ...}. Every result is one JSON line appended
+ * The measuring program of kits e and f: one mode of one arm per process, {@code KitE MODE key=value ...}. Every result is one JSON line appended
  * to {@code out}. {@code KitSummary} turns the lines into the tables. kit/run_ab_e.sh says which modes a group runs, in which order.
  */
 public final class KitE {
@@ -1039,7 +1039,7 @@ public final class KitE {
           for (int i = 0; i < 5; i++)
             index.findNeighborsFromVector(queries.row(number("q") + i), K, effort, allowed);
           final Latencies latencies = new Latencies();
-          final long scansBefore = sizes.preFilterSearches();
+          final long scansBefore = diskann() ? stat(index, "nativeGraphFiltersCompared") : sizes.preFilterSearches();
           final Usage start = Usage.now();
           final long until = start.nanos() + (long) (30 * real("seconds") * 1e9);
           int hits = 0;
@@ -1053,9 +1053,10 @@ public final class KitE {
           }
           final Usage used = Usage.now().since(start);
           final double recall = hits / (double) (K * asked);
-          final boolean scan = diskann() || sizes.preFilterSearches() - scansBefore >= asked;
+          final long scans = (diskann() ? stat(index, "nativeGraphFiltersCompared") : sizes.preFilterSearches()) - scansBefore;
+          final boolean scan = scans >= asked;
           emit(line("filter").put("percent", percent).put("allowed_rows", allowed.size()).put("effort", effort)
-              .put("way", scan ? "scores every allowed row" : "graph walk that skips the others").put("recall", recall).put("search", latencies.drain())
+              .put("way", !scan ? "graph walk that skips the others" : diskann() ? "compares the code of every allowed row" : "scores every allowed row").put("recall", recall).put("search", latencies.drain())
               .put("cpu_us_per_search", Math.round(used.cpuNanos() / 100.0 / asked) / 10.0));
           // or until a wider beam gives no more: the codes set the limit then
           if (scan || recall >= 0.995 || recall < before + 0.001 || effort * 2 > MAX_EFFORT)

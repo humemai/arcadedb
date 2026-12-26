@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# run_ab.sh LABEL: kit e, DiskANN3 beside JVector inside ArcadeDB. A label runs once and gives LABEL/summary.md (verdict on its last line),
+# run_ab.sh LABEL: kit f, DiskANN3 beside JVector inside ArcadeDB. A label runs once and gives LABEL/summary.md (verdict on its last line),
 # LABEL/results.jsonl, and one log per process.
 #
 # LABEL is SIZE-GROUP[-OPTION...]-rN, for example 100k-build-r1; `smoke` alone runs every group on 2,000 rows.
@@ -18,9 +18,10 @@
 #           noinline   without the arms that keep the vectors in the JVector graph file
 #           bNNN       a build beam of NNN for every arm (100 without it)
 #           native     JVector with its native library (arcadedb.vectorIndex.nativeVectorization)
+#           tN         a build with N threads (4 without it)
 #   rN      the repetition: the order of the arms turns with it
-# Builds of one size, beam, and repetition share store/: run them one after the other, and the groups that use them after them.
-# A group that finds no database of its size, beam, and repetition in store/ makes its own and deletes it.
+# Builds of one size, beam, number of threads, and repetition share store/: run them one after the other, and the groups that use them after them.
+# A group that finds no database of its size, beam, threads, and repetition in store/ makes its own and deletes it.
 #
 # Exit 0: the job ran to its end (an arm that failed is in the verdict), 2: usage, or a host that cannot run it.
 # May be set: JAVA (a JDK 25 bin folder), DATA (the folder of the vector files), WORK (on a disk), SCOPE_SLICE, HEAP, MEM, LIMIT (seconds per
@@ -42,6 +43,7 @@ for part in "${parts[@]:1}"; do
         [1248]bit) WIDTHS+=" ${part%bit}" ;;
         noinline) INLINE=false ;;
         native) NATIVE=true ;;
+        t[1248]) BUILD_THREADS="${part#t}" ;;
         b[1-9]*) BEAM="${part#b}"; [[ "$BEAM" =~ ^[0-9]+$ ]] || usage "$part is no beam" ;;
         build|buildw|search|write|insert|update|delete|churn|open|filter|all|clean) [ -z "$GROUP" ] || usage "two groups"; GROUP="$part" ;;
         *) usage "$part is unknown" ;;
@@ -73,11 +75,11 @@ esac
 HEAP="${HEAP:-$heap}"; MEM="${MEM:-$mem}"; LIMIT="${LIMIT:-$limit}"
 BASE="$DATA/wikipedia_base_prefix10M.bin"; [ "$SIZE" != smoke ] || BASE="$DATA/wikipedia_base_prefix1M.bin"
 QUERIES="$DATA/wikipedia_query.bin"
-STORE="$HERE/store/$N-b$BEAM-r$REP"
+STORE="$HERE/store/$N-b$BEAM-t$BUILD_THREADS-r$REP"
 O="$HERE/$OUT"; [ ! -e "$O" ] || { echo "$O exists: a label runs once" >&2; exit 2; }
 if [ "$GROUP" = clean ]; then
     mkdir -p "$O" || exit 2
-    { echo "# clean $OUT"; echo; for s in "$HERE/store/$N-b$BEAM-r$REP" $([ "$SIZE" != 10m ] || echo "$HERE/store/8000000-b$BEAM-r$REP"); do
+    { echo "# clean $OUT"; echo; for s in "$STORE" $([ "$SIZE" != 10m ] || echo "$HERE/store/8000000-b$BEAM-t$BUILD_THREADS-r$REP"); do
         if [ -d "$s" ]; then du -sh "$s" && rm -rf -- "$s" && echo "deleted"; else echo "$s is not there"; fi; done; echo; echo "VALID $OUT"; } > "$O/summary.md"
     tail -1 "$O/summary.md"; exit 0
 fi

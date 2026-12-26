@@ -168,7 +168,7 @@ final class KitSummary {
 
   private String compose() throws IOException {
     final List<String> groups = Arrays.asList(args.get("groups").split(","));
-    say("# DiskANN3 beside JVector inside ArcadeDB (kit e): " + args.get("label") + "\n");
+    say("# DiskANN3 beside JVector inside ArcadeDB (kit f): " + args.get("label") + "\n");
     say("A prototype. " + args.get("n") + " rows of 768 dimensions (wiki-cohere, cosine), one bucket. Groups: " + args.get("groups") + ".\n");
     say(Files.readString(Path.of(args.get("host"))));
     statuses();
@@ -436,7 +436,7 @@ final class KitSummary {
 
   private void filter() {
     say("\n## 9. Search with a filter\n");
-    say("**DiskANN3 has no filtered graph search in the prototype.** Given a list of allowed records it reads and scores each of them, so its answer is exact and its time grows with the list. JVector does the same up to 20% of the rows (`vectorIndex.prefilterMaxSelectivity`) and walks the graph above that, skipping the others. The recall is not equal where one scans and the other walks: the walk is measured from the effort of the plain searches upwards until its recall is within .005 of an exact answer. The passing rows are spread at random over the vectors.\n");
+    say("DiskANN3 compares the codes of the allowed rows in memory up to 40,000 of them and reads only the best of them, and above that walks the graph with a wider beam. JVector scores every allowed row up to 20% of the rows (`vectorIndex.prefilterMaxSelectivity`) and walks the graph above that, skipping the others. The recall is not equal where one scans and the other walks: the walk is measured from the effort of the plain searches upwards until its recall is within .005 of an exact answer. The passing rows are spread at random over the vectors.\n");
     table("rows that pass", "walk scored on", "arm", "how", "effort", "recall", "p50 us", "p99 us", "mean us", "CPU us per search", "searches");
     for (final int percent : new int[] { 1, 10, 50 })
       for (final String arm : arms) {
