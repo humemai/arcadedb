@@ -664,6 +664,14 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     }
   }
 
+  /** A take-back for a rollback to a savepoint only: a rollback of the transaction has no use for it. */
+  private record ToSavepoint(Runnable back) implements Runnable {
+    @Override
+    public void run() {
+      back.run();
+    }
+  }
+
   /**
    * One change of the schema that a transaction made: how to take it back, and what is left to do once it is final, {@code null} for
    * nothing.
@@ -740,7 +748,9 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     private Owed(final TransactionContext transaction, final Owed outer) {
       this.transaction = transaction;
       this.outer = outer;
-      transaction.addAfterCommitCallback(() -> committed = true);
+      // registered when the commit starts, as a rollback to a savepoint drops the after-commit callbacks registered since it
+      transaction.addBeforeCommitCallbackIfAbsent(OWED + ":committed",
+          () -> transaction.addAfterCommitCallback(() -> committed = true));
       transaction.addAfterCompletionCallbackIfAbsent(OWED, () -> {
         ended = true;
         // queued while the database is still locked, so that no statement of another session comes before it
@@ -766,15 +776,19 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     private void takeBackToSavepoint() {
       if (rollbackFrom < 0)
         return;
-      final List<Change> since = changes.subList(rollbackFrom, changes.size());
+      final int from = rollbackFrom;
       rollbackFrom = -1;
+      // a copy, as a take-back may note a change of its own
+      final List<Change> since = new ArrayList<>(changes.subList(from, changes.size()));
       for (final Change change : since)
         if (change.alters() && !since.contains(created.get(change.table())) && change.hasRowsOf(transaction))
           throw new TransactionException("the table " + change.table().getName() + " was changed after it, and holds rows that"
               + " the transaction wrote before");
       for (int i = since.size() - 1; i >= 0; i--) {
-        StatementGuard.unstopped(since.get(i).back());
-        since.remove(i);
+        // null for what stays beside rows that a nested level committed
+        if (since.get(i).back() != null)
+          StatementGuard.unstopped(since.get(i).back());
+        changes.remove(from + i);
       }
     }
 
@@ -840,7 +854,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     private Deque<Step> owedSteps() {
       final Deque<Step> left = new ArrayDeque<>();
       for (final Change change : changes) {
-        final Runnable work = committed ? change.finish() : change.back();
+        final Runnable work = committed ? change.finish() : change.back() instanceof ToSavepoint ? null : change.back();
         if (work != null)
           if (committed)
             left.addLast(new Step(change.table(), work));
@@ -1170,12 +1184,14 @@ public class PostgreSQLQueryEngine implements QueryEngine {
           || statement instanceof DropStatement dropped && dropped.kind() == DropStatement.Kind.SEQUENCE) {
         // a definition of the schema, which a rollback takes back (fork issue #477)
         final SequencePlan plan = new SequencePlan(database, catalog());
-        final PostgreSQLResultSet made = statement instanceof CreateSequenceStatement create ? plan.create(create)
-            : statement instanceof AlterSequenceStatement alter ? plan.alter(alter) : plan.drop((DropStatement) statement);
-        if (database.isTransactionActive() && !plan.takeBack().isEmpty())
-          // one by one, so that one that is done is not done again with the next
-          plan.takeBack().forEach(back -> takenBackBy(back));
-        return made;
+        try {
+          return statement instanceof CreateSequenceStatement create ? plan.create(create)
+              : statement instanceof AlterSequenceStatement alter ? plan.alter(alter) : plan.drop((DropStatement) statement);
+        } finally {
+          // also what a statement that failed partway did; one by one, so that one that is done is not done again with the next
+          if (database.isTransactionActive())
+            plan.takeBack().forEach(this::takenBackBy);
+        }
       }
       if (statement instanceof AlterOwnerStatement alter)
         return new AlterOwnerPlan(database, catalog(), alter).execute();
@@ -1207,7 +1223,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
             takenBackBy(plan::takeBack);
           else if (database.getTransaction().hasSavepoints())
             // the table may be older than the savepoint, and then stays without the index
-            owed().add(new Change(plan::takeBack, null, plan.changed(), true, false));
+            owed().add(new Change(new ToSavepoint(plan::takeBack), null, plan.changed(), true, false));
         }
         return made;
       }
@@ -1221,7 +1237,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
           // failed statement changed: it then happens after a rollback, and after a commit of the caller too
           if (plan.takeBackPending() && database.isTransactionActive())
             // as the change itself, not over rows that the transaction still has pending
-              owed().add(new Change(plan::takeBack, plan::takeBack, plan.table(), true, false));
+            owed().add(new Change(plan::takeBack, plan::takeBack, plan.table(), true, false));
           else if (plan.takeBackPending())
             complete(plan::takeBack);
           throw e;
@@ -1236,25 +1252,29 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       if (statement instanceof DropStatement drop && drop.kind() == DropStatement.Kind.VIEW) {
         // only definitions go, so a rollback can bring them back: DROP VIEW runs in a transaction block (fork issue #491)
         final DropPlan plan = new DropPlan(database, catalog(), drop, false, false);
-        final PostgreSQLResultSet dropped = plan.execute();
-        if (database.isTransactionActive() && !plan.droppedViews().isEmpty())
-          takenBackBy(() -> plan.droppedViews().forEach(view -> {
-            // not over one of that name that another session made since (fork issue #899)
-            if (Views.find(database, view.name()) == null)
-              Views.put(database, view);
-          }));
-        return dropped;
+        try {
+          return plan.execute();
+        } finally {
+          if (database.isTransactionActive() && !plan.droppedViews().isEmpty())
+            takenBackBy(() -> plan.droppedViews().forEach(view -> {
+              // not over one of that name that another session made since (fork issue #899)
+              if (Views.find(database, view.name()) == null)
+                Views.put(database, view);
+            }));
+        }
       }
       if (statement instanceof DropStatement drop && drop.kind() == DropStatement.Kind.TYPE) {
         // only definitions go, so a rollback can bring them back (fork issue #492)
         final DropPlan plan = new DropPlan(database, catalog(), drop, false, false);
-        final PostgreSQLResultSet dropped = plan.execute();
-        if (database.isTransactionActive() && !plan.droppedTypes().isEmpty())
-          takenBackBy(() -> plan.droppedTypes().forEach(type -> {
-            if (EnumTypes.find(database, type.name()) == null)
-              EnumTypes.put(database, type);
-          }));
-        return dropped;
+        try {
+          return plan.execute();
+        } finally {
+          if (database.isTransactionActive() && !plan.droppedTypes().isEmpty())
+            takenBackBy(() -> plan.droppedTypes().forEach(type -> {
+              if (EnumTypes.find(database, type.name()) == null)
+                EnumTypes.put(database, type);
+            }));
+        }
       }
       if (statement instanceof DropStatement drop) {
         final boolean active = database.isTransactionActive();
@@ -1307,12 +1327,14 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       }
       if (statement instanceof TruncateStatement truncate) {
         final TruncatePlan plan = new TruncatePlan(database, catalog(), truncate);
-        final PostgreSQLResultSet emptied = plan.execute();
-        // the counters are of no transaction: one that does not commit gives them their values back (fork issue #386)
-        // back, unless the rows are gone for good with a nested level (fork issue #864)
-        if (database.isTransactionActive())
-          plan.restoreCounters().forEach(back -> owed().add(new Change(back, null, null, false, true)));
-        return emptied;
+        try {
+          return plan.execute();
+        } finally {
+          // the counters are of no transaction: one that does not commit gives them their values back (fork issue #386)
+          // back, unless the rows are gone for good with a nested level (fork issue #864)
+          if (database.isTransactionActive())
+            plan.restoreCounters().forEach(back -> owed().add(new Change(back, null, null, false, true)));
+        }
       }
       if (statement instanceof MaintenanceStatement maintenance) {
         // as in PostgreSQL, which does not run VACUUM in a block, nor in a run of statements that changed something
@@ -1432,8 +1454,11 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         continue;
       }
       owed = new Owed(transaction, owed);
-      // no rollback to a savepoint takes it away: what it takes back are changes in it
-      transaction.setAttachmentOutsideStatements(OWED, owed);
+      if (transaction.hasSavepoints())
+        // no rollback to a savepoint takes it away: it takes back changes in it
+        transaction.setAttachmentOutsideStatements(OWED, owed);
+      else
+        transaction.setAttachment(OWED, owed);
       owed.block.schemaChanges++;
     }
     return owed;

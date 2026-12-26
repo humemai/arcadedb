@@ -240,6 +240,47 @@ class PostgreSQLSavepointStatementTest extends TestHelper {
     assertThat(column("SELECT v FROM kept ORDER BY v", "v")).containsExactly(2);
   }
 
+  /** The first schema change of the block is under the savepoint: the COMMIT has still to be known as one. */
+  @Test
+  void aSchemaChangeAfterRollbackToIsCommitted() {
+    schemaFixture();
+    run("BEGIN");
+    run("SAVEPOINT a");
+    run("CREATE TABLE gone (id int)");
+    run("ROLLBACK TO a");
+    run("ALTER TABLE t ADD COLUMN w int");
+    run("CREATE TABLE stays (id int)");
+    run("DROP TABLE kept");
+    run("COMMIT");
+    run("SELECT w FROM t");
+    run("SELECT id FROM stays");
+    assertThat(database.getSchema().existsType("kept")).isFalse();
+    assertThat(database.getSchema().existsType("gone")).isFalse();
+  }
+
+  /** The counters of a TRUNCATE that a nested level committed stay, and there is nothing to run for them. */
+  @Test
+  void rollbackToAfterATruncateOfANestedTransaction() {
+    schemaFixture();
+    run("BEGIN");
+    run("SAVEPOINT a");
+    database.transaction(() -> run("TRUNCATE kept RESTART IDENTITY"), false);
+    run("ROLLBACK TO a");
+    run("COMMIT");
+  }
+
+  /** The index made under a savepoint goes with ROLLBACK TO, and the table it was made before stays. */
+  @Test
+  void anIndexOfAnOlderTableOfTheBlockGoesWithRollbackTo() {
+    run("BEGIN");
+    run("CREATE TABLE made (id int)");
+    run("SAVEPOINT a");
+    run("CREATE UNIQUE INDEX made_id ON made (id)");
+    run("ROLLBACK TO a");
+    run("INSERT INTO made VALUES (1), (1)");
+    run("COMMIT");
+  }
+
   @Test
   void aSchemaChangeOfSqlIsRefused() {
     run("BEGIN");

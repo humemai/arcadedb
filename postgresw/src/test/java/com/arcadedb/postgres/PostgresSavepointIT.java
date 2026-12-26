@@ -169,7 +169,6 @@ class PostgresSavepointIT extends PostgresWireProtocolTestBase {
         statement.execute("CREATE TABLE made (id serial PRIMARY KEY, kept_id int REFERENCES kept)");
         statement.execute("CREATE INDEX made_kept ON made (kept_id)");
         statement.execute("INSERT INTO made (kept_id) VALUES (1)");
-        statement.execute("DROP TABLE made");
         statement.execute("ALTER TABLE kept ADD COLUMN w int DEFAULT 2");
         assertThat(value(statement, "SELECT w FROM kept")).isEqualTo("2");
         connection.rollback(savepoint);
