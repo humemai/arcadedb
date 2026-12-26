@@ -483,6 +483,12 @@ public final class AlterTablePlan {
       setCustomValue(from, NOT_NULL_COLUMNS_KEY, named.toString());
     }
 
+    // a view holds its query as text, which would name a table that is not there (fork issue #961)
+    for (final Views view : Views.all(database))
+      if (view.depends().contains(from))
+        throw refused("A rename of the table " + table.name() + ", which the view " + view.name() + " reads,", statement.position(),
+            "Drop the view, rename the table, and create the view again");
+
     // the engine renames no type that a foreign key refers to: the keys are taken off, and put back with the new name
     final Map<String, List<ForeignKey>> keys = new LinkedHashMap<>();
     for (final DocumentType each : database.getSchema().getTypes()) {
