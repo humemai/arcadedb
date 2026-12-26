@@ -121,12 +121,30 @@ public final class Sequences {
    *
    * @return the key of the counter
    */
-  public static String create(final Database database, final String table, final String column, final long maximum) {
+  public static String create(final Database database, final String table, final String column, final long maximum,
+      final long start) {
     makeType(database);
     final String key = UUID.randomUUID().toString().replace("-", "");
-    committed(database, () -> database.newDocument(TYPE_NAME).set(KEY, key).set(LAST, 0L).set(MAXIMUM, maximum)
-        .set("table_name", table).set("column_name", column).save());
+    committed(database, () -> {
+      final MutableDocument counter = database.newDocument(TYPE_NAME).set(KEY, key).set(LAST, start - 1).set(MAXIMUM, maximum)
+          .set("table_name", table).set("column_name", column);
+      // the counter of a column that starts at 1 holds no start
+      if (start != 1)
+        counter.set("start", start);
+      counter.save();
+    });
     return key;
+  }
+
+  private static long startOf(final Document counter) {
+    final Long start = counter.getLong("start");
+    return start == null ? 1 : start;
+  }
+
+  /** The first value of the counter that the default of a column reads, 1 when it reads none. */
+  public static long columnStart(final Database database, final Object definition) {
+    final String key = keyOf(definition);
+    return key == null ? 1 : startOf(counter(database, key));
   }
 
   /** The keys of the counters that belong to the columns of the type, which go with it. */
@@ -266,7 +284,7 @@ public final class Sequences {
       before[4] = counter.getString(SET_BY);
       counter.set(RESTARTED, stamp);
       if (counter.getString(NAME) == null) {
-        final long next = from == null ? 1 : from;
+        final long next = from != null ? from : startOf(counter);
         final long maximum = counter.getLong(MAXIMUM);
         if (next < 1)
           throw new PostgreSQLEvaluationException("22023", "RESTART value (" + next + ") cannot be less than MINVALUE (1)");

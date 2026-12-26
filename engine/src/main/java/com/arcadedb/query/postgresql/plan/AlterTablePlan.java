@@ -428,7 +428,8 @@ public final class AlterTablePlan {
         throw PostgreSQLEvaluationException.duplicateRelation(holderOf(database, sequence), sequence);
     }
     final Supplier<Property> made = () -> database.getSchema().getType(typeName).getPropertyIfExists(name);
-    final String counter = Sequences.create(database, table, name, CreateTablePlan.COUNTED_TYPES.get(column.mapped.type()));
+    final String counter = Sequences.create(database, table, name, CreateTablePlan.COUNTED_TYPES.get(column.mapped.type()),
+        add.start() == null ? 1 : CreateTablePlan.startValue(add.start(), CreateTablePlan.COUNTED_TYPES.get(column.mapped.type())));
     undo.push(() -> Sequences.drop(database, List.of(counter)));
     made.get().setDefaultValue(Sequences.defaultDefinition(counter));
     undo.push(() -> made.get().setDefaultValue(null));
@@ -1036,7 +1037,7 @@ public final class AlterTablePlan {
       if (spec.counted != null) {
         // the counter of a serial or identity column, which the rows that exist take their values from
         final String counter = Sequences.create(database, table.name(), spec.name,
-            CreateTablePlan.COUNTED_TYPES.get(spec.mapped.type()));
+            CreateTablePlan.COUNTED_TYPES.get(spec.mapped.type()), spec.start);
         counters.put(spec.name, counter);
         undo.push(() -> Sequences.drop(database, List.of(counter)));
         property.setDefaultValue(Sequences.defaultDefinition(counter));

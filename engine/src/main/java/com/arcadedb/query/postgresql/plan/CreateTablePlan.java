@@ -170,6 +170,14 @@ public final class CreateTablePlan {
   }
 
   /** A column as it will be made. */
+  /** The {@code START} of an identity column, which has to fit its type. */
+  static long startValue(final long start, final long maximum) {
+    if (start > maximum)
+      throw new PostgreSQLEvaluationException("22023",
+          "START value (" + start + ") cannot be greater than MAXVALUE (" + maximum + ")");
+    return start;
+  }
+
   static final class Spec {
     final String           name;
     final SourcePosition   position;
@@ -187,6 +195,8 @@ public final class CreateTablePlan {
     String                 defaultText;
     /** {@code serial} or identity, {@code null} for any other column */
     Counted                counted;
+    /** the first value of the counter of an identity column */
+    long                   start = 1;
     /** the name of the sequence of an identity column, set when the table is described */
     String                 identitySequence;
     /** the key of the sequence that {@code SET DEFAULT nextval(...)} names, {@code null} for any other default */
@@ -633,6 +643,8 @@ public final class CreateTablePlan {
           throw conflictingNull(table, name);
         spec.notNull = true;
         spec.counted = constraint.kind() == CreateTableStatement.Kind.IDENTITY_ALWAYS ? Counted.ALWAYS : Counted.BY_DEFAULT;
+        if (constraint.value() instanceof Expression.IntegerLiteral start)
+          spec.start = startValue(start.value().longValueExact(), COUNTED_TYPES.get(spec.mapped.type()));
       }
       case DEFAULT -> {
         if (spec.counted == Counted.ALWAYS || spec.counted == Counted.BY_DEFAULT)
@@ -1335,7 +1347,7 @@ public final class CreateTablePlan {
         if (!endTables.containsKey(spec.name)) {
           final Property property = createProperty(type, spec);
           if (spec.counted != null) {
-            final String counter = Sequences.create(database, table, spec.name, COUNTED_TYPES.get(spec.mapped.type()));
+            final String counter = Sequences.create(database, table, spec.name, COUNTED_TYPES.get(spec.mapped.type()), spec.start);
             counters.add(counter);
             property.setDefaultValue(Sequences.defaultDefinition(counter));
           }

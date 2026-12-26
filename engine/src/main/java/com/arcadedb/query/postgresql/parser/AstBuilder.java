@@ -485,9 +485,9 @@ final class AstBuilder {
           throw new PostgreSQLEvaluationException("42601", "conflicting or redundant options");
         sequence = qualifiedName(named.sequenceName, named.sequenceName.getStart());
       }
-    requireDefaultOptions(context.identityOptions);
+    final Long start = identityStart(context.identityOptions);
     return new AlterTableStatement.AddIdentity(name(context.column), context.generatedWhen() instanceof GeneratedAlwaysContext,
-        sequence);
+        sequence, start);
   }
 
   // ------------------------------------------------------------------------------------------------ CREATE VIEW
@@ -734,10 +734,11 @@ final class AstBuilder {
           throw new PostgreSQLFeatureNotSupportedException("SEQUENCE NAME in a column definition is not supported by the"
               + " postgresql language (" + position(written.getStart()) + ")",
               "Leave it out, or add the identity with ALTER TABLE ... ALTER COLUMN ... ADD GENERATED, which takes it");
-      requireDefaultOptions(identity.identityOptions);
+      final Long start = identityStart(identity.identityOptions);
       return new CreateTableStatement.Constraint(position,
           identity.generatedWhen() instanceof GeneratedAlwaysContext ? CreateTableStatement.Kind.IDENTITY_ALWAYS
-              : CreateTableStatement.Kind.IDENTITY_BY_DEFAULT, name, List.of(), null, null);
+              : CreateTableStatement.Kind.IDENTITY_BY_DEFAULT, name, List.of(),
+          start == null ? null : new Expression.IntegerLiteral(position, BigInteger.valueOf(start)), null);
     }
     if (element instanceof CheckColumnConstraintContext check)
       return check(position, name, check.aExpr());
@@ -756,10 +757,10 @@ final class AstBuilder {
   }
 
   /**
-   * An identity column counts from 1 in steps of 1 and does not start over (fork issue #221): an option of its sequence is taken
+   * An identity column counts from 1 in steps of 1 and does not start over (fork issue #221): an option of its sequence other than {@code START} (fork issue #954) is taken
    * when it says that, and refused otherwise. {@code SEQUENCE NAME} is read by the caller.
    */
-  private static void requireDefaultOptions(final List<IdentityOptionContext> written) {
+  private static Long identityStart(final List<IdentityOptionContext> written) {
     final List<SequenceOptionContext> options = new ArrayList<>();
     for (final IdentityOptionContext each : written) {
       if (!(each instanceof IdentitySequenceOptionContext identity))
@@ -767,16 +768,20 @@ final class AstBuilder {
       final SequenceOptionContext option = identity.sequenceOption();
       // the options of CREATE SEQUENCE are the same, but for what it refuses on its own
       final SequenceOptions o = option instanceof SeqOtherOptionContext ? null : sequenceOptions(List.of(option));
-      if (o == null || o.type() != null || o.start() != null && o.start() != 1 || o.increment() != null && o.increment() != 1
+      if (o == null || o.type() != null || o.increment() != null && o.increment() != 1
           || o.minimum() != null && o.minimum() != 1 || o.maximum() != null || o.cache() != null && o.cache() != 1
           || Boolean.TRUE.equals(o.cycle()) || o.restart())
         throw new PostgreSQLFeatureNotSupportedException("An identity option other than the defaults is not supported by the"
             + " postgresql language (" + position(option.getStart()) + ")",
-            "Leave the option out, or write START WITH 1: the values start at 1 and increase by 1, and setval chooses the next one");
+            "Leave the option out: the values increase by 1 from START WITH, which is 1 unless written");
       options.add(option);
     }
     // an option written twice
-    sequenceOptions(options);
+    final Long start = sequenceOptions(options).start();
+    // the minimum of an identity column is 1
+    if (start != null && start < 1)
+      throw new PostgreSQLEvaluationException("22023", "START value (" + start + ") cannot be less than MINVALUE (1)");
+    return start;
   }
 
   private CreateTableStatement.Constraint tableConstraint(final TableConstraintContext context) {

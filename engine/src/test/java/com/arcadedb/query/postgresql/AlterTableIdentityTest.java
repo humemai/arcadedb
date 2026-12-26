@@ -138,7 +138,7 @@ class AlterTableIdentityTest extends TestHelper {
     check("ALTER TABLE e ALTER j" + add + " (SEQUENCE NAME q SEQUENCE NAME r)", "42601");
     check("ALTER TABLE e ALTER j" + add + " (START 1 START 1)", "42601");
     // what a counter of a column does not hold
-    for (final String option : List.of("START WITH 5", "INCREMENT BY 2", "MINVALUE 0", "MAXVALUE 10", "CACHE 20", "CYCLE",
+    for (final String option : List.of("INCREMENT BY 2", "MINVALUE 0", "MAXVALUE 10", "CACHE 20", "CYCLE",
         "AS bigint", "RESTART", "OWNED BY NONE", "LOGGED")) {
       check("ALTER TABLE e ALTER j" + add + " (" + option + ")", "0A000");
       check("CREATE TABLE f (j int" + add.replace(" ADD", "") + " (" + option + "))", "0A000");
