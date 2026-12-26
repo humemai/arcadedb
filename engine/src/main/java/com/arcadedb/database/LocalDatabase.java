@@ -5718,6 +5718,10 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         // before the open returns, so no write comes in without their UNIQUE check. Outside any schema frame, and never failing the open
         schema.rebuildPendingIndexesAfterOpen();
 
+        // after the WAL replay: a graph is brought up to date from the pages
+        if (configuration.getValueAsBoolean(GlobalConfiguration.VECTOR_INDEX_NATIVE_GRAPH_LOAD_AT_OPEN))
+          schema.loadSavedVectorGraphs();
+
         openedOn = lastUsedOn = lastUpdatedOn = System.currentTimeMillis();
 
         Profiler.INSTANCE.registerDatabase(this);

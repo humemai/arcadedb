@@ -1941,6 +1941,13 @@ public enum GlobalConfiguration {
       Set to 0 to retry as soon as the next trigger fires.""",
       Integer.class, 30_000),
 
+  VECTOR_INDEX_NATIVE_GRAPH_LOAD_AT_OPEN("arcadedb.vectorIndex.nativeGraphLoadAtOpen", SCOPE.DATABASE,
+      """
+      Whether opening a database starts loading, in the background, the saved native graphs of its vector indexes (those with a \
+      graphImplementation other than jvector). A search that arrives meanwhile waits for the load. Off: a graph is loaded on \
+      first use.""",
+      Boolean.class, false),
+
   VECTOR_INDEX_WARM_UP_AFTER_SCHEMA_RELOAD_DELAY_MS("arcadedb.vectorIndex.warmUpAfterSchemaReloadDelayMs", SCOPE.DATABASE,
       """
       A schema reload (on an HA replica, every schema entry the incremental refresh declines) replaces every index with \

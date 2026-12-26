@@ -1225,6 +1225,15 @@ public class LocalSchema implements Schema {
     return names;
   }
 
+  /** Loads the saved native vector graphs in the background: at an open, when the database asks for it. */
+  public void loadSavedVectorGraphs() {
+    final Set<String> names = new HashSet<>();
+    for (final IndexInternal index : indexMap.values())
+      if (index instanceof LSMVectorIndex vector && vector.hasSavedNativeGraph())
+        names.add(index.getName());
+    requestWarmUpOf(names, 0);
+  }
+
   /** Schedules the warm-up of whatever {@link #indexMap} now serves under {@code names}. */
   private void requestWarmUpOf(final Set<String> names, final long delayMs) {
     if (delayMs < 0)

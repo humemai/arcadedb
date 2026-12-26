@@ -61,6 +61,7 @@ import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.stream.IntStream;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -1183,6 +1184,69 @@ class DiskAnnIndexTest {
         assertHolds(db, expected, touched);
         assertThat(stat(db, "nativeGraphLoads")).isEqualTo(1);
         assertThat(stat(db, "nativeGraphBuilds")).isZero();
+      }
+    }
+  }
+
+  private static void awaitWarmUp(final Database db) {
+    assertThat(((DatabaseInternal) db).getSchema().getEmbedded().awaitIndexWarmUp(60_000)).isTrue();
+  }
+
+  @Test
+  void aSavedGraphIsLoadedAtOpenWhenTheSettingAsks() throws Exception {
+    final float[][] data = vectors(ROWS, 1);
+    final List<RID> rids = new ArrayList<>();
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString())) {
+      create(factory, data, rids, NATIVE).close();
+      try (final Database db = factory.open()) {
+        awaitWarmUp(db);
+        assertThat(stat(db, "nativeGraphLoads")).as("off: on first use").isZero();
+      }
+      GlobalConfiguration.VECTOR_INDEX_NATIVE_GRAPH_LOAD_AT_OPEN.setValue(true);
+      try {
+        try (final Database db = factory.open()) {
+          awaitWarmUp(db);
+          assertThat(stat(db, "nativeGraphLoads")).isEqualTo(1);
+          assertThat(search(db, data[7])).first().isEqualTo(rids.get(7));
+          assertThat(stat(db, "nativeGraphLoads")).isEqualTo(1);
+        }
+
+        // a search waits for the load that runs
+        FaultyProvider.loadHeld = new CountDownLatch(1);
+        CountDownLatch hold = FaultyProvider.holdLoad = new CountDownLatch(1);
+        try (final Database db = factory.open()) {
+          assertThat(FaultyProvider.loadHeld.await(1, TimeUnit.MINUTES)).isTrue();
+          final CompletableFuture<List<RID>> answer = CompletableFuture.supplyAsync(() -> search(db, data[7]));
+          assertThatThrownBy(() -> answer.get(300, TimeUnit.MILLISECONDS)).isInstanceOf(java.util.concurrent.TimeoutException.class);
+          FaultyProvider.holdLoad = null;
+          hold.countDown();
+          assertThat(answer.get(1, TimeUnit.MINUTES)).first().isEqualTo(rids.get(7));
+          assertThat(stat(db, "nativeGraphLoads")).isEqualTo(1);
+          assertThat(stat(db, "nativeGraphBuilds")).isZero();
+        }
+
+        // a close while the load runs
+        FaultyProvider.loadHeld = new CountDownLatch(1);
+        hold = FaultyProvider.holdLoad = new CountDownLatch(1);
+        final Database closing = factory.open();
+        assertThat(FaultyProvider.loadHeld.await(1, TimeUnit.MINUTES)).isTrue();
+        closing.close();
+        FaultyProvider.holdLoad = null;
+        // and at whatever point of the load a close comes
+        for (int i = 0; i < 20; i++) {
+          final Database db = factory.open();
+          Thread.sleep(i % 5);
+          db.close();
+        }
+        try (final Database db = factory.open()) {
+          awaitWarmUp(db);
+          assertHolds(db, expected(rids, data), rids.subList(0, 20));
+          assertThat(stat(db, "nativeGraphLoads")).isEqualTo(1);
+          assertThat(stat(db, "nativeGraphBuilds")).isZero();
+        }
+      } finally {
+        FaultyProvider.holdLoad = null;
+        GlobalConfiguration.VECTOR_INDEX_NATIVE_GRAPH_LOAD_AT_OPEN.reset();
       }
     }
   }

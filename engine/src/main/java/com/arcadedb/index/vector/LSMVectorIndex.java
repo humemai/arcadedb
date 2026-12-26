@@ -1467,6 +1467,12 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     return nativeGraph;
   }
 
+  /** Whether there is a saved native graph for the first search, or an open, to load. */
+  public boolean hasSavedNativeGraph() {
+    final NativeGraphPath graph = nativeGraph;
+    return graph != null && graph.isSaved();
+  }
+
   int getDataPages() {
     return mutable.getTotalPages();
   }

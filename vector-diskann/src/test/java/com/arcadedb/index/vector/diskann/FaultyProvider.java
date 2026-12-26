@@ -27,6 +27,9 @@ public final class FaultyProvider implements NativeVectorGraph.Provider {
   /** While set, a save beside the commits counts {@link #saveHeld} down and waits for it before it writes. */
   static volatile CountDownLatch holdSave;
   static volatile CountDownLatch saveHeld;
+  /** The same for a load of a saved graph. */
+  static volatile CountDownLatch holdLoad;
+  static volatile CountDownLatch loadHeld;
 
   private final DiskAnnProvider real = new DiskAnnProvider();
 
@@ -43,6 +46,16 @@ public final class FaultyProvider implements NativeVectorGraph.Provider {
 
   @Override
   public NativeVectorGraph.Saved load(final Path file, final boolean cosine, final int dimensions, final String tag) {
+    final CountDownLatch hold = holdLoad;
+    if (hold != null)
+      try {
+        loadHeld.countDown();
+        if (!hold.await(60, TimeUnit.SECONDS))
+          throw new IllegalStateException("the load was never let go");
+      } catch (final InterruptedException e) {
+        Thread.currentThread().interrupt();
+        throw new IllegalStateException(e);
+      }
     final NativeVectorGraph.Saved saved = real.load(file, cosine, dimensions, tag);
     return new NativeVectorGraph.Saved(faulty(saved.graph()), saved.payload());
   }

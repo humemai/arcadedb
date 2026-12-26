@@ -192,6 +192,10 @@ final class NativeGraphPath {
     return graph != null;
   }
 
+  boolean isSaved() {
+    return Files.exists(snapshotFile());
+  }
+
   // ---------------------------------------------------------------- what the codes can be trained on
 
   /** Whether writes still have to show their vectors while there is no graph. */
@@ -504,8 +508,8 @@ final class NativeGraphPath {
       final int[] ids = index.vectorIndex().getAllVectorIds().toArray();
       if (mayLoad && load(ids, start, guard))
         return;
-      // a file that could not be used was not counted on above
-      if (!enoughToTrain(guard))
+      // a file that could not be used was not counted on above; a load that a close cut short is not made up for by a build
+      if (closed || !enoughToTrain(guard))
         return;
       try {
         final Made made = make(ids, guard);
@@ -1019,7 +1023,8 @@ final class NativeGraphPath {
       noRoom(e);
       return true;
     } catch (final RuntimeException e) {
-      if (WorkGuard.isAbort(e))
+      // interrupted by a close: nothing is wrong with the file
+      if (WorkGuard.isAbort(e) || Thread.currentThread().isInterrupted())
         throw e;
       LogManager.instance().log(this, Level.WARNING, "The saved graph '%s' cannot be used (%s): building from the pages", file,
           e.toString());
