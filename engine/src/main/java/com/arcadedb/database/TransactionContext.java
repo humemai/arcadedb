@@ -7169,7 +7169,8 @@ public class TransactionContext implements Transaction {
    * @throws com.arcadedb.exception.ForeignKeyException when a key that is immediate now does not hold
    */
   public void setConstraintMode(final Collection<String> names, final boolean deferred) {
-    final ConstraintMark mark = markConstraints();
+    final Boolean allBefore = allConstraintsDeferred;
+    final Map<String, Boolean> modesBefore = constraintModes == null ? null : new HashMap<>(constraintModes);
     if (names == null) {
       allConstraintsDeferred = deferred;
       constraintModes = null;
@@ -7184,8 +7185,10 @@ public class TransactionContext implements Transaction {
       try {
         checks.checkPostponed(this::isDeferred);
       } catch (final RuntimeException e) {
-        // a SET CONSTRAINTS that is refused changes nothing
-        restoreConstraints(mark);
+        // a SET CONSTRAINTS that is refused leaves the modes as they were. What it checked waits for the next check, with what its
+        // referential actions wrote: only the statement that runs it can take both back
+        allConstraintsDeferred = allBefore;
+        constraintModes = modesBefore;
         throw e;
       }
   }

@@ -1338,6 +1338,8 @@ public class TransactionIndexContext {
   /** The statement is over, taken back or not: its journal is dropped, and with it the references to the lanes it held. */
   public void endStatementJournal() {
     statementJournal = false;
+    if (foreignKeyChecks != null)
+      foreignKeyChecks.endMarks();
     if (recordUndoSize > 0)
       for (int i = 0; i < recordUndoSize; i++)
         recordUndo[i].clear();

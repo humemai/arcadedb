@@ -105,6 +105,8 @@ final class ForeignKeyChecks {
   // the changes of what is left, the first one of each note since the last mark: a mark is all that is gone back to
   private final List<Step>              steps  = new ArrayList<>();
   private       int                     marked;
+  // whether there can be a mark to go back to; a first note can be made after the mark, which holds nothing then
+  private       boolean                 keepsSteps = true;
 
   ForeignKeyChecks(final DatabaseInternal database, final TransactionIndexContext changes) {
     this.database = database;
@@ -139,6 +141,7 @@ final class ForeignKeyChecks {
 
   /** The checks that wait now, or null for none: a statement that is taken back leaves no other (fork issue #958). */
   Mark mark() {
+    keepsSteps = true;
     marked = steps.size();
     return postponed.isEmpty() && pending.isEmpty() && steps.isEmpty() ? null
         : new Mark(postponed, postponed.size(), pending, pending.size(), steps.size());
@@ -146,10 +149,19 @@ final class ForeignKeyChecks {
 
   /** To be called before what is left changes. */
   private void step(final Left left) {
-    if (left.lastStep >= marked)
+    if (!keepsSteps || left.lastStep >= marked)
       return;
     left.lastStep = steps.size();
     steps.add(new Step(left, List.copyOf(left.records), left.times));
+  }
+
+  /** No mark is gone back to any more: a transaction of many statements does not keep the steps of each. */
+  void endMarks() {
+    keepsSteps = false;
+    for (final Step step : steps)
+      step.left().lastStep = -1;
+    steps.clear();
+    marked = 0;
   }
 
   void restore(final Mark mark) {

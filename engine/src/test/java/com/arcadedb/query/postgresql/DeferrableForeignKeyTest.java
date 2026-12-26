@@ -177,6 +177,30 @@ class DeferrableForeignKeyTest extends TestHelper {
     assertThat(refused("SET CONSTRAINTS nosuch.cfk DEFERRED")).startsWith("3F000 schema \"nosuch\" does not exist");
   }
 
+  /** Outside a statement there is nothing that takes back what a refused check did, so all of it is checked again. */
+  @Test
+  void aModeThatIsRefusedInTheJavaApiLosesNoCheck() {
+    schema();
+    run("INSERT INTO p VALUES (1)", "CREATE TABLE e (id int PRIMARY KEY REFERENCES p ON DELETE CASCADE DEFERRABLE)",
+        "CREATE TABLE f (id int PRIMARY KEY REFERENCES e)", "INSERT INTO e VALUES (1)");
+    final TransactionContext transaction = ((DatabaseInternal) database).getTransaction();
+    for (final boolean right : new boolean[] { false, true }) {
+      database.begin();
+      transaction.setConstraintMode(null, true);
+      run("INSERT INTO c VALUES (1, 9, NULL)", "DELETE FROM p WHERE id = 1");
+      assertThat(failure(() -> transaction.setConstraintMode(null, false))).startsWith("23503 ").contains("\"cfk\"");
+      if (right) {
+        // the key is deferred still
+        run("INSERT INTO p VALUES (9)");
+        database.commit();
+      } else
+        assertThat(failure(database::commit)).startsWith("23503 ").contains("\"cfk\"");
+    }
+    assertThat(rows("SELECT id FROM p")).containsExactly("[9]");
+    assertThat(rows("SELECT id FROM e")).isEmpty();
+    assertThat(rows("SELECT a FROM c")).containsExactly("[9]");
+  }
+
   @Test
   void theDeclarationIsKeptAndShown() {
     schema();
