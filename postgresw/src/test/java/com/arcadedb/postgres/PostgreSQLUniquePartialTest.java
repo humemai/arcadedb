@@ -22,9 +22,11 @@ import org.junit.jupiter.api.Test;
 import org.testcontainers.containers.GenericContainer;
 
 import java.sql.Connection;
+import java.sql.SQLException;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** A unique index with a {@code WHERE} holds over the rows the condition is true of, as in PostgreSQL 18 (fork issue #978). */
 class PostgreSQLUniquePartialTest extends PostgreSQLSideBySideTestBase {
@@ -92,6 +94,103 @@ class PostgreSQLUniquePartialTest extends PostgreSQLSideBySideTestBase {
         sameValues(postgres, arcade, "SELECT indexname FROM pg_indexes WHERE tablename = 'u' ORDER BY indexname");
         sameValues(postgres, arcade, "SELECT id FROM u WHERE email = 'a' AND gone IS NULL ORDER BY id");
         assertThat(failures).as(String.join("\n", failures)).isEmpty();
+      }
+    }
+  }
+
+  /** The index with what came beside it: stored generated columns, savepoints, and deferred foreign keys. */
+  @Test
+  void besideGeneratedColumnsSavepointsAndDeferredKeys() throws Exception {
+    try (final GenericContainer<?> container = startPostgres()) {
+      try (final Connection postgres = postgres(container, ""); final Connection arcade = arcade("")) {
+        // the condition reads a generated column, which an UPDATE of the column it is computed from moves
+        both(postgres, arcade, "CREATE TABLE g (id int PRIMARY KEY, code text, price int,"
+            + " sold boolean GENERATED ALWAYS AS (price > 0) STORED)");
+        both(postgres, arcade, "CREATE UNIQUE INDEX g_code ON g (code) WHERE sold");
+        both(postgres, arcade, "INSERT INTO g VALUES (1, 'a', 1), (2, 'a', 0)");
+        sameError(postgres, arcade, "UPDATE g SET price = 5 WHERE id = 2", "23505");
+        sameError(postgres, arcade, "INSERT INTO g VALUES (3, 'a', 2)", "23505");
+        both(postgres, arcade, "UPDATE g SET price = 0 WHERE id = 1");
+        both(postgres, arcade, "UPDATE g SET price = 5 WHERE id = 2");
+        sameError(postgres, arcade, "UPDATE g SET price = 7 WHERE id = 1", "23505");
+        both(postgres, arcade, "INSERT INTO g VALUES (3, 'a', 3) ON CONFLICT (code) WHERE sold DO UPDATE SET price = 0");
+        both(postgres, arcade, "INSERT INTO g VALUES (3, 'a', 3)");
+        sameValues(postgres, arcade, "SELECT id, price, sold FROM g ORDER BY id");
+
+        // rows that moved in and out of the key go back with the savepoint
+        both(postgres, arcade, "CREATE TABLE s (id int PRIMARY KEY, code text, gone int)");
+        both(postgres, arcade, "CREATE UNIQUE INDEX s_code ON s (code) WHERE gone IS NULL");
+        both(postgres, arcade, "INSERT INTO s VALUES (1, 'a', NULL), (2, 'b', 1)");
+        block(postgres, arcade, true);
+        both(postgres, arcade, "INSERT INTO s VALUES (3, 'c', NULL)");
+        both(postgres, arcade, "SAVEPOINT one");
+        both(postgres, arcade, "UPDATE s SET gone = 1 WHERE id = 1");
+        both(postgres, arcade, "UPDATE s SET code = 'a', gone = NULL WHERE id = 2");
+        both(postgres, arcade, "DELETE FROM s WHERE id = 3");
+        both(postgres, arcade, "INSERT INTO s VALUES (4, 'c', NULL)");
+        both(postgres, arcade, "ROLLBACK TO SAVEPOINT one");
+        sameError(postgres, arcade, "INSERT INTO s VALUES (5, 'a', NULL)", "23505");
+        both(postgres, arcade, "ROLLBACK TO SAVEPOINT one");
+        sameError(postgres, arcade, "INSERT INTO s VALUES (5, 'c', NULL)", "23505");
+        both(postgres, arcade, "ROLLBACK TO SAVEPOINT one");
+        both(postgres, arcade, "INSERT INTO s VALUES (5, 'b', NULL)");
+        block(postgres, arcade, false);
+        sameError(postgres, arcade, "INSERT INTO s VALUES (6, 'a', NULL)", "23505");
+        sameError(postgres, arcade, "INSERT INTO s VALUES (6, 'b', NULL)", "23505");
+        sameError(postgres, arcade, "INSERT INTO s VALUES (6, 'c', NULL)", "23505");
+        sameValues(postgres, arcade, "SELECT id, code, gone FROM s ORDER BY id");
+        assertThat(failures).as(String.join("\n", failures)).isEmpty();
+
+        // a table that was there before the block takes no index inside it, after a savepoint either; PostgreSQL does
+        arcade.setAutoCommit(false);
+        run(arcade, "SAVEPOINT one");
+        assertThatThrownBy(() -> run(arcade, "CREATE UNIQUE INDEX s_other ON s (id) WHERE gone IS NULL"))
+            .isInstanceOfSatisfying(SQLException.class, e -> assertThat(e.getSQLState()).isEqualTo("0A000"));
+        run(arcade, "ROLLBACK TO SAVEPOINT one");
+        arcade.commit();
+        arcade.setAutoCommit(true);
+        // the index of a table of the same block goes back with a savepoint taken before it
+        block(postgres, arcade, true);
+        both(postgres, arcade, "CREATE TABLE n (code text, gone int)");
+        both(postgres, arcade, "SAVEPOINT one");
+        both(postgres, arcade, "CREATE UNIQUE INDEX n_code ON n (code) WHERE gone IS NULL");
+        both(postgres, arcade, "ROLLBACK TO SAVEPOINT one");
+        both(postgres, arcade, "INSERT INTO n VALUES ('a', NULL), ('a', NULL)");
+        block(postgres, arcade, false);
+        sameValues(postgres, arcade, "SELECT indexname FROM pg_indexes WHERE tablename = 'n'");
+        sameValues(postgres, arcade, "SELECT count(*) FROM n");
+        assertThat(failures).as(String.join("\n", failures)).isEmpty();
+
+        // ON CONFLICT of the partial key in a block that checks a foreign key at its end
+        both(postgres, arcade, "CREATE TABLE p (id int PRIMARY KEY)");
+        both(postgres, arcade, "CREATE TABLE c (id int PRIMARY KEY, code text, gone int,"
+            + " p int REFERENCES p DEFERRABLE INITIALLY DEFERRED)");
+        both(postgres, arcade, "CREATE UNIQUE INDEX c_code ON c (code) WHERE gone IS NULL");
+        block(postgres, arcade, true);
+        both(postgres, arcade, "INSERT INTO c VALUES (1, 'a', NULL, 9)");
+        both(postgres, arcade, "INSERT INTO c VALUES (2, 'a', NULL, 8) ON CONFLICT (code) WHERE gone IS NULL DO NOTHING");
+        both(postgres, arcade, "INSERT INTO c VALUES (3, 'a', NULL, 7) ON CONFLICT (code) WHERE gone IS NULL DO UPDATE SET p = 6");
+        both(postgres, arcade, "INSERT INTO p VALUES (6)");
+        block(postgres, arcade, false);
+        sameValues(postgres, arcade, "SELECT id, code, p FROM c ORDER BY id");
+        block(postgres, arcade, true);
+        both(postgres, arcade, "INSERT INTO c VALUES (4, 'a', NULL, 6) ON CONFLICT (code) WHERE gone IS NULL DO UPDATE SET p = 5");
+        sameError(postgres, arcade, "COMMIT", "23503");
+        block(postgres, arcade, false);
+        sameValues(postgres, arcade, "SELECT id, code, p FROM c ORDER BY id");
+        assertThat(failures).as(String.join("\n", failures)).isEmpty();
+      }
+    }
+  }
+
+  /** Opens a transaction block on both, or commits it. */
+  private static void block(final Connection postgres, final Connection arcade, final boolean open) throws Exception {
+    for (final Connection connection : List.of(postgres, arcade)) {
+      if (open)
+        connection.setAutoCommit(false);
+      else {
+        connection.commit();
+        connection.setAutoCommit(true);
       }
     }
   }
