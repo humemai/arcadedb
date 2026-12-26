@@ -1142,7 +1142,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       if (readOnly && (statement instanceof TransactionStatement || writes(statement)))
         throw new PostgreSQLEvaluationException("25006", "cannot execute " + statementName(parsed)
             + " in a read-only query: run it with command (" + statement.position() + ")");
-      if ((writes(statement) || statement instanceof LockingSelectStatement) && database.isTransactionActive()
+      if ((writes(statement) || locksRows(statement)) && database.isTransactionActive()
           && Boolean.TRUE.equals(outermostTransaction().getAttachment(READ_ONLY)))
         throw new PostgreSQLEvaluationException("25006", "cannot execute " + statementName(parsed)
             + " in a read-only transaction (" + statement.position() + ")");
@@ -2115,6 +2115,9 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       case CommentStatement ignored -> "COMMENT";
       case TransactionStatement transaction -> transaction.kind().keywords();
       case LockingSelectStatement locking -> "SELECT " + locking.clauses().get(0).mode().clause();
+      // a locking clause below the top level, as in a WITH or a subquery, is named as PostgreSQL names it
+      case Statement nested when locksRows(nested) -> statementName(LockingSelectStatement.placesIn(nested).stream()
+          .filter(LockingSelectStatement.class::isInstance).map(LockingSelectStatement.class::cast).findFirst().orElseThrow());
       default -> throw new IllegalStateException("Not a write: " + statement);
     };
   }

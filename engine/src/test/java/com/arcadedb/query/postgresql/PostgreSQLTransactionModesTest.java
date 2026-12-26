@@ -78,6 +78,12 @@ class PostgreSQLTransactionModesTest extends TestHelper {
         "cannot execute SELECT FOR SHARE in a read-only transaction");
     command("ROLLBACK");
 
+    // a locking clause in a query of a WITH too
+    command("BEGIN READ ONLY");
+    assertThatThrownBy(() -> command("WITH w AS (SELECT id FROM t FOR UPDATE) SELECT id FROM w")).hasMessageContaining(
+        "cannot execute SELECT FOR UPDATE in a read-only transaction");
+    command("ROLLBACK");
+
     database.begin();
     command("BEGIN READ ONLY");
     assertState("CREATE TABLE u (id int)", "25006");
