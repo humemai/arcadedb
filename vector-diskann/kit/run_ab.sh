@@ -21,7 +21,7 @@ case "$OUT" in
     smoke) N=2000; heap=2g; base="$DATA/wikipedia_base_prefix1M.bin"; limit=1800 ;;
     100k) N=100000; heap=4g; base="$DATA/wikipedia_base_prefix10M.bin"; limit=14400 ;;
     1m) N=1000000; heap=16g; base="$DATA/wikipedia_base_prefix10M.bin"; limit=43200 ;;
-    10m) N=10000000; heap=32g; base="$DATA/wikipedia_base_prefix10M.bin"; limit=259200 ;;
+    10m) N=10000000; heap=31g; base="$DATA/wikipedia_base_prefix10M.bin"; limit=259200 ;;
     *) echo "OUT=smoke|100k|1m|10m bash run_ab.sh" >&2; exit 2 ;;
 esac
 N="${ROWS:-$N}"; HEAP="${HEAP:-$heap}"; BASE="${BASE:-$base}"; LIMIT="${LIMIT:-$limit}"
