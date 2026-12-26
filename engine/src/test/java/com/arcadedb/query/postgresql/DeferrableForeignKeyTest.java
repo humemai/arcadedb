@@ -19,6 +19,8 @@
 package com.arcadedb.query.postgresql;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.TransactionContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.ForeignKey;
@@ -263,6 +265,48 @@ class DeferrableForeignKeyTest extends TestHelper {
     // PostgreSQL refuses this while a check waits for the table: none does
     run("TRUNCATE TABLE c");
     database.commit();
+  }
+
+  /** The check remembers the last row that took the value, and that row is gone here: an earlier one still has the value (#975). */
+  @Test
+  void aStatementThatIsUndoneKeepsTheCheckOfAnEarlierRowOfTheSameValue() {
+    run("CREATE TABLE p (id integer PRIMARY KEY)",
+        "CREATE TABLE c (id integer PRIMARY KEY, a integer CONSTRAINT cfk REFERENCES p DEFERRABLE INITIALLY DEFERRED)", "INSERT INTO p VALUES (7)");
+    final String undone = "INSERT INTO c VALUES (2, 98), (2, 98)";
+
+    database.begin();
+    run("INSERT INTO c VALUES (1, 98)");
+    assertThat(refused(undone)).startsWith("23505");
+    // takes the place of the row that was taken back, with a value that is there
+    run("INSERT INTO c VALUES (3, 7)");
+    assertThat(failure(database::commit)).startsWith("23503").contains("Key (a)=(98)");
+    assertThat(rows("SELECT id FROM c")).isEmpty();
+
+    database.begin();
+    run("INSERT INTO c VALUES (1, 98)");
+    assertThat(refused(undone)).startsWith("23505");
+    run("INSERT INTO p VALUES (98)");
+    database.commit();
+    assertThat(rows("SELECT id FROM c")).containsExactly("[1]");
+
+    // no row has the value any more
+    database.begin();
+    run("INSERT INTO c VALUES (4, 97)");
+    assertThat(refused("INSERT INTO c VALUES (5, 97), (5, 97)")).startsWith("23505");
+    run("DELETE FROM c WHERE id = 4", "INSERT INTO c VALUES (6, 7)");
+    database.commit();
+    assertThat(rows("SELECT id FROM c ORDER BY id")).containsExactly("[1]", "[6]");
+
+    // the same with a savepoint that is taken back
+    database.begin();
+    final TransactionContext tx = ((DatabaseInternal) database).getTransaction();
+    run("INSERT INTO c VALUES (7, 96)");
+    tx.setSavepoint("s");
+    run("INSERT INTO c VALUES (8, 96)");
+    tx.rollbackToSavepoint("s");
+    run("INSERT INTO c VALUES (9, 7)");
+    assertThat(failure(database::commit)).startsWith("23503").contains("Key (a)=(96)");
+    assertThat(rows("SELECT id FROM c ORDER BY id")).containsExactly("[1]", "[6]");
   }
 
   @Test
