@@ -77,7 +77,7 @@ final class Assignments {
       if (from == PgType.UNKNOWN || from == PgType.ENUM && column.typeName().equals(fromTypeName))
         return;
       throw PostgreSQLEvaluationException.mismatch("column \"" + column.name() + "\" is of type " + column.typeName()
-          + " but expression is of type " + (from == PgType.ENUM ? fromTypeName : from.displayName()));
+          + " but expression is of type " + nameOf(from, fromTypeName));
     }
     if (to == PgType.ARRAY || to == PgType.VECTOR) {
       if (from == PgType.UNKNOWN || (from == to && to == PgType.VECTOR) || assignableArray(from, fromTypeName, column))
@@ -101,7 +101,15 @@ final class Assignments {
       return;
     throw PostgreSQLEvaluationException.mismatch(
         "column \"" + column.name() + "\" is of type " + to.displayName() + " but expression is of type "
-            + (from == PgType.ENUM ? fromTypeName : from.displayName()));
+            + nameOf(from, fromTypeName));
+  }
+
+  /** The type of a value as a message names it: an enum type by its own name, an array by the type of its elements. */
+  private static String nameOf(final PgType type, final String typeName) {
+    if (type == PgType.ENUM)
+      return typeName;
+    final PgType element = type == PgType.ARRAY ? ValueInput.elementType(typeName) : null;
+    return element == null ? type.displayName() : element.displayName() + "[]";
   }
 
   private static boolean assignableArray(final PgType from, final String fromTypeName, final Column column) {

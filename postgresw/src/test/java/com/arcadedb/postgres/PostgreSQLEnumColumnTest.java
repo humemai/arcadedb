@@ -168,7 +168,7 @@ class PostgreSQLEnumColumnTest extends PostgreSQLSideBySideTestBase {
             "INSERT INTO c SELECT 14, coalesce(v, 'ok'::mood) FROM e WHERE id = 3", "INSERT INTO c SELECT 15, t::mood FROM e WHERE id = 2",
             "INSERT INTO c SELECT 16, (SELECT v FROM e WHERE id = 1)", "INSERT INTO c WITH w AS (SELECT v FROM e WHERE id = 2) SELECT 17, v FROM w",
             "INSERT INTO c SELECT 18, v FROM (SELECT DISTINCT v FROM e WHERE v > 'sad') s",
-            "INSERT INTO e (id, t) SELECT 20, v FROM e WHERE id = 1",
+            "INSERT INTO e (id, t) SELECT 20, v FROM e WHERE id = 1", "INSERT INTO e (id, t) SELECT 21, relname FROM pg_class WHERE relname = 'e'",
             "INSERT INTO c SELECT id, v FROM e WHERE id < 4 ON CONFLICT (id) DO UPDATE SET v = greatest(excluded.v, 'ok'::mood)",
             "UPDATE c SET v = e.v FROM e WHERE e.id = c.id AND e.id = 2", "UPDATE c SET v = 'happy'::mood FROM e WHERE e.id + 3 = c.id AND e.id = 1",
             "MERGE INTO c USING (SELECT id + 17 AS id, v FROM e WHERE id < 4) s ON c.id = s.id WHEN MATCHED THEN UPDATE SET v = 'sad'::mood"

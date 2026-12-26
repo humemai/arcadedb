@@ -199,7 +199,10 @@ class EnumColumnTest extends TestHelper {
     command("INSERT INTO c SELECT id, v FROM e ON CONFLICT (id) DO UPDATE SET v = excluded.v");
     assertThat(column("SELECT v::text FROM c ORDER BY id")).containsExactly("happy", "sad", null);
     // the values that RETURNING gives keep their type: they compare in the order of it, and go into a column of it
-    assertThat(column("WITH w AS (UPDATE c SET id = id + 10 RETURNING id, v) SELECT id FROM w WHERE v > 'sad'")).containsExactly(11);
+    try (final ResultSet rows = database.command("postgresql",
+        "WITH w AS (UPDATE c SET id = id + 10 RETURNING id, v) SELECT id FROM w WHERE v > 'sad'")) {
+      assertThat(rows.stream().map(row -> row.<Object>getProperty("id")).toList()).containsExactly(11);
+    }
     command("WITH w AS (DELETE FROM c RETURNING id, v) INSERT INTO e SELECT id, v FROM w");
     assertThat(column("SELECT v::text FROM e WHERE id > 10 ORDER BY id")).containsExactly("happy", "sad", null);
   }
@@ -223,8 +226,8 @@ class EnumColumnTest extends TestHelper {
   @Test
   void aNameThatIsNoEnumTypeGoesIntoAText() {
     command("CREATE TABLE t (id int PRIMARY KEY, s text)");
-    command("INSERT INTO t SELECT 1, relname FROM pg_class WHERE relname = 't'");
-    command("INSERT INTO t SELECT 2, 'a'::name");
-    assertThat(column("SELECT s FROM t ORDER BY id")).containsExactly("t", "a");
+    command("INSERT INTO t SELECT 1, 'a'::name");
+    command("UPDATE t SET s = q.n FROM (SELECT 'b'::name AS n) q WHERE id = 1");
+    assertThat(column("SELECT s FROM t")).containsExactly("b");
   }
 }
