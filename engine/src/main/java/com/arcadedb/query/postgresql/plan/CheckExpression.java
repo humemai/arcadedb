@@ -45,11 +45,15 @@ import com.arcadedb.query.postgresql.eval.ExpressionCompiler;
 import com.arcadedb.query.postgresql.eval.Parameters;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
+import com.arcadedb.query.postgresql.grammar.PostgreSQLLexer;
 import com.arcadedb.query.postgresql.parser.StatementParser;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.GeneratedColumn;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.TypeModifier;
+
+import org.antlr.v4.runtime.CharStreams;
+import org.antlr.v4.runtime.Token;
 
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
@@ -93,8 +97,6 @@ public final class CheckExpression {
 
   private static final Pattern MOVING_DAY  = Pattern.compile("\\b(now|today|tomorrow|yesterday)\\b", Pattern.CASE_INSENSITIVE);
   private static final Pattern UNREAD_TIME = Pattern.compile("for type (date|timestamp|time)\\b(?! with time zone).*#word");
-  private static final Pattern MORE_OF_A_LITERAL = Pattern.compile(
-      "(?:[ \\t\\r\\f]*+\\n\\s*+'(?:[^']|'')*+')*+(?:\\s*+[Uu][Ee][Ss][Cc][Aa][Pp][Ee]\\s*+'.')?");
   private static final Set<String> SYSTEM_COLUMNS = Set.of("tableoid", "xmin", "cmin", "xmax", "cmax", "ctid");
 
   /**
@@ -256,7 +258,7 @@ public final class CheckExpression {
     for (final Expression.StringLiteral literal : words.values()) {
       // a position counts code points, and a string counts UTF-16 units
       final int start = select.offsetByCodePoints(0, literal.position().offset());
-      final int end = endOfLiteral(select, start);
+      final int end = endOfLiteral(select, literal.position().offset());
       final PgType type = typeReadFrom(select.substring(0, start), select.substring(end), literal.value(), declared, schema);
       if (type != null)
         changed.replace(start, end, "'" + valued(literal.value(), type).replace("'", "''") + "'");
@@ -274,24 +276,27 @@ public final class CheckExpression {
         || name.equals("character") || name.equals("char");
   }
 
-  /** The index after the string constant that starts at {@code start}: {@code '...'}, {@code E'...'}, or {@code $tag$...$tag$}. */
-  private static int endOfLiteral(final String text, final int start) {
-    if (text.charAt(start) == '$') {
-      final String tag = text.substring(start, text.indexOf('$', start + 1) + 1);
-      return text.indexOf(tag, start + tag.length()) + tag.length();
+  /**
+   * The index after the string constant that starts at the code point {@code offset}, as the lexer ends it: segments on further
+   * lines and the comments between them are one constant, and {@code UESCAPE '!'} is a part of a {@code U&'...'}.
+   */
+  private static int endOfLiteral(final String text, final int offset) {
+    final PostgreSQLLexer lexer = new PostgreSQLLexer(CharStreams.fromString(text));
+    lexer.removeErrorListeners();
+    Token token = lexer.nextToken();
+    while (token.getType() != Token.EOF && token.getStartIndex() < offset)
+      token = lexer.nextToken();
+    int last = token.getStopIndex();
+    do
+      token = lexer.nextToken();
+    while (token.getType() != Token.EOF && token.getChannel() != Token.DEFAULT_CHANNEL);
+    if (token.getType() == PostgreSQLLexer.UESCAPE) {
+      do
+        token = lexer.nextToken();
+      while (token.getType() != Token.EOF && token.getChannel() != Token.DEFAULT_CHANNEL);
+      last = token.getStopIndex();
     }
-    for (int i = text.indexOf('\'', start) + 1; ; i++)
-      if (text.charAt(i) == '\\' && (text.charAt(start) == 'e' || text.charAt(start) == 'E'))
-        i++;
-      else if (text.charAt(i) == '\'') {
-        if (i + 1 < text.length() && text.charAt(i + 1) == '\'')
-          i++;
-        else {
-          // the segments on further lines that the constant goes on in, and the UESCAPE of U&'...'
-          final Matcher rest = MORE_OF_A_LITERAL.matcher(text).region(i + 1, text.length());
-          return rest.lookingAt() ? rest.end() : i + 1;
-        }
-      }
+    return text.offsetByCodePoints(0, last + 1);
   }
 
   /**
@@ -302,7 +307,23 @@ public final class CheckExpression {
   private static PgType typeReadFrom(final String before, final String after, final String value,
       final Function<String, Column> declared, final Schema schema) {
     final String probe = value.strip().startsWith("{") ? "{#word}" : "#word";
-    final ExpressionCompiler compiler = new ExpressionCompiler(new ExpressionCompiler.Scope() {
+    final ExpressionCompiler compiler = compilerOver(declared, schema);
+    try {
+      compiler.compile(expressionOf(before + "'" + probe + "'" + after));
+    } catch (final PostgreSQLEvaluationException e) {
+      final Matcher named = UNREAD_TIME.matcher(e.getMessage());
+      if (named.find())
+        return switch (named.group(1)) {
+          case "date" -> PgType.DATE;
+          case "time" -> PgType.TIME;
+          default -> PgType.TIMESTAMP;
+        };
+    }
+    return null;
+  }
+
+  private static ExpressionCompiler compilerOver(final Function<String, Column> declared, final Schema schema) {
+    return new ExpressionCompiler(new ExpressionCompiler.Scope() {
       @Override
       public Evaluable column(final Expression.ColumnRef reference) {
         final Column column = declared.apply(reference.column().value());
@@ -316,18 +337,26 @@ public final class CheckExpression {
         return EnumTypes.find(schema, name);
       }
     }, Parameters.NONE);
-    try {
-      compiler.compile(expressionOf(before + "'" + probe + "'" + after));
-    } catch (final PostgreSQLEvaluationException e) {
-      final Matcher named = UNREAD_TIME.matcher(e.getMessage());
-      if (named.find())
-        return switch (named.group(1)) {
-          case "date" -> PgType.DATE;
-          case "time" -> PgType.TIME;
-          default -> PgType.TIMESTAMP;
-        };
-    }
-    return null;
+  }
+
+  /**
+   * Whether the text reads a text as a date or a time, as {@code d > 'today'::text::date} or a cast of a text column does. What
+   * such a text says is known at the write only, so PostgreSQL does not take it in an index.
+   *
+   * @param text a condition that {@link #of} has compiled
+   */
+  static boolean readsATextAsATime(final String text, final Function<String, Column> declared, final Schema schema) {
+    final ExpressionCompiler compiler = compilerOver(declared, schema);
+    final List<Expression> found = new ArrayList<>();
+    walk(expressionOf("SELECT " + text), node -> {
+      if (node instanceof Expression.Cast cast && !(cast.operand() instanceof Expression.StringLiteral)
+          && compiler.compile(cast.operand()).type().isText()) {
+        final String type = compiler.compile(cast).type().name();
+        if (type.startsWith("DATE") || type.startsWith("TIME"))
+          found.add(node);
+      }
+    });
+    return !found.isEmpty();
   }
 
   /** The constant with each word as the value that the type reads from it now. */

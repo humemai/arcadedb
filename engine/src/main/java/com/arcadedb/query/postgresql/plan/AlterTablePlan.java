@@ -2350,7 +2350,9 @@ public final class AlterTablePlan {
     final String text = CheckExpression.withWordsFixed(constraint.text(), declared, database.getSchema());
     // as PostgreSQL, a check with the name and the expression of an inherited one is merged with it: the table gets its own copy
     final String written = constraint.name() == null ? null : constraint.name().value();
-    final boolean merged = written != null && CheckClause.same(type, text, inheritedConstraints(type).get(written))
+    // one that an earlier build stored keeps its words, and is the same as the statement that writes them again
+    final String inherited = written == null ? null : inheritedConstraints(type).get(written);
+    final boolean merged = written != null && (CheckClause.same(type, text, inherited) || CheckClause.same(type, constraint.text(), inherited))
         && !ownConstraintNames(type, Set.of()).contains(written);
     final String name = merged ? written : constraintName(table, constraint, table.name()
         + (compiled.columnNames().size() == 1 ? "_" + compiled.columnNames().get(0) : "") + "_check");

@@ -55,6 +55,7 @@ class PostgreSQLDateWordsTest extends PostgreSQLSideBySideTestBase {
         sameValues(postgres, arcade, "SELECT d, late, shown FROM g ORDER BY d");
 
         both(postgres, arcade, "CREATE TABLE p (d date, code text)");
+        sameError(postgres, arcade, "CREATE UNIQUE INDEX p_read ON p (code) WHERE d >= 'today'::text::date", "42P17");
         both(postgres, arcade, "CREATE UNIQUE INDEX p_open ON p (code) WHERE d >= 'today'");
         sameValues(postgres, arcade, "SELECT indexdef FROM pg_indexes WHERE tablename = 'p'");
         both(postgres, arcade, "INSERT INTO p VALUES ('today', 'a'), ('yesterday', 'a')");

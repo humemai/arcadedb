@@ -66,6 +66,7 @@ class DateWordsFixedTest extends TestHelper {
         { "d >= E'today'", "d >= " + today },
         { "d >= $$today$$", "d >= " + today },
         { "d >= 'to'\n'day'", "d >= " + today },
+        { "d >= 'to' -- in two\n'day'", "d >= " + today },
         { "s <> '\uD83D\uDE00\uD83D\uDE00' AND d >= 'today'", "s <> '\uD83D\uDE00\uD83D\uDE00' AND d >= " + today } };
     for (int i = 0; i < conditions.length; i++) {
       run("ALTER TABLE event ADD CONSTRAINT c" + i + " CHECK (" + conditions[i][0] + ")");
@@ -101,7 +102,14 @@ class DateWordsFixedTest extends TestHelper {
   void anIndexOfALinkTableMayReadItsEnds() {
     run("CREATE TABLE person (id bigint PRIMARY KEY)");
     run("CREATE TABLE knows (source_id bigint NOT NULL REFERENCES person (id), target_id bigint NOT NULL REFERENCES person, d date)");
-    run("CREATE INDEX knows_new ON knows (d) WHERE source_id IS NOT NULL AND d > 'today'");
+    run("CREATE INDEX knows_new ON knows (d) WHERE source_id > 5 AND d > 'today'");
+  }
+
+  @Test
+  void aUniqueIndexReadsNoTextAsADay() {
+    run("CREATE TABLE event (d date, code text)");
+    for (final String condition : new String[] { "d >= 'today'::text::date", "d >= ('to' || 'day')::date", "code::date > d" })
+      refused("CREATE UNIQUE INDEX event_open ON event (code) WHERE " + condition, "42P17");
   }
 
   @Test

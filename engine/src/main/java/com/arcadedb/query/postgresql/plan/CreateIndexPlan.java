@@ -231,7 +231,8 @@ public final class CreateIndexPlan {
     DeclaredIndexes.add(type, name,
         new DeclaredIndexes.Index(engine ? columns.stream().map(Column::property).toList() : names, statement.unique(), engine,
             vector ? null : options(), statement.predicateText() == null ? null
-                : CheckExpression.withWordsFixed(statement.predicateText(), CheckExpression.declared(type, type), database.getSchema()),
+                : CheckExpression.withWordsFixed(statement.predicateText(), column -> table.findColumn(new Identifier(column, true)),
+                database.getSchema()),
             gin ? DeclaredIndexes.Index.GIN : null));
     changed = type;
     recorded = name;
@@ -390,6 +391,8 @@ public final class CreateIndexPlan {
           + " not supported by the postgresql language (" + statement.predicate().position() + ")",
           "Write the condition over the columns of the table alone");
     }
+    if (CheckExpression.readsATextAsATime(written, CheckExpression.declared(type, type), database.getSchema()))
+      throw new PostgreSQLEvaluationException("42P17", "functions in index predicate must be marked IMMUTABLE");
     // 'today' is the day of this statement, as PostgreSQL has it, and not of each write
     final String condition = CheckExpression.withWordsFixed(written, CheckExpression.declared(type, type), database.getSchema());
     if (DeclaredIndexes.partialIndexOf(type, List.of(properties), condition) != null)
