@@ -20,14 +20,20 @@
 /*
  * The vector distances of a native image, compiled and linked into it by VectorKernelsFeature. Plain C without intrinsics: every sum is
  * kept in LANES separate sums, so the compiler may use the SIMD instructions of the image's -march without reordering any addition.
+ * Microsoft's compiler does not recognize that form. It gets one sum and /fp:fast, which allows it to split the sum itself.
  */
+#ifdef _MSC_VER
+#define LANES 1
+#else
 #define LANES 32
+#endif
 
+/* added in double: LANES roundings to float could take a sum close to the largest float over it */
 static float total(const float *s) {
-  float t = 0;
+  double t = 0;
   for (int l = 0; l < LANES; l++)
     t += s[l];
-  return t;
+  return (float) t;
 }
 
 float arcadedb_vector_dot(const float *a, const float *b, int n) {
