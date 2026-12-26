@@ -596,7 +596,7 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
 
                 // fork issue #982: the rule of a unique key over NULLs is part of its definition
                 var typeIndex = idx.getBoolean("nullsDistinct", false) ?
-                    databaseSchema.buildTypeIndex(typeName, idxFields).withNullsDistinct(true).withType(idxType).withUnique(true)
+                    databaseSchema.buildTypeIndex(typeName, idxFields).withNullsDistinct(true).withType(idxType).withUnique(idx.getBoolean("unique"))
                         .withIgnoreIfExists(true).create() :
                     docType.getOrCreateTypeIndex(idxType, idx.getBoolean("unique"), idxFields);
                 typeIndex.setNullStrategy(NULL_STRATEGY.valueOf(idx.getString("nullStrategy")));

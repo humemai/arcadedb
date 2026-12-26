@@ -136,6 +136,15 @@ class UniqueNullsDistinctTest extends TestHelper {
       assertThat(entries(index, new Object[] { a, null })).as("key " + a).isEqualTo(repeated);
   }
 
+  @Test
+  void onlyAnLsmTreeIndexHoldsTwoNullsDistinct() {
+    database.command("sql", "CREATE DOCUMENT TYPE h");
+    database.command("sql", "CREATE PROPERTY h.a INTEGER");
+    database.command("sql", "CREATE PROPERTY h.b INTEGER");
+    assertThatThrownBy(() -> database.getSchema().buildTypeIndex("h", new String[] { "a", "b" }).withNullsDistinct(true)
+        .withType(Schema.INDEX_TYPE.HASH).withUnique(true).create()).hasMessageContaining("LSM_TREE");
+  }
+
   private static int entries(final TypeIndex index, final Object[] keys) {
     int found = 0;
     for (final IndexCursor cursor = index.get(keys); cursor.hasNext(); cursor.next())

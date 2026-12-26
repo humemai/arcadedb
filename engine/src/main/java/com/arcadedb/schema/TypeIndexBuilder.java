@@ -436,6 +436,9 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
     if (indexType == null)
       throw new DatabaseMetadataException(
           "Cannot create index on type '" + metadata.typeName + "' because indexType was not specified");
+    if (metadata.nullsDistinct && indexType != Schema.INDEX_TYPE.LSM_TREE)
+      throw new DatabaseMetadataException(
+          "Cannot create index on type '" + metadata.typeName + "': only an LSM_TREE index can hold two NULLs distinct");
 
     // The index is built by SCANNING the buckets, so everything the async executor has been asked to write has to be
     // committed first, or the build simply does not see it and the records end up with no entry at all - a silent
@@ -1487,16 +1490,20 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
   }
 
   /**
-   * Every collation reaching an index is normalised and validated here - see
-   * {@link IndexMetadata#normalizeCollation} for what used to get through and why it could not be repaired
-   * afterwards (issue #7900). Both the SQL {@code COLLATE} clause and a programmatic caller land on this method,
-   * so this is the one place the rule has to hold.
+   * Whether a key with a {@code NULL} in any of its columns is left out of the uniqueness of the index, see
+   * {@link IndexMetadata#nullsDistinct}. Only an {@code LSM_TREE} index reads it.
    */
   public TypeIndexBuilder withNullsDistinct(final boolean nullsDistinct) {
     metadata.nullsDistinct = nullsDistinct;
     return this;
   }
 
+  /**
+   * Every collation reaching an index is normalised and validated here - see
+   * {@link IndexMetadata#normalizeCollation} for what used to get through and why it could not be repaired
+   * afterwards (issue #7900). Both the SQL {@code COLLATE} clause and a programmatic caller land on this method,
+   * so this is the one place the rule has to hold.
+   */
   public TypeIndexBuilder withCollations(final List<String> collations) {
     if (collations == null) {
       metadata.collations = null;
