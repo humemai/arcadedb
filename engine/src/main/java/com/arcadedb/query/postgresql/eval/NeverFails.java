@@ -36,7 +36,7 @@ import static com.arcadedb.query.postgresql.eval.PgType.*;
  * <p>{@link #FUNCTIONS} and {@link #CASTS} are the whole list. {@code NeverFailsTest} and {@code PostgreSQLNeverFailsAgainstPostgresTest} run
  * each entry over the edge values of its types, here and on PostgreSQL 18: an entry that fails for one of them does not belong here. So
  * {@code extract(year FROM ...)} is missing, as an infinite date has no year in a {@code numeric} here, and {@code abs} of an integer, as
- * the smallest one has none.
+ * the smallest one has none. The edges of a date and a timestamp are the years 1 and 9999, as the language has no others.
  */
 public final class NeverFails {
   private static final Set<PgType> TEXTS     = Set.of(TEXT, VARCHAR, BPCHAR);
@@ -133,14 +133,16 @@ public final class NeverFails {
           && partsOf(call, compiled) && areComparable(call.args(), compiled);
       case Expression.InList in -> partsOf(in, compiled) && areComparable(Stream.concat(Stream.of(in.operand()), in.values().stream()).toList(), compiled);
       case Expression.Between between -> partsOf(between, compiled) && areComparable(List.of(between.operand(), between.low(), between.high()), compiled);
-      // the type of the other values is not looked at
-      case Expression.Quantified any -> partsOf(any, compiled) && compiled.apply(any.operand()).type() != NUMERIC;
+      case Expression.Quantified any -> partsOf(any, compiled) && isComparable(any, compiled);
+      // the type of the column of the subquery is not looked at
       case Expression.InSubquery in -> partsOf(in, compiled) && compiled.apply(in.operand()).type() != NUMERIC;
       // a pattern that ends in its escape character is an error
       case Expression.Like like -> test(like.operand(), compiled) && !readsColumn(like.pattern()) && (like.escape() == null || !readsColumn(like.escape()));
       case Expression.Cast cast -> partsOf(cast, compiled) && isListed(cast, compiled);
       case Expression.FunctionCall call -> !call.star() && !call.distinct() && call.over() == null && call.filter() == null && call.orderBy().isEmpty()
           && partsOf(call, compiled) && isListed(call.name().get(call.name().size() - 1).value(), call.args(), compiled);
+      case Expression.Case choice -> partsOf(choice, compiled) && areComparable(ExpressionCompiler.children(choice), compiled);
+      case Expression.ArrayConstructor array -> partsOf(array, compiled) && areComparable(array.elements(), compiled);
       default -> partsOf(expression, compiled);
     };
   }
@@ -164,9 +166,17 @@ public final class NeverFails {
         && CASTS.getOrDefault(compiled.apply(cast.operand()).type(), Set.of()).contains(to.type());
   }
 
-  /** Not a {@code numeric} with a {@code real} or a {@code double precision}, where it is one too, and can be too large for it. */
+  /** Not a {@code numeric} of a column with a {@code real} or a {@code double precision}: it becomes one too, and can be too large for it. */
   private static boolean areComparable(final List<Expression> values, final Function<Expression, Evaluable> compiled) {
-    final List<PgType> types = values.stream().map(value -> compiled.apply(value).type()).toList();
-    return !types.contains(NUMERIC) || types.stream().noneMatch(PgType::isFloat);
+    return values.stream().noneMatch(value -> readsColumn(value) && compiled.apply(value).type() == NUMERIC)
+        || values.stream().noneMatch(value -> compiled.apply(value).type().isFloat());
+  }
+
+  /** {@link #areComparable} for a value and the elements of an array. */
+  private static boolean isComparable(final Expression.Quantified any, final Function<Expression, Evaluable> compiled) {
+    final PgType type = compiled.apply(any.operand()).type();
+    if (type == NUMERIC && readsColumn(any.operand()))
+      return !Set.of("_float4", "_float8").contains(compiled.apply(any.array()).typeName());
+    return !type.isFloat() || !readsColumn(any.array()) || !compiled.apply(any.array()).typeName().equals("_numeric");
   }
 }

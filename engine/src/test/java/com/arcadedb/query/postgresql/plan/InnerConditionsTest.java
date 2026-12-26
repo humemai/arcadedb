@@ -240,6 +240,28 @@ class InnerConditionsTest extends TestHelper {
     reads(1 + GROUP, 0, "SELECT q.x FROM o JOIN (SELECT * FROM k WHERE g = 5) q ON q.x = o.id WHERE o.id = 6");
   }
 
+  /** A numeric beside a floating point number becomes one, for which it can be too large. A constant is not looked at. */
+  @Test
+  void aNumericColumnBesideAFloatingPointNumberStaysOutside() {
+    run("CREATE TABLE m (id integer PRIMARY KEY, g integer, n numeric, f double precision, ns numeric[])");
+    run("INSERT INTO m SELECT i, i % 5, i, i, ARRAY[i::numeric] FROM generate_series(0, 99) i");
+    run("CREATE INDEX ON m (g, id)");
+    run("CREATE VIEW w AS SELECT * FROM m");
+    for (final String condition : List.of("f > 0.5", "f IN (5.0, 10.0, 15.0)", "n > 0.5", "n IN (5, 10, 15)", "n = ANY (ARRAY[5.0, 10, 15])",
+        "n = ANY ('{5,10,15}')", "n = ANY (ns)", "f = ANY (ARRAY[5.0, 10, 15])", "coalesce(f, 0.5) > 0.5", "CASE WHEN id > 0 THEN n ELSE 0 END > 0.5"))
+      assertThat(movesWithItsLimit(condition)).as(condition).isTrue();
+    for (final String condition : List.of("f = n", "n > 0.5::float8", "n = ANY (ARRAY[5, 10, 15]::float8[])", "f = ANY (ns)", "coalesce(f, n) > 0.5",
+        "CASE WHEN id > 0 THEN n ELSE f END > 0.5", "(ARRAY[n, f])[1] > 0.5"))
+      assertThat(movesWithItsLimit(condition)).as(condition).isFalse();
+  }
+
+  /** The LIMIT goes into the view only when each condition does. */
+  private boolean movesWithItsLimit(final String condition) {
+    final String sql = "SELECT id FROM w WHERE g = 0 AND id > 0 AND " + condition + " ORDER BY id LIMIT 3";
+    assertThat(rows(sql)).hasSize(3);
+    return rows("EXPLAIN " + sql).stream().anyMatch(line -> line.toString().contains("  LIMIT"));
+  }
+
   /** A function or a cast that has a value for every row goes in, and one that can fail does not ({@code NeverFails}). */
   @Test
   void aFunctionThatNeverFailsGoesIn() {
