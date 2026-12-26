@@ -222,7 +222,7 @@ class PgRegressSelfIT {
     // writes that depend on what a copy does not carry, and the COMMIT after one
     assertBlocked(line(result, "INSERT INTO emptied"), "ON COMMIT DELETE ROWS");
     assertBlocked(line(result, "INSERT INTO one_null"), "NULLS NOT DISTINCT");
-    assertBlocked(line(result, "INSERT INTO child"), "uses child");
+    assertBlocked(line(result, "INSERT INTO child"), "the table has a foreign key");
     assertBlocked(startingWith(result, "COMMIT"), "a transaction that holds a blocked write");
     assertJudged(startingWith(result, "END"));
     // a table that the search path puts outside of public, and relations that the other side cannot hold
