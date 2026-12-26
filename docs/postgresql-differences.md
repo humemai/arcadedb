@@ -252,6 +252,8 @@ CREATE TABLE knows (
 
 `NOT NULL`, unique keys, foreign keys, check constraints, defaults, the length of a `varchar(n)` or a `char(n)`, the precision and scale of a `numeric(p,s)`, and the dimensions of a `vector(n)` are kept by the schema of the engine, so they hold for writes of every language.
 
+A unique key over several columns takes any number of rows with a `NULL` in one of them, as PostgreSQL's `NULLS DISTINCT` does (fork issue [#982](https://github.com/humemai/arcadedb/issues/982), `PostgreSQLUniqueNullsTest`); `NULLS NOT DISTINCT` is `0A000`. The rule is part of the index that this language makes, so writes of every language follow it. Two kinds of index keep the older rule of the engine, which refuses a second such row unless the key is `NULL` in every column: one that `sql` or another interface made, and one that an earlier build made. To change either, drop the key and declare it again. A build without this rule that opens the database takes such a key as unique: it refuses another such row, and a lookup of the key through the index can return one row of several.
+
 ### Lengths and precision
 
 The engine applies the length of a `varchar(n)` or a `char(n)` and the precision and scale of a `numeric(p,s)` to every record that any language creates or updates (fork issue [#226](https://github.com/humemai/arcadedb/issues/226), `PostgreSQLTypeModifierTest`).

@@ -1259,7 +1259,7 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
             // EVERY ENTRY DESERIALIZES ITS OWN KEY ARRAY (PageIterator.getKeys()), AND THE MERGE ONLY PASSES IT ON: HOLDING THE PREVIOUS ONE
             // ACROSS next() IS SAFE
             final Object[] keys = cursor.getKeys();
-            if (previousKeys != null && !rid.equals(previousRid) && !LSMTreeIndexAbstract.isKeyNull(keys)
+            if (previousKeys != null && !rid.equals(previousRid) && !index.isExemptFromUniqueness(keys)
                 && LSMTreeIndexAbstract.compareKeys(cursor.getComparator(), cursor.getBinaryKeyTypes(), previousKeys, keys) == 0
                 && (!confirmWithLookup || isKeyHeldByMoreThanOneRecord(index, keys)))
               throw new DuplicatedKeyException(indexName, Arrays.toString(keys), previousRid);
@@ -1492,6 +1492,11 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
    * afterwards (issue #7900). Both the SQL {@code COLLATE} clause and a programmatic caller land on this method,
    * so this is the one place the rule has to hold.
    */
+  public TypeIndexBuilder withNullsDistinct(final boolean nullsDistinct) {
+    metadata.nullsDistinct = nullsDistinct;
+    return this;
+  }
+
   public TypeIndexBuilder withCollations(final List<String> collations) {
     if (collations == null) {
       metadata.collations = null;

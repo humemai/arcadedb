@@ -18,6 +18,7 @@
  */
 package com.arcadedb.index;
 
+import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
@@ -341,6 +342,14 @@ public interface IndexInternal extends Index {
    */
   default IndexMetadata getMetadataForNewFile() {
     return getMetadata();
+  }
+
+  /**
+   * Whether a unique index takes more than one record with {@code keys}: a key that is {@code NULL} in every column, or, for an index
+   * with {@link IndexMetadata#nullsDistinct}, in any of them.
+   */
+  default boolean isExemptFromUniqueness(final Object[] keys) {
+    return LSMTreeIndexAbstract.isKeyNull(keys);
   }
 
   boolean isCompacting();

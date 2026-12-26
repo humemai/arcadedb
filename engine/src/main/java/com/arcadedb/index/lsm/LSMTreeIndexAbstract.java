@@ -1170,7 +1170,8 @@ public abstract class LSMTreeIndexAbstract extends PaginatedComponent {
     return violations;
   }
 
-  private static boolean hasNull(final Object[] keys) {
+  /** Checks if any of the key values is NULL. */
+  public static boolean hasNull(final Object[] keys) {
     for (int i = 0; i < keys.length; ++i)
       if (keys[i] == null)
         return true;

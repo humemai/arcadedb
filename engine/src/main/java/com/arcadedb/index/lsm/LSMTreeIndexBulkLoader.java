@@ -324,7 +324,7 @@ public final class LSMTreeIndexBulkLoader implements AutoCloseable {
         final Entry current = cursor.next();
         if (Boolean.TRUE.equals(unique) && previousEntry != null
             && current.key().compareTo(previousEntry.key()) == 0
-            && !LSMTreeIndexAbstract.isKeyNull(current.key().values)
+            && !current.index().isExemptFromUniqueness(current.key().values)
             && !current.rid().equals(previousEntry.rid()))
           throw new DuplicatedKeyException(indexName, Arrays.toString(current.key().values), previousEntry.rid());
         previousEntry = current;

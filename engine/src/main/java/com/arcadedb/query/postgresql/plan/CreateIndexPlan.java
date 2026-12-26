@@ -370,8 +370,9 @@ public final class CreateIndexPlan {
 
   /** Makes the index, which stops with the statement: whoever calls it drops what is left of one that fails. */
   static void treeIndex(final Database database, final String typeName, final boolean unique, final String[] properties) {
-    database.getSchema().buildTypeIndex(typeName, properties).withType(Schema.INDEX_TYPE.LSM_TREE).withUnique(unique)
-        .withCallback(StatementGuard.current().perRecord()).create();
+    // two NULLs are never equal, as in PostgreSQL (fork issue #982); a key of one column holds that in any index
+    database.getSchema().buildTypeIndex(typeName, properties).withNullsDistinct(unique && properties.length > 1)
+        .withType(Schema.INDEX_TYPE.LSM_TREE).withUnique(unique).withCallback(StatementGuard.current().perRecord()).create();
   }
 
   /** The index over the values of the properties, or {@code null}: a {@code FULL_TEXT} one holds words, and the two stand side by side. */

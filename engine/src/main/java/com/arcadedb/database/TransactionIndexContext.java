@@ -1067,7 +1067,8 @@ public class TransactionIndexContext {
     TreeMap<ComparableKey, Map<IndexKey, IndexKey>> keys = indexEntries.get(indexName);
 
     final ComparableKey k = new ComparableKey(keysValues);
-    IndexKey v = new IndexKey(index.isUnique(), operation, keysValues, rid, sequence++);
+    final boolean exempt = index.isExemptFromUniqueness(keysValues);
+    IndexKey v = new IndexKey(index.isUnique() && !exempt, operation, keysValues, rid, sequence++);
     boolean addKeptByRemove = false;
 
     Map<IndexKey, IndexKey> values;
@@ -1090,7 +1091,7 @@ public class TransactionIndexContext {
       if (keys.size() == keysBefore) {
         // EXISTING KEY: RECONCILE WITH THE ENTRY ALREADY QUEUED FOR IT
         if (v.operation == IndexKey.IndexKeyOperation.ADD) {
-          if (index.isUnique() && !LSMTreeIndexAbstract.isKeyNull(keysValues)) {
+          if (index.isUnique() && !exempt) {
             // CHECK IMMEDIATELY (INSTEAD OF AT COMMIT TIME) FOR DUPLICATED KEY IN CASE 2 ENTRIES WITH THE SAME KEY ARE SAVED IN TX.
             // Skip duplicate check for NULL keys - SQL standard: NULL != NULL (multiple NULLs allowed in unique index)
             // A pending REPLACE is a claim on the key exactly like an ADD: it is the ADD of a record that took the key over from
@@ -1131,7 +1132,7 @@ public class TransactionIndexContext {
             }
           }
         } else if (v.operation == IndexKey.IndexKeyOperation.REMOVE) {
-          if (index.isUnique() && !LSMTreeIndexAbstract.isKeyNull(keysValues)) {
+          if (index.isUnique() && !exempt) {
             // THE REMOVE DISPLACES A REPLACE: KEEP THE COMMITTED RID THE REPLACE WAS GOING TO REMOVE, OR NOTHING LEFT IN THE
             // TRANSACTION REMOVES IT FROM THE PERSISTED INDEX (issue #8961)
             final IndexKey entry = values.get(v);
@@ -1163,7 +1164,7 @@ public class TransactionIndexContext {
       }
     }
 
-    if (!addKeptByRemove && index.isUnique() && !LSMTreeIndexAbstract.isKeyNull(keysValues) &&
+    if (!addKeptByRemove && index.isUnique() && !exempt &&
         (v.operation == IndexKey.IndexKeyOperation.ADD || v.operation == IndexKey.IndexKeyOperation.REPLACE)) {
       // CHECK FOR UNIQUE ON OTHER SUB-INDEXES
       // Skip duplicate check for NULL keys - SQL standard: NULL != NULL (multiple NULLs allowed in unique index)
@@ -1187,7 +1188,7 @@ public class TransactionIndexContext {
     }
 
     // A REPLACE kept by a REMOVE is the ADD that was asked when it was queued
-    if (earlyUniqueCheck && !addKeptByRemove && index.isUnique() && !LSMTreeIndexAbstract.isKeyNull(keysValues)
+    if (earlyUniqueCheck && !addKeptByRemove && index.isUnique() && !exempt
         && (v.operation == IndexKey.IndexKeyOperation.ADD || v.operation == IndexKey.IndexKeyOperation.REPLACE))
       checkKeyIsFreeInCommittedIndex(index, k, v);
 
@@ -1778,7 +1779,7 @@ public class TransactionIndexContext {
           for (final IndexKey entry : valuesPerKey.values()) {
             if (entry.operation == IndexKey.IndexKeyOperation.ADD || entry.operation == IndexKey.IndexKeyOperation.REPLACE) {
               // Skip uniqueness check for NULL keys - SQL standard: NULL != NULL (multiple NULLs allowed in unique index)
-              if (LSMTreeIndexAbstract.isKeyNull(entry.keyValues))
+              if (index.isExemptFromUniqueness(entry.keyValues))
                 continue;
               if (checkUniqueIndexKeys(uniqueCheckIndex, probe, entry, deletedKeys) && probing) {
                 probing = false;

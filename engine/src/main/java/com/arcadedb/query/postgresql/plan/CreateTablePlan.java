@@ -1360,9 +1360,9 @@ public final class CreateTablePlan {
         }
       for (final Key key : keys)
         if (key.columns().stream().noneMatch(endTables::containsKey))
-          type.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, true, key.columns().toArray(new String[0]));
+          CreateIndexPlan.treeIndex(database, type.getName(), true, key.columns().toArray(new String[0]));
         else if (!key.columns().equals(ENDS))
-          type.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, true, endpointProperties(type, key.columns()));
+          CreateIndexPlan.treeIndex(database, type.getName(), true, endpointProperties(type, key.columns()));
       if (edge) {
         declare(type, endTables.get(Column.SOURCE_ID), EdgeEndpoints.SOURCE_KEY, EdgeEndpoints.SOURCE_COLUMN_KEY,
             EdgeEndpoints.SOURCE_ON_DELETE_KEY, EdgeEndpoints.SOURCE_ON_UPDATE_KEY);
