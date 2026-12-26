@@ -63,6 +63,10 @@ import java.util.logging.Level;
  * transaction rollback-only and still answers {@code true}, since the statement is out of the transaction's way: the half state can
  * never be committed, and the only thing left to do with the transaction is to roll it back (issue #11033).
  * <p>
+ * <b>Under a savepoint of the caller</b> ({@link TransactionContext#setSavepoint}) the same class is the journal of that savepoint,
+ * with no entry limit. The journals of a transaction are a stack: only the top one records, and one that ends with its changes
+ * kept (a statement that succeeded, a released savepoint) hands what it holds to the one below ({@link #absorb}).
+ * <p>
  * Not thread-safe: a transaction belongs to one thread.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
@@ -93,6 +97,7 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
 
   private boolean   active;
   private boolean   rolledBack;
+  private boolean   undoFailed;
   private String    unrestorable;
   private boolean   readQueuedRecord;
   private Throwable nestedFailure;
@@ -157,13 +162,15 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
   void begin(final int limit) {
     this.active = true;
     this.rolledBack = false;
+    this.undoFailed = false;
     this.unrestorable = null;
     this.readQueuedRecord = false;
     this.nestedFailure = null;
     this.limit = limit;
     this.grainBudget = limit;
     this.beginSequence = tx.getBeginSequence();
-    ++epoch;
+    // unique over the journals of the transaction: a page remembers the one that has it
+    epoch = tx.nextUndoEpoch();
 
     completedRecordWrites = tx.getCompletedRecordWrites();
     newRecordsMark = tx.getNewRecordsCount();
@@ -446,7 +453,7 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
   /** The statement brought {@code page} into the transaction: taking it back drops it, and gives back the page it replaced. */
   void pageAdded(final MutablePage page, final boolean isNew, final ImmutablePage pinned) {
     page.setUndoEpoch(epoch);
-    add(OP_PAGE_ADDED, page.getPageId(), pinned, null, isNew ? 1 : 0, 0);
+    add(OP_PAGE_ADDED, page.getPageId(), pinned, page, isNew ? 1 : 0, 0);
   }
 
   /**
@@ -458,16 +465,19 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
     // keeps running statements allocates them once, up to the most pages one statement re-touched (and no more than MAX_RETAINED_LOGS)
     if (page.getUndoEpoch() == epoch)
       return;
-    page.setUndoEpoch(epoch);
-    if (unrestorable != null)
+    if (unrestorable != null) {
+      page.setUndoEpoch(epoch);
       return;
+    }
     if (logCount == logs.length)
       logs = Arrays.copyOf(logs, logCount << 1);
     PageUndoLog log = logs[logCount];
     if (log == null)
       logs[logCount] = log = new PageUndoLog();
     ++logCount;
+    // before the page takes this journal's number: the log keeps the one it had
     log.begin(page, this);
+    page.setUndoEpoch(epoch);
   }
 
   /**
@@ -519,6 +529,7 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
       LogManager.instance().log(this, Level.SEVERE, "Cannot take back the failed statement: the transaction is marked rollback-only", e);
       tx.setRollbackOnly("the failed statement could not be taken back (" + e.getClass().getSimpleName() + ")");
       rolledBack = true;
+      undoFailed = true;
       return true;
     } finally {
       if (interrupted)
@@ -650,12 +661,102 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
     }
   }
 
+  /** Whether {@link #rollback()} would take everything back. */
+  boolean isRestorable() {
+    return active && !rolledBack && unrestorable == null && tx.getStatus() == TransactionContext.STATUS.BEGUN
+        && tx.getBeginSequence() == beginSequence && tx.getIndexChanges().isStatementJournalIntact();
+  }
+
+  /** Whether an undo stopped halfway: the journals below then describe a transaction that no longer exists. */
+  boolean hasUndoFailed() {
+    return undoFailed;
+  }
+
+  // ------------------------------------------------------------------------------------------------------------------------------
+  // ABSORB
+  // ------------------------------------------------------------------------------------------------------------------------------
+
+  /**
+   * Takes over what {@code newer}, the journal right above this one, holds, so that {@link #rollback()} takes back its changes too.
+   * The caller ends {@code newer} right after. What this journal already holds is older, and wins.
+   */
+  void absorb(final StatementSavepoint newer) {
+    if (newer.unrestorable != null)
+      markUnrestorable(newer.unrestorable);
+    readQueuedRecord |= newer.readQueuedRecord;
+
+    for (int i = 0; i < newer.logCount; i++) {
+      final PageUndoLog log = newer.logs[i];
+      final MutablePage page = log.getPage();
+      if (unrestorable == null && log.getPreviousEpoch() != epoch) {
+        // a page this journal never had: the log is as good as one of its own
+        if (logCount == logs.length)
+          logs = Arrays.copyOf(logs, logCount << 1);
+        logs[logCount++] = log;
+        log.setBudget(this);
+        newer.logs[i] = null;
+      } else {
+        // a page this journal logs, or added (no log then)
+        if (unrestorable == null && log.getPrevious() != null)
+          log.getPrevious().absorb(log);
+        log.end();
+      }
+      page.setUndoEpoch(epoch);
+    }
+    newer.logCount = 0;
+
+    for (int i = 0; i < newer.size; i++)
+      if (add(newer.ops[i], newer.a[i], newer.b[i], newer.c[i], newer.n[i], newer.m[i]) && newer.ops[i] == OP_PAGE_ADDED)
+        ((MutablePage) newer.c[i]).setUndoEpoch(epoch);
+
+    // Before the queued records of the two are merged: a record this journal queued goes back to its page, not to a snapshot
+    for (int i = 0; i < newer.pendingRecords.size(); i++) {
+      final Record record = newer.pendingRecords.get(i);
+      final RID rid = record.getIdentity();
+      if (queuedInStatement != null && queuedInStatement.contains(rid))
+        continue;
+      if (snapshotted == null)
+        snapshotted = new RidHashSet(16);
+      if (snapshotted.add(rid))
+        keepSnapshot(record, newer.pendingSnapshots.get(i), newer.pendingBuffers.get(i), newer.pendingDirty[i],
+            newer.pendingAssigned[i]);
+    }
+    if (newer.queuedInStatement != null) {
+      if (queuedInStatement == null)
+        queuedInStatement = new RidHashSet(64);
+      newer.queuedInStatement.forEach(queuedInStatement::add);
+    }
+    // a clean one stays clean until it is read again
+    for (final Record record : newer.obtained)
+      if (record instanceof MutableDocument document && document.isDirty())
+        obtained.add(record);
+  }
+
+  private void keepSnapshot(final Record record, final Binary snapshot, final Binary buffer, final boolean dirty,
+      final boolean assigned) {
+    final int index = pendingRecords.size();
+    if (index == pendingDirty.length) {
+      pendingDirty = Arrays.copyOf(pendingDirty, index << 1);
+      pendingAssigned = Arrays.copyOf(pendingAssigned, index << 1);
+    }
+    pendingDirty[index] = dirty;
+    pendingAssigned[index] = assigned;
+    pendingSnapshots.add(snapshot);
+    pendingBuffers.add(buffer);
+    pendingRecords.add(record);
+  }
+
   // ------------------------------------------------------------------------------------------------------------------------------
   // END
   // ------------------------------------------------------------------------------------------------------------------------------
 
   /** Releases everything the statement journaled; the object is kept for the next statement of the transaction. */
   void end() {
+    end(true);
+  }
+
+  /** @param lastJournal whether no journal is left below: the journal of the index entries ends only then */
+  void end(final boolean lastJournal) {
     if (!active)
       return;
     active = false;
@@ -665,7 +766,8 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
     // A statement that rewrote thousands of pages must not leave a log for each of them behind on a long-lived transaction context
     if (logs.length > MAX_RETAINED_LOGS)
       logs = new PageUndoLog[8];
-    tx.getIndexChanges().endStatementJournal();
+    if (lastJournal)
+      tx.getIndexChanges().endStatementJournal();
 
     Arrays.fill(a, 0, size, null);
     Arrays.fill(b, 0, size, null);

@@ -161,6 +161,9 @@ class TransactionContextStatementStateTest {
     CLASSIFICATION.put("requester", NOT_STATEMENT_STATE);
     CLASSIFICATION.put("statement", NOT_STATEMENT_STATE);
     CLASSIFICATION.put("pooledStatement", NOT_STATEMENT_STATE);
+    CLASSIFICATION.put("running", NOT_STATEMENT_STATE);
+    CLASSIFICATION.put("savepoints", NOT_STATEMENT_STATE);
+    CLASSIFICATION.put("spareJournals", NOT_STATEMENT_STATE);
     // The array of the page image a commit-time rebase just dropped, set and cleared inside that rebase: it exists only while the commit
     // runs, when no statement is open (a rebase with one open leaves it null), so a statement taken back never meets it
     CLASSIFICATION.put("spareBuffer", NOT_STATEMENT_STATE);

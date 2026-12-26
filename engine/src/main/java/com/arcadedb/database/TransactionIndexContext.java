@@ -1302,9 +1302,11 @@ public class TransactionIndexContext {
   public int beginStatementJournal(final int limit) {
     statementJournalLimit = limit;
     statementJournal = true;
-    statementJournalBroken = false;
-    if (recordUndoSize < 0)
+    // a journal below this one keeps what it recorded, and whether it can still be used
+    if (recordUndoSize < 0) {
+      statementJournalBroken = false;
       recordUndoSize = 0;
+    }
     recordUndoMark = recordUndoSize;
     return recordUndoSize;
   }

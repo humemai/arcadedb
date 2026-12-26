@@ -570,6 +570,12 @@ public class TransactionContext implements Transaction {
   /** The page whose copy takes {@link #spareBuffer}, set and cleared with it. */
   private       PageId                               spareBufferPageId;
   private       StatementSavepoint                   pooledStatement;
+  // The journal of the running statement. `statement` is the journal that records now: this one, else the newest savepoint's
+  private       StatementSavepoint                   running;
+  // The savepoints of the caller, oldest first, and journal objects to use again: null until the context has had one
+  private       ArrayList<Savepoint>                 savepoints;
+  private       ArrayList<StatementSavepoint>        spareJournals;
+  private       long                                 undoEpoch;
   private       int                                  statementJournalLimit;
   /**
    * The write refusal ({@link LocalDatabase#refuseWrites}) in force when this transaction began, or {@code null}
@@ -1284,14 +1290,155 @@ public class TransactionContext implements Transaction {
   public StatementSavepoint beginStatement() {
     if (statementDepth++ == 0 && status == STATUS.BEGUN)
       ++statementsBegun;
-    if (statement != null || status != STATUS.BEGUN || statementJournalLimit <= 0)
+    if (running != null || status != STATUS.BEGUN || statementJournalLimit <= 0)
       return null;
     StatementSavepoint savepoint = pooledStatement;
     if (savepoint == null)
       pooledStatement = savepoint = new StatementSavepoint(this);
-    savepoint.begin(statementJournalLimit);
-    statement = savepoint;
+    // under a savepoint the journal below takes this one over, so it must not stop short
+    savepoint.begin(topSavepointJournal() != null ? Integer.MAX_VALUE : statementJournalLimit);
+    running = statement = savepoint;
     return savepoint;
+  }
+
+  // ------------------------------------------------------------------------------------------------------------------------------
+  // SAVEPOINTS OF THE CALLER
+  // ------------------------------------------------------------------------------------------------------------------------------
+
+  private static final int MAX_SPARE_JOURNALS = 8;
+
+  private record Savepoint(String name, StatementSavepoint journal, long schemaChanges, String rollbackOnlyReason) {
+  }
+
+  /**
+   * Sets a savepoint: {@link #rollbackToSavepoint} takes the records and the index entries of the transaction back to this moment.
+   * Savepoints stack and a name may repeat, the newest one being meant. There is no limit on their number or on what is changed
+   * under them: what it takes to undo the changes is memory of the transaction, like the pages it writes, held until the savepoint
+   * is released or the transaction ends.
+   *
+   * @throws TransactionException when the transaction is not begun, or a statement is running in it
+   */
+  public void setSavepoint(final String name) {
+    checkSavepointCall();
+    if (savepoints == null) {
+      savepoints = new ArrayList<>(4);
+      spareJournals = new ArrayList<>(4);
+    }
+    final StatementSavepoint journal = spareJournals.isEmpty() ?
+        new StatementSavepoint(this) :
+        spareJournals.removeLast();
+    journal.begin(Integer.MAX_VALUE);
+    savepoints.add(new Savepoint(name, journal, schemaChanges, rollbackOnlyReason));
+    statement = journal;
+  }
+
+  /**
+   * Takes back what the transaction changed in records and index entries since the savepoint, which stays; the ones set after it are
+   * gone. A record object the caller still holds is not promised to hold the old values: read the record again. Work registered
+   * to run when the commit starts stays registered (see {@link #addBeforeCommitCallbackIfAbsent}), and events already fired are not taken back.
+   *
+   * @throws TransactionException when there is no such savepoint, or it cannot be rolled back to exactly (the schema changed after
+   *                              it, for one): nothing is changed then
+   */
+  public void rollbackToSavepoint(final String name) {
+    checkSavepointCall();
+    final int found = findSavepoint(name);
+    final Savepoint target = savepoints.get(found);
+    final String refusal = "Cannot roll back to savepoint '" + name + "': ";
+    if (schemaChanges != target.schemaChanges)
+      throw new TransactionException(refusal + "the schema changed after it");
+    for (int i = savepoints.size() - 1; i >= found; i--) {
+      final StatementSavepoint journal = savepoints.get(i).journal;
+      if (!journal.isRestorable())
+        throw new TransactionException(refusal + (journal.getUnrestorableReason() != null ?
+            journal.getUnrestorableReason() :
+            "what it journaled is not complete"));
+    }
+
+    // the undo goes through the methods that journal, and must not journal itself
+    statement = null;
+    edgeListHeadMergeRefused = true;
+    // first, so that an undo that fails halfway can still set its own
+    rollbackOnlyReason = target.rollbackOnlyReason;
+    boolean undoFailed = false;
+    // the newest first: a page logged twice ends with its older bytes
+    for (int i = savepoints.size() - 1; i >= found; i--) {
+      final StatementSavepoint journal = savepoints.get(i).journal;
+      journal.rollback();
+      undoFailed |= journal.hasUndoFailed();
+      journal.end(false);
+      if (i > found) {
+        savepoints.remove(i);
+        spare(journal);
+      }
+    }
+    target.journal.begin(Integer.MAX_VALUE);
+    statement = target.journal;
+    if (undoFailed)
+      for (final Savepoint savepoint : savepoints)
+        savepoint.journal.markUnrestorable("an earlier rollback to a savepoint failed halfway");
+  }
+
+  /**
+   * Forgets the savepoint and the ones set after it, keeping what was changed.
+   *
+   * @throws TransactionException when there is no such savepoint
+   */
+  public void releaseSavepoint(final String name) {
+    checkSavepointCall();
+    final int found = findSavepoint(name);
+    if (found == 0) {
+      endJournals();
+      return;
+    }
+    for (int i = savepoints.size() - 1; i >= found; i--) {
+      final StatementSavepoint journal = savepoints.remove(i).journal;
+      savepoints.get(i - 1).journal.absorb(journal);
+      journal.end(false);
+      spare(journal);
+    }
+    statement = savepoints.getLast().journal;
+  }
+
+  private void checkSavepointCall() {
+    if (status != STATUS.BEGUN)
+      throw new TransactionException("Transaction not begun");
+    if (running != null)
+      throw new TransactionException("A savepoint cannot be set, released or rolled back to while a statement is running");
+  }
+
+  private int findSavepoint(final String name) {
+    if (savepoints != null)
+      for (int i = savepoints.size() - 1; i >= 0; i--)
+        if (savepoints.get(i).name.equals(name))
+          return i;
+    throw new TransactionException("There is no savepoint named '" + name + "' in this transaction");
+  }
+
+  private StatementSavepoint topSavepointJournal() {
+    return savepoints == null || savepoints.isEmpty() ? null : savepoints.getLast().journal;
+  }
+
+  private void spare(final StatementSavepoint journal) {
+    if (spareJournals.size() < MAX_SPARE_JOURNALS)
+      spareJournals.add(journal);
+  }
+
+  /** Ends the running statement's journal and every savepoint, newest first, keeping what was changed. */
+  private void endJournals() {
+    statement = null;
+    final boolean underSavepoint = topSavepointJournal() != null;
+    if (running != null) {
+      final StatementSavepoint ended = running;
+      running = null;
+      ended.end(!underSavepoint);
+    }
+    if (underSavepoint)
+      for (int i = savepoints.size() - 1; i >= 0; i--) {
+        final StatementSavepoint journal = savepoints.remove(i).journal;
+        journal.end(i == 0);
+        spare(journal);
+      }
   }
 
   /**
@@ -1324,7 +1471,7 @@ public class TransactionContext implements Transaction {
 
   /** The savepoint of the statement running in this transaction, or null. */
   public StatementSavepoint getActiveStatement() {
-    return statement;
+    return running;
   }
 
   /**
@@ -1335,10 +1482,10 @@ public class TransactionContext implements Transaction {
    * which case nothing was changed and the transaction has to be refused its commit, as it was before statement savepoints existed
    */
   public boolean rollbackStatement(final StatementSavepoint savepoint) {
-    if (savepoint == null || statement != savepoint)
+    if (savepoint == null || running != savepoint)
       return false;
     // Detached first: the undo goes through the methods that journal, and must not journal itself
-    statement = null;
+    running = statement = null;
     // #11498: the segments the statement created are taken back with it and their RIDs can be handed out again
     edgeListHeadMergeRefused = true;
     return savepoint.rollback();
@@ -1358,9 +1505,20 @@ public class TransactionContext implements Transaction {
     final boolean ofThisTransaction = savepoint.isActive();
     final Throwable nestedFailure = savepoint.getNestedFailure();
     final boolean takenBack = savepoint.isRolledBack();
-    if (statement == savepoint)
-      statement = null;
-    savepoint.end();
+    if (running == savepoint)
+      running = null;
+    if (ofThisTransaction) {
+      // a savepoint below takes over what the statement changed, unless the statement was taken back
+      final StatementSavepoint below = topSavepointJournal();
+      if (below != null) {
+        if (savepoint.hasUndoFailed())
+          below.markUnrestorable("a failed statement could not be taken back");
+        else if (!takenBack)
+          below.absorb(savepoint);
+      }
+      savepoint.end(below == null);
+      statement = below;
+    }
     if (ofThisTransaction && nestedFailure != null && !takenBack && status == STATUS.BEGUN)
       setRollbackOnly("a statement run by another failed after part of its records were written ("
           + nestedFailure.getClass().getSimpleName() + "), and the transaction has no savepoint to take it back to");
@@ -1380,9 +1538,9 @@ public class TransactionContext implements Transaction {
   public void statementFailed(final StatementSavepoint savepoint, final long writesBefore, final Throwable cause) {
     if (!isActive())
       return;
-    if (savepoint == null && statement != null) {
+    if (savepoint == null && running != null) {
       if (completedRecordWrites != writesBefore)
-        statement.nestedStatementFailed(cause);
+        running.nestedStatementFailed(cause);
       return;
     }
     // Taken back even when it wrote no record: it may have changed the object the transaction queued for an earlier update
@@ -1412,6 +1570,10 @@ public class TransactionContext implements Transaction {
 
   // PACKAGE-PRIVATE SUPPORT OF StatementSavepoint: the marks it takes when a statement begins, and the primitives that put the
   // transaction back
+
+  long nextUndoEpoch() {
+    return ++undoEpoch;
+  }
 
   int getNewRecordsCount() {
     return newRecords.size();
@@ -5453,6 +5615,9 @@ public class TransactionContext implements Transaction {
    *                 conflict-rebase, which stays leader-only.
    */
   public TransactionPhase1 commit1stPhase(final boolean isLeader) {
+    // nothing is taken back past this point, and the commit writes pages of its own
+    if (topSavepointJournal() != null)
+      endJournals();
     if (status == STATUS.INACTIVE)
       throw new TransactionException("Transaction not started");
 
@@ -6596,12 +6761,8 @@ public class TransactionContext implements Transaction {
   }
 
   public void reset() {
-    // The statement ends with the transaction it runs in (a script's own COMMIT, a batch boundary): nothing is left to take back
-    if (statement != null) {
-      final StatementSavepoint ended = statement;
-      statement = null;
-      ended.end();
-    }
+    // The statement and the savepoints end with the transaction (a script's own COMMIT, a batch boundary): nothing is left to take back
+    endJournals();
     unidirectionalEdgeTargets = null;
     unidirectionalScanEpoch = -1L;
     scannedBuckets = null;
