@@ -3047,6 +3047,10 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
           else
             failure.addSuppressed(e);
           continue;
+        } catch (final Error e) {
+          if (!retract && deleted)
+            getTransaction().countCompletedRecordWrite();
+          throw e;
         }
         // Keep the external bucket's count consistent (mirrors the +1 in BinarySerializer.writeExternalPropertyValue).
         getTransaction().updateBucketRecordDelta(externalBucket.getFileId(), -1);
