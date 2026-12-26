@@ -567,7 +567,8 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
     }
 
     // THE JOURNAL, newest first, so a key changed twice ends with the value it had before the statement
-    final List<Record> mutatedInPlace = new ArrayList<>();
+    // each object once, however often it was saved
+    final Set<Record> mutatedInPlace = Collections.newSetFromMap(new IdentityHashMap<>());
     RidHashSet deleted = null;
     RidHashSet verticesRead = null;
     RidHashSet edgeListOwners = null;
@@ -655,19 +656,14 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
     }
 
     // A record the statement changed in place, or read clean and left dirty, holds content that never reached a page
+    final Set<Record> pending = Collections.newSetFromMap(new IdentityHashMap<>());
+    pending.addAll(pendingRecords);
     for (final Record record : mutatedInPlace)
-      if (!isPending(record))
+      if (!pending.contains(record))
         reloadQuietly(record);
     for (final Record record : obtained)
       if (record instanceof MutableDocument document && document.isDirty())
         reloadQuietly(record);
-  }
-
-  private boolean isPending(final Record record) {
-    for (int i = 0; i < pendingRecords.size(); i++)
-      if (pendingRecords.get(i) == record)
-        return true;
-    return false;
   }
 
   private void reloadQuietly(final Record record) {

@@ -1316,12 +1316,12 @@ public class TransactionIndexContext {
     return recordUndoSize - mark;
   }
 
-  /** Whether the statement journal still describes the lanes: false once a lane it points at was dropped or replaced. */
   /** How often a journal lost entries so far: one that began before the latest time cannot be used. */
   public int getStatementJournalBreaks() {
     return statementJournalBreaks;
   }
 
+  /** Whether the statement journal still describes the lanes: false once a lane it points at was dropped or replaced. */
   public boolean isStatementJournalIntact(final int breaksAtBegin) {
     return statementJournalBreaks == breaksAtBegin;
   }

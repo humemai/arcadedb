@@ -28,6 +28,7 @@ import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -92,11 +93,13 @@ class TransactionSavepointTest extends TestHelper {
   }
 
   @Test
+  @Tag("slow")
   void documentsUnderNestedSavepoints() {
     randomDocuments(false);
   }
 
   @Test
+  @Tag("slow")
   void documentsWithASavepointBeforeEveryStatement() {
     randomDocuments(true);
   }
@@ -209,11 +212,13 @@ class TransactionSavepointTest extends TestHelper {
   }
 
   @Test
+  @Tag("slow")
   void graphUnderNestedSavepoints() {
     randomGraph(false);
   }
 
   @Test
+  @Tag("slow")
   void graphWithASavepointBeforeEveryStatement() {
     randomGraph(true);
   }
@@ -467,6 +472,41 @@ class TransactionSavepointTest extends TestHelper {
     assertThat(keys("SELECT FROM D")).containsExactly(1);
     assertThatThrownBy(() -> tx().rollbackToSavepoint("a")).isInstanceOf(TransactionException.class);
     database.rollback();
+  }
+
+  /** What was taken from a held object before the savepoint, and changed under it without touching the record again, goes back. */
+  @Test
+  void aListOfAHeldObjectChangedUnderASavepointGoesBack() {
+    sql("CREATE DOCUMENT TYPE D");
+    database.transaction(() -> sql("INSERT INTO D SET l = []"));
+    for (final boolean save : new boolean[] { true, false }) {
+      database.begin();
+      final MutableDocument held = database.iterateType("D", false).next().asDocument(true).modify();
+      held.set("l", new ArrayList<>(List.of(1))).save();
+      final List<Integer> list = held.getList("l");
+      tx().setSavepoint("s");
+      list.add(2);
+      if (save)
+        held.save();
+      tx().rollbackToSavepoint("s");
+      database.commit();
+      database.transaction(
+          () -> assertThat(database.iterateType("D", false).next().asDocument(true).getList("l")).isEqualTo(List.of(1)));
+    }
+  }
+
+  @Test
+  void aHeldObjectReloadedUnderASavepointGoesBack() {
+    sql("CREATE DOCUMENT TYPE D");
+    database.transaction(() -> sql("INSERT INTO D SET t = 'committed'"));
+    database.begin();
+    final MutableDocument held = database.iterateType("D", false).next().asDocument(true).modify();
+    held.set("t", "updated").save();
+    tx().setSavepoint("s");
+    held.reload();
+    tx().rollbackToSavepoint("s");
+    database.commit();
+    database.transaction(() -> assertThat(database.iterateType("D", false).next().asDocument(true).getString("t")).isEqualTo("updated"));
   }
 
   /** A listener refuses the update of a record the transaction had already queued: the savepoint takes it off the object. */

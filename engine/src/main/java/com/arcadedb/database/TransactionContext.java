@@ -1312,6 +1312,8 @@ public class TransactionContext implements Transaction {
 
   /**
    * Sets a savepoint: {@link #rollbackToSavepoint} takes the records and the index entries of the transaction back to this moment.
+   * Schema changes are not taken back: after a schema statement the rollback is refused, and one made through the Java schema API
+   * is not noticed.
    * Savepoints stack and a name may repeat, the newest one being meant. There is no limit on their number or on what is changed
    * under them: what it takes to undo the changes is memory of the transaction, like the pages it writes, held until the savepoint
    * is released or the transaction ends.
@@ -1331,13 +1333,16 @@ public class TransactionContext implements Transaction {
         new StatementSavepoint(this) :
         spareJournals.removeLast();
     journal.begin(Integer.MAX_VALUE);
+    savepoints.add(new Savepoint(name, journal, schemaChanges, rollbackOnlyReason));
+    statement = journal;
     // the object queued for the commit is the only copy of its update, and the caller may hold it and change it
     if (updatedRecords != null)
       for (final Record queued : updatedRecords.values())
-        if (queued instanceof MutableDocument document)
+        if (queued instanceof MutableDocument document) {
           document.watchForSavepoint();
-    savepoints.add(new Savepoint(name, journal, schemaChanges, rollbackOnlyReason));
-    statement = journal;
+          if (document.canChangeUnseen())
+            journal.recordObtained(document.getIdentity(), document, true);
+        }
   }
 
   /**
@@ -2809,6 +2814,9 @@ public class TransactionContext implements Transaction {
       final Record held = updatedRecords.get(rid);
       vertex.adoptEdgeListHeadsOf(held != null ? held : modifiedRecordsCache.get(rid));
     }
+
+    if (statementDepth == 0 && record instanceof MutableDocument document)
+      document.markHeldByCaller();
 
     final Record previousQueued = updatedRecords.put(rid, record);
     if (statement != null)
