@@ -593,6 +593,10 @@ class GrowingRecordsStressTest extends TestHelper {
     for (final Tx tx : transactions)
       for (final Change change : tx.changes) {
         final Key key = new Key(change.type, change.uid);
+        if (change.kind == Kind.DELETE && change.type.equals("e") && writers.getOrDefault(key, Map.of()).containsKey(change.version))
+          // the model lists the edges of a vertex before it deletes the vertex. Under READ_COMMITTED another transaction can delete the other
+          // vertex in between, and its edge with it: both commit, and the delete finds one edge less. That the edge is gone once is checked below
+          continue;
         history.computeIfAbsent(key, k -> new ArrayList<>()).add(change);
         final Long other = writers.computeIfAbsent(key, k -> new HashMap<>()).put(change.version, tx.id);
         assertThat(other).as("lost change: version " + change.version + " of " + key + " was committed by " + other + " and by " + tx.id).isNull();
