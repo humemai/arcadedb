@@ -14,7 +14,7 @@ An index whose metadata says `graphImplementation: diskann` keeps its live write
 - There is no delta buffer and no rebuild. A search walks the graph, drops ids that are no longer live, and ranks on the stored vectors. A search with an allow list scans.
 - A walk that ends with fewer than k live rows is followed by a scan.
 - A search that meets a failed graph (a panic in the library) drops it and scans. After a failure for lack of memory the graph is not built again until the index has a tenth fewer rows than it had then, or `REBUILD INDEX`, or a reopen. A query's timeout stops a build once; the next build runs to its end, so a build longer than the timeout still ends.
-- There is no graph, and searches scan, until 32 vectors apart from each other were seen (cosine distance above 0.0001; for Euclidean, squared distance above 0.0001 of the squared lengths): codes trained on vectors that do not differ make most of the graph unreachable, without an error. Writes are counted as they arrive, so a table of one vector gets its graph once others come. Euclidean data far from the origin and close together is scanned for that reason.
+- There is no graph, and searches scan, until 256 vectors apart from each other were seen (cosine distance above 0.0001; for Euclidean, squared distance above 0.0001 of the squared lengths): codes trained on vectors that do not differ make most of the graph unreachable, without an error. Writes are counted as they arrive, so a table of one vector gets its graph once others come. Euclidean data far from the origin and close together is scanned for that reason.
 - The graph is saved beside the data file (`<data file>.diskann`: the quantizer, codes, links, id and record of every row, CRC) after a build, after a compaction, and at close, under a temporary name first. On first use after an open it is loaded and brought up to date from the pages. A missing or damaged file, or one of an earlier data file or other settings, means a build. `<data file>.diskann.mark` holds how far the data file was written when the graph was saved (page count and version of the last page). An open whose pages are behind that mark removes the graph before anything is written: a power cut took committed pages, and their ids will be given out again. Not covered: a power cut that loses record pages and keeps the index pages of the same commit.
 - A build reads vectors on several threads, unless the calling thread holds the database lock (`CREATE INDEX`); writers wait meanwhile. `REBUILD INDEX` builds the graph anew.
 - Not there: grouped search, a vector cache for ranking, ArcadeDB's memory budgets, replicas.
@@ -23,17 +23,17 @@ The start point is a copy of one row, the closest to the mean of 1,000 sampled r
 
 ## Code widths
 
-`graphCodeBits` in the index metadata sets the bits per dimension of the codes the graph holds and walks: 8 (default), 4, 2, or 1. Every quantizer is `diskann-quantization`'s: scalar at 8 bits, spherical (its RaBitQ variant) below. A search then ranks `graphRerankFactor` rows per wanted row on the stored vectors; 0, the default, means 3, or 10 at 1 bit, and the `rerank` option of `vector.neighbors` sets it for one query. A saved graph of another width is not loaded but built again.
+`graphCodeBits` in the index metadata sets the bits per dimension of the codes the graph holds and walks: 8 (default), 4, 2, or 1. Every quantizer is `diskann-quantization`'s: MinMax at 8 bits, spherical (its RaBitQ variant) below. MinMax gives every row its own range, so codes stay good when the data moves away from the first rows; only a center and a scale are taken from the sample, once. A search then ranks `graphRerankFactor` rows per wanted row on the stored vectors; 0, the default, means 3, or 10 at 1 bit, and the `rerank` option of `vector.neighbors` sets it for one query. A saved graph of another width is not loaded but built again.
 
 recall@10 at search beam 96, factor 1 / default factor, and bytes per row in memory without the id map (100,000 rows, 500 queries, cosine; Cohere Wikipedia 768d and caselaw 1536d):
 
 | bits | quantizer | factor | 768d | 1536d | bytes 768d | bytes 1536d |
 | --- | --- | --- | --- | --- | --- | --- |
-| 8 | scalar | 3 | 0.971 / 0.980 | 0.982 / 0.987 | 925 | 1693 |
+| 8 | scalar (replaced by MinMax, to be measured again) | 3 | 0.971 / 0.980 | 0.982 / 0.987 | 925 | 1693 |
 | 4 | spherical | 3 | 0.933 / 0.979 | 0.952 / 0.987 | 541 | 925 |
 | 2 | spherical | 3 | 0.827 / 0.972 | 0.884 / 0.988 | 349 | 541 |
 | 1 | spherical, 4-bit query | 10 | 0.676 / 0.976 | 0.788 / 0.986 | 253 | 349 |
 
 Spherical 8-bit is not offered: at the pinned revision it fails to encode a 768d unit vector (a sum does not fit in 16 bits).
 
-Linux x86-64 with AVX2 only.
+Linux x86-64 only. The library is built for any x86-64 CPU and picks AVX2 or AVX-512 code when it runs.

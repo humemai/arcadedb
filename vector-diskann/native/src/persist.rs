@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAGIC: &[u8; 8] = b"ADBDANN\0";
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 
 pub const MAX_TAG: usize = 4096;
 

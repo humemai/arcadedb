@@ -125,16 +125,11 @@ fn prepared(cosine: bool, v: &[f32]) -> R<std::borrow::Cow<'_, [f32]>> {
         .into())
 }
 
-fn graph_config(s: Settings, cosine: bool) -> R<diskann::graph::Config> {
+fn graph_config(s: Settings, metric: Metric) -> R<diskann::graph::Config> {
     use diskann::graph::config::{Builder, MaxDegree};
     if s.max_degree > 4096 || s.degree == 0 || s.degree > s.max_degree || s.l_build == 0 {
         return arg("degree, max_degree, or l_build out of range");
     }
-    let metric = if cosine {
-        Metric::CosineNormalized
-    } else {
-        Metric::L2
-    };
     let mut b = Builder::new(
         s.degree,
         MaxDegree::new(s.max_degree),
@@ -154,7 +149,7 @@ fn assemble(
     settings: Settings,
     ids: HashMap<u64, u32>,
 ) -> R<Box<Handle>> {
-    let config = graph_config(settings, coder.cosine)?;
+    let config = graph_config(settings, coder.metric())?;
     Ok(Box::new(Handle {
         graph: Graph {
             store,
@@ -173,7 +168,7 @@ fn assemble(
 /// Rows the start point is chosen from.
 const START_SAMPLE: usize = 1000;
 
-/// Trains the quantizer on the sample and makes the start point: a copy of one sampled row, the one closest to the mean of up to
+/// Makes the quantizer from the sample, and the start point: a copy of one sampled row, the one closest to the mean of up to
 /// [`START_SAMPLE`] of them. A copy in a slot of its own, never a result: deleting that row leaves the start point, and every path from it, in
 /// place, but the row's code then stays in memory and in saved files until the graph is built anew.
 ///
@@ -291,8 +286,8 @@ pub extern "C" fn dg_last_error() -> *const c_char {
     .unwrap_or(c"".as_ptr())
 }
 
-/// An empty graph. `sample` is `rows` vectors of `dim` floats that train the codes, of `code_bits` bits per
-/// dimension (8, 4, 2, or 1), and place the start point.
+/// An empty graph. `sample` is `rows` vectors of `dim` floats that the codes, of `code_bits` bits per
+/// dimension (8, 4, 2, or 1), and the start point are made from.
 ///
 /// # Safety
 /// `sample` holds `rows * dim` floats; `out` is a place for one pointer.

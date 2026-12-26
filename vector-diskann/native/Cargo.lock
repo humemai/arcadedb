@@ -17,6 +17,7 @@ dependencies = [
  "diskann-quantization",
  "diskann-utils",
  "diskann-vector",
+ "diskann-wide",
  "parking_lot",
  "rand",
 ]

@@ -131,9 +131,12 @@ fn load(path: &Path, tag: &[u8]) -> Result<G, c_int> {
     if code == DG_OK { Ok(G(h)) } else { Err(code) }
 }
 
-fn cosine(a: &[f32], b: &[f32]) -> f32 {
-    let dot: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
-    let norm = |v: &[f32]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
+fn cosine(a: &[f32], b: &[f32]) -> f64 {
+    let dot = |a: &[f32], b: &[f32]| -> f64 {
+        let pairs = a.iter().zip(b);
+        pairs.map(|(x, y)| f64::from(*x) * f64::from(*y)).sum()
+    };
+    let (dot, norm) = (dot(a, b), |v: &[f32]| dot(v, v).sqrt());
     1.0 - dot / (norm(a) * norm(b))
 }
 
@@ -151,16 +154,19 @@ fn recall_of(
     candidates: usize,
     metric: c_int,
 ) -> f64 {
-    let distance = |a: &[f32], b: &[f32]| -> f32 {
+    let distance = |a: &[f32], b: &[f32]| -> f64 {
         if metric == DG_METRIC_COSINE {
             cosine(a, b)
         } else {
-            a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum()
+            let pairs = a.iter().zip(b);
+            pairs
+                .map(|(x, y)| (f64::from(*x) - f64::from(*y)).powi(2))
+                .sum()
         }
     };
     let mut hit = 0;
     for q in queries {
-        let mut all: Vec<(f32, u64)> = live
+        let mut all: Vec<(f64, u64)> = live
             .iter()
             .map(|&i| (distance(q, &data[i as usize]), i))
             .collect();
@@ -171,7 +177,7 @@ fn recall_of(
             found.iter().all(|i| live.contains(i)),
             "a removed or unknown id came back"
         );
-        let mut best: Vec<(f32, u64)> = found
+        let mut best: Vec<(f64, u64)> = found
             .iter()
             .map(|&i| (distance(q, &data[i as usize]), i))
             .collect();
@@ -459,6 +465,87 @@ fn another_width_than_the_four_is_refused() {
             )
         };
         assert_eq!(code, DG_E_ARG);
+    }
+}
+
+/// A window of 1,000 rows that moves on, the oldest row deleted for each new one: at 8 bits the graph stays as good as one that is built anew
+/// from the rows of that moment, whose codes know them.
+#[test]
+fn eight_bit_codes_stay_good_while_the_data_moves() {
+    const WINDOW: usize = 1000;
+    let base = rows(4000, 5);
+    // the spread of one value of `rows` is about 0.34
+    let way = |d: usize| if d.is_multiple_of(2) { 0.34f32 } else { -0.34 };
+    for metric in [DG_METRIC_L2, DG_METRIC_COSINE] {
+        for (mode, far) in [("steady", 0.004f32), ("jump", 40.0)] {
+            let data: Vec<Vec<f32>> = (0..4000)
+                .map(|i| {
+                    let moved = match mode {
+                        "steady" => far * i as f32,
+                        _ if i >= 2000 => far,
+                        _ => 0.0,
+                    };
+                    let v = base[i].iter().enumerate();
+                    v.map(|(d, x)| x + moved * way(d)).collect()
+                })
+                .collect();
+            let g = G::with_bits(&data[..WINDOW], metric, 8);
+            for (i, v) in data.iter().enumerate() {
+                assert_eq!(g.insert(i as u64, v), DG_OK);
+                if i >= WINDOW {
+                    assert_eq!(g.delete((i - WINDOW) as u64), DG_OK);
+                }
+            }
+            let first = data.len() - WINDOW;
+            let fresh = G::with_bits(&data[first..], metric, 8);
+            for (i, v) in data.iter().enumerate().skip(first) {
+                assert_eq!(fresh.insert(i as u64, v), DG_OK);
+            }
+            let live: HashSet<u64> = (first as u64..data.len() as u64).collect();
+            let queries: Vec<Vec<f32>> = (0..60)
+                .map(|q| {
+                    let (x, y) = (
+                        &data[data.len() - 1 - q * 3],
+                        &data[data.len() - 21 - q * 3],
+                    );
+                    x.iter().zip(y).map(|(x, y)| 0.6 * x + 0.4 * y).collect()
+                })
+                .collect();
+            let old = recall_of(&g, &data, &live, &queries, 30, metric);
+            let new = recall_of(&fresh, &data, &live, &queries, 30, metric);
+            assert!(
+                old >= new - 0.02 && old >= 0.95,
+                "metric {metric}, {mode}: recall {old}, of a new graph {new}"
+            );
+        }
+    }
+}
+
+/// Rows from the smallest to the largest numbers of a float: each finds itself, and the ordinary rows are found beside them.
+#[test]
+fn rows_of_any_size_live_side_by_side() {
+    let mut data = rows(1000, 77);
+    for (i, x) in [1e-45f32, 1e-30, 1e18, 1e20, 3e38].into_iter().enumerate() {
+        data[100 + i] = (0..DIM).map(|d| if d % 5 == i { x } else { -x }).collect();
+    }
+    let queries = rows(50, 79);
+    for metric in [DG_METRIC_L2, DG_METRIC_COSINE] {
+        let g = G::with_bits(&data, metric, 8);
+        for (i, v) in data.iter().enumerate() {
+            assert_eq!(g.insert(i as u64, v), DG_OK, "row {i}");
+        }
+        let live: HashSet<u64> = (0..data.len() as u64).collect();
+        assert_eq!(g.walk(), (1000, 0), "metric {metric}");
+        let found = recall_of(&g, &data, &live, &queries, 30, metric);
+        assert!(found >= 0.95, "metric {metric}: recall {found}");
+        for i in 0..5u64 {
+            // for l2 the rows of tiny numbers are both zero to a code, as they are to any distance in f32
+            let near = g.search(&data[100 + i as usize], 30, 64);
+            assert!(
+                near.contains(&(100 + i)),
+                "metric {metric}, row {i}: {near:?}"
+            );
+        }
     }
 }
 

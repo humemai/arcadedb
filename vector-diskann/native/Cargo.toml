@@ -19,6 +19,7 @@ crc32fast = "1.5.0"
 diskann = { git = "https://github.com/microsoft/DiskANN", rev = "b5030451cabbba0bd66cc3f7155a0d99051317ce" }
 diskann-quantization = { git = "https://github.com/microsoft/DiskANN", rev = "b5030451cabbba0bd66cc3f7155a0d99051317ce", default-features = false, features = ["flatbuffers"] }
 diskann-utils = { git = "https://github.com/microsoft/DiskANN", rev = "b5030451cabbba0bd66cc3f7155a0d99051317ce", default-features = false }
+diskann-wide = { git = "https://github.com/microsoft/DiskANN", rev = "b5030451cabbba0bd66cc3f7155a0d99051317ce" }
 diskann-vector = { git = "https://github.com/microsoft/DiskANN", rev = "b5030451cabbba0bd66cc3f7155a0d99051317ce" }
 parking_lot = "0.12"
 rand = { version = "0.9", default-features = false, features = ["std", "std_rng"] }

@@ -34,7 +34,7 @@ public interface NativeVectorGraph extends AutoCloseable {
     String name();
 
     /**
-     * An empty graph. {@code sample} trains its codes and places its start point.
+     * An empty graph. {@code sample} gives its codes their center and scale and places its start point.
      *
      * @param cosine   cosine distance, else squared Euclidean
      * @param codeBits bits per dimension of the codes: 8, 4, 2, or 1

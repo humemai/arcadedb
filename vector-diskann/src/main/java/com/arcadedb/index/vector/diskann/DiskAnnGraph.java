@@ -15,7 +15,6 @@
  */
 package com.arcadedb.index.vector.diskann;
 
-import java.io.IOException;
 import java.lang.foreign.Arena;
 import java.lang.foreign.FunctionDescriptor;
 import java.lang.foreign.Linker;
@@ -23,10 +22,7 @@ import java.lang.foreign.MemorySegment;
 import java.lang.foreign.SymbolLookup;
 import java.lang.invoke.MethodHandle;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.Arrays;
-import java.util.List;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 import static java.lang.foreign.ValueLayout.ADDRESS;
@@ -116,23 +112,12 @@ public final class DiskAnnGraph implements AutoCloseable {
       return linker.downcallHandle(symbols.find(name).orElseThrow(() -> new IllegalStateException("No symbol " + name)), type);
     }
 
-    /** The library is built for x86-64-v3: on an older CPU its first such instruction would end the process. */
+    /** Any x86-64 CPU does: the library picks AVX2 or AVX-512 code when it runs, and plain code where there is neither. */
     private static void checkPlatform() {
       final String os = System.getProperty("os.name");
       final String arch = System.getProperty("os.arch");
       if (!"Linux".equals(os) || !"amd64".equals(arch))
         throw new UnsupportedOperationException("The DiskANN prototype runs on Linux x86-64 only, not on " + os + " " + arch);
-      try {
-        final List<String> lines = Files.readAllLines(Path.of("/proc/cpuinfo"));
-        final List<String> flags = Arrays.asList(
-            lines.stream().filter(l -> l.startsWith("flags")).findFirst().orElse("").split("\\s+"));
-        // what DiskANN's x86-64-v3 level is made of; Linux names lzcnt "abm"
-        for (final String needed : new String[] { "avx", "avx2", "bmi1", "bmi2", "f16c", "fma", "abm", "movbe", "xsave" })
-          if (!flags.contains(needed))
-            throw new UnsupportedOperationException("This CPU lacks " + needed + ", which the DiskANN library needs");
-      } catch (final IOException e) {
-        throw new UnsupportedOperationException("Cannot read the CPU features", e);
-      }
     }
 
     private void check(final int code) throws Throwable {
@@ -154,7 +139,7 @@ public final class DiskAnnGraph implements AutoCloseable {
     this.handle = handle;
   }
 
-  /** An empty graph; {@code sample} trains the codes and places the start point near its mean. */
+  /** An empty graph; {@code sample} gives the codes their center and scale and places the start point near its mean. */
   public static DiskAnnGraph create(final Library library, final Metric metric, final Settings settings, final float[][] sample) {
     if (sample.length == 0)
       throw new IllegalArgumentException("The sample is empty");

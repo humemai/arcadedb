@@ -1,3 +1,0 @@
-# x86-64-v3: the 8-bit distances are chosen at compile time (diskann-quantization/src/bits/distances.rs), so an older CPU cannot run this library.
-[target.'cfg(target_arch="x86_64")']
-rustflags = ["-C", "target-cpu=x86-64-v3"]

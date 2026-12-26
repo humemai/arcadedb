@@ -71,11 +71,11 @@ import java.util.logging.Level;
  */
 final class NativeGraphPath {
   /**
-   * The codes are trained once, on the spread of the first sample. Vectors that do not differ give none, and every later row then
-   * gets the same code as its neighbours or a clipped one: most of the graph is unreachable, without an error. So there is no graph,
-   * and searches score every row, until this many vectors are apart from each other.
+   * The codes take their center and scale once, from the first sample. At 8 bits every row brings its own range besides; at fewer bits
+   * vectors that do not differ give no spread, and most of the graph is then unreachable, without an error. So there is no graph, and
+   * searches score every row, which costs little at this size, until this many vectors are apart from each other.
    */
-  static final int MIN_DISTINCT = 32;
+  static final int MIN_DISTINCT = 256;
   /** Apart: a cosine distance above this, or for Euclidean a squared distance above this share of the squared lengths. */
   private static final float APART = 1e-4f;
   private static final int SAMPLE = 25_000;
